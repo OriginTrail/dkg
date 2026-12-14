@@ -9,11 +9,12 @@ import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
 import { readUnstoredReadGraphMarks, useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
 import { workingMemoryIdentityRule } from '../src/read-graph/membership.js';
 import { readStoredReadGraphRow } from '../src/read-graph/rebuild.js';
-import { READ_GRAPH_REGISTRY_PREDICATES as R, readReadGraphRegistry } from '../src/read-graph/registry.js';
+import { READ_GRAPH_REGISTRY_PREDICATES as R, literalLexicalForm, readReadGraphRegistry } from '../src/read-graph/registry.js';
 import { readGraphRegistryRecordUpdate } from '../src/read-graph/registry-record.js';
 import { startReadGraphs } from '../src/read-graph/startup.js';
 import { noteReadGraphStoreRestored } from '../src/read-graph/store-restored.js';
 import {
+  endsWithBracketedDatatype,
   isExactRegistryWrite,
   readReadGraphRegistryFacts,
   registryFactsAfter,
@@ -122,6 +123,71 @@ describe('registry facts', () => {
     for (const object of ['"docs"@en', '"docs"@de', '"docs"^^<urn:test:type>', '"docs"@en']) facts = registryFactsAfter('w', facts, named(object))!;
     expect(facts).toHaveLength(4);
     expect(new Set(facts.map((each) => each.object)).size).toBe(4);
+  });
+});
+
+describe('registry literals', () => {
+  const meta = 'did:dkg:context-graph:w/_meta';
+  const named = (object: string) => ({ kind: 'quads' as const, added: [fact(meta, 'urn:asset:1', R.authenticatedSubGraphName, object)], removed: [] as Quad[] });
+
+  it('end in a datatype and give their lexical form as the regexes did, on short strings', () => {
+    // Each term, whether it ends in a datatype, and its lexical form (which wants a datatype of one character or more).
+    const examples: [string, boolean, string][] = [
+      ['', false, ''],
+      ['"a"', false, 'a'],
+      ['"a"^^<x>', true, 'a'],
+      ['"a"^^<>', true, 'a"^^<>'],
+      ['"a"^^<x>>', false, 'a"^^<x>>'],
+      ['"a"^^<x', false, 'a"^^<x'],
+      ['"\\"^^<x>"', false, '\\"^^<x>'],
+      ['"a"@en-GB', false, 'a'],
+      ['"a"@e1', false, 'a"@e1'],
+      // More than one `"^^<`, with and without a `>` between them.
+      ['"a"^^<b"^^<c>', true, 'a'],
+      ['"a"^^<b>"^^<c>', true, 'a"^^<b>'],
+      ['"a"^^<b"^^<c', false, 'a"^^<b"^^<c'],
+      ['"a"^^<b>"^^<c', false, 'a"^^<b>"^^<c'],
+    ];
+    for (const [term, datatype, form] of examples) {
+      expect(endsWithBracketedDatatype(term), term).toBe(datatype);
+      expect(literalLexicalForm(term), term).toBe(form);
+    }
+    // The regexes these checks replace (they scan to the end from every `"^^<`) agree here, and on every string of up to four pieces.
+    const datatypeRegex = (term: string) => /"\^\^<[^>]*>$/.test(term);
+    const formRegex = (value: string) => value.replace(/^"/, '').replace(/"(?:\^\^<[^>]+>|@[a-zA-Z-]+)?$/, '');
+    const strings = examples.map(([term]) => term);
+    let joined = [''];
+    for (let count = 0; count < 4; count += 1) {
+      joined = joined.flatMap((head) => ['"', '"^^<', '^^<', '>', '"@', '@', 'a', '-', '1'].map((piece) => head + piece));
+      strings.push(...joined);
+    }
+    expect(strings.filter((each) => endsWithBracketedDatatype(each) !== datatypeRegex(each))).toEqual([]);
+    expect(strings.filter((each) => literalLexicalForm(each) !== formRegex(each))).toEqual([]);
+  });
+
+  it('with a datatype other than a string are read again after the write that adds them, and others are not', () => {
+    expect(isExactRegistryWrite('w', named('"docs"^^<urn:test:type>'))).toBe(false);
+    expect(isExactRegistryWrite('w', named('"01"^^<http://www.w3.org/2001/XMLSchema#integer>'))).toBe(false);
+    expect(isExactRegistryWrite('w', { kind: 'graph', graph: meta, quads: named('"docs"^^<urn:test:type>').added })).toBe(false);
+    // So is a literal that does not parse.
+    expect(isExactRegistryWrite('w', named('"do"cs"'))).toBe(false);
+    expect(isExactRegistryWrite('w', named('"docs"'))).toBe(true);
+    expect(isExactRegistryWrite('w', named('"docs"@en'))).toBe(true);
+    // The store reports a string datatype in the plain form, and a `"^^<…>` inside the text is no datatype.
+    expect(isExactRegistryWrite('w', named('"docs"^^<http://www.w3.org/2001/XMLSchema#string>'))).toBe(true);
+    expect(isExactRegistryWrite('w', named('"a\\"^^<urn:x>"'))).toBe(true);
+  });
+
+  it('take time linear in their length, however many `"^^<` they hold', () => {
+    // From every `"^^<` in this text, the checks before scanned to its end, which took seconds at this length.
+    const text = '\\"^^<'.repeat(40_000);
+    expect(isExactRegistryWrite('w', named(`"${text}"`))).toBe(true);
+    expect(isExactRegistryWrite('w', named(`"${text}>"^^<urn:test:type>`))).toBe(false);
+    expect(literalLexicalForm(`"${text}"`)).toBe(text);
+    const facts = registryFactsAfter('w', [], named(`"${text}"`))!;
+    expect(facts).toHaveLength(1);
+    expect(registrySnapshotOfFacts('w', facts).subGraphNames).toEqual([]);
+    expect(registryFactsAfter('w', facts, { kind: 'quads', added: [], removed: named(`"${text}"`).added })).toEqual([]);
   });
 });
 

@@ -39,6 +39,7 @@ Named Knowledge Assets use the lifecycle route family below. The active publishi
 | Cancel/recover/clear async share jobs | `DELETE /api/knowledge-assets/swm/share-jobs/{jobId}` (`queued` jobs only), `POST /api/knowledge-assets/swm/share-jobs/{jobId}/recover`, `POST /api/knowledge-assets/swm/share-jobs/{jobId}/clear` (removes one finished job; `409` while the job is not finished or still has recovery work to do; API only for now) |
 | Retire an obsolete failed share | Node operators can inspect and retire one bound job using `GET` and `POST /api/knowledge-assets/swm/share-jobs/{jobId}/retire`. See [When a failed share is obsolete](../use-dkg/async-queue-operations.md#when-a-failed-share-is-obsolete). |
 | Reconcile an async share whose replies were lost | `GET /api/knowledge-assets/swm/share-jobs/reconcile` (read-only; see [Async Share and Publish Jobs](../build/async-jobs.md)) |
+| See how full an author's share inventory is | `GET /api/knowledge-assets/swm/share-inventory?contextGraphId=<id>` (read-only, from the signed heads; see [How full is a share inventory?](../build/async-jobs.md#how-full-is-a-share-inventory)) |
 | Publish SWM to VM | `POST /api/knowledge-assets/{name}/vm/publish` |
 | Enqueue async VM publish | `POST /api/knowledge-assets/{name}/vm/publish-async` |
 | Inspect async publish jobs | `GET /api/publisher/jobs` (the complete list, or one page: [Listing async jobs](#listing-async-jobs)), `GET /api/publisher/job?id={jobId}`, `GET /api/publisher/stats` |
@@ -51,6 +52,25 @@ Named Knowledge Assets use the lifecycle route family below. The active publishi
 Both VM publish routes accept `options.publisherNodeIdentityIdOverride`. Use a non-negative decimal string; `0` means explicit no-attribution. Omit the option to use the publisher wallet's resolved default identity, which may also be `0`. Optional node attribution for a separate publisher wallet can be configured through `/api/operational-wallets`.
 
 For exact request bodies, response shapes, and MCP tool names, use [Node Skill](node-skill.md).
+
+## A shared asset with a pending catalog handoff
+
+A synchronous `swm/share` can return HTTP 200 with `swmShared: true`, `sealed: true`, and `publishReady: true` while the committed share still owes its catalog handoff. The same result can appear in a one-shot create with `alsoShareSwm: true`. The response identifies the durable recovery job:
+
+```json
+{
+  "catalogHandoff": {
+    "state": "pending",
+    "reason": "authority-transition",
+    "recoveryJobId": "<job-id>",
+    "recoveryStatusUrl": "/api/knowledge-assets/swm/share-jobs/<job-id>"
+  }
+}
+```
+
+The data is already committed to SWM; the catalog handoff is still pending. Follow `recoveryStatusUrl`, or run `dkg ka share-job <job-id>`, until the job succeeds. If it stops retrying, inspect the job and use the documented [share recovery operations](../use-dkg/async-queue-operations.md). Do not create another asset or resend the share to complete this handoff.
+
+While that job owns unfinished recovery, attempts to write, discard, or reopen the sealed asset can return HTTP 409 with `code: "KA_PROMOTE_RECOVERY_REQUIRED"` and the recovery job details. Wait for the original job to release the asset before changing it. `publishReady: true` describes the committed sealed content; it does not mean catalog delivery has completed.
 
 ## Listing async jobs
 

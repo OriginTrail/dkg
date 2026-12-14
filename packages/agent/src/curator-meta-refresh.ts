@@ -41,14 +41,17 @@ import type {
   SyncPageResult,
 } from './sync/requester/page-fetch.js';
 import type { SyncPhase } from './sync/auth/request-build.js';
+import { curatorMetaRefreshSourceKey, sameCuratorMetaRefreshSource, type CuratorMetaRefreshSource } from './curator-meta-refresh-source.js';
 import { stripLiteral } from './dkg-agent-utils.js';
 import { isCanonicalAuthoritativeContextGraphId } from
   './context-graph-binding-state.js';
 import { ensureCuratorConnected } from './curator-peer-connection.js';
 import {
+  DELEGATION_SUBJECT_PREDICATES,
   memberListOf,
   readLocalMemberListRootRows,
   replaceCuratorMetaDefinitionSparql,
+  replaceCuratorMetaProjectionSparql,
   snapshotNamesCurator,
   withoutMemberList,
 } from './curator-meta-member-list.js';
@@ -192,10 +195,10 @@ export interface CuratorMetaRefreshAgent {
 interface CuratorMetaRefreshState {
   active: Promise<boolean>;
   /** Source of the newest scheduled replacement in `active`. */
-  activeSource: string;
+  activeSource: CuratorMetaRefreshSource;
   /** Exactly one fresh run queued behind `active`; forced followers share it. */
   queued?: Promise<boolean>;
-  queuedSource?: string;
+  queuedSource?: CuratorMetaRefreshSource;
 }
 
 interface AuthoritativeMetaSnapshot {
@@ -549,45 +552,6 @@ async function fetchAuthoritativeMetaSnapshot(
 }
 
 /**
- * Replace only the curator-replicated portion of a CG's root `_meta` graph.
- * `dkg:revokedAgent` is deliberately retained as a node-local tombstone.
- */
-function replaceCuratorMetaProjectionSparql(
-  contextGraphId: string,
-  metaGraph: string,
-  stagingGraph: string,
-): string {
-  const contextGraphUri = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
-  const delegationPrefix = `did:dkg:agent-delegation:${contextGraphId}:`;
-  assertSafeIri(metaGraph);
-  assertSafeIri(stagingGraph);
-  return `DELETE {
-    GRAPH <${metaGraph}> { ?staleSubject ?stalePredicate ?staleObject . }
-  }
-  INSERT {
-    GRAPH <${metaGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
-  }
-  WHERE {
-    {
-      GRAPH <${metaGraph}> {
-        ?staleSubject ?stalePredicate ?staleObject .
-        FILTER (
-          (
-            ?staleSubject = <${contextGraphUri}> &&
-            ?stalePredicate != <${DKG_ONTOLOGY.DKG_REVOKED_AGENT}>
-          ) ||
-          STRSTARTS(STR(?staleSubject), ${JSON.stringify(delegationPrefix)})
-        )
-      }
-    }
-    UNION
-    {
-      GRAPH <${stagingGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
-    }
-  }`;
-}
-
-/**
  * Install `authoritative` as the graph's curator projection. A refusal before
  * its first write leaves the projection unchanged. Subject-based stores also
  * recheck root activation after awaited delegation commits: a late refusal
@@ -643,11 +607,7 @@ async function atomicallyReplaceCuratorMetaSnapshot(
         SELECT DISTINCT ?s WHERE {
           GRAPH <${assertSafeIri(metaGraph)}> {
             ?s (
-              <${DKG_ONTOLOGY.DKG_DELEGATION_AGENT}> |
-              <${DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT}> |
-              <${DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT}> |
-              <${DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER}> |
-              <${DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY}>
+              ${DELEGATION_SUBJECT_PREDICATES.map(predicate => `<${predicate}>`).join(' | ')}
             ) ?delegationValue .
           }
           FILTER(STRSTARTS(STR(?s), ${JSON.stringify(delegationPrefix)}))
@@ -863,21 +823,6 @@ async function executeCuratorMetaRefresh(
   }
 }
 
-/**
- * Generation identity for result sharing. A relayed (binding-stripped) run and
- * an authenticated curator run against the same peer are different contracts:
- * neither may be satisfied by the other's result, though both still serialize
- * on the target graph.
- */
-function curatorMetaRefreshSourceKey(
-  curatorPeerId: string,
-  options: CuratorMetaRefreshOptions,
-): string {
-  return options.ignoreRegistrationBinding === true
-    ? `${curatorPeerId}\u0000relayed`
-    : curatorPeerId;
-}
-
 function scheduleCuratorMetaRefresh(
   agent: CuratorMetaRefreshAgent,
   contextGraphId: string,
@@ -900,13 +845,13 @@ function scheduleCuratorMetaRefresh(
     // Explicit post-approval/credential events queue one fresh generation;
     // concurrent followers share it. Different curator sources also serialize
     // by target graph so two snapshot replacements can never race.
-    if (!options.force && existingState.activeSource === source) {
+    if (!options.force && sameCuratorMetaRefreshSource(existingState.activeSource, source)) {
       return waitForSharedRefresh(existingState.active, options.signal);
     }
     if (
       options.force
       && existingState.queued
-      && existingState.queuedSource === source
+      && sameCuratorMetaRefreshSource(existingState.queuedSource, source)
     ) {
       return waitForSharedRefresh(existingState.queued, options.signal);
     }

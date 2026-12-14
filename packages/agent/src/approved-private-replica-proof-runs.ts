@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {
-  resolveApprovedPrivateReplicaAuthority,
-  type ApprovedPrivateReplicaAuthorityResolution,
+  proveApprovedPrivateReplicaAuthority,
+  type ApprovedPrivateReplicaProofRunOutcome,
 } from './approved-private-replica.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation } from './bounded-operation.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -13,12 +13,7 @@ export const APPROVED_PRIVATE_REPLICA_PROOF_MAX_RUNS = 3;
 /** Why a run said nothing about the member, so the proof may run again. */
 export type ApprovedPrivateReplicaProofRerunCause = 'metadata-moved' | 'timeout';
 
-export type ApprovedPrivateReplicaProofOutcome =
-  | Readonly<{ kind: 'proved'; resolution: ApprovedPrivateReplicaAuthorityResolution }>
-  /** A run read unmoved metadata to the end and found no current proof. */
-  | Readonly<{ kind: 'absent' }>
-  /** Every run was discarded because the graph's metadata moved while it read. */
-  | Readonly<{ kind: 'metadata-moved' }>;
+export type ApprovedPrivateReplicaProofOutcome = ApprovedPrivateReplicaProofRunOutcome;
 
 /**
  * Run the approved member's local proof for one decision, and run it again
@@ -53,18 +48,17 @@ export async function resolveApprovedPrivateReplicaAuthorityWithinRuns(
   );
   for (let run = 1; ; run += 1) {
     const metadataRevision = fences.readMetadataRevision();
-    let metadataMoved = false;
     let timeout: unknown;
     try {
-      const resolution = await runBoundedOperation(
-        (signal) => resolveApprovedPrivateReplicaAuthority(
+      const outcome = await runBoundedOperation(
+        (signal) => proveApprovedPrivateReplicaAuthority(
           agent,
           contextGraphId,
           approvedAgentAddress,
           fences.approvalStillHolds,
           () => fences.readMetadataRevision() === metadataRevision,
           signal,
-          { acceptsRequestGeneration, metadataMoved: () => { metadataMoved = true; } },
+          { acceptsRequestGeneration },
         ),
         {
           label: `resolveApprovedPrivateReplicaAuthority(${contextGraphId})`,
@@ -72,8 +66,7 @@ export async function resolveApprovedPrivateReplicaAuthorityWithinRuns(
           signal: options.signal,
         },
       );
-      if (resolution !== null) return { kind: 'proved', resolution };
-      if (!metadataMoved) return { kind: 'absent' };
+      if (outcome.kind !== 'metadata-moved') return outcome;
     } catch (error) {
       if (!isBoundedOperationTimeoutError(error)) throw error;
       timeout = error;

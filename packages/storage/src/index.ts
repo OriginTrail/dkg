@@ -412,10 +412,12 @@ export {
   configureStoreGraphCatalogMaxBytes,
   graphCatalogMaxBytesProblem,
   isStoreInternalLimitError,
+  readStoreInternalLimit,
   recordStoreInternalLimit,
   storeGraphCatalogMaxBytes,
   type GraphCatalogStoreConfig,
   type StoreInternalLimitErrorLike,
+  type StoreInternalLimitFields,
 } from './graph-catalog-internal-limit.js';
 
 // Read graphs: membership, state rows and the contract with the adapters.

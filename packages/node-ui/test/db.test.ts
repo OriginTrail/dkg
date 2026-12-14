@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { SqliteChainEventLogStore } from '@origintrail-official/dkg-node-store';
 import { DashboardDB, SqliteContextGraphAuthorityIndexStore, SqliteSyncCheckpointStore, buildActivityDigestKey, ACTIVITY_DIGEST_WINDOW_MS, ASSERTION_ACTIVITY_TYPE, SCHEMA_VERSION } from '../src/db.js';
+import { shouldVacuumNodeUiDb } from '../src/db-vacuum-policy.js';
 
 let db: DashboardDB;
 let dir: string;
@@ -959,6 +960,90 @@ describe('DashboardDB — V15 migration: drop FTS5 logs index', () => {
     } finally {
       vacuumDb.close();
     }
+  });
+
+  it('prune leaves a small free share of a large database in place instead of rewriting it', () => {
+    const vacuumDir = mkdtempSync(join(tmpdir(), 'dkg-dashboard-db-no-vacuum-'));
+    const dbPath = join(vacuumDir, 'node-ui.db');
+    const vacuumDb = new DashboardDB({ dataDir: vacuumDir, retentionDays: 365 });
+    try {
+      // A large live table and a dropped one: more free pages than the floor, but
+      // a small share of the file, as when a routine prune frees a few MB of a 2 GB
+      // node-ui.db. A VACUUM would copy every live page to give those few back.
+      vacuumDb.db.exec(`CREATE TABLE live_fixture (payload BLOB NOT NULL);`);
+      vacuumDb.db.exec(`CREATE TABLE freed_fixture (payload BLOB NOT NULL);`);
+      const live = vacuumDb.db.prepare(`INSERT INTO live_fixture (payload) VALUES (zeroblob(4096))`);
+      const freed = vacuumDb.db.prepare(`INSERT INTO freed_fixture (payload) VALUES (zeroblob(4096))`);
+      vacuumDb.db.transaction(() => {
+        for (let i = 0; i < 6_000; i += 1) live.run();
+        for (let i = 0; i < 1_000; i += 1) freed.run();
+      })();
+      vacuumDb.db.exec(`DROP TABLE freed_fixture;`);
+      vacuumDb.db.pragma('wal_checkpoint(TRUNCATE)');
+
+      const freeBefore = Number(vacuumDb.db.pragma('freelist_count', { simple: true }));
+      const totalBefore = Number(vacuumDb.db.pragma('page_count', { simple: true }));
+      expect(freeBefore).toBeGreaterThan(1_000);
+      expect(freeBefore / totalBefore).toBeLessThan(0.25);
+      const bytesBefore = statSync(dbPath).size;
+
+      vacuumDb.prune();
+
+      // No VACUUM: the free pages stay in the file for SQLite to reuse.
+      expect(Number(vacuumDb.db.pragma('freelist_count', { simple: true }))).toBeGreaterThan(1_000);
+      expect(statSync(dbPath).size).toBeGreaterThanOrEqual(bytesBefore);
+    } finally {
+      vacuumDb.close();
+      rmSync(vacuumDir, { recursive: true, force: true });
+    }
+  });
+
+  it('a large log-volume delete does not force a VACUUM when the freed share is small', () => {
+    const vacuumDir = mkdtempSync(join(tmpdir(), 'dkg-dashboard-db-forced-no-vacuum-'));
+    const vacuumDb = new DashboardDB({
+      dataDir: vacuumDir,
+      retentionDays: 365,
+      routineLogRowCap: 1,
+      logVolumePruneBatchRows: 20_000,
+    });
+    try {
+      vacuumDb.db.exec(`CREATE TABLE live_fixture (payload BLOB NOT NULL);`);
+      const live = vacuumDb.db.prepare(`INSERT INTO live_fixture (payload) VALUES (zeroblob(4096))`);
+      const log = vacuumDb.db.prepare(
+        `INSERT INTO logs (ts, level, module, message) VALUES (?, 'debug', 'sync', 'routine row')`,
+      );
+      vacuumDb.db.transaction(() => {
+        for (let i = 0; i < 6_000; i += 1) live.run();
+        for (let i = 0; i < 10_002; i += 1) log.run(1_000 + i);
+      })();
+
+      const result = vacuumDb.pruneLogVolumeBatch();
+
+      // Over LOGS_VACUUM_DELETE_THRESHOLD rows went, which waives the page floor,
+      // but they are a small share of the file, so nothing is rewritten.
+      expect(result.deleted).toBeGreaterThan(10_000);
+      expect(result.status).toBe('done');
+      expect(Number(vacuumDb.db.pragma('freelist_count', { simple: true }))).toBeGreaterThan(0);
+    } finally {
+      vacuumDb.close();
+      rmSync(vacuumDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('shouldVacuumNodeUiDb', () => {
+  it('compacts only when a large share of the file is free', () => {
+    expect(shouldVacuumNodeUiDb(0, 1_000, false)).toBe(false);
+    expect(shouldVacuumNodeUiDb(900, 1_000, false)).toBe(false);
+    expect(shouldVacuumNodeUiDb(2_000, 3_000, false)).toBe(true);
+    // A 2 GB file (about 500,000 pages of 4 KiB) after a routine prune freed about 6 MB.
+    expect(shouldVacuumNodeUiDb(1_500, 500_000, false)).toBe(false);
+    expect(shouldVacuumNodeUiDb(125_000, 500_000, false)).toBe(true);
+  });
+
+  it('lets a large delete waive the page floor but not the free share', () => {
+    expect(shouldVacuumNodeUiDb(200, 400, true)).toBe(true);
+    expect(shouldVacuumNodeUiDb(300, 500_000, true)).toBe(false);
   });
 });
 

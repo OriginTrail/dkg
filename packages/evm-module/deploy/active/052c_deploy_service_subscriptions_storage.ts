@@ -1,6 +1,8 @@
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 import { DeployFunction } from 'hardhat-deploy/types';
 
+import { SERVICE_SPENDING_MAINNETS, skipsServiceSpending } from '../../utils/conviction-service-deploy';
+
 /**
  * V10 — deploys `ServiceSubscriptionsStorage` 1.2.0, the state store for
  * service subscriptions (OT-RFC-27): the opt-in switch per account, the buyer
@@ -15,15 +17,16 @@ import { DeployFunction } from 'hardhat-deploy/types';
  * parameters of `deployments/parameters.json`, all in one
  * `Hub.setAndReinitializeContracts`.
  *
- * On a mainnet network the step is skipped, as are 052d and 052e: service
- * spending reaches mainnet only as its own, deliberate release, so an ordinary
- * mainnet deploy never registers these contracts.
+ * Of the mainnet networks, only Base and Gnosis run it. On any other, NeuroWeb
+ * mainnet among them, the step is skipped, as are 052d to 052f, so a deploy
+ * there never registers these contracts (`skipsServiceSpending`).
  */
 const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
-  if (hre.network.config.environment === 'mainnet') {
+  if (skipsServiceSpending(hre)) {
     console.log(
       `[ServiceSubscriptionsStorage] ${hre.network.name}: Conviction Account service spending is not ` +
-        'deployed on mainnet yet, so this step is skipped.',
+        `deployed on this mainnet network (only on ${SERVICE_SPENDING_MAINNETS.join(' and ')}), so this step ` +
+        'is skipped.',
     );
     return;
   }
