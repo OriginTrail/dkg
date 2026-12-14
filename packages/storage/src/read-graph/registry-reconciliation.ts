@@ -15,7 +15,10 @@ import { nextReadGraphState } from './state.js';
  * that change, and they are read again. When the cache held another snapshot,
  * every one of those read graphs is marked dirty before the new one is
  * installed: the layer maintained it under the old membership, and nothing
- * may be built or served from the two mixed. Facts that changed under the
+ * may be built or served from the two mixed. A row created while the locks
+ * were awaited or the marks ran is not under them, and its build may have
+ * taken the old membership: the attempt is repeated with it, and the new
+ * snapshot installed only once every row is marked. Facts that changed under the
  * same membership are installed the same way, without marks: the layer
  * predicts later writes from them. The registry it ends with is
  * recorded (`./registry-record.ts`) before it returns, so nothing is built
@@ -36,11 +39,13 @@ export async function reconcileReadGraphRegistry(context: ReadGraphLifecycleCont
       await recordReadGraphRegistry(target, runtime, fresh, options, context.dataDir);
       return false;
     }
-    const affected = runtime.mirror.rows().map((row) => row.readGraph)
-      .filter((readGraph) => parseReadGraphIri(readGraph)?.scope.contextGraphId === contextGraphId);
+    const affected = readGraphsWithRows(runtime.mirror, contextGraphId);
     const installed = await runtime.locks.withLocks(affected, async () => {
       if (runtime.registries.version(contextGraphId) !== version) return false;
       if (changed) await markAllDirtyHeld(context, runtime.mirror, affected);
+      // No await from this check to the install: a row created after it takes its membership from the new snapshot.
+      const locked = new Set(affected);
+      if (changed && readGraphsWithRows(runtime.mirror, contextGraphId).some((readGraph) => !locked.has(readGraph))) return false;
       runtime.registries.set(fresh, facts);
       // After the marks: every ready row of the context graph follows this registry.
       await recordReadGraphRegistry(target, runtime, fresh, options, context.dataDir);
@@ -49,6 +54,12 @@ export async function reconcileReadGraphRegistry(context: ReadGraphLifecycleCont
     if (installed) return changed;
   }
   throw new ReadGraphJobError(`The registry of ${contextGraphId} kept changing while it was read`);
+}
+
+/** The read graphs of a context graph with a row in the mirror. */
+function readGraphsWithRows(mirror: InMemoryReadGraphStateMirror, contextGraphId: string): string[] {
+  return mirror.rows().map((row) => row.readGraph)
+    .filter((readGraph) => parseReadGraphIri(readGraph)?.scope.contextGraphId === contextGraphId);
 }
 
 /**
