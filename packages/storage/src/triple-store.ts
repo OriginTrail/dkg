@@ -95,6 +95,8 @@ export interface StorePressureSnapshot {
 }
 
 export interface QueryOptions {
+  /** Internal durable membership fence: a catalog must have scanned after observing this revision. */
+  graphInventoryRevision?: Readonly<{ key: string; revision: string }>;
   /** Wait for a due graph-catalog revalidation even when warm reads normally refresh in the background. */
   currentCatalog?: boolean;
   /** Human-readable caller tag used by adapters for diagnostics/telemetry. */

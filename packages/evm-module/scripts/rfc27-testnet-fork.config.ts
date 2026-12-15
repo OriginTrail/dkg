@@ -29,7 +29,7 @@
 // the node answers as anvil on that URL with chain id 84532.
 //
 //   anvil --fork-url <base-sepolia-rpc> --fork-block-number <N> --host 127.0.0.1 --port 8545 &
-//   REDEPLOY=PublishingConviction,StakingV10,StakingKPI \
+//   REDEPLOY=PublishingConviction,ServiceSubscriptions,StakingV10,StakingKPI \
 //     npx hardhat deploy --network base_sepolia_v10 --config scripts/rfc27-testnet-fork.config.ts
 //   PHASE=hub npx hardhat run scripts/rfc27-testnet-fork-rehearsal.ts --network base_sepolia_v10 \
 //     --config scripts/rfc27-testnet-fork.config.ts

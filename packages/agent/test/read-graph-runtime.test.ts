@@ -19,12 +19,12 @@ const AGENT = `0x${'ab'.repeat(20)}`;
 const OTHER = `0x${'cd'.repeat(20)}`;
 const ctx = createOperationContext('system');
 
-/** Embedded Oxigraph that offers no write the read-graph layer would have to plan, so its read graphs are maintained. */
+/** Embedded Oxigraph with only the insert/update methods used by the builder fixture. */
 class InsertOnlyOxigraph extends OxigraphStore {
-  readonly readGraphCapabilities = Object.freeze({ methods: Object.freeze(['update'] as const), serialUpdates: true });
+  readonly readGraphCapabilities = Object.freeze({ methods: Object.freeze(['insert', 'update'] as const), serialUpdates: true });
   constructor() {
     super();
-    for (const method of READ_GRAPH_PLANNED_METHODS.filter((name) => name !== 'update')) {
+    for (const method of READ_GRAPH_PLANNED_METHODS.filter((name) => name !== 'update' && name !== 'insert')) {
       Object.defineProperty(this, method, { value: undefined, configurable: true, writable: true });
     }
   }
