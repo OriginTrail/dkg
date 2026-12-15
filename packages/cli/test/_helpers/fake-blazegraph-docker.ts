@@ -1,8 +1,9 @@
 /**
  * An in-memory Docker for the Blazegraph heap move tests: containers, the
- * journal volumes they share, the `docker` commands the move sends, and a
- * fetch that answers `/bigdata/status` and `ESTCARD` for the running container
- * that publishes the requested port. Faults are injected per command.
+ * journal volumes they share, the networks they are on, the `docker` commands
+ * the move sends, and a fetch that answers `/bigdata/status` and `ESTCARD` for
+ * the running container that publishes the requested port. Faults are injected
+ * per command.
  */
 import {
   BLAZEGRAPH_CONTAINER_PORT,
@@ -28,7 +29,15 @@ export interface FakeContainer {
   config: Record<string, unknown> & { Image: string; Env: string[] };
   hostConfig: Record<string, unknown>;
   mounts: Record<string, unknown>[];
+  /**
+   * The networks it is on, each with its endpoint's settings as Docker 23 shows them; inspect adds what Docker sets
+   * for the connection while the container runs.
+   */
+  networks: Record<string, Record<string, unknown>>;
 }
+
+/** The endpoint of a container on Docker's default network, which takes no settings. */
+export const BRIDGE_ENDPOINT = { IPAMConfig: null, Links: null, Aliases: null, DriverOpts: null };
 
 const MIB = 2 ** 20;
 
@@ -58,6 +67,7 @@ export function legacyContainer(name: string, port: number, overrides: Partial<F
       CpusetCpus: '', PidsLimit: null, AutoRemove: false, Privileged: false, OomKillDisable: null, ...DOCKER_FILLED,
     },
     mounts: [{ Type: 'volume', Name: `${name}-data`, Destination: BLAZEGRAPH_DATA_PATH, Driver: 'local', RW: true }],
+    networks: { bridge: { ...BRIDGE_ENDPOINT } },
     ...overrides,
   };
 }
@@ -180,6 +190,8 @@ export class FakeDocker implements DockerRunner {
       }
       case 'create':
         return this.create(rest);
+      case 'network':
+        return this.connect(rest);
       case 'exec': {
         const container = this.find(rest[2]);
         if (!container?.running) return failed(`Error: container ${rest[2]} is not running`);
@@ -218,11 +230,36 @@ export class FakeDocker implements DockerRunner {
         Runtime: this.defaultRuntime,
       },
       mounts: [{ Type: 'volume', Name: source, Destination: BLAZEGRAPH_DATA_PATH, Driver: 'local', RW: true }],
+      networks: { bridge: { ...BRIDGE_ENDPOINT } },
     };
     if (this.newContainerStatements !== undefined) Object.assign(container, { statements: this.newContainerStatements });
     this.containers.push(container);
     if (!this.volumes.has(source)) this.volumes.set(source, 0);
     return ok(`${container.id}\n`);
+  }
+
+  /** `docker network connect [options] <network> <container>`, as Docker 23 records it. */
+  private connect(rest: readonly string[]): DockerCommandResult {
+    if (rest[0] !== 'connect') return failed(`unknown docker network command ${rest[0]}`);
+    const [network, target] = rest.slice(-2);
+    const options = rest.slice(1, -2);
+    const values = (flag: string): string[] => options.flatMap((arg, index) => (arg === flag ? [options[index + 1]] : []));
+    const container = this.find(target);
+    if (!container) return failed(`Error response from daemon: No such container: ${target}`);
+    if (container.networks[network]) return failed(`Error response from daemon: endpoint with name ${container.name} already exists in network ${network}`);
+    const [ipv4, ipv6] = [values('--ip')[0], values('--ip6')[0]];
+    container.networks[network] = {
+      IPAMConfig: {
+        ...(ipv4 ? { IPv4Address: ipv4 } : {}),
+        ...(ipv6 ? { IPv6Address: ipv6 } : {}),
+        ...(values('--link-local-ip').length > 0 ? { LinkLocalIPs: values('--link-local-ip') } : {}),
+      },
+      Links: values('--link').length > 0 ? values('--link') : null,
+      // Docker before 26 adds the container's short ID to its aliases.
+      Aliases: [...values('--alias'), container.id.slice(0, 12)],
+      DriverOpts: Object.fromEntries(values('--driver-opt').map((option) => [option.split('=', 1)[0], option.slice(option.indexOf('=') + 1)])),
+    };
+    return ok('');
   }
 }
 
@@ -260,6 +297,21 @@ function inspectJson(container: FakeContainer): Record<string, unknown> {
     Config: { Hostname: container.id.slice(0, 12), ...container.config },
     HostConfig: container.hostConfig,
     Mounts: container.mounts,
+    NetworkSettings: {
+      Networks: Object.fromEntries(Object.entries(container.networks).map(([network, endpoint], index) => [network, {
+        ...endpoint,
+        // What Docker sets for the connection while the container runs, and clears when it stops.
+        NetworkID: container.running ? `${network}-network` : '',
+        EndpointID: container.running ? `${container.id}-${network}` : '',
+        Gateway: container.running ? `172.${17 + index}.0.1` : '',
+        IPAddress: container.running ? String((endpoint.IPAMConfig as { IPv4Address?: string } | null)?.IPv4Address ?? `172.${17 + index}.0.2`) : '',
+        IPPrefixLen: container.running ? 16 : 0,
+        IPv6Gateway: '',
+        GlobalIPv6Address: '',
+        GlobalIPv6PrefixLen: 0,
+        MacAddress: container.running ? `02:42:ac:${(17 + index).toString(16)}:00:02` : '',
+      }])),
+    },
   };
 }
 

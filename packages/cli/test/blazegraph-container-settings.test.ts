@@ -1,7 +1,7 @@
 /**
  * The settings of DKG's Blazegraph container as data, and how two containers' settings compare
  * (daemon/blazegraph-container-settings.ts): the `docker run` arguments they make, the fields Docker shows them in,
- * the fields Docker fills in itself, and every other field, which must be equal.
+ * the fields Docker fills in itself, every other field, which must be equal, and the networks a container is on.
  * The containers are shaped as `docker container inspect` shows them on Docker 23.
  */
 import { describe, expect, it } from 'vitest';
@@ -11,6 +11,7 @@ import {
   containerSettings,
   describePlannedDifference,
   describeSettingDifference,
+  networkConnectArgs,
   normalizedSetting,
   plannedDifferences,
   sameSetting,
@@ -24,6 +25,23 @@ const IMAGE_ENV = ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin
   'TOMCAT_CATALINA_OPTS=', 'TOMCAT_JAVA_OPTS='];
 const IMAGE_LABELS = { License: 'MIT License', 'org.opencontainers.image.source': 'https://example.org/image' };
 const spec = createBlazegraphContainerSpec(NAME);
+
+/** A network endpoint while its container runs, as Docker 23 shows it: what Docker set for the connection, and `settings`. */
+function runningEndpoint(network: string, settings: Record<string, unknown>): Record<string, unknown> {
+  return {
+    IPAMConfig: null, Links: null, Aliases: null, NetworkID: `${network}-network-id`, EndpointID: `${network}-endpoint-of-a`,
+    Gateway: '172.17.0.1', IPAddress: '172.17.0.2', IPPrefixLen: 16, IPv6Gateway: '', GlobalIPv6Address: '', GlobalIPv6PrefixLen: 0,
+    MacAddress: '02:42:ac:11:00:02', DriverOpts: null, ...settings,
+  };
+}
+
+/** A network endpoint of a container that was just created: nothing set for the connection yet. */
+function createdEndpoint(settings: Record<string, unknown>): Record<string, unknown> {
+  return {
+    IPAMConfig: null, Links: null, Aliases: null, NetworkID: '', EndpointID: '', Gateway: '', IPAddress: '', IPPrefixLen: 0,
+    IPv6Gateway: '', GlobalIPv6Address: '', GlobalIPv6PrefixLen: 0, MacAddress: '', DriverOpts: null, ...settings,
+  };
+}
 
 /** A container as `docker run -d` with the spec's arguments makes it, before 10.2.2: without Java options. */
 function runContainer(): Record<string, unknown> {
@@ -52,6 +70,7 @@ function runContainer(): Record<string, unknown> {
       ReadonlyPaths: ['/proc/bus', '/proc/fs', '/proc/irq', '/proc/sys', '/proc/sysrq-trigger'],
     },
     Mounts: [{ Type: 'volume', Name: `${NAME}-data`, Source: `/var/lib/docker/volumes/${NAME}-data/_data`, Destination: '/data', RW: true }],
+    NetworkSettings: { Networks: { bridge: runningEndpoint('bridge', {}) } },
   };
 }
 
@@ -66,6 +85,7 @@ function createdContainer(): Record<string, unknown> {
     Env: [`TOMCAT_JAVA_OPTS=${OPTIONS}`, ...IMAGE_ENV.filter((entry) => !entry.startsWith('TOMCAT_JAVA_OPTS='))],
   });
   host.OomKillDisable = false;
+  container.NetworkSettings = { Networks: { bridge: createdEndpoint({}) } };
   return container;
 }
 
@@ -73,6 +93,20 @@ function changed(container: Record<string, unknown>, section: 'Config' | 'HostCo
   Object.assign(container[section] as Record<string, unknown>, fields);
   return container;
 }
+
+/** The container on `network` too, with that endpoint. */
+function onNetwork(container: Record<string, unknown>, network: string, endpoint: Record<string, unknown>): Record<string, unknown> {
+  const { Networks: networks } = container.NetworkSettings as { Networks: Record<string, unknown> };
+  networks[network] = endpoint;
+  return container;
+}
+
+/** The old container's endpoint on a network it was connected to with an alias and an address, and the new one's. */
+const MONITORING = { IPAMConfig: { IPv4Address: '192.0.2.10' }, DriverOpts: {} };
+const oldOnMonitoring = () => onNetwork(runContainer(), 'monitoring', runningEndpoint('monitoring', {
+  ...MONITORING, Aliases: ['metrics', 'aaaaaaaaaaaa'], IPAddress: '192.0.2.10', Gateway: '192.0.2.1', IPPrefixLen: 24, MacAddress: '02:42:c0:00:02:0a',
+}));
+const newOnMonitoring = () => onNetwork(createdContainer(), 'monitoring', createdEndpoint({ ...MONITORING, Aliases: ['metrics', 'bbbbbbbbbbbb'] }));
 
 describe('blazegraphRunArgs', () => {
   it('writes the spec\'s settings as the docker run arguments the provisioner sends', () => {
@@ -103,6 +137,9 @@ describe('normalizedSetting', () => {
   it.each<[unknown, string, unknown]>([
     [null, '', undefined], ['', '', undefined], [0, '', undefined], [false, '', undefined], [[], '', undefined], [{}, '', undefined],
     [-1, 'MemorySwappiness', undefined], [-1, 'PidsLimit', undefined], [-1, 'MemorySwap', undefined], [-1, 'OomScoreAdj', -1],
+    // Where 0 or false is a setting of its own: no swapping, no wait before a stop is forced, no init process.
+    [0, 'MemorySwappiness', 0], [0, 'StopTimeout', 0], [false, 'Init', false], [false, 'OomKillDisable', undefined],
+    [{ 'com.example.mtu': '' }, 'DriverOpts', { 'com.example.mtu': undefined }],
     [{ Name: 'no', MaximumRetryCount: 0 }, 'RestartPolicy', { Name: 'no' }],
     [{ Type: 'local', Config: {} }, 'LogConfig', { Type: 'local' }],
     [[{ HostIp: '', HostPort: '9999' }], '', [{ HostPort: '9999' }]],
@@ -121,7 +158,14 @@ describe('containerSettings', () => {
     expect(containerSettings(runContainer()).Config).not.toHaveProperty('Hostname');
     const named = changed(runContainer(), 'Config', { Hostname: 'blazegraph' });
     expect(containerSettings(named).Config.Hostname).toBe('blazegraph');
-    expect(containerSettings({ Id: 'x' })).toEqual({ Config: {}, HostConfig: {} });
+    expect(containerSettings({ Id: 'x' })).toEqual({ Config: {}, HostConfig: {}, Networks: {} });
+  });
+
+  it('keeps each network\'s endpoint settings, without what Docker sets while the container runs or the alias of its own short ID', () => {
+    expect(containerSettings(oldOnMonitoring()).Networks).toEqual({
+      bridge: { IPAMConfig: null, Links: null, Aliases: null, DriverOpts: null },
+      monitoring: { IPAMConfig: { IPv4Address: '192.0.2.10' }, Links: null, Aliases: ['metrics'], DriverOpts: {} },
+    });
   });
 });
 
@@ -157,6 +201,9 @@ describe('settingDifferences', () => {
       '--expose {"8080/tcp":{},"9090/tcp":{}}, where the new container has {"8080/tcp":{}}'],
     ['a host name', 'Config', { Hostname: 'blazegraph' }, '--hostname blazegraph, where the new container has none'],
     ['a stop signal', 'Config', { StopSignal: 'SIGINT' }, '--stop-signal SIGINT, where the new container has none'],
+    ['swappiness 0', 'HostConfig', { MemorySwappiness: 0 }, '--memory-swappiness 0, where the new container has none'],
+    ['a stop timeout of 0', 'Config', { StopTimeout: 0 }, '--stop-timeout 0, where the new container has none'],
+    ['no init process, asked for', 'HostConfig', { Init: false }, '--init false, where the new container has none'],
     ['an added environment variable', 'Config', { Env: [...IMAGE_ENV, 'HTTP_PROXY=http://192.0.2.1:3128'] },
       'environment variables HTTP_PROXY, which differ in the new container'],
   ])('finds %s', (_label, section, fields, description) => {
@@ -171,6 +218,25 @@ describe('settingDifferences', () => {
     expect(settingDifferences(containerSettings(runContainer()), containerSettings(created))).toEqual([
       { section: 'HostConfig', field: 'Init', actual: undefined, expected: true },
     ]);
+  });
+
+  it('compares every network of both containers with its endpoint settings, apart from what Docker sets while one runs', () => {
+    expect(settingDifferences(containerSettings(oldOnMonitoring()), containerSettings(newOnMonitoring()))).toEqual([]);
+    const listed = (old: Record<string, unknown>, created: Record<string, unknown>) =>
+      settingDifferences(containerSettings(old), containerSettings(created)).map(describeSettingDifference);
+    expect(listed(oldOnMonitoring(), createdContainer())).toEqual([
+      'network "monitoring": --alias metrics --ip 192.0.2.10, where the new container has no connection',
+    ]);
+    expect(listed(oldOnMonitoring(), onNetwork(createdContainer(), 'monitoring', createdEndpoint({ Aliases: ['metrics'] })))).toEqual([
+      'network "monitoring": --alias metrics --ip 192.0.2.10, where the new container has --alias metrics',
+    ]);
+    // On a network without settings is not the same as not on it.
+    expect(listed(onNetwork(runContainer(), 'monitoring', runningEndpoint('monitoring', {})), createdContainer())).toEqual([
+      'network "monitoring": no settings, where the new container has no connection',
+    ]);
+    // A field this version does not know is compared too.
+    expect(listed(onNetwork(oldOnMonitoring(), 'monitoring', runningEndpoint('monitoring', { ...MONITORING, Aliases: ['metrics'], GwPriority: 5 })),
+      newOnMonitoring())).toEqual(['network "monitoring": --alias metrics --ip 192.0.2.10 GwPriority 5, where the new container has --alias metrics --ip 192.0.2.10']);
   });
 
   it('ignores only the Java options among the environment variables, in any order', () => {
@@ -202,8 +268,40 @@ describe('plannedDifferences', () => {
     expect(plannedDifferences(changed(runContainer(), 'HostConfig', { Runtime: '' }), planned('runc'))).toEqual([]);
   });
 
+  it('carries other networks over with what docker network connect sets, and lists what it does not', () => {
+    expect(plannedDifferences(oldOnMonitoring(), planned('runc'))).toEqual([]);
+    const listed = (container: Record<string, unknown>) => plannedDifferences(container, planned('runc')).map(describePlannedDifference);
+    expect(listed(onNetwork(runContainer(), 'monitoring', runningEndpoint('monitoring', { ...MONITORING, GwPriority: 5, IPAMConfig: { IPv4Address: '192.0.2.10', Other: 'x' } }))))
+      .toEqual(['network "monitoring" with GwPriority 5 IPAMConfig.Other x, which the move does not carry over']);
+    const offBridge = runContainer();
+    offBridge.NetworkSettings = { Networks: { monitoring: runningEndpoint('monitoring', MONITORING) } };
+    expect(listed(offBridge)).toEqual(['no connection to Docker\'s default network "bridge", which a new container joins']);
+    expect(listed(onNetwork(runContainer(), 'bridge', runningEndpoint('bridge', { Aliases: ['store'] }))))
+      .toEqual(['network "bridge" with --alias store, where a new container joins it without settings']);
+  });
+
+  it('lists a MAC address and explicit zero values as settings', () => {
+    const container = changed(changed(runContainer(), 'Config', { MacAddress: '02:42:c0:00:02:0a' }), 'HostConfig', { MemorySwappiness: 0, Init: false });
+    expect(plannedDifferences(container, planned('runc')).map(describePlannedDifference))
+      .toEqual(['--mac-address 02:42:c0:00:02:0a', '--memory-swappiness 0', '--init=false']);
+  });
+
   it('names a set option alone when it is a switch, and with its value otherwise', () => {
     const container = changed(runContainer(), 'HostConfig', { Privileged: true, CpusetCpus: '0-1' });
     expect(plannedDifferences(container, planned('runc')).map(describePlannedDifference)).toEqual(['--cpuset-cpus 0-1', '--privileged']);
+  });
+});
+
+describe('networkConnectArgs', () => {
+  it('connects a container to each network but Docker\'s default one, with what docker network connect sets there', () => {
+    const container = onNetwork(runContainer(), 'monitoring', runningEndpoint('monitoring', {
+      IPAMConfig: { IPv4Address: '192.0.2.10', IPv6Address: '2001:db8::10', LinkLocalIPs: ['169.254.0.10'] },
+      Links: ['metrics-agent:agent'], Aliases: ['metrics', 'aaaaaaaaaaaa'], DriverOpts: { 'com.example.mtu': '1400' },
+    }));
+    expect(networkConnectArgs(containerSettings(container), NAME)).toEqual([[
+      'network', 'connect', '--alias', 'metrics', '--ip', '192.0.2.10', '--ip6', '2001:db8::10', '--link-local-ip', '169.254.0.10',
+      '--link', 'metrics-agent:agent', '--driver-opt', 'com.example.mtu=1400', 'monitoring', NAME,
+    ]]);
+    expect(networkConnectArgs(containerSettings(runContainer()), NAME)).toEqual([]);
   });
 });

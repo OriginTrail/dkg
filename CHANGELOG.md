@@ -74,10 +74,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
   created before this release onto the bounded heap. Without `--apply` it
   only shows what it would do. With `--apply`, and the node stopped, it
   creates the container again on its journal volume with the same settings
-  plus the heap options, checks the new Java options and that the store
-  holds as many statements as before, and puts the old container back if a
-  check fails. It does not change a container that keeps its journal inside
-  itself (created before 10.0.13), and says how to back that journal up.
+  and networks plus the heap options, checks the new Java options and that
+  the store holds as many statements as before, and puts the old container
+  back if a check fails. It does not change a container that keeps its
+  journal inside itself (created before 10.0.13), and says how to back that
+  journal up.
 
 ## [10.2.0] - 2026-12-13
 

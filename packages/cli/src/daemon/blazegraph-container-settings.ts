@@ -5,10 +5,12 @@
  *
  * Two comparisons share one notion of "the same setting" (sameSetting, on normalized values):
  * - plannedDifferences, before anything changes: the settings DKG's spec and the image decide, Docker's default
- *   runtime, and the `docker run` options DKG does not give its container;
- * - settingDifferences, once the new container exists: every field of both containers' Config and HostConfig.
- *   A field is the same setting only if it is equal, or one of the few that Docker fills itself (DOCKER_DEFAULTS,
- *   NOT_COMPARED), or the Java options variable the move changes on purpose.
+ *   runtime, the `docker run` options DKG does not give its container, and the networks, which the move carries over
+ *   with `docker network connect` (networkConnectArgs);
+ * - settingDifferences, once the new container exists: every field of both containers' Config and HostConfig, and
+ *   every network each is on, with all the settings of its endpoint there. A field is the same setting only if it is
+ *   equal, or one of the few that Docker fills itself (DOCKER_DEFAULTS, NOT_COMPARED, ENDPOINT_STATE), or the Java
+ *   options variable the move changes on purpose.
  * Describing a difference for people is separate, and changes nothing about which containers qualify.
  */
 import { isDeepStrictEqual } from 'node:util';
@@ -73,12 +75,17 @@ export function blazegraphInspectedSettings(settings: BlazegraphContainerSetting
   };
 }
 
-export type SettingsSection = 'Config' | 'HostConfig';
+export type SettingsSection = 'Config' | 'HostConfig' | 'Networks';
 
-/** A container's Config and HostConfig, without its host name when that is Docker's default, the start of its ID. */
+/**
+ * A container's Config and HostConfig, without its host name when that is Docker's default, the start of its ID; and
+ * the networks it is on, each with its endpoint's settings there (all fields but ENDPOINT_STATE), without the alias
+ * that Docker adds for the container's own short ID.
+ */
 export interface ContainerSettings {
   readonly Config: Readonly<Record<string, unknown>>;
   readonly HostConfig: Readonly<Record<string, unknown>>;
+  readonly Networks: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
 }
 
 /** A setting in which the container being moved differs from what the new container has, or would have. */
@@ -101,28 +108,52 @@ export interface PlannedSettings {
   readonly defaultRuntime: string | undefined;
 }
 
+/**
+ * Fields of a network endpoint that describe the connection while the container runs: Docker fills them when the
+ * container starts, so a container that was just created has none yet. They are the endpoint's and the network's IDs,
+ * the container's addresses, gateways and MAC address on the network, and, on newer Docker, DNSNames: the container's
+ * name, short ID and aliases. An address the container asked for is a setting, in IPAMConfig.
+ */
+const ENDPOINT_STATE = new Set(['NetworkID', 'EndpointID', 'Gateway', 'IPAddress', 'IPPrefixLen', 'IPv6Gateway',
+  'GlobalIPv6Address', 'GlobalIPv6PrefixLen', 'MacAddress', 'DNSNames']);
+
 export function containerSettings(info: Record<string, unknown>): ContainerSettings {
+  const shortId = String(info.Id).slice(0, 12);
   const config = { ...record(info.Config) };
-  if (config.Hostname === String(info.Id).slice(0, 12)) delete config.Hostname;
-  return { Config: config, HostConfig: { ...record(info.HostConfig) } };
+  if (config.Hostname === shortId) delete config.Hostname;
+  const networks = Object.entries(record(record(info.NetworkSettings).Networks)).map(([network, endpoint]) => {
+    const settings = Object.fromEntries(Object.entries(record(endpoint)).filter(([field]) => !ENDPOINT_STATE.has(field)));
+    // Docker before 26 lists the container's short ID among the aliases it has on a network it was connected to.
+    if (Array.isArray(settings.Aliases)) settings.Aliases = settings.Aliases.filter((alias) => alias !== shortId);
+    return [network, settings] as const;
+  });
+  return { Config: config, HostConfig: { ...record(info.HostConfig) }, Networks: Object.fromEntries(networks) };
 }
 
 /** Fields in which -1 means no limit, as 0 does: Docker shows either for a container without the limit. */
 const MINUS_ONE_IS_UNSET = new Set(['MemorySwap', 'MemorySwappiness', 'PidsLimit']);
 
 /**
+ * Fields in which 0 or false is a setting of its own, unlike a missing value: swappiness 0 (no swapping), a stop
+ * timeout of 0 (no wait before the container is killed), and no init process where Docker's default adds one.
+ */
+const ZERO_IS_SET = new Set(['MemorySwappiness', 'StopTimeout', 'Init']);
+
+/**
  * Fields whose keys are data, such as label names, ports and log options: a key stays even when its value is empty,
- * as in `ExposedPorts: { "8080/tcp": {} }`. (`Config` and `Options` are LogConfig's and a volume driver's options.)
+ * as in `ExposedPorts: { "8080/tcp": {} }`. (`Config` and `Options` are LogConfig's and a volume driver's options, and
+ * `DriverOpts` a network driver's.)
  */
 const KEYED_FIELDS = new Set(['Labels', 'ExposedPorts', 'Volumes', 'PortBindings', 'Sysctls', 'StorageOpt', 'Tmpfs',
-  'Annotations', 'Config', 'Options']);
+  'Annotations', 'Config', 'Options', 'DriverOpts']);
 
 /**
  * A setting as compared: null, '', 0, false, [] and {} mean "not set" and become undefined, at any depth, so a field
- * that Docker leaves out of its output and an empty one are the same. Arrays keep their order, and keyed fields keep
- * their keys.
+ * that Docker leaves out of its output and an empty one are the same; but 0 and false stay in the fields where they
+ * are a setting (ZERO_IS_SET). Arrays keep their order, and keyed fields keep their keys.
  */
 export function normalizedSetting(value: unknown, field = ''): unknown {
+  if ((value === 0 || value === false) && ZERO_IS_SET.has(field)) return value;
   if (value === null || value === undefined || value === '' || value === 0 || value === false) return undefined;
   if (value === -1 && MINUS_ONE_IS_UNSET.has(field)) return undefined;
   if (Array.isArray(value)) return value.length === 0 ? undefined : value.map((item) => normalizedSetting(item));
@@ -162,6 +193,7 @@ const NOT_COMPARED: Readonly<Record<SettingsSection, ReadonlySet<string>>> = {
   // Docker's own masks for its version, which Privileged and SecurityOpt switch off, and the size of the terminal
   // that a container with Tty was created from.
   HostConfig: new Set(['MaskedPaths', 'ReadonlyPaths', 'ConsoleSize']),
+  Networks: new Set<string>(),
 };
 
 /** The environment without the Java options variable, which the move changes on purpose, sorted. */
@@ -174,9 +206,18 @@ function isDockerDefault(value: unknown, defaults: readonly string[]): boolean {
   return normalizedSetting(value) === undefined || (typeof value === 'string' && defaults.includes(value));
 }
 
-/** Whether two values of a field are the same setting. */
+/**
+ * A network's endpoint settings as compared: undefined when the container is not on the network, and {} when it is
+ * without settings there, which normalizedSetting alone would also read as undefined.
+ */
+function endpointSetting(value: unknown): unknown {
+  return value === undefined ? undefined : normalizedSetting(value) ?? {};
+}
+
+/** Whether two values of a field, or two endpoints on a network (section Networks), are the same setting. */
 export function sameSetting(section: SettingsSection, field: string, a: unknown, b: unknown): boolean {
   if (NOT_COMPARED[section].has(field)) return true;
+  if (section === 'Networks') return isDeepStrictEqual(endpointSetting(a), endpointSetting(b));
   if (section === 'Config' && field === 'Env') {
     return isDeepStrictEqual(environmentWithoutJavaOptions(a), environmentWithoutJavaOptions(b));
   }
@@ -185,10 +226,10 @@ export function sameSetting(section: SettingsSection, field: string, a: unknown,
   return isDeepStrictEqual(normalizedSetting(a, field), normalizedSetting(b, field));
 }
 
-/** Every setting in which `actual` differs from `expected`: all fields of both, in both sections. */
+/** Every setting in which `actual` differs from `expected`: all fields of both, and all networks of both. */
 export function settingDifferences(actual: ContainerSettings, expected: ContainerSettings): SettingDifference[] {
   const differences: SettingDifference[] = [];
-  for (const section of ['Config', 'HostConfig'] as const) {
+  for (const section of ['Config', 'HostConfig', 'Networks'] as const) {
     const fields = [...new Set([...Object.keys(actual[section]), ...Object.keys(expected[section])])].sort();
     for (const field of fields) {
       const [a, b] = [actual[section][field], expected[section][field]];
@@ -234,14 +275,62 @@ const OPTIONS: Readonly<Record<string, string>> = {
   MacAddress: '--mac-address',
 };
 
+/** The network that a container with Docker's default network mode joins, as DKG's container does. */
+const DEFAULT_NETWORK = 'bridge';
+
+/** Endpoint fields the move sets with `docker network connect` (connectOptions), and the addresses it sets in IPAMConfig. */
+const CONNECT_FIELDS = new Set(['Aliases', 'Links', 'DriverOpts', 'IPAMConfig']);
+const CONNECT_ADDRESSES = new Set(['IPv4Address', 'IPv6Address', 'LinkLocalIPs']);
+
+/** `docker network connect` options that give a container these endpoint settings on a network. */
+function connectOptions(endpoint: Readonly<Record<string, unknown>>): string[] {
+  const addresses = record(endpoint.IPAMConfig);
+  const address = (option: string, value: unknown) => (typeof value === 'string' && value !== '' ? [option, value] : []);
+  return [
+    ...strings(endpoint.Aliases).flatMap((alias) => ['--alias', alias]),
+    ...address('--ip', addresses.IPv4Address),
+    ...address('--ip6', addresses.IPv6Address),
+    ...strings(addresses.LinkLocalIPs).flatMap((ip) => ['--link-local-ip', ip]),
+    ...strings(endpoint.Links).flatMap((link) => ['--link', link]),
+    ...Object.entries(record(endpoint.DriverOpts)).flatMap(([name, value]) => ['--driver-opt', `${name}=${String(value)}`]),
+  ];
+}
+
+/**
+ * `docker network connect` commands that put `container` on each network of `settings` beside Docker's default one,
+ * with its aliases, addresses, links and driver options there.
+ */
+export function networkConnectArgs(settings: ContainerSettings, container: string): string[][] {
+  return Object.entries(settings.Networks).filter(([network]) => network !== DEFAULT_NETWORK)
+    .map(([network, endpoint]) => ['network', 'connect', ...connectOptions(endpoint), network, container]);
+}
+
+/** The endpoint settings that the move does not carry over with `docker network connect`, such as a gateway priority. */
+function unconnectable(endpoint: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const others: Record<string, unknown> = Object.fromEntries(Object.entries(endpoint).filter(([field]) => !CONNECT_FIELDS.has(field)));
+  const addresses = Object.entries(record(endpoint.IPAMConfig)).filter(([field]) => !CONNECT_ADDRESSES.has(field));
+  if (addresses.length > 0) others.IPAMConfig = Object.fromEntries(addresses);
+  return others;
+}
+
+/** The endpoint settings `docker network connect` gives a new container on the network: those it sets. */
+function connectable(endpoint: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const addresses = Object.entries(record(endpoint.IPAMConfig)).filter(([field]) => CONNECT_ADDRESSES.has(field));
+  return {
+    ...Object.fromEntries(Object.entries(endpoint).filter(([field]) => CONNECT_FIELDS.has(field) && field !== 'IPAMConfig')),
+    IPAMConfig: Object.fromEntries(addresses),
+  };
+}
+
 /**
  * What a container has that one created from DKG's spec would not, as far as that is known before the new one
- * exists: the settings the spec and the image decide, mounts beside the spec's, Docker's default runtime, and the
- * `docker run` options DKG does not give its container. Other fields depend on Docker's own defaults; the move
- * compares them all with the new container (settingDifferences) before it stops the old one.
+ * exists: the settings the spec and the image decide, mounts beside the spec's, Docker's default runtime, the
+ * `docker run` options DKG does not give its container, and network settings the move cannot carry over. Other fields
+ * depend on Docker's own defaults; the move compares them all with the new container (settingDifferences) before it
+ * stops the old one.
  */
 export function plannedDifferences(info: Record<string, unknown>, planned: PlannedSettings): SettingDifference[] {
-  const { Config: config, HostConfig: host } = containerSettings(info);
+  const { Config: config, HostConfig: host, Networks: networks } = containerSettings(info);
   const { spec, image } = planned;
   const differences: SettingDifference[] = [];
   const check = (section: SettingsSection, field: string, actual: unknown, expected: unknown, same = sameSetting(section, field, actual, expected)) => {
@@ -262,10 +351,17 @@ export function plannedDifferences(info: Record<string, unknown>, planned: Plann
   check('Config', 'Labels', config.Labels, image.Labels);
   for (const field of IMAGE_FIELDS) check('Config', field, config[field], image[field]);
   check('Config', 'Hostname', config.Hostname, undefined);
+  check('Config', 'MacAddress', config.MacAddress, undefined);
   if (planned.defaultRuntime !== undefined && normalizedSetting(host.Runtime) !== undefined) {
     check('HostConfig', 'Runtime', host.Runtime, planned.defaultRuntime);
   }
   for (const field of Object.keys(RUN_OPTIONS)) check('HostConfig', field, host[field], spec.hostConfig[field]);
+  // A new container joins Docker's default network, without settings there, and the move connects it to each other
+  // network the old one is on, with what `docker network connect` sets (networkConnectArgs).
+  for (const network of new Set([DEFAULT_NETWORK, ...Object.keys(networks)])) {
+    const endpoint = networks[network];
+    check('Networks', network, endpoint, network === DEFAULT_NETWORK ? {} : connectable(endpoint));
+  }
   return differences;
 }
 
@@ -292,8 +388,24 @@ export function shownSetting(value: unknown, field = ''): string {
   return typeof value === 'string' || typeof value === 'number' ? String(value) : JSON.stringify(value);
 }
 
+/** A network's endpoint settings for people: as `docker network connect` options, and any other field as it is. */
+function shownEndpoint(value: unknown): string {
+  if (value === undefined) return 'no connection';
+  const endpoint = record(normalizedSetting(value));
+  const others = Object.entries(unconnectable(endpoint)).flatMap(([field, setting]) => (field === 'IPAMConfig'
+    ? Object.entries(record(setting)).map(([address, item]) => `IPAMConfig.${address} ${shownSetting(item, address)}`)
+    : [`${field} ${shownSetting(setting, field)}`]));
+  const words = [...connectOptions(endpoint), ...others];
+  return words.length > 0 ? words.join(' ') : 'no settings';
+}
+
 /** A difference that plannedDifferences found, as the refusal lists it. */
-export function describePlannedDifference({ field, actual, expected }: SettingDifference): string {
+export function describePlannedDifference({ section, field, actual, expected }: SettingDifference): string {
+  if (section === 'Networks') {
+    if (actual === undefined) return `no connection to Docker's default network "${field}", which a new container joins`;
+    if (field === DEFAULT_NETWORK) return `network "${field}" with ${shownEndpoint(actual)}, where a new container joins it without settings`;
+    return `network "${field}" with ${shownEndpoint(unconnectable(record(actual)))}, which the move does not carry over`;
+  }
   switch (field) {
     case 'Image':
       return `image ${String(actual)}, where DKG uses ${String(expected)}`;
@@ -332,12 +444,16 @@ export function describePlannedDifference({ field, actual, expected }: SettingDi
       if ((IMAGE_FIELDS as readonly string[]).includes(field)) {
         return `${field} ${shownSetting(actual, field)}, where the image has ${shownSetting(expected, field)}`;
       }
-      return actual === true ? OPTIONS[field] : `${OPTIONS[field]} ${shownSetting(actual, field)}`;
+      if (actual === true) return OPTIONS[field];
+      return actual === false ? `${OPTIONS[field]}=false` : `${OPTIONS[field]} ${shownSetting(actual, field)}`;
   }
 }
 
-/** A difference that settingDifferences found: the option that sets the field, and both values. */
+/** A difference that settingDifferences found: the option that sets the field, or the network, and both values. */
 export function describeSettingDifference({ section, field, actual, expected }: SettingDifference): string {
+  if (section === 'Networks') {
+    return `network "${field}": ${shownEndpoint(actual)}, where the new container has ${shownEndpoint(expected)}`;
+  }
   if (section === 'Config' && field === 'Env') {
     const [a, b] = [environmentWithoutJavaOptions(actual), environmentWithoutJavaOptions(expected)];
     const differing = a.filter((entry) => !b.includes(entry)).concat(b.filter((entry) => !a.includes(entry)));

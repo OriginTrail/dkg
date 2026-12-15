@@ -1,13 +1,16 @@
 /**
  * `dkg store blazegraph-heap` on real Docker with the image pinned in
  * blazegraph-image.json: a container created the way `dkg init` created one
- * before 10.2.2 (a journal volume, no JVM options) comes back as it was, with
+ * before 10.2.2 (a journal volume, no JVM options), and connected to another
+ * network with an alias and an address it asked for, comes back as it was, with
  * its statements readable, when a check fails after the new container answers;
  * of three --apply runs that start together, one moves it onto the bounded heap
- * with its statements, its volume, its port and all its other settings, and the
- * other two change nothing; a run after that finds nothing to do; and a
- * container that keeps its journal inside itself is refused and left as it was
- * (#2974).
+ * with its statements, its volume, its port, its networks and all its other
+ * settings, and the other two change nothing; a run after that finds nothing to
+ * do; and a container that keeps its journal inside itself is refused and left
+ * as it was (#2974). The settings are compared as `docker container inspect`
+ * shows them, field by field, apart from the fields listed in MAY_DIFFER: not
+ * with the move's own comparison.
  *
  * Needs Docker and the built CLI dependencies; CI runs it in the Blazegraph
  * lane (test-policy/test-routes.json). Locally, from packages/cli:
@@ -18,7 +21,6 @@ import * as os from 'node:os';
 import { afterAll, expect, it } from 'vitest';
 import { BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromBaseUrl } from '@origintrail-official/dkg-storage';
 import { runBlazegraphHeapCommand, type BlazegraphHeapCommandIo } from '../src/commands/blazegraph-heap.js';
-import { containerSettings, settingDifferences } from '../src/daemon/blazegraph-container-settings.js';
 import {
   BLAZEGRAPH_IMAGE,
   BLAZEGRAPH_LOG_MAX_FILE,
@@ -37,6 +39,8 @@ const containerName = `dkg-blazegraph-${namespace}`;
 const volumeName = `${containerName}-data`;
 const insideNamespace = `ci-heap-move-inside-${run}`;
 const insideName = `dkg-blazegraph-${insideNamespace}`;
+const networkName = `${containerName}-net`;
+const ALIAS = 'heap-move-metrics';
 const STATEMENTS = 2000;
 
 function docker(args: readonly string[]): string {
@@ -49,9 +53,75 @@ function docker(args: readonly string[]): string {
 interface ContainerInfo {
   Id: string;
   State: { Running: boolean; Status: string };
-  Config: { Image: string; Env: string[] };
-  HostConfig: { PortBindings: unknown; RestartPolicy: unknown; LogConfig: unknown };
+  Config: Record<string, unknown> & { Image: string; Env: string[] };
+  HostConfig: Record<string, unknown>;
   Mounts: { Type: string; Name?: string; Destination: string }[];
+  NetworkSettings: { Networks: Record<string, Record<string, unknown>> };
+}
+
+/**
+ * Fields of `docker container inspect` that may differ between the container `docker run -d` made and the one the move
+ * creates in its place, each with the reason. Every other field of Config and HostConfig must be as Docker shows it for
+ * the old container.
+ */
+const MAY_DIFFER: Readonly<Record<string, string>> = {
+  'Config.Hostname': 'Docker names the host after the container\'s short id; checked in sameAsBefore',
+  'Config.Env': 'the new container has the Java options, and Docker lists the variables a container sets before the image\'s; checked in sameAsBefore',
+  'Config.AttachStdout': '`docker run -d` turns it off and `docker create` on, for a later `docker start --attach`',
+  'Config.AttachStderr': '`docker run -d` turns it off and `docker create` on, for a later `docker start --attach`',
+};
+
+/** Fields of a network endpoint that may differ, each with the reason. Every other field must be as before. */
+const ENDPOINT_MAY_DIFFER: Readonly<Record<string, string>> = {
+  EndpointID: 'each container has its own endpoint on the network',
+  MacAddress: 'Docker gives the container one when it starts',
+  Aliases: 'Docker before 26 adds the container\'s short id; checked in sameAsBefore',
+  DNSNames: 'Docker 26 and later list the container\'s short id; checked in sameAsBefore',
+};
+
+/** On Docker's default network the container gets its address when it starts too, as it asks for none. */
+const BRIDGE_MAY_DIFFER: Readonly<Record<string, string>> = { ...ENDPOINT_MAY_DIFFER, IPAddress: 'Docker gives the container one when it starts' };
+
+/** Expects `after` to have every setting of `before`, compared as Docker shows them, apart from MAY_DIFFER. */
+function sameAsBefore(before: ContainerInfo, after: ContainerInfo): void {
+  for (const section of ['Config', 'HostConfig'] as const) {
+    for (const field of new Set([...Object.keys(before[section]), ...Object.keys(after[section])])) {
+      if (`${section}.${field}` in MAY_DIFFER) continue;
+      expect(after[section][field], `${section}.${field}`).toEqual(before[section][field]);
+    }
+  }
+  for (const info of [before, after]) expect(info.Config.Hostname).toBe(info.Id.slice(0, 12));
+  const otherVariables = (info: ContainerInfo) => info.Config.Env.filter((entry) => !entry.startsWith('TOMCAT_JAVA_OPTS=')).sort();
+  expect(otherVariables(after)).toEqual(otherVariables(before));
+  const [was, is] = [before.NetworkSettings.Networks, after.NetworkSettings.Networks];
+  expect(Object.keys(is).sort()).toEqual(Object.keys(was).sort());
+  for (const network of Object.keys(was)) {
+    const mayDiffer = network === 'bridge' ? BRIDGE_MAY_DIFFER : ENDPOINT_MAY_DIFFER;
+    for (const field of new Set([...Object.keys(was[network]), ...Object.keys(is[network])])) {
+      if (field in mayDiffer) continue;
+      expect(is[network][field], `NetworkSettings.Networks.${network}.${field}`).toEqual(was[network][field]);
+    }
+    // Names without each container's own short id.
+    const names = (info: ContainerInfo, endpoint: Record<string, unknown>, field: string) => {
+      const list = endpoint[field];
+      return Array.isArray(list) ? list.filter((name) => name !== info.Id.slice(0, 12)) : list;
+    };
+    for (const field of ['Aliases', 'DNSNames']) {
+      expect(names(after, is[network], field), `NetworkSettings.Networks.${network}.${field}`).toEqual(names(before, was[network], field));
+    }
+  }
+}
+
+/** Creates the test's network on a /28 of 192.0.2.0/24 that no other network here uses, and returns an address on it. */
+function createNetwork(): string {
+  const first = Math.floor(Math.random() * 16);
+  for (let index = 0; index < 16; index += 1) {
+    const base = ((first + index) % 16) * 16;
+    const result = spawnSync('docker', ['network', 'create', '--subnet', `192.0.2.${base}/28`, networkName], { encoding: 'utf8', timeout: 60_000 });
+    if (result.status === 0) return `192.0.2.${base + 10}`;
+    if (!/overlap/iu.test(result.stderr)) throw new Error(`docker network create exited ${result.status}: ${result.stderr.trim()}`);
+  }
+  throw new Error('every /28 of 192.0.2.0/24 is in use by another network');
 }
 
 function inspect(name: string): ContainerInfo {
@@ -140,6 +210,7 @@ afterAll(() => {
     spawnSync('docker', ['rm', '-f', name], { timeout: 60_000 });
   }
   spawnSync('docker', ['volume', 'rm', '-f', volumeName], { timeout: 60_000 });
+  spawnSync('docker', ['network', 'rm', networkName], { timeout: 60_000 });
 });
 
 it('puts the old container back when a check fails, then moves it onto the bounded heap with its statements and settings', async () => {
@@ -147,6 +218,9 @@ it('puts the old container back when a check fails, then moves it onto the bound
   docker(['run', '-d', '--restart', 'unless-stopped', '--name', containerName, '-p', `127.0.0.1:${PORT}:8080`,
     '--mount', `type=volume,source=${volumeName},target=/data`, '--log-driver', 'local',
     '--log-opt', `max-size=${BLAZEGRAPH_LOG_MAX_SIZE}`, '--log-opt', `max-file=${BLAZEGRAPH_LOG_MAX_FILE}`, BLAZEGRAPH_IMAGE]);
+  // Another network, where it has an alias and asked for its address: the move connects the new container the same way.
+  const address = createNetwork();
+  docker(['network', 'connect', '--alias', ALIAS, '--ip', address, networkName, containerName]);
   const base = `http://127.0.0.1:${PORT}`;
   await waitFor('the legacy container to answer', 180_000, async () => ((await fetch(`${base}/bigdata/status`)).ok ? true : undefined));
   const { sparqlUrl } = await new BlazegraphNamespaceManager({ namespaceApiUrl: blazegraphNamespaceApiUrlFromBaseUrl(base) }).ensure(namespace);
@@ -163,6 +237,7 @@ it('puts the old container back when a check fails, then moves it onto the bound
   expect(dryRun.stderr).toEqual([]);
   expect(dryRun.stdout).toContain(`  statements: ${STATEMENTS}`);
   expect(dryRun.stdout).toContain(`New heap: ${HEAP_MB} MiB (set by DKG_BLAZEGRAPH_HEAP_MB), and the container restarts if Blazegraph runs out of it.`);
+  expect(dryRun.stdout.join('\n')).toContain(`; docker network connect --alias ${ALIAS} --ip ${address} ${networkName} ${containerName}`);
   expect(inspect(containerName)).toMatchObject({ Id: before.Id, State: { Running: true } });
 
   // A check that fails once the new container answers: the old container runs again on the journal, as it was.
@@ -183,6 +258,9 @@ it('puts the old container back when a check fails, then moves it onto the bound
   const restored = inspect(containerName);
   expect(restored).toMatchObject({ Id: before.Id, State: { Running: true }, HostConfig: { RestartPolicy: { Name: 'unless-stopped' } } });
   expect(restored.Config.Env).toEqual(before.Config.Env);
+  // Back on its address, which the new container had while it ran.
+  expect(restored.NetworkSettings.Networks[networkName]).toMatchObject({ IPAddress: address, IPAMConfig: { IPv4Address: address } });
+  expect(restored.NetworkSettings.Networks[networkName].Aliases).toContain(ALIAS);
   expect(exists(blazegraphHeapMoveBackupName(containerName))).toBe(false);
   expect(await statementCount(sparqlUrl)).toBe(STATEMENTS);
   expect(await holds1999(sparqlUrl)).toBe(true);
@@ -205,17 +283,11 @@ it('puts the old container back when a check fails, then moves it onto the bound
   expect(after.Id).not.toBe(before.Id);
   expect(after.State.Running).toBe(true);
   expect(after.Config.Env).toContain(`TOMCAT_JAVA_OPTS=-Xmx${HEAP_MB}m -XX:+ExitOnOutOfMemoryError`);
-  // Everything else as before: image, volume, port, restart policy and log policy.
-  for (const read of [
-    (info: ContainerInfo) => info.Config.Image,
-    (info: ContainerInfo) => info.Mounts.map((mount) => [mount.Type, mount.Name, mount.Destination]),
-    (info: ContainerInfo) => info.HostConfig.PortBindings,
-    (info: ContainerInfo) => info.HostConfig.RestartPolicy,
-    (info: ContainerInfo) => info.HostConfig.LogConfig,
-    (info: ContainerInfo) => info.Config.Env.filter((entry) => !entry.startsWith('TOMCAT_JAVA_OPTS=')),
-  ]) expect(read(after)).toEqual(read(before));
-  // And every other field of the two containers' settings.
-  expect(settingDifferences(containerSettings(before as unknown as Record<string, unknown>), containerSettings(after as unknown as Record<string, unknown>))).toEqual([]);
+  expect(after.Mounts.map((mount) => [mount.Type, mount.Name, mount.Destination])).toEqual(before.Mounts.map((mount) => [mount.Type, mount.Name, mount.Destination]));
+  // Every other setting as before, as Docker shows it: image, port, restart and log policy included, and the network
+  // with its alias and the address it asked for, which the new container now runs on.
+  sameAsBefore(before, after);
+  expect(after.NetworkSettings.Networks[networkName]).toMatchObject({ IPAddress: address, IPAMConfig: { IPv4Address: address } });
   // The JVM's own view: the heap, rounded up to its 2 MiB alignment, and the exit flag.
   const flags = jvmFlags(containerName);
   expect(flags).toContain('-XX:+ExitOnOutOfMemoryError');

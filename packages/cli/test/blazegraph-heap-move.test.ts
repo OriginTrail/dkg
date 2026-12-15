@@ -2,9 +2,9 @@
  * Moving the Blazegraph container DKG created onto the bounded heap
  * (daemon/blazegraph-heap-move.ts): which stores and containers qualify, what a
  * dry run shows, the docker commands of a move, one move among runs that start
- * together, the new container checked against the old one's settings, and the
- * old container put back when a step fails. Docker is the in-memory one of
- * _helpers/fake-blazegraph-docker.ts.
+ * together, the new container connected to the old one's networks and checked
+ * against the old one's settings, and the old container put back when a step
+ * fails. Docker is the in-memory one of _helpers/fake-blazegraph-docker.ts.
  */
 import { describe, expect, it } from 'vitest';
 import { BLAZEGRAPH_IMAGE } from '../src/daemon/blazegraph-docker.js';
@@ -17,7 +17,15 @@ import {
   type BlazegraphHeapMove,
   type BlazegraphHeapMoveDeps,
 } from '../src/daemon/blazegraph-heap-move.js';
-import { FakeDocker, IMAGE_ENV, IMAGE_LABELS, legacyContainer, renamesAtOnce, type FakeContainer } from './_helpers/fake-blazegraph-docker.js';
+import {
+  BRIDGE_ENDPOINT,
+  FakeDocker,
+  IMAGE_ENV,
+  IMAGE_LABELS,
+  legacyContainer,
+  renamesAtOnce,
+  type FakeContainer,
+} from './_helpers/fake-blazegraph-docker.js';
 
 const NAME = 'dkg-blazegraph-node-one';
 const BACKUP = blazegraphHeapMoveBackupName(NAME);
@@ -30,6 +38,8 @@ const CREATE_ARGS = [
   '--mount', `type=volume,source=${NAME}-data,target=/data`,
   '--log-driver', 'local', '--log-opt', 'max-size=200m', '--log-opt', 'max-file=20', BLAZEGRAPH_IMAGE,
 ];
+/** The old container's endpoint on another network, as Docker 23 shows it: an alias, its short ID, and an address it asked for. */
+const MONITORING = { IPAMConfig: { IPv4Address: '192.0.2.10' }, Links: null, Aliases: ['metrics', NAME.slice(0, 12)], DriverOpts: {} };
 
 function deps(docker: FakeDocker, overrides: Partial<BlazegraphHeapMoveDeps> = {}): BlazegraphHeapMoveDeps & { lines: string[] } {
   const lines: string[] = [];
@@ -117,7 +127,7 @@ describe('planBlazegraphHeapMove', () => {
       'With the node stopped, "dkg store blazegraph-heap --apply":',
       '  1. counts its statements',
       `  2. keeps it under another name, which also keeps any other run from moving it: docker rename ${NAME} ${BACKUP}; docker update --restart no ${BACKUP}`,
-      '  3. creates the new container on the same volume and port, and checks that it has all the old one\'s settings but the Java options: '
+      '  3. creates the new container on the same volume, port and networks, and checks that it has all the old one\'s settings but the Java options: '
         + `docker create --restart unless-stopped --name ${NAME} `
         + `-p 127.0.0.1:9999:8080 -e 'TOMCAT_JAVA_OPTS=-Xmx3277m -XX:+ExitOnOutOfMemoryError' `
         + `--mount type=volume,source=${NAME}-data,target=/data --log-driver local --log-opt max-size=200m --log-opt max-file=20 ${BLAZEGRAPH_IMAGE}`,
@@ -207,6 +217,15 @@ describe('planBlazegraphHeapMove', () => {
     ['an init process', (c) => { c.hostConfig.Init = true; }, '--init'],
     ['removal on stop', (c) => { c.hostConfig.AutoRemove = true; }, '--rm'],
     ['privileges', (c) => { c.hostConfig.Privileged = true; }, '--privileged'],
+    ['swappiness 0', (c) => { c.hostConfig.MemorySwappiness = 0; }, '--memory-swappiness 0'],
+    ['no init process, asked for', (c) => { c.hostConfig.Init = false; }, '--init=false'],
+    ['a MAC address', (c) => { c.config.MacAddress = '02:42:c0:00:02:0a'; }, '--mac-address 02:42:c0:00:02:0a'],
+    ['no connection to Docker\'s default network', (c) => { c.networks = { monitoring: { ...MONITORING } }; },
+      'no connection to Docker\'s default network "bridge", which a new container joins'],
+    ['an alias on Docker\'s default network', (c) => { c.networks.bridge = { ...BRIDGE_ENDPOINT, Aliases: ['store'] }; },
+      'network "bridge" with --alias store, where a new container joins it without settings'],
+    ['a network setting the move does not carry over', (c) => { c.networks.monitoring = { ...MONITORING, GwPriority: 5 }; },
+      'network "monitoring" with GwPriority 5, which the move does not carry over'],
     ['JVM options DKG does not set', (c) => { withEnv(c, 'TOMCAT_JAVA_OPTS=-Xmx4g -Xms4g'); }, 'TOMCAT_JAVA_OPTS options DKG does not set: -Xms4g'],
   ])('refuses a container with %s rather than drop it', async (_label, change, words) => {
     const container = legacyContainer(NAME, PORT);
@@ -332,6 +351,24 @@ describe('applyBlazegraphHeapMove', () => {
     expect((await planBlazegraphHeapMove(STORE, deps(docker))).outcome).toBe('bounded');
   });
 
+  it('connects the new container to the old one\'s other networks, with its aliases and address there, before the old one stops', async () => {
+    const docker = new FakeDocker(legacyContainer(NAME, PORT, { networks: { bridge: { ...BRIDGE_ENDPOINT }, monitoring: { ...MONITORING } } }));
+    const context = deps(docker);
+    const plan = await planBlazegraphHeapMove(STORE, context);
+    if (plan.outcome !== 'move') throw new Error(plan.lines.join('\n'));
+    expect(plan.lines.find((line) => line.startsWith('  3. '))?.endsWith(
+      `${BLAZEGRAPH_IMAGE}; docker network connect --alias metrics --ip 192.0.2.10 monitoring ${NAME}`,
+    )).toBe(true);
+    expect(await applyBlazegraphHeapMove(plan.move, context)).toBe('moved');
+    expect(docker.changes.slice(2, 5)).toEqual([
+      CREATE_ARGS,
+      ['network', 'connect', '--alias', 'metrics', '--ip', '192.0.2.10', 'monitoring', `${NAME}-id-1`],
+      ['stop', '-t', '120', `${NAME}-id-0`],
+    ]);
+    expect(context.lines).toContain('Connecting it to network "monitoring".');
+    expect(docker.containers.map((c) => [c.id, c.networks])).toEqual([[`${NAME}-id-1`, { bridge: BRIDGE_ENDPOINT, monitoring: MONITORING }]]);
+  });
+
   it('starts a stopped container to count it first', async () => {
     const docker = new FakeDocker(legacyContainer(NAME, PORT, { running: false }));
     const context = deps(docker);
@@ -379,6 +416,10 @@ describe('applyBlazegraphHeapMove', () => {
     ['the statement count differs', (docker) => { docker.newContainerStatements = 1000; }, 'the new container holds 1000 statements, the old one held 1234'],
     ['docker update fails', (docker) => { docker.fail((args) => (args[0] === 'update' && args[2] === 'no' ? { stdout: '', stderr: 'update refused', exitCode: 1 } : undefined)); }, 'docker update exited 1: update refused'],
     ['docker stop fails', (docker) => { docker.fail((args) => (args[0] === 'stop' ? { stdout: '', stderr: 'timeout', exitCode: 1 } : undefined)); }, 'docker stop exited 1: timeout'],
+    ['docker network connect fails', (docker) => {
+      docker.containers[0].networks.monitoring = { ...MONITORING };
+      docker.fail((args) => (args[0] === 'network' ? { stdout: '', stderr: 'Error response from daemon: network monitoring not found', exitCode: 1 } : undefined));
+    }, 'docker network exited 1: Error response from daemon: network monitoring not found'],
   ])('puts the old container back when %s', async (_label, inject, why) => {
     const docker = new FakeDocker(legacyContainer(NAME, PORT));
     const context = deps(docker);
@@ -400,6 +441,14 @@ describe('applyBlazegraphHeapMove', () => {
       'HostConfig.CpuBurst 5, where the new container has none'],
     ['the old container has a setting changed since the plan', (docker) => { docker.containers[0].hostConfig.Memory = 2 ** 30; },
       '--memory 1073741824, where the new container has none'],
+    ['the old container has swappiness 0 since the plan, which Docker shows apart from no setting', (docker) => {
+      docker.containers[0].hostConfig.MemorySwappiness = 0;
+    }, '--memory-swappiness 0, where the new container has none'],
+    ['the old container joined a network since the plan with a setting the move does not carry over', (docker) => {
+      docker.containers[0].networks.monitoring = { ...MONITORING, GwPriority: 5 };
+    }, 'network "monitoring": --alias metrics --ip 192.0.2.10 GwPriority 5, where the new container has --alias metrics --ip 192.0.2.10'],
+    ['the old container left Docker\'s default network since the plan', (docker) => { delete docker.containers[0].networks.bridge; },
+      'network "bridge": no connection, where the new container has no settings'],
   ])('leaves the old container running and puts it back when %s', async (_label, inject, why) => {
     const docker = new FakeDocker(legacyContainer(NAME, PORT));
     const context = deps(docker);
@@ -408,7 +457,7 @@ describe('applyBlazegraphHeapMove', () => {
     expect(await applyBlazegraphHeapMove(move, context)).toBe('restored');
     expect(context.lines.join('\n')).toContain(`The move did not finish: the new container does not have all the old one's settings: ${why}. `);
     expect(docker.calls.some((args) => args[0] === 'stop' || args[0] === 'start')).toBe(false);
-    expect(docker.changes.slice(3)).toEqual([
+    expect(docker.changes.slice(-3)).toEqual([
       ['rm', '-f', `${NAME}-id-1`],
       ['update', '--restart', 'unless-stopped', `${NAME}-id-0`],
       ['rename', `${NAME}-id-0`, NAME],

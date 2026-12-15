@@ -193,7 +193,7 @@ With `--apply`, and the node stopped, the command:
 
 1. counts the namespace's statements (starting the container first if it is stopped);
 2. renames the container to `<name>-before-heap-move` and turns off its restart policy;
-3. creates a new container with the same name, image, port, journal volume, restart policy and log options, plus `TOMCAT_JAVA_OPTS=-Xmx<heap>m -XX:+ExitOnOutOfMemoryError`, and checks that it has every other setting of the old one as `docker container inspect` shows them (all of `Config` and `HostConfig`), apart from the few that Docker fills in itself, such as its default network's name;
+3. creates a new container with the same name, image, port, journal volume, restart policy and log options, plus `TOMCAT_JAVA_OPTS=-Xmx<heap>m -XX:+ExitOnOutOfMemoryError`, connects it to every other network the old one is on, with the same aliases, addresses, links and driver options there (`docker network connect`), and checks that it has every other setting of the old one as `docker container inspect` shows them (all of `Config` and `HostConfig`, and each network with its endpoint settings), apart from the few that Docker fills in itself, such as its default network's name;
 4. stops the old container (`docker stop -t 120`) and starts the new one;
 5. checks that the new Java VM runs with that heap and the exit flag, and that the statement count is unchanged;
 6. removes the old container with `docker rm`, which keeps the journal volume. The old container's Docker logs go with it, so save them first (`docker logs <name>`) if you want them.
@@ -204,12 +204,12 @@ It reads the node's config from the node home (`DKG_HOME`, or the default). If t
 
 - the node's store is not the Blazegraph container that `dkg init` created (`store.options.managedByDkg` is not `true`). For a Blazegraph you run yourself, add `-Xmx` and `-XX:+ExitOnOutOfMemoryError` to its Java options;
 - the container keeps its journal inside itself instead of in the `<name>-data` volume, as containers created before 10.0.13 do. Recreating it would lose the store. Back up the journal before you change anything: find it with `docker exec <name> find / -name '*.jnl' -not -path '/proc/*'`, then copy it out with the container stopped, with `docker cp <name>:<journal path> <backup folder>`;
-- the container has settings that `dkg init` does not create, such as another image, port binding or network, an added environment variable, label or mount, a memory, CPU or open-file limit, another runtime than Docker's default (`--runtime`), another `docker run` option (`--cap-add`, `--dns`, `--hostname`, `--init` and the like), or other Java options. A new container would drop them, so the command lists them instead. Settings that depend on Docker's own defaults, such as the shared memory size, are compared with the new container itself before the old one stops, and a difference puts the old container back;
+- the container has settings that `dkg init` does not create, such as another image, port binding or network mode, an added environment variable, label or mount, a memory, CPU or open-file limit, swappiness 0, another runtime than Docker's default (`--runtime`), another `docker run` option (`--cap-add`, `--dns`, `--hostname`, `--mac-address`, `--init` and the like), a network setting other than aliases, addresses, links and driver options, or other Java options. A new container would drop them, so the command lists them instead. Settings that depend on Docker's own defaults, such as the shared memory size, are compared with the new container itself before the old one stops, and a difference puts the old container back;
 - a move is under way, or an earlier one stopped part-way. The command prints the `docker` commands that put the old container back or remove it, once no other `--apply` is running.
 
 To move a container by hand instead, for example one with settings you added yourself, keep everything it has and add the Java options:
 
-1. Stop the node. Note what the container runs with: `docker container inspect <name>` (the image in `Config.Image`, the `127.0.0.1:<port>` binding, the `<name>-data` volume at `/data`, the restart policy and the log options). Count its statements: `curl -s 'http://127.0.0.1:<port>/bigdata/namespace/<namespace>/sparql?ESTCARD&exact=true'`.
+1. Stop the node. Note what the container runs with: `docker container inspect <name>` (the image in `Config.Image`, the `127.0.0.1:<port>` binding, the `<name>-data` volume at `/data`, the restart policy, the log options, and under `NetworkSettings.Networks` any network besides `bridge`, with its aliases and the address in `IPAMConfig`). Count its statements: `curl -s 'http://127.0.0.1:<port>/bigdata/namespace/<namespace>/sparql?ESTCARD&exact=true'`.
 2. Remove the container without `-v`, so that the volume stays: `docker stop -t 120 <name> && docker rm <name>`.
 3. Create it again with the settings from step 1 and the Java options. For a container that `dkg init` created, that is:
 
@@ -221,7 +221,8 @@ To move a container by hand instead, for example one with settings you added you
      <image>
    ```
 
-4. Check the Java VM's flags, `docker exec -u tomcat <name> sh -c '"$JAVA_HOME/bin/jcmd" org.apache.catalina.startup.Bootstrap VM.flags'`, for `-XX:MaxHeapSize` (the heap in bytes, rounded up to a few MiB) and `-XX:+ExitOnOutOfMemoryError`. Count the statements again: the `rangeCount` must be the one from step 1. Then start the node.
+4. Connect it to each network besides `bridge` from step 1, with the aliases it had there (not the container's short ID, which Docker adds itself) and its address: `docker network connect --alias <alias> --ip <address> <network> <name>` (leave out `--ip` when `IPAMConfig` has no address).
+5. Check the Java VM's flags, `docker exec -u tomcat <name> sh -c '"$JAVA_HOME/bin/jcmd" org.apache.catalina.startup.Bootstrap VM.flags'`, for `-XX:MaxHeapSize` (the heap in bytes, rounded up to a few MiB) and `-XX:+ExitOnOutOfMemoryError`. Count the statements again: the `rangeCount` must be the one from step 1. Then start the node.
 
 ### Blazegraph configured by hand: the graph catalog
 

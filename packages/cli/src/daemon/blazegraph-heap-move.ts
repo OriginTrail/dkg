@@ -19,11 +19,14 @@
  *    how to copy the journal out first.
  *  - It has the settings the provisioner gives a container, so the new one,
  *    created from the same container spec, has the same settings plus the heap
- *    options. A setting the spec does not carry, such as an added environment
- *    variable, a memory limit or another runtime, is refused rather than
- *    dropped: before anything changes (blazegraph-container-settings.ts,
- *    plannedDifferences), and again once the new container exists, when every
- *    field of its Config and HostConfig is compared with the old one's.
+ *    options. The new one is connected to every other network the old one is
+ *    on, with its aliases, addresses, links and driver options there. A setting
+ *    the move does not carry, such as an added environment variable, a memory
+ *    limit or another runtime, is refused rather than dropped: before anything
+ *    changes (blazegraph-container-settings.ts, plannedDifferences), and again
+ *    once the new container exists, when every field of its Config and
+ *    HostConfig, and every network with its endpoint settings, is compared with
+ *    the old one's.
  *
  * One run at a time moves a container. Renaming the old container is the
  * move's lock: Docker renames a container one request at a time, and another
@@ -43,6 +46,7 @@ import {
   containerSettings,
   describePlannedDifference,
   describeSettingDifference,
+  networkConnectArgs,
   plannedDifferences,
   settingDifferences,
 } from './blazegraph-container-settings.js';
@@ -286,7 +290,7 @@ async function planFor(
       ...(current.heapMb !== undefined && current.heapMb !== heap.heapMb && heapOverrideMb === undefined
         ? [`To keep its ${current.heapMb} MiB heap instead, set ${BLAZEGRAPH_HEAP_MB_VARIABLE}=${current.heapMb} and run this again.`]
         : []),
-      ...movePlanLines(move, spec),
+      ...movePlanLines(move, spec, networkConnectArgs(containerSettings(container.info), name)),
     ],
   };
 }
@@ -300,14 +304,16 @@ function describeJavaOptions(value: string, state: BlazegraphJavaOptionsState): 
   return `${value}: ${BLAZEGRAPH_HEAP_MB_VARIABLE} asks for another heap`;
 }
 
-function movePlanLines(move: BlazegraphHeapMove, spec: BlazegraphContainerSpec): string[] {
+/** The steps of the move, with their `docker` commands. `connects` puts the new container on the old one's other networks. */
+function movePlanLines(move: BlazegraphHeapMove, spec: BlazegraphContainerSpec, connects: readonly (readonly string[])[]): string[] {
   const name = move.store.containerName;
   const backupName = blazegraphHeapMoveBackupName(name);
+  const create = [move.createArgs, ...connects].map((args) => `docker ${args.map(shellWord).join(' ')}`).join('; ');
   return [
     'With the node stopped, "dkg store blazegraph-heap --apply":',
     `  1. ${move.running ? 'counts' : 'starts the container and counts'} its statements`,
     `  2. keeps it under another name, which also keeps any other run from moving it: docker rename ${name} ${backupName}; docker update --restart no ${backupName}`,
-    `  3. creates the new container on the same volume and port, and checks that it has all the old one's settings but the Java options: docker ${move.createArgs.map(shellWord).join(' ')}`,
+    `  3. creates the new container on the same volume, port and networks, and checks that it has all the old one's settings but the Java options: ${create}`,
     `  4. stops the old container and starts the new one: docker stop -t ${STOP_GRACE_SECONDS} ${backupName}; docker start ${name}`,
     '  5. checks that the new Java VM runs with the heap and the exit flag, and that the statement count is unchanged',
     `  6. removes the old container and its Docker logs, keeping the "${spec.volumeName}" volume: docker rm ${backupName}`,
@@ -372,6 +378,10 @@ export async function applyBlazegraphHeapMove(move: BlazegraphHeapMove, deps: Bl
     // docker create prints the new container's id last, after any image pull.
     created = (await mustRun(docker, move.createArgs, CREATE_TIMEOUT_MS)).stdout.trim().split('\n').at(-1)?.trim() || undefined;
     if (created === undefined) throw new Error('docker create printed no container id');
+    for (const connect of networkConnectArgs(containerSettings(old.info), created)) {
+      log(`Connecting it to network "${connect.at(-2) ?? ''}".`);
+      await mustRun(docker, connect);
+    }
     const replacement = await inspectContainer(docker, created);
     if (!replacement) throw new Error(`the new container ${created.slice(0, 12)} is gone`);
     const lost = settingDifferences(containerSettings(old.info), containerSettings(replacement.info));
