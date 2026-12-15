@@ -155,7 +155,7 @@ export const CrossRefListImpl: React.FC<RenderProps<{
   <div className="v10-genui-section">
     <div className="v10-genui-section-heading">
       <span>{props.heading}</span>
-      {props.predicate ? <span className="v10-genui-section-sub">· {shortIri(props.predicate)}</span> : null}
+      {props.predicate ? <span className="v10-genui-section-sub">({shortIri(props.predicate)})</span> : null}
     </div>
     <div className="v10-genui-crossref">
       {props.items.map((item, i) => (
