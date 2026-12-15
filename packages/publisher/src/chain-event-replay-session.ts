@@ -1,7 +1,7 @@
 import { ChainEventScanReplayJournal } from './chain-event-scan-replay-journal.js';
 
 export interface RetainedReplayPolicy {
-  replayFromBlock(): number | undefined;
+  oldestRetainedBlock(): number | undefined;
   resetPastHead(head: number): void;
   beginReplayScan(fromBlock: number, toBlock: number): {
     observe(block: number, identity: string): void;
@@ -9,7 +9,7 @@ export interface RetainedReplayPolicy {
   };
 }
 
-type Completion = { kind: 'advance'; cursor: number } | { kind: 'retry'; cursor: number; error: Error };
+type Completion = { kind: 'advance'; cursor: number } | { kind: 'retry'; cursor: number };
 
 /** One owner for accepted identities, retained callbacks and the safe scan range. */
 export class ChainEventLaneReplay {
@@ -25,7 +25,7 @@ export class ChainEventLaneReplay {
 
   fromBlock(cursor: number, seeded: boolean): number {
     const start = seeded ? cursor + 1 : cursor + 1 - this.policy.lookbackBlocks;
-    return Math.max(1, Math.min(start, this.policy.retention?.replayFromBlock() ?? Infinity));
+    return Math.max(1, Math.min(start, this.policy.retention?.oldestRetainedBlock() ?? Infinity));
   }
 
   beginScan(from: number, through: number) {
@@ -50,7 +50,8 @@ export class ChainEventLaneReplay {
         retained?.complete();
         if (refused) {
           // Retiring orphans can move the retained floor above a refused row.
-          return { kind: 'retry', cursor: Math.min(previous, from - 1), error: new Error('Event replay admission refused') };
+          journal.finish();
+          return { kind: 'retry', cursor: Math.min(previous, from - 1) };
         }
         const cursor = Math.max(previous, through);
         journal.finish({ retainFromBlock: this.fromBlock(cursor, false) });

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createOperationContext } from '@origintrail-official/dkg-core';
+import { ChainEventLaneRunner } from '../src/chain-event-lane-runner.js';
+import { createOperationContext, Logger } from '@origintrail-official/dkg-core';
 import type { ChainEvent } from '@origintrail-official/dkg-chain';
 import { ChainEventPoller } from '../src/chain-event-poller.js';
 import { CollectionUpdateDispatchQueue } from '../src/collection-update-dispatch-queue.js';
@@ -20,6 +21,30 @@ const poll = async (owner: ChainEventPoller) => {
 };
 
 describe('collection update delivery outside scan leases', () => {
+  it('automatically bounds persistence from the replay policy alone', async () => {
+    const { adapter } = makeChain({ head: 100, events: [update(50)] });
+    const saved: number[] = [];
+    const queue = new CollectionUpdateDispatchQueue();
+    const runner = new ChainEventLaneRunner({
+      chain: adapter, clock: () => 0, maxRange: 9_000, log: new Logger('retention-test'),
+      cursorPersistence: { loadLane: async () => undefined, saveLane: async (_, block) => { saved.push(block); } },
+      lanes: [{
+        name: 'collectionUpdates', enabled: () => true, eventTypes: () => ['KnowledgeAssetUpdated'],
+        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }), cadenceMs: 60_000,
+        replay: {
+          lookbackBlocks: 64, retention: queue,
+          prepare: incoming => {
+            const payload = prepareCollectionUpdateEvent(incoming);
+            return { ...payload, dispatch: async ctx => queue.record(payload, ctx) ? undefined : false };
+          },
+        },
+      }],
+    });
+    await runner.poll();
+    expect(queue.oldestRetainedBlock()).toBe(50);
+    expect(saved).toEqual([49]);
+  });
+
   it('retires updates above a reset live head and forgets their replay evidence', async () => {
     let now = 0; let head = 95_000;
     const events = [update(head)];
@@ -71,7 +96,7 @@ describe('collection update delivery outside scan leases', () => {
     for (const time of [0, 10, 11, 30, 70]) {
       if (time === 11) record(queue, 52);
       await queue.drain(time, deliver, failed);
-      expect(queue.persistCeiling()).toBe(49);
+      expect(queue.oldestRetainedBlock()).toBe(50);
     }
     expect(failed.mock.calls.map(call => call[2])).toEqual([1, 2, 3, 4]);
     expect(healthy).toEqual([51, 52]);
@@ -291,10 +316,10 @@ describe('bounded retained update nudges', () => {
     const queue = new CollectionUpdateDispatchQueue(2);
     record(queue, 50); record(queue, 50); record(queue, 51);
     expect(record(queue, 52)).toBe(false);
-    expect(queue.persistCeiling()).toBe(49);
+    expect(queue.oldestRetainedBlock()).toBe(50);
     const delivered: number[] = [];
     await queue.drain(0, async event => { delivered.push(event.blockNumber); }, vi.fn());
-    expect(queue.persistCeiling()).toBeUndefined();
+    expect(queue.oldestRetainedBlock()).toBeUndefined();
     record(queue, 52);
     await queue.drain(0, async event => { delivered.push(event.blockNumber); }, vi.fn());
     expect(delivered).toEqual([50, 51, 52]);
@@ -306,7 +331,7 @@ describe('bounded retained update nudges', () => {
     const scan = queue.beginReplayScan(50, 50);
     expect(record(queue, 52)).toBe(false);
     scan.complete();
-    expect(queue.persistCeiling()).toBe(50);
+    expect(queue.oldestRetainedBlock()).toBe(51);
     expect(record(queue, 52)).toBe(true);
     const delivered: number[] = [];
     await queue.drain(0, async event => { delivered.push(event.blockNumber); }, vi.fn());
@@ -324,7 +349,7 @@ describe('bounded retained update nudges', () => {
     reject(new Error('removed fork'));
     await drain;
     expect(seen).toEqual([50, 51]); expect(failed).not.toHaveBeenCalled();
-    expect(queue.persistCeiling()).toBeUndefined();
+    expect(queue.oldestRetainedBlock()).toBeUndefined();
   });
 
   it('retains failed and subsequent nudges, backs off, and releases the ceiling only after all settle', async () => {
@@ -334,10 +359,10 @@ describe('bounded retained update nudges', () => {
     await queue.drain(0, deliver, failed);
     await queue.drain(9, deliver, failed);
     expect(deliver).toHaveBeenCalledOnce(); expect(failed).toHaveBeenCalledOnce();
-    expect(queue.persistCeiling()).toBe(49);
+    expect(queue.oldestRetainedBlock()).toBe(50);
     const delivered: number[] = [];
     await queue.drain(10, async event => { delivered.push(event.blockNumber); }, failed);
-    expect(delivered).toEqual([50, 51]); expect(queue.persistCeiling()).toBeUndefined();
+    expect(delivered).toEqual([50, 51]); expect(queue.oldestRetainedBlock()).toBeUndefined();
   });
 
   it('refuses invalid cursor evidence instead of letting a pending nudge lose its ceiling', () => {
@@ -345,7 +370,7 @@ describe('bounded retained update nudges', () => {
     for (const block of [NaN, Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
       expect(() => prepareCollectionUpdateEvent({ ...update(50), blockNumber: block })).toThrow('safe block');
     }
-    expect(queue.persistCeiling()).toBeUndefined();
+    expect(queue.oldestRetainedBlock()).toBeUndefined();
   });
 
   it('owns the delayed payload even if the adapter reuses its event object', async () => {
@@ -367,6 +392,6 @@ describe('bounded retained update nudges', () => {
     const queue = new CollectionUpdateDispatchQueue(); const lifetime = new AbortController();
     record(queue, 50);
     await expect(queue.drain(0, async () => { lifetime.abort(); }, vi.fn(), lifetime.signal)).rejects.toThrow();
-    expect(queue.persistCeiling()).toBe(49);
+    expect(queue.oldestRetainedBlock()).toBe(50);
   });
 });
