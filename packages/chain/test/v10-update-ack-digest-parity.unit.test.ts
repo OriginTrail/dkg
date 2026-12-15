@@ -9,7 +9,7 @@
  * and updates would revert `MinSignaturesRequirementNotMet`.
  *
  * Also asserts `getUpdateAckDigestFields` resolves the on-chain fields
- * (contextGraphId / preUpdateMerkleRootCount / floored newTokenAmount)
+ * (contextGraphId / preUpdateMerkleRootCount / resolved newTokenAmount)
  * the publisher threads into BOTH the signed digest and the update tx.
  */
 import { describe, it, expect } from 'vitest';
@@ -114,7 +114,7 @@ describe('V10 UPDATE ACK digest parity (off-chain == adapter)', () => {
       burnTokenIds,
     });
 
-    // The adapter floors currentTokenAmount internally; reproduce the
+    // Reproduce the
     // resolved newTokenAmount via getUpdateAckDigestFields so the
     // off-chain side uses the IDENTICAL value the publisher would pass.
     const fields = await a.getUpdateAckDigestFields({
@@ -217,6 +217,20 @@ describe('V10 UPDATE ACK digest parity (off-chain == adapter)', () => {
       BigInt(newMerkleLeafCount),
     );
     expect(Buffer.from(offChainDigest).equals(Buffer.from(adapterDigest))).toBe(true);
+  });
+
+  it('keeps legacy metadata-only updates free and signs their exact zero amount', async () => {
+    const a = makeStubbedAdapter({ contextGraphId, preUpdateMerkleRootCount, currentTokenAmount: 0n, currentByteSize: newByteSize });
+    const fields = await a.getUpdateAckDigestFields({ kaId, newByteSize, mintAmount, burnTokenIds });
+    expect(fields.newTokenAmount).toBe(0n);
+    const digest = await a.computeV10UpdateAckDigest({ kaId, newMerkleRoot, newByteSize, newMerkleLeafCount, mintAmount, burnTokenIds });
+    // Independent Solidity layout: no floor at the contract's update boundary.
+    const expected = ethers.solidityPackedKeccak256(
+      ['uint256', 'uint256', 'address', 'uint256', 'uint256', 'uint256', 'bytes32', 'uint256', 'uint256', 'uint256', 'bytes32', 'uint256', 'bytes32', 'uint256'],
+      [1n, TEST_CHAIN_ID, KAV10_ADDRESS, contextGraphId, kaId, preUpdateMerkleRootCount, newMerkleRoot, newByteSize, 0n, mintAmount,
+        ethers.solidityPackedKeccak256(['uint256[]'], [burnTokenIds]), newMerkleLeafCount, ethers.ZeroHash, 0n],
+    );
+    expect(ethers.hexlify(digest)).toBe(expected);
   });
 
   it('recovers the operational signer from a peer-signed update digest', async () => {
