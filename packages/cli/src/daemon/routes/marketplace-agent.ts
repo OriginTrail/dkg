@@ -154,7 +154,7 @@ export async function handleMarketplaceAgentRoutes(ctx: RequestContext, buyer: B
       const bought = await agentPurchasesOf(buyer).buy(gateway, settings, parseAgentOrder(await bodyOf(req)));
       // The purchase went through: a read of its subscription that fails or lags leaves the answer without it.
       const subscription = await buyer.chain.getSubscription(bought.subscriptionId)
-        .then((s) => (s ? subscriptionView(buyer.chain, s, (id, index) => gateway.heldValue(id, index)) : null))
+        .then((s) => (s ? subscriptionView(buyer.chain, s, (id, index) => gateway.budgetExposure(id, index)) : null))
         .catch(() => null);
       return jsonResponse(res, 200, { ...bought, subscription });
     }

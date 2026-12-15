@@ -1,4 +1,5 @@
 import { CG_NOT_REGISTERED_CODE, PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
+import { admitKnowledgeAssetVmPublish, type KnowledgeAssetVmAdmissionOptions } from '../../knowledge-asset-vm-admission.js';
 import { admitShareWhileConnected } from '../share-admission-lifetime.js';
 import { handleKnowledgeAssetPullFrom } from './knowledge-asset-pull-from.js';
 import { handleShareJobCollection } from './share-job-collection.js';
@@ -897,7 +898,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         emitMemoryGraphChanged?.({ contextGraphId: resolvedContextGraphId, layers: ["wm"], subGraphName, operation: "assertion_finalized", source: "api" });
       }
 
-      const errors: Array<{ phase: string; error: string }> = [];
+      const errors: Array<{ phase: string; error: string; code?: string; retryable?: boolean }> = [];
       const respondWithPartialStoreFailure = (
         error: unknown,
         phase: 'swm-share' | 'vm-publish',
@@ -951,7 +952,9 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             return jsonResponse(res, failure.status, partialDurableShareFailure(result, failure.body, name), undefined, failure.headers);
           }
           Object.assign(result, decision.recovery);
-          errors.push({ phase: "swm-share", error: decision.message });
+          const { code, retryable } = decision.response.body;
+          errors.push({ phase: "swm-share", error: decision.message,
+            ...(typeof code === 'string' ? { code } : {}), ...(typeof retryable === 'boolean' ? { retryable } : {}) });
         }
       }
       if (alsoPublishVm === true || (typeof alsoPublishVm === "object" && alsoPublishVm !== null)) {
@@ -1366,7 +1369,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
     // failures can carry "Invalid"/"Unsafe" text and must NOT be down-classified
     // to 400 (parity with the legacy publish path).
     if (layer === "vm" && verb === "publish-async") {
-      let intent: Awaited<ReturnType<RequestContext['agent']['resolveFinalizedAssertionVmPublishIntent']>>;
+      let admissionOptions: KnowledgeAssetVmAdmissionOptions;
       try {
         const publisherAvailability = ctx.publisherState.availability;
         if (!publisherAvailability.available) {
@@ -1380,34 +1383,21 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         }
         const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress);
         if (request === null) return;
-        const publishOptions = request.options;
-        intent = await admissionStep(res, 'intent_resolution', () => agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name, {
+        admissionOptions = {
+          ...request.options,
           ...(subGraphName ? { subGraphName } : {}),
           ...request.author,
-          ...(publishOptions.publishEpochs !== undefined ? { publishEpochs: publishOptions.publishEpochs } : {}),
-          ...(publishOptions.pricingPolicy !== undefined ? { pricingPolicy: publishOptions.pricingPolicy } : {}),
-          ...(publishOptions.clearSharedMemoryAfter !== undefined
-            ? { clearSharedMemoryAfter: publishOptions.clearSharedMemoryAfter }
-            : {}),
-          ...(publishOptions.publisherNodeIdentityIdOverride !== undefined
-            ? { publisherNodeIdentityIdOverride: publishOptions.publisherNodeIdentityIdOverride }
-            : {}),
-        }));
-        await admissionStep(res, 'snapshot_preflight', () => agent.preflightKnowledgeAssetVmPublishSnapshot(intent));
+        };
       } catch (err) {
         return respondAsyncVmPublishError(res, err, 'pre-enqueue');
       }
       try {
-        // 🔴 3824484639 — record WHO admitted this job, for authorization only. `requestAgentAddress`
-        // is always resolvable (a node-level token maps to the default owner agent), unlike the
-        // author-resolution hint, which is deliberately absent for node tokens — authorizing on
-        // that left every node-token job unable to use the force-clear the daemon advertises to it.
-        // Kept separate from `callerAgentAddress` so author selection is untouched.
-        // Admission travels BESIDE the request (🟡 3824743779), never inside it: the operation
-        // payload that execution and recovery act on carries no authorization principal.
-        const jobId = await admissionStep(res, 'enqueue', () => publisherControl.enqueueKnowledgeAssetVmPublish(intent, {
+        const admission = await admitKnowledgeAssetVmPublish(agent, publisherControl, {
+          contextGraphId, name, options: admissionOptions,
           admittedByAgentAddress: requestAgentAddress,
-        }));
+        }, (phase, run) => admissionStep(res, phase, run));
+        if (admission.kind === 'failed') return respondAsyncVmPublishError(res, admission.error, admission.phase);
+        const { intent, jobId } = admission;
         return jsonResponse(res, 202, {
           jobId,
           status: "accepted",

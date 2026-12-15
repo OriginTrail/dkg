@@ -1,6 +1,6 @@
 // Conviction Account service spending (OT-RFC-27) end to end: funding a 
 // subscription, on ServiceSubscriptions and ServiceSubscriptionsStorage registered in the
-// Hub, spending through the real PublishingConviction 10.2.0 on the real account
+// Hub, spending through the real PublishingConviction 10.4.0 on the real account
 // stack. A funding pays as a wallet does: its whole cost is booked in
 // QueryInferenceStorage, under the subscription's epoch, and nothing reaches the
 // staker pool.
@@ -10,8 +10,8 @@
 //     each with its cost under the subscription's epoch;
 //   - fund, refusals: the subscription limit, the subscription's epoch, the budgets, the
 //     grant, the allowance, an expired account, a wired treasury, the gate
-//     on coverServiceCost, a mismatched spend and an account scheduled in full,
-//     each without partial effect;
+//     on coverServiceCost, a mismatched spend and an account scheduled in full
+//     beyond its top-up buffer, each without partial effect;
 //   - subscription records: the record is always visible, and a buyer funds one
 //     subscription per epoch;
 //   - no TRAC moves: no Token log, an unchanged vault, and an unchanged staker
@@ -428,17 +428,26 @@ describe('@integration Conviction Account service spending (ServiceSubscriptions
         .withArgs(10n * TRAC, 10n * TRAC, 0n, 5n);
     });
 
-    it('an account scheduled in full after it opted in is refused with EmissionAlreadyScheduled, with no partial effect', async () => {
+    it('an account scheduled in full after it opted in pays from its top-up buffer alone while the cap is 0: a funding its base would cover but its buffer not reverts InsufficientAllowance, with no partial effect', async () => {
       // Only a 10.0.8 or 10.1.0 build could schedule an account in full; the
       // harness does it to one that opted in at use time.
       const { accountId } = await h.openAccount({ committed: SMALL, limits: WIDE });
       const harness = await deployScheduleHarness(f.Hub);
       await harness.scheduleInFull(accountId);
+      const epoch = await h.epochNow();
+      // The window's 1,000 TRAC base is untouched, and pays no service.
       const before = await h.fundingState(accountId, buyer.address, 0n);
       await expect(f.SS.connect(buyer).fundFromAccount(await h.inference(accountId, TRAC)))
-        .to.be.revertedWithCustomError(f.SS, 'EmissionAlreadyScheduled')
-        .withArgs(accountId);
+        .to.be.revertedWithCustomError(f.SS, 'InsufficientAllowance')
+        .withArgs(accountId, epoch, TRAC, 0n);
       expect(await h.fundingState(accountId, buyer.address, 0n)).to.deep.equal(before);
+
+      await h.topUp(accountId, 5n * TRAC);
+      const { cost } = await h.fund(await h.inference(accountId, 3n * TRAC));
+      expect(cost).to.equal(3n * TRAC);
+      expect(await f.PCS.windowSpent(accountId, 0n)).to.equal(0n);
+      expect(await f.PCS.topUpBalance(accountId)).to.equal(2n * TRAC);
+      expect(await f.QIS.accountFunding(epoch)).to.equal(before.funded[0] + 3n * TRAC);
     });
   });
 

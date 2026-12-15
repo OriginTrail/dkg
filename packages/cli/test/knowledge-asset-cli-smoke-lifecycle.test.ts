@@ -2,7 +2,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { join } from 'node:path';
 import {
   openSmokeEnvironment,
-  runCli,
+  runCli as runPackagedCli,
+  runCliInProcess as runCli,
   testInvocation,
   type SmokeCall,
   type SmokeEnvironment,
@@ -25,6 +26,13 @@ describe.sequential('knowledge-asset CLI smoke', () => {
 
   afterAll(async () => {
     await smoke?.close();
+  });
+
+  it('registers the Knowledge Asset lifecycle commands in the packaged CLI', async () => {
+    calls = [];
+    const answer = await runPackagedCli(['ka', 'history', 'paper', '-c', 'research', '--json'], testInvocation(dkgHome, smokeApiPort));
+    expect(JSON.parse(answer.stdout)).toMatchObject({ name: 'paper', state: 'swm-shared' });
+    expect(calls).toContainEqual({ method: 'GET', url: '/api/knowledge-assets/paper?contextGraphId=research' });
   });
 
   it('creates, writes, finalizes, shares, and publishes through lifecycle-native KA commands', async () => {

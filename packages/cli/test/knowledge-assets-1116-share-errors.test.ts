@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TripleStoreAsyncPromoteQueue, CuratorRejectedError } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
-import { createPromotePostCommitFailure } from '@origintrail-official/dkg-publisher';
+import { createPromotePostCommitFailure, createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { daemonState } from '../src/daemon/state.js';
 import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME, ROOTLESS_AUTHOR } from './_helpers/knowledge-asset-route.js';
@@ -151,6 +151,36 @@ describe('knowledge asset share-errors', () => {
     else expect(body).toMatchObject({ recoveryJobId: expect.any(String),
       recoveryState: kind === 'pending' ? 'pending' : 'inspection-required', retryable: kind === 'pending' });
     if (kind !== 'terminal') expect(body).toMatchObject({ created: true, partial: true, failedPhase: 'swm-share' });
+  });
+
+  it('preserves retryable share metadata in a one-shot 207 without repeating creation', async () => {
+    let vmCalls = 0;
+    const create = vi.fn(async () => 'did:dkg:assertion:retryable-share');
+    const promote = vi.fn(async () => ({ promotedCount: 1, sealed: true, publishReady: true }));
+    const assertion: Record<string, unknown> = { create, promote, write: async () => {},
+      finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: ROOTLESS_AUTHOR }) };
+    await startWith(assertion, { publishFromFinalizedAssertion: async () => {
+      vmCalls++;
+      return { status: 'confirmed', onChainResult: { status: 'confirmed' } };
+    } });
+    const prepare = assertion.prepareDurableShare;
+    assertion.prepareDurableShare = async () => { throw createPromoteRetryableFailure(new Error('recipient authority unavailable')); };
+    const response = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, finalize: true,
+      alsoShareSwm: true, alsoPublishVm: true, quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"v"' }] });
+    expect(response.status).toBe(207);
+    expect(response.body).toMatchObject({ created: true, name: ASSERTION_NAME, status: 'vm-confirmed', errors: [{
+      phase: 'swm-share', code: 'PROMOTE_RETRYABLE_FAILURE', retryable: true,
+      error: 'A promote prerequisite is temporarily unavailable',
+    }] });
+    expect(response.body).not.toHaveProperty('recoveryJobId');
+    expect(vmCalls).toBe(1);
+    expect(promote).not.toHaveBeenCalled();
+    assertion.prepareDurableShare = prepare;
+    const retry = await post('swm/share', { contextGraphId: CG_ID });
+    expect(retry.status).toBe(200);
+    expect(retry.body).toMatchObject({ swmShared: true });
+    expect(create).toHaveBeenCalledOnce();
+    expect(promote).toHaveBeenCalledOnce();
   });
 
   it.each(['standalone', 'one-shot'])('%s post-commit failure returns a durable recovery handle and protects the queue row', async mode => {
