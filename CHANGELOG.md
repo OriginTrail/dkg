@@ -64,22 +64,22 @@ All notable changes to the DKG V10 node are documented here. The format is based
   A new database returns free space as it goes. An existing one switches
   over the next time the node starts with at least a quarter of it free;
   that start rewrites it once, about a minute per 2 GB.
-- A read-graph build or rebuild that fails, or that a restart of the node
-  interrupts, now goes on where it stopped. It keeps the member graphs it
-  had copied and copies only the rest, instead of emptying the read graph
-  and copying them all again. Until the build is complete the read graph
-  is not served, and it ends equal to its member graphs, with the writes
-  and removals made while the build was stopped. The build records how far
-  it got at most every 10 seconds. After a restart it goes on only on a
-  node with the same data directory as when it stopped, and only on a
-  store that applies one update at a time, as the default store and
-  Blazegraph do. A copy or drop batch that times out at the store is sent
-  again, with fewer graphs or triples, up to four times in all before the
-  job fails. On a SPARQL endpoint that may still apply a request after its
-  deadline, only a batch it never received is sent again, and a build
-  whose copy it may still apply starts over. So does a build the node
-  marked out of date while the store refused the mark, after a restart
-  too.
+- A read-graph build or rebuild that fails now goes on where it stopped.
+  It keeps the member graphs it had copied and copies only the rest,
+  instead of emptying the read graph and copying them all again. Until the
+  build is complete the read graph is not served, and it ends equal to its
+  member graphs, with the writes and removals made while the build was
+  stopped. The build records how far it got at most every 10 seconds. A
+  build that a restart of the node interrupts goes on too, on Blazegraph
+  and on the embedded Oxigraph store, when the node starts again with the
+  same data directory. On the Oxigraph server that `dkg init` sets up, and
+  on other SPARQL-over-HTTP stores, it still starts over after a restart.
+  A copy or drop batch that times out at the store is sent again, with
+  fewer graphs or triples, up to four times in all before the job fails.
+  On a SPARQL endpoint that may still apply a request after its deadline,
+  only a batch it never received is sent again, and a build whose copy it
+  may still apply starts over. So does a build the node marked out of date
+  while the store refused the mark, after a restart too.
 
 ## [10.2.0] - 2026-12-13
 
