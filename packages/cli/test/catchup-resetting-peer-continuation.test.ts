@@ -1,10 +1,11 @@
 // First: it mocks `node:worker_threads` for the bridge + worker round trip,
 // before `catchup-runner.ts` is loaded below.
 import { runCatchupThroughBridge } from './helpers/catchup-runner-worker-test-harness.js';
+import { sharedMemoryExecutionFromTestConvenienceMethods } from './_helpers/shared-memory-execution.js';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   emptySharedMemorySyncResult,
-  type DKGAgent,
+  DKGAgent,
   type SharedMemorySyncResult,
 } from '@origintrail-official/dkg-agent';
 import { createIncompleteDurableSyncResult } from '@origintrail-official/dkg-agent/dist/sync/durable-progress.js';
@@ -184,6 +185,11 @@ function catchupNode(node: {
     { kind: 'selected-shared-memory', shared, scopeComplete }
   );
   const agent = {
+    syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods,
+    createSharedMemoryCatchupSession: DKGAgent.prototype.createSharedMemoryCatchupSession,
+    prepareContextGraphCatchupMetadata: async () => 'already-confirmed',
+    canUseLegacySharedMemorySyncForContextGraphV1: async () => false,
+    canUseLegacyDurableSyncForContextGraphV1: async () => false,
     isPrivateContextGraph: async () => false,
     resolveSyncPeerWithProvenance: async () => ({ peerId: undefined, provenance: 'bootstrap-hint' }),
     resolveRfc64CompleteSwmProviderPeerIdsV1: () => [],
@@ -205,8 +211,11 @@ function catchupNode(node: {
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,
     syncDurableRecoveryContextGraph: async () => {
+      if (agent.isRfc64CatalogTransportAuthorityActiveV1()) {
+        return { kind: 'not-attempted', reason: 'catalog-authoritative', result: createIncompleteDurableSyncResult() };
+      }
       durableCalls += 1;
-      return { result: createIncompleteDurableSyncResult() };
+      return { kind: 'attempted', result: createIncompleteDurableSyncResult() };
     },
     syncSelectedSharedMemoryFromPeerDetailed: async (
       peerId: string,

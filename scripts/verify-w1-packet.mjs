@@ -72,6 +72,7 @@ const PACKET = [
       'test/context-graph-catchup-readiness.test.ts',
       'test/context-graph-readiness-swm-shortfall.test.ts',
       'test/catchup-runner-worker-lifecycle.test.ts',
+      'test/catchup-runner-worker-bridge.test.ts',
       'test/daemon-catchup-telemetry-shutdown.test.ts',
     ],
   },

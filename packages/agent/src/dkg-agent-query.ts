@@ -396,11 +396,12 @@ import {
   ContextGraphReadAuthorityUnavailableError,
   contextGraphReadAuthorityDependencyOf,
   resolveContextGraphReadAuthorityDecision,
-  resolveContextGraphReadAuthorityResolution,
+  resolveContextGraphSubscriptionAdmission,
   resolveScopedContextGraphQueryReadAuthority,
   unavailableContextGraphReadAuthorityDecision,
   type ContextGraphReadAuthorityDecision,
   type ContextGraphReadAuthorityInput,
+  type ContextGraphSubscriptionAdmission,
 } from './context-graph-read-authority.js';
 import { observedReadAuthorityDecision } from './internal/context-graph-authority/unanswered-authority-read.js';
 import { runBoundedOperation } from './bounded-operation.js';
@@ -808,7 +809,7 @@ export class QueryMethods extends DKGAgentBase {
        */
       durableSubscriptionBinding?: Readonly<DurableContextGraphSubscriptionBinding>;
     } = {},
-  ): Promise<ContextGraphReadAuthorityDecision> {
+  ): Promise<ContextGraphSubscriptionAdmission> {
     try {
       return await runBoundedOperation(
         async (signal) => {
@@ -827,37 +828,9 @@ export class QueryMethods extends DKGAgentBase {
                     : undefined,
               },
             );
-            // Carry applicability from the SAME canonical registration read
-            // that authorizes this caller. A nullable id or local RDF marker
-            // cannot substitute for it. Do not persist this absence: the next
-            // admission/catch-up completion must resolve it afresh.
-            const resolution = await resolveContextGraphReadAuthorityResolution(input);
-            const authority = resolution.decision;
-            // A remote graph can be visible before its new chain binding is
-            // indexed and before its local definition arrives. During that
-            // interval the legacy fallback can mistake absent local policy
-            // for public. Only this node's durable local-create provenance
-            // may use the unproven local-public fallback. Explicit private
-            // allowlist and participant decisions remain valid for remote
-            // members. A durable subscription row is
-            // only a name/chain-ID discovery hint during restart; it cannot
-            // turn its own stored intent into public authority. Remote rows
-            // remain dormant until registered or signed authority is proven.
-            if (
-              authority.outcome === 'allowed'
-              && authority.source === 'legacy-local'
-              && authority.reason === 'local-public'
-              && !this.localContextGraphProvenance.hasLocalCreate(contextGraphId)
-            ) {
-              return unavailableContextGraphReadAuthorityDecision(
-                'legacy-local',
-                'remote-local-authority-unaccepted',
-                'local-state',
-              );
-            }
-            return authority.outcome === 'allowed' && resolution.registration !== undefined
-              ? { ...authority, registration: resolution.registration }
-              : authority;
+            return resolveContextGraphSubscriptionAdmission({ ...input,
+              subscriptionProvenance: this.localContextGraphProvenance.hasLocalCreate(contextGraphId) ? 'local-create' : 'remote',
+            });
           };
           const initial = await resolve();
           if (

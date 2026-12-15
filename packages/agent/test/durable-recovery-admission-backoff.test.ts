@@ -156,6 +156,7 @@ describe('a durable recovery round with peers in admission backoff', () => {
     const admitted: string[] = [];
     const sliced: string[] = [];
     const dependencies: DurableRecoveryRunnerDependencies = {
+    authorize: async () => ({ kind: 'allowed' as const }),
       checkpointStore: new MemorySyncCheckpointStore(),
       isRunning: () => true,
       resolvePreferredPeerId: async () => PEER,

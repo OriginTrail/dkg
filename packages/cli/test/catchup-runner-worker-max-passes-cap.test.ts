@@ -2,6 +2,7 @@
 // Configuration is resolved at job start, so this suite shares the canonical
 // worker harness and no longer depends on module-import order.
 import {
+  selectedSharedExecution,
   durableCatchupResult as durableResult,
   runWorkerCatchup,
   sharedCatchupResult as sharedResult,
@@ -82,9 +83,9 @@ describe('#2050 continuation-pass cap (DKG_SWM_CATCHUP_MAX_PASSES=1)', () => {
             // That is the cap doing its job, not a defect: it is an explicit
             // operator instruction to stop paying for repeats, and the
             // background reconcile lane remains the convergence path.
-            return sharedCalls.length === 1
+            return selectedSharedExecution(sharedCalls.length === 1
               ? partialSharedRound(2, 3)
-              : partialSharedRound(3, 3);
+              : partialSharedRound(3, 3), false);
           }
           case 'logCatchupPass':
             passLines.push(String(args[0]));

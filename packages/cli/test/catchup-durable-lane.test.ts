@@ -8,7 +8,6 @@ import { createIncompleteDurableSyncResult } from '@origintrail-official/dkg-age
 import {
   CatchupDurableRequests,
   catalogOwnsDurablePlane,
-  legacyDurableSyncAllowed,
 } from '../src/catchup-durable-lane.js';
 import type { CatchupPlaneNotAttempted } from '../src/catchup-runner.js';
 
@@ -42,22 +41,7 @@ describe('catalogOwnsDurablePlane', () => {
     expect(await catalogOwnsDurablePlane(agent, 'cg-catalog')).toBe(false);
   });
 
-  it('decides the legacy lane the way the host bridge does for its sync calls', async () => {
-    // An older agent without the canonical decision: its receiver authority
-    // decides, and an approved private member keeps the legacy member lane.
-    const privateMember = vi.fn(async (id: string) => id === 'cg-private-member');
-    const agent = {
-      isRfc64CatalogTransportAuthorityActiveV1: () => true,
-      resolveRfc64CatalogReceiverAuthorityV1: (id: string) => ({ legacySyncAllowed: id === 'cg-legacy' }),
-      rfc64PrivateRootSwmOnLegacyLaneV1: privateMember,
-    };
 
-    expect(await legacyDurableSyncAllowed(agent, 'cg-legacy')).toBe(true);
-    expect(await legacyDurableSyncAllowed(agent, 'cg-private-member')).toBe(true);
-    expect(await legacyDurableSyncAllowed(agent, 'cg-catalog')).toBe(false);
-    expect(await catalogOwnsDurablePlane(agent, 'cg-catalog')).toBe(true);
-    expect(await catalogOwnsDurablePlane(agent, 'cg-private-member')).toBe(false);
-  });
 });
 
 describe('CatchupDurableRequests', () => {

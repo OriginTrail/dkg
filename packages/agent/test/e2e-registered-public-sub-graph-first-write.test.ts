@@ -1,3 +1,4 @@
+import { projectRegisteredPublicMetadataAuthority } from '../src/registered-public-metadata-authority.js';
 /**
  * E2E (#3293): a member's first write into a named sub-graph of a public
  * context graph registered on chain, with real agents, real libp2p and the
@@ -135,7 +136,7 @@ describe('E2E: a member\'s first write into a sub-graph of a registered public g
       () => member.agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
         contextGraphId,
         undefined,
-        { contextGraphId, onChainId },
+        projectRegisteredPublicMetadataAuthority(contextGraphId, { kind: 'public', onChainId: BigInt(onChainId) }),
       ).catch(() => 'failed' as const),
       (outcome) => outcome === 'fetched' || outcome === 'already-confirmed',
       60_000,

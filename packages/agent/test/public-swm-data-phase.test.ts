@@ -1,3 +1,4 @@
+import { FrozenSharedMemoryManifestRun } from '../src/sync/requester/frozen-shared-memory-manifest.js';
 /**
  * The data-phase gate of a public shared-memory sync round (#3421): the
  * aggregate data phase is fetched only for legacy roots and graph-backed
@@ -134,6 +135,44 @@ describe('the data phase of a public shared-memory round (#3421)', () => {
 });
 
 describe('a public shared-memory round of graph-scoped shares (#3421)', () => {
+  it.each(['digest', 'count', 'store'] as const)('retries graph-backed DATA after %s failure with the same manifest run', async failure => {
+    const current = fixtures.share({ version: 2, operationId: 'op-corrected', marker: 'new', ual: SHARE_UAL });
+    const old = fixtures.share({ version: 1, operationId: 'op-old', marker: 'old', ual: SHARE_UAL });
+    const snapshotGraph = workspaceKnowledgeAssetOperationSnapshotGraph(CG, current.operationId);
+    const servedMeta = current.meta.filter(row => row.predicate !== `${DKG}publicSnapshotRef`)
+      .concat({ subject: current.operationSubject, predicate: `${DKG}publicSnapshotGraph`, object: snapshotGraph, graph: META_GRAPH });
+    const manifestRun = new FrozenSharedMemoryManifestRun();
+    const phases: string[] = [];
+    let corrected = false;
+    let written: readonly Quad[] = [];
+    const run = () => runManagedSwmSyncHarness({
+      ctx, contextGraphId: CG, servedMeta, manifestRun,
+      fetchPage: async ({ phase }, fallback) => {
+        phases.push(phase);
+        const payload = corrected || failure === 'store' ? current.payload : failure === 'count' ? [] : old.payload;
+        return phase === 'data' ? { ...fallback,
+          quads: payload.map(quad => ({ ...quad, graph: current.assertionGraph })), nextOffset: payload.length } : fallback;
+      },
+      onReplaceGraph: (_graph, quads) => {
+        if (!corrected && failure === 'store') throw new Error('temporary store failure');
+        written = quads;
+      },
+    });
+    try {
+      const first = await run();
+      expect(first.summary.failedPhases).toBeGreaterThan(0);
+      expect(first.summary.insertedDataTriples).toBe(0);
+      expect(written).toEqual([]);
+      corrected = true;
+      const second = await run();
+      expect(second.summary.failedPhases).toBe(0);
+      expect(second.summary.insertedDataTriples).toBe(current.payload.length);
+      expect(written).toEqual(current.payload.map(quad => ({ ...quad, graph: current.assertionGraph })));
+      expect(phases.filter(phase => phase === 'data')).toHaveLength(failure === 'store' ? 1 : 2);
+      expect(phases.filter(phase => phase === 'meta')).toHaveLength(failure === 'store' ? 1 : 2);
+    } finally { manifestRun.close(); }
+  });
+
   it('still fetches data when completed graph-scoped metadata resumed from a nonzero checkpoint', async () => {
     const share = fixtures.share({ version: 1, operationId: 'op-resumed', marker: 'resumed', ual: SHARE_UAL });
     const phases: string[] = [];

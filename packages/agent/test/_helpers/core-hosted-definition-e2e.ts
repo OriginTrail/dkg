@@ -137,7 +137,7 @@ export async function memberWritesIntoReports(
   const fetched = await member.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
     contextGraphId,
     undefined,
-    { contextGraphId, onChainId },
+    admission.metadataAuthority,
   );
   expect(['fetched', 'already-confirmed'], 'how the member obtained the definition').toContain(fetched);
   expect(await subGraphNames(member, contextGraphId), 'the member lists the owner\'s sub-graph').toEqual([REPORTS]);

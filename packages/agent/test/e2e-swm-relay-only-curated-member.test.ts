@@ -1,3 +1,4 @@
+import { projectRegisteredPublicMetadataAuthority } from '../src/registered-public-metadata-authority.js';
 /**
  * E2E (#3421): a member's write in a public context graph registered on chain
  * with a curated publish policy reaches another member through the graph's
@@ -172,7 +173,7 @@ describe('E2E: a member\'s write reaches another member of a registered curated 
       () => member.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
         contextGraphId,
         undefined,
-        { contextGraphId, onChainId },
+        projectRegisteredPublicMetadataAuthority(contextGraphId, { kind: 'public', onChainId: BigInt(onChainId) }),
       ).catch(() => 'failed' as const),
       (outcome) => outcome === 'fetched' || outcome === 'already-confirmed',
       30_000,

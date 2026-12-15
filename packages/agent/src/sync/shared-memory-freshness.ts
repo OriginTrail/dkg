@@ -218,3 +218,19 @@ export function classifySharedMemoryFreshness(
       : normalized;
   return classifyDurableProgress(metadataNormalized, options);
 }
+
+export interface OrdinarySharedMemorySyncExecution {
+  readonly kind: 'ordinary-shared-memory';
+  readonly shared: SharedMemorySyncResult;
+}
+
+export type SharedMemorySyncExecution =
+  | OrdinarySharedMemorySyncExecution
+  | SelectedSharedMemorySyncResult;
+
+export function requireSelectedSharedMemoryExecution(execution: SharedMemorySyncExecution): SelectedSharedMemorySyncResult {
+  if (execution.kind !== 'selected-shared-memory') {
+    throw new Error('Selected shared-memory execution returned an ordinary result');
+  }
+  return execution;
+}

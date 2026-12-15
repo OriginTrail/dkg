@@ -1,3 +1,8 @@
+import { createSharedMemoryManifestAcquisition, type SharedMemoryMetadataFetcher, type PublicSnapshotWalkPlan } from './shared-memory-manifest-acquisition.js';
+export type { SharedMemoryMetadataFetchRequest, SharedMemoryMetadataFetchOutcome, SharedMemoryMetadataFetcher, PublicSnapshotWalkPlan, SnapshotWalkPreparation, SharedMemorySnapshotWalkContinuation } from './shared-memory-manifest-acquisition.js';
+import { orderPublicSnapshotsForBalancedRecency } from './public-snapshot-order.js';
+export { orderPublicSnapshotsForBalancedRecency } from './public-snapshot-order.js';
+import type { FrozenSharedMemoryManifestRun } from './frozen-shared-memory-manifest.js';
 import {
   composeSyncWorkAdmission,
   createSyncFetchSharingIdentity,
@@ -157,46 +162,6 @@ export function readPublicSnapshotWalkProgress(err: unknown): PublicSnapshotWalk
   return candidate as PublicSnapshotWalkProgress;
 }
 
-export interface SharedMemoryMetadataFetchRequest {
-  readonly ctx: OperationContext;
-  readonly remotePeerId: string;
-  readonly contextGraphId: string;
-  readonly graphUri: string;
-  readonly deadline: number;
-  readonly workAdmission: SyncWorkAdmission;
-  /** Aborts when the recovery this fetch belongs to is revoked. */
-  readonly signal?: AbortSignal;
-}
-
-export interface SharedMemoryMetadataFetchOutcome {
-  readonly result: SyncPageResult;
-  /** True when this exact invocation retained a resumable metadata prefix. */
-  readonly continuationYielded: boolean;
-}
-
-/** Immutable manifest order and validated reuse decisions for one pass. */
-export interface PublicSnapshotWalkPlan {
-  readonly entries: readonly {
-    readonly snapshot: PublicSnapshotMetadata;
-    readonly reuse: boolean;
-  }[];
-}
-
-export interface SnapshotWalkPreparation {
-  readonly order: 'manifest' | 'unresolved-first';
-  readonly canReuseResolved: (ref: string) => boolean;
-}
-
-/** Progress retained against one immutable manifest by a recovery owner. */
-export interface SharedMemorySnapshotWalkContinuation {
-  prepare(options: SnapshotWalkPreparation): PublicSnapshotWalkPlan;
-  /** Take an immutable point-in-time view for reporting or batch setup. */
-  resolvedRefsSnapshot(): readonly string[];
-  /** Exact verified metadata rows withheld when this ref was resolved. */
-  suppressedMetadataRows(ref: string): readonly Quad[];
-  markResolved(ref: string, suppressedMetadataRows?: readonly Quad[]): void;
-}
-
 type PublicSnapshotWalkSource =
   | {
     /** Ordinary lanes derive their walk from the verified metadata page. */
@@ -213,22 +178,6 @@ type PublicSnapshotWalkSource =
     readonly metaQuads?: never;
     readonly recoveryOrder?: never;
   };
-
-/**
- * Strategy boundary for metadata retrieval.
- *
- * The default requester performs one ordinary page fetch. Selected RFC-64 SWM
- * injects a strategy that owns its exceptional retained-prefix/session state;
- * the canonical SWM pipeline only consumes the resulting page and yield bit.
- */
-export interface SharedMemoryMetadataFetcher {
-  fetch(request: SharedMemoryMetadataFetchRequest): Promise<SharedMemoryMetadataFetchOutcome>;
-  release(contextGraphId: string): void;
-  snapshotWalk?(
-    contextGraphId: string,
-    orderedManifest: readonly PublicSnapshotMetadata[],
-  ): SharedMemorySnapshotWalkContinuation;
-}
 
 export interface SharedMemorySyncSnapshotEvidencePolicy {
   readonly accepts: (evidence: {
@@ -251,6 +200,7 @@ export type SharedMemorySyncMode = Readonly<
 >;
 
 export interface SharedMemorySyncContext {
+  readonly manifestRun?: FrozenSharedMemoryManifestRun;
   /** One discriminant owns every selected-recovery-only capability. */
   mode: SharedMemorySyncMode;
   /** Read the peer's state at the call: the round joins no page fetch of another round. */
@@ -527,29 +477,19 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
 
       logInfo(ctx, `Syncing shared memory for context graph "${pid}" from ${remotePeerId}`);
 
+      const acquisition = createSharedMemoryManifestAcquisition({
+        scope: { peerId: remotePeerId, contextGraphId: pid, includeRootScope,
+          mode: context.mode.kind, authoritySignal: recoveryBoundary.signal },
+        request: { ctx, remotePeerId, contextGraphId: pid, graphUri: wsMetaGraph, deadline, workAdmission,
+          ...(recoveryBoundary.signal === undefined ? {} : { signal: recoveryBoundary.signal }) },
+        metadataFetcher, manifestRun: context.manifestRun, freshSnapshot: context.freshSnapshot,
+        fetchPage: phase => fetchRecoveryPages(pid, phase, phase === 'meta' ? wsMetaGraph : wsGraph, deadline, workAdmission),
+      });
       const fetchStartedAt = Date.now();
-      const metadataOutcome = metadataFetcher
-        ? await recoveryBoundary.read(() => metadataFetcher.fetch({
-          ctx,
-          remotePeerId,
-          contextGraphId: pid,
-          graphUri: wsMetaGraph,
-          deadline,
-          workAdmission,
-          ...(recoveryBoundary.signal === undefined ? {} : { signal: recoveryBoundary.signal }),
-        }))
-        : {
-          result: await recoveryBoundary.read(() => fetchRecoveryPages(
-            pid,
-            'meta',
-            wsMetaGraph,
-            deadline,
-            workAdmission,
-          )),
-          continuationYielded: false,
-        };
+      const metadataOutcome = await recoveryBoundary.read(() => acquisition.fetchMetadata());
       const wsMetaResult = metadataOutcome.result;
-      manifestComplete = wsMetaResult.completed;
+      const metadataCompleteFromZero = metadataOutcome.completeFromOffsetZero === true || wsMetaResult.resumedFromOffset === 0;
+      manifestComplete = wsMetaResult.completed && !wsMetaResult.timedOut && metadataCompleteFromZero;
       peerRespondedForContextGraph = true;
       if (metadataOutcome.continuationYielded) {
         // Retain first, checkpoint second. A non-zero cursor is safe only while
@@ -582,8 +522,8 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
       // Only legacy roots and graph-backed snapshots need the data phase (#3421).
       const dataPhase = await recoveryBoundary.read(() => fetchPublicSwmDataPhase({
         contextGraphId: pid, remotePeerId, metaQuads: fetchedMetaQuads, registeredSubGraphNames: verificationSubGraphNames, excludedSubGraphNames,
-        metaWhole: wsMetaResult.completed && !wsMetaResult.timedOut && wsMetaResult.resumedFromOffset === 0,
-        fetch: () => fetchRecoveryPages(pid, 'data', wsGraph, deadline, workAdmission),
+        metaWhole: manifestComplete,
+        fetch: acquisition.fetchData,
       }));
       const wsDataResult = dataPhase.result;
       peerRespondedForContextGraph = true;
@@ -617,8 +557,8 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
         // deliberately excluded: it can describe graph-backed assets whose
         // aggregate transport has not been integrity-verified here.
         if (
-          wsMetaResult.completed
-          && !wsMetaResult.timedOut
+          manifestComplete
+          && wsDataResult.resumedFromOffset === 0
           && wsDataResult.completed
           && !wsDataResult.timedOut
         ) {
@@ -640,14 +580,12 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
         recordPhaseOutcome(wsMetaResult, { emptyPhase: true });
         recordPhaseOutcome(wsDataResult, { emptyPhase: true });
         if (
-          wsMetaResult.completed
-          && !wsMetaResult.timedOut
+          manifestComplete
+          && wsDataResult.resumedFromOffset === 0
           && wsDataResult.completed
           && !wsDataResult.timedOut
         ) {
-          if (metadataFetcher) {
-            recoveryBoundary.admitSyncMutation(() => metadataFetcher.release(pid));
-          }
+          recoveryBoundary.admitSyncMutation(() => acquisition.release());
         }
         if ((wsMetaResult.timedOut || wsDataResult.timedOut) && shouldStopAfterBackoffWorthyFailure(pid, 'phase timeout')) {
           break;
@@ -692,6 +630,9 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
       const { graphBackedDescriptors, snapshotDescriptorsByRef,
         verifiedMetaForInsert, manifest } = recoveryPlan;
       descriptorsAuthoritativeForCg = recoveryPlan.descriptorsAuthoritative;
+      if (descriptorsAuthoritativeForCg && processed.droppedDataTriples === 0) {
+        acquisition.retainValidated({ metadata: wsMetaResult, data: wsDataResult }, metadataCompleteFromZero);
+      }
       if (recoveryPlan.diagnostic) {
         logWarn(ctx, `SWM sync for "${pid}": ${recoveryPlan.diagnostic}`);
       }
@@ -724,7 +665,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
       const orderedManifestSnapshots = snapshotRecoveryOrder === 'recent-balanced'
         ? orderPublicSnapshotsForBalancedRecency(manifestSnapshots)
         : manifestSnapshots;
-      const snapshotWalk = metadataFetcher?.snapshotWalk?.(pid, orderedManifestSnapshots);
+      const snapshotWalk = acquisition.snapshotWalk?.(orderedManifestSnapshots);
       const materializedKeys = new Set<string>();
       /** Snapshot refs whose every descriptor is locally present. */
       const materializedRefs = new Set<string>(snapshotWalk?.resolvedRefsSnapshot() ?? []);
@@ -912,6 +853,11 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                   // pass the raw transport rows solely to that fail-closed path.
                   fetchedDataQuads,
                   publicSnapshotStore,
+                }).catch(error => {
+                  // Graph-backed DATA failed its count/digest check. Keep
+                  // transient store failures outside this invalidation boundary.
+                  acquisition.discardInvalidData();
+                  throw error;
                 });
                 exactGraph = [...asset.quads];
                 await ensureContextGraphOnce();
@@ -1475,7 +1421,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
       }
       recordSnapshotCoverage(
         snapshotSync,
-        wsMetaResult.completed,
+        manifestComplete,
         descriptorsAuthoritativeForCg,
         materializationFailures,
         materializedRefs.size,
@@ -1493,9 +1439,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
       }
 
       if (entityRecovery.recordMetaPhase) recordPhaseOutcome(wsMetaResult);
-      if (metadataFetcher) {
-        recoveryBoundary.admitSyncMutation(() => metadataFetcher.release(pid));
-      }
+      recoveryBoundary.admitSyncMutation(() => acquisition.release());
       if ((wsMetaResult.timedOut || wsDataResult.timedOut) && shouldStopAfterBackoffWorthyFailure(pid, 'phase timeout')) {
         break;
       }
@@ -1880,58 +1824,6 @@ export async function syncPublicSnapshotsInScope(params: {
 
 export function collectPublicSnapshotMetadata(metaQuads: readonly Quad[]): PublicSnapshotMetadata[] {
   return collectPublicSnapshotManifest(metaQuads).snapshots;
-}
-
-/**
- * Build a deterministic 3:1 recent/history walk from verified metadata.
- *
- * `publishedAt` and the UAL suffix affect scheduling only; digest/count remain
- * the integrity boundary. Missing or malformed recency hints fall back to the
- * manifest index, and a manifest with no usable hints keeps its original order.
- */
-export function orderPublicSnapshotsForBalancedRecency(
-  snapshots: readonly PublicSnapshotMetadata[],
-): PublicSnapshotMetadata[] {
-  if (
-    snapshots.length < 2
-    || !snapshots.some((snapshot) => (
-      snapshot.publishedAtMs !== undefined || snapshot.ualOrdinal !== undefined
-    ))
-  ) return [...snapshots];
-
-  const manifestIndex = new Map(snapshots.map((snapshot, index) => [snapshot.ref, index]));
-  const ranked = [...snapshots].sort((a, b) => {
-    const aTime = a.publishedAtMs;
-    const bTime = b.publishedAtMs;
-    if (aTime !== undefined || bTime !== undefined) {
-      if (aTime === undefined) return -1;
-      if (bTime === undefined) return 1;
-      if (aTime !== bTime) return aTime - bTime;
-    }
-    const aOrdinal = a.ualOrdinal;
-    const bOrdinal = b.ualOrdinal;
-    if (aOrdinal !== undefined || bOrdinal !== undefined) {
-      if (aOrdinal === undefined) return -1;
-      if (bOrdinal === undefined) return 1;
-      if (aOrdinal !== bOrdinal) return aOrdinal < bOrdinal ? -1 : 1;
-    }
-    return (manifestIndex.get(a.ref) ?? 0) - (manifestIndex.get(b.ref) ?? 0);
-  });
-
-  const ordered: PublicSnapshotMetadata[] = [];
-  let oldest = 0;
-  let newest = ranked.length - 1;
-  while (oldest <= newest) {
-    for (let recent = 0; recent < 3 && oldest <= newest; recent += 1) {
-      ordered.push(ranked[newest]!);
-      newest -= 1;
-    }
-    if (oldest <= newest) {
-      ordered.push(ranked[oldest]!);
-      oldest += 1;
-    }
-  }
-  return ordered;
 }
 
 /**

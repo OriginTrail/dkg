@@ -5,13 +5,15 @@ import { workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher'
 import { swmFixtures, type SwmShare } from './swm-descriptor-fixtures.js';
 import { parseGraphScopedSwmRecoveryDescriptors } from '../src/sync/graph-scoped-swm-recovery.js';
 import { collectPublicSnapshotMetadata } from '../src/sync/requester/shared-memory-sync.js';
+import { FrozenSharedMemoryManifestRun } from '../src/sync/requester/frozen-shared-memory-manifest.js';
 import type { SwmSnapshotCoverage } from '../src/dkg-agent-types.js';
 import { ctx, quad } from './_helpers/sync-requester-fixtures.js';
 import {
   makeEntitySharePublisherFixture,
   type EntitySharePublisherSlice,
 } from './_helpers/swm-entity-share-publisher-fixture.js';
-import { runManagedSwmSyncHarness } from './_helpers/swm-sync-harness.js';
+import type { SyncPageResult } from '../src/sync/requester/page-fetch.js';
+import { runManagedSwmSyncHarness, type SwmSyncHarnessFetchInput } from './_helpers/swm-sync-harness.js';
 
 const COVERAGE_CG = 'coverage-swm';
 const META_GRAPH = contextGraphWorkspaceMetaGraphUri(COVERAGE_CG);
@@ -229,6 +231,38 @@ describe('public SWM snapshot coverage (#2050)', () => {
     expect(summary.failedPhases).toBe(0);
     expect(summary.insertedDataTriples).toBe(0);
     expect(summary.swmCoverage).toEqual(expectedCoverage);
+  });
+
+  it('refetches a rejected manifest within the same run and materializes the corrected head', async () => {
+    const { expectedCoverage, expectedValidCoverage, validMeta, shares, ...source } =
+      ambiguousDescriptorManifestScenario();
+    const manifestRun = new FrozenSharedMemoryManifestRun();
+    let metadataFetches = 0;
+    const fetchPage = async (input: SwmSyncHarnessFetchInput, fallback: SyncPageResult) => {
+      if (input.phase === 'meta') metadataFetches += 1;
+      return fallback;
+    };
+    const rejectedGraphs: string[] = [];
+    const rejected = await runManagedSwmSyncHarness({
+      ctx, ...source, manifestRun, fetchPage,
+      onReplaceGraph: graph => { rejectedGraphs.push(graph); },
+    });
+    expect(rejected.summary.swmCoverage).toEqual(expectedCoverage);
+    expect(rejectedGraphs).toEqual([shares[0]!.assertionGraph]);
+    expect(metadataFetches).toBe(1);
+
+    const correctedGraphs: string[] = [];
+    const corrected = await runManagedSwmSyncHarness({
+      ctx, ...source, servedMeta: validMeta, manifestRun, fetchPage,
+      onReplaceGraph: graph => { correctedGraphs.push(graph); },
+    });
+    expect(metadataFetches).toBe(2);
+    expect(corrected.summary.swmCoverage).toEqual(expectedValidCoverage);
+    expect(correctedGraphs.sort()).toEqual(shares.map(share => share.assertionGraph).sort());
+    expect(corrected.summary.failedPhases).toBe(0);
+    expect(corrected.summary.insertedDataTriples).toBe(
+      shares.reduce((count, share) => count + share.payload.length, 0),
+    );
   });
 
   it('withholds resolution and metadata for an ambiguous descriptor and materializes the rest', async () => {
