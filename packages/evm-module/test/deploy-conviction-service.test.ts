@@ -278,6 +278,29 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     }
   });
 
+  it('refuses a reused ParametersStorage of 10.1.0 or later the Hub does not name, as a run that deployed it and stopped before its Hub transaction leaves it, before reading any other build', async () => {
+    // The Hub still names the store it had, 10.0.4, or none: the readers the run registers would read that one.
+    const OLD_PARAMETERS = '0x1000000000000000000000000000000000000014';
+    for (const named of [OLD_PARAMETERS, undefined]) {
+      for (const version of ['10.1.0', '10.10.0']) {
+        const { hre, read } = buildsHre(
+          { ParametersStorage: version },
+          { network: 'base_mainnet', environment: 'mainnet', hubNames: { ParametersStorage: named }, live: { ParametersStorage: '10.0.4' } },
+        );
+        const error = await failureOf(() => checkBuilds(hre as never));
+        expect(error?.message, `${version} ${named}`).to.contain(
+          `deployments/base_mainnet_contracts.json records ParametersStorage as deployed at ${PARAMETERS}, but the Hub ${HUB} ` +
+            `${named ? `names ${named}` : 'names no ParametersStorage'}: it is recorded and not registered.`,
+        );
+        expect(error?.message).to.contain(
+          'Send the Hub transaction the run that deployed it printed, or set contracts.ParametersStorage.deployed to false, ' +
+            'so this run redeploys it, and run the deploy again.',
+        );
+        expect(read, `${version} ${named}`).to.deep.equal(['ParametersStorage']);
+      }
+    }
+  });
+
   /** This checkout's build info, with the `_VERSION` of `contract`'s source read as `version`. */
   const builtAs = (contract: string, version: string) => ({
     readArtifact: hardhat.artifacts.readArtifact.bind(hardhat.artifacts),

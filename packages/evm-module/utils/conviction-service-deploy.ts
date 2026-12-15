@@ -253,9 +253,9 @@ export async function publishingConvictionAfterRun(
  *     first one. A storage recorded as deployed with no address is refused:
  *     the run would deploy none and register none.
  *   - A reused `PublishingConviction`, `ServiceSubscriptions`, `StakingV10` or
- *     `StakingKPI` the Hub does not name at its recorded address is recorded
- *     and not registered, so neither its version nor the pair says what the
- *     Hub will name.
+ *     `StakingKPI`, or a reused `ParametersStorage` from 10.1.0 on, the Hub
+ *     does not name at its recorded address is recorded and not registered,
+ *     so neither its version nor the pair says what the Hub will name.
  * Set the entry's `deployed` to false, so the run redeploys it (a
  * `ServiceSpendingStorage` excepted: each refusal says what to do), and
  * run the deploy again. It reads nothing on a mainnet network that
@@ -355,10 +355,17 @@ export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironmen
  * the one the Hub will name once the run's contracts are registered: a reused
  * deployment's, or this checkout's build. A `ParametersStorage` from 10.1.0 on
  * keeps every getter of the versions before it, so older builds run beside it.
+ * A reused one must be the one the Hub names (`requireRegistered`): a run that
+ * deployed it and stopped before its Hub transaction leaves it recorded and not
+ * registered, and a later run judged by that record would leave the Hub naming
+ * the older one beside the readers it registers.
  */
 async function requireMarketplaceSettings(hre: HardhatRuntimeEnvironment): Promise<void> {
   const params = await versionAfterRun(hre, 'ParametersStorage');
-  if (versionAtLeast(params.version, [10, 1, 0])) return;
+  if (versionAtLeast(params.version, [10, 1, 0])) {
+    if (params.address !== undefined) await requireRegistered(hre, 'ParametersStorage', params.address);
+    return;
+  }
   const readers: string[] = [];
   for (const [name, from] of Object.entries(MARKETPLACE_SETTINGS_READERS)) {
     const after = await versionAfterRun(hre, name);
