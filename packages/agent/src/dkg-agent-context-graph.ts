@@ -1100,10 +1100,13 @@ export class ContextGraphMethods extends DKGAgentBase {
       fallbackAuthorAddress: async () => nodeHeldDefaultAuthor(this.config, this.chain, this.localAgents, this.defaultAgentAddress)
         ?? await this.publisher.publisherFallbackAuthorAddress(),
     }) : undefined;
+    // The wallet a PCA sponsors, which sends the registration and receives the NFT, and the curator check's result.
+    let sponsor: { signer: string; nodeHeldCurator: boolean; externalAuthorCurator: boolean } | undefined;
     if (publisherLists && publishAuthorityAccountId !== undefined) {
       const signer = await this.getRegistrationTxSignerAddress();
       await assertPcaSponsor(this.chain, id, publishAuthorityAccountId, signer);
-      await assertPcaRegistrationCurator({ config: this.config, chain: this.chain, localAgents: this.localAgents }, id, ownerAddress, ethers.getAddress(signer!));
+      const sender = ethers.getAddress(signer!);
+      sponsor = { signer: sender, ...await assertPcaRegistrationCurator({ config: this.config, chain: this.chain, localAgents: this.localAgents }, id, ownerAddress, sender) };
     }
 
     // LU-2: edge-owned CG pattern — no `participantIdentityIds`/
@@ -1123,7 +1126,11 @@ export class ContextGraphMethods extends DKGAgentBase {
       participantAgents: (contextGraphId) => this.getContextGraphParticipantAgentAddresses(contextGraphId),
     };
     let publishAuthority: string | undefined;
-    if (publishPolicy === EVM_PUBLISH_CURATED) {
+    if (publishPolicy === EVM_PUBLISH_CURATED && sponsor) {
+      // A sponsored graph's curator was checked above against the sending wallet, not a publish authority,
+      // so the checks below do not apply. A curator that signs no transaction joins the roster, as with a PCA-curated graph.
+      if (sponsor.externalAuthorCurator) participantAgents = await addExternalAuthorCuratorAsParticipant(roster, id, ownerAddress, sponsor.signer, (message) => this.log.info(ctx, message), sponsor.nodeHeldCurator);
+    } else if (publishPolicy === EVM_PUBLISH_CURATED) {
       if (isPcaCurated) {
         publishAuthority = await lookupPcaOwner(this.chain, publishAuthorityAccountId);
       } else {

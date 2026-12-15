@@ -2,15 +2,20 @@
 /**
  * OT-RFC-76 registration rules on ContextGraphs 10.1.0: the publisher list a
  * node registers a graph with, the PCA sponsor check, the PCA owner lookup and
- * curator check it shares with the PCA-curated path before 10.1.0, and the
- * capability probe.
+ * curator check it shares with the PCA-curated path before 10.1.0, the
+ * capability probe, and the wallet a sponsored curated graph's curator is
+ * checked against.
  */
 import { describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
 import {
   InvalidContextGraphPublishersError,
+  MockChainAdapter,
   RpcEndpointsExhaustedError,
   type ExternalAuthorSigners,
 } from '@origintrail-official/dkg-chain';
+import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { DKGAgent } from '../src/index.js';
 import { generateCustodialAgent } from '../src/agent-keystore.js';
 import { ContextGraphMethods } from '../src/dkg-agent-context-graph.js';
 import {
@@ -187,5 +192,49 @@ describe('creating an open-contribution graph that a PCA pays for', () => {
   it('refuses it before ContextGraphs 10.1.0, where a PCA is the publish authority of a curated graph', async () => {
     await expect(create({ supportsContextGraphPublisherList: async () => false }))
       .rejects.toThrow('`publishAuthorityAccountId` is only valid with curated publishPolicy (0).');
+  });
+});
+
+describe('registering a curated graph that a PCA sponsors', () => {
+  /** ContextGraphs 10.1.0 on the mock chain, recording what each registration sends. */
+  class SponsoringChain extends MockChainAdapter {
+    readonly registrations: Array<Parameters<MockChainAdapter['createOnChainContextGraph']>[0]> = [];
+    async supportsContextGraphPublisherList(): Promise<boolean> {
+      return true;
+    }
+    override async createOnChainContextGraph(params: Parameters<MockChainAdapter['createOnChainContextGraph']>[0]) {
+      this.registrations.push(params);
+      return super.createOnChainContextGraph(params);
+    }
+  }
+
+  it('checks the curator against the sending wallet, not a publisher address configured apart from it', async () => {
+    const sender = ethers.Wallet.createRandom().address;
+    const chain = new SponsoringChain('mock:31337', sender);
+    const { accountId } = await chain.createPublishingConvictionAccount(ethers.parseEther('1000'));
+    const agent = await DKGAgent.create({
+      name: 'SponsoredCurator',
+      store: new OxigraphStore(),
+      listenHost: '127.0.0.1',
+      listenPort: 0,
+      chainAdapter: chain,
+      nodeRole: 'edge',
+      publisherAddress: OWNER,
+    });
+    await agent.start();
+    try {
+      // The curator sends the registration and receives the NFT, so strict mode does not refuse it.
+      for (const strictEoaCuratorMatch of [true, false]) {
+        const id = `sponsored-${strictEoaCuratorMatch}`;
+        await agent.createContextGraph({ id, name: id, accessPolicy: 1, callerAgentAddress: sender });
+        await agent.registerContextGraph(id, { publishAuthorityAccountId: accountId, callerAgentAddress: sender, strictEoaCuratorMatch });
+      }
+      expect(chain.registrations).toMatchObject([
+        { publishPolicy: 0, publishAuthorityAccountId: accountId, publishers: [sender] },
+        { publishPolicy: 0, publishAuthorityAccountId: accountId },
+      ]);
+    } finally {
+      await agent.stop().catch(() => {});
+    }
   });
 });
