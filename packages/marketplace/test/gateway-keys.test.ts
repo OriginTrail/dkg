@@ -155,3 +155,18 @@ describe('access keys in memory', () => {
     expect((await keys.list()).map((k) => k.keyId)).toEqual([key.keyId]);
   });
 });
+
+describe('a key the node names by its id', () => {
+  it('meet the checks a presented secret meets: unknown, revoked, expired and over its rate', async () => {
+    const keys = new AccessKeys(dir);
+    const { secret, key } = await keys.make({ label: 'calls', budget: 10n, services: null, rps: 2, expiresAt: 100 }, 1);
+    expect(await keys.checkById('dkgmk_0000000000000000', 2)).toEqual({ ok: false, status: 401, code: 'unknown_key' });
+    expect(await keys.checkById(key.keyId, 2)).toMatchObject({ ok: true, key: { keyId: key.keyId, label: 'calls', reserved: '0' } });
+    // The rate is the key's, whichever way it is checked.
+    expect((await keys.check(secret, 2)).ok).toBe(true);
+    expect(await keys.checkById(key.keyId, 2)).toEqual({ ok: false, status: 429, code: 'key_rate' });
+    expect(await keys.checkById(key.keyId, 100)).toEqual({ ok: false, status: 401, code: 'expired_key' });
+    await keys.revoke(key.keyId, 3);
+    expect(await keys.checkById(key.keyId, 4)).toEqual({ ok: false, status: 401, code: 'revoked_key' });
+  });
+});

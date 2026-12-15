@@ -28,21 +28,21 @@
  * publisher queue is not touched, and no job of any other graph.
  *
  * The sweep must see the queue's own admission coordinator, and it never makes one: a coordinator created for a store object the queue was never built with is
- * empty, so no pending admission would ever protect a job and the loss would be silent. Build the sweep over the store object the queue was built with (the
- * coordinator is keyed on that object and the graph), after the queue, or pass the queue's coordinator as `admissions`. In a mode other than `off` a sweep
- * for which no coordinator exists refuses to be created (`ShareRetentionAdmissionUnavailableError`) and so deletes nothing.
+ * empty, so no pending admission would ever protect a job and the loss would be silent. Use `queue.createRetention(options)` to bind the store, graph and
+ * admission coordinator together. Low-level composition must pass `admissions` explicitly; active modes refuse missing ownership
+ * (`ShareRetentionAdmissionUnavailableError`). No registry lookup or construction-order convention supplies it.
  *
  * Exclusion between the verify and the delete is the in-process queue lock. A delete is a plain subject-scoped removal (a guarded bulk SPARQL update would be an
  * "everything" mutation to the observed store and would move the recipient key/route fence), so a second writer PROCESS that revives a job between the two is not
  * excluded: retention belongs in the daemon's admission instance only (P10b refuses to start it elsewhere).
  */
 import { controlStoreOptions, deleteByPatternWithoutCount, type TripleStore } from '@origintrail-official/dkg-storage';
-import { PromoteAdmissionCoordinator } from './promote-admission.js';
+import type { PromoteAdmissionCoordinator } from './promote-admission.js';
 import { withPromoteControlLock } from './promote-control-lock.js';
 import { isSafeJobId } from './job-id.js';
 import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, classifyJobPayload, expectBindings, jobSubject } from './async-promote-queue-utils.js';
 import {
-  SHARE_RETENTION_MODES, SHARE_RETENTION_WINDOW_MS, decidePromoteRetention, emptyClassCounts, emptyKeptCounts,
+  keepPromoteRetention, type KeptPromoteRetentionDecision, SHARE_RETENTION_MODES, SHARE_RETENTION_WINDOW_MS, decidePromoteRetention, emptyClassCounts, emptyKeptCounts,
   type PromoteRetentionJobClass, type PromoteRetentionKeepReason, type PromoteRetentionPolicy, type ShareRetentionMode,
 } from './async-promote-retention-policy.js';
 import {
@@ -66,14 +66,14 @@ export type ShareRetentionSkip = RetentionSkip;
 export type ShareRetentionLogger = RetentionLogger;
 
 /**
- * Thrown when a sweep in the mode `report` or `delete` is created for a store object and graph the queue was never built with (and no coordinator was passed):
+ * Thrown when a sweep in mode `report` or `delete` is created without an explicit admission coordinator:
  * the queue's admission coordinator is what protects a job whose admission outcome is uncertain, and one made on the spot would be empty. Nothing was deleted.
  */
 export class ShareRetentionAdmissionUnavailableError extends Error {
   readonly code = 'SHARE_RETENTION_ADMISSION_UNAVAILABLE';
   constructor(readonly graphUri: string) {
-    super(`share retention refuses to run: no admission coordinator exists for this store object and graph <${graphUri}>. Create the sweep over the store object `
-      + 'the queue was built with, after the queue, or pass the queue\'s coordinator as `admissions`');
+    super(`share retention refuses to run: no admission coordinator was supplied for graph <${graphUri}>. Use queue.createRetention(options) `
+      + 'or pass the queue\'s coordinator as `admissions`');
     this.name = 'ShareRetentionAdmissionUnavailableError';
   }
 }
@@ -97,8 +97,8 @@ export interface ShareRetentionConfig {
   readonly rescanIntervalMs?: number;
   readonly clockGuardFactor?: number;
   /**
-   * The queue's coordinator, when it is not the one of `store` and `graphUri`. Without it the sweep looks up the coordinator the queue of `store` and `graphUri`
-   * created, and refuses to be created when there is none. Not needed (and not looked up) in mode `off`.
+   * Explicit admission ownership for low-level composition. Queue callers use `queue.createRetention()`
+   * to bind this with the queue's store and graph. Required in active modes; never inferred from a registry.
    */
   readonly admissions?: PromoteAdmissionCoordinator;
   /** Wall clock (ms); defaults to `Date.now`. */
@@ -264,7 +264,7 @@ class ShareRetentionImpl implements ShareRetention {
     this.cfg = resolveConfig(config);
     this.mode = this.cfg.mode;
     this.ctx = { store: config.store, graphUri: this.cfg.graphUri };
-    this.admissions = this.mode === 'off' ? undefined : config.admissions ?? PromoteAdmissionCoordinator.existing(config.store, this.cfg.graphUri);
+    this.admissions = this.mode === 'off' ? undefined : config.admissions;
     if (this.mode !== 'off' && this.admissions === undefined) throw new ShareRetentionAdmissionUnavailableError(this.cfg.graphUri);
     this.active = this.cfg.policy.benignFailedMaxAgeMs === undefined ? ['succeeded'] : ['succeeded', 'failed'];
     this.scan = new RetentionScanState(this.active, this.cfg.rescanIntervalMs, this.mode === 'delete');
@@ -336,7 +336,7 @@ class ShareRetentionImpl implements ShareRetention {
     for (const c of candidates) {
       const jobId = c.iri.startsWith(JOB_SUBJECT_PREFIX) ? c.iri.slice(JOB_SUBJECT_PREFIX.length) : '';
       if (isSafeJobId(jobId) && jobSubject(jobId) === c.iri) pending.push({ ...c, jobId });
-      else this.keep(b, c, 'unreadable', now);                                    // never interpolate an id the job-id grammar does not allow
+      else this.keep(b, c, keepPromoteRetention('unreadable'));                                    // never interpolate an id the job-id grammar does not allow
     }
     while (pending.length > 0) {
       const slice = pending.slice(0, this.budget.sliceNow);
@@ -353,9 +353,9 @@ class ShareRetentionImpl implements ShareRetention {
     return this.end(b, now);
   }
 
-  private keep(b: BatchState, c: ScanCandidate, reason: PromoteRetentionKeepReason, now: number, readyAt?: number): void {
-    b.kept[reason] += 1;
-    this.scan.noteKept(c, reason, now, readyAt);
+  private keep(b: BatchState, c: ScanCandidate, decision: KeptPromoteRetentionDecision): void {
+    b.kept[decision.reason] += 1;
+    this.scan.noteKept(c, decision.retry);
   }
 
   /**
@@ -381,17 +381,16 @@ class ShareRetentionImpl implements ShareRetention {
         const doomed: Array<{ row: SliceRow; entry: ShareRetentionJob }> = [];
         for (const c of slice) {
           const payload = payloads.get(c.iri);
-          if (payload === undefined) { this.keep(b, c, 'vanished', now); continue; }
+          if (payload === undefined) { this.keep(b, c, keepPromoteRetention('vanished')); continue; }
           const parsed = payload.size === 1 ? classifyJobPayload([...payload][0]!) : undefined;
-          if (parsed?.kind !== 'job' || parsed.job.jobId !== c.jobId || !Number.isFinite(parsed.job.updatedAt)) { this.keep(b, c, 'unreadable', now); continue; }
+          if (parsed?.kind !== 'job' || parsed.job.jobId !== c.jobId || !Number.isFinite(parsed.job.updatedAt)) { this.keep(b, c, keepPromoteRetention('unreadable')); continue; }
           const stored = states.get(c.iri);
-          if (stored === undefined || stored.size !== 1 || termString([...stored][0]) !== parsed.job.state) { this.keep(b, c, 'index_mismatch', now); continue; }
+          if (stored === undefined || stored.size !== 1 || termString([...stored][0]) !== parsed.job.state) { this.keep(b, c, keepPromoteRetention('index_mismatch')); continue; }
           let decision;
           try { decision = decidePromoteRetention(parsed.job, now, this.cfg.policy, id => admissions.hasPendingJob(id)); }
-          catch { this.keep(b, c, 'unreadable', now); continue; }
+          catch { this.keep(b, c, keepPromoteRetention('unreadable')); continue; }
           if (!decision.delete) {
-            const ageable = decision.reason === 'too_recent' || decision.reason === 'future_dated';
-            this.keep(b, c, decision.reason, now, ageable ? parsed.job.updatedAt + (c.cls === 'succeeded' ? this.cfg.policy.succeededMaxAgeMs : this.cfg.policy.benignFailedMaxAgeMs!) : undefined);
+            this.keep(b, c, decision);
             continue;
           }
           doomed.push({ row: c, entry: { jobId: c.jobId, jobClass: decision.jobClass, state: parsed.job.state, updatedAt: parsed.job.updatedAt, ageMs: now - parsed.job.updatedAt } });
@@ -405,7 +404,7 @@ class ShareRetentionImpl implements ShareRetention {
           for (let i = 0; i < doomed.length; i++) {
             const d = doomed[i]!;
             if (i > 0 && this.budget.wouldExceed(this.mono() - startedAt, lastOpMs)) { deferred.push(...doomed.slice(i).map(x => x.row)); break; }
-            if (!(d.entry.updatedAt <= now)) { this.keep(b, d.row, 'future_dated', now); continue; }   // the invariant, once more at the last line: never a row dated after now
+            if (!(d.entry.updatedAt <= now)) { this.keep(b, d.row, keepPromoteRetention('future_dated', { kind: 'at', time: now + 5_000 })); continue; }   // the invariant, once more at the last line: never a row dated after now
             const opStartedAt = this.mono();
             admissions.invalidate(d.row.jobId);
             b.indeterminate = d.row.jobId;
@@ -497,4 +496,10 @@ class ShareRetentionImpl implements ShareRetention {
  */
 export function createShareRetention(config: ShareRetentionConfig): ShareRetention {
   return new ShareRetentionImpl(config);
+}
+
+/** Public configuration of a sweep whose store, graph and pending admissions belong to its queue. */
+export type ShareRetentionOptions = Omit<ShareRetentionConfig, 'store' | 'graphUri' | 'admissions'>;
+export interface PromoteRetentionOwner {
+  createRetention(options: ShareRetentionOptions): ShareRetention;
 }

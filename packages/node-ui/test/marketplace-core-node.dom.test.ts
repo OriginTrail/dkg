@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-// The Core node line: each requirement its own item with its check first, in sentence
+// The Core Node line: each requirement its own item with its check first, in sentence
 // case, amounts grouped, and no dots between items. A failed check draws a cross.
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -14,7 +14,7 @@ const gate = (over: Partial<{ profile: boolean; shardingTable: boolean; stake: s
   profile: true, shardingTable: true, stake: String(50_000n * TRAC), minimumStake: String(50_000n * TRAC), ...over,
 });
 
-describe('Core node line', () => {
+describe('Core Node line', () => {
   let root: Root;
   let container: HTMLDivElement;
   beforeEach(() => {
@@ -35,7 +35,7 @@ describe('Core node line', () => {
 
   it('shows every requirement met as its own checked item', () => {
     render(coreNodeBasics(gate()));
-    expect(container.querySelector('.mkt-corenode')?.firstElementChild?.textContent).toBe('Core node');
+    expect(container.querySelector('.mkt-corenode')?.firstElementChild?.textContent).toBe('Core Node');
     expect(items()).toEqual([
       { mark: 'yes', text: 'Profile' },
       { mark: 'yes', text: 'In the sharding table' },

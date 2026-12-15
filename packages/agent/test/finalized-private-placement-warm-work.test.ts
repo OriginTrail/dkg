@@ -35,7 +35,7 @@ it('does no per-marker encoding, decision or scope hashing on unchanged real-sto
       readFinalizedPlacementAuthority: (graph) => ({ status: 'active', lane: {
         kind: 'private', acceptsFinalizedVmRepair: true, scopeBase: scopeBaseV1(graph as core.ContextGraphIdV1),
       } }),
-      readRepairRevision: () => null,
+      readRepairObservation: () => ({ kind: 'inactive' }),
       listFinalizedPrivateRepairs: () => store.list(),
       listFinalizedPrivateRepairsAsync: (signal) => store.listAsync(signal),
       readPrivateFailure: (repair) => store.readFailure(repair),

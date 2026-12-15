@@ -1,7 +1,8 @@
 import type { LocalFirstWriteProvenance } from './context-graph-write-provenance.js';
 import type { CoreChainCacheNetwork } from './core-chain-cache-config.js';
 import type { PreparedContentCacheConfig } from './sync/responder/prepared-content-cache.js';
-import type { ContextGraphJoinPolicyReservationRelease } from './context-graph-join-policy-release.js';
+import type { ContextGraphJoinPolicyReservations } from './context-graph-join-policy-reservations.js';
+export type { ContextGraphJoinPolicyRateReservation } from './context-graph-join-policy-reservations.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Type and error-class surface for `DKGAgent` extracted from
@@ -944,12 +945,18 @@ export interface VmReconcileRotationRecord {
   curatorRosterConfirmed: boolean;
   /** Monotonic bound after which a partial clean-absence proof restarts. */
   collectionDeadlineAt: number;
-  /** Cursor only; every physical attempt advances it, regardless of outcome. */
+  /**
+   * Cursor only; every physical attempt advances it, regardless of outcome. A
+   * private graph's curator that keeps its turn clears it, so the rotation
+   * starts again at the curators.
+   */
   lastAttemptedPeerId?: string;
   /**
    * Peers whose last attempt for this target ended without a verdict on their
    * data and left the target its turn at them (a busy answer, a broken
-   * stream). Ordering only: never read as attempted, present or absent.
+   * stream, a private graph's curator interrupted mid-transfer). Never
+   * read as attempted, present or absent; it orders candidates and stops the
+   * curator from keeping its turn twice in a row.
    */
   streamSetbackPeerIds?: Set<string>;
   failures: number;
@@ -1154,76 +1161,19 @@ export interface ContextGraphJoinPolicyAuditEvent {
   details?: Record<string, unknown>;
 }
 
-export interface ContextGraphJoinPolicyRateReservation {
-  allowed: boolean;
-  contextGraphApprovalsLastHour: number;
-  nodeApprovalsLastHour: number;
-  reason?: 'context-graph-rate-limit' | 'node-rate-limit';
-}
 
 /**
  * Durable policy + audit adapter. Production backs this with node-ui.db.
  * The rate reservation must atomically count and, when allowed, append the
  * reservation row so concurrent admissions cannot overrun either ceiling.
  */
-export interface ContextGraphJoinPolicyStore extends ContextGraphJoinPolicyReservationRelease {
+export interface ContextGraphJoinPolicyStore extends ContextGraphJoinPolicyReservations {
   load(contextGraphId: string): Promise<ContextGraphJoinPolicyRecord | null>;
   save(record: ContextGraphJoinPolicyRecord): Promise<void>;
   appendAudit(event: ContextGraphJoinPolicyAuditEvent): Promise<void>;
   /** Atomically persist a policy transition and its security audit event. */
   saveWithAudit(record: ContextGraphJoinPolicyRecord, event: ContextGraphJoinPolicyAuditEvent): Promise<void>;
-  getAutomaticApprovalUsage(
-    contextGraphId: string,
-    timestamp: number,
-  ): Promise<{
-    contextGraphApprovalsLastHour: number;
-    nodeApprovalsLastHour: number;
-  }>;
-  reserveAutomaticApproval(input: {
-    contextGraphId: string;
-    timestamp: number;
-    contextGraphLimit: number;
-    nodeLimit: number;
-    actor: string;
-    agentAddress: string;
-    requestDigest: string;
-    policyVersion: number;
-    /** Monotonic generation of the exact policy that authorized this request. */
-    policyEpoch: number;
-  }): Promise<ContextGraphJoinPolicyRateReservation>;
-  /**
-   * Durably mark the exact reservation before crossing the membership
-   * mutation boundary. This distinguishes an admission repair from an unused
-   * or abandoned rate-limit reservation after a daemon restart.
-   */
-  markAutomaticApprovalRepairPending(input: {
-    contextGraphId: string;
-    requestDigest: string;
-    policyEpoch: number;
-  }): Promise<boolean>;
-  /** Load an unfinished post-mutation repair without relying on delegation validity. */
-  getAutomaticApprovalRepair(
-    contextGraphId: string,
-    requestDigest: string,
-  ): Promise<{
-    policyEpoch: number;
-    actor: string;
-    agentAddress: string;
-  } | null>;
-  /**
-   * Idempotently record the durable admission authorized by the exact policy
-   * snapshot that reserved it. Returns false when no matching reservation
-   * exists; callers must never infer recency from wall-clock timestamps.
-   */
-  commitAutomaticApproval(input: {
-    contextGraphId: string;
-    timestamp: number;
-    actor: string;
-    agentAddress: string;
-    requestDigest: string;
-    policyEpoch: number;
-    details?: Record<string, unknown>;
-  }): Promise<boolean>;
+
 }
 
 // ── Sync diagnostics ────────────────────────────────────────────────

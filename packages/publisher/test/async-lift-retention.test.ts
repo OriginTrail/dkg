@@ -97,8 +97,8 @@ describe('mode off and configuration', () => {
   it('has the vocabulary of the share sweep: the same result, counter, gauge and skip names, so one timer can run both', async () => {
     const { store, publisher } = await world([fin('f', 'k', 10)]);
     const publisherSweep = newRetention(publisher, { mode: 'report' });
-    PromoteAdmissionCoordinator.for(store, 'urn:test:share-control');
-    const shareSweep = createShareRetention({ store, mode: 'report', intervalMs: 1000, graphUri: 'urn:test:share-control', now: () => NOW, monotonicNow: () => 0, logger: captureLogger() });
+    const admissions = PromoteAdmissionCoordinator.for(store, 'urn:test:share-control');
+    const shareSweep = createShareRetention({ store, admissions, mode: 'report', intervalMs: 1000, graphUri: 'urn:test:share-control', now: () => NOW, monotonicNow: () => 0, logger: captureLogger() });
     const [mine] = await drain(publisherSweep);
     const theirs = await shareSweep.runBatch();                    // the share sweep has its own drain; one batch is a full pass over an empty share graph
     expect(Object.keys(mine!).sort()).toEqual(Object.keys(theirs!).sort());

@@ -443,7 +443,8 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
       const snapshot = await rfc64SwmInventoryShadowRuntimeV1(this).runScopeExclusive(
         inventoryScopeKey,
         () => Promise.resolve(
-          persistence.swmAuthorInventory.readSwmAuthorInventorySnapshotV1(
+          persistence.swmAuthorInventory.pagedInventory?.catalogEvidence(inventoryScopeDigest, params.authorAddress)
+          ?? persistence.swmAuthorInventory.readSwmAuthorInventorySnapshotV1(
             inventoryScopeDigest,
             params.authorAddress,
           ),
@@ -467,7 +468,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
           signal,
         }),
       }).catch(async (failure: unknown) => {
-        if (!await this.healRfc64SwmInventoryAfterProjectionFailureV1(lane, snapshot, failure, params)) throw failure;
+        if ('pages' in snapshot || !await this.healRfc64SwmInventoryAfterProjectionFailureV1(lane, snapshot, failure, params)) throw failure;
         return null;
       });
       if (prepared === null) continue;
@@ -494,7 +495,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
               inventoryScopeKey,
               () => {
                 const current = persistence.swmAuthorInventory
-                  .readSwmAuthorInventorySnapshotV1(
+                  .readSwmAuthorInventoryHeadDigestV1(
                     inventoryScopeDigest,
                     params.authorAddress,
                   );
@@ -504,7 +505,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
                   // from that durable head when its source snapshot is stale.
                   appliedHead: commit(),
                   sourceCurrent:
-                    current?.head.objectDigest === prepared.inventoryHeadObjectDigest,
+                    current === prepared.inventoryHeadObjectDigest,
                 }));
               },
               params.signal,

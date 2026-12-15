@@ -1,5 +1,5 @@
 /**
- * Shared display formats (see DESIGN.md · Data display). Dense rows use
+ * Shared display formats (see DESIGN.md, Data display). Dense rows use
  * `formatTime` in hooks.ts and tokens have their own files; everything else
  * reads from here, so a date, count or ID looks the same on every screen.
  */

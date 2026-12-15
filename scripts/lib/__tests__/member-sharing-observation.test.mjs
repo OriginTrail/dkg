@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createObservation } from '../member-sharing/observation.mjs';
+import { createObservation, shareAdmission } from '../member-sharing/observation.mjs';
 import { createReport } from '../member-sharing/report.mjs';
 
 const LABEL = 'urn:issue3251:label';
@@ -118,4 +118,121 @@ test('the observation layer keeps each member\'s history with the definition; a 
   for (const write of ['"member1 live sub-graph (2)"', '"member2 live root (3)"', '"member2 live sub-graph (4)"', '"member3 live root (5)"']) {
     assert.equal(verdict(write), 'FAIL', lines.join('\n'));
   }
+});
+
+/** The node's answers to a share it could not confirm in time (with the job it names) and to one it did not admit. */
+const unconfirmed = jobId => {
+  const json = {
+    code: 'PROMOTE_ADMISSION_UNAVAILABLE', error: 'Async share admission could not be confirmed', retryable: true,
+    admissionScope: 'async_promote_job', phase: 'persist', admissionOutcome: 'indeterminate', jobId,
+    statusPath: `/api/knowledge-assets/swm/share-jobs/${jobId}`, recovery: 'Poll this job ID; do not resend.',
+  };
+  return { status: 503, json, text: JSON.stringify(json), retryAfter: '1' };
+};
+const notAdmitted = (() => {
+  const json = {
+    code: 'PROMOTE_ADMISSION_UNAVAILABLE', error: 'Async share admission could not be confirmed', retryable: true,
+    admissionScope: 'async_promote_job', phase: 'lock', admissionOutcome: 'not_admitted',
+  };
+  return { status: 503, json, text: JSON.stringify(json), retryAfter: '0' };
+})();
+const reply = (status, json) => ({ status, json, text: JSON.stringify(json), retryAfter: null });
+
+/**
+ * A node API for one asset: it is created, each share is answered with the
+ * next of `shares`, and each read of a job with the next of `views` (the last
+ * one again once they run out). `sent` keeps every request, and `shareTimes`
+ * when each share was sent.
+ */
+function shareApi(shares, views) {
+  const sent = [];
+  const shareTimes = [];
+  let read = 0;
+  const api = async (node, method, path, body) => {
+    sent.push(`${method} ${path}`);
+    if (path === '/api/knowledge-assets') return reply(201, { created: body.name });
+    if (path.endsWith('/swm/share-async')) {
+      shareTimes.push(Date.now());
+      return shares.shift();
+    }
+    if (path.startsWith('/api/knowledge-assets/swm/share-jobs/')) return views[Math.min(read++, views.length - 1)];
+    if (path === '/api/context-graph/list') return reply(200, { contextGraphs: [] });
+    throw new Error(`unexpected ${method} ${path}`);
+  };
+  return { api, sent, shareTimes, shares: () => sent.filter(request => request.endsWith('/swm/share-async')), jobReads: () => sent.filter(request => request.includes('/share-jobs/')) };
+}
+const config = { boundMs: 60_000, definitionMs: 20, syncedMs: 20, stamp: 'S', predicate: LABEL };
+const owner = { number: 7, role: 'owner', label: 'node7 (owner)', member: false };
+const asset = { contextGraphId: 'g', name: 'i3251-s-20', subGraphName: 's', quads: [] };
+
+test('an answer to a share names an admitted job, one the node could not confirm, one it did not admit, or none', () => {
+  assert.equal(shareAdmission(reply(200, { jobId: 'job-1' })), 'admitted');
+  assert.equal(shareAdmission(reply(200, {})), null);
+  assert.equal(shareAdmission(unconfirmed('job-2')), 'indeterminate');
+  assert.equal(shareAdmission(notAdmitted), 'not_admitted');
+  // The same 503 without the job it says it could not confirm, or not marked retryable, or another 503: no job, no resend.
+  assert.equal(shareAdmission({ ...unconfirmed('job-3'), json: { ...unconfirmed('job-3').json, jobId: undefined } }), null);
+  assert.equal(shareAdmission({ ...notAdmitted, json: { ...notAdmitted.json, retryable: false } }), null);
+  assert.equal(shareAdmission(reply(503, { code: 'STORE_UNAVAILABLE', retryable: true })), null);
+  assert.equal(shareAdmission({ status: 0, json: null, text: 'fetch failed', retryAfter: null }), null);
+});
+
+test('a share the node could not confirm in time is followed through its job and never sent again', async () => {
+  // The job is not found at first (its record is still being written), then runs, then succeeds.
+  const node = shareApi([unconfirmed('job-20')], [reply(404, { error: 'Promote job not found: job-20' }), reply(200, { state: 'running' }), reply(200, { state: 'succeeded' })]);
+  const io = createObservation({ api: node.api }, config);
+  const outcome = await io.createAndShare(owner, asset, { createTimeoutMs: 1_000, jobTimeoutMs: 2_000, pollMs: 10 });
+  assert.equal(outcome.error, undefined, outcome.error);
+  assert.equal(typeof outcome.doneAt, 'number');
+  assert.deepEqual([outcome.admission, outcome.jobId], ['indeterminate', 'job-20']);
+  assert.equal(node.shares().length, 1, node.sent.join('\n'));
+  assert.deepEqual(node.jobReads(), Array(3).fill('GET /api/knowledge-assets/swm/share-jobs/job-20'));
+  // A write keeps it, and its pairs say so whatever they find.
+  const write = shareApi([unconfirmed('job-21')], [reply(200, { state: 'succeeded' })]);
+  const record = await createObservation({ api: write.api }, config).write(owner, { id: 'g', resolved: 'g' }, 's', 'owner while member2 is busy, sub-graph');
+  assert.deepEqual([record.error, record.admission, typeof record.doneAt], [null, 'indeterminate', 'number']);
+});
+
+test('a share whose unconfirmed job never ends fails the write, naming the job', async () => {
+  const node = shareApi([unconfirmed('job-30')], [reply(404, { error: 'Promote job not found: job-30' })]);
+  const outcome = await createObservation({ api: node.api }, config).createAndShare(owner, asset, { createTimeoutMs: 1_000, jobTimeoutMs: 50, pollMs: 10 });
+  assert.match(outcome.error, /^the node could not confirm the share in time \(job job-30\), and the share job ended unfinished: HTTP 404 /);
+  assert.deepEqual([outcome.admission, outcome.jobId, outcome.doneAt], ['indeterminate', 'job-30', undefined]);
+  assert.equal(node.shares().length, 1);
+  // A job that ran and failed reads as before, with the job named.
+  const failed = shareApi([unconfirmed('job-31')], [reply(200, { state: 'failed', lastError: { message: 'store closed' } })]);
+  const ended = await createObservation({ api: failed.api }, config).createAndShare(owner, asset, { createTimeoutMs: 1_000, jobTimeoutMs: 1_000, pollMs: 10 });
+  assert.equal(ended.error, 'the node could not confirm the share in time (job job-31), and the share job ended failed: {"message":"store closed"}');
+});
+
+test('a share the node did not admit is sent again after its Retry-After, while the job time lasts', async () => {
+  const node = shareApi([notAdmitted, reply(200, { jobId: 'job-40' })], [reply(200, { state: 'succeeded' })]);
+  const started = Date.now();
+  const outcome = await createObservation({ api: node.api }, config).createAndShare(owner, asset, { createTimeoutMs: 1_000, jobTimeoutMs: 5_000, pollMs: 10 });
+  assert.equal(outcome.error, undefined, outcome.error);
+  assert.equal(outcome.admission, undefined);
+  assert.equal(node.shares().length, 2);
+  // The first resend waits 1 s (the node asked for none longer).
+  assert.ok(Date.now() - started >= 950, `${Date.now() - started} ms`);
+  // A node that asks for longer than the 1 s back-off gets its wait: the share goes again only after 2 s.
+  const patient = shareApi([{ ...notAdmitted, retryAfter: '2' }, reply(200, { jobId: 'job-42' })], [reply(200, { state: 'succeeded' })]);
+  const waited = await createObservation({ api: patient.api }, config).createAndShare(owner, asset, { createTimeoutMs: 1_000, jobTimeoutMs: 5_000, pollMs: 10 });
+  assert.equal(waited.error, undefined, waited.error);
+  assert.equal(patient.shareTimes.length, 2);
+  assert.ok(patient.shareTimes[1] - patient.shareTimes[0] >= 1_950, `${patient.shareTimes[1] - patient.shareTimes[0]} ms between the shares`);
+  // A wait the node asks for that does not fit in the time left ends there, although the 1 s back-off would fit.
+  const tooLong = shareApi([{ ...notAdmitted, retryAfter: '3' }, reply(200, { jobId: 'job-43' })], [reply(200, { state: 'succeeded' })]);
+  const stands = await createObservation({ api: tooLong.api }, config).createAndShare(owner, asset, { createTimeoutMs: 1_000, jobTimeoutMs: 2_000, pollMs: 10 });
+  assert.match(stands.error, /^the share was not accepted: HTTP 503 \{"code":"PROMOTE_ADMISSION_UNAVAILABLE"/);
+  assert.equal(tooLong.shareTimes.length, 1);
+  // With no time left for the wait, the answer stands: nothing is sent again.
+  const short = shareApi([notAdmitted, reply(200, { jobId: 'job-41' })], [reply(200, { state: 'succeeded' })]);
+  const refused = await createObservation({ api: short.api }, config).createAndShare(owner, asset, { createTimeoutMs: 1_000, jobTimeoutMs: 500, pollMs: 10 });
+  assert.match(refused.error, /^the share was not accepted: HTTP 503 \{"code":"PROMOTE_ADMISSION_UNAVAILABLE"/);
+  assert.equal(short.shares().length, 1);
+  // Any other refusal stands at once.
+  const other = shareApi([reply(503, { code: 'STORE_UNAVAILABLE', retryable: true })], []);
+  const busy = await createObservation({ api: other.api }, config).createAndShare(owner, asset, { createTimeoutMs: 1_000, jobTimeoutMs: 5_000, pollMs: 10 });
+  assert.match(busy.error, /^the share was not accepted: HTTP 503 /);
+  assert.equal(other.shares().length, 1);
 });
