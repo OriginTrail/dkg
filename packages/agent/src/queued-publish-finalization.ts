@@ -10,6 +10,7 @@ import {
   type LiftJobTailStep, type LiftJobTailStepObserver, type PublishResult,
 } from '@origintrail-official/dkg-publisher';
 import type { SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
+import type { ConfirmedCatalogObligationInputV1 } from './confirmed-catalog-obligation-error.js';
 import type { DKGAgent } from './dkg-agent.js';
 import type {
   GraphScopedKnowledgeAssetVmPublishRequest, planKnowledgeAssetVmPublication,
@@ -74,7 +75,7 @@ interface QueuedPublishFinalizationServices {
   readonly publisher: Pick<DKGPublisher,
     'clearPublishedKnowledgeAssetSwm' | 'clearRemainingSharedMemory' | 'clearSwmShareComplete'>;
   readonly log: Pick<Logger, 'warn' | 'info'>;
-  readonly observeConfirmedCatalog: OmitThisParameter<DKGAgent['afterConfirmedGraphScopedVmPublishV1']>;
+  readonly observeConfirmedCatalog: (input: ConfirmedCatalogObligationInputV1) => Promise<void>;
   readonly onPostConfirmationStep?: LiftJobTailStepObserver;
 }
 

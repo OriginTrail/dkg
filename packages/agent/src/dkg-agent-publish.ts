@@ -8,7 +8,7 @@ import { readFinalizeLifecycle, readFinalizeKaNumber } from './assertion-finaliz
 import type { AssertionFinalizeResult, InternalFinalizeOptions, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { parseFinalizeGuard, readGuardedFinalizeLifecycle, requireFinalizeMatch } from './finalize-guard.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
-import { ConfirmedCatalogObligationErrorV1, type ConfirmedCatalogObligationInputV1 } from './confirmed-catalog-obligation-error.js';
+import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
 import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
 import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
@@ -4353,7 +4353,7 @@ export class PublishMethods extends DKGAgentBase {
 
     let operationSnapshot: Awaited<ReturnType<typeof resolveKnowledgeAssetOperationPublicQuads>> | undefined;
     let trustedPublisherPeerId = this.peerId;
-    const observeConfirmedPublication = () => this.afterConfirmedGraphScopedVmPublishV1({
+    const observeConfirmedPublication = () => afterConfirmedGraphScopedVmPublishV1(this, {
       status: 'confirmed',
       // Older confirmed root jobs lack selection evidence: retain rather than waive their obligation.
       catalogObligationRequired: request.catalogObligationRequired ?? !request.subGraphName,
@@ -4592,16 +4592,6 @@ export class PublishMethods extends DKGAgentBase {
       `Recovered confirmed named KA publish ${recovered.localUal} from ${job.status} job ${job.jobId}`,
     );
   }
-
-  async afterConfirmedGraphScopedVmPublishV1(
-    this: DKGAgent,
-    input: ConfirmedCatalogObligationInputV1,
-  ): Promise<void> {
-    if (input.status !== 'confirmed') return;
-    try { await this.observeRfc64ConfirmedVmV1(input); }
-    catch (cause) { throw new ConfirmedCatalogObligationErrorV1(input, input.confirmedTransaction, cause); }
-  }
-
 
   /**
    * OT-RFC-43 A2 — mint a `precomputedUpdateAttestation` over

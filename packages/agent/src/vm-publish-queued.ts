@@ -1,3 +1,4 @@
+import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { CG_NOT_REGISTERED_CODE } from '@origintrail-official/dkg-core';
 import type { QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -281,7 +282,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
       snapshotPrivateRoot, queuedOnChainContextGraphId, onChainCapable, ctx,
     }, {
       agent: this, publisher, log: this.log,
-      observeConfirmedCatalog: input => this.afterConfirmedGraphScopedVmPublishV1(input),
+      observeConfirmedCatalog: input => afterConfirmedGraphScopedVmPublishV1(this, input),
       onPostConfirmationStep: opts?.onPostConfirmationStep,
     });
 

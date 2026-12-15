@@ -1,3 +1,4 @@
+import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
 import type { DKGAgent } from './dkg-agent.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
@@ -344,7 +345,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       }
     }
 
-    await this.afterConfirmedGraphScopedVmPublishV1({
+    await afterConfirmedGraphScopedVmPublishV1(this, {
       status: result.status,
       confirmedTransaction: result.onChainResult,
       contextGraphId, catalogObligationRequired,

@@ -1,10 +1,12 @@
 import { VmPublishIntentMethods } from '../src/vm-publish-intent.js';
 import { FinalizedVmPublishMethods } from '../src/vm-publish-finalized.js';
+import { afterConfirmedGraphScopedVmPublishV1 } from '../src/internal/confirmed-publish-tail.js';
+import { ConfirmedCatalogObligationErrorV1 } from '../src/confirmed-catalog-obligation-error.js';
 import { validateVmPublishDeployment } from '../src/vm-publish-workflow.js';
 import { QueuedVmPublishMethods } from '../src/vm-publish-queued.js';
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertionLifecycleUri, buildAssertionSealQuads, createGraphKnowledgeAssetScope,
+import { createOperationContext, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertionLifecycleUri, buildAssertionSealQuads, createGraphKnowledgeAssetScope,
   contextGraphAssertionUri, contextGraphLayerUri, contextGraphMetaUri, type AssertionSeal } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { VM_CURRENT_ASSERTION_PRED, computeFlatKCRootV10, computePrivateRootV10, type KnowledgeAssetVmPublishRequest,
@@ -39,6 +41,26 @@ const queued: KnowledgeAssetVmPublishRequest = {
   sealChainId: '31337', sealKav10Address: author as `0x${string}`, sealFinalizedAtIso: seal.finalizedAtIso,
   sealMerkleRoot: ethers.hexlify(root) as `0x${string}`, intentKey: `sha256:${'ab'.repeat(32)}`,
 };
+
+describe('internal catalog confirmation', () => {
+  const input = {
+    contextGraphId, assertionCoordinate: name, seal, assertionUri: contextGraphAssertionUri(contextGraphId, author, name),
+    ctx: createOperationContext('publishFromSWM'), publicationLabel: 'publish' as const,
+  };
+  it.each(['tentative', 'failed'] as const)('ignores %s publications', async status => {
+    const observer = { observeRfc64ConfirmedVmV1: vi.fn() };
+    await afterConfirmedGraphScopedVmPublishV1(observer, { ...input, status });
+    expect(observer.observeRfc64ConfirmedVmV1).not.toHaveBeenCalled();
+  });
+  it('retains the observer failure as the cause of a confirmed catalog obligation', async () => {
+    const cause = new Error('catalog unavailable');
+    const observer = { observeRfc64ConfirmedVmV1: vi.fn().mockRejectedValue(cause) };
+    const result = afterConfirmedGraphScopedVmPublishV1(observer, { ...input, status: 'confirmed' });
+    await expect(result).rejects.toBeInstanceOf(ConfirmedCatalogObligationErrorV1);
+    await expect(result).rejects.toMatchObject({ cause, code: 'CONFIRMED_CATALOG_OBLIGATION_PENDING' });
+    expect(observer.observeRfc64ConfirmedVmV1).toHaveBeenCalledOnce();
+  });
+});
 
 describe('shared named KA VM publication', () => {
   it('preserves the historical catalog capability export', async () => {
