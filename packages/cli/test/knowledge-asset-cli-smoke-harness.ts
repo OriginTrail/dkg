@@ -1,19 +1,20 @@
 /**
  * Shared stub daemon, fixtures and CLI runner for the knowledge-asset CLI
- * smoke suites (knowledge-asset-cli-smoke-*.test.ts). Each suite spawns the
- * CLI source through tsx dozens of times, which made the original single file
- * the slowest in the CLI lane (about 150 s in CI); it is split by theme so the
- * weighted CLI shards can balance it. Every suite opens its own DKG_HOME and
- * stub daemon, and every test resets the request log it asserts on.
+ * smoke suites (knowledge-asset-cli-smoke-*.test.ts). The packaged smoke
+ * invokes the built CLI, and the focused suites parse the same commands in
+ * process for coverage of their full HTTP and output paths. Each suite owns
+ * its DKG_HOME, stub daemon and request log.
  */
-import { onTestFinished } from 'vitest';
+import { onTestFinished, vi } from 'vitest';
+import { Command, CommanderError } from 'commander';
 import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { format, promisify } from 'node:util';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { registerKnowledgeAssetCommand } from '../src/commands/knowledge-asset.js';
 
 const execFileAsync = promisify(execFile);
 export interface CliInvocation { readonly env: NodeJS.ProcessEnv; readonly signal: AbortSignal; }
@@ -341,6 +342,36 @@ export function testInvocation(dkgHome: string, apiPort: string, onFinished: (cl
 export async function runCli(args: string[], { env, signal }: CliInvocation): Promise<{ stdout: string; stderr: string }> {
   signal.throwIfAborted();
   return execFileAsync(process.execPath, [CLI_ENTRY, ...args], { env, signal });
+}
+
+export async function runCliInProcess(args: string[], { env, signal }: CliInvocation): Promise<{ stdout: string; stderr: string }> {
+  signal.throwIfAborted();
+  let stdout = '';
+  let stderr = '';
+  const program = new Command('dkg').exitOverride().configureOutput({
+    writeOut: text => { stdout += text; },
+    writeErr: text => { stderr += text; },
+  });
+  registerKnowledgeAssetCommand(program);
+  vi.stubEnv('DKG_HOME', env.DKG_HOME);
+  vi.stubEnv('DKG_API_PORT', env.DKG_API_PORT);
+  const log = vi.spyOn(console, 'log').mockImplementation((...values) => { stdout += `${format(...values)}\n`; });
+  const error = vi.spyOn(console, 'error').mockImplementation((...values) => { stderr += `${format(...values)}\n`; });
+  const exit = vi.spyOn(process, 'exit').mockImplementation(code => {
+    throw new CommanderError(Number(code ?? 0), 'process.exit', stderr.trim());
+  });
+  try {
+    await program.parseAsync(args, { from: 'user' });
+    return { stdout, stderr };
+  } catch (failure) {
+    if (!(failure instanceof CommanderError)) throw failure;
+    throw Object.assign(failure, { code: failure.exitCode, stdout, stderr });
+  } finally {
+    exit.mockRestore();
+    error.mockRestore();
+    log.mockRestore();
+    vi.unstubAllEnvs();
+  }
 }
 
 async function readJsonBody(req: Parameters<Parameters<typeof createServer>[0]>[0]): Promise<any> {

@@ -1,3 +1,4 @@
+import { hasImmutablePromoteRecoveryFormat } from './async-promote-format.js';
 import { controlStoreOptions, tryReplaceSubjectAtomically, type TripleStore } from '@origintrail-official/dkg-storage';
 import { validatePromoteRecoveryBinding } from './promote-recovery-binding.js';
 import { isBoundPromoteRequest } from './bound-promote-request.js';
@@ -6,7 +7,7 @@ import { serializeJobRecord } from './async-promote-queue-utils.js';
 import { replaceSubjectAtomicallyOrFallback } from './subject-atomic-write.js';
 
 export function isBoundPromoteJob(job: PromoteJob): job is BoundPromoteJob {
-  return job.formatVersion === 4 && isBoundPromoteRequest(job.request);
+  return hasImmutablePromoteRecoveryFormat(job.formatVersion) && isBoundPromoteRequest(job.request);
 }
 
 export function snapshotPromoteRequest(request: PromoteRequest): PromoteRequest {

@@ -18,4 +18,3 @@ export function curatorMetaRefreshCoolingDown(
   const lastRefresh = timestamps.get(contextGraphId) ?? 0;
   return !force && Date.now() - lastRefresh < META_REFRESH_COOLDOWN_MS;
 }
-

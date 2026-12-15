@@ -19,6 +19,7 @@
     "core-peers-features",
     "edge-update-flow",
     "greenfield-10min",
+    "marketplace-flows",
     "mixed-version",
     "node-store-persistence",
     "openclaw-persist-turn",

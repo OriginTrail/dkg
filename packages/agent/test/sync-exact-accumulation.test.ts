@@ -190,6 +190,8 @@ describe('exact sync accumulation limits', () => {
       nextOffset: 1,
       completed: false,
       timedOut: true,
+      // The owner can tell this prefix from one a quiet round deadline left.
+      transportInterruptions: 1,
     });
     expect(checkpointStore.get(result.checkpointKey)?.responderSessionId).toBeTruthy();
   });

@@ -1137,12 +1137,17 @@ describe('RFC-64 catalog authority refresh loop', () => {
   it('retries a failed graph from its own timer and asks for that graph only', async () => {
     const { timeouts, scheduler } = createSchedulerHarness();
     const requestBatches: string[][] = [];
+    const revisionReads: string[][] = [];
     const attempts: string[] = [];
     const failures: string[] = [];
     let failReplica = true;
     const loop = new Rfc64CatalogAuthorityRefreshLoopV1({
       readActiveContextGraphIds: () => ['public-replica', 'healthy'],
       onActiveContextGraphIdsReadFailure: () => undefined,
+      authorityRevisionSource: revisionSource(async contextGraphIds => {
+        revisionReads.push([...contextGraphIds]);
+        return new Map(contextGraphIds.map(id => [id, `${id}-revision-1`]));
+      }),
       createRefreshRequests: async (contextGraphIds) => {
         requestBatches.push([...contextGraphIds]);
         return finalizedAbsenceFor(contextGraphIds);
@@ -1168,6 +1173,7 @@ describe('RFC-64 catalog authority refresh loop', () => {
     timeouts[0]!.callback();
     await loop.whenIdle();
 
+    expect(revisionReads).toEqual([['public-replica', 'healthy'], ['public-replica']]);
     expect(requestBatches).toEqual([['public-replica', 'healthy'], ['public-replica']]);
     expect(attempts).toEqual(['public-replica', 'healthy', 'public-replica']);
     expect(failures).toEqual(['public-replica']);
@@ -1264,6 +1270,48 @@ describe('RFC-64 catalog authority refresh loop', () => {
     timeouts[2]!.callback();
     await loop.whenIdle();
     expect(timeouts).toHaveLength(3);
+    await loop.close();
+  });
+
+  it('cancels a lane retry before a stalled selector drains and ignores its callback after restart', async () => {
+    const { timeouts, clearedTimeouts, scheduler } = createSchedulerHarness();
+    let releaseRead!: () => void;
+    let signalReadStarted!: () => void;
+    const heldRead = new Promise<void>(resolve => { releaseRead = resolve; });
+    const readStarted = new Promise<void>(resolve => { signalReadStarted = resolve; });
+    let reads = 0;
+    let refreshes = 0;
+    const loop = new Rfc64CatalogAuthorityRefreshLoopV1({
+      readActiveContextGraphIds: () => ['public-replica'],
+      onActiveContextGraphIdsReadFailure: () => undefined,
+      authorityRevisionSource: revisionSource(async ids => {
+        reads += 1;
+        if (reads === 2) { signalReadStarted(); await heldRead; }
+        return new Map(ids.map(id => [id, 'revision-1']));
+      }),
+      refreshContextGraph: async () => { refreshes += 1; throw new Error('authority unavailable'); },
+      onRefreshFailure: () => undefined,
+      scheduler,
+    });
+    loop.start();
+    await loop.whenIdle();
+    loop.trigger();
+    await readStarted;
+    const closed = loop.close();
+    expect(clearedTimeouts).toEqual([timeouts[0]!.handle]);
+    timeouts[0]!.callback();
+    releaseRead();
+    await closed;
+    expect(refreshes).toBe(1);
+
+    loop.start();
+    await loop.whenIdle();
+    expect(refreshes).toBe(2);
+    expect(timeouts.map(({ delayMs }) => delayMs)).toEqual([1_000, 1_000]);
+    timeouts[0]!.callback();
+    await loop.whenIdle();
+    expect(reads).toBe(3);
+    expect(refreshes).toBe(2);
     await loop.close();
   });
 

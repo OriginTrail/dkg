@@ -4242,8 +4242,8 @@ describe('RFC-64 rollout authority integration', () => {
     ));
     const legacyPolicy = vi.spyOn(edge, 'getContextGraphOnChainPolicy')
       .mockRejectedValue(new Error('finalized responsibility must not use current policy'));
-    const privateMembership = vi.spyOn(edge, 'hasRfc64VerifiedPrivateMembershipV1')
-      .mockResolvedValue(false);
+    const privateMembership = vi.spyOn(edge, 'readRfc64VerifiedPrivateMembershipV1')
+      .mockResolvedValue({ kind: 'answered', value: false });
 
     for (const target of targets) edge.subscribeToContextGraph(target.contextGraphId);
     const conflictingSubscription = edge.getSubscribedContextGraphs()
@@ -5933,8 +5933,8 @@ describe('RFC-64 rollout authority integration', () => {
     vi.spyOn(edge, 'getExplicitAccessPolicy').mockResolvedValue(null);
     const legacyPolicy = vi.spyOn(edge, 'getContextGraphOnChainPolicy')
       .mockRejectedValue(new Error('indexed private policy must not use current RPC state'));
-    const hasMembership = vi.spyOn(edge, 'hasRfc64VerifiedPrivateMembershipV1')
-      .mockResolvedValue(false);
+    const hasMembership = vi.spyOn(edge, 'readRfc64VerifiedPrivateMembershipV1')
+      .mockResolvedValue({ kind: 'answered', value: false });
     vi.spyOn(edge, 'resolveRfc64VerifiedPrivateRosterV1')
       .mockResolvedValue([AUTHOR, MEMBER]);
     vi.spyOn(edge, 'readRfc64PrivateRosterVersionV1').mockResolvedValue('1');
@@ -5963,7 +5963,7 @@ describe('RFC-64 rollout authority integration', () => {
     expect(edge.resolveRfc64CatalogServingAuthorityV1(contextGraphId))
       .toMatchObject({ active: false, track2Enabled: false });
 
-    hasMembership.mockResolvedValue(true);
+    hasMembership.mockResolvedValue({ kind: 'answered', value: true });
     await expect(edge.reconcileRfc64CatalogResponsibilityV1(contextGraphId))
       .resolves.toMatchObject({
         active: true,
@@ -6043,7 +6043,7 @@ describe('RFC-64 rollout authority integration', () => {
     const wireId = ethers.keccak256(ethers.toUtf8Bytes(contextGraphId)).toLowerCase();
     const edge = await startAgent({ name: 'private-wire-promotion' });
     vi.spyOn(edge, 'getExplicitAccessPolicy').mockResolvedValue('private');
-    vi.spyOn(edge, 'hasRfc64VerifiedPrivateMembershipV1').mockResolvedValue(true);
+    vi.spyOn(edge, 'readRfc64VerifiedPrivateMembershipV1').mockResolvedValue({ kind: 'answered', value: true });
     const internals = edge as any;
 
     // Mirror the private ContextGraphCreated path: before admission the Edge
@@ -6098,15 +6098,15 @@ describe('RFC-64 rollout authority integration', () => {
     const privateContextGraphId = `${AUTHOR}/private-responsibility`;
     const edge = await startAgent({ name: 'private-responsibility' });
     vi.spyOn(edge, 'getExplicitAccessPolicy').mockResolvedValue('private');
-    const hasMembership = vi.spyOn(edge, 'hasRfc64VerifiedPrivateMembershipV1')
-      .mockResolvedValue(false);
+    const hasMembership = vi.spyOn(edge, 'readRfc64VerifiedPrivateMembershipV1')
+      .mockResolvedValue({ kind: 'answered', value: false });
 
     edge.subscribeToContextGraph(privateContextGraphId);
     await edge.whenRfc64CatalogResponsibilitiesIdleV1();
     expect(edge.readRfc64CatalogResponsibilitiesV1()).toEqual([]);
     expect(hasMembership).toHaveBeenCalledWith(privateContextGraphId);
 
-    hasMembership.mockResolvedValue(true);
+    hasMembership.mockResolvedValue({ kind: 'answered', value: true });
     await edge.reconcileRfc64CatalogResponsibilityV1(privateContextGraphId);
     expect(edge.readRfc64CatalogResponsibilitiesV1()).toEqual([
       expect.objectContaining({
@@ -6164,8 +6164,8 @@ describe('RFC-64 rollout authority integration', () => {
     })).resolves.toBe(false);
     vi.spyOn(edge, 'getExplicitAccessPolicy').mockResolvedValue('private');
     const confirmedMeta = vi.spyOn(edge, 'hasConfirmedMetaState').mockResolvedValue(false);
-    const recoveryGate = vi.spyOn(edge, 'getMemberRecoveryRosterSource')
-      .mockResolvedValue([AUTHOR, MEMBER]);
+    const recoveryGate = vi.spyOn(edge, 'readMemberRecoveryRoster')
+      .mockResolvedValue({ kind: 'answered', value: [AUTHOR, MEMBER] });
     await expect(edge.resolveRfc64VerifiedPrivateRosterV1(contextGraphId))
       .resolves.toBeNull();
     expect(recoveryGate).not.toHaveBeenCalled();
@@ -6174,10 +6174,10 @@ describe('RFC-64 rollout authority integration', () => {
     recoveryGate.mockRejectedValueOnce(new Error('member recovery gate unavailable'));
     await expect(edge.resolveRfc64VerifiedPrivateRosterV1(contextGraphId))
       .resolves.toBeNull();
-    recoveryGate.mockResolvedValue([AUTHOR]);
+    recoveryGate.mockResolvedValue({ kind: 'answered', value: [AUTHOR] });
     await expect(edge.hasRfc64VerifiedPrivateMembershipV1(contextGraphId))
       .resolves.toBe(false);
-    recoveryGate.mockResolvedValue([AUTHOR, MEMBER]);
+    recoveryGate.mockResolvedValue({ kind: 'answered', value: [AUTHOR, MEMBER] });
     await expect(edge.hasRfc64VerifiedPrivateMembershipV1(contextGraphId))
       .resolves.toBe(true);
     recoveryGate.mockClear();
@@ -6273,8 +6273,8 @@ describe('RFC-64 rollout authority integration', () => {
       { agentAddress: MEMBER, mode: 'custodial' },
     ] as ReturnType<DKGAgent['listLocalAgents']>);
     vi.spyOn(edge, 'hasConfirmedMetaState').mockResolvedValue(true);
-    const recoveryGate = vi.spyOn(edge, 'getMemberRecoveryRosterSource')
-      .mockResolvedValue([MEMBER]);
+    const recoveryGate = vi.spyOn(edge, 'readMemberRecoveryRoster')
+      .mockResolvedValue({ kind: 'answered', value: [MEMBER] });
     vi.spyOn(edge, 'getExplicitAccessPolicy').mockResolvedValue('private');
 
     await expect(edge.resolveRfc64CatalogLocalAgentAddressV1(contextGraphId))
@@ -6289,7 +6289,7 @@ describe('RFC-64 rollout authority integration', () => {
       }),
     );
 
-    recoveryGate.mockResolvedValue([AUTHOR, MEMBER]);
+    recoveryGate.mockResolvedValue({ kind: 'answered', value: [AUTHOR, MEMBER] });
     await expect(edge.resolveRfc64CatalogLocalAgentAddressV1(contextGraphId))
       .resolves.toBeNull();
     await edge.reconcileRfc64CatalogResponsibilityV1(contextGraphId);
@@ -6443,7 +6443,7 @@ describe('RFC-64 rollout authority integration', () => {
     (edge as any).defaultAgentAddress = MEMBER;
     vi.spyOn(edge, 'getContextGraphOnChainId').mockResolvedValue('9');
     vi.spyOn(edge, 'hasConfirmedMetaState').mockResolvedValue(true);
-    vi.spyOn(edge, 'getMemberRecoveryRosterSource').mockResolvedValue([AUTHOR, MEMBER]);
+    vi.spyOn(edge, 'readMemberRecoveryRoster').mockResolvedValue({ kind: 'answered', value: [AUTHOR, MEMBER] });
     vi.spyOn(edge, 'readRfc64PrivateRosterVersionV1').mockResolvedValue('1788482000000');
     vi.spyOn(edge, 'requestRfc64CatalogHeadReplaysFromConnectedPeersV1')
       .mockResolvedValue(Object.freeze({ requested: 0, failed: 0 }));
@@ -6563,7 +6563,7 @@ describe('RFC-64 rollout authority integration', () => {
     });
     vi.spyOn(edge, 'getContextGraphOnChainId').mockResolvedValue('9');
     vi.spyOn(edge, 'hasConfirmedMetaState').mockResolvedValue(true);
-    vi.spyOn(edge, 'getMemberRecoveryRosterSource').mockResolvedValue([localMember]);
+    vi.spyOn(edge, 'readMemberRecoveryRoster').mockResolvedValue({ kind: 'answered', value: [localMember] });
     vi.spyOn(edge, 'readRfc64PrivateRosterVersionV1').mockResolvedValue('1');
 
     await expect(edge.reconcileRfc64CatalogAccessAuthorityV1(contextGraphId))
@@ -6589,7 +6589,7 @@ describe('RFC-64 rollout authority integration', () => {
     });
     vi.spyOn(edge, 'getContextGraphOnChainId').mockResolvedValue('9');
     vi.spyOn(edge, 'hasConfirmedMetaState').mockResolvedValue(true);
-    vi.spyOn(edge, 'getMemberRecoveryRosterSource').mockResolvedValue([AUTHOR]);
+    vi.spyOn(edge, 'readMemberRecoveryRoster').mockResolvedValue({ kind: 'answered', value: [AUTHOR] });
     vi.spyOn(edge, 'getCgMeta').mockResolvedValue({
       ...(await edge.getCgMeta(contextGraphId)),
       revokedAgents: [MEMBER],
@@ -6659,7 +6659,7 @@ describe('RFC-64 rollout authority integration', () => {
     expect(await curator.hasConfirmedMetaState(contextGraphId)).toBe(true);
     expect(await curator.isLocalFirstUnregisteredContextGraph(contextGraphId)).toBe(true);
 
-    const generalRecovery = vi.spyOn(curator, 'getMemberRecoveryRosterSource')
+    const generalRecovery = vi.spyOn(curator, 'readMemberRecoveryRoster')
       .mockRejectedValue(new Error('catalog policy is rotating'));
     vi.spyOn(curator, 'getLocalMetadataMemberRecoveryGate')
       .mockResolvedValue([AUTHOR, member, NONMEMBER]);
@@ -7044,8 +7044,8 @@ describe('RFC-64 rollout authority integration', () => {
     const contextGraphId = `${AUTHOR}/private-acl-refresh`;
     const edge = await startAgent({ name: 'private-acl-refresh' });
     vi.spyOn(edge, 'getExplicitAccessPolicy').mockResolvedValue('private');
-    const hasMembership = vi.spyOn(edge, 'hasRfc64VerifiedPrivateMembershipV1')
-      .mockResolvedValue(false);
+    const hasMembership = vi.spyOn(edge, 'readRfc64VerifiedPrivateMembershipV1')
+      .mockResolvedValue({ kind: 'answered', value: false });
     vi.spyOn(edge, 'hasConfirmedMetaState').mockResolvedValue(true);
     vi.spyOn(edge.store, 'query').mockResolvedValue({
       type: 'bindings',
@@ -7064,7 +7064,7 @@ describe('RFC-64 rollout authority integration', () => {
     // The curator projection now admits this local agent, but every canonical
     // subscription field is unchanged. Metadata completion itself must own the
     // responsibility refresh.
-    hasMembership.mockResolvedValue(true);
+    hasMembership.mockResolvedValue({ kind: 'answered', value: true });
     await (edge as any).refreshMetaSyncedFlags([contextGraphId]);
 
     expect(edge.readRfc64CatalogResponsibilitiesV1()).toEqual([
@@ -7496,8 +7496,8 @@ describe('RFC-64 rollout authority integration', () => {
     // authorized member transport. queueSharedMemoryGossipSubscription remains
     // fire-and-forget, so capture the concrete reconciliation promise.
     vi.spyOn(catalog, 'hasConfirmedMetaState').mockResolvedValue(true);
-    const memberAuthority = vi.spyOn(catalog, 'canUseSharedMemoryForContextGraph')
-      .mockResolvedValue(true);
+    const memberAuthority = vi.spyOn(catalog, 'resolveSharedMemoryReadAdmission')
+      .mockResolvedValue({ outcome: 'allowed' });
     const reconciliations: Promise<void>[] = [];
     const reconcile = catalog.reconcileSharedMemoryGossipSubscription.bind(catalog);
     vi.spyOn(catalog, 'reconcileSharedMemoryGossipSubscription').mockImplementation((cg) => {

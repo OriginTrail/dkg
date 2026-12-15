@@ -1,7 +1,8 @@
+import { SharedMemoryGossipAuthorityRead } from '../src/internal/swm-gossip-authority-read.js';
 import { DKGAgent } from '../src/dkg-agent.js';
 import { resolveContextGraphMetadataConfirmationV1 } from '../src/context-graph-meta-confirmation.js';
 import { describe, expect, it } from 'vitest';
-import { resolvePrivateRootLegacyLaneAdmission, resolveSharedMemoryAdmission } from '../src/swm-read-admission.js';
+import { resolvePrivateRootLegacyLaneAdmission, resolveSharedMemoryAdmission, sharedMemoryAdmissionAllowed, type SwmReadAdmission } from '../src/swm-read-admission.js';
 
 describe('shared memory admission dependency outcomes', () => {
   it('identifies each unavailable dependency without turning it into a denial', async () => {
@@ -65,4 +66,27 @@ it.each([false, true])('keeps cancellation authoritative around synchronous acce
   if (preAborted) controller.abort(reason);
   await expect(agent.resolveSharedMemoryReadAdmission('fixture', { signal: controller.signal })).rejects.toBe(reason);
   expect(calls).toBe(preAborted ? 0 : 1);
+});
+
+const admissionVariants: SwmReadAdmission[] = [
+  { outcome: 'allowed' }, { outcome: 'denied' }, { outcome: 'pending', source: 'catalog-authority' },
+  { outcome: 'unavailable', source: 'legacy-membership', error: new Error('legacy outage') },
+  { outcome: 'unavailable', source: 'confirmed-metadata', confirmation: { outcome: 'unavailable', source: 'chain-proof', proof: { state: 'unknown', reason: 'rpc-failure' } } },
+  { outcome: 'unavailable', source: 'read-authority', decision: { outcome: 'unavailable', source: 'registered-chain', reason: 'fixture', dependency: 'chain', metadataBootstrap: 'eligible' } },
+];
+it.each(admissionVariants)('gossip and lifecycle share the boolean policy for %j', async admission => {
+  const agent = Object.create(DKGAgent.prototype) as DKGAgent;
+  Object.defineProperty(agent, 'resolveSharedMemoryReadAdmission', { value: async () => admission });
+  const expected = admission.outcome === 'allowed';
+  expect(new SharedMemoryGossipAuthorityRead('fixture', () => true).result(admission)).toBe(expected);
+  expect(sharedMemoryAdmissionAllowed('fixture', admission)).toBe(expected);
+  await expect(agent.canUseSharedMemoryForContextGraph('fixture')).resolves.toBe(expected);
+});
+it('keeps caller-supplied unavailable authority strict', async () => {
+  const admission = admissionVariants.at(-1)!;
+  const agent = Object.create(DKGAgent.prototype) as DKGAgent;
+  Object.defineProperty(agent, 'resolveSharedMemoryReadAdmission', { value: async () => admission });
+  if (admission.outcome !== 'unavailable' || admission.source !== 'read-authority') throw new Error('fixture');
+  expect(() => sharedMemoryAdmissionAllowed('fixture', admission, { callerSuppliedReadAuthority: true })).toThrow();
+  await expect(agent.canUseSharedMemoryForContextGraph('fixture', { readAuthority: admission.decision })).rejects.toThrow();
 });
