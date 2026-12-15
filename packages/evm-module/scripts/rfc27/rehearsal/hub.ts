@@ -94,6 +94,15 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
     string[],
     HubLib.ForwardCallInputArgsStructOutput[],
   ];
+  // A start-over keeps the contracts the network already runs at the version
+  // this release needs: the Hub transaction registers no new address for them.
+  const kept = new Set(
+    ['PublishingConviction', 'StakingV10', 'StakingKPI'].filter((n) => {
+      const r = newContracts.find((x) => x.name === n);
+      return !r || r.addr.toLowerCase() === LIVE[n].evmAddress.toLowerCase();
+    }),
+  );
+  if (kept.size) report.say(`kept as they are: ${[...kept].map((n) => `${n} ${replaced[n]}`).join(', ')}`);
   report.say(
     `Hub.setAndReinitializeContracts: ${newContracts.length} registrations, ${newAssetStorages.length} asset storages, ` +
       `${reinit.length} initialize() calls, ${forwards.reduce((s, f) => s + f.encodedData.length, 0)} forwarded calls`,
@@ -134,10 +143,22 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
     await ctx.fork.send('Hub.setContractAddress(ServiceSubscriptionsStorage)', owner, HUB, register('ServiceSubscriptionsStorage', cssvcNew));
     await ctx.fork.send('Hub.setContractAddress(QueryInferenceSettlement)', owner, HUB, register('QueryInferenceSettlement', qsNew));
     await ctx.fork.send('Hub.forwardCall(QueryInferenceSettlement, initialize)', owner, HUB, forward(qsNew, qsIface.encodeFunctionData('initialize')));
-    guards.stakingV10Old = await expectRevert(ctx, `setActivationEpoch with the settlement registered and StakingV10 ${replaced.StakingV10}`, ownerAddr, HUB, activateData(E0 + 1n));
+    guards.stakingV10Old = kept.has('StakingV10')
+      ? await ctx.tx.refusal(ownerAddr, HUB, activateData(E0 + 1n))
+      : await expectRevert(ctx, `setActivationEpoch with the settlement registered and StakingV10 ${replaced.StakingV10}`, ownerAddr, HUB, activateData(E0 + 1n));
   });
   check('PoolNotWired while the Hub holds no settlement', guards.storageOnly === 'PoolNotWired(QueryInferenceSettlement)', guards.storageOnly);
-  check(`PoolNotWired while StakingV10 is ${replaced.StakingV10}`, guards.stakingV10Old === 'PoolNotWired(StakingV10)', guards.stakingV10Old);
+  if (kept.has('StakingV10')) {
+    // StakingV10 10.2.0 reads the settlement from the Hub on every call, so a
+    // kept one reads the new pool as soon as the settlement is registered.
+    check(
+      `the kept StakingV10 ${replaced.StakingV10} reads the new pool once the settlement is registered: activation goes through`,
+      guards.stakingV10Old === 'did not revert',
+      guards.stakingV10Old,
+    );
+  } else {
+    check(`PoolNotWired while StakingV10 is ${replaced.StakingV10}`, guards.stakingV10Old === 'PoolNotWired(StakingV10)', guards.stakingV10Old);
+  }
 
   const estimate = BigInt(String(await rpc(ctx.hre, 'eth_estimateGas', [{ from: ownerAddr, to: HUB, data: hubTx.data }])));
   report.say(`estimated gas ${estimate}${estimate >= TX_GAS_CAP ? ' ⚠ above the 2^24 transaction gas cap' : ''}`);
@@ -264,7 +285,11 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
   );
   check(`activation epoch ${activation} = current${activateNow ? '' : ' + 1'}`, params.activationEpoch === activation);
   for (const n of ['PublishingConviction', 'StakingV10', 'StakingKPI']) {
-    check(`the old ${n} ${replaced[n]} left the Hub's contract set`, !(await h['isContract(address)'](LIVE[n].evmAddress)));
+    if (kept.has(n)) {
+      check(`the kept ${n} ${replaced[n]} is still the Hub's ${n}`, (await h.getContractAddress(n)).toLowerCase() === LIVE[n].evmAddress.toLowerCase());
+    } else {
+      check(`the old ${n} ${replaced[n]} left the Hub's contract set`, !(await h['isContract(address)'](LIVE[n].evmAddress)));
+    }
   }
 
   saveResults(ctx, 'hub', {
