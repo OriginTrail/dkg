@@ -5,7 +5,7 @@ import { rebuildMetrics } from '@origintrail-official/dkg-core';
 import { BlazegraphStore } from '../../src/adapters/blazegraph.js';
 import { BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint } from '../../src/blazegraph-namespace-manager.js';
 import { STORE_GRAPH_CATALOG_MAX_BYTES_ENV } from '../../src/graph-catalog-internal-limit.js';
-import { checkReadGraph, type ReadGraphCheckResult } from '../../src/read-graph/check.js';
+import { checkReadGraph, type ReadGraphCheckOptions, type ReadGraphCheckResult } from '../../src/read-graph/check.js';
 import { parseReadGraphStateRows, readGraphStateCompareAndSet, readGraphStateRowsQuery } from '../../src/read-graph/state.js';
 import type { TripleStoreConfig } from '../../src/triple-store-composition.js';
 import type { TripleStore } from '../../src/triple-store.js';
@@ -43,9 +43,15 @@ export interface CheckedStore {
   readonly close: () => Promise<void>;
 }
 
-/** The read-graph checks on one engine, against the layer fixture of `./read-graph-layer-conformance.ts`. */
-export function readGraphCheckConformance(backend: 'oxigraph' | 'blazegraph') {
-  describe(`read-graph checks (${backend})`, () => {
+/**
+ * The read-graph checks on one engine, against the layer fixture of
+ * `./read-graph-layer-conformance.ts`; with `forms`, in the counting forms or
+ * the anti-joins, and with heads of that many of a sampled subject's triples.
+ */
+export function readGraphCheckConformance(backend: 'oxigraph' | 'blazegraph', forms: Pick<ReadGraphCheckOptions, 'counting' | 'subjectHead'> = {}) {
+  const named = (forms.counting === undefined ? '' : forms.counting ? ', counting' : ', with anti-joins')
+    + (forms.subjectHead === undefined ? '' : `, subject heads of ${forms.subjectHead}`);
+  describe(`read-graph checks (${backend}${named})`, () => {
     let manager: BlazegraphNamespaceManager | undefined;
     let handles: Awaited<ReturnType<BlazegraphNamespaceManager['acquireMany']>> | undefined;
     let shared: { readonly adapter: TripleStore; readonly config: TripleStoreConfig } | undefined;
@@ -62,7 +68,7 @@ export function readGraphCheckConformance(backend: 'oxigraph' | 'blazegraph') {
       return {
         adapter, store, fixture, layer, alerts,
         // Every member graph is sampled: the fixture is small.
-        check: (readGraph, mode) => checkReadGraph(store, readGraph, mode, { sampleGraphs: 100, sampleSubjects: 100, chunkGraphs: 2, alert: (message) => alerts.push(message) }),
+        check: (readGraph, mode) => checkReadGraph(store, readGraph, mode, { sampleGraphs: 100, sampleSubjects: 100, chunkGraphs: 2, ...forms, alert: (message) => alerts.push(message) }),
         stored: async () => {
           const result = await adapter.query(readGraphStateRowsQuery());
           const rows = parseReadGraphStateRows(result.type === 'bindings' ? result.bindings : []).rows
