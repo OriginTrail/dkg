@@ -313,6 +313,8 @@ function ownValidatedInventoryRows(input: unknown): readonly SwmAuthorInventoryR
 interface LocalRowsCommitment {
   readonly objectType: UnsignedLocalSwmInventoryHead['objectType'];
   readonly digest: Digest32V1;
+  /** Canonical UTF-8 bytes of the ordered row array, brackets included. */
+  readonly byteLength: number;
 }
 
 function assertRowSetSize(bytes: number, limit: number): void {
@@ -346,7 +348,7 @@ function* canonicalRowChunks(rows: readonly SwmAuthorInventoryRowV1[], limit: nu
 function rememberRowSet(rows: readonly SwmAuthorInventoryRowV1[], byteLength: number, digest: Digest32V1): void {
   const objectType = byteLength <= MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1
     ? SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1 : LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2;
-  rowSets.set(rows, { byteLength, commitment: Object.freeze({ objectType, digest }) });
+  rowSets.set(rows, { byteLength, commitment: Object.freeze({ objectType, digest, byteLength }) });
 }
 
 function snapshotSizedRows(input: unknown, limit: number): readonly SwmAuthorInventoryRowV1[] {

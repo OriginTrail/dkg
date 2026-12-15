@@ -18,6 +18,7 @@ function agentWith(rows: Record<string, { onChainId?: string }>, options: { loca
     onChainPublishPolicyCacheUpdatedAt: new Map([['42', now], ['7', now]]),
     localContextGraphProvenance: { hasLocalCreate: () => false },
     subscribedContextGraphs: new Map(Object.entries(rows)),
+    resolveContextGraphNameHashBindingTarget: () => null,
     isLocalFirstUnregisteredContextGraph: async () => false,
     isContextGraphRegistered: async () => false,
     readLocalAccessPolicyEnum: async () => undefined,

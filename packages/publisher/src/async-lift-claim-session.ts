@@ -1,9 +1,10 @@
+import { DefaultActiveLiftJobClaimSession, type ActiveLiftJobClaimMutations } from './active-lift-job-claim-session.js';
+import { logCommittedLiftJobFailure } from './lift-job-failure-decision.js';
 import type { AsyncLiftJournalCompletion, JournalOperation, JournalSection } from './async-lift-journal-completion.js';
 import { AsyncLiftWalletPersistence, walletLockJobIdFromRef, type WalletLockRecord, type WalletLockSnapshot } from './async-lift-wallet-persistence.js';
 import { completionTrace } from './async-lift-completion-trace.js';
 import type { ClaimLockQueue } from './async-lift-claim-lock.js';
 import { claimTrace, withObservedClaimLock, type ClaimLockKind, type ClaimLockTrace } from './async-lift-claim-trace.js';
-import type { PublishResult } from './publisher.js';
 import { controlStoreOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import { asyncAdmissionUsage } from '@origintrail-official/dkg-core';
 import type {
@@ -18,7 +19,6 @@ import type {
 import type {
   ActiveLiftJobClaim,
   ActiveLiftJobClaimSession,
-  ExecutionFailureEvidence,
 } from './async-lift-publisher-types.js';
 import { StaleLiftJobClaimError } from './async-lift-publisher-types.js';
 import { isHeldForChainProof } from './async-lift-retry-disposition.js';
@@ -44,7 +44,7 @@ import {
   type StructurallyValidLiftJobPayload,
 } from './lift-job-payload-codec.js';
 
-import type { ActiveLiftJobCheckpoint, WorkerLiftJobClaimSession, ActiveLiftJobClaimTransitionBoundary, LiftJobRecoveryTransitionScope, LiftJobTransitionScope, LiftJobTransaction } from './lift-job-transition-scope.js';
+import type { ActiveLiftJobCheckpoint, WorkerLiftJobClaimSession, LiftJobRecoveryTransitionScope, LiftJobTransitionScope, LiftJobTransaction } from './lift-job-transition-scope.js';
 export type { ActiveLiftJobCheckpoint, ActiveLiftJobClaimTransitionBoundary, LiftJobRecoveryTransitionScope, LiftJobTransitionScope, LiftJobTransaction } from './lift-job-transition-scope.js';
 
 /** Diagnostic read variants exposed only to the targeted terminal-clear operation. */
@@ -78,67 +78,6 @@ type DecodedLiftJobTransaction =
   };
 
 type LiftJobTransactionLockMode = 'job' | 'claim-job';
-
-export interface ActiveLiftJobClaimMutations {
-  update(
-    current: LiftJob,
-    scope: LiftJobTransitionScope,
-    status: LiftJobState,
-    data?: Partial<LiftJob>,
-  ): Promise<void>;
-  recordPublishResult(
-    current: LiftJob,
-    scope: LiftJobTransitionScope,
-    publishResult: PublishResult,
-    options?: { publicByteSize?: number },
-  ): Promise<LiftJob>;
-  recordExecutionFailure(
-    current: LiftJob,
-    scope: LiftJobTransitionScope,
-    failedFromState: LiftJobState,
-    error: unknown,
-    evidence?: ExecutionFailureEvidence,
-  ): Promise<LiftJob>;
-}
-
-/**
- * Claim-bound transition authority. Every operation crosses the same ownership boundary before
- * its state-specific mutation runs; callers cannot accidentally fall back to a by-id write.
- */
-export class DefaultActiveLiftJobClaimSession implements ActiveLiftJobClaimSession {
-  constructor(
-    readonly claim: ActiveLiftJobClaim,
-    private readonly boundary: ActiveLiftJobClaimTransitionBoundary,
-    private readonly mutations: ActiveLiftJobClaimMutations,
-  ) {}
-
-  async update(status: LiftJobState, data: Partial<LiftJob> = {}): Promise<void> {
-    await this.boundary.run(async (current, scope) => {
-      await this.mutations.update(current, scope, status, data);
-    });
-  }
-
-  async recordPublishResult(
-    publishResult: PublishResult,
-    options: { publicByteSize?: number } = {},
-  ): Promise<LiftJob> {
-    return await this.boundary.run(
-      async (current, scope) =>
-        await this.mutations.recordPublishResult(current, scope, publishResult, options),
-    );
-  }
-
-  async recordExecutionFailure(
-    failedFromState: LiftJobState,
-    error: unknown,
-    evidence?: ExecutionFailureEvidence,
-  ): Promise<LiftJob> {
-    return await this.boundary.run(
-      async (current, scope) =>
-        await this.mutations.recordExecutionFailure(current, scope, failedFromState, error, evidence),
-    );
-  }
-}
 
 export type AsyncLiftClaimProcessingRelease =
   | { readonly kind: 'processed'; readonly job: LiftJob }
@@ -411,6 +350,7 @@ export class AsyncLiftClaimCoordinator {
     current: LiftJob,
     candidate: LiftJob,
     kind: JournalKind,
+    failureDetail?: string,
   ): Promise<LiftJob> {
     this.assertSameJob(current, candidate);
     if (current.status !== candidate.status) {
@@ -419,6 +359,7 @@ export class AsyncLiftClaimCoordinator {
     const next = this.renewActiveOwnership(candidate);
     this.dependencies.assertJobMatchesStatus(next);
     const committed = await this.dependencies.writeJob(section, next, kind);
+    logCommittedLiftJobFailure(committed, failureDetail);
     // A finish is the entry into a terminal state; repeating an update of a finalized or failed job is not one.
     // It is counted as soon as the write commits: the wallet cleanup below can still reject, and the retry
     // that follows finds the status unchanged and counts nothing.
@@ -729,11 +670,13 @@ export class AsyncLiftClaimCoordinator {
         await this.releaseJobOwnership(before);
         return committed;
       }),
-      commitProofFailure: async (failed) => await close(async (before) => {
+      commitProofFailure: async (failed, failureDetail) => await close(async (before) => {
         this.assertLifecycleTransition(before, failed, 'failed');
         // Canonical chain proof ends nonce ownership even if the local failure write must retry.
         await this.releaseJobOwnership(before);
-        return await this.dependencies.writeJob(section, failed, 'failed');
+        const committed = await this.dependencies.writeJob(section, failed, 'failed');
+        logCommittedLiftJobFailure(committed, failureDetail);
+        return committed;
       }),
       commitProofFinalization: async (finalize) => await close(async (before) => {
         // Proof authorizes immediate wallet reuse. Local repair and terminal persistence may then
@@ -768,8 +711,8 @@ export class AsyncLiftClaimCoordinator {
         : next);
     return {
       ...recoveryScope,
-      commit: async (next, kind) => await advance(
-        async (before) => await this.commitTransition(section, before, next, kind),
+      commit: async (next, kind, failureDetail) => await advance(
+        async (before) => await this.commitTransition(section, before, next, kind, failureDetail),
       ),
       commitProofInclusion: async (included) => await state.close(async (before) => {
         this.assertLifecycleTransition(before, included, 'included');

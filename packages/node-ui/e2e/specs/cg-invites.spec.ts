@@ -57,6 +57,6 @@ test.describe('Context Graph invites — overview panel', () => {
     await shell.goto();
     await leftPanel.expandProject(PRIMARY_CG);
     await expect(page.locator('.v10-po-section-title').filter({ hasText: 'Participant agents' })).toBeVisible();
-    await expect(page.getByText(/Curator|·curator/)).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText(/Curator|\(curator\)/)).toBeVisible({ timeout: 15_000 });
   });
 });

@@ -4,34 +4,40 @@
 import { act } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useMarketplaceDraftStore } from '../src/ui/marketplace/draftStore.js';
-import { FIXTURE_IDS, fixtureFetch } from '../src/ui/marketplace/api/fixtures.js';
+import { useSubpages } from '../src/ui/marketplace/subpages.js';
+import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import type { Funding } from '../src/ui/marketplace/api/types.js';
 import { MISSING_COPY, buttonWithText, byTestId, click, flush, render, unmountAll, useFixtureNode, waitForText } from './helpers/marketplace-render.js';
 import { failingPlanNode, json, plans, topUpLlama, waitUntil } from './helpers/marketplace-nodes.js';
 
 describe('marketplace Plans', () => {
   afterEach(async () => {
+    useSubpages.setState({ plans: 'epoch' });
     await unmountAll();
     useMarketplaceDraftStore.setState({ ask: null });
   });
 
-  it('shows this epoch\'s budgets as landed, held and left, with the soft ceiling\'s fork', async () => {
+  it('shows this epoch\'s budgets as used, held and left, with the soft ceiling\'s fork', async () => {
     useFixtureNode('active');
     const c = await render(plans());
-    await waitForText(c, 'Epoch 664: 27% of its value landed, 3% held');
+    await waitForText(c, 'Epoch 664: 27% of its value used, 3% held');
     expect(byTestId(c, 'mkt-plans')?.getAttribute('data-state')).toBe('active');
     const qwen = byTestId(c, `mkt-meter-${FIXTURE_IDS.qwen14b}`);
-    expect(qwen?.textContent).toContain('0.72 landed · 0.12 held · 2.16 left of 3 TRAC');
+    expect(qwen?.textContent).toContain('0.72 used, 0.12 held, 2.16 left of 3 TRAC');
     expect(qwen?.querySelectorAll('.mkt-bar i').length).toBe(2);
     expect(byTestId(c, `mkt-meter-${FIXTURE_IDS.llama8b}`)?.getAttribute('data-state')).toBe('ceiling');
     expect(byTestId(c, `mkt-topup-${FIXTURE_IDS.llama8b}`)).toBeTruthy();
-    expect(byTestId(c, 'mkt-next-epoch')?.textContent).toContain('Epoch 665 is funded');
+    expect(byTestId(c, 'mkt-next-epoch')?.textContent).toContain('Epoch 665 starts, already funded');
     expect(byTestId(c, `mkt-addon-row-${FIXTURE_IDS.mistral24b}`)).toBeTruthy();
-    await waitForText(c, 'So far: this node holds 19 receipts · 200 landed, 199 matched');
-    await click(byTestId(c, 'mkt-recon-663'));
-    await waitForText(c, 'Final: 200 receipts landed, 199 matched this node\'s · 0 held');
-    expect(byTestId(c, 'mkt-reconciliation')?.getAttribute('data-epoch')).toBe('663');
     expect(byTestId(c, 'mkt-activity')?.textContent).toContain('dkgmk_1a2b3c4d');
+    // The reconciliation is on History, where the plan is paid from on Funding.
+    await click(byTestId(c, 'mkt-subtab-history'));
+    await waitForText(c, 'So far: 19 held by this node, 200 settled, 199 matched');
+    await click(byTestId(c, 'mkt-recon-663'));
+    await waitForText(c, 'Final: 200 settled, 199 matched this node\'s, 0 held');
+    expect(byTestId(c, 'mkt-reconciliation')?.getAttribute('data-epoch')).toBe('663');
+    await click(byTestId(c, 'mkt-subtab-funding'));
     expect(byTestId(c, 'mkt-treasury')?.textContent).toContain('This node may spend up to 20 TRAC per epoch');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
@@ -42,7 +48,7 @@ describe('marketplace Plans', () => {
     const c = await render(plans());
     await waitForText(c, 'No subscription funds epoch 664');
     expect(c.textContent).toContain('The plan does not renew');
-    await waitForText(c, 'Final: 200 receipts landed, 199 matched this node\'s · 0 held');
+    await waitForText(c, 'Final: 200 settled, 199 matched this node\'s, 0 held');
     await click(byTestId(c, 'mkt-new-period'));
     expect(byTestId(c, 'mkt-composer')).toBeTruthy();
     expect(c.querySelectorAll('[data-testid^="mkt-value-"]').length).toBe(3);
@@ -111,11 +117,13 @@ describe('marketplace Plans', () => {
   it('says when the marketplace is off', async () => {
     useFixtureNode('off');
     const c = await render(plans());
-    await waitForText(c, 'The NS Marketplace is off on this node');
+    await waitForText(c, 'The NeuroSymbolic Marketplace is off on this node');
     expect(byTestId(c, 'mkt-plans')?.getAttribute('data-state')).toBe('off');
   });
 
   it('reads the funding again while the node is still reading the account list, past a failed read, until the list is in', async () => {
+    // Where the plan is paid from is on Funding.
+    useSubpages.setState({ plans: 'funding' });
     // The funding reads answer: still pending, then a failure, then the full list.
     const answers: Array<'pending' | 'fail' | 'list'> = ['pending', 'fail', 'list'];
     let reads = 0;
@@ -158,6 +166,8 @@ describe('marketplace Plans', () => {
   });
 
   it('starts no funding read while one is running, so a read slower than the interval still brings the list', async () => {
+    // Where the plan is paid from is on Funding.
+    useSubpages.setState({ plans: 'funding' });
     let reads = 0;
     let answerSlowRead!: () => void;
     const slowRead = new Promise<void>((resolve) => { answerSlowRead = resolve; });

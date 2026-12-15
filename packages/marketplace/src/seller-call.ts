@@ -186,6 +186,7 @@ export interface CallServeAnswer {
 export interface CallAt {
   requestDigest: string;
   signature: string;
+  buyer: string;
   budgetIndex: number;
   epoch: number;
   from: string;
@@ -223,12 +224,18 @@ function freeWhenRun(held: { run?: Promise<unknown> }, release: () => void): voi
 const noTurn = (why: 'late' | 'busy') =>
   refusal('Unavailable', why === 'late' ? 'too little of the time its buyer waits is left for its run' : 'the service has as many calls as it runs at once');
 
-/** A call service of the settings, its service as last read, and its definition then: `null` while it cannot be sold. */
+/**
+ * A call service of the settings, its service as last read, and its definition then: `null` while it cannot be sold.
+ * By this host's clock, in ms: when its definition was last read, or the seller started before any was, and when a
+ * call of it last ran to an answer since; `null` before one has.
+ */
 interface Entry {
   setting: SellerCallSetting;
   service?: SellerCallService;
   definition: CallDefinition | null;
   read: boolean;
+  checkedAt: number;
+  answeredAt: number | null;
 }
 
 export class CallServices {
@@ -258,7 +265,7 @@ export class CallServices {
     this.entries = deps.services.map((setting) => {
       const service = setting.serviceId === undefined ? undefined : { ...setting, serviceId: setting.serviceId.toLowerCase() };
       if (service) this.services.set(service.serviceId, service);
-      return { setting, ...(service ? { service } : {}), definition: null, read: false };
+      return { setting, ...(service ? { service } : {}), definition: null, read: false, checkedAt: Date.now(), answeredAt: null };
     });
   }
 
@@ -334,6 +341,7 @@ export class CallServices {
     }
     entry.definition = definition;
     entry.read = true;
+    entry.checkedAt = Date.now();
   }
 
   /** The definition a service sells now; `null` while it sells none, `undefined` for no call service of this seller. */
@@ -377,9 +385,24 @@ export class CallServices {
     return entry && { service: entry.service ?? { ...entry.setting, serviceId: id }, definition: entry.definition };
   }
 
+  /**
+   * When a service's definition was last read, or the seller started before any was, and when a call of it last ran
+   * to an answer since, by this host's clock in ms; `undefined` for an id none of them is listed under (`listed`).
+   */
+  timesOf(serviceId: string): { checkedAt: number; answeredAt: number | null } | undefined {
+    const entry = this.entries.find((e) => e.service?.serviceId === serviceId.toLowerCase());
+    return entry && { checkedAt: entry.checkedAt, answeredAt: entry.answeredAt };
+  }
+
   /** The service ids its call services are sold under: each one's now, or its last while it cannot be sold. */
   listed(): string[] {
     return this.entries.flatMap((e) => (e.service ? [e.service.serviceId] : []));
+  }
+
+  /** Configured operations whose backend has yet to report a service ID. */
+  unresolvedOperations() {
+    return this.entries.flatMap(({ service, setting }) => !service && setting.operation
+      ? [{ operation: setting.operation, pricePerUnit: setting.pricePerUnit }] : []);
   }
 
   /** What the call services offer now: those whose definition can be sold. */
@@ -413,6 +436,8 @@ export class CallServices {
       } catch (err) {
         return this.deps.failedOnce(at.requestDigest, this.refusalOf(service, err));
       }
+      const entry = this.entries.find((e) => e.service?.serviceId === service.serviceId);
+      if (entry) entry.answeredAt = Date.now();
       try {
         const completedAt = Math.max((await this.deps.chain.getEpochTimes()).now, request.issuedAt);
         // The chain refuses a receipt completed after its request's expiry: no receipt, and no answer.
@@ -429,6 +454,7 @@ export class CallServices {
         const served: ServedCall = {
           requestDigest: at.requestDigest,
           subscriptionId: request.subscriptionId,
+          buyer: at.buyer,
           budgetIndex: at.budgetIndex,
           epoch: at.epoch,
           request: requestToWire(request),

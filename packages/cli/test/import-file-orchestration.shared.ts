@@ -1,4 +1,6 @@
-import { contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, parseMultipart, findReservedSubjectPrefix, isSkolemizedUri, listAssertionScopedGraphUris, FileStore, ExtractionPipelineRegistry, extractFromMarkdown, randomUUID, buildImportFileResponse, normalizeDetectedContentType, ImportFileRouteError, type CapturedQuad, type MockAgent, type ImportFileResult, type ExtractionStatusRecord } from './import-file-test-helpers';
+import { snapshotAssertionScopedGraphs, createAssertionScopedGraphReplacement, type AssertionScopedGraphReplacement } from '@origintrail-official/dkg-publisher';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, parseMultipart, findReservedSubjectPrefix, isSkolemizedUri, FileStore, ExtractionPipelineRegistry, extractFromMarkdown, randomUUID, buildImportFileResponse, normalizeDetectedContentType, ImportFileRouteError, type CapturedQuad, type MockAgent, type ImportFileResult, type ExtractionStatusRecord } from './import-file-test-helpers';
 import { inferContentTypeFromFilename } from '../src/daemon/manifest.js';
 
 
@@ -608,25 +610,11 @@ export async function runImportFileOrchestration(params: {
     // snapshot captures every quad in the assertion graph; the `_meta`
     // snapshot is scoped to `<assertionUri> ?p ?o` within the CG root
     // `_meta` graph — we only rollback rows keyed by THIS assertion.
-    let dataSnapshot: CapturedQuad[] = [];
-    let dataGraphs = [assertionGraph];
+    let dataReplacement: AssertionScopedGraphReplacement;
     let metaSnapshot: CapturedQuad[] = [];
     try {
-      const dataResult = await agent.store.query(
-        `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${assertionGraph}> { ?s ?p ?o } }`,
-      );
-      if (dataResult.type === 'quads') {
-        dataSnapshot = dataResult.quads.map(q => ({ ...q, graph: assertionGraph }));
-      }
-      dataGraphs = await listAssertionScopedGraphUris(agent.store as any, assertionGraph, 'always');
-      for (const graph of dataGraphs.filter(candidate => candidate !== assertionGraph)) {
-        const childResult = await agent.store.query(
-          `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${graph}> { ?s ?p ?o } }`,
-        );
-        if (childResult.type === 'quads') {
-          dataSnapshot.push(...childResult.quads.map(q => ({ ...q, graph })));
-        }
-      }
+      const snapshot = await snapshotAssertionScopedGraphs(agent.store as TripleStore, assertionGraph);
+      dataReplacement = createAssertionScopedGraphReplacement(agent.store as TripleStore, snapshot);
     } catch (err: any) {
       // Round 13 Bug 38: mark the error so the outer catch preserves
       // the stage-specific failure message instead of overwriting it
@@ -659,31 +647,17 @@ export async function runImportFileOrchestration(params: {
     //  - dropGraph succeeds, insert fails → restore both
     //  - insert succeeds → no rollback
     let metaCleanupSucceeded = false;
-    let dataDropSucceeded = false;
-    const droppedDataGraphs = new Set<string>();
     try {
       await agent.store.deleteByPattern({ subject: assertionUri, graph: metaGraph });
       metaCleanupSucceeded = true;
-      const dataGraphsToDrop = [...dataGraphs].sort((a, b) => {
-        if (a === assertionGraph) return 1;
-        if (b === assertionGraph) return -1;
-        return a.localeCompare(b);
-      });
-      for (const graph of dataGraphsToDrop) {
-        await agent.store.dropGraph(graph);
-        droppedDataGraphs.add(graph);
-        dataDropSucceeded = true;
-      }
+      await dataReplacement.drop();
       await agent.store.insert([...dataGraphQuads, ...metaQuads]);
     } catch (writeErr: any) {
       const rollbackErrors: string[] = [];
-      const droppedDataSnapshot = dataSnapshot.filter(q => droppedDataGraphs.has(q.graph));
-      if (dataDropSucceeded && droppedDataSnapshot.length > 0) {
-        try {
-          await agent.store.insert(droppedDataSnapshot);
-        } catch (dataRollbackErr: any) {
-          rollbackErrors.push(`data rollback failed: ${dataRollbackErr?.message ?? dataRollbackErr}`);
-        }
+      try {
+        await dataReplacement.restoreDropped();
+      } catch (dataRollbackErr: any) {
+        rollbackErrors.push(`data rollback failed: ${dataRollbackErr?.message ?? dataRollbackErr}`);
       }
       if (metaCleanupSucceeded && metaSnapshot.length > 0) {
         try {

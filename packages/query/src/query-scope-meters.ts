@@ -3,7 +3,15 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { getMetrics, TrustLevel } from '@origintrail-official/dkg-core';
 import type { QueryOptions } from './query-engine.js';
 import type { QueryReadPlan } from './query-read-plan.js';
-import type { PreparedGraphScope } from './sparql-graph-scope.js';
+import { requireGraphScopeRewrite, type GraphScopeUnsupportedReason, type PreparedGraphScope } from './sparql-graph-scope.js';
+import type { GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
+
+/** Record only the successful rewrite's physical dataset at its routing boundary. */
+export function reportGraphScopeRewrite(result: GraphDatasetRewriteResult<GraphScopeUnsupportedReason>): PreparedGraphScope {
+  const scope = requireGraphScopeRewrite(result);
+  if (result.kind === 'ready') reportRoutedGraphs(result.routedGraphs);
+  return scope;
+}
 
 /**
  * Candidate limits on the number of graphs one query routes per asset. A query
@@ -64,7 +72,7 @@ export function sliceClass(graphs: number): string {
  * records its slice size, its store time by slice size, and each candidate
  * limit it exceeds. A query rejected before its plan is not counted.
  *
- * The slice is the set the route authorizes the query for and binds it to, as
+ * The slice is the distinct graph set the successful rewrite binds the read to, as
  * VALUES, UNION branches or a dataset. The `graph` label keeps reads of
  * explicit graphs apart in every series.
  *
