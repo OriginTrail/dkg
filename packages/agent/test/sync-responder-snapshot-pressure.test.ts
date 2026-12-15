@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { createGraphMembershipSnapshot } from '../src/sync/graph-membership-snapshot.js';
 import { estimateStringRowHeapBytes } from '../src/sync/memory-telemetry.js';
-import { readExactGraphPlanSnapshot, type ExactGraphPagePlan } from '../src/sync/responder/exact-graph-reader.js';
+import { readExactGraphPlanSnapshot, readRowsPageFromExactGraphPlan, type ExactGraphPagePlan } from '../src/sync/responder/exact-graph-reader.js';
 import { readSwmMetaPage } from '../src/sync/responder/graph-plan.js';
 import { readResponderRowsPage } from '../src/sync/responder/responder-row-page.js';
 import { createSyncResponderSnapshotBudget } from '../src/sync/responder/snapshot-budget.js';
@@ -75,6 +75,32 @@ describe('building sync snapshots under shared pressure (#1568)', () => {
     } finally { await store.close(); }
   });
 
+  it.each([6, 100])('pages provable intrinsic byte overflow despite pinned rows and bytes (row limit %i)', async total => {
+    const { other, memo } = setup(total, perRow * 6);
+    await other.get('pinned', async () => rows.slice(0, 3));
+    const cache = { memo, key: 'intrinsic' };
+    const limits = { ...intrinsic, maxBytesEstimate: 800 };
+    const plan: ExactGraphPagePlan = {
+      entries: [{ graph, rowCount: 6 }], totalRows: 6, pagedGraphs: new Set(), cursors: new Map(),
+    };
+    const store = new OxigraphStore();
+    try {
+      await store.insert(rows.map(({ s, p, o, g }) => ({ subject: s, predicate: p, object: o, graph: g })));
+      const query = vi.spyOn(store, 'query');
+      const loadSnapshot = vi.fn(() => readExactGraphPlanSnapshot(store, plan, cache, limits));
+      await expect(loadSnapshot()).rejects.toMatchObject({ reason: 'snapshot_bytes', bytesEstimate: 960 });
+      expect(query).not.toHaveBeenCalled();
+      loadSnapshot.mockClear();
+      const bounded = vi.fn((offset: number, limit: number) => readRowsPageFromExactGraphPlan(store, plan, offset, limit, limits));
+      const page = (offset: number) => readResponderRowsPage(cache, bounded, offset, 2, undefined, { loadSnapshot });
+      await expect(page(0)).resolves.toEqual(rows.slice(0, 2));
+      await expect(page(2)).resolves.toEqual(rows.slice(2, 4));
+      expect(loadSnapshot).toHaveBeenCalledOnce();
+      expect(bounded).toHaveBeenCalledTimes(2);
+      expect(plan.pagedGraphs.has(graph)).toBe(true);
+    } finally { await store.close(); }
+  });
+
   it('does not mark the exact graph as intrinsically oversized on transient byte pressure', async () => {
     const { other, memo } = setup(100, 6 * perRow);
     await other.get('pinned', async () => rows.slice(0, 1));
@@ -89,6 +115,27 @@ describe('building sync snapshots under shared pressure (#1568)', () => {
       expect(plan.pagedGraphs.size).toBe(0);
       other.release('pinned');
       await expect(load()).resolves.toEqual(rows);
+    } finally { await store.close(); }
+  });
+
+  it('coalesces equivalent builds and retries a tighter shared refusal for a waiting page', async () => {
+    const { other, memo } = setup(100, 6 * perRow);
+    await other.get('pinned', async () => rows.slice(0, 1));
+    const plan: ExactGraphPagePlan = {
+      entries: [{ graph, rowCount: rows.length }], totalRows: rows.length, pagedGraphs: new Set(), cursors: new Map(),
+    };
+    const store = new OxigraphStore();
+    try {
+      await store.insert(rows.map(({ s, p, o, g }) => ({ subject: s, predicate: p, object: o, graph: g })));
+      const query = vi.spyOn(store, 'query');
+      const build = () => readExactGraphPlanSnapshot(store, plan, { memo, key: 'exact' }, intrinsic);
+      const first = expect(build()).rejects.toMatchObject({ reason: 'global_bytes' });
+      const second = expect(build()).rejects.toMatchObject({ reason: 'global_bytes' });
+      const page = readRowsPageFromExactGraphPlan(store, plan, 0, 2, intrinsic);
+      expect(query).toHaveBeenCalledTimes(1);
+      await Promise.all([first, second, expect(page).resolves.toEqual(rows.slice(0, 2))]);
+      expect(query).toHaveBeenCalledTimes(2);
+      expect(plan.pagedGraphs.size).toBe(0);
     } finally { await store.close(); }
   });
 

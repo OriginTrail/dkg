@@ -1,4 +1,4 @@
-import { snapshotBuildLimits } from './snapshot-build-limits.js';
+import { snapshotBuildLimits, snapshotResponseByteLimit } from './snapshot-build-limits.js';
 import {
   DKG_ONTOLOGY,
   GRAPH_KA_CONTENT_SCOPE_VERSION,
@@ -59,7 +59,6 @@ import {
   readRowsPageFromExactGraphPlan,
   readExactGraphPlanSnapshot,
   readGraphScopedVmManifest,
-  snapshotResponseByteLimit,
   storeResponseActualBytes,
   snapshotBudgetError,
   type ExactGraphPagePlan,
