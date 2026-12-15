@@ -2,8 +2,10 @@
 
 The file-backed shared-memory (SWM) public snapshot store enables a
 pressure-based garbage collector by default. GC v1 is an incident guardrail: it
-bounds disk growth using file age and free-space watermarks. It does not inspect
-RDF references or replication proofs. Set `gc.enabled` to `false` for an
+bounds disk growth using file age and free-space watermarks. The agent and
+publisher runner install an RDF reference checker: pressure eviction retains
+referenced snapshots and stops the pass if that check fails or exceeds two
+seconds. It does not inspect replication proofs. Set `gc.enabled` to `false` for an
 explicit per-node opt-out.
 
 An additional **opt-in finalized-publish collector** can remove unreferenced
@@ -53,8 +55,26 @@ values, with omitted watermarks retaining their unscaled defaults.
 
 ## V1 safety boundary
 
-V1 treats sufficiently old snapshots as recoverable cache. Metadata may still
-refer to an evicted digest. Normal SWM synchronization detects a missing or
+With the node's reference checker installed, a candidate is checked under its
+exclusive collection lease before removal. Both explicit references and legacy
+implicit digest references in other graphs protect the file. Snapshot operations
+hold shared leases through their metadata commit even when finalized cleanup is
+off. If protected files prevent reclaiming the reserve, new writes receive
+`SNAPSHOT_STORAGE_CAPACITY` instead of deleting those files.
+
+A reference-aware pressure pass examines at most 32 candidates within a
+five-second scheduling budget (an in-flight query can use its remaining
+two-second deadline). The next pass resumes after the last examined age/path,
+so retained files cannot starve later candidates. This cursor is process-local;
+a restarted store begins with the oldest files again. The bound covers candidate
+reference checks; the existing filesystem directory/stat scan is unchanged.
+After the bounded pass, write admission still reads free space again and only
+accepts a write that fits above the hard reserve.
+
+Standalone file-store integrations that omit `isSnapshotReferenced` retain the
+older age-only policy: metadata may still refer to an evicted digest. Such
+integrations should install `snapshotReferenceCheck(store)` or disable pressure
+GC when they cannot establish recoverability. Normal SWM synchronization detects a missing or
 invalid local blob, fetches it from a peer, verifies its digest and count, and
 writes it back. Some direct local resolution paths do not yet refetch on demand,
 so nodes that may hold the only copy of locally produced data should use a
@@ -99,9 +119,10 @@ metadata. The background collector, on its existing five-minute interval:
    the payload again; if collection already removed it, normal recovery fetches
    it again before committing metadata. Leases are shared by physical directory identity, including
    symlink/junction and case aliases. A busy digest does not prevent collection
-   of unrelated digests. With cleanup disabled these operation-long leases are
-   not taken, so pressure GC treats a file only as in use while an individual
-   read or write is running, as before this feature. Reuse still asks the store
+   of unrelated digests. With cleanup disabled, operation-long leases are still
+   taken when pressure GC is enabled and a reference checker is installed. A
+   standalone store without a checker keeps the older individual-read/write
+   leases. Reuse still asks the store
    whether the file exists (`snapshotExists`, a check whose short lease stays
    inside the store): a file that pressure GC removed between rounds is fetched
    again rather than reported as present. The probe answers "absent" only for a

@@ -81,7 +81,7 @@ describe('subscriptions and dry runs', () => {
       budgetIndex: 0, serviceId: A, serviceClass: 'inference',
       value: String(100n * TRAC), valueTrac: '100.0',
       maxPricePerUnit: String(10n ** 9n), maxPricePerUnitTrac: '0.000000001',
-      used: '0', usedTrac: '0.0', held: '0', heldTrac: '0.0',
+      used: '0', usedTrac: '0.0', held: '0', heldTrac: '0.0', heldReserved: '0', heldReservedTrac: '0.0',
       left: String(100n * TRAC), leftTrac: '100.0',
       softCeiling: String(95n * TRAC), softCeilingTrac: '95.0',
     }]);

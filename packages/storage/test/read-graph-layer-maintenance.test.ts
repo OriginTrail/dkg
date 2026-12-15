@@ -58,10 +58,10 @@ describe('read-graph layer on embedded Oxigraph', () => {
     const refused = await store.update!(text).catch((error: unknown) => error);
     expect(refused).toMatchObject({ code: 'READ_GRAPH_WRITE_REFUSED', outcome: 'not_started', storeOperation: 'update' });
 
-    // An adapter that cannot send read-graph operations keeps inserts, and writes outside every read graph.
+    // An adapter that cannot send plans refuses member inserts, and keeps writes outside every read graph.
     const plain = await layered(undeclared(new OxigraphStore()));
     await expect(plain.store.delete([q('urn:s:1', '"v1"', plain.fixture.graphs[1]!)])).rejects.toThrow(/its adapter cannot send/);
-    await plain.store.insert([q('urn:s:z', '"z"', plain.fixture.graphs[1]!)]);
+    await expect(plain.store.insert([q('urn:s:z', '"z"', plain.fixture.graphs[1]!)])).rejects.toThrow(/its adapter cannot send/);
     await plain.store.delete([q('urn:s:9', '"v9"', plain.fixture.graphs[9]!)]);
     await expectLayerUnions(plain.adapter, plain.layer, plain.fixture, 'an insert on an adapter without plans');
 
@@ -316,7 +316,7 @@ describe('read-graph layer on embedded Oxigraph', () => {
     expect(planning.requests[0]!.indexOf(`<${wholeVm}>`)).toBeLessThan(planning.requests[0]!.indexOf(`<${codeVm}>`));
     planning.requests.length = 0;
     await store.insert([q('urn:s:i', '"i"', fixture.graphs[1]!)]);
-    expect(planning.requests).toEqual([]);
+    expect(planning.requests).toHaveLength(1);
     const held = await adapter.query(`ASK { GRAPH <${wholeVm}> { <urn:s:i> <${P}> "i" } }`);
     expect(held.type === 'boolean' && held.value).toBe(true);
   });

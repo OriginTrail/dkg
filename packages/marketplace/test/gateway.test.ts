@@ -533,6 +533,33 @@ describe('the router', () => {
     }
   });
 
+  it('returns to the pinned seller once it can take calls after a hold-out', async () => {
+    list = [offer(1n, 10n), offer(2n, 20n)];
+    const router = routerWith([2n]);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+
+    router.unreachable(2n);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    clock += UNREACHABLE_MS;
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+
+    router.demote(2n);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    clock += UNREACHABLE_MS;
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+  });
+
+  it('tries the pinned seller again in a new epoch after receipt failure', async () => {
+    list = [offer(1n, 10n), offer(2n, 20n)];
+    const router = routerWith([2n]);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+
+    router.failed(2n, 1);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    quotedEpoch = 2;
+    expect(await router.pick(SERVICE, 2, 100n)).toMatchObject({ seller: 2n });
+  });
+
   it('no longer stays with a seller it demoted, once the demotion is over', async () => {
     list = [offer(2n, 20n)];
     const router = routerWith();
@@ -662,10 +689,15 @@ describe('landing, reconciliation and pruning', () => {
     tamper = (answer) => (answer.ok ? { ...answer, receiptSignature: '0x00' } : answer);
     expect(body(await call())).toMatchObject({ problem: 'bad_signature' });
     tamper = undefined;
+    const { epoch } = await chain.getEpochTimes();
+    const id = subscriptionIdOf(NODE.address, epoch);
+    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 740n, reserved: 620n });
     laterBy(31);
     await landAll();
     await gateway.tick();
-    const { epoch } = await chain.getEpochTimes();
+    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 0n, reserved: 0n });
+    await gateway.tick();
+    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 0n, reserved: 0n });
     const rows = (await gateway.reconciliation()).rows;
     expect(rows).toMatchObject([{ held: { count: 0 }, landed: { count: 2, matched: 0, value: '240' } }]);
 

@@ -15,6 +15,7 @@
  * retracts and copies on the server: no write skips maintenance.
  */
 
+import { memberRevisionChange } from './member-revision.js';
 import type { SparqlTermRenderer } from '../adapters/sparql-term-policy.js';
 import type { Quad } from '../triple-store.js';
 import {
@@ -75,7 +76,7 @@ export interface ReadGraphWriteChange {
  * write that are members of the read graph; the others are ignored. `render`
  * is the renderer the adapter uses for its own statement.
  */
-export function readGraphWriteChange(
+function dataChange(
   write: ReadGraphWrite,
   target: ReadGraphTarget,
   members: ReadonlySet<string>,
@@ -111,6 +112,12 @@ export function readGraphWriteChange(
       };
     }
   }
+}
+
+export function readGraphWriteChange(write: ReadGraphWrite, target: ReadGraphTarget, members: ReadonlySet<string>, render: SparqlTermRenderer, serialUpdates = true): ReadGraphWriteChange {
+  const data = dataChange(write, target, members, render);
+  const revision = memberRevisionChange(target.readGraph, readGraphWriteGraphs(write).filter(graph => members.has(graph)), serialUpdates);
+  return { ...data, before: [...revision.before, ...data.before], after: [...data.after, ...revision.after] };
 }
 
 /** Join the changes of several read graphs into one write's quads and operations. */

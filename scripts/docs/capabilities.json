@@ -155,6 +155,19 @@
     ]
   },
   {
+    "name": "Ordinary SWM inventory observation recovery",
+    "page": "docs/use-dkg/knowledge-asset-lifecycle.md",
+    "availability": "source only",
+    "baseline": "unreleased",
+    "owner": "DKG maintainers",
+    "reviewedOn": "2026-12-01",
+    "validation": "Persistent real-agent restart tests cover observation loss, transient backoff and inventory commit before acknowledgement; no live-network campaign claimed",
+    "sources": [
+      "packages/agent/src/dkg-agent-rfc64-owed-share-inventory.ts",
+      "packages/publisher/src/ordinary-swm-observation.ts"
+    ]
+  },
+  {
     "name": "Shared-memory restart readiness",
     "page": "docs/use-dkg/publish-and-query.md",
     "availability": "source only",

@@ -3,6 +3,9 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     include: [
+      'test/publish-confirmation-bound.test.ts',
+      'test/publish-confirmation-reorg.test.ts',
+      'test/pending-publish-expiry.test.ts',
       'test/workspace-operation-timestamp.test.ts',
       'test/read-graph-declared-updates.test.ts',
       'test/access-client-bounds.test.ts',
@@ -22,6 +25,7 @@ export default defineConfig({
       'test/trust-metadata.test.ts',
       'test/dkg-publisher-compat.test.ts',
       'test/shared-memory-publish-boundary.test.ts',
+      'test/ordinary-swm-observation.test.ts',
       'test/swm-public-gated-plaintext-accept.test.ts',
       'test/storage-ack-roster-and-verify-mofn-extra.test.ts',
       'test/verification-metadata.test.ts',
@@ -150,6 +154,7 @@ export default defineConfig({
       'test/promote-replay-safety.test.ts',
       'test/promote-post-commit-recovery.test.ts',
       'test/completed-vm-supersession.test.ts',
+      'test/promote-scoped-encryptor.test.ts',
       'test/promote-operation-intent.test.ts',
       'test/ka-graph-skolemization.test.ts',
       'test/ka-graph-workspace-snapshot.test.ts',
