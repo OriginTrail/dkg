@@ -3,6 +3,7 @@ import type { AbortableStoreWorkLifecycle, StoreWorkContext } from '../abortable
 import type { ManagedOxigraphRecoveryHandleV1, ManagedOxigraphRuntimeStateV1 } from '../managed-oxigraph-runtime-store.js';
 import type { ManagedWorkRecoveryCapabilityV1 } from '../managed-work-recovery-coordinator.js';
 import { hasStoreOperationOutcome, type StoreOperation } from '../store-operation-outcome.js';
+import { QueryWorkStoppedError, workStoppedError, type QueryWorkLimitOptions } from '../query-work-stop.js';
 import type { QueryOptions } from '../triple-store.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDefinitiveSparqlUpdateRejectionV1, isSparqlHttpResponseError } from './sparql-http-response-error.js';
@@ -244,4 +245,21 @@ export function snapshotManagedRecoveryCapability(
     readState: readState.value as () => SparqlHttpRecoveryState,
     recover: recover.value as (operation: StoreOperation) => void,
   });
+}
+
+/** Called only once the supervisor has confirmed that the dispatched read ended.
+ * The abort timer can run a fraction of a millisecond before performance.now()
+ * reaches the deadline. A shorter store timeout must retain its own classification.
+ */
+export function managedReadStoppedError(
+  error: unknown,
+  options: QueryWorkLimitOptions & { readonly signal?: AbortSignal },
+  timer: AbortSignal,
+  timeoutMs: number,
+  storeTimeoutMs: number,
+): unknown {
+  if (timer.aborted && Number.isFinite(options.workDeadline) && (storeTimeoutMs === 0 || timeoutMs < storeTimeoutMs)) {
+    return new QueryWorkStoppedError('oxigraph-server', 'stopped', options.signal?.aborted ? options.signal.reason : error);
+  }
+  return workStoppedError('oxigraph-server', error, options);
 }
