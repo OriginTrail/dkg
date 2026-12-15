@@ -13,10 +13,7 @@ import {
   type SyncPriorityClass,
   type SyncSchedulerLane,
 } from './policy.js';
-import {
-  PriorityAdmissionQueue,
-  type PriorityAdmission,
-} from './priority-admission-queue.js';
+import { PriorityAdmissionQueue, type PriorityAdmission } from './priority-admission-queue.js';
 import { sharedMemoryReserve, sharedMemoryReserveFor } from './shared-memory-reserve.js';
 import { controlPlaneReserve, controlPlaneReserveFor } from './control-plane-reserve.js';
 import {
