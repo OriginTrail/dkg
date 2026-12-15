@@ -1,14 +1,17 @@
 // Render helpers for the marketplace section's DOM tests: mount a view on the
 // fixture node (a stubbed fetch answering /api/marketplace), pick its state,
 // and wait for text.
+import './on-fixture-node.js';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { vi } from 'vitest';
-import { fixtureFetch, type FixtureScenario } from '../../src/ui/marketplace/api/fixtures.js';
+import { type FixtureScenario } from '../../src/ui/marketplace/api/fixtures.js';
+import { createFixtureNode, fixtureFetch, fixtureNodeFetch, type FixtureNode } from '../../src/ui/marketplace/api/fixture-node.js';
 import { forgetFundings } from '../../src/ui/marketplace/purchase/fundings.js';
 import { forgetPlanSaves } from '../../src/ui/marketplace/purchase/planSaves.js';
 import { forgetTopUpAttempts } from '../../src/ui/marketplace/purchase/topUpAttempts.js';
 import { forgetPlaygroundKey } from '../../src/ui/marketplace/views/Playground.js';
+import { forgetStatus } from '../../src/ui/marketplace/parts/status.js';
 
 /** What `copy()` prints for a key the string table lacks. */
 export const MISSING_COPY = '⟦missing copy';
@@ -18,6 +21,16 @@ const mounted: Array<{ root: Root; container: HTMLElement }> = [];
 /** Answer the section's API calls from the fixture node in `scenario`. */
 export function useFixtureNode(scenario: FixtureScenario): void {
   vi.stubGlobal('fetch', fixtureFetch(scenario));
+}
+
+/**
+ * Answer the section's API calls from a fixture node in `scenario` that keeps what each write changed; the node, to read its writes.
+ * With `extras`, the running epoch also funds a knowledge budget, as the click-through's sample node does.
+ */
+export function useNode(scenario: FixtureScenario, options: { extras?: boolean } = {}): FixtureNode {
+  const node = createFixtureNode(scenario, options);
+  vi.stubGlobal('fetch', fixtureNodeFetch(node));
+  return node;
 }
 
 export async function flush(ms = 0): Promise<void> {
@@ -49,6 +62,7 @@ export async function unmountAll(): Promise<void> {
   forgetPlanSaves();
   forgetFundings();
   forgetTopUpAttempts();
+  forgetStatus();
 }
 
 /** One view goes, as a tab change takes it away: the page, its stores and the node stay. */

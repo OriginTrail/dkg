@@ -448,6 +448,28 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
 });
 
 describe('rewriteSingleGraph and rewriteGraphRoute', () => {
+  it.each(['oxigraph', 'blazegraph', null] as const)('returns the placed dataset on successful rewrites (%s)', (engine) => {
+    for (const source of ['SELECT ?s WHERE { ?s ?p ?o }', 'SELECT ?s WHERE { GRAPH <urn:g:1> { ?s ?p ?o } }']) {
+      const result = rewriteGraphRoute(scope(source), [...graphs, graphs[0]], 'urn:root', 'values-union', 'preserve-scope', engine);
+      expect(result).toMatchObject({ kind: 'ready', routedGraphs: graphs });
+      expect(ready(result)).toContain(NAMED);
+    }
+    const empty = rewriteGraphRoute(scope('SELECT ?g WHERE { GRAPH ?g {} }'),
+      { kind: 'empty', absentGraph: 'urn:absent' }, 'urn:root', 'union-only', 'preserve-scope', engine);
+    expect(empty).toMatchObject({ kind: 'ready', routedGraphs: [] });
+    expect(ready(empty)).toContain('FILTER(false)');
+  });
+
+  it('returns only the fallback dataset, and no routed metadata on a preserve-scope refusal', () => {
+    const union = scope('SELECT ?s WHERE { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } }');
+    expect(rewriteGraphRoute(union, graphs, 'urn:root', 'values-union', 'compatibility'))
+      .toMatchObject({ kind: 'ready', routedGraphs: ['urn:root'] });
+    expect(rewriteGraphRoute(union, graphs, 'urn:root', 'values-union', 'preserve-scope'))
+      .toEqual({ kind: 'unsupported', reason: 'nested-union' });
+    expect(rewriteGraphRoute(scope('SELECT ?s WHERE { ?s ?p ?o }'), [], 'urn:root', 'values-union'))
+      .toMatchObject({ kind: 'ready', routedGraphs: ['urn:root'] });
+  });
+
   it('scopes one graph as before on Oxigraph, inside its dataset', () => {
     expect(ready(rewriteSingleGraph(scope('SELECT ?s WHERE { ?s ?p ?o }'), 'urn:g:1', 'oxigraph')))
       .toBe('SELECT ?s FROM NAMED <urn:g:1> WHERE { GRAPH <urn:g:1> {  ?s ?p ?o  } }');

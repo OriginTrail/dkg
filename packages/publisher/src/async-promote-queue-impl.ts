@@ -1,8 +1,10 @@
+import { createShareRetention, type ShareRetentionOptions } from './async-promote-retention.js';
+import { isSupportedPromoteFormat, hasPromoteCommitMarkerFormat, isPreCommitMarkerPromoteFormat, hasPromoteStorageLaneFormat } from './async-promote-format.js';
 import { retireFailedPromote, type PromoteRetirementApproval } from './promote-job-retirement.js';
 import type { PromoteLockOperation } from './promote-lock-timing.js';
 import { bindUnstartedPromoteJob } from './bind-promote-recovery.js';
 import type { PromoteRecoveryBinding } from './promote-recovery-binding.js';
-import { reconcileRetainedShareUnlocked, validateShareReconciliationInput, type ShareReconciliationInput } from './share-reconciliation.js';
+import { reconcileRetainedShare, type ShareReconciliationInput } from './share-reconciliation.js';
 import { readShareCompletionEvidence, type ShareCompletionEvidence } from './share-completion-evidence.js';
 import { promoteSuccessTransition } from './async-promote-success.js';
 import { persistPromoteJobWithEvidence, type PromoteJobWriteDurability, type PromotePersistenceResult } from './promote-admission-persistence.js';
@@ -108,6 +110,11 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   private readonly admissions: PromoteAdmissionCoordinator;
   private readonly admissionTimeoutMs: number;
   private readonly listing: PromoteListingHost;
+
+  /** Bind the passive sweep to this queue's exact store, graph and admission lifetime. */
+  createRetention(options: ShareRetentionOptions) {
+    return createShareRetention({ ...options, store: this.store, graphUri: this.graphUri, admissions: this.admissions });
+  }
 
   /** Compose lifecycle ownership independently of constructing a polling queue. */
   static ownershipReader(store: TripleStore, config: Pick<AsyncPromoteQueueConfig, 'graphUri'> = {}) {
@@ -223,8 +230,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   }
 
   async reconcileShare(input: ShareReconciliationInput) {
-    const expected = validateShareReconciliationInput(input);
-    return this.withMutationLock('reconcileShare', () => reconcileRetainedShareUnlocked(this.store, expected, this.graphUri));
+    return reconcileRetainedShare(this.store, input, this.graphUri, read => this.withMutationLock('reconcileShare', read));
   }
 
   private async listUnlocked(
@@ -293,6 +299,9 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
           `Cannot recover job in state '${job.state}'. Only 'failed' jobs can be recovered.`,
         );
       }
+      if (!isSupportedPromoteFormat(job.formatVersion)) {
+        throw new Error(`Cannot recover job ${jobId}: unsupported persistence format; operator inspection required`);
+      }
       if (isRetiredBoundRejection(job)) throw new Error('Cannot recover a retired no-effect rejection; clear it and share a corrected asset');
       const now = this.now();
       if (await this.abandonIfMissingStorageLane(job, now)) {
@@ -311,7 +320,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
         enqueuedAt: job.enqueuedAt,
         updatedAt: now,
         attempt: { count: 0, maxRetries: job.attempt.maxRetries },
-        // Explicit operator recovery is the right place to upgrade a
+        // Explicit operator recovery may upgrade a recognized
         // legacy row to the current persistence format: the operator
         // has already inspected the job and decided it's safe to
         // requeue, so subsequent failures will be reclaimable per the
@@ -343,7 +352,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
         'publisher.asyncPromote.claimNext.candidates',
       );
       const candidates = jobs.filter((j) => {
-        if ((j.formatVersion ?? 0) > ASYNC_PROMOTE_QUEUE_FORMAT_VERSION) return false;
+        if (!isSupportedPromoteFormat(j.formatVersion)) return false;
         if (j.state === 'queued') return true;
         if (j.state === 'failed_retrying' && (j.attempt.nextRetryAt ?? 0) <= now) return true;
         return false;
@@ -502,9 +511,8 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       // Pre-v2 workers could enter promotion without recording a marker.
       // Never infer absence of effects from a missing legacy marker.
       const formatVersion = job.formatVersion ?? 0;
-      const hasRecoverableCommitMarker = formatVersion >= ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION;
-      if (isBoundPromoteJob(job) || (formatVersion <= ASYNC_PROMOTE_QUEUE_FORMAT_VERSION
-        && hasRecoverableCommitMarker && swmInserted === false && promoteStarted !== true)) {
+      const hasRecoverableCommitMarker = hasPromoteCommitMarkerFormat(job.formatVersion);
+      if (isBoundPromoteJob(job) || (hasRecoverableCommitMarker && swmInserted === false && promoteStarted !== true)) {
         const reclaimedJob: PromoteJob = {
           ...recordUnstartedPromoteAttempt(job),
           request: this.snapshotRequest(job.request),
@@ -529,10 +537,10 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       // write but before our outer swmInserted marker. Without a stronger
       // store-side proof, expired running jobs past promoteStarted are not
       // safe to re-run automatically.
-      const legacyReason = !hasRecoverableCommitMarker
+      const legacyReason = isPreCommitMarkerPromoteFormat(job.formatVersion)
         ? `legacy promote job (formatVersion=${formatVersion}); needs operator inspection — recovery refuses to reclaim pre-v${ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION} rows that may have started promote without writing a marker`
         : null;
-      const legacyMessage = !hasRecoverableCommitMarker
+      const legacyMessage = isPreCommitMarkerPromoteFormat(job.formatVersion)
         ? `Legacy promote job (formatVersion=${formatVersion}) found in recovery; daemon refuses automatic reclaim because pre-v${ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION} workers may have entered assertionPromote without recording promoteStarted`
         : null;
       await this.abandonForManualInspection(
@@ -795,7 +803,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   }
 
   private conflictLookupForStoredJob(job: PromoteJob): PromoteConflictLookup {
-    return this.buildConflictLookup(job.request, this.usesLegacyWildcardLane(job));
+    return this.buildConflictLookup(job.request, this.usesWildcardLane(job));
   }
 
   private buildConflictLookup(request: PromoteUniquenessInput, missingLaneMatchesAnyLane: boolean): PromoteConflictLookup {
@@ -806,8 +814,8 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     return storedPromoteLaneScope(job);
   }
 
-  private usesLegacyWildcardLane(job: PromoteJob): boolean {
-    return (job.formatVersion ?? 0) < 3 && job.request.agentAddress === undefined;
+  private usesWildcardLane(job: PromoteJob): boolean {
+    return !hasPromoteStorageLaneFormat(job.formatVersion) && job.request.agentAddress === undefined;
   }
 
 

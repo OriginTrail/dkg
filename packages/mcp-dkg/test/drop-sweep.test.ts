@@ -43,6 +43,7 @@ import { registerSetupTools } from '../src/tools/setup.js';
 import { registerHealthTools } from '../src/tools/health.js';
 import { registerChatTools } from '../src/tools/chat.js';
 import { registerQueryCatalogTools } from '../src/tools/query-catalog.js';
+import { registerMarketplaceTools } from '../src/tools/marketplace.js';
 import { FakeServer, FakeClient, makeConfig } from './harness.js';
 
 /**
@@ -81,7 +82,7 @@ describe('drop-sweep — none of the 10 W2-dropped tools reappear in tools/list'
     server = new FakeServer();
     const client = new FakeClient();
     const config = makeConfig();
-    // Mirror src/index.ts (all 8 register* calls). If a new register* call lands
+    // Mirror src/index.ts (all 9 register* calls). If a new register* call lands
     // in production, add it here too.
     registerReadTools(server.asMcpServer(), client.asDkgClient(), config);
     registerAssertionTools(server.asMcpServer(), client.asDkgClient(), config);
@@ -90,6 +91,7 @@ describe('drop-sweep — none of the 10 W2-dropped tools reappear in tools/list'
     registerHealthTools(server.asMcpServer(), client.asDkgClient(), config);
     registerChatTools(server.asMcpServer(), client.asDkgClient(), config);
     registerQueryCatalogTools(server.asMcpServer(), client.asDkgClient(), config);
+    registerMarketplaceTools(server.asMcpServer(), client.asDkgClient(), config);
   });
 
   it.each(DROPPED_TOOLS)('does not register %s', (name) => {
@@ -131,8 +133,11 @@ describe('drop-sweep — none of the 10 W2-dropped tools reappear in tools/list'
   // Cross-graph query-catalog discovery: +1 read-only tool, taking the full
   // surface from 33 → 34. It verifies catalog presence instead of inferring it
   // from context-graph names or descriptions.
-  it('registered surface contains exactly 34 tools (full production surface, post-PR locked count)', () => {
-    expect(server.tools.size).toBe(34);
+  // Marketplace tools for agents: +4 (services, buy, call, budget), taking the
+  // full surface from 34 -> 38. Services and budget only read; buy and call spend
+  // through the node, within what the node operator allows.
+  it('registered surface contains exactly 38 tools (full production surface, post-PR locked count)', () => {
+    expect(server.tools.size).toBe(38);
   });
 });
 

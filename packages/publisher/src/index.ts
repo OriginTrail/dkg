@@ -38,6 +38,15 @@ export {
   listAssertionScopedGraphUris,
   listGraphsByPrefix,
   type AssertionScopedGraphRootMode,
+  readAssertionScopedQuads,
+  assertionScopedHasQuads,
+  deleteAssertionScopedQuads,
+  dropAssertionScopedGraphs,
+  snapshotAssertionScopedGraphs,
+  restoreAssertionScopedGraphSnapshot,
+  createAssertionScopedGraphReplacement,
+  type AssertionScopedGraphSnapshot,
+  type AssertionScopedGraphReplacement,
 } from './assertion-scoped-graphs.js';
 export {
   canonicalPublishPayload,
@@ -158,6 +167,7 @@ export {
   parseEncodedWorkspaceGossipPayload,
   type ConfirmWorkspaceGossipBeforeCommit,
   type EncodedWorkspaceGossipPayload,
+  type WorkspaceGossipScope,
   type PrepareWorkspaceGossip,
 } from './workspace-gossip-payload.js';
 export {
@@ -586,7 +596,7 @@ export { PromoteAdmissionError, type PromoteAdmissionPhase, type PromoteAdmissio
 // Share-queue retention core (OT-RFC-73 P10a). Passive: the mode, the timer and the config that drive it are the daemon's (P10b); the mode defaults to off.
 export {
   createShareRetention, ShareRetentionAdmissionUnavailableError, SHARE_RETENTION_DEFAULTS, SHARE_RETENTION_MODES, SHARE_RETENTION_WINDOW_MS,
-  type ShareRetention, type ShareRetentionBatchResult, type ShareRetentionConfig, type ShareRetentionCounters, type ShareRetentionJob,
+  type PromoteRetentionOwner, type ShareRetentionOptions, type ShareRetention, type ShareRetentionBatchResult, type ShareRetentionConfig, type ShareRetentionCounters, type ShareRetentionJob,
   type ShareRetentionLogger, type ShareRetentionMode, type ShareRetentionPassSummary, type ShareRetentionSkip,
 } from './async-promote-retention.js';
 export { PROMOTE_RETENTION_JOB_CLASSES, PROMOTE_RETENTION_KEEP_REASONS, type PromoteRetentionJobClass, type PromoteRetentionKeepReason } from './async-promote-retention-policy.js';

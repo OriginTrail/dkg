@@ -1,6 +1,7 @@
 """Read-only full-denominator evidence reduction; never repairs a failed operation."""
 import json,pathlib,sys,collections,datetime,hashlib,math
 from payload_evidence import audit_graphs
+from rdf_identity import quad_multiset, term_identity, XSD_STRING
 from metadata_evidence import index_authoritative_metadata, preserves_original_operation, valid_operation_record
 from campaign_manifest import load_campaign, campaign_counts
 from publication_evidence import validate_publication_cohort
@@ -13,16 +14,17 @@ cg=campaign['contextGraphId']; author=campaign['author']; dkg='http://dkg.io/ont
 injected_labels=['share:'+fault['name'] for fault in campaign['faults']]
 metadata_graph=f'did:dkg:context-graph:{cg}/_meta'
 index=index_authoritative_metadata(rdf,metadata_graph); before=index_authoritative_metadata(pre,metadata_graph)
-def exact(rows):return sorted((r['p']['value'],r['o']['type'],r['o']['value'],r['o'].get('datatype'),r['o'].get('xml:lang')) for r in rows)
+exact = quad_multiset
 def property(rows,p):return [r['o']['value'] for r in rows if r['p']['value']==dkg+p]
 def exact_property(rows,p,expected,kind='literal'):
  values=[r['o'] for r in rows if r['p']['type']=='uri' and r['p']['value']==dkg+p]
  if len(values)!=1:return False
  value=values[0]
- if kind=='uri':return value['type']=='uri' and value['value']==expected
- return (value['type'] in ('literal','typed-literal') and value['value']==expected
-  and value.get('datatype','http://www.w3.org/2001/XMLSchema#string')=='http://www.w3.org/2001/XMLSchema#string'
-  and not value.get('xml:lang'))
+ try:
+  expected_term = ('uri', expected) if kind == 'uri' else ('literal', expected, XSD_STRING, '')
+  return term_identity(value) == expected_term
+ except ValueError:return False
+
 catalogs=read(end/'catalogs.json')
 inventory_scope=load_scope_evidence(campaign,end)
 inv=inventory_scope.pop('rows'); cr=inventory_scope.pop('catalogRows')

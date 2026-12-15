@@ -1,8 +1,8 @@
 import {
   compareSwmAuthorInventoryRowsV1,
-  snapshotSwmAuthorInventoryRowsV1,
+  snapshotLocalSwmInventoryRows,
   type SwmAuthorInventoryRowV1,
-  type SwmAuthorInventorySnapshotV1,
+  type LocalSwmInventorySnapshot,
 } from '@origintrail-official/dkg-core';
 import type { EncodedSwmAuthorInventoryKeyV1 } from './swm-author-inventory-commit-plan.js';
 import { sqlBlobsEqualV1 } from './scalars.js';
@@ -37,7 +37,7 @@ function requireExactText(source: SqlRowV1): void {
 interface VerifiedStoredSwmRowsV1 {
   readonly retainedBytes: number;
   readonly key: EncodedSwmAuthorInventoryKeyV1;
-  readonly rows: SwmAuthorInventorySnapshotV1['rows'];
+  readonly rows: LocalSwmInventorySnapshot['rows'];
   readonly sqlOrder: readonly SwmAuthorInventoryRowV1[];
   readonly byUal: ReadonlyMap<string, number>;
   readonly blobs: Uint8Array;
@@ -72,7 +72,7 @@ function decodeStoredSwmRowsV1(
   key: EncodedSwmAuthorInventoryKeyV1,
   stored: readonly SqlRowV1[],
   matching?: VerifiedStoredSwmRowsV1,
-): { rows: SwmAuthorInventorySnapshotV1['rows']; cache?: VerifiedStoredSwmRowsV1 } {
+): { rows: LocalSwmInventorySnapshot['rows']; cache?: VerifiedStoredSwmRowsV1 } {
   for (const source of stored) requireExactText(source);
   if (matching && stored.length === matching.sqlOrder.length
       && stored.every((source, index) => exactRow(source, matching, index))) {
@@ -102,7 +102,7 @@ function decodeStoredSwmRowsV1(
     return row;
   });
   // Rejects duplicate identities or coordinates even when individual rows matched.
-  const rows = snapshotSwmAuthorInventoryRowsV1([...sqlOrder].sort(compareSwmAuthorInventoryRowsV1));
+  const rows = snapshotLocalSwmInventoryRows([...sqlOrder].sort(compareSwmAuthorInventoryRowsV1));
   return { rows, cache: blobs && {
     key: { scope: Uint8Array.from(key.scope), author: Uint8Array.from(key.author) },
     rows, blobs, sqlOrder, retainedBytes,

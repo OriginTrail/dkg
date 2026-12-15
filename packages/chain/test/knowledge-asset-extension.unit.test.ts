@@ -5,7 +5,8 @@
  *     an extension (ask × bytes × epochs / 1024, at least 1 wei), approved to
  *     the lifecycle contract first, sent from the wallet asked for or else the
  *     one a publish would pay from (gas, and the TRAC the extension costs), and
- *     answered with the end epoch read after it (its contract calls and the
+ *     answered with the end epoch read after it and the epoch it was paid in,
+ *     by its block's time, left out when that cannot be read (its contract calls and the
  *     wallets' balances stubbed; the cli's serving test extends a real asset
  *     on Hardhat);
  *   - on the mock, charged at 1 wei per KiB and epoch, and refused once the
@@ -39,7 +40,11 @@ function stubbedAdapter(ask: bigint, byteSize: bigint, endEpoch: bigint, wallets
     init: async () => undefined,
     getWalletFunding: async (address: string) => wallets.funding?.get(address.toLowerCase()) ?? { native: ONE, trac: ONE },
     contracts: { knowledgeAssetStorage: {}, askStorage: {} },
-    readContract: async (_c: unknown, label: string) => (label === 'askStorage.getStakeWeightedAverageAsk' ? ask : undefined),
+    // Chronos puts a time in epoch time / 100.
+    readContract: async (_c: unknown, label: string, _method: string, ...args: unknown[]) => (label === 'askStorage.getStakeWeightedAverageAsk' ? ask
+      : label === 'chronos.epochAtTimestamp' ? BigInt(args[0] as number) / 100n : undefined),
+    // The extension's block was mined at 900: epoch 9.
+    getBlockTimestamp: async (blockNumber: number) => (blockNumber === 7 ? 900 : 0),
     readKnowledgeAssetUpdateContext: async () => ({ ...context }),
     resolveContract: async (name: string) => ({ name, getAddress: async () => LIFECYCLE }),
     ensureV10ApproveTrac: async (...args: unknown[]) => { calls.approvals.push(args); },
@@ -58,9 +63,20 @@ describe('extendKnowledgeAssetLifetime on the EVM adapter', () => {
     const signer = adapter.getSignerAddress();
     const extension = await adapter.extendKnowledgeAssetLifetime(42n, 12);
     const tokenAmount = (10n ** 15n * 2_048n * 12n) / 1024n;
-    expect(extension).toEqual({ hash: ethers.ZeroHash, blockNumber: 7, txIndex: 0, success: true, tokenAmount, endEpoch: 25 });
+    expect(extension).toEqual({ hash: ethers.ZeroHash, blockNumber: 7, txIndex: 0, success: true, tokenAmount, endEpoch: 25, epoch: 9 });
     expect(calls.approvals).toEqual([[expect.objectContaining({ address: signer }), LIFECYCLE, tokenAmount, 'extend knowledge asset']]);
     expect(calls.sends).toEqual([['KnowledgeAssetsLifecycle', 'extendKnowledgeAssetLifetime', [42n, 12, tokenAmount], { from: signer }]]);
+  });
+
+  it('answers the extension it paid for without its epoch when the chain cannot tell the time of its block', async () => {
+    for (const blockTime of [async () => 0, async () => { throw new Error('no endpoint has the block'); }]) {
+      const { adapter, calls } = stubbedAdapter(10n ** 15n, 2_048n, 13n);
+      Object.assign(adapter, { getBlockTimestamp: blockTime });
+      const extension = await adapter.extendKnowledgeAssetLifetime(42n, 12);
+      expect(extension).toMatchObject({ hash: ethers.ZeroHash, success: true, endEpoch: 25 });
+      expect('epoch' in extension).toBe(false);
+      expect(calls.sends).toHaveLength(1);
+    }
   });
 
   it('pays at least 1 wei, and refuses a wallet that is not the node\'s and a chain without the contracts', async () => {

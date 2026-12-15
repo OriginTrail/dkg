@@ -20,6 +20,7 @@ import { AsyncResource } from 'node:async_hooks';
 import { CoalescingRecurringTask, compareCodePoint, parseReadGraphIri, readGraphIri, type ReadGraphKey } from '@origintrail-official/dkg-core';
 import { withDefaultStoreWorkPriority } from '../store-priority-scheduler.js';
 import type { TripleStore } from '../triple-store.js';
+import { isReadGraphSnapshotImportHeld } from './snapshot-import-state.js';
 import { readGraphRuntimeOf } from './read-graph-store.js';
 import { buildReadGraph, refreshReadGraphRegistry, type ReadGraphBatching, type ReadGraphJobResult } from './rebuild.js';
 import { CURRENT_READ_GRAPH_VERSIONS, servingReadGraphGeneration, type ReadGraphVersions } from './state.js';
@@ -136,7 +137,7 @@ export class ReadGraphBuilder {
       if (key && servingReadGraphGeneration(row, versions) === undefined) jobs.set(row.readGraph, key);
     }
     const now = this.#options.now ?? Date.now;
-    const due = [...jobs].filter(([readGraph]) => (this.#retries.get(readGraph)?.retryAt ?? 0) <= now())
+    const due = [...jobs].filter(([readGraph]) => !isReadGraphSnapshotImportHeld(runtime, readGraph) && (this.#retries.get(readGraph)?.retryAt ?? 0) <= now())
       .sort(([left], [right]) => compareCodePoint(left, right));
     this.#pending = due.length;
     for (const [readGraph, key] of due) {
