@@ -193,11 +193,15 @@ export async function acknowledgeAgentRegistration(path: string, record: AgentKe
 }
 
 const credentialMutations = new WeakMap<object, Map<string, Promise<void>>>();
-/** Serialize preparation through activation, independently of the short file-write lock. */
-export function withAgentCredentialMutation<T>(owner: object, mutate: () => Promise<T>): Promise<T> {
+/** Protect a single identity through RDF persistence. New registrations also reserve the unique name. */
+export function withAgentCredentialMutation<T>(
+  owner: object, address: string, mutate: () => Promise<T>, registrationName?: string,
+): Promise<T> {
   let locks = credentialMutations.get(owner);
   if (!locks) { locks = new Map(); credentialMutations.set(owner, locks); }
-  return withKeyedLocks(locks, ['credentials'], mutate);
+  const keys = ['address:' + address.toLowerCase()];
+  if (registrationName !== undefined) keys.push('name:' + registrationName);
+  return withKeyedLocks(locks, keys, mutate);
 }
 
 /** A credential save is strict, including a sync failure after replacement. */
