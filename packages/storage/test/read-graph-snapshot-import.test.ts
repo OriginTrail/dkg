@@ -9,6 +9,9 @@ import { AGENT, layerFixture, layeredStore, q, readyRow, expectLayerUnions } fro
 
 const endpoint = process.env.BLAZEGRAPH_TEST_URL;
 if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Blazegraph endpoint required');
+// A case takes up to 3.7 s against a live server in passing CI runs, and slow bursts there have pushed single
+// cases past vitest's 5 s default. Live runs get more time; in-memory runs keep the default.
+const LIVE_TIMEOUT_MS = endpoint ? 30_000 : undefined;
 async function fixture(serial = true, backend: 'embedded' | 'worker' | 'blazegraph' = endpoint ? 'blazegraph' : 'embedded') {
   const live = backend === 'blazegraph';
   const raw = live ? new BlazegraphStore(endpoint!) : backend === 'worker' ? new OxigraphWorkerStore() : new OxigraphStore();
@@ -46,7 +49,7 @@ it('keeps small imports incremental and wakes once only after real writes', asyn
     }, wake);
     expect(wake).toHaveBeenCalledOnce();
   } finally { await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('marks bulk writes dirty atomically and rebuilds their exact union once after the round', async () => {
   const f = await fixture(); const wake = vi.fn();
@@ -67,7 +70,7 @@ it('marks bulk writes dirty atomically and rebuilds their exact union once after
     expect((await f.rebuild()).outcome).toBe('done');
     await expectLayerUnions(f.raw, f.layer, f, 'rebuilt bulk import');
   } finally { await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('keeps ordinary maintenance on an adapter that cannot serialize update transactions', async () => {
   const f = await fixture(false);
@@ -77,7 +80,7 @@ it('keeps ordinary maintenance on an adapter that cannot serialize update transa
     expect(isReadGraphSnapshotImportHeld(f.layer.runtime, f.readGraphs.wholeSwm)).toBe(false);
     await expectLayerUnions(f.raw, f.layer, f, 'snapshot-isolated fallback');
   } finally { await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('fences subgraph rows created by another process after the importer cached its local state', async () => {
   const f = await fixture();
@@ -98,7 +101,7 @@ it('fences subgraph rows created by another process after the importer cached it
     const rows = await f.raw.query(`ASK { GRAPH <${sub}> { <urn:bulk:18> ?p ?o } }`);
     expect(rows).toMatchObject({ type: 'boolean', value: true });
   } finally { await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('preserves concurrent ordinary inserts and deletes across the final rebuild', async () => {
   const f = await fixture();
@@ -115,7 +118,7 @@ it('preserves concurrent ordinary inserts and deletes across the final rebuild',
     await expectLayerUnions(f.raw, f.layer, f, 'ordinary writers retained');
     expect(await f.raw.query(`ASK { GRAPH <${f.readGraphs.wholeSwm}> { <urn:bulk:1> ?p ?o } }`)).toMatchObject({ type: 'boolean', value: false });
   } finally { release(); await importing; await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('retains a dirty generation and wakes recovery when an import fails after a committed write', async () => {
   const f = await fixture(); const wake = vi.fn();
@@ -128,7 +131,7 @@ it('retains a dirty generation and wakes recovery when an import fails after a c
     await f.rebuild();
     await expectLayerUnions(f.raw, f.layer, f, 'failed round recovery');
   } finally { await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('shares the outer scope for nested imports of the same graph', async () => {
   const f = await fixture(); const outer = vi.fn(); const nested = vi.fn();
@@ -142,7 +145,7 @@ it('shares the outer scope for nested imports of the same graph', async () => {
     }, outer);
     expect(outer).toHaveBeenCalledOnce(); expect(nested).not.toHaveBeenCalled();
   } finally { await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('invalidates an external rebuild again in the same request as each later skipped mutation', async () => {
   const f = await fixture();
@@ -161,7 +164,7 @@ it('invalidates an external rebuild again in the same request as each later skip
     await f.rebuild();
     await expectLayerUnions(f.raw, f.layer, f, 'external rebuild superseded');
   } finally { await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('wakes after a replace committed but its wrapper threw, while preserving durable dirty evidence', async () => {
   const f = await fixture(); const wake = vi.fn();
@@ -179,7 +182,7 @@ it('wakes after a replace committed but its wrapper threw, while preserving dura
     await f.rebuild();
     await expectLayerUnions(f.raw, f.layer, f, 'indeterminate mutation recovered');
   } finally { await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('retains the hold until both independent imports of one graph have drained', async () => {
   const f = await fixture(); const wake = vi.fn();
@@ -204,7 +207,7 @@ it('retains the hold until both independent imports of one graph have drained', 
     await f.rebuild();
     await expectLayerUnions(f.raw, f.layer, f, 'concurrent imports complete');
   } finally { releases.forEach(release => release()); await Promise.allSettled(running); await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('drains writes already started by a failing round before releasing its build hold', async () => {
   const f = await fixture(); const wake = vi.fn();
@@ -238,7 +241,7 @@ it('drains writes already started by a failing round before releasing its build 
     expect((await f.rebuild()).outcome).toBe('done');
     await expectLayerUnions(f.raw, f.layer, f, 'drained failed import');
   } finally { release(); await Promise.all(drains); await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('uses the same atomic bulk path through the Oxigraph worker', async () => {
   const f = await fixture(true, 'worker');
@@ -268,4 +271,4 @@ it('keeps background jobs and repair out of a held import, then builds immediate
     expect(builder.status()).toMatchObject({ pending: 0, retrying: [], lastJob: { outcome: 'done' } });
     await expectLayerUnions(f.raw, f.layer, f, 'one post-import background build');
   } finally { await builder.close(); await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
