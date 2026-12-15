@@ -8,6 +8,8 @@ import {IInitializable} from "./interfaces/IInitializable.sol";
 import {ISubscriptionFunding} from "./interfaces/ISubscriptionFunding.sol";
 import {ContractStatus} from "./abstract/ContractStatus.sol";
 import {Chronos} from "./storage/Chronos.sol";
+import {ConvictionStakingStorage} from "./storage/ConvictionStakingStorage.sol";
+import {ParametersStorage} from "./storage/ParametersStorage.sol";
 import {ServiceSubscriptionsStorage} from "./storage/ServiceSubscriptionsStorage.sol";
 import {QueryInferenceStorage} from "./storage/QueryInferenceStorage.sol";
 import {SubscriptionLib} from "./libraries/SubscriptionLib.sol";
@@ -29,18 +31,24 @@ import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
  * an account's subscription, so sellers verify every subscription the same way.
  *
  * Money: the whole payment moves from the buyer into the vault
- * (`ConvictionStakingStorage`), with no protocol fee, whether or not a treasury
- * is wired: every subscription token enters the query/inference pool. It is
- * booked to `QueryInferenceStorage` under the subscription's epoch, the epoch
- * in which the subscription's receipt value counts. The payment is
- * non-refundable, and no TRAC is ever sent to a seller.
+ * (`ConvictionStakingStorage`). While `ParametersStorage.protocolTreasury` is
+ * set, the vault then pays `protocolTreasuryFee` of it to the treasury
+ * (`ConvictionStakingStorage.transferStake`, `SubscriptionFeePaid`), as a
+ * Conviction Account's spends pay it (1.1.0), and the rest is booked to
+ * `QueryInferenceStorage` under the subscription's epoch, the epoch in which
+ * the subscription's receipt value counts. While no treasury is set the fee is
+ * 0 and the whole payment is booked, as before. The subscription's `cost`, in
+ * its record and its events, is its whole value, the fee included. The payment
+ * is non-refundable, and no TRAC is ever sent to a seller.
  *
  * Architecture: stateless logic, as `ServiceSubscriptions`, whose Conviction
  * Account paths it complements; the two contracts apply the same subscription
  * rules through `SubscriptionLib`. The Token, the vault,
- * `ServiceSubscriptionsStorage`, `QueryInferenceStorage` and `Chronos` are
- * wired at `initialize()`. Its only Token call is `transferFrom` from the buyer
- * to the vault, made after every storage write. It accepts no ETH.
+ * `ServiceSubscriptionsStorage`, `QueryInferenceStorage`, `Chronos` and, since
+ * 1.1.0, `ParametersStorage` are wired at `initialize()`. Its only Token call
+ * is `transferFrom` from the buyer to the vault, and its only vault call
+ * `transferStake` of the fee, both made after every storage write. It accepts
+ * no ETH.
  *
  * Gates: only the buyer that funded a subscription tops it up, and every
  * funding and top-up is refused while `QueryInferenceStorage` is paused, before
@@ -64,7 +72,13 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
     // Version history:
     //   1.0.0 — wallet-funded subscriptions of one epoch, and their top-ups and
     //           upgrades (OT-RFC-27).
-    string private constant _VERSION = "1.0.0";
+    //   1.1.0 — the marketplace before it opens. The protocol treasury fee: the
+    //           vault pays `protocolTreasuryFee` of each funding and top-up to
+    //           `protocolTreasury` (`transferStake`, `SubscriptionFeePaid`),
+    //           and `QueryInferenceStorage` books the value less it; 0 while no
+    //           treasury is set. `ParametersStorage` is wired at
+    //           `initialize()`.
+    string private constant _VERSION = "1.1.0";
 
     /// @notice A buyer's request to fund one subscription from its wallet: the
     ///         fields of an account's funding request, without the account.
@@ -86,6 +100,8 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
     ServiceSubscriptionsStorage public serviceSubscriptionsStorage;
     QueryInferenceStorage public queryInferenceStorage;
     Chronos public chronos;
+    /// @notice Where the protocol treasury and its fee are read (1.1.0).
+    ParametersStorage public parametersStorage;
 
     error TokenTransferFailed();
 
@@ -102,6 +118,7 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
         );
         queryInferenceStorage = QueryInferenceStorage(hub.getContractAddress("QueryInferenceStorage"));
         chronos = Chronos(hub.getContractAddress("Chronos"));
+        parametersStorage = ParametersStorage(hub.getContractAddress("ParametersStorage"));
     }
 
     function name() external pure virtual override returns (string memory) {
@@ -123,10 +140,11 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
      * @dev In order: funding is live, the session key, the subscription's epoch
      *      (the current one or the next), the budgets and the value by the
      *      funding rules, and one subscription per buyer and epoch. Then the
-     *      value is booked under the subscription's epoch, the record is
-     *      written under account 0 with a cost equal to the value and no
-     *      discount, window or spend, and last the payment is pulled. The buyer
-     *      approves this contract for the value beforehand.
+     *      value less the treasury fee is booked under the subscription's
+     *      epoch, the record is written under account 0 with a cost equal to
+     *      the value and no discount, window or spend, and last the payment is
+     *      pulled and the fee paid out of the vault. The buyer approves this
+     *      contract for the value beforehand.
      * @return subscriptionId `ServiceSubscriptions.subscriptionIdOf(msg.sender, r.epoch)`.
      */
     function fundFromWallet(WalletFundingRequest calldata r) external returns (bytes32 subscriptionId) {
@@ -148,8 +166,9 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
         subscriptionId = SubscriptionLib.subscriptionIdOf(buyer, r.epoch);
         if (subs.subscriptionExists(subscriptionId)) revert SubscriptionAlreadyFunded(subscriptionId);
 
-        // 4. The value under the subscription's epoch.
-        qis.addWalletFunding(r.epoch, value);
+        // 4. The value less the treasury fee under the subscription's epoch.
+        (address treasury, uint96 fee) = SubscriptionLib.treasuryFee(parametersStorage, value);
+        qis.addWalletFunding(r.epoch, value - fee);
 
         // 5. The record, under account 0.
         subs.createSubscription(
@@ -192,6 +211,9 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
             0,
             r.budgets
         );
+
+        // 7. The treasury fee, out of the vault the payment reached.
+        _payFee(subscriptionId, treasury, fee);
     }
 
     /**
@@ -202,8 +224,8 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
      *      wallet by `msg.sender`, and it has not ended. An addition to a
      *      stored budget repeats its class and price cap, which never change
      *      within a subscription; a new budget is appended under the funding
-     *      rules. The added value is booked under the subscription's epoch, as
-     *      the subscription's own value is.
+     *      rules. The added value, less the treasury fee, is booked under the
+     *      subscription's epoch, as the subscription's own value is.
      * @return value The value added, and paid.
      */
     function topUpFromWallet(
@@ -229,8 +251,10 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
         );
         value = t.value;
 
-        // 3. The value under the subscription's epoch, and the record.
-        qis.addWalletFunding(s.epoch, value);
+        // 3. The value less the treasury fee under the subscription's epoch,
+        //    and the record.
+        (address treasury, uint96 fee) = SubscriptionLib.treasuryFee(parametersStorage, value);
+        qis.addWalletFunding(s.epoch, value - fee);
         subs.applyTopUp(
             subscriptionId,
             ServiceSubscriptionsStorage.TopUpAmounts({
@@ -248,6 +272,9 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
         _pull(buyer, value);
 
         emit SubscriptionToppedUp(subscriptionId, 0, buyer, value, value, planDigest, additions);
+
+        // 5. The treasury fee, out of the vault the payment reached.
+        _payFee(subscriptionId, treasury, fee);
     }
 
     // ============================================================
@@ -258,5 +285,13 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
     ///      short balance or allowance; a `false` return reverts here.
     function _pull(address from, uint96 amount) internal {
         if (!tokenContract.transferFrom(from, stakingStorageAddress, amount)) revert TokenTransferFailed();
+    }
+
+    /// @dev Pay `fee` to `treasury` out of the vault, after the payment that
+    ///      brought it there: nothing while it is 0 (1.1.0).
+    function _payFee(bytes32 subscriptionId, address treasury, uint96 fee) internal {
+        if (fee == 0) return;
+        emit SubscriptionFeePaid(subscriptionId, treasury, fee);
+        ConvictionStakingStorage(stakingStorageAddress).transferStake(treasury, fee);
     }
 }

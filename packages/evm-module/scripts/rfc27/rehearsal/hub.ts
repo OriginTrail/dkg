@@ -167,7 +167,7 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
     check(`${n} is ${MINIMUM_VERSIONS[n]} or later`, atLeastVersion(versions[n], MINIMUM_VERSIONS[n]), versions[n]);
   }
   check(
-    'ServiceSubscriptions 1.4.0 or later is beside PublishingConviction 10.4.0 or later, and an older one beside an older one',
+    'ServiceSubscriptions 1.4.0 or later is beside PublishingConviction 10.4.0 or later (1.5.0 or later beside 10.5.0 or later), and an older one beside an older one',
     servicePairWorks(versions.ServiceSubscriptions, versions.PublishingConviction),
     `${versions.ServiceSubscriptions} beside ${versions.PublishingConviction}`,
   );

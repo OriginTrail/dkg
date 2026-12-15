@@ -706,10 +706,12 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
       expect(atLeastVersion('10.3.0', 'any')).to.equal(false);
     });
 
-    it('accept ServiceSubscriptions 1.4.0 or later only beside PublishingConviction 10.4.0 or later, and the reverse, as the deploy does', () => {
+    it('accept ServiceSubscriptions 1.4.0 or later only beside PublishingConviction 10.4.0 or later, 1.5.0 or later only beside 10.5.0 or later, and the reverse, as the deploy does', () => {
       for (const [subscriptions, publishing] of [
         ['1.4.0', '10.4.0'],
-        ['1.4.1', '10.10.0'],
+        ['1.4.1', '10.4.2'],
+        ['1.5.0', '10.5.0'],
+        ['1.5.1', '10.10.0'],
         ['2.0.0', '11.0.0'],
         // Older builds of both, as the testnet keeps them, go together; 1.3.0 and 10.3.0 were never released.
         ['1.2.0', '10.2.0'],
@@ -727,6 +729,11 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
         ['1.2.0', '10.4.0'],
         ['1.3.0', '10.4.0'],
         ['1.3.0', '10.2.0'],
+        // The treasury fee: 1.5.0 takes it and needs 10.5.0, which leaves it to 1.5.0.
+        ['1.5.0', '10.4.0'],
+        ['1.4.0', '10.5.0'],
+        ['1.4.1', '10.10.0'],
+        ['1.2.0', '10.5.0'],
       ]) {
         expect(servicePairWorks(subscriptions, publishing), `${subscriptions} ${publishing}`).to.equal(false);
       }

@@ -112,23 +112,29 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
  *       a scheduled account's base spent on services, which moves to (b) and
  *       `ServiceSpendingStorage` records (10.4.0);
  *   (b) the query/inference pool, as the service spends that
- *       `ServiceSubscriptions` books there;
+ *       `ServiceSubscriptions` books there, less their treasury fee;
  *   (c) the protocol treasury — as the treasury EMISSION pool
  *       (`TREASURY_SHARD_ID`, written alongside (a) by `_bookWindows` and
  *       paid out per elapsed epoch via `collectTreasuryEmission`) plus the
  *       immediate `ConvictionStakingStorage.transferStake` skims on
- *       publishing spends and on the expiry tail.
+ *       publishing spends, on the expiry tail, and (10.5.0, with
+ *       `ServiceSubscriptions` 1.5.0) on service spends.
  * Fee basis: the treasury fee (`ParametersStorage.protocolTreasuryFee`, bps,
  * read when an amount is booked) is ASSESSED on every staker-bound amount.
  * `_bookWindows` splits a window's remainder into `net` to the staker shard
  * and `fee` to the treasury shard on the SAME forward curve, an accounting
  * split with no TRAC moving in the call, as the 10.0.8 schedule did. A
  * publishing spend and the expiry tail skim their fee at once — the vault is
- * funded at those points. Service spends are refused while a treasury is
- * wired, so they carry no fee. Every fee term is 0 while
- * `protocolTreasury == address(0)` (the live state on every chain today —
- * note `protocolTreasuryFee` itself is live at 300 bps; the unset recipient
- * is the kill switch).
+ * funded at those points. A service spend carries the fee too, on what a
+ * publish of the same split would book: its whole cost for a use-time account,
+ * its top-up part for a scheduled one, whose base its schedule booked.
+ * `ServiceSubscriptions` (1.5.0), which books the spend, takes it: it books
+ * the cost less the fee in the query/inference pool and pays the fee out of
+ * the vault at once, so this contract moves no TRAC for a service spend
+ * (10.5.0; until then service spends were refused while a treasury was wired).
+ * Every fee term is 0 while `protocolTreasury == address(0)` (the live state
+ * on every chain today — note `protocolTreasuryFee` itself is live at 300 bps;
+ * the unset recipient is the kill switch).
  *
  * Caller gates:
  *   - Mutating entry points driven by user actions are
@@ -303,7 +309,17 @@ contract PublishingConviction is
     //          booking's curve is `_forwardCurve`, shared by `_emitForwardFrom`
     //          and `_recordServiceSpend`. Publishing, `getRemainingAllowance` and
     //          every other view are unchanged.
-    string private constant _VERSION = "10.4.0";
+    // 10.5.0 — the marketplace before it opens. `coverServiceCost` no longer
+    //          reverts `ServiceFundingPausedTreasuryWired` while a protocol
+    //          treasury is set (the error stays declared, so the ABI keeps it):
+    //          `ServiceSubscriptions` 1.5.0 takes the treasury fee from each
+    //          service spend, on what a publish of the same split would book.
+    //          This contract still moves no TRAC for a service spend.
+    //          Publishing and every view are unchanged. Needs
+    //          `ServiceSubscriptions` 1.5.0 or later, which takes the fee: an
+    //          older one would book a service spend with no fee while a
+    //          treasury is set.
+    string private constant _VERSION = "10.5.0";
 
     uint256 public constant BPS_DENOMINATOR = 10_000;
     /// @notice EpochStorage shard ID for the staker reward pool. Mirrors
@@ -484,7 +500,8 @@ contract PublishingConviction is
     ///         the Hub names `ServiceSubscriptions`.
     error OnlyServiceSubscriptions(address caller);
     // `ServiceFundingPausedTreasuryWired` / `ZeroServiceValue` are declared in
-    // {IServiceSpendingErrors}, shared with `ServiceSubscriptions`.
+    // {IServiceSpendingErrors}, shared with `ServiceSubscriptions`; since
+    // 10.5.0 nothing here reverts with the first.
     error NoConvictionAccount(address publishingAgent);
     // `InsufficientAllowance` / `AccountExpired` are declared in
     // {IPublishingConvictionErrors} (shared with KnowledgeAssetsLifecycle's
@@ -1022,15 +1039,15 @@ contract PublishingConviction is
      *
      * @dev Caller gate: `onlyServiceSubscriptions`. That contract checks the
      *      owner's opt-in, the grant and its limits before it calls, and
-     *      books `spend.cost` in the query/inference pool after it; this
-     *      function checks neither and adds only the spend.
+     *      books `spend.cost` in the query/inference pool after it, less the
+     *      treasury fee it takes (1.5.0); this function checks neither and
+     *      adds only the spend.
      *
      *      Behaviour — `coverPublishingCost` without the agent lookup, the
      *      KA-lifetime check and the staker-pool booking:
      *        1. `value == 0` reverts `ZeroServiceValue`.
-     *        2. A wired protocol treasury reverts
-     *           `ServiceFundingPausedTreasuryWired`: a service spend carries no
-     *           treasury fee and moves no TRAC.
+     *        2. A wired protocol treasury no longer stops it (10.5.0): the
+     *           caller takes the fee from `spend.cost`.
      *        3. An unknown account reverts `UnknownAccount`, and an expired
      *           one `AccountExpired`.
      *        4. Book the windows that have closed (`_sweepClosedWindows`).
@@ -1050,7 +1067,8 @@ contract PublishingConviction is
      *           as moved from the staker pool along the window's curve
      *           (`_recordServiceSpend`, 10.4.0).
      *
-     *      Does NOT move TRAC: the escrow is already in the vault.
+     *      Does NOT move TRAC: the escrow is already in the vault, and the
+     *      caller pays the treasury fee out of it.
      */
     function coverServiceCost(
         uint256 accountId,
@@ -1059,8 +1077,6 @@ contract PublishingConviction is
         uint96 value
     ) external onlyServiceSubscriptions returns (ServiceSpend memory spend) {
         if (value == 0) revert ZeroServiceValue();
-        address treasury = parametersStorage.protocolTreasury();
-        if (treasury != address(0)) revert ServiceFundingPausedTreasuryWired(treasury);
 
         PublishingConvictionStorage.Account memory acct =
             publishingConvictionStorage.getAccount(accountId);

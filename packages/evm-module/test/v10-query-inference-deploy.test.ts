@@ -61,8 +61,8 @@ describe('@integration The development deploy of the subscription contracts', ()
     const { Hub, Token, QIS, SSS, SS, SSW, QS, PC, StakingV10, KPI, Spending } = await loadFixture(deployFixture);
     expect(await QIS.version()).to.equal('1.0.0');
     expect(await SSS.version()).to.equal('1.2.0');
-    expect(await SS.version()).to.equal('1.4.0');
-    expect(await PC.version()).to.equal('10.4.0');
+    expect(await SS.version()).to.equal('1.5.0');
+    expect(await PC.version()).to.equal('10.5.0');
     expect(await StakingV10.version()).to.equal('10.2.0');
     expect(await KPI.version()).to.equal('10.2.0');
     expect(await Spending.version()).to.equal('1.0.0');
@@ -73,7 +73,7 @@ describe('@integration The development deploy of the subscription contracts', ()
     // The cap is 0 as deployed: an account scheduled in full spends no base on services, as under 10.3.0.
     expect(await Spending.baseServiceCapPerWindow()).to.equal(0n);
     expect(await Spending.effectiveBaseServiceCap()).to.equal(0n);
-    expect(await SSW.version()).to.equal('1.0.0');
+    expect(await SSW.version()).to.equal('1.1.0');
     expect(await QS.version()).to.equal('1.0.0');
     expect(await QS.name()).to.equal('QueryInferenceSettlement');
     expect(await Hub['isContract(address)'](await QS.getAddress())).to.equal(true);
@@ -95,11 +95,13 @@ describe('@integration The development deploy of the subscription contracts', ()
 
     expect(await SS.queryInferenceStorage()).to.equal(await QIS.getAddress());
     expect(await SS.serviceSubscriptionsStorage()).to.equal(await SSS.getAddress());
+    expect(await SS.convictionStakingStorage()).to.equal(await Hub.getContractAddress('ConvictionStakingStorage'));
     expect(await SSW.queryInferenceStorage()).to.equal(await QIS.getAddress());
     expect(await SSW.serviceSubscriptionsStorage()).to.equal(await SSS.getAddress());
     expect(await SSW.tokenContract()).to.equal(await Token.getAddress());
     expect(await SSW.stakingStorageAddress()).to.equal(await Hub.getContractAddress('ConvictionStakingStorage'));
     expect(await SSW.chronos()).to.equal(await Hub.getContractAddress('Chronos'));
+    expect(await SSW.parametersStorage()).to.equal(await Hub.getContractAddress('ParametersStorage'));
     expect(await SSW.status()).to.equal(true);
   });
 

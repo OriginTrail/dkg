@@ -369,10 +369,20 @@ reverts.
 
 ## 7. Constants that stay as they are
 
-- `ParametersStorage.protocolTreasury` stays the zero address. While a
-  treasury is wired, `PublishingConviction` refuses every Conviction Account
-  service spend (`ServiceFundingPausedTreasuryWired`), so Conviction Account
-  funding of service subscriptions would stop.
+- `ParametersStorage.protocolTreasury` stays the zero address, so no treasury
+  fee is taken. What setting it later does depends on the builds registered:
+  - From `PublishingConviction` 10.5.0, `ServiceSubscriptions` 1.5.0 and
+    `ServiceSubscriptionsWallet` 1.1.0, a set treasury switches the fee on for
+    marketplace purchases too. Each funding and top-up, from an account or a
+    wallet, pays `protocolTreasuryFee` (300 bps today, at most 1,000) of its
+    cost to the treasury out of the vault (`SubscriptionFeePaid`), and the
+    query/inference pool books the rest. As for a publish, an account that
+    10.0.8 or 10.1.0 scheduled in full pays it only on the part its top-up
+    buffer pays, never on its base. The fee is set with
+    `ParametersStorage.setProtocolTreasuryFee`.
+  - Under the older builds, a set treasury stops every Conviction Account
+    service spend (`ServiceFundingPausedTreasuryWired`), and wallet purchases
+    pay no fee. Do not set it while any of them is registered.
 - λ, `QueryInferenceStorage.lambdaBps` (5,000 on testnet), is taken by an epoch
   when its first value counts, and kept. A change through `setLambdaBps` applies
   to every epoch with no value yet, and moves no other.

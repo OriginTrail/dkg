@@ -39,7 +39,7 @@ export async function checkDeployment(ctx: PoolCtx, current: bigint): Promise<{ 
     report.check(`${n} is ${want} or later`, atLeastVersion(versions[n], want), versions[n]);
   }
   report.check(
-    'ServiceSubscriptions 1.4.0 or later is beside PublishingConviction 10.4.0 or later, and an older one beside an older one',
+    'ServiceSubscriptions 1.4.0 or later is beside PublishingConviction 10.4.0 or later (1.5.0 or later beside 10.5.0 or later), and an older one beside an older one',
     servicePairWorks(versions.ServiceSubscriptions, versions.PublishingConviction),
     `${versions.ServiceSubscriptions} beside ${versions.PublishingConviction}`,
   );

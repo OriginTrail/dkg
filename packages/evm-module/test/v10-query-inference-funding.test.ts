@@ -3,8 +3,10 @@
 // ServiceSubscriptionsWallet registered in the Hub, on the real account stack.
 //
 // Groups:
-//   - wallet funding: the whole value into the vault with no fee, even with a
-//     treasury wired; the record under account 0 and SubscriptionFunded;
+//   - wallet funding: the whole value into the vault, with no fee while no
+//     treasury is set and, with one wired, the treasury fee paid out of the
+//     vault and the rest booked (1.1.0); the record under account 0 and
+//     SubscriptionFunded;
 //   - the subscription: one epoch, the current one (from now to the boundary) or the
 //     next (from its start), no other; one per buyer and epoch, shared by
 //     wallet and Conviction Account subscriptions;
@@ -306,15 +308,17 @@ describe('@integration Subscription funding for the query/inference pool', funct
       ]);
     });
 
-    it('takes no fee with a protocol treasury wired: the whole value still lands in the vault', async () => {
+    it('pays the treasury fee with a protocol treasury wired (1.1.0): the vault keeps the rest, which is booked', async () => {
       await f.Params.setProtocolTreasury(treasury.address);
       const vaultBefore = await vaultBalance();
       const treasuryBefore = await f.Token.balanceOf(treasury.address);
+      const fee = (50n * TRAC * (await f.Params.protocolTreasuryFee())) / 10_000n;
       const r = walletRequestOf(await h.epochNow(), { budgets: [budget(0, CLASS_INFERENCE, 50n * TRAC)] });
       await walletFund(r);
-      expect(await vaultBalance()).to.equal(vaultBefore + 50n * TRAC);
-      expect(await f.Token.balanceOf(treasury.address)).to.equal(treasuryBefore);
-      expect(await f.QIS.walletFunding(r.epoch)).to.equal(50n * TRAC);
+      expect(await vaultBalance()).to.equal(vaultBefore + 50n * TRAC - fee);
+      expect(await f.Token.balanceOf(treasury.address)).to.equal(treasuryBefore + fee);
+      expect(await f.QIS.walletFunding(r.epoch)).to.equal(50n * TRAC - fee);
+      expect((await f.SSS.getSubscription(subscriptionIdOf(buyer.address, r.epoch))).cost).to.equal(50n * TRAC);
     });
 
     it('a short allowance or balance reverts in the Token, with no partial effect', async () => {

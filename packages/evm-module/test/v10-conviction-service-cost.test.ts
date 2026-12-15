@@ -1,4 +1,4 @@
-// PublishingConviction 10.4.0 — coverServiceCost, the allowance spend behind
+// PublishingConviction 10.5.0 — coverServiceCost, the allowance spend behind
 // Conviction Account service spending (OT-RFC-27).
 //
 // Every call goes through MockServiceSubscriptions, a stub registered in the
@@ -8,10 +8,10 @@
 // Covered:
 //   - the gate: only the contract the Hub names ServiceSubscriptions, looked up
 //     on every call;
-//   - the refusals and their order: a zero value, a wired treasury, an unknown
-//     or expired account, and an allowance short of the cost, the top-up buffer
-//     alone for an account that 10.0.8 or 10.1.0 scheduled, with no partial
-//     effect;
+//   - the refusals and their order: a zero value, an unknown or expired
+//     account, and an allowance short of the cost, the top-up buffer alone for
+//     an account that 10.0.8 or 10.1.0 scheduled, with no partial effect; a
+//     wired treasury no longer refuses it (10.5.0);
 //   - the spend, exactly as publishing spends: every discount tier, the 1-wei
 //     floor, the window allowance first and then the top-up buffer, a window
 //     shared with publishing, and a later window's own allowance;
@@ -70,7 +70,7 @@ async function deployFixture() {
   return { ...stack, EpochStorage, ParametersStorage, ConvictionStakingStorage, PublishingConviction, Stub };
 }
 
-describe('@integration PublishingConviction 10.4.0 coverServiceCost', function () {
+describe('@integration PublishingConviction 10.5.0 coverServiceCost', function () {
   let accounts: SignerWithAddress[];
   let HubContract: Hub;
   let Token: Token;
@@ -226,18 +226,21 @@ describe('@integration PublishingConviction 10.4.0 coverServiceCost', function (
       await expect(coverCall(424242n, 0n)).to.be.revertedWithCustomError(Logic, 'ZeroServiceValue');
     });
 
-    it('a wired treasury pauses it with ServiceFundingPausedTreasuryWired, before the account is read', async () => {
+    it('a wired treasury no longer stops it (10.5.0): the whole cost is spent and returned, no TRAC moves, and the fee is the caller\'s', async () => {
       const { accountId } = await createAccountFor(owner);
       const treasury = accounts[12].address;
       await Params.setProtocolTreasury(treasury);
-      for (const id of [accountId, 424242n]) {
-        await expect(coverCall(id, TRAC))
-          .to.be.revertedWithCustomError(Logic, 'ServiceFundingPausedTreasuryWired')
-          .withArgs(treasury);
-      }
-      // Unwiring the treasury lifts the pause.
-      await Params.setProtocolTreasury(ethers.ZeroAddress);
-      await expect(coverCall(accountId, TRAC)).to.emit(Logic, 'ServiceCostCovered');
+      const vaultBefore = await Token.balanceOf(await Vault.getAddress());
+      const treasuryBefore = await Token.balanceOf(treasury);
+      const { spend, receipt } = await cover(accountId, 10n * TRAC);
+      expect(spend.cost).to.equal(costOf(10n * TRAC, 2_000n));
+      expect(spend.spentFromWindow + spend.spentFromTopUp).to.equal(spend.cost);
+      expect(await Token.balanceOf(treasury)).to.equal(treasuryBefore);
+      expect(await Token.balanceOf(await Vault.getAddress())).to.equal(vaultBefore);
+      const token = (Token.target as string).toLowerCase();
+      expect(receipt.logs.filter((l) => l.address.toLowerCase() === token)).to.have.length(0);
+      // The account is read, as with no treasury.
+      await expect(coverCall(424242n, TRAC)).to.be.revertedWithCustomError(PCS, 'UnknownAccount').withArgs(424242n);
     });
 
     it('an unknown account reverts UnknownAccount', async () => {

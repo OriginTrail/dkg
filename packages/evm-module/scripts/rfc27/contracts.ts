@@ -82,8 +82,8 @@ export const NEW_CONTRACTS: readonly string[] = [
 /**
  * The lowest version of each contract the scripts accept after the deploy: what
  * the testnet holds. A later build passes too, so a checkout ahead of the
- * testnet, such as `PublishingConviction` 10.4.0 with `ServiceSubscriptions`
- * 1.4.0 and `StakingV10` and `StakingKPI` 10.2.0, still runs against it.
+ * testnet, such as `PublishingConviction` 10.5.0 with `ServiceSubscriptions`
+ * 1.5.0 and `StakingV10` and `StakingKPI` 10.2.0, still runs against it.
  */
 export const MINIMUM_VERSIONS: Readonly<Record<string, string>> = {
   ServiceSubscriptionsStorage: '1.2.0',
@@ -118,11 +118,15 @@ export function atLeastVersion(version: string, minimum: string): boolean {
  * 10.4.0 added, and lets an account scheduled in full opt in, whose fundings
  * an older `PublishingConviction` refuses; `PublishingConviction` 10.4.0 or
  * later lets such an account pay from its base, which only
- * `ServiceSubscriptions` 1.4.0 or later reports. Older builds of both go
+ * `ServiceSubscriptions` 1.4.0 or later reports. `ServiceSubscriptions` 1.5.0
+ * or later takes the treasury fee and needs `PublishingConviction` 10.5.0 or
+ * later, which runs a service spend while a treasury is set; 10.5.0 or later
+ * leaves the fee to it, so needs 1.5.0 or later. Older builds of both go
  * together. 1.3.0 and 10.3.0 were never released; the deploy still keeps a
  * 1.3.0 to a 10.3.0 or later, and so does this.
  */
 export function servicePairWorks(subscriptions: string, publishing: string): boolean {
+  if (atLeastVersion(subscriptions, '1.5.0') !== atLeastVersion(publishing, '10.5.0')) return false;
   const [reads, spends] = [atLeastVersion(subscriptions, '1.4.0'), atLeastVersion(publishing, '10.4.0')];
   if (reads || spends) return reads && spends;
   return !atLeastVersion(subscriptions, '1.3.0') || atLeastVersion(publishing, '10.3.0');

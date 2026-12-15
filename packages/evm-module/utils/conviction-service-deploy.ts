@@ -5,7 +5,8 @@ import { HardhatRuntimeEnvironment } from 'hardhat/types';
 // StakingV10 these contracts cannot run on, keep a PublishingConviction or a
 // ServiceSubscriptions, StakingV10 or StakingKPI the Hub does not name, leave a
 // ServiceSubscriptions and a PublishingConviction that do not work together,
-// leave a PublishingConviction 10.4.0 or later without the contracts it needs,
+// leave a PublishingConviction 10.4.0 or later without the contracts it needs
+// (from 10.5.0, a ServiceSubscriptions that takes the treasury fee),
 // redeploy or replace a ServiceSpendingStorage, or leave a StakingV10 or
 // a StakingKPI that does not read it; 052d (ServiceSubscriptions) reads the
 // PublishingConviction build a run leaves, and 052e (QueryInferenceStorage) the
@@ -190,6 +191,15 @@ export async function publishingConvictionAfterRun(
  *     `currentWindowAllowance`, so beside an older `PublishingConviction` that
  *     view reverts for every account. The pair is registered together, as
  *     above.
+ *   - `ServiceSubscriptions` 1.5.0 or later takes the protocol treasury fee
+ *     of an account funding, and needs `PublishingConviction` 10.5.0 or
+ *     later, which runs a service spend while a treasury is set. Beside 10.4.0
+ *     a set treasury would refuse every account funding again. The pair is
+ *     registered together, as above.
+ *   - `PublishingConviction` 10.5.0 or later leaves the treasury fee of a
+ *     service spend to the `ServiceSubscriptions` that calls it, so it needs
+ *     1.5.0 or later: an older one would book a spend's whole cost while a
+ *     treasury is set, and pay the treasury nothing.
  *   - `PublishingConviction` 10.4.0 or later lets an account scheduled in full
  *     spend its base on services, up to the cap that
  *     `ServiceSpendingStorage` (052g) holds, which records the spend as moved
@@ -251,14 +261,18 @@ export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironmen
   const publishingAfter: { version: string; address?: string } = publishing ?? {
     version: await checkoutVersion(hre, 'PublishingConviction'),
   };
-  // ServiceSubscriptions 1.4.0 reads serviceBaseRemaining, which PublishingConviction 10.4.0 added; 1.3.0 lets an
-  // account scheduled in full opt in, which PublishingConviction 10.2.0 refuses to spend for.
+  // ServiceSubscriptions 1.5.0 takes the treasury fee, relying on PublishingConviction 10.5.0 to run while a treasury
+  // is set; 1.4.0 reads serviceBaseRemaining, which PublishingConviction 10.4.0 added; 1.3.0 lets an account scheduled
+  // in full opt in, which PublishingConviction 10.2.0 refuses to spend for.
+  const takesFee = versionAtLeast(subscriptions.version, [1, 5, 0]);
   const reads = versionAtLeast(subscriptions.version, [1, 4, 0]);
-  const neededPublishing: [number, number, number] | undefined = reads
-    ? [10, 4, 0]
-    : versionAtLeast(subscriptions.version, [1, 3, 0])
-      ? [10, 3, 0]
-      : undefined;
+  const neededPublishing: [number, number, number] | undefined = takesFee
+    ? [10, 5, 0]
+    : reads
+      ? [10, 4, 0]
+      : versionAtLeast(subscriptions.version, [1, 3, 0])
+        ? [10, 3, 0]
+        : undefined;
   if (neededPublishing !== undefined) {
     const after = publishingAfter;
     if (!versionAtLeast(after.version, neededPublishing)) {
@@ -269,14 +283,18 @@ export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironmen
       // Both reused, so both registered (checked above): the Hub names the pair already.
       const named = subscriptions.address !== undefined && after.address !== undefined;
       const why =
-        reads && versionAtLeast(after.version, [10, 3, 0])
+        takesFee && versionAtLeast(after.version, [10, 4, 0])
           ? named
-            ? 'its currentWindowAllowance reads serviceBaseRemaining, which that build lacks, so it reverts for every account. '
-            : 'Its currentWindowAllowance would read serviceBaseRemaining, which that build lacks, so it would revert ' +
-              'for every account. '
-          : named
-            ? 'an account scheduled in full can opt in, and every funding of its services reverts. '
-            : 'An account scheduled in full could opt in, and every funding of its services would revert. ';
+            ? 'while a treasury is set every account funding reverts. '
+            : 'While a treasury is set every account funding would revert. '
+          : reads && versionAtLeast(after.version, [10, 3, 0])
+            ? named
+              ? 'its currentWindowAllowance reads serviceBaseRemaining, which that build lacks, so it reverts for every account. '
+              : 'Its currentWindowAllowance would read serviceBaseRemaining, which that build lacks, so it would revert ' +
+                'for every account. '
+            : named
+              ? 'an account scheduled in full can opt in, and every funding of its services reverts. '
+              : 'An account scheduled in full could opt in, and every funding of its services would revert. ';
       throw new Error(
         `ServiceSubscriptions ${subscriptions.version} needs PublishingConviction ${neededPublishing.join('.')} or later ` +
           `on ${hre.network.name}, ` +
@@ -364,10 +382,13 @@ async function requireServiceSpendingReaders(
   }
 
   if (versionAtLeast(publishing.version, [10, 4, 0])) {
+    // From 10.5.0 the ServiceSubscriptions that calls it takes the treasury fee.
+    const leavesFee = versionAtLeast(publishing.version, [10, 5, 0]);
+    const feeUnpaid = leavesFee && !versionAtLeast(subscriptions.version, [1, 5, 0]);
     const missing = [
-      ...(versionAtLeast(subscriptions.version, [1, 4, 0])
+      ...(versionAtLeast(subscriptions.version, leavesFee ? [1, 5, 0] : [1, 4, 0])
         ? []
-        : [{ name: 'ServiceSubscriptions', after: subscriptions, needs: '1.4.0' }]),
+        : [{ name: 'ServiceSubscriptions', after: subscriptions, needs: leavesFee ? '1.5.0' : '1.4.0' }]),
       ...old.map((r) => ({ ...r, needs: '10.2.0' })),
     ];
     if (missing.length > 0) {
@@ -380,6 +401,11 @@ async function requireServiceSpendingReaders(
           'that spend as moved from the publishing pool, so a StakingV10 that does not read the storage would pay it ' +
           'twice, a StakingKPI that does not would report more than a claim pays, and a ServiceSubscriptions before ' +
           '1.4.0 would report no base for such an account. ' +
+          (feeUnpaid
+            ? 'From 10.5.0 it runs a service spend while a treasury is set and leaves the treasury fee to the ' +
+              'ServiceSubscriptions that calls it, so one before 1.5.0 would book the whole cost and pay the ' +
+              'treasury nothing. '
+            : '') +
           redeploy(missing),
       );
     }
