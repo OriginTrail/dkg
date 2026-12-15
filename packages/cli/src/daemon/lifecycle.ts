@@ -217,7 +217,6 @@ import { createContextGraphJoinPolicyStore } from './join-policy-store.js';
 
 import { createAdmissionRecoveryCapabilityProbe, createInitialPublisherState, createPublicSnapshotStore, createPublisherControlFromStore, startPublisherRuntimeWithOutcome } from '../publisher-runner.js';
 import { backfillVmPublishIntentIndexOnBoot } from './vm-publish-intent-backfill.js';
-import { runPublisherStartupWithRetry } from './publisher-startup-retry.js';
 import { createCatchupRunner, type CatchupJobResult, type CatchupRunner } from '../catchup-runner.js';
 import {
   reconcileConfiguredContextGraphMetadata,

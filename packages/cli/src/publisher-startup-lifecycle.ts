@@ -1,3 +1,4 @@
+import { runPublisherStartupWithRetry } from './daemon/publisher-startup-retry.js';
 import type { PublisherStartupOutcome, PublisherState } from './publisher-runner.js';
 
 type Phase = 'idle' | 'scheduled' | 'starting' | 'ready' | 'unavailable' | 'stopping' | 'stopped';
@@ -30,18 +31,15 @@ export function createPublisherStartupLifecycle(input: {
       timer = setTimeout(() => {
         if (controller.signal.aborted) return;
         phase = 'starting';
-        startup = (async () => {
-          const outcome = await input.start(controller.signal);
-          if (controller.signal.aborted) {
-            await outcome.runtime?.stop();
-            return;
-          }
-          state = outcome;
-          phase = outcome.availability.available ? 'ready' : 'unavailable';
-          if ('error' in outcome) {
-            input.log(`Async publisher startup failed: ${outcome.error instanceof Error ? outcome.error.message : String(outcome.error)}`);
-          }
-        })().catch(error => {
+        startup = runPublisherStartupWithRetry({
+          signal: controller.signal,
+          start: () => input.start(controller.signal),
+          log: message => input.log(message),
+          setState: outcome => {
+            state = outcome;
+            phase = outcome.availability.available ? 'ready' : 'unavailable';
+          },
+        }).catch(error => {
           if (!controller.signal.aborted && phase === 'starting') {
             phase = 'unavailable';
             state = { runtime: null, error, availability: { available: false,
