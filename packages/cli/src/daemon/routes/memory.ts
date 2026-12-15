@@ -1,3 +1,4 @@
+import { buildMemoryTurnIdentity, memoryTurnToQuads, writeMemoryTurnAssertion } from '../memory-turn.js';
 import { requireContextGraphReadAuthority } from './context-graph-read-authority.js';
 import { SUB_GRAPH_NOT_FOUND_CODE } from '@origintrail-official/dkg-publisher';
 // daemon/routes/memory.ts
@@ -19,7 +20,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   appendFile,
   chmod,
@@ -1513,17 +1514,10 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
     }
     const fileUri = `urn:dkg:file:${fileEntry.keccak256}`;
 
-    const turnIdentity = {
-      contextGraphId: resolvedContextGraphId,
-      subGraphName: subGraphName ?? null,
-      sessionUri: sessionUri ?? null,
-      turnId: effectiveTurnId,
-      fileHash: fileEntry.keccak256,
-      agent: requestAgentAddress,
-    };
-    const turnDigest = createHash('sha256').update(JSON.stringify(turnIdentity)).digest('hex');
-    const assertionName = `turn-${turnDigest.slice(0, 32)}`;
-    const turnUri = `did:dkg:context-graph:${resolvedContextGraphId}/turn/${assertionName}`;
+    const { assertionName, turnUri } = buildMemoryTurnIdentity({
+      contextGraphId: resolvedContextGraphId, subGraphName, sessionUri, effectiveTurnId,
+      fileHash: fileEntry.keccak256, agentAddress: requestAgentAddress,
+    });
 
     // 2. Run structural extraction
     let extractResult;
@@ -1552,104 +1546,20 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
       }
     }
 
-    // 4. Build assertion quads. assertion.write stamps the lifecycle WM graph.
-    const assertionGraphPlaceholder = '';
-    const quads: Array<{ subject: string; predicate: string; object: string; graph: string }> = [];
-
-    // Content triples from structural extraction
-    for (const t of extractResult.triples) {
-      quads.push({ ...t, graph: assertionGraphPlaceholder });
-    }
-    // Source-file linkage from extractor (rows 1 + 3)
-    for (const t of extractResult.sourceFileLinkage) {
-      quads.push({ ...t, graph: assertionGraphPlaceholder });
-    }
-    // Semantic triples (if any)
-    for (const t of semanticTriples) {
-      quads.push({ ...t, graph: assertionGraphPlaceholder });
-    }
-
-    // Ensure the turn is typed as a ConversationTurn
-    quads.push({
-      subject: turnUri,
-      predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-      object: 'http://schema.org/ConversationTurn',
-      graph: assertionGraphPlaceholder,
+    const quads = memoryTurnToQuads({
+      markdown, turnUri, effectiveTurnId, agentDid, now, sessionUri, extractResult, semanticTriples,
     });
-    quads.push({
-      subject: turnUri,
-      predicate: 'http://schema.org/name',
-      object: JSON.stringify(`Conversation turn ${effectiveTurnId}`),
-      graph: assertionGraphPlaceholder,
-    });
-    // Persist the markdown body so the UI can display turn content
-    // without fetching the source file separately
-    const truncatedBody = markdown.length > 2000 ? markdown.slice(0, 2000) + '...' : markdown;
-    quads.push({
-      subject: turnUri,
-      predicate: 'http://schema.org/description',
-      object: JSON.stringify(truncatedBody),
-      graph: assertionGraphPlaceholder,
-    });
-    // Source content type
-    quads.push({
-      subject: turnUri,
-      predicate: 'http://dkg.io/ontology/sourceContentType',
-      object: JSON.stringify('text/markdown'),
-      graph: assertionGraphPlaceholder,
-    });
-    // Agent attribution
-    quads.push({
-      subject: turnUri,
-      predicate: 'http://schema.org/agent',
-      object: agentDid,
-      graph: assertionGraphPlaceholder,
-    });
-    // Timestamp
-    quads.push({
-      subject: turnUri,
-      predicate: 'http://schema.org/dateCreated',
-      object: `"${now}"^^<http://www.w3.org/2001/XMLSchema#dateTime>`,
-      graph: assertionGraphPlaceholder,
-    });
-
-    // Session linking (if session URI provided)
-    if (sessionUri && typeof sessionUri === 'string') {
-      quads.push({
-        subject: turnUri,
-        predicate: 'http://schema.org/isPartOf',
-        object: sessionUri,
-        graph: assertionGraphPlaceholder,
-      });
-      quads.push({
-        subject: sessionUri,
-        predicate: 'http://schema.org/hasPart',
-        object: turnUri,
-        graph: assertionGraphPlaceholder,
-      });
-    }
 
     const literalSize = validateWritableQuadLiteralSizes("quads", quads);
     if (!literalSize.ok) return jsonResponse(res, 400, literalSize.body);
 
     // 5. Write to WM through the named knowledge asset lifecycle.
     let targetGraph: string;
-    const assertionWriteOptions = {
-      ...(subGraphName ? { subGraphName } : {}),
-      ...(writePreflightCallerAgentAddress ? { agentAddress: writePreflightCallerAgentAddress } : {}),
-    };
     try {
-      targetGraph = await agent.assertion.create(
-        resolvedContextGraphId,
-        assertionName,
-        Object.keys(assertionWriteOptions).length > 0 ? assertionWriteOptions : undefined,
-      );
-      await agent.assertion.write(
-        resolvedContextGraphId,
-        assertionName,
-        quads,
-        Object.keys(assertionWriteOptions).length > 0 ? assertionWriteOptions : undefined,
-      );
+      targetGraph = await writeMemoryTurnAssertion(agent.assertion, {
+        contextGraphId: resolvedContextGraphId, assertionName, quads, subGraphName,
+        agentAddress: writePreflightCallerAgentAddress,
+      });
     } catch (err: any) {
       if (err?.code === "OVERSIZED_RDF_LITERAL") {
         return jsonResponse(res, 400, oversizedRdfLiteralResponseBody(err));

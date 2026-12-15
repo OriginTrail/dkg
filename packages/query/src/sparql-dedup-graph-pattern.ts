@@ -1,3 +1,4 @@
+import { hasOnlyPureFilters } from './sparql-filter-purity.js';
 import type { PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 import type { GraphAccess } from './sparql-graph-access.js';
 import type { VariableAllocator } from './sparql-rewrite-names.js';
@@ -14,7 +15,11 @@ export function buildDeduplicatedGraphPattern(
   // Deduplicate only mappings known to be unique within one graph. ASK uses
   // the same row semantics, including its modifiers and volatile FILTERs.
   const distinct = uniqueMappings;
-  const movedFilters = filters;
+  // Oxigraph avoids its broad-FILTER join slowdown after DISTINCT. Blazegraph
+  // can discard selective matches before DISTINCT when every filter is pure.
+  // A mixed/unknown/volatile group keeps the existing retained-row evaluation.
+  const movedFilters = distinct && access.pureFilterPlacement === 'before-dedup'
+    && hasOnlyPureFilters(scope, filters) ? [] : filters;
   // Every retained row evaluates each moved FILTER once. Hidden blank-node
   // variables stay private across graph selection and replay.
   const callerVariables = scope.whereVariables.map(variable => variable.source);
@@ -23,7 +28,7 @@ export function buildDeduplicatedGraphPattern(
   // a mirrored match is read once, and distinct blank matches each. A collection's list nodes have no private
   // variable, and a path group is not told apart from a collection here: without caller variables, a pattern
   // that holds either keeps one branch per graph.
-  if (!callerVariables.length && holdsParenthesis(scope, movedFilters)) return null;
+  if (!callerVariables.length && holdsParenthesis(scope, filters)) return null;
   const { pattern: inner, blankVariables } = renderDedupPattern(scope, movedFilters, allocate, callerVariables.length === 0);
   // A pattern without caller variables projects one private variable, so its rows are read through this route too
   // and keep their multiplicity. Blazegraph counts no row that binds no variable, so the variable is bound, except
