@@ -30,6 +30,7 @@ import { z } from 'zod';
 import type { DkgClient } from '../client.js';
 import type { DkgConfig } from '../config.js';
 import { bindingValue, escapeSparqlLiteral } from '../sparql.js';
+import { concreteContextGraphId } from './context-graph-scope.js';
 
 type ToolResult = {
   content: Array<{ type: 'text'; text: string }>;
@@ -206,8 +207,9 @@ export function registerMemorySearchTool(
       },
     },
     async ({ query, limit, projectId, subGraphName }): Promise<ToolResult> => {
-      if (subGraphName !== undefined && (!validateSubGraphName(subGraphName).valid || !projectId || projectId === AGENT_CONTEXT_GRAPH)) {
-        return errResult('A valid subGraphName requires a projectId distinct from agent-context.');
+      const scopedProject = concreteContextGraphId(projectId);
+      if (subGraphName !== undefined && (!validateSubGraphName(subGraphName).valid || !scopedProject || scopedProject === AGENT_CONTEXT_GRAPH)) {
+        return errResult('A valid subGraphName requires a projectId distinct from agent-context, not "all" or an empty id.');
       }
       const trimmed = query.trim();
       if (trimmed.length < 2) {

@@ -24,6 +24,20 @@ describe('subgraph query and recall boundaries', () => {
     expect((await server.call('dkg_memory_search', { query: 'tea leaves', projectId: 'team', subGraphName })).isError).toBe(true);
     expect(client.queryCalls).toHaveLength(0);
   });
+  // The daemon reads every graph for 'all', and the client sends no graph for an empty normalized id.
+  it.each(['', '  ', 'all', 'did:dkg:context-graph:', ' did:dkg:context-graph:  ', 'did:dkg:context-graph:all'])(
+    'refuses a subgraph without a concrete project %j without query IO', async projectId => {
+      const { server, client } = setup();
+      for (const view of [undefined, 'shared-working-memory']) {
+        expect((await server.call('dkg_query', { sparql: 'ASK {}', projectId, subGraphName: 'code', view })).isError, String(view)).toBe(true);
+      }
+      expect(client.queryCalls).toHaveLength(0);
+    });
+  it('keeps the subgraph scope for a full context graph URI', async () => {
+    const { server, client } = setup();
+    expect((await server.call('dkg_query', { sparql: 'ASK {}', projectId: 'did:dkg:context-graph:team', subGraphName: 'code' })).isError).toBeFalsy();
+    expect(client.queryCalls.at(-1)).toMatchObject({ contextGraphId: 'did:dkg:context-graph:team', subGraphName: 'code' });
+  });
   it('rejects assertion selectors outside WM', async () => {
     const { server, client } = setup();
     expect((await server.call('dkg_query', { sparql: 'ASK {}', view: 'verifiable-memory', assertionName: 'one' })).isError).toBe(true);
@@ -49,14 +63,22 @@ describe('subgraph query and recall boundaries', () => {
     expect(client.queryCalls).toHaveLength(6);
     for (const call of client.queryCalls) expect(call.subGraphName).toBe(call.contextGraphId === 'team' ? 'code' : undefined);
   });
-  it('requires a distinct project for scoped recall', async () => {
-    const { server, client } = setup();
-    expect((await server.call('dkg_memory_search', { query: 'tea leaves', projectId: 'agent-context', subGraphName: 'code' })).isError).toBe(true);
-    expect(client.queryCalls).toHaveLength(0);
-  });
+  it.each([undefined, '', '  ', 'all', 'did:dkg:context-graph:', 'did:dkg:context-graph:all', 'agent-context', 'did:dkg:context-graph:agent-context'])(
+    'requires a distinct project for scoped recall: %j', async projectId => {
+      const { server, client } = setup();
+      expect((await server.call('dkg_memory_search', { query: 'tea leaves', projectId, subGraphName: 'code' })).isError).toBe(true);
+      expect(client.queryCalls).toHaveLength(0);
+    });
   it('reports total backend failure rather than a successful empty search', async () => {
     const { server } = setup(new FakeClient({ query: async () => { throw new Error('unavailable'); } }));
     const result = await server.call('dkg_memory_search', { query: 'tea leaves', projectId: 'team', subGraphName: 'code' });
     expect(result.isError).toBe(true);
+  });
+  it.each([undefined, 'team'])('reports total backend failure for unscoped recall too (project %j)', async projectId => {
+    const { server, client } = setup(new FakeClient({ query: async () => { throw new Error('unavailable'); } }));
+    const result = await server.call('dkg_memory_search', { query: 'tea leaves', projectId });
+    expect(client.queryCalls).toHaveLength(projectId ? 6 : 3);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('All memory query layers failed');
   });
 });

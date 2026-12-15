@@ -29,12 +29,22 @@ describe('subgraph query and recall forwarding', () => {
     expect((await call('memory_search', { query: 'tea leaves', sub_graph_name })).details?.error).toBeTruthy();
     expect(internal.client.query).not.toHaveBeenCalled();
   });
-  it.each([undefined, '', '  '])('refuses subgraph queries without a concrete context graph: %j', async context_graph_id => {
+  // The daemon reads every graph for 'all', and the client sends no graph for an empty normalized id.
+  it.each([undefined, '', '  ', 'all', 'did:dkg:context-graph:', ' did:dkg:context-graph:  ', 'did:dkg:context-graph:all'])(
+    'refuses subgraph queries without a concrete context graph: %j', async context_graph_id => {
+      const { call, internal } = setup();
+      for (const view of [undefined, 'shared-working-memory']) {
+        const result = await call('dkg_query', { sparql: 'ASK {}', sub_graph_name: 'code', context_graph_id, view });
+        expect(result.details?.error, String(view)).toBeTruthy();
+      }
+      expect(internal.client.query).not.toHaveBeenCalled();
+    });
+  it('keeps the subgraph scope for a full context graph URI', async () => {
     const { call, internal } = setup();
-    expect((await call('dkg_query', { sparql: 'ASK {}', sub_graph_name: 'code', context_graph_id })).details?.error).toBeTruthy();
-    expect(internal.client.query).not.toHaveBeenCalled();
+    expect((await call('dkg_query', { sparql: 'ASK {}', sub_graph_name: 'code', context_graph_id: 'did:dkg:context-graph:team' })).details?.error).toBeFalsy();
+    expect(internal.client.query).toHaveBeenCalledWith('ASK {}', expect.objectContaining({ contextGraphId: 'did:dkg:context-graph:team', subGraphName: 'code' }));
   });
-  it.each([undefined, 'agent-context'])('rejects scoped recall without a distinct project: %j', async projectContextGraphId => {
+  it.each([undefined, '', '  ', 'all', 'did:dkg:context-graph:', 'did:dkg:context-graph:all', 'agent-context', 'did:dkg:context-graph:agent-context'])('rejects scoped recall without a distinct project: %j', async projectContextGraphId => {
     const { call, internal } = setup();
     internal.memorySessionResolver.getSession = () => ({ projectContextGraphId, agentAddress: 'peer-self' });
     const result = await call('memory_search', { query: 'tea leaves', sub_graph_name: 'code' });
@@ -52,6 +62,17 @@ describe('subgraph query and recall forwarding', () => {
     const { call, internal } = setup();
     internal.client.query.mockRejectedValue(new Error('unavailable'));
     expect((await call('memory_search', { query: 'tea leaves', sub_graph_name: 'code' })).details?.error).toBeTruthy();
+  });
+  it('surfaces total backend failure for unscoped recall, while a partial failure still answers', async () => {
+    const { call, internal } = setup();
+    internal.client.query.mockRejectedValue(new Error('unavailable'));
+    const failed = await call('memory_search', { query: 'tea leaves' });
+    expect(internal.client.query).toHaveBeenCalledTimes(6);
+    expect(failed.details?.error).toContain('All memory query layers failed');
+    internal.client.query.mockReset().mockRejectedValue(new Error('unavailable')).mockResolvedValueOnce({ bindings: [] });
+    const partial = await call('memory_search', { query: 'tea leaves' });
+    expect(partial.details?.error).toBeFalsy();
+    expect(partial.details?.count).toBe(0);
   });
   it('rejects assertion selectors outside WM', async () => {
     const { call, internal } = setup();

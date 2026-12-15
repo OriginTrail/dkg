@@ -30,7 +30,7 @@
  */
 
 import { sparqlString, validateSubGraphName } from '@origintrail-official/dkg-core';
-import type { DkgDaemonClient } from './dkg-client.js';
+import { concreteContextGraphId, type DkgDaemonClient } from './dkg-client.js';
 import type {
   DkgOpenClawConfig,
   MemoryEmbeddingProbeResult,
@@ -191,7 +191,8 @@ export class DkgMemorySearchManager implements MemorySearchManager {
     const subGraphName = options?.subGraphName;
     if (subGraphName !== undefined) {
       if (typeof subGraphName !== 'string' || !validateSubGraphName(subGraphName).valid) throw new Error('Invalid project subgraph name');
-      if (!projectContextGraphId || projectContextGraphId === AGENT_CONTEXT_GRAPH) throw new Error('A subgraph scope requires a project distinct from agent-context');
+      const scopedProject = concreteContextGraphId(projectContextGraphId);
+      if (!scopedProject || scopedProject === AGENT_CONTEXT_GRAPH) throw new Error('A subgraph scope requires a project distinct from agent-context, not "all" or an empty id');
     }
 
     // B28: Preflight the agent address BEFORE firing WM queries. The query

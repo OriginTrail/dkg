@@ -32,7 +32,7 @@ import {
   type EntitySource,
 } from './sparql.js';
 import { EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION } from './tools/context-graph-description.js';
-import { listContextGraphsForScope } from './tools/context-graph-scope.js';
+import { concreteContextGraphId, listContextGraphsForScope } from './tools/context-graph-scope.js';
 import { resolveWorkingMemoryAgentAddress, normalizeRequestedAgentAddress } from './tools/working-memory-identity.js';
 import { contextGraphDisplayName } from './project-row.js';
 
@@ -221,6 +221,7 @@ export function registerReadTools(
       const pid = resolveProject(projectId, config);
       if (!pid) return projectErr();
       if (subGraphName !== undefined && !validateSubGraphName(subGraphName).valid) return err('Invalid subGraphName');
+      if (subGraphName !== undefined && !concreteContextGraphId(pid)) return err('subGraphName requires a concrete projectId, not "all" or an empty id');
       if (assertionName !== undefined && (view !== 'working-memory' || !validateAssertionName(assertionName).valid)) return err('assertionName requires working-memory and a valid name');
       if (verifiedGraph !== undefined && (view !== 'verifiable-memory' || !verifiedGraph.trim())) return err('verifiedGraph requires verifiable-memory and a non-empty graph');
       const fullSparql = sparql.startsWith('PREFIX') ? sparql : `${PREFIXES}\n${sparql}`;

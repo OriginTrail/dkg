@@ -904,6 +904,14 @@ def _sub_graph_scope_error(args: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _concrete_context_graph_id(value: Any) -> str:
+    """The one context graph a value names, normalized; '' when the daemon would read
+    every graph instead (an empty id, or its unscoped 'all' sentinel)."""
+    from .client import _normalize_context_graph_id
+    normalized = _normalize_context_graph_id(value)
+    return "" if normalized == "all" else normalized
+
+
 MEMORY_SEARCH_SCHEMA = {
     "name": "memory_search",
     "description": (
@@ -1648,6 +1656,8 @@ class DKGMemoryProvider(MemoryProvider):
         scope_error = _sub_graph_scope_error(args)
         if scope_error:
             return tool_error(scope_error)
+        if "sub_graph_name" in args and not _concrete_context_graph_id(cg):
+            return tool_error('"sub_graph_name" requires a concrete context graph, not "all" or an empty id.')
         if args.get("assertion_name") is not None and view != "working-memory":
             return tool_error('"assertion_name" requires view: working-memory.')
         if args.get("agent_address") is not None and not isinstance(args.get("agent_address"), str):
@@ -1681,8 +1691,8 @@ class DKGMemoryProvider(MemoryProvider):
             return tool_error(scope_error)
         sub_graph_name = args.get("sub_graph_name")
         project = _first_text(args, "context_graph_id") or self._context_graph
-        if sub_graph_name is not None and (not project or project == "agent-context"):
-            return tool_error('"sub_graph_name" requires a project context graph distinct from agent-context.')
+        if sub_graph_name is not None and _concrete_context_graph_id(project) in ("", AGENT_CONTEXT_GRAPH_ID):
+            return tool_error('"sub_graph_name" requires a project context graph distinct from agent-context, not "all" or an empty id.')
         if sub_graph_name is not None and (self._offline or not self._client):
             return tool_error("Project subgraph recall is unavailable while the daemon is offline.")
         query = _first_text(args, "query")

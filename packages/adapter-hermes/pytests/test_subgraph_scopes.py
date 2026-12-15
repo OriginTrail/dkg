@@ -34,6 +34,40 @@ def test_invalid_scope_never_queries(provider_factory, scope):
     provider_factory.post.assert_not_called()
 
 
+# The daemon reads every graph for 'all', and the client sends no graph for an empty normalized id.
+@pytest.mark.parametrize("context_graph_id", ["all", "did:dkg:context-graph:", " did:dkg:context-graph:  ", "did:dkg:context-graph:all"])
+@pytest.mark.parametrize("view", [None, "shared-working-memory"])
+def test_subgraph_query_refuses_unscoped_context_graph(provider_factory, context_graph_id, view):
+    provider = provider_factory({"context_graph": "team"})
+    provider_factory.post.reset_mock()
+    args = {"sparql": "ASK {}", "context_graph_id": context_graph_id, "sub_graph_name": "code"}
+    if view:
+        args["view"] = view
+    assert "error" in tool(provider, "dkg_query", args)
+    provider_factory.post.assert_not_called()
+
+
+# An empty configured graph falls back to agent-context, which is concrete.
+@pytest.mark.parametrize("default_graph", ["  ", "all", "did:dkg:context-graph:"])
+@pytest.mark.parametrize("context_graph_id", [None, "", "  "])
+def test_subgraph_query_refuses_unscoped_default_graph(provider_factory, default_graph, context_graph_id):
+    provider = provider_factory({"context_graph": default_graph})
+    provider_factory.post.reset_mock()
+    args = {"sparql": "ASK {}", "sub_graph_name": "code"}
+    if context_graph_id is not None:
+        args["context_graph_id"] = context_graph_id
+    assert "concrete context graph" in tool(provider, "dkg_query", args)["error"]
+    provider_factory.post.assert_not_called()
+
+
+def test_subgraph_query_keeps_scope_for_full_uri(provider_factory):
+    provider = provider_factory()
+    provider_factory.post.reset_mock()
+    assert "error" not in tool(provider, "dkg_query", {"sparql": "ASK {}", "context_graph_id": "did:dkg:context-graph:team", "sub_graph_name": "code"})
+    payload = provider_factory.post.call_args.args[1]
+    assert payload["contextGraphId"] == "team" and payload["subGraphName"] == "code"
+
+
 def test_project_recall_keeps_agent_context_unscoped(provider_factory):
     provider = provider_factory({"context_graph": "team"})
     provider_factory.get.return_value = {"agentAddress": "0x" + "1" * 40}
@@ -62,11 +96,21 @@ def test_assertion_selector_requires_working_memory(provider_factory):
     provider_factory.post.assert_not_called()
 
 
-@pytest.mark.parametrize("project", [None, "agent-context"])
+@pytest.mark.parametrize("project", [None, "", "  ", "all", "did:dkg:context-graph:", "did:dkg:context-graph:all", "agent-context", "did:dkg:context-graph:agent-context"])
 def test_scoped_recall_requires_distinct_project(provider_factory, project):
     provider = provider_factory({"context_graph": project} if project is not None else {})
     provider_factory.get.return_value = {"agentAddress": "0x" + "1" * 40}
     provider_factory.post.reset_mock()
     response = tool(provider, "memory_search", {"query": "tea leaves", "sub_graph_name": "code"})
+    assert "project context graph" in response["error"]
+    provider_factory.post.assert_not_called()
+
+
+@pytest.mark.parametrize("context_graph_id", ["all", "did:dkg:context-graph:", "did:dkg:context-graph:agent-context"])
+def test_scoped_recall_refuses_unscoped_explicit_project(provider_factory, context_graph_id):
+    provider = provider_factory({"context_graph": "team"})
+    provider_factory.get.return_value = {"agentAddress": "0x" + "1" * 40}
+    provider_factory.post.reset_mock()
+    response = tool(provider, "memory_search", {"query": "tea leaves", "sub_graph_name": "code", "context_graph_id": context_graph_id})
     assert "project context graph" in response["error"]
     provider_factory.post.assert_not_called()
