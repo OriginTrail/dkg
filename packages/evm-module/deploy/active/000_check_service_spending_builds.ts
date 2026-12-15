@@ -14,13 +14,16 @@ import { requireServiceSpendingBuilds } from '../../utils/conviction-service-dep
  * `StakingV10` or `StakingKPI` older than 10.2.0, run while the Hub names a
  * `PublishingConviction` 10.4.0 or later beside no
  * `ServiceSpendingStorage` (kept or redeployed, unless the deployments
- * file records that the network never had one), redeploy or replace a
- * `ServiceSpendingStorage`, or register none where the file records one
+ * file records that the network never had one), replace a
+ * `ServiceSpendingStorage` that holds base spends, or one the file and the Hub
+ * disagree on, or register none where the file records one
  * as deployed with no address, or leave a `StakingV10` or `StakingKPI` older
  * than 10.2.0 beside the one the Hub names, or while it names none, since 052g
  * registers the first one in whichever run reaches it, or leave a marketplace
  * build that reads its settings from `ParametersStorage` beside one older than
- * 10.1.0 (`MARKETPLACE_SETTINGS_READERS`). It only reads.
+ * 10.1.0 (`MARKETPLACE_SETTINGS_READERS`), or keep, beside one from 10.1.0 on, a
+ * storage older than the version that reads its settings from there
+ * (`MARKETPLACE_SETTINGS_STORAGES`). It only reads.
  *
  * `Helpers.deploy` records a new deployment at once, `deployed: true`, and holds
  * its Hub registration in memory until step 998. A step that refuses a run after

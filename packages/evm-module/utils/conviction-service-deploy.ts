@@ -7,10 +7,12 @@ import { HardhatRuntimeEnvironment } from 'hardhat/types';
 // ServiceSubscriptions and a PublishingConviction that do not work together,
 // leave a PublishingConviction 10.4.0 or later without the contracts it needs
 // (from 10.5.0, a ServiceSubscriptions that takes the treasury fee),
-// redeploy or replace a ServiceSpendingStorage, leave a StakingV10 or
-// a StakingKPI that does not read it, or leave a marketplace build that reads
+// replace a ServiceSpendingStorage that holds base spends, leave a StakingV10
+// or a StakingKPI that does not read it, leave a marketplace build that reads
 // its settings from ParametersStorage beside one older than 10.1.0
-// (`MARKETPLACE_SETTINGS_READERS`); 052d (ServiceSubscriptions) reads the
+// (`MARKETPLACE_SETTINGS_READERS`), or keep beside a ParametersStorage from
+// 10.1.0 on a storage older than the one that reads its settings from it
+// (`MARKETPLACE_SETTINGS_STORAGES`); 052d (ServiceSubscriptions) reads the
 // PublishingConviction build a run leaves, and 052e (QueryInferenceStorage) the
 // StakingKPI build a run keeps. `skipsServiceSpending` says where 000, 052c to
 // 052g and 998b do nothing.
@@ -51,6 +53,25 @@ export const MARKETPLACE_SETTINGS_READERS: Readonly<Record<string, [number, numb
   ServiceSubscriptionsStorage: [1, 3, 0],
   ServiceSubscriptions: [1, 5, 0],
   ServiceSubscriptionsWallet: [1, 1, 0],
+  ServiceSpendingStorage: [1, 1, 0],
+};
+
+/**
+ * The storages that kept marketplace settings of their own, each with the
+ * version from which it reads them from `ParametersStorage` 10.1.0 instead.
+ * Before it, `QueryInferenceStorage` keeps its own λ and batch bounds: nodes
+ * read the bounds from its `batchState` view, and its `countReceipts` fixes each
+ * epoch's λ. `ServiceSubscriptionsStorage` keeps its own budgets per
+ * subscription, which nodes read from its `maxBudgetsPerSubscription` view.
+ * `ServiceSpendingStorage` keeps its own base-service cap per window, which it
+ * enforces. Beside a `ParametersStorage` from 10.1.0 on, an older one would
+ * leave each such setting two sources: the builds of this release enforce
+ * `ParametersStorage`'s, while the old storage reports, captures or enforces its
+ * own.
+ */
+export const MARKETPLACE_SETTINGS_STORAGES: Readonly<Record<string, [number, number, number]>> = {
+  QueryInferenceStorage: [1, 1, 0],
+  ServiceSubscriptionsStorage: [1, 3, 0],
   ServiceSpendingStorage: [1, 1, 0],
 };
 
@@ -232,12 +253,14 @@ export async function publishingConvictionAfterRun(
  *     would pay the spend from the publishing pool as well as from the
  *     query/inference pool. The storage itself is deployed in the run (052g),
  *     or reused where the Hub names it.
- *   - A `ServiceSpendingStorage` is never redeployed or replaced, and
- *     the Hub never names one beside a `StakingV10` or `StakingKPI` older than
- *     10.2.0: a new storage starts empty, and an older build does not read it,
- *     so either way every epoch its spends came from would pay them twice. So a
- *     recorded storage must be the one the Hub names, and is reused, never
- *     redeployed; a storage the Hub names must be recorded; and a run that
+ *   - A `ServiceSpendingStorage` is never replaced while it holds base
+ *     spends, and the Hub never names one beside a `StakingV10` or `StakingKPI`
+ *     older than 10.2.0: a new storage starts empty, and an older build does
+ *     not read it, so either way every epoch its spends came from would pay
+ *     them twice. So a recorded storage must be the one the Hub names, and is
+ *     reused, or redeployed (`deployed: false`) only where it holds no base
+ *     spends (`recordedSpendEpochs`); a storage the Hub names must be
+ *     recorded; and a run that
  *     would leave either build below 10.2.0 is refused, whatever
  *     `PublishingConviction` it leaves, beside the storage the Hub names and
  *     also while it names none: 052g deploys and registers the first one in
@@ -256,6 +279,15 @@ export async function publishingConvictionAfterRun(
  *     `StakingKPI`, or a reused `ParametersStorage` from 10.1.0 on, the Hub
  *     does not name at its recorded address is recorded and not registered,
  *     so neither its version nor the pair says what the Hub will name.
+ *   - Beside a `ParametersStorage` from 10.1.0 on, reused or deployed by the
+ *     run, a reused storage older than the version that reads the marketplace
+ *     settings from it (`MARKETPLACE_SETTINGS_STORAGES`) is refused: it keeps
+ *     its own copy, so each setting would have two sources. A
+ *     `QueryInferenceStorage` or `ServiceSubscriptionsStorage` is redeployed,
+ *     which starts its state over. A `ServiceSpendingStorage` is redeployed
+ *     too where it holds no base spends; one that holds some needs a migration
+ *     that keeps them, which the deploy does not do. That check comes last,
+ *     after every other.
  * Set the entry's `deployed` to false, so the run redeploys it (a
  * `ServiceSpendingStorage` excepted: each refusal says what to do), and
  * run the deploy again. It reads nothing on a mainnet network that
@@ -267,7 +299,7 @@ export async function publishingConvictionAfterRun(
 export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironment): Promise<void> {
   if (skipsServiceSpending(hre) || hre.network.config.environment === 'development') return;
 
-  await requireMarketplaceSettings(hre);
+  const params = await requireMarketplaceSettings(hre);
 
   const publishing = await reusedDeployment(hre, 'PublishingConviction');
   if (publishing) await requireRegistered(hre, 'PublishingConviction', publishing.address);
@@ -345,7 +377,33 @@ export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironmen
     );
   }
 
-  await requireServiceSpendingReaders(hre, publishingAfter, subscriptions, staking);
+  const spending = await requireServiceSpendingReaders(hre, publishingAfter, subscriptions, staking);
+
+  // Last, after every other check: unlike the other storages, it is redeployed only where it holds no base spends.
+  const spendingFrom = MARKETPLACE_SETTINGS_STORAGES.ServiceSpendingStorage;
+  if (
+    spending?.version !== undefined &&
+    versionAtLeast(params.version, [10, 1, 0]) &&
+    !versionAtLeast(spending.version, spendingFrom)
+  ) {
+    const record = hre.helpers.contractDeployments.contracts['ServiceSpendingStorage'] as
+      | { deploymentBlock?: unknown }
+      | undefined;
+    const held = await recordedSpendEpochs(hre, spending.address, record?.deploymentBlock);
+    throw new Error(
+      `This run would keep ServiceSpendingStorage ${spending.version} at ${spending.address} beside ` +
+        `ParametersStorage ${params.version} (${params.address ? `the deployed ${params.address}` : "this checkout's build"}) ` +
+        `on ${hre.network.name}. Before ${spendingFrom.join('.')} it keeps its own base-service cap per window, ` +
+        "which it enforces, so ParametersStorage's cap, the one the deploy sets, would not apply on this network. " +
+        (held.epochs.length === 0
+          ? `It holds no base spends (read from epoch ${held.from} to ${held.to}), so a new one loses nothing: set ` +
+            `contracts.ServiceSpendingStorage.deployed to false in deployments/${hre.network.name}_contracts.json, ` +
+            'so this run redeploys it, and run the deploy again.'
+          : `It holds base spends, in ${spendsIn(held)}. ${KEEPS_SPENDS} Moving them to a new one needs a ` +
+            'migration that keeps them, which this deploy does not do, so this network cannot take ' +
+            'ParametersStorage 10.1.0 until one does.'),
+    );
+  }
 }
 
 /**
@@ -359,12 +417,53 @@ export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironmen
  * deployed it and stopped before its Hub transaction leaves it recorded and not
  * registered, and a later run judged by that record would leave the Hub naming
  * the older one beside the readers it registers.
+ * Beside a `ParametersStorage` from 10.1.0 on, a reused `QueryInferenceStorage`
+ * or `ServiceSubscriptionsStorage` older than the version that reads its
+ * settings from there (`MARKETPLACE_SETTINGS_STORAGES`) is refused, with how
+ * to redeploy each; a reused `ServiceSpendingStorage` is checked last, once its
+ * record is (`requireServiceSpendingBuilds`). Returns the `ParametersStorage`
+ * the Hub will name.
  */
-async function requireMarketplaceSettings(hre: HardhatRuntimeEnvironment): Promise<void> {
+async function requireMarketplaceSettings(
+  hre: HardhatRuntimeEnvironment,
+): Promise<{ version: string; address?: string }> {
   const params = await versionAfterRun(hre, 'ParametersStorage');
+  const file = `deployments/${hre.network.name}_contracts.json`;
   if (versionAtLeast(params.version, [10, 1, 0])) {
     if (params.address !== undefined) await requireRegistered(hre, 'ParametersStorage', params.address);
-    return;
+    const kept: { name: string; address: string; version: string; from: [number, number, number] }[] = [];
+    for (const [name, from] of Object.entries(MARKETPLACE_SETTINGS_STORAGES)) {
+      if (name === 'ServiceSpendingStorage') continue;
+      const reused = await reusedDeployment(hre, name);
+      if (reused && !versionAtLeast(reused.version, from)) kept.push({ name, ...reused, from });
+    }
+    if (kept.length > 0) {
+      const why: Record<string, string> = {
+        QueryInferenceStorage:
+          'nodes would read its own batch bounds from its batchState view, while a QueryInferenceSettlement from ' +
+          "1.1.0 enforces ParametersStorage's, so they could build batches the settlement rejects, and its " +
+          "countReceipts would fix each epoch's λ at its own value, not ParametersStorage's. ",
+        ServiceSubscriptionsStorage:
+          'nodes would read its own budgets per subscription from its maxBudgetsPerSubscription view, while a ' +
+          "ServiceSubscriptions from 1.5.0 or a ServiceSubscriptionsWallet from 1.1.0 enforces ParametersStorage's. ",
+      };
+      throw new Error(
+        `This run would keep ${kept.map((k) => `${k.name} ${k.version} at ${k.address}`).join(' and ')} beside ` +
+          `ParametersStorage ${params.version} (${params.address ? `the deployed ${params.address}` : "this checkout's build"}) ` +
+          `on ${hre.network.name}. ` +
+          kept
+            .map(
+              (k) =>
+                `Before ${k.from.join('.')}, ${k.name} keeps its own copy of settings ParametersStorage holds: ` +
+                why[k.name],
+            )
+            .join('') +
+          kept.map((k) => `Set contracts.${k.name}.deployed to false in ${file}, so this run redeploys it. `).join('') +
+          `A redeployed storage starts its state over: none of what the kept one recorded carries over. Then run ` +
+          'the deploy again.',
+      );
+    }
+    return params;
   }
   const readers: string[] = [];
   for (const [name, from] of Object.entries(MARKETPLACE_SETTINGS_READERS)) {
@@ -373,8 +472,7 @@ async function requireMarketplaceSettings(hre: HardhatRuntimeEnvironment): Promi
       readers.push(`${name} ${after.version} (${after.address ? `the deployed ${after.address}` : "this checkout's build"})`);
     }
   }
-  if (readers.length === 0) return;
-  const file = `deployments/${hre.network.name}_contracts.json`;
+  if (readers.length === 0) return params;
   throw new Error(
     `This run would leave ${readers.join(', ')} beside ParametersStorage ${params.version}` +
       `${params.address ? ` at ${params.address}` : ''} on ${hre.network.name}. They read the marketplace settings ` +
@@ -403,7 +501,7 @@ async function requireServiceSpendingReaders(
   publishing: { version: string; address?: string },
   subscriptions: { version: string; address?: string },
   reusedStaking: { address: string; version: string } | undefined,
-): Promise<void> {
+): Promise<{ address: string; version?: string } | undefined> {
   const file = `deployments/${hre.network.name}_contracts.json`;
   const where = (address?: string) => (address ? `the deployed ${address}` : "this checkout's build");
   // How to replace builds the run would leave too old: redeploy each recorded one, and deploy from a newer checkout
@@ -420,7 +518,8 @@ async function requireServiceSpendingReaders(
   const kpi = await reusedDeployment(hre, 'StakingKPI');
   if (kpi) await requireRegistered(hre, 'StakingKPI', kpi.address);
 
-  const named = await requireServiceSpendingStorage(hre, publishing);
+  const storage = await requireServiceSpendingStorage(hre, publishing);
+  const named = storage?.address;
 
   const stakingAfter: { version: string; address?: string } = reusedStaking ?? {
     version: await checkoutVersion(hre, 'StakingV10'),
@@ -488,17 +587,89 @@ async function requireServiceSpendingReaders(
         redeploy(old),
     );
   }
+
+  return storage;
+}
+
+/** Why a `ServiceSpendingStorage` that holds base spends is kept. */
+const KEEPS_SPENDS =
+  'A ServiceSpendingStorage is never replaced while it holds base spends: a new one starts empty, so every epoch ' +
+  'those spends came from would pay them twice, from the publishing pool and from the query/inference pool.';
+
+/**
+ * The epochs for which the `ServiceSpendingStorage` at `address` holds base
+ * spends (`epochServiceSpend`), read now, from the epoch its deployment block
+ * falls in (`deploymentBlock`; from the first epoch where that is not known)
+ * to the last one a spend recorded so far can reach. A spend is recorded
+ * against the current billing window of a live account, from the epoch that
+ * window closes in, the current one or the next, over the account's
+ * `lockDurationEpochs` + 1 epochs, with one full share in each between the
+ * first and the last (`PublishingMathLib.prorateActiveSink`). So a spend of at
+ * least `lockDurationEpochs` wei holds a share two epochs after the current
+ * one at the latest, and only a smaller one lands in its last epoch alone: the
+ * reads end at the current epoch plus one plus the lock the `ParametersStorage`
+ * the Hub names sets now, which misses no spend but such dust of an account
+ * locked for longer. A spend recorded after these reads, before the run's Hub
+ * transaction, is not seen.
+ */
+async function recordedSpendEpochs(
+  hre: HardhatRuntimeEnvironment,
+  address: string,
+  deploymentBlock: unknown,
+): Promise<{ from: number; to: number; epochs: number[] }> {
+  const chronosAddress = await hubNames(hre, 'Chronos');
+  const parametersAddress = await hubNames(hre, 'ParametersStorage');
+  if (chronosAddress === undefined || parametersAddress === undefined) {
+    throw new Error(
+      `The Hub ${recordedHub(hre)} on ${hre.network.name} names no ` +
+        `${chronosAddress === undefined ? 'Chronos' : 'ParametersStorage'}, so this run cannot read for which ` +
+        `epochs ServiceSpendingStorage ${address} holds base spends, which a new one would lose. Have the Hub ` +
+        'owner register it, and run the deploy again.',
+    );
+  }
+  const chronos = await hre.ethers.getContractAt('Chronos', chronosAddress);
+  const block =
+    typeof deploymentBlock === 'number' && Number.isInteger(deploymentBlock) && deploymentBlock >= 0
+      ? await hre.ethers.provider.getBlock(deploymentBlock)
+      : null;
+  const from = block ? Number(await chronos.epochAtTimestamp(block.timestamp)) : 1;
+  const current = Number(await chronos.getCurrentEpoch());
+  const parameters = await hre.ethers.getContractAt('ParametersStorage', parametersAddress);
+  const to = current + 1 + Math.max(Number(await parameters.publishingConvictionEpochs()), 1);
+  const storage = await hre.ethers.getContractAt('ServiceSpendingStorage', address);
+  const epochs: number[] = [];
+  // A few reads at a time, within a provider's rate limit.
+  for (let first = from; first <= to; first += 20) {
+    const batch = Array.from({ length: Math.min(20, to - first + 1) }, (_, i) => first + i);
+    const spends = await Promise.all(batch.map((epoch) => storage.epochServiceSpend(epoch)));
+    batch.forEach((epoch, i) => {
+      if (BigInt(spends[i]) > 0n) epochs.push(epoch);
+    });
+  }
+  return { from, to, epochs };
+}
+
+/** The epochs `recordedSpendEpochs` found base spends for, for a message. */
+function spendsIn(held: { epochs: number[] }): string {
+  const { epochs } = held;
+  return epochs.length === 1
+    ? `epoch ${epochs[0]}`
+    : `${epochs.length} epochs, from ${epochs[0]} to ${epochs[epochs.length - 1]}`;
 }
 
 /**
- * The `ServiceSpendingStorage` the Hub names, checked against the
- * deployments file, or undefined where the Hub names none and this run deploys
- * the network's first (052g). The storage holds every base spend recorded so
- * far, and a new one starts empty, so it is never redeployed or replaced:
- *   - a recorded storage is reused, never redeployed (`deployed: false` is
- *     refused), and must be the one the Hub names: one the Hub names no more, or
- *     not yet, is registered again by the Hub owner, or by the Hub transaction
- *     of the run that deployed it;
+ * The `ServiceSpendingStorage` the Hub names, with its version where this run
+ * keeps it, checked against the deployments file; or undefined where the Hub
+ * names none, and this run deploys the network's first (052g), or one in the
+ * place of a recorded one the Hub names no more, or never did. The storage
+ * holds every base spend recorded so far, and a new one starts empty, so it is
+ * never replaced while it holds any:
+ *   - a recorded storage must be the one the Hub names, and is reused; with
+ *     `deployed: false` the run deploys a new one in its place, which is
+ *     refused where it holds base spends (`recordedSpendEpochs`) or the Hub
+ *     names another. One to keep that the Hub names no more, or not yet, is
+ *     registered again by the Hub owner, or by the Hub transaction of the run
+ *     that deployed it;
  *   - an entry with `deployed: true` and no address, or the zero address, is
  *     refused: the run would deploy none and register none;
  *   - a storage the Hub names and the file does not record is recorded, so the
@@ -515,16 +686,15 @@ async function requireServiceSpendingReaders(
 async function requireServiceSpendingStorage(
   hre: HardhatRuntimeEnvironment,
   publishing: { version: string; address?: string },
-): Promise<string | undefined> {
+): Promise<{ address: string; version?: string } | undefined> {
   const name = 'ServiceSpendingStorage';
   const file = `deployments/${hre.network.name}_contracts.json`;
   // Undefined on a network with no Hub yet: none names anything, and nothing is read.
   const hubAddress = recordedHub(hre);
-  const never =
-    `A ${name} is never redeployed or replaced: it holds every base spend recorded so far, and a new one starts ` +
-    'empty, so every epoch those spends came from would pay them twice, from the publishing pool and from the ' +
-    'query/inference pool.';
-  const record = hre.helpers.contractDeployments.contracts[name] as { evmAddress?: string; deployed?: boolean } | undefined;
+  const never = KEEPS_SPENDS;
+  const record = hre.helpers.contractDeployments.contracts[name] as
+    | { evmAddress?: string; deployed?: boolean; deploymentBlock?: unknown }
+    | undefined;
   // No address, or the zero address: the entry records no storage.
   const noAddress = record?.evmAddress === undefined || /^0x0{40}$/i.test(record.evmAddress);
   const recorded = noAddress ? undefined : record?.evmAddress;
@@ -548,13 +718,25 @@ async function requireServiceSpendingStorage(
   }
 
   if (recorded !== undefined) {
-    if (!record?.deployed) {
+    const namesAnother = named !== undefined && named.toLowerCase() !== recorded.toLowerCase();
+    // With deployed false the run deploys a new one in its place, which loses what it holds: let through only where
+    // it holds no base spends, and the Hub names it or none. With no Hub recorded, the run deploys a new Hub as well.
+    if (!record?.deployed && !namesAnother) {
+      if (hubAddress === undefined) return undefined;
+      const held = await recordedSpendEpochs(hre, recorded, record?.deploymentBlock);
+      if (held.epochs.length === 0) return named === undefined ? undefined : { address: named };
       throw new Error(
         `${file} records ${name} at ${recorded} with deployed false, so this run would deploy a new one in its ` +
-          `place. ${never} Set contracts.${name}.deployed back to true, so this run reuses it, and run the deploy again.`,
+          `place, but it holds base spends, in ${spendsIn(held)}. ${never} Moving them to a new one needs a ` +
+          'migration that keeps them, which this deploy does not do. ' +
+          (named === undefined
+            ? `The Hub ${hubAddress} names no ${name}: have the Hub owner register it again ` +
+              `(Hub.setContractAddress("${name}", ${recorded})), set contracts.${name}.deployed back to true, so ` +
+              'this run reuses it, and run the deploy again.'
+            : `Set contracts.${name}.deployed back to true, so this run reuses it, and run the deploy again.`),
       );
     }
-    if (named === undefined || named.toLowerCase() !== recorded.toLowerCase()) {
+    if (named === undefined || namesAnother) {
       throw new Error(
         `${file} records ${name} at ${recorded}, but ` +
           (hubAddress === undefined
@@ -569,8 +751,8 @@ async function requireServiceSpendingStorage(
               'or have the Hub owner name the recorded one again if that one does, and run the deploy again.'),
       );
     }
-    await reusedDeployment(hre, name);
-    return recorded;
+    const kept = await reusedDeployment(hre, name);
+    return { address: recorded, version: kept?.version };
   }
 
   if (named !== undefined) {

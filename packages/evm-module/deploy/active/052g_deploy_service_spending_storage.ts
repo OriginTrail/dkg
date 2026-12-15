@@ -17,20 +17,20 @@ import { SERVICE_SPENDING_MAINNETS, skipsServiceSpending } from '../../utils/con
  * the Hub at each use, so such an account pays for services from its top-up
  * buffer alone until the cap is raised there, and the storage applies a cap
  * above 0 only while the Hub's `StakingV10` reads it. A network that keeps a
- * 1.0.0 storage (this step never replaces one) keeps that storage's own cap,
- * which its Hub owner sets there. On a live network
- * `998_initialize_contracts.ts` registers it in the same
+ * 1.0.0 storage keeps that storage's own cap, which its Hub owner sets there,
+ * and 000 refuses to keep one beside a `ParametersStorage` from 10.1.0 on. On
+ * a live network `998_initialize_contracts.ts` registers it in the same
  * `Hub.setAndReinitializeContracts` as the contracts that read it; on
  * development the helper registers it at once. `PublishingConviction`,
  * `StakingV10` and `StakingKPI` read it from the Hub at each use, so the order of
  * the steps does not matter.
  *
- * It is never redeployed, replaced or dropped once deployed: a new one starts
+ * It is never replaced or dropped while it holds base spends: a new one starts
  * empty, so every epoch the recorded spends came from would pay them twice. 000
  * refuses a run that would deploy another beside the one the Hub names or the
- * deployments file records, or redeploy the recorded one, and a run that would
- * leave a `StakingV10` or a `StakingKPI` older than 10.2.0 beside it, from its
- * first registration on.
+ * deployments file records, or redeploy the recorded one while it holds base
+ * spends, and a run that would leave a `StakingV10` or a `StakingKPI` older
+ * than 10.2.0 beside it, from its first registration on.
  *
  * It is skipped where 052c is: on a mainnet network other than Base and Gnosis
  * (`skipsServiceSpending`), where no account pays for services.
