@@ -4,10 +4,9 @@ import type { OperationContext } from '@origintrail-official/dkg-core';
 
 /** In-memory nudges are covered by the durable cursor until their callback settles. */
 export class CollectionUpdateDispatchQueue {
-  private readonly pending = new Map<string, { event: OwnedCollectionUpdatePayload; context: OperationContext }>();
+  private readonly pending = new Map<string, { event: OwnedCollectionUpdatePayload; context: OperationContext; failures: number; retryAt: number }>();
   private inFlightDrain: Promise<void> | undefined;
-  private retryAt = 0;
-  private failures = 0;
+  private pausedOn?: string;
   private busyDeliveries = 0;
   storeBusyDispatches(): number { return this.busyDeliveries; }
   constructor(private readonly capacity = 2_048, private readonly retryMs = 60_000) {}
@@ -17,7 +16,7 @@ export class CollectionUpdateDispatchQueue {
     const pendingKey = `${event.blockNumber}:${event.replayKey}`;
     if (this.pending.has(pendingKey)) return true;
     if (this.pending.size >= this.capacity) return false;
-    this.pending.set(pendingKey, { event, context });
+    this.pending.set(pendingKey, { event, context, failures: 0, retryAt: 0 });
     return true;
   }
 
@@ -36,6 +35,17 @@ export class CollectionUpdateDispatchQueue {
     return ceiling === undefined ? undefined : ceiling + 1;
   }
 
+  resetPastHead(head: number): void {
+    for (const [key, { event }] of this.pending) {
+      if (event.blockNumber > head) this.retire(key);
+    }
+  }
+
+  private retire(key: string): void {
+    this.pending.delete(key);
+    if (this.pausedOn === key) this.pausedOn = undefined;
+  }
+
   /** Absence is evidence only when the entire range and its lease were validated. */
   beginReplayScan(fromBlock: number, toBlock: number) {
     const unseen = new Map([...this.pending].filter(([, { event }]) =>
@@ -45,9 +55,7 @@ export class CollectionUpdateDispatchQueue {
       complete: (): void => {
         for (const [key, entry] of unseen) {
           if (this.pending.get(key) !== entry) continue;
-          this.pending.delete(key);
-          this.retryAt = 0;
-          this.failures = 0;
+          this.retire(key);
         }
       },
     };
@@ -70,9 +78,11 @@ export class CollectionUpdateDispatchQueue {
   /** Called only after scans and cursor writes have released their horizon leases. */
   private async deliverPending(now: number, deliver: (event: OwnedCollectionUpdatePayload, context: OperationContext) => Promise<void>,
     failed: (error: unknown, context: OperationContext, consecutive: number, storeBusy: boolean) => void, signal?: AbortSignal): Promise<void> {
-    if (now < this.retryAt) return;
+    if (this.pausedOn && now < (this.pending.get(this.pausedOn)?.retryAt ?? 0)) return;
+    this.pausedOn = undefined;
     for (const [key, entry] of this.pending) {
       signal?.throwIfAborted();
+      if (now < entry.retryAt) continue;
       try {
         await deliver(entry.event, entry.context);
         signal?.throwIfAborted();
@@ -80,16 +90,17 @@ export class CollectionUpdateDispatchQueue {
         if (signal?.aborted) signal.throwIfAborted();
         // A complete canonical rescan may retire an orphan while its callback awaits.
         if (this.pending.get(key) !== entry) continue;
-        this.failures++;
-        this.retryAt = now + Math.min(this.retryMs * 2 ** Math.min(this.failures - 1, 10), 300_000);
+        entry.failures++;
+        entry.retryAt = now + Math.min(this.retryMs * 2 ** Math.min(entry.failures - 1, 10), 300_000);
         const busy = isBackgroundStoreBusyFailure(error);
         if (busy) this.busyDeliveries++;
-        failed(error, entry.context, this.failures, busy);
-        return;
+        failed(error, entry.context, entry.failures, busy);
+        // A first failure may mean the whole store is busy. Pause once, then
+        // isolate persistent failures so unrelated updates can make progress.
+        if (entry.failures === 1) { this.pausedOn = key; return; }
+        continue;
       }
-      if (this.pending.get(key) === entry) this.pending.delete(key);
-      this.failures = 0;
+      if (this.pending.get(key) === entry) this.retire(key);
     }
-    this.retryAt = 0;
   }
 }
