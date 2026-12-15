@@ -34,6 +34,7 @@ import { createSwmTargetExecutorSessionFactoryForTest } from
 import {
   type SelectedSwmMetaContinuation,
 } from '../src/sync/selected-swm-meta-fetcher.js';
+import type { SelectedSwmContinuationPass } from '../src/sync/selected-swm-continuation.js';
 import { SelectedSwmMetaTransferCoordinator } from '../src/sync/selected-swm-meta-transfer-coordinator.js';
 import { SelectedSwmBootstrapAdmission } from '../src/sync/selected-swm-bootstrap-admission.js';
 import {
@@ -241,7 +242,7 @@ export function merge(
 export function selectedUnit(
   contextGraphId: string,
   initialResult: SharedMemorySyncResult,
-  run: () => Promise<SharedMemorySyncResult>,
+  run: (pass?: SelectedSwmContinuationPass) => Promise<SharedMemorySyncResult>,
   metadata: {
     readonly initial?: SelectedSwmMetaContinuation;
     readonly afterRun?: () => SelectedSwmMetaContinuation;
@@ -257,8 +258,8 @@ export function selectedUnit(
       contextGraphId,
       lane: 'shared_memory' as const,
       operationId: contextGraphId,
-      run: async () => ({
-        result: await run(),
+      run: async (_remainingContextGraphs: number, pass?: SelectedSwmContinuationPass) => ({
+        result: await run(pass),
         metadataContinuation: metadata.afterRun?.() ?? completeMetadata,
       }),
     },
@@ -554,8 +555,12 @@ export interface SelectedSwmLifecycleHarness {
     readonly publicAdmissions: () => number;
     readonly snapshotReads: () => number;
     readonly metaFetches: () => number;
+    /** The round deadline each metadata fetch was given. */
+    readonly metaDeadlines: readonly number[];
     readonly processedMetaBatches: readonly Quad[][];
     readonly dataFetches: () => number;
+    /** The round deadline each aggregate data fetch was given. */
+    readonly dataDeadlines: readonly number[];
     readonly metaRequesterScopes: readonly (string | undefined)[];
     readonly metaSinceBatchIds: readonly (string | undefined)[];
     readonly metaReturnAcceptedPrefixOnRetryableTransportFailure: readonly boolean[];
@@ -675,6 +680,8 @@ export function createSelectedSwmLifecycleHarness(
   let dataFetches = 0;
   const metaRequesterScopes: Array<string | undefined> = [];
   const metaSinceBatchIds: Array<string | undefined> = [];
+  const metaDeadlines: number[] = [];
+  const dataDeadlines: number[] = [];
   const metaReturnAcceptedPrefixOnRetryableTransportFailure: boolean[] = [];
   const processedMetaBatches: Quad[][] = [];
   const dateNow = vi.spyOn(Date, 'now').mockImplementation(options.clock.now);
@@ -724,7 +731,7 @@ export function createSelectedSwmLifecycleHarness(
       _includeSharedMemory,
       phase,
       _graphUri,
-      _deadline,
+      deadline,
       fetchOptions = {},
     ) => {
       const {
@@ -753,6 +760,7 @@ export function createSelectedSwmLifecycleHarness(
       }
       if (phase === 'meta') {
         metaFetches += 1;
+        metaDeadlines.push(deadline);
         metaRequesterScopes.push(requesterScope);
         metaSinceBatchIds.push(sinceBatchId);
         metaReturnAcceptedPrefixOnRetryableTransportFailure.push(
@@ -805,6 +813,7 @@ export function createSelectedSwmLifecycleHarness(
       }
       if (phase === 'data') {
         dataFetches += 1;
+        dataDeadlines.push(deadline);
         if (dataFetches <= (options.dataFailuresBeforeSuccess ?? 0)) {
           throw new Error('simulated aggregate-data transport failure');
         }
@@ -924,8 +933,10 @@ export function createSelectedSwmLifecycleHarness(
       publicAdmissions: () => publicAdmissions,
       snapshotReads: () => snapshotReads,
       metaFetches: () => metaFetches,
+      metaDeadlines,
       processedMetaBatches,
       dataFetches: () => dataFetches,
+      dataDeadlines,
       metaRequesterScopes,
       metaSinceBatchIds,
       metaReturnAcceptedPrefixOnRetryableTransportFailure,

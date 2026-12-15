@@ -89,7 +89,7 @@ describe('marketplace Operate › Services', () => {
     expect(row(FIXTURE_IDS.qwen7b)?.textContent).toContain('No operational wallet holds the TRAC to publish this offer. The node tries again at');
     expect(text(c, `mkt-svc-price-${FIXTURE_IDS.qwen7b}`)).toContain('0.3 µTRAC/tok → 0.32 µTRAC/tok from epoch 665');
     expect(row(FIXTURE_IDS.mistral24b)?.getAttribute('data-state')).toBe('paused');
-    expect(row(FIXTURE_IDS.mistral24b)?.textContent).toContain('Its offer stays listed until epoch 665 and costs nothing more while paused.');
+    expect(row(FIXTURE_IDS.mistral24b)?.textContent).toContain('You paused this service, so buyers can\'t use it. Its offer stays listed, and this node still pays TRAC when it needs extending.');
     expect(row(FIXTURE_IDS.mistral24b)?.textContent).toContain('Backend down');
     // Knowledge: a saved query and a program, priced per call.
     expect(row(FIXTURE_IDS.savedQuery)?.textContent).toContain('Saved query');
@@ -210,10 +210,10 @@ describe('marketplace Operate › Services', () => {
     const c = await render(operate());
     await waitForText(c, 'qwen2.5-14b-instruct');
     await click(byTestId(c, `mkt-svc-pause-${FIXTURE_IDS.qwen14b}`));
-    expect(text(c, `mkt-svc-pause-${FIXTURE_IDS.qwen14b}-confirm`)).toContain('Pausing stops serving qwen2.5-14b-instruct at once and publishes nothing.');
+    expect(text(c, `mkt-svc-pause-${FIXTURE_IDS.qwen14b}-confirm`)).toContain('While qwen2.5-14b-instruct is paused, buyers see it as unavailable and can\'t use it.');
     expect(node.writes).toEqual([]);
     await click(byTestId(c, `mkt-svc-pause-${FIXTURE_IDS.qwen14b}-yes`));
-    await waitForText(c, 'costs nothing more while paused');
+    await waitForText(c, 'this node still pays TRAC when it needs extending');
     expect(byTestId(c, `mkt-svc-${FIXTURE_IDS.qwen14b}`)?.getAttribute('data-state')).toBe('paused');
 
     await click(byTestId(c, `mkt-svc-withdraw-${FIXTURE_IDS.mistral24b}`));

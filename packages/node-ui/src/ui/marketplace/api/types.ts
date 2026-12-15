@@ -180,7 +180,34 @@ export interface Plan {
   renewUntilEpoch?: number;
   /** The next renewal; `refusalArgs` are its refusal's arguments, from the node versions that send them. */
   next?: { epoch: number; at: number; cost: string; costTrac: string; refusal?: string; refusalArgs?: string[] };
+  /**
+   * The most automatic top-ups add to each budget in an epoch, as a multiple of what the budget held before them; 0
+   * turns them off. The node sends the one in force, its default for a plan saved without one.
+   */
+  topUpLimit?: number;
+  /** The running epoch's automatic top-ups; none before the node reads its calls, or without a subscription. */
+  topUps?: PlanTopUps;
 }
+
+/**
+ * A budget's automatic top-ups in the running epoch: what it held of its own (before the first), what they added,
+ * the most they may add (`limit`), and when it is expected to run out and to be topped up at its rate; a time is
+ * null when the budget lasts the epoch, or when no top-up would come.
+ */
+export interface BudgetTopUps {
+  serviceId: string;
+  own: string;
+  ownTrac: string;
+  toppedUp: string;
+  toppedUpTrac: string;
+  limit: string;
+  limitTrac: string;
+  runsOutAt: number | null;
+  topUpAt: number | null;
+}
+
+/** The running epoch's automatic top-ups, budget by budget, and the last one's refusal, if it had one. */
+export interface PlanTopUps { epoch: number; refusal?: string; refusalArgs?: string[]; services: BudgetTopUps[] }
 
 export interface Grant {
   buyer: string;
@@ -524,7 +551,7 @@ export interface FundingRequest { epoch: 'current' | 'next' | number; source: So
  */
 export interface TopUpRequest { services: ServiceRequest[]; idempotencyKey: string }
 
-export interface PlanRequest { services: ServiceRequest[]; source: SourceRequest; renew: boolean; renewUntilEpoch?: number }
+export interface PlanRequest { services: ServiceRequest[]; source: SourceRequest; renew: boolean; renewUntilEpoch?: number; topUpLimit?: number }
 
 export interface KeyRequest {
   label: string; budget: string; services?: string[] | null; rps?: number; expiresAt?: number | null;

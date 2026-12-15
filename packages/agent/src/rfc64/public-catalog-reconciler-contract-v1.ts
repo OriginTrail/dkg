@@ -71,4 +71,3 @@ export function normalizeRfc64PublicCatalogReceiverReconcilerV1(
     ...(knownCheck === undefined ? {} : { isHeadKnownSatisfied: knownCheck }),
   });
 }
-
