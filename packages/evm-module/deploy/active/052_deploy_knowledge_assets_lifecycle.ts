@@ -11,6 +11,9 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
 export default func;
 func.tags = ['KnowledgeAssetsLifecycle', 'v10'];
 func.dependencies = [
+  // 000 first: through DKGPublishingConvictionNFT this step reaches 052b, whose
+  // builds 000 checks before anything deploys.
+  'ServiceSpendingBuilds',
   'Hub',
   'DKGKnowledgeAssets',
   'Chronos',

@@ -49,8 +49,12 @@ import { RpcEndpointsExhaustedError } from '@origintrail-official/dkg-chain';
 import { isApprovedPrivateReplicaDelegationActive } from '../src/approved-private-replica.js';
 import { localGossipSigner } from '../src/external-author-signing.js';
 import { resolveRfc64WalletNamespaceOwnerV1 } from '../src/rfc64/unregistered-authority-seed-store-v1.js';
+import { createSwmRecoveryMutationRuntimeV1 } from '../src/sync/requester/swm-recovery-apply.js';
+import { SwmTargetExecutorV1 } from '../src/sync/requester/swm-target-executor.js';
+import { MemoryWorkspaceSnapshotStore } from './_helpers/memory-workspace-snapshot-store.js';
 import { createRfc64RolloutAgentHarness, RFC64_ROLLOUT_DEPLOYMENT } from './_helpers/rfc64-rollout-agent-harness.js';
 import { readinessApplied, readinessHead, readinessTarget } from './_helpers/private-catalog-readiness-fixture.js';
+import { swmFixtures } from './swm-descriptor-fixtures.js';
 import type { Rfc64PublicCatalogServiceOptionsV1 } from '../src/rfc64/public-catalog-service-v1.js';
 import type { Rfc64PersistenceV1 } from '../src/rfc64/persistence-v1.js';
 
@@ -2744,6 +2748,59 @@ describe('approved member read while its own proof is disturbed', () => {
     const info = vi.spyOn(Reflect.get(fixture.receiver, 'log') as { info(ctx: unknown, message: string): void }, 'info');
     return () => info.mock.calls.map(([, message]) => message).filter((message) => message.includes('runs again'));
   };
+  /**
+   * Shared-memory recovery of the graph from its curator, over the receiver's own store. The
+   * curator serves one share that the store already holds, so each round replaces the held copy
+   * with an equivalent one, as a member's recovery does while it catches up after joining.
+   */
+  const heldShareRecovery = async (fixture: Fixture) => {
+    const fx = swmFixtures(CONTEXT_GRAPH_ID);
+    const share = fx.share({ version: 1, operationId: 'held-share', marker: 'held', ual: `did:dkg:hardhat:31337/${OWNER}/1` });
+    const publishedAt = 'http://dkg.io/ontology/publishedAt';
+    const meta = [
+      ...share.meta.filter((quad) => !(quad.subject === share.operationSubject && quad.predicate === publishedAt)),
+      { subject: share.operationSubject, predicate: publishedAt, graph: fx.metaGraph,
+        object: '"2026-12-11T12:40:28.000Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>' },
+    ];
+    const store = fixture.receiver.store;
+    await store.insert([...share.payload.map((quad) => ({ ...quad, graph: share.assertionGraph })), ...meta]);
+    const publicSnapshotStore = new MemoryWorkspaceSnapshotStore();
+    await publicSnapshotStore.putSnapshot({ digest: share.digest, quads: share.payload });
+    const executor = new SwmTargetExecutorV1({
+      store,
+      writeLocks: new Map(),
+      listSubGraphs: async () => [],
+      createContextGraphSyncDeadline: () => Number.MAX_SAFE_INTEGER,
+      fetchSyncPages: async (_ctx, _peer, _contextGraphId, _includeSharedMemory, phase) => {
+        const quads = phase === 'meta' ? meta.map((quad) => ({ ...quad })) : [];
+        return { quads, bytesReceived: 0, timedOut: false, resumedFromOffset: 0, nextOffset: quads.length,
+          checkpointKey: `served:${phase}`, completed: true };
+      },
+      processSharedMemoryBatch: async (dataQuads, metaQuads) => ({
+        verifiedData: dataQuads, verifiedMeta: metaQuads, totalFetchedDataQuads: dataQuads.length,
+        totalFetchedMetaQuads: metaQuads.length, droppedDataTriples: 0, emptyResponses: 0, entityCreators: [],
+      }),
+      publicSnapshotStore,
+      recordDrops: () => undefined,
+      invalidateListContextGraphsCache: () => undefined,
+      recoveryMutation: createSwmRecoveryMutationRuntimeV1({
+        store, recordDrops: () => undefined, invalidateListContextGraphsCache: () => undefined,
+      }),
+      setCheckpoint: () => undefined,
+      deleteCheckpoint: () => undefined,
+      deletePublicCheckpoint: () => undefined,
+      ensureOwnedMap: () => new Map(),
+      retireFinalizedSwmTwin: async () => undefined,
+      logInfo: () => undefined,
+      logWarn: () => undefined,
+      logDebug: () => undefined,
+    });
+    return () => executor.recoverPrivateTarget({
+      remotePeerId: CURATOR_PEER,
+      contextGraphId: CONTEXT_GRAPH_ID,
+      recoveryGuard: { signal: new AbortController().signal, assertCurrent: () => undefined },
+    });
+  };
 
   it('answers the member when an unrelated write to the graph metadata lands while the proof reads', async () => {
     const fixture = await approvedBareNameReplicaFixture();
@@ -2828,6 +2885,50 @@ describe('approved member read while its own proof is disturbed', () => {
       dependency: 'chain',
       detailCode: 'replica-metadata-moved',
     });
+  });
+
+  it('answers the member while shared-memory recovery replaces the held copy under every run', async () => {
+    const fixture = await approvedBareNameReplicaFixture();
+    const recover = await heldShareRecovery(fixture);
+    const logged = furtherRuns(fixture);
+    const rounds: unknown[] = [];
+    // A recovery round lands while each run of the proof reads.
+    const runs = onProofQuery(fixture, { after: async () => { rounds.push(await recover()); } });
+
+    await expect(memberRead(fixture)).resolves.toMatchObject(ALLOWED);
+    expect(runs.count).toBe(1);
+    expect(logged()).toEqual([]);
+    // The round found the copy held and still replaced its operation metadata.
+    expect(rounds).toMatchObject([{ completed: true, alreadyHeldGraphs: 1, replacedGraphs: 1 }]);
+  });
+
+  it.each([
+    {
+      write: 'a membership row of the graph',
+      disturb: (fixture: Fixture, run: number) => fixture.receiver.store.insert([{
+        graph: fixture.graph,
+        subject: fixture.subject,
+        predicate: D.DKG_ALLOWED_AGENT,
+        object: JSON.stringify(`0x${String(run).repeat(40)}`),
+      }]),
+    },
+    {
+      write: 'an update that may change anything',
+      disturb: (fixture: Fixture, run: number) => fixture.receiver.store.update!(
+        `INSERT DATA { GRAPH <urn:test:unrelated> { <urn:test:row-${run}> <urn:test:state> "written" } }`,
+        { writtenGraphs: ['urn:test:unrelated'] },
+      ),
+    },
+  ])('keeps the refusal when $write lands under every permitted run', async ({ disturb }) => {
+    const fixture = await approvedBareNameReplicaFixture();
+    const runs = onProofQuery(fixture, { after: (run) => disturb(fixture, run) });
+
+    await expect(memberRead(fixture)).resolves.toMatchObject({
+      ...REFUSED,
+      dependency: 'chain',
+      detailCode: 'replica-metadata-moved',
+    });
+    expect(runs.count).toBe(3);
   });
 
   it.each([
