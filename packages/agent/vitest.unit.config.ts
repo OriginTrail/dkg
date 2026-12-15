@@ -581,6 +581,8 @@ export default defineConfig({
       "test/swm-sender-key-stale-target.test.ts",
       "test/swm-sender-key-pending-by-agent.test.ts",
       "test/swm-external-api-recipient.test.ts",
+      // A writer's own Sender Key setup while its agent gate cannot be read.
+      "test/swm-sender-key-self-delivery-authority.test.ts",
       "test/approved-private-replica.test.ts",
       "test/swm-sender-key-peer-routes.test.ts",
       "test/swm-sender-key-overlapping-shares.test.ts",
