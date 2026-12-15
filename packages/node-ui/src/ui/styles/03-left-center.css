@@ -345,3 +345,7 @@
 .v10-local-agent-dot-ready { background: var(--accent-green); }
 .v10-local-agent-dot-warn { background: var(--accent-amber); }
 .v10-local-agent-dot-down { background: var(--accent-red); }
+
+/* A narrow centre panel (PanelCenter sets data-narrow) puts a row's buttons under its text, as a narrow screen does (27-ds-components.css). */
+.v10-center-content[data-narrow] .ds-item { grid-template-columns: auto minmax(0, 1fr); }
+.v10-center-content[data-narrow] .ds-item-actions { grid-column: 2; justify-content: flex-start; }

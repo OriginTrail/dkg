@@ -270,7 +270,7 @@ export {
 export { VerifyProposalHandler, type VerifyProposalHandlerDeps, type VerifyApprovalSigningDomain } from './verify-proposal-handler.js';
 export { buildVerificationMetadata } from './verification-metadata.js';
 export { PublishHandler, parseSimpleNQuads } from './publish-handler.js';
-export { PublishJournal, type JournalEntry } from './publish-journal.js';
+export { PublishJournal, type JournalEntry, type PublishJournalStore } from './publish-journal.js';
 export {
   LIFT_JOB_STATES,
   LIFT_TRANSITION_TYPES,
