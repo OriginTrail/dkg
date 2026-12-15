@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
-import { signWorkspaceEncryptionKey } from '../src/agent-keystore.js';
+import { readAgentKeystore, signWorkspaceEncryptionKey } from '../src/agent-keystore.js';
 import { EncryptionKeyEnrollments, encryptionKeyEnrollmentPayload, hasVerifiedEncryptionCustody, type EncryptionKeyEnrollment } from '../src/encryption-key-enrollment.js';
 
 const directories: string[] = [];
@@ -132,6 +132,47 @@ describe('encryption-only node custody for external agents', () => {
     expect(agent.hasLocalAgent(wallet.address)).toBe(false);
     write.mockRestore();
     await expect(agent.activateEncryptionKeyEnrollment(input)).resolves.toMatchObject({ agentAddress: wallet.address });
+  });
+
+  it('retains saved enrollment through an RDF failure, rotation and retry', async () => {
+    const dataDir = await directory();
+    const agent = await DKGAgent.create({ name: 'rdf-retry', dataDir, listenHost: '127.0.0.1', listenPort: 0, chainAdapter: new MockChainAdapter() });
+    agents.push(agent);
+    await agent.start();
+    const original = await agent.registerAgent('custody-owner');
+    const address = original.agentAddress;
+    const challenge = await agent.prepareEncryptionKeyEnrollment(address);
+    const input = await signed(challenge, new ethers.Wallet(original.privateKey!));
+    const pending = new EncryptionKeyEnrollments(join(dataDir, 'encryption-enrollments.json'), agent.peerId);
+    const saved = async () => {
+      const memory = agent.listLocalAgents().find(record => record.agentAddress === address);
+      const disk = (await readAgentKeystore(join(dataDir, 'agent-keystore.json')))[address.toLowerCase()];
+      const keys = [memory, disk].map(record =>
+        record?.workspaceEncryptionKeys?.filter(key => key.encryptionKeyId === challenge.encryptionKeyId));
+      for (const entries of keys) {
+        expect(entries).toHaveLength(1);
+        expect(entries![0]).toMatchObject({
+          publicEncryptionKey: challenge.publicEncryptionKey, privateEncryptionKey: expect.any(String),
+        });
+      }
+      const privateKey = keys[0]![0]!.privateEncryptionKey;
+      expect(privateKey).toBeTruthy();
+      expect(keys[1]![0]!.privateEncryptionKey).toBe(privateKey);
+      return privateKey;
+    };
+
+    const rdf = vi.spyOn(agent, 'persistAgentToStore').mockRejectedValueOnce(new Error('RDF unavailable'));
+    await expect(agent.activateEncryptionKeyEnrollment(input)).rejects.toThrow('RDF unavailable');
+    expect(rdf).toHaveBeenCalledOnce();
+    rdf.mockRestore();
+    const committedKey = await saved();
+    expect(await pending.hasPending(address)).toBe(true);
+    await agent.rotateWorkspaceEncryptionKey(address);
+    expect(await saved()).toBe(committedKey);
+    expect(await pending.hasPending(address)).toBe(true);
+    await expect(agent.activateEncryptionKeyEnrollment(input)).resolves.toMatchObject({ encryptionKeyId: challenge.encryptionKeyId });
+    expect(await saved()).toBe(committedKey);
+    expect(await pending.hasPending(address)).toBe(false);
   });
 
   it('serializes enrollment activation with rotation and preserves both keys and revocation', async () => {

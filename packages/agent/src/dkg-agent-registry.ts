@@ -23,7 +23,8 @@ import { advertisedRelayAddress, collectPublishableMultiaddrs, type AgentProfile
 import { connectToMultiaddr } from './p2p/peer-connect.js';
 import { NetworkAdmissionRejectedError, NetworkAdmissionInvalidPeerIdError, type NetworkAdmissionAttemptOptions } from './p2p/network-admission-coordinator.js';
 import { MultiaddrPeerTargetParseError, parseExplicitConnectTarget as parseMultiaddrExplicitConnectTarget } from './p2p/multiaddr-peer-target.js';
-import { assertAgentNameFree, generateCustodialAgent, registerSelfSovereignAgent, agentFromPrivateKey, saveAgentRecord, activateSavedCredentials, withAgentCredentialMutation, agentKeystorePath, readAgentKeystore, assertKeystoreHoldsNoPayerKey, ensureWorkspaceEncryptionKey, hashAgentToken, activeWorkspaceEncryptionKeys, appendCustodialWorkspaceEncryptionKey, revokeCustodialWorkspaceEncryptionKey, migrateLegacyWorkspaceEncryptionFields, refreshDefaultEncryptionKeyView, type AgentKeyRecord, type KeystoreEntry, type WorkspaceEncryptionKeyEntry } from './agent-keystore.js';
+import { PrivateFileReplacedError } from './private-json-file.js';
+import { assertAgentNameFree, generateCustodialAgent, registerSelfSovereignAgent, agentFromPrivateKey, saveAgentRecord, trySaveAgentRecord, withAgentCredentialMutation, agentKeystorePath, readAgentKeystore, assertKeystoreHoldsNoPayerKey, ensureWorkspaceEncryptionKey, hashAgentToken, activeWorkspaceEncryptionKeys, appendCustodialWorkspaceEncryptionKey, revokeCustodialWorkspaceEncryptionKey, migrateLegacyWorkspaceEncryptionFields, refreshDefaultEncryptionKeyView, type AgentKeyRecord, type KeystoreEntry, type WorkspaceEncryptionKeyEntry } from './agent-keystore.js';
 import { externalSignerAgentPublicKey, signsThroughExternalSigner } from './external-author-signing.js';
 import { externalSignerDefaultAgent } from './default-agent.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
@@ -345,11 +346,10 @@ export class AgentRegistryMethods extends DKGAgentBase {
         )
         : generateCustodialAgent(name, opts?.framework);
 
-      await activateSavedCredentials(this.saveToKeystore(record, { strict: this.keystorePath() !== null }), () => {
+      await this.commitAgentCredentials(record, () => {
         this.localAgents.set(record.agentAddress, record);
         this.agentTokenIndex.set(record.authToken, record.agentAddress);
       });
-      await this.persistAgentToStore(record);
 
       const ctx = createOperationContext('system');
       this.log.info(ctx, `Registered agent "${name}" (${record.mode}) → ${record.agentAddress}`);
@@ -381,9 +381,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
       refreshDefaultEncryptionKeyView(record);
       // Never advertise a key whose private half has not been saved. A failed RDF
       // write leaves the pending challenge retryable, including after restart.
-      await activateSavedCredentials(this.saveToKeystore(record, { strict: true }),
-        () => this.localAgents.set(record.agentAddress, record));
-      await this.persistAgentToStore(record);
+      await this.commitAgentCredentials(record, () => this.localAgents.set(record.agentAddress, record), 'required');
       this.log.info(createOperationContext('system'),
         `Activated agent-approved encryption custody: agent=${record.agentAddress} peer=${this.peerId} key=${key.encryptionKeyId}`);
       return {
@@ -520,10 +518,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
       if (!current) throw new Error(`Unknown local agent ${agentAddress}`);
       const candidate = structuredClone(current);
       const metadata = mutate(candidate);
-      // Preserve object identity as soon as the replacement is visible, before any RDF work.
-      await activateSavedCredentials(this.saveToKeystore(candidate, { strict: this.keystorePath() !== null }),
-        () => Object.assign(current, candidate));
-      await this.persistAgentToStore(candidate);
+      await this.commitAgentCredentials(candidate, () => Object.assign(current, candidate));
       return { record: current, metadata };
     });
   }
@@ -1057,7 +1052,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
       }
       // Migrate legacy plaintext tokens: save to keystore, replace RDF with hash
       for (const rec of needsMigration) {
-        await this.saveToKeystore(rec);
+        if (!await trySaveAgentRecord(this.keystorePath(), rec)) continue;
         await this.persistAgentToStore(rec);
         await this.migrateTokenToHash(rec);
       }
@@ -1090,14 +1085,12 @@ export class AgentRegistryMethods extends DKGAgentBase {
       ? agentFromPreservedKeystore(opKey, this.config.name ?? 'owner', this.config.framework, entry, path)
       : undefined;
     const record = restored?.record ?? agentFromPrivateKey(opKey, this.config.name ?? 'owner', this.config.framework);
-    // Save newly generated credentials before publishing their RDF identity.
-    // Valid preserved v1/v2 files retain their original bytes.
-    if (!entry || restored?.needsKeystoreWrite) await this.saveToKeystore(record, { strict: path !== null });
-
-    this.localAgents.set(record.agentAddress, record);
-    this.agentTokenIndex.set(record.authToken, record.agentAddress);
-    this.defaultAgentAddress = record.agentAddress;
-    await this.persistAgentToStore(record);
+    // Preserve valid v1/v2 files byte-for-byte, including the original token.
+    await this.commitAgentCredentials(record, () => {
+      this.localAgents.set(record.agentAddress, record);
+      this.agentTokenIndex.set(record.authToken, record.agentAddress);
+      this.defaultAgentAddress = record.agentAddress;
+    }, entry && !restored?.needsKeystoreWrite ? 'preserved' : 'configured');
     await this.markDefaultAgent(record.agentAddress);
 
     const ctx = createOperationContext('system');
@@ -1134,9 +1127,26 @@ export class AgentRegistryMethods extends DKGAgentBase {
     return ksPath ? readAgentKeystore(ksPath) : {};
   }
 
-  /** Save through the shared strict parser, preserving the v1 default-key view. */
+  /** A visible replacement must become the source of the next mutation, even if directory sync or RDF fails. */
+  private async commitAgentCredentials(this: DKGAgent, record: AgentKeyRecord, activate: () => void,
+    storage: 'configured' | 'required' | 'preserved' = 'configured',
+  ): Promise<void> {
+    if (storage === 'required' || (storage === 'configured' && this.keystorePath() !== null)) {
+      try {
+        await this.saveToKeystore(record, { strict: true });
+      } catch (error) {
+        if (error instanceof PrivateFileReplacedError) activate();
+        throw error;
+      }
+    }
+    activate();
+    await this.persistAgentToStore(record);
+  }
+
+  /** Keep the legacy best-effort API separate from strict credential commits. */
   async saveToKeystore(this: DKGAgent, record: AgentKeyRecord, options: { strict?: boolean } = {}): Promise<void> {
-    await saveAgentRecord(this.keystorePath(), record, options);
+    if (options.strict) return saveAgentRecord(this.keystorePath(), record);
+    await trySaveAgentRecord(this.keystorePath(), record);
   }
 
   /**

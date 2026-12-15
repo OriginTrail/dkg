@@ -182,42 +182,32 @@ export function withAgentCredentialMutation<T>(owner: object, mutate: () => Prom
   return withKeyedLocks(locks, ['credentials'], mutate);
 }
 
-/** Reconcile visible disk contents under the credential lock, even when durability is uncertain.
- * Propagate the failure so callers do not publish a durability acknowledgement or update RDF. */
-export async function activateSavedCredentials(save: Promise<void>, activate: () => void): Promise<void> {
-  try {
-    await save;
-  } catch (error) {
-    if (error instanceof PrivateFileReplacedError) activate();
-    throw error;
-  }
-  activate();
+/** A credential save is strict, including a sync failure after replacement. */
+export async function saveAgentRecord(ksPath: string | null, record: AgentKeyRecord): Promise<void> {
+  if (!ksPath) throw new Error('Durable keystore is required');
+  const defaultActive = activeWorkspaceEncryptionKeys(record)[0];
+  await writeKeystoreEntry(ksPath, record.agentAddress, {
+    authToken: record.authToken,
+    ...(record.privateKey ? { privateKey: record.privateKey } : {}),
+    ...(record.workspaceEncryptionKeys.length
+      ? { workspaceEncryptionKeys: record.workspaceEncryptionKeys.map((k) => ({ ...k })) }
+      : {}),
+    ...(defaultActive?.encryptionKeyAlgorithm ? { encryptionKeyAlgorithm: defaultActive.encryptionKeyAlgorithm } : {}),
+    ...(defaultActive?.publicEncryptionKey ? { publicEncryptionKey: defaultActive.publicEncryptionKey } : {}),
+    ...(defaultActive?.privateEncryptionKey ? { privateEncryptionKey: defaultActive.privateEncryptionKey } : {}),
+    ...(defaultActive?.encryptionKeyProof ? { encryptionKeyProof: defaultActive.encryptionKeyProof } : {}),
+  });
 }
 
-/** Persist the complete record through the same strict file parser used by recovery. */
-export async function saveAgentRecord(
-  ksPath: string | null, record: AgentKeyRecord, options: { strict?: boolean } = {},
-): Promise<void> {
-  if (!ksPath) {
-    if (options.strict) throw new Error('Durable keystore is required');
-    return;
-  }
+/** A legacy migration can be deferred, but must not replace the RDF token after a failed save. */
+export async function trySaveAgentRecord(ksPath: string | null, record: AgentKeyRecord): Promise<boolean> {
+  if (!ksPath) return false;
   try {
-    const defaultActive = activeWorkspaceEncryptionKeys(record)[0];
-    await writeKeystoreEntry(ksPath, record.agentAddress, {
-      authToken: record.authToken,
-      ...(record.privateKey ? { privateKey: record.privateKey } : {}),
-      ...(record.workspaceEncryptionKeys.length
-        ? { workspaceEncryptionKeys: record.workspaceEncryptionKeys.map((k) => ({ ...k })) }
-        : {}),
-      ...(defaultActive?.encryptionKeyAlgorithm ? { encryptionKeyAlgorithm: defaultActive.encryptionKeyAlgorithm } : {}),
-      ...(defaultActive?.publicEncryptionKey ? { publicEncryptionKey: defaultActive.publicEncryptionKey } : {}),
-      ...(defaultActive?.privateEncryptionKey ? { privateEncryptionKey: defaultActive.privateEncryptionKey } : {}),
-      ...(defaultActive?.encryptionKeyProof ? { encryptionKeyProof: defaultActive.encryptionKeyProof } : {}),
-    });
+    await saveAgentRecord(ksPath, record);
+    return true;
   } catch (error) {
-    if (options.strict || error instanceof AgentKeystoreReadError || error instanceof PrivateFileReplacedError) throw error;
-    // Non-fatal — agent still works, just won't survive restart
+    if (error instanceof AgentKeystoreReadError || error instanceof PrivateFileReplacedError) throw error;
+    return false;
   }
 }
 
