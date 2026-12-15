@@ -159,8 +159,8 @@ describe('external signer author keys', () => {
     expect(fake.calls('eth_signTransaction')).toHaveLength(0);
 
     // The update attestation for an asset this agent owns is signed the same way.
-    expect(await agent._canReSignUpdateAttestationForAuthor(agentKey.address, agent.publisher)).toBe(true);
-    expect(await agent._canReSignUpdateAttestationForAuthor(payer.address, agent.publisher)).toBe(false);
+    expect(await agent._resolveUpdateAttestationSigner(agentKey.address, agent.publisher)).toMatchObject({ kind: 'author' });
+    await expect(agent._resolveUpdateAttestationSigner(payer.address, agent.publisher)).rejects.toMatchObject({ code: 'PUBLISH_AUTHOR_NOT_CUSTODIAL' });
     const kaId = seal.reservedKaId;
     const update = await agent._buildPrecomputedUpdateAttestationForSeal(kaId, seal);
     const typed = buildUpdateAuthorAttestationTypedData({

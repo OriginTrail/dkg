@@ -1,3 +1,6 @@
+import {
+  deleteMetaForRoot, deletePublishedRootData, deletePublishedRootMetadata, validateCleanupTargets,
+} from './published-root-cleanup.js';
 import { assertPromoteSeal } from './assertion-promote-seal.js';
 import { certifyPromoteNoEffectRejection } from './promote-no-effect-rejection.js';
 import { createPromoteOwnershipReader, type PromoteOwnershipReader } from './async-promote-ownership.js';
@@ -24,7 +27,7 @@ import { enrichEvmError } from '@origintrail-official/dkg-chain';
 import { fallbackAuthorResolver, type FallbackAuthor } from './fallback-author.js';
 import type { EventBus, GraphKnowledgeAssetScope, OperationContext } from '@origintrail-official/dkg-core';
 import type { AssertionSeal } from '@origintrail-official/dkg-core';
-import { DKGEvent, Logger, createOperationContext, sha256, encodeWorkspacePublishRequest, encodeEncryptedWorkspacePayload, encryptWorkspacePayload, contextGraphDataUri, contextGraphDataGraphUri, contextGraphMetaUri, contextGraphPrivateUri, contextGraphAssertionUri, contextGraphLayerUri, MemoryLayer, assertionLifecycleUri, contextGraphSubGraphUri, contextGraphSubGraphMetaUri, contextGraphSubGraphPrivateUri, SYSTEM_CONTEXT_GRAPHS, validateSubGraphName, isSafeIri, assertSafeIri, assertSafeRdfTerm, assertQuadLiteralsMutf8Safe, DKG_GOSSIP_MAX_MESSAGE_BYTES, SwmGossipPayloadTooLargeError, STORAGE_ACK_MAX_STAGING_BYTES, type Ed25519Keypair, buildAuthorAttestationTypedData, buildUpdateAuthorAttestationTypedData, AUTHOR_SCHEME_VERSION_V1, TrustLevel, TRUST_LEVEL_PREDICATE, buildTrustLevelQuads, isTrustLevelQuad, isSwmMerkleExcludedQuad, WORKSPACE_OWNER_PREDICATE, DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, ENTITY_PRED_ALT, parseAssertionSealQuads, ASSERTION_SEAL_PREDICATES, DKG_ONTOLOGY, GRAPH_KA_CONTENT_SCOPE_VERSION, isAllocatableKaAuthorV1, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
+import { DKGEvent, Logger, createOperationContext, sha256, encodeWorkspacePublishRequest, encodeEncryptedWorkspacePayload, encryptWorkspacePayload, contextGraphDataUri, contextGraphDataGraphUri, contextGraphMetaUri, contextGraphPrivateUri, contextGraphAssertionUri, contextGraphLayerUri, MemoryLayer, assertionLifecycleUri, contextGraphSubGraphUri, contextGraphSubGraphMetaUri, contextGraphSubGraphPrivateUri, SYSTEM_CONTEXT_GRAPHS, validateSubGraphName, isSafeIri, assertSafeIri, assertSafeRdfTerm, assertQuadLiteralsMutf8Safe, DKG_GOSSIP_MAX_MESSAGE_BYTES, SwmGossipPayloadTooLargeError, STORAGE_ACK_MAX_STAGING_BYTES, type Ed25519Keypair, buildAuthorAttestationTypedData, buildUpdateAuthorAttestationTypedData, AUTHOR_SCHEME_VERSION_V1, TrustLevel, TRUST_LEVEL_PREDICATE, buildTrustLevelQuads, isTrustLevelQuad, isSwmMerkleExcludedQuad, DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, ENTITY_PRED_ALT, parseAssertionSealQuads, ASSERTION_SEAL_PREDICATES, DKG_ONTOLOGY, GRAPH_KA_CONTENT_SCOPE_VERSION, isAllocatableKaAuthorV1, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { GraphManager, deleteByPatternWithoutCount, PrivateContentStore, loadSharedMemoryQuadsForScope, loadSelectedSharedMemoryQuads, resolveSharedMemoryScopeGraphs, tryReplaceGraphAndSubjectAtomically, tryReplaceGraphAtomically } from '@origintrail-official/dkg-storage';
 import { bestEffortNotify } from './best-effort-notify.js';
 import { pickPublishLifecycleHooks } from './publish-lifecycle-hooks.js';
@@ -39,6 +42,7 @@ import { measureCanonicalPublicationPayload } from './publication-payload-measur
 import { skolemizeByEntity, skolemizeKnowledgeAsset, skolemizeKnowledgeAssetParts } from './auto-partition.js';
 import { rejectUserAuthoredProtocolMetadata } from './protocol-metadata.js';
 import { assertNoKnowledgeAssetPayloadNamedGraphs } from './knowledge-asset-graph-policy.js';
+import type { PreparedSwmObservation } from './ordinary-swm-observation.js';
 import { swmKaWriteLockKey, withKeyedLocks } from './keyed-lock.js';
 import { tagPromoteStep } from './promote-step-tag.js';
 import {
@@ -457,6 +461,8 @@ export interface DKGPublisherConfig {
   /** Allocate packed mint IDs and reconcile the author floor on first use.
    * Optional for mocks; real EVM publishing requires a reserved ID. */
   kaAllocator?: KaIdAllocator;
+  /** Trusted node-owned handoff, before an ordinary share can become externally visible. */
+  retainPreparedSwmObservation?: (identity: PreparedSwmObservation) => Promise<'durable' | void>;
   /**
    * Synchronous root-only resolver for metadata that must share the SWM graph's
    * atomic commit. It runs after validation and durable operation-intent
@@ -971,6 +977,7 @@ export class DKGPublisher implements Publisher {
   private readonly publishedSnapshotRetirement: PublishedSnapshotRetirement;
   /** OT-RFC-43 Option 1 — deterministic KA-id allocator (optional; see DKGPublisherConfig). */
   private readonly kaAllocator?: KaIdAllocator;
+  private readonly retainPreparedSwmObservation?: DKGPublisherConfig['retainPreparedSwmObservation'];
   private readonly resolveDurableRootPromotionAtomicCompanion?: DurableRootPromotionAtomicCompanionResolver;
   private readonly resolveDurableRootMaterializationAtomicCompanion?:
     DurableRootAtomicCompanionResolver;
@@ -985,6 +992,7 @@ export class DKGPublisher implements Publisher {
     this.promoteOwnershipReader = config.promoteOwnershipReader ?? createPromoteOwnershipReader(config.store);
     this.chain = config.chain;
     this.kaAllocator = config.kaAllocator;
+    this.retainPreparedSwmObservation = config.retainPreparedSwmObservation;
     this.resolveDurableRootPromotionAtomicCompanion =
       config.resolveDurableRootPromotionAtomicCompanion;
     this.resolveDurableRootMaterializationAtomicCompanion =
@@ -1749,7 +1757,7 @@ export class DKGPublisher implements Publisher {
       if (swmOwned.has(m.rootEntity)) {
         await this.deleteStoreByPatternWithoutCount({ graph: swmGraph, subject: m.rootEntity });
         await this.store.deleteBySubjectPrefix(swmGraph, m.rootEntity + '/.well-known/genid/');
-        await this.deleteMetaForRoot(swmMetaGraph, m.rootEntity);
+        await deleteMetaForRoot(this.store, swmMetaGraph, m.rootEntity);
       }
     }
 
@@ -6178,31 +6186,6 @@ export class DKGPublisher implements Publisher {
     });
   }
 
-  private async deleteMetaForRoot(metaGraph: string, rootEntity: string): Promise<void> {
-    const result = await this.store.query(
-      `SELECT DISTINCT ?op WHERE { GRAPH <${metaGraph}> { ?op ${ENTITY_PRED_ALT} <${rootEntity}> } }`,
-    );
-    if (result.type !== 'bindings') return;
-    for (const row of result.bindings) {
-      const op = row['op'];
-      if (!op) continue;
-
-      await this.store.delete([
-        { subject: op, predicate: DKG_ROOT_ENTITY_LEGACY, object: rootEntity, graph: metaGraph },
-        { subject: op, predicate: DKG_ENTITY, object: rootEntity, graph: metaGraph },
-      ]);
-
-      const remaining = await this.store.query(
-        `SELECT (COUNT(DISTINCT ?r) AS ?c) WHERE { GRAPH <${metaGraph}> { <${op}> ${ENTITY_PRED_ALT} ?r } }`,
-      );
-      const rawCount = remaining.type === 'bindings' && remaining.bindings[0]?.['c'];
-      const countVal = parseCountLiteral(rawCount);
-      if (countVal === 0) {
-        await this.deleteStoreByPatternWithoutCount({ graph: metaGraph, subject: op });
-      }
-    }
-  }
-
   /**
    * #1116 — read an assertion's member root entities from the lifecycle URN,
    * independent of any seal. `generateAssertionPromotedMetadata` stamps these
@@ -7203,7 +7186,10 @@ export class DKGPublisher implements Publisher {
     if (rootEntities.length === 0) return;
     const swmGraph = this.graphManager.sharedMemoryUri(contextGraphId, subGraphName);
     const plan = await this.resolvePublishedSwmCleanupPlan(swmGraph, scope);
-    await this.deletePublishedSwmRootData(rootEntities, plan.dataGraphs);
+    validateCleanupTargets(rootEntities, [
+      ...plan.dataGraphs, this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName),
+    ]);
+    await deletePublishedRootData(this.store, plan.dataGraphs, rootEntities);
 
     const rootsToClearMetadata = plan.kind === 'complete-family'
       ? rootEntities
@@ -7352,21 +7338,6 @@ export class DKGPublisher implements Publisher {
       : { kind: 'named-lifecycle', dataGraphs };
   }
 
-  private async deletePublishedSwmRootData(
-    rootEntities: string[],
-    swmGraphsForClear: string[],
-  ): Promise<void> {
-    for (const rootEntity of rootEntities) {
-      for (const g of swmGraphsForClear) {
-        await this.deleteStoreByPatternWithoutCount({ graph: g, subject: rootEntity });
-        await this.store.deleteBySubjectPrefix(g, rootEntity + '/.well-known/genid/');
-        await this.deleteStoreByPatternWithoutCount({
-          graph: g, subject: rootEntity, predicate: WORKSPACE_OWNER_PREDICATE,
-        });
-      }
-    }
-  }
-
   /**
    * Root-keyed ownership metadata remains live only while another SWM family
    * graph still contains the root. One family read reconciles the entire
@@ -7404,17 +7375,11 @@ export class DKGPublisher implements Publisher {
   ): Promise<void> {
     const swmMetaGraph = this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName);
     const swmOwnershipKey = subGraphName ? `${contextGraphId}\0${subGraphName}` : contextGraphId;
-    let ownerDeletedTotal = 0;
-    for (const rootEntity of rootEntities) {
-      ownerDeletedTotal += await this.store.deleteByPattern({
-        graph: swmMetaGraph, subject: rootEntity, predicate: WORKSPACE_OWNER_PREDICATE,
-      });
-      await this.deleteMetaForRoot(swmMetaGraph, rootEntity);
-      this.sharedMemoryOwnedEntities.get(swmOwnershipKey)?.delete(rootEntity);
-    }
-    if (ownerDeletedTotal > 0) {
-      this.log.info(ctx, `Cleared ${ownerDeletedTotal} published SWM triple(s) after confirmed publish`);
-    }
+    if (!rootEntities.length) return;
+    await deletePublishedRootMetadata(this.store, swmMetaGraph, rootEntities, root => {
+      this.sharedMemoryOwnedEntities.get(swmOwnershipKey)?.delete(root);
+    });
+    this.log.info(ctx, `Completed published SWM metadata cleanup for ${rootEntities.length} root(s)`);
   }
 
   async clearRemainingSharedMemory(
@@ -8586,6 +8551,11 @@ export class DKGPublisher implements Publisher {
       }
     }
 
+    // The callback is configured by the owning node, never accepted from a share
+    // request. Bound jobs already own recovery; local captures owe no signed catalog row.
+    const swmObservationOwner = !opts?.recoveryBinding && !opts?.localOnly && shareEvidence
+      ? await this.retainPreparedSwmObservation?.(shareEvidence) : undefined;
+
     // Resolve and snapshot the optional root companion before an external
     // confirmer can observe this operation. Its rows are not written yet: the
     // exact SWM graph and companion subject share one atomic commit below, so a
@@ -8727,6 +8697,7 @@ export class DKGPublisher implements Publisher {
       gossipMessage: gossipPayload?.message,
       promotedAllRoots: true,
       shareOperationId: operationId,
+      ...(swmObservationOwner === 'durable' ? { swmObservationOwner } : {}),
       ...(shareEvidence ? { shareEvidence } : {}),
     };
   }
