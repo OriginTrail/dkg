@@ -3,6 +3,7 @@ export type SyncBackpressureBusyReason = 'queue_full' | 'queue_timeout' | 'displ
 
 export class SyncBackpressureBusyError extends Error {
   readonly reason: SyncBackpressureBusyReason;
+  reported: 'summary' | 'logged' | 'not-reported' = 'not-reported';
 
   /** `state`: slots and queue when an admission was refused at once (`queue_full`), for its reporter. */
   constructor(message: string, reason: SyncBackpressureBusyReason = 'queue_full', readonly state?: string) {

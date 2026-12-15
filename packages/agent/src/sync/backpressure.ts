@@ -272,10 +272,6 @@ class SyncCapacityTracker {
     };
   }
 
-  rollback(claim: SyncCapacityClaim, admissionClass: SyncAdmissionClass): void {
-    this.decrement(claim, admissionClass);
-  }
-
   private isAutomaticBackground(claim: SyncCapacityClaim): boolean {
     return claim.kind === 'automatic-background'
       || (claim.kind === 'ordinary-selected-scope' && claim.automaticBackground);
@@ -340,7 +336,7 @@ const queue = new PriorityAdmissionQueue<GlobalQueuePayload>({
   now: () => performance.now(),
   canRun: (entry) => generalCapacityAvailable(entry.payload)
     || reservedSlots.canTake(entry.payload.reserve),
-  onStart: (entry) => {
+  claim: (entry) => {
     const { capacityClaim, admissionClass } = entry.payload;
     // Started right after `canRun` said yes: a general slot whenever one is
     // free and allowed, so a reserved slot never narrows what other work may admit.
@@ -350,17 +346,19 @@ const queue = new PriorityAdmissionQueue<GlobalQueuePayload>({
     const releaseCapacity = reserve
       ? () => reservedSlots.give(reserve)
       : capacityTracker.start(capacityClaim, admissionClass);
-    lastLimit = entry.payload.limit;
-    getMetrics().syncGlobalInflight.record(capacityTracker.inflightCount);
-    return () => {
-      releaseCapacity();
+    try {
+      lastLimit = entry.payload.limit;
       getMetrics().syncGlobalInflight.record(capacityTracker.inflightCount);
-    };
-  },
-  onStartFailureRollback: (entry) => {
-    if (entry.payload.reserved) reservedSlots.give(entry.payload.reserve!);
-    else capacityTracker.rollback(entry.payload.capacityClaim, entry.payload.admissionClass);
-    getMetrics().syncGlobalInflight.record(capacityTracker.inflightCount);
+      return () => {
+        releaseCapacity();
+        getMetrics().syncGlobalInflight.record(capacityTracker.inflightCount);
+      };
+    } catch (error) {
+      // This owner has the actual claim; no mirrored rollback can release a
+      // different lane or a slot that was never acquired.
+      releaseCapacity();
+      throw error;
+    }
   },
   onDepthChange: (depth) => getMetrics().syncBackgroundQueueDepth.record(depth),
   observability: {
@@ -819,7 +817,7 @@ export async function withGlobalSyncBackpressure<T>(
     signal?: AbortSignal;
     logInfo?: (ctx: OperationContext, message: string) => void;
     /** Reports a refusal at once in place of its `logInfo` line (`control-plane-refusals.ts`). */
-    reportRefusal?: (ctx: OperationContext, error: SyncBackpressureBusyError) => void;
+    reportRefusal?: (ctx: OperationContext, error: SyncBackpressureBusyError) => SyncBackpressureBusyError['reported'];
   },
   work: () => Promise<T>,
 ): Promise<T> {
@@ -840,8 +838,11 @@ export async function withGlobalSyncBackpressure<T>(
     admission = acquire(options.policy, options);
   } catch (error) {
     if (error instanceof SyncBackpressureBusyError) {
-      if (options.reportRefusal) options.reportRefusal(options.ctx, error);
-      else options.logInfo?.(options.ctx, error.message);
+      if (options.reportRefusal) error.reported = options.reportRefusal(options.ctx, error);
+      else if (options.logInfo) {
+        options.logInfo(options.ctx, error.message);
+        error.reported = 'logged';
+      }
     }
     throw error;
   }

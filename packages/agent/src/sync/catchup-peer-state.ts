@@ -97,4 +97,3 @@ export function catchupPeerResponded(
   };
   return phaseResponded(durable) || phaseResponded(shared);
 }
-

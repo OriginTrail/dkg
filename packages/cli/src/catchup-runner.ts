@@ -24,8 +24,10 @@ const MIN_DURABLE_CATCHUP_PHASE_BUDGET_MS = 1_000;
 const DURABLE_CATCHUP_SETTLEMENT_GRACE_MS = 30_000;
 
 import type { CatchupPlaneCompletionEvidence } from './catchup-proof.js';
+import { catalogOwnsDurablePlane, legacyDurableSyncAllowed, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
 import {
   SelectedLaneActivationWait,
+  SelectedLaneCoverage,
   legacySharedMemoryLaneAllowed,
   selectedSharedMemoryLaneActive,
 } from './catchup-selected-lane.js';
@@ -43,6 +45,8 @@ export {
 export type { CatchupPhaseProgress, CatchupPlaneCompletionEvidence, CatchupPlaneRoundDiagnostics } from './catchup-proof.js';
 
 export interface CatchupJobResult {
+  /** This run declined at least one selected SWM call because its lane was inactive. */
+  selectedLaneFoundInactive?: true;
   connectedPeers: number;
   totalPeers?: number;
   selectedPeers?: number;
@@ -86,6 +90,8 @@ export interface CatchupJobResult {
     durable: CatchupPlaneCompletionEvidence & { verifiedPrivateOnlyPeers: number };
     sharedMemory: CatchupPlaneCompletionEvidence;
   };
+  /** Requested planes no peer was asked for; see `CatchupPlanesNotAttempted`. */
+  planesNotAttempted?: CatchupPlanesNotAttempted;
   diagnostics?: {
     noProtocolPeers: number;
     durable: {
@@ -187,6 +193,7 @@ export type CatchupPlaneNotAttemptedReason =
 export interface CatchupPlaneNotAttempted {
   readonly kind: 'catchup-plane-not-attempted';
   readonly reason: CatchupPlaneNotAttemptedReason;
+  readonly selectedLaneFoundInactive?: true;
 }
 
 /** The host explicitly switched a selected request to the agent's legacy SWM lane. */
@@ -205,24 +212,6 @@ function catchupPlaneNotAttempted(
   reason: CatchupPlaneNotAttemptedReason,
 ): CatchupPlaneNotAttempted {
   return { kind: 'catchup-plane-not-attempted', reason };
-}
-
-/**
- * Ask the agent for its canonical durable-lane decision. The compatibility
- * fallback below is only for an older agent that does not expose this method.
- */
-async function legacyDurableSyncAllowed(agent: any, contextGraphId: string): Promise<boolean> {
-  if (typeof agent.canUseLegacyDurableSyncForContextGraphV1 === 'function') {
-    return agent.canUseLegacyDurableSyncForContextGraphV1(contextGraphId);
-  }
-  if (typeof agent.resolveRfc64CatalogReceiverAuthorityV1 !== 'function'
-    || agent.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId).legacySyncAllowed) return true;
-  // An approved private member can use the legacy member lane for root SWM
-  // while RFC-64 has no private receiver authority. Its finalized VM must be
-  // allowed through the same member proof; otherwise catch-up permanently
-  // leaves the durable plane unverified even when the curator can serve it.
-  return typeof agent.rfc64PrivateRootSwmOnLegacyLaneV1 === 'function'
-    && await agent.rfc64PrivateRootSwmOnLegacyLaneV1(contextGraphId) === true;
 }
 
 /** `Rfc64SwmRecoveryTargetRevokedErrorV1`, thrown by a selected lane whose lease is not current. */
@@ -618,7 +607,6 @@ export function classifyDurableCatchupRequest(
 export interface CatchupRunner {
   run(request: CatchupRunRequest): Promise<CatchupJobResult>;
   close(): Promise<void>;
-  selectedLaneFoundInactive?(contextGraphId: string): boolean;
 }
 
 type PendingRun = {
@@ -666,6 +654,7 @@ class WorkerCatchupRunner implements CatchupRunner {
   /** Set once the worker dies; every later run fails fast instead of hanging. */
   private workerFailure: Error | undefined;
   private readonly selectedLaneWait = new SelectedLaneActivationWait();
+  private readonly selectedLaneCoverage = new SelectedLaneCoverage();
 
   constructor(private readonly agent: DKGAgent) {
     const jsWorkerUrl = new URL('./catchup-runner-worker-impl.js', import.meta.url);
@@ -712,7 +701,7 @@ class WorkerCatchupRunner implements CatchupRunner {
   run(request: CatchupRunRequest): Promise<CatchupJobResult> {
     if (this.workerFailure) return Promise.reject(this.workerFailure);
     const runId = this.nextRunId++;
-    return new Promise<CatchupJobResult>((resolve, reject) => {
+    const job = new Promise<CatchupJobResult>((resolve, reject) => {
       this.pendingRuns.set(runId, { resolve, reject });
       this.worker.postMessage({
         type: 'run',
@@ -724,15 +713,16 @@ class WorkerCatchupRunner implements CatchupRunner {
         },
       });
     });
+    if (!request.includeSharedMemory) return job;
+    // The job owns what its selected calls learn about the graph: the record
+    // exists from here until the job settles, done or failed.
+    this.selectedLaneCoverage.begin(request.contextGraphId);
+    return job.finally(() => this.selectedLaneCoverage.end(request.contextGraphId));
   }
 
   async close(): Promise<void> {
     this.selectedLaneWait.close();
     await this.worker.terminate();
-  }
-
-  selectedLaneFoundInactive(contextGraphId: string): boolean {
-    return this.selectedLaneWait.foundInactive(contextGraphId);
   }
 
   private async handleInvoke(message: Extract<WorkerMessage, { type: 'invoke' }>): Promise<void> {
@@ -900,14 +890,12 @@ class WorkerCatchupRunner implements CatchupRunner {
               return runLegacyFallback();
             }
             if (!await this.selectedLaneWait.untilActive(agent, contextGraphId)) {
-              return this.selectedLaneNotAttempted(
-                contextGraphId,
-                'has no active RFC-64 public policy',
-              );
+              return { ...this.selectedLaneNotAttempted(contextGraphId, 'has no active RFC-64 public policy'),
+                selectedLaneFoundInactive: true };
             }
           }
           try {
-            return await agent.syncSelectedSharedMemoryFromPeerDetailed(
+            const execution = await this.agent.syncSelectedSharedMemoryFromPeerDetailed(
               peerId,
               [contextGraphId],
               {
@@ -917,8 +905,11 @@ class WorkerCatchupRunner implements CatchupRunner {
                   kind: 'selected-public',
                   targets: [{ contextGraphId, lane: 'selected-public' }],
                 },
+                coveredElsewhere: (id: string) => this.selectedLaneCoverage.covered(id),
               },
             );
+            this.selectedLaneCoverage.note(contextGraphId, execution);
+            return execution;
           } catch (error) {
             // Revoked after the check above. The lease refused the lane for
             // this graph, which says nothing about the peer. A stale lease
@@ -961,6 +952,9 @@ class WorkerCatchupRunner implements CatchupRunner {
         // false-ready window before the route can reject that partial result.
         return null;
       }
+      case 'catalogOwnsDurablePlane':
+        // Asked once, after a walk whose durable requests were all refused.
+        return catalogOwnsDurablePlane(agent, (args as [string])[0]);
       default:
         throw new Error(`Unknown catch-up worker invoke method: ${method}`);
     }

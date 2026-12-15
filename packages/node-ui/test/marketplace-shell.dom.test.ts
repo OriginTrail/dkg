@@ -13,7 +13,7 @@ import { useTabsStore } from '../src/ui/stores/tabs.js';
 import { useLayoutStore } from '../src/ui/stores/layout.js';
 import { useProjectsStore } from '../src/ui/stores/projects.js';
 import { MARKETPLACE_FLAG_KEY, activateMarketplaceFromUrl } from '../src/ui/marketplace/tabs.js';
-import { fixtureFetch } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { byTestId, click, render, unmountAll } from './helpers/marketplace-render.js';
 import { json, waitUntil } from './helpers/marketplace-nodes.js';
 
@@ -24,7 +24,8 @@ vi.mock('../src/ui/views/DashboardView.js', () => ({
 }));
 
 const VIEWS = [
-  { row: 'Browse', path: '/marketplace', tab: 'marketplace', label: 'NeuroSymbolic Marketplace', view: 'mkt-marketplace', loaded: 'ok' },
+  { row: 'Overview', path: '/marketplace', tab: 'marketplace', label: 'NS Marketplace', view: 'mkt-overview', loaded: 'ok' },
+  { row: 'Browse', path: '/marketplace/browse', tab: 'marketplace-browse', label: 'Browse', view: 'mkt-marketplace', loaded: 'ok' },
   { row: 'Plans', path: '/marketplace/plans', tab: 'marketplace-plans', label: 'Plans', view: 'mkt-plans', loaded: 'active' },
   { row: 'Access', path: '/marketplace/access', tab: 'marketplace-access', label: 'Access', view: 'mkt-access', loaded: 'ok' },
   { row: 'Operate', path: '/marketplace/operate', tab: 'marketplace-operate', label: 'Operate', view: 'mkt-operate', loaded: 'active' },
@@ -90,6 +91,7 @@ describe('marketplace in the shell', () => {
   // through its own loader.
   beforeAll(async () => {
     await Promise.all([
+      import('../src/ui/marketplace/views/OverviewView.js'),
       import('../src/ui/marketplace/views/MarketplaceView.js'),
       import('../src/ui/marketplace/views/PlansView.js'),
       import('../src/ui/marketplace/views/AccessView.js'),
@@ -109,7 +111,7 @@ describe('marketplace in the shell', () => {
     window.history.replaceState({}, '', '/');
   });
 
-  it('opens Browse, Plans, Access and Operate from their sidebar rows, each its own view, and the address follows', async () => {
+  it('opens Overview, Browse, Plans, Access and Operate from their sidebar rows, each its own view, and the address follows', async () => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     const at = { current: '' };
     const shell = await render(shellAt('/', at));
@@ -137,7 +139,7 @@ describe('marketplace in the shell', () => {
     activateMarketplaceFromUrl();
     const at = { current: '' };
     const shell = await render(shellAt('/marketplace/access?marketplace', at));
-    const access = VIEWS[2];
+    const access = VIEWS[3];
     await showsOnly(shell, access);
     expectAt(shell, at, access);
   });

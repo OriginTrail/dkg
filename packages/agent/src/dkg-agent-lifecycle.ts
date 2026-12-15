@@ -1,3 +1,5 @@
+import { backgroundWorkRetirementOf } from './background-work-retirement.js';
+import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
 import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest } from './durable-recovery-owned-round.js';
 import { installReadGraphWorkingMemoryIdentity } from './read-graph-view-source.js';
@@ -171,6 +173,9 @@ import {
   type SyncPageFetchOptions,
   type SyncPageResult,
 } from './sync/requester/page-fetch.js';
+import {
+  describeSyncPeerGraphHold, observeSyncPageFetch, syncPeerGraphHoldScope, syncPeerGraphHoldsFor, SyncPeerGraphHeldError,
+} from './sync/requester/peer-graph-holds.js';
 import {
   composeSyncWorkAdmission,
   createSyncFetchSharingIdentity,
@@ -520,9 +525,7 @@ import {
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { Rfc64SwmRecoveryTargetLeaseV1 } from
   './dkg-agent-rfc64-swm-recovery-runtime.js';
-import { VmReconcileShutdownTimeoutError } from './vm-reconcile-service.js';
-import { ContextGraphMembershipPersistShutdownTimeoutError } from './context-graph-membership-persist-scheduler.js';
-import { ContextGraphSubscriptionPersistShutdownTimeoutError } from './context-graph-subscription-persist-scheduler.js';
+import type { PersistWriteOutcome } from './keyed-persist-scheduler.js';
 import {
   createLocalContextGraphOriginMembershipRecord,
 } from
@@ -538,6 +541,12 @@ import { deterministicStartupJitterMs, scheduleAfterStartupJitter } from './star
 import {
   projectContextGraphDormancy,
 } from './context-graph-subscription-dormancy.js';
+import {
+  isChainNameBindingUnavailable,
+  peekPersistedSubscriptionNameBindingRetry,
+  PersistedSubscriptionNameBindingRetry,
+  persistedSubscriptionNameBindingRetryOf,
+} from './context-graph-subscription-name-binding-retry.js';
 import {
   activateRollingSubscriptionPromotion,
   createRollingSubscriptionPromotionRuntime,
@@ -662,6 +671,8 @@ SharedMemorySyncFromPeerOptions,
   selectedSwmPriority: true;
   /** Exact scope whose terminal verdict generic retry accounting consumes. */
   requestedScope: SelectedSharedMemoryRequestedScope;
+  /** The caller already holds the graph's shared memory from another peer (`runSelectedSwmContinuations`). */
+  coveredElsewhere?: (contextGraphId: string) => boolean;
 }
 
 interface OrdinarySharedMemorySyncExecution {
@@ -1467,19 +1478,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   }
 
   async start(this: DKGAgent): Promise<void> {
-    if (this.vmReconcileShutdownBlocked) {
-      throw new VmReconcileShutdownTimeoutError(DKGAgentBase.VM_RECONCILE_SHUTDOWN_TIMEOUT_MS);
-    }
-    if (this.contextGraphMembershipPersistenceShutdownBlocked) {
-      throw new ContextGraphMembershipPersistShutdownTimeoutError(
-        DKGAgentBase.CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS,
-      );
-    }
-    if (this.contextGraphSubscriptionPersistenceShutdownBlocked) {
-      throw new ContextGraphSubscriptionPersistShutdownTimeoutError(
-        DKGAgentBase.CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS,
-      );
-    }
+    backgroundWorkRetirementOf(this).assertCanReopen();
     if (this.started) return;
     this.storageACKRegistrationRuntime.retireCurrentGeneration();
     this.chain.contextGraphAuthorityIndexSnapshots?.open();
@@ -3441,6 +3440,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         closingMessage: 'Context Graph subscription authority recovery closing',
       });
     this.contextGraphSubscriptionAuthorityRecoveryRuntime = authorityRecovery;
+    // Before recovery's first pass, which leaves the rows taken here alone.
+    this.retryPersistedSubscriptionNameBindings();
     if (this.getContextGraphSubscriptionRehydrationStatus()
       ?.dormantReasons.authorityUnavailable.length) {
       authorityRecovery.schedule();
@@ -5677,6 +5678,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       maxAcceptedQuads,
       maxAcceptedHeapBytesEstimate,
     } = options;
+    // A whole-graph fetch this peer could not serve is not sent again until its
+    // hold ends. Every caller comes through here, so every caller is covered.
+    const holds = syncPeerGraphHoldsFor(this);
+    const holdScope = syncPeerGraphHoldScope({ includeSharedMemory, phase, assetUals, recovery, sinceBatchId });
+    const held = holdScope === undefined ? undefined : holds.current(remotePeerId, contextGraphId, holdScope);
+    if (held) return Promise.reject(new SyncPeerGraphHeldError(held));
     const effectiveWorkAdmission = workAdmission ?? composeSyncWorkAdmission({
       deadline,
       fetchSharingIdentity: defaultPageFetchSharingIdentity,
@@ -5851,11 +5858,14 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }
       }
     });
-    sharedFetch.catch(() => {
-      // The shared fetch can reject after every waiter has already detached.
-      // Keep that from becoming unhandled while still propagating failures to
-      // active waiters through the original promise.
-    });
+    // The shared fetch can reject after every waiter has already detached.
+    // Observing it keeps that from becoming unhandled while failures still
+    // reach active waiters through the original promise; a peer that could not
+    // serve a whole-graph durable fetch is held for it.
+    void observeSyncPageFetch(
+      holds, { peerId: remotePeerId, contextGraphId, scope: holdScope }, sharedFetch,
+      (hold) => this.log.warn(ctx, describeSyncPeerGraphHold(hold)),
+    );
     entry = { promise: sharedFetch, controller, waiters: 0, ownerSource: pageFetchSource };
     if (coalescingKey && fetchSharingIdentity) {
       coalescingLane = inFlight.get(fetchSharingIdentity);
@@ -6249,6 +6259,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       const syncPublicContextGraph = async (
         contextGraphId: string,
         remainingContextGraphs: number,
+        maxRoundMs?: number,
       ): Promise<SharedMemorySyncResult> => {
         const mode = selectedSwmEnabled
           ? (() => {
@@ -6270,6 +6281,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           remotePeerId,
           contextGraphId,
           remainingContextGraphs,
+          ...(maxRoundMs === undefined ? {} : { maxRoundMs }),
           includeRootScope: requestedScope !== null
             || this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId),
           stopOnBackoffWorthyFailure,
@@ -6380,8 +6392,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             selectedContinuationUnits.push({
               work: {
                 ...item,
-                run: async (remainingContextGraphs) => {
-                  const nextResult = await item.run(remainingContextGraphs);
+                run: async (remainingContextGraphs, pass) => {
+                  // The same round as `item.run`, within the pass's own limit.
+                  const nextResult = await syncPublicContextGraph(
+                    item.contextGraphId,
+                    remainingContextGraphs,
+                    pass?.maxDurationMs,
+                  );
                   return {
                     result: nextResult,
                     metadataContinuation: selectedMetaFetcher!.continuation(
@@ -6455,6 +6472,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         isPeerTransportFailure: (part) => Boolean(
           stopOnBackoffWorthyFailure && part.failedPeers > 0,
         ),
+        coveredElsewhere: options?.selectedSwmPriority === true ? options.coveredElsewhere : undefined,
         onDeferred: (item, error) => this.log.info(
           ctx,
           `Deferring ${item.lane} at CG ${item.contextGraphId} due to local backpressure: ${error.message}`,
@@ -7969,7 +7987,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // it. The returned promise rejects when the write (or admission) fails, so
     // an awaiting caller sees the failure. The lane keeps draining, so a failed
     // write does not stall the next one for this context graph.
-    const run = this.contextGraphSubscriptionPersistence.enqueue(contextGraphId, write);
+    const run = this.contextGraphSubscriptionPersistence.enqueue(contextGraphId, write).then(() => undefined);
     // Idle cleanup runs after the caller's own handlers and marks a failure as
     // handled for a caller that drops the promise, as the chain tail did.
     void run.catch(() => undefined).finally(() => {
@@ -7983,7 +8001,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     key: string,
     write: () => Promise<void>,
     options?: { strict?: boolean },
-  ): Promise<void> {
+  ): Promise<PersistWriteOutcome> {
     return this.contextGraphMembershipPersistence.enqueue(key, write, options);
   }
 
@@ -8424,92 +8442,23 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const membershipKey = `${contextGraphId}\0${membership.principalType}\0${normalizedPrincipalId}`;
     await this.enqueueContextGraphMembershipPersistWrite(membershipKey, () =>
       this.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {
-        let previousMembership: (ContextGraphMembershipRecord & {
-          firstSeenAt?: number;
-          updatedAt: number;
-        }) | null = null;
-        let previousMembershipKnown = membershipStore === undefined;
-        if (membershipStore?.loadAll) {
-          const rows = await membershipStore.loadAll();
-          previousMembershipKnown = true;
-          previousMembership = rows.find((row) =>
-            row.contextGraphId === contextGraphId
-            && row.principalType === membership.principalType
-            && this.normalizeMembershipPrincipal(row.principalType, row.principalId) === normalizedPrincipalId
-          ) ?? null;
-        }
-
-        let previousSubscription: ContextGraphSubscriptionRecord | null = null;
-        if (subscriptionStore) {
-          previousSubscription = subscriptionStore.load
-            ? await subscriptionStore.load(contextGraphId)
-            : (await subscriptionStore.loadAll()).find((row) => row.id === contextGraphId) ?? null;
-        }
-
-        const subscriptionRecord = projectContextGraphJoinSubscriptionRecord(contextGraphId, subscription);
-        let membershipAttempted = false;
-        let subscriptionAttempted = false;
-        try {
-          const expectedLiveSub = this.subscribedContextGraphs.get(contextGraphId);
-          const generation = this.contextGraphBindingState.capture(contextGraphId);
-          const hostedRecord = subscriptionStore
-            ? await readPreservedContextGraphCoreHosting(subscriptionStore, subscriptionRecord, previousSubscription)
-            : subscriptionRecord;
-          if (subscriptionStore && (this.subscribedContextGraphs.get(contextGraphId) !== expectedLiveSub
-            || !this.contextGraphBindingState.isGenerationCurrent(contextGraphId, generation))) {
-            throw asSyncFetchAbortError(new Error(`Context graph "${contextGraphId}" changed before join persistence`));
-          }
-          if (membershipStore) {
-            membershipAttempted = true;
-            await membershipStore.upsert({
-              ...membership,
-              principalId: normalizedPrincipalId,
-              updatedAt: Date.now(),
-            });
-          }
-          if (subscriptionStore) {
-            subscriptionAttempted = true;
-            await subscriptionStore.save(hostedRecord);
-          }
-        } catch (error) {
-          const rollbackFailures: unknown[] = [];
-          if (subscriptionAttempted && subscriptionStore) {
-            try {
-              await (previousSubscription
-                ? subscriptionStore.save(previousSubscription)
-                : subscriptionStore.delete(contextGraphId));
-            } catch (rollbackError) {
-              rollbackFailures.push(rollbackError);
-            }
-          }
-          if (membershipAttempted && membershipStore && previousMembershipKnown) {
-            try {
-              if (previousMembership) await membershipStore.upsert(previousMembership);
-              else {
-                await membershipStore.delete(
-                  contextGraphId,
-                  membership.principalType,
-                  normalizedPrincipalId,
-                );
+        await persistJoinApprovalTransaction({
+          membershipStore,
+          subscriptionStore,
+          membership: { ...membership, principalId: normalizedPrincipalId },
+          subscriptionRecord: projectContextGraphJoinSubscriptionRecord(contextGraphId, subscription),
+          normalizePrincipal: this.normalizeMembershipPrincipal.bind(this),
+          captureSubscriptionGuard: () => {
+            const expectedLiveSub = this.subscribedContextGraphs.get(contextGraphId);
+            const generation = this.contextGraphBindingState.capture(contextGraphId);
+            return () => {
+              if (this.subscribedContextGraphs.get(contextGraphId) !== expectedLiveSub
+                || !this.contextGraphBindingState.isGenerationCurrent(contextGraphId, generation)) {
+                throw asSyncFetchAbortError(new Error(`Context graph "${contextGraphId}" changed before join persistence`));
               }
-            } catch (rollbackError) {
-              rollbackFailures.push(rollbackError);
-            }
-          }
-          if (rollbackFailures.length > 0) {
-            const originalMessage = error instanceof Error ? error.message : String(error);
-            const rollbackMessage = rollbackFailures
-              .map((rollbackError) => rollbackError instanceof Error
-                ? rollbackError.message
-                : String(rollbackError))
-              .join('; ');
-            throw new AggregateError(
-              [error, ...rollbackFailures],
-              `${originalMessage}; join-approval rollback failed: ${rollbackMessage}`,
-            );
-          }
-          throw error;
-        }
+            };
+          },
+        });
       }),
       { strict: true },
     );
@@ -8557,7 +8506,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (options?.strict === true) return write.then(refreshAuthority);
     // Background callers stay log-and-continue; durability-sensitive callers
     // opt into the strict path above and receive the original rejection.
-    return write.then(() => {
+    return write.then((outcome) => {
+      // The replacing write owns reconciliation when this update is superseded.
+      if (outcome === 'superseded') return;
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(
         normalizedRecord.contextGraphId,
       );
@@ -8631,7 +8582,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     void this.enqueueContextGraphMembershipPersistWrite(
       key,
       () => store.delete(contextGraphId, principalType, normalizedPrincipalId),
-    ).then(() => {
+      { strict: false },
+    ).then((outcome) => {
+      if (outcome === 'superseded') return;
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(
         contextGraphId,
       );
@@ -8768,82 +8721,60 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     );
     if (!store || !isCurrentRetry()) return;
     const ctx = createOperationContext('init');
+    const row = this.subscriptionRecoveryRowPorts(isCurrentRetry);
+    if (!row) return;
     await recoverDeferredContextGraphSubscriptionAuthorities(signal, {
-      store,
-      dormancyById: this.contextGraphSubscriptionDormancyById,
-      transitionDormancy: this.transitionContextGraphSubscriptionDormancy.bind(this),
-      persistRevisions: this.contextGraphSubscriptionPersistRevisions,
-      subscriptions: this.subscribedContextGraphs,
-      coldCursor,
+      store, dormancyById: this.contextGraphSubscriptionDormancyById, coldCursor,
       getStatus: () => this.contextGraphSubscriptionRehydrationStatus,
-      isCurrent: isCurrentRetry,
-      touchStatus: () => {
-        const current = this.contextGraphSubscriptionRehydrationStatus;
-        if (current !== null) {
-          this.contextGraphSubscriptionRehydrationStatus = {
-            ...current,
-            updatedAt: Date.now(),
-          };
-        }
-      },
-      clearStatus: (contextGraphId) => {
-        this.recordContextGraphSubscriptionClear([contextGraphId]);
-      },
-      resolveAuthority: (row, retrySignal) => (
-        this.resolveContextGraphSubscriptionBootstrapAuthority(row.id, {
-          allowSubscriptionFallback: false,
-          signal: retrySignal,
-          durableSubscriptionBinding: {
-            contextGraphId: row.id,
-            onChainId: row.onChainId,
-            onChainHash: row.onChainHash,
-          },
-        }).catch((error: unknown) => unavailableContextGraphReadAuthorityDecision(
-          'legacy-local',
-          'unexpected-authority-error',
-          contextGraphReadAuthorityDependencyOf(error),
-        ))
-      ),
-      activate: async (row, onChainId, revision) => {
-        await this.activatePersistedContextGraphSubscriptionRecord(row, {
-          onChainId,
-          updateRehydrationStatus: false,
-          prepare: async (subscription, persistRepair) => {
-            // Cold registration discovery is the binding proof. Make RFC-64
-            // responsibility and the healed durable row visible atomically
-            // before any sync or gossip side effect is restored.
-            await this.reconcileRfc64CatalogResponsibilityV1(row.id);
-            if (!isCurrentRetry()) throw new Error('Authority recovery retired');
-            await persistRepair(() => (
-                isCurrentRetry()
-                && this.subscribedContextGraphs.get(row.id) === subscription
-                && this.contextGraphSubscriptionDormancyById.get(row.id)
-                  === 'authorityUnavailable'
-                && (this.contextGraphSubscriptionPersistRevisions.get(row.id) ?? 0)
-                  === revision
-              ),
-            );
-          },
-          isCurrent: (subscription) => (
-            isCurrentRetry()
-            && this.subscribedContextGraphs.get(row.id) === subscription
-            && this.contextGraphSubscriptionDormancyById.get(row.id)
-              === 'authorityUnavailable'
-            && (this.contextGraphSubscriptionPersistRevisions.get(row.id) ?? 0)
-              === revision
-          ),
-        });
-      },
-      warn: (contextGraphId, error) => {
-        this.log.warn(
-          ctx,
-          `Deferred persisted context-graph subscription "${contextGraphId}" after authority recovery: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      },
-      capped: (contextGraphId) => {
-        this.requestContextGraphSubscriptionPromotion(contextGraphId);
-      },
+      row: { ...row, activate: async (...args) => {
+        await row.activate(...args);
+        this.log.info(ctx, `Activated persisted context-graph subscription "${args[0].id}" after authority recovery`);
+      } },
+      warn: (id, error) => this.log.warn(ctx,
+        `Deferred persisted context-graph subscription "${id}" after authority recovery: ${error instanceof Error ? error.message : String(error)}`),
+      heldElsewhere: id => peekPersistedSubscriptionNameBindingRetry(this)?.holds(id) === true,
     });
+  }
+
+  /**
+   * Activate a saved row left dormant as `authorityUnavailable` once its read
+   * authority answered allowed. Cold registration discovery is the binding
+   * proof: RFC-64 responsibility and the healed durable row become visible
+   * atomically before any sync or gossip side effect is restored. Background
+   * authority recovery and the name-binding retry both activate through it.
+   */
+  /**
+   * Hand the rows the startup pass left dormant because their chain name
+   * binding could not be read to the retry that asks them again within
+   * seconds (context-graph-subscription-name-binding-retry.ts).
+   */
+  retryPersistedSubscriptionNameBindings(this: DKGAgent): void {
+    const ids = [...this.contextGraphSubscriptionNameBindingRetryIds];
+    this.contextGraphSubscriptionNameBindingRetryIds.clear();
+    const store = this.config.contextGraphSubscriptionStore;
+    if (ids.length === 0 || !store || !this.started) return;
+    const lifetime = this.workLifetime;
+    const signal = lifetime.signal;
+    const ctx = createOperationContext('init');
+    const row = this.subscriptionRecoveryRowPorts(() => this.started && this.workLifetime.signal === signal
+      && this.contextGraphSubscriptionRehydrationStatus?.rehydrationEnabled === true);
+    if (!row) return;
+    const retry = persistedSubscriptionNameBindingRetryOf(this, signal, () => new PersistedSubscriptionNameBindingRetry({
+      ...row, signal,
+      resolveAuthority: (record, checkSignal) => withOwnedRpcRequestContext(
+        { requestClass: 'foreground', admissionPriority: 'authority', signal: checkSignal },
+        () => row.resolveAuthority(record, checkSignal)),
+      activate: (...args) => withOwnedRpcRequestContext({ requestClass: 'foreground', signal }, () => row.activate(...args)),
+      track: run => { lifetime.track(run); },
+      log: { info: message => this.log.info(ctx, message), warn: message => this.log.warn(ctx, message) },
+    }));
+    const taken = retry.take(ids);
+    if (taken.length === 0) return;
+    this.log.info(
+      ctx,
+      `Asking again within seconds for ${taken.length} persisted context-graph subscription(s) ` +
+        `whose chain name binding could not be read at start: ${taken.map((id) => `"${id}"`).join(', ')}`,
+    );
   }
 
   /**
@@ -8942,6 +8873,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     }
     const store = this.config.contextGraphSubscriptionStore;
     this.contextGraphSubscriptionActivations.resetScheduler();
+    this.contextGraphSubscriptionNameBindingRetryIds.clear();
     if (!store) return;
     const ctx = createOperationContext('init');
     let authorityBudget: RehydrationAuthorityBudget | undefined;
@@ -9220,6 +9152,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             row.id,
             readAuthority.outcome === 'denied' ? 'authorityDenied' : 'authorityUnavailable',
           );
+          // Its name lookup did not answer in time: asked again within seconds once started.
+          if (isChainNameBindingUnavailable(readAuthority)) this.contextGraphSubscriptionNameBindingRetryIds.add(row.id);
           this.log.warn(
             ctx,
             `Left persisted context-graph subscription "${row.id}" dormant: ` +
@@ -9309,7 +9243,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       if (unavailableAtStartup > 0) {
         this.log.warn(
           ctx,
-          `${unavailableAtStartup} context-graph subscription(s) left dormant because current read authority was unavailable; retry after restoring the authority source.`,
+          `${unavailableAtStartup} context-graph subscription(s) left dormant because current read authority was unavailable; they are asked again after start.`,
         );
       }
       if (deferredIds.length > 0) {
