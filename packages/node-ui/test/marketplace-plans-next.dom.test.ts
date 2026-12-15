@@ -40,7 +40,7 @@ describe('marketplace Plans › This epoch', () => {
     expect(rows.map(([state]) => state)).toEqual(['paid', 'scheduled', 'none']);
     expect(rows[0]![1]).toContain('Epoch 665 starts, already funded');
     expect(rows[1]![1]).toContain('epochs 666–670');
-    expect(rows[1]![1]).toContain('5 TRAC each, 25 TRAC in all, from the buyer wallet, which holds 42.5 TRAC');
+    expect(rows[1]![1]).toContain('5 TRAC each, 25 TRAC in all, plus up to 25 TRAC in top-ups, from the buyer wallet, which holds 42.5 TRAC');
     expect(rows[2]![1]).toContain('after 670');
     expect(text(c, 'mkt-subscription')).toContain('paid into the network\'s pool from the buyer wallet. Unused value is not refunded');
     expect(c.textContent).not.toContain(MISSING_COPY);
@@ -102,7 +102,40 @@ describe('marketplace Plans › This epoch', () => {
     expect(node.writes[0]!.body).toMatchObject({
       fromEpoch: 665,
       addNow: { epoch: 664, services: [{ serviceId: FIXTURE_IDS.mistral24b, serviceClass: 'inference', value: '1000000000000000000' }] },
+      // The key the node sends the addition at most once for.
+      idempotencyKey: expect.stringMatching(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/),
     });
+  });
+
+  it('names the source that funded the running epoch for what is added to it now, not the plan\'s', async () => {
+    const node = useNode('active');
+    const c = await render(plans());
+    await waitForText(c, 'Not on your plan yet');
+    await click(byTestId(c, `mkt-addplan-${FIXTURE_IDS.mistral24b}`));
+    // Later epochs from account 7; epoch 664 was funded from the buyer wallet, which pays a top-up of it.
+    await click(byTestId(c, 'mkt-source-7'));
+    await click(byTestId(c, 'mkt-compose-continue'));
+    expect(text(c, 'mkt-gate-start-now')).toContain('Pays 1 TRAC from the buyer wallet for the 15 h left.');
+    await click(byTestId(c, 'mkt-gate-start-now')!.querySelector('input'));
+    await click(byTestId(c, 'mkt-gate-confirm'));
+    await waitUntil(() => node.writes.length === 1, 'the plan to be saved');
+    expect(node.writes[0]!.body).toMatchObject({ plan: { source: { kind: 'account', accountId: '7' } }, addNow: { epoch: 664 } });
+  });
+
+  it('costs what is added now at the discount of the account that funded the running epoch', async () => {
+    editedNode('active', (method, _url, body) => {
+      if (method !== 'GET' || !Array.isArray(body.subscriptions)) return;
+      for (const s of body.subscriptions as Json[]) if (s.epoch === 664) s.source = { kind: 'account', accountId: '7', discountBps: 1_000 };
+    });
+    const c = await render(plans());
+    await waitForText(c, 'Not on your plan yet');
+    await click(byTestId(c, `mkt-addplan-${FIXTURE_IDS.mistral24b}`));
+    await click(byTestId(c, 'mkt-source-wallet'));
+    await click(byTestId(c, 'mkt-compose-continue'));
+    // 1 TRAC less account 7's 10%, though the plan pays its later epochs from the buyer wallet.
+    expect(text(c, 'mkt-gate-start-now')).toContain('Pays 0.9 TRAC from account 7 for the 15 h left.');
+    await click(byTestId(c, 'mkt-gate-start-now')!.querySelector('input'));
+    expect(text(c, 'mkt-gate-confirm')).toBe('Save the plan and pay 0.9 TRAC now');
   });
 
   it('adds to the running epoch once when a save whose answer was lost is confirmed again', async () => {
@@ -217,6 +250,23 @@ describe('marketplace Plans › This epoch', () => {
     expect(node.writes[1]!.body).toMatchObject({ fromEpoch: 665, plan: { renew: false } });
     await waitUntil(() => !(byTestId(c, 'mkt-pay-steps')?.textContent ?? '').includes('The node funds each epoch when it starts'), 'the schedule to stop renewing');
   });
+
+  it('keeps the plan\'s limit on automatic top-ups when it extends the plan or stops renewing', async () => {
+    // Top-ups turned off: a save that dropped the limit would turn them back on at the node's default.
+    const writes = editedNode('active', (method, url, body) => { if (method === 'GET' && url === '/api/marketplace/plan') body.topUpLimit = 0; });
+    const c = await render(plans());
+    await waitForText(c, 'What this node will pay next');
+    await type(byTestId(c, 'mkt-extend-until'), '672');
+    await click(byTestId(c, 'mkt-extend'));
+    await waitForText(c, 'Saved: the plan renews until epoch 672, from epoch 665.');
+    await click(byTestId(c, 'mkt-stop-renewing'));
+    await click(byTestId(c, 'mkt-stop-renewing-yes'));
+    await waitForText(c, 'Saved: the plan does not renew after epoch 665.');
+    expect(writes.map((w) => (w.body as { plan: { renew: boolean; topUpLimit?: number } }).plan)).toEqual([
+      expect.objectContaining({ renew: true, renewUntilEpoch: 672, topUpLimit: 0 }),
+      expect.objectContaining({ renew: false, topUpLimit: 0 }),
+    ]);
+  });
 });
 
 describe('marketplace Plans › Funding', () => {
@@ -235,6 +285,17 @@ describe('marketplace Plans › Funding', () => {
     await click(byTestId(c, 'mkt-source-apply'));
     await waitForText(c, 'Saved: the plan is paid from the source picked from epoch 665.');
     expect(node.writes).toEqual([{ method: 'POST', path: '/api/marketplace/plan/changes', body: expect.objectContaining({ fromEpoch: 665, plan: expect.objectContaining({ source: { kind: 'account', accountId: '7' } }) }) }]);
+  });
+
+  it('keeps the plan\'s limit on automatic top-ups when it changes where the plan is paid from', async () => {
+    const writes = editedNode('active', (method, url, body) => { if (method === 'GET' && url === '/api/marketplace/plan') body.topUpLimit = 0; });
+    useSubpages.setState({ plans: 'funding' });
+    const c = await render(plans());
+    await waitForText(c, 'Where the plan is paid from');
+    await click(byTestId(c, 'mkt-pick-account-7'));
+    await click(byTestId(c, 'mkt-source-apply'));
+    await waitForText(c, 'Saved: the plan is paid from the source picked from epoch 665.');
+    expect(writes.map((w) => w.body)).toEqual([expect.objectContaining({ plan: expect.objectContaining({ source: { kind: 'account', accountId: '7' }, topUpLimit: 0 }) })]);
   });
 
   it('lists the access this node gives, removes a buyer after saying what that stops, and adds one', async () => {

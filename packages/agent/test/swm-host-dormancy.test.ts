@@ -40,11 +40,14 @@ interface Internals {
 }
 const agents: DKGAgent[] = [];
 const directories: string[] = [];
+// Closing a persistent store ends with a durable flush (write, fsync, rename).
+// That normally takes milliseconds, but a busy CI disk has held it past the
+// 10 s default hook limit, so teardown gets its own limit.
 afterEach(async () => {
   for (const agent of agents.splice(0)) { await agent.stop(); await agent.store.close(); }
   for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
   vi.restoreAllMocks();
-});
+}, 60_000);
 async function fixture(options: { capped?: boolean; host?: boolean; marker?: boolean; nativeStart?: boolean; skipPlan?: boolean; private?: boolean; sameHashSecond?: boolean; secondPublic?: boolean; wire?: boolean; markerOnly?: boolean } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'dkg-swm-host-dormancy-')); directories.push(directory);
   const chain = new MockChainAdapter('mock:31337', undefined, { initialContextGraphId: 582n });

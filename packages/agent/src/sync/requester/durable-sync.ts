@@ -20,6 +20,7 @@ import type { Quad } from '@origintrail-official/dkg-storage';
 import type { PhaseCallback } from '@origintrail-official/dkg-publisher';
 import type { DurableBatchVerificationMode } from '../../sync-verify-worker.js';
 import {
+  didSyncFailAfterAnswer,
   didSyncPeerRespond,
   isSyncBackoffWorthyError,
   isSyncPermanentRejection,
@@ -59,11 +60,14 @@ import {
 } from './durable-sync-compat.js';
 import {
   exactAssetFetchSessionPolicy,
+  exactPhaseAnswered,
   mergeExactAssetResponderCapability,
   mergeExactDurableFetchDisposition,
+  mergeExactExchangeInterruption,
   type ExactAssetFetchSessionPolicy,
   type ExactAssetResponderCapability,
   type ExactDurableFetchDisposition,
+  type ExactExchangeInterruption,
 } from './exact-durable-fetch.js';
 import {
   exactAssetUalsForSelection,
@@ -472,6 +476,7 @@ async function runDurableSyncWithBudget(context: InternalDurableSyncContext): Pr
   const progress = createDurableSyncAccumulator();
   let exactFetchDisposition: ExactDurableFetchDisposition | undefined;
   let exactResponderCapability: ExactAssetResponderCapability | undefined;
+  let exactExchangeInterruption: ExactExchangeInterruption | undefined;
   for (const [index, contextGraphId] of contextGraphIds.entries()) {
     const graph = await executeDurableGraph({ ...sharedContext, contextGraphId,
       remainingContextGraphs: contextGraphIds.length - index });
@@ -479,6 +484,7 @@ async function runDurableSyncWithBudget(context: InternalDurableSyncContext): Pr
     if (graph.exactFetchDisposition !== undefined) {
       exactFetchDisposition = mergeExactDurableFetchDisposition(exactFetchDisposition, graph.exactFetchDisposition);
       exactResponderCapability = mergeExactAssetResponderCapability(exactResponderCapability, graph.exactResponderCapability);
+      exactExchangeInterruption = mergeExactExchangeInterruption(exactExchangeInterruption, graph.exactExchangeInterruption);
     }
     if (!graph.continueFanout) break;
   }
@@ -486,6 +492,7 @@ async function runDurableSyncWithBudget(context: InternalDurableSyncContext): Pr
     result: finishDurableSync(context, progress),
     ...(exactFetchDisposition ? { exactFetchDisposition } : {}),
     ...(exactResponderCapability ? { exactResponderCapability } : {}),
+    ...(exactExchangeInterruption ? { exactExchangeInterruption } : {}),
   };
 }
 
@@ -537,6 +544,15 @@ async function executeDurableGraph(
   const accumulator = createDurableSyncAccumulator();
   let exactFetchDisposition: ExactDurableFetchDisposition | undefined;
   let exactResponderCapability: ExactAssetResponderCapability | undefined;
+  // How the exchange stopped early, decided as each phase returns (in the phase
+  // fetcher) or fails (in the catch): a META cut short is rejected before any
+  // phase accounting runs.
+  let exactExchangeInterruption: ExactExchangeInterruption | undefined;
+  let responderAnswered = false;
+  const notePhaseReturned = (phase: SyncPageResult) => {
+    if (exactPhaseAnswered(phase)) responderAnswered = true;
+    if (responderAnswered && phase.timedOut) exactExchangeInterruption ??= 'phase-timed-out';
+  };
 
   const recordPhaseOutcome = (
     result: SyncPageResult,
@@ -616,6 +632,9 @@ async function executeDurableGraph(
     progress: accumulator, dataStrategy: graphDataStrategy, rejectedResumeOffset, continueFanout,
     ...(exactFetchDisposition ? { exactFetchDisposition } : {}),
     ...(exactResponderCapability ? { exactResponderCapability } : {}),
+    // A cancelled exchange was not interrupted by its responder, whatever it saw first.
+    ...(exactFetchDisposition && exactExchangeInterruption && !signal?.aborted
+      ? { exactExchangeInterruption } : {}),
   });
 
   try {
@@ -660,11 +679,11 @@ async function executeDurableGraph(
     logInfo(ctx, `Syncing context graph "${pid}" from ${remotePeerId}`);
 
     const skipAgentsMeta = pid === SYSTEM_CONTEXT_GRAPHS.AGENTS && syncAgentsMeta === false;
-    const createPhaseFetcher = (durableMetaContinuation?: DurableMetaContinuation, durableResumeBoundary?: VerifiedDurableBoundary) => (
+    const createPhaseFetcher = (durableMetaContinuation?: DurableMetaContinuation, durableResumeBoundary?: VerifiedDurableBoundary) => async (
       request: DurableSyncPhaseRequest,
     ): Promise<SyncPageResult> => {
       const { phase } = request;
-      return fetchSyncPages({
+      const result = await fetchSyncPages({
         ...request,
         ctx,
         remotePeerId,
@@ -691,6 +710,9 @@ async function executeDurableGraph(
         ephemeralRequesterState: isProofOnlyChallengeFetch || undefined,
         fetchContext: fetchContext(phase === 'meta' ? metaFetchDeadline : deadline),
       });
+      // Each phase as it returned, before any projection or rejection.
+      notePhaseReturned(result);
+      return result;
     };
     // One graph scope owns phase order, accounting, checkpoint effects and finalization.
     const continuation = dataPolicy?.metaContinuation;
@@ -792,6 +814,8 @@ async function executeDurableGraph(
     if (isSyncTargetSupersededError(pidErr)) {
       // The node adopted this name-hash id's cleartext id mid-sync. Nothing
       // was written under the retired id, and it is no fault of the peer.
+      // Like a cancellation, it leaves no exchange interrupted.
+      exactExchangeInterruption = undefined;
       logDebug(ctx, `Sync for context graph "${pid}" from ${remotePeerId} stopped: ${pidErr.message}`);
       return finishGraph(!signal?.aborted);
     }
@@ -816,6 +840,12 @@ async function executeDurableGraph(
     const backoffWorthy = isSyncBackoffWorthyError(pidErr);
     if (backoffWorthy) {
       recordDurableSyncDiagnostics(accumulator, { backoffWorthyFailures: 1 });
+    }
+    // The transport tags every failed send. It counts as an interruption once
+    // the responder had answered: an earlier phase showed it, or the failing
+    // phase had delivered a page before its transport failed.
+    if ((responderAnswered || didSyncFailAfterAnswer(pidErr)) && isSyncTransportFailure(pidErr)) {
+      exactExchangeInterruption ??= 'transport-failed';
     }
     if ((pidErr as Error & { syncDenied?: boolean }).syncDenied) {
       onAccessDenied?.(pid);

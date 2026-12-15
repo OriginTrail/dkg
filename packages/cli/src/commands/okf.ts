@@ -1,5 +1,5 @@
 import { Command } from 'commander';
-import { writeFile, mkdir, readFile } from 'node:fs/promises';
+import { writeFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { toErrorMessage } from '@origintrail-official/dkg-core';
@@ -9,7 +9,6 @@ import {
   exportBundle,
   validateBundle,
   quadsToNQuads,
-  conceptIdToKaName,
   DEFAULT_IRI_BASE,
   RDF_TYPE,
   SCHEMA_NS,
@@ -18,7 +17,7 @@ import {
   type Quad,
   type TypeRelation,
 } from '@origintrail-official/dkg-okf';
-import { batchEntityQuads, type PublishQuad } from '../batching.js';
+import { runOkfLifecycleImport } from '../okf-lifecycle-importer.js';
 import { ApiClient } from '../api-client.js';
 import type { ActionOpts } from '../cli-helpers.js';
 
@@ -36,9 +35,6 @@ import type { ActionOpts } from '../cli-helpers.js';
  * runbook), not part of import.
  */
 export function registerOkfCommand(program: Command): void {
-  // Bulk-import chunking contract (ADR 0002): ≤5,000 quads per wm/write.
-  const CHUNK = 5000;
-
   const OKF_EXIT_CODES = {
     SUCCESS: 0,
     UNEXPECTED: 1,
@@ -68,77 +64,6 @@ export function registerOkfCommand(program: Command): void {
     }
     console.error(toErrorMessage(err));
     process.exit(exitCodeForOkfHttpStatus(httpStatus));
-  }
-
-  // KA name for a concept: DKG asset names cannot contain '/', so path
-  // separators in the concept ID are mapped to '__' (the RDF subject IRI keeps
-  // the original '/'). See `conceptIdToKaName` in @origintrail-official/dkg-okf.
-  const conceptKaName = conceptIdToKaName;
-
-  const isPayloadTooLarge = (e: unknown) => (e as { httpStatus?: number })?.httpStatus === 413;
-
-  async function writeOkfAssetBatch(
-    client: ApiClient,
-    contextGraphId: string,
-    name: string,
-    batch: PublishQuad[],
-    subGraphName?: string,
-  ): Promise<number> {
-    try {
-      const res = await client.knowledgeAssetWrite(contextGraphId, name, batch, { subGraphName });
-      return res.written ?? batch.length;
-    } catch (e) {
-      if (isPayloadTooLarge(e) && batch.length > 1) {
-        const mid = Math.floor(batch.length / 2);
-        console.error(`  413 on ${batch.length} quads - splitting into ${mid}/${batch.length - mid}`);
-        return (await writeOkfAssetBatch(client, contextGraphId, name, batch.slice(0, mid), subGraphName)) +
-          (await writeOkfAssetBatch(client, contextGraphId, name, batch.slice(mid), subGraphName));
-      }
-      throw e;
-    }
-  }
-
-  async function writeOkfAssetBatches(
-    client: ApiClient,
-    contextGraphId: string,
-    name: string,
-    quads: PublishQuad[],
-    subGraphName?: string,
-  ): Promise<number> {
-    let count = 0;
-    for (const batch of batchEntityQuads(quads, { maxBatchQuads: CHUNK, splitOversizedEntities: true })) {
-      count += await writeOkfAssetBatch(client, contextGraphId, name, batch, subGraphName);
-    }
-    return count;
-  }
-
-  async function discardOkfAssetDraft(
-    client: ApiClient,
-    contextGraphId: string,
-    name: string,
-    subGraphName?: string,
-  ): Promise<void> {
-    try {
-      await client.knowledgeAssetDiscard(contextGraphId, name, { subGraphName });
-    } catch (e) {
-      if ((e as { httpStatus?: number })?.httpStatus === 404) return;
-      throw e;
-    }
-  }
-
-  async function shareOkfAsset(
-    client: ApiClient,
-    contextGraphId: string,
-    name: string,
-    subGraphName?: string,
-  ): Promise<void> {
-    const shareResult = await client.knowledgeAssetShare(contextGraphId, name, {
-      subGraphName,
-      entities: 'all',
-    });
-    if (shareResult.swmShared !== true) {
-      throw new Error(`Knowledge Asset "${name}" share did not report swmShared:true`);
-    }
   }
 
   // The daemon's /api/query returns SELECT results as `{ bindings: [...] }` —
@@ -383,128 +308,16 @@ export function registerOkfCommand(program: Command): void {
           }
         }
 
-        // Resumability manifest: per-concept STAGE, not just "done". A bare
-        // done-set would make the documented `import` → `import --share` flow skip
-        // every concept (already "done" from the WM pass) before finalize/share
-        // ran, falsely reporting SWM with nothing shared. We record the furthest
-        // checkpoint each concept reached (`draft`, `written`, `finalized`, or `swm`) so
-        // retries advance WM concepts instead of skipping or replaying them.
-        type Stage = 'draft' | 'written' | 'finalized' | 'swm';
-        const stageRank: Record<Stage, number> = { draft: 0, written: 1, finalized: 2, swm: 3 };
-        const normalizeStage = (value: unknown): Stage | undefined => {
-          if (value === 'wm' || value === 'written') return 'written';
-          if (value === 'draft') return 'draft';
-          if (value === 'finalized' || value === 'swm') return value;
-          return undefined;
-        };
-        const manifestPath = opts.manifest
-          ? String(opts.manifest)
-          : join(bundleDir, '.okf-import-manifest.json');
-        const stages = new Map<string, Stage>();
-        // --replace forces a fresh import: ignore prior stages so every concept is
-        // re-created (with its WM draft discarded first, below) rather than skipped.
-        if (!opts.replace && existsSync(manifestPath)) {
-          try {
-            const prev = JSON.parse(await readFile(manifestPath, 'utf-8')) as {
-              contextGraphId?: string;
-              subGraphName?: string;
-              mode?: string;
-              stages?: Record<string, unknown>;
-              done?: string[]; // legacy format -> treat as reached 'written'
-            };
-            const sameContextGraph = prev.contextGraphId === contextGraphId;
-            const hasPerConceptProgress = (prev.mode === undefined || prev.mode === 'per-concept') &&
-              ((prev.stages && typeof prev.stages === 'object') || Array.isArray(prev.done));
-            if (sameContextGraph && hasPerConceptProgress && prev.subGraphName !== subGraphName) {
-              const manifestTarget = prev.subGraphName ? `sub-graph "${prev.subGraphName}"` : 'the root context graph';
-              const importTarget = subGraphName ? `sub-graph "${subGraphName}"` : 'the root context graph';
-              console.error(
-                `Refusing to resume OKF manifest "${manifestPath}": it belongs to ${manifestTarget}, ` +
-                  `but this import targets ${importTarget}. Use --replace to rebuild this ` +
-                  `target intentionally, or pass a target-specific --manifest path.`,
-              );
-              process.exit(OKF_EXIT_CODES.CLIENT_ERROR);
-            }
-            const sameTarget = sameContextGraph && prev.subGraphName === subGraphName;
-            if (sameTarget && prev.mode !== undefined && prev.mode !== 'per-concept') {
-              console.error('  warning: ignoring incompatible OKF manifest; starting per-concept lifecycle import.');
-            } else if (sameTarget) {
-              if (prev.stages && typeof prev.stages === 'object') {
-                for (const [id, s] of Object.entries(prev.stages)) {
-                  const stage = normalizeStage(s);
-                  if (stage) stages.set(id, stage);
-                }
-              } else if (Array.isArray(prev.done)) {
-                for (const id of prev.done) stages.set(id, 'written');
-              }
-            }
-          } catch {
-            // ignore a corrupt manifest; re-import is idempotent per KA name
-          }
-        }
-
-        const persistManifest = async () =>
-          writeFile(
-            manifestPath,
-            JSON.stringify(
-              {
-                contextGraphId,
-                ...(subGraphName ? { subGraphName } : {}),
-                mode: 'per-concept',
-                stages: Object.fromEntries(stages),
-              },
-              null,
-              2,
-            ),
-          );
-
-        const targetStage: Stage = isPrivate || opts.share ? 'swm' : 'written';
-        const layer = targetStage === 'swm' ? 'SWM' : 'WM';
-        let written = 0;
-        let created = 0;
-        let shared = 0;
-        for (const concept of imported.concepts) {
-          const name = conceptKaName(concept.conceptId);
-          const current = stages.get(concept.conceptId);
-          // Already at or past the target stage for this run → nothing to do.
-          if (current && stageRank[current] >= stageRank[targetStage]) continue;
-
-          const needWrite = current === undefined || current === 'draft'; // not yet fully written to WM
-
-          if (needWrite) {
-            const quads = concept.quads.map((q: Quad) => ({
-              subject: q.subject,
-              predicate: q.predicate,
-              object: q.object,
-              graph,
-            }));
-            if (opts.replace || current === 'draft') {
-              await discardOkfAssetDraft(client, contextGraphId, name, subGraphName);
-            }
-            await client.createKnowledgeAsset(contextGraphId, name, { subGraphName });
-            created += 1;
-            stages.set(concept.conceptId, 'draft');
-            await persistManifest();
-            written += await writeOkfAssetBatches(client, contextGraphId, name, quads, subGraphName);
-            stages.set(concept.conceptId, 'written');
-            await persistManifest();
-          }
-          if (targetStage === 'swm') {
-            // Advance toward SWM from the last persisted lifecycle checkpoint.
-            const afterWrite = stages.get(concept.conceptId);
-            if (!afterWrite || stageRank[afterWrite] < stageRank.finalized) {
-              await client.knowledgeAssetFinalize(contextGraphId, name, { subGraphName });
-              stages.set(concept.conceptId, 'finalized');
-              await persistManifest();
-            }
-            await shareOkfAsset(client, contextGraphId, name, subGraphName);
-            shared += 1;
-            stages.set(concept.conceptId, 'swm');
-            await persistManifest();
-          }
-          console.log(`  ${layer}  ${concept.conceptId}  →  ${concept.iri}` +
-            (needWrite ? `  (${concept.quads.length} quads${targetStage === 'swm' ? ', shared' : ''})` : '  (advanced WM→SWM)'));
-        }
+        const { layer, written, created, shared } = await runOkfLifecycleImport({
+          client, concepts: imported.concepts, contextGraphId, subGraphName, graph,
+          manifestPath: opts.manifest ? String(opts.manifest) : join(bundleDir, '.okf-import-manifest.json'),
+          replace: Boolean(opts.replace), share: Boolean(isPrivate || opts.share),
+          notice: message => console.error(message),
+          progress: ({ concept, layer, wrote, shared }) => console.log(
+            `  ${layer}  ${concept.conceptId}  →  ${concept.iri}` +
+            (wrote ? `  (${concept.quads.length} quads${shared ? ', shared' : ''})` : '  (advanced WM→SWM)'),
+          ),
+        });
 
         console.log(
           JSON.stringify(

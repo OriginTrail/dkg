@@ -6,7 +6,10 @@
  * run, the standing plan and its next renewal, the buyer wallet's funding,
  * the accounts it can use, and what a browser wallet needs to act as an
  * account's owner. Amounts are decimal strings of wei, each with a `…Trac`
- * sibling; times are chain seconds.
+ * sibling; times are chain seconds. The plan comes with the running epoch's
+ * automatic top-ups: what each budget held of its own, what the top-ups
+ * added, the most they may, and when it is expected to run out and be topped
+ * up at its rate.
  */
 import { ethers } from 'ethers';
 import {
@@ -14,15 +17,15 @@ import {
   SERVICE_CLASS_QUERY,
   subscriptionIdOf,
   type BuyerGrant,
+  type EpochTimes,
   type MarketplaceChainAdapter,
   type Subscription,
   type TxResult,
 } from '@origintrail-official/dkg-chain';
+import { DEFAULT_TOP_UP_LIMIT, topUpLimitBps, topUpOutlook } from './auto-top-up.js';
+import { SOFT_CEILING_PERCENT, type BudgetExposure } from './gateway-book.js';
 import { MarketplaceRefusal, accountStanding, renewsEpoch, type AccountStanding, type Buyer, type FundingCheck } from './buyer.js';
-import { serviceToWire, type FundingSource, type StandingPlan } from './plan.js';
-
-/** A budget's soft ceiling: calls stop at 95% of its value (RFC-27). */
-const SOFT_CEILING_PERCENT = 95n;
+import { serviceToWire, topUpLimitAt, type FundingSource, type StandingPlan } from './plan.js';
 
 /** `{ [name]: wei, [name + unit]: the amount in whole tokens }`. */
 export function amount<N extends string, U extends string = 'Trac'>(
@@ -49,7 +52,7 @@ export async function sourceView(chain: MarketplaceChainAdapter, source: Funding
 }
 
 /** A budget's receipts this node holds and has not seen landed, as the gateway counts them. */
-export type HeldValue = (subscriptionId: string, budgetIndex: number) => bigint;
+export type HeldValue = (subscriptionId: string, budgetIndex: number) => bigint | BudgetExposure;
 
 /** A subscription and its budgets: what each used and has left on chain, what the node holds, and its soft ceiling. */
 export async function subscriptionView(chain: MarketplaceChainAdapter, s: Subscription, held?: HeldValue) {
@@ -69,6 +72,7 @@ export async function subscriptionView(chain: MarketplaceChainAdapter, s: Subscr
         chain.budgetUsed(s.subscriptionId, budgetIndex),
         chain.budgetLeft(s.subscriptionId, budgetIndex),
       ]);
+      const exposure = held?.(s.subscriptionId, budgetIndex) ?? 0n;
       return {
         budgetIndex,
         serviceId: b.serviceId,
@@ -77,7 +81,8 @@ export async function subscriptionView(chain: MarketplaceChainAdapter, s: Subscr
         ...amount('value', b.value),
         ...amount('maxPricePerUnit', b.maxPricePerUnit),
         ...amount('used', used),
-        ...amount('held', held?.(s.subscriptionId, budgetIndex) ?? 0n),
+        ...amount('held', typeof exposure === 'bigint' ? exposure : exposure.held),
+        ...amount('heldReserved', typeof exposure === 'bigint' ? 0n : exposure.reserved),
         ...amount('left', left),
         ...amount('softCeiling', (b.value * SOFT_CEILING_PERCENT) / 100n),
       };
@@ -125,13 +130,46 @@ export async function planView(buyer: Buyer, plan: StandingPlan) {
     next = { epoch, at, ...amount('cost', check.cost), ...(check.refusal ? { refusal: check.refusal.code, refusalArgs: check.refusal.args } : {}) };
     break;
   }
+  const topUps = await topUpsView(buyer, plan, times);
   return {
     services: plan.services.map((s) => ({ ...serviceToWire(s), ...amount('value', s.value), ...amount('maxPricePerUnit', s.maxPricePerUnit) })),
     source: await sourceView(buyer.chain, plan.source),
     renew: plan.renew,
     ...(plan.renewUntilEpoch !== undefined ? { renewUntilEpoch: plan.renewUntilEpoch } : {}),
+    // As given, or the default a plan saved without one has.
+    topUpLimit: plan.topUpLimit ?? DEFAULT_TOP_UP_LIMIT,
     ...(plan.fromEpoch !== undefined ? { fromEpoch: plan.fromEpoch } : {}),
     ...(next ? { next } : {}),
+    ...(topUps ? { topUps } : {}),
+  };
+}
+
+/**
+ * The running epoch's automatic top-ups, budget by budget (the module comment), and what stops the next (a refusal
+ * that closed its key, or a top-up whose outcome is not known) or else the last one's refusal, until a decision found
+ * nothing blocking; none before the node's calls are attached, or without a subscription. A time is null when the
+ * budget lasts until its calls stop (the epoch's end, or its grant's) at its rate, or when no top-up would come.
+ */
+async function topUpsView(buyer: Buyer, plan: StandingPlan, times: EpochTimes) {
+  const read = await buyer.topUpUses(times);
+  if (!read) return undefined;
+  const limit = topUpLimitAt(plan, times.epoch);
+  const last = buyer.topUps.get(times.epoch);
+  const refusal = read.blocked ?? (last?.past ? null : last?.refusal);
+  return {
+    epoch: times.epoch,
+    ...(refusal ? { refusal: refusal.code, refusalArgs: refusal.args } : {}),
+    services: read.uses.map((u) => {
+      const outlook = topUpOutlook(u, read.times, limit);
+      return {
+        serviceId: u.serviceId,
+        ...amount('own', u.own),
+        ...amount('toppedUp', u.toppedUp),
+        ...amount('limit', (u.own * topUpLimitBps(limit)) / 10_000n),
+        runsOutAt: outlook?.runsOutAt ?? null,
+        topUpAt: read.blocked ? null : (outlook?.topUpAt ?? null),
+      };
+    }),
   };
 }
 
