@@ -150,8 +150,27 @@ export class Rfc64AnnouncedHeadRetryScheduleV1 {
   }
 }
 
+interface AnnouncedHeadPullV1 {
+  readonly scope: Readonly<Rfc64PublicCatalogCurrentHeadScopeV1>;
+  readonly announcement: Rfc64PublicCatalogHeadAnnouncementV1;
+  readonly remotePeerIds: ReadonlySet<string>;
+}
+
+export interface AnnouncedHeadFailureV1 extends AnnouncedHeadPullV1 {
+  readonly attempts: number;
+}
+
+// Snapshot membership too. A callback must never gain access to the lane's Set.
+function pullView({ scope, announcement, remotePeerIds }: AnnouncedCurrentHeadTargetV1): AnnouncedHeadPullV1 {
+  return { scope, announcement, remotePeerIds: new Set(remotePeerIds) };
+}
+
+function failureView(target: AnnouncedCurrentHeadTargetV1): AnnouncedHeadFailureV1 {
+  return { ...pullView(target), attempts: target.attempts };
+}
+
 /** One announced scope whose current head the lane pulls. */
-export interface AnnouncedCurrentHeadTargetV1 {
+interface AnnouncedCurrentHeadTargetV1 {
   readonly scope: Readonly<Rfc64PublicCatalogCurrentHeadScopeV1>;
   readonly remotePeerIds: Set<string>;
   /** Highest policy-admitted announcement for the scope; drives the applied check. */
@@ -288,10 +307,11 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
       if (target.scope.contextGraphId === contextGraphId) this.#targets.delete(key);
     }
   }
-  outstanding(contextGraphId: string): AnnouncedCurrentHeadTargetV1[] {
+  outstanding(contextGraphId: string): readonly Rfc64PublicCatalogHeadAnnouncementV1[] {
     return [...this.#inFlight.values()].flatMap(targets => [...targets])
       .concat([...this.#targets.values()].filter(target => target.pullRequested))
-      .filter(target => target.scope.contextGraphId === contextGraphId);
+      .filter(target => target.scope.contextGraphId === contextGraphId)
+      .map(target => target.announcement);
   }
   settleSatisfied(announcement: Rfc64PublicCatalogHeadAnnouncementV1, isSatisfied: () => boolean): boolean {
     const key = announcedCurrentHeadScopeKeyV1(announcement);
@@ -326,20 +346,20 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
    * worker failure cannot return the pass while another graph is still running. */
   async runPass(options: {
     concurrency: number;
-    pull(target: AnnouncedCurrentHeadTargetV1): Promise<void | { retryable: boolean; error: unknown }>;
+    pull(target: AnnouncedHeadPullV1): Promise<void | { retryable: boolean; error: unknown }>;
     progress(contextGraphId: string): void;
-    failure(target: AnnouncedCurrentHeadTargetV1, abandoned: boolean, error: unknown): void;
+    failure(target: AnnouncedHeadFailureV1, abandoned: boolean, error: unknown): void;
   }): Promise<'idle' | 'rearm'> {
     const results = await mapWithConcurrencySettled(this.#takeDue(), options.concurrency, async target => {
       try {
-        const disposition = await options.pull(target);
+        const disposition = await options.pull(pullView(target));
         if (!disposition) return;
         const { reason, evicted } = this.#complete(target, disposition.retryable);
         for (const victim of evicted) {
           options.progress(victim.scope.contextGraphId);
-          options.failure(victim, true, announcedCurrentHeadRetainCapacityErrorV1(null));
+          options.failure(failureView(victim), true, announcedCurrentHeadRetainCapacityErrorV1(null));
         }
-        options.failure(target, reason !== 'retained', reason === 'capacity'
+        options.failure(failureView(target), reason !== 'retained', reason === 'capacity'
           ? announcedCurrentHeadRetainCapacityErrorV1(disposition.error) : disposition.error);
       } finally {
         if (this.#settle(target)) options.progress(target.scope.contextGraphId);

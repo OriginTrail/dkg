@@ -148,7 +148,7 @@ import {
   DEFAULT_ANNOUNCED_CURRENT_HEAD_RETRY_INTERVAL_MS_V1,
   Rfc64AnnouncedCurrentHeadLaneV1,
   exactHeadIdentityV1,
-  type AnnouncedCurrentHeadTargetV1,
+  type AnnouncedHeadFailureV1,
 } from './announced-current-head-retry-v1.js';
 import { CoalescingRecurringTask } from '../coalescing-recurring-task.js';
 import { everyWithConcurrency, mapWithConcurrency } from '../map-with-concurrency.js';
@@ -1332,7 +1332,7 @@ export class Rfc64PublicCatalogServiceV1 {
   ): Promise<boolean> {
     signal?.throwIfAborted();
     if (this.#closed) return false;
-    const outstanding = this.#outstandingAnnouncedCurrentHeadTargets(contextGraphId);
+    const outstanding = this.#announcedCurrentHeadLane.outstanding(contextGraphId);
     if (outstanding.length === 0) return false;
     // Registered BEFORE the durable reads: progress that lands while they run
     // marks the watch dirty instead of being lost.
@@ -1345,9 +1345,9 @@ export class Rfc64PublicCatalogServiceV1 {
     watches.add(watch);
     try {
       let unsatisfied = false;
-      for (const target of outstanding) {
+      for (const announcement of outstanding) {
         signal?.throwIfAborted();
-        if (!(await this.#isAnnouncedHeadApplied(target.announcement))) {
+        if (!(await this.#isAnnouncedHeadApplied(announcement))) {
           unsatisfied = true;
           break;
         }
@@ -1388,12 +1388,6 @@ export class Rfc64PublicCatalogServiceV1 {
         this.#announcedCurrentHeadWatches.delete(contextGraphId);
       }
     }
-  }
-
-  #outstandingAnnouncedCurrentHeadTargets(
-    contextGraphId: string,
-  ): AnnouncedCurrentHeadTargetV1[] {
-    return this.#announcedCurrentHeadLane.outstanding(contextGraphId);
   }
 
   /**
@@ -1561,7 +1555,7 @@ export class Rfc64PublicCatalogServiceV1 {
   }
 
   #observeAccelerationFailure(
-    target: AnnouncedCurrentHeadTargetV1,
+    target: AnnouncedHeadFailureV1,
     abandoned: boolean,
     error: unknown,
   ): void {

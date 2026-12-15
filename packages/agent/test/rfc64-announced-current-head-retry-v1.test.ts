@@ -11,7 +11,6 @@ import {
   compareCatalogVersionsV1,
   hintSettlesRetainedAnnouncedHeadV1,
   retainAnnouncedCurrentHeadTargetV1,
-  type AnnouncedCurrentHeadTargetV1,
 } from '../src/rfc64/announced-current-head-retry-v1.js';
 import type { Rfc64PublicCatalogHeadAnnouncementV1 } from '../src/rfc64/public-catalog-transport-v1.js';
 
@@ -30,10 +29,12 @@ function headAt(version: string, digestByte = 'aa'): Rfc64PublicCatalogHeadAnnou
   } as Rfc64PublicCatalogHeadAnnouncementV1;
 }
 
+type RetainedTarget = Parameters<typeof retainAnnouncedCurrentHeadTargetV1>[2];
+
 function retainedTarget(
   announcement: Rfc64PublicCatalogHeadAnnouncementV1,
   pullRequested = false,
-): AnnouncedCurrentHeadTargetV1 {
+): RetainedTarget {
   return {
     scope: {
       networkId: announcement.networkId,
@@ -194,7 +195,7 @@ describe('RFC-64 announced-head target retention', () => {
     const fresh = { ...retainedTarget(headAt('1'), true), attempts: 0 };
     const old = { ...retainedTarget(headAt('1')), attempts: 3 };
     const targets = new Map([['fresh', fresh], ['old', old]]);
-    const evicted: AnnouncedCurrentHeadTargetV1[] = [];
+    const evicted: RetainedTarget[] = [];
 
     expect(retainAnnouncedCurrentHeadTargetV1(
       targets, 'pulled', { ...retainedTarget(headAt('1')), attempts: 1 }, limits, (victim) => evicted.push(victim),
@@ -267,7 +268,7 @@ it('settles each graph once and drains sibling targets before reporting a pass f
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(finished).toBe(false);
     expect(lane.outstanding(first.contextGraphId)).toHaveLength(0);
-    expect(lane.outstanding(second.contextGraphId)).toHaveLength(1);
+    expect(lane.outstanding(second.contextGraphId)).toEqual([second]);
   } finally { release(); }
   await expect(result).rejects.toBe(error);
   expect(progress).toEqual([first.contextGraphId, second.contextGraphId]);
