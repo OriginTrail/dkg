@@ -5,7 +5,7 @@ import { assertionLifecycleWriteLockKey, writeLocksForStore } from './store-writ
 import { assertNoUnfinishedBoundShare, unfinishedBoundShareError } from './bound-share-mutation-guard.js';
 import type { BoundPromoteRequest } from './async-promote-queue-types.js';
 import { readAssertionPromoteEvidence, parsePromoteLifecycleLiteral } from './assertion-promote-evidence.js';
-import { confirmedVmSupersedesSeal, verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
+import { verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
 import { snapshotPublisherPromoteOptions, type PublisherAssertionPromoteOptions, type AssertionPromoteResult } from './assertion-promote-types.js';
 export type { PublisherAssertionPromoteOptions } from './assertion-promote-types.js';
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
@@ -8074,7 +8074,7 @@ export class DKGPublisher implements Publisher {
     await this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
   }
   private verifyCompletedAssertionPromote(contextGraphId: string, name: string, agentAddress: string,
-    seal: AssertionSeal, subGraphName?: string, operationId?: string, authority?: PublisherAssertionPromoteOptions['executionAuthority']): Promise<AssertionPromoteResult | null> {
+    seal: AssertionSeal, subGraphName?: string, operationId?: string, authority?: PublisherAssertionPromoteOptions['executionAuthority'], allowSupersedingVm = false): Promise<AssertionPromoteResult | null> {
     return verifyCompletedLegacyPromote({ store: this.store, privateStore: this.privateStore,
       scopedQuads: graph => this.assertionScopedQuads(graph),
       cleanupVm: async graph => {
@@ -8082,16 +8082,13 @@ export class DKGPublisher implements Publisher {
           await authority?.assertCurrent();
           await this.dropAssertionScopedGraphs(graph, authority);
         }
-        if (await this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName))
-          await this.clearPreparedShareCompletion(contextGraphId, name, agentAddress, subGraphName, authority);
       },
       hasMarker: () => this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName),
       hasTail: (scope, id) => this.hasDurableAssertionPromoteTail(contextGraphId, id, scope.ual, scope.assertionVersion, subGraphName),
-      validatePayload: async (publicQuads, privateQuads) => {
-        try { return await validateGraphScopedPayloadAgainstSeal(seal, publicQuads, privateQuads, 'completed-memory'); }
-        catch (error) { await this.clearPreparedShareCompletion(contextGraphId, name, agentAddress, subGraphName, authority); throw error; }
-      },
-    }, contextGraphId, name, agentAddress, seal, subGraphName, operationId);
+      clearMarker: () => this.clearPreparedShareCompletion(contextGraphId, name, agentAddress, subGraphName, authority),
+      logMismatch: mismatch => this.log.warn(createOperationContext('share'),
+        `Completed VM check failed and its supersession proof could not complete: ${mismatch}`),
+    }, contextGraphId, name, agentAddress, seal, subGraphName, operationId, allowSupersedingVm);
   }
 
   async assertionPromote(contextGraphId: string, name: string, agentAddress: string,
@@ -8218,23 +8215,8 @@ export class DKGPublisher implements Publisher {
       // left stale WM behind. Never re-promote that copy or regress VM lifecycle.
       // A sanctioned reopened draft has a new WM lifecycle/seal instead.
       // Validate the exact VM payload before accepting the stale retry as a no-op.
-      let completed: AssertionPromoteResult | null;
-      try { completed = await this.verifyCompletedAssertionPromote(contextGraphId, name, agentAddress, seal, opts?.subGraphName); } catch (error) {
-        // A bound replay accepts only a proven, strictly newer confirmed version of the same VM graph. It writes no VM, WM,
-        // private content or gossip; a failed payload validation has already cleared the share-complete marker, as the VM no-op does.
-        if (!opts?.recoveryBinding || !await confirmedVmSupersedesSeal({ store: this.store, privateStore: this.privateStore,
-          scopedQuads: graph => this.assertionScopedQuads(graph) }, contextGraphId, seal, opts.subGraphName).catch(proofError => {
-          // Keep the mismatch visible when the proof itself fails; the proof's error decides the retry.
-          const mismatch = error instanceof Error ? error.message : String(error);
-          this.log.warn(createOperationContext('share'), `Completed VM check failed and its supersession proof could not complete: ${mismatch}`);
-          throw proofError;
-        })) throw error;
-        // The caught error may be the marker clear itself: accept the newer version only once the marker is gone, so a
-        // failed deletion keeps the replay failing and its bound owner in place.
-        if (await this.hasSwmShareComplete(contextGraphId, name, agentAddress, opts.subGraphName))
-          await this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, opts.subGraphName);
-        return { promotedCount: 0, promotedAllRoots: false };
-      }
+      const completed = await this.verifyCompletedAssertionPromote(contextGraphId, name, agentAddress, seal,
+        opts?.subGraphName, undefined, opts?.executionAuthority, Boolean(opts?.recoveryBinding));
       if (!completed) throw new Error('Cannot verify completed VM promotion');
       return { promotedCount: 0, promotedAllRoots: false };
     }
