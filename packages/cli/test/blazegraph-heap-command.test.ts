@@ -1,25 +1,25 @@
 /**
  * `dkg store blazegraph-heap` (commands/blazegraph-heap.ts): what it prints
  * and its exit code for a dry run, an applied move, a refusal, a running node
- * and two --apply runs at once; and the Docker runner it uses, which must
+ * and three --apply runs at once; and the Docker runner it uses, which must
  * report a command it killed as failed.
  */
-import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { Command } from 'commander';
 import { describe, expect, it } from 'vitest';
 import {
   blazegraphHeapCommandIo,
+  processIsAlive,
   registerBlazegraphHeapCommand,
   runBlazegraphHeapCommand,
   type BlazegraphHeapCommandIo,
 } from '../src/commands/blazegraph-heap.js';
 import { DkgHomeFiles } from '../src/config.js';
 import { defaultDockerRunner } from '../src/daemon/blazegraph-docker.js';
-import { blazegraphHeapMoveBackupName, takeBlazegraphHeapMoveLock } from '../src/daemon/blazegraph-heap-move.js';
-import { FakeDocker, legacyContainer } from './_helpers/fake-blazegraph-docker.js';
+import { blazegraphHeapMoveBackupName } from '../src/daemon/blazegraph-heap-move.js';
+import { FakeDocker, legacyContainer, renamesAtOnce } from './_helpers/fake-blazegraph-docker.js';
 
 const NAME = 'dkg-blazegraph-node-one';
 const STORE = { backend: 'blazegraph', options: { url: 'http://127.0.0.1:9999/bigdata/namespace/node-one/sparql', managedByDkg: true } };
@@ -31,7 +31,6 @@ function io(docker: FakeDocker, overrides: Partial<BlazegraphHeapCommandIo> = {}
     home: '/srv/dkg-home',
     loadStore: async () => STORE,
     runningNodePid: async () => null,
-    lockMove: async (name) => ({ taken: true, path: `/srv/dkg-home/${name}.heap-move.lock`, release: async () => {} }),
     docker,
     fetch: docker.fetch,
     env: {},
@@ -110,7 +109,8 @@ describe('dkg store blazegraph-heap', () => {
     expect(failed.stderr).toEqual([
       'The container was not moved, and the old one could not be put back: see above before you start the node.',
     ]);
-    expect(failedDocker.find(blazegraphHeapMoveBackupName(NAME))?.running).toBe(false);
+    // It runs again, under the other name, which it gets back last.
+    expect(failedDocker.find(blazegraphHeapMoveBackupName(NAME))?.running).toBe(true);
   });
 
   it('exits 1 when the move stops before it changes anything', async () => {
@@ -123,85 +123,23 @@ describe('dkg store blazegraph-heap', () => {
     expect(docker.changes).toEqual([]);
   });
 
-  it('lets one --apply at a time move the container, holding the lock from the plan to the end', async () => {
+  it('moves the container once when three --apply runs start together, and the other two change nothing', async () => {
     const docker = new FakeDocker(legacyContainer(NAME, 9999));
-    const lockPath = `/srv/dkg-home/${NAME}.heap-move.lock`;
-    const held = io(docker, { lockMove: async () => ({ taken: false, holderPid: 4321, path: lockPath }) });
-    expect(await runBlazegraphHeapCommand({ apply: true }, held)).toBe(1);
-    expect(held.stderr).toEqual([
-      `Another "dkg store blazegraph-heap --apply" (PID 4321) is moving "${NAME}". Run this again once it has finished. `
-        + `If PID 4321 is some other program, remove ${lockPath} first.`,
-      'Nothing was changed.',
-    ]);
-    const unknown = io(docker, { lockMove: async () => ({ taken: false, holderPid: undefined, path: lockPath }) });
-    expect(await runBlazegraphHeapCommand({ apply: true }, unknown)).toBe(1);
-    expect(unknown.stderr[0]).toBe(`Another "dkg store blazegraph-heap --apply" is moving "${NAME}". Run this again once it has finished.`);
-    expect(docker.calls).toEqual([]);
-    const broken = io(docker, { lockMove: async () => { throw new Error('EACCES: permission denied'); } });
-    expect(await runBlazegraphHeapCommand({ apply: true }, broken)).toBe(1);
-    expect(broken.stderr).toEqual([
-      `Could not take the lock for moving "${NAME}" in /srv/dkg-home: EACCES: permission denied.`,
-      'Nothing was changed.',
-    ]);
-    expect(docker.calls).toEqual([]);
-    // Taken before the plan's first docker command, released after the move: after a failed one too.
-    const events: string[] = [];
-    const lockMove = async (name: string) => {
-      events.push(`lock ${name} after ${docker.calls.length} docker commands`);
-      return { taken: true as const, path: 'lock', release: async () => { events.push(`release after ${docker.calls.at(-1)?.[0]}`); } };
-    };
-    docker.newContainerStatements = 5;
-    expect(await runBlazegraphHeapCommand({ apply: true }, io(docker, { lockMove }))).toBe(1);
-    docker.newContainerStatements = undefined;
-    expect(await runBlazegraphHeapCommand({ apply: true }, io(docker, { lockMove }))).toBe(0);
-    expect(events).toEqual([
-      `lock ${NAME} after 0 docker commands`, 'release after start',
-      expect.stringMatching(new RegExp(`^lock ${NAME} after \\d+ docker commands$`, 'u')), 'release after rm',
-    ]);
-    // A dry run changes nothing, so it takes no lock.
-    expect(await runBlazegraphHeapCommand({}, io(docker, { lockMove }))).toBe(0);
-    expect(events).toHaveLength(4);
-    // A lock that cannot be removed does not change the outcome.
-    const stuck = io(docker, { lockMove: async () => ({ taken: true, path: '/srv/dkg-home/x.lock', release: async () => { throw new Error('EACCES'); } }) });
-    expect(await runBlazegraphHeapCommand({ apply: true }, stuck)).toBe(0);
-    expect(stuck.stderr).toEqual(['Could not remove the lock /srv/dkg-home/x.lock (EACCES); the next run takes it over.']);
-  });
-
-  it('moves the container once when two --apply runs overlap, and the other run changes nothing', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'dkg-heap-move-overlap-'));
-    try {
-      const docker = new FakeDocker(legacyContainer(NAME, 9999));
-      const lockPath = join(dir, `${NAME}.heap-move.lock`);
-      // Neither run goes on before both have tried to take the lock.
-      let open!: () => void;
-      const bothTried = new Promise<void>((resolve) => { open = resolve; });
-      let tried = 0;
-      const lockMove = async () => {
-        const lock = await takeBlazegraphHeapMoveLock(lockPath);
-        if (++tried === 2) open();
-        await bothTried;
-        return lock;
-      };
-      const runs = [io(docker, { lockMove }), io(docker, { lockMove })];
-      const codes = await Promise.all(runs.map((run) => runBlazegraphHeapCommand({ apply: true }, run)));
-      expect([...codes].sort()).toEqual([0, 1]);
-      const other = runs[codes.indexOf(1)];
-      expect(other.stdout).toEqual([]);
-      expect(other.stderr).toEqual([
-        `Another "dkg store blazegraph-heap --apply" (PID ${process.pid}) is moving "${NAME}". Run this again once it has finished. `
-          + `If PID ${process.pid} is some other program, remove ${lockPath} first.`,
-        'Nothing was changed.',
-      ]);
-      expect(runs[codes.indexOf(0)].stdout.at(-1)).toBe('Done. Start the node again ("dkg start", or start the service that runs it).');
-      expect(docker.calls.filter((args) => args[0] === 'create')).toHaveLength(1);
-      expect(docker.containers.map((container) => [container.name, container.running])).toEqual([[NAME, true]]);
-      expect(await readdir(dir)).toEqual([]);
-      const after = io(docker);
-      expect(await runBlazegraphHeapCommand({}, after)).toBe(0);
-      expect(after.stdout[0]).toContain('already runs with a 3277 MiB heap');
-    } finally {
-      await rm(dir, { recursive: true, force: true });
+    const shared = renamesAtOnce(docker, 3, blazegraphHeapMoveBackupName(NAME));
+    const runs = [1, 2, 3].map(() => io(docker, { docker: shared }));
+    const codes = await Promise.all(runs.map((run) => runBlazegraphHeapCommand({ apply: true }, run)));
+    expect([...codes].sort()).toEqual([0, 1, 1]);
+    for (const other of runs.filter((_, index) => codes[index] === 1)) {
+      expect(other.stdout.at(-1)).toBe('Nothing was changed: docker rename exited 1: Error response from daemon: Renaming a container with the same '
+        + `name as its current name. Another "dkg store blazegraph-heap --apply" may be moving "${NAME}"; run "dkg store blazegraph-heap" to see where it stands.`);
+      expect(other.stderr).toEqual([]);
     }
+    expect(runs[codes.indexOf(0)].stdout.at(-1)).toBe('Done. Start the node again ("dkg start", or start the service that runs it).');
+    expect(docker.calls.filter((args) => args[0] === 'create')).toHaveLength(1);
+    expect(docker.containers.map((container) => [container.name, container.running])).toEqual([[NAME, true]]);
+    const after = io(docker);
+    expect(await runBlazegraphHeapCommand({}, after)).toBe(0);
+    expect(after.stdout[0]).toContain('already runs with a 3277 MiB heap');
   });
 
   it('refuses a store it does not manage, naming the node home it read', async () => {
@@ -253,14 +191,17 @@ describe('blazegraphHeapCommandIo', () => {
       await writeFile(files.pidPath, 'not a pid');
       expect(await io.runningNodePid()).toBeNull();
       expect(io.totalMemoryBytes()).toBeGreaterThan(0);
-      const lock = await io.lockMove(NAME);
-      expect(lock.taken).toBe(true);
-      expect(existsSync(join(home, `${NAME}.heap-move.lock`))).toBe(true);
-      expect(await io.lockMove(NAME)).toEqual({ taken: false, holderPid: process.pid, path: join(home, `${NAME}.heap-move.lock`) });
-      if (lock.taken) await lock.release();
-      expect(existsSync(join(home, `${NAME}.heap-move.lock`))).toBe(false);
     } finally {
       await rm(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe('processIsAlive', () => {
+  it('counts this process and one owned by another user as alive, and an unused pid as not', () => {
+    expect(processIsAlive(process.pid)).toBe(true);
+    // Pid 1 belongs to the system: signal 0 answers EPERM unless we are root, and succeeds if we are.
+    expect(processIsAlive(1)).toBe(true);
+    expect(processIsAlive(2 ** 22 + 12_345)).toBe(false);
   });
 });

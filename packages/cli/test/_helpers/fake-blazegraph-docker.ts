@@ -32,6 +32,12 @@ export interface FakeContainer {
 
 const MIB = 2 ** 20;
 
+/** HostConfig fields that Docker fills in itself, as Docker 23 does on a cgroup v2 host. */
+const DOCKER_FILLED = {
+  Runtime: 'runc', ShmSize: 64 * MIB, IpcMode: 'private', CgroupnsMode: 'private', ConsoleSize: [0, 0],
+  MaskedPaths: ['/proc/asound', '/proc/acpi', '/proc/kcore'], ReadonlyPaths: ['/proc/bus', '/proc/fs'],
+};
+
 /** The settings `provisionBlazegraphDocker` gave a new container before 10.2.2: no JVM options. */
 export function legacyContainer(name: string, port: number, overrides: Partial<FakeContainer> = {}): FakeContainer {
   return {
@@ -39,13 +45,17 @@ export function legacyContainer(name: string, port: number, overrides: Partial<F
     name,
     running: true,
     answers: true,
-    config: { Image: BLAZEGRAPH_IMAGE, Env: [...IMAGE_ENV], Entrypoint: ['/init'], Cmd: null, User: '', WorkingDir: '', Labels: { ...IMAGE_LABELS } },
+    config: {
+      Image: BLAZEGRAPH_IMAGE, Env: [...IMAGE_ENV], Entrypoint: ['/init'], Cmd: null, User: '', WorkingDir: '', Labels: { ...IMAGE_LABELS },
+      // `docker run -d` does not attach.
+      AttachStdin: false, AttachStdout: false, AttachStderr: false,
+    },
     hostConfig: {
       RestartPolicy: { Name: 'unless-stopped', MaximumRetryCount: 0 },
       LogConfig: { Type: 'local', Config: { 'max-file': BLAZEGRAPH_LOG_MAX_FILE, 'max-size': BLAZEGRAPH_LOG_MAX_SIZE } },
       PortBindings: { [`${BLAZEGRAPH_CONTAINER_PORT}/tcp`]: [{ HostIp: '127.0.0.1', HostPort: String(port) }] },
       NetworkMode: 'default', Memory: 0, MemoryReservation: 0, NanoCpus: 0, CpuShares: 0, CpuQuota: 0, CpuPeriod: 0,
-      CpusetCpus: '', PidsLimit: null, AutoRemove: false, Privileged: false,
+      CpusetCpus: '', PidsLimit: null, AutoRemove: false, Privileged: false, OomKillDisable: null, ...DOCKER_FILLED,
     },
     mounts: [{ Type: 'volume', Name: `${name}-data`, Destination: BLAZEGRAPH_DATA_PATH, Driver: 'local', RW: true }],
     ...overrides,
@@ -68,6 +78,8 @@ export class FakeDocker implements DockerRunner {
   imageConfig: Record<string, unknown> = { ...IMAGE_CONFIG };
   /** What jcmd reports for a container: by default the heap and flags its options set. */
   jvmFlags: ((container: FakeContainer) => string) | undefined;
+  /** The runtime `docker info` reports as Docker's default, which `docker create` gives a new container. */
+  defaultRuntime = 'runc';
   private faults: Fault[] = [];
   private nextId = 1;
 
@@ -134,7 +146,7 @@ export class FakeDocker implements DockerRunner {
           ? ok(JSON.stringify([{ Id: imageIdOf(image), Config: this.imageConfig }])) : failed(`Error: No such image: ${target}`);
       }
       case 'info':
-        return ok(String(this.memTotal));
+        return ok(rest.includes('{{json .DefaultRuntime}}') ? JSON.stringify(this.defaultRuntime) : String(this.memTotal));
       case 'start': case 'stop': {
         const container = this.find(target);
         if (!container) return failed(`Error: No such container: ${target}`);
@@ -147,7 +159,8 @@ export class FakeDocker implements DockerRunner {
       }
       case 'rename': {
         const container = this.find(rest[0]);
-        if (!container) return failed(`Error: No such container: ${rest[0]}`);
+        if (!container) return failed(`Error response from daemon: No such container: ${rest[0]}`);
+        if (container.name === rest[1]) return failed('Error response from daemon: Renaming a container with the same name as its current name');
         if (this.find(rest[1])) return failed(`Error response from daemon: Conflict. The name "/${rest[1]}" is already in use`);
         container.name = rest[1];
         return ok('');
@@ -190,12 +203,19 @@ export class FakeDocker implements DockerRunner {
       name,
       running: false,
       answers: this.newContainerAnswers,
-      config: { Image: rest[rest.length - 1], Env: env, Entrypoint: ['/init'], Cmd: null, User: '', WorkingDir: '', Labels: { ...IMAGE_LABELS } },
+      config: {
+        Image: rest[rest.length - 1], Env: env, Entrypoint: ['/init'], Cmd: null, User: '', WorkingDir: '', Labels: { ...IMAGE_LABELS },
+        // `docker create` sets these for a later `docker start --attach`.
+        AttachStdin: false, AttachStdout: true, AttachStderr: true,
+      },
       hostConfig: {
         RestartPolicy: { Name: value('--restart')[0], MaximumRetryCount: 0 },
         LogConfig: { Type: value('--log-driver')[0], Config: logOptions },
         PortBindings: { [`${containerPort}/tcp`]: [{ HostIp: hostIp, HostPort: hostPort }] },
         NetworkMode: 'default',
+        OomKillDisable: false,
+        ...DOCKER_FILLED,
+        Runtime: this.defaultRuntime,
       },
       mounts: [{ Type: 'volume', Name: source, Destination: BLAZEGRAPH_DATA_PATH, Driver: 'local', RW: true }],
     };
@@ -204,6 +224,25 @@ export class FakeDocker implements DockerRunner {
     if (!this.volumes.has(source)) this.volumes.set(source, 0);
     return ok(`${container.id}\n`);
   }
+}
+
+/**
+ * The Docker that `runs` runs share: each run's rename of a container to `to` waits until every run has sent one,
+ * so all of them pass their checks before any rename, and Docker then gets the renames at once.
+ */
+export function renamesAtOnce(docker: FakeDocker, runs: number, to: string): DockerRunner {
+  let arrived = 0;
+  let open!: () => void;
+  const all = new Promise<void>((resolve) => { open = resolve; });
+  return {
+    run: async (args) => {
+      if (args[0] === 'rename' && args[2] === to) {
+        if (++arrived === runs) open();
+        await all;
+      }
+      return docker.run(args);
+    },
+  };
 }
 
 function portOf(container: FakeContainer): number | undefined {

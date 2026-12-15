@@ -3,8 +3,9 @@
  * blazegraph-image.json: a container created the way `dkg init` created one
  * before 10.2.2 (a journal volume, no JVM options) comes back as it was, with
  * its statements readable, when a check fails after the new container answers;
- * it is then moved onto the bounded heap with its statements, its volume, its
- * port and its other settings; a run after that finds nothing to do; and a
+ * of three --apply runs that start together, one moves it onto the bounded heap
+ * with its statements, its volume, its port and all its other settings, and the
+ * other two change nothing; a run after that finds nothing to do; and a
  * container that keeps its journal inside itself is refused and left as it was
  * (#2974).
  *
@@ -14,17 +15,18 @@
  */
 import { spawnSync } from 'node:child_process';
 import * as os from 'node:os';
-import { join } from 'node:path';
 import { afterAll, expect, it } from 'vitest';
 import { BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromBaseUrl } from '@origintrail-official/dkg-storage';
 import { runBlazegraphHeapCommand, type BlazegraphHeapCommandIo } from '../src/commands/blazegraph-heap.js';
+import { containerSettings, settingDifferences } from '../src/daemon/blazegraph-container-settings.js';
 import {
   BLAZEGRAPH_IMAGE,
   BLAZEGRAPH_LOG_MAX_FILE,
   BLAZEGRAPH_LOG_MAX_SIZE,
   defaultDockerRunner,
+  type DockerRunner,
 } from '../src/daemon/blazegraph-docker.js';
-import { blazegraphHeapMoveBackupName, takeBlazegraphHeapMoveLock } from '../src/daemon/blazegraph-heap-move.js';
+import { blazegraphHeapMoveBackupName } from '../src/daemon/blazegraph-heap-move.js';
 
 const HEAP_MB = 301;
 // Clear of the lane's own Blazegraph on 9999 and of the out-of-memory test's 19990-19999.
@@ -70,7 +72,6 @@ function commandIo(ns: string, port = PORT): BlazegraphHeapCommandIo & { stdout:
       options: { url: `http://127.0.0.1:${port}/bigdata/namespace/${ns}/sparql`, managedByDkg: true },
     }),
     runningNodePid: async () => null,
-    lockMove: (name) => takeBlazegraphHeapMoveLock(join(os.tmpdir(), `${name}.heap-move.lock`)),
     docker: defaultDockerRunner(),
     fetch: globalThis.fetch,
     env: { DKG_BLAZEGRAPH_HEAP_MB: String(HEAP_MB) },
@@ -106,6 +107,27 @@ async function holds1999(sparqlUrl: string): Promise<boolean | undefined> {
     body: new URLSearchParams({ query: 'ASK { GRAPH <urn:dkg-ci:heap-move:g3> { <urn:dkg-ci:s1999> <urn:dkg-ci:p> "1999" } }' }),
   });
   return ((await ask.json()) as { boolean?: boolean }).boolean;
+}
+
+/**
+ * One Docker for `runs` runs: each run's rename of the old container waits until every run has sent one (or two
+ * minutes have passed), so all of them pass their checks first and Docker gets the renames together.
+ */
+function renamesAtOnce(runs: number, to: string): DockerRunner {
+  const real = defaultDockerRunner();
+  let arrived = 0;
+  let open!: () => void;
+  const all = new Promise<void>((resolve) => { open = resolve; });
+  setTimeout(() => open(), 120_000).unref();
+  return {
+    run: async (args, options) => {
+      if (args[0] === 'rename' && args[2] === to) {
+        if (++arrived === runs) open();
+        await all;
+      }
+      return real.run(args, options);
+    },
+  };
 }
 
 function jvmFlags(name: string): string {
@@ -165,9 +187,18 @@ it('puts the old container back when a check fails, then moves it onto the bound
   expect(await statementCount(sparqlUrl)).toBe(STATEMENTS);
   expect(await holds1999(sparqlUrl)).toBe(true);
 
-  const applied = commandIo(namespace);
-  expect(await runBlazegraphHeapCommand({ apply: true }, applied), [...applied.stdout, ...applied.stderr].join('\n')).toBe(0);
+  // Three runs at once: Docker renames the old container for one of them, and the other two change nothing.
+  const shared = renamesAtOnce(3, blazegraphHeapMoveBackupName(containerName));
+  const runs = [1, 2, 3].map(() => commandIo(namespace));
+  const codes = await Promise.all(runs.map((io) => runBlazegraphHeapCommand({ apply: true }, { ...io, docker: shared })));
+  expect([...codes].sort(), runs.map((io) => [...io.stdout, ...io.stderr].join('\n')).join('\n---\n')).toEqual([0, 1, 1]);
+  const applied = runs[codes.indexOf(0)];
+  expect(applied.stdout).toContain('The new container has all the old one\'s settings but the Java options.');
   expect(applied.stdout).toContain(`The new container holds ${STATEMENTS} statements, as the old one did.`);
+  for (const other of runs.filter((_, index) => codes[index] === 1)) {
+    expect(other.stdout.at(-1)).toMatch(/^Nothing was changed: docker rename exited 1: .*(same name as its current name|already in use|No such container)/u);
+    expect(other.stdout.at(-1)).toContain(`Another "dkg store blazegraph-heap --apply" may be moving "${containerName}"`);
+  }
   expect(exists(blazegraphHeapMoveBackupName(containerName))).toBe(false);
 
   const after = inspect(containerName);
@@ -183,6 +214,8 @@ it('puts the old container back when a check fails, then moves it onto the bound
     (info: ContainerInfo) => info.HostConfig.LogConfig,
     (info: ContainerInfo) => info.Config.Env.filter((entry) => !entry.startsWith('TOMCAT_JAVA_OPTS=')),
   ]) expect(read(after)).toEqual(read(before));
+  // And every other field of the two containers' settings.
+  expect(settingDifferences(containerSettings(before as unknown as Record<string, unknown>), containerSettings(after as unknown as Record<string, unknown>))).toEqual([]);
   // The JVM's own view: the heap, rounded up to its 2 MiB alignment, and the exit flag.
   const flags = jvmFlags(containerName);
   expect(flags).toContain('-XX:+ExitOnOutOfMemoryError');

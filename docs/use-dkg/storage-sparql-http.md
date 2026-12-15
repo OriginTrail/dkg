@@ -192,19 +192,20 @@ dkg start
 With `--apply`, and the node stopped, the command:
 
 1. counts the namespace's statements (starting the container first if it is stopped);
-2. stops the container (`docker stop -t 120`), renames it to `<name>-before-heap-move` and turns off its restart policy;
-3. creates a new container with the same name, image, port, journal volume, restart policy and log options, plus `TOMCAT_JAVA_OPTS=-Xmx<heap>m -XX:+ExitOnOutOfMemoryError`;
-4. checks that the new Java VM runs with that heap and the exit flag, and that the statement count is unchanged;
-5. removes the old container with `docker rm`, which keeps the journal volume. The old container's Docker logs go with it, so save them first (`docker logs <name>`) if you want them.
+2. renames the container to `<name>-before-heap-move` and turns off its restart policy;
+3. creates a new container with the same name, image, port, journal volume, restart policy and log options, plus `TOMCAT_JAVA_OPTS=-Xmx<heap>m -XX:+ExitOnOutOfMemoryError`, and checks that it has every other setting of the old one as `docker container inspect` shows them (all of `Config` and `HostConfig`), apart from the few that Docker fills in itself, such as its default network's name;
+4. stops the old container (`docker stop -t 120`) and starts the new one;
+5. checks that the new Java VM runs with that heap and the exit flag, and that the statement count is unchanged;
+6. removes the old container with `docker rm`, which keeps the journal volume. The old container's Docker logs go with it, so save them first (`docker logs <name>`) if you want them.
 
-If any check fails, it removes the new container and starts the old one again, as it was. It only ever removes a container it created itself, never one that another run or someone else created. One `--apply` at a time moves a container: it holds a lock, `<name>.heap-move.lock` in the node home, from its plan to its end, and a second run started meanwhile changes nothing. A lock left by a run that has exited is taken over. The heap follows the rule for new containers, or `DKG_BLAZEGRAPH_HEAP_MB` when it is set; run the command again with `DKG_BLAZEGRAPH_HEAP_MB` to change the heap of a container that already has one. The command exits 0 when the container runs with a bounded heap, and 1 otherwise, including after a dry run that found a move to make.
+If any check fails, it removes the new container and starts the old one again, as it was; when the new container lacks a setting, the old one has not stopped at all. It only ever removes a container it created itself, never one that another run or someone else created. One `--apply` at a time moves a container: renaming it in step 2 is the move's lock. Docker renames a container one request at a time, so when several runs start together, one renames it and the others change nothing. The old container gets its name back only when it runs again, as the last step of putting it back. The heap follows the rule for new containers, or `DKG_BLAZEGRAPH_HEAP_MB` when it is set; run the command again with `DKG_BLAZEGRAPH_HEAP_MB` to change the heap of a container that already has one. The command exits 0 when the container runs with a bounded heap, and 1 otherwise, including after a dry run that found a move to make.
 
 It reads the node's config from the node home (`DKG_HOME`, or the default). If the node runs as a service with `DKG_HOME` set, set the same `DKG_HOME` when you run the command. The command changes nothing, and says why, when:
 
 - the node's store is not the Blazegraph container that `dkg init` created (`store.options.managedByDkg` is not `true`). For a Blazegraph you run yourself, add `-Xmx` and `-XX:+ExitOnOutOfMemoryError` to its Java options;
 - the container keeps its journal inside itself instead of in the `<name>-data` volume, as containers created before 10.0.13 do. Recreating it would lose the store. Back up the journal before you change anything: find it with `docker exec <name> find / -name '*.jnl' -not -path '/proc/*'`, then copy it out with the container stopped, with `docker cp <name>:<journal path> <backup folder>`;
-- the container has settings that `dkg init` does not create, such as another image, port binding or network, an added environment variable, label or mount, a memory, CPU or open-file limit, another `docker run` option (`--cap-add`, `--dns`, `--hostname`, `--init` and the like), or other Java options. A new container would drop them, so the command lists them instead;
-- an earlier move stopped part-way. The command prints the `docker` commands that put the old container back or remove it.
+- the container has settings that `dkg init` does not create, such as another image, port binding or network, an added environment variable, label or mount, a memory, CPU or open-file limit, another runtime than Docker's default (`--runtime`), another `docker run` option (`--cap-add`, `--dns`, `--hostname`, `--init` and the like), or other Java options. A new container would drop them, so the command lists them instead. Settings that depend on Docker's own defaults, such as the shared memory size, are compared with the new container itself before the old one stops, and a difference puts the old container back;
+- a move is under way, or an earlier one stopped part-way. The command prints the `docker` commands that put the old container back or remove it, once no other `--apply` is running.
 
 To move a container by hand instead, for example one with settings you added yourself, keep everything it has and add the Java options:
 

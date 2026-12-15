@@ -371,6 +371,7 @@ export default defineConfig({
           'test/blazegraph-jvm.test.ts',
           'test/blazegraph-heap-move.test.ts',
           'test/blazegraph-heap-command.test.ts',
+          'test/blazegraph-container-settings.test.ts',
           'test/blazegraph-image-metadata.test.ts',
           'test/store-identity-tag.test.ts',
           'test/publisher-runner-lu11.test.ts',

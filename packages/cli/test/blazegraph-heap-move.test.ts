@@ -1,12 +1,11 @@
 /**
  * Moving the Blazegraph container DKG created onto the bounded heap
  * (daemon/blazegraph-heap-move.ts): which stores and containers qualify, what a
- * dry run shows, the docker commands of a move, and the old container put back
- * when a step fails. Docker is the in-memory one of _helpers/fake-blazegraph-docker.ts.
+ * dry run shows, the docker commands of a move, one move among runs that start
+ * together, the new container checked against the old one's settings, and the
+ * old container put back when a step fails. Docker is the in-memory one of
+ * _helpers/fake-blazegraph-docker.ts.
  */
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { BLAZEGRAPH_IMAGE } from '../src/daemon/blazegraph-docker.js';
 import {
@@ -14,13 +13,11 @@ import {
   blazegraphHeapMoveBackupName,
   managedBlazegraphStore,
   planBlazegraphHeapMove,
-  processIsAlive,
   readBlazegraphJavaOptions,
-  takeBlazegraphHeapMoveLock,
   type BlazegraphHeapMove,
   type BlazegraphHeapMoveDeps,
 } from '../src/daemon/blazegraph-heap-move.js';
-import { FakeDocker, IMAGE_ENV, IMAGE_LABELS, legacyContainer, type FakeContainer } from './_helpers/fake-blazegraph-docker.js';
+import { FakeDocker, IMAGE_ENV, IMAGE_LABELS, legacyContainer, renamesAtOnce, type FakeContainer } from './_helpers/fake-blazegraph-docker.js';
 
 const NAME = 'dkg-blazegraph-node-one';
 const BACKUP = blazegraphHeapMoveBackupName(NAME);
@@ -118,14 +115,15 @@ describe('planBlazegraphHeapMove', () => {
       '  statements: 1234',
       'New heap: 3277 MiB (40% of the 8.0 GiB Docker reports, kept within 2–8 GiB), and the container restarts if Blazegraph runs out of it.',
       'With the node stopped, "dkg store blazegraph-heap --apply":',
-      `  1. counts its statements, and stops it: docker stop -t 120 ${NAME}`,
-      `  2. keeps it, stopped: docker rename ${NAME} ${BACKUP}; docker update --restart no ${BACKUP}`,
-      `  3. creates the new container on the same volume and port, and starts it: docker create --restart unless-stopped --name ${NAME} `
+      '  1. counts its statements',
+      `  2. keeps it under another name, which also keeps any other run from moving it: docker rename ${NAME} ${BACKUP}; docker update --restart no ${BACKUP}`,
+      '  3. creates the new container on the same volume and port, and checks that it has all the old one\'s settings but the Java options: '
+        + `docker create --restart unless-stopped --name ${NAME} `
         + `-p 127.0.0.1:9999:8080 -e 'TOMCAT_JAVA_OPTS=-Xmx3277m -XX:+ExitOnOutOfMemoryError' `
-        + `--mount type=volume,source=${NAME}-data,target=/data --log-driver local --log-opt max-size=200m --log-opt max-file=20 ${BLAZEGRAPH_IMAGE}`
-        + ` && docker start ${NAME}`,
-      '  4. checks that the new Java VM runs with the heap and the exit flag, and that the statement count is unchanged',
-      `  5. removes the old container and its Docker logs, keeping the "${NAME}-data" volume: docker rm ${BACKUP}`,
+        + `--mount type=volume,source=${NAME}-data,target=/data --log-driver local --log-opt max-size=200m --log-opt max-file=20 ${BLAZEGRAPH_IMAGE}`,
+      `  4. stops the old container and starts the new one: docker stop -t 120 ${BACKUP}; docker start ${NAME}`,
+      '  5. checks that the new Java VM runs with the heap and the exit flag, and that the statement count is unchanged',
+      `  6. removes the old container and its Docker logs, keeping the "${NAME}-data" volume: docker rm ${BACKUP}`,
       'If a check fails, it removes the new container it created and starts the old one again.',
     ]);
     expect(docker.changes).toEqual([]);
@@ -138,8 +136,9 @@ describe('planBlazegraphHeapMove', () => {
     expect(plan.outcome === 'move' && plan.move).toMatchObject({ running: false, heapMb: 12288 });
     expect(plan.lines).toContain('  statements: not counted while the container is stopped');
     expect(plan.lines).toContain('New heap: 12288 MiB (set by DKG_BLAZEGRAPH_HEAP_MB), and the container restarts if Blazegraph runs out of it.');
-    expect(plan.lines).toContain(`  1. starts the container and counts its statements, and stops it: docker stop -t 120 ${NAME}`);
-    expect(docker.calls.some((args) => args[0] === 'info')).toBe(false);
+    expect(plan.lines).toContain('  1. starts the container and counts its statements');
+    // The heap is the one asked for, not sized from the memory Docker reports.
+    expect(docker.calls.some((args) => args[0] === 'info' && args.includes('{{json .MemTotal}}'))).toBe(false);
   });
 
   it('shows a count it could not read without stopping the plan', async () => {
@@ -195,6 +194,11 @@ describe('planBlazegraphHeapMove', () => {
     ['a health check', (c) => { c.config.Healthcheck = { Test: ['CMD', 'true'] }; }, 'Healthcheck {"Test":["CMD","true"]}, where the image has none'],
     ['another user', (c) => { c.config.User = 'root'; }, 'User root, where the image has none'],
     ['a host name', (c) => { c.config.Hostname = 'blazegraph'; }, '--hostname blazegraph'],
+    ['another runtime than Docker\'s default', (c) => { c.hostConfig.Runtime = 'runsc'; }, '--runtime runsc, where Docker\'s default here is runc'],
+    ['an environment variable of the image removed', (c) => { c.config.Env = c.config.Env.filter((entry) => !entry.startsWith('JAVA_HOME=')); },
+      'environment variables of the image that it lacks: JAVA_HOME'],
+    ['a label of the image changed', (c) => { c.config.Labels = { License: 'other' }; }, 'labels: License'],
+    ['an OOM score', (c) => { c.hostConfig.OomScoreAdj = -1; }, '--oom-score-adj -1'],
     ['a memory limit', (c) => { c.hostConfig.Memory = 4 * 2 ** 30; }, '--memory 4294967296'],
     ['a CPU limit', (c) => { c.hostConfig.NanoCpus = 2e9; }, '--cpus 2000000000'],
     ['an open-file limit', (c) => { c.hostConfig.Ulimits = [{ Name: 'nofile', Soft: 65536, Hard: 65536 }]; }, '--ulimit [{"Name":"nofile","Soft":65536,"Hard":65536}]'],
@@ -223,6 +227,30 @@ describe('planBlazegraphHeapMove', () => {
     expect(plan.outcome).toBe('move');
   });
 
+  it('plans the move for a container on another runtime when that is Docker\'s default, or Docker does not say', async () => {
+    const container = legacyContainer(NAME, PORT);
+    container.hostConfig.Runtime = 'runsc';
+    const docker = new FakeDocker(container);
+    docker.defaultRuntime = 'runsc';
+    expect((await planBlazegraphHeapMove(STORE, deps(docker))).outcome).toBe('move');
+    // Older Docker has no DefaultRuntime field; the move then compares the runtime with the new container's.
+    docker.fail((args) => (args[0] === 'info' && args.includes('{{json .DefaultRuntime}}')
+      ? { stdout: '', stderr: 'template: :1:7: executing "" at <.DefaultRuntime>: can\'t evaluate field DefaultRuntime', exitCode: 1 } : undefined));
+    docker.defaultRuntime = 'runc';
+    expect((await planBlazegraphHeapMove(STORE, deps(docker))).outcome).toBe('move');
+  });
+
+  it('plans the move for a container that Docker filled in another way, as Docker does by version and host', async () => {
+    const container = legacyContainer(NAME, PORT);
+    Object.assign(container.hostConfig, {
+      NetworkMode: 'bridge', IpcMode: 'shareable', CgroupnsMode: 'host', MaskedPaths: ['/proc/kcore'], ConsoleSize: [24, 80],
+      MemorySwappiness: -1, PidsLimit: 0, Dns: [], Ulimits: null,
+    });
+    const docker = new FakeDocker(container);
+    const move = await plannedMove(docker);
+    expect(await applyBlazegraphHeapMove(move, deps(docker))).toBe('moved');
+  });
+
   it('refuses when there is no container of that name', async () => {
     const plan = await planBlazegraphHeapMove(STORE, deps(new FakeDocker()));
     expect(plan).toEqual({
@@ -231,13 +259,14 @@ describe('planBlazegraphHeapMove', () => {
     });
   });
 
-  it('refuses after a move that stopped part-way, with how to finish it by hand', async () => {
+  it('refuses while a move is under way or after one stopped part-way, with how to finish it by hand', async () => {
     const aside = legacyContainer(BACKUP, PORT, { id: 'old', running: false, mounts: legacyContainer(NAME, PORT).mounts });
     const alone = await planBlazegraphHeapMove(STORE, deps(new FakeDocker(aside)));
     expect(alone).toEqual({
       outcome: 'refused',
       lines: [
-        `An earlier move stopped part-way: the old container is "${BACKUP}", and there is no "${NAME}".`,
+        `A move is under way or stopped part-way: the old container is "${BACKUP}", and there is no "${NAME}".`,
+        'If "dkg store blazegraph-heap --apply" is still running, let it finish and run this again; otherwise:',
         `Put the old container back with: docker rename ${BACKUP} ${NAME} && docker update --restart unless-stopped ${NAME} && docker start ${NAME}`,
         'Then run this command again.',
       ],
@@ -264,26 +293,41 @@ describe('applyBlazegraphHeapMove', () => {
     const docker = new FakeDocker(legacyContainer(NAME, PORT));
     const context = deps(docker);
     const move = await plannedMove(docker);
+    const planned = docker.calls.length;
     expect(await applyBlazegraphHeapMove(move, context)).toBe('moved');
     expect(docker.changes).toEqual([
-      ['stop', '-t', '120', `${NAME}-id-0`],
       ['rename', `${NAME}-id-0`, BACKUP],
       ['update', '--restart', 'no', `${NAME}-id-0`],
       CREATE_ARGS,
+      ['stop', '-t', '120', `${NAME}-id-0`],
       ['start', `${NAME}-id-1`],
       ['rm', `${NAME}-id-0`],
+    ]);
+    // The old container's settings are read once this run holds it, and the new one's before the old one stops.
+    expect(docker.calls.slice(planned).filter((args) => args[0] !== 'exec').map((args) => `${args[0]} ${args.at(-1)}`)).toEqual([
+      `container ${NAME}-id-0`,
+      `rename ${BACKUP}`,
+      `container ${NAME}-id-0`,
+      `update ${NAME}-id-0`,
+      `create ${BLAZEGRAPH_IMAGE}`,
+      `container ${NAME}-id-1`,
+      `stop ${NAME}-id-0`,
+      `start ${NAME}-id-1`,
+      `rm ${NAME}-id-0`,
     ]);
     expect(docker.calls).toContainEqual(['exec', '-u', 'tomcat', `${NAME}-id-1`, 'sh', '-c', '"$JAVA_HOME/bin/jcmd" org.apache.catalina.startup.Bootstrap VM.flags']);
     expect(docker.containers.map((c) => [c.name, c.running, c.config.Env.at(-1)])).toEqual([[NAME, true, BOUNDED]]);
     expect(context.lines).toEqual([
       `"${NAME}" holds 1234 statements.`,
-      `Stopping "${NAME}" and keeping it as "${BACKUP}".`,
+      `Keeping the old container as "${BACKUP}".`,
       `Creating the new "${NAME}" with a 3277 MiB heap.`,
+      'The new container has all the old one\'s settings but the Java options.',
+      `Stopping "${BACKUP}" and starting the new "${NAME}".`,
       '  Blazegraph ready after 1 probe(s) (~0s).',
       'The new Java VM runs with a 3278 MiB heap and -XX:+ExitOnOutOfMemoryError.',
       'The new container holds 1234 statements, as the old one did.',
       `Removed the old container; the journal stays in the "${NAME}-data" volume.`,
-    ].map((line, index) => (index === 3 ? expect.stringContaining('Blazegraph ready after') : line)));
+    ].map((line, index) => (index === 5 ? expect.stringContaining('Blazegraph ready after') : line)));
     // The plan now finds nothing to do.
     expect((await planBlazegraphHeapMove(STORE, deps(docker))).outcome).toBe('bounded');
   });
@@ -333,7 +377,7 @@ describe('applyBlazegraphHeapMove', () => {
     ['the new Java VM has another heap', (docker) => { docker.jvmFlags = () => '-XX:+ExitOnOutOfMemoryError -XX:MaxHeapSize=2147483648'; }, 'the new Java VM runs with MaxHeapSize=2147483648 and -XX:+ExitOnOutOfMemoryError, not with a 3277 MiB heap and the exit flag'],
     ['jcmd fails', (docker) => { docker.fail((args) => (args[0] === 'exec' ? { stdout: '', stderr: 'jcmd: not found', exitCode: 127 } : undefined)); }, 'docker exec exited 127: jcmd: not found'],
     ['the statement count differs', (docker) => { docker.newContainerStatements = 1000; }, 'the new container holds 1000 statements, the old one held 1234'],
-    ['the rename fails', (docker) => { docker.fail((args) => (args[0] === 'rename' && args[2] === BACKUP ? { stdout: '', stderr: 'rename refused', exitCode: 1 } : undefined)); }, 'docker rename exited 1: rename refused'],
+    ['docker update fails', (docker) => { docker.fail((args) => (args[0] === 'update' && args[2] === 'no' ? { stdout: '', stderr: 'update refused', exitCode: 1 } : undefined)); }, 'docker update exited 1: update refused'],
     ['docker stop fails', (docker) => { docker.fail((args) => (args[0] === 'stop' ? { stdout: '', stderr: 'timeout', exitCode: 1 } : undefined)); }, 'docker stop exited 1: timeout'],
   ])('puts the old container back when %s', async (_label, inject, why) => {
     const docker = new FakeDocker(legacyContainer(NAME, PORT));
@@ -345,6 +389,31 @@ describe('applyBlazegraphHeapMove', () => {
     expect(context.lines.at(-1)).toBe(`The old container runs again as "${NAME}", with 1234 statements and its old Java options.`);
     expect(docker.containers.map((c) => ({ id: c.id, name: c.name, running: c.running, restart: c.hostConfig.RestartPolicy })))
       .toEqual([{ id: `${NAME}-id-0`, name: NAME, running: true, restart: { Name: 'unless-stopped', MaximumRetryCount: 0 } }]);
+  });
+
+  it.each<[string, (docker: FakeDocker) => void, string]>([
+    ['Docker gives a new container another runtime than the old one has', (docker) => { docker.defaultRuntime = 'runsc'; },
+      '--runtime runc, where the new container has runsc'],
+    ['the old container has another shared memory size than Docker gives a new one', (docker) => { docker.containers[0].hostConfig.ShmSize = 2 ** 30; },
+      '--shm-size 1073741824, where the new container has 67108864'],
+    ['the old container has a setting this version of DKG does not know', (docker) => { docker.containers[0].hostConfig.CpuBurst = 5; },
+      'HostConfig.CpuBurst 5, where the new container has none'],
+    ['the old container has a setting changed since the plan', (docker) => { docker.containers[0].hostConfig.Memory = 2 ** 30; },
+      '--memory 1073741824, where the new container has none'],
+  ])('leaves the old container running and puts it back when %s', async (_label, inject, why) => {
+    const docker = new FakeDocker(legacyContainer(NAME, PORT));
+    const context = deps(docker);
+    const move = await plannedMove(docker);
+    inject(docker);
+    expect(await applyBlazegraphHeapMove(move, context)).toBe('restored');
+    expect(context.lines.join('\n')).toContain(`The move did not finish: the new container does not have all the old one's settings: ${why}. `);
+    expect(docker.calls.some((args) => args[0] === 'stop' || args[0] === 'start')).toBe(false);
+    expect(docker.changes.slice(3)).toEqual([
+      ['rm', '-f', `${NAME}-id-1`],
+      ['update', '--restart', 'unless-stopped', `${NAME}-id-0`],
+      ['rename', `${NAME}-id-0`, NAME],
+    ]);
+    expect(docker.containers.map((c) => [c.id, c.name, c.running])).toEqual([[`${NAME}-id-0`, NAME, true]]);
   });
 
   it('says how to put the old container back when it cannot', async () => {
@@ -359,7 +428,8 @@ describe('applyBlazegraphHeapMove', () => {
       `The journal is in the "${NAME}-data" volume. To put the old container back by hand, run: `
         + `docker rename ${BACKUP} ${NAME} && docker update --restart unless-stopped ${NAME} && docker start ${NAME}`,
     ]);
-    expect(docker.find(BACKUP)).toMatchObject({ id: `${NAME}-id-0`, running: false });
+    // It got everything back but its name, which it gets last.
+    expect(docker.find(BACKUP)).toMatchObject({ id: `${NAME}-id-0`, running: true, hostConfig: { RestartPolicy: { Name: 'unless-stopped' } } });
   });
 
   it('changes nothing when the container is not the one the plan was made for', async () => {
@@ -373,9 +443,9 @@ describe('applyBlazegraphHeapMove', () => {
     expect(docker.changes).toEqual([]);
   });
 
-  it('never removes a container another run created, even when it cannot put the old one back', async () => {
-    // Two runs planned the same container, and the other one finished first: it removed the old container and
-    // created a bounded one. This run's stop then fails, and its rollback must leave the other run's container be.
+  it('never removes a container it did not create, even when it cannot put the old one back', async () => {
+    // While this run stops the old container, someone else removes it and the new one, and creates their own. This
+    // run's stop then fails, and its rollback must leave their container be.
     const docker = new FakeDocker(legacyContainer(NAME, PORT));
     const context = deps(docker);
     const move = await plannedMove(docker);
@@ -423,55 +493,61 @@ describe('applyBlazegraphHeapMove', () => {
   });
 });
 
-describe('takeBlazegraphHeapMoveLock', () => {
-  it('lets one run at a time hold the lock, and takes over the lock of a run that has exited', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'dkg-heap-move-lock-'));
-    const path = join(dir, `${NAME}.heap-move.lock`);
-    try {
-      const first = await takeBlazegraphHeapMoveLock(path);
-      expect(first).toMatchObject({ taken: true, path });
-      expect(await readFile(join(path, 'owner'), 'utf8')).toMatch(new RegExp(`^${process.pid} [0-9a-f-]{36}$`, 'u'));
-      expect(await takeBlazegraphHeapMoveLock(path)).toEqual({ taken: false, holderPid: process.pid, path });
-      if (first.taken) await first.release();
-      const second = await takeBlazegraphHeapMoveLock(path);
-      expect(second.taken).toBe(true);
-      // The run that holds it has exited without releasing it: the next run takes it over.
-      const third = await takeBlazegraphHeapMoveLock(path, () => false);
-      expect(third.taken).toBe(true);
-      // The run it was taken from releases only its own lock, so the lock stays with the run that took it over.
-      if (second.taken) await second.release();
-      expect(await takeBlazegraphHeapMoveLock(path)).toEqual({ taken: false, holderPid: process.pid, path });
-      // A lock without a readable PID is taken over too.
-      await rm(path, { recursive: true });
-      await mkdir(path);
-      await writeFile(join(path, 'owner'), 'not a pid');
-      expect((await takeBlazegraphHeapMoveLock(path)).taken).toBe(true);
-      // Nothing else is left beside it.
-      expect(await readdir(dir)).toEqual([`${NAME}.heap-move.lock`]);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
+describe('one move at a time', () => {
+  it('lets exactly one of three runs that start together move the container, and the other two change nothing', async () => {
+    const docker = new FakeDocker(legacyContainer(NAME, PORT));
+    const move = await plannedMove(docker);
+    const shared = renamesAtOnce(docker, 3, BACKUP);
+    const runs = [1, 2, 3].map(() => deps(docker, { docker: shared }));
+    const outcomes = await Promise.all(runs.map((run) => applyBlazegraphHeapMove(move, run)));
+    expect([...outcomes].sort()).toEqual(['moved', 'unchanged', 'unchanged']);
+    for (const run of runs.filter((_, index) => outcomes[index] === 'unchanged')) {
+      expect(run.lines.at(-1)).toBe('Nothing was changed: docker rename exited 1: Error response from daemon: Renaming a container with the same '
+        + `name as its current name. Another "dkg store blazegraph-heap --apply" may be moving "${NAME}"; run "dkg store blazegraph-heap" to see where it stands.`);
     }
+    expect(docker.calls.filter((args) => args[0] === 'rename')).toEqual(Array.from({ length: 3 }, () => ['rename', `${NAME}-id-0`, BACKUP]));
+    expect(docker.calls.filter((args) => args[0] === 'create')).toHaveLength(1);
+    expect(docker.calls.filter((args) => args[0] === 'rm')).toEqual([['rm', `${NAME}-id-0`]]);
+    expect(docker.containers.map((c) => [c.id, c.name, c.running, c.config.Env.at(-1)])).toEqual([[`${NAME}-id-1`, NAME, true, BOUNDED]]);
   });
 
-  it('gives the lock to exactly one of several runs that take it at once', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'dkg-heap-move-lock-'));
-    try {
-      const path = join(dir, 'x.heap-move.lock');
-      const results = await Promise.all(Array.from({ length: 8 }, () => takeBlazegraphHeapMoveLock(path)));
-      expect(results.filter((result) => result.taken)).toHaveLength(1);
-      expect(results.filter((result) => !result.taken)).toEqual(Array.from({ length: 7 }, () => ({ taken: false, holderPid: process.pid, path })));
-      expect(await readdir(dir)).toEqual(['x.heap-move.lock']);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
+  it('keeps the others out while the run that got the container puts it back', async () => {
+    const docker = new FakeDocker(legacyContainer(NAME, PORT));
+    const move = await plannedMove(docker);
+    docker.newContainerStatements = 1;
+    const shared = renamesAtOnce(docker, 3, BACKUP);
+    const outcomes = await Promise.all([1, 2, 3].map(() => applyBlazegraphHeapMove(move, deps(docker, { docker: shared }))));
+    expect([...outcomes].sort()).toEqual(['restored', 'unchanged', 'unchanged']);
+    expect(docker.calls.filter((args) => args[0] === 'create')).toHaveLength(1);
+    expect(docker.containers.map((c) => ({ id: c.id, name: c.name, running: c.running, restart: c.hostConfig.RestartPolicy })))
+      .toEqual([{ id: `${NAME}-id-0`, name: NAME, running: true, restart: { Name: 'unless-stopped', MaximumRetryCount: 0 } }]);
   });
-});
 
-describe('processIsAlive', () => {
-  it('counts this process and one owned by another user as alive, and an unused pid as not', () => {
-    expect(processIsAlive(process.pid)).toBe(true);
-    // Pid 1 belongs to the system: signal 0 answers EPERM unless we are root, and succeeds if we are.
-    expect(processIsAlive(1)).toBe(true);
-    expect(processIsAlive(2 ** 22 + 12_345)).toBe(false);
+  it('changes nothing when the container is gone by the time it renames it, as after another run\'s move', async () => {
+    const docker = new FakeDocker(legacyContainer(NAME, PORT));
+    const context = deps(docker);
+    const move = await plannedMove(docker);
+    // Another run removed the old container between this run's checks and its rename.
+    docker.fail((args, self) => {
+      if (args[0] !== 'rename') return undefined;
+      self.containers.splice(0, self.containers.length, withEnv(legacyContainer(NAME, PORT, { id: 'other-run' }), BOUNDED));
+      return undefined;
+    });
+    expect(await applyBlazegraphHeapMove(move, context)).toBe('unchanged');
+    expect(context.lines.at(-1)).toBe(`Nothing was changed: docker rename exited 1: Error response from daemon: No such container: ${NAME}-id-0. `
+      + `Another "dkg store blazegraph-heap --apply" may be moving "${NAME}"; run "dkg store blazegraph-heap" to see where it stands.`);
+    expect(docker.changes).toEqual([['rename', `${NAME}-id-0`, BACKUP]]);
+    expect(docker.containers.map((c) => [c.id, c.name, c.running])).toEqual([['other-run', NAME, true]]);
+  });
+
+  it('moves the container again when it renames it after another run put it back', async () => {
+    const docker = new FakeDocker(legacyContainer(NAME, PORT));
+    const move = await plannedMove(docker);
+    docker.newContainerStatements = 1;
+    expect(await applyBlazegraphHeapMove(move, deps(docker))).toBe('restored');
+    docker.newContainerStatements = undefined;
+    // The same plan, from a run that passed its checks before the first one renamed the container.
+    expect(await applyBlazegraphHeapMove(move, deps(docker))).toBe('moved');
+    expect(docker.containers.map((c) => [c.name, c.running, c.config.Env.at(-1)])).toEqual([[NAME, true, BOUNDED]]);
   });
 });

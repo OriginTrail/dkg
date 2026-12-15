@@ -52,6 +52,7 @@ import {
   parseBlazegraphHeapOverride,
   parseDockerMemTotal,
 } from './blazegraph-jvm.js';
+import { blazegraphRunArgs, type BlazegraphContainerSettings } from './blazegraph-container-settings.js';
 
 const {
   BLAZEGRAPH_NAMESPACE_XML_TEMPLATE: NAMESPACE_XML_TEMPLATE,
@@ -306,6 +307,7 @@ export interface BlazegraphContainerSpec {
   mountSpec: string;
   logDriver: string;
   logOptions: readonly { name: string; value: string }[];
+  settings(hostPort: number, javaOptions: string): BlazegraphContainerSettings;
   dockerRunArgs(hostPort: number, javaOptions: string): readonly string[];
   inspectPolicy(info: unknown): BlazegraphContainerPolicyStatus;
   warningMessages(status: BlazegraphContainerPolicyStatus): string[];
@@ -324,6 +326,21 @@ export function createBlazegraphContainerSpec(containerName: string): Blazegraph
     { name: 'max-size', value: BLAZEGRAPH_LOG_MAX_SIZE },
     { name: 'max-file', value: BLAZEGRAPH_LOG_MAX_FILE },
   ] as const;
+  const settings = (hostPort: number, javaOptions: string): BlazegraphContainerSettings => ({
+    name: containerName,
+    image: BLAZEGRAPH_IMAGE,
+    restartPolicy: 'unless-stopped',
+    // Blazegraph is an implementation detail of the local node. Do not
+    // publish its unauthenticated SPARQL/update endpoint on every interface.
+    publish: { hostIp: '127.0.0.1', hostPort, containerPort: BLAZEGRAPH_CONTAINER_PORT },
+    // A bounded heap, and an exit on running out of it, which the restart
+    // policy above then recovers.
+    env: { [BLAZEGRAPH_JAVA_OPTS_VARIABLE]: javaOptions },
+    volume: { source: volumeName, target: dataPath },
+    // The local driver rotates and compresses logs. Explicit options keep
+    // the bound independent of host-wide Docker daemon defaults.
+    log: { driver: logDriver, options: Object.fromEntries(logOptions.map(({ name, value }) => [name, value])) },
+  });
 
   return {
     containerName,
@@ -332,25 +349,9 @@ export function createBlazegraphContainerSpec(containerName: string): Blazegraph
     mountSpec,
     logDriver,
     logOptions,
+    settings,
     dockerRunArgs(hostPort, javaOptions) {
-      return [
-        'run',
-        '-d',
-        '--restart', 'unless-stopped',
-        '--name', containerName,
-        // Blazegraph is an implementation detail of the local node. Do not
-        // publish its unauthenticated SPARQL/update endpoint on every interface.
-        '-p', `127.0.0.1:${hostPort}:${BLAZEGRAPH_CONTAINER_PORT}`,
-        // A bounded heap, and an exit on running out of it, which the restart
-        // policy above then recovers.
-        '-e', `${BLAZEGRAPH_JAVA_OPTS_VARIABLE}=${javaOptions}`,
-        '--mount', mountSpec,
-        // The local driver rotates and compresses logs. Explicit options keep
-        // the bound independent of host-wide Docker daemon defaults.
-        '--log-driver', logDriver,
-        ...logOptions.flatMap(({ name, value }) => ['--log-opt', `${name}=${value}`]),
-        BLAZEGRAPH_IMAGE,
-      ];
+      return blazegraphRunArgs(settings(hostPort, javaOptions));
     },
     inspectPolicy(info) {
       if (!isRecord(info)) return { durableStorage: false, boundedLogs: false };
