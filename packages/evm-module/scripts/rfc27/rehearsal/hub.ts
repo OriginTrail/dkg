@@ -199,12 +199,15 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
   );
   check('StakingKPI reads the settlement from the Hub', (await pool.kpi.queryInferenceSettlement()) === qs);
   check('DKGStakingConvictionNFT re-read StakingV10', (await c.snft.stakingV10()) === (await pool.sv10.getAddress()));
+  // The Hub transaction replaces ParametersStorage when the deploy redeployed
+  // it, so read the one the Hub holds now, not the one `c` resolved before.
+  const paramsNow = await stack.held('ParametersStorage');
   const params = {
-    maxItemsPerBatch: await c.params.maxItemsPerBatch(),
-    maxGroupsPerBatch: await c.params.maxGroupsPerBatch(),
-    lambdaBps: await c.params.lambdaBps(),
-    maxBudgetsPerSubscription: await c.params.maxBudgetsPerSubscription(),
-    subscriptionLeadEpochs: await c.params.subscriptionLeadEpochs(),
+    maxItemsPerBatch: await paramsNow.maxItemsPerBatch(),
+    maxGroupsPerBatch: await paramsNow.maxGroupsPerBatch(),
+    lambdaBps: await paramsNow.lambdaBps(),
+    maxBudgetsPerSubscription: await paramsNow.maxBudgetsPerSubscription(),
+    subscriptionLeadEpochs: await paramsNow.subscriptionLeadEpochs(),
     activationEpoch: await qis.activationEpoch(),
     epochLength: await c.chronos.epochLength(),
   };
