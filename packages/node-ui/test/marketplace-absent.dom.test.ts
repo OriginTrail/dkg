@@ -31,7 +31,7 @@ describe('marketplace on a node without it', () => {
     it(`says so plainly on ${name}, with no error`, async () => {
       const asked = nodeWithoutMarketplace();
       const c = await render(React.createElement(view));
-      await waitForText(c, 'The Neuro-Symbolic Marketplace isn\'t available on this node');
+      await waitForText(c, 'The NeuroSymbolic Marketplace isn\'t available on this node');
       expect(byTestId(c, testId)?.getAttribute('data-state')).toBe('absent');
       expect(c.textContent).toContain('Update the node to use it');
       expect(byTestId(c, 'mkt-error-card')).toBeNull();

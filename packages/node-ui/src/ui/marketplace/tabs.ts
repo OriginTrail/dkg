@@ -21,7 +21,7 @@ export const MARKETPLACE_TAB = { id: 'marketplace', label: 'NS Marketplace' } as
  * What a screen reader hears for the tab and the sidebar section. They show the short name where
  * space is tight; this gives both, as Overview's first line does.
  */
-export const MARKETPLACE_NAME = 'Neuro-Symbolic Marketplace (NS Marketplace)';
+export const MARKETPLACE_NAME = 'NeuroSymbolic Marketplace (NS Marketplace)';
 
 /** The page a path stands for, or null when it isn't a marketplace path. */
 export function marketplacePageAt(pathname: string): MarketplacePage | null {

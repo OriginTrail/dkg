@@ -26,8 +26,8 @@ const WORDS: [RegExp, string][] = [
   [/\bcarried out\b/i, 'Done'],
   [/\bnot admitted\b/i, 'Refused'],
   [/\bContext Graphs?\b/, 'context graph'],
-  // Ana's spelling since 10 Dec 2026 (canary review d1): hyphenated, capital S. "NeuroSymbolic" was the one before.
-  [/\b(?:neuro[ -]?[Ss]ymbolic|Neuro(?: [Ss]ymbolic|[Ss]ymbolic|-symbolic))\b/, 'Neuro-Symbolic Marketplace, or NS Marketplace'],
+  // Ana's spelling since 15 Dec 2026: one word, capital S, as in the changelog, contracts and RFC. "Neuro-Symbolic" was 10 to 15 Dec.
+  [/\b(?:neuro[ -]?[Ss]ymbolic|Neuro(?:[ -][Ss]ymbolic|symbolic))\b/, 'NeuroSymbolic Marketplace, or NS Marketplace'],
   [/\bSPEC_[A-Z]/, 'no spec notes on screen'],
   // How the node loads memory stays out of messages (DESIGN.md, Writing: explain, don't name the mechanism).
   [/\bper-layer\b/i, 'the numbers for each memory layer'],
@@ -168,7 +168,7 @@ describe('writing rules', () => {
     // and the last from the Marketplace's text table.
     for (const known of [
       'Couldn’t load notifications', 'Copy UAL', 'Context graph', 'You don’t need to connect a wallet',
-      'out-of-date network setting', 'The Neuro-Symbolic Marketplace is off on this node',
+      'out-of-date network setting', 'The NeuroSymbolic Marketplace is off on this node',
     ]) {
       expect([...allText].some((line) => line.includes(known)), known).toBe(true);
     }
@@ -178,9 +178,9 @@ describe('writing rules', () => {
     expect(problemsIn(asLines(['Check the daemon'])).map((problem) => problem.use)).toEqual(['node']);
     expect(problemsIn(asLines(['2 · Commitment', 'PDF · 8.4 MB'])).map((problem) => problem.use)).toEqual(Array(2).fill('no middle dot: commas between values, a word between a count and its value, brackets for a detail, a colon after a label'));
     expect(problemsIn(asLines(['Open the Context Graph'])).map((problem) => problem.use)).toEqual(['context graph']);
-    expect(problemsIn(asLines(['Neurosymbolic Marketplace'])).map((problem) => problem.use)).toEqual(['Neuro-Symbolic Marketplace, or NS Marketplace']);
-    expect(problemsIn(asLines(['NeuroSymbolic Marketplace'])).map((problem) => problem.use)).toEqual(['Neuro-Symbolic Marketplace, or NS Marketplace']);
-    expect(problemsIn(asLines(['PDF, 8.4 MB', 'Check the node', 'Context graph size', 'My context graphs', 'Neuro-Symbolic Marketplace', 'NS Marketplace']))).toEqual([]);
+    expect(problemsIn(asLines(['Neurosymbolic Marketplace'])).map((problem) => problem.use)).toEqual(['NeuroSymbolic Marketplace, or NS Marketplace']);
+    expect(problemsIn(asLines(['Neuro-Symbolic Marketplace'])).map((problem) => problem.use)).toEqual(['NeuroSymbolic Marketplace, or NS Marketplace']);
+    expect(problemsIn(asLines(['PDF, 8.4 MB', 'Check the node', 'Context graph size', 'My context graphs', 'NeuroSymbolic Marketplace', 'NS Marketplace']))).toEqual([]);
   });
 
   it('keeps UI text to the word list', () => {
@@ -190,7 +190,7 @@ describe('writing rules', () => {
   // Ana, 11 Dec 2026: headings and text give the full name; the short one is for the tight spaces.
   it('keeps "NS Marketplace" to the sidebar section and the centre tab', () => {
     // Where both names stand together, the short one is being introduced.
-    const short = allLines.filter(({ text }) => /\bNS Marketplace\b/.test(text) && !text.includes('Neuro-Symbolic Marketplace (NS Marketplace)'));
+    const short = allLines.filter(({ text }) => /\bNS Marketplace\b/.test(text) && !text.includes('NeuroSymbolic Marketplace (NS Marketplace)'));
     expect(short.length).toBeGreaterThan(0);
     expect(short.filter(({ where }) => !/(marketplace[\\/]tabs\.ts|Shell[\\/]PanelLeft\.tsx)/.test(where)).map(({ where, text }) => `${where}: ${text}`)).toEqual([]);
   });

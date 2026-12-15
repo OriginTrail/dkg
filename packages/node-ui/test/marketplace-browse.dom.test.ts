@@ -186,7 +186,7 @@ describe('marketplace Browse: services, sellers, service and seller pages', () =
   it('says when the marketplace is off', async () => {
     useFixtureNode('off');
     const off = await render(browse());
-    await waitForText(off, 'The Neuro-Symbolic Marketplace is off on this node');
+    await waitForText(off, 'The NeuroSymbolic Marketplace is off on this node');
     expect(byTestId(off, 'mkt-marketplace')?.getAttribute('data-state')).toBe('off');
   });
 });
