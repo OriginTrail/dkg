@@ -8,6 +8,7 @@
  * `swm-owed-public-share-wiring.test.ts`).
  */
 import { expect } from 'vitest';
+import { createResolveCurrentWorkspaceGossipPayload } from '@origintrail-official/dkg-publisher';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { createOperationContext } from '@origintrail-official/dkg-core';
 import { DKGAgent } from '../../src/index.js';
@@ -28,7 +29,9 @@ export const DELIVERED = { delivered: true as const, response: new Uint8Array(),
 export const REFUSED = { delivered: true as const, response: FANOUT_RESPONSE_REJECTED, attempts: 1, messageId: 'm' };
 /** The receiver's answer for a share it cannot apply now. */
 export const RETRY_LATER = { delivered: true as const, response: FANOUT_RESPONSE_RETRYABLE, attempts: 1, messageId: 'm' };
-export type ShareAnswer = typeof DELIVERED | typeof REFUSED | typeof RETRY_LATER;
+/** The send's outcome while the receiver cannot be reached: the outbox holds it. */
+export const QUEUED = { delivered: false as const, queued: true as const, attempts: 1, messageId: 'm', error: 'unreachable', nextAttemptAtMs: 0 };
+export type ShareAnswer = typeof DELIVERED | typeof REFUSED | typeof RETRY_LATER | typeof QUEUED;
 
 /**
  * An agent with GossipSub subscribers `subscribers` and followers `followers`
@@ -41,7 +44,7 @@ export async function agentWith(options: {
   subscribers: string[];
   followers: string[];
   members?: string[];
-  answer?: (peerId: string) => ShareAnswer;
+  answer?: (peerId: string) => ShareAnswer | Promise<ShareAnswer>;
   graph?: string;
 }) {
   const graph = options.graph ?? GRAPH;
@@ -98,13 +101,15 @@ export async function agentWith(options: {
   const share = async (subGraphName: string | null | undefined): Promise<string[]> => {
     sent.length = 0;
     shares += 1;
+    const bytes = new Uint8Array([1, 2, 3, shares]);
+    const payload = createResolveCurrentWorkspaceGossipPayload(bytes,
+      subGraphName === undefined ? { kind: 'unknown' } : { kind: 'known', subGraphName });
     await agent.publishWorkspaceGossip(
       graph,
-      new Uint8Array([1, 2, 3, shares]),
+      payload,
       createOperationContext('share'),
       null,
       `share-${shares}`,
-      subGraphName === undefined ? undefined : { subGraphName },
     );
     await agent.awaitInFlightSubstrateFanOuts();
     return [...sent].sort();

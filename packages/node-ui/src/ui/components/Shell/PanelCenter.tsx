@@ -44,6 +44,10 @@ const MemoryLayerView = createRecoverableLazyView(() =>
   import('../../views/MemoryLayerView.js').then((m) => m.MemoryLayerView)
 , ({ layer }) => ({ wm: 'working memory', swm: 'shared memory', vm: 'verifiable memory' })[layer]);
 
+const MarketplaceOverviewView = createRecoverableLazyView(() =>
+  import('../../marketplace/views/OverviewView.js').then((m) => m.OverviewView)
+, 'marketplace overview');
+
 const MarketplaceView = createRecoverableLazyView(() =>
   import('../../marketplace/views/MarketplaceView.js').then((m) => m.MarketplaceView)
 , 'marketplace');
@@ -236,6 +240,8 @@ function ViewContainer() {
   const activeTabId = useTabsStore((s) => s.activeTabId);
 
   if (activeTabId === 'dashboard') return <DashboardView />;
+
+  if (activeTabId === MARKETPLACE_TABS.overview.id) return <MarketplaceOverviewView />;
 
   if (activeTabId === MARKETPLACE_TABS.browse.id) return <MarketplaceView />;
 

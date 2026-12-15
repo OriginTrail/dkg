@@ -218,27 +218,36 @@ function isTestTargetingExclusion(value) {
   return TEST_EXCLUSION_PATH.test(candidate) || TEST_EXCLUSION_FILE.test(candidate);
 }
 
-function sourceComments(source, sourceFile, filePath) {
-  const languageVariant = /\.[jt]sx$/i.test(filePath)
-    ? ts.LanguageVariant.JSX
-    : ts.LanguageVariant.Standard;
-  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, languageVariant, source);
+function sourceComments(source, sourceFile) {
   const comments = [];
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false);
+  let previousEnd = 0;
 
-  for (let token = scanner.scan(); token !== ts.SyntaxKind.EndOfFileToken; token = scanner.scan()) {
-    if (
-      token !== ts.SyntaxKind.SingleLineCommentTrivia
-      && token !== ts.SyntaxKind.MultiLineCommentTrivia
-    ) continue;
-
-    const start = scanner.getTokenPos();
-    const end = scanner.getTextPos();
-    comments.push({
-      text: source.slice(start, end),
-      line: sourceFile.getLineAndCharacterOfPosition(start).line + 1,
-      endLine: sourceFile.getLineAndCharacterOfPosition(end - 1).line + 1,
-    });
+  // The parser owns template tails, regular expressions and JSX text. Scan
+  // only the trivia between its tokens: scanning the whole source without
+  // parser-directed rescans can swallow real comments after `${...}`.
+  function visit(node) {
+    if (node.kind === ts.SyntaxKind.JSDocComment) return;
+    if (!ts.isToken(node)) {
+      for (const child of node.getChildren(sourceFile)) visit(child);
+      return;
+    }
+    const start = node.kind === ts.SyntaxKind.JsxText ? node.pos : node.getStart(sourceFile);
+    scanner.setText(source, previousEnd, start - previousEnd);
+    for (let token = scanner.scan(); token !== ts.SyntaxKind.EndOfFileToken; token = scanner.scan()) {
+      if (token !== ts.SyntaxKind.SingleLineCommentTrivia
+        && token !== ts.SyntaxKind.MultiLineCommentTrivia) continue;
+      const commentStart = scanner.getTokenPos();
+      const end = scanner.getTextPos();
+      comments.push({
+        text: source.slice(commentStart, end),
+        line: sourceFile.getLineAndCharacterOfPosition(commentStart).line + 1,
+        endLine: sourceFile.getLineAndCharacterOfPosition(end - 1).line + 1,
+      });
+    }
+    previousEnd = node.end;
   }
+  visit(sourceFile);
   return comments;
 }
 
@@ -334,7 +343,7 @@ export function analyzeTestSource(source, filePath, { now = new Date(), d1 = isD
     }
     return undefined;
   };
-  const comments = sourceComments(source, sourceFile, filePath);
+  const comments = sourceComments(source, sourceFile);
   const findings = [];
   const focused = [];
   const exceptions = classifyExceptions(comments, now);

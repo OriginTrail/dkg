@@ -1,3 +1,5 @@
+import { backgroundWorkRetirementOf } from './background-work-retirement.js';
+import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
 import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest } from './durable-recovery-owned-round.js';
 import { installReadGraphWorkingMemoryIdentity } from './read-graph-view-source.js';
@@ -171,6 +173,9 @@ import {
   type SyncPageFetchOptions,
   type SyncPageResult,
 } from './sync/requester/page-fetch.js';
+import {
+  describeSyncPeerGraphHold, observeSyncPageFetch, syncPeerGraphHoldScope, syncPeerGraphHoldsFor, SyncPeerGraphHeldError,
+} from './sync/requester/peer-graph-holds.js';
 import {
   composeSyncWorkAdmission,
   createSyncFetchSharingIdentity,
@@ -519,9 +524,7 @@ import {
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { Rfc64SwmRecoveryTargetLeaseV1 } from
   './dkg-agent-rfc64-swm-recovery-runtime.js';
-import { VmReconcileShutdownTimeoutError } from './vm-reconcile-service.js';
-import { ContextGraphMembershipPersistShutdownTimeoutError } from './context-graph-membership-persist-scheduler.js';
-import { ContextGraphSubscriptionPersistShutdownTimeoutError } from './context-graph-subscription-persist-scheduler.js';
+import type { PersistWriteOutcome } from './keyed-persist-scheduler.js';
 import {
   createLocalContextGraphOriginMembershipRecord,
 } from
@@ -664,6 +667,8 @@ SharedMemorySyncFromPeerOptions,
   selectedSwmPriority: true;
   /** Exact scope whose terminal verdict generic retry accounting consumes. */
   requestedScope: SelectedSharedMemoryRequestedScope;
+  /** The caller already holds the graph's shared memory from another peer (`runSelectedSwmContinuations`). */
+  coveredElsewhere?: (contextGraphId: string) => boolean;
 }
 
 interface OrdinarySharedMemorySyncExecution {
@@ -1469,19 +1474,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   }
 
   async start(this: DKGAgent): Promise<void> {
-    if (this.vmReconcileShutdownBlocked) {
-      throw new VmReconcileShutdownTimeoutError(DKGAgentBase.VM_RECONCILE_SHUTDOWN_TIMEOUT_MS);
-    }
-    if (this.contextGraphMembershipPersistenceShutdownBlocked) {
-      throw new ContextGraphMembershipPersistShutdownTimeoutError(
-        DKGAgentBase.CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS,
-      );
-    }
-    if (this.contextGraphSubscriptionPersistenceShutdownBlocked) {
-      throw new ContextGraphSubscriptionPersistShutdownTimeoutError(
-        DKGAgentBase.CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS,
-      );
-    }
+    backgroundWorkRetirementOf(this).assertCanReopen();
     if (this.started) return;
     this.storageACKRegistrationRuntime.retireCurrentGeneration();
     this.chain.contextGraphAuthorityIndexSnapshots?.open();
@@ -5681,6 +5674,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       maxAcceptedQuads,
       maxAcceptedHeapBytesEstimate,
     } = options;
+    // A whole-graph fetch this peer could not serve is not sent again until its
+    // hold ends. Every caller comes through here, so every caller is covered.
+    const holds = syncPeerGraphHoldsFor(this);
+    const holdScope = syncPeerGraphHoldScope({ includeSharedMemory, phase, assetUals, recovery, sinceBatchId });
+    const held = holdScope === undefined ? undefined : holds.current(remotePeerId, contextGraphId, holdScope);
+    if (held) return Promise.reject(new SyncPeerGraphHeldError(held));
     const effectiveWorkAdmission = workAdmission ?? composeSyncWorkAdmission({
       deadline,
       fetchSharingIdentity: defaultPageFetchSharingIdentity,
@@ -5855,11 +5854,14 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }
       }
     });
-    sharedFetch.catch(() => {
-      // The shared fetch can reject after every waiter has already detached.
-      // Keep that from becoming unhandled while still propagating failures to
-      // active waiters through the original promise.
-    });
+    // The shared fetch can reject after every waiter has already detached.
+    // Observing it keeps that from becoming unhandled while failures still
+    // reach active waiters through the original promise; a peer that could not
+    // serve a whole-graph durable fetch is held for it.
+    void observeSyncPageFetch(
+      holds, { peerId: remotePeerId, contextGraphId, scope: holdScope }, sharedFetch,
+      (hold) => this.log.warn(ctx, describeSyncPeerGraphHold(hold)),
+    );
     entry = { promise: sharedFetch, controller, waiters: 0, ownerSource: pageFetchSource };
     if (coalescingKey && fetchSharingIdentity) {
       coalescingLane = inFlight.get(fetchSharingIdentity);
@@ -6253,6 +6255,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       const syncPublicContextGraph = async (
         contextGraphId: string,
         remainingContextGraphs: number,
+        maxRoundMs?: number,
       ): Promise<SharedMemorySyncResult> => {
         const mode = selectedSwmEnabled
           ? (() => {
@@ -6274,6 +6277,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           remotePeerId,
           contextGraphId,
           remainingContextGraphs,
+          ...(maxRoundMs === undefined ? {} : { maxRoundMs }),
           includeRootScope: requestedScope !== null
             || this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId),
           stopOnBackoffWorthyFailure,
@@ -6384,8 +6388,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             selectedContinuationUnits.push({
               work: {
                 ...item,
-                run: async (remainingContextGraphs) => {
-                  const nextResult = await item.run(remainingContextGraphs);
+                run: async (remainingContextGraphs, pass) => {
+                  // The same round as `item.run`, within the pass's own limit.
+                  const nextResult = await syncPublicContextGraph(
+                    item.contextGraphId,
+                    remainingContextGraphs,
+                    pass?.maxDurationMs,
+                  );
                   return {
                     result: nextResult,
                     metadataContinuation: selectedMetaFetcher!.continuation(
@@ -6459,6 +6468,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         isPeerTransportFailure: (part) => Boolean(
           stopOnBackoffWorthyFailure && part.failedPeers > 0,
         ),
+        coveredElsewhere: options?.selectedSwmPriority === true ? options.coveredElsewhere : undefined,
         onDeferred: (item, error) => this.log.info(
           ctx,
           `Deferring ${item.lane} at CG ${item.contextGraphId} due to local backpressure: ${error.message}`,
@@ -8007,7 +8017,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // it. The returned promise rejects when the write (or admission) fails, so
     // an awaiting caller sees the failure. The lane keeps draining, so a failed
     // write does not stall the next one for this context graph.
-    const run = this.contextGraphSubscriptionPersistence.enqueue(contextGraphId, write);
+    const run = this.contextGraphSubscriptionPersistence.enqueue(contextGraphId, write).then(() => undefined);
     // Idle cleanup runs after the caller's own handlers and marks a failure as
     // handled for a caller that drops the promise, as the chain tail did.
     void run.catch(() => undefined).finally(() => {
@@ -8021,7 +8031,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     key: string,
     write: () => Promise<void>,
     options?: { strict?: boolean },
-  ): Promise<void> {
+  ): Promise<PersistWriteOutcome> {
     return this.contextGraphMembershipPersistence.enqueue(key, write, options);
   }
 
@@ -8462,92 +8472,23 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const membershipKey = `${contextGraphId}\0${membership.principalType}\0${normalizedPrincipalId}`;
     await this.enqueueContextGraphMembershipPersistWrite(membershipKey, () =>
       this.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {
-        let previousMembership: (ContextGraphMembershipRecord & {
-          firstSeenAt?: number;
-          updatedAt: number;
-        }) | null = null;
-        let previousMembershipKnown = membershipStore === undefined;
-        if (membershipStore?.loadAll) {
-          const rows = await membershipStore.loadAll();
-          previousMembershipKnown = true;
-          previousMembership = rows.find((row) =>
-            row.contextGraphId === contextGraphId
-            && row.principalType === membership.principalType
-            && this.normalizeMembershipPrincipal(row.principalType, row.principalId) === normalizedPrincipalId
-          ) ?? null;
-        }
-
-        let previousSubscription: ContextGraphSubscriptionRecord | null = null;
-        if (subscriptionStore) {
-          previousSubscription = subscriptionStore.load
-            ? await subscriptionStore.load(contextGraphId)
-            : (await subscriptionStore.loadAll()).find((row) => row.id === contextGraphId) ?? null;
-        }
-
-        const subscriptionRecord = projectContextGraphJoinSubscriptionRecord(contextGraphId, subscription);
-        let membershipAttempted = false;
-        let subscriptionAttempted = false;
-        try {
-          const expectedLiveSub = this.subscribedContextGraphs.get(contextGraphId);
-          const generation = this.contextGraphBindingState.capture(contextGraphId);
-          const hostedRecord = subscriptionStore
-            ? await readPreservedContextGraphCoreHosting(subscriptionStore, subscriptionRecord, previousSubscription)
-            : subscriptionRecord;
-          if (subscriptionStore && (this.subscribedContextGraphs.get(contextGraphId) !== expectedLiveSub
-            || !this.contextGraphBindingState.isGenerationCurrent(contextGraphId, generation))) {
-            throw asSyncFetchAbortError(new Error(`Context graph "${contextGraphId}" changed before join persistence`));
-          }
-          if (membershipStore) {
-            membershipAttempted = true;
-            await membershipStore.upsert({
-              ...membership,
-              principalId: normalizedPrincipalId,
-              updatedAt: Date.now(),
-            });
-          }
-          if (subscriptionStore) {
-            subscriptionAttempted = true;
-            await subscriptionStore.save(hostedRecord);
-          }
-        } catch (error) {
-          const rollbackFailures: unknown[] = [];
-          if (subscriptionAttempted && subscriptionStore) {
-            try {
-              await (previousSubscription
-                ? subscriptionStore.save(previousSubscription)
-                : subscriptionStore.delete(contextGraphId));
-            } catch (rollbackError) {
-              rollbackFailures.push(rollbackError);
-            }
-          }
-          if (membershipAttempted && membershipStore && previousMembershipKnown) {
-            try {
-              if (previousMembership) await membershipStore.upsert(previousMembership);
-              else {
-                await membershipStore.delete(
-                  contextGraphId,
-                  membership.principalType,
-                  normalizedPrincipalId,
-                );
+        await persistJoinApprovalTransaction({
+          membershipStore,
+          subscriptionStore,
+          membership: { ...membership, principalId: normalizedPrincipalId },
+          subscriptionRecord: projectContextGraphJoinSubscriptionRecord(contextGraphId, subscription),
+          normalizePrincipal: this.normalizeMembershipPrincipal.bind(this),
+          captureSubscriptionGuard: () => {
+            const expectedLiveSub = this.subscribedContextGraphs.get(contextGraphId);
+            const generation = this.contextGraphBindingState.capture(contextGraphId);
+            return () => {
+              if (this.subscribedContextGraphs.get(contextGraphId) !== expectedLiveSub
+                || !this.contextGraphBindingState.isGenerationCurrent(contextGraphId, generation)) {
+                throw asSyncFetchAbortError(new Error(`Context graph "${contextGraphId}" changed before join persistence`));
               }
-            } catch (rollbackError) {
-              rollbackFailures.push(rollbackError);
-            }
-          }
-          if (rollbackFailures.length > 0) {
-            const originalMessage = error instanceof Error ? error.message : String(error);
-            const rollbackMessage = rollbackFailures
-              .map((rollbackError) => rollbackError instanceof Error
-                ? rollbackError.message
-                : String(rollbackError))
-              .join('; ');
-            throw new AggregateError(
-              [error, ...rollbackFailures],
-              `${originalMessage}; join-approval rollback failed: ${rollbackMessage}`,
-            );
-          }
-          throw error;
-        }
+            };
+          },
+        });
       }),
       { strict: true },
     );
@@ -8595,7 +8536,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (options?.strict === true) return write.then(refreshAuthority);
     // Background callers stay log-and-continue; durability-sensitive callers
     // opt into the strict path above and receive the original rejection.
-    return write.then(() => {
+    return write.then((outcome) => {
+      // The replacing write owns reconciliation when this update is superseded.
+      if (outcome === 'superseded') return;
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(
         normalizedRecord.contextGraphId,
       );
@@ -8669,7 +8612,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     void this.enqueueContextGraphMembershipPersistWrite(
       key,
       () => store.delete(contextGraphId, principalType, normalizedPrincipalId),
-    ).then(() => {
+      { strict: false },
+    ).then((outcome) => {
+      if (outcome === 'superseded') return;
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(
         contextGraphId,
       );
@@ -9580,13 +9525,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   ): Promise<SwmReadAdmission> {
     try {
       opts.signal?.throwIfAborted();
-      const acceptedAuthority = this.resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId, opts);
+      const authority = this.resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId, opts);
       // Capture the wait before an await can accept a policy for this graph.
-      const authorityWait = acceptedAuthority === false && opts.onAuthorityWait !== undefined
-        ? rfc64SharedMemoryAuthorityWaitV1(this, contextGraphId) : undefined;
+      const authorityWait = opts.onAuthorityWait !== undefined
+        ? rfc64SharedMemoryAuthorityWaitV1(authority, this, contextGraphId) : undefined;
       return await resolveSharedMemoryAdmission({
         signal: opts.signal,
-        acceptedAuthority,
+        authority,
         legacyLane: async () => {
           const admission = await this.resolvePrivateRootSwmLegacyLaneV1(contextGraphId, opts);
           opts.signal?.throwIfAborted();

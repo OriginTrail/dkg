@@ -61,6 +61,27 @@ export function revokedAnswer() {
   return { kind: 'selected-shared-memory', shared, scopeComplete: false };
 }
 
+/**
+ * What the requester returns for a peer whose stream reset before it delivered
+ * its first page: a transport failure of a peer that never answered. On testnet
+ * a relay-only peer on an older build answered every round this way.
+ */
+export function resetBeforeFirstPageAnswer() {
+  const shared = { ...emptySharedMemorySyncResult(1), backoffWorthyFailures: 1 };
+  return { kind: 'selected-shared-memory', shared, scopeComplete: false };
+}
+
+/**
+ * What the requester returns for a peer whose stream reset after it delivered a
+ * page of metadata: a failed phase of a peer that answered.
+ */
+export function resetAfterFirstPageAnswer() {
+  const shared = emptySharedMemorySyncResult();
+  recordSharedMemoryPhaseFailure(shared, 'transport');
+  shared.backoffWorthyFailures = 1;
+  return { kind: 'selected-shared-memory', shared, scopeComplete: false };
+}
+
 /** A round of eight peers: five answered empty, three were revoked mid-sync. */
 export function lossyEmptyRound(): CatchupJobResult {
   return catchupReadinessResult({

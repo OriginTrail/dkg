@@ -18,9 +18,9 @@ describe('persisted format-3 upgrade', () => {
 
   // Deliberately independent of the current writer's version constant and serializer.
   // These are the previous daemon's RDF indexes and JSON payload, not a new enqueue.
-  async function persistPreviousJob(started?: boolean): Promise<void> {
+  async function persistPreviousJob(started?: boolean, format: unknown = 3): Promise<void> {
     const running = started !== undefined;
-    const job: PromoteJob = { jobId: 'previous-v3', formatVersion: 3, request,
+    const job: PromoteJob = { jobId: 'previous-v3', formatVersion: format as number, request,
       state: running ? 'running' : 'queued', enqueuedAt: 1, updatedAt: 2,
       attempt: { count: running ? 1 : 0, maxRetries: 5 },
       ...(running ? { lease: { workerId: 'old-daemon', acquiredAt: 2, expiresAt: 1_000,
@@ -41,6 +41,21 @@ describe('persisted format-3 upgrade', () => {
       [`${prefix}claimToken`, '"old-claim"']);
     await store.insert(values.map(([predicate, object]) => ({ subject: `${prefix}job:previous-v3`, predicate, object, graph })));
   }
+
+  it.each([3.5, '4', null, 5, -1, { version: 4 }])('does not claim an unknown or malformed format (%j)', async format => {
+    await persistPreviousJob(undefined, format);
+    const queue = reopen();
+    await expect(queue.claimNext('new-daemon')).resolves.toBeNull();
+    expect((await queue.getStatus('previous-v3'))?.state).toBe('queued');
+  });
+
+  it.each([3.5, '4', null, 5, -1, { version: 4 }])('does not automatically reclaim an unknown or malformed format (%j)', async format => {
+    await persistPreviousJob(false, format);
+    const queue = reopen();
+    expect(await queue.recoverOnStartup()).toMatchObject({ reclaimed: 0, abandoned: 1 });
+    expect((await queue.getStatus('previous-v3'))?.state).toBe('failed');
+    await expect(queue.claimNext('automatic')).resolves.toBeNull();
+  });
 
   it('claims an author-only v3 default storage lane without making it a wildcard', async () => {
     await persistPreviousJob();

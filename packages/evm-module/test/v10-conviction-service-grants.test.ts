@@ -3,9 +3,9 @@
 // ServiceSubscriptionsStorage registered in the Hub, on the real account stack.
 //
 // Groups:
-//   - opt-in: owner only, an account that 10.0.8 or 10.1.0 scheduled, an
-//     expired account, a wired treasury, a repeated switch, and an account a
-//     build older than 10.0.8 created;
+//   - opt-in: owner only, an account that 10.0.8 or 10.1.0 scheduled (which
+//     switches on, 1.3.0), an expired account, a wired treasury, a repeated
+//     switch, and an account a build older than 10.0.8 created;
 //   - grant: consent by sending or by signature (EOA and ERC-1271), the nonce,
 //     replay, the domain, every invalid term, a transferred NFT, high-s and
 //     compact signatures, and the separation from publishing agents;
@@ -91,14 +91,14 @@ describe('@integration Conviction Account service spending (ServiceSubscriptions
   // -------------------------------------------------------------------------
 
   describe('opt-in', () => {
-    it('an account that 10.0.8 or 10.1.0 scheduled reverts EmissionAlreadyScheduled; a use-time account switches on', async () => {
+    it('an account that 10.0.8 or 10.1.0 scheduled switches on as a use-time account does', async () => {
       const harness = await deployScheduleHarness(f.Hub);
       const scheduled = await h.createAccountFor();
       await harness.scheduleInFull(scheduled.accountId);
-      await expect(f.SS.connect(owner).setServiceSpending(scheduled.accountId, true))
-        .to.be.revertedWithCustomError(f.SS, 'EmissionAlreadyScheduled')
-        .withArgs(scheduled.accountId);
-      expect((await f.SSS.getServiceSpending(scheduled.accountId)).enabledAt).to.equal(0n);
+      const on = await f.SS.connect(owner).setServiceSpending(scheduled.accountId, true);
+      await expect(on).to.emit(f.SS, 'ServiceSpendingSet').withArgs(scheduled.accountId, true);
+      const spending = await f.SSS.getServiceSpending(scheduled.accountId);
+      expect([spending.enabledAt, spending.owner]).to.deep.equal([await blockTime((await on.wait())!), owner.address]);
 
       const { accountId } = await h.createAccountFor();
       expect((await f.PCS.getAccount(accountId)).lastSettledWindow).to.equal(0n);

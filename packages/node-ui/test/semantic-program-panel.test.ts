@@ -26,6 +26,13 @@ vi.mock('../src/ui/components/VerifiedIdentityBanner.js', () => ({
   VerifiedIdentityBanner: () => null,
 }));
 
+// The TypeScript Program editor has its own tests; here it only reports what it was opened with.
+vi.mock('../src/ui/components/Programs/ProgramEditor.js', () => ({
+  default: ({ existing, onExecution }: { existing: { programIri: string }; onExecution: (iri: string, layer: 'wm' | 'swm' | 'vm') => void }) =>
+    React.createElement('section', { 'data-testid': 'program-editor' }, existing.programIri,
+      React.createElement('button', { type: 'button', onClick: () => onExecution('urn:sr:execution:typescript', 'wm') }, 'Open execution')),
+}));
+
 import { KADetailView } from '../src/ui/views/project/components.js';
 import { ProjectProfileContext, type ProjectProfile } from '../src/ui/hooks/useProjectProfile.js';
 import { AgentsContext, type AgentsData } from '../src/ui/hooks/useAgents.js';
@@ -219,5 +226,44 @@ describe('DKG-native semantic Program panel', () => {
     );
     expect(onRefresh).toHaveBeenCalledOnce();
     expect(onNavigate).toHaveBeenCalledWith('urn:sr:program:my-copy', undefined, 'swm');
+  });
+
+  it('opens a TypeScript Program in its editor and follows an execution it opens', async () => {
+    const onNavigate = vi.fn();
+    const program: MemoryEntity = {
+      ...entity,
+      properties: new Map([['https://origintrail.io/semantic-runtime/v1#language', ['"typescript-v1"']]]),
+    };
+    await act(async () => {
+      root.render(React.createElement(ProjectProfileContext.Provider, { value: profile },
+        React.createElement(AgentsContext.Provider, { value: agents },
+          React.createElement(KADetailView, {
+            entity: program,
+            allEntities: new Map([[program.uri, program]]),
+            allTriples: [],
+            onNavigate,
+            onClose: vi.fn(),
+            contextGraphId: 'devnet-test',
+            onRefresh: vi.fn(),
+          }))));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(document.querySelector('[data-testid="semantic-program-panel"]')).toBeNull();
+    expect(document.querySelector('[data-testid="program-editor"]')).toBeNull();
+    const edit = [...document.querySelectorAll('button')].find((button) => button.textContent === 'Edit TypeScript Program');
+    expect(edit).toBeTruthy();
+    await act(async () => {
+      edit!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(document.querySelector('[data-testid="program-editor"]')?.textContent).toContain(program.uri);
+
+    const open = [...document.querySelectorAll('[data-testid="program-editor"] button')].find((button) => button.textContent === 'Open execution');
+    await act(async () => {
+      open!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onNavigate).toHaveBeenCalledWith('urn:sr:execution:typescript', undefined, 'wm');
+    expect(document.querySelector('[data-testid="program-editor"]')).toBeNull();
   });
 });
