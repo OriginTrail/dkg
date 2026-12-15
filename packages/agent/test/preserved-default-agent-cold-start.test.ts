@@ -680,14 +680,21 @@ describe('cold default-agent registration with an existing keystore', () => {
     const publishing = new Promise<void>(resolve => { entered = resolve; });
     vi.spyOn(agent, 'publishProfileAfterKeyChange').mockImplementationOnce(async () => {
       entered(); await held; return { published: true };
-    });
+    }).mockResolvedValueOnce({ published: true });
     const change = operation === 'rotate' ? agent.rotateWorkspaceEncryptionKey(record.agentAddress)
       : agent.revokeWorkspaceEncryptionKey(record.agentAddress, record.workspaceEncryptionKeys[0].encryptionKeyId);
     await publishing;
-    let registered = false;
-    const registration = agent.registerAgent('unrelated').then(() => { registered = true; });
-    try { await vi.waitFor(() => expect(registered).toBe(true)); }
-    finally { release(); await Promise.all([change, registration]); }
+    // The second operation must acquire the very same address lock before publication resumes.
+    let rotated: string | undefined;
+    const next = agent.rotateWorkspaceEncryptionKey(record.agentAddress).then(result => { rotated = result.newKeyId; });
+    try {
+      await vi.waitFor(() => expect(rotated).toBeTruthy(), { timeout: 2500 });
+      const entries = JSON.parse(await readFile(join(dir, 'agent-keystore.json'), 'utf8'));
+      expect(entries[record.agentAddress.toLowerCase()].workspaceEncryptionKeys.at(-1).encryptionKeyId).toBe(rotated);
+    } finally {
+      release();
+      await Promise.all([change, next]);
+    }
   });
 
   it.each(['immediate restart', 'retry then restart'] as const)(
