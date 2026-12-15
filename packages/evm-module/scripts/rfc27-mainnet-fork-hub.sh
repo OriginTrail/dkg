@@ -55,7 +55,8 @@ impersonate() {
 send_checked() { # label to data
   local label=$1 to=$2 data=$3 est limit receipt status used
   cast call "$to" --data "$data" --from "$FROM" -r "$R" >/dev/null || { echo "✗ $label: the simulation reverts" >&2; return 1; }
-  est=$(cast to-dec "$(cast rpc eth_estimateGas --raw "[{\"from\":\"$FROM\",\"to\":\"$to\",\"data\":\"$data\"}]" -r "$R" | tr -d '"')")
+  est=$(cast estimate "$to" "$data" --from "$FROM" -r "$R" 2>&1) || { echo "✗ $label: the gas estimate failed: $est" >&2; return 1; }
+  case "$est" in ''|*[!0-9]*) echo "✗ $label: the gas estimate answered '$est'" >&2; return 1 ;; esac
   if [ "$est" -ge "$GAS_CAP" ]; then echo "✗ $label: estimate $est is not under 2^24" >&2; return 1; fi
   limit=$(( est + est / 4 + 50000 ))
   receipt=$(cast send "$to" --data "$data" --from "$FROM" --unlocked --gas-limit "$limit" -r "$R" --json)
