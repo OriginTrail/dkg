@@ -30,7 +30,12 @@ import { SERVICE_SPENDING_MAINNETS, skipsServiceSpending } from '../../utils/con
  * refuses a run that would deploy another beside the one the Hub names or the
  * deployments file records, or redeploy the recorded one while it holds base
  * spends, and a run that would leave a `StakingV10` or a `StakingKPI` older
- * than 10.2.0 beside it, from its first registration on.
+ * than 10.2.0 beside it, from its first registration on. Where the Hub names
+ * the one a run redeploys, the run starts its state over: never on a mainnet
+ * network, and elsewhere only where `DKG_MARKETPLACE_STATE_RESET` names the
+ * network and its effective cap is 0, the write barrier that keeps any spend
+ * from being recorded in it before the Hub transaction. 998 checks the cap and
+ * the spends again right before that transaction.
  *
  * It is skipped where 052c is: on a mainnet network other than Base and Gnosis
  * (`skipsServiceSpending`), where no account pays for services.

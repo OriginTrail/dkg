@@ -2,6 +2,7 @@ import { Interface } from 'ethers';
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 import { DeployFunction } from 'hardhat-deploy/types';
 
+import { requireStateResetsBeforeHub } from '../../utils/conviction-service-deploy';
 import { deployerMayCallHub } from '../../utils/hub-owner';
 
 /** One forwarded call, decoded against its target's ABI when that is available. */
@@ -184,6 +185,11 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
     console.log(`Hub: ${hubAddress}`);
 
     const Hub = await hre.ethers.getContractAt('Hub', hubAddress);
+
+    // Right before the transaction is printed or sent: a marketplace storage the Hub names that it would register a
+    // new one in place of is started over only where that is allowed, behind the write barrier of a
+    // ServiceSpendingStorage, which step 000 checked first. A refusal prints and sends nothing.
+    await requireStateResetsBeforeHub(hre);
 
     // Send the Hub transaction only when the deployer may, printing it first.
     // Otherwise (a deployer that is neither the Hub owner nor an owner of a

@@ -40,7 +40,12 @@ import {
  * empty: node-epochs not yet claimed lose their share of the old pool, and
  * money not yet in a pool is stranded. So a redeploy of this storage
  * needs a migration, which no step here runs; the contract's NatSpec says
- * what one must do. Redeploy the settlement instead to change the logic.
+ * what one must do. Redeploy the settlement instead to change the logic. 000
+ * refuses a run that would register a new one in place of the one the Hub
+ * names on a mainnet network, and elsewhere unless
+ * `DKG_MARKETPLACE_STATE_RESET` names the network, which starts its state over
+ * (`requireServiceSpendingBuilds`); 998 checks that again before the Hub
+ * transaction.
  *
  * It is skipped where 052c is: on a mainnet network other than Base and Gnosis
  * (`skipsServiceSpending`).
