@@ -9,12 +9,12 @@ import { describe, expect, it } from 'vitest';
 import * as rpcUsage from '../src/rpc-usage.js';
 
 describe('the RPC-usage consumer vocabulary', () => {
-  it('is version 6, serialized byte for byte as it was released', () => {
-    expect(rpcUsage.RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION).toBe(6);
-    expect(rpcUsage.RPC_USAGE_SNAPSHOT_CONSUMERS).toHaveLength(227);
+  it('is version 7, serialized byte for byte as it was released', () => {
+    expect(rpcUsage.RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION).toBe(7);
+    expect(rpcUsage.RPC_USAGE_SNAPSHOT_CONSUMERS).toHaveLength(231);
     const serialized = JSON.stringify(rpcUsage.RPC_USAGE_SNAPSHOT_CONSUMERS);
     expect(createHash('sha256').update(serialized).digest('hex'))
-      .toBe('1b79c54c5d8e52bd688ad6bf8a55b396b013803884ac26653bb31dffcaaa9579');
+      .toBe('228cf13476875dbe9c8d0cc75e737a90e38f13a74824461ac3f1fc85bcd8f315');
   });
 
   it('is exported from rpc-usage.ts with the rest of its runtime surface', () => {

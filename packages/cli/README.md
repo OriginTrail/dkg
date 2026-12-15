@@ -338,6 +338,9 @@ modes auto-renewal can't recover from:
 | `dkg context-graph register <id>` | Register an existing CG on-chain (unlocks Verifiable Memory) |
 | `dkg context-graph list` | List subscribed context graphs |
 | `dkg context-graph add-agent <id> --agent <addr>` | Add an agent to a curated CG allowlist |
+| `dkg context-graph publishers <id>` | List who may author Knowledge Assets in a curated CG (ContextGraphs 10.1.0+) |
+| `dkg context-graph add-publisher <id> --publisher <addr>` | Add authors to a curated CG's publisher list (curator only) |
+| `dkg context-graph remove-publisher <id> --publisher <addr>` | Remove authors from a curated CG's publisher list (curator only) |
 | `dkg context-graph subscribe <id>` | Subscribe to a CG without creating it |
 | `dkg knowledge-asset ...` / `dkg ka ...` | First-class Knowledge Asset lifecycle namespace |
 | `dkg ka create <name> -c <cg> [--input-file <rdf>] [--share]` | Create a WM draft; optionally write/finalize/share in one call without VM publish |

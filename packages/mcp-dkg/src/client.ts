@@ -1,6 +1,7 @@
 import { normalizeProjectRows, type ProjectRow } from './project-row.js';
 export type { ProjectRow } from './project-row.js';
 import type { QueryArgs } from './query-args.js';
+import type { RegisterContextGraphArgs } from './context-graph-register-args.js';
 import type { KnowledgeAssetShareResult } from './knowledge-asset-share.js';
 /**
  * Thin HTTP client for the DKG daemon. Mirrors the shape of
@@ -1224,12 +1225,7 @@ export class DkgClient {
    * `createAssertion` / `createContextGraph` shape — same convention,
    * same idempotency contract.
    */
-  async registerContextGraph(args: {
-    id: string;
-    accessPolicy?: number;
-    publishPolicy?: number;
-    pcaAccountId?: string | bigint;
-  }): Promise<{
+  async registerContextGraph(args: RegisterContextGraphArgs): Promise<{
     registered: string;
     onChainId?: string;
     txHash?: string;
@@ -1249,6 +1245,7 @@ export class DkgClient {
         ...(args.pcaAccountId !== undefined
           ? { pcaAccountId: pcaAccountIdPayload(args.pcaAccountId) }
           : {}),
+        ...(args.publishers !== undefined ? { publishers: args.publishers } : {}),
       });
       return { ...response, alreadyRegistered: false };
     } catch (err) {

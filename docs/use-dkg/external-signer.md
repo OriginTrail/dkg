@@ -91,7 +91,7 @@ With `"nodeHeldAuthor": true` (and no `author` block) the signer only pays, and 
 
 - The node starts with no default agent. Register an agent with a name only, `POST /api/agent/register` with `{"name": "…"}` and the node token: the node generates and keeps its key (`mode: "custodial"`). The first such key becomes the node's default agent at once, is marked so across restarts, and the node republishes its profile with that agent's encryption keys. A later key leaves the default agent as it is; a name can be registered once.
 - Requests made with the node or admin token act as that agent and are authored by it, signed with its key on the node: the author attestation at finalize and every later update attestation, the RFC-64 inventory and catalog objects, the shared-memory envelopes, sender keys and sync requests. The signer is asked for payer transactions only.
-- That agent may curate a context graph backed by a Publishing Conviction Account, public or private: the first payer sends the registration and receives the Context Graph NFT, as for an agent registered by address above, and the agent is the graph's participant agent.
+- That agent may curate a context graph whose registration a Publishing Conviction Account sponsors, public or private: the first payer sends the registration and receives the Context Graph NFT, as for an agent registered by address above, and the agent is the graph's participant agent.
 - A VM publish into a curated graph sends its shared-memory sender keys as the author or default agent when it is on the graph's roster, else as another agent key of the node that is, as a share signs its gossip.
 - The keys live in the node's agent keystore: a knowledge asset can only ever be updated by its author, so keep the node's data directory safe.
 - Assets authored earlier by author keys of the signer can no longer be updated through the node once their author connection is gone.
@@ -113,9 +113,14 @@ The address must be an author account of the signer; payer accounts are refused.
 
 Payers need native gas. For the publish cost they need either TRAC or registration as an agent of a Publishing Conviction Account by its owner (for example `dkg pca register-agent <accountId> <address>` on the owning node). Wallet selection treats a payer covered by such an account as funded even when it holds no TRAC; the account then covers the publish (a publish lifetime equal to the account's lock duration). Author accounts need no funds.
 
-### Curated context graphs backed by a Publishing Conviction Account
+### Context graphs sponsored by a Publishing Conviction Account
 
-An agent registered by address can curate a context graph backed by a Publishing Conviction Account: with the agent's token, create the graph and register it with `publishPolicy: 0` and `pcaAccountId` (`POST /api/context-graph/register`). The author key signs no transactions, so the first payer account sends the registration. That payer must be the account's owner or a registered agent of that exact account and receives the Context Graph NFT; the agent stays the graph's curator on the node and is added as a participant agent. Every registered agent of the account is an authorized publisher of the graph, so register each payer that should publish to it. The registration deposit is waived while the account meets the waiver floor and has quota left (see [Publishing Conviction](publishing-conviction.md#use-pca-with-a-curated-context-graph)); otherwise it is pulled from that payer, which then needs TRAC.
+An agent registered by address can curate a context graph whose registration a Publishing Conviction Account sponsors: with the agent's token, create the graph and register it with `pcaAccountId` (`POST /api/context-graph/register`). The author key signs no transactions, so the first payer account sends the registration. That payer must be the account's owner or a registered agent of that exact account and receives the Context Graph NFT; the agent stays the graph's curator on the node and is added as a participant agent. The registration deposit is waived while the account meets the waiver floor and has quota left (see [Publishing Conviction](publishing-conviction.md#sponsor-a-context-graph-registration)); otherwise it is pulled from that payer, which then needs TRAC.
+
+Who may publish into a curated graph:
+
+- **ContextGraphs 10.1.0 or later:** the graph's [publisher list](../how-dkg-works/context-graphs.md#publisher-list), which names authors, not payers. By default it holds the registering agent, the default agent and the default author, so the node's own publishes go through from any funded payer. Add other authors with `dkg context-graph add-publisher`. List and roster changes are sent by the payer that owns the graph, so keep that account among the node's payers (`addresses`).
+- **Before 10.1.0:** every registered agent of the account is an authorized publisher of the graph, so register each payer that should publish to it.
 
 ## JSON-RPC methods
 

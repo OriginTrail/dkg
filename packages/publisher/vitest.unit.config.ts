@@ -3,6 +3,8 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     include: [
+      'test/author-publisher-preflight.unit.test.ts',
+      'test/author-publisher-publish-gate.unit.test.ts',
       'test/publish-confirmation-bound.test.ts',
       'test/publish-confirmation-reorg.test.ts',
       'test/pending-publish-expiry.test.ts',

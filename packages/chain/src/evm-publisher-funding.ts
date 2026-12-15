@@ -36,6 +36,23 @@ export type PublisherPcaPricingEvidence =
   | { kind: 'available' }
   | { kind: 'unavailable'; error: unknown };
 
+/**
+ * OT-RFC-76: from ContextGraphs 10.1.0 on, any wallet may send (and pay for) a
+ * publish, so every funded wallet in the pool is a candidate for every graph.
+ * Put the wallets whose PCA covers the publish first, so a node does not pay
+ * the full price from a wallet's own TRAC while one of its PCAs could pay.
+ * Stable: the rotation order is kept within each group, and a pool with no
+ * PCA-covered wallet (or only PCA-covered ones) keeps its order unchanged.
+ */
+export function pcaCoveredCandidatesFirst<T extends { pricingSource?: 'pca' | 'direct' }>(
+  candidates: readonly T[],
+): T[] {
+  return [
+    ...candidates.filter((candidate) => candidate.pricingSource === 'pca'),
+    ...candidates.filter((candidate) => candidate.pricingSource !== 'pca'),
+  ];
+}
+
 /** Candidate ownership is retained across pricing, funding and fresh reconciliation. */
 export async function reconcilePublisherCandidateFunding<T extends {
   address: string;

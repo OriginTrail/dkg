@@ -35,6 +35,9 @@ dkg context-graph add-agent <id> --agent <addr>   # add an agent to a curated CG
 dkg context-graph list                   # list known context graphs and subscription state
 dkg context-graph info <id>              # show context-graph details
 dkg context-graph agents <id>            # list agents in the CG allowlist
+dkg context-graph publishers <id>        # list who may author KAs in a curated CG (ContextGraphs 10.1.0+)
+dkg context-graph add-publisher <id> --publisher <addr>      # curator only; the node wallet that owns the CG sends it
+dkg context-graph remove-publisher <id> --publisher <addr>   # curator only; removing every key stops all publishing
 dkg context-graph request-join <id> <curatorPeerId>   # request to join a curated CG (peer id from V10 invite)
 dkg context-graph sign-join <id>         # sign a join-request delegation locally without forwarding
 dkg context-graph approve-join <id>      # approve a pending join request

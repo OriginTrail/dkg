@@ -137,11 +137,15 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'identityStorage.getIdentityId',
   'identityStorage.keyHasPurpose',
   'contextGraphs.isAuthorizedPublisher',
+  'contextGraphs.isAuthorizedAuthor',
+  'contextGraphs.getPublishers',
+  'contextGraphs.getCode',
   'token.allowance',
   'token.balanceOf',
   'IERC1271.isValidSignature',
   'chronos.getCurrentEpoch',
   'cgStorage.isContextGraphActive',
+  'cgStorage.getContextGraphOwner',
   'cgStorage.kaToContextGraph',
   'cgStorage.getContextGraphKaCount',
   'cgStorage.getContextGraphKaAt',
@@ -261,8 +265,15 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  *
  * v6 adds `serviceSubscriptions.version` and `publishingConviction.version`,
  * which the marketplace reads for an account scheduled in full.
+ *
+ * v7 adds the OT-RFC-76 reads: `contextGraphs.isAuthorizedAuthor`, the author
+ * gate the publisher asks before it collects ACKs, and
+ * `contextGraphs.getPublishers` and `cgStorage.getContextGraphOwner`, which
+ * read a graph's publisher list and the wallet that may change it, and
+ * `contextGraphs.getCode`, which checks whether a ContextGraphs facade has a
+ * method when a call to it failed without revert data or returned no data.
  */
-export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 6 as const;
+export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 7 as const;
 
 /** Complete closed vocabulary that the cumulative diagnostic may serialize. */
 export const RPC_USAGE_SNAPSHOT_CONSUMERS: readonly string[] = Object.freeze(

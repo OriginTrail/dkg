@@ -1,6 +1,7 @@
 import { handlePublicSnapshotJob } from './public-snapshot-job.js';
 import { handlePublicCheckpointJob } from './public-checkpoint-job.js';
 import { requireContextGraphReadAuthority } from './context-graph-read-authority.js';
+import { handleContextGraphPublishers } from './context-graph-publishers.js';
 import { parseContextGraphListQuery } from './context-graph-list-query.js';
 // daemon/routes/context-graph.ts
 //
@@ -66,7 +67,7 @@ const execFileAsync = promisify(execFile);
  * Resolution continues in the background after this.
  */
 const SUBSCRIBE_NAME_RESOLUTION_TIMEOUT_MS = 5_000;
-import { enrichEvmError, isPcaUnavailableError, MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { enrichEvmError, isPcaUnavailableError, MockChainAdapter, normalizeContextGraphPublishers } from '@origintrail-official/dkg-chain';
 import {
   ContextGraphAssetFetchConflictError,
   ContextGraphAssetFetchValidationError,
@@ -398,6 +399,10 @@ function classifyRegisterContextGraphError(err: unknown): { status: number; body
   if (isPcaUnavailableError(err) || /DKGPublishingConvictionNFT (?:is )?not deployed on this Hub/i.test(msg)) {
     return { status: 503, body: { error: msg || 'PCA support is unavailable on this network.' } };
   }
+  // OT-RFC-76: a publisher list the chain would refuse, or that this network cannot store.
+  if ((err as { code?: unknown } | null)?.code === INVALID_PUBLISHERS) {
+    return { status: 400, body: { error: msg, code: INVALID_PUBLISHERS } };
+  }
   if (msg.includes('already registered')) return { status: 409, body: { error: msg } };
   if (msg.includes('does not exist')) return { status: 404, body: { error: msg } };
   if (msg.includes('no known creator')) return { status: 503, body: { error: msg, hint: 'Creator not yet synced. Retry after sync completes.' } };
@@ -415,6 +420,8 @@ function classifyRegisterContextGraphError(err: unknown): { status: number; body
   if (/PCA account \d+ is owned by/.test(msg)) return { status: 403, body: { error: msg } };
   // PCA signer authorization and local/on-chain ownership alignment.
   if (msg.includes('is not a registered agent of PCA account')) return { status: 403, body: { error: msg } };
+  // OT-RFC-76: a PCA sponsors only a registration its owner or one of its agents sends.
+  if (msg.includes('neither owns it nor is registered to it')) return { status: 403, body: { error: msg } };
   if (msg.includes('local curator') && msg.includes('differs from registration chain signer')) {
     return { status: 403, body: { error: msg } };
   }
@@ -426,6 +433,18 @@ function classifyRegisterContextGraphError(err: unknown): { status: number; body
     return { status: 501, body: { error: msg } };
   }
   return undefined;
+}
+
+const INVALID_PUBLISHERS = 'INVALID_CONTEXT_GRAPH_PUBLISHERS';
+
+/** OT-RFC-76: an optional `publishers` list for registration, checked as the chain would check it. */
+function parseOptionalPublishers(body: Record<string, unknown>): { value?: string[]; error?: string } {
+  if (body.publishers === undefined || body.publishers === null) return {};
+  try {
+    return { value: normalizeContextGraphPublishers(body.publishers) };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 function parseOptionalPcaAccountId(body: Record<string, unknown>): { value?: bigint; error?: string } {
@@ -733,19 +752,16 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     if (publishPolicy !== undefined && publishPolicy !== 0 && publishPolicy !== 1) {
       return jsonResponse(res, 400, { error: '"publishPolicy" must be 0 (curated) or 1 (open)' });
     }
-    // pcaAccountId is a curated-publish signal: reject ONLY the
-    // explicit `publishPolicy: 1 (open)` combo at the API boundary
-    // instead of letting it surface as a 500 from the agent.
-    //
-    // Note: we deliberately do NOT reject `accessPolicy: 0 (public)`
-    // alongside pcaAccountId — the on-chain
-    // `ContextGraphs.createContextGraph` contract supports
-    // `{ accessPolicy: 0, publishPolicy: 0, pcaAccountId: !=0 }`
-    // (publicly-discoverable CG where only PCA-authorized publishers
-    // can write). Rejecting it here would block a valid registration
-    // mode (Codex PR #502 round-7).
-    if (parsedPcaAccountId.value !== undefined && publishPolicy === 1) {
-      return jsonResponse(res, 400, { error: 'pcaAccountId is only valid with curated publish policy (publishPolicy=0)' });
+    // OT-RFC-76: from ContextGraphs 10.1.0 on a PCA only sponsors, so it may
+    // sponsor an open graph too; the agent refuses that combo only on older
+    // networks (mapped to 400 below). The publisher list is not stored for a
+    // later registration, so it needs the combined flow.
+    const parsedPublishers = parseOptionalPublishers(parsed);
+    if (parsedPublishers.error || (parsedPublishers.value && register !== true)) {
+      return jsonResponse(res, 400, {
+        error: parsedPublishers.error ?? '"publishers" needs "register": true; to register later, pass it to POST /api/context-graph/register.',
+        code: INVALID_PUBLISHERS,
+      });
     }
     // OT-RFC-38 / LU-6 Phase B (Codex PR #610 fd5b31f1 fix):
     // pcaAccountId on a create-only request used to be a silent foot-
@@ -821,6 +837,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       ) {
         return jsonResponse(res, 409, { error: msg });
       }
+      if (msg.includes('is only valid with curated publishPolicy')) return jsonResponse(res, 400, { error: msg });
       throw err;
     }
     // Registration is opt-in: callers that want on-chain registration
@@ -833,6 +850,7 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           accessPolicy: inferredAccessPolicy,
           publishPolicy: typeof publishPolicy === 'number' ? publishPolicy : undefined,
           publishAuthorityAccountId: parsedPcaAccountId.value,
+          ...(parsedPublishers.value ? { publishers: parsedPublishers.value } : {}),
         });
         return jsonResponse(res, 200, {
           created: id,
@@ -906,6 +924,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     if (parsedPcaAccountId.error) {
       return jsonResponse(res, 400, { error: parsedPcaAccountId.error });
     }
+    const parsedPublishers = parseOptionalPublishers(parsed);
+    if (parsedPublishers.error) {
+      return jsonResponse(res, 400, { error: parsedPublishers.error, code: INVALID_PUBLISHERS });
+    }
     try {
       // OT-RFC-38 / LU-6 Phase B (Codex PR #610 fd5b31f1 round-2):
       // expose `strictEoaCuratorMatch` opt-in on the public registration
@@ -922,8 +944,9 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       // policy. (The publish auto-register path reads the same store reader
       // directly and stays FAIL-LOUD: it must never register under the wrong
       // on-chain policy.) The stored PCA id is not consulted here — pcaAccountId
-      // is explicit-only for /register (validated just below against the
-      // EFFECTIVE policy, which governs on-chain publish authority).
+      // is explicit-only for /register. The agent checks it against the
+      // EFFECTIVE policy: before ContextGraphs 10.1.0 only a curated graph may
+      // name one; from 10.1.0 on it only sponsors, any graph (OT-RFC-76).
       let effectivePublishPolicy = publishPolicy;
       if (publishPolicy === undefined) {
         try {
@@ -937,17 +960,12 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           effectivePublishPolicy = publishPolicy;
         }
       }
-      // The pcaAccountId request-validation stays at the route boundary:
-      // pcaAccountId is curated-only, so reject it against the EFFECTIVE
-      // (post-rehydration) policy.
-      if (parsedPcaAccountId.value !== undefined && effectivePublishPolicy === 1) {
-        return jsonResponse(res, 400, { error: 'pcaAccountId is only valid for curated context graphs (publishPolicy=0)' });
-      }
       const result = await agent.registerContextGraph(resolvedContextGraphId, {
         accessPolicy,
         publishPolicy: effectivePublishPolicy,
         callerAgentAddress: requestAgentAddress,
         publishAuthorityAccountId: parsedPcaAccountId.value,
+        ...(parsedPublishers.value ? { publishers: parsedPublishers.value } : {}),
         ...(strictEoaCuratorMatch === true ? { strictEoaCuratorMatch: true } : {}),
       });
       return jsonResponse(res, 200, {
@@ -1108,6 +1126,9 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       throw err;
     } finally { lifecycle.dispose(); }
   }
+
+  // OT-RFC-76: GET /publishers, POST /add-publishers and /remove-publishers (context-graph-publishers.ts).
+  if (await handleContextGraphPublishers(ctx)) return;
 
   // POST /api/context-graph/{id}/add-participant
   const addParticipantMatch = path.match(/^\/api\/context-graph\/([^/]+)\/add-participant$/);

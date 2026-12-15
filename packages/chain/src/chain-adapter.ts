@@ -869,8 +869,11 @@ export interface CreateOnChainContextGraphParams {
   /** 0 = curated publishing, 1 = open publishing. */
   publishPolicy: number;
   participantAgents?: string[];
+  /** OT-RFC-76: the graph's publisher list. Set, it creates through `createContextGraphWithPublishers` (ContextGraphs >= 10.1.0). */
+  publishers?: string[];
   metadataBatchId?: bigint;
   publishAuthority?: string;
+  /** PCA id: the graph's publish authority before ContextGraphs 10.1.0; from 10.1.0 on only its sponsor (deposit waiver). */
   publishAuthorityAccountId?: bigint;
   /**
    * OT-RFC-38 / LU-6 Phase B — opt-in stable wire identifier the
@@ -879,15 +882,11 @@ export interface CreateOnChainContextGraphParams {
    * `contextGraphId`, signing payload, and host-mode store key are all
    * chain-derivable AND privacy-preserving (cleartext never leaves
    * the curator's local node). Hosting cores in the sharding table
-   * use this to auto-subscribe to the SWM topic on receipt of the
-   * `ContextGraphCreated` event — no off-chain discovery channel is
-   * required for registered CGs.
-   *
-   * Omit (or pass `'0x' + '0'.repeat(64)`) to opt out — host-mode
-   * discovery for that CG then relies on the gossip-beacon path
-   * (Option β) exclusively. We recommend always passing a non-zero
-   * hash; the opt-out branch exists only to keep the contract
-   * surface forward-compatible.
+   * auto-subscribe to the SWM topic on the `ContextGraphCreated` event,
+   * with no off-chain discovery channel. Omit (or pass `'0x' + '0'.repeat(64)`)
+   * to opt out: host-mode discovery then relies on the gossip-beacon path
+   * (Option β) alone. Always pass a non-zero hash; the opt-out only keeps the
+   * contract surface forward-compatible.
    */
   nameHash?: string;
 }

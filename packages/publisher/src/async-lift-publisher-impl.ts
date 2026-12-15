@@ -3066,6 +3066,7 @@ export class TripleStoreAsyncLiftPublisher
       error,
       evidence,
       now: () => this.now(),
+      retries: current.retries,
     });
     // #3591 — the wallet that was refused leaves the claim rotation before the commit releases it.
     if (failure.metadata.code === 'insufficient_funds' && current.claim) this.walletFunding.recordRefusal(current.claim.walletId, error);

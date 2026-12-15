@@ -25,6 +25,7 @@ import {
   type TripleStoreAsyncLiftPublisher,
 } from '../src/index.js';
 import { isKnowledgeAssetPublishPreconditionFailure, mapExecutionFailure } from '../src/async-lift-execution-failure.js';
+import { AuthorNotContextGraphPublisherError } from '../src/author-publisher-preflight.js';
 import { CONTROL_STATUS } from '../src/async-lift-control-plane.js';
 import { isHeldForChainProof } from '../src/async-lift-retry-disposition.js';
 import {
@@ -90,6 +91,8 @@ const withCode = (message: string, fields: Record<string, unknown>) => Object.as
 const authorityUnavailable = (reason?: string) => withCode('registered-CG authority gate refused', {
   code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', ...(reason === undefined ? {} : { reason }),
 });
+// OT-RFC-76: the publisher's own refusal of an author missing from the graph's publisher list.
+const unlistedAuthor = () => new AuthorNotContextGraphPublisherError(42n, '0x1111111111111111111111111111111111111111');
 // Proposed publisher-local contract; no production export is needed to author the regression.
 const catalogProofUnavailable = (site = 'finalized-proof', cause: unknown = exhaustedWithoutKeywords()) =>
   withCode('Catalog floor verification could not complete', {
@@ -171,6 +174,9 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     () => withCode('is not registered on-chain', { code: 'CG_NOT_REGISTERED' }), to('validated', 'canonicalization_failed')),
   row('structured: author is not custodial', 'validated', 'validated',
     () => withCode('no custodial key', { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE }), to('validated', 'authority_forbidden')),
+  // A job's first refusal: an endpoint behind the chain refuses an author it has not seen listed yet.
+  row('structured: author is not on the graph publisher list (OT-RFC-76), first refusal on the job', 'validated', 'validated',
+    unlistedAuthor, to('validated', 'authority_unavailable')),
   row('structured: authority gate, transient reason', 'validated', 'validated',
     () => authorityUnavailable('authority-circuit-open'), to('validated', 'authority_unavailable')),
   row('structured: authority gate, terminal reason', 'validated', 'validated',
@@ -239,6 +245,8 @@ const MAPPING_ROWS: readonly MappingRow[] = [
   row('revert', 'broadcast', 'broadcast', () => new Error('execution reverted'), to('broadcast', 'tx_reverted')),
   row('a permanent author refusal beats the timeout wording, and its metadata is dropped', 'broadcast', 'broadcast',
     () => withCode('timeout while selecting the author', { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE }), to('broadcast', 'authority_forbidden')),
+  row('an author missing from the graph publisher list is refused for good at broadcast too, not an RPC failure', 'broadcast', 'broadcast',
+    unlistedAuthor, to('broadcast', 'authority_forbidden')),
   row('a legacy typed store rejection is not special at broadcast', 'broadcast', 'broadcast',
     () => schedulerBusy(), to('broadcast', 'tx_submit_timeout', { timeout: true })),
 
@@ -524,6 +532,7 @@ describe('GH#2945 isKnowledgeAssetPublishPreconditionFailure: the pre-send routi
     expect(isKnowledgeAssetPublishPreconditionFailure(
       withCode('x', { code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS' }),
     )).toBe(true);
+    expect(isKnowledgeAssetPublishPreconditionFailure(unlistedAuthor())).toBe(true);
   });
 
   it('does not route a similar-looking code or the same words without the code', () => {
@@ -665,5 +674,89 @@ describe('GH#2945 mapExecutionFailure: the same decision as a pure function', ()
 
       expect(failure).toMatchObject({ failedFromState: 'broadcast', code: 'rpc_unavailable' });
     });
+  });
+});
+
+describe('OT-RFC-76: an author missing from the graph publisher list, at the real queued execution boundary', () => {
+  const h = createAsyncLift2270Harness();
+  const { stage } = createStoreRejectionFixtures(h);
+
+  beforeEach(() => h.reset());
+
+  it('retries the job once, from validated, and then fails it for good, with no transaction evidence', async () => {
+    const attempts = { n: 0 };
+    const publisher = h.createPublisher({
+      ...RETRY_LANE,
+      knowledgeAssetVmPublishHandler: {
+        execute: async () => {
+          attempts.n += 1;
+          throw unlistedAuthor();
+        },
+      },
+    });
+    await stage();
+    const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+
+    // Before OT-RFC-76 registered the code, this was recorded from broadcast as a retryable
+    // `rpc_unavailable`, a transport diagnosis for a job that no retry can publish.
+    const first = expectFailed(await publisher.processNext('wallet-1'));
+    expect(first.failure).toMatchObject({
+      failedFromState: 'validated',
+      code: 'authority_unavailable',
+      retryable: true,
+      resolution: 'reset_to_accepted',
+    });
+    expect(first.failure.message).toBe(unlistedAuthor().message);
+    expect(first.timestamps.nextRetryAt).toEqual(expect.any(Number));
+
+    h.advance(10_000);
+    const second = expectFailed(await publisher.processNext('wallet-1'));
+    expect(second.jobId).toBe(jobId);
+    expect(second.retries).toMatchObject({ retryCount: 1, lastRetryReason: 'authority_unavailable' });
+    expect(second.failure).toMatchObject({
+      failedFromState: 'validated',
+      code: 'authority_forbidden',
+      retryable: false,
+      resolution: 'fail_job',
+    });
+    expect(attempts.n).toBe(2);
+    expect((await publisher.getStatus(jobId))?.broadcast).toBeUndefined();
+  });
+
+  it('publishes on the retry once the author is listed where the gate is read', async () => {
+    const attempts = { n: 0 };
+    const publisher = h.createPublisher({
+      ...RETRY_LANE,
+      knowledgeAssetVmPublishHandler: {
+        execute: async (input) => {
+          attempts.n += 1;
+          if (attempts.n === 1) throw unlistedAuthor();
+          await input.publishOptions.onBeforeBroadcast?.({ txHash: TX_HASH, nonce: 7, operationKind: 'create' });
+          const confirmed = confirmedPublishResult();
+          return { ...confirmed, onChainResult: { ...confirmed.onChainResult, txHash: TX_HASH } };
+        },
+      },
+    });
+    await stage();
+    const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+
+    expect(expectFailed(await publisher.processNext('wallet-1')).failure.code).toBe('authority_unavailable');
+    h.advance(10_000);
+    expect(await publisher.processNext('wallet-1')).toMatchObject({ jobId, status: 'finalized' });
+    expect(attempts.n).toBe(2);
+  });
+
+  it('fails a refusal for good when the job has no retry left, or was just retried after one', () => {
+    const input = { jobId: 'job-9', currentStatus: 'validated', requestedOrigin: 'validated', error: unlistedAuthor(), now: () => 5_000 } as const;
+    expect(mapExecutionFailure({ ...input, retries: { retryCount: 0, maxRetries: 10 } }).code).toBe('authority_unavailable');
+    expect(mapExecutionFailure({ ...input, retries: { retryCount: 3, maxRetries: 10, lastRetryReason: 'rpc_unavailable' } }).code)
+      .toBe('authority_unavailable');
+    expect(mapExecutionFailure({ ...input, retries: { retryCount: 1, maxRetries: 10, lastRetryReason: 'authority_unavailable' } }).code)
+      .toBe('authority_forbidden');
+    expect(mapExecutionFailure({ ...input, retries: { retryCount: 0, maxRetries: 0 } }).code).toBe('authority_forbidden');
+    // The node's own refusal of a non-custodial author stays terminal at once.
+    const notCustodial = withCode('no custodial key', { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE });
+    expect(mapExecutionFailure({ ...input, error: notCustodial, retries: { retryCount: 0, maxRetries: 10 } }).code)
+      .toBe('authority_forbidden');
   });
 });

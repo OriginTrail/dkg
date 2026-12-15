@@ -221,6 +221,12 @@ export {
   type UnwrapRpcOptions,
 } from './ack-errors.js';
 export {
+  AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER_CODE,
+  AuthorNotContextGraphPublisherError,
+  assertAuthorIsContextGraphPublisher,
+  type AuthorGateRecheckOptions,
+} from './author-publisher-preflight.js';
+export {
   StorageACKHandler,
   ACK_HANDLER_DEADLINE_SAFETY_MARGIN_MS,
   DEFAULT_ACK_HANDLER_DEADLINE_MS,
