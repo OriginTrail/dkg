@@ -273,6 +273,15 @@ function optionalContextGraphId(value: string | undefined): string | undefined {
   return normalizeContextGraphId(value) || undefined;
 }
 
+/**
+ * The one context graph a value names, normalized; '' when the daemon would read
+ * every graph instead (an empty id, or its unscoped 'all' sentinel).
+ */
+export function concreteContextGraphId(value: unknown): string {
+  const id = typeof value === 'string' ? normalizeContextGraphId(value) : '';
+  return id === 'all' ? '' : id;
+}
+
 function normalizeContextGraphRequest<T extends { contextGraphId: string }>(request: T): T {
   return {
     ...request,
