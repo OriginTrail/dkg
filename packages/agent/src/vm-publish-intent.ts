@@ -1,3 +1,4 @@
+import { PUBLISH_NOT_FULL_SHARE_CODE, PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE } from '@origintrail-official/dkg-core';
 import type { FinalizedAssertionVmPublishIntentOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
@@ -9,7 +10,7 @@ import { DKGPublisher, resolveKnowledgeAssetWorkspaceHead, workspaceHeadIncludes
 import { ethers } from 'ethers';
 import { resolveDurableGraphScopedAuthorSealCandidateV1 } from './durable-author-seal-resolver-v1.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
-import { updateAttestationNotCustodialError, versionGapError, latestShareOperationId } from './vm-publish-workflow-helpers.js';
+import { versionGapError, latestShareOperationId } from './vm-publish-workflow-helpers.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 
 export class VmPublishIntentMethods extends DKGAgentBase {
@@ -77,18 +78,12 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       vmCurrentAssertion: history.vmCurrentAssertion,
       pricingPolicy: opts?.pricingPolicy,
     });
-    if (operationPlan.kind === 'update' && !this.getCustodialAgentPrivateKey(agentAddress)) {
-      let refuse = false;
-      if (opts?.publisherOverride) {
-        try {
-          refuse = !(await this._canReSignUpdateAttestationForAuthor(
-            agentAddress, opts.publisherOverride,
-          ));
-        } catch {
-          refuse = false; // undeterminable — do not block the enqueue
-        }
+    if (operationPlan.kind === 'update' && opts?.publisherOverride) {
+      try { await this._resolveUpdateAttestationSigner(agentAddress, opts.publisherOverride); }
+      catch (error) {
+        // Unknown signer capability still admits the job; only a proved refusal blocks it.
+        if ((error as { code?: unknown } | null)?.code === PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE) throw error;
       }
-      if (refuse) throw updateAttestationNotCustodialError(agentAddress);
     }
     if (!(await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName))) {
       throw Object.assign(
@@ -96,7 +91,7 @@ export class VmPublishIntentMethods extends DKGAgentBase {
           `Cannot publish "${name}" in context graph "${contextGraphId}": it is not a complete full share ` +
             `resident in Shared Memory. Seal and share the full asset before publishing.`,
         ),
-        { code: 'PUBLISH_NOT_FULL_SHARE' },
+        { code: PUBLISH_NOT_FULL_SHARE_CODE },
       );
     }
 

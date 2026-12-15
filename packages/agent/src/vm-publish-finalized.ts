@@ -1,3 +1,4 @@
+import { PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
 import type { DKGAgent } from './dkg-agent.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
@@ -82,7 +83,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
             `resident in Shared Memory (a subset/partial share, an explicitly-unsealed share, or an ` +
             `already-consumed/published share). Seal and share the full asset (entities:"all") before publishing.`,
         ),
-        { code: 'PUBLISH_NOT_FULL_SHARE' },
+        { code: PUBLISH_NOT_FULL_SHARE_CODE },
       );
     }
     // Current graph-scoped shares retain the operation identity needed to

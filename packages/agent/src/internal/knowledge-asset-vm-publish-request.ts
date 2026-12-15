@@ -6,17 +6,13 @@ import { type AssertionSeal, type OperationContext, GRAPH_KA_CONTENT_SCOPE_VERSI
 import { type PublishOptions, type DKGPublisher, type PhaseCallback, type KnowledgeAssetVmPublishRequest, assertPublicationPricingPolicyApplicable } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 
-/** The finalized synchronous VM publication boundary retains its historical options. */
-export interface FinalizedAssertionVmPublishOptions {
+/** Author overrides exclude resolution hints; a caller hint and resident selection may coexist. */
+export type PublishAuthorSelection =
+  | { agentAddress: string; callerAgentAddress?: never; selectedAuthorAgentAddress?: never }
+  | { agentAddress?: never; callerAgentAddress?: string; selectedAuthorAgentAddress?: string };
+
+export type FinalizedAssertionVmPublishOptions = PublishAuthorSelection & {
   subGraphName?: string;
-  agentAddress?: string;
-  /** GH#1778 — token/caller identity hint (routes); NOT an author selector. */
-  callerAgentAddress?: string;
-  /**
-   * GH#1786 — selects among the authors already resident at this coordinate.
-   * Coexists with `callerAgentAddress`; never changes the caller identity.
-   */
-  selectedAuthorAgentAddress?: string;
   operationCtx?: OperationContext;
   onPhase?: PhaseCallback;
   publisherNodeIdentityIdOverride?: bigint;
@@ -24,7 +20,7 @@ export interface FinalizedAssertionVmPublishOptions {
   pricingPolicy?: PublishOptions['pricingPolicy'];
   clearSharedMemoryAfter?: boolean;
   publisherOverride?: DKGPublisher;
-}
+};
 
 type KnowledgeAssetVmPublicationOperationPlan =
   | {
@@ -152,25 +148,17 @@ export function createKnowledgeAssetVmPublishIntentKey(
   return `sha256:${createHash('sha256').update(JSON.stringify(canonicalIntent)).digest('hex')}`;
 }
 
-export interface FinalizedAssertionVmPublishIntentOptions {
-      subGraphName?: string;
-      agentAddress?: string;
-      /** GH#1778 — token/caller identity hint (routes); NOT an author selector. */
-      callerAgentAddress?: string;
-      /**
-       * GH#1786 — selects among the authors already resident at this coordinate.
-       * Coexists with `callerAgentAddress`; never becomes the persisted caller.
-       */
-      selectedAuthorAgentAddress?: string;
-      publishEpochs?: number;
-      pricingPolicy?: PublishOptions['pricingPolicy'];
-      clearSharedMemoryAfter?: boolean;
-      accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
-      allowedPeers?: readonly string[];
-      entityProofs?: boolean;
-      publisherNodeIdentityIdOverride?: bigint | `${bigint}`;
-      publisherOverride?: DKGPublisher;
-    }
+export type FinalizedAssertionVmPublishIntentOptions = PublishAuthorSelection & {
+  subGraphName?: string;
+  publishEpochs?: number;
+  pricingPolicy?: PublishOptions['pricingPolicy'];
+  clearSharedMemoryAfter?: boolean;
+  accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
+  allowedPeers?: readonly string[];
+  entityProofs?: boolean;
+  publisherNodeIdentityIdOverride?: bigint | `${bigint}`;
+  publisherOverride?: DKGPublisher;
+};
 
 export interface QueuedKnowledgeAssetVmPublishExecutionOptions {
       operationCtx?: OperationContext;

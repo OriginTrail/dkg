@@ -1,3 +1,4 @@
+import { CG_NOT_REGISTERED_CODE } from '@origintrail-official/dkg-core';
 import type { QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
@@ -212,7 +213,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
       if (onChainCapable && !queuedOnChainContextGraphId) {
         throw Object.assign(
           new Error(`Context graph "${request.contextGraphId}" is not registered on-chain.`),
-          { code: 'CG_NOT_REGISTERED' },
+          { code: CG_NOT_REGISTERED_CODE },
         );
       }
       const publisherPublishOptions = { ...publishOptions };
