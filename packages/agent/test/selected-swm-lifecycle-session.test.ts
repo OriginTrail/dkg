@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
+import { contextGraphWorkspaceMetaGraphUri } from '@origintrail-official/dkg-core';
 import type { SharedMemorySyncResult } from '../src/dkg-agent-types.js';
 import { classifySharedMemoryFreshness } from '../src/sync/shared-memory-freshness.js';
+import { SELECTED_SWM_COVERED_RETRY_BUDGET_MS } from '../src/sync/selected-swm-continuation.js';
 import {
+  DKG,
   PEER,
   callSelectedSharedMemoryFromPeerDetailed,
   callSelectedSharedMemorySummary,
@@ -613,5 +616,141 @@ describe('selected RFC-64 SWM lifecycle retained sessions', () => {
       releaseFirst();
       await harness.close();
     }
+  });
+
+  describe('when the caller already holds the graph from another peer', () => {
+    const selectedPublic = (contextGraphId: string) => ({
+      selectedSwmPriority: true as const,
+      priority: 2_000,
+      recoveryTargets: [{ contextGraphId, lane: 'selected-public' as const }],
+    });
+
+    it.each([
+      // Covered and interrupted: the retry runs within the short limit.
+      { covered: true, interrupted: true, retryDeadline: 1_000 + SELECTED_SWM_COVERED_RETRY_BUDGET_MS },
+      { covered: false, interrupted: true, retryDeadline: 61_000 },
+      // A manifest that only ran out of round time gets a full round whatever other peers gave.
+      { covered: true, interrupted: false, retryDeadline: 61_000 },
+    ])(
+      'resumes an unfinished manifest, within a short limit when the transport interrupted it and the graph is covered '
+      + '(covered: $covered, interrupted: $interrupted)',
+      async ({ covered, interrupted, retryDeadline }) => {
+        const publicCg = `selected-unfinished-manifest-covered-${covered}-interrupted-${interrupted}`;
+        const manifest = snapshotManifest(publicCg, 2);
+        const prefix = manifest.meta.slice(0, 2);
+        const coveredElsewhere = vi.fn(() => covered);
+        const harness = createSelectedSwmLifecycleHarness({
+          contextGraphs: { public: publicCg },
+          manifest,
+          clock: { now: () => 1_000, deadline: () => 61_000 },
+          metaPages: [
+            {
+              // An accepted prefix and no EOF: the stream reset after two
+              // rows, or the round ran out of time on a quiet transport.
+              quads: prefix,
+              resumedFromOffset: 0,
+              nextOffset: prefix.length,
+              completed: false,
+              timedOut: true,
+              ...(interrupted ? { transportInterruptions: 1 } : {}),
+            },
+            {
+              quads: manifest.meta.slice(prefix.length),
+              resumedFromOffset: prefix.length,
+              nextOffset: manifest.meta.length,
+              completed: true,
+              timedOut: false,
+            },
+          ],
+        });
+
+        try {
+          const summary = await callSelectedSharedMemorySummary(harness.agent, [publicCg], {
+            ...selectedPublic(publicCg),
+            coveredElsewhere,
+          });
+
+          // Only a manifest the transport interrupted asks whether the graph is covered.
+          if (interrupted) expect(coveredElsewhere).toHaveBeenCalledWith(publicCg);
+          else expect(coveredElsewhere).not.toHaveBeenCalled();
+          // The second round finishes the manifest in every case; only its time limit differs.
+          expect(harness.probes.metaFetches()).toBe(2);
+          expect(harness.probes.metaDeadlines).toEqual([61_000, retryDeadline]);
+          expect(summary.continuationPasses).toBe(1);
+          expect(summary.metadataContinuationYields).toBe(1);
+          expect(harness.probes.processedMetaBatches).toHaveLength(1);
+        } finally {
+          await harness.close();
+        }
+      },
+    );
+
+    it('retries the aggregate data of a peer whose round failed after its manifest within the short limit', async () => {
+      const publicCg = 'selected-covered-post-metadata-failure';
+      const snapshots = snapshotManifest(publicCg, 3);
+      // A legacy root makes the round fetch aggregate data after the manifest (#3421).
+      const manifest = {
+        ...snapshots,
+        meta: [...snapshots.meta, {
+          subject: 'urn:selected-swm-legacy-op',
+          predicate: `${DKG}rootEntity`,
+          object: 'urn:selected-swm-legacy-root',
+          graph: contextGraphWorkspaceMetaGraphUri(publicCg),
+        }],
+      };
+      const harness = createSelectedSwmLifecycleHarness({
+        contextGraphs: { public: publicCg },
+        manifest,
+        clock: { now: () => 1_000, deadline: () => 61_000 },
+        dataFailuresBeforeSuccess: 1,
+      });
+
+      try {
+        const summary = await callSelectedSharedMemorySummary(harness.agent, [publicCg], {
+          ...selectedPublic(publicCg),
+          coveredElsewhere: () => true,
+        });
+
+        expect(harness.probes.publicAdmissions()).toBe(2);
+        expect(harness.probes.dataFetches()).toBe(2);
+        expect(harness.probes.dataDeadlines).toEqual([
+          61_000,
+          1_000 + SELECTED_SWM_COVERED_RETRY_BUDGET_MS,
+        ]);
+        expect(summary.continuationPasses).toBe(1);
+      } finally {
+        await harness.close();
+      }
+    });
+
+    it('still continues a peer whose first round stored its manifest and yielded in snapshots', async () => {
+      const publicCg = 'selected-covered-snapshot-yield';
+      const manifest = snapshotManifest(publicCg, 3);
+      let wallNow = 1_000;
+      const harness = createSelectedSwmLifecycleHarness({
+        contextGraphs: { public: publicCg },
+        manifest,
+        clock: { now: () => wallNow, deadline: () => wallNow + 1 },
+        onSnapshotRead: ({ publicAdmission, snapshotRead }) => {
+          if (publicAdmission === 1 && snapshotRead === 1) wallNow += 120_000;
+        },
+      });
+
+      try {
+        const summary = await callSelectedSharedMemorySummary(harness.agent, [publicCg], {
+          ...selectedPublic(publicCg),
+          coveredElsewhere: () => true,
+        });
+
+        expect(harness.probes.publicAdmissions()).toBe(2);
+        expect(summary.continuationPasses).toBe(1);
+        expect(summary.swmCoverage).toMatchObject({
+          snapshotsResolved: 3,
+          snapshotsTotal: 3,
+        });
+      } finally {
+        await harness.close();
+      }
+    });
   });
 });

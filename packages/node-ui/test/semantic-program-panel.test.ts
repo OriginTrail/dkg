@@ -149,7 +149,7 @@ describe('DKG-native semantic Program panel', () => {
     });
 
     expect(document.querySelector('[data-testid="semantic-program-panel"]')?.textContent)
-      .toContain('requested · offered · policy allowed · installed · enabled');
+      .toContain('requested, offered, policy allowed, installed, enabled');
     const run = document.querySelector<HTMLButtonElement>('[data-testid="run-semantic-program"]')!;
     expect(run.disabled).toBe(true);
     const executionLayer = document.querySelector<HTMLSelectElement>('[data-testid="semantic-execution-layer"]')!;

@@ -152,6 +152,19 @@ export function readGraphCheckConformance(backend: 'oxigraph' | 'blazegraph') {
       } finally { await opened.close(); }
     });
 
+    it('samples a subject left only in the read graph after every member lost it', async () => {
+      const opened = await open();
+      try {
+        const { agentWm } = opened.fixture.readGraphs;
+        // Both rows disappear below maintenance. No member can supply this
+        // subject to the sampler any more, while its read graph still holds it.
+        await opened.adapter.deleteByPattern({ graph: opened.fixture.graphs[7]!, subject: 'urn:s:7' });
+        expect(await opened.check(agentWm, 'sampled')).toEqual({ readGraph: agentWm, mode: 'sampled', outcome: 'mismatch', direction: 'unheld' });
+        expect((await opened.stored())[agentWm]).toBe('dirty@2');
+        expect(opened.alerts).toHaveLength(1);
+      } finally { await opened.close(); }
+    });
+
     it('finds a triple that the read graph holds and no member graph holds, by count and by sample', async () => {
       const opened = await open();
       try {

@@ -163,12 +163,12 @@
             "deployed": true
         },
         "StakingKPI": {
-            "evmAddress": "0xF35faaa33ab3bD8ebc524b690a1Ce6Dd527d8fB4",
-            "version": "10.1.0",
-            "gitBranch": "testnet-10.1.0",
-            "gitCommitHash": "2dc733b6fd6f10fe4ba748d5756da42b00042d61",
-            "deploymentBlock": 55351244,
-            "deploymentTimestamp": 1793992121876,
+            "evmAddress": "0xbFb027d68936C6F9b95d9df5447A8a8D4D97CF93",
+            "version": "10.2.0",
+            "gitBranch": "HEAD",
+            "gitCommitHash": "b658f2d5baef087f9a8ba3b7528603016a394a9e",
+            "deploymentBlock": 71799700,
+            "deploymentTimestamp": 1797281809204,
             "deployed": true
         },
         "Profile": {
@@ -235,12 +235,12 @@
             "deployed": true
         },
         "PublishingConviction": {
-            "evmAddress": "0x3eDA087E84DD7D0f5257578765c5006532545E88",
-            "version": "10.2.0",
-            "gitBranch": "testnet-10.1.0",
-            "gitCommitHash": "2dc733b6fd6f10fe4ba748d5756da42b00042d61",
-            "deploymentBlock": 55351269,
-            "deploymentTimestamp": 1793992126902,
+            "evmAddress": "0x1Aa09Da51E191fca1DEC55435a777e4FcE48Ba6F",
+            "version": "10.4.0",
+            "gitBranch": "HEAD",
+            "gitCommitHash": "b658f2d5baef087f9a8ba3b7528603016a394a9e",
+            "deploymentBlock": 71799712,
+            "deploymentTimestamp": 1797281815847,
             "deployed": true
         },
         "DKGPublishingConvictionNFT": {
@@ -262,12 +262,12 @@
             "deployed": true
         },
         "StakingV10": {
-            "evmAddress": "0x0c4F44F42210D3364eBEdBB409Dd6C46fc286030",
-            "version": "10.1.0",
-            "gitBranch": "testnet-10.1.0",
-            "gitCommitHash": "2dc733b6fd6f10fe4ba748d5756da42b00042d61",
-            "deploymentBlock": 55351349,
-            "deploymentTimestamp": 1793992138822,
+            "evmAddress": "0x9a4d769b0aeE4d8Abec46B6f83677822Caa2C42e",
+            "version": "10.2.0",
+            "gitBranch": "HEAD",
+            "gitCommitHash": "b658f2d5baef087f9a8ba3b7528603016a394a9e",
+            "deploymentBlock": 71799747,
+            "deploymentTimestamp": 1797281818534,
             "deployed": true
         },
         "DKGStakingConvictionNFT": {
@@ -325,12 +325,12 @@
             "deployed": true
         },
         "ServiceSubscriptions": {
-            "evmAddress": "0x30083F59AEa0fd72108819Ebe1F21e562234a0bb",
-            "version": "1.2.0",
-            "gitBranch": "testnet-10.1.0",
-            "gitCommitHash": "2dc733b6fd6f10fe4ba748d5756da42b00042d61",
-            "deploymentBlock": 55351294,
-            "deploymentTimestamp": 1793992127744,
+            "evmAddress": "0xfd4D12a9D2Ef6432D4709A7BF3cB2E8156629a59",
+            "version": "1.4.0",
+            "gitBranch": "HEAD",
+            "gitCommitHash": "b658f2d5baef087f9a8ba3b7528603016a394a9e",
+            "deploymentBlock": 71799740,
+            "deploymentTimestamp": 1797281817255,
             "deployed": true
         },
         "ServiceSubscriptionsWallet": {
@@ -358,6 +358,15 @@
             "gitCommitHash": "2dc733b6fd6f10fe4ba748d5756da42b00042d61",
             "deploymentBlock": 55351325,
             "deploymentTimestamp": 1793992138064,
+            "deployed": true
+        },
+        "ServiceSpendingStorage": {
+            "evmAddress": "0x5D53b2Ac66F2b6159F3aC688F9a65aa253435b87",
+            "version": "1.0.0",
+            "gitBranch": "HEAD",
+            "gitCommitHash": "b658f2d5baef087f9a8ba3b7528603016a394a9e",
+            "deploymentBlock": 71799706,
+            "deploymentTimestamp": 1797281810313,
             "deployed": true
         }
     }

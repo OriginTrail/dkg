@@ -21,6 +21,7 @@
  * copy of the journal as it was. Each is logged.
  */
 import { join } from 'node:path';
+import { isAddress } from 'ethers';
 import { Journal, KeyedLock, setAside } from './journal.js';
 import { receiptFromWire, requestFromWire, serveResultFromWire, serveUsageFromWire, type ReceiptWire, type ServeResult, type ServeUsage, type ServiceRequestWire } from './wire.js';
 
@@ -43,6 +44,8 @@ export interface CallRecord {
 /** One served call, as the ledger keeps it: a model's, with its result, or a call service's, with its `call`. */
 export interface ServedCall {
   requestDigest: string;
+  /** Wallet named by the checked subscription, absent in older journals. */
+  buyer?: string;
   subscriptionId: string;
   budgetIndex: number;
   /** The subscription's epoch. */
@@ -116,11 +119,35 @@ type Entry =
   | { type: 'missed'; digests: string[] }
   | { type: 'summary'; summary: EpochSummary; batches: BatchRecord[] };
 
+export interface SellerReceiptActivitySnapshot {
+  readonly epoch: number;
+  readonly pruned: boolean;
+  readonly receipts: readonly SellerReceiptActivity[];
+}
+
+export interface SellerReceiptActivity {
+  readonly requestDigest: string;
+  readonly completedAt: number;
+  readonly serviceId: string;
+  readonly subscriptionId: string;
+  readonly budgetIndex: number;
+  readonly buyer?: string;
+  readonly units: string;
+  readonly valueWei: string;
+  readonly state: ReceiptState;
+  readonly tx?: string;
+  readonly counted?: bigint;
+  readonly fault?: string;
+}
+
+const ACTIVITY_LIMIT = 200;
+
 interface CallState {
   call: ServedCall;
   state: ReceiptState;
   fault?: string;
   counted?: bigint;
+  tx?: string;
 }
 
 const isOpen = (state: ReceiptState) => state === 'served' || state === 'sent';
@@ -201,6 +228,31 @@ export class SellerLedger {
   /** The calls in `state`, of `epoch` or of every epoch. */
   inState(state: ReceiptState, epoch?: number): ServedCall[] {
     return [...this.calls.values()].filter((c) => c.state === state && (epoch === undefined || c.call.epoch === epoch)).map((c) => c.call);
+  }
+
+  /** Newest retained receipt states from one epoch. */
+  activitySnapshot(epoch: number): SellerReceiptActivitySnapshot {
+    if (this.summaries.has(epoch)) return { epoch, pruned: true, receipts: [] };
+    const receipts = [...this.calls.values()]
+      .filter(row => row.call.epoch === epoch)
+      .reverse()
+      .sort((a, b) => b.call.receipt.completedAt - a.call.receipt.completedAt)
+      .slice(0, ACTIVITY_LIMIT)
+      .map(({ call, state, fault, counted, tx }) => ({
+        requestDigest: call.requestDigest,
+        completedAt: call.receipt.completedAt,
+        serviceId: call.request.serviceId,
+        subscriptionId: call.subscriptionId,
+        budgetIndex: call.budgetIndex,
+        buyer: call.buyer,
+        units: call.receipt.units,
+        valueWei: call.receipt.valueWei,
+        state,
+        tx,
+        counted,
+        fault,
+      }));
+    return { epoch, pruned: false, receipts };
   }
 
   pendingBatches(): BatchRecord[] {
@@ -364,7 +416,10 @@ export class SellerLedger {
         }
         for (const d of entry.digests) {
           const counted = entry.counted[d];
-          this.setState(d, 'landed', counted === undefined ? {} : { counted: BigInt(counted) });
+          this.setState(d, 'landed', {
+            ...(counted === undefined ? {} : { counted: BigInt(counted) }),
+            ...(batch?.txHash ? { tx: batch.txHash } : {}),
+          });
         }
         return;
       }
@@ -390,7 +445,7 @@ export class SellerLedger {
     }
   }
 
-  private setState(digest: string, state: ReceiptState, more: Pick<CallState, 'fault' | 'counted'> = {}): void {
+  private setState(digest: string, state: ReceiptState, more: Pick<CallState, 'fault' | 'counted' | 'tx'> = {}): void {
     const c = this.calls.get(digest);
     if (!c) return;
     // A receipt only leaves the open states: `sent` goes back to `served`, and nothing comes back from the others.
@@ -444,7 +499,10 @@ function servedCallFrom(e: Record<string, unknown>): Entry | null {
     && isString(e.signature) && isString(e.receiptSignature)
     && (e.usage === undefined || usage !== undefined)
     && (e.peerId === undefined || isString(e.peerId));
-  return ok ? ({ ...e, ...(result ? { result } : {}), ...(usage ? { usage } : {}) } as Entry) : null;
+  if (!ok) return null;
+  const entry: Record<string, unknown> = { ...e, ...(result ? { result } : {}), ...(usage ? { usage } : {}) };
+  if (typeof entry.buyer !== 'string' || !isAddress(entry.buyer)) delete entry.buyer;
+  return entry as Entry;
 }
 
 function isBatchRecord(b: unknown): boolean {

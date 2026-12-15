@@ -21,9 +21,12 @@
 #      authentication / membership. Public CGs MUST serve anyone;
 #      curated CGs reject the same call. The outsider first knows
 #      the CG locally (otherwise the route skips it without asking
-#      any peer); we assert the curator's leg completed and the
-#      curator's auth gate did not log a denial. inserted may be 0:
-#      the publisher drains a KA's SWM after VM promotion.
+#      any peer), and its authority index must reach the CG's
+#      creation block before it admits the CG for shared memory, so
+#      the call is repeated while the route still skips the CG. We
+#      assert the curator's leg completed and the curator's auth
+#      gate did not log a denial. inserted may be 0: the publisher
+#      drains a KA's SWM after VM promotion.
 #
 #   3. VERIFY-BATCH SWEEP — explicit-quads verify-batch must
 #      succeed against the published merkleRoot. Tampered quads
@@ -216,41 +219,64 @@ log "✓ outsider sees the curator's active public on-chain graph without member
 OUTSIDER_LOG_BASE=$(wc -l < "$(node_log "$OUTSIDER_NODE")" 2>/dev/null | tr -d ' ' || echo 0)
 CURATOR_LOG_BASE=$(wc -l < "$(node_log "$CURATOR_NODE")" 2>/dev/null | tr -d ' ' || echo 0)
 
-# Prints why a catch-up response does not show a completed request to the
-# curator, or nothing when it does.
-catchup_problem() {
+# Classifies a catch-up response and prints "<kind>|<diagnostic>". The kind is
+# completed (the curator's leg ran and succeeded), skipped (the route asked no
+# peer) or failed. The retry loop below decides on the kind alone, so the
+# diagnostic wording can change without changing the retry policy.
+catchup_outcome() {
   CATCHUP="$1" CURATOR_PEER="$CURATOR_PEER" node -e '
+    const done = (kind, detail) => { console.log(kind + "|" + detail); process.exit(0); };
     let j;
-    try { j = JSON.parse(process.env.CATCHUP); } catch { console.log("unparseable response"); process.exit(0); }
-    if (j.error !== undefined) { console.log("error " + JSON.stringify(j.error)); process.exit(0); }
-    if (!(Number(j.peersAttempted) >= 1)) {
-      console.log("no peer attempted (peersAttempted=" + j.peersAttempted + ")");
-      process.exit(0);
-    }
+    try { j = JSON.parse(process.env.CATCHUP); } catch { done("failed", "unparseable response"); }
+    if (j === null || typeof j !== "object") done("failed", "unexpected response");
+    if (j.error !== undefined) done("failed", "error " + JSON.stringify(j.error));
+    if (!(Number(j.peersAttempted) >= 1)) done("skipped", "no peer attempted (peersAttempted=" + j.peersAttempted + ")");
     const leg = (Array.isArray(j.results) ? j.results : []).find((r) => r?.peerId === process.env.CURATOR_PEER);
-    if (!leg) { console.log("no result for the curator peer"); process.exit(0); }
+    if (!leg) done("failed", "no result for the curator peer");
     const legError = leg.swmError ?? (Array.isArray(leg.errors) ? leg.errors.join("; ") : undefined);
-    if (legError) console.log("curator leg failed: " + legError);
+    if (legError) done("failed", "curator leg failed: " + legError);
+    done("completed", "");
   '
 }
 
 log "Outsider calls catchup against curator (anonymous, public CG)..."
-# A leg can fail transiently (responder busy); retry before failing.
-for attempt in 1 2 3; do
+# The list above shows the CG as soon as the outsider's chain poller sees
+# its creation event, but the outsider admits the CG for shared memory only
+# once its finalized authority index has passed the creation block. On a busy
+# devnet the node's RPC limiter can hold that index a minute or more behind
+# the head, and until then the route skips the CG without asking any peer
+# (peersAttempted=0). Keep asking while the CG is skipped, up to a bound.
+# A leg that ran and failed (responder busy) still gets three tries.
+CATCH_SKIP_DEADLINE=$((SECONDS + 180))
+CATCH_LEG_FAILURES=0
+attempt=0
+while :; do
+  attempt=$((attempt + 1))
   CATCHUP=$(api_call "$OUTSIDER_NODE" POST /api/shared-memory/catchup "$(cat <<EOF
 { "contextGraphId": "$CG_ID", "peerId": "$CURATOR_PEER" }
 EOF
 )")
   log "catchup response (attempt $attempt): $CATCHUP"
-  CATCH_PROBLEM=$(catchup_problem "$CATCHUP")
-  [ -n "$CATCH_PROBLEM" ] || break
-  warn "catchup attempt $attempt: $CATCH_PROBLEM"
+  CATCH_OUTCOME=$(catchup_outcome "$CATCHUP") || CATCH_OUTCOME="failed|the response check exited with an error"
+  CATCH_KIND=${CATCH_OUTCOME%%|*}
+  CATCH_PROBLEM=${CATCH_OUTCOME#*|}
+  [ "$CATCH_KIND" != completed ] || break
+  warn "catchup attempt $attempt ($CATCH_KIND): $CATCH_PROBLEM"
+  case "$CATCH_KIND" in
+    skipped) [ "$SECONDS" -lt "$CATCH_SKIP_DEADLINE" ] || break ;;
+    *) CATCH_LEG_FAILURES=$((CATCH_LEG_FAILURES + 1)); [ "$CATCH_LEG_FAILURES" -lt 3 ] || break ;;
+  esac
   sleep 5
 done
-[ -z "$CATCH_PROBLEM" ] || fail "outsider catchup did not complete a request to the curator: $CATCH_PROBLEM"
+if [ "$CATCH_KIND" != completed ]; then
+  # Show whether the outsider's authority index was still catching up.
+  tail -n "+$((OUTSIDER_LOG_BASE + 1))" "$(node_log "$OUTSIDER_NODE")" 2>/dev/null \
+    | grep -E "Authority index snapshot refresh" | tail -n 5 >&2 || true
+  fail "outsider catchup did not complete a request to the curator: $CATCH_PROBLEM"
+fi
 
 CATCH_TOTAL=$(parse_json "$CATCHUP" '.totalInsertedTriples')
-log "outsider catchup: curator leg completed, inserted=$CATCH_TOTAL"
+log "outsider catchup: curator leg completed after $attempt attempt(s), inserted=$CATCH_TOTAL"
 
 # Critical: curator MUST NOT have logged a denial line for this CG.
 sleep 1

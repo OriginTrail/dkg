@@ -226,7 +226,8 @@ JOIN_BODY=$(devnet_signed_curated_join_body "$MEMBER_NODE" "$CURATOR_PEER" "$PUB
 JOIN_REQUEST=$(devnet_request_curated_join "$MEMBER_NODE" "$PUB_CG" "$JOIN_BODY") ||
   fail "member request-join failed"
 [ "$(parse_json "$JOIN_REQUEST" '.status')" = pending ] || fail "member request-join failed: $JOIN_REQUEST"
-sleep 2
+devnet_wait_curated_join_pending "$CURATOR_NODE" "$PUB_CG" "$MEMBER_AGENT" ||
+  fail "curator did not receive the member's join request within 120 s: $JOIN_REQUEST"
 JOIN_APPROVAL=$(devnet_approve_curated_join "$CURATOR_NODE" "$PUB_CG" "$MEMBER_AGENT") ||
   fail "curator approve-join request failed"
 [ "$(parse_json "$JOIN_APPROVAL" '.status')" = approved ] || fail "curator approve-join failed: $JOIN_APPROVAL"

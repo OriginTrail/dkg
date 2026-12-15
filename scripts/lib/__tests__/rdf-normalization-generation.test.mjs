@@ -34,4 +34,3 @@ test('accepts Windows checkout newlines while still rejecting stale policy', () 
       assert.doesNotThrow(() => execFileSync(process.execPath, [join(root, paths[0]), '--check'], { stdio: 'pipe' }));
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
-
