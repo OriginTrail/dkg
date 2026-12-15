@@ -15,7 +15,7 @@ export default defineConfig({
           'test/async-share-bound-recovery.test.ts',
           'test/async-share-completion-lock.test.ts',
           'test/write-preflight-diagnostics.test.ts',
-          'test/durable-synchronous-share.test.ts',
+          'test/durable-synchronous-share*.test.ts',
           'test/durable-share-snapshot-writes.test.ts',
           'test/durable-private-payload-recovery.test.ts',
           'test/durable-gossip-signer-lookup.test.ts',
@@ -273,6 +273,10 @@ export default defineConfig({
           // lane, on its own with fake timers; the job-level cases stay in the
           // bridge suite above.
           'test/catchup-selected-lane.test.ts',
+          // A job whose graph one peer gave whole ends with the first pass of a
+          // relay that keeps resetting its streams. Bridge, worker and the
+          // agent's continuation policy, on fake time.
+          'test/catchup-resetting-peer-continuation.test.ts',
           // W1 §6.6/§6.7 — catch-up request/job accounting (I7–I9) and the
           // producer-quiescent shutdown drain. Real WorkerCatchupRunner behind
           // a fake worker thread; no hardhat.
@@ -352,6 +356,7 @@ export default defineConfig({
           'test/telemetry-runtime.test.ts',
           'test/update-telemetry-status.test.ts',
           'test/dashboard-log-volume-pruner.test.ts',
+          'test/dashboard-retention-pruner.test.ts',
           // RFC 120 / plan PR 1 + 2 — Blazegraph support. Pure logic
           // (mocked fetch + in-memory config); cheap to keep in the
           // fast unit lane.
@@ -423,6 +428,7 @@ export default defineConfig({
           'test/daemon-startup-wait.test.ts',
           'test/oxigraph-server.test.ts',
           'test/oxigraph-server-native.test.ts',
+          'test/merged-member-revision-native.test.ts',
           // A peer's write with a malformed term, on the pinned real server.
           'test/peer-write-term-validation-oxigraph-server.test.ts',
           'test/oxigraph-server-wal.test.ts',
@@ -438,6 +444,10 @@ export default defineConfig({
           'test/oxigraph-orphan-native.test.ts',
           'test/process-inventory.test.ts',
           'test/oxigraph-managed.test.ts',
+          // The sync responder against the real pinned executable, started as
+          // a node starts its managed store: page cost of a large metadata
+          // graph under the store's own client deadline.
+          'test/sync-large-graph-store-deadline-native.test.ts',
           // Opt-in via BLAZEGRAPH_INTEGRATION_TEST=1. Skips silently
           // (no fetch / no docker spawn) when the env-var is unset, so
           // keeping it in the fast unit lane costs nothing.

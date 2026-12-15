@@ -107,6 +107,11 @@ export async function readGraphScopedVmManifest(
   if (assetUals?.length === 0) return {
     confirmedEntries: [], confirmedGraphs: new Set(), knownGraphs: new Set(),
   };
+  // Both reads below put this selection inside the GRAPH pattern, ahead of the
+  // descriptor join. With the VALUES block outside GRAPH, Oxigraph's cost for a
+  // one-asset descriptor read grew with the square of the metadata graph's
+  // asset count (about 10 s at 4,000 assets on the Oxigraph server); inside,
+  // the read takes a few milliseconds and returns the same rows.
   const selection = assetUals === undefined ? ''
     : `VALUES ?ual { ${[...new Set(assetUals)].map(ual => `<${assertSafeIri(ual)}>`).join(' ')} }`;
   const metaGraph = contextGraphMetaGraphUri(contextGraphId);
@@ -153,8 +158,8 @@ export async function readGraphScopedVmManifest(
   // legacy compatibility lane.
   const markerBindings = await readBoundedBindings(`
     SELECT ?ual ?scopeVersion WHERE {
-      ${selection}
       GRAPH <${assertSafeIri(metaGraph)}> {
+        ${selection}
         ?ual <${DKG_CONTENT_SCOPE_VERSION}> ?scopeVersion .
       }
     }
@@ -197,8 +202,8 @@ export async function readGraphScopedVmManifest(
       SELECT ?ual ?scopeVersion ?kaUal ?assertionVersion ?assertionGraph
              ?contextGraph ?publicTripleCount ?privateTripleCount ?status ?subGraphName
       WHERE {
-        ${selection}
         GRAPH <${assertSafeIri(metaGraph)}> {
+          ${selection}
           ?ual <${DKG_CONTENT_SCOPE_VERSION}> ?scopeVersion ;
                <${DKG_KA_UAL}> ?kaUal ;
                <${DKG_ASSERTION_VERSION}> ?assertionVersion ;

@@ -175,6 +175,7 @@ import {
 import { assertNodeRuntimeSupported } from '../node-runtime-preflight.js';
 import { refuseBrotliOnDaemonFetch } from './outbound-brotli-refusal.js';
 import { startDashboardLogVolumePruner } from './dashboard-log-volume-pruner.js';
+import { startDashboardRetentionPruner } from './dashboard-retention-pruner.js';
 import {
   exitAfterFatalLogDrain,
   startDaemonLogController,
@@ -2948,17 +2949,8 @@ async function runDaemonInnerWithStartupOwnership(
   });
 
   const PRUNE_INTERVAL_MS = 6 * 60 * 60_000; // 6 hours
-  const pruneRuntimeState = async (): Promise<void> => {
-    try {
-      dashDb.prune();
-    } catch {
-      /* never crash the daemon */
-    }
-  };
-  const pruneTimer = setInterval(() => {
-    void pruneRuntimeState();
-  }, PRUNE_INTERVAL_MS);
-  pruneTimer.unref();
+  // In short slices between other work; it never rewrites node-ui.db.
+  const pruneTimer = startDashboardRetentionPruner({ dashDb, intervalMs: PRUNE_INTERVAL_MS });
   // daemon.log rotates to numbered files and keeps 72 hours within a size cap
   // (log-rotation.ts), checked every 10 minutes between the writer's appends.
   const daemonLogRotationChecks = startDaemonLogRotationChecks({

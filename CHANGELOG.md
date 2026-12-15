@@ -4,6 +4,67 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- A Conviction Account that `PublishingConviction` 10.0.8 or 10.1.0
+  scheduled in full can opt in and pay for marketplace services from its
+  current window's base, up to a cap per window, and then from its top-up
+  buffer, once `PublishingConviction` 10.4.0, `ServiceSubscriptions` 1.4.0,
+  `StakingV10` 10.2.0, `StakingKPI` 10.2.0 and the new
+  `ServiceSpendingStorage` 1.0.0 are deployed. The Hub owner sets the
+  cap (`setBaseServiceCapPerWindow`); it is 0 when the storage deploys, and
+  while it is 0 the buffer alone pays. The 10.0.8 schedule already booked the
+  base to the staker pool, so the storage records each base spend epoch by
+  epoch along the curve that schedule booked the window on, and `StakingV10`
+  and `StakingKPI` read each epoch's publishing pool net of it: the spend is
+  paid once, from the query/inference pool. The deploy refuses
+  `PublishingConviction` 10.4.0 without the other four, and once the Hub
+  names the storage it never leaves a `StakingV10` or `StakingKPI` older than
+  10.2.0 beside it.
+- An owner who opts such an account in lets a granted buyer spend its base
+  up to the cap each window, which leaves that much less of the window for
+  publishing, and the buffer that publishing overflow uses; a publish above
+  what is left then falls through to a direct spend at full price.
+
+### Fixed
+
+- A node now serves the Verifiable Memory metadata of a large context
+  graph to a syncing peer from a plan it builds once per sync session.
+  Each page looks up only the subjects it covers, so the work for a page
+  follows the page and not the graph. A plan covers up to 2,000,000
+  metadata rows and 250,000 subjects; the node refuses a larger walk as
+  too large to page.
+- A node that could not serve a sync request within its store deadline or
+  its paging bounds now waits before it runs the same kind of request for
+  that context graph again: 10 minutes at first, doubling up to an hour
+  while the request keeps failing. Meanwhile it answers such requests as
+  a busy responder and logs `Sync responder will not run … requests for
+  "<context graph>"` with the period. One served request clears it. Other
+  context graphs and other kinds of request are served as usual.
+- When a peer answers that it cannot serve a whole-graph sync of a context
+  graph, a node now holds that fetch for that peer, for 10 minutes at
+  first and doubling up to an hour, and logs once that the graph `is not
+  syncable from peer … right now` and when it will ask again. The peer's
+  other context graphs and the graph's other peers sync as usual, and the
+  held graph is not reported as synced.
+- A node with a large `node-ui.db` no longer stops for about a minute every
+  six hours. The routine cleanup rewrote the whole database with a SQLite
+  `VACUUM` whenever about 4 MB of it was free, and the daemon could do
+  nothing else until the rewrite ended, so store requests made meanwhile
+  timed out. On Blazegraph, a read-graph rebuild then failed and started
+  again from the beginning. The cleanup now rewrites the database only when
+  at least a quarter of it is free; SQLite reuses the rest for new rows.
+- A node with a large `node-ui.db` keeps answering while it cleans the
+  database up. The cleanup now works in short steps with pauses in between:
+  old rows go a hundred at a time, and free space goes back to the disk a
+  few hundred pages at a time. On a 2 GB database the six-hourly cleanup
+  held the daemon for about 5 seconds, and a shorter retention period for
+  over a minute; now a step takes a few milliseconds. Changing the
+  retention period answers at once, and the old rows go in the background.
+  A new database returns free space as it goes. An existing one switches
+  over the next time the node starts with at least a quarter of it free;
+  that start rewrites it once, about a minute per 2 GB.
+
 ## [10.2.0] - 2026-12-13
 
 10.2.0 makes private context graphs more dependable and tightens who can
