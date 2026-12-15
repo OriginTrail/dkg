@@ -53,6 +53,7 @@ import { expect } from 'chai';
 import { ethers, Interface } from 'ethers';
 import hardhat from 'hardhat';
 import { DeployFunction } from 'hardhat-deploy/types';
+import { BuildInfo } from 'hardhat/types';
 
 import checkBuilds from '../deploy/active/000_check_service_spending_builds';
 import deployStorage from '../deploy/active/052c_deploy_service_subscriptions_storage';
@@ -166,6 +167,32 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     ParametersStorage: PARAMETERS,
   };
 
+  // Each check reads this checkout's versions from the build info, a file of
+  // tens of megabytes that Hardhat parses again on every read, and tests below
+  // run the check dozens of times. Read each contract's build info once, keep
+  // one copy of each file, and let them go when these tests end.
+  const buildInfoOf = new Map<string, Promise<BuildInfo | undefined>>();
+  const buildInfoById = new Map<string, BuildInfo>();
+  const checkoutArtifacts = {
+    readArtifact: hardhat.artifacts.readArtifact.bind(hardhat.artifacts),
+    getBuildInfo: (fqn: string): Promise<BuildInfo | undefined> => {
+      let info = buildInfoOf.get(fqn);
+      if (info === undefined) {
+        info = hardhat.artifacts.getBuildInfo(fqn).then((read) => {
+          if (read === undefined) return undefined;
+          if (!buildInfoById.has(read.id)) buildInfoById.set(read.id, read);
+          return buildInfoById.get(read.id);
+        });
+        buildInfoOf.set(fqn, info);
+      }
+      return info;
+    },
+  };
+  after(() => {
+    buildInfoOf.clear();
+    buildInfoById.clear();
+  });
+
   /**
    * A run on `network` that reuses the recorded contracts of `reused`, at those
    * versions, and deploys the rest from this checkout's builds, read from the
@@ -213,7 +240,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       ...opts.records,
     };
     const hre = {
-      artifacts: hardhat.artifacts,
+      artifacts: checkoutArtifacts,
       network: { name: opts.network ?? 'base_sepolia_v10', config: { environment: opts.environment ?? 'testnet' } },
       ethers: {
         getContractAt: async (name: string, address: string) => {
@@ -303,9 +330,9 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
 
   /** This checkout's build info, with the `_VERSION` of `contract`'s source read as `version`. */
   const builtAs = (contract: string, version: string) => ({
-    readArtifact: hardhat.artifacts.readArtifact.bind(hardhat.artifacts),
+    readArtifact: checkoutArtifacts.readArtifact,
     getBuildInfo: async (fqn: string) => {
-      const info = await hardhat.artifacts.getBuildInfo(fqn);
+      const info = await checkoutArtifacts.getBuildInfo(fqn);
       const [source, name] = fqn.split(':');
       if (name !== contract) return info;
       const content = info!.input.sources[source].content.replace(/(constant\s+_VERSION\s*=\s*")[^"]+"/, `$1${version}"`);
@@ -321,9 +348,9 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     ] as const) {
       const { hre } = buildsHre({ PublishingConviction: '10.3.0' });
       const artifacts = {
-        readArtifact: hardhat.artifacts.readArtifact.bind(hardhat.artifacts),
+        readArtifact: checkoutArtifacts.readArtifact,
         getBuildInfo: async (fqn: string) =>
-          fqn.endsWith(':ServiceSubscriptions') ? buildInfo : hardhat.artifacts.getBuildInfo(fqn),
+          fqn.endsWith(':ServiceSubscriptions') ? buildInfo : checkoutArtifacts.getBuildInfo(fqn),
       };
       const error = await failureOf(() => checkBuilds({ ...hre, artifacts } as never));
       expect(error?.message).to.contain('Cannot read the version of the ServiceSubscriptions build this run would deploy');
@@ -942,7 +969,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
         getContractAddress: async (name: string) => record[name].evmAddress,
       };
       const hre = {
-        artifacts: hardhat.artifacts,
+        artifacts: checkoutArtifacts,
         network: { name: network, config: { environment: 'mainnet' } },
         ethers: {
           getContractAt: async (name: string) => (name === 'Hub' ? hub : { version: async () => record[name].version }),
