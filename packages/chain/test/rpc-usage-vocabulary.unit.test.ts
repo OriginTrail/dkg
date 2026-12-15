@@ -11,10 +11,10 @@ import * as rpcUsage from '../src/rpc-usage.js';
 describe('the RPC-usage consumer vocabulary', () => {
   it('is version 7, serialized byte for byte as it was released', () => {
     expect(rpcUsage.RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION).toBe(7);
-    expect(rpcUsage.RPC_USAGE_SNAPSHOT_CONSUMERS).toHaveLength(230);
+    expect(rpcUsage.RPC_USAGE_SNAPSHOT_CONSUMERS).toHaveLength(231);
     const serialized = JSON.stringify(rpcUsage.RPC_USAGE_SNAPSHOT_CONSUMERS);
     expect(createHash('sha256').update(serialized).digest('hex'))
-      .toBe('d78c31f29fd7be7acc6b80db2089227a3574f72ad8dac41b1b69b16dcc45b50e');
+      .toBe('228cf13476875dbe9c8d0cc75e737a90e38f13a74824461ac3f1fc85bcd8f315');
   });
 
   it('is exported from rpc-usage.ts with the rest of its runtime surface', () => {

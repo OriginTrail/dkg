@@ -14,6 +14,8 @@
  * (`isAuthorizedPublisher`), which 10.1.0 opens to any non-zero wallet.
  * Facades before 10.1.0 have neither the view nor the rule.
  */
+import { ethers } from 'ethers';
+import { RpcEndpointsExhaustedError } from './chain-rpc-transport-error.js';
 import { enrichEvmError, errorCode, errorMessage } from './evm-adapter-errors.js';
 
 /** The custom error ContextGraphs >= 10.1.0 reverts with when the author is not on the graph's publisher list. */
@@ -59,21 +61,129 @@ const EMPTY_REVERT_REASON = 'require(false)';
  * `require(false)` (Hardhat and others). The OT-RFC-76 views never revert
  * without data by themselves (they check that a graph exists before reading
  * it, and the capability probe `isAuthorizedAuthor(0, address(0))` returns
- * before any call), so on a facade that has the view none of these shapes can
- * come from the view; they mean it is absent. A revert that carries data or a
- * reason of its own is never "absent".
+ * before any call). A revert that carries data or a reason of its own is
+ * never "absent". A revert without data is not proof either: see
+ * {@link isRevertWithoutData} and {@link contextGraphsMethodAbsent}.
  */
 export function isAbsentContractViewError(err: unknown): boolean {
   if (err instanceof Error) enrichEvmError(err);
-  const code = errorCode(err);
   const message = errorMessage(err).toLowerCase();
   if (message.includes('function selector') || message.includes('selector not recognized')) return true;
-  if (code === 'BAD_DATA') {
+  if (errorCode(err) === 'BAD_DATA') {
     return message.includes('could not decode result data') && message.includes('value="0x"');
   }
-  if (code !== 'CALL_EXCEPTION') return false;
+  return isRevertWithoutData(err);
+}
+
+/**
+ * True for the CALL_EXCEPTION shapes of a revert without data (see
+ * {@link isAbsentContractViewError}). ethers v6 builds the same shape from any
+ * JSON-RPC error body on `eth_call` or `eth_estimateGas` (an HTTP-200
+ * rate-limit body, "header not found"), so on its own it does not show that a
+ * method is absent; {@link contextGraphsMethodAbsent} checks the bytecode.
+ */
+export function isRevertWithoutData(err: unknown): boolean {
+  if (err instanceof Error) enrichEvmError(err);
+  if (errorCode(err) !== 'CALL_EXCEPTION') return false;
   const { data, reason } = err as { data?: unknown; reason?: unknown };
   if (data != null && data !== '0x') return false;
-  if (typeof reason !== 'string' || reason.length === 0) return message.includes('missing revert data');
+  if (typeof reason !== 'string' || reason.length === 0) {
+    return errorMessage(err).toLowerCase().includes('missing revert data');
+  }
   return data === '0x' && reason === EMPTY_REVERT_REASON;
+}
+
+/** Whether an ethers call exception came from `eth_call` or `eth_estimateGas`, so no transaction was sent. */
+export function isPreSendCallFailure(err: unknown): boolean {
+  const action = (err as { action?: unknown } | null | undefined)?.action;
+  return action === 'call' || action === 'estimateGas';
+}
+
+/** The ContextGraphs >= 10.1.0 methods a node calls, by name, with their signatures. */
+export const CONTEXT_GRAPHS_PUBLISHER_LIST_METHODS = {
+  isAuthorizedAuthor: 'isAuthorizedAuthor(uint256,address)',
+  getPublishers: 'getPublishers(uint256)',
+  addPublishers: 'addPublishers(uint256,address[])',
+  removePublishers: 'removePublishers(uint256,address[])',
+  createContextGraphWithPublishers:
+    'createContextGraphWithPublishers((address[],address[],uint256,uint8,uint8,uint256,bytes32))',
+} as const;
+
+export type ContextGraphsPublisherListMethod = keyof typeof CONTEXT_GRAPHS_PUBLISHER_LIST_METHODS;
+
+/**
+ * Whether deployed runtime bytecode has a dispatcher entry for `selector`. A
+ * Solidity dispatcher compares the call's selector with `PUSH4 <selector>`
+ * (opcode `0x63`), so the match is on `63<selector>`, not on 4 bytes that may
+ * occur anywhere. None of the selectors above starts with a zero byte, so each
+ * is pushed with PUSH4.
+ */
+export function codeHasDispatcherSelector(code: string, selector: string): boolean {
+  return code.toLowerCase().includes(`63${selector.toLowerCase().replace(/^0x/, '')}`);
+}
+
+/** Per adapter: whether the ContextGraphs at an address has a method. Code at an address does not change. */
+const contextGraphsMethodPresence = new WeakMap<object, Map<string, boolean>>();
+
+async function contractHandleAddress(contract: unknown): Promise<string> {
+  const handle = contract as { getAddress?: () => Promise<string>; target?: unknown };
+  if (typeof handle.getAddress === 'function') return ethers.getAddress(await handle.getAddress());
+  if (typeof handle.target === 'string' && ethers.isAddress(handle.target)) return ethers.getAddress(handle.target);
+  throw new Error('The ContextGraphs address is unavailable from the resolved contract handle.');
+}
+
+/**
+ * Whether `err`, thrown by calling `method` on the deployed ContextGraphs
+ * `contract`, proves that the facade lacks the method (a facade before
+ * 10.1.0). An explicit selector message or an empty `0x` result is proof. A
+ * revert without data is proof only when the deployed bytecode has no
+ * dispatcher entry for the method; when it has one, the call failed for
+ * another reason, usually a JSON-RPC error, and this answers `false`.
+ * ContextGraphs is resolved from the Hub, not through a proxy, so its bytecode
+ * holds its own dispatcher. `readCode` is `eth_getCode` with endpoint
+ * failover; its answer is kept per `cacheOwner` and address.
+ */
+export async function contextGraphsMethodAbsent(
+  cacheOwner: object,
+  contract: unknown,
+  method: ContextGraphsPublisherListMethod,
+  err: unknown,
+  readCode: (address: string) => Promise<string>,
+): Promise<boolean> {
+  if (!isAbsentContractViewError(err)) return false;
+  if (!isRevertWithoutData(err)) return true;
+  const address = await contractHandleAddress(contract);
+  const selector = ethers.id(CONTEXT_GRAPHS_PUBLISHER_LIST_METHODS[method]).slice(0, 10);
+  const key = `${address}:${selector}`;
+  const cached = contextGraphsMethodPresence.get(cacheOwner)?.get(key);
+  if (cached !== undefined) return !cached;
+  const code = await readCode(address);
+  if (!code || code === '0x') {
+    throw new Error(`ContextGraphs resolved to ${address}, but no contract code is deployed there.`);
+  }
+  const present = codeHasDispatcherSelector(code, selector);
+  let known = contextGraphsMethodPresence.get(cacheOwner);
+  if (!known) {
+    known = new Map<string, boolean>();
+    contextGraphsMethodPresence.set(cacheOwner, known);
+  }
+  known.set(key, present);
+  return !present;
+}
+
+/**
+ * The retryable error for a call to `method` that failed without revert data
+ * on a ContextGraphs that has the method: the chain could not be read, so the
+ * call says nothing about the facade or the answer. Carries the transport code
+ * the daemon answers with a retryable 503.
+ */
+export function contextGraphsCallFailedError(
+  method: ContextGraphsPublisherListMethod,
+  cause: unknown,
+): RpcEndpointsExhaustedError {
+  return new RpcEndpointsExhaustedError(
+    `ContextGraphs.${method} failed without revert data, and the deployed ContextGraphs has that method, ` +
+      'so the chain RPC failed the call. Try again.',
+    { cause },
+  );
 }

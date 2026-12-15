@@ -139,6 +139,7 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'contextGraphs.isAuthorizedPublisher',
   'contextGraphs.isAuthorizedAuthor',
   'contextGraphs.getPublishers',
+  'contextGraphs.getCode',
   'token.allowance',
   'token.balanceOf',
   'IERC1271.isValidSignature',
@@ -268,7 +269,9 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  * v7 adds the OT-RFC-76 reads: `contextGraphs.isAuthorizedAuthor`, the author
  * gate the publisher asks before it collects ACKs, and
  * `contextGraphs.getPublishers` and `cgStorage.getContextGraphOwner`, which
- * read a graph's publisher list and the wallet that may change it.
+ * read a graph's publisher list and the wallet that may change it, and
+ * `contextGraphs.getCode`, which checks whether a ContextGraphs facade has a
+ * method when a call to it failed without revert data.
  */
 export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 7 as const;
 

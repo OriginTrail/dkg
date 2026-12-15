@@ -18,6 +18,7 @@ import {
   normalizeContextGraphPublishers,
 } from '../src/context-graph-publisher-list.js';
 import { classifyContextGraphRegistrationFailure } from '../src/context-graph-registration-error.js';
+import { isChainRpcTransportError } from '../src/chain-rpc-transport-error.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import { connectable } from './connectable.js';
 
@@ -40,7 +41,25 @@ function missingRevertData(): Error {
   });
 }
 
-function adapterWith(facade: Record<string, unknown>): any {
+/** Runtime code whose dispatcher has an entry (PUSH4 selector) for each named method: none is a facade before 10.1.0. */
+function runtimeCode(...methods: string[]): string {
+  return `0x6080604052${methods.map((name) => `63${contextGraphs.getFunction(name)!.selector.slice(2)}`).join('')}00`;
+}
+
+/** What ethers v6 makes of a JSON-RPC error body on `eth_estimateGas` (a provider's HTTP-200 rate limit here). */
+function jsonRpcErrorOnEstimate(): Error {
+  const provider = new ethers.JsonRpcProvider('http://127.0.0.1:59998', 31337, { staticNetwork: true });
+  try {
+    return provider.getRpcError(
+      { method: 'eth_estimateGas', params: [{ to: addressN(197), data: '0x' }], id: 1, jsonrpc: '2.0' },
+      { id: 1, error: { code: -32005, message: 'rate limit exceeded' } },
+    );
+  } finally {
+    provider.destroy();
+  }
+}
+
+function adapterWith(facade: Record<string, unknown>, code = runtimeCode()): any {
   const adapter: any = new EVMChainAdapter({
     rpcUrl: 'http://127.0.0.1:59998',
     privateKey: DEPLOYER_PK,
@@ -49,7 +68,10 @@ function adapterWith(facade: Record<string, unknown>): any {
     staticNetwork: false,
   });
   adapter.init = async () => undefined;
-  adapter.contracts.contextGraphs = connectable(facade);
+  const readProvider = adapter.readProvider.bind(adapter);
+  adapter.readProvider = (label: string, fn: (provider: unknown) => Promise<unknown>, opts?: unknown) =>
+    label === 'contextGraphs.getCode' ? fn({ getCode: async () => code }) : readProvider(label, fn, opts);
+  adapter.contracts.contextGraphs = connectable(Object.assign(facade, { target: addressN(197) }));
   adapter.contracts.contextGraphStorage = {
     interface: { parseLog: () => ({ name: 'ContextGraphCreated', args: { contextGraphId: 9n } }) },
   };
@@ -183,6 +205,18 @@ describe('createOnChainContextGraph with a publisher list', () => {
     expect(classifyContextGraphRegistrationFailure(error)).toBe('definitive-failure');
   });
 
+  it('fails retryably, as not sent, when the gas estimate fails without revert data on 10.1.0', async () => {
+    const adapter = adapterWith({}, runtimeCode('createContextGraphWithPublishers', 'isAuthorizedAuthor'));
+    const estimate = jsonRpcErrorOnEstimate();
+    adapter.sendContractTransaction = vi.fn(async () => { throw estimate; });
+    const error = await adapter.createOnChainContextGraph({ accessPolicy: 1, publishPolicy: 0, publishers: [AUTHOR] })
+      .catch((err: unknown) => err);
+    expect(error).not.toBeInstanceOf(InvalidContextGraphPublishersError);
+    expect(isChainRpcTransportError(error)).toBe(true);
+    expect(error).toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', cause: estimate, contextGraphRegistrationSubmitted: false });
+    expect(classifyContextGraphRegistrationFailure(error)).toBe('definitive-failure');
+  });
+
   it('refuses an invalid list before anything is sent', async () => {
     const adapter = adapterWith({});
     const sent = vi.fn(async () => RECEIPT);
@@ -207,8 +241,8 @@ describe('createOnChainContextGraph with a publisher list', () => {
 describe('reading and changing a publisher list', () => {
   const RECEIPT = { hash: '0xdef', blockNumber: 7, index: 2, status: 1, logs: [] };
 
-  function ownedBy(owner: string | (() => Promise<string>), facade: Record<string, unknown> = {}): any {
-    const adapter = adapterWith(facade);
+  function ownedBy(owner: string | (() => Promise<string>), facade: Record<string, unknown> = {}, code?: string): any {
+    const adapter = adapterWith(facade, code);
     const getContextGraphOwner = vi.fn(typeof owner === 'string' ? async () => owner : owner);
     adapter.contracts.contextGraphStorage = connectable({ getContextGraphOwner });
     return adapter;
@@ -226,6 +260,9 @@ describe('reading and changing a publisher list', () => {
     expect(getPublishers).toHaveBeenCalledWith(9n);
     const absent = vi.fn(async () => { throw missingRevertData(); });
     await expect(adapterWith({ getPublishers: absent }).getContextGraphPublishers(9n)).resolves.toBeUndefined();
+    // On 10.1.0 the same shape is a failed read, which the caller may retry.
+    await expect(adapterWith({ getPublishers: absent }, runtimeCode('getPublishers')).getContextGraphPublishers(9n))
+      .rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED' });
   });
 
   it('passes other read failures on, and needs a ContextGraphs contract', async () => {
@@ -282,6 +319,14 @@ describe('reading and changing a publisher list', () => {
     await expect(adapter.changeContextGraphPublishers(9n, 'add', [AUTHOR])).rejects.toThrow(/older than 10\.1\.0/);
     adapter.sendContractTransaction = vi.fn(async () => { throw new Error('nonce too low'); });
     await expect(adapter.changeContextGraphPublishers(9n, 'add', [AUTHOR])).rejects.toThrow('nonce too low');
+  });
+
+  it('fails a change retryably when its gas estimate fails without revert data on 10.1.0', async () => {
+    const adapter = ownedBy(DEPLOYER, {}, runtimeCode('addPublishers', 'removePublishers'));
+    const estimate = jsonRpcErrorOnEstimate();
+    adapter.sendContractTransaction = vi.fn(async () => { throw estimate; });
+    await expect(adapter.changeContextGraphPublishers(9n, 'remove', [AUTHOR]))
+      .rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', cause: estimate });
   });
 });
 

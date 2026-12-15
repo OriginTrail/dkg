@@ -6,8 +6,13 @@
  * capability probe.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { InvalidContextGraphPublishersError, type ExternalAuthorSigners } from '@origintrail-official/dkg-chain';
+import {
+  InvalidContextGraphPublishersError,
+  RpcEndpointsExhaustedError,
+  type ExternalAuthorSigners,
+} from '@origintrail-official/dkg-chain';
 import { generateCustodialAgent } from '../src/agent-keystore.js';
+import { ContextGraphMethods } from '../src/dkg-agent-context-graph.js';
 import {
   assertPcaRegistrationCurator,
   assertPcaSponsor,
@@ -162,5 +167,25 @@ describe('chainKeepsPublisherLists', () => {
     await expect(chainKeepsPublisherLists({})).resolves.toBe(false);
     await expect(chainKeepsPublisherLists({ supportsContextGraphPublisherList: async () => { throw new Error('rpc down'); } }))
       .rejects.toThrow('rpc down');
+  });
+});
+
+describe('creating an open-contribution graph that a PCA pays for', () => {
+  function create(chain: unknown) {
+    const agent = { store: {}, chain, log: { info: vi.fn() }, contextGraphExists: vi.fn(async () => false) };
+    return ContextGraphMethods.prototype.createContextGraph.call(agent as never, {
+      id: 'pca-open', name: 'PCA open', publishPolicy: 1, publishAuthorityAccountId: 7n,
+    });
+  }
+
+  it('fails with the chain error when the chain cannot say whether it keeps publisher lists', async () => {
+    // A transport error, which the daemon answers with a retryable 503, rather than a guess either way.
+    const outage = new RpcEndpointsExhaustedError('contextGraphs.isAuthorizedAuthor read failed on all configured RPC endpoints');
+    await expect(create({ supportsContextGraphPublisherList: async () => { throw outage; } })).rejects.toBe(outage);
+  });
+
+  it('refuses it before ContextGraphs 10.1.0, where a PCA is the publish authority of a curated graph', async () => {
+    await expect(create({ supportsContextGraphPublisherList: async () => false }))
+      .rejects.toThrow('`publishAuthorityAccountId` is only valid with curated publishPolicy (0).');
   });
 });

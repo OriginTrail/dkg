@@ -159,7 +159,8 @@ export class ContextGraphMethods extends DKGAgentBase {
       // Before ContextGraphs 10.1.0 a PCA is the publish authority, so only a
       // curated-contribution registration can name one. From 10.1.0 on (OT-RFC-76)
       // it only sponsors, so any graph may; only this rare case reads the chain.
-      if (opts.publishPolicy === 1 && !(await chainKeepsPublisherLists(this.chain).catch(() => true))) {
+      // A failed read fails the create (an RPC outage is retryable) rather than guessing.
+      if (opts.publishPolicy === 1 && !(await chainKeepsPublisherLists(this.chain))) {
         throw new Error(
           '`publishAuthorityAccountId` is only valid with curated publishPolicy (0).',
         );

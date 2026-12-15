@@ -6,13 +6,22 @@
  *
  * Every call works against both facades: on a facade before 10.1.0 the
  * selector is absent, which is deterministic on every endpoint, so it is
- * neither failed over nor retried, and the call answers `undefined`.
+ * neither failed over nor retried, and the call answers `undefined`. A revert
+ * without data counts as "absent" only once the facade's bytecode confirms it
+ * (`contextGraphsMethodAbsent`); otherwise it is a retryable chain read failure.
  */
-import { ethers } from 'ethers';
+import { ethers, type Contract } from 'ethers';
 import type { TxResult } from './chain-adapter.js';
 import { EVMChainAdapterBase } from './evm-adapter-base.js';
 import { isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
-import { isAbsentContractViewError } from './context-graph-author-gate.js';
+import {
+  contextGraphsCallFailedError,
+  contextGraphsMethodAbsent,
+  isAbsentContractViewError,
+  isPreSendCallFailure,
+  isRevertWithoutData,
+  type ContextGraphsPublisherListMethod,
+} from './context-graph-author-gate.js';
 import {
   ContextGraphOwnerNotHeldError,
   InvalidContextGraphPublishersError,
@@ -41,8 +50,8 @@ export class PublisherListMethods extends EVMChainAdapterBase {
       );
       return Boolean(allowed);
     } catch (err) {
-      if (isAbsentContractViewError(err)) return undefined;
-      throw err;
+      if (await this.contextGraphsLacks(contextGraphs, 'isAuthorizedAuthor', err)) return undefined;
+      throw isRevertWithoutData(err) ? contextGraphsCallFailedError('isAuthorizedAuthor', err) : err;
     }
   }
 
@@ -51,10 +60,21 @@ export class PublisherListMethods extends EVMChainAdapterBase {
    * `ContextGraphPublisherList` in context-graph-publisher-list.ts. Asks the
    * author gate about the zero address, which 10.1.0 answers `false` at once
    * and an older facade cannot answer at all. One eth_call, not cached:
-   * registrations are rare, and the answer changes at the switch.
+   * registrations are rare, and the answer changes at the switch. Rejects,
+   * retryably, when the chain cannot be read.
    */
   async supportsContextGraphPublisherList(): Promise<boolean> {
     return (await this.isAuthorizedAuthor(0n, ethers.ZeroAddress)) !== undefined;
+  }
+
+  /** Whether `err`, from calling `method`, proves the deployed ContextGraphs lacks it; see `contextGraphsMethodAbsent`. */
+  protected contextGraphsLacks(
+    contextGraphs: Contract,
+    method: ContextGraphsPublisherListMethod,
+    err: unknown,
+  ): Promise<boolean> {
+    return contextGraphsMethodAbsent(this, contextGraphs, method, err, (address) =>
+      this.readProvider('contextGraphs.getCode', (provider) => provider.getCode(address)));
   }
 
   /**
@@ -74,8 +94,8 @@ export class PublisherListMethods extends EVMChainAdapterBase {
       );
       return publishers.map((address) => ethers.getAddress(address));
     } catch (err) {
-      if (isAbsentContractViewError(err)) return undefined;
-      throw err;
+      if (await this.contextGraphsLacks(contextGraphs, 'getPublishers', err)) return undefined;
+      throw isRevertWithoutData(err) ? contextGraphsCallFailedError('getPublishers', err) : err;
     }
   }
 
@@ -101,18 +121,20 @@ export class PublisherListMethods extends EVMChainAdapterBase {
       throw new Error(`Context graph ${contextGraphId} does not exist on chain.`);
     });
     if (!signer) throw new ContextGraphOwnerNotHeldError(contextGraphId, owner);
+    const method = change === 'add' ? 'addPublishers' : 'removePublishers';
     let receipt: ethers.TransactionReceipt;
     try {
       receipt = await this.sendContractTransaction(
         contextGraphs,
-        change === 'add' ? 'addPublishers' : 'removePublishers',
+        method,
         [contextGraphId, list],
         signer,
         `${change} context graph publishers`,
       );
     } catch (err) {
-      if (isAbsentContractViewError(err)) throw publisherListUnsupportedError();
-      throw err;
+      if (await this.contextGraphsLacks(contextGraphs, method, err)) throw publisherListUnsupportedError();
+      // A revert without data from the gas estimate: nothing was sent.
+      throw isRevertWithoutData(err) && isPreSendCallFailure(err) ? contextGraphsCallFailedError(method, err) : err;
     }
     return {
       hash: receipt.hash,

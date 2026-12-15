@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * OT-RFC-76 author gate, chain side (ContextGraphs 10.1.0): the absent-view classifier,
- * the capability guard, `EVMChainAdapter.isAuthorizedAuthor` against a stubbed
- * facade, and decoding of the new revert from the vendored ABI.
+ * the bytecode check that confirms a revert without data, the capability guard,
+ * `EVMChainAdapter.isAuthorizedAuthor` against a stubbed facade, and decoding of
+ * the new revert from the vendored ABI.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ethers, Interface } from 'ethers';
 import { createRequire } from 'node:module';
 import {
   AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER_ERROR,
+  CONTEXT_GRAPHS_PUBLISHER_LIST_METHODS,
+  codeHasDispatcherSelector,
   hasContextGraphAuthorGate,
   isAbsentContractViewError,
+  isRevertWithoutData,
 } from '../src/context-graph-author-gate.js';
+import { isChainRpcTransportError } from '../src/chain-rpc-transport-error.js';
 import { decodeEvmError, EVMChainAdapter, type EVMAdapterConfig } from '../src/evm-adapter.js';
 import { connectable } from './connectable.js';
 
@@ -51,11 +56,38 @@ function builtinCallException(data: string | null): Error {
   return ethers.AbiCoder.getBuiltinCallException('call', { to: '0x0000000000000000000000000000000000000002', data: '0x' }, data);
 }
 
-function adapterWith(contextGraphs: unknown): EVMChainAdapter {
+const CONTEXT_GRAPHS = '0x00000000000000000000000000000000000000c6';
+const contextGraphsInterface = new Interface(contextGraphsAbi);
+
+/** Runtime code whose dispatcher has an entry (PUSH4 selector) for each named method: none is a facade before 10.1.0. */
+function runtimeCode(...methods: string[]): string {
+  return `0x6080604052${methods.map((name) => `63${contextGraphsInterface.getFunction(name)!.selector.slice(2)}`).join('')}00`;
+}
+
+/** What ethers v6 makes of a JSON-RPC error body on `eth_call` (a provider's HTTP-200 rate limit here). */
+function jsonRpcErrorOnCall(): Error {
+  const provider = new ethers.JsonRpcProvider('http://127.0.0.1:59998', 31337, { staticNetwork: true });
+  try {
+    return provider.getRpcError(
+      { method: 'eth_call', params: [{ to: CONTEXT_GRAPHS, data: '0x1a4a7015' }], id: 1, jsonrpc: '2.0' },
+      { id: 1, error: { code: -32005, message: 'rate limit exceeded' } },
+    );
+  } finally {
+    provider.destroy();
+  }
+}
+
+function adapterWith(contextGraphs: unknown, options: { code?: string } = {}) {
   const adapter = new EVMChainAdapter(minimalConfig());
+  const getCode = vi.fn(async () => options.code ?? runtimeCode());
+  const readProvider = (adapter as any).readProvider.bind(adapter);
+  (adapter as any).readProvider = (label: string, fn: (provider: unknown) => Promise<unknown>, opts?: unknown) =>
+    label === 'contextGraphs.getCode' ? fn({ getCode }) : readProvider(label, fn, opts);
   (adapter as any).init = async () => undefined;
-  (adapter as any).contracts.contextGraphs = contextGraphs === undefined ? undefined : connectable(contextGraphs);
-  return adapter;
+  (adapter as any).contracts.contextGraphs = contextGraphs === undefined
+    ? undefined
+    : connectable(Object.assign(contextGraphs as object, { target: CONTEXT_GRAPHS }));
+  return Object.assign(adapter, { codeReads: getCode });
 }
 
 describe('isAbsentContractViewError', () => {
@@ -96,6 +128,34 @@ describe('isAbsentContractViewError', () => {
     });
     expect(isAbsentContractViewError(otherReasonNoData)).toBe(false);
   });
+
+  it('cannot tell a JSON-RPC error on eth_call from an absent view: ethers gives both one shape', () => {
+    const coerced = jsonRpcErrorOnCall();
+    expect(coerced).toMatchObject({ code: 'CALL_EXCEPTION', action: 'call', data: null, reason: null });
+    expect((coerced as { info?: { error?: unknown } }).info?.error).toEqual({ code: -32005, message: 'rate limit exceeded' });
+    expect(isAbsentContractViewError(coerced)).toBe(true);
+    expect(isRevertWithoutData(coerced)).toBe(true);
+    expect(isRevertWithoutData(ethers.makeError('could not decode result data', 'BAD_DATA', { value: '0x' }))).toBe(false);
+  });
+});
+
+describe('codeHasDispatcherSelector', () => {
+  it('finds a selector only as a PUSH4 operand', () => {
+    const selector = contextGraphsInterface.getFunction('isAuthorizedAuthor')!.selector;
+    expect(codeHasDispatcherSelector(runtimeCode('isAuthorizedAuthor'), selector)).toBe(true);
+    expect(codeHasDispatcherSelector(runtimeCode('isAuthorizedAuthor').toUpperCase().replace('0X', '0x'), selector)).toBe(true);
+    expect(codeHasDispatcherSelector(runtimeCode('getPublishers'), selector)).toBe(false);
+    // The same four bytes behind another opcode are not a dispatcher entry.
+    expect(codeHasDispatcherSelector(`0x60${selector.slice(2)}00`, selector)).toBe(false);
+  });
+
+  it('checks each method by the signature in the vendored ContextGraphs ABI', () => {
+    for (const [name, signature] of Object.entries(CONTEXT_GRAPHS_PUBLISHER_LIST_METHODS)) {
+      expect(contextGraphsInterface.getFunction(name)!.format('sighash')).toBe(signature);
+      // A selector with a leading zero byte would be pushed with fewer than four bytes.
+      expect(contextGraphsInterface.getFunction(name)!.selector.slice(2, 4)).not.toBe('00');
+    }
+  });
 });
 
 describe('hasContextGraphAuthorGate', () => {
@@ -126,7 +186,7 @@ describe('EVMChainAdapter.isAuthorizedAuthor', () => {
   });
 
   it('resolves undefined, after one call, on a facade without the view (< 10.1.0)', async () => {
-    for (const absent of [missingRevertData, () => builtinCallException('0x')]) {
+    for (const absent of [missingRevertData, () => builtinCallException('0x'), jsonRpcErrorOnCall]) {
       let calls = 0;
       const adapter = adapterWith({
         isAuthorizedAuthor: async () => {
@@ -136,7 +196,24 @@ describe('EVMChainAdapter.isAuthorizedAuthor', () => {
       });
       await expect(adapter.isAuthorizedAuthor(7n, AUTHOR)).resolves.toBeUndefined();
       expect(calls).toBe(1);
+      // The bytecode settles a revert without data, once per adapter.
+      await expect(adapter.isAuthorizedAuthor(8n, AUTHOR)).resolves.toBeUndefined();
+      expect(adapter.codeReads).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it('rejects retryably when a call without revert data fails on a facade that has the view (10.1.0)', async () => {
+    const coerced = jsonRpcErrorOnCall();
+    const adapter = adapterWith(
+      { isAuthorizedAuthor: async () => { throw coerced; } },
+      { code: runtimeCode('isAuthorizedAuthor', 'getPublishers') },
+    );
+    const failure = await adapter.isAuthorizedAuthor(7n, AUTHOR).catch((err: unknown) => err);
+    expect(isChainRpcTransportError(failure)).toBe(true);
+    expect(failure).toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', cause: coerced });
+    // The capability probe that registration and create ask fails the same way, never "before 10.1.0".
+    await expect(adapter.supportsContextGraphPublisherList()).rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED' });
+    expect(adapter.codeReads).toHaveBeenCalledTimes(1);
   });
 
   it('resolves undefined without a ContextGraphs binding', async () => {

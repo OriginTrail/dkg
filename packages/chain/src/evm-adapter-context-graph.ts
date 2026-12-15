@@ -41,7 +41,12 @@ import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 import { isRetryableRpcError, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
 import { isContextGraphAuthorityIndexRetryableError } from './context-graph-authority-index.js';
 import { contextGraphCreateCall, publisherListUnsupportedError } from './context-graph-publisher-list.js';
-import { isAbsentContractViewError } from './context-graph-author-gate.js';
+import {
+  contextGraphsCallFailedError,
+  contextGraphsMethodAbsent,
+  isPreSendCallFailure,
+  isRevertWithoutData,
+} from './context-graph-author-gate.js';
 import type { EvmSigner } from './evm-signer.js';
 import { markContextGraphRegistrationNotSubmitted } from
   './context-graph-registration-error.js';
@@ -650,8 +655,18 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
           // unrelated first-attempt revert (invalid access/publish policy, PCA
           // coherence failure, paused contract, insufficient balance, RPC error)
           // must NOT trigger a state-changing TRAC approval before re-failing.
-          if (params.publishers !== undefined && isAbsentContractViewError(err)) {
-            throw markContextGraphRegistrationNotSubmitted(publisherListUnsupportedError());
+          if (params.publishers !== undefined) {
+            // A revert without data is "this facade predates 10.1.0" only when its bytecode lacks the
+            // call; otherwise the gas estimate hit an RPC error, nothing was sent, and it is retryable.
+            const absent = await contextGraphsMethodAbsent(this, contextGraphs, 'createContextGraphWithPublishers', err,
+              (address) => this.readProvider('contextGraphs.getCode', (provider) => provider.getCode(address)),
+            ).catch((readFailure: unknown) => { throw markContextGraphRegistrationNotSubmitted(readFailure); });
+            if (absent) throw markContextGraphRegistrationNotSubmitted(publisherListUnsupportedError());
+            if (isRevertWithoutData(err) && isPreSendCallFailure(err)) {
+              throw markContextGraphRegistrationNotSubmitted(
+                contextGraphsCallFailedError('createContextGraphWithPublishers', err),
+              );
+            }
           }
           if (!isTooLowAllowanceError(err)) {
             throw err;

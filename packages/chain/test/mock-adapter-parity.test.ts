@@ -165,6 +165,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // The mock has no wallet pool.
   'contextGraphOwnerWallet',
   'rosterSigner',
+  // OT-RFC-76: the bytecode check that tells a ContextGraphs without a method from a call that
+  // failed. The mock has no contract code.
+  'contextGraphsLacks',
   'selectFundedSignerOrThrow', // strict funding diagnostic used by EVM publish planning
   'quoteRequiredPublishTokenAmount', // shared protected AskStorage quote behind EVM reads/planning
   // Protected EVM contract-read boundary shared by storage and publish mixins.
