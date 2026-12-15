@@ -109,6 +109,27 @@ describe('OxigraphStore persistence', () => {
     expect(flushBarrier.snapshotWrites).toBe(1);
   });
 
+  it('persists staging cleanup without publishing a failed replacement as a graph revision', async () => {
+    const store = new OxigraphStore(join(dir, 'store.nq'), { flushDelayMs: 0 });
+    const engine = (store as unknown as { store: { update(text: string): void } }).store;
+    const graph = SAMPLE[0]!.graph!;
+    try {
+      await store.insert(SAMPLE);
+      await store.flush();
+      const revision = store.getWriteRevision(graph);
+      const update = vi.spyOn(engine, 'update')
+        .mockImplementationOnce(() => { throw new Error('replacement failed'); })
+        .mockImplementationOnce(() => { throw new Error('cleanup failed'); });
+      await expect(store.replaceGraph(graph, SAMPLE)).rejects.toThrow('replacement failed');
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(update.mock.calls[1]![0]).toMatch(/^DROP SILENT GRAPH/);
+      expect(store.getWriteRevision(graph)).toEqual(revision);
+      await vi.waitFor(() => expect(flushBarrier.snapshotWrites).toBe(2));
+      await store.flush();
+      expect(flushBarrier.snapshotWrites).toBe(2);
+    } finally { vi.restoreAllMocks(); await store.close(); }
+  });
+
   it('persists a partial mutation even when the operation throws before scheduling a flush', async () => {
     const path = join(dir, 'store.nq');
     const store = new OxigraphStore(path, { flushDelayMs: 60_000 });
