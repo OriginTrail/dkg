@@ -377,8 +377,8 @@ export function contextGraphVerifiableMemoryRootUri(contextGraphId: string, subG
   return contextGraphLayerBaseUri(contextGraphId, MemoryLayer.VerifiableMemory, subGraphName);
 }
 
-export function contextGraphVerifiableMemoryUri(contextGraphId: string, verifiableMemoryId: string): string {
-  return `${contextGraphVerifiableMemoryRootUri(contextGraphId)}/${verifiableMemoryId}`;
+export function contextGraphVerifiableMemoryUri(contextGraphId: string, verifiableMemoryId: string, subGraphName?: string): string {
+  return `${contextGraphVerifiableMemoryRootUri(contextGraphId, subGraphName)}/${verifiableMemoryId}`;
 }
 
 export function contextGraphVerifiableMemoryMetaUri(contextGraphId: string, verifiableMemoryId: string): string {
