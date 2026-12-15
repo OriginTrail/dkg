@@ -6,7 +6,7 @@ import { accountSubscriptionChanges, type SubscriptionAccountingChange } from '.
 import { rehydratedSubscriptionReachedSafeState, type PersistedContextGraphSubscriptionActivationOptions, type PersistedContextGraphSubscriptionActivationPorts } from './context-graph-subscription-authority-recovery.js';
 import type { ContextGraphSub, ContextGraphSubscriptionRecord, ContextGraphSubscriptionRehydrationInternalStatus } from './dkg-agent-types.js';
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
-import { sameSubscriptionIntent, sameDurableSubscriptionIntent, contextGraphSubscriptionAdmissionPremisesEqual, isContextGraphSubscriptionStoredAgain } from './context-graph-subscription-policy.js';
+import { isAdmittedContextGraphSubscription, sameSubscriptionIntent, sameDurableSubscriptionIntent, contextGraphSubscriptionAdmissionPremisesEqual, isContextGraphSubscriptionStoredAgain } from './context-graph-subscription-policy.js';
 
 type Dormancy = ReadonlyMap<string, ContextGraphDormancyReason>;
 function applyDormancy(dormancy: Map<string, ContextGraphDormancyReason>, id: string, after: ContextGraphDormancyReason | undefined): void {
@@ -52,14 +52,14 @@ type TransitionDecision = {
   settlement: ActivationOutcome | undefined;
 };
 function shouldHoldRollingSlot(subscription: ContextGraphSub, persisted: boolean,
-  status: ContextGraphSubscriptionRehydrationInternalStatus | null): boolean {
-  return status?.rehydrationEnabled === true && status.activationCap > 0 && persisted
+  status: ContextGraphSubscriptionRehydrationInternalStatus | null, capExempt: boolean): boolean {
+  return !capExempt && status?.rehydrationEnabled === true && status.activationCap > 0 && persisted
     && subscription.coreHosted !== true && subscription.subscribed
     && !rehydratedSubscriptionReachedSafeState(subscription);
 }
 /** Event semantics are decided once, before any shared collection or waiter is changed. */
 function reduceSubscriptionTransition(event: TransitionEvent, current: {
-  facts: SubscriptionFacts;
+  facts: SubscriptionFacts; capExempt: boolean;
   live: ContextGraphSub | undefined; status: ContextGraphSubscriptionRehydrationInternalStatus | null;
 }): TransitionDecision {
   const normalized = (persisted: boolean, liveActive: boolean, hosted: boolean,
@@ -85,7 +85,7 @@ function reduceSubscriptionTransition(event: TransitionEvent, current: {
     case 'activated':
       return normalized(true, true, event.subscription.coreHosted === true, undefined,
         { kind: 'committed', subscription: event.subscription },
-        shouldHoldRollingSlot(event.subscription, true, current.status) ? 'acquire' : 'release');
+        shouldHoldRollingSlot(event.subscription, true, current.status, current.capExempt) ? 'acquire' : 'release');
     default: {
       const exhaustive: never = event;
       throw new Error(`Unknown subscription transition: ${String(exhaustive)}`);
@@ -112,6 +112,20 @@ export class ContextGraphSubscriptionActivations {
   constructor(private readonly ports: SubscriptionActivationPorts) {}
   private readonly pending = new Map<string, ActivationAttempt>();
   private readonly recoveryReservations = new Set<string>();
+  private readonly capExemptIds = new Set<string>();
+  /** Startup's recent-graph exemptions survive deferred authority and rolling recovery. */
+  setActivationCapExemptIds(ids: Iterable<string>): void {
+    this.capExemptIds.clear();
+    for (const id of ids) this.capExemptIds.add(id);
+  }
+  countsAgainstActivationCap(row: Pick<ContextGraphSubscriptionRecord, 'id' | 'coreHosted'>): boolean {
+    return row.coreHosted !== true && !this.capExemptIds.has(row.id);
+  }
+  canAdmitAutomaticHosting(id: string): boolean {
+    return this.pending.get(id)?.phase.kind !== 'installing'
+      && (!this.ports.contextGraphSubscriptionDormancyById.has(id)
+        || isAdmittedContextGraphSubscription(this.ports.subscribedContextGraphs.get(id)));
+  }
   // Startup uses the same incremental transitions as retries, but only publishes
   // the completed report once the startup lifecycle finishes its authority pass.
   private startupAccounting: ContextGraphSubscriptionRehydrationInternalStatus | null = null;
@@ -139,6 +153,7 @@ export class ContextGraphSubscriptionActivations {
     return this.startupAccounting ? this.completeRehydration() : null;
   }
   reset(rows: readonly ContextGraphSubscriptionRecord[]): void {
+    this.capExemptIds.clear();
     for (const id of this.pending.keys()) this.cancel(id);
     this.ports.contextGraphSubscriptionDormancyById.clear();
     for (const row of rows) this.attemptFor(row);
@@ -161,7 +176,7 @@ export class ContextGraphSubscriptionActivations {
   /** One policy owns slot occupancy during startup, activation commit and readiness changes. */
   private reconcileRollingSlot(id: string, subscription: ContextGraphSub, persisted: boolean): boolean {
     const ports = this.ports, status = this.startupAccounting ?? ports.getStatus();
-    if (shouldHoldRollingSlot(subscription, persisted, status)) {
+    if (shouldHoldRollingSlot(subscription, persisted, status, this.capExemptIds.has(id))) {
       ports.contextGraphSubscriptionRehydrationSlotIds.add(id);
       return false;
     }
@@ -225,7 +240,7 @@ export class ContextGraphSubscriptionActivations {
       const reason = ports.contextGraphSubscriptionDormancyById.get(id);
       const before = { persisted, active: persisted && reason === undefined, hosted: hostedBefore.has(id) };
       return { id, before, decision: reduceSubscriptionTransition(event, {
-        facts: before,
+        facts: before, capExempt: this.capExemptIds.has(id),
         live: ports.subscribedContextGraphs.get(id), status,
       }) };
     });
@@ -261,7 +276,7 @@ export class ContextGraphSubscriptionActivations {
   /** One retry owns installation, repair, network effects, rollback and commit. */
   async activate(row: ContextGraphSubscriptionRecord, ports: PersistedContextGraphSubscriptionActivationPorts,
     options: PersistedContextGraphSubscriptionActivationOptions = {}): Promise<ContextGraphSub> {
-    const reserved = options.respectActivationCap === true && row.coreHosted !== true;
+    const reserved = options.respectActivationCap === true && this.countsAgainstActivationCap(row);
     if (reserved) {
       if (this.recoveryReservations.has(row.id)) throw changed();
       const status = this.startupAccounting ?? this.ports.getStatus();
@@ -275,10 +290,9 @@ export class ContextGraphSubscriptionActivations {
         if (attempt.phase.kind === 'installing') occupied.add(attempt.intent.id);
       }
       for (const id of occupied) {
-        if (this.ports.subscribedContextGraphs.get(id)?.coreHosted === true) occupied.delete(id);
+        if (!this.countsAgainstActivationCap({ id, coreHosted: this.ports.subscribedContextGraphs.get(id)?.coreHosted })) occupied.delete(id);
       }
-      if (status && status.activationCap > 0 && occupied.size >= status.activationCap) {
-        throw new SubscriptionActivationCapacityError();
+      if (status && status.activationCap > 0 && occupied.size >= status.activationCap) {        throw new SubscriptionActivationCapacityError();
       }
       this.recoveryReservations.add(row.id);
     }
