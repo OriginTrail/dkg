@@ -45,8 +45,10 @@ import {
   readGraphFirstHolderCountQuery,
   readGraphInsertQuads,
   readGraphKeyedTriplesWithin,
+  readGraphMemberHeldQuery,
   readGraphMemberPageQuery,
   readGraphMemberSizeQuery,
+  readGraphMemberStreamQuery,
   readGraphMemberTriplesWithin,
   readGraphMissingTripleAsk,
   readGraphRepairLeave,
@@ -445,7 +447,7 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
       expect(await count(readGraphSizeQuery(R))).toBe(0);
     });
 
-    it('copies a member graph in windows its page reads name, by keys, blank nodes included', async () => {
+    it('copies a member graph in windows of its reads, by keys, blank nodes included, and counts what the read graph holds of it', async () => {
       const cg = freshContextGraph();
       const root = `did:dkg:context-graph:${cg}`;
       const g = `${root}/_verifiable_memory/${AGENT}/1`, other = `${root}/_verifiable_memory/${AGENT}/2`;
@@ -467,24 +469,22 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
       expect(await count(readGraphMemberTriplesWithin([g, other], 100))).toBe(52);
       expect(await count(readGraphMemberTriplesWithin([`${root}/_verifiable_memory/${AGENT}/none`], 10))).toBe(0);
 
-      // Both forms of page read name the same triples at every position, up to the end of the graph.
-      const form = backend === 'blazegraph' ? 'slice' : 'offset';
-      const read = async (offset: number, limit: number, by: 'offset' | 'slice' = form): Promise<MemberTriple[]> => {
-        const within = by === 'slice' ? Math.min(limit, 50 - offset) : limit;
-        if (within < 1) return [];
-        return (await select(readGraphMemberPageQuery(g, { offset, limit: within }, by))).map((row) => [row.s!, row.p!, row.o!] as const);
-      };
-      // Reads of one triple come back in the store's order; a read of many may not (Blazegraph returns chunks in any order).
+      // A build on Oxigraph reads a window by OFFSET, in the store's order; one on Blazegraph takes it from one read of
+      // the whole graph, in the order that read returns. Reads of one triple by OFFSET come back in the store's order.
+      const tripleOf = (row: Record<string, string>) => [row.s!, row.p!, row.o!] as const;
+      const streamed = (await select(readGraphMemberStreamQuery(g))).map(tripleOf);
+      expect(streamed.map((triple) => triple.join(' ')).sort()).toEqual(all);
+      const read = async (offset: number, limit: number): Promise<MemberTriple[]> => backend === 'blazegraph'
+        ? streamed.slice(offset, offset + limit)
+        : (await select(readGraphMemberPageQuery(g, { offset, limit }))).map(tripleOf);
       const order: string[] = [];
       for (let at = 0; at < 50; at += 1) order.push((await read(at, 1))[0]!.join(' '));
       expect([...order].sort()).toEqual(all);
       expect((await read(0, 50)).map((triple) => triple.join(' ')).sort()).toEqual(all);
-      for (const by of backend === 'blazegraph' ? ['offset', 'slice'] as const : ['offset'] as const) {
-        for (const offset of [0, 1, 9, 10, 48, 49]) expect((await read(offset, 2, by)).map((triple) => triple.join(' ')), `${by} at ${offset}`).toEqual(order.slice(offset, offset + 2));
-      }
-      expect(await read(50, 2, 'offset')).toEqual([]);
-      // Blazegraph's order keeps each subject's triples together, and each predicate's within them, so a window names its
-      // subjects whole. Oxigraph's in-memory store reads a graph in the reverse order of its writes, which scatters them.
+      for (const offset of [0, 1, 9, 10, 48, 49]) expect((await read(offset, 2)).map((triple) => triple.join(' ')), `at ${offset}`).toEqual(order.slice(offset, offset + 2));
+      expect(await read(50, 2)).toEqual([]);
+      // Oxigraph's in-memory store reads a graph in the reverse order of its writes, which scatters a subject's triples
+      // over windows: a window then names some by triple.
       const together = (keyOf: (triple: string) => string) => {
         const seen = new Set<string>();
         return order.every((triple, at) => {
@@ -495,8 +495,13 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
           return true;
         });
       };
-      expect(together((triple) => triple.split(' ')[0]!)).toBe(backend === 'blazegraph');
-      if (backend === 'blazegraph') expect(together((triple) => triple.split(' ').slice(0, 2).join(' '))).toBe(true);
+      if (backend === 'oxigraph') expect(together((triple) => triple.split(' ')[0]!)).toBe(false);
+      // What the read graph holds of the graph, counted by a join: nothing yet.
+      const held = async () => {
+        const [row] = await select(readGraphMemberHeldQuery(R, g));
+        return [Number(/\d+/.exec(row!.size!)![0]), Number(/\d+/.exec(row!.held!)![0])];
+      };
+      expect(await held()).toEqual([50, 0]);
 
       // A copy under another state or generation copies nothing.
       const building = await setState({ readGraph: R, state: 'building', generation: 7, ...versions() });
@@ -554,7 +559,12 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
       }
       expect(await triples(R)).toEqual(all);
       expect(await ask(readGraphMissingTripleAsk(R, g))).toBe(false);
-      if (backend === 'blazegraph') expect(byTriple).toBe(0);
+      expect(await held()).toEqual([50, 50]);
+      if (backend === 'oxigraph') expect(byTriple).toBeGreaterThan(0);
+      // A triple the read graph holds of another graph alone is not counted for this one.
+      await update(`INSERT DATA { GRAPH <${R}> { <urn:o> <urn:p> "other" } }`);
+      await update(`DELETE DATA { GRAPH <${R}> { <urn:s0> <urn:p0> "v0" } }`);
+      expect(await held()).toEqual([50, 49]);
     });
 
     it('copies a plain literal by key as the store holds it, with xsd:string or without', async () => {

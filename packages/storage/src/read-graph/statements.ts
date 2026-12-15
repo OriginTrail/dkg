@@ -72,7 +72,6 @@ export class ReadGraphDeltaFormError extends Error {
 }
 
 const HOLDER = '?readGraphHolder';
-const BLAZEGRAPH = 'http://www.bigdata.com/rdf#';
 const EVM_ADDRESS = /^0x[0-9a-f]{40}$/;
 
 /** A membership test as a SPARQL expression on `variable`, with the same answer for every graph name. */
@@ -261,9 +260,6 @@ export interface ReadGraphPage {
   readonly limit: number;
 }
 
-/** How a store reads a member graph by position: `OFFSET`, or Blazegraph's positional read (`bd:slice`). */
-export type ReadGraphPageForm = 'offset' | 'slice';
-
 /**
  * The triples of some member graphs counted up to `bound`, as `?n`: whether
  * one backfill batch of them stays within a budget, without reading further.
@@ -279,6 +275,29 @@ export function readGraphMemberTriplesWithin(graphs: readonly string[], bound: n
 /** The number of triples in one member graph, as `?n`. */
 export function readGraphMemberSizeQuery(graph: string): string {
   return `SELECT (COUNT(*) AS ?n) WHERE { GRAPH <${checkedGraph(graph)}> { ?s ?p ?o } }`;
+}
+
+/**
+ * Every triple of one member graph, as `?s ?p ?o`, in no stated order: the one
+ * read of a graph that a build streams and copies in windows on a store that
+ * keeps no position in a graph (`memberPages: 'stream'` in the adapter's
+ * read-graph capabilities).
+ */
+export function readGraphMemberStreamQuery(graph: string): string {
+  return `SELECT ?s ?p ?o WHERE { GRAPH <${checkedGraph(graph)}> { ?s ?p ?o } }`;
+}
+
+/**
+ * Of one member graph, its size as `?size` and how many of its triples the
+ * read graph holds as `?held`, in one read: a copy of the graph in windows is
+ * complete when they are equal. It counts a join, which a store streams; an
+ * anti-join that found the triples missing would hold the whole graph.
+ */
+export function readGraphMemberHeldQuery(readGraph: string, graph: string): string {
+  const source = checkedGraph(graph);
+  const target = checkedReadGraph(readGraph);
+  return `SELECT ?size ?held WHERE {\n  { SELECT (COUNT(*) AS ?size) WHERE { GRAPH <${source}> { ?s ?p ?o } } }\n`
+    + `  { SELECT (COUNT(*) AS ?held) WHERE { GRAPH <${source}> { ?s ?p ?o } GRAPH <${target}> { ?s ?p ?o } } }\n}`;
 }
 
 /**
@@ -325,14 +344,25 @@ export function readGraphKeyedTriplesWithin(graph: string, keys: ReadGraphCopyKe
 }
 
 /**
+ * Of the triples that `keys` name in a member graph, the number the read graph
+ * holds as well, counted up to `bound`, as `?n`: a copy that read the graph
+ * again leaves out the keys whose triples it copied already.
+ */
+export function readGraphKeyedTriplesHeld(readGraph: string, graph: string, keys: ReadGraphCopyKeys, bound: number): string {
+  if (!Number.isSafeInteger(bound) || bound < 1) throw new Error(`Invalid count bound: ${bound}`);
+  return `SELECT (COUNT(*) AS ?n) WHERE {\n  { SELECT ?s WHERE {\n${keyedTriples(graph, keys, readGraph)}\n  } LIMIT ${bound} }\n}`;
+}
+
+/**
  * One group per kind of key: `VALUES` rows joined with the graph, so each key is a lookup in the store's indexes. A
  * literal is made a term from its parts as the query runs, which finds the stored literal again however the store
  * reads it back: a store that keeps a number or a date as a value reads it in its own form, and Blazegraph refuses a
  * query that writes out a literal its datatype does not accept, though it stores and reads one. A plain literal is
  * looked for as itself and typed `xsd:string`, the second left out where the two are one term.
  */
-function keyedTriples(graph: string, keys: ReadGraphCopyKeys): string {
-  const source = `GRAPH <${checkedGraph(graph)}> { ?s ?p ?o }`;
+function keyedTriples(graph: string, keys: ReadGraphCopyKeys, heldIn?: string): string {
+  // With `heldIn`, each triple is looked up in the read graph as well, by all three of its terms.
+  const source = `GRAPH <${checkedGraph(graph)}> { ?s ?p ?o }${heldIn === undefined ? '' : ` GRAPH <${checkedReadGraph(heldIn)}> { ?s ?p ?o }`}`;
   const iri = (term: string) => `<${assertSafeIri(term)}>`;
   const row = (terms: readonly string[]) => `(${terms.join(' ')})`;
   const groups: string[] = [];
@@ -369,24 +399,17 @@ function checkedLanguage(tag: string): string {
 
 /**
  * The triples at a run of positions in the store's order of a member graph,
- * as `?s ?p ?o`: a build copies the graph in windows that reads like this one
- * name ({@link readGraphCopyKeyed}). While the graph does not change, a read
- * takes the same triples from one request to the next, though a read of more
- * than a few may return them in another order. `'slice'` is Blazegraph's
- * positional read, which finds the offset in the graph's index instead of
- * reading every triple before it, and the only stable read there: an `OFFSET`
- * read takes other triples from one request to the next. Blazegraph runs it
- * only in queries, not in updates, and fails it at or past the end of the
- * graph: the caller keeps it within the graph's size.
+ * as `?s ?p ?o`, by `OFFSET`: a build copies the graph in windows that reads
+ * like this one name ({@link readGraphCopyKeyed}), on an engine that reads an
+ * unchanged graph in one order on every request (`memberPages: 'offset'`).
+ * Blazegraph does not: its `OFFSET` reads take other triples from one request
+ * to the next, and its positional read (`bd:slice`) keeps where a graph starts
+ * in a cache that a write to an earlier graph makes stale. A build streams a
+ * graph there instead ({@link readGraphMemberStreamQuery}).
  */
-export function readGraphMemberPageQuery(graph: string, page: ReadGraphPage, form: ReadGraphPageForm): string {
-  const source = checkedGraph(graph);
+export function readGraphMemberPageQuery(graph: string, page: ReadGraphPage): string {
   // sparql-scan-allow: R3 -- reads a window of a build, or the triple before it, on an engine whose OFFSET pages keep their triples
-  if (form === 'offset') return `SELECT ?s ?p ?o WHERE { GRAPH <${source}> { ?s ?p ?o } }${pageModifiers(page)}`;
-  checkedPage(page);
-  const param = (name: string, value: number) => `<${BLAZEGRAPH}serviceParam> <${BLAZEGRAPH}slice.${name}> ${value} .`;
-  return `SELECT ?s ?p ?o WHERE {\n  GRAPH <${source}> {\n    SERVICE <${BLAZEGRAPH}slice> {\n      ?s ?p ?o .\n`
-    + `      ${param('offset', page.offset)}\n      ${param('limit', page.limit)}\n    }\n  }\n}`;
+  return `SELECT ?s ?p ?o WHERE { GRAPH <${checkedGraph(graph)}> { ?s ?p ?o } }${pageModifiers(page)}`;
 }
 
 function checkedPage(page: ReadGraphPage): void {

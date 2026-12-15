@@ -48,7 +48,7 @@ import { readGraphInventoryByPrefix } from '../graph-inventory-materialization.j
 import { assertGraphCatalogWithinInternalLimit, readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
-import { missingReadGraphMethods } from './adapter-contract.js';
+import { missingReadGraphMethods, streamingAdapterOf, type ReadGraphAdapterCapabilities } from './adapter-contract.js';
 import { memberGraphListingQuery } from './check.js';
 import { matchesGraphNameTest, readGraphMembership, type GraphNameTest } from './membership.js';
 import { readGraphLayerOf } from './read-graph-store.js';
@@ -70,9 +70,8 @@ import {
   readGraphMemberTriplesWithin,
   readGraphRepairLeave,
   type ReadGraphFence,
-  type ReadGraphPageForm,
 } from './statements.js';
-import { countOf, MemberWindowCopy } from './member-window-copy.js';
+import { countOf, MemberStreamCopy, MemberWindowCopy, type MemberWindowCopyContext } from './member-window-copy.js';
 
 /** How a job cuts its work. Each batch is one lock hold and one request. */
 export interface ReadGraphBatching {
@@ -358,8 +357,8 @@ class ReadGraphJob extends ReadGraphLifecycle {
   private batches = 0;
   /** The runtime's recovery generation when the job began (`./recovery.ts`). */
   private readonly recovery: number | undefined;
-  /** How the adapter reads a member graph by position, for a copy in windows; `undefined` when it knows of no stable read. */
-  private readonly memberPages: ReadGraphPageForm | undefined;
+  /** How the adapter reads a member graph to take windows from (`ReadGraphAdapterCapabilities.memberPages`); `undefined` when it declares none. */
+  private readonly memberPages: ReadGraphAdapterCapabilities['memberPages'];
 
   constructor(private readonly context: ReadGraphJobContext, readGraph: string, private readonly kind: ReadGraphJobKind) {
     const layer = readGraphLayerOf(context.store);
@@ -484,8 +483,9 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * time. A batch first counts its triples up to `triplesPerCopy`, in the same
    * lock hold, and is cut in half until it fits; one graph that holds more is
    * a batch of its own, copied in windows ({@link copyWindows}) before the
-   * batch ends, or whole where the adapter knows of no stable positional read
-   * (`ReadGraphAdapterCapabilities.memberPages`). `false` when the row moved on.
+   * batch ends, or whole where the adapter knows of no read of a graph to take
+   * windows from (`ReadGraphAdapterCapabilities.memberPages`). `false` when
+   * the row moved on.
    */
   async copy(row: ReadGraphStateRow, graphs: readonly string[], inService: () => boolean, size?: number): Promise<boolean> {
     const fence = fenceOf(row);
@@ -523,8 +523,8 @@ class ReadGraphJob extends ReadGraphLifecycle {
 
   /**
    * Copy one member graph that holds more than `triplesPerCopy` triples: in
-   * windows, or whole in one operation where the adapter declares no read by
-   * position whose pages keep their triples. `false` when the row moved on.
+   * windows, or whole in one operation where the adapter declares no read of
+   * a graph to take windows from. `false` when the row moved on.
    */
   private async copyOver(fence: ReadGraphFence, graph: string, inService: () => boolean): Promise<boolean> {
     if (this.memberPages !== undefined) return this.copyWindows(fence, graph, this.memberPages, inService);
@@ -538,22 +538,38 @@ class ReadGraphJob extends ReadGraphLifecycle {
   /**
    * Copy one member graph that holds more than `triplesPerCopy` triples in
    * windows of at most that many, one lock hold each, and each copy counted
-   * within the budget before it is sent (`./member-window-copy.ts`). `false`
-   * when the row moved on.
+   * within the budget before it is sent (`./member-window-copy.ts`): pages by
+   * `OFFSET`, or windows of one streamed read, which ends with the copy.
+   * `false` when the row moved on.
    */
-  private async copyWindows(fence: ReadGraphFence, graph: string, pages: ReadGraphPageForm, inService: () => boolean): Promise<boolean> {
-    const windows = new MemberWindowCopy({
+  private async copyWindows(fence: ReadGraphFence, graph: string, pages: 'offset' | 'stream', inService: () => boolean): Promise<boolean> {
+    const context: MemberWindowCopyContext = {
       store: this.maintenance,
       options: this.options,
       readGraph: this.readGraph,
       fence,
       budget: this.batching.triplesPerCopy,
-      pages,
       send: (update) => this.sendBatch(update),
-    }, graph);
+    };
+    if (pages === 'offset') {
+      const windows = new MemberWindowCopy(context, graph);
+      return this.inWindows(inService, () => windows.advance(() => !this.restarted() && inService()));
+    }
+    const streaming = streamingAdapterOf(this.maintenance);
+    if (streaming === undefined) throw new ReadGraphJobError('This store\'s adapter declares streamed reads of member graphs but has none');
+    const windows = new MemberStreamCopy(context, graph, (sparql) => streaming.streamSelect(sparql, this.options));
+    try {
+      return await this.inWindows(inService, () => windows.advance());
+    } finally {
+      await windows.close();
+    }
+  }
+
+  /** Advance a copy in windows, one lock hold at a time with a pause between, to its end. `false` when the row moved on. */
+  private async inWindows(inService: () => boolean, advance: () => Promise<boolean>): Promise<boolean> {
     for (;;) {
       const began = performance.now();
-      const copied = await this.held(inService, () => windows.advance(() => !this.restarted() && inService()));
+      const copied = await this.held(inService, advance);
       if (copied === undefined) return false;
       if (copied) return true;
       await this.pause(performance.now() - began);

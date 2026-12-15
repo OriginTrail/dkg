@@ -52,9 +52,10 @@ import { readResponseTextBounded } from '../http-response-limit.js';
 import { parseBlazegraphConstructNQuads } from './blazegraph-construct-nquads.js';
 import { readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { operationsOf, withReadGraphOperations, withReadGraphOperationsAroundCallerUpdate } from './read-graph-request.js';
-import type { ReadGraphAdapterCapabilities, ReadGraphCapableAdapter } from '../read-graph/adapter-contract.js';
+import type { ReadGraphAdapterCapabilities, ReadGraphCapableAdapter, SelectRowStream } from '../read-graph/adapter-contract.js';
 import { BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCEPT } from './blazegraph-graph-list.js';
 import { StoreOperationTimeoutError } from '../store-operation-timeout.js';
+import { openBlazegraphSelectStream } from './blazegraph-select-stream.js';
 import { blazegraphUpdateRequest, cancelBlazegraphUpdate } from './blazegraph-update-cancel.js';
 import { isReadOnlyStoreOperation, type StoreOperation, type StoreOperationOutcome } from '../store-operation-outcome.js';
 import {
@@ -72,7 +73,7 @@ export const DEFAULT_BLAZEGRAPH_OPERATION_TIMEOUT_MS = 30_000;
 
 /**
  * Every planned write sends its read-graph operations in one request; the engine runs one update at a time. A build
- * reads a member graph by position with `bd:slice`: an `OFFSET` read takes other triples from one request to the next.
+ * copies a large member graph from one streamed read of it (`streamSelect`): the engine keeps no position in a graph.
  */
 const READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
   methods: Object.freeze([
@@ -80,7 +81,7 @@ const READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
     'replaceGraph', 'replaceGraphAndSubject', 'replaceSubject', 'replaceSubjectAndInsert', 'rfc64AuthorCommitCasV1', 'update',
   ] as const),
   serialUpdates: true,
-  memberPages: 'slice',
+  memberPages: 'stream',
 });
 
 /**
@@ -629,6 +630,12 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   async query(sparql: string, options?: TripleStoreQueryOptions): Promise<QueryResult> {
     refuseWithheldGraphQuery(options, 'BlazegraphStore');
     return this.queryWithOperation(sparql, options);
+  }
+
+  /** One SELECT, admitted like any read, its rows streamed a batch at a time (`./blazegraph-select-stream.ts`). */
+  streamSelect(sparql: string, options?: QueryOptions): Promise<SelectRowStream> {
+    return openBlazegraphSelectStream({ url: this.url, sparql, signal: options?.signal,
+      admit: (send) => this.runStoreWork('query', options, (deadline) => send(deadline.signal)) });
   }
 
   private async queryWithOperation(
