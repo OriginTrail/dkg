@@ -21,7 +21,7 @@ import { resolveLiveOnChainAccessPolicyState as resolveLiveAccessPolicyState, ty
 import { createContextGraphAuthorityError, createRecipientAuthorityChangedError, isContextGraphAuthorityUnavailableMarker, isRetryableContextGraphAuthorityUnavailableReason, type ContextGraphAgentGateAuthority } from './internal/context-graph-authority/context-graph-authority.js';
 import type { RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
 import { resolveSwmMemberRecoveryAuthorityDecision, resolveSwmRegisteredAuthorityDecision, resolveSwmTransportAuthorityDecision, type SwmRegisteredAuthorityReadOptions, type SwmTransportAuthority } from './internal/context-graph-authority/swm-transport-authority.js';
-import { noRosterFrom } from './internal/context-graph-authority/unanswered-authority-read.js';
+import { rosterFromRegisteredAuthority, type AuthorityReadResult } from './internal/authority-read-result.js';
 import { FANOUT_RESPONSE_REJECTED, FANOUT_RESPONSE_RETRYABLE } from './swm/substrate-fanout.js';
 import { refuseUnlistedWorkspaceSigner } from './internal/context-graph-authority/approved-member-metadata-pending.js';
 import { SyncTargetSupersededError } from './sync/error-tags.js';
@@ -524,17 +524,21 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
    * This deliberately ignores an accepted-private overlay roster so rotation
    * does not ask the roster it is replacing to define its own successor.
    */
-  async getMemberRecoveryRosterSource(
+  async getMemberRecoveryRosterSource(this: DKGAgent, contextGraphId: string, options: { signal?: AbortSignal } = {}): Promise<string[] | null> {
+    const result = await this.readMemberRecoveryRoster(contextGraphId, options);
+    return result.kind === 'answered' ? result.value : null;
+  }
+
+  async readMemberRecoveryRoster(
     this: DKGAgent,
     contextGraphId: string,
     options: { signal?: AbortSignal } = {},
-  ): Promise<string[] | null> {
+  ): Promise<AuthorityReadResult<string[] | null>> {
     const registered = await this.resolveSwmRegisteredAuthority(
       contextGraphId,
       { signal: options.signal },
     );
-    if (registered.kind === 'private') return [...registered.participantAgents];
-    if (registered.kind !== 'unregistered') return noRosterFrom(contextGraphId, registered);
+    if (registered.kind !== 'unregistered') return rosterFromRegisteredAuthority(registered);
     const metadataRevision = this.contextGraphMetaProjection
       .readContextGraphAuthorityFactsRevision(contextGraphId);
     const metadataGate = await this.getLocalMetadataMemberRecoveryGate(contextGraphId, options);
@@ -542,14 +546,11 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
       contextGraphId,
       { signal: options.signal },
     );
-    if (currentRegistered.kind === 'private') {
-      return [...currentRegistered.participantAgents];
-    }
-    if (currentRegistered.kind !== 'unregistered') return noRosterFrom(contextGraphId, currentRegistered);
-    return this.contextGraphMetaProjection
+    if (currentRegistered.kind !== 'unregistered') return rosterFromRegisteredAuthority(currentRegistered);
+    return { kind: 'answered', value: this.contextGraphMetaProjection
       .readContextGraphAuthorityFactsRevision(contextGraphId) === metadataRevision
       ? metadataGate
-      : null;
+      : null };
   }
 
   /**

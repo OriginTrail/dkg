@@ -421,7 +421,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     const subscription = this.installContextGraphSubscription(contextGraphId, options);
     this.contextGraphSubscriptionActivations.replaceLiveIntent(contextGraphId, subscription);
     // An explicit subscribe, not a start-up restore: the graph is in use here (#3251).
-    if (options?.persist !== false) this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
+    if (options?.activity !== false) this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
     return subscription;
   }
 
@@ -685,7 +685,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   }
 
   queueSharedMemoryGossipSubscription(this: DKGAgent, contextGraphId: string): void {
-    if (this.graphScopedStoreClosed) return;
+    if (this.graphScopedStoreClosed || !this.gossipSession.acceptingReconciles) return;
     void this.reconcileSharedMemoryGossipSubscription(contextGraphId).catch((err) => {
       this.log.warn(
         createOperationContext('system'),
@@ -850,7 +850,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   }
 
   async reconcileSharedMemoryGossipSubscription(this: DKGAgent, contextGraphId: string): Promise<void> {
-    if (this.graphScopedStoreClosed) return;
+    if (this.graphScopedStoreClosed || !this.gossipSession.acceptingReconciles) return;
     const session = this.gossipSession;
     const live = session.live();
     if (live === null) return;
@@ -904,8 +904,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       contextGraphId,
       () => this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true,
     );
-    const canUseSharedMemory = await authorityRead.run(() => this.canUseSharedMemoryForContextGraph(contextGraphId, { onAuthorityWait: authorityRead.onAuthorityWait }));
-    if (this.graphScopedStoreClosed || !session.active || this.gossipSession !== session) return;
+    const canUseSharedMemory = authorityRead.result(await this.resolveSharedMemoryReadAdmission(contextGraphId, { onAuthorityWait: authorityRead.onAuthorityWait }));
+    if (this.graphScopedStoreClosed || !session.acceptingReconciles || this.gossipSession !== session) return;
     if (authorityRead.deferIfUnanswered({
       session, canUseSharedMemory, isRegistered, log: this.log, ctx,
       askAgain: () => this.queueSharedMemoryGossipSubscription(contextGraphId),

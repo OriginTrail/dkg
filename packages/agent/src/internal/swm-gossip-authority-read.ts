@@ -17,8 +17,9 @@
  */
 
 import type { Logger, OperationContext } from '@origintrail-official/dkg-core';
-import { sharedMemoryAuthorityRecheckOf } from '../gossip-session.js';
-import { UnansweredAuthorityObservation } from './context-graph-authority/unanswered-authority-read.js';
+import type { GossipSession } from '../gossip-session.js';
+import { isUnansweredChainReadAuthorityDecision } from './context-graph-authority/unanswered-authority-read.js';
+import { sharedMemoryAdmissionAllowed, type SwmReadAdmission } from '../swm-read-admission.js';
 import {
   describeSharedMemoryAuthorityWait,
   sharedMemoryAuthorityWaitsOf,
@@ -28,7 +29,7 @@ import {
 import { describeUnansweredAuthorityCheck } from './unanswered-authority-recheck.js';
 
 export class SharedMemoryGossipAuthorityRead {
-  readonly #read: UnansweredAuthorityObservation;
+  #unanswered: string | undefined;
   /** What the check's "no" waits for, as its `onAuthorityWait` option heard. */
   #wait: SharedMemoryAuthorityWait | undefined;
   /** Whether the graph's member subscription was wanted when the check began. */
@@ -39,7 +40,7 @@ export class SharedMemoryGossipAuthorityRead {
     /** Whether the graph's member subscription is wanted at the time of the call. */
     private readonly memberSubscribed: () => boolean,
   ) {
-    this.#read = new UnansweredAuthorityObservation(contextGraphId);
+    this.#subscribedAtCheck = memberSubscribed();
   }
 
   /** The check's `onAuthorityWait` option. */
@@ -47,16 +48,15 @@ export class SharedMemoryGossipAuthorityRead {
     this.#wait = wait;
   };
 
-  /**
-   * Run the authority check so that a chain read without an answer is
-   * noticed. Returns exactly what the check returns: awaiting it through here
-   * takes no more turns than awaiting it directly.
-   */
-  run<T>(check: () => T): T {
-    // Taken before the chain read: a member subscription withdrawn while the
-    // read is out must not make this pass look like one that held none.
-    this.#subscribedAtCheck = this.memberSubscribed();
-    return this.#read.run(check);
+  /** Consume the explicit admission outcome, keeping the legacy fail-closed policy. */
+  result(admission: SwmReadAdmission): boolean {
+    if (admission.outcome === 'unavailable') {
+      if (admission.source === 'read-authority' && isUnansweredChainReadAuthorityDecision(admission.decision)) {
+        const { source, reason, dependency } = admission.decision;
+        this.#unanswered = `${source}/${reason}/${dependency}`;
+      }
+    }
+    return sharedMemoryAdmissionAllowed(this.contextGraphId, admission);
   }
 
   /** The member intent this check started for has been withdrawn. */
@@ -72,7 +72,7 @@ export class SharedMemoryGossipAuthorityRead {
    */
   deferIfUnanswered(pass: {
     /** The gossip session the pass runs for. Its queue ends with it. */
-    readonly session: object;
+    readonly session: Pick<GossipSession, 'authorityRecheck'>;
     readonly canUseSharedMemory: boolean;
     /** Whether the session holds the member subscription's handler now. */
     readonly isRegistered: boolean;
@@ -81,8 +81,8 @@ export class SharedMemoryGossipAuthorityRead {
     /** Reconcile the graph's subscription again. */
     askAgain(): void;
   }): boolean {
-    const recheck = sharedMemoryAuthorityRecheckOf(pass.session);
-    const unanswered = this.#read.unanswered;
+    const recheck = pass.session.authorityRecheck;
+    const unanswered = this.#unanswered;
     if (pass.canUseSharedMemory || unanswered === undefined) {
       recheck.settle(this.contextGraphId);
       return false;
@@ -115,7 +115,7 @@ export class SharedMemoryGossipAuthorityRead {
    */
   logAnswer(pass: {
     /** The gossip session the pass runs for. Its waits end with it. */
-    readonly session: object;
+    readonly session: Pick<GossipSession, 'authorityRecheck'>;
     readonly canUseSharedMemory: boolean;
     /** Whether the session holds the member subscription's handler now. */
     readonly isRegistered: boolean;

@@ -1,4 +1,3 @@
-import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { queryAssertionHistory } from './assertion-history-query.js';
 import { PublicSnapshotSessionMethods } from './public-snapshot-session.js';
@@ -2609,6 +2608,7 @@ export class DKGAgent extends DKGAgentBase {
 
   /** End admission waits synchronously before the daemon drains HTTP or SDK stop drains work. */
   beginShutdown(): void {
+    this.gossipSession.stopReconciles();
     endRfc64LegacySwmBoundaryAdmissionWaitsV1(this);
   }
   /** @deprecated Call the lifecycle boundary beginShutdown(). */
@@ -2616,7 +2616,6 @@ export class DKGAgent extends DKGAgentBase {
 
   async stop(): Promise<void> {
     if (!this.started) return;
-    sharedMemoryAuthorityRecheckOf(this.gossipSession).close();
     this.graphScopedStoreClosed = true;
     this.beginShutdown();
     // Fence ACK routes, retries, and self sends before shutdown awaits.

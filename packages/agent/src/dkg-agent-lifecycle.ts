@@ -22,10 +22,9 @@ import { createAbortError as asSyncFetchAbortError } from './bounded-operation.j
 export { authenticateChallengePinnedGraphScopedAssetWithinDeadline } from './durable-recovery-authentication.js';
 
 import { createRemoteQueryHandler } from "./remote-query-handler.js";
-import { observedReadAuthorityDecision } from './internal/context-graph-authority/unanswered-authority-read.js';
-import { resolveSharedMemoryAdmission, sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed, type SwmReadAdmission } from './swm-read-admission.js';
+import { resolveSharedMemoryAdmission, sharedMemoryAdmissionAllowed, type SwmReadAdmission } from './swm-read-admission.js';
 import { syncReconcilerEnabled, syncOnConnectEnabled, durableSyncEnabled } from './internal/lifecycle-sync-policy.js';
-import { startRecentSharedMemoryPullsIfEnabled } from './recent-shared-memory-pull-runtime.js';
+import { startRecentSharedMemoryPullsIfEnabled, type RecentSharedMemoryPullAgent } from './recent-shared-memory-pull-runtime.js';
 import { emptySwmRecoveryResult } from './sync/shared-memory-completion.js';
 
 import { createRandomSamplingEligibilityResolver } from './random-sampling-eligibility.js';
@@ -3255,7 +3254,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     } else {
       this.log.warn(ctx, `Skipping periodic sync reconciler startup (DKG_SYNC_RECONCILER_ENABLED=0)`);
     }
-    this.recentSharedMemoryPulls = startRecentSharedMemoryPullsIfEnabled(this); // #3251
+    this.recentSharedMemoryPulls = startRecentSharedMemoryPullsIfEnabled(this.config, this.recentSharedMemoryPullPortsV1(), this.node.stopSignal ?? undefined); // #3251
 
     // A.4-lite+: keep a small set of Core nodes warm (connection pinned +
     // auto-redialed by libp2p) so catch-up / chain reconciliation never pays
@@ -6591,6 +6590,27 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     );
   }
 
+  /** Compiler-checked boundary for the safety-net scheduler's protected dependencies. */
+  recentSharedMemoryPullPortsV1(this: DKGAgent): RecentSharedMemoryPullAgent {
+    return {
+      node: this.node, subscribedContextGraphs: this.subscribedContextGraphs,
+      networkAdmissionCoordinator: this.networkAdmissionCoordinator,
+      eventBus: this.eventBus, log: this.log, localAgents: this.localAgents,
+      resolveOwnerPeer: async (id, signal) => (await resolveBoundedCuratorSyncPeer(
+        this, this.preferredSyncPeers, id, { signal },
+      )).peerId,
+      isPrivateContextGraph: id => this.isPrivateContextGraph(id),
+      isCuratorOf: id => this.isCuratorOf(id),
+      getCgMeta: id => this.getCgMeta(id),
+      graphOwnerConnectionPortsV1: () => this.graphOwnerConnectionPortsV1(),
+      canUseSharedMemoryForContextGraph: id => this.canUseSharedMemoryForContextGraph(id),
+      selectCatchupPeers: peers => this.selectCatchupPeers(peers),
+      rfc64LegacySwmGossipAllowedForContextGraph: id => this.rfc64LegacySwmGossipAllowedForContextGraph(id),
+      syncSharedMemoryFromPeerDetailed: (peer, ids, options) => this.syncSharedMemoryFromPeerDetailed(peer, ids, options),
+      requestRfc64CatalogHeadReplaysFromConnectedPeersV1: (id, signal) => this.requestRfc64CatalogHeadReplaysFromConnectedPeersV1(id, signal),
+    };
+  }
+
   /**
    * Join or create the one durable VM-recovery owner for a Context Graph.
    *
@@ -7618,7 +7638,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const current = this.subscribedContextGraphs.get(contextGraphId);
     if (!current?.subscribed || stopping()) return 'stop';
     this.subscribeToContextGraph(contextGraphId, {
-      persist: false,
+      activity: false, persist: false,
       syncMode: current.syncMode,
     });
     this.persistLocalNodeMembership(contextGraphId, 'rehydrated-subscription');
@@ -9540,13 +9560,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   ): Promise<boolean> {
     const admission = await this.resolveSharedMemoryReadAdmission(contextGraphId, opts);
     opts.signal?.throwIfAborted();
-    // Existing lifecycle boolean callers fail closed while observations retain outages.
-    if (admission.outcome === 'unavailable' && admission.source === 'read-authority' && opts.readAuthority === undefined) {
-      observedReadAuthorityDecision(contextGraphId, admission.decision);
-      return false;
-    }
-    if (admission.outcome === 'unavailable' && !sharedMemoryAdmissionFailsClosed(admission)) throw sharedMemoryAdmissionError(contextGraphId, admission);
-    return admission.outcome === 'allowed';
+    return sharedMemoryAdmissionAllowed(contextGraphId, admission, {
+      callerSuppliedReadAuthority: opts.readAuthority !== undefined,
+    });
   }
 
   async resolveSharedMemoryReadAdmission(this: DKGAgent, contextGraphId: string,

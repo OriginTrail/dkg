@@ -17,7 +17,6 @@ import {
   type ContextGraphLiveAuthority,
 } from '@origintrail-official/dkg-chain';
 import { contextGraphSharedMemoryTopic, type GossipSubManager } from '@origintrail-official/dkg-core';
-import { sharedMemoryAuthorityRecheckOf } from '../src/gossip-session.js';
 import { UNANSWERED_AUTHORITY_RECHECK_MS as RECHECK_MS } from '../src/internal/unanswered-authority-recheck.js';
 import { createVmRecoveryHostHarness } from './_helpers/vm-recovery-host.js';
 
@@ -98,7 +97,7 @@ async function subscribedHost(script: readonly LiveAuthorityRead[]) {
     h, internals, authorityReads, readClasses, manager, hostModeReconciles, logged,
     subscribed: () => subscribedTopics.has(topic)
       && (internals.sharedMemoryGossipRegistered.has(localCgId) as boolean),
-    waiting: () => sharedMemoryAuthorityRecheckOf(internals.gossipSession).size,
+    waiting: () => internals.gossipSession.authorityRecheck.size,
     /** What a subscription, metadata or responsibility event does. */
     reconcile: () => internals.reconcileSharedMemoryGossipSubscription(localCgId) as Promise<void>,
     /** Let the reconcile the wait started run to its end. */
@@ -482,7 +481,7 @@ describe('shared-memory gossip reconcile whose authority check gets no answer', 
 
       // What stop() does to the session before a restart builds a new one.
       internals.retireGossipSession();
-      expect(sharedMemoryAuthorityRecheckOf(retired).size).toBe(0);
+      expect(retired.authorityRecheck.size).toBe(0);
       await vi.advanceTimersByTimeAsync(10 * RECHECK_MS);
       await host.settled();
       expect(authorityReads).toHaveBeenCalledTimes(2);
@@ -571,6 +570,50 @@ describe('gossip authority work during shutdown drain', () => {
     } finally {
       answer({ active: false, accessPolicy: 0, participantAgents: [] });
       vi.useRealTimers(); release(); await stopping;
+    }
+  });
+});
+
+
+describe('gossip admission at the daemon shutdown boundary', () => {
+  it('closes repeats and all reconcile entry points before SDK stop starts', async () => {
+    const host = await subscribedHost([notAdmitted, publicGraph]);
+    useFakeClock();
+    try {
+      await host.reconcile();
+      expect(host.waiting()).toBe(1);
+      host.h.agent.beginShutdown();
+      expect(host.internals.graphScopedStoreClosed).toBe(false);
+      expect(host.internals.gossipSession.active).toBe(true);
+      expect(host.waiting()).toBe(0);
+      await host.reconcile();
+      host.internals.queueSharedMemoryGossipSubscription(localCgId);
+      await vi.advanceTimersByTimeAsync(RECHECK_MS * 2);
+      await host.settled();
+      expect(host.authorityReads).toHaveBeenCalledOnce();
+      expect(host.manager.subscribe).not.toHaveBeenCalled();
+    } finally { await host.close(); }
+  });
+
+  it('discards an allowed read that completes during the HTTP drain before stop', async () => {
+    let answer!: (value: ContextGraphLiveAuthority) => void;
+    const held = new Promise<ContextGraphLiveAuthority>(resolve => { answer = resolve; });
+    const host = await subscribedHost([() => held]);
+    useFakeClock();
+    const checking = host.reconcile();
+    try {
+      await host.settled();
+      expect(host.authorityReads).toHaveBeenCalledOnce();
+      host.h.agent.beginShutdown();
+      answer({ active: true, accessPolicy: 0, participantAgents: [] });
+      await checking;
+      expect(host.manager.subscribe).not.toHaveBeenCalled();
+      expect(host.manager.onMessage).not.toHaveBeenCalled();
+      expect(host.hostModeReconciles).not.toHaveBeenCalled();
+    } finally {
+      answer({ active: false, accessPolicy: 0, participantAgents: [] });
+      await checking;
+      await host.close();
     }
   });
 });
