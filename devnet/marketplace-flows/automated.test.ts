@@ -401,10 +401,14 @@ describe.sequential('the marketplace on devnet nodes', () => {
     const after = await chain.ss.currentWindowAllowance(accountId);
     expect(allowance.baseRemaining - after.baseRemaining).toBe(onChain.cost);
     expect((await chain.qis.fundingIn(E + 1)).account, "the epoch's pool holds the account's payment").toBe(onChain.cost);
-    const account = ok(await api(accountBuyer, 'GET', `${M}/accounts`), 'accounts').accounts.find((a: any) => a.accountId === String(accountId));
+    // The node lists the accounts that granted its buyer wallet from the chain's event logs. When that read takes
+    // longer than the view waits, as the first read after a restart can on a busy devnet, the view answers with the
+    // list it read last and `accountsPending: true`. Wait for an answer that lists the account.
+    const account = await waitFor(`node${ACCOUNT_BUYER} lists account ${accountId}`, 120_000, 2_000, async () =>
+      ok(await api(accountBuyer, 'GET', `${M}/accounts`), 'accounts').accounts.find((a: any) => a.accountId === String(accountId)) ?? null);
     expect(account.grant).toMatchObject({ buyer: accountBuyerWallet, live: true, usedThisEpoch: String(onChain.cost) });
     expect(await statementOf(accountBuyer, E + 1)).toMatchObject({ final: false, paid: String(onChain.cost), source: { kind: 'account', accountId: String(accountId) } });
-  }, 180_000);
+  }, 300_000);
 
   step('3a. calls through both gateways reach the seller, which serves them from its backend', async () => {
     const answeredA = stub.answeredFor('echo-a').length;

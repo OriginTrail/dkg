@@ -182,7 +182,7 @@ function parseAgents(rows: Array<Record<string, any>>): Map<string, AgentSummary
     out.set(uri, agent);
   }
   // Second pass: resolve operator URIs to names so the chip can show
-  // "Claude Code · branarakic" directly.
+  // "Claude Code, driven by branarakic" directly.
   for (const agent of out.values()) {
     if (agent.operatorUri) {
       const op = out.get(agent.operatorUri);

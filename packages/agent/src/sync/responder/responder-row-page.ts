@@ -51,6 +51,7 @@ export function createSessionPlanGetter<T>(
   initialRefreshPending: boolean,
   loadPlan: (signal?: AbortSignal) => Promise<T>,
   expiredMessage: string,
+  /** The session generation of the request; see {@link SessionPlanMemo.get}. */
   refreshGeneration?: string,
 ): (pageOffset: number, pageSignal: AbortSignal | undefined) => Promise<T> {
   let planRefreshPending = initialRefreshPending;

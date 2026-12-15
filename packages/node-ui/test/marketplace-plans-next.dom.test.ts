@@ -102,7 +102,40 @@ describe('marketplace Plans › This epoch', () => {
     expect(node.writes[0]!.body).toMatchObject({
       fromEpoch: 665,
       addNow: { epoch: 664, services: [{ serviceId: FIXTURE_IDS.mistral24b, serviceClass: 'inference', value: '1000000000000000000' }] },
+      // The key the node sends the addition at most once for.
+      idempotencyKey: expect.stringMatching(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/),
     });
+  });
+
+  it('names the source that funded the running epoch for what is added to it now, not the plan\'s', async () => {
+    const node = useNode('active');
+    const c = await render(plans());
+    await waitForText(c, 'Not on your plan yet');
+    await click(byTestId(c, `mkt-addplan-${FIXTURE_IDS.mistral24b}`));
+    // Later epochs from account 7; epoch 664 was funded from the buyer wallet, which pays a top-up of it.
+    await click(byTestId(c, 'mkt-source-7'));
+    await click(byTestId(c, 'mkt-compose-continue'));
+    expect(text(c, 'mkt-gate-start-now')).toContain('Pays 1 TRAC from the buyer wallet for the 15 h left.');
+    await click(byTestId(c, 'mkt-gate-start-now')!.querySelector('input'));
+    await click(byTestId(c, 'mkt-gate-confirm'));
+    await waitUntil(() => node.writes.length === 1, 'the plan to be saved');
+    expect(node.writes[0]!.body).toMatchObject({ plan: { source: { kind: 'account', accountId: '7' } }, addNow: { epoch: 664 } });
+  });
+
+  it('costs what is added now at the discount of the account that funded the running epoch', async () => {
+    editedNode('active', (method, _url, body) => {
+      if (method !== 'GET' || !Array.isArray(body.subscriptions)) return;
+      for (const s of body.subscriptions as Json[]) if (s.epoch === 664) s.source = { kind: 'account', accountId: '7', discountBps: 1_000 };
+    });
+    const c = await render(plans());
+    await waitForText(c, 'Not on your plan yet');
+    await click(byTestId(c, `mkt-addplan-${FIXTURE_IDS.mistral24b}`));
+    await click(byTestId(c, 'mkt-source-wallet'));
+    await click(byTestId(c, 'mkt-compose-continue'));
+    // 1 TRAC less account 7's 10%, though the plan pays its later epochs from the buyer wallet.
+    expect(text(c, 'mkt-gate-start-now')).toContain('Pays 0.9 TRAC from account 7 for the 15 h left.');
+    await click(byTestId(c, 'mkt-gate-start-now')!.querySelector('input'));
+    expect(text(c, 'mkt-gate-confirm')).toBe('Save the plan and pay 0.9 TRAC now');
   });
 
   it('adds to the running epoch once when a save whose answer was lost is confirmed again', async () => {
@@ -453,15 +486,15 @@ describe('marketplace Plans › History', () => {
     expect(byTestId(c, 'mkt-history')?.querySelector('[data-testid="mkt-error-card"]')).toBeNull();
   });
 
-  it('gives a statement per epoch: paid, landed and counted, unused, by service, with an export', async () => {
+  it('gives a statement per epoch: paid, used, unused, by service, with an export', async () => {
     useNode('active');
     useSubpages.setState({ plans: 'history' });
     const c = await render(plans());
     await waitForText(c, 'Statements');
     await waitForText(c, 'Epoch 663');
     expect(byTestId(c, 'mkt-statement-664')?.getAttribute('data-final')).toBe('false');
-    expect(text(c, 'mkt-statement-664')).toContain('1.37 TRAC landed and counted so far · 0.155 TRAC held · 8 calls');
-    expect(text(c, 'mkt-statement-663')).toContain('4.62 TRAC landed and counted · 0.38 TRAC stayed in the pool unused · 214 calls');
+    expect(text(c, 'mkt-statement-664')).toContain('8 calls so far: 1.37 TRAC used, 0.155 TRAC held');
+    expect(text(c, 'mkt-statement-663')).toContain('214 calls: 4.62 TRAC used, 0.38 TRAC unused');
     expect(text(c, 'mkt-statement-662')).toContain('Paid 4.5 TRAC from account 7 for 5 TRAC of service');
     await click(byTestId(c, 'mkt-statement-open-663'));
     expect(byTestId(c, 'mkt-statement-lines-663')?.querySelectorAll('tbody tr')).toHaveLength(3);
