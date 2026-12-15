@@ -149,7 +149,6 @@ export default defineConfig({
           // Guarded per-view fan-out on the same route (pure handler).
           'test/memory-search-guarded-query-path.test.ts',
           'test/memory-turn-route.test.ts',
-          'test/devnet-publish-helpers-smoke.test.ts',
           'test/chat-turn-persistence-session-recovery.test.ts',
           'test/trust-endpoint-validation.test.ts',
           'test/daemon/plugin-loader.test.ts',
@@ -469,6 +468,7 @@ export default defineConfig({
           'test/knowledge-asset-cli-smoke-validation.test.ts',
           'test/knowledge-asset-cli-smoke-mapping.test.ts',
           'test/knowledge-asset-cli-smoke-lifecycle.test.ts',
+          'test/devnet-publish-helpers-smoke.test.ts',
           'test/knowledge-asset-share-catalog-handoff.test.ts',
           'test/async-job-failure-cli.test.ts',
           'test/okf-subcommands.test.ts',
