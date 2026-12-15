@@ -1,3 +1,4 @@
+import { createVmUpdateAuthorCheck } from './knowledge-asset-vm-admission.js';
 import { createPublisherLiveControl } from './publisher-live-control.js';
 import type { PublisherRuntime, PublisherRuntimeWallet } from './publisher-runtime-types.js';
 export type { PublisherRuntime, PublisherRuntimeWallet } from './publisher-runtime-types.js';
@@ -724,6 +725,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       publisher: asyncPublisher,
       walletIds: validWalletIds,
       wallets: wallets.map(({ address, identityId }) => ({ address, identityId })),
+      checkVmUpdateAuthor: createVmUpdateAuthorCheck(publishers),
       drainRpcUsage: () => mergeRpcUsageWindows(
         ...wallets.map((w) => w.chain.drainRpcUsage?.()),
       ),

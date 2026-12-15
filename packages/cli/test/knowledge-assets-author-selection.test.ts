@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { createVmUpdateAuthorCheck } from '../src/knowledge-asset-vm-admission.js';
 import { PUBLISH_PRICING_POLICY_UPDATE_UNSUPPORTED_CODE } from '@origintrail-official/dkg-publisher';
 import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME } from './_helpers/knowledge-asset-route.js';
 
@@ -284,22 +285,33 @@ describe('knowledge asset author-selection', () => {
       });
     }
 
-    // Production-path counterpart to the mapping test above. The async route does not pass a
-    // publisherOverride, so with wallet selection deferred the agent cannot soundly judge the
-    // signer and deliberately does NOT pre-refuse: the lane accepts (202) and a non-signable
-    // foreign-author update surfaces later as a worker failure. Pinning the accept keeps the
-    // documented contract honest — the immediate 409 is a SYNC-lane guarantee only.
-    it('vm/publish-async accepts (202) a foreign-author update it cannot pre-judge, rather than pre-refusing', async () => {
-      const enqueued: unknown[] = [];
+    it.each([
+      { scenario: 'all candidates refuse', candidates: ['refuse', 'refuse'], update: true, status: 409, probes: 2 },
+      { scenario: 'the second wallet can sign', candidates: ['refuse', 'sign'], update: true, status: 202, probes: 2 },
+      { scenario: 'the first signer is available', candidates: ['sign', 'refuse'], update: true, status: 202, probes: 1 },
+      { scenario: 'unknown capability', candidates: ['refuse', 'unknown'], update: true, status: 202, probes: 2 },
+      { scenario: 'no candidates known', candidates: [], update: true, status: 202, probes: 0 },
+      { scenario: 'no runtime probe', candidates: undefined, update: true, status: 202, probes: 0 },
+      { scenario: 'initial mint', candidates: ['refuse'], update: false, status: 202, probes: 0 },
+    ])('vm/publish-async checks the selected author before enqueue when $scenario', async ({ candidates, update, status, probes }) => {
+      const resolveSigner = vi.fn(async (_author: string, candidate: string) => {
+        if (candidate === 'unknown') throw new Error('lookup unavailable');
+        if (candidate === 'refuse') throw Object.assign(new Error('cannot sign update'), { code: 'PUBLISH_AUTHOR_NOT_CUSTODIAL' });
+        return { kind: 'publisher', publisher: candidate };
+      });
+      const checkVmUpdateAuthor = candidates && createVmUpdateAuthorCheck(
+        new Map(candidates.map((value, index) => [String(index), value])),
+      );
+      const snapshot = vi.fn(async () => {});
+      const enqueue = vi.fn(async () => 'job-deferred');
       await startWith({}, {
-        // The real intent path: no throw — it cannot determine the eventual signer.
         resolveFinalizedAssertionVmPublishIntent: async (_cg: string, _n: string, opts: any) => {
           expect(opts.selectedAuthorAgentAddress).toBe(SELECTED);
-          // The route never supplies one, which is exactly why the gate stays silent.
           expect(opts.publisherOverride).toBeUndefined();
           return {
             contextGraphId: CG_ID,
             name: ASSERTION_NAME,
+            ...(update ? { vmCurrentAssertion: 'ab'.repeat(32) } : {}),
             agentAddress: SELECTED,
             shareOperationId: 'share-deferred',
             roots: ['urn:test:deferred-root'],
@@ -316,22 +328,25 @@ describe('knowledge asset author-selection', () => {
             intentKey: `sha256:${'cc'.repeat(32)}`,
           };
         },
-        preflightKnowledgeAssetVmPublishSnapshot: async () => {},
-      }, {}, {
-        enqueueKnowledgeAssetVmPublish: async (intent: unknown) => {
-          enqueued.push(intent);
-          return 'job-deferred';
-        },
-      });
+        _resolveUpdateAttestationSigner: resolveSigner,
+        preflightKnowledgeAssetVmPublishSnapshot: snapshot,
+      }, {}, { enqueueKnowledgeAssetVmPublish: enqueue }, { checkVmUpdateAuthor });
 
-      const res = await post('vm/publish-async', {
-        contextGraphId: CG_ID,
-        selectedAuthorAgentAddress: SELECTED,
-      });
-
-      expect(res.status).toBe(202);
-      expect(res.body.agentAddress).toBe(SELECTED);
-      expect(enqueued).toHaveLength(1);
+      const res = await post('vm/publish-async', { contextGraphId: CG_ID, selectedAuthorAgentAddress: SELECTED });
+      expect(res.status).toBe(status);
+      expect(resolveSigner.mock.calls).toEqual((candidates ?? []).slice(0, probes).map(wallet => [SELECTED, wallet]));
+      if (status === 409) {
+        expect(res.body.code).toBe('PUBLISH_AUTHOR_NOT_CUSTODIAL');
+        expect(snapshot).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+      } else {
+        expect(res.body.agentAddress).toBe(SELECTED);
+        expect(snapshot).toHaveBeenCalledOnce();
+        expect(enqueue).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ agentAddress: SELECTED, shareOperationId: 'share-deferred' }),
+          expect.any(Object),
+        );
+      }
     });
 
     it('create+alsoPublishVm rejects the selector in both positions, before any mutation', async () => {
