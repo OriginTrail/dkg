@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { GraphScopedDurableManifestPlan } from '../durable-integrity.js';
-import { createGraphScopedDurablePrefix } from '../durable-prefix.js';
+import { isGraphScopedDurableManifestBoundary, type GraphScopedDurableManifestPlan } from '../durable-integrity.js';
+import { manifestGraphsAfter } from '../durable-prefix.js';
 export { manifestGraphsAfter } from '../durable-prefix.js';
 import { estimateQuadHeapBytes } from '../memory-telemetry.js';
 import type { SyncPageProgress } from './page-fetch.js';
@@ -35,20 +35,10 @@ export const DEFAULT_DURABLE_DATA_ROUND_BUDGET: DurableDataRoundBudget = Object.
 });
 
 /**
- * The page boundary of one full-graph durable DATA round. It counts the rows a
- * round retains graph by graph, as the bounded planner does: the responder's
- * raw offset can run ahead of them when rows are filtered. After a page it
- * stops once the round reached a soft limit (or its recovery slice's soft
- * deadline) and holds a graph the planner keeps; it reads on while only its
- * first graph's rows are past the hard limits; otherwise it stops at a hard
- * limit, which therefore ends only a round with nothing to checkpoint. Once
- * every remaining graph is whole it reads on to the end of the phase, where
- * the last graph completes: no graph starts at the manifest's end to resume.
- *
- * Responders serve whole exact graphs in manifest order (both sides sort them
- * by code point). A row outside the first graph that arrives before that graph
- * is whole therefore means the responder lacks it, or sent rows the planner
- * rejects: no round could make progress from such rows, at any size.
+ * Track only the first remaining graph's allowance. The final planner owns the
+ * complete prefix and authentication. Once all remaining rows could be present,
+ * read to EOF instead of checkpointing the manifest end. The prefix layer owns
+ * partition validity; this callback only selects a resource boundary.
  */
 export function createDurableDataRoundBoundary(input: {
   readonly manifest: GraphScopedDurableManifestPlan;
@@ -61,18 +51,29 @@ export function createDurableDataRoundBoundary(input: {
 }): (progress: SyncPageProgress) => boolean {
   const budget = input.budget ?? DEFAULT_DURABLE_DATA_ROUND_BUDGET;
   const now = input.now ?? Date.now;
-  let prefix: ReturnType<typeof createGraphScopedDurablePrefix> | undefined;
+  let initialized = false;
+  let first: { graph: string; rows: number; end: number } | undefined;
+  let remainingRows = 0;
+  let retainedRows = 0;
+  let validBoundary = false;
   let firstGraphRows = 0;
   let firstGraphHeapBytes = 0;
   return (progress) => {
-    prefix ??= createGraphScopedDurablePrefix(input.manifest, progress.resumedFromOffset);
-    prefix.observe(progress.pageQuads);
-    const first = prefix.graphs[0];
+    if (!initialized) {
+      initialized = true;
+      const offset = progress.resumedFromOffset;
+      const [next] = manifestGraphsAfter(input.manifest, offset);
+      first = next && { ...next, end: offset + next.rows };
+      remainingRows = input.manifest.manifestRowCount - offset;
+      validBoundary = isGraphScopedDurableManifestBoundary(input.manifest, offset);
+    }
+    retainedRows += progress.pageQuads.length;
     for (const quad of progress.pageQuads) {
       if (quad.graph === first?.graph) { firstGraphRows += 1; firstGraphHeapBytes += estimateQuadHeapBytes(quad); }
     }
-    const retained = prefix.prefix(progress.nextOffset, false);
-    const checkpointable = retained !== null && !retained.allGraphsComplete && retained.completedGraphCount > 0;
+    const checkpointable = validBoundary && first !== undefined && firstGraphRows === first.rows
+      && remainingRows > first.rows && retainedRows < remainingRows
+      && progress.nextOffset > first.end;
     const due = progress.acceptedQuads >= budget.softRows
       || progress.acceptedHeapBytesEstimate >= budget.softHeapBytes
       || (input.settlementSliceDeadline !== undefined && now() >= input.settlementSliceDeadline);
