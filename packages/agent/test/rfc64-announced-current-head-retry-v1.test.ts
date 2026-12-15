@@ -257,8 +257,15 @@ it('settles each graph once and drains sibling targets before reporting a pass f
     progress: id => { progress.push(id); if (id === first.contextGraphId) firstDone(); },
     failure: () => {},
   });
+  let finished = false;
+  const markFinished = () => { finished = true; };
+  void result.then(markFinished, markFinished);
   await settled;
   try {
+    // Flush all promise reactions to the first pull's rejection. A fail-fast
+    // pass would already be settled, while the second pull is still gated.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(finished).toBe(false);
     expect(lane.outstanding(first.contextGraphId)).toHaveLength(0);
     expect(lane.outstanding(second.contextGraphId)).toHaveLength(1);
   } finally { release(); }

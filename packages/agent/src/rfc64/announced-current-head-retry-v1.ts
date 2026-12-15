@@ -24,7 +24,7 @@
  * cadence still recovers a head that is served later.
  */
 
-import { mapWithConcurrency } from '../map-with-concurrency.js';
+import { mapWithConcurrencySettled } from '../map-with-concurrency.js';
 import type { Rfc64PublicCatalogCurrentHeadScopeV1 } from './public-catalog-current-head-discovery-v1.js';
 import type { Rfc64PublicCatalogHeadAnnouncementV1 } from './public-catalog-transport-v1.js';
 import { rfc64ReceiverHeadKeyV1, rfc64ReceiverCatalogScopeKeyV1 } from './public-catalog-receiver-task-lifecycle-v1.js';
@@ -330,8 +330,7 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
     progress(contextGraphId: string): void;
     failure(target: AnnouncedCurrentHeadTargetV1, abandoned: boolean, error: unknown): void;
   }): Promise<'idle' | 'rearm'> {
-    const errors: unknown[] = [];
-    await mapWithConcurrency(this.#takeDue(), options.concurrency, async target => {
+    const results = await mapWithConcurrencySettled(this.#takeDue(), options.concurrency, async target => {
       try {
         const disposition = await options.pull(target);
         if (!disposition) return;
@@ -342,15 +341,11 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
         }
         options.failure(target, reason !== 'retained', reason === 'capacity'
           ? announcedCurrentHeadRetainCapacityErrorV1(disposition.error) : disposition.error);
-      } catch (cause) {
-        errors.push(cause);
       } finally {
-        if (this.#settle(target)) {
-          try { options.progress(target.scope.contextGraphId); } catch (cause) { errors.push(cause); }
-        }
+        if (this.#settle(target)) options.progress(target.scope.contextGraphId);
       }
     });
-    if (errors.length > 0) throw errors[0];
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
     return this.#targets.size > 0 ? 'rearm' : 'idle';
   }
 
