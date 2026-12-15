@@ -147,7 +147,6 @@ import {
   DEFAULT_ANNOUNCED_CURRENT_HEAD_MAX_PULL_ATTEMPTS_V1,
   DEFAULT_ANNOUNCED_CURRENT_HEAD_RETRY_INTERVAL_MS_V1,
   Rfc64AnnouncedCurrentHeadLaneV1,
-  announcedCurrentHeadRetainCapacityErrorV1,
   exactHeadIdentityV1,
   type AnnouncedCurrentHeadTargetV1,
 } from './announced-current-head-retry-v1.js';
@@ -1496,19 +1495,14 @@ export class Rfc64PublicCatalogServiceV1 {
    * re-pull (`rearm`), due after a delay that doubles with each such pass,
    * and dropped, observably, after the attempt budget or when retaining it
    * would breach the scope cap. A pass leaves a target that is not due in the
-   * map and keeps the lane armed for it. No step after the pull may
-   * throw: `mapWithConcurrency` settles on its first rejection while its other
-   * workers run on unsupervised, so one target's bad read would report the
-   * pass complete early, swallow the rejection, and hide its siblings' fates.
+   * map and keeps the lane armed for it. The lane owns the lifetime of the whole pass.
    */
   async #synchronizeAnnouncedCurrentHeads(signal: AbortSignal): Promise<'rearm' | 'idle'> {
-    // A hint asked for these, or their re-pull delay is over; the rest wait.
-    const targets = this.#announcedCurrentHeadLane.takeDue();
-    let retained = false;
-    await mapWithConcurrency(
-      targets,
-      MAX_CONCURRENT_PROVIDER_DISCOVERIES_V1,
-      this.#settlingAnnouncedCurrentHeadTarget(async ([, target]) => {
+    const next = await this.#announcedCurrentHeadLane.runPass({
+      concurrency: MAX_CONCURRENT_PROVIDER_DISCOVERIES_V1,
+      progress: id => this.#notifyAnnouncedCurrentHeadProgress(id),
+      failure: (target, abandoned, error) => this.#observeAccelerationFailure(target, abandoned, error),
+      pull: async target => {
         const { scope, remotePeerIds } = target;
         if (signal.aborted || remotePeerIds.size === 0) return;
         let error: unknown = null;
@@ -1527,41 +1521,12 @@ export class Rfc64PublicCatalogServiceV1 {
         if (await this.#isAnnouncedHeadApplied(target.announcement)) return;
         const retryability = this.#announcedHeadRetryability(scope);
         if (retryability === 'inactive') return;
-        const outcome = this.#announcedCurrentHeadLane.complete(target, retryability === 'retryable');
-        for (const victim of outcome.evicted) {
-          this.#notifyAnnouncedCurrentHeadProgress(victim.scope.contextGraphId);
-          this.#observeAccelerationFailure(victim, true, announcedCurrentHeadRetainCapacityErrorV1(null));
-        }
-        this.#observeAccelerationFailure(target, outcome.reason !== 'retained',
-          retryability !== 'retryable' ? retryability.error
-            : outcome.reason === 'capacity' ? announcedCurrentHeadRetainCapacityErrorV1(error) : error);
-        retained ||= outcome.reason === 'retained';
-      }),
-    ).finally(() => {
-      // No step of a worker may throw, but a target stranded in flight would
-      // park its graph's replay pass for good, so the pass never leaves one.
-      for (const [, target] of targets) this.#settleAnnouncedCurrentHeadTarget(target);
+        return retryability === 'retryable'
+          ? { retryable: true, error }
+          : { retryable: false, error: retryability.error };
+      },
     });
-    const waiting = retained || this.#announcedCurrentHeadLane.size > 0;
-    return waiting && !this.#closed ? 'rearm' : 'idle';
-  }
-
-  /** A pass worker whose target leaves the in-flight set however the worker ends. */
-  #settlingAnnouncedCurrentHeadTarget(
-    worker: (entry: [string, AnnouncedCurrentHeadTargetV1]) => Promise<void>,
-  ): (entry: [string, AnnouncedCurrentHeadTargetV1]) => Promise<void> {
-    return async (entry) => {
-      try {
-        await worker(entry);
-      } finally {
-        this.#settleAnnouncedCurrentHeadTarget(entry[1]);
-      }
-    };
-  }
-
-  #settleAnnouncedCurrentHeadTarget(target: AnnouncedCurrentHeadTargetV1): void {
-    if (!this.#announcedCurrentHeadLane.settle(target)) return;
-    this.#notifyAnnouncedCurrentHeadProgress(target.scope.contextGraphId);
+    return this.#closed ? 'idle' : next;
   }
 
   /** Applied-head truth for the retry decision; a failing read is "not applied". */

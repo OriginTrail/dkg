@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import {
   RFC64_ANNOUNCED_HEAD_MAX_RETRY_DELAY_MS_V1,
   RFC64_ANNOUNCED_HEAD_QUIET_MS_V1,
+  Rfc64AnnouncedCurrentHeadLaneV1,
   Rfc64AnnouncedHeadRetryScheduleV1,
   announcedCurrentHeadRetainCapacityErrorV1,
   compareCatalogVersionsV1,
@@ -232,4 +233,37 @@ describe('RFC-64 announced-head helpers', () => {
     expect(announcedCurrentHeadRetainCapacityErrorV1(cause).cause).toBe(cause);
     expect(announcedCurrentHeadRetainCapacityErrorV1(null)).not.toHaveProperty('cause');
   });
+});
+
+it('settles each graph once and drains sibling targets before reporting a pass failure', async () => {
+  const lane = new Rfc64AnnouncedCurrentHeadLaneV1({ intervalMs: 1000, maxScopes: 3, maxProviders: 1, maxAttempts: 2 });
+  const first = headAt('1');
+  const second = { ...first, contextGraphId: first.contextGraphId + '-second' };
+  lane.request(first, 'a');
+  lane.request(second, 'b');
+  const progress: string[] = [];
+  const error = new Error('unexpected pull failure');
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  let firstDone!: () => void;
+  const settled = new Promise<void>(resolve => { firstDone = resolve; });
+  const result = lane.runPass({
+    concurrency: 2,
+    pull: async target => {
+      if (target.announcement === first) throw error;
+      await wait;
+      return { retryable: true, error: null };
+    },
+    progress: id => { progress.push(id); if (id === first.contextGraphId) firstDone(); },
+    failure: () => {},
+  });
+  await settled;
+  try {
+    expect(lane.outstanding(first.contextGraphId)).toHaveLength(0);
+    expect(lane.outstanding(second.contextGraphId)).toHaveLength(1);
+  } finally { release(); }
+  await expect(result).rejects.toBe(error);
+  expect(progress).toEqual([first.contextGraphId, second.contextGraphId]);
+  expect(lane.outstanding(second.contextGraphId)).toHaveLength(0);
+  expect(lane.size).toBe(1);
 });

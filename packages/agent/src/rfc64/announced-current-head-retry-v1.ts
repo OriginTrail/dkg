@@ -24,6 +24,7 @@
  * cadence still recovers a head that is served later.
  */
 
+import { mapWithConcurrency } from '../map-with-concurrency.js';
 import type { Rfc64PublicCatalogCurrentHeadScopeV1 } from './public-catalog-current-head-discovery-v1.js';
 import type { Rfc64PublicCatalogHeadAnnouncementV1 } from './public-catalog-transport-v1.js';
 import { rfc64ReceiverHeadKeyV1, rfc64ReceiverCatalogScopeKeyV1 } from './public-catalog-receiver-task-lifecycle-v1.js';
@@ -321,9 +322,43 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
     if (fresh) target.pullRequested = true;
     return fresh;
   }
-  takeDue(): [string, AnnouncedCurrentHeadTargetV1][] {
-    const due = [...this.#targets.entries()].filter(([, target]) => target.pullRequested || this.#retry.isDue(target.retryAt));
-    for (const [key, target] of due) {
+  /** A graph's waiters wake as soon as its target settles. Even an unexpected
+   * worker failure cannot return the pass while another graph is still running. */
+  async runPass(options: {
+    concurrency: number;
+    pull(target: AnnouncedCurrentHeadTargetV1): Promise<void | { retryable: boolean; error: unknown }>;
+    progress(contextGraphId: string): void;
+    failure(target: AnnouncedCurrentHeadTargetV1, abandoned: boolean, error: unknown): void;
+  }): Promise<'idle' | 'rearm'> {
+    const errors: unknown[] = [];
+    await mapWithConcurrency(this.#takeDue(), options.concurrency, async target => {
+      try {
+        const disposition = await options.pull(target);
+        if (!disposition) return;
+        const { reason, evicted } = this.#complete(target, disposition.retryable);
+        for (const victim of evicted) {
+          options.progress(victim.scope.contextGraphId);
+          options.failure(victim, true, announcedCurrentHeadRetainCapacityErrorV1(null));
+        }
+        options.failure(target, reason !== 'retained', reason === 'capacity'
+          ? announcedCurrentHeadRetainCapacityErrorV1(disposition.error) : disposition.error);
+      } catch (cause) {
+        errors.push(cause);
+      } finally {
+        if (this.#settle(target)) {
+          try { options.progress(target.scope.contextGraphId); } catch (cause) { errors.push(cause); }
+        }
+      }
+    });
+    if (errors.length > 0) throw errors[0];
+    return this.#targets.size > 0 ? 'rearm' : 'idle';
+  }
+
+  #takeDue(): AnnouncedCurrentHeadTargetV1[] {
+    const due: AnnouncedCurrentHeadTargetV1[] = [];
+    for (const [key, target] of this.#targets) {
+      if (!target.pullRequested && !this.#retry.isDue(target.retryAt)) continue;
+      due.push(target);
       this.#targets.delete(key); target.pullRequested = false;
       let running = this.#inFlight.get(key);
       if (running === undefined) { running = new Set(); this.#inFlight.set(key, running); }
@@ -331,7 +366,7 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
     }
     return due;
   }
-  complete(target: AnnouncedCurrentHeadTargetV1, retryable: boolean): {
+  #complete(target: AnnouncedCurrentHeadTargetV1, retryable: boolean): {
     reason: 'retained' | 'budget' | 'capacity' | 'nonretryable'; evicted: AnnouncedCurrentHeadTargetV1[];
   } {
     target.attempts += 1;
@@ -348,7 +383,7 @@ export class Rfc64AnnouncedCurrentHeadLaneV1 {
     const retained = retainAnnouncedCurrentHeadTargetV1(this.#targets, key, target, this.options, victim => evicted.push(victim));
     return { reason: retained ? 'retained' : 'capacity', evicted };
   }
-  settle(target: AnnouncedCurrentHeadTargetV1): boolean {
+  #settle(target: AnnouncedCurrentHeadTargetV1): boolean {
     const key = announcedCurrentHeadScopeKeyV1(target.scope);
     const running = this.#inFlight.get(key);
     if (running?.delete(target) !== true) return false;
