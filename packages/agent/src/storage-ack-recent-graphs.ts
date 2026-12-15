@@ -17,6 +17,7 @@
 
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 import { CoalescingRecurringTask } from './coalescing-recurring-task.js';
+import type { AgentWorkLifetime } from './agent-work-lifetime.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -56,6 +57,7 @@ export interface StorageAckRecentGraphsOptions {
   readonly warn?: (message: string) => void;
   readonly maxGraphs?: number;
   readonly ttlMs?: number;
+  readonly lifetime?: Pick<AgentWorkLifetime, 'closed' | 'track'>;
   readonly io?: StorageAckRecentGraphsIo;
 }
 
@@ -90,6 +92,7 @@ export class StorageAckRecentGraphs {
   readonly #warn: (message: string) => void;
   readonly #maxGraphs: number;
   readonly #ttlMs: number;
+  readonly #lifetime: StorageAckRecentGraphsOptions['lifetime'];
   readonly #io: StorageAckRecentGraphsIo;
   readonly #entries = new Map<string, StorageAckRecentGraph>();
   readonly #persisted = new Map<string, StorageAckRecentGraph>();
@@ -99,6 +102,7 @@ export class StorageAckRecentGraphs {
 
   constructor(options: StorageAckRecentGraphsOptions = {}) {
     this.#path = options.path;
+    this.#lifetime = options.lifetime;
     this.#now = options.now ?? Date.now;
     this.#warn = options.warn ?? (() => undefined);
     this.#maxGraphs = options.maxGraphs ?? STORAGE_ACK_RECENT_GRAPHS_MAX;
@@ -121,6 +125,7 @@ export class StorageAckRecentGraphs {
    * saved time older than an hour is written, so a busy graph costs no I/O.
    */
   note(contextGraphId: string, onChainId: string): void {
+    if (this.#lifetime?.closed) return;
     if (contextGraphId.length === 0 || !isCanonicalAuthoritativeContextGraphId(onChainId)) return;
     const now = this.#now();
     const saved = this.#persisted.get(contextGraphId);
@@ -189,7 +194,11 @@ export class StorageAckRecentGraphs {
   }
 
   #scheduleWrite(): void {
-    if (this.#path !== undefined) this.#writer.request();
+    if (this.#path === undefined) return;
+    // One physical drain covers the whole burst, including coalesced passes.
+    // Shutdown fences new notes but lets already admitted writes complete.
+    const launch = !this.#writer.running;
+    if (this.#writer.request() && launch) this.#lifetime?.track(this.#writer.whenIdle());
   }
 
   #warnWrite(error: unknown): void {

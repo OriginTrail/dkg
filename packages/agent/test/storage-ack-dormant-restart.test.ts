@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -36,6 +36,19 @@ import { peekStorageAckDemandActivations } from '../src/storage-ack-demand-activ
  * first, ahead of the hosted backlog and outside the cap.
  */
 
+const holdRename = vi.hoisted(() => ({ path: '', release: Promise.resolve(), entered: (): void => {} }));
+vi.mock('node:fs/promises', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, rename: async (...args: Parameters<typeof fs.rename>) => {
+    if (String(args[1]) === holdRename.path) {
+      holdRename.path = '';
+      holdRename.entered();
+      await holdRename.release;
+    }
+    return fs.rename(...args);
+  } };
+});
+
 const TARGET = 'new-public-graph';
 const TARGET_ID = 4242n;
 const TARGET_HASH = ethers.keccak256(ethers.toUtf8Bytes(TARGET));
@@ -44,6 +57,7 @@ const HOSTED_ROWS = 260;
 const REQUEST = { contextGraphId: TARGET_ID.toString(), swmGraphId: TARGET, operation: 'publish' as const };
 
 interface State {
+  workLifetime: import('../src/agent-work-lifetime.js').AgentWorkLifetime;
   node: unknown;
   subscribedContextGraphs: Map<string, ContextGraphSub>;
   contextGraphSubscriptionDormancyById: Map<string, ContextGraphDormancyReason>;
@@ -265,6 +279,40 @@ describe('first StorageACK for a dormant graph after a restart', { timeout: 60_0
     expect(core.state.contextGraphSubscriptionRehydrationSlotIds.has(TARGET)).toBe(false);
     expect(core.state.contextGraphSubscriptionRehydrationSlotIds.has(ordinary)).toBe(true);
     expect(core.state.subscribedContextGraphs.get(TARGET)?.coreHosted).not.toBe(true);
+  });
+
+  it('drains an in-flight rename and its coalesced write on the agent shutdown fence', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'dkg-dormant-drain-'));
+    dirs.push(dataDir);
+    const { agent, state: { workLifetime } } = await startCore(new Map(), { dataDir });
+    const path = join(dataDir, STORAGE_ACK_RECENT_GRAPHS_FILE);
+    holdRename.path = path;
+    let release!: () => void;
+    holdRename.release = new Promise<void>(resolve => { release = resolve; });
+    const entered = new Promise<void>(resolve => { holdRename.entered = resolve; });
+    const recent = agent.storageAckRecentGraphs();
+    try {
+      recent.note(TARGET, TARGET_ID.toString());
+      await entered;
+      recent.note('queued', '57');
+      workLifetime.close();
+      const drained = workLifetime.drain();
+      recent.note('after-close', '58');
+      expect(workLifetime.physicalRuns.size).toBe(1);
+      release();
+      await drained;
+      expect(workLifetime.physicalRuns.size).toBe(0);
+      const saved = JSON.parse(await readFile(path, 'utf8'));
+      expect(saved.graphs.map((row: { contextGraphId: string }) => row.contextGraphId).sort()).toEqual([TARGET, 'queued']);
+      workLifetime.open();
+      recent.note('reopened', '59');
+      await workLifetime.drain();
+      expect(await readFile(path, 'utf8')).toContain('reopened');
+    } finally {
+      release();
+      holdRename.path = '';
+      await recent.whenWritten();
+    }
   });
 
   it('comes back first at the next restart, ahead of the hosted backlog and outside the cap', async () => {

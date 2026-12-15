@@ -75,6 +75,7 @@ export class SubscriptionRecoveryMethods extends DKGAgentBase {
 
   storageAckRecentGraphs(this: DKGAgent): StorageAckRecentGraphs {
     return storageAckRecentGraphsOf(this, {
+      lifetime: this.workLifetime,
       ...(this.config.dataDir ? { path: join(this.config.dataDir, STORAGE_ACK_RECENT_GRAPHS_FILE) } : {}),
       warn: message => this.log.warn(createOperationContext('system'), message),
     });
