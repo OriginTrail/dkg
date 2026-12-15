@@ -687,3 +687,18 @@ describe('KnowledgeAssetUpdated over the one log', () => {
     adapter.destroy();
   });
 });
+
+
+describe('live event scan source identity', () => {
+  it('changes with Hub bindings and refuses initialization and indexed reads', () => {
+    const { adapter } = makeAdapter(undefined);
+    const original = adapter.getEventScanSourceId();
+    expect(typeof original).toBe('string');
+    adapter.hubBindingGeneration += 1;
+    expect(adapter.getEventScanSourceId()).not.toBe(original);
+    adapter.initialized = false;
+    expect(adapter.getEventScanSourceId()).toBeUndefined();
+    const indexed = makeAdapter(seededStore(20, [])).adapter;
+    expect(indexed.getEventScanSourceId()).toBeUndefined();
+  });
+});

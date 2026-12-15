@@ -1,4 +1,5 @@
-import { ChainEventScanReplayJournal } from './chain-event-scan-replay-journal.js';
+import { SharedChainEventScans } from './chain-event-shared-scan.js';
+import { ChainEventLaneReplay, type RetainedReplayPolicy } from './chain-event-replay-session.js';
 import {
   type ChainAdapter,
   type ChainEvent,
@@ -75,17 +76,20 @@ interface ChainEventPollerLaneSchedule {
    * leaves the persisted cursor at the scanned block.
    */
   persistCeiling?(): number | undefined;
-  /** Revisit this many scanned blocks so replacement-fork logs are delivered. */
-  replayLookbackBlocks?: number;
 }
 
 export type ChainEventPollerLaneSpec = ChainEventPollerLaneSchedule & (
-  | { dispatch(event: ChainEvent, ctx: OperationContext, signal?: AbortSignal): Promise<void>; prepare?: never }
-  | { dispatch?: never; prepare(event: ChainEvent): {
-    readonly event: ChainEvent;
-    readonly replayKey: string;
-    dispatch(ctx: OperationContext, signal?: AbortSignal): Promise<void>;
-  } }
+  | { dispatch(event: ChainEvent, ctx: OperationContext, signal?: AbortSignal): Promise<void>;
+      replay?: { lookbackBlocks: number; identity(event: ChainEvent): string; retention?: never } }
+  | { dispatch?: never; replay: {
+      lookbackBlocks: number;
+      retention?: RetainedReplayPolicy;
+      prepare(event: ChainEvent): {
+        readonly blockNumber: number;
+        readonly replayKey: string;
+        dispatch(ctx: OperationContext, signal?: AbortSignal): Promise<void | false>;
+      };
+    } }
 );
 
 interface ChainEventPollerLaneRuntime {
@@ -138,7 +142,7 @@ export class ChainEventLaneRunner {
   private readonly cursorStore?: LaneCursorStore;
   private readonly laneState = new Map<ChainEventPollerLane, ChainEventPollerLaneState>();
   private readonly restoredLanes = new Set<ChainEventPollerLane>();
-  private readonly replayedEvents = new Map<ChainEventPollerLane, Map<number, Set<string>>>();
+  private readonly replayedEvents = new Map<ChainEventPollerLane, ChainEventLaneReplay>();
   private readonly scanFailures = new ChainEventLaneScanFailures();
 
   constructor(config: ChainEventLaneRunnerConfig) {
@@ -179,6 +183,9 @@ export class ChainEventLaneRunner {
     };
 
     const scanResults: ChainEventPollerLaneScanResult[] = [];
+    const scans = new SharedChainEventScans(filter => this.chain.listenForEvents(filter),
+      dueLanes.map(lane => ({ eventTypes: lane.eventTypes, cadenceMs: lane.spec.cadenceMs })),
+      () => this.chain.getEventScanSourceId?.());
     // A legacy aggregate cursor refuses two leased results in one poll (see
     // persistAggregateScanResults) and replays them both, so every later poll would
     // repeat the same ranges. There, only one lane per poll scans under a
@@ -193,7 +200,7 @@ export class ChainEventLaneRunner {
         this.cursorStore?.kind !== 'legacy' || !leasedThisPoll,
       );
       if (boundary.lease !== undefined) leasedThisPoll = true;
-      const result = await this.scanLane(lane, boundary, now, ctx, signal);
+      const result = await this.scanLane(lane, boundary, now, ctx, scans, signal);
       if (this.cursorStore?.kind === 'lane') {
         // Independent cursors settle under their own lease before a later
         // lane's scan or validation can outlast this index revision.
@@ -408,10 +415,13 @@ export class ChainEventLaneRunner {
 
   /** The scanned block, held at the lane's persist ceiling when it has one. */
   private persistableCursor(lane: ChainEventPollerLaneRuntime, scannedBlock: number): number {
-    const ceiling = lane.spec.persistCeiling?.();
-    return ceiling === undefined || !Number.isSafeInteger(ceiling)
-      ? scannedBlock
-      : Math.max(0, Math.min(scannedBlock, ceiling));
+    const external = lane.spec.persistCeiling?.();
+    const oldest = lane.spec.replay?.retention?.oldestRetainedBlock();
+    return Math.max(0, Math.min(
+      scannedBlock,
+      external !== undefined && Number.isSafeInteger(external) ? external : Infinity,
+      oldest === undefined ? Infinity : oldest - 1,
+    ));
   }
 
   private async scanLane(
@@ -419,6 +429,7 @@ export class ChainEventLaneRunner {
     boundary: ChainEventLaneBoundary,
     now: number,
     ctx: OperationContext,
+    scans: SharedChainEventScans,
     signal?: AbortSignal,
   ): Promise<ChainEventPollerLaneScanResult> {
     const state = lane.state;
@@ -454,12 +465,17 @@ export class ChainEventLaneRunner {
     // cursor is past it (see eventScanBoundary).
     const reset = head != null && lease === undefined && this.resetCursorPastHead(lane, head, ctx);
 
-    const lookback = lane.spec.replayLookbackBlocks ?? 0;
+    let playback = this.replayedEvents.get(lane.spec.name);
+    if (!playback && lane.spec.replay) {
+      playback = new ChainEventLaneReplay(lane.spec.replay);
+      this.replayedEvents.set(lane.spec.name, playback);
+    }
+    // A partial scan can retain callbacks even if its cursor never advanced.
+    if (head !== undefined && lease === undefined) playback?.resetPastHead(head);
     // A lagging lease cannot certify the range already passed in memory.
-    // Wait for its horizon instead of persisting that old cursor under it.
-    const fromBlock = justSeeded || (head !== undefined && head < state.lastBlock)
+    const fromBlock = head !== undefined && head < state.lastBlock
       ? state.lastBlock + 1
-      : Math.max(1, state.lastBlock + 1 - lookback);
+      : playback?.fromBlock(state.lastBlock, justSeeded) ?? state.lastBlock + 1;
     const upperBound = head != null
       ? Math.min(fromBlock + this.maxRange - 1, head)
       : fromBlock + this.maxRange - 1;
@@ -477,37 +493,34 @@ export class ChainEventLaneRunner {
     const caughtUp = head != null && upperBound >= head;
     let advanced = false;
     let leaseExpired = false;
-    const replay = lookback > 0 ? new ChainEventScanReplayJournal(
-      this.replayedEvents.get(lane.spec.name) ?? new Map<number, Set<string>>(), fromBlock,
-    ) : undefined;
+    const replay = playback?.beginScan(fromBlock, upperBound);
 
     try {
-      for await (const incoming of this.chain.listenForEvents(filter)) {
+      const events = lease === undefined ? scans.read(filter, lane.spec.cadenceMs) : this.chain.listenForEvents(filter);
+      for await (const incoming of events) {
         signal?.throwIfAborted();
         const spec = lane.spec;
-        let event = incoming;
+        let block = incoming.blockNumber;
         let identity: string | undefined;
-        let dispatch: () => Promise<void>;
-        if (spec.prepare !== undefined) {
-          const prepared = spec.prepare(incoming);
-          event = prepared.event;
-          identity = lookback > 0 ? prepared.replayKey : undefined;
+        let dispatch: () => Promise<void | false>;
+        if (spec.dispatch === undefined) {
+          const prepared = spec.replay.prepare(incoming);
+          block = prepared.blockNumber;
+          identity = prepared.replayKey;
           dispatch = () => prepared.dispatch(ctx, signal);
         } else {
           const handle = spec.dispatch;
-          identity = lookback > 0 ? this.replayIdentity(incoming) : undefined;
+          identity = spec.replay?.identity(incoming);
           dispatch = () => handle.call(spec, incoming, ctx, signal);
         }
-        // An exact replay dispatches nothing, so it needs no lease check; the
-        // check before the cursor advance still covers the whole range.
-        if (identity !== undefined && replay?.observe({ block: event.blockNumber, identity }) === false) continue;
+        if (identity !== undefined && replay && !replay.needsDispatch(block, identity)) continue;
         if (lease !== undefined && !await this.eventScanLeaseHolds(lease)) {
           leaseExpired = true;
           throw new Error('event scan horizon lease expired before event dispatch');
         }
         signal?.throwIfAborted();
-        await dispatch();
-        if (identity !== undefined) replay?.recordDelivery(event.blockNumber, identity);
+        if (identity !== undefined && replay) await replay.dispatch(block, identity, dispatch);
+        else await dispatch();
         signal?.throwIfAborted();
         if (lease !== undefined && !await this.eventScanLeaseHolds(lease)) {
           leaseExpired = true;
@@ -516,7 +529,7 @@ export class ChainEventLaneRunner {
         signal?.throwIfAborted();
       }
       // Even a lease that expires now observed the range's empty tail.
-      replay?.observe({ throughBlock: upperBound });
+      replay?.endOfRange();
 
       signal?.throwIfAborted();
       if (lease !== undefined && !await this.eventScanLeaseHolds(lease)) {
@@ -524,10 +537,14 @@ export class ChainEventLaneRunner {
         throw new Error('event scan horizon lease expired before cursor advance');
       }
       signal?.throwIfAborted();
-      state.lastBlock = Math.max(state.lastBlock, upperBound);
-      if (replay !== undefined) this.replayedEvents.set(lane.spec.name, replay.finish({
-        retainFromBlock: Math.max(1, state.lastBlock + 1 - lookback),
-      }));
+      const completion = replay?.validated(state.lastBlock);
+      state.lastBlock = completion?.cursor ?? Math.max(state.lastBlock, upperBound);
+      if (completion?.kind === 'retry') {
+        this.scanFailures.failed(lane.spec.name, fromBlock, false);
+        this.log.error(ctx, `Poll lane ${lane.spec.name} failed: Event replay admission refused`);
+        this.applyLaneSchedule(lane, { kind: 'failure', now });
+        return { lane, blockNumber: state.lastBlock, advanced: reset };
+      }
       advanced = true;
       this.scanFailures.succeeded(lane.spec.name);
       this.applyLaneSchedule(lane, { kind: 'success', now, caughtUp });
@@ -538,7 +555,7 @@ export class ChainEventLaneRunner {
       // The cursor stays put; only the replay memory learns what was delivered.
       // A lease lasts one chain index revision, so a range whose dispatches
       // outlast it would otherwise be dispatched again from its start forever.
-      if (replay !== undefined) this.replayedEvents.set(lane.spec.name, replay.finish());
+      replay?.interrupted();
       const newDispatches = replay?.newDispatches ?? 0;
       if (leaseExpired && newDispatches > 0) {
         this.log.warn(
@@ -572,18 +589,6 @@ export class ChainEventLaneRunner {
     };
   }
 
-  private replayIdentity(event: ChainEvent): string {
-    const data = event.data;
-    return [
-      event.type,
-      event.blockNumber,
-      data.blockHash,
-      data.logIndex,
-      data.txHash,
-      data.batchId,
-      data.merkleRoot,
-    ].map((part) => String(part ?? '')).join('\0');
-  }
 
 
   /**
