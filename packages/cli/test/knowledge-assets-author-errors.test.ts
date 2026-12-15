@@ -12,7 +12,7 @@ import { addPublisherWallet } from '../src/publisher-wallets.js';
 import { createPublisherRuntimeFromAgent } from '../src/publisher-runner.js';
 import { createKnowledgeAssetVmPublishHandler } from '../src/daemon/lifecycle.js';
 import { classifyPromoteError } from '../src/daemon/worker/async-promote-worker.js';
-import { attachCommittedShare, inventoryHandoffPendingFailure } from '../../agent/src/internal/promote/inventory-recovery-failure.js';
+import { attachCommittedShare, inventoryHandoffPendingFailure } from '../../agent/dist/internal/promote/inventory-recovery-failure.js';
 import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME, ROOTLESS_AUTHOR, seedRootlessPublicSnapshot, AMBIGUOUS_AUTHORS, throwAmbiguousAuthor } from './_helpers/knowledge-asset-route.js';
 
 describe('knowledge asset author-errors', () => {

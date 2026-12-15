@@ -1,13 +1,12 @@
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import { snapshotHash, withClientDeadline, type DirectorySnapshotLifecycleGate } from './workspace-snapshot-lifecycle.js';
+import { snapshotHash, checkSnapshotReferenceWithDeadline, type DirectorySnapshotLifecycleGate } from './workspace-snapshot-lifecycle.js';
 
 export const SNAPSHOT_RETIREMENT_PATTERN = /^([a-f0-9]{64})\.retired$/i;
 /** Candidates a pass examines at least; a pass keeps going past this only while candidates keep clearing. */
 const FINALIZED_COLLECTION_BATCH = 32;
 const COLLECTION_TIME_BUDGET_MS = 5_000;
-const REFERENCE_CHECK_TIMEOUT_MS = 2_000;
 /** Resume position, kept beside the shard directories (which are the only entries the scan enters). */
 const RESUME_KEY_FILE = 'finalized-collection-cursor.json';
 const RESUME_KEY_PATTERN = /^[a-f0-9]{64}$/;
@@ -158,7 +157,7 @@ export class FinalizedSnapshotCollector {
           throw new Error('Invalid snapshot retirement record');
         }
         if (!options.pressure && this.now() - record.retiredAt < this.options.retentionMs) return 'waiting' as const;
-        if (await this.checkSnapshotReferenceWithDeadline(`sha256:${candidate.hash}`)) return 'referenced' as const;
+        if (await checkSnapshotReferenceWithDeadline(this.options.isSnapshotReferenced!, `sha256:${candidate.hash}`)) return 'referenced' as const;
         await this.options.removePayloads(candidate.hash, removed => {
           deleted += 1;
           bytes += removed;
@@ -203,9 +202,5 @@ export class FinalizedSnapshotCollector {
     }
   }
 
-  private checkSnapshotReferenceWithDeadline(ref: string): Promise<boolean> {
-    return withClientDeadline(this.options.isSnapshotReferenced!(ref), REFERENCE_CHECK_TIMEOUT_MS,
-      'Snapshot reference check timed out');
-  }
 
 }
