@@ -9,6 +9,10 @@ export interface SubscriptionRetryRow<T> {
   checking: boolean;
   readonly order: number;
 }
+interface RetryEntry<T> extends SubscriptionRetryRow<T> {
+  readonly owner: SubscriptionRecoveryLease;
+}
+
 export interface SubscriptionRetryLease extends SubscriptionRecoveryAttempt {
   check<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T>;
 }
@@ -31,8 +35,7 @@ interface SubscriptionRetryPolicy<T> {
 /** One bounded keyed queue, one scheduling timer, and explicit due/expiry times.
  * Policy owners retain their own backoff, wake-up and idle-window rules. */
 export class SubscriptionRetryExecutor<T> {
-  readonly #rows = new Map<string, SubscriptionRetryRow<T>>();
-  readonly #owners = new Map<string, SubscriptionRecoveryLease>();
+  readonly #rows = new Map<string, RetryEntry<T>>();
   readonly #idle = new Set<() => void>();
   #timer: ReturnType<typeof setTimeout> | undefined;
   #checking = 0;
@@ -45,9 +48,8 @@ export class SubscriptionRetryExecutor<T> {
     if (!this.current() || this.#rows.has(id) || this.#rows.size >= this.policy.maxRows) return false;
     const owner = this.policy.recovery.claim(id, this.policy.priority ?? 0, this.policy.signal);
     if (!owner) return false;
-    this.#owners.set(id, owner);
     owner.signal.addEventListener('abort', () => this.#pump(), { once: true });
-    this.#rows.set(id, { id, value, expiresAt, dueAt: this.policy.now(), checking: false, order: this.#order++ });
+    this.#rows.set(id, { id, owner, value, expiresAt, dueAt: this.policy.now(), checking: false, order: this.#order++ });
     this.#pump();
     return true;
   }
@@ -69,14 +71,14 @@ export class SubscriptionRetryExecutor<T> {
     return this.#rows.size === 0 && this.#checking === 0 ? Promise.resolve()
       : new Promise(resolve => { this.#idle.add(resolve); });
   }
-  #retire(row: SubscriptionRetryRow<T>): void {
+  #retire(row: RetryEntry<T>): void {
     if (this.#rows.get(row.id) !== row) return;
     this.#rows.delete(row.id);
-    this.#owners.get(row.id)?.release(); this.#owners.delete(row.id);
+    row.owner.release();
     this.policy.retired(row, this.policy.now() >= row.expiresAt);
   }
-  #valid(row: SubscriptionRetryRow<T>): boolean {
-    return this.current() && (this.#owners.get(row.id)?.isCurrent() === true) && this.#rows.get(row.id) === row
+  #valid(row: RetryEntry<T>): boolean {
+    return this.current() && row.owner.isCurrent() && this.#rows.get(row.id) === row
       && this.policy.now() < row.expiresAt && this.policy.eligible(row);
   }
 
@@ -88,7 +90,7 @@ export class SubscriptionRetryExecutor<T> {
     for (const row of due) {
       if (this.#checking >= this.policy.maxConcurrent) break;
       row.checking = true; this.#checking += 1;
-      const owner = this.#owners.get(row.id)!;
+      const { owner } = row;
       const lease: SubscriptionRetryLease = {
         signal: owner.signal,
         isCurrent: () => this.#valid(row),

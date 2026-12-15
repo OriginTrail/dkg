@@ -13,7 +13,8 @@ import type {
 } from '../src/dkg-agent-types.js';
 import { StorageAckRecentGraphs, STORAGE_ACK_RECENT_GRAPHS_FILE } from '../src/storage-ack-recent-graphs.js';
 import type { ContextGraphDormancyReason } from '../src/context-graph-subscription-dormancy.js';
-import { recoverDeferredContextGraphSubscriptionAuthorities } from '../src/context-graph-subscription-authority-recovery.js';
+import { RollingSubscriptionChecks } from '../src/context-graph-subscription-rolling-checks.js';
+import { promoteDormantContextGraphSubscriptions, recoverDeferredContextGraphSubscriptionAuthorities } from '../src/context-graph-subscription-authority-recovery.js';
 import { peekStorageAckDemandActivations } from '../src/storage-ack-demand-activation.js';
 
 /**
@@ -161,14 +162,26 @@ describe('first StorageACK for a dormant graph after a restart', { timeout: 60_0
     const dormantBefore = core.state.contextGraphSubscriptionDormancyById.size;
     expect(dormantBefore).toBe(STALE_ROWS + HOSTED_ROWS + 1);
 
-    // The paced check of this row asks the name lookup, and waits with it.
-    const pacedCheck = new AbortController();
-    let pacedSettled = false;
-    const paced = core.agent.resolveContextGraphSubscriptionBootstrapAuthority(TARGET, {
-      allowSubscriptionFallback: false,
-      signal: pacedCheck.signal,
-      durableSubscriptionBinding: { contextGraphId: TARGET },
-    }).finally(() => { pacedSettled = true; });
+    // Give the real rolling scheduler only the target. The chain's lookup
+    // ignores cancellation and remains unresolved until afterEach.
+    const row = core.agent.subscriptionRecoveryRowPorts(() => true)!;
+    const claim = vi.spyOn(row.recovery, 'claim');
+    const paced = promoteDormantContextGraphSubscriptions({
+      row,
+      getStatus: () => core.agent.contextGraphSubscriptionRehydrationStatus,
+      isCurrent: signal => !signal.aborted,
+      contextGraphSubscriptionRollingChecks: new RollingSubscriptionChecks(),
+      contextGraphSubscriptionRehydrationPendingIds: new Set([TARGET]),
+      contextGraphSubscriptionRehydrationSlotIds: core.state.contextGraphSubscriptionRehydrationSlotIds,
+      contextGraphSubscriptionDormancyById: core.state.contextGraphSubscriptionDormancyById,
+      subscribedContextGraphs: core.state.subscribedContextGraphs,
+      log: { warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
+      touchStatus: vi.fn(), wakeAuthorityRecovery: vi.fn(),
+    }, new AbortController().signal);
+    await vi.waitFor(() => expect(core.nameLookup.mock.calls.some(([hash]) => hash === TARGET_HASH)).toBe(true));
+    expect(claim.mock.calls[0]?.slice(0, 2)).toEqual([TARGET, 0]);
+    const owner = claim.mock.results[0].value;
+    expect(owner.isCurrent()).toBe(true);
 
     const verdicts = await askLikeAPublisher(core.agent);
 
@@ -177,8 +190,8 @@ describe('first StorageACK for a dormant graph after a restart', { timeout: 60_0
     expect(verdicts.at(-1)).toMatchObject({ ok: true });
     expect(verdicts).toHaveLength(2);
     expect(verdicts[1].atMs).toBeLessThan(2_000);
-    expect(pacedSettled).toBe(false);
-    pacedCheck.abort();
+    expect(owner.signal.aborted).toBe(true);
+    expect(owner.isCurrent()).toBe(false);
     await paced;
 
     // The row is bound to the graph the request named, hosted, and still a member.

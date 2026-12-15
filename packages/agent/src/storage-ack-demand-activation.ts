@@ -30,7 +30,7 @@
  */
 
 import { checkSubscriptionAuthority } from './subscription-authority-check.js';
-import { recoverPersistedSubscriptionRow, type SubscriptionRecoverySchedulingPorts } from './context-graph-subscription-recover-row.js';
+import { recoverPersistedSubscriptionRow, retainUnavailable, type SubscriptionRecoverySchedulingPorts } from './context-graph-subscription-recover-row.js';
 import { SubscriptionRetryExecutor, type SubscriptionRetryRow, type SubscriptionRetryLease } from './subscription-retry-executor.js';
 import type { ContextGraphDormancyReason } from './context-graph-subscription-dormancy.js';
 
@@ -138,6 +138,7 @@ export class StorageAckDemandActivations {
     demand.checks += 1;
     const outcome = await recoverPersistedSubscriptionRow(row.id, {
       ...this.ports,
+      refused: retainUnavailable(this.ports),
       resolveAuthority: saved => checkSubscriptionAuthority(lease, signal => this.ports.resolveAuthority(saved, signal)),
     }, { signal: lease.signal, isCurrent: () => lease.isCurrent() && demand.onChainId === onChainId },
     { reason, verifiedOnChainId: onChainId });
