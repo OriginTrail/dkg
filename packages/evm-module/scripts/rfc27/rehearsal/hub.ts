@@ -165,7 +165,11 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
   const pool = await withPool(ctx);
   const E = await c.chronos.getCurrentEpoch();
   const qis = pool.qis;
-  const activation = E + 1n;
+  // The testnet runbook activates at the next epoch. With ACTIVATION=current,
+  // the rehearsal activates at the current one, as tonight's mainnet launch
+  // does: the marketplace opens at once.
+  const activateNow = process.env.ACTIVATION === 'current';
+  const activation = activateNow ? E : E + 1n;
   const activateCall = forward(await qis.getAddress(), qis.interface.encodeFunctionData('setActivationEpoch', [activation]));
   const activationGas = await measureTx(ctx, ownerAddr, HUB, activateCall);
   report.say(`  activation: gas used ${activationGas.gasUsed}, smallest gas limit ${activationGas.minGasLimit}`);
@@ -258,7 +262,7 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
       batchItems === params.maxItemsPerBatch &&
       (await pool.sss.maxBudgetsPerSubscription()) === params.maxBudgetsPerSubscription,
   );
-  check(`activation epoch ${activation} = current + 1`, params.activationEpoch === activation);
+  check(`activation epoch ${activation} = current${activateNow ? '' : ' + 1'}`, params.activationEpoch === activation);
   for (const n of ['PublishingConviction', 'StakingV10', 'StakingKPI']) {
     check(`the old ${n} ${replaced[n]} left the Hub's contract set`, !(await h['isContract(address)'](LIVE[n].evmAddress)));
   }
