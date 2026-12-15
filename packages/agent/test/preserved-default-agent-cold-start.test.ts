@@ -406,6 +406,46 @@ describe('cold default-agent registration with an existing keystore', () => {
     expect(await readFile(path, 'utf8')).toBe(ambiguous);
   });
 
+  it('retains a legacy RDF token when migration fails and authenticates after retry and restart', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-token-migration-'));
+    dirs.push(dir);
+    const wallet = ethers.Wallet.createRandom();
+    const record = agentFromPrivateKey(wallet.privateKey, 'legacy-owner');
+    const path = join(dir, 'agent-keystore.json');
+    const agent = await coldAgent(wallet.privateKey, dir);
+    const graph = DKGAgent.AGENT_SYSTEM_GRAPH;
+    const subject = `did:dkg:agent:${wallet.address}`;
+    const predicate = 'https://dkg.network/ontology#agentAuthToken';
+    const plaintext = { subject, graph, predicate, object: `"${record.authToken}"` };
+    const hashed = { subject, graph, predicate: `${predicate}Hash`, object: `"${digest(record.authToken)}"` };
+    const present = (quad: typeof plaintext) => agent.store.query(
+      `ASK { GRAPH <${graph}> { <${subject}> <${quad.predicate}> ${quad.object} } }`,
+    );
+    await agent.persistAgentToStore(record);
+    await agent.store.delete([hashed]);
+    await agent.store.insert([plaintext]);
+    expect(await present(plaintext)).toMatchObject({ type: 'boolean', value: true });
+    expect(await present(hashed)).toMatchObject({ type: 'boolean', value: false });
+
+    failingReplaces.set(path, new Error('keystore replacement failed'));
+    await agent.loadAgentsFromStore();
+    expect(failingReplaces.has(path)).toBe(false);
+    await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await present(plaintext)).toMatchObject({ type: 'boolean', value: true });
+    expect(await present(hashed)).toMatchObject({ type: 'boolean', value: false });
+    expect(agent.resolveAgentByToken(record.authToken)).toBe(wallet.address);
+
+    await agent.loadAgentsFromStore();
+    expect((await agent.loadKeystore())[wallet.address.toLowerCase()]?.authToken).toBe(record.authToken);
+    expect(await present(plaintext)).toMatchObject({ type: 'boolean', value: false });
+    expect(await present(hashed)).toMatchObject({ type: 'boolean', value: true });
+    await agent.store.close();
+    agents.splice(agents.indexOf(agent), 1);
+    const restarted = await coldAgent(wallet.privateKey, dir);
+    await restarted.loadAgentsFromStore();
+    expect(restarted.resolveAgentByToken(record.authToken)).toBe(wallet.address);
+  });
+
   it('refuses unreadable preserved storage from load, ordinary save and cold recovery', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dkg-unreadable-agent-'));
     dirs.push(dir);

@@ -1032,16 +1032,11 @@ export class AgentRegistryMethods extends DKGAgentBase {
           markedDefaultAddr = record.agentAddress;
         }
 
-        // Schedule migration: plaintext token in RDF but no keystore entry yet
-        if (legacyToken && !ksEntry?.authToken) {
-          needsMigration.push(record);
-        }
-        // Migrate keystore to v2 shape when we minted a fresh key, or when the
-        // keystore lacks the array but has legacy singular fields we've folded
-        // into it above.
-        if (generatedEncryptionKey || (!ksEntry?.workspaceEncryptionKeys?.length && record.workspaceEncryptionKeys.length > 0)) {
-          needsMigration.push(record);
-        }
+        // A record can need both token and key migration. Attempt one replacement per load.
+        const needsToken = legacyToken && !ksEntry?.authToken;
+        const needsKeys = generatedEncryptionKey ||
+          (!ksEntry?.workspaceEncryptionKeys?.length && record.workspaceEncryptionKeys.length > 0);
+        if (needsToken || needsKeys) needsMigration.push(record);
       }
       if (markedDefaultAddr) {
         this.defaultAgentAddress = markedDefaultAddr;
