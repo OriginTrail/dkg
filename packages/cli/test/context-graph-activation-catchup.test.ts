@@ -1,3 +1,4 @@
+import * as progress from '../src/daemon/context-graph-catchup-progress.js';
 import { ContextGraphCatchupCoordinator } from '../src/daemon/context-graph-catchup-coordinator.js';
 import { startBackgroundContextGraphCatchups } from '../src/daemon/context-graph-background-catchups.js';
 import type { ContextGraphReadinessStore } from '../src/context-graph-readiness.js';
@@ -112,6 +113,44 @@ describe('a subscription restored unsynced is caught up', () => {
     stops.push(stop);
     return { catchupTracker, logs, stop };
   }
+
+  it.each(['activation', 'progress'])('rolls back a failed %s installation before returning a stop function', async stage => {
+    const member = memberEdge();
+    const runs = runner([cleanEmptyRound]);
+    const bus = member.agent.eventBus;
+    const event = DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED;
+    const on = vi.spyOn(bus, 'on');
+    const off = vi.spyOn(bus, 'off');
+    const failure = new Error('trigger setup failed');
+    const subscriptions = vi.spyOn(member.agent, 'getSubscribedContextGraphs');
+    if (stage === 'activation') subscriptions.mockImplementationOnce(() => { throw failure; });
+    const original = progress.registerContextGraphCatchupProgress;
+    const releases: Array<ReturnType<typeof vi.fn>> = [];
+    const register = vi.spyOn(progress, 'registerContextGraphCatchupProgress').mockImplementation(source => {
+      if (stage === 'progress' && releases.length === 2) throw failure;
+      const release = vi.fn(original(source));
+      releases.push(release);
+      return release;
+    });
+    try {
+      expect(() => start(member)).toThrow(failure);
+      expect(on).toHaveBeenCalledWith(event, expect.any(Function));
+      expect(off).toHaveBeenCalledWith(event, on.mock.calls.find(([name]) => name === event)![1]);
+      expect(releases).toHaveLength(stage === 'activation' ? 1 : 2);
+      for (const release of releases) expect(release).toHaveBeenCalledOnce();
+
+      member.restore({ ...RESTORED_UNSYNCED });
+      subscriptions.mockClear();
+      bus.emit(event, { contextGraphId: CG });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(subscriptions).not.toHaveBeenCalled();
+      expect(runs).toEqual([]);
+      expect(armed()).toHaveLength(0);
+    } finally {
+      subscriptions.mockRestore(); register.mockRestore(); on.mockRestore(); off.mockRestore();
+    }
+  });
+
 
   it.each([true, false])('a draining unproven job repeats only while its owner is live (disposed=%s)', async (disposed) => {
     const member = memberEdge();
