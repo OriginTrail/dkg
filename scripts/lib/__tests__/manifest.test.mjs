@@ -274,12 +274,17 @@ function makeMockDaemon({ bindingShape = 'flat', maxResponseBytes = 10 * 1024 * 
       ...(value.datatype && value.datatype.value !== XSD_STRING ? { datatype: value.datatype.value } : {}),
     };
   }
+  // Answers as the daemon's query route does (`normalizePublicApiQueryResult`): an ASK answer
+  // carries its boolean and one `result` row, true or false.
   function answer(results) {
-    if (results.every((r) => typeof r === 'boolean')) return { result: { boolean: results.some(Boolean) } };
+    if (results.every((r) => typeof r === 'boolean')) {
+      const value = results.some(Boolean);
+      return { result: { type: 'boolean', value, bindings: [{ result: String(value) }] } };
+    }
     const bindings = results.flat().map((row) => Object.fromEntries([...row].map(([name, value]) => [name, binding(value)])));
     const bytes = Buffer.byteLength(JSON.stringify(bindings), 'utf8');
     if (bytes > maxResponseBytes) throw httpError(413, { error: `query answer of ${bytes} bytes exceeds ${maxResponseBytes}` });
-    return { result: { bindings } };
+    return { result: { type: 'bindings', bindings } };
   }
 
   return {
@@ -926,6 +931,21 @@ test('partitionDeclared returns true for declared partitions, false otherwise', 
   const declared = (partitionKey) => partitionDeclared({ client, importId: 'pq-test', partitionKey, subGraphName: 'meta' });
   assert.equal(await declared('a.ts'), true);
   assert.equal(await declared('not-declared.ts'), false);
+});
+
+test('partitionDeclared reads the boolean of the daemon ASK answer, not its row count', async () => {
+  const asking = (res) => partitionDeclared({
+    client: { cgId: 'urn:test:cg', query: async () => res }, importId: 'pq-shape', partitionKey: 'a.ts', subGraphName: 'meta',
+  });
+  const phases = { execute: 1, serverTotal: 2 };
+  assert.equal(await asking({ result: { type: 'boolean', value: false, bindings: [{ result: 'false' }] }, phases }), false);
+  assert.equal(await asking({ result: { type: 'boolean', value: true, bindings: [{ result: 'true' }] }, phases }), true);
+  // Daemons before 10.0.15 sent only the row.
+  assert.equal(await asking({ result: { bindings: [{ result: 'false' }] } }), false);
+  assert.equal(await asking({ result: { bindings: [{ result: 'true' }] } }), true);
+  for (const res of [{ result: { bindings: [] } }, { result: { type: 'bindings', bindings: [{ s: 'urn:x' }] } }, {}]) {
+    await assert.rejects(() => asking(res), /could not read the daemon's ASK answer/);
+  }
 });
 
 test('the page size bound defaults to PAGE_MAX_PARTITIONS', async () => {

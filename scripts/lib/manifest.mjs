@@ -255,14 +255,17 @@ export async function partitionDeclared({
     }
   `;
   const res = await querySharedMemory(client, subGraphName, sparql);
-  // The daemon's ASK response shape is the same as `/api/query`: either
-  // `{boolean: true}` (Oxigraph) or `{result: {boolean: true}}` (SPARQL HTTP).
-  // Tolerate both.
-  if (typeof res?.boolean === 'boolean') return res.boolean;
-  if (typeof res?.result?.boolean === 'boolean') return res.result.boolean;
-  // Belt-and-braces fallback: some test mocks return bindings even for an
-  // ASK-shaped query. Treat any non-empty binding set as `true`.
-  return bindingsOf(res).length > 0;
+  // The daemon answers an ASK on `/api/query` with
+  // `{result: {type: 'boolean', value, bindings: [{result: 'true' | 'false'}]}}`
+  // (`normalizePublicApiQueryResult` in packages/cli/src/daemon/routes/query.ts).
+  // The one binding row is there for a false answer too, so the boolean is read,
+  // never the row count. Daemons before 10.0.15 sent only that row, so its
+  // `result` cell is read next. Any other answer is refused rather than guessed.
+  const answer = res?.result;
+  if (answer?.type === 'boolean' && typeof answer.value === 'boolean') return answer.value;
+  const cell = answer?.bindings?.length === 1 ? answer.bindings[0]?.result : undefined;
+  if (cell === 'true' || cell === 'false') return cell === 'true';
+  throw new Error(`partitionDeclared could not read the daemon's ASK answer: ${JSON.stringify(res)?.slice(0, 200)}`);
 }
 
 // Per-process monotonic counter for StatusEvent IRIs. Two events that land in
