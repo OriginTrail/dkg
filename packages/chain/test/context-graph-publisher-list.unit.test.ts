@@ -59,9 +59,10 @@ function jsonRpcErrorOn(method: 'eth_call' | 'eth_estimateGas'): Error {
   }
 }
 
-function adapterWith(facade: Record<string, unknown>, code = runtimeCode()): any {
+function adapterWith(facade: Record<string, unknown>, code = runtimeCode(), rpcUrls?: string[]): any {
   const adapter: any = new EVMChainAdapter({
     rpcUrl: 'http://127.0.0.1:59998',
+    rpcUrls,
     privateKey: DEPLOYER_PK,
     hubAddress: '0x0000000000000000000000000000000000000001',
     chainId: 'evm:31337',
@@ -327,6 +328,54 @@ describe('reading and changing a publisher list', () => {
     adapter.sendContractTransaction = vi.fn(async () => { throw estimate; });
     await expect(adapter.changeContextGraphPublishers(9n, 'remove', [AUTHOR]))
       .rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', cause: estimate });
+  });
+});
+
+describe('a read that one endpoint fails without revert data', () => {
+  const ENDPOINTS = ['http://127.0.0.1:59998', 'http://127.0.0.1:59997'];
+  const CURRENT = runtimeCode('isAuthorizedAuthor', 'getPublishers');
+  const views = {
+    isAuthorizedAuthor: async (_id: bigint, author: string) => author === AUTHOR,
+    getPublishers: async () => [AUTHOR.toLowerCase()],
+  };
+
+  /** Two endpoints: the first fails every call with `failure`, the second answers with `views`. */
+  function failingFirstEndpoint(code: string, failure: () => Error = () => jsonRpcErrorOn('eth_call')) {
+    const failing = { isAuthorizedAuthor: vi.fn(async () => { throw failure(); }), getPublishers: vi.fn(async () => { throw failure(); }) };
+    const answering = { isAuthorizedAuthor: vi.fn(views.isAuthorizedAuthor), getPublishers: vi.fn(views.getPublishers) };
+    const adapter = adapterWith({ connect: (runner: unknown) => (runner === adapter.providers[0] ? failing : answering) }, code, ENDPOINTS);
+    return { adapter, failing, answering };
+  }
+
+  it('asks the other endpoints on 10.1.0, where the bytecode shows the method is there', async () => {
+    // A rate limit on eth_call, as ethers reads it: a revert without data.
+    const probe = failingFirstEndpoint(CURRENT);
+    await expect(probe.adapter.supportsContextGraphPublisherList()).resolves.toBe(true);
+    expect(probe.answering.isAuthorizedAuthor).toHaveBeenCalledWith(0n, ethers.ZeroAddress);
+    const gate = failingFirstEndpoint(CURRENT);
+    await expect(gate.adapter.isAuthorizedAuthor(9n, AUTHOR)).resolves.toBe(true);
+    // A `false` stands only when every endpoint answers it.
+    await expect(gate.adapter.isAuthorizedAuthor(9n, OTHER)).rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED' });
+    const list = failingFirstEndpoint(CURRENT);
+    await expect(list.adapter.getContextGraphPublishers(9n)).resolves.toEqual([AUTHOR]);
+    expect(list.answering.getPublishers).toHaveBeenCalledWith(9n);
+  });
+
+  it('fails retryably when every endpoint fails the call', async () => {
+    const down = failingFirstEndpoint(CURRENT);
+    down.answering.getPublishers.mockImplementation(async () => { throw jsonRpcErrorOn('eth_call'); });
+    await expect(down.adapter.getContextGraphPublishers(9n)).rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED' });
+    expect(down.answering.getPublishers).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers at the first endpoint on a facade before 10.1.0, whose revert every endpoint would send', async () => {
+    const legacy = failingFirstEndpoint(runtimeCode(), missingRevertData);
+    await expect(legacy.adapter.supportsContextGraphPublisherList()).resolves.toBe(false);
+    await expect(legacy.adapter.getContextGraphPublishers(9n)).resolves.toBeUndefined();
+    expect(legacy.failing.isAuthorizedAuthor).toHaveBeenCalledTimes(1);
+    expect(legacy.failing.getPublishers).toHaveBeenCalledTimes(1);
+    expect(legacy.answering.isAuthorizedAuthor).not.toHaveBeenCalled();
+    expect(legacy.answering.getPublishers).not.toHaveBeenCalled();
   });
 });
 

@@ -8,7 +8,9 @@
  * selector is absent, which is deterministic on every endpoint, so it is
  * neither failed over nor retried, and the call answers `undefined`. A revert
  * without data counts as "absent" only once the facade's bytecode confirms it
- * (`contextGraphsMethodAbsent`); otherwise it is a retryable chain read failure.
+ * (`contextGraphsMethodAbsent`); otherwise the endpoint failed the call (ethers
+ * reads any JSON-RPC error on eth_call that way), so a read asks the other
+ * endpoints, and fails retryably when none answers.
  */
 import { ethers, type Contract } from 'ethers';
 import type { TxResult } from './chain-adapter.js';
@@ -34,11 +36,10 @@ import { isNonexistentContextGraphStorageRevert } from './evm-context-graph-stor
 export class PublisherListMethods extends EVMChainAdapterBase {
   /**
    * The author gate (`ContextGraphs.isAuthorizedAuthor`); see
-   * `ContextGraphAuthorGate` in context-graph-author-gate.ts. One eth_call per
-   * endpoint asked: a `false` is asked again on the other configured endpoints
-   * and stands only when they all answer `false`, because an endpoint behind
-   * the chain answers `false` for a graph, a list change or a transfer it has
-   * not seen yet.
+   * `ContextGraphAuthorGate` in context-graph-author-gate.ts. A `false` is
+   * asked again on the other configured endpoints and stands only when they all
+   * answer `false`, because an endpoint behind the chain answers `false` for a
+   * graph, a list change or a transfer it has not seen yet.
    */
   async isAuthorizedAuthor(contextGraphId: bigint, author: string): Promise<boolean | undefined> {
     return this.readContextGraphAuthorGate(contextGraphId, author, true);
@@ -48,9 +49,9 @@ export class PublisherListMethods extends EVMChainAdapterBase {
    * Whether the deployed ContextGraphs keeps publisher lists (10.1.0 on); see
    * `ContextGraphPublisherList` in context-graph-publisher-list.ts. Asks the
    * author gate about the zero address, which 10.1.0 answers `false` at once
-   * and an older facade cannot answer at all. One eth_call, not cached:
-   * registrations are rare, and the answer changes at the switch. Rejects,
-   * retryably, when the chain cannot be read.
+   * and an older facade cannot answer at all. Not cached: registrations are
+   * rare, and the answer changes at the switch. Rejects, retryably, when the
+   * chain cannot be read.
    */
   async supportsContextGraphPublisherList(): Promise<boolean> {
     return (await this.readContextGraphAuthorGate(0n, ethers.ZeroAddress, false)) !== undefined;
@@ -62,24 +63,44 @@ export class PublisherListMethods extends EVMChainAdapterBase {
     author: string,
     askOthersOnFalse: boolean,
   ): Promise<boolean | undefined> {
+    const normalized = ethers.getAddress(author);
+    const allowed = await this.readContextGraphsView<boolean>(
+      'isAuthorizedAuthor',
+      (c) => c.isAuthorizedAuthor(contextGraphId, normalized),
+      askOthersOnFalse ? (value) => value === false : undefined,
+    );
+    return allowed === undefined ? undefined : Boolean(allowed);
+  }
+
+  /**
+   * A ContextGraphs view that 10.1.0 added; `undefined` on an older facade. A
+   * revert without data does not move the read to the next endpoint, as an
+   * older facade sends one from every endpoint. When the bytecode shows the
+   * method is there, the endpoint failed the call: with more than one endpoint
+   * the read runs again, now moving on past such a revert, so the endpoint that
+   * failed may be asked once more.
+   */
+  protected async readContextGraphsView<T>(
+    method: ContextGraphsPublisherListMethod,
+    call: (contextGraphs: Contract) => Promise<T>,
+    isEmptyResult?: (value: unknown) => boolean,
+  ): Promise<T | undefined> {
     await this.init();
     const contextGraphs = this.contracts.contextGraphs;
     if (!contextGraphs) return undefined;
-    const normalized = ethers.getAddress(author);
+    const read = (askOthersOnEmptyRevert: boolean) => this.readContractWith(contextGraphs, `contextGraphs.${method}`, call, {
+      isRetryable: (err) =>
+        (askOthersOnEmptyRevert && isRevertWithoutData(err)) ||
+        (isRpcEndpointFailoverEligible(err) && !isAbsentContractViewError(err)),
+      ...(isEmptyResult ? { isEmptyResult } : {}),
+    });
     try {
-      const allowed: boolean = await this.readContractWith(
-        contextGraphs,
-        'contextGraphs.isAuthorizedAuthor',
-        (c) => c.isAuthorizedAuthor(contextGraphId, normalized),
-        {
-          isRetryable: (err) => isRpcEndpointFailoverEligible(err) && !isAbsentContractViewError(err),
-          ...(askOthersOnFalse ? { isEmptyResult: (value: unknown) => value === false } : {}),
-        },
-      );
-      return Boolean(allowed);
+      return await read(false);
     } catch (err) {
-      if (await this.contextGraphsLacks(contextGraphs, 'isAuthorizedAuthor', err)) return undefined;
-      throw isRevertWithoutData(err) ? contextGraphsCallFailedError('isAuthorizedAuthor', err) : err;
+      if (await this.contextGraphsLacks(contextGraphs, method, err)) return undefined;
+      if (!isRevertWithoutData(err)) throw err;
+      if (this.rpcUrls.length < 2) throw contextGraphsCallFailedError(method, err);
+      return read(true);
     }
   }
 
@@ -95,24 +116,14 @@ export class PublisherListMethods extends EVMChainAdapterBase {
 
   /**
    * `ContextGraphs.getPublishers`; see `ContextGraphPublisherListAdmin` in
-   * context-graph-publisher-list.ts. One eth_call; `undefined` before 10.1.0.
+   * context-graph-publisher-list.ts. `undefined` before 10.1.0.
    */
   async getContextGraphPublishers(contextGraphId: bigint): Promise<string[] | undefined> {
-    await this.init();
-    const contextGraphs = this.contracts.contextGraphs;
-    if (!contextGraphs) return undefined;
-    try {
-      const publishers: readonly string[] = await this.readContractWith(
-        contextGraphs,
-        'contextGraphs.getPublishers',
-        (c) => c.getPublishers(contextGraphId),
-        { isRetryable: (err) => isRpcEndpointFailoverEligible(err) && !isAbsentContractViewError(err) },
-      );
-      return publishers.map((address) => ethers.getAddress(address));
-    } catch (err) {
-      if (await this.contextGraphsLacks(contextGraphs, 'getPublishers', err)) return undefined;
-      throw isRevertWithoutData(err) ? contextGraphsCallFailedError('getPublishers', err) : err;
-    }
+    const publishers = await this.readContextGraphsView<readonly string[]>(
+      'getPublishers',
+      (c) => c.getPublishers(contextGraphId),
+    );
+    return publishers?.map((address) => ethers.getAddress(address));
   }
 
   /**
