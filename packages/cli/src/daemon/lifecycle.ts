@@ -176,6 +176,7 @@ import {
 import { assertNodeRuntimeSupported } from '../node-runtime-preflight.js';
 import { refuseBrotliOnDaemonFetch } from './outbound-brotli-refusal.js';
 import { startDashboardLogVolumePruner } from './dashboard-log-volume-pruner.js';
+import { startDashboardRetentionPruner } from './dashboard-retention-pruner.js';
 import {
   exitAfterFatalLogDrain,
   startDaemonLogController,
@@ -216,6 +217,7 @@ import { createContextGraphJoinPolicyStore } from './join-policy-store.js';
 
 import { createAdmissionRecoveryCapabilityProbe, createInitialPublisherState, createPublicSnapshotStore, createPublisherControlFromStore, startPublisherRuntimeWithOutcome } from '../publisher-runner.js';
 import { backfillVmPublishIntentIndexOnBoot } from './vm-publish-intent-backfill.js';
+import { runPublisherStartupWithRetry } from './publisher-startup-retry.js';
 import { createCatchupRunner, type CatchupJobResult, type CatchupRunner } from '../catchup-runner.js';
 import {
   reconcileConfiguredContextGraphMetadata,
@@ -224,6 +226,7 @@ import {
   type ContextGraphReadinessStore,
 } from '../context-graph-readiness.js';
 import { registerJoinMetadataEmptyVmSettlement } from '../context-graph-empty-vm-readiness.js';
+import { recoverApprovedMemberReadinessAtStartup } from '../context-graph-empty-vm-startup.js';
 import { startActivationCatchups } from './context-graph-activation-catchup.js';
 import { cancelContextGraphReadinessRepeats } from './context-graph-readiness-repeat.js';
 import { endContextGraphWriteReadinessWaits } from './context-graph-write-readiness.js';
@@ -233,7 +236,8 @@ import { startContextGraphCatchupProgress } from './context-graph-catchup-progre
 import { observeShareConnections } from './share-connection-timing.js';
 import { beginAsyncAdmissionTrace } from './async-admission-trace.js';
 import { authenticateHttpRequest, canAdministerNode, loadTokens } from '../auth.js';
-import { AGENT_HTTP_HEADERS, isKnownAgentKeySigner, normalizeOperatorAgentAddresses } from '../agent-http-auth.js';
+import { isKnownAgentKeySigner, normalizeOperatorAgentAddresses } from '../agent-http-auth.js';
+import { answerRequestOriginRules } from './request-origin-guard.js';
 import { SqliteAgentHttpNonceStore } from '../agent-http-nonce-store.js';
 import { ExtractionPipelineRegistry } from '@origintrail-official/dkg-core';
 import { MarkItDownConverter, isMarkItDownAvailable, extractFromMarkdown, extractWithLlm } from '../extraction/index.js';
@@ -2287,25 +2291,22 @@ async function runDaemonInnerWithStartupOwnership(
     log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag}: ${text}`);
   });
 
-  // Register before network startup. A queued join approval can arrive as
-  // soon as the messenger is live, before the later UI/SSE listeners are
-  // installed, and its automatic catch-up proof must survive restart.
+  // Register before network startup: approvals can arrive as soon as the messenger is live.
   registerProjectSyncedReadinessPersistence({
     agent,
     store: dashDb,
     log,
   });
-  // The same holds for the metadata a join approval fetches: it can arrive
-  // after the member's own subscribe call has finished its readiness attempts.
+  // Metadata may arrive after subscribe-time readiness attempts finish.
   registerJoinMetadataEmptyVmSettlement({ agent, dashboard: dashDb, log });
 
   await agent.start();
+  void recoverApprovedMemberReadinessAtStartup({ agent, dashboard: dashDb, log })
+    .catch((error) => log(`[warn] Startup approved-member readiness recovery failed: ${String(error)}`));
   if (checkpointStartup) {
     const coverage = await checkpointStartup.complete();
     log(`[bootstrap] Current public coverage: ${coverage.committed}/${coverage.assets}`);
   }
-
-
   const localLlm = createDaemonLocalLlmService({
     dkgHome: dkgDir(), cwd: process.cwd(),
     stderr: (line) => log(`[dkg-mcp] ${line}`),
@@ -2937,17 +2938,8 @@ async function runDaemonInnerWithStartupOwnership(
   });
 
   const PRUNE_INTERVAL_MS = 6 * 60 * 60_000; // 6 hours
-  const pruneRuntimeState = async (): Promise<void> => {
-    try {
-      dashDb.prune();
-    } catch {
-      /* never crash the daemon */
-    }
-  };
-  const pruneTimer = setInterval(() => {
-    void pruneRuntimeState();
-  }, PRUNE_INTERVAL_MS);
-  pruneTimer.unref();
+  // In short slices between other work; it never rewrites node-ui.db.
+  const pruneTimer = startDashboardRetentionPruner({ dashDb, intervalMs: PRUNE_INTERVAL_MS });
   // daemon.log rotates to numbered files and keeps 72 hours within a size cap
   // (log-rotation.ts), checked every 10 minutes between the writer's appends.
   const daemonLogRotationChecks = startDaemonLogRotationChecks({
@@ -3489,22 +3481,8 @@ async function runDaemonInnerWithStartupOwnership(
       // (admitRequest registers slot release on the response's `close` event —
       // covers streaming/plugin responses; nothing to release here.)
 
-      // CORS preflight
-      if (req.method === "OPTIONS") {
-        if (!reqCorsOrigin && corsAllowed !== "*") {
-          res.writeHead(403).end();
-          return;
-        }
-        res.writeHead(204, {
-          ...(reqCorsOrigin
-            ? { "Access-Control-Allow-Origin": reqCorsOrigin }
-            : {}),
-          "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": AGENT_HTTP_HEADERS,
-        });
-        res.end();
-        return;
-      }
+      // CORS preflight, and the Origin and Host rules (request-origin-guard.ts)
+      if (answerRequestOriginRules(req, res, { allowlist: corsAllowed, authEnabled, corsOrigin: reqCorsOrigin })) return;
 
       // Auth guard — rejects with 401 if token is invalid/missing
       const authentication = await authenticateHttpRequest({

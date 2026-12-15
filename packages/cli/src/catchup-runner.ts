@@ -27,6 +27,7 @@ import type { CatchupPhaseProgress, CatchupPlaneCompletionEvidence } from './cat
 import { catalogOwnsDurablePlane, legacyDurableSyncAllowed, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
 import {
   SelectedLaneActivationWait,
+  SelectedLaneCoverage,
   legacySharedMemoryLaneAllowed,
   selectedSharedMemoryLaneActive,
 } from './catchup-selected-lane.js';
@@ -710,6 +711,7 @@ class WorkerCatchupRunner implements CatchupRunner {
   /** Set once the worker dies; every later run fails fast instead of hanging. */
   private workerFailure: Error | undefined;
   private readonly selectedLaneWait = new SelectedLaneActivationWait();
+  private readonly selectedLaneCoverage = new SelectedLaneCoverage();
 
   constructor(private readonly agent: DKGAgent) {
     const jsWorkerUrl = new URL('./catchup-runner-worker-impl.js', import.meta.url);
@@ -756,7 +758,7 @@ class WorkerCatchupRunner implements CatchupRunner {
   run(request: CatchupRunRequest): Promise<CatchupJobResult> {
     if (this.workerFailure) return Promise.reject(this.workerFailure);
     const runId = this.nextRunId++;
-    return new Promise<CatchupJobResult>((resolve, reject) => {
+    const job = new Promise<CatchupJobResult>((resolve, reject) => {
       this.pendingRuns.set(runId, { resolve, reject });
       this.worker.postMessage({
         type: 'run',
@@ -768,6 +770,11 @@ class WorkerCatchupRunner implements CatchupRunner {
         },
       });
     });
+    if (!request.includeSharedMemory) return job;
+    // The job owns what its selected calls learn about the graph: the record
+    // exists from here until the job settles, done or failed.
+    this.selectedLaneCoverage.begin(request.contextGraphId);
+    return job.finally(() => this.selectedLaneCoverage.end(request.contextGraphId));
   }
 
   async close(): Promise<void> {
@@ -954,7 +961,7 @@ class WorkerCatchupRunner implements CatchupRunner {
             }
           }
           try {
-            return await agent.syncSelectedSharedMemoryFromPeerDetailed(
+            const execution = await this.agent.syncSelectedSharedMemoryFromPeerDetailed(
               peerId,
               [contextGraphId],
               {
@@ -964,8 +971,11 @@ class WorkerCatchupRunner implements CatchupRunner {
                   kind: 'selected-public',
                   targets: [{ contextGraphId, lane: 'selected-public' }],
                 },
+                coveredElsewhere: (id: string) => this.selectedLaneCoverage.covered(id),
               },
             );
+            this.selectedLaneCoverage.note(contextGraphId, execution);
+            return execution;
           } catch (error) {
             // Revoked after the check above. The lease refused the lane for
             // this graph, which says nothing about the peer. A stale lease

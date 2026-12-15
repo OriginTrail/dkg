@@ -1,7 +1,7 @@
 // End to end (OT-RFC-27): one epoch of the marketplace, with exact numbers, on
 // the development deploy of the account, staking and subscription stacks, with
-// RandomSampling scoring the nodes. PublishingConviction 10.2.0,
-// ServiceSubscriptions 1.2.0, QueryInferenceSettlement and StakingV10 10.1.0.
+// RandomSampling scoring the nodes. PublishingConviction 10.4.0,
+// ServiceSubscriptions 1.4.0, QueryInferenceSettlement and StakingV10 10.2.0.
 //
 // Epoch e is one chain epoch. Nodes A and B each have one staker, of the same
 // stake, and an operator fee of 10%, and λ is 0. Buyer 1 funds 100 TRAC from a
