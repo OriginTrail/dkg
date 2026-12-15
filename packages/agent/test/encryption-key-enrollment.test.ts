@@ -122,7 +122,7 @@ describe('encryption-only node custody for external agents', () => {
     await agent.start();
     const wallet = ethers.Wallet.createRandom();
     const challenge = await agent.prepareEncryptionKeyEnrollment(wallet.address);
-    const persist = vi.spyOn(agent as any, 'persistAgentToStore');
+    const persist = vi.spyOn(agent.store, 'insert');
     const blocker = join(await directory(), 'not-a-directory');
     await writeFile(blocker, 'blocked');
     const write = vi.spyOn(agent as any, 'keystorePath').mockReturnValue(join(blocker, 'agent-keystore.json'));
@@ -161,7 +161,7 @@ describe('encryption-only node custody for external agents', () => {
       return privateKey;
     };
 
-    const rdf = vi.spyOn(agent, 'persistAgentToStore').mockRejectedValueOnce(new Error('RDF unavailable'));
+    const rdf = vi.spyOn(agent.store, 'insert').mockRejectedValueOnce(new Error('RDF unavailable'));
     await expect(agent.activateEncryptionKeyEnrollment(input)).rejects.toThrow('RDF unavailable');
     expect(rdf).toHaveBeenCalledOnce();
     rdf.mockRestore();

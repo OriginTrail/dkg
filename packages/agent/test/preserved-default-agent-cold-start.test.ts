@@ -109,7 +109,7 @@ describe('cold default-agent registration with an existing keystore', () => {
       },
     }));
     const agent = await coldAgent(wallet.privateKey, dir);
-    const persist = vi.spyOn(agent, 'persistAgentToStore');
+    const persist = vi.spyOn(agent.store, 'insert');
 
     await agent.autoRegisterDefaultAgent();
 
@@ -122,7 +122,7 @@ describe('cold default-agent registration with an existing keystore', () => {
     expect(upgraded.authToken).toBe(original.authToken);
     expect(upgraded.workspaceEncryptionKeys).toHaveLength(1);
     expect(upgraded.workspaceEncryptionKeys[0].privateEncryptionKey).toBeTruthy();
-    expect(persist).toHaveBeenCalledOnce();
+    expect(persist.mock.calls.filter(([quads]) => quads.some(q => q.predicate.endsWith('#agentAddress')))).toHaveLength(1);
   });
 
   it('restores a v1 singular workspace key without replacing it', async () => {
@@ -241,7 +241,7 @@ describe('cold default-agent registration with an existing keystore', () => {
       });
       await writeFile(path, before);
       const agent = await coldAgent(wallet.privateKey, dir);
-      const persist = vi.spyOn(agent, 'persistAgentToStore');
+      const persist = vi.spyOn(agent.store, 'insert');
 
       await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow('keystore is invalid');
       expect(persist).not.toHaveBeenCalled();
@@ -265,7 +265,7 @@ describe('cold default-agent registration with an existing keystore', () => {
     });
     await writeFile(path, before);
     const agent = await coldAgent(operational.privateKey, dir);
-    const persist = vi.spyOn(agent, 'persistAgentToStore');
+    const persist = vi.spyOn(agent.store, 'insert');
 
     const refusal = await agent.autoRegisterDefaultAgent().then(() => undefined, (error: Error) => error);
     expect(refusal?.message).toContain(`does not match operational wallet: ${path} holds 1 agent entry `
@@ -283,7 +283,7 @@ describe('cold default-agent registration with an existing keystore', () => {
     dirs.push(dir);
     await writeFile(join(dir, 'agent-keystore.json'), '{broken');
     const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
-    const persist = vi.spyOn(agent, 'persistAgentToStore');
+    const persist = vi.spyOn(agent.store, 'insert');
 
     await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow(
       `keystore: syntax failure at ${join(dir, 'agent-keystore.json')}: the file is not valid JSON`);
@@ -309,7 +309,7 @@ describe('cold default-agent registration with an existing keystore', () => {
     });
     await writeFile(path, before);
     const agent = await coldAgent(wallet.privateKey, dir);
-    const persist = vi.spyOn(agent, 'persistAgentToStore');
+    const persist = vi.spyOn(agent.store, 'insert');
 
     const refusal = await agent.autoRegisterDefaultAgent().then(() => undefined, (error: Error) => error);
     expect(refusal?.message).toContain(`keystore is invalid: the entry for ${wallet.address} in ${path} has no active `
@@ -338,7 +338,7 @@ describe('cold default-agent registration with an existing keystore', () => {
     });
     await writeFile(path, before);
     const agent = await coldAgent(wallet.privateKey, dir);
-    const persist = vi.spyOn(agent, 'persistAgentToStore');
+    const persist = vi.spyOn(agent.store, 'insert');
 
     await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow(
       `keystore is invalid: the entry for ${wallet.address} in ${path} fails its checks`);
@@ -372,7 +372,7 @@ describe('cold default-agent registration with an existing keystore', () => {
       const before = JSON.stringify({ [wallet.address.toLowerCase()]: entry });
       await writeFile(path, before);
       const agent = await coldAgent(wallet.privateKey, dir);
-      const persist = vi.spyOn(agent, 'persistAgentToStore');
+      const persist = vi.spyOn(agent.store, 'insert');
       await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow('keystore is invalid');
       expect(persist).not.toHaveBeenCalled();
       expect((agent as any).localAgents.size).toBe(0);
@@ -400,7 +400,7 @@ describe('cold default-agent registration with an existing keystore', () => {
     const ambiguous = JSON.stringify({ [wallet.address.toLowerCase()]: entry, [wallet.address.toUpperCase()]: entry });
     await writeFile(path, ambiguous);
     const next = await coldAgent(wallet.privateKey, dir);
-    const persist = vi.spyOn(next, 'persistAgentToStore');
+    const persist = vi.spyOn(next.store, 'insert');
     await expect(next.autoRegisterDefaultAgent()).rejects.toThrow('keystore: shape failure');
     expect(persist).not.toHaveBeenCalled();
     expect(await readFile(path, 'utf8')).toBe(ambiguous);
@@ -452,7 +452,7 @@ describe('cold default-agent registration with an existing keystore', () => {
     await mkdir(join(dir, 'agent-keystore.json'));
     const wallet = ethers.Wallet.createRandom();
     const agent = await coldAgent(wallet.privateKey, dir);
-    const persist = vi.spyOn(agent, 'persistAgentToStore');
+    const persist = vi.spyOn(agent.store, 'insert');
     await expect(agent.loadKeystore()).rejects.toThrow('keystore: read failure');
     await expect(agent.saveToKeystore(agentFromPrivateKey(wallet.privateKey, 'owner'))).rejects.toThrow('keystore: read failure');
     await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow('keystore: read failure');
@@ -463,7 +463,7 @@ describe('cold default-agent registration with an existing keystore', () => {
     const dir = await mkdtemp(join(tmpdir(), 'dkg-failed-save-agent-'));
     dirs.push(dir);
     const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
-    const persist = vi.spyOn(agent, 'persistAgentToStore');
+    const persist = vi.spyOn(agent.store, 'insert');
     failingReplaces.set(join(dir, 'agent-keystore.json'), new Error('disk write failed'));
     await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow('disk write failed');
     expect(persist).not.toHaveBeenCalled();
@@ -484,7 +484,7 @@ describe('cold default-agent registration with an existing keystore', () => {
     const saved = original ? await readFile(path, 'utf8') : '{}';
     const memory = JSON.stringify([...(agent as any).localAgents]);
     const tokenIndex = JSON.stringify([...(agent as any).agentTokenIndex]);
-    const persist = vi.spyOn(agent, 'persistAgentToStore');
+    const persist = vi.spyOn(agent.store, 'insert');
     const publish = vi.spyOn(agent, 'publishProfileAfterKeyChange');
     const mutate = () => operation === 'register' ? agent.registerAgent('writer')
       : operation === 'rotate' ? agent.rotateWorkspaceEncryptionKey(original!.agentAddress, { retireOld: true })
@@ -529,8 +529,8 @@ describe('cold default-agent registration with an existing keystore', () => {
     const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
     const record = await agent.registerAgent('writer');
     const originalKey = record.workspaceEncryptionKeys[0].encryptionKeyId;
-    const persist = agent.persistAgentToStore.bind(agent);
-    vi.spyOn(agent, 'persistAgentToStore').mockImplementationOnce(async candidate => {
+    const persist = agent.store.insert.bind(agent.store);
+    vi.spyOn(agent.store, 'insert').mockImplementationOnce(async candidate => {
       if (failure === 'after RDF commit') await persist(candidate);
       throw new Error('RDF acknowledgement lost');
     });
@@ -557,8 +557,8 @@ describe('cold default-agent registration with an existing keystore', () => {
     const record = await agent.registerAgent('writer');
     await agent.rotateWorkspaceEncryptionKey(record.agentAddress);
     const keyId = record.workspaceEncryptionKeys[0].encryptionKeyId;
-    const persist = agent.persistAgentToStore.bind(agent);
-    vi.spyOn(agent, 'persistAgentToStore').mockImplementationOnce(async candidate => {
+    const persist = agent.store.insert.bind(agent.store);
+    vi.spyOn(agent.store, 'insert').mockImplementationOnce(async candidate => {
       if (failure === 'after RDF commit') await persist(candidate);
       throw new Error('RDF acknowledgement lost');
     });
@@ -598,12 +598,12 @@ describe('cold default-agent registration with an existing keystore', () => {
     const agent = await coldAgent(operational, dir);
     const path = join(dir, 'agent-keystore.json');
     const publicKey = mode === 'self-sovereign' ? ethers.Wallet.createRandom().publicKey : undefined;
-    vi.spyOn(agent, 'persistAgentToStore').mockRejectedValueOnce(new Error('RDF offline'));
+    vi.spyOn(agent.store, 'insert').mockRejectedValueOnce(new Error('RDF offline'));
     await expect(agent.registerAgent('writer', { publicKey, framework: 'example' })).rejects.toThrow('RDF offline');
     const [saved] = agent.listLocalAgents();
     const address = saved.agentAddress.toLowerCase();
     if (rotate) {
-      vi.spyOn(agent, 'persistAgentToStore').mockRejectedValueOnce(new Error('rotation offline'));
+      vi.spyOn(agent.store, 'insert').mockRejectedValueOnce(new Error('rotation offline'));
       await expect(agent.rotateWorkspaceEncryptionKey(saved.agentAddress)).rejects.toThrow('rotation offline');
     }
     const entry = JSON.parse(await readFile(path, 'utf8'))[address];
@@ -656,8 +656,8 @@ describe('cold default-agent registration with an existing keystore', () => {
   it('retains the registered identity and name after an acknowledged-lost RDF write', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dkg-registration-rdf-failure-')); dirs.push(dir);
     const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
-    const persist = agent.persistAgentToStore.bind(agent);
-    vi.spyOn(agent, 'persistAgentToStore').mockImplementationOnce(async candidate => {
+    const persist = agent.store.insert.bind(agent.store);
+    vi.spyOn(agent.store, 'insert').mockImplementationOnce(async candidate => {
       await persist(candidate); throw new Error('RDF acknowledgement lost');
     });
     await expect(agent.registerAgent('writer')).rejects.toThrow('RDF acknowledgement lost');

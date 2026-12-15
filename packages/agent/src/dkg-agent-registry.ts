@@ -806,10 +806,8 @@ export class AgentRegistryMethods extends DKGAgentBase {
     return byAgent;
   }
 
-  async persistAgentToStore(this: DKGAgent, record: AgentKeyRecord,
-    quads = agentRegistrationQuads(record, DKGAgentBase.AGENT_SYSTEM_GRAPH),
-  ): Promise<void> {
-    await this.store.insert(quads);
+  async persistAgentToStore(this: DKGAgent, record: AgentKeyRecord): Promise<void> {
+    await this.store.insert(agentRegistrationQuads(record, DKGAgentBase.AGENT_SYSTEM_GRAPH));
   }
 
   /**
@@ -1109,7 +1107,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
       }
     }
     activate();
-    await this.persistAgentToStore(record, quads);
+    await this.store.insert(quads);
     if (storage === 'registration' && path) await acknowledgeAgentRegistration(path, record);
   }
 

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKG_RDF_LITERAL_SAFE_MUTF8_BYTES } from '@origintrail-official/dkg-core';
-import { DKGAgent } from '../src/index.js';
+import { ethers } from 'ethers';
+import { DKGAgent, agentFromPrivateKey } from '../src/index.js';
 
 describe('durable agent registration', () => {
   let dir: string;
@@ -28,7 +29,7 @@ describe('durable agent registration', () => {
     const framework = 'my"framework\\branch\nnew\tline';
     const name = 'writer "one" ^^ test';
     const original = await agent.registerAgent(name, { framework });
-    vi.spyOn(agent, 'persistAgentToStore').mockRejectedValueOnce(new Error('unavailable'));
+    vi.spyOn(agent.store, 'insert').mockRejectedValueOnce(new Error('unavailable'));
     await expect(agent.registerAgent('second', { framework })).rejects.toThrow('unavailable');
     await agent.store.close();
     agent = await boot();
@@ -45,13 +46,55 @@ describe('durable agent registration', () => {
     await agent.registerAgent('existing');
     const before = await saved();
     const huge = 'x'.repeat(DKG_RDF_LITERAL_SAFE_MUTF8_BYTES + 1);
-    const persist = vi.spyOn(agent, 'persistAgentToStore');
+    const persist = vi.spyOn(agent.store, 'insert');
     await expect(agent.registerAgent('writer', { framework: huge })).rejects.toMatchObject({ code: 'OVERSIZED_RDF_LITERAL' });
     await expect(agent.registerAgent(huge)).rejects.toMatchObject({ code: 'OVERSIZED_RDF_LITERAL' });
     await expect(agent.registerAgent('writer', { framework: '\ud800' })).rejects.toThrow(/framework/);
     expect(persist).not.toHaveBeenCalled();
     expect(await saved()).toBe(before);
     expect(agent.listLocalAgents()).toHaveLength(1);
+  });
+
+  it.each(['valid', 'substituted'])('checks a %s self-sovereign encryption proof before replay', async proof => {
+    const owner = agentFromPrivateKey(ethers.Wallet.createRandom().privateKey, 'writer');
+    const key = owner.workspaceEncryptionKeys[0];
+    vi.spyOn(agent.store, 'insert').mockRejectedValueOnce(new Error('offline'));
+    await expect(agent.registerAgent('writer', {
+      publicKey: owner.publicKey,
+      publicEncryptionKey: key.publicEncryptionKey,
+      encryptionKeyProof: key.encryptionKeyProof,
+    })).rejects.toThrow('offline');
+    const address = owner.agentAddress.toLowerCase();
+    const entries = JSON.parse(await saved());
+    const entry = entries[address];
+    expect(entry.pendingRegistration.mode).toBe('self-sovereign');
+    expect(entry.workspaceEncryptionKeys).toHaveLength(1);
+    expect(entry.workspaceEncryptionKeys[0].privateEncryptionKey).toBeUndefined();
+    await agent.store.close();
+    if (proof === 'substituted') {
+      const other = agentFromPrivateKey(ethers.Wallet.createRandom().privateKey, 'other');
+      entry.workspaceEncryptionKeys[0].encryptionKeyProof = other.encryptionKeyProof;
+      entry.encryptionKeyProof = other.encryptionKeyProof;
+      await writeFile(join(dir, 'agent-keystore.json'), JSON.stringify(entries));
+    }
+    agent = await boot();
+    const bytes = await saved();
+    const insert = vi.spyOn(agent.store, 'insert');
+    if (proof === 'substituted') {
+      await expect(agent.loadAgentsFromStore()).rejects.toThrow(/Invalid pending agent registration/);
+      expect(insert).not.toHaveBeenCalled();
+      expect(agent.listLocalAgents()).toHaveLength(0);
+      expect(agent.resolveAgentByToken(entry.authToken)).toBeUndefined();
+      expect(await saved()).toBe(bytes);
+    } else {
+      await agent.loadAgentsFromStore();
+      expect(insert).toHaveBeenCalledWith(expect.arrayContaining([
+        expect.objectContaining({ predicate: 'https://dkg.network/ontology#encryptionKeyProof', object: `"${key.encryptionKeyProof}"` }),
+      ]));
+      expect(agent.resolveAgentByToken(entry.authToken)).toBe(owner.agentAddress);
+      expect(agent.listLocalAgents()[0].workspaceEncryptionKeys).toEqual(entry.workspaceEncryptionKeys);
+      expect(JSON.parse(await saved())[address].pendingRegistration).toBeUndefined();
+    }
   });
 
   it('serializes one address across case variants while another agent can rotate during a held write', async () => {
@@ -61,9 +104,9 @@ describe('durable agent registration', () => {
     let entered!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const writing = new Promise<void>(resolve => { entered = resolve; });
-    const persist = agent.persistAgentToStore.bind(agent);
-    const writes = vi.spyOn(agent, 'persistAgentToStore').mockImplementationOnce(async record => {
-      entered(); await gate; await persist(record);
+    const persist = agent.store.insert.bind(agent.store);
+    const writes = vi.spyOn(agent.store, 'insert').mockImplementationOnce(async quads => {
+      entered(); await gate; await persist(quads);
     });
     const first = agent.rotateWorkspaceEncryptionKey(a.agentAddress);
     await writing;
@@ -72,7 +115,8 @@ describe('durable agent registration', () => {
     const other = agent.rotateWorkspaceEncryptionKey(b.agentAddress).then(() => { independent = true; });
     try {
       await vi.waitFor(() => expect(independent).toBe(true), { timeout: 2500 });
-      expect(writes.mock.calls.map(([record]) => record.agentAddress)).toEqual([a.agentAddress, b.agentAddress]);
+      const subjects = writes.mock.calls.map(([quads]) => quads.find(q => q.predicate.endsWith('#agentAddress'))?.subject);
+      expect(subjects).toEqual([`did:dkg:agent:${a.agentAddress}`, `did:dkg:agent:${b.agentAddress}`]);
     } finally {
       release();
       await Promise.all([first, same, other]);
