@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ChainAdapter, ChainEvent, EventFilter } from '@origintrail-official/dkg-chain';
 import type { Logger } from '@origintrail-official/dkg-core';
+import { chainEventReplayIdentity } from '../src/chain-event-boundary.js';
 import { ChainEventLaneRunner, type ChainEventPollerLane, type ChainEventPollerLaneSpec } from '../src/chain-event-lane-runner.js';
 
 function fixture(options: { failSecond?: boolean; events?: number; lease?: boolean; legacy?: boolean } = {}) {
@@ -75,7 +76,7 @@ describe('compatible chain event scans', () => {
     };
     for (const lane of f.lanes) {
       f.saved.set(lane.name, 110);
-      lane.replayLookbackBlocks = 10;
+      lane.replay = { lookbackBlocks: 10, identity: chainEventReplayIdentity };
       lane.dispatch = async event => { seen.push(`${lane.name}:${event.data.blockHash}`); };
     }
     const runner = f.makeRunner();
