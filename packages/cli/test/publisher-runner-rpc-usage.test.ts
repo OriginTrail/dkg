@@ -108,7 +108,7 @@ describe('publisher runtime drainRpcUsage — REAL runtime, real adapters, loopb
       name: 'update-author-probe', listenHost: '127.0.0.1', listenPort: 0, chainAdapter: new MockChainAdapter(),
     });
     agent = node;
-    const check = runtime.checkVmUpdateAuthor!;
+    const check = runtime.checkVmUpdateAuthor;
     const resolve = (author: string) => check(async publisher => {
       await node._resolveUpdateAttestationSigner(author, publisher);
     });

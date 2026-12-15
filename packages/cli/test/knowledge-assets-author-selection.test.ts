@@ -291,7 +291,7 @@ describe('knowledge asset author-selection', () => {
       { scenario: 'the first signer is available', candidates: ['sign', 'refuse'], update: true, status: 202, probes: 1 },
       { scenario: 'unknown capability', candidates: ['refuse', 'unknown'], update: true, status: 202, probes: 2 },
       { scenario: 'no candidates known', candidates: [], update: true, status: 202, probes: 0 },
-      { scenario: 'no runtime probe', candidates: undefined, update: true, status: 202, probes: 0 },
+      { scenario: 'no active runtime', candidates: undefined, update: true, status: 202, probes: 0 },
       { scenario: 'initial mint', candidates: ['refuse'], update: false, status: 202, probes: 0 },
     ])('vm/publish-async checks the selected author before enqueue when $scenario', async ({ candidates, update, status, probes }) => {
       const resolveSigner = vi.fn(async (_author: string, candidate: string) => {
@@ -330,7 +330,7 @@ describe('knowledge asset author-selection', () => {
         },
         _resolveUpdateAttestationSigner: resolveSigner,
         preflightKnowledgeAssetVmPublishSnapshot: snapshot,
-      }, {}, { enqueueKnowledgeAssetVmPublish: enqueue }, { checkVmUpdateAuthor });
+      }, {}, { enqueueKnowledgeAssetVmPublish: enqueue }, checkVmUpdateAuthor ? { checkVmUpdateAuthor } : null);
 
       const res = await post('vm/publish-async', { contextGraphId: CG_ID, selectedAuthorAgentAddress: SELECTED });
       expect(res.status).toBe(status);

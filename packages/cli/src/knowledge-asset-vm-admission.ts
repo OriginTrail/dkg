@@ -51,7 +51,7 @@ export async function admitKnowledgeAssetVmPublish(
     name: string;
     options: KnowledgeAssetVmAdmissionOptions;
     admittedByAgentAddress: string;
-    checkUpdateAuthor?: (author: string) => Promise<void> | undefined;
+    checkUpdateAuthor: (author: string) => Promise<void>;
   },
   step: AdmissionStep = (_phase, run) => run(),
 ): Promise<KnowledgeAssetVmAdmission> {
@@ -61,7 +61,7 @@ export async function admitKnowledgeAssetVmPublish(
       const resolved = await agent.resolveFinalizedAssertionVmPublishIntent(
         request.contextGraphId, request.name, request.options,
       );
-      if (resolved.vmCurrentAssertion) await request.checkUpdateAuthor?.(resolved.seal.authorAddress);
+      if (resolved.vmCurrentAssertion) await request.checkUpdateAuthor(resolved.seal.authorAddress);
       return resolved;
     });
     await step('snapshot_preflight', () => agent.preflightKnowledgeAssetVmPublishSnapshot(intent));

@@ -8,8 +8,8 @@ export interface PublisherRuntime {
   readonly publisher: AsyncLiftPublisher;
   /** Controls only this runtime’s active wallet loops. */
   readonly control: PublisherLiveControl;
-  /** Missing on older runtimes where admission must defer to the worker. */
-  readonly checkVmUpdateAuthor?: ReturnType<typeof createVmUpdateAuthorCheck<DKGPublisher>>;
+  /** Checks live publisher candidates without reserving a wallet. */
+  readonly checkVmUpdateAuthor: ReturnType<typeof createVmUpdateAuthorCheck<DKGPublisher>>;
   readonly walletIds: string[];
   readonly wallets: readonly PublisherRuntimeWallet[];
   readonly stop: () => Promise<void>;
