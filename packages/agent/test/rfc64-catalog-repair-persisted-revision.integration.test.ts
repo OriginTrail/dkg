@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { Digest32V1, EvmAddressV1, TimestampMsV1 } from '@origintrail-official/dkg-core';
+import type { TimestampMsV1 } from '@origintrail-official/dkg-core';
 import {
   AUTHOR, AUTHOR_WALLET, CONTEXT_GRAPH_ID, LEGACY_CONTEXT_GRAPH_ID, NETWORK_ID, REMOTE_AUTHOR,
   seedInventoryAssetV1, startRepairAgentV1,
@@ -18,12 +18,10 @@ describe('catalog repair production revision composition', () => {
       agent.acceptOpenContextGraphPolicyV1({ networkId: NETWORK_ID, contextGraphId, ownerAddress: AUTHOR });
     }
     const seeded = await seedInventoryAssetV1(agent, 'revision-a', 41n);
-    const persistence = (agent as unknown as {
-      rfc64PersistenceV1: { swmAuthorInventory: {
-        readSwmAuthorInventoryHeadDigestV1(scope: Digest32V1, author: EvmAddressV1): Digest32V1 | null;
-      } };
-    }).rfc64PersistenceV1.swmAuthorInventory;
-    const headA = persistence.readSwmAuthorInventoryHeadDigestV1(seeded.scopeDigest, AUTHOR);
+    const persistedDigest = () => agent.readRfc64SwmAuthorInventorySnapshotV1({
+      inventoryScopeDigest: seeded.scopeDigest, authorAddress: AUTHOR,
+    })?.head.objectDigest;
+    const headA = persistedDigest();
     expect(headA).toMatch(/^0x[0-9a-f]{64}$/);
     const reconcile = vi.spyOn(agent, 'reconcileRfc64PublicCatalogFromSwmInventoryV1')
       .mockRejectedValue(new Error('transient repair dependency unavailable'));
@@ -54,7 +52,7 @@ describe('catalog repair production revision composition', () => {
       // This uses the real signed producer, durable persistence and production
       // readRepairRevision closure. No head/revision getter is substituted.
       await seedInventoryAssetV1(agent, 'revision-b', 42n);
-      const headB = persistence.readSwmAuthorInventoryHeadDigestV1(seeded.scopeDigest, AUTHOR);
+      const headB = persistedDigest();
       expect(headB).not.toBe(headA);
       expect(headB).toMatch(/^0x[0-9a-f]{64}$/);
       expect(Date.now()).toBeLessThan(deadline);
