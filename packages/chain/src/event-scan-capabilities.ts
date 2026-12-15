@@ -8,4 +8,3 @@ export interface EventScanHorizonLease {
   readonly throughBlockNumber: number;
   holds(): Promise<boolean>;
 }
-
