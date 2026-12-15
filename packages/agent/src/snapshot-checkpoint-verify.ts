@@ -18,12 +18,15 @@ export interface VerifiedSnapshotCheckpointAsset {
 const CODEC_CAPACITY_WAIT_MS = 25;
 
 /**
- * The process refuses a codec it has no room for, and one lane's worst case is a third of that room.
- * A lane waits its turn rather than fail the job; caller cancellation or another lane's failure ends the wait.
+ * A lane can reserve 48 MiB, half the process budget. Capacity waits must
+ * observe both the pool's cancellation signal and the job's own deadline.
  */
-async function whenCodecCapacityFrees<T>(codec: () => Promise<T>, signal: AbortSignal): Promise<T> {
+async function whenCodecCapacityFrees<T>(
+  codec: () => Promise<T>, signal: AbortSignal, assertCurrent: () => void,
+): Promise<T> {
   for (;;) {
     signal.throwIfAborted();
+    assertCurrent();
     try {
       return await codec();
     } catch (error) {
@@ -73,7 +76,7 @@ export async function verifySnapshotCheckpoint(options: {
           const body = await readPinnedCheckpointFile(checkpointAssetPath(directory, index, 'body'), entry.bodySha256, 4 * 1024 * 1024);
           const metadata = await readPinnedCheckpointFile(checkpointAssetPath(directory, index, 'meta'), entry.metadataSha256, 66_000);
           const decoded = await whenCodecCapacityFrees(() =>
-            decodeNegotiatedExactSyncResponse(body, { allowCompression: true, signal: lane.signal }), lane.signal);
+            decodeNegotiatedExactSyncResponse(body, { allowCompression: true, signal: lane.signal }), lane.signal, options.assertCurrent);
           if (decoded.bytes.length !== entry.plainBytes) throw new Error('Checkpoint expanded size mismatch');
           const asset = await lane.verify({ assetIndex: index, assetUal: entry.ual,
             metadataBytes: metadata, dataBytes: decoded.bytes });
@@ -84,7 +87,7 @@ export async function verifySnapshotCheckpoint(options: {
           const compressed = await whenCodecCapacityFrees(() => gzipBounded(safeData, {
             maxInputBytes: 16 * 1024 * 1024, maxOutputBytes: 16 * 1024 * 1024,
             timeoutMs: 5_000, signal: lane.signal,
-          }), lane.signal);
+          }), lane.signal, options.assertCurrent);
           // This journal is empty. No current version or local control sidecar
           // exists to merge; authentication already supplied receiver-owned metadata.
           const safeMeta = Buffer.from(authenticated.metadataQuads.map(q => `${quadToBlazegraphNQuad(q)}\n`).join(''));

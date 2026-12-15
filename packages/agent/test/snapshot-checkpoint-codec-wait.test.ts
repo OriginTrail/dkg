@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
+import { preparePublicSnapshotCheckpoint } from '../src/public-snapshot-checkpoint.js';
 import { checkpointFixture } from './helpers/public-checkpoint-fixture.js';
 
 const codecs = vi.hoisted(() => ({
@@ -146,6 +147,34 @@ it.each(['compress', 'decompress'] as const)('expires the original job deadline 
     expect(staged.some(file => file.endsWith('manifest.json'))).toBe(false);
   } finally {
     // Emergency cleanup only: successful assertions require the original deadline to have retired the job.
+    f.abort.abort(new Error('test cleanup'));
+    await result;
+  }
+}, 15_000);
+
+it.each(['compress', 'decompress'] as const)('checks the direct preparation deadline on every %s retry with an untimed signal', async phase => {
+  const f = await checkpointFixture({ payloadBytes: [4000, 4000, 4000] });
+  const { BoundedGzipCapacityError } = await vi.importActual<typeof import('@origintrail-official/dkg-core')>('@origintrail-official/dkg-core');
+  const refuse = vi.fn(() => new BoundedGzipCapacityError());
+  codecs[phase] = refuse;
+  const deadline = Date.now() + 30_000;
+  const signal = f.abort.signal;
+  let settled = false;
+  const result = preparePublicSnapshotCheckpoint({ router: f.router, ensurePeerConnected: async () => {} }, {
+    initial: f.initial, readFresh: f.readFresh, peerBatches: async function* () { yield [f.supplierPeer]; },
+    dataDir: f.directory, deadline, signal, assertCurrent: () => signal.throwIfAborted(),
+  }).then(value => value, error => error).finally(() => { settled = true; });
+  const now = vi.spyOn(Date, 'now');
+  try {
+    await expect.poll(() => refuse.mock.calls.length, { timeout: 5_000 }).toBeGreaterThan(2);
+    // Advance the wall clock alone. There is no abort timer on this signal.
+    now.mockReturnValue(deadline);
+    await expect.poll(() => settled, { timeout: 1_500 }).toBe(true);
+    expect(await result).toMatchObject({ message: 'Checkpoint job deadline exceeded' });
+    expect(signal.aborted).toBe(false);
+    expect(f.readFresh).not.toHaveBeenCalled();
+  } finally {
+    now.mockRestore();
     f.abort.abort(new Error('test cleanup'));
     await result;
   }
