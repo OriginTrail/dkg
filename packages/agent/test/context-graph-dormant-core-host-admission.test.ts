@@ -48,8 +48,9 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function fixture(mode: Mode, restore = true) {
+async function fixture(mode: Mode, restore = true, privateRoster?: string[]) {
   const original = saved();
+  if (privateRoster) delete original.onChainId;
   let rows = mode === 'capped'
     ? [saved(FIRST, '9002', FIRST_HASH), original]
     : [original];
@@ -58,7 +59,9 @@ async function fixture(mode: Mode, restore = true) {
   });
   const remove = vi.fn(async (id: string) => { rows = rows.filter((row) => row.id !== id); });
   const chain = new MockChainAdapter('mock:31337', undefined, { initialContextGraphId: 9001n });
-  await chain.createOnChainContextGraph({ nameHash: HASH, accessPolicy: 0, publishPolicy: 1 });
+  await chain.createOnChainContextGraph({
+    nameHash: HASH, accessPolicy: privateRoster ? 1 : 0, publishPolicy: 1, participantAgents: privateRoster,
+  });
   if (mode === 'capped') {
     await chain.createOnChainContextGraph({ nameHash: FIRST_HASH, accessPolicy: 0, publishPolicy: 1 });
   }
@@ -148,6 +151,31 @@ describe('automatic Core custody of retained dormant identities', () => {
     expect(f.rows().find((row) => row.id === LOCAL)).toMatchObject({
       ...f.original, coreHosted: true,
     });
+  });
+
+  it('denies demand activation without repairing the saved binding when the private roster excludes this core', async () => {
+    const other = '0x1111111111111111111111111111111111111111';
+    const f = await fixture('capped', true, [other]);
+    expect(f.state.contextGraphSubscriptionDormancyById.get(LOCAL)).toBe('activationCap');
+    const roster = vi.spyOn(f.chain, 'getContextGraphParticipantAgents');
+    const request = { contextGraphId: ID, swmGraphId: LOCAL, operation: 'publish' as const };
+    await expect(f.agent.ensureStorageAckVmPromotion(request)).resolves.toMatchObject({
+      ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE,
+    });
+    await peekStorageAckDemandActivations(f.agent)!.whenIdle();
+    await f.drain();
+    expect(roster).toHaveBeenCalledWith(BigInt(ID));
+    expect(f.state.contextGraphSubscriptionDormancyById.get(LOCAL)).toBe('authorityDenied');
+    expect(f.agent.isContextGraphSubscriptionCommitted(LOCAL)).toBe(false);
+    expect(f.state.subscribedContextGraphs.has(LOCAL)).toBe(false);
+    await expect(f.agent.ensureStorageAckVmPromotion(request)).resolves.toMatchObject({
+      ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED,
+    });
+    await f.drain();
+    expect(f.rows().find(row => row.id === LOCAL)).toEqual(f.original);
+    expect(f.original.onChainId).toBeUndefined();
+    expect(f.save).not.toHaveBeenCalled();
+    expect(f.remove).not.toHaveBeenCalled();
   });
 
   it('declines a second ACK while demand preparation is provisional, then admits after commit', async () => {
