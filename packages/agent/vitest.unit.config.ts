@@ -18,6 +18,8 @@ export default defineConfig({
     allowOnly: false,
     coverage: coverageForPackage("agent"),
     include: [
+      "test/rfc64-meta-bootstrap-retry.test.ts",
+      "test/rfc64-meta-bootstrap-registered-public.test.ts",
       "test/encryption-key-enrollment.test.ts",
       "test/private-recipient-admission.test.ts",
       "test/join-encryption-key-cache.test.ts",
@@ -380,6 +382,7 @@ export default defineConfig({
       "test/sync-control-plane-refusals.test.ts",
       // #3251 — the safety-net pull of public graphs in use on an Edge.
       "test/recent-shared-memory-pulls.test.ts",
+      "test/recent-shared-memory-membership.test.ts",
       "test/sync-admission-trace.test.ts",
       "test/sync-policy.test.ts",
       "test/catchup-policy.test.ts",

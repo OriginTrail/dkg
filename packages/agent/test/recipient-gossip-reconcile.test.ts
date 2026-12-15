@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { UnansweredAuthorityRecheck } from '../src/internal/unanswered-authority-recheck.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { DKG_ONTOLOGY, WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519,
@@ -35,7 +36,7 @@ describe('recipient authority during SWM gossip reconciliation', () => {
     // the reconcile refreshes the policy view, re-checks access and returns.
     const reconcileHost = {
       gossipSession: {
-        active: true,
+        active: true, acceptingReconciles: true, authorityRecheck: new UnansweredAuthorityRecheck(),
         live: () => ({ manager: {} }),
         sharedMemoryGossipRegistered: new Set([CONTEXT_GRAPH_ID]),
       },
@@ -43,7 +44,7 @@ describe('recipient authority during SWM gossip reconciliation', () => {
       contextGraphMetaProjection: projection,
       gossipWireIdFor: (contextGraphId: string) => contextGraphId,
       rfc64LegacySwmMemberTransportAllowedForContextGraph: () => true,
-      canUseSharedMemoryForContextGraph: vi.fn(async () => true),
+      resolveSharedMemoryReadAdmission: vi.fn(async () => ({ outcome: 'allowed' as const })),
     };
     const reconciles: Promise<void>[] = [];
     const reconcile = (): void => {
@@ -110,7 +111,7 @@ describe('recipient authority during SWM gossip reconciliation', () => {
     expect(host.resolveSwmTransportAuthority).toHaveBeenCalledTimes(2);
     expect(host.getContextGraphAllowedPeers).toHaveBeenCalledTimes(1);
     expect(reconciles).toHaveLength(2);
-    expect(reconcileHost.canUseSharedMemoryForContextGraph).toHaveBeenCalledTimes(2);
+    expect(reconcileHost.resolveSharedMemoryReadAdmission).toHaveBeenCalledTimes(2);
     expect(projection.readAuthorityFactsRevision).toBe(nodeWide);
     expect(projection.readContextGraphAuthorityFactsRevision(CONTEXT_GRAPH_ID)).toBe(perGraph);
   });

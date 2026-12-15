@@ -30,8 +30,9 @@
  *
  * Bounds: one pull of a graph per `intervalMs` and never two at once, plus at
  * most one more of the owner, `pullsPerTick` pulls per tick, one tick at a
- * time, a tick waits at most `pullWaitMs` for any one pull, and at most
- * `maxGraphs` graphs are tracked. The worst-case delay from a write reaching
+ * time, due pulls start concurrently and share the node admission limits, and at most
+ * `maxGraphs` graphs are tracked. Each transfer has a `pullWaitMs` tick wait;
+ * routing reads drain on shutdown. The worst-case delay from a write reaching
  * the owner to the pull that fetches it is `intervalMs` plus one tick period
  * plus the pulls, as long as no more than `pullsPerTick` graphs fall due
  * together.
@@ -214,18 +215,19 @@ export class RecentSharedMemoryPulls {
       .filter(([, state]) => !state.inFlight && now - state.pulledAt >= this.#intervalMs)
       .sort(([, left], [, right]) => left.pulledAt - right.pulledAt)
       .slice(0, this.#pullsPerTick);
-    let pulls = 0;
-    for (const [contextGraphId, state] of due) {
-      if (this.#closed) break;
-      if (this.#graphs.get(contextGraphId) !== state) continue;
+    const pulls = due.map(async ([contextGraphId, state]) => {
+      if (this.#closed || this.#graphs.get(contextGraphId) !== state) return false;
       state.pulledAt = this.#now();
-      if (await this.#pull(contextGraphId, state)) pulls += 1;
-    }
-    return pulls;
+      // Mark the complete operation, including routing, as owned before any
+      // await. Activity/eviction cannot install a second state during discovery.
+      state.inFlight = true;
+      return this.#pull(contextGraphId, state);
+    });
+    return (await Promise.all(pulls)).filter(Boolean).length;
   }
 
   async #pull(contextGraphId: string, state: GraphState): Promise<boolean> {
-    let target: PullTarget;
+    let deliveryStarted = false;
     try {
       if (!(await this.#ports.eligible(contextGraphId))) {
         if (this.#graphs.get(contextGraphId) === state) this.#graphs.delete(contextGraphId);
@@ -236,22 +238,24 @@ export class RecentSharedMemoryPulls {
       if (this.#closed || sources === null) return false;
       const { owners, others } = sources;
       const candidates = owners.length > 0 ? owners : others;
-      target = candidates.length === 0
-        ? null
+      const target: PullTarget = candidates.length === 0 ? null
         : { peerId: candidates[state.turn % candidates.length]!, owner: owners.length > 0 };
+      if (target === null && this.#ports.connectOwner === undefined) return false;
+      if (target !== null) state.turn += 1;
+      deliveryStarted = true;
+      const work = this.#pullFrom(contextGraphId, state, target).finally(() => {
+        state.inFlight = false;
+      });
+      // Shutdown drains routing reads; transport work has the node's own stop
+      // signal and may outlast this bounded wait while retaining graph ownership.
+      await waitAtMost(work, this.#pullWaitMs, this.#closedSignal);
+      return true;
     } catch (error) {
       this.#ports.onError?.(contextGraphId, error);
       return false;
+    } finally {
+      if (!deliveryStarted) state.inFlight = false;
     }
-    if (target === null && this.#ports.connectOwner === undefined) return false;
-    if (target !== null) state.turn += 1;
-    state.inFlight = true;
-    const pull = this.#pullFrom(contextGraphId, state, target).finally(() => {
-      state.inFlight = false;
-    });
-    // A slow pull keeps its own graph busy but does not hold up the others.
-    await waitAtMost(pull, this.#pullWaitMs, this.#closedSignal);
-    return true;
   }
 
   /**

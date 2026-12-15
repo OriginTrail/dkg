@@ -823,6 +823,9 @@ export class ChangelogStore implements TripleStoreDecorator, ChangelogReader, So
   private runExclusiveMutation<T>(operation: StoreOperation, options: QueryOptions | undefined,
     work: (options: QueryOptions | undefined) => Promise<T>): Promise<T> {
     return this.runExclusive(() => runLogicalStoreMutation(this.inner, operation, options, async scoped => {
+      // A caller can retire while queued behind a previous mutation. Until
+      // dispatch there is no indeterminate write to reconcile.
+      throwIfAborted(options?.signal);
       try { return await work(scoped); }
       catch (error) {
         if (!isStoreOperationNotStarted(error, operation)) this.flagReconcile(`${operation}(indeterminate-failure)`);

@@ -50,6 +50,8 @@ import {
   type OperationContext,
 } from '@origintrail-official/dkg-core';
 
+import { scheduleRfc64MetadataBootstrapRetry } from './rfc64-meta-bootstrap-retry.js';
+import { isContextGraphSubscriptionStoredAgain } from './context-graph-subscription-policy.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { holdsAuthoritativePublicDefinitionV1 } from './context-graph-meta-confirmation.js';
@@ -59,6 +61,7 @@ import {
   type ChainAttestedPublicMetaRepairResult,
 } from './context-graph-public-meta-repair.js';
 import { runCuratorMetaRefreshFromPeer } from './curator-meta-refresh.js';
+import { curatorMetaRefreshCoolingDown, type CuratorMetaRefreshOwner } from './curator-meta-refresh-policy.js';
 import { rfc64UnregisteredAuthorityOwnerV1 } from
   './rfc64/unregistered-authority-transport-v1.js';
 
@@ -80,11 +83,26 @@ export interface RegisteredPublicMetadataBootstrapProofV1 {
   readonly onChainId: string;
 }
 
-/** One in-flight bootstrap per (agent, graph); only equivalent authority shares it. */
+type BootstrapAttempt =
+  | { readonly kind: 'initial'; readonly signal?: AbortSignal; readonly proof?: RegisteredPublicMetadataBootstrapProofV1 }
+  | { readonly kind: 'retry'; readonly owner: CuratorMetaRefreshOwner };
+
+function attemptSignal(attempt: BootstrapAttempt): AbortSignal | undefined {
+  return attempt.kind === 'initial' ? attempt.signal : attempt.owner.signal;
+}
+
+function canShareAttempt(active: BootstrapAttempt, next: BootstrapAttempt): boolean {
+  if (attemptSignal(active)?.aborted) return false;
+  if (active.kind === 'retry') return next.kind === 'retry' && active.owner === next.owner;
+  return next.kind === 'initial' && active.proof?.contextGraphId === next.proof?.contextGraphId
+    && active.proof?.onChainId === next.proof?.onChainId;
+}
+
+/** One in-flight bootstrap per (agent, graph). Only equivalent authority shares it. */
 const rfc64MetadataBootstrapsInFlightV1 = new WeakMap<
   DKGAgent,
   Map<string, {
-    proofKey?: string;
+    attempt: BootstrapAttempt;
     promise: Promise<Rfc64CatalogMetadataBootstrapOutcomeV1>;
   }>
 >();
@@ -103,41 +121,74 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     signal?: AbortSignal,
     registeredPublicProof?: Readonly<RegisteredPublicMetadataBootstrapProofV1>,
   ): Promise<Rfc64CatalogMetadataBootstrapOutcomeV1> {
+    const workLifetime = this.workLifetime;
+    const generation = workLifetime.generation;
+    const subscription = this.subscribedContextGraphs.get(contextGraphId);
+    return this.getRfc64CatalogMetadataBootstrapAttemptV1(contextGraphId, {
+      kind: 'initial', signal, proof: registeredPublicProof,
+    })
+      .then(outcome => {
+        // Only authenticated, unregistered PUBLIC authority owns these retries.
+        // Registered definitions have their separate chain-attested repair path.
+        if (workLifetime.closed || workLifetime.generation !== generation || registeredPublicProof || signal?.aborted
+          || (outcome !== 'not-found' && outcome !== 'no-connected-peers')) return outcome;
+        const isLive = () => {
+          const current = this.subscribedContextGraphs.get(contextGraphId);
+          const accepted = this.readAcceptedRfc64CatalogAccessSnapshotV1(contextGraphId);
+          return workLifetime.generation === generation && current?.subscribed === true
+            && isContextGraphSubscriptionStoredAgain(subscription, current)
+            && accepted?.policy.accessPolicy === 0
+            && accepted.policy.source.kind === 'owner-signed-unregistered';
+        };
+        scheduleRfc64MetadataBootstrapRetry(this, contextGraphId, {
+          workLifetime, isLive,
+          run: async retrySignal => {
+            const result = await this.getRfc64CatalogMetadataBootstrapAttemptV1(contextGraphId, {
+              kind: 'retry', owner: { signal: retrySignal, isCurrent: isLive },
+            });
+            return result === 'not-found' || result === 'no-connected-peers';
+          },
+          onError: error => this.log.warn(createOperationContext('sync'),
+            `RFC-64 metadata bootstrap retry for "${contextGraphId}" failed: ${String(error)}`),
+        });
+        return outcome;
+      });
+  }
+
+  private getRfc64CatalogMetadataBootstrapAttemptV1(
+    this: DKGAgent, contextGraphId: string, attempt: BootstrapAttempt,
+  ): Promise<Rfc64CatalogMetadataBootstrapOutcomeV1> {
+    const signal = attemptSignal(attempt);
+    if (signal?.aborted) return Promise.reject(signal.reason);
     let inFlight = rfc64MetadataBootstrapsInFlightV1.get(this);
     if (inFlight === undefined) {
       inFlight = new Map();
       rfc64MetadataBootstrapsInFlightV1.set(this, inFlight);
     }
-    const proofKey = registeredPublicProof === undefined
-      ? undefined
-      : `${registeredPublicProof.contextGraphId}\0${registeredPublicProof.onChainId}`;
     const existing = inFlight.get(contextGraphId);
     if (existing !== undefined) {
-      if (existing.proofKey === proofKey) return existing.promise;
+      if (canShareAttempt(existing.attempt, attempt)) return existing.promise;
       // An activation pull without chain admission may be in flight when an
       // explicit subscribe proves public registration. Run that stronger pull
       // after the first generation settles; never reuse its weaker outcome.
       return existing.promise.catch(() => undefined).then(() =>
-        this.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
-          contextGraphId, signal, registeredPublicProof,
-        ));
+        this.getRfc64CatalogMetadataBootstrapAttemptV1(contextGraphId, attempt));
     }
-    const run = this.runRfc64CatalogContextGraphMetadataBootstrapV1(
-      contextGraphId, signal, registeredPublicProof,
-    )
+    const run = this.runRfc64CatalogContextGraphMetadataBootstrapV1(contextGraphId, attempt)
       .finally(() => {
         if (inFlight!.get(contextGraphId)?.promise === run) inFlight!.delete(contextGraphId);
       });
-    inFlight.set(contextGraphId, { proofKey, promise: run });
+    inFlight.set(contextGraphId, { attempt, promise: run });
     return run;
   }
 
   private async runRfc64CatalogContextGraphMetadataBootstrapV1(
     this: DKGAgent,
     contextGraphId: string,
-    signal?: AbortSignal,
-    registeredPublicProof?: Readonly<RegisteredPublicMetadataBootstrapProofV1>,
+    attempt: BootstrapAttempt,
   ): Promise<Rfc64CatalogMetadataBootstrapOutcomeV1> {
+    const signal = attemptSignal(attempt);
+    const registeredPublicProof = attempt.kind === 'initial' ? attempt.proof : undefined;
     signal?.throwIfAborted();
     if ((Object.values(SYSTEM_CONTEXT_GRAPHS) as string[]).includes(contextGraphId)) {
       return 'system-graph';
@@ -190,7 +241,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     const fromPeers = durabilityPending
       ? 'not-found'
       : await this.pullRfc64PublicDeclarationFromConnectedPeersV1(
-        contextGraphId, expectedCuratorAddress, ctx, signal,
+        contextGraphId, expectedCuratorAddress, ctx, attempt,
       );
     if (fromPeers === 'fetched' || !chainAttestable) return fromPeers;
     return await this.installChainAttestedRfc64PublicDefinitionV1(contextGraphId, ctx, signal)
@@ -203,19 +254,22 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     contextGraphId: string,
     expectedCuratorAddress: string,
     ctx: OperationContext,
-    signal?: AbortSignal,
+    attempt: BootstrapAttempt,
   ): Promise<'no-connected-peers' | 'fetched' | 'not-found'> {
+    const signal = attemptSignal(attempt);
     // Connected peers only (deduped, self excluded, rejected peers dropped,
     // configured complete providers first, cores next with slots reserved for
     // non-cores, deterministic, capped, window rotated per attempt) -- the
     // same candidate policy the seed fetch uses, scoped to this graph.
     const peerIds = this.resolveRfc64UnregisteredAuthoritySeedPeersV1({ contextGraphId });
     if (peerIds.length === 0) return 'no-connected-peers';
+    if (curatorMetaRefreshCoolingDown(this.metaRefreshTimestamps, contextGraphId, attempt.kind === 'initial')) return 'not-found';
 
     for (const peerId of peerIds) {
       signal?.throwIfAborted();
-      // `force` bypasses the auth-probe cooldown: this is an explicit
-      // activation event, not a repeated probe. `requirePublicDefinition`
+      // Admit the whole bounded fan-out through the graph cooldown once above.
+      // A miss from one peer must not suppress the remaining peers in this pass.
+      // `requirePublicDefinition`
       // rejects any private snapshot outright. `ignoreRegistrationBinding`
       // strips the peer's chain-registration claims and its member list, and
       // skips the subscription binding: an arbitrary connected peer is neither
@@ -226,6 +280,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
         ignoreRegistrationBinding: true,
         expectedCuratorAddress,
         signal,
+        executionOwner: attempt.kind === 'retry' ? attempt.owner : undefined,
       });
       if (!refreshed) continue;
       // The same readiness transition every other metadata arrival takes:

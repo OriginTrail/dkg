@@ -700,7 +700,9 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
         resolve: (v) => { cleanup(); resolve(v as T); },
         reject: (e) => { cleanup(); reject(e); },
       });
-      if (signal) {
+      // Writes can be cancelled up to dispatch (including the respawn wait).
+      // Once posted, retain their write revision and promise until the reply.
+      if (signal && READ_ONLY_METHODS.has(method)) {
         onAbort = () => {
           if (this.pending.delete(id)) {
             cleanup();
@@ -758,7 +760,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
   async update(sparql: string, options?: UpdateOptions): Promise<void> {
     // A raw UPDATE's write scope is not derivable at the call site
     // (`touchedGraphs` hints only membership changes) — unscoped lifecycle.
-    await runTrackedStoreWrite(this.writeGen, { kind: 'all' }, () => this.call('update', sparql, ...readGraphPlanArgs(options)));
+    await runTrackedStoreWrite(this.writeGen, { kind: 'all' }, () => this.callWithTimeout<void>(0, options?.signal, 'update', sparql, ...readGraphPlanArgs(options)));
   }
   async replaceGraph(graphUri: string, quads: Quad[], options?: TripleStoreQueryOptions): Promise<void> {
     await runTrackedStoreWrite(this.writeGen,
@@ -792,7 +794,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     // to the worker's embedded OxigraphStore.replaceSubject — one atomic
     // single-message commit, same contract as insert/replaceGraph.
     await runTrackedStoreWrite(this.writeGen, withReadGraphs({ kind: 'graphs', graphs: [graphUri] }, options), () =>
-      this.call('replaceSubject', graphUri, subject, quads, ...readGraphPlanArgs(options)));
+      this.callWithTimeout<void>(0, options?.signal, 'replaceSubject', graphUri, subject, quads, ...readGraphPlanArgs(options)));
   }
   async replaceSubjectAndInsert(
     graphUri: string, subject: string, replacementQuads: Quad[], insertQuads: Quad[],
