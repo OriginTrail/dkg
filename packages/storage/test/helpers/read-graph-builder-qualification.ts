@@ -6,6 +6,7 @@ import { BlazegraphStore } from '../../src/adapters/blazegraph.js';
 import { OxigraphStore } from '../../src/adapters/oxigraph.js';
 import { BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint } from '../../src/blazegraph-namespace-manager.js';
 import { guardReadGraphPartition } from '../../src/read-graph-partition-store.js';
+import { readGraphCapabilitiesOf } from '../../src/read-graph/adapter-contract.js';
 import { checkReadGraph } from '../../src/read-graph/check.js';
 import { matchesGraphNameTest, readGraphMembership, workingMemoryIdentityRule, type ReadGraphRegistrySnapshot } from '../../src/read-graph/membership.js';
 import { wrapReadGraphLayer } from '../../src/read-graph/read-graph-store.js';
@@ -129,10 +130,17 @@ export function readGraphBuilderQualificationSuite(backend: 'oxigraph' | 'blazeg
       if (manager && handles) await manager.disposeAll(handles);
     }, 60_000);
 
-    /** A fresh context graph over a fresh embedded store, or over the shared Blazegraph namespace. */
-    const open = async () => {
+    /**
+     * A fresh context graph over a fresh embedded store, or over the shared Blazegraph namespace. `generic` takes away
+     * the adapter's read by position, as an endpoint behind the generic SPARQL adapter has none.
+     */
+    const open = async (generic = false) => {
       const fixture = layerFixture(`${run}-${sequence += 1}`);
       const adapter: TripleStore = shared ? new BlazegraphStore(shared.url, { timeout: 120_000 }) : new OxigraphStore();
+      if (generic) {
+        const { memberPages: _, ...capabilities } = readGraphCapabilitiesOf(adapter)!;
+        Object.defineProperty(adapter, 'readGraphCapabilities', { value: capabilities });
+      }
       const config: TripleStoreConfig = shared ? { backend: 'blazegraph', options: { url: shared.url } } : { backend: 'oxigraph' };
       const watch = watchUpdates(adapter);
       const layer = wrapReadGraphLayer(adapter, { ...config, readGraphs: { workingMemoryIdentity: IDENTITY } });
@@ -231,6 +239,41 @@ export function readGraphBuilderQualificationSuite(backend: 'oxigraph' | 'blazeg
         const held = await expectEqualToMembers(opened, vm, fixture.registry, 'after a build in windows');
         expect(held).toContain('urn:s:holder urn:p:blank ' + held.find((triple) => triple.endsWith(' urn:p:blank "blank"'))!.split(' ')[0]);
         expect(held.filter((triple) => triple.startsWith('urn:s:late'))).toHaveLength(3);
+      } finally { await opened.close(); }
+    }, 180_000);
+
+    it('copies a member graph past the copy budget whole where the adapter knows of no read by position that keeps its pages', async () => {
+      const opened = await open(true);
+      const { fixture, adapter, store } = opened;
+      try {
+        const [vm] = fixture.keys as [ReadGraphKey];
+        const readGraph = readGraphIri(vm);
+        const budget = 10;
+        await adapter.insert([...fixture.facts, ...memberData(fixture), ...Array.from({ length: 40 }, (_, i) => q(`urn:s:big${i}`, `"b${i}"`, fixture.root))]);
+        // Pages read in an order of their own: a page of more than one triple past the first holds as many triples as it
+        // should, but the first page's, while a read of one triple stays where it is. A copy in windows of these pages
+        // would pass each check at a window's edges, copy the first page's subjects only, and publish the rest missing.
+        const query = adapter.query.bind(adapter);
+        const pages: string[] = [];
+        adapter.query = async (sparql, options) => {
+          const page = /^(SELECT \?s \?p \?o WHERE \{ GRAPH <[^>]+> \{ \?s \?p \?o \} \}) OFFSET \d+ LIMIT (\d+)$/.exec(sparql);
+          if (page === null || page[2] === '1') return query(sparql, options);
+          pages.push(sparql);
+          const read = await query(sparql, options);
+          return read.type === 'bindings' ? query(`${page[1]} LIMIT ${read.bindings.length}`, options) : read;
+        };
+        const named: number[] = [];
+        const update = adapter.update!.bind(adapter);
+        adapter.update = async (sparql, options) => {
+          if (sparql.startsWith(`INSERT { GRAPH <${readGraph}> { ?s ?p ?o } }`)) named.push(await namedByCopy(query, sparql));
+          return update(sparql, options);
+        };
+        const context: ReadGraphJobContext = { store, batching: { graphsPerBatch: 8, maxGraphsPerBatch: 8, triplesPerCopy: budget, pauseRatio: 0 } };
+        expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        const held = await expectEqualToMembers(opened, vm, fixture.registry, 'after a build that copied a graph whole');
+        expect(held.filter((triple) => triple.startsWith('urn:s:big'))).toHaveLength(40);
+        expect(pages).toEqual([]);
+        expect(Math.max(...named)).toBeGreaterThan(budget);
       } finally { await opened.close(); }
     }, 180_000);
 

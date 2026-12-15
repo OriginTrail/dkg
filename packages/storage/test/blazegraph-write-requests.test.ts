@@ -49,6 +49,8 @@ describe('BlazegraphStore write requests with read-graph operations', () => {
     expect([...store.readGraphCapabilities.methods].sort()).toEqual(plannedCases
       .map((c) => c.name.split(' ')[0]!).filter((name, i, all) => all.indexOf(name) === i).sort());
     expect(store.readGraphCapabilities.serialUpdates).toBe(true);
+    // A build pages a large member graph with the positional read: Blazegraph's OFFSET pages do not keep their triples.
+    expect(store.readGraphCapabilities.memberPages).toBe('slice');
   });
 });
 

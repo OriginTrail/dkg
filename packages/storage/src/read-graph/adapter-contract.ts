@@ -166,8 +166,11 @@ export interface ReadGraphAdapterCapabilities {
   readonly plansBlankNodeDeletes?: boolean;
   /**
    * How a build reads a member graph by position, to copy one too large for one copy in windows
-   * (`./member-window-copy.ts`). Absent means `'offset'`, which needs an engine whose `OFFSET` reads take the same
-   * triples from one request to the next. `'slice'` is Blazegraph's positional read, whose `OFFSET` reads do not.
+   * (`./member-window-copy.ts`): `'offset'` for an engine whose `OFFSET` reads of an unchanged graph take the same
+   * triples from one request to the next, `'slice'` for Blazegraph's positional read, whose `OFFSET` reads do not.
+   * Absent means the adapter knows of no such read, as for an endpoint behind the generic SPARQL adapter: a window
+   * read in an order of its own could leave triples out of every copy. A build then copies a member graph over the
+   * budget whole, in one operation, as it did before windows.
    */
   readonly memberPages?: 'offset' | 'slice';
 }

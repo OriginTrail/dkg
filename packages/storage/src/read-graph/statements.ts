@@ -381,7 +381,7 @@ function checkedLanguage(tag: string): string {
  */
 export function readGraphMemberPageQuery(graph: string, page: ReadGraphPage, form: ReadGraphPageForm): string {
   const source = checkedGraph(graph);
-  // sparql-scan-allow: R3 -- reads a window of a build, or the triple before it, on engines without a positional read
+  // sparql-scan-allow: R3 -- reads a window of a build, or the triple before it, on an engine whose OFFSET pages keep their triples
   if (form === 'offset') return `SELECT ?s ?p ?o WHERE { GRAPH <${source}> { ?s ?p ?o } }${pageModifiers(page)}`;
   checkedPage(page);
   const param = (name: string, value: number) => `<${BLAZEGRAPH}serviceParam> <${BLAZEGRAPH}slice.${name}> ${value} .`;
