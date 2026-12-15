@@ -57,6 +57,7 @@ function resetTabsStore() {
   useTabsStore.setState({
     tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }],
     activeTabId: 'dashboard',
+    locations: {},
   });
   useProjectsStore.setState({ activeProjectId: null });
 }
@@ -148,7 +149,9 @@ describe('useShellRouting (BUG-018 + Codex unmapped-tab follow-up)', () => {
       try {
         const ref = { current: '' };
         mountAtPath('/marketplace/plans', ref);
-        expect(useTabsStore.getState().activeTabId).toBe('marketplace-plans');
+        // Every page opens in the one marketplace tab, on the page the address names.
+        expect(useTabsStore.getState().activeTabId).toBe('marketplace');
+        expect(ref.current).toBe('/marketplace/plans');
       } finally {
         localStorage.removeItem('dkg-marketplace-enabled');
       }

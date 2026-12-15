@@ -1,8 +1,8 @@
-// The calls to routes the node does not have yet. Each is built from its
-// entry in pending-routes.ts, so the list there is every such route; on the
-// fixture node they answer, on a node without them they meet a 404, which
-// reads as MarketplaceAbsent. Writes among them are only simulated in this
-// build: the client sends them to the fixture node alone (fixture-mode.ts).
+// The calls to the routes in pending-routes.ts, beyond the node's first
+// marketplace routes. Each is built from its entry there; on the fixture node
+// they all answer, on a node without one it meets a 404, which reads as
+// MarketplaceAbsent. A write to a route the node does not have yet, one not
+// marked onNode, goes to the fixture node alone (client.ts).
 import { nodeCall } from './client.js';
 import { PENDING_ROUTES, pendingPath, type PendingRouteId } from './pending-routes.js';
 import type {

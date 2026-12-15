@@ -203,6 +203,13 @@ interface SyncPageResultFields {
   /** Raw responder-session coordinate after the last accepted page. */
   rawNextOffset?: number;
   checkpointKey: string;
+  /**
+   * Retryable transport interruptions this fetch went through: page attempts
+   * that were sent again, and the one that ended the fetch with an accepted
+   * prefix. Omitted when there were none, so a fetch that ran into its
+   * deadline on a quiet transport and one whose stream kept breaking differ.
+   */
+  transportInterruptions?: number;
 }
 
 /**
@@ -735,6 +742,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   };
   let acceptedHeapBytesEstimate = 0;
   let responsePages = 0;
+  let transportInterruptions = 0;
   let admissionOutcome: SyncAdmissionTerminalOutcome | undefined;
   let yielded = false;
   // Ordinary unknown paths start conservatively; a bounded exact singleton
@@ -941,6 +949,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         curOffset,
         () => adaptivePageSizer.current(),
         (attempt, delay, err) => {
+          if (isKnownRetryableSyncTransportInterruption(err)) transportInterruptions += 1;
           const adjustment = adaptivePageSizer.onRetryFailure(err, signal);
           const pageSizeNote = adjustment.currentPageSize < adjustment.previousPageSize
             ? `; reducing page size ${adjustment.previousPageSize}->${adjustment.currentPageSize}`
@@ -1240,6 +1249,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         nextOffset: offset,
         rawNextOffset: offset,
         checkpointKey,
+        // The attempts that were sent again, and this last one.
+        transportInterruptions: transportInterruptions + 1,
       });
     }
 
@@ -1326,6 +1337,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     nextOffset: offset,
     rawNextOffset: offset,
     checkpointKey,
+    ...(transportInterruptions > 0 ? { transportInterruptions } : {}),
     ...sharedMemoryCompletionFields(
       admissionOutcome ?? (yielded ? 'incomplete' : 'completed'),
     ),

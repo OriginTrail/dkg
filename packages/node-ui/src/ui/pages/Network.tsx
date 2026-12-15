@@ -14,7 +14,7 @@ function ConnectionBadge({ agent: a }: { agent: any }) {
   }
   if (a.connectionStatus === 'connected') {
     const label = a.connectionTransport === 'relayed' ? 'Relayed' : 'Direct';
-    const duration = a.connectedSinceMs ? ` · ${formatDuration(a.connectedSinceMs)}` : '';
+    const duration = a.connectedSinceMs ? `, ${formatDuration(a.connectedSinceMs)}` : '';
     return (
       <Badge
         tone="success"
