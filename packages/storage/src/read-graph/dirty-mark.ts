@@ -6,6 +6,18 @@ import type { ReadGraphBackendRuntime } from './runtime.js';
 import { nextReadGraphState, readGraphStateCompareAndSet, readGraphStateMarkDirty, type ReadGraphStateRow } from './state.js';
 import { readStoredReadGraphRow } from './stored-state.js';
 
+/** Under the target locks, retire registry fences and invalidate local rows.
+ * The returned operations fence externally created rows in the write itself. */
+export function bulkInvalidationUnderLock(runtime: ReadGraphBackendRuntime, graphs: readonly string[]): string[] {
+  if (!graphs.length) return [];
+  endReadGraphFences(runtime, graphs);
+  for (const graph of graphs) {
+    const row = runtime.mirror.get(graph);
+    if (row && row.state !== 'dirty') runtime.mirror.set(nextReadGraphState(row, { kind: 'mark-dirty' })!);
+  }
+  return graphs.map(readGraphStateMarkDirty);
+}
+
 /** A dirty mirror row may be one mark ahead of a ready stored row. */
 export function noteUnstoredDirtyMark(runtime: ReadGraphBackendRuntime, row: ReadGraphStateRow): void {
   noteUnstoredReadGraphMark(runtime, row.readGraph, row.state === 'dirty' ? row.generation - 1 : row.generation);

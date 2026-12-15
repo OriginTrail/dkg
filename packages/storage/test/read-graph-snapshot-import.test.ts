@@ -48,6 +48,28 @@ it('keeps small imports incremental and wakes once only after real writes', asyn
   } finally { await f.cleanup(); }
 });
 
+it('invalidates SWM but maintains VM in the same write after the import threshold', async () => {
+  const f = await fixture();
+  try {
+    await withReadGraphSnapshotImport(f.store, f.contextGraphId, async () => {
+      await f.fill(16);
+      await f.store.insert([
+        q('urn:mixed:shared', '"shared"', f.graph(17)),
+        q('urn:mixed:verified', '"verified"', f.graphs[1]!),
+      ]);
+      const { wholeSwm, wholeVm } = f.readGraphs;
+      expect((await f.state(wholeSwm))?.state).toBe('dirty');
+      expect((await f.state(wholeVm))?.state).toBe('ready');
+      expect(isReadGraphSnapshotImportHeld(f.layer.runtime, wholeSwm)).toBe(true);
+      expect(isReadGraphSnapshotImportHeld(f.layer.runtime, wholeVm)).toBe(false);
+      expect(await f.raw.query(`ASK { GRAPH <${wholeSwm}> { <urn:mixed:shared> ?p ?o } }`)).toMatchObject({ value: false });
+      expect(await f.raw.query(`ASK { GRAPH <${wholeVm}> { <urn:mixed:verified> ?p ?o } }`)).toMatchObject({ value: true });
+    }, () => {});
+    expect((await f.rebuild()).outcome).toBe('done');
+    await expectLayerUnions(f.raw, f.layer, f, 'mixed import');
+  } finally { await f.cleanup(); }
+});
+
 it('marks bulk writes dirty atomically and rebuilds their exact union once after the round', async () => {
   const f = await fixture(); const wake = vi.fn();
   try {
