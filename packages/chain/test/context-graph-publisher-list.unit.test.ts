@@ -335,7 +335,7 @@ describe('roster changes from the wallet that owns the graph', () => {
   const SECOND = new ethers.Wallet(SECOND_PK).address;
   const RECEIPT = { hash: '0xbeef', blockNumber: 3, index: 0, status: 1, logs: [] };
 
-  function pool(additionalKeys: string[], owner: () => Promise<string>): any {
+  function pool(additionalKeys: string[], owner: () => Promise<string>, native: Record<string, bigint | null> = {}): any {
     const adapter: any = new EVMChainAdapter({
       rpcUrl: 'http://127.0.0.1:59998',
       privateKey: DEPLOYER_PK,
@@ -348,6 +348,10 @@ describe('roster changes from the wallet that owns the graph', () => {
     adapter.contracts.contextGraphs = connectable({});
     adapter.contracts.contextGraphStorage = connectable({ getContextGraphOwner: vi.fn(owner) });
     adapter.sendContractTransaction = vi.fn(async () => RECEIPT);
+    adapter.getWalletFunding = vi.fn(async (address: string) => ({
+      native: address in native ? native[address] : 10n ** 18n,
+      trac: null,
+    }));
     return adapter;
   }
 
@@ -378,5 +382,21 @@ describe('roster changes from the wallet that owns the graph', () => {
       ['addParticipantAgent', DEPLOYER],
       ['removeParticipantAgent', DEPLOYER],
     ]);
+  });
+
+  it('sends from the primary wallet when the owner wallet has no gas and the primary has some', async () => {
+    const drained = pool([SECOND_PK], async () => SECOND, { [SECOND]: 0n });
+    await drained.addContextGraphParticipantAgent(9n, AUTHOR);
+    // Both drained, or a balance that cannot be read: the owner wallet, as before.
+    const bothDrained = pool([SECOND_PK], async () => SECOND, { [SECOND]: 0n, [DEPLOYER]: 0n });
+    await bothDrained.addContextGraphParticipantAgent(9n, AUTHOR);
+    const unknownBalance = pool([SECOND_PK], async () => SECOND, { [SECOND]: null });
+    await unknownBalance.removeContextGraphParticipantAgent(9n, AUTHOR);
+    expect([...senders(drained), ...senders(bothDrained), ...senders(unknownBalance)]).toEqual([
+      ['addParticipantAgent', DEPLOYER],
+      ['addParticipantAgent', SECOND],
+      ['removeParticipantAgent', SECOND],
+    ]);
+    expect(drained.getWalletFunding).toHaveBeenCalledWith(SECOND, { metrics: 'native-only' });
   });
 });

@@ -750,12 +750,17 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
   /**
    * OT-RFC-76: a roster change goes out from the pool wallet that holds the graph's NFT, because on
    * ContextGraphs 10.1.0 only the owner may change the roster. Otherwise, and when the owner cannot be
-   * read, from the primary signer as before (before 10.1.0 a curator may change it too). One wallet: no read.
+   * read, from the primary signer as before (before 10.1.0 a curator may change it too). So does a change
+   * whose owner wallet has no gas while the primary signer has some. One wallet: no read.
    */
   private async rosterSigner(contextGraphId: bigint): Promise<EvmSigner> {
     if (this.signerPool.length < 2) return this.signer;
     const held = await this.contextGraphOwnerWallet(contextGraphId).then((wallet) => wallet.signer, () => undefined);
-    return held ?? this.signer;
+    if (!held || held.address === this.signer.address) return this.signer;
+    const [owner, primary] = await Promise.all(
+      [held, this.signer].map((wallet) => this.getWalletFunding(wallet.address, { metrics: 'native-only' })),
+    );
+    return owner.native === 0n && primary.native !== null && primary.native > 0n ? this.signer : held;
   }
 
   async addContextGraphParticipantAgent(contextGraphId: bigint, agent: string): Promise<TxResult> {
