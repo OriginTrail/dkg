@@ -65,7 +65,7 @@
     "packages/chain/src/chain-adapter.ts": 2707,
     "packages/chain/src/chain-index/chain-index-tick.ts": 901,
     "packages/chain/src/chain-index/knowledge-asset-read-model.ts": 804,
-    "packages/chain/src/evm-adapter-base.ts": 5216,
+    "packages/chain/src/evm-adapter-base.ts": 5203,
     "packages/chain/src/evm-adapter-context-graph.ts": 1805,
     "packages/chain/src/evm-adapter-conviction.ts": 843,
     "packages/chain/src/evm-adapter-publish.ts": 1494,
