@@ -1,3 +1,4 @@
+import { ethers } from 'ethers';
 import {
   normalizeKnowledgeAssetUpdateIdentity,
   type ChainEvent,
@@ -13,8 +14,22 @@ function isNormalizedCollectionUpdateEvent(event: ChainEvent): event is Normaliz
   return event.type === 'KnowledgeAssetUpdated' && event.updateIdentity !== undefined;
 }
 
-/** The collection-update lane binds legacy evidence and replay identity once. */
-export function prepareCollectionUpdateEvent(incoming: ChainEvent): { readonly event: NormalizedCollectionUpdateEvent; readonly replayKey: string } {
+export interface OwnedCollectionUpdatePayload {
+  readonly blockNumber: number;
+  readonly batchId: bigint;
+  readonly merkleRoot: Uint8Array;
+  readonly eventIdentity: KnowledgeAssetUpdateIdentity;
+  readonly replayKey: string;
+}
+
+export function chainEventReplayIdentity(event: ChainEvent): string {
+  const data = event.data;
+  return [event.type, event.blockNumber, data.blockHash, data.logIndex, data.txHash, data.batchId, data.merkleRoot]
+    .map(part => String(part ?? '')).join('\0');
+}
+
+/** Normalize and take ownership once, before delayed delivery enters the queue. */
+export function prepareCollectionUpdateEvent(incoming: ChainEvent): { readonly event: NormalizedCollectionUpdateEvent; readonly replayKey: string; readonly payload: OwnedCollectionUpdatePayload } {
   let event: NormalizedCollectionUpdateEvent;
   if (isNormalizedCollectionUpdateEvent(incoming)) {
     event = incoming;
@@ -28,8 +43,11 @@ export function prepareCollectionUpdateEvent(incoming: ChainEvent): { readonly e
     }) };
   }
   const data = event.data;
-  const metadata = event.updateIdentity;
-  return { event, replayKey: [
+  const metadata = Object.freeze({ ...event.updateIdentity });
+  if (!Number.isSafeInteger(event.blockNumber) || event.blockNumber < 0) throw new Error('Collection update requires a safe block number');
+  const merkleRoot = typeof data.merkleRoot === 'string' ? ethers.getBytes(data.merkleRoot) : new Uint8Array(data.merkleRoot as Uint8Array);
+  const batchId = BigInt(data.batchId as string ?? '0');
+  const replayKey = [
     event.type,
     metadata.blockNumber,
     metadata.blockHash,
@@ -37,5 +55,6 @@ export function prepareCollectionUpdateEvent(incoming: ChainEvent): { readonly e
     metadata.txHash,
     data.batchId,
     data.merkleRoot,
-  ].map((part) => String(part ?? '')).join('\0') };
+  ].map((part) => String(part ?? '')).join('\0');
+  return { event, replayKey, payload: Object.freeze({ blockNumber: event.blockNumber, batchId, merkleRoot, eventIdentity: metadata, replayKey }) };
 }
