@@ -38,7 +38,7 @@ import { CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS } from './dkg-agent-const
 
 import { checkSubscriptionAuthority } from './subscription-authority-check.js';
 import type { ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
-import { recoverUnavailableSubscriptionRow, type SubscriptionRecoveryRowPorts } from './context-graph-subscription-recover-row.js';
+import { recoverPersistedSubscriptionRow, retainUnavailable, type SubscriptionRecoverySchedulingPorts } from './context-graph-subscription-recover-row.js';
 import { SubscriptionRetryExecutor, type SubscriptionRetryRow, type SubscriptionRetryLease } from './subscription-retry-executor.js';
 
 /** Pause after the first unanswered check, and the shortest a wake-up leaves. */
@@ -59,7 +59,7 @@ export function isChainNameBindingUnavailable(
   return authority.outcome === 'unavailable' && authority.reason === 'chain-name-binding-unavailable';
 }
 
-export interface NameBindingRetryPorts extends SubscriptionRecoveryRowPorts {
+export interface NameBindingRetryPorts extends SubscriptionRecoverySchedulingPorts {
   /** Aborts when the node stops. */
   readonly signal: AbortSignal;
   track(run: Promise<unknown>): void;
@@ -100,6 +100,7 @@ export class PersistedSubscriptionNameBindingRetry {
     this.#maxPauseMs = options.maxPauseMs ?? NAME_BINDING_RETRY_MAX_PAUSE_MS;
     this.#windowMs = options.windowMs ?? NAME_BINDING_RETRY_WINDOW_MS;
     this.#executor = new SubscriptionRetryExecutor({
+      recovery: ports.recovery, priority: 1,
       signal: ports.signal, isCurrent: () => ports.isCurrent(), now: this.#now,
       maxRows: options.maxRows ?? NAME_BINDING_RETRY_MAX_ROWS,
       maxConcurrent: options.maxConcurrent ?? NAME_BINDING_RETRY_MAX_CONCURRENT,
@@ -146,10 +147,11 @@ export class PersistedSubscriptionNameBindingRetry {
   async #attempt(row: Readonly<SubscriptionRetryRow<HeldRow>>, lease: SubscriptionRetryLease): Promise<number | undefined> {
     const held = row.value;
     held.checks += 1;
-    const outcome = await recoverUnavailableSubscriptionRow(row.id, {
-      ...this.ports, isCurrent: lease.isCurrent,
+    const outcome = await recoverPersistedSubscriptionRow(row.id, {
+      ...this.ports,
+      refused: retainUnavailable(this.ports),
       resolveAuthority: saved => checkSubscriptionAuthority(lease, signal => this.ports.resolveAuthority(saved, signal)),
-    }, this.ports.signal);
+    }, lease);
     held.lastCheckAt = this.#now();
     if (outcome.kind === 'done') return undefined;
     if (outcome.kind === 'activated') {

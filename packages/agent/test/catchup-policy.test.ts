@@ -1,3 +1,4 @@
+import { CatchupPeerStates } from '../src/sync/catchup-peer-state.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   CATCHUP_BACKPRESSURE_BASE_DELAY_MS,
@@ -555,5 +556,30 @@ describe('foreground backoff timer', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe('peer history across shared-memory continuations', () => {
+  it('derives reserved admission and success from the same durable deferral', () => {
+    const peers = new CatchupPeerStates();
+    const peer = peers.forPeer('deferred-peer');
+    const complete = { completedPhases: 1, insertedDataTriples: 4 };
+    expect(peer.succeeded(null, complete, false)).toBe(true);
+    peer.observeDurable({ deferredBackpressure: 1 });
+    peer.observeDurable(null); // A continuation cannot clear durable-plane history.
+    expect(peers.forPeer('deferred-peer')).toBe(peer);
+    expect(peer.sharedMemoryAdmission({ priority: 2000, source: 'catchup-foreground', reservedSlotOnly: false }))
+      .toEqual({ priority: 2000, source: 'catchup-foreground', reservedSlotOnly: true });
+    expect(peer.succeeded(null, complete, false)).toBe(false);
+    const other = peers.forPeer('other-peer');
+    expect(other.sharedMemoryAdmission({}).reservedSlotOnly).toBe(false);
+    expect(other.succeeded(null, complete, false)).toBe(true);
+  });
+
+  it('preserves an explicit reservation before a completed durable round is recorded', () => {
+    const peer = new CatchupPeerStates().forPeer('peer');
+    expect(peer.sharedMemoryAdmission({ reservedSlotOnly: true }).reservedSlotOnly).toBe(true);
+    peer.observeDurable({ deferredBackpressure: 0 });
+    expect(peer.sharedMemoryAdmission({}).reservedSlotOnly).toBe(false);
   });
 });

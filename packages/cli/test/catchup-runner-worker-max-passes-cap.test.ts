@@ -1,3 +1,4 @@
+import { sharedMemoryRequest } from './helpers/catchup-shared-memory-request.js';
 // Proves the one-pass operator cap through the real worker loop.
 // Configuration is resolved at job start, so this suite shares the canonical
 // worker harness and no longer depends on module-import order.
@@ -70,7 +71,7 @@ describe('#2050 continuation-pass cap (DKG_SWM_CATCHUP_MAX_PASSES=1)', () => {
             durableCalls.push(String(args[0]));
             return durableResult();
           case 'syncSharedMemory': {
-            sharedCalls.push(String(args[0]));
+            sharedCalls.push(String(sharedMemoryRequest(args).peerId));
             // Kept identical to the control row in
             // `catchup-runner-worker-impl.test.ts`, second branch included: there
             // the peer finishes its manifest on the repeat. Here the repeat must
