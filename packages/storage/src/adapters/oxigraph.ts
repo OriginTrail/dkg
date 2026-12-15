@@ -518,6 +518,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   }
 
   async replaceSubject(graphUri: string, subject: string, quads: DKGQuad[], options?: QueryOptions): Promise<void> {
+    throwIfAborted(options?.signal);
     const guarded = quads.filter(
       (q) => !(q.graph && SHARED_MEMORY_DATA_SEGMENT_RE.test(q.graph)),
     );
@@ -640,6 +641,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
    * termToString→parseTerm round-trip). See {@link TripleStore.update}.
    */
   async update(sparql: string, options?: UpdateOptions): Promise<void> {
+    throwIfAborted(options?.signal);
     // In-process oxigraph is never wrapped by a graph-set index, so the
     // `touchedGraphs` hint is inapplicable here — accepted for a uniform
     // update contract, ignored.

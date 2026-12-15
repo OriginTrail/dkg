@@ -161,16 +161,16 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
   ]))('tracks $name through a worker $outcome', async ({ affected, invoke, outcome }) => {
     const store = makeStore({ operationTimeoutMs: 60_000 });
     const internals = store as unknown as {
-      call(method: string, ...args: unknown[]): Promise<unknown>;
+      callWithTimeout(timeout: number, signal: AbortSignal | undefined, method: string, ...args: unknown[]): Promise<unknown>;
     };
-    const originalCall = internals.call;
+    const originalCall = internals.callWithTimeout;
     let resolveCall!: () => void;
     let rejectCall!: (error: Error) => void;
     const pendingCall = new Promise<void>((resolve, reject) => {
       resolveCall = resolve;
       rejectCall = reject;
     });
-    internals.call = () => pendingCall;
+    internals.callWithTimeout = () => pendingCall;
     try {
       const prefixes = [GRAPH_A, GRAPH_B, GRAPH_C];
       const before = new Map(prefixes.map((prefix) => [
@@ -212,7 +212,7 @@ describe('OxigraphWorkerStore resilience', { timeout: 60_000 }, () => {
         expect(settled.stable).toBe(true);
       }
     } finally {
-      internals.call = originalCall;
+      internals.callWithTimeout = originalCall;
       await closeQuietly(store);
     }
   });
