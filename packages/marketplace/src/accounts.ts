@@ -13,8 +13,11 @@
  * the owner signs its consent; and any other buyer brings its signature.
  *
  * An old account, one that `PublishingConviction` 10.0.8 or 10.1.0 scheduled
- * in full, cannot opt in (`EmissionAlreadyScheduled`): the way on is a new
- * account (`POST /api/pca`), opted in, with the buyer wallet added.
+ * in full, opts in from `ServiceSubscriptions` 1.4.0 and `PublishingConviction`
+ * 10.4.0 on and pays for services from its window's base, up to the cap per
+ * window the Hub owner sets, and then from its top-up buffer; older contracts
+ * refuse it (`EmissionAlreadyScheduled`), and there the way on is a new account
+ * (`POST /api/pca`), opted in, with the buyer wallet added.
  */
 import { ethers } from 'ethers';
 import type { BuyerGrantTerms, BuyerLimits, TxResult } from '@origintrail-official/dkg-chain';

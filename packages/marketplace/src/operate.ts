@@ -62,9 +62,9 @@ export function landingView(report: LandingReport) {
  * in Verifiable Memory (`listing`: listed or not, its asset and last epoch, and why a run failed); `null` without one.
  */
 export async function offeringView(seller: Seller, serviceId: string) {
-  const { price, nextPrice } = await seller.pricesOf(serviceId);
+  const { price, nextPrice, nextPriceSource, standing } = await seller.pricesOf(serviceId);
   const listing = seller.listingOf(serviceId, (await seller.chain.getEpochTimes()).epoch);
-  return { serviceId: serviceId.toLowerCase(), connector: seller.backendOf(serviceId), ...amount('price', price), ...amount('nextPrice', nextPrice), listing };
+  return { serviceId: serviceId.toLowerCase(), connector: seller.backendOf(serviceId), ...amount('price', price), ...amount('nextPrice', nextPrice), nextPriceSource, standing, listing };
 }
 
 /** Operate (`SellerStatus`), with the last landing tick's report beside it. */
@@ -119,8 +119,8 @@ export async function landNowView(seller: Seller) {
 }
 
 /** Set a service's price for the next epoch, in wei per unit: the offering as it stands then. */
-export async function setNextPriceView(seller: Seller, serviceId: string, price: bigint) {
+export async function setNextPriceView(seller: Seller, serviceId: string, price: bigint, standing = true) {
   if (!seller.sells(serviceId)) throw new MarketplaceRefusal('ServiceNotFound', [serviceId]);
-  await seller.setNextPrice(serviceId, price);
+  await seller.setNextPrice(serviceId, price, standing);
   return offeringView(seller, serviceId);
 }

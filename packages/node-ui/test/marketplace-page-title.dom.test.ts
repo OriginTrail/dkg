@@ -10,15 +10,17 @@ import { MarketplaceView } from '../src/ui/marketplace/views/MarketplaceView.js'
 import { PlansView } from '../src/ui/marketplace/views/PlansView.js';
 import { AccessView } from '../src/ui/marketplace/views/AccessView.js';
 import { OperateView } from '../src/ui/marketplace/views/OperateView.js';
-import { MARKETPLACE_TABS } from '../src/ui/marketplace/tabs.js';
+import { MARKETPLACE_PAGES } from '../src/ui/marketplace/tabs.js';
+import { copy } from '../src/ui/marketplace/copy.generated.js';
 import { flush, render, unmountAll, useFixtureNode } from './helpers/marketplace-render.js';
 
 const PAGES = [
-  { view: OverviewView, testId: 'mkt-overview', title: MARKETPLACE_TABS.overview.label },
-  { view: MarketplaceView, testId: 'mkt-marketplace', title: MARKETPLACE_TABS.browse.label },
-  { view: PlansView, testId: 'mkt-plans', title: MARKETPLACE_TABS.plans.label },
-  { view: AccessView, testId: 'mkt-access', title: MARKETPLACE_TABS.access.label },
-  { view: OperateView, testId: 'mkt-operate', title: MARKETPLACE_TABS.operate.label },
+  // Overview's title is the section's full name; the tab and sidebar keep the short one.
+  { view: OverviewView, testId: 'mkt-overview', title: copy('page.overview.title') },
+  { view: MarketplaceView, testId: 'mkt-marketplace', title: MARKETPLACE_PAGES.browse.label },
+  { view: PlansView, testId: 'mkt-plans', title: MARKETPLACE_PAGES.plans.label },
+  { view: AccessView, testId: 'mkt-access', title: MARKETPLACE_PAGES.access.label },
+  { view: OperateView, testId: 'mkt-operate', title: MARKETPLACE_PAGES.operate.label },
 ];
 
 function headings(c: HTMLElement) {

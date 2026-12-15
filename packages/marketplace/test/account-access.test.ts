@@ -269,6 +269,27 @@ describe("a wallet's accounts", () => {
     vi.spyOn(chain, 'currentWindowAllowance').mockResolvedValue({ ...(await chain.currentWindowAllowance(accountId)), expired: true });
     const { accounts } = await walletAccountsView(buyer, SIGNER.address);
     expect(accounts.map((a) => [a.accountId, a.serviceCapable, a.refusal])).toEqual([[String(accountId), false, 'AccountExpired']]);
+    // Expired whatever its spending: not an account to turn spending on for, which the contract would refuse.
+    await chain.setServiceSpending(accountId, false);
+    const off = await walletAccountsView(buyer, SIGNER.address);
+    expect(off.accounts.map((a) => [a.accountId, a.serviceCapable, a.refusal, a.serviceSpending])).toEqual([[String(accountId), false, 'AccountExpired', false]]);
+  });
+
+  it("refuses an account scheduled in full under older builds, and says so when it can't read a version", async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(accountId, true);
+    const { now } = await chain.getEpochTimes();
+    const info = (await chain.getPublishingConvictionAccountInfo(accountId))!;
+    vi.spyOn(chain, 'getPublishingConvictionAccountInfo').mockResolvedValue({ ...info, expiresAtTimestamp: now + 30 * DAY });
+    vi.spyOn(chain, 'getConvictionAccountLockDurationEpochs').mockResolvedValue(0);
+    const subscriptions = vi.spyOn(chain, 'getServiceSubscriptionsVersion');
+    const view = async () => (await walletAccountsView(buyer, SIGNER.address)).accounts.map((a) => [a.serviceCapable, a.refusal, a.capabilityUnknown]);
+    subscriptions.mockResolvedValueOnce('1.2.0');
+    expect(await view()).toEqual([[false, 'EmissionAlreadyScheduled', undefined]]);
+    // A read that fails for any other reason than an older build is neither a refusal nor a yes.
+    subscriptions.mockRejectedValueOnce(new Error('rate limit exceeded'));
+    expect(await view()).toEqual([[false, undefined, true]]);
+    expect(await view()).toEqual([[true, undefined, undefined]]);
   });
 });
 
@@ -315,10 +336,18 @@ describe('a grant from the owner\'s wallet', () => {
     expect((await refusal(prepareWalletGrant(buyer, accountId + 9n, { owner: SIGNER.address, ...limits })))?.code).toBe('ERC721NonexistentToken');
     expect(await refusal(prepareWalletGrant(buyer, accountId, { owner: SIGNER.address, ...limits, expiresAt: limits.expiresAt - 40 * DAY })))
       .toEqual({ code: 'InvalidBuyerTerms', args: ['expiresAt'] });
-    // An account scheduled in full cannot opt in, whatever its owner sends.
+    // An account scheduled in full (its lock live, its cursor at the lock) cannot opt in, whatever its owner sends,
+    // while the registered builds refuse such an account.
+    const { now } = await chain.getEpochTimes();
+    const info = (await chain.getPublishingConvictionAccountInfo(accountId))!;
+    vi.spyOn(chain, 'getPublishingConvictionAccountInfo').mockResolvedValue({ ...info, expiresAtTimestamp: now + 30 * DAY });
     vi.spyOn(chain, 'getConvictionAccountLockDurationEpochs').mockResolvedValue(0);
+    const subscriptions = vi.spyOn(chain, 'getServiceSubscriptionsVersion').mockResolvedValue('1.2.0');
     expect((await refusal(prepareWalletGrant(buyer, accountId, { owner: SIGNER.address, ...limits })))?.code).toBe('EmissionAlreadyScheduled');
     expect(sign).not.toHaveBeenCalled();
+    // With the builds that serve it, it can.
+    subscriptions.mockRestore();
+    expect((await prepareWalletGrant(buyer, accountId, { owner: SIGNER.address, ...limits })).transactions.at(-1)?.purpose).toBe('add-buyer');
   });
 
   it('is refused for an account past its expiry, its spending off or on, before anything is signed or kept', async () => {

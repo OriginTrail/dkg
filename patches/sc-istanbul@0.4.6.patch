@@ -1,0 +1,8 @@
+diff --git a/lib/util/file-matcher.js b/lib/util/file-matcher.js
+--- a/lib/util/file-matcher.js
++++ b/lib/util/file-matcher.js
+@@ -6,3 +6,3 @@
+ var async = require('async'),
+-    glob = require('glob'),
++    glob = require('node:util').callbackify(require('glob').glob),
+     fs = require('fs'),

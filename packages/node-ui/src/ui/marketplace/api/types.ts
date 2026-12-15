@@ -178,8 +178,36 @@ export interface Plan {
   source: Source;
   renew: boolean;
   renewUntilEpoch?: number;
-  next?: { epoch: number; at: number; cost: string; costTrac: string; refusal?: string };
+  /** The next renewal; `refusalArgs` are its refusal's arguments, from the node versions that send them. */
+  next?: { epoch: number; at: number; cost: string; costTrac: string; refusal?: string; refusalArgs?: string[] };
+  /**
+   * The most automatic top-ups add to each budget in an epoch, as a multiple of what the budget held before them; 0
+   * turns them off. The node sends the one in force, its default for a plan saved without one.
+   */
+  topUpLimit?: number;
+  /** The running epoch's automatic top-ups; none before the node reads its calls, or without a subscription. */
+  topUps?: PlanTopUps;
 }
+
+/**
+ * A budget's automatic top-ups in the running epoch: what it held of its own (before the first), what they added,
+ * the most they may add (`limit`), and when it is expected to run out and to be topped up at its rate; a time is
+ * null when the budget lasts the epoch, or when no top-up would come.
+ */
+export interface BudgetTopUps {
+  serviceId: string;
+  own: string;
+  ownTrac: string;
+  toppedUp: string;
+  toppedUpTrac: string;
+  limit: string;
+  limitTrac: string;
+  runsOutAt: number | null;
+  topUpAt: number | null;
+}
+
+/** The running epoch's automatic top-ups, budget by budget, and the last one's refusal, if it had one. */
+export interface PlanTopUps { epoch: number; refusal?: string; refusalArgs?: string[]; services: BudgetTopUps[] }
 
 export interface Grant {
   buyer: string;
@@ -201,7 +229,14 @@ export interface Account {
   accountId: string;
   ownedByNode: boolean;
   serviceCapable: boolean;
+  /** The node could not read whether the account can pay for services; a later read may tell. No refusal then. */
+  capabilityUnknown?: boolean;
   refusal?: string;
+  /**
+   * Whether the owner's service spending is on, read apart from the refusal: the owner can turn it off under any
+   * refusal, a treasury wired or expiry among them. Absent when the node could not read it.
+   */
+  serviceSpending?: boolean;
   discountBps: number;
   window: {
     index: number;
@@ -210,6 +245,8 @@ export interface Account {
     topUpBuffer: string;
     topUpBufferTrac: string;
     expired: boolean;
+    /** An account scheduled in full: its base pays for services only up to a cap per window, so `baseRemaining` is what the cap leaves. */
+    baseCapped?: boolean;
   };
   /** The grant to this node's buyer wallet. */
   grant?: Grant;
@@ -514,7 +551,7 @@ export interface FundingRequest { epoch: 'current' | 'next' | number; source: So
  */
 export interface TopUpRequest { services: ServiceRequest[]; idempotencyKey: string }
 
-export interface PlanRequest { services: ServiceRequest[]; source: SourceRequest; renew: boolean; renewUntilEpoch?: number }
+export interface PlanRequest { services: ServiceRequest[]; source: SourceRequest; renew: boolean; renewUntilEpoch?: number; topUpLimit?: number }
 
 export interface KeyRequest {
   label: string; budget: string; services?: string[] | null; rps?: number; expiresAt?: number | null;

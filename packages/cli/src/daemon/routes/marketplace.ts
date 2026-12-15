@@ -172,7 +172,7 @@ function gatewayOf(ctx: RequestContext): Gateway {
 /** The gateway's held value of a budget, while the gateway runs. */
 function heldOf(ctx: RequestContext): HeldValue | undefined {
   const gateway = ctx.marketplaceGateway;
-  return gateway ? (subscriptionId, budgetIndex) => gateway.heldValue(subscriptionId, budgetIndex) : undefined;
+  return gateway ? (subscriptionId, budgetIndex) => gateway.budgetExposure(subscriptionId, budgetIndex) : undefined;
 }
 
 /** The subscription a funding or top-up just changed; `null` while the read lags the send, which succeeded. */
@@ -186,7 +186,11 @@ async function sellerAnswer(seller: Seller, method: string, route: string, req: 
   if (method === 'GET' && route === '/seller') return sellerStatusView(seller);
   if (method === 'POST' && route === '/seller/land') return landNowView(seller);
   const price = /^\/seller\/offerings\/(0x[0-9a-fA-F]{64})\/price$/.exec(route);
-  if (method === 'PUT' && price) return setNextPriceView(seller, price[1]!.toLowerCase(), parseWei((await bodyOf(req)).price, 'price'));
+  if (method === 'PUT' && price) {
+    const body = await bodyOf(req);
+    if (body.standing !== undefined && typeof body.standing !== 'boolean') throw new PlanError('standing must be a boolean');
+    return setNextPriceView(seller, price[1]!.toLowerCase(), parseWei(body.price, 'price'), body.standing !== false);
+  }
   return undefined;
 }
 

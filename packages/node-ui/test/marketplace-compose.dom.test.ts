@@ -19,6 +19,8 @@ function planWithUnlisted(): { writes: Array<{ method: string; url: string; body
     (body.services as Json[]).push({
       serviceId: UNLISTED, serviceClass: 'query', value: '400000000000000000', valueTrac: '0.4', maxPricePerUnit: '2000000000000', maxPricePerUnitTrac: '0.000002', pinnedSeller: FIXTURE_IDS.sellerB,
     });
+    // A limit on automatic top-ups other than the default, which a save keeps as read.
+    body.topUpLimit = 2.5;
     reads.push(JSON.parse(JSON.stringify(body)) as Json);
   });
   return { writes, reads };
@@ -94,7 +96,7 @@ describe('marketplace plan composition and funding', () => {
     await flush(50);
     const saved = savedPlans(writes);
     expect(saved).toHaveLength(1);
-    const read = reads[0] as unknown as { services: Json[]; source: Json; renew: boolean; renewUntilEpoch?: number };
+    const read = reads[0] as unknown as { services: Json[]; source: Json; renew: boolean; renewUntilEpoch?: number; topUpLimit: number };
     expect(read.services.map((s) => s.serviceId)).toContain(UNLISTED);
     expect(saved[0].body).toMatchObject({ fromEpoch: 665 });
     expect(planOf(saved[0])).toEqual({
@@ -104,7 +106,9 @@ describe('marketplace plan composition and funding', () => {
       source: read.source.kind === 'account' ? { kind: 'account', accountId: read.source.accountId } : { kind: 'wallet' },
       renew: read.renew,
       ...(read.renewUntilEpoch !== undefined ? { renewUntilEpoch: read.renewUntilEpoch } : {}),
+      topUpLimit: 2.5,
     });
+    expect(read.topUpLimit).toBe(2.5);
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
@@ -144,7 +148,7 @@ describe('marketplace plan composition and funding', () => {
     await flush(300);
     await waitForText(c, 'Costs 1.8 TRAC from account 7 for epoch 664: 2 TRAC of service, 10% off');
     await click(byTestId(c, 'mkt-compose-continue'));
-    expect(byTestId(c, 'mkt-confirm-gate')?.textContent).toContain('2 TRAC of service · costs 1.8 TRAC ~$0.50');
+    expect(byTestId(c, 'mkt-confirm-gate')?.textContent).toContain('2 TRAC of service for 1.8 TRAC ~$0.50');
     await click(byTestId(c, 'mkt-gate-confirm'));
     await waitForText(c, 'Epoch 664 is funded with 2 TRAC');
     expect(byTestId(c, 'mkt-progress-steps')?.getAttribute('data-step')).toBe('3');
@@ -296,7 +300,7 @@ describe('marketplace plan composition and funding', () => {
     await waitForText(c, 'Costs 45 TRAC from account 7 for epoch 664: 50 TRAC of service, 10% off');
     expect(fundings(node.writes)).toEqual([]);
     await click(continueBtn());
-    expect(byTestId(c, 'mkt-gate-total')?.textContent).toContain('50 TRAC of service · costs 45 TRAC');
+    expect(byTestId(c, 'mkt-gate-total')?.textContent).toContain('50 TRAC of service for 45 TRAC');
     expect(byTestId(c, 'mkt-gate-lines')?.textContent).toContain('50 TRAC');
     await click(byTestId(c, 'mkt-gate-confirm'));
     await waitForText(c, 'Epoch 664 is funded with 50 TRAC');
@@ -328,7 +332,7 @@ describe('marketplace plan composition and funding', () => {
     await waitForText(c, 'Costs 0.9 TRAC from account 7 for epoch 664');
     await click(byTestId(c, 'mkt-compose-continue'));
     expect(byTestId(c, 'mkt-gate-source')?.textContent).toContain('account 7');
-    expect(byTestId(c, 'mkt-gate-total')?.textContent).toContain('costs 0.9 TRAC');
+    expect(byTestId(c, 'mkt-gate-total')?.textContent).toContain('for 0.9 TRAC');
     await click(byTestId(c, 'mkt-gate-confirm'));
     await waitForText(c, 'Epoch 664 is funded with 1 TRAC');
     expect(fundings(node.writes).map((w) => (w.body as { source: unknown }).source)).toEqual([{ kind: 'account', accountId: '7' }]);
@@ -352,10 +356,28 @@ describe('marketplace plan composition and funding', () => {
     await flush(50);
     expect(byTestId(c, 'mkt-preview')?.textContent).toContain('Costs 2 TRAC');
     await click(byTestId(c, 'mkt-compose-continue'));
-    expect(byTestId(c, 'mkt-gate-total')?.textContent).toContain('2 TRAC of service · costs 2 TRAC');
+    expect(byTestId(c, 'mkt-gate-total')?.textContent).toContain('2 TRAC of service for 2 TRAC');
     await click(byTestId(c, 'mkt-gate-confirm'));
     await waitForText(c, 'Epoch 664 is funded with 2 TRAC');
     expect(fundings(node.writes).map((w) => (w.body as { services: Array<{ value: string }> }).services[0].value)).toEqual(['2000000000000000000']);
+  });
+
+  it('says a dry run met a capped base in the words of that reason, and holds the confirmation back', async () => {
+    editedNode('none', (method, url, body) => {
+      if (method !== 'POST' || url !== '/api/marketplace/subscriptions/preview') return;
+      body.source = { kind: 'account', accountId: '7', discountBps: 3000 };
+      body.refusal = { code: 'InsufficientAllowance', args: ['7', '664', '35000000000000000000', '2000000000000000000', 'baseCapped'] };
+    });
+    const c = await render(plans());
+    await waitForText(c, 'Compose your plan');
+    await click(byTestId(c, `mkt-pick-${FIXTURE_IDS.qwen7b}`));
+    await click(byTestId(c, 'mkt-epoch-current'));
+    await type(byTestId(c, `mkt-value-${FIXTURE_IDS.qwen7b}`), '50');
+    await flush(300);
+    await waitForText(c, 'The account has 2 TRAC left this window, its base capped per window: buy less, wait for the next window, or top up the account');
+    expect(byTestId(c, 'mkt-preview-refusal')?.getAttribute('data-copy')).toBe('err.account.capped');
+    expect((byTestId(c, 'mkt-compose-continue') as HTMLButtonElement).disabled).toBe(true);
+    expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
   it('shows the dry run\'s refusal and holds the confirmation back', async () => {

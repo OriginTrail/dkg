@@ -25,7 +25,7 @@
 import { ethers } from 'ethers';
 import type { IdentityReadOptions, TxResult, V10PublishingConvictionAccountInfo } from './chain-adapter.js';
 import type { MockChainAdapter } from './mock-adapter.js';
-import { MockMarketplaceOperatorFeeMethods } from './mock-adapter-marketplace-operator-fee.js';
+import { MockMarketplaceVersionMethods } from './mock-adapter-marketplace-versions.js';
 import { enrichEvmError, getErrorInterface } from './evm-adapter-errors.js';
 import {
   BUYER_GRANT_TYPES,
@@ -125,7 +125,7 @@ function requireInOrder(budgets: readonly ServiceBudget[], i: number): void {
   if (i > 0 && BigInt(budgets[i]!.serviceId) <= BigInt(budgets[i - 1]!.serviceId)) revert('InvalidFundingRequest', 'budgetOrder');
 }
 
-export abstract class MockMarketplaceMethods extends MockMarketplaceOperatorFeeMethods implements MarketplaceChain {
+export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMethods implements MarketplaceChain {
   abstract readonly signerAddress: string;
   abstract getCurrentEpoch(): Promise<bigint>;
   abstract getIdentityId(options?: IdentityReadOptions): Promise<bigint>;
