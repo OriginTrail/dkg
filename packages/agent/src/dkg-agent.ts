@@ -2610,6 +2610,7 @@ export class DKGAgent extends DKGAgentBase {
   beginShutdown(): void {
     this.gossipSession.stopReconciles();
     endRfc64LegacySwmBoundaryAdmissionWaitsV1(this);
+    this.rfc64BackgroundWorkDispatcherV1.close();
   }
   /** @deprecated Call the lifecycle boundary beginShutdown(). */
   endLegacySwmShareAdmissionWaits(): void { this.beginShutdown(); }

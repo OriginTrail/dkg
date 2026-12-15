@@ -8,6 +8,7 @@
  * composed class.
  */
 import { acquireSwmSenderKeyEpoch, type SwmSenderKeyEpochRequest } from './swm-sender-key-epoch-setup.js';
+import { swmSenderKeySetupFailure, type SwmSenderKeyRejectingAgent } from './swm-sender-key-setup-failure.js';
 import { collectProjectedDelegatees } from './internal/workspace-projected-delegatees.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { hasVerifiedEncryptionCustody } from './encryption-key-enrollment.js';
@@ -1800,7 +1801,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     // aggregation maps are appended to ONLY in the post-settle pass below.
     type PerRecipientOutcome =
       | { kind: 'success'; agentAddress: string }
-      | { kind: 'failure'; agentAddress: string; keyId: string; error: Error };
+      | { kind: 'failure'; agentAddress: string; keyId: string; error: Error; pendingLocally?: true };
 
     let pendingSenderKeyQueued = false;
     const settled = await Promise.allSettled(
@@ -1853,11 +1854,14 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
             await this.acceptSwmSenderKeyPackage(pkg, this.node.peerId.toString(), input.ctx);
             return { kind: 'success', agentAddress: recipientAgentAddress };
           } catch (err) {
+            // Classified as a remote recipient's ACK would be; see swmSenderKeySetupFailure.
+            const pendingLocally = this.isRetryableSwmSenderKeySetupAckReason(this.swmSenderKeySetupAckReasonCode(err));
             return {
               kind: 'failure',
               agentAddress: recipientAgentAddress,
               keyId: recipient.recipientKeyId,
               error: err instanceof Error ? err : new Error(String(err)),
+              ...(pendingLocally ? { pendingLocally: true as const } : {}),
             };
           }
         }
@@ -2055,6 +2059,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
 
     const failuresByAgent = new Map<string, string[]>();
     const successByAgent = new Set<string>();
+    const pendingLocallyByAgent = new Map<string, Error>();
     for (let i = 0; i < settled.length; i++) {
       const r = settled[i];
       if (r.status === 'rejected') {
@@ -2077,12 +2082,13 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
         const list = failuresByAgent.get(agent) ?? [];
         list.push(`${outcome.keyId}: ${outcome.error.message}`);
         failuresByAgent.set(agent, list);
+        if (outcome.pendingLocally && !pendingLocallyByAgent.has(agent)) pendingLocallyByAgent.set(agent, outcome.error);
       }
     }
 
     // Surface only agents for whom ALL keys failed. Mixed-success failures get
     // a per-key warning so operators can see the noise but SWM still progresses.
-    const fatalAgents: string[] = [];
+    const fatalAgents: SwmSenderKeyRejectingAgent[] = [];
     for (const [agentAddress, reasons] of failuresByAgent.entries()) {
       if (successByAgent.has(agentAddress)) {
         this.log.warn(
@@ -2090,16 +2096,14 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
           `SWM sender-key setup partial delivery for agent ${agentAddress} (epoch ${state.epochId}): ${reasons.join('; ')} — expected when recipient holds only a subset of registered keys`,
         );
       } else {
-        fatalAgents.push(`${agentAddress}: ${reasons.join('; ')}`);
+        fatalAgents.push({ agentAddress, reasons, pendingLocally: pendingLocallyByAgent.get(agentAddress) });
       }
     }
     if (fatalAgents.length > 0) {
       if (pendingSenderKeyQueued) {
         await this.saveSwmSenderKeyState();
       }
-      throw new Error(
-        `SWM Sender Key setup rejected by ${fatalAgents.length} agent(s): ${fatalAgents.join(' | ')}`,
-      );
+      throw swmSenderKeySetupFailure(fatalAgents);
     }
 
     return state;
