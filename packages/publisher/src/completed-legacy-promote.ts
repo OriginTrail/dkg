@@ -18,13 +18,14 @@ interface CompletedLegacyHost {
   cleanupVm(wmGraph: string): Promise<void>;
   hasMarker(): Promise<boolean>;
   hasTail(scope: GraphKnowledgeAssetScope, operationId: string): Promise<boolean>;
-  validatePayload(publicQuads: Quad[], privateQuads: Quad[]): Promise<unknown>;
+  clearMarker(): Promise<void>;
+  logMismatch(message: string): void;
 }
 
 /** A completed pre-intent operation is readable, but can never authorize replay.
  * Called under the lifecycle lock. Exact VM validation precedes stale WM cleanup.
  */
-export async function verifyCompletedLegacyPromote(
+async function verifyExactCompletedPromote(
   host: CompletedLegacyHost, contextGraphId: string, name: string, author: string,
   seal: AssertionSeal, subGraphName?: string, operationId?: string,
 ): Promise<AssertionPromoteResult | null> {
@@ -46,10 +47,38 @@ export async function verifyCompletedLegacyPromote(
   }
   const source = knowledgeAssetLayerGraphUri(contextGraphId,
     isVm ? MemoryLayer.VerifiableMemory : MemoryLayer.SharedWorkingMemory, scope, subGraphName);
-  await host.validatePayload(payload(await host.scopedQuads(source)),
-    payload(await host.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName)));
-  if (isVm) await host.cleanupVm(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.WorkingMemory, scope, subGraphName));
+  const publicPayload = payload(await host.scopedQuads(source));
+  const privatePayload = payload(await host.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName));
+  try {
+    await validateGraphScopedPayloadAgainstSeal(seal, publicPayload, privatePayload, 'completed-memory');
+  } catch (error) { await host.clearMarker(); throw error; }
+  if (isVm) {
+    await host.cleanupVm(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.WorkingMemory, scope, subGraphName));
+    if (await host.hasMarker()) await host.clearMarker();
+  }
   return { promotedCount: 0, promotedAllRoots: false, ...(isSwm ? { shareOperationId: operationId } : {}) };
+}
+
+/** Exact and superseding VM validation share one resident public-payload read. */
+export async function verifyCompletedLegacyPromote(
+  host: CompletedLegacyHost, contextGraphId: string, name: string, author: string,
+  seal: AssertionSeal, subGraphName?: string, operationId?: string, allowSupersedingVm = false,
+): Promise<AssertionPromoteResult | null> {
+  const vmGraph = seal.kaUal && seal.assertionVersion ? knowledgeAssetLayerGraphUri(contextGraphId,
+    MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion), subGraphName) : undefined;
+  let resident: Promise<Quad[]> | undefined;
+  const reads = { ...host, scopedQuads: (graph: string) => graph === vmGraph
+    ? resident ??= host.scopedQuads(graph) : host.scopedQuads(graph) };
+  try { return await verifyExactCompletedPromote(reads, contextGraphId, name, author, seal, subGraphName, operationId); }
+  catch (error) {
+    if (!allowSupersedingVm || !await confirmedVmSupersedesSeal(reads, contextGraphId, seal, subGraphName).catch(proofError => {
+      host.logMismatch(error instanceof Error ? error.message : String(error));
+      throw proofError;
+    })) throw error;
+    // Marker deletion may itself have failed above. A newer version is not success until it is gone.
+    if (await host.hasMarker()) await host.clearMarker();
+    return { promotedCount: 0, promotedAllRoots: false };
+  }
 }
 
 /**

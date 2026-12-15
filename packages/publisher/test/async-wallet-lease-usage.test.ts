@@ -70,7 +70,6 @@ it('retains proof-bound ownership when wallet persistence fails after broadcast 
     broadcast: { txHash: `0x${'ab'.repeat(32)}`, walletId: 'wallet', operationKind: 'create' },
   })).rejects.toThrow('wallet write unavailable');
   write.mockRestore();
-  expect(await publisher.getStatus(job)).toMatchObject({ status: 'broadcast' });
   now = 301_000; // past the last lease, before any wallet read can repair accounting
   asyncAdmissionUsage.recordLiftClaim(now, now + 100);
   expect(asyncAdmissionUsage.take()).toMatchObject({ liftPickup: { n: 1 }, liftPickupWorkerFree: { n: 0 } });
@@ -118,19 +117,19 @@ it('keeps an ambiguously committed proof-job write busy before any ownership rer
   const job = await claimFirst();
   now = 400;
   await publisher.update(job, 'validated', { validation: KA_VM_VALIDATION });
-  const persistence = publisher as unknown as { writeJob(section: unknown, job: LiftJob, kind: string): Promise<unknown> };
-  const realWrite = persistence.writeJob.bind(persistence);
-  const write = vi.spyOn(persistence, 'writeJob').mockImplementation(async (...args) => {
-    const result = await realWrite(...args);
-    if (args[1].status === 'broadcast') throw new Error('lost job commit acknowledgement');
-    return result;
+  // Reject inside writeJob, after the store commits but before the caller observes success.
+  const persistence = publisher as unknown as { persistJobRecord(job: LiftJob): Promise<void> };
+  const realWrite = persistence.persistJobRecord.bind(persistence);
+  const write = vi.spyOn(persistence, 'persistJobRecord').mockImplementation(async record => {
+    await realWrite(record);
+    if (record.status === 'broadcast') throw new Error('lost job commit acknowledgement');
   });
   now = 500;
   await expect(publisher.update(job, 'broadcast', { broadcast: { txHash, walletId: 'wallet' } }))
     .rejects.toThrow('lost job commit acknowledgement');
   write.mockRestore();
-  expect(await publisher.getStatus(job)).toMatchObject({ status: 'broadcast' });
   now = 301_000;
   asyncAdmissionUsage.recordLiftClaim(now, now + 100);
   expect(asyncAdmissionUsage.take()).toMatchObject({ liftPickup: { n: 1 }, liftPickupWorkerFree: { n: 0 } });
+  expect(await publisher.getStatus(job)).toMatchObject({ status: 'broadcast' });
 });

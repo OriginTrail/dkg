@@ -94,6 +94,7 @@ export interface QueryStoreReadContext extends StoreReadLane {
   readonly signal: AbortSignal | undefined;
   readonly materializationBudget: QueryMaterializationBudget | undefined;
   readonly catalog: StoreReadLane;
+  withGraphInventoryRevision(revision: NonNullable<StoreQueryOptions['graphInventoryRevision']>): StoreReadLane;
   withWithheldGraphRoots(roots: readonly string[]): StoreReadLane;
   readonly shared: {
     readonly cacheKey: string;
@@ -178,6 +179,7 @@ export function createQueryStoreReadContext(
     }), options?.signal)],
     signal: options?.signal,
     materializationBudget: budget,
+    withGraphInventoryRevision: revision => createInternalReadLane(store, { ...catalogOptions, graphInventoryRevision: revision }, budget),
     withWithheldGraphRoots: roots => createStoreReadLane(store, { ...options, withheldGraphRoots: [...roots] }, budget),
     catalog,
     shared: {

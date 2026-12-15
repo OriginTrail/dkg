@@ -50,6 +50,19 @@ describe('semantic runtime saved-query adapter boundaries', () => {
     expect(adapter.couldHaveReachedTarget(new Error('failed'))).toBe(false);
   });
 
+  it('joins as its caller pins it, whatever the node\'s own setting, and is another adapter so; unpinned, as the node is set', async () => {
+    const { agent, adapter } = fixture();
+    const dataQuery = () => agent.query.mock.calls.filter(([, options]) => options.source === 'semantic-runtime-dkg-query').at(-1)![1];
+    await adapter.dispatch({} as any, { selector: 'status' });
+    expect('semantics' in dataQuery()).toBe(false);
+    const perAsset = createDkgQueryAdapter(agent as any, 'demo', '0xcaller', undefined, undefined, 'per-asset');
+    await perAsset.dispatch({} as any, { selector: 'status' });
+    expect(dataQuery()).toMatchObject({ semantics: 'per-asset' });
+    const merged = createDkgQueryAdapter(agent as any, 'demo', '0xcaller', undefined, undefined, 'merged');
+    expect(new Set([adapter.implementationHash, perAsset.implementationHash, merged.implementationHash]).size).toBe(3);
+    expect(createDkgQueryAdapter(agent as any, 'demo', '0xcaller').implementationHash).toBe(adapter.implementationHash);
+  });
+
   it('denies graph access before reading either the catalog or query data', async () => {
     const { adapter, agent } = fixture();
     agent.canReadContextGraph.mockResolvedValue(false);
