@@ -1,6 +1,15 @@
 /** Whether at least one configured wallet was free at an instant. */
 export type WalletAvailability = 'free' | 'busy' | 'unknown';
 
+interface WalletState {
+  /** Earliest instant from which this wallet's whole history is known. */
+  knownSince?: number;
+  open?: { start: number; expiresAt?: number };
+  closed: Array<{ start: number; end: number }>;
+  revision: number;
+  pendingWrites: number;
+}
+
 /**
  * Busy intervals of the publisher wallets, built from wallet-lock writes and deletes.
  *
@@ -16,30 +25,30 @@ export type WalletAvailability = 'free' | 'busy' | 'unknown';
  */
 export class WalletBusyTracker {
   private configured: string[] = [];
-  /** Earliest instant from which this wallet's whole history is known. */
-  private readonly knownSince = new Map<string, number>();
-  private readonly open = new Map<string, { start: number; expiresAt?: number }>();
-  private readonly revisions = new Map<string, number>();
-  private readonly ownershipWrites = new Map<string, number>();
+  private readonly wallets = new Map<string, WalletState>();
 
-  private observationVersion(walletId: string): number { return this.revisions.get(walletId) ?? 0; }
-  private advance(walletId: string): void { this.revisions.set(walletId, this.observationVersion(walletId) + 1); }
+  private stateFor(walletId: string): WalletState {
+    let state = this.wallets.get(walletId);
+    if (!state) {
+      state = { closed: [], revision: 0, pendingWrites: 0 };
+      this.wallets.set(walletId, state);
+    }
+    return state;
+  }
 
   /** Ignore reads overlapping a possibly committed ownership write, including its error completion. */
   beginOwnershipWrite(walletId: string, atMs: number, leaseExpiresAtMs?: number): () => void {
-    this.markBusy(walletId, atMs, leaseExpiresAtMs);
-    this.ownershipWrites.set(walletId, (this.ownershipWrites.get(walletId) ?? 0) + 1);
+    const state = this.stateFor(walletId);
+    this.openInterval(state, atMs, leaseExpiresAtMs);
+    state.pendingWrites++;
     let completed = false;
     return () => {
       if (completed) return;
       completed = true;
-      const remaining = (this.ownershipWrites.get(walletId) ?? 1) - 1;
-      if (remaining) this.ownershipWrites.set(walletId, remaining); else this.ownershipWrites.delete(walletId);
-      this.advance(walletId);
+      state.pendingWrites--;
+      state.revision++;
     };
   }
-
-  private readonly closed = new Map<string, Array<{ start: number; end: number }>>();
 
   constructor(private readonly maxClosedPerWallet = 1024) {}
 
@@ -54,31 +63,36 @@ export class WalletBusyTracker {
 
   /** Lease-bound locks end at expiry; an omitted expiry keeps proof-bound ownership busy. */
   markBusy(walletId: string, atMs: number, leaseExpiresAtMs?: number): void {
-    this.advance(walletId);
-    if (!this.knownSince.has(walletId)) this.knownSince.set(walletId, atMs);
-    const previous = this.open.get(walletId);
-    if (previous?.expiresAt !== undefined && previous.expiresAt <= atMs) this.markFree(walletId, atMs);
-    const start = this.open.get(walletId)?.start ?? atMs;
+    this.openInterval(this.stateFor(walletId), atMs, leaseExpiresAtMs);
+  }
+
+  private openInterval(state: WalletState, atMs: number, leaseExpiresAtMs?: number): void {
+    state.revision++;
+    state.knownSince ??= atMs;
+    if (state.open?.expiresAt !== undefined && state.open.expiresAt <= atMs) this.closeInterval(state, atMs);
+    const start = state.open?.start ?? atMs;
     const expiresAt = Number.isFinite(leaseExpiresAtMs) ? Math.max(start, leaseExpiresAtMs!) : undefined;
-    this.open.set(walletId, { start, expiresAt });
+    state.open = { start, expiresAt };
   }
 
   /** The wallet's lock was deleted. */
   markFree(walletId: string, atMs: number): void {
-    this.advance(walletId);
-    if (!this.knownSince.has(walletId)) this.knownSince.set(walletId, atMs);
-    const open = this.open.get(walletId);
+    this.closeInterval(this.stateFor(walletId), atMs);
+  }
+
+  private closeInterval(state: WalletState, atMs: number): void {
+    state.revision++;
+    state.knownSince ??= atMs;
+    const { open, closed: intervals } = state;
     if (open === undefined) return;
     const { start } = open;
-    this.open.delete(walletId);
-    const intervals = this.closed.get(walletId) ?? [];
+    delete state.open;
     intervals.push({ start, end: Math.max(start, Math.min(atMs, open.expiresAt ?? atMs)) });
     while (intervals.length > this.maxClosedPerWallet) {
       // History before the oldest interval kept is gone, so the wallet is unknown before it ends.
       const evicted = intervals.shift()!;
-      this.knownSince.set(walletId, Math.max(this.knownSince.get(walletId) ?? 0, evicted.end));
+      state.knownSince = Math.max(state.knownSince, evicted.end);
     }
-    this.closed.set(walletId, intervals);
   }
 
   /**
@@ -86,28 +100,25 @@ export class WalletBusyTracker {
    * (no lock, or one that expired) means free. This seeds a wallet after a restart.
    */
   beginObservation(walletId: string): (usable: boolean, atMs: number, leaseExpiresAtMs?: number) => void {
-    const version = this.observationVersion(walletId);
-    return (usable, atMs, leaseExpiresAtMs) => this.observe(walletId, usable, atMs, leaseExpiresAtMs, version);
-  }
-
-  private observe(walletId: string, usable: boolean, atMs: number, leaseExpiresAtMs: number | undefined, version: number): void {
-    if (version !== this.observationVersion(walletId) || this.ownershipWrites.has(walletId)) return;
-    if (!this.knownSince.has(walletId)) this.knownSince.set(walletId, atMs);
-    if (!usable) {
-      this.markFree(walletId, Number.isFinite(leaseExpiresAtMs) ? Math.min(atMs, leaseExpiresAtMs!) : atMs);
-    } else {
-      this.markBusy(walletId, atMs, leaseExpiresAtMs);
-    }
+    const state = this.stateFor(walletId);
+    const revision = state.revision;
+    return (usable, atMs, leaseExpiresAtMs) => {
+      if (revision !== state.revision || state.pendingWrites > 0) return;
+      // An already-expired lock cannot establish history before the observation.
+      state.knownSince ??= atMs;
+      if (usable) this.openInterval(state, atMs, leaseExpiresAtMs);
+      else this.closeInterval(state, Number.isFinite(leaseExpiresAtMs) ? Math.min(atMs, leaseExpiresAtMs!) : atMs);
+    };
   }
 
   /**
    * Busy means the lock was held strictly inside the interval, so the lock the claiming worker
    * wrote at the instant the job became ready does not count against that job.
    */
-  private busyAt(walletId: string, atMs: number): boolean {
-    const open = this.open.get(walletId);
+  private busyAt(state: WalletState, atMs: number): boolean {
+    const open = state.open;
     if (open && open.start < atMs && (open.expiresAt === undefined || atMs < open.expiresAt)) return true;
-    return (this.closed.get(walletId) ?? []).some((interval) => interval.start < atMs && atMs < interval.end);
+    return state.closed.some((interval) => interval.start < atMs && atMs < interval.end);
   }
 
   /** `free` if any known wallet held no lock at the instant, `busy` if every wallet was known and held one. */
@@ -115,12 +126,12 @@ export class WalletBusyTracker {
     if (this.configured.length === 0) return 'unknown';
     let allKnown = true;
     for (const walletId of this.configured) {
-      const since = this.knownSince.get(walletId);
-      if (since === undefined || since > atMs) {
+      const state = this.wallets.get(walletId);
+      if (state?.knownSince === undefined || state.knownSince > atMs) {
         allKnown = false;
         continue;
       }
-      if (!this.busyAt(walletId, atMs)) return 'free';
+      if (!this.busyAt(state, atMs)) return 'free';
     }
     return allKnown ? 'busy' : 'unknown';
   }
