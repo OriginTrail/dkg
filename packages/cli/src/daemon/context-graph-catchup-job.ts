@@ -109,13 +109,15 @@ export function startContextGraphCatchupJob(
       // legacy durable sync and cannot acquire the graph declaration.
       // Retry the policy-gated public metadata pull for every explicit
       // catch-up; it is a cheap no-op once the declaration is confirmed.
-      if (typeof agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1 === 'function') {
-        await agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
-          targetContextGraphId,
+      const pullMetadata = async (id: string) => {
+        if (typeof agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1 !== 'function') return undefined;
+        return agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
+          id,
           undefined,
-          registeredPublicProofFor(targetContextGraphId),
+          registeredPublicProofFor(id),
         ).catch(() => undefined);
-      }
+      };
+      let metadataPull = await pullMetadata(targetContextGraphId);
       let result = await daemonState.catchupRunner!.run({
         contextGraphId: targetContextGraphId,
         includeSharedMemory: shouldSyncSharedMemory,
@@ -128,34 +130,37 @@ export function startContextGraphCatchupJob(
         targetContextGraphId = resolvedContextGraphId;
         job.resolvedContextGraphId = resolvedContextGraphId;
         catchupTracker.latestByContextGraph.set(resolvedContextGraphId, jobId);
-        if (typeof agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1 === 'function') {
-          await agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
-            targetContextGraphId,
-            undefined,
-            registeredPublicProofFor(targetContextGraphId),
-          ).catch(() => undefined);
-        }
+        metadataPull = await pullMetadata(targetContextGraphId);
         result = await daemonState.catchupRunner!.run({
           contextGraphId: targetContextGraphId,
           includeSharedMemory: shouldSyncSharedMemory,
         });
       }
-      job.result = result;
+      // The pull asks only the peers connected when it starts. The peer that
+      // holds the declaration can be away just then, for instance while a
+      // relayed connection that reached its time limit reconnects, and back
+      // long before the run above ends. Ask the peers connected now once
+      // more; otherwise this job can report the graph synced while every
+      // local write to it is refused as an unknown graph. A job that local
+      // backpressure deferred runs again, and pulls at its start then.
+      if (
+        (metadataPull === 'not-found' || metadataPull === 'no-connected-peers')
+        && !(result.deferredBackpressure > 0)
+      ) {
+        await pullMetadata(targetContextGraphId);
+      }
+      // The run's inactivity flag is job state (set below), not part of the
+      // run summary that the catch-up status view publishes.
+      const { selectedLaneFoundInactive: runFoundSelectedLaneInactive, ...runSummary } = result;
+      job.result = runSummary;
       // Nothing a peer returns for a name-hash id can count: holders key the
       // graph by its cleartext id. Say what is missing instead of asking the
       // operator to retry, and leave readiness state untouched.
       const hashOnly = classifyNameHashOnlyCatchup(
         agent.describeContextGraphIdentity?.(targetContextGraphId),
       );
-      // Whether the walk found the graph's selected shared-memory lane not
-      // active, so that it asked no peer through it: the readiness repeat
-      // runs such a job again. Only a job that asked for shared memory has a
-      // record of its own; read it before any await, since a later job for
-      // the graph starts a new one.
-      if (
-        shouldSyncSharedMemory && !hashOnly
-        && daemonState.catchupRunner?.selectedLaneFoundInactive?.(targetContextGraphId)
-      ) {
+      // Inactivity belongs to this completed run, even if another job ran meanwhile.
+      if (shouldSyncSharedMemory && !hashOnly && runFoundSelectedLaneInactive === true) {
         job.selectedLaneFoundInactive = true;
       }
       if (hashOnly) {

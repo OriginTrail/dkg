@@ -63,6 +63,28 @@ devnet_approve_curated_join() {
   api_call "$curator" POST "/api/context-graph/${encoded}/approve-join" "$body"
 }
 
+# A "pending" answer from request-join can mean that the member's direct send
+# did not complete and its outbox queued the request. The outbox resends it
+# 5 s, 15 s, 30 s and 60 s apart, so wait until the curator holds the request
+# before approving it.
+devnet_wait_curated_join_pending() {
+  local curator="$1" cg_id="$2" member_agent="$3" timeout_s="${4:-120}" encoded requests start
+  encoded=$(CG_ID="$cg_id" node -e 'console.log(encodeURIComponent(process.env.CG_ID))') || return 1
+  start=$(date +%s)
+  while :; do
+    requests=$(api_call "$curator" GET "/api/context-graph/${encoded}/join-requests" 2>/dev/null) || requests=''
+    if MEMBER_AGENT="$member_agent" REQUESTS="$requests" node -e '
+      try {
+        const j=JSON.parse(process.env.REQUESTS);
+        process.exit(Array.isArray(j.requests) && j.requests.some((r)=>
+          typeof r?.agentAddress === "string" && r.agentAddress.toLowerCase() === process.env.MEMBER_AGENT.toLowerCase()) ? 0 : 1);
+      } catch { process.exit(1); }
+    '; then return 0; fi
+    [ $(( $(date +%s) - start )) -lt "$timeout_s" ] || return 1
+    sleep 2
+  done
+}
+
 devnet_wait_curated_member_ready() {
   local member="$1" cg_id="$2" member_agent="$3" encoded participants i
   encoded=$(CG_ID="$cg_id" node -e 'console.log(encodeURIComponent(process.env.CG_ID))') || return 1

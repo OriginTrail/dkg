@@ -272,15 +272,15 @@ describe('BlazegraphStore (mocked HTTP)', () => {
     // Without a server-side bound, a client abort leaves the query executing
     // on Blazegraph indefinitely (observed on mainnet: 10-32+ min past a 30s
     // abort, queryErrorCount=0 across 20,953 queries). The bound must be
-    // WIDER than the client deadline so the client always aborts first —
-    // The wire-level 120s expectation below independently documents the
+    // WIDER than the client deadline so the client always aborts first.
+    // The wire-level 35s expectation below independently documents the
     // operational contract for the default 30s client deadline.
     setFetch(async () => blazeSelectResponse());
     const s = new BlazegraphStore(baseUrl, { timeout: 30_000 });
     await s.query('SELECT ?s WHERE { ?s ?p ?o }');
     const selectHeaders = fetchCalls[0][1]?.headers as Record<string, string>;
     const sent = Number(selectHeaders['X-BIGDATA-MAX-QUERY-MILLIS']);
-    expect(sent).toBe(120_000);
+    expect(sent).toBe(35_000);
     expect(sent).toBeGreaterThan(30_000);
 
     fetchCalls.length = 0;
@@ -291,16 +291,59 @@ describe('BlazegraphStore (mocked HTTP)', () => {
     await s.query('CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }');
     const constructHeaders = fetchCalls[0][1]?.headers as Record<string, string>;
     expect(Number(constructHeaders['X-BIGDATA-MAX-QUERY-MILLIS']))
-      .toBe(120_000);
+      .toBe(35_000);
   });
 
-  it('scales the server-side deadline with a custom client timeout', async () => {
-    setFetch(async () => blazeSelectResponse());
-    const s = new BlazegraphStore(baseUrl, { timeout: 5_000 });
-    await s.query('SELECT ?s WHERE { ?s ?p ?o }');
-    const headers = fetchCalls[0][1]?.headers as Record<string, string>;
-    expect(Number(headers['X-BIGDATA-MAX-QUERY-MILLIS']))
-      .toBe(20_000);
+  it.each([100, 5_000, 30_000, 300_000])(
+    'keeps abandoned server work to a fixed slack past a %ims client timeout',
+    async (timeout) => {
+      // A read the client abandons keeps running on Blazegraph until this
+      // bound. Under overload, retries of the same read stack on top of
+      // those copies, so the window past the client deadline must stay small
+      // and must not grow with the configured timeout.
+      setFetch(async () => blazeSelectResponse());
+      const s = new BlazegraphStore(baseUrl, { timeout });
+      await s.query('SELECT ?s WHERE { ?s ?p ?o }');
+      const headers = fetchCalls[0][1]?.headers as Record<string, string>;
+      expect(Number(headers['X-BIGDATA-MAX-QUERY-MILLIS']) - timeout).toBe(5_000);
+    },
+  );
+
+  it.each([
+    {
+      name: 'CONSTRUCT',
+      operation: 'construct',
+      sparql: 'CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }',
+      body: '<http://ex.org/s> <http://ex.org/p> <http://ex.org/o> <http://ctx/1> .\n',
+    },
+    {
+      name: 'SELECT',
+      operation: 'query',
+      sparql: 'SELECT ?s WHERE { ?s ?p ?o }',
+      body: JSON.stringify({ head: { vars: ['s'] }, results: { bindings: [] } }),
+    },
+  ])('rejects a well-formed $name body that completes after the client deadline', async ({ operation, sparql, body }) => {
+    // The server bound only expires after the client deadline, so a body the
+    // engine cuts short can only finish after it. Even when the cut lands on
+    // a statement boundary and parses cleanly, the read must report the
+    // deadline rather than return what arrived.
+    setFetch(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => {
+        blockEventLoopFor(25);
+        return body;
+      },
+    }) as Response);
+    const s = new BlazegraphStore(baseUrl, { timeout: 5 });
+
+    const outcome = await outcomeWithin(s.query(sparql), 200);
+    expect(outcome).toMatchObject({
+      name: 'TimeoutError',
+      code: 'STORE_OPERATION_TIMEOUT',
+      operation,
+      outcome: 'indeterminate',
+    });
   });
 
   it('rejects a CONSTRUCT body truncated by an engine error instead of parsing it as partial data', async () => {

@@ -1,3 +1,4 @@
+import { admitKnowledgeAssetVmPublish, type KnowledgeAssetVmAdmissionOptions } from '../../knowledge-asset-vm-admission.js';
 import { admitShareWhileConnected } from '../share-admission-lifetime.js';
 import { handleKnowledgeAssetPullFrom } from './knowledge-asset-pull-from.js';
 import { handleShareJobCollection } from './share-job-collection.js';
@@ -76,10 +77,7 @@ import {
   scopedTokenPromoteLane,
 } from "./shared-assertion-helpers.js";
 import {
-  AsyncLiftJobConflictError,
-  LiftJobPendingChainProofError,
   PromoteJobConflictError,
-  isKnowledgeAssetWorkspaceHeadCorruptError,
 } from "@origintrail-official/dkg-publisher";
 import { deriveStatus } from "@origintrail-official/dkg-publisher";
 import { validateAssertionName, contextGraphAssertionUri } from "@origintrail-official/dkg-core";
@@ -94,6 +92,7 @@ import { storageAckPeerIdsFromPublishResult } from "./storage-ack-peers.js";
 import { authenticatedAgentAddress } from '../../auth.js';
 
 import {
+  respondAsyncVmPublishError,
   respondAssertionError,
   respondAssertionCodeError,
   respondCatalogPublicationAdmissionError,
@@ -893,7 +892,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         emitMemoryGraphChanged?.({ contextGraphId: resolvedContextGraphId, layers: ["wm"], subGraphName, operation: "assertion_finalized", source: "api" });
       }
 
-      const errors: Array<{ phase: string; error: string }> = [];
+      const errors: Array<{ phase: string; error: string; code?: string; retryable?: boolean }> = [];
       const respondWithPartialStoreFailure = (
         error: unknown,
         phase: 'swm-share' | 'vm-publish',
@@ -947,7 +946,9 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             return jsonResponse(res, failure.status, partialDurableShareFailure(result, failure.body, name), undefined, failure.headers);
           }
           Object.assign(result, decision.recovery);
-          errors.push({ phase: "swm-share", error: decision.message });
+          const { code, retryable } = decision.response.body;
+          errors.push({ phase: "swm-share", error: decision.message,
+            ...(typeof code === 'string' ? { code } : {}), ...(typeof retryable === 'boolean' ? { retryable } : {}) });
         }
       }
       if (alsoPublishVm === true || (typeof alsoPublishVm === "object" && alsoPublishVm !== null)) {
@@ -1360,7 +1361,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
     // failures can carry "Invalid"/"Unsafe" text and must NOT be down-classified
     // to 400 (parity with the legacy publish path).
     if (layer === "vm" && verb === "publish-async") {
-      let enqueueStarted = false;
+      let admissionOptions: KnowledgeAssetVmAdmissionOptions;
       try {
         const publisherAvailability = ctx.publisherState.availability;
         if (!publisherAvailability.available) {
@@ -1376,34 +1377,24 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         if (opts === null) return;
         const asyncSelectedAuthor = resolveSelectedAuthorAgentAddress(ctx, parsed);
         if (!asyncSelectedAuthor.ok) return;
-        const publishOptions = opts;
-        const intent = await admissionStep(res, 'intent_resolution', () => agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name, {
+        admissionOptions = {
+          ...opts,
           ...(subGraphName ? { subGraphName } : {}),
           ...publishCallerHintLane(writePreflightCallerAgentAddress),
           ...(asyncSelectedAuthor.value !== undefined
             ? { selectedAuthorAgentAddress: asyncSelectedAuthor.value }
             : {}),
-          ...(publishOptions.publishEpochs !== undefined ? { publishEpochs: publishOptions.publishEpochs } : {}),
-          ...(publishOptions.pricingPolicy !== undefined ? { pricingPolicy: publishOptions.pricingPolicy } : {}),
-          ...(publishOptions.clearSharedMemoryAfter !== undefined
-            ? { clearSharedMemoryAfter: publishOptions.clearSharedMemoryAfter }
-            : {}),
-          ...(publishOptions.publisherNodeIdentityIdOverride !== undefined
-            ? { publisherNodeIdentityIdOverride: publishOptions.publisherNodeIdentityIdOverride }
-            : {}),
-        }));
-        await admissionStep(res, 'snapshot_preflight', () => agent.preflightKnowledgeAssetVmPublishSnapshot(intent));
-        // 🔴 3824484639 — record WHO admitted this job, for authorization only. `requestAgentAddress`
-        // is always resolvable (a node-level token maps to the default owner agent), unlike the
-        // author-resolution hint, which is deliberately absent for node tokens — authorizing on
-        // that left every node-token job unable to use the force-clear the daemon advertises to it.
-        // Kept separate from `callerAgentAddress` so author selection is untouched.
-        // Admission travels BESIDE the request (🟡 3824743779), never inside it: the operation
-        // payload that execution and recovery act on carries no authorization principal.
-        enqueueStarted = true;
-        const jobId = await admissionStep(res, 'enqueue', () => publisherControl.enqueueKnowledgeAssetVmPublish(intent, {
+        };
+      } catch (err) {
+        return respondAsyncVmPublishError(res, err, 'pre-enqueue');
+      }
+      try {
+        const admission = await admitKnowledgeAssetVmPublish(agent, publisherControl, {
+          contextGraphId, name, options: admissionOptions,
           admittedByAgentAddress: requestAgentAddress,
-        }));
+        }, (phase, run) => admissionStep(res, phase, run));
+        if (admission.kind === 'failed') return respondAsyncVmPublishError(res, admission.error, admission.phase);
+        const { intent, jobId } = admission;
         return jsonResponse(res, 202, {
           jobId,
           status: "accepted",
@@ -1423,91 +1414,8 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           ...(intent.agentAddress ? { agentAddress: intent.agentAddress } : {}),
           ...(subGraphName ? { subGraphName } : {}),
         });
-      } catch (err: any) {
-        // A store read may have an indeterminate outcome while this request has
-        // not created a publish job. Keep these separate; enqueue itself may
-        // persist a job before throwing, so never make a no-job claim then.
-        const storeUnavailable = classifyStoreUnavailable(err);
-        if (storeUnavailable) {
-          return jsonResponse(res, 503, {
-            ...storeUnavailable.body,
-            ...(!enqueueStarted ? { jobCreated: false } : {}),
-          }, undefined, { 'Retry-After': '1' });
-        }
-        if (!enqueueStarted && respondCatalogPublicationAdmissionError(res, err)) return;
-        if (respondPublicationPricingPolicyError(res, err)) return;
-        if (err instanceof AsyncLiftJobConflictError) {
-          return jsonResponse(res, 409, {
-            error: err.message,
-            existingJobId: err.existingJobId,
-          });
-        }
-        // GH#2270 — admission refused to republish a job that may already have sent a
-        // transaction. Deliberately NOT the 409 below: nothing is wrong with the client's
-        // request, and the job KEEPS its lifecycle subject (`existingJobId`).
-        //
-        // PR #2300 r1 (🟡 3809054821) — `retryable` is JOB-SPECIFIC, carried on the error from
-        // the policy module's hasAutomaticRecoveryExit: `true` means an automatic lane exists
-        // that can move THIS job (the proof-first dispatcher re-checks it every recover() tick —
-        // canonical recognition, or the create-only absence release), so re-submitting converges
-        // without an operator; it is still not a deadline — while the chain stays silent the 503
-        // keeps coming. `false` means the record has no automatic exit (a legacy no-nonce create,
-        // an update with no formable recognition question): retrying will 503 forever, and the
-        // by-id clear is the only move.
-        if (err instanceof LiftJobPendingChainProofError) {
-          return jsonResponse(res, 503, {
-            code: err.code,
-            error: `${err.message}. ${err.retryable
-              ? 'Chain recovery re-checks this job every tick and releases it once the chain can '
-                + 'account for the transaction: if it mined, recovery finalizes this job; if it is '
-                + 'provably absent and this job may safely re-run, recovery puts it back on the '
-                + 'queue. A dropped transaction on a job recovery may not re-run blind stays held '
-                + 'until you check it yourself and clear the job with '
-              : 'This job\'s record gives chain recovery no automatic exit (no provable absence '
-                + 'and no formable recognition), so retrying will not release it. Check the '
-                + 'transaction yourself, then clear the job with '
-            }POST /api/publisher/clear-job {"jobId":"${err.existingJobId}","allowPendingTransaction":true}, as the agent that ENQUEUED that job (an agent's override covers only its own admission lane) or with the node-operator token. Without the flag the clear refuses this job.`,
-            retryable: err.retryable,
-            existingJobId: err.existingJobId,
-            // GH#2942 - WHY this job is held (what its record lacks, or whether this node can act on
-            // it), in the vocabulary `retryState.blocker` uses. Additive: the prose above and
-            // `retryable` keep their meaning, and a thrower with no blocker simply omits the key.
-            ...(err.blocker ? { blocker: err.blocker } : {}),
-          });
-        }
-        if (err?.code === "PUBLISH_NOT_FULL_SHARE" || err?.code === "PUBLISH_INTENT_STALE") {
-          return jsonResponse(res, 409, {
-            code: err.code,
-            error: err.message ?? String(err),
-            ...(!enqueueStarted ? { jobCreated: false } : {}),
-          });
-        }
-        // GH#2273 — a multi-valued SWM head now fails closed in the resolver. That is
-        // transient SERVER-side corruption the sync repair heals, not a stale client
-        // intent, so it must not read as the 409 above (the client would re-share for
-        // nothing) or fall through to a generic 500: 503 + retryable tells the caller to
-        // retry the same enqueue after catch-up converges the head.
-        if (isKnowledgeAssetWorkspaceHeadCorruptError(err)) {
-          return jsonResponse(res, 503, {
-            code: err.code,
-            error: err.message ?? String(err),
-            retryable: true,
-          });
-        }
-        // GH#1778 — several authors share this KA name; the caller must
-        // disambiguate. Surface the candidate authors so the UI/CLI can pick.
-        if (respondAmbiguousAssertionAuthor(res, err)) return;
-        // GH#1786 — must precede the message-keyed 400 below, which would otherwise
-        // capture any author-selection message containing "Invalid"/"must be".
-        if (respondAuthorSelectionError(res, err)) return;
-        if (
-          err.message?.includes("required") ||
-          err.message?.includes("Invalid") ||
-          err.message?.includes("must be")
-        ) {
-          return jsonResponse(res, 400, { error: err.message });
-        }
-        throw err;
+      } catch (err) {
+        return respondAsyncVmPublishError(res, err, 'enqueue');
       }
     }
 
@@ -1547,6 +1455,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         try {
           pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, { subGraphName, ...opts, ...publishStorageLane });
         } catch (firstErr: any) {
+          if (respondRetryablePublishAuthorityError(res, firstErr, { contextGraphId, name, subGraphName })) return;
           // #1116 (review B): code-first, message fallback. The publisher now
           // stamps `code: 'CG_NOT_REGISTERED'` on this throw; match on it and
           // keep the message regex for back-compat (older publisher builds /
@@ -1591,6 +1500,8 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       } catch (e: any) {
         const obligation = confirmedCatalogObligationResponse(e);
         if (obligation !== null) return jsonResponse(res, 207, obligation);
+        // Classify the serialized authority marker before reading optional error text.
+        if (respondRetryablePublishAuthorityError(res, e, { contextGraphId, name, subGraphName })) return;
         const msg = e?.message ?? String(e);
         // A vm/publish on a KA that hasn't been finalized, or hasn't been
         // shared to SWM, is a caller precondition error (4xx), not a
@@ -1634,7 +1545,6 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           return jsonResponse(res, 400, noFundedPublisherWalletBody(msg));
         }
         if (respondIfPcaFundingUnknown(res, e)) return;
-        if (respondRetryablePublishAuthorityError(res, e, { contextGraphId, name, subGraphName })) return;
         // A transient chain-RPC transport failure (all endpoints exhausted /
         // receipt lookup failed / timeout) is retryable -> 503/504, matching
         // /api/context-graph/register. Keyed strictly on err.code, so an

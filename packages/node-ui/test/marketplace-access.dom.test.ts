@@ -2,9 +2,10 @@
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AccessView } from '../src/ui/marketplace/views/AccessView.js';
-import { FIXTURE_IDS, FIXTURE_SECRET, fixtureFetch } from '../src/ui/marketplace/api/fixtures.js';
+import { FIXTURE_IDS, FIXTURE_SECRET } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import type { KeysAnswer } from '../src/ui/marketplace/api/types.js';
-import { MISSING_COPY, byTestId, click, flush, render, type, unmountAll, useFixtureNode, waitForText } from './helpers/marketplace-render.js';
+import { MISSING_COPY, byTestId, click, flush, render, type, unmountAll, useFixtureNode, useNode, waitForText } from './helpers/marketplace-render.js';
 
 const access = () => React.createElement(AccessView);
 
@@ -55,11 +56,11 @@ describe('marketplace Access', () => {
     const c = await render(access());
     await waitForText(c, 'my-agent');
     const agent = byTestId(c, 'mkt-key-dkgmk_1a2b3c4d');
-    expect(agent?.textContent).toContain('0.61 of 2 TRAC spent · 1.39 TRAC left');
-    expect(agent?.textContent).toContain('Every service this epoch\'s subscription funds · 5 rps · never · last used 5 min ago');
+    expect(agent?.textContent).toContain('0.61 of 2 TRAC spent, 1.39 TRAC left');
+    expect(agent?.textContent).toContain('Every service this epoch\'s subscription funds, 5 rps, never expires, last used 5 min ago');
     expect(agent?.textContent).toContain('31% of budget');
     expect(agent?.textContent).toContain('mostly qwen2.5-14b-instruct');
-    expect(byTestId(c, 'mkt-key-dkgmk_5e6f7a8b')?.textContent).toContain('2 services · 2 rps · expires in 23 d');
+    expect(byTestId(c, 'mkt-key-dkgmk_5e6f7a8b')?.textContent).toContain('2 services, 2 rps, expires in 23 d');
     expect(byTestId(c, 'mkt-key-dkgmk_9c0d1e2f')?.getAttribute('data-revoked')).toBe('true');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
@@ -70,11 +71,11 @@ describe('marketplace Access', () => {
     await waitForText(c, 'ci-bot');
     // 0.09 spent and 0.2 reserved of 0.5: the gateway takes calls only within the 0.21 left.
     const bot = byTestId(c, 'mkt-key-dkgmk_5e6f7a8b');
-    expect(bot?.textContent).toContain('0.09 of 0.5 TRAC spent · 0.2 TRAC reserved · 0.21 TRAC left');
+    expect(bot?.textContent).toContain('0.09 of 0.5 TRAC spent, 0.2 TRAC reserved, 0.21 TRAC left');
     expect(bot?.textContent).toContain('58% of budget');
     // A key with nothing reserved reads as before.
-    expect(byTestId(c, 'mkt-key-dkgmk_1a2b3c4d')?.textContent).toContain('0.61 of 2 TRAC spent · 1.39 TRAC left');
-    expect(byTestId(c, 'mkt-reserved-note')?.textContent).toContain('Reserved is held for calls not yet settled');
+    expect(byTestId(c, 'mkt-key-dkgmk_1a2b3c4d')?.textContent).toContain('0.61 of 2 TRAC spent, 1.39 TRAC left');
+    expect(byTestId(c, 'mkt-reserved-note')?.textContent).toContain('Reserved is set aside for calls that haven\'t settled yet');
   });
 
   it('mints a key with the budget, services, rate and expiry entered, and shows its secret once, with the gateway\'s base URL', async () => {
@@ -122,7 +123,11 @@ describe('marketplace Access', () => {
     await waitForText(c, 'ci-bot');
     const row = () => byTestId(c, `mkt-key-${CI_KEY}`);
     expect(row()?.getAttribute('data-revoked')).toBe('false');
+    // The first click only says what revoking stops.
     await click(byTestId(c, `mkt-revoke-${CI_KEY}`));
+    expect(byTestId(c, `mkt-revoke-${CI_KEY}-confirm`)?.textContent).toContain('Calls with ci-bot are refused from their next one. This cannot be undone');
+    expect(writes).toEqual([]);
+    await click(byTestId(c, `mkt-revoke-${CI_KEY}-yes`));
     await waitUntil(() => row()?.getAttribute('data-revoked') === 'true', 'the row to show the key revoked');
     expect(writes).toEqual([{ method: 'POST', url: `/api/marketplace/keys/${CI_KEY}/revoke`, body: {} }]);
     expect(row()?.textContent).toContain('Revoked — stops at the next call');
@@ -137,6 +142,7 @@ describe('marketplace Access', () => {
     const c = await render(access());
     await waitForText(c, 'ci-bot');
     await click(byTestId(c, `mkt-revoke-${CI_KEY}`));
+    await click(byTestId(c, `mkt-revoke-${CI_KEY}-yes`));
     await waitForText(c, 'Couldn\'t revoke the key');
     const row = byTestId(c, `mkt-key-${CI_KEY}`);
     const cards = c.querySelectorAll('[data-testid="mkt-error-card"]');
@@ -148,6 +154,90 @@ describe('marketplace Access', () => {
     expect(row?.textContent).not.toContain('Revoked — stops at the next call');
     expect((byTestId(c, `mkt-revoke-${CI_KEY}`) as HTMLButtonElement).disabled).toBe(false);
     expect(writes.map((w) => `${w.method} ${w.url}`)).toEqual([`POST /api/marketplace/keys/${CI_KEY}/revoke`]);
+  });
+
+  it('gives each agent one key, and says when its budget will not last as long as the plan, then renews it with the plan', async () => {
+    const node = useNode('active');
+    const c = await render(access());
+    await waitForText(c, 'Keys for agents');
+    const agent = () => byTestId(c, 'mkt-agent-openclaw');
+    expect(agent()?.getAttribute('data-state')).toBe('not-renewing');
+    expect(agent()?.textContent).toContain('This key\'s 2 TRAC budget is for epoch 664 only, but your plan runs until epoch 670. Once it\'s spent, OpenClaw can\'t make calls, even in epochs you\'ve paid for.');
+    expect(agent()?.textContent).toContain('does not renew');
+    await click(byTestId(c, 'mkt-renew-dkgmk_1a2b3c4d'));
+    await waitForText(c, 'The budget starts again each epoch the plan pays for, until epoch 670.');
+    expect(agent()?.getAttribute('data-state')).toBe('active');
+    expect(node.writes).toEqual([{ method: 'PUT', path: '/api/marketplace/keys/dkgmk_1a2b3c4d', body: { renewsWithPlan: true } }]);
+    expect(c.textContent).not.toContain(MISSING_COPY);
+  });
+
+  it('makes a key for an agent that has none and shows its secret once, to paste into the agent\'s settings', async () => {
+    const node = useNode('active');
+    const c = await render(access());
+    await waitForText(c, 'Hermes');
+    expect(byTestId(c, 'mkt-agent-hermes')?.textContent).toContain('Hermes cannot call the services in your plan until it has a key.');
+    await click(byTestId(c, 'mkt-agent-make-hermes'));
+    expect((byTestId(c, 'mkt-mint-agent') as HTMLSelectElement).value).toBe('hermes');
+    expect((byTestId(c, 'mkt-mint-label') as HTMLInputElement).value).toBe('Hermes');
+    expect((byTestId(c, 'mkt-mint-renews') as HTMLInputElement).checked).toBe(true);
+    expect(byTestId(c, 'mkt-mint')?.textContent).toBe('Create a key for Hermes');
+    await click(byTestId(c, 'mkt-mint'));
+    await waitForText(c, 'Paste these two lines into Hermes\'s settings, where it takes an OpenAI-compatible base URL and API key.');
+    expect(node.writes).toHaveLength(1);
+    expect(node.writes[0]).toMatchObject({ method: 'POST', path: '/api/marketplace/keys', body: { label: 'Hermes', agentId: 'hermes', renewsWithPlan: true } });
+    expect(byTestId(c, 'mkt-key-plaintext')?.textContent).toContain(FIXTURE_SECRET);
+    await waitUntil(() => byTestId(c, 'mkt-agent-hermes')?.getAttribute('data-state') === 'active', 'the agent to have its key');
+    await click(byTestId(c, 'mkt-key-done'));
+    expect(c.textContent).not.toContain(FIXTURE_SECRET);
+  });
+
+  it('makes an agent a key that renews with the plan on a node too, which takes renewing and agent keys', async () => {
+    window.__DKG_MARKETPLACE_FIXTURE__ = false;
+    try {
+      const node = useNode('active');
+      const c = await render(access());
+      await waitForText(c, 'Hermes');
+      await click(byTestId(c, 'mkt-agent-make-hermes'));
+      const renews = byTestId(c, 'mkt-mint-renews') as HTMLInputElement;
+      expect(renews.checked).toBe(true);
+      expect(renews.disabled).toBe(false);
+      expect(byTestId(c, 'mkt-mint-renews-newer')).toBeNull();
+      expect(byTestId(c, 'mkt-mint-agent-newer')).toBeNull();
+      await click(byTestId(c, 'mkt-mint'));
+      await waitForText(c, 'Paste these two lines into Hermes\'s settings');
+      expect(node.writes).toHaveLength(1);
+      expect(node.writes[0]).toMatchObject({ method: 'POST', path: '/api/marketplace/keys', body: { label: 'Hermes', agentId: 'hermes', renewsWithPlan: true } });
+    } finally {
+      window.__DKG_MARKETPLACE_FIXTURE__ = true;
+    }
+  });
+
+  it('says what revoking an agent\'s key stops before it does it', async () => {
+    const node = useNode('active');
+    const c = await render(access());
+    await waitForText(c, 'OpenClaw');
+    await click(byTestId(c, 'mkt-revoke-dkgmk_1a2b3c4d'));
+    expect(byTestId(c, 'mkt-revoke-dkgmk_1a2b3c4d-confirm')?.textContent).toContain('OpenClaw is refused from its next call until it has a new key. This cannot be undone.');
+    expect(node.writes).toEqual([]);
+    await click(byTestId(c, 'mkt-revoke-dkgmk_1a2b3c4d-yes'));
+    await waitUntil(() => byTestId(c, 'mkt-key-dkgmk_1a2b3c4d')?.getAttribute('data-revoked') === 'true', 'the agent key to be revoked');
+    expect(node.writes).toEqual([{ method: 'POST', path: '/api/marketplace/keys/dkgmk_1a2b3c4d/revoke', body: {} }]);
+    expect(byTestId(c, 'mkt-agent-make-openclaw')).not.toBeNull();
+  });
+
+  it('lists every key as an app\'s on a node whose keys name no agent, and offers each agent a key', async () => {
+    // A node that predates agent keys answers its keys without the agent or the renewal.
+    const node = fixtureFetch('active');
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await node(input, init);
+      if (String(input) !== '/api/marketplace/keys' || (init?.method ?? 'GET') !== 'GET') return res;
+      const body = await res.json() as KeysAnswer;
+      return json({ keys: body.keys.map(({ agent: _agent, renewsWithPlan: _renews, ...k }) => k) });
+    });
+    const c = await render(access());
+    await waitForText(c, 'Keys for agents');
+    expect(byTestId(c, 'mkt-agent-openclaw')?.getAttribute('data-state')).toBe('none');
+    expect(byTestId(c, 'mkt-app-keys')?.textContent).toContain('my-agent');
   });
 
   it('needs the node-admin token', async () => {
