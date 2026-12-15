@@ -1,10 +1,7 @@
 import type { SessionPlanMemo } from './session-plan-memo.js';
 import type { SyncRow, SyncRowListMemo } from './snapshot-cache.js';
-import {
-  SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE, SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_ROWS,
-  SYNC_RESPONDER_SNAPSHOT_BUILD_PAGE_ROWS, isSyncRowSnapshotPagingRequiredError,
-} from './snapshot-cache.js';
-import { SyncRowSnapshotBudgetError } from './snapshot-budget.js';
+import { isSyncRowSnapshotPagingRequiredError } from './snapshot-cache.js';
+import { snapshotBuildLimits } from './snapshot-build-limits.js';
 import { estimateStringRowHeapBytes } from '../memory-telemetry.js';
 import { metaSubjectKey } from './row-serialization.js';
 const COMPLETED_SYNC_RESPONDER_SESSION_GRACE_MS = 30_000;
@@ -106,47 +103,23 @@ async function loadStorePagedSnapshot(
   cache: RowListCache,
   loadPage: StorePageLoader,
 ): Promise<readonly SyncRow[]> {
-  const limits = cache.memo.snapshotLoadLimits ?? {
-    maxRows: SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_ROWS,
-    maxBytesEstimate: SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE,
-    pageRows: SYNC_RESPONDER_SNAPSHOT_BUILD_PAGE_ROWS,
-  };
   const rows: SyncRow[] = [];
   let bytesEstimate = 0;
   let offset = 0;
-  // Read at most one row beyond the configured row cap. Tiny-budget tests and
-  // operators therefore never receive a 500-row temporary page merely to learn
-  // that a one-row snapshot is oversized.
-  const pageRows = Math.max(
-    1,
-    Math.min(Math.floor(limits.pageRows), Math.floor(limits.maxRows) + 1),
-  );
-
   while (true) {
+    const limits = snapshotBuildLimits(cache);
+    if (offset > limits.maxRows) throw limits.overflow('rows', offset, bytesEstimate);
+    if (bytesEstimate > limits.maxBytesEstimate) throw limits.overflow('bytes', offset, bytesEstimate);
+    // One sentinel distinguishes a complete snapshot from an overfull one.
+    const pageRows = Math.max(1, Math.min(Math.floor(limits.pageRows), limits.readLimit(offset, bytesEstimate)));
     // The shared snapshot load is owner-independent: an individual request
     // abort must not cancel a load used by coalesced waiters.
     const page = await loadPage(offset, pageRows, undefined);
     for (const row of page) {
       const nextRows = rows.length + 1;
       const nextBytes = bytesEstimate + estimateStringRowHeapBytes(row.s, row.p, row.o, row.g);
-      if (nextRows > limits.maxRows) {
-        throw new SyncRowSnapshotBudgetError({
-          key: cache.key,
-          reason: 'snapshot_rows',
-          rows: nextRows,
-          bytesEstimate: nextBytes,
-          limit: limits.maxRows,
-        });
-      }
-      if (nextBytes > limits.maxBytesEstimate) {
-        throw new SyncRowSnapshotBudgetError({
-          key: cache.key,
-          reason: 'snapshot_bytes',
-          rows: nextRows,
-          bytesEstimate: nextBytes,
-          limit: limits.maxBytesEstimate,
-        });
-      }
+      if (nextRows > limits.maxRows) throw limits.overflow('rows', nextRows, nextBytes);
+      if (nextBytes > limits.maxBytesEstimate) throw limits.overflow('bytes', nextRows, nextBytes);
       rows.push(row);
       bytesEstimate = nextBytes;
     }

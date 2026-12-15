@@ -51,6 +51,7 @@ export interface SyncRowSnapshotLoadLimits {
 }
 
 export interface SyncRowListMemo {
+  snapshotHeadroom?(key: string): ReturnType<SyncResponderSnapshotBudget['headroom']> | undefined;
   /** Store-paged loader limits; present on production memos. */
   readonly snapshotLoadLimits?: Readonly<SyncRowSnapshotLoadLimits>;
   get(
@@ -344,6 +345,7 @@ export function createResponderSyncRowListMemo(
 
   return {
     snapshotLoadLimits,
+    snapshotHeadroom: (key) => memoOptions.budget?.headroom(cached.get(key)?.budgetEntryId),
     async get(key, loadRows, options) {
       throwIfAborted(options?.signal);
       // A page-zero request carrying a new responder-session token is an
@@ -466,10 +468,13 @@ export function createResponderSyncRowListMemo(
           // a response/heap safety bound. Remember intrinsic rejections exactly
           // like storeCached() does, so later pages in this responder session go
           // straight to bounded store paging instead of repeating the full load.
-          if (isSyncRowSnapshotPagingRequiredError(error)) {
-            const stale = cached.get(key);
-            if (stale) deleteCached(key, 'replaced');
-            rememberRejected(key, error, options?.refreshGeneration);
+          if (error instanceof SyncRowSnapshotBudgetError) {
+            // A transient preflight refusal must also retire the superseded
+            // generation, but never send its retry down the paging fallback.
+            if (cached.has(key)) deleteCached(key, 'replaced');
+            if (isSyncRowSnapshotPagingRequiredError(error)) {
+              rememberRejected(key, error, options?.refreshGeneration);
+            }
           }
           throw error;
         })

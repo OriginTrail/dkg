@@ -1,3 +1,4 @@
+import { snapshotBuildLimits } from './snapshot-build-limits.js';
 import type { SessionPlanMemo } from './session-plan-memo.js';
 import { assertSafeIri, compareCodePoint, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer,
   createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, validateSubGraphName } from '@origintrail-official/dkg-core';
@@ -488,6 +489,7 @@ async function loadExactGraphRowsSnapshot(
   entry: ExactGraphPagePlanEntry,
   limits: ExactGraphSnapshotLimits,
   signal?: AbortSignal,
+  transientBytes = false,
 ): Promise<readonly SyncRow[] | null> {
   if (entry.rowCount > limits.maxRows || plan.pagedGraphs.has(entry.graph)) return null;
   if (plan.activeGraphRows?.graph === entry.graph) return plan.activeGraphRows.rows;
@@ -516,7 +518,7 @@ async function loadExactGraphRowsSnapshot(
         if (!s || !p || !o) continue;
         const nextBytes = bytesEstimate + estimateStringRowHeapBytes(s, p, o, entry.graph);
         if (rows.length + 1 > limits.maxRows || nextBytes > limits.maxBytesEstimate) {
-          plan.pagedGraphs.add(entry.graph);
+          if (!transientBytes) plan.pagedGraphs.add(entry.graph);
           return null;
         }
         rows.push({ s, p, o, g: entry.graph });
@@ -536,7 +538,7 @@ async function loadExactGraphRowsSnapshot(
       return rows;
     } catch (error) {
       if (error instanceof StoreResponseTooLargeError) {
-        plan.pagedGraphs.add(entry.graph);
+        if (!transientBytes) plan.pagedGraphs.add(entry.graph);
         return null;
       }
       throw error;
@@ -554,15 +556,15 @@ export async function readExactGraphPlanSnapshot(
   cache: RowListCache,
   limits: ExactGraphSnapshotLimits,
 ): Promise<readonly SyncRow[]> {
+  // Known intrinsic overflow must still use the plan-paged reader, even under pressure.
+  const build = snapshotBuildLimits(cache, limits);
   if (plan.totalRows > limits.maxRows) {
-    throw snapshotBudgetError({
-      key: cache.key,
-      reason: 'snapshot_rows',
-      rows: plan.totalRows,
-      bytesEstimate: 0,
-      limit: limits.maxRows,
-    });
+    throw snapshotBudgetError({ key: cache.key, reason: 'snapshot_rows', rows: plan.totalRows,
+      bytesEstimate: 0, limit: limits.maxRows });
   }
+  if (plan.totalRows > build.maxRows) throw build.overflow('rows', plan.totalRows, 0);
+  const minimumBytes = plan.totalRows * estimateStringRowHeapBytes('', '', '', '');
+  if (minimumBytes > build.maxBytesEstimate) throw build.overflow('bytes', plan.totalRows, minimumBytes);
   const rows: SyncRow[] = [];
   let bytesEstimate = 0;
   // Each graph load is sorted. Ordering the much smaller graph catalog lets
@@ -573,40 +575,24 @@ export async function readExactGraphPlanSnapshot(
     const width = plan.activeGraphRows?.graph === entry.graph || plan.activeGraphRowsLoad?.graph === entry.graph
       ? 1
       : exactGraphSnapshotBatchWidth(store, entries, index, limits.maxRows - rows.length, plan.pagedGraphs);
+    const remainingBytes = build.maxBytesEstimate - bytesEstimate;
     let graphRows: readonly SyncRow[] | null;
     try {
       graphRows = width === 1
-        ? await loadExactGraphRowsSnapshot(store, plan, entry, limits)
+        ? await loadExactGraphRowsSnapshot(store, plan, entry, {
+          maxRows: build.maxRows, maxBytesEstimate: remainingBytes,
+        }, undefined, build.globalBytes)
         : await readExactGraphSnapshotBatch(store, entries.slice(index, index + width),
-          snapshotResponseByteLimit(limits.maxBytesEstimate - bytesEstimate));
+          snapshotResponseByteLimit(remainingBytes));
     } catch (error) {
       if (!(error instanceof StoreResponseTooLargeError)) throw error;
-      throw snapshotBudgetError({
-        key: cache.key, reason: 'snapshot_bytes', rows: rows.length,
-        bytesEstimate: bytesEstimate + storeResponseActualBytes(error), limit: limits.maxBytesEstimate,
-      });
+      throw build.overflow('bytes', rows.length, bytesEstimate + storeResponseActualBytes(error));
     }
     index += width;
-    if (!graphRows) {
-      throw snapshotBudgetError({
-        key: cache.key,
-        reason: 'snapshot_bytes',
-        rows: rows.length,
-        bytesEstimate: limits.maxBytesEstimate + 1,
-        limit: limits.maxBytesEstimate,
-      });
-    }
+    if (!graphRows) throw build.overflow('bytes', rows.length, build.maxBytesEstimate + 1);
     for (const row of graphRows) {
       const nextBytes = bytesEstimate + estimateStringRowHeapBytes(row.s, row.p, row.o, row.g);
-      if (nextBytes > limits.maxBytesEstimate) {
-        throw snapshotBudgetError({
-          key: cache.key,
-          reason: 'snapshot_bytes',
-          rows: rows.length + 1,
-          bytesEstimate: nextBytes,
-          limit: limits.maxBytesEstimate,
-        });
-      }
+      if (nextBytes > build.maxBytesEstimate) throw build.overflow('bytes', rows.length + 1, nextBytes);
       rows.push(row);
       bytesEstimate = nextBytes;
     }
