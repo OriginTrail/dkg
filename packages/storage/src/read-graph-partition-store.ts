@@ -6,6 +6,7 @@ import { legacyStrippedIriValue } from './adapters/sparql-term-policy.js';
 import { composeGraphEnumerationVisibility, isReadGraphPartitionGraph } from './graph-enumeration-visibility.js';
 import { sparqlUpdateReach } from './read-graph-partition-reference.js';
 import { describeRfc64AuthorCommitCasV1 } from './rfc64-author-commit-mutation.js';
+import { noteReadGraphBackendPartitions, backendMayHoldReadGraphPartitions } from './read-graph-partition-presence.js';
 import { readGraphLayerOf, readGraphRuntimeOf } from './read-graph/read-graph-store.js';
 import {
   STORE_OPERATION_OUTCOME_TAG,
@@ -254,14 +255,6 @@ export function readGraphPartitionMaintenanceStore(store: TripleStore): TripleSt
   return readGraphLayerOf(belowGuard)?.innerStore ?? belowGuard;
 }
 
-const MAY_HOLD_PARTITIONS = new WeakSet<TripleStore>();
-
-/** The innermost store of a decorator chain: the backend every decorator above shares. */
-function backendOf(store: TripleStore): TripleStore {
-  return findTripleStoreCapability(store, (candidate): candidate is TripleStore =>
-    typeof candidate === 'object' && candidate !== null && !('innerStore' in candidate)) ?? store;
-}
-
 /**
  * Record, for this process, that a store may hold read-graph partitions. Its
  * unscoped queries leave hidden graphs out only then, so a store that cannot
@@ -272,13 +265,11 @@ function backendOf(store: TripleStore): TripleStore {
  * does), and a store without the layer keeps it on its own adapter object.
  */
 export function noteStoreMayHoldReadGraphPartitions(store: TripleStore): void {
-  MAY_HOLD_PARTITIONS.add(backendOf(store));
-  const runtime = readGraphRuntimeOf(store);
-  if (runtime) runtime.mayHoldPartitions = true;
+  noteReadGraphBackendPartitions(store, readGraphRuntimeOf(store));
 }
 
 export function storeMayHoldReadGraphPartitions(store: TripleStore): boolean {
-  return MAY_HOLD_PARTITIONS.has(backendOf(store)) || readGraphRuntimeOf(store)?.mayHoldPartitions === true;
+  return backendMayHoldReadGraphPartitions(store) || readGraphRuntimeOf(store)?.mayHoldPartitions === true;
 }
 
 /**

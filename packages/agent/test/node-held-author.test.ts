@@ -257,6 +257,7 @@ describe('a node whose authors are held on it, without a network', () => {
         requiresEncryption: true,
         recipients: roster.map(({ agentAddress }) => ({ agentAddress, recipientKeyId: `${agentAddress}#x25519`, peerId: '12D3KooWNodeHeldRosterPeer' })),
       }),
+      writeLocks: new Map(),
       swmSenderKeySendStates: new Map(),
       prunePendingSenderKeysForEpochRotation: () => 0,
       saveSwmSenderKeyState: async () => {},

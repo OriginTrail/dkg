@@ -1834,7 +1834,7 @@ describe('restart through the update event lane (#2858)', () => {
       ...event, data: { ...event.data, blockHash: '0xcanonical' },
     });
     head = 201;
-    now = 12_000;
+    now = 60_000;
     await poll();
     expect(internals.vmRefreshQueue.snapshot()).toEqual([
       expect.objectContaining({ blockHash: '0xcanonical', checkVersion: true }),

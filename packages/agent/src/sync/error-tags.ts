@@ -6,6 +6,7 @@ import { isChainRpcTransportError } from '@origintrail-official/dkg-chain';
 
 type SyncErrorTag =
   | 'syncPeerResponded'
+  | 'syncFailedAfterAnswer'
   | 'syncTransportFailure'
   | 'syncValidationRejected'
   | 'syncLocalRequestFailure';
@@ -14,6 +15,7 @@ type TaggedSyncThrowable = object;
 
 const syncErrorTagSideChannels: Record<SyncErrorTag, WeakSet<object>> = {
   syncPeerResponded: new WeakSet(),
+  syncFailedAfterAnswer: new WeakSet(),
   syncTransportFailure: new WeakSet(),
   syncValidationRejected: new WeakSet(),
   syncLocalRequestFailure: new WeakSet(),
@@ -107,6 +109,23 @@ export function didSyncPeerRespond(error: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * A durable phase whose transport failed after the responder had answered at
+ * least one page of it. Unlike {@link toSyncPeerRespondedError} this changes no
+ * classification: the error stays a plain transport failure, so backoff,
+ * failure accounting and a sub-graph lookup's retry are unchanged. Exact
+ * recovery reads it to tell an interrupted transfer from a peer it never reached.
+ */
+export function toSyncFailedAfterAnswerError<T extends object>(error: T): T;
+export function toSyncFailedAfterAnswerError(error: unknown): TaggedSyncThrowable;
+export function toSyncFailedAfterAnswerError(error: unknown): TaggedSyncThrowable {
+  return toTaggedSyncError(error, 'syncFailedAfterAnswer');
+}
+
+export function didSyncFailAfterAnswer(error: unknown): boolean {
+  return hasSyncErrorTag(error, 'syncFailedAfterAnswer');
 }
 
 export function isSyncTransportFailure(error: unknown): boolean {

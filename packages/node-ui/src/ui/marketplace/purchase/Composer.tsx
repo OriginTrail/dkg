@@ -1,36 +1,49 @@
 // The plan composer: the services, each with a budget in TRAC (and about how
 // many tokens it buys at the best price under its cap), the cap, and an
 // optional pinned seller; the epoch (this one, from now to its end, or the
-// next); the source, the buyer wallet or an account, with its discount; and
-// renewal. The node's dry run says what it would cost and what it would
-// refuse. Nothing here is sent to a seller.
+// next); the source, the buyer wallet or an account, with its discount;
+// renewal; and, with renewal, the limit on automatic top-ups. The node's dry
+// run says what it would cost and what it would refuse. Nothing here is sent
+// to a seller.
 import React from 'react';
 import { copy } from '../copy.generated.js';
 import { needsNodeAdmin } from '../api/client.js';
 import type { CatalogAnswer, Funding, FundingRequest, Fx, Offer, Preview, Service, ServiceRequest, SourceRequest } from '../api/types.js';
-import { fmtCount, fmtHex, fmtMicro, fmtTrac, microOfWei, modelName, unitsOf, usdOf, weiOfMicro, weiOfTrac } from '../amounts.js';
-import { ErrorCard, refusalKey, relAt, sellerName } from '../shared.js';
+import { editOfPrice, fmtCount, fmtHex, fmtTrac, unitsOf, usdOf, weiOfPrice, weiOfTrac, type PriceUnit } from '../amounts.js';
+import { priceText, priceUnitText } from '../parts/price.js';
+import { ErrorCard, refusalCopy, refusalKey, relAt, sellerName } from '../shared.js';
+import { serviceName } from '../parts/names.js';
+import { MAX_TOP_UP_LIMIT } from './model.js';
 
-/** One service of the plan. Its class goes with it, so a service the catalog lacks this epoch is saved back as it was. */
+/**
+ * One service of the plan. Its class goes with it, so a service the catalog lacks this epoch is saved back as it was.
+ * Its cap is typed in its unit's own figure: µTRAC per token for a model, TRAC per call for a knowledge service.
+ */
 export interface Line { serviceId: string; serviceClass: Service['serviceClass']; valueTrac: string; capMicro: string; pinned: number | null }
 
+/** A line's unit: a knowledge service (the query class) is priced per call. */
+export const lineUnit = (l: Pick<Line, 'serviceClass'>): PriceUnit => (l.serviceClass === 'query' ? 'call' : 'token');
+
 export interface Draft {
-  epoch: 'current' | 'next';
+  /** The epoch a funding pays for: chosen by the user, never for them (null until then). */
+  epoch: 'current' | 'next' | null;
   source: SourceRequest;
   lines: Line[];
   renew: boolean;
   renewUntil: string;
+  /** The plan's limit on automatic top-ups, as typed: a multiple of each budget's amount, 0 for none. */
+  topUpLimit: string;
 }
 
 /** The prices that hold in the epoch being funded: the next one's where a seller has set it. */
-function priceIn(o: Offer, epoch: 'current' | 'next'): bigint {
+function priceIn(o: Offer, epoch: 'current' | 'next' | null): bigint {
   return BigInt(epoch === 'next' ? o.nextPricePerUnit ?? o.pricePerUnit : o.pricePerUnit);
 }
 
 /** A new line: one TRAC, capped at the dearest seller's price, so every seller qualifies. */
-export function lineFor(s: Service, epoch: 'current' | 'next', valueTrac = '1'): Line {
+export function lineFor(s: Service, epoch: 'current' | 'next' | null, valueTrac = '1'): Line {
   const top = s.offers.reduce((m, o) => (priceIn(o, epoch) > m ? priceIn(o, epoch) : m), 0n);
-  return { serviceId: s.serviceId, serviceClass: s.serviceClass, valueTrac, capMicro: microOfWei(top), pinned: null };
+  return { serviceId: s.serviceId, serviceClass: s.serviceClass, valueTrac, capMicro: editOfPrice(top, lineUnit(s)), pinned: null };
 }
 
 /** The lines as the node takes them, or null while any is not a positive amount. */
@@ -38,18 +51,30 @@ export function servicesOf(draft: Draft): ServiceRequest[] | null {
   const out: ServiceRequest[] = [];
   for (const l of draft.lines) {
     const value = weiOfTrac(l.valueTrac);
-    const cap = weiOfMicro(l.capMicro);
+    const cap = weiOfPrice(l.capMicro, lineUnit(l));
     if (!value || !cap) return null;
     out.push({ serviceId: l.serviceId, serviceClass: l.serviceClass, value: value.toString(), maxPricePerUnit: cap.toString(), ...(l.pinned !== null ? { pinnedSeller: l.pinned } : {}) });
   }
   return out.length ? out : null;
 }
 
-export const fundingRequestOf = (draft: Draft, services: ServiceRequest[]): FundingRequest => ({ epoch: draft.epoch, source: draft.source, services });
+/**
+ * The limit on automatic top-ups a draft asks for, or null while it is not a number from 0 to the most the node takes,
+ * with at most four decimals, as the node takes it.
+ */
+export function topUpLimitOf(draft: Pick<Draft, 'topUpLimit'>): number | null {
+  const text = draft.topUpLimit.trim();
+  if (!/^\d+(\.\d{1,4})?$/.test(text)) return null;
+  const limit = Number(text);
+  return limit <= MAX_TOP_UP_LIMIT ? limit : null;
+}
+
+/** The funding a draft asks for, once its epoch is chosen. */
+export const fundingRequestOf = (draft: Draft, services: ServiceRequest[]): FundingRequest | null => (draft.epoch ? { epoch: draft.epoch, source: draft.source, services } : null);
 
 /** The cheapest seller's price under the cap, or the pinned seller's. */
-function bestPrice(s: Service, l: Line, epoch: 'current' | 'next'): bigint | null {
-  const cap = weiOfMicro(l.capMicro) ?? 0n;
+function bestPrice(s: Service, l: Line, epoch: 'current' | 'next' | null): bigint | null {
+  const cap = weiOfPrice(l.capMicro, lineUnit(l)) ?? 0n;
   const prices = s.offers.filter((o) => (l.pinned === null || o.seller === l.pinned) && o.available !== false).map((o) => priceIn(o, epoch)).filter((p) => p <= cap);
   return prices.length ? prices.reduce((a, b) => (a < b ? a : b)) : null;
 }
@@ -60,12 +85,13 @@ export function PreviewLine({ preview, err, busy }: { preview: Preview | null; e
   if (err) return needsNodeAdmin(err) ? <div className="mkt-muted mkt-xs" data-copy="composer.preview.admin">{copy('composer.preview.admin')}</div> : <ErrorCard err={err} />;
   if (!preview) return null;
   const source = preview.source.kind === 'wallet' ? copy('source.wallet') : copy('source.account', { id: preview.source.accountId });
+  const refused = preview.refusal ? refusalCopy(preview.refusal.code, preview.refusal.args) : null;
   return (
     <div data-testid="mkt-preview" data-refusal={preview.refusal?.code ?? ''}>
       <div className="mkt-sec mkt-sm" data-copy={preview.discountBps ? 'composer.cost.discount' : 'composer.cost'}>
         {copy(preview.discountBps ? 'composer.cost.discount' : 'composer.cost', { cost: fmtTrac(preview.cost), value: fmtTrac(preview.value), pct: preview.discountBps / 100, source, epoch: preview.epoch })}
       </div>
-      {preview.refusal && <div className="mkt-xs mkt-errline" data-testid="mkt-preview-refusal" data-copy={refusalKey(preview.refusal.code)}>{copy(refusalKey(preview.refusal.code))}{' '}<span className="mkt-mono mkt-muted" data-copy="_data">{preview.refusal.code}</span></div>}
+      {refused && <div className="mkt-xs mkt-errline" data-testid="mkt-preview-refusal" data-copy={refused.copyKey}>{refused.message}{' '}<span className="mkt-mono mkt-muted" data-copy="_data">{preview.refusal!.code}</span></div>}
     </div>
   );
 }
@@ -88,13 +114,13 @@ function Amounts({ line, fx, onChange }: { line: Line; fx: Fx; onChange: (l: Lin
         <span data-copy="composer.cap">{copy('composer.cap')}</span>{' '}
         <input type="text" className="ds-input ds-sm mkt-input" inputMode="decimal" value={line.capMicro} aria-label={copy('composer.cap')} data-testid={`mkt-cap-${line.serviceId}`}
           onChange={(e) => onChange({ ...line, capMicro: e.target.value })} />
-        {' '}<span data-copy="composer.cap.unit">{copy('composer.cap.unit')}</span>
+        {' '}<span data-copy="_data">{priceUnitText(lineUnit(line))}</span>
       </label>
     </>
   );
 }
 
-export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt }: {
+export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt, topUpReasonId }: {
   catalog: CatalogAnswer;
   funding: Funding | null;
   draft: Draft;
@@ -102,6 +128,8 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
   /** False when the composer only saves the plan for its renewals. */
   fundsEpoch: boolean;
   endsAt: number | null;
+  /** The id of the reason Continue shows, while that reason is the top-up limit's. */
+  topUpReasonId?: string;
 }): React.ReactElement {
   const fx = catalog.fx;
   const set = (patch: Partial<Draft>) => onChange({ ...draft, ...patch });
@@ -115,7 +143,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
       <h2 data-copy="composer.title">{copy('composer.title')}</h2>
 
       {fundsEpoch && (
-        <div className="mkt-mhead">
+        <div className="mkt-mhead" data-testid="mkt-epoch-choice" data-chosen={draft.epoch ?? ''}>
           <span data-copy="composer.epoch">{copy('composer.epoch')}</span>
           <span className="mkt-fchips" role="radiogroup" aria-label={copy('composer.epoch')}>
             {(['current', 'next'] as const).map((e) => (
@@ -135,7 +163,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
             const usable = a.serviceCapable && !!a.grant?.live;
             return (
               <button key={a.accountId} type="button" role="radio" aria-checked={sourceKey === a.accountId} className={sourceKey === a.accountId ? 'ds-filter active' : 'ds-filter'} data-testid={`mkt-source-${a.accountId}`}
-                disabled={!usable} title={usable ? undefined : copy(a.refusal ? refusalKey(a.refusal) : 'err.grant.none')} data-copy="source.account.discount"
+                disabled={!usable} title={usable ? undefined : copy(a.capabilityUnknown ? 'treasury.unknown' : a.refusal ? refusalKey(a.refusal) : 'err.grant.none')} data-copy="source.account.discount"
                 onClick={() => set({ source: { kind: 'account', accountId: a.accountId } })}>{copy('source.account.discount', { id: a.accountId, pct: a.discountBps / 100 })}</button>
             );
           })}
@@ -153,9 +181,9 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
             <label className="mkt-orow-main">
               <input type="checkbox" checked={!!line} data-testid={`mkt-pick-${s.serviceId}`}
                 onChange={(e) => set({ lines: e.target.checked ? [...draft.lines, lineFor(s, draft.epoch)] : draft.lines.filter((l) => l.serviceId !== s.serviceId) })} />
-              <span data-copy="_data"><strong title={s.label}>{modelName(s.label)}</strong></span>
-              <span className="mkt-muted mkt-xs" data-copy="catalog.price.micro">
-                {copy('catalog.price.micro', { micro: fmtMicro(s.priceMin) === fmtMicro(s.priceMax) ? fmtMicro(s.priceMin) : `${fmtMicro(s.priceMin)}–${fmtMicro(s.priceMax)}`, unit: 'tok' })}
+              <span data-copy="_data"><strong title={s.label}>{serviceName(s)}</strong></span>
+              <span className="mkt-muted mkt-xs" data-copy="_data">
+                {s.priceMin === s.priceMax ? priceText(s.priceMin, lineUnit(s)) : `${priceText(s.priceMin, lineUnit(s))}–${priceText(s.priceMax, lineUnit(s))}`}
                 {' · '}{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(' · ') })}
               </span>
             </label>
@@ -171,7 +199,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
                   </select>
                 </label>
                 <span className="mkt-sec mkt-xs" data-testid={`mkt-units-${s.serviceId}`} data-copy={best && value ? 'composer.units' : 'composer.units.none'}>
-                  {best && value ? copy('composer.units', { n: fmtCount(unitsOf(value, best)), price: fmtMicro(best) }) : copy('composer.units.none')}
+                  {best && value ? copy(lineUnit(line) === 'call' ? 'composer.units.calls' : 'composer.units', { n: fmtCount(unitsOf(value, best)), price: priceText(best, lineUnit(line)) }) : copy('composer.units.none')}
                 </span>
               </div>
             )}
@@ -202,6 +230,20 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
             onChange={(e) => set({ renewUntil: e.target.value })} />
         )}
       </label>
+      {/* Automatic top-ups come with a plan that renews: their limit is shown, and saved, with the renewal. */}
+      {draft.renew && (
+        <>
+          <label className="mkt-fork mkt-xs" data-testid="mkt-topup-limit-row">
+            <span data-copy="composer.topup">{copy('composer.topup')}</span>{' '}
+            {/* Named by its label's own sentence; while it holds no limit the node takes, it says so, and points to the reason. */}
+            <input className="ds-input ds-sm mkt-input mkt-input--short mkt-mono" inputMode="decimal" value={draft.topUpLimit} data-testid="mkt-topup-limit"
+              aria-invalid={topUpLimitOf(draft) === null || undefined} aria-describedby={topUpReasonId} onChange={(e) => set({ topUpLimit: e.target.value })} />{' '}
+            <span data-copy="composer.topup.times">{copy('composer.topup.times')}</span>
+          </label>
+          <p className="mkt-muted mkt-xs" data-copy="composer.topup.note">{copy('composer.topup.note')}</p>
+        </>
+      )}
+      {!fundsEpoch && <p className="mkt-muted mkt-xs" data-testid="mkt-cap-note" data-copy="composer.cap.note">{copy('composer.cap.note')}</p>}
       <p className="mkt-muted mkt-xs" data-copy={fundsEpoch ? 'composer.note' : 'composer.note.plan'}>{copy(fundsEpoch ? 'composer.note' : 'composer.note.plan')}</p>
     </div>
   );

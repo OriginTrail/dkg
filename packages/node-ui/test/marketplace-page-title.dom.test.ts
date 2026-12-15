@@ -5,6 +5,7 @@
 import React from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FIXTURE_SCENARIOS } from '../src/ui/marketplace/api/fixtures.js';
+import { OverviewView } from '../src/ui/marketplace/views/OverviewView.js';
 import { MarketplaceView } from '../src/ui/marketplace/views/MarketplaceView.js';
 import { PlansView } from '../src/ui/marketplace/views/PlansView.js';
 import { AccessView } from '../src/ui/marketplace/views/AccessView.js';
@@ -13,6 +14,7 @@ import { MARKETPLACE_TABS } from '../src/ui/marketplace/tabs.js';
 import { flush, render, unmountAll, useFixtureNode } from './helpers/marketplace-render.js';
 
 const PAGES = [
+  { view: OverviewView, testId: 'mkt-overview', title: MARKETPLACE_TABS.overview.label },
   { view: MarketplaceView, testId: 'mkt-marketplace', title: MARKETPLACE_TABS.browse.label },
   { view: PlansView, testId: 'mkt-plans', title: MARKETPLACE_TABS.plans.label },
   { view: AccessView, testId: 'mkt-access', title: MARKETPLACE_TABS.access.label },

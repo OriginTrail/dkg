@@ -1,12 +1,11 @@
+import { captureObservedRpcRequest, type ObservedRpcRequest } from './helpers/observed-rpc-request.js';
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it, vi } from 'vitest';
 import { readRpcTuple, withRpcResponseStallScope } from '../src/rpc-read-lifecycle.js';
 import { readFirstProviderWithTransientRetry } from '../src/rpc-provider-fallback.js';
 import {
   activeRpcRequestAbortSignal,
-  activeRpcRequestContext,
   withRpcRequestContext,
-  type RpcRequestContext,
 } from '../src/rpc-request-transport.js';
 
 function deferred<T>() {
@@ -20,8 +19,8 @@ const outcome = <T>(promise: Promise<T>) => promise.then(
   value => ({ value }),
   (error: unknown) => ({ error }),
 );
-function untilAborted(contexts: RpcRequestContext[], cancelled: unknown[]): Promise<never> {
-  const context = activeRpcRequestContext(), signal = activeRpcRequestAbortSignal()!;
+function untilAborted(contexts: ObservedRpcRequest[], cancelled: unknown[]): Promise<never> {
+  const context = captureObservedRpcRequest(), signal = activeRpcRequestAbortSignal()!;
   contexts.push(context);
   return new Promise<never>((_resolve, reject) => {
     const onAbort = () => { cancelled.push(signal.reason); reject(signal.reason); };
@@ -33,14 +32,14 @@ function untilAborted(contexts: RpcRequestContext[], cancelled: unknown[]): Prom
 describe('RPC read lifecycle', () => {
   it('settles a typed tuple in slot order and retires only its child owner', async () => {
     const caller = new AbortController(), policy = { timeoutMs: 100 };
-    const onProgress = vi.fn(), contexts: RpcRequestContext[] = [];
+    const onProgress = vi.fn(), contexts: ObservedRpcRequest[] = [];
     const first = deferred<string>(), second = deferred<number>();
     const pending = withRpcRequestContext({
       signal: caller.signal, requestClass: 'background', admissionPriority: 'authority',
       onProgress, responseStallPolicy: policy,
     }, () => readRpcTuple<[string, number]>([
-      () => { contexts.push(activeRpcRequestContext()); return first.promise; },
-      () => { contexts.push(activeRpcRequestContext()); return second.promise; },
+      () => { contexts.push(captureObservedRpcRequest()); return first.promise; },
+      () => { contexts.push(captureObservedRpcRequest()); return second.promise; },
     ]));
     await Promise.resolve();
     expect(contexts).toHaveLength(2);
@@ -53,7 +52,7 @@ describe('RPC read lifecycle', () => {
     await expect(pending).resolves.toEqual(['root', 7]);
     expect(contexts[0].signal!.aborted).toBe(true);
     expect(caller.signal.aborted).toBe(false);
-    expect(activeRpcRequestContext().responseStallPolicy).toBeUndefined();
+    expect(captureObservedRpcRequest().responseStallPolicy).toBeUndefined();
   });
 
   it('owns later siblings after a synchronous getter failure and waits for ordinary settlement', async () => {
@@ -72,7 +71,7 @@ describe('RPC read lifecycle', () => {
 
   it('prioritizes original pressure over an earlier deterministic error and cancels all siblings', async () => {
     const error = failure(), pressure = capacity(), caller = new AbortController();
-    const contexts: RpcRequestContext[] = [], cancelled: unknown[] = [];
+    const contexts: ObservedRpcRequest[] = [], cancelled: unknown[] = [];
     const pending = withRpcRequestContext({ signal: caller.signal }, () => readRpcTuple<[string, string, string]>([
       () => { throw error; },
       () => { throw pressure; },
@@ -87,7 +86,7 @@ describe('RPC read lifecycle', () => {
   it('pressure ends the provider pass even with a permissive transient retry classifier', async () => {
     const pressure = capacity(), caller = new AbortController();
     const attempts: string[] = [], observed: unknown[] = [];
-    const contexts: RpcRequestContext[] = [], cancelled: unknown[] = [];
+    const contexts: ObservedRpcRequest[] = [], cancelled: unknown[] = [];
     const result = await readFirstProviderWithTransientRetry(['primary', 'fallback'], async (provider) => {
       attempts.push(provider);
       try {
@@ -128,7 +127,7 @@ describe('RPC read lifecycle', () => {
 
   it('propagates inherited in-flight cancellation and settles siblings before returning', async () => {
     const caller = new AbortController(), reason = new Error('caller left in flight');
-    const contexts: RpcRequestContext[] = [], cancelled: unknown[] = [];
+    const contexts: ObservedRpcRequest[] = [], cancelled: unknown[] = [];
     const pending = outcome(withRpcRequestContext({ signal: caller.signal }, () => (
       withRpcRequestContext({}, () => readRpcTuple<[string, string]>([
         () => untilAborted(contexts, cancelled), () => untilAborted(contexts, cancelled),
@@ -153,10 +152,10 @@ describe('RPC read lifecycle', () => {
   it('a response stall retires endpoint and tuple siblings while preserving its caller', async () => {
     const caller = new AbortController();
     const timeout = Object.assign(new Error('physical response stalled'), { code: 'RPC_TIMEOUT' });
-    const contexts: RpcRequestContext[] = [], cancelled: unknown[] = [];
+    const contexts: ObservedRpcRequest[] = [], cancelled: unknown[] = [];
     let trigger!: () => void;
     const pending = outcome(withRpcRequestContext({ signal: caller.signal }, () => withRpcResponseStallScope(100, async () => {
-      const policy = activeRpcRequestContext().responseStallPolicy!;
+      const policy = captureObservedRpcRequest().responseStallPolicy!;
       trigger = () => policy.onTimeout!(timeout);
       return readRpcTuple<[string, string]>([
         () => untilAborted(contexts, cancelled), () => untilAborted(contexts, cancelled),

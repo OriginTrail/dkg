@@ -63,9 +63,9 @@ describe('ChainEventPoller cursor persistence', () => {
     const poll = () => (poller as unknown as { poll(): Promise<void> }).poll();
 
     await poll();
-    now = 12_000;
+    now = 60_000;
     await poll();
-    now = 24_000;
+    now = 120_000;
     await poll();
 
     // Each event is dispatched once and the aggregate cursor reaches the head;

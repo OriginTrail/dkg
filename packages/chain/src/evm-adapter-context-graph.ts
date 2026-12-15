@@ -9,6 +9,7 @@
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
 
+import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import {
   EVMChainAdapterBase,
   CG_REGISTRY_MAX_SCAN_PAGES,
@@ -53,37 +54,8 @@ import type {
   ContextGraphStorageRange,
   ContextGraphStorageRangeOptions,
 } from './chain-adapter.js';
+import { buildPublicContextGraphRegistryScanPlan, buildCursorContextGraphRegistryScanPlan, CONTEXT_GRAPH_REGISTRY_LIVE_SCAN_POLICY, type ContextGraphRegistryLiveScanPlan, type ContextGraphRegistryRepairScanPlan } from './context-graph-registry-scan-policy.js';
 import { readEvmContextGraphStorageRange } from './evm-context-graph-storage-range-read.js';
-
-/** Only the cursor-backed modes that stop at a page budget may carry one. */
-type ContextGraphRegistryLiveScanPlan =
-  | { mode: 'explicitFromBlock' | 'listAll' | 'seedFull'; pageBudget?: undefined }
-  | { mode: 'incremental' | 'seedFromCursor' | 'seedLiveTail'; pageBudget?: number };
-
-type ContextGraphRegistryLiveScanMode = ContextGraphRegistryLiveScanPlan['mode'];
-
-interface ContextGraphRegistryLiveScanPolicy {
-  /** Start from the durable watermark when one exists. */
-  readonly resumesFromWatermark: boolean;
-  /** Own the watermark for the scan and advance it as pages are acknowledged. */
-  readonly persistsWatermark: boolean;
-  /** Save the watermark at head + 1 when the scan starts beyond the head. */
-  readonly seedsWatermarkAtEnd: boolean;
-  /** Report a page that fails after earlier pages as a partial scan carrying that prefix. */
-  readonly allowsPartialFailure: boolean;
-}
-
-type ContextGraphRegistryRepairScanPlan = {
-  mode: 'repair';
-  pageBudget: number;
-  minimumIntervalMs: number;
-};
-
-type ContextGraphRegistryScanPlan =
-  | ContextGraphRegistryLiveScanPlan
-  | ContextGraphRegistryRepairScanPlan;
-
-const CONTEXT_GRAPH_REGISTRY_REPAIR_MINIMUM_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 
 type ContextGraphAuthorityMutation = 'addParticipantAgent' | 'removeParticipantAgent';
 
@@ -94,150 +66,6 @@ function sendContextGraphAuthorityTransaction<T>(
 ): Promise<T> {
   // Also on failure: a submission whose receipt was lost may still have landed.
   return write().finally(dropProjections);
-}
-
-function normalizePageBudget(value: number | undefined): number | undefined {
-  return Number.isFinite(value) && (value ?? 0) >= 1
-    ? Math.floor(value ?? 0)
-    : undefined;
-}
-
-const STATELESS_LIVE_SCAN_POLICY: ContextGraphRegistryLiveScanPolicy = {
-  resumesFromWatermark: false,
-  persistsWatermark: false,
-  seedsWatermarkAtEnd: false,
-  allowsPartialFailure: false,
-};
-
-/**
- * The scan policy of every live mode, in one place, so the page loop reads
- * named decisions instead of comparing modes. `Record` over the mode union
- * makes a new mode a compile error until its policy is stated here: no mode
- * picks up watermark persistence or partial-failure tolerance by default.
- */
-const CONTEXT_GRAPH_REGISTRY_LIVE_SCAN_POLICY: Readonly<Record<
-  ContextGraphRegistryLiveScanMode,
-  ContextGraphRegistryLiveScanPolicy
->> = {
-  explicitFromBlock: STATELESS_LIVE_SCAN_POLICY,
-  listAll: STATELESS_LIVE_SCAN_POLICY,
-  incremental: {
-    resumesFromWatermark: true,
-    persistsWatermark: true,
-    seedsWatermarkAtEnd: false,
-    allowsPartialFailure: true,
-  },
-  seedFull: {
-    resumesFromWatermark: false,
-    persistsWatermark: true,
-    seedsWatermarkAtEnd: true,
-    allowsPartialFailure: true,
-  },
-  seedFromCursor: {
-    resumesFromWatermark: true,
-    persistsWatermark: true,
-    seedsWatermarkAtEnd: true,
-    allowsPartialFailure: true,
-  },
-  seedLiveTail: {
-    resumesFromWatermark: false,
-    persistsWatermark: true,
-    seedsWatermarkAtEnd: true,
-    allowsPartialFailure: true,
-  },
-};
-
-function buildPublicContextGraphRegistryScanPlan(
-  fromBlock: number | undefined,
-  options: ContextGraphChainScanOptions | undefined,
-): ContextGraphRegistryLiveScanPlan {
-  const runtimeOptions = options as
-    | (ContextGraphChainScanOptions & { mode?: string })
-    | undefined;
-  const mode = runtimeOptions?.mode;
-  const legacy = runtimeOptions as {
-    incremental?: boolean;
-    seedIncrementalWatermark?: boolean;
-    resumeFromCursor?: boolean;
-  } | undefined;
-  if (
-    mode !== undefined &&
-    [legacy?.incremental, legacy?.seedIncrementalWatermark, legacy?.resumeFromCursor]
-      .some((value) => value !== undefined)
-  ) {
-    throw new Error('Context graph list mode cannot be combined with legacy scan flags');
-  }
-  if (legacy?.incremental === true && legacy.seedIncrementalWatermark === true) {
-    throw new Error('Context graph list cannot be both incremental and a watermark seed');
-  }
-  if (legacy?.resumeFromCursor === true && legacy.seedIncrementalWatermark !== true) {
-    throw new Error('resumeFromCursor requires seedIncrementalWatermark');
-  }
-
-  if (fromBlock !== undefined) {
-    return { mode: 'explicitFromBlock' };
-  }
-
-  if (runtimeOptions && 'incremental' in runtimeOptions && runtimeOptions.incremental === true) {
-    return { mode: 'incremental', pageBudget: normalizePageBudget(runtimeOptions.pageBudget) };
-  }
-
-  if (
-    runtimeOptions &&
-    'seedIncrementalWatermark' in runtimeOptions &&
-    runtimeOptions.seedIncrementalWatermark === true
-  ) {
-    if (runtimeOptions.resumeFromCursor === true) {
-      return {
-        mode: 'seedFromCursor',
-        pageBudget: normalizePageBudget(runtimeOptions.pageBudget),
-      };
-    }
-    return { mode: 'seedFull' };
-  }
-
-  if (mode !== undefined && mode !== 'listAll') {
-    throw new Error(
-      'listContextGraphsFromChain accepts only listAll or legacy boolean scan options; ' +
-      'use scanContextGraphRegistryPages for cursor-backed daemon scans.',
-    );
-  }
-
-  return { mode: 'listAll' };
-}
-
-function buildCursorContextGraphRegistryScanPlan(
-  options: ContextGraphRegistryScanOptions,
-): ContextGraphRegistryScanPlan {
-  if (options.mode === 'incremental') {
-    return { mode: 'incremental', pageBudget: normalizePageBudget(options.pageBudget) };
-  }
-
-  if (options?.mode === 'seedFull') {
-    return { mode: 'seedFull' };
-  }
-
-  if (options?.mode === 'seedFromCursor') {
-    return { mode: 'seedFromCursor', pageBudget: normalizePageBudget(options.pageBudget) };
-  }
-
-  if (options?.mode === 'seedLiveTail') {
-    return { mode: 'seedLiveTail', pageBudget: normalizePageBudget(options.pageBudget) };
-  }
-
-  if (options?.mode === 'repair') {
-    return {
-      mode: 'repair',
-      pageBudget: normalizePageBudget(options.pageBudget) ?? 1,
-      minimumIntervalMs: Number.isFinite(options.minimumIntervalMs)
-        && (options.minimumIntervalMs ?? -1) >= 0
-        ? Math.floor(options.minimumIntervalMs ?? 0)
-        : CONTEXT_GRAPH_REGISTRY_REPAIR_MINIMUM_INTERVAL_MS,
-    };
-  }
-
-  const exhaustive: never = options;
-  throw new Error(`Unsupported ContextGraphNameRegistry scan mode: ${JSON.stringify(exhaustive)}`);
 }
 
 export class ContextGraphMethods extends EVMChainAdapterBase {
@@ -1175,10 +1003,8 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       && this.chainEventLogBindingIsCurrent(knowledgeAssetsFromLog.binding)) {
       return logged.contextGraphId;
     }
-    const cgId: bigint = await this.readContractWithOptions(
-      cgs,
-      'cgStorage.kaToContextGraph',
-      'kaToContextGraph',
+    const cgId: bigint = await this.readContractView(
+      { contract: cgs, ...BATCHABLE_CONTRACT_VIEWS.kaToContextGraph },
       [kaId],
       { signal: options.signal },
     );
@@ -1191,8 +1017,9 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     // observed head, while this unpinned call must include a registration that
     // lands immediately afterwards. Keep the live call for that distinction.
     const cgs = this.requireContextGraphStorage();
-    const count: bigint = await this.readContract(
-      cgs, 'cgStorage.getContextGraphKaCount', 'getContextGraphKaCount', contextGraphId,
+    const count: bigint = await this.readContractView(
+      { contract: cgs, ...BATCHABLE_CONTRACT_VIEWS.getContextGraphKaCount },
+      [contextGraphId],
     );
     return BigInt(count);
   }
@@ -1218,8 +1045,9 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       && this.chainEventLogBindingIsCurrent(knowledgeAssetsFromLog.binding)) {
       return logged.kaId;
     }
-    const kaId: bigint = await this.readContract(
-      cgs, 'cgStorage.getContextGraphKaAt', 'getContextGraphKaAt', contextGraphId, index,
+    const kaId: bigint = await this.readContractView(
+      { contract: cgs, ...BATCHABLE_CONTRACT_VIEWS.getContextGraphKaAt },
+      [contextGraphId, index],
     );
     return BigInt(kaId);
   }

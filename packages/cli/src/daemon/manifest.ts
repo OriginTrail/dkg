@@ -8,11 +8,10 @@
 import { dirname, resolve, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import {
-  existsSync, readFileSync, openSync, closeSync, unlinkSync,
-  writeFileSync as fsWriteFileSync,
+  existsSync, readFileSync, openSync, closeSync, statSync, unlinkSync, writeFileSync as fsWriteFileSync,
 } from 'node:fs';
 import {
-  appendFile, chmod, copyFile, mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile,
+  appendFile, chmod, copyFile, mkdir, readFile, readdir, rename, rm, rmdir, stat, unlink, writeFile,
 } from 'node:fs/promises';
 import { execSync, exec, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -539,7 +538,7 @@ export const _autoUpdateIo = {
   readdir: readdir as (...args: any[]) => Promise<any[]>,
   writeFile,
   mkdir,
-  rm,
+  rm, rmdir,
   chmod,
   copyFile,
   stat,
@@ -551,6 +550,7 @@ export const _autoUpdateIo = {
   closeSync: closeSync as (...args: any[]) => void,
   writeFileSync: fsWriteFileSync as (...args: any[]) => void,
   unlinkSync: unlinkSync as (...args: any[]) => void,
+  statSync: statSync as (...args: any[]) => any,
   exec: execAsync as (...args: any[]) => Promise<any>,
   execFile: execFileAsync as (...args: any[]) => Promise<any>,
   execSync: execSync as (...args: any[]) => any,

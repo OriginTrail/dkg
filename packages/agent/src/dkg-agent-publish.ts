@@ -274,13 +274,14 @@ import {
 } from './swm/swm-fanout-peer-selection.js';
 import { sharedMemoryFollowersOf, type WorkspaceShareScope } from './swm/shared-memory-followers.js';
 import {
-  chooseHoldingCores, graphOwnerPeersOf, needsHoldingCores, routeShareToGraphOwner, shareHolderRefusalsOf, type GraphOwnerRoutePorts,
+  chooseHoldingCores, graphOwnerPeersOf, needsHoldingCores, routeShareToGraphOwner, shareHolderRefusalsOf, type GraphOwnerRoutePorts, type GraphOwnerConnectionPorts,
 } from './swm/relay-only-share-routes.js';
 import {
   envelopeSignedAtMs, owedPublicSharesOf, owedShareOutcomeOf, peekOwedPublicShares,
   type OwedPublicShare, type OwedPublicShares, type OwedShareSendOutcome,
 } from './swm/owed-public-shares.js';
 import { publicShareFallbackAfterFanout, type PublicShareFallbackObligation } from './swm/public-share-fallback-delivery.js';
+import { peekPendingRootShares, pendingRootSharesOf, type PendingRootShares } from './swm/pending-root-shares.js';
 import { SwmHostModeStore, type SwmHostModeStoreLimits } from './swm/host-mode-store.js';
 import { ownerTieOffersOf } from './swm/owner-tie-offer.js';
 import {
@@ -485,8 +486,7 @@ import {
 } from './dkg-agent-helpers.js';
 import { reconcileAndAllocateKaNumber, readMaxKaNumberWithRetry, isTransientChainError } from './allocator.js';
 import {
-  computeSwmSenderKeyRecipientRouteHash,
-  swmSenderStateKey,
+  swmSenderKeyRecipientHashes, computeSwmSenderKeyRecipientRouteHash,
   swmReceiverStateKey,
   serializeSwmSenderSendState,
   serializeSwmSenderReceiveState,
@@ -941,6 +941,16 @@ export class PublishMethods extends DKGAgentBase {
   }
 
   graphOwnerRoutePortsV1(this: DKGAgent): GraphOwnerRoutePorts {
+    const connection = this.graphOwnerConnectionPortsV1();
+    return {
+      ...connection,
+      connect: async (peerId, signal) => await connection.connect(peerId, signal)
+        && waitForPeerProtocol(this.node.libp2p.peerStore, { toString: () => peerId }, PROTOCOL_SWM_UPDATE, 20, 250, signal),
+      noteFollower: (contextGraphId, peerId) => sharedMemoryFollowersOf(this).note(contextGraphId, peerId),
+    };
+  }
+
+  graphOwnerConnectionPortsV1(this: DKGAgent): GraphOwnerConnectionPorts {
     const isConnected = (peerId: string): boolean => this.node.libp2p.getPeers().some((peer) => peer.toString() === peerId);
     const owners = graphOwnerPeersOf(this, (contextGraphId, signal) => this.lookUpGraphOwnerPeers(
       contextGraphId,
@@ -951,18 +961,15 @@ export class PublishMethods extends DKGAgentBase {
       ownerPeerIds: (contextGraphId, signal) => owners.of(contextGraphId, signal),
       isConnected,
       connect: async (peerId, signal) => {
-        // A dial that fails is not an error there, and the peer store may still
-        // list the protocol of a peer that is gone: only a live connection counts.
+        // A dial that fails is not an error there: only a live connection counts.
         await this.ensurePeerConnected(peerId, { signal });
-        if (!isConnected(peerId)) return false;
-        return waitForPeerProtocol(this.node.libp2p.peerStore, { toString: () => peerId }, PROTOCOL_SWM_UPDATE, 20, 250, signal);
+        return isConnected(peerId);
       },
       mayConnect: (peerId) => owners.mayConnect(peerId),
       failedRecently: (peerId) => owners.failedRecently(peerId),
       inConnectOrder: (peerIds) => owners.inConnectOrder(peerIds),
       connectFailed: (peerId) => owners.connectFailed(peerId),
       connectSucceeded: (peerId) => owners.connectSucceeded(peerId),
-      noteFollower: (contextGraphId, peerId) => sharedMemoryFollowersOf(this).note(contextGraphId, peerId),
     };
   }
 
@@ -1075,15 +1082,49 @@ export class PublishMethods extends DKGAgentBase {
   }
 
   /**
-   * One send of an owed share, drained by `stop()` like a fan-out; counted
-   * like one. It never queues in the durable outbox: the store of owed shares
-   * owns its retries, and an outbox row would replay an envelope that grows
-   * too old for receivers. A send that fails or times out counts as failed.
+   * A root write into a private graph that peers declined for now, and had not
+   * taken when its tracking ended, is kept to be offered to them again
+   * (`swm/pending-root-shares.ts`) on a running node. Never throws.
+   */
+  keepPendingRootShareV1(this: DKGAgent, share: {
+    readonly shareOperationId: string;
+    readonly contextGraphId: string;
+    readonly message: Uint8Array;
+    readonly wire: Uint8Array;
+    readonly signer: WorkspaceGossipSigner | null | undefined;
+    readonly peers: readonly string[];
+  }): void {
+    if (!this.started || share.peers.length === 0) return;
+    // The node may stop, or restart, while the graph's policy is read: a share is kept only if it has not.
+    const keep = this.pendingRootSharesV1().keeper();
+    // A graph whose access policy cannot be read counts as private, as for the fan-out.
+    void this.isPrivateContextGraph(share.contextGraphId).catch(() => true).then((isPrivate) => {
+      if (isPrivate) keep({ ...share, signedAt: envelopeSignedAtMs(share.wire, Date.now()) });
+    }).catch(() => undefined);
+  }
+
+  /** This agent's root shares declined for now, wired to its signer and its sends. */
+  pendingRootSharesV1(this: DKGAgent): PendingRootShares<WorkspaceGossipSigner | null | undefined> {
+    return pendingRootSharesOf(this, () => ({
+      resign: (share) => this.encodeWorkspaceGossipMessage(share.contextGraphId, share.message, share.signer),
+      send: (peerId, share) => this.sendOwedPublicShareV1(peerId, share),
+      isOpen: () => this.started,
+      logInfo: (message) => this.log.info(createOperationContext('share'), message),
+      logWarn: (message) => this.log.warn(createOperationContext('share'), message),
+    }));
+  }
+
+  /**
+   * One send of a kept share (owed, or declined for now), drained by `stop()`
+   * like a fan-out; counted like one. It never queues in the durable outbox:
+   * the store that keeps the share owns its retries, and an outbox row would
+   * replay an envelope that grows too old for receivers. A send that fails or
+   * times out counts as failed.
    */
   async sendOwedPublicShareV1(
     this: DKGAgent,
     peerId: string,
-    share: OwedPublicShare<WorkspaceGossipSigner | null | undefined>,
+    share: Pick<OwedPublicShare<unknown>, 'shareOperationId' | 'contextGraphId' | 'wire' | 'attempts'>,
   ): Promise<OwedShareSendOutcome> {
     const sending = this.messenger.sendRequestOwned(peerId, PROTOCOL_SWM_UPDATE, share.wire, {
       messageId: `swm-owed-${share.shareOperationId}-${peerId}-${share.attempts}`,
@@ -1135,16 +1176,19 @@ export class PublishMethods extends DKGAgentBase {
   }
 
   /**
-   * Shutdown: owed shares are not sent again, and a share made while the agent
-   * stops is not kept. Made here if need be, so that such a share finds it closed.
+   * Shutdown: owed shares and root shares declined for now are not sent again,
+   * and a share made while the agent stops is not kept. Made here if need be,
+   * so that such a share finds them closed.
    */
   stopOwedPublicSharesV1(this: DKGAgent): void {
     this.owedPublicSharesV1().close();
+    this.pendingRootSharesV1().close();
   }
 
-  /** Start: shares are kept again; a restarted agent owes none. */
+  /** Start: shares are kept again; a restarted agent keeps none. */
   reopenOwedPublicSharesV1(this: DKGAgent): void {
     peekOwedPublicShares(this)?.reopen();
+    peekPendingRootShares(this)?.reopen();
   }
 
   publishWorkspaceGossip(this: DKGAgent,
@@ -1153,7 +1197,6 @@ export class PublishMethods extends DKGAgentBase {
     ctx: OperationContext,
     resolvedSigner?: WorkspaceGossipSigner | null,
     shareOperationId?: string,
-    shareScope?: WorkspaceShareScope,
   ): Promise<void>;
 
   /**
@@ -1191,18 +1234,15 @@ export class PublishMethods extends DKGAgentBase {
      * from quorum tracking too.
      */
     shareOperationId?: string,
-    /**
-     * Where the share goes: the graph's root (`subGraphName: null`) or a
-     * named sub-graph. Decides only whether the graph's followers are sent
-     * to; a caller that leaves it out sends to them.
-     */
-    shareScope?: WorkspaceShareScope,
+    /** @deprecated Only legacy payloads without scope use this compatibility hint. */
+    legacyShareScope?: WorkspaceShareScope,
   ): Promise<void> {
     // A graph written here is in use: keep it pulled from its owner (#3251).
     this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
     // On the owner's node, the Cores learn which node is the owner's (`swm/owner-tie-offer.ts`).
     this.offerOwnerTieV1(contextGraphId);
     const payload = normalizeWorkspaceGossipPublishInput(payloadOrMessage);
+    const shareScope = payload.scope.kind === 'known' ? payload.scope : legacyShareScope;
     const message = payload.message;
     // OT-RFC-38 / LU-6 Phase B — derive the wire-form id ONCE at the
     // publish-side boundary and use it consistently across the topic,
@@ -1468,6 +1508,7 @@ export class PublishMethods extends DKGAgentBase {
     const ackQuorumActive = !!shareOperationId
       && ackMembers.length > 0;
     let trackedQuorum: SwmAckQuorum | null = null;
+    let noteDeclinedForNow: ((peerId: string) => void) | undefined;
     if (ackQuorumActive && shareOperationId) {
       trackedQuorum = this.getOrCreateSwmAckQuorum();
       trackedQuorum.track({
@@ -1479,7 +1520,18 @@ export class PublishMethods extends DKGAgentBase {
         payload: wireMessage,
         enumerationSource: plan.enumerationSource,
         ...(!plan.useGossip ? { quorumThreshold: 1 } : {}),
+        // A root write a peer declines for now (it cannot settle its authority
+        // over the graph yet) may outlast this tracking: the peers that declined
+        // it, on the first send or a top-up, before the tracking ended or after,
+        // and never took it are kept to be offered it again
+        // (`swm/pending-root-shares.ts`).
+        ...(subGraphName === null ? {
+          onEnded: (_missingPeers: readonly string[], declinedForNow: readonly string[]) => this.keepPendingRootShareV1({
+            shareOperationId, contextGraphId, message, wire: wireMessage, signer: resolvedSigner, peers: declinedForNow,
+          }),
+        } : {}),
       });
+      noteDeclinedForNow = trackedQuorum.declinedForNowNoter(shareOperationId);
     }
 
     // rc.9 PR-G #G2: substrate fan-out is detached from the
@@ -1512,6 +1564,8 @@ export class PublishMethods extends DKGAgentBase {
                 if (trackedQuorum && shareOperationId) {
                   if (record.outcome === 'delivered') {
                     trackedQuorum.onAck(shareOperationId, record.peerId);
+                  } else if (record.outcome === 'retryable') {
+                    noteDeclinedForNow?.(record.peerId);
                   } else if (
                     !plan.useGossip
                     && (record.outcome === 'rejected' || record.outcome === 'failed')
@@ -2004,7 +2058,6 @@ export class PublishMethods extends DKGAgentBase {
         ctx,
         gossipSigner,
         promoted.shareOperationId,
-        { subGraphName: opts?.subGraphName ?? null },
       );
     }
     try {
@@ -2770,7 +2823,6 @@ export class PublishMethods extends DKGAgentBase {
         ctx,
         gossipSigner,
         shareOperationId,
-        { subGraphName: opts?.subGraphName ?? null },
       );
     }
     return { shareOperationId };
@@ -2936,7 +2988,6 @@ export class PublishMethods extends DKGAgentBase {
         ctx,
         gossipSigner,
         shareOperationId,
-        { subGraphName: opts?.subGraphName ?? null },
       );
     }
     return { shareOperationId };
@@ -4235,68 +4286,13 @@ export class PublishMethods extends DKGAgentBase {
         `add yourself to the allowedAgents before publishing.`,
       );
     }
-    const membershipHash = computeSwmSenderKeyMembershipHash({
-      contextGraphId,
-      subGraphName,
-      members: resolution.recipients.map((r) => ({
-        agentAddress: r.agentAddress,
-        recipientKeyId: r.recipientKeyId,
-      })),
+    const { membershipHash, recipientRouteHash } = swmSenderKeyRecipientHashes({
+      contextGraphId, subGraphName, recipients: resolution.recipients,
     });
-    const recipientRouteHash = computeSwmSenderKeyRecipientRouteHash({
-      contextGraphId,
-      subGraphName,
-      recipients: resolution.recipients,
+    const state = await this.acquireWorkspaceSenderKeyEpoch({
+      contextGraphId, subGraphName, sender, recipients: resolution.recipients,
+      membershipHash, recipientRouteHash, ctx, purpose: 'publication', logPrefix,
     });
-
-    const stateKey = swmSenderStateKey(contextGraphId, subGraphName, senderAddress);
-    let state = this.swmSenderKeySendStates.get(stateKey);
-    if (
-      !state
-      || state.membershipHash !== membershipHash
-      || state.recipientRouteHash !== recipientRouteHash
-    ) {
-      const reason = !state
-        ? 'no persisted state'
-        : state.membershipHash !== membershipHash
-          ? `membership changed (was=${state.membershipHash} now=${membershipHash})`
-          : `recipient routes changed (was=${state.recipientRouteHash ?? 'legacy-untracked'} now=${recipientRouteHash})`;
-      this.log.info(
-        ctx,
-        `${logPrefix}: bootstrapping/rotating swm-sender-key epoch for curated CG ${contextGraphId} ` +
-        `(sender=${senderAddress}, recipients=${resolution.recipients.length}, reason=${reason})`,
-      );
-      const pruned = this.prunePendingSenderKeysForEpochRotation({
-        contextGraphId,
-        subGraphName,
-        senderAgentAddress: senderAddress,
-      });
-      if (pruned > 0) {
-        this.log.warn(
-          ctx,
-          `${logPrefix}: pruned ${pruned} stale pending SWM sender-key setup package(s) ` +
-          `for curated CG ${contextGraphId}${subGraphName ? `/${subGraphName}` : ''} sender ${senderAddress}`,
-        );
-        await this.saveSwmSenderKeyState();
-      }
-      state = await this.createAndDistributeSwmSenderKeyEpoch({
-        contextGraphId,
-        subGraphName,
-        sender,
-        recipients: resolution.recipients,
-        membershipHash,
-        ctx,
-      });
-      this.swmSenderKeySendStates.set(stateKey, state);
-      await this.saveSwmSenderKeyState();
-    } else {
-      await this.drainPendingSenderKeyForRecipients(resolution.recipients, ctx, {
-        contextGraphId,
-        subGraphName,
-        senderAgentAddress: state.senderAgentAddress,
-        epochId: state.epochId,
-      });
-    }
 
     // Distribution and the pending drain wait on peers. A member removed or a route
     // replaced meanwhile must not be served by this epoch, so the authority is read
