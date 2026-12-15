@@ -262,6 +262,7 @@ export default defineConfig({
       "test/durable-sync-lifecycle-binding.test.ts",
       "test/durable-manifest-digest.test.ts",
       "test/durable-manifest-continuation.test.ts",
+      "test/durable-manifest-resume-refusal.test.ts",
       "test/durable-recovery-coordinator.test.ts",
       "test/manifest-resume-policy.test.ts",
       "test/durable-data-round.test.ts",
