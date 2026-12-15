@@ -54,7 +54,7 @@ export async function sweepPostCommitFailures(host: PromoteListingHost, ops: Pos
   let cursor: PromoteJobCursor | undefined;
   do {
     cursor = await host.locked('sweepCandidates', async () => {
-      const page = await readPromoteJobPage(host, FAILED, { cursor, pageSize, sources: { keys: SWEEP_SOURCES.keys }, payloadContainsAny: POST_COMMIT_MARKERS });
+      const page = await readPromoteJobPage(host, FAILED, { kind: 'filtered-payloads', cursor, pageSize, sources: { keys: SWEEP_SOURCES.keys }, payloadContainsAny: POST_COMMIT_MARKERS });
       for (const job of page.jobs) {
         if (!found.has(job.jobId) && isAutomaticallyRecoverablePostCommitFailure(job)) {
           found.set(job.jobId, { jobId: job.jobId, enqueuedAt: job.enqueuedAt, attempt: { nextRetryAt: job.attempt.nextRetryAt } });

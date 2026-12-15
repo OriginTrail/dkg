@@ -112,7 +112,7 @@ export function PrimaryNodePicker({
     if (!raw) return;
     const match = nodes.find((n) => n.identityId === raw || n.nodeId.toLowerCase() === raw.toLowerCase());
     if (!match) {
-      setPasteErr('Not an active Core node.');
+      setPasteErr('Not an active Core Node.');
       return;
     }
     select(match);
@@ -126,7 +126,7 @@ export function PrimaryNodePicker({
   const selectedStake = selectedNode ? formatWeiToTrac(selectedNode.stake) : null;
   const selectedSummary =
     value !== ''
-      ? `Selected node #${value}${selectedStake ? ` · ${selectedStake} TRAC staked` : ''}${pickedOwn ? ' · this node' : ''}`
+      ? `Selected node #${value}${selectedStake ? `, ${selectedStake} TRAC staked` : ''}${pickedOwn ? ' (this node)' : ''}`
       : null;
   const selectedSummaryId = selectedSummary ? `${listboxId}-selected` : undefined;
 
@@ -139,11 +139,11 @@ export function PrimaryNodePicker({
       </p>
 
       {loading ? (
-        <Loading label="Loading Core nodes…" />
+        <Loading label="Loading Core Nodes…" />
       ) : error ? (
         <div className="v10-modal-warning ds-card-nested" role="alert" data-testid="pca-primary-node-error">
           <div className="ds-retry-row">
-            <span>Couldn’t load the list of Core nodes. A primary node is required to create a PCA.</span>
+            <span>Couldn’t load the list of Core Nodes. A primary node is required to create a PCA.</span>
             <RetryButton size="md" data-testid="pca-primary-node-retry" onClick={onRetry} />
           </div>
           {/* Surface the best-effort default (core fell back to its own id) so it isn't
@@ -155,7 +155,7 @@ export function PrimaryNodePicker({
           )}
         </div>
       ) : nodes.length === 0 ? (
-        <p className="v10-pca-create-hint" role="status">No Core nodes found.</p>
+        <p className="v10-pca-create-hint" role="status">No Core Nodes found.</p>
       ) : (
         <>
           <div className={['v10-pca-node-picker-combo', selectedSummary ? 'has-selection' : ''].filter(Boolean).join(' ')}>
@@ -165,7 +165,7 @@ export function PrimaryNodePicker({
               aria-expanded={open}
               aria-controls={open ? listboxId : undefined}
               aria-autocomplete="list"
-              aria-label="Search Core nodes"
+              aria-label="Search Core Nodes"
               aria-describedby={selectedSummaryId}
               aria-required={required}
               aria-invalid={required && value === ''}
@@ -177,7 +177,7 @@ export function PrimaryNodePicker({
               className="v10-form-input ds-input"
               data-testid="pca-primary-node-search"
               value={query}
-              placeholder={selectedSummary ?? 'Search Core nodes by ID…'}
+              placeholder={selectedSummary ?? 'Search Core Nodes by ID…'}
               autoComplete="off"
               onFocus={() => setOpen(true)}
               onChange={(e) => {
@@ -188,7 +188,7 @@ export function PrimaryNodePicker({
               onKeyDown={onKeyDown}
             />
             {open && (
-              <ul role="listbox" id={listboxId} aria-label="Active Core nodes" className="v10-pca-node-picker-list">
+              <ul role="listbox" id={listboxId} aria-label="Active Core Nodes" className="v10-pca-node-picker-list">
                 {shown.map((n, i) => {
                   const selected = n.identityId === value;
                   const isOwn = ownIdentityId != null && n.identityId === ownIdentityId;
@@ -241,8 +241,8 @@ export function PrimaryNodePicker({
               <span>Selected primary node</span>
               <strong>
                 Node #{value}
-                {selectedStake ? ` · ${selectedStake} TRAC staked` : ''}
-                {pickedOwn ? ' · this node' : ''}
+                {selectedStake ? `, ${selectedStake} TRAC staked` : ''}
+                {pickedOwn ? ' (this node)' : ''}
               </strong>
             </div>
           )}

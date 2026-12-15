@@ -1,9 +1,36 @@
-import { tryCanonicalPeerIdString } from '@origintrail-official/dkg-core';
+import { tryCanonicalPeerIdString, validateSubGraphName } from '@origintrail-official/dkg-core';
 import type { WorkspaceAgentRecipientFanoutSnapshot } from './workspace-agent-recipients.js';
+
+/** Unknown is retained only for legacy bytes/payload producers without scope provenance. */
+export type WorkspaceGossipScope =
+  | { readonly kind: 'known'; readonly subGraphName: string | null }
+  | { readonly kind: 'unknown' };
+
+const UNKNOWN_SCOPE: WorkspaceGossipScope = Object.freeze({ kind: 'unknown' });
+
+function snapshotScope(value: unknown): WorkspaceGossipScope {
+  if (value === undefined) return UNKNOWN_SCOPE;
+  if (value !== null && typeof value === 'object') {
+    const scope = value as Record<string, unknown>;
+    if (scope['kind'] === 'unknown') return UNKNOWN_SCOPE;
+    if (scope['kind'] === 'known') {
+      const name = scope['subGraphName'];
+      if (name === null || typeof name === 'string') {
+        if (name !== null) {
+          const validity = validateSubGraphName(name);
+          if (!validity.valid) throw new TypeError(`Invalid workspace gossip subgraph scope: ${validity.reason}`);
+        }
+        return Object.freeze({ kind: 'known', subGraphName: name });
+      }
+    }
+  }
+  throw new TypeError('Workspace gossip payload requires a known root/subgraph scope or explicit unknown scope');
+}
 
 /** Network-ready workspace bytes and the provenance used to plan fan-out. */
 export interface EncodedWorkspaceGossipPayload {
   readonly message: Uint8Array;
+  readonly scope: WorkspaceGossipScope;
   readonly fanout:
     | {
         /** Resolve current membership at the publish boundary (legacy/public path). */
@@ -51,21 +78,24 @@ export function withWorkspaceGossipEnvelope(
   payload: EncodedWorkspaceGossipPayload,
   envelope: Uint8Array,
 ): EncodedWorkspaceGossipPayload {
-  return Object.freeze({ message: payload.message, fanout: payload.fanout, envelope });
+  return Object.freeze({ message: payload.message, fanout: payload.fanout, scope: payload.scope, envelope });
 }
 
 export function createResolveCurrentWorkspaceGossipPayload(
   message: Uint8Array,
+  scope: WorkspaceGossipScope = UNKNOWN_SCOPE,
 ): EncodedWorkspaceGossipPayload {
   return Object.freeze({
     message,
     fanout: Object.freeze({ kind: 'resolve-current' as const }),
+    scope: snapshotScope(scope),
   });
 }
 
 export function createCapturedWorkspaceGossipPayload(
   message: Uint8Array,
   snapshot: WorkspaceAgentRecipientFanoutSnapshot,
+  scope: WorkspaceGossipScope = UNKNOWN_SCOPE,
 ): EncodedWorkspaceGossipPayload {
   const canonicalMembers = new Set<string>();
   for (const member of snapshot.members) {
@@ -83,6 +113,7 @@ export function createCapturedWorkspaceGossipPayload(
   return Object.freeze({
     message,
     fanout: Object.freeze({ kind: 'captured' as const, snapshot: ownedSnapshot }),
+    scope: snapshotScope(scope),
   });
 }
 
@@ -109,7 +140,7 @@ function parseFanoutPayload(value: unknown): EncodedWorkspaceGossipPayload {
   }
   const fanout = payload['fanout'] as Record<string, unknown>;
   if (fanout['kind'] === 'resolve-current') {
-    return createResolveCurrentWorkspaceGossipPayload(payload['message'] as Uint8Array);
+    return createResolveCurrentWorkspaceGossipPayload(payload['message'] as Uint8Array, snapshotScope(payload['scope']));
   }
   const snapshot = fanout['snapshot'] as Record<string, unknown> | undefined;
   if (
@@ -128,5 +159,6 @@ function parseFanoutPayload(value: unknown): EncodedWorkspaceGossipPayload {
       members: snapshot['members'] as string[],
       complete: snapshot['complete'] as boolean,
     },
+    snapshotScope(payload['scope']),
   );
 }

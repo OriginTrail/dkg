@@ -1,3 +1,4 @@
+import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { queryAssertionHistory } from './assertion-history-query.js';
 import { PublicSnapshotSessionMethods } from './public-snapshot-session.js';
@@ -12,6 +13,7 @@ import { durableAssertionShareMethods } from './internal/promote/durable-asserti
 import { normalizeAgentPreparedCacheConfig } from './prepared-cache-config.js';
 import { PublicSnapshotMethods, PublicCheckpointMethods } from './dkg-agent-public-snapshot.js';
 import { CatalogRepairConditionErrorV1 } from './rfc64/catalog-repair-diagnostics-v1.js';
+import { readShareInventorySizeV1, type ShareInventorySizeFilterV1 } from './rfc64/swm-inventory-size-v1.js';
 import type { StorageAckLedgerTimestampWriter } from './internal/storage-ack-ledger-timestamp-writer.js';
 
 import { createACKSendP2P } from './internal/storage-ack-owned-request.js';
@@ -35,9 +37,7 @@ import {
   contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphWorkspaceGraphUri, contextGraphWorkspaceMetaGraphUri,
   contextGraphSharedMemoryUri, contextGraphVerifiableMemoryUri, contextGraphVerifiableMemoryMetaUri,
   contextGraphDataUri, contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri,
-  contextGraphOnChainIdBindingQuery,
   CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE,
-  contextGraphMetadataHomeGraph,
   type OntologyBindingSlotClass,
   deriveCuratorDidFromCgId, MemoryLayer,
   GRAPH_KA_CONTENT_SCOPE_VERSION,
@@ -149,7 +149,7 @@ import {
   FileWorkspacePublicSnapshotStore,
   parseWorkspacePublicSnapshotNQuads,
   type AsyncPromoteQueue, type AsyncPromoteQueueConfig,
-  type PromoteJobRetirer, type PromoteTerminalJobClearer, type PromoteShareReconciler, type TerminalJobClearOutcome,
+  type PromoteRetentionOwner, type PromoteJobRetirer, type PromoteTerminalJobClearer, type PromoteShareReconciler, type TerminalJobClearOutcome,
   type PromoteJob, type PromoteListFilter,
   wrapAsRpcPreconditionIfApplicable,
   resolveStorageAckTiming,
@@ -297,14 +297,14 @@ import { FinalizationHandler } from './finalization-handler.js';
 import { reconcileContextGraph, RecentUalSet, type ChainReconcilerDeps, type OrdinalOutcome } from './chain-reconciler.js';
 import { createCursorState, type CursorState } from './reconcile-cursor.js';
 import {
-  conflictsWithOwnedContextGraphBinding, resolveDiscoveredContextGraphBinding,
+  conflictsWithOwnedContextGraphBinding,
 } from './context-graph-chain-discovery-binding.js';
 import { projectDiscoveredContextGraphSubscription } from './context-graph-discovery-enrichment.js';
 import {
   relocatePrivateContextGraphMetadata,
   type ContextGraphMetadataRelocationResult,
 } from './context-graph-metadata-relocation.js';
-import { replaceContextGraphMetadataFact } from './context-graph-metadata-fact.js';
+import { ContextGraphDiscoveryPageApplier } from './context-graph-discovery-page-applier.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
 // (durable, SQLite-backed) replaces it. We keep a minimal local
 // type alias so listPendingJoinApprovalRetries() retains its old
@@ -479,7 +479,7 @@ import { mapWithConcurrency } from './map-with-concurrency.js';
 import { VmReconcileShutdownTimeoutError } from './vm-reconcile-service.js';
 import { ContextGraphMembershipPersistShutdownTimeoutError } from './context-graph-membership-persist-scheduler.js';
 import { ContextGraphSubscriptionPersistShutdownTimeoutError } from './context-graph-subscription-persist-scheduler.js';
-import { drainsWithin } from './keyed-persist-scheduler.js';
+import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { reconcileAndAllocateKaNumber } from './allocator.js';
 import { resolveReservedKaIdAllocationV1 } from './reserved-ka-id-allocation.js';
 import { chainAuthorityReadBudgetsOf, resolveChainAuthorityReadBudgets } from './chain-authority-read-budgets.js';
@@ -548,6 +548,7 @@ import { QueryMethods } from './dkg-agent-query.js';
 import { ContextGraphPartitionQueryMethods } from './internal/context-graph-partition-query.js';
 import { AgentRegistryMethods } from './dkg-agent-registry.js';
 import { WorkspaceCryptoMethods } from './dkg-agent-crypto.js';
+import { SubscriptionRecoveryMethods } from './dkg-agent-subscription-recovery.js';
 import { LifecycleSyncMethods } from './dkg-agent-lifecycle.js';
 import { PublishMethods } from './dkg-agent-publish.js';
 import { SwmHostModeMethods } from './dkg-agent-swm-host.js';
@@ -1054,18 +1055,18 @@ export class DKGAgent extends DKGAgentBase {
         },
         readFinalizedPlacementAuthority: (contextGraphId) => this.resolveRfc64FinalizedPlacementAuthorityV1(contextGraphId),
         readFinalizedRowHealCounts: () => finalizedRowHealCountsV1(this),
-        readRepairRevision: (contextGraphId, authorAddress) => {
+        readRepairObservation: (contextGraphId, authorAddress) => {
           const lane = this.resolveRfc64CatalogAuthoringLaneV1(contextGraphId, null);
-          if (lane === null) return null;
+          if (lane === null) return { kind: 'inactive' };
           const scopeDigest = computeSwmAuthorInventoryScopeDigestV1({
             ...lane.scopeBase, authorAddress,
           });
           const headDigest = this.rfc64PersistenceV1?.swmAuthorInventory
             .readSwmAuthorInventoryHeadDigestV1(scopeDigest, authorAddress) ?? null;
-          return {
+          return { kind: 'active', revision: {
             scopeIdentity: JSON.stringify([lane.kind, lane.projectionTargetPolicy, scopeDigest]),
             headRevision: headDigest,
-          };
+          } };
         },
         listFinalizedPrivateRepairsAsync: async signal => this.rfc64PersistenceV1?.finalizedPrivatePlacementRepairs.listAsync(signal) ?? [],
         listFinalizedPrivateRepairs: () => this.rfc64PersistenceV1?.finalizedPrivatePlacementRepairs.list() ?? [],
@@ -2506,106 +2507,19 @@ export class DKGAgent extends DKGAgentBase {
       return err.partialResults;
     };
 
-    // Enumeration name hashes and authoritative numeric slots are distinct.
-    const knownNameHashes = new Set<string>();
-    for (const [localId, sub] of this.subscribedContextGraphs) {
-      if (sub.onChainHash && ethers.isHexString(sub.onChainHash, 32)) {
-        knownNameHashes.add(sub.onChainHash.toLowerCase());
-      }
-      knownNameHashes.add(ethers.keccak256(ethers.toUtf8Bytes(localId)).toLowerCase());
-    }
-    const readDurableContextGraphOnChainId = async (contextGraphId: string): Promise<string | null> => {
-      const result = await this.store.query(
-        contextGraphOnChainIdBindingQuery(contextGraphId),
-        { source: 'agent.contextGraph.chainDiscovery.durableOnChainId' },
-      );
-      if (result.type !== 'bindings' || result.bindings.length === 0) return null;
-      const value = result.bindings[0]?.['id'];
-      return typeof value === 'string' ? value.replace(/^"|"$/g, '') : null;
-    };
-
-    let discovered = 0;
-    const applyDiscoveredContextGraphs = async (contextGraphs: ContextGraphOnChain[]): Promise<void> => {
-      for (const p of contextGraphs) {
-        const binding = await resolveDiscoveredContextGraphBinding(this.chain, p);
-        const registryNameHash = binding.registryNameHash;
-
-        if (binding.kind === 'unrevealed') {
-          // Hash-only entry (metadata not revealed) — record for dedup but don't
-          // subscribe to gossip topics since hash-keyed topics are unusable.
-          if (registryNameHash && knownNameHashes.has(registryNameHash)) continue;
-          this.log.info(ctx, `Noted unresolved on-chain context graph ${p.contextGraphId.slice(0, 16)}… (no metadata)`);
-          if (registryNameHash) knownNameHashes.add(registryNameHash);
-          continue;
-        }
-
-        if (binding.kind === 'skipped') {
-          this.log.warn(ctx, binding.warning);
-          if (binding.rememberNameHash && registryNameHash) knownNameHashes.add(registryNameHash);
-          continue;
-        }
-
-        // Curated CGs (accessPolicy=1) must not silently land in non-participants' lists.
-        // We can't query the V10 ContextGraphs participant set from a NameRegistry event alone,
-        // so apply the strict default: only catalogue when this node's wallet matches
-        // `creator` (the address that called claimName). Real participants will have the CG
-        // surfaced through manual subscribe / catch-up triggered by their curator.
-        if (Number(p.accessPolicy) === 1) {
-          const isCurator = !!this.defaultAgentAddress
-            && typeof p.creator === 'string'
-            && p.creator.toLowerCase() === this.defaultAgentAddress.toLowerCase();
-          if (!isCurator) {
-            this.log.info(ctx, `Skipping private chain entry "${p.name}" (${p.contextGraphId.slice(0, 16)}…) — not curator`);
-            if (registryNameHash) knownNameHashes.add(registryNameHash);
-            continue;
-          }
-        }
-
-        const durableOnChainId = await readDurableContextGraphOnChainId(binding.name);
-        const currentOnChainId = this.subscribedContextGraphs.get(binding.name)?.onChainId;
-        if (conflictsWithOwnedContextGraphBinding(currentOnChainId, binding.onChainId)) {
-          this.log.warn(ctx, `Ignoring chain discovery for "${binding.name}" slot ${binding.onChainId}: `
-            + `the local identity already owns slot ${currentOnChainId}`);
-          continue;
-        }
-
-        if (durableOnChainId === binding.onChainId) {
-          // A previous attempt may have committed the reconstructible RDF
-          // binding but failed the active/core subscription write before page
-          // acknowledgement. Rebuild/flush the active row on replay instead of
-          // letting the durable binding fast-path skip that write forever.
-          await this.recordDiscoveredContextGraphStrict(binding.name, {
-            name: binding.name,
-            onChainId: binding.onChainId,
-            ...(registryNameHash ? { onChainHash: registryNameHash } : {}),
-          }, { trackSyncScope: false });
-          if (registryNameHash) knownNameHashes.add(registryNameHash);
-          continue;
-        }
-
-        // The publisher resolves this reconstructible binding from RDF.
-        // Write its public/private metadata home before catalogue persistence
-        // and page acknowledgement, so a failed durable row can be replayed.
-        await replaceContextGraphMetadataFact(this.store, binding.name, {
-          predicate: CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE,
-          object: `"${binding.onChainId}"`,
-          graphs: [contextGraphMetadataHomeGraph(binding.name, { curated: Number(p.accessPolicy) === 1 })],
-        });
-
-        await this.recordDiscoveredContextGraphStrict(binding.name, {
-          name: binding.name,
-          onChainId: binding.onChainId,
-          ...(registryNameHash ? { onChainHash: registryNameHash } : {}),
-        }, { trackSyncScope: false });
-        this.contextGraphMetaProjection.markDirty(binding.name);
-        const roleOutcome = (this.config.nodeRole ?? 'edge') === 'core'
-          ? 'auto-subscribed for core ACK hosting'
-          : 'catalogued (not subscribed)';
-        this.log.info(ctx, `Discovered on-chain context graph "${binding.name}" (${binding.onChainId}) — ${roleOutcome}`);
-        if (registryNameHash) knownNameHashes.add(registryNameHash);
-        discovered++;
-      }
-    };
+    const pageApplier = new ContextGraphDiscoveryPageApplier({
+      chain: this.chain,
+      store: this.store,
+      knownSubscriptions: this.subscribedContextGraphs,
+      currentOnChainId: (id) => this.subscribedContextGraphs.get(id)?.onChainId,
+      defaultAgentAddress: () => this.defaultAgentAddress,
+      nodeRole: () => this.config.nodeRole ?? 'edge',
+      record: this.recordDiscoveredContextGraphStrict.bind(this),
+      markDirty: (id) => this.contextGraphMetaProjection.markDirty(id),
+      info: (message) => this.log.info(ctx, message),
+      warn: (message) => this.log.warn(ctx, message),
+    });
+    const applyDiscoveredContextGraphs = pageApplier.apply.bind(pageApplier);
 
     if (scanMode.mode === 'listAll' || useLegacyListFallback) {
       try {
@@ -2666,6 +2580,7 @@ export class DKGAgent extends DKGAgentBase {
       this.chainContextGraphScanFailures.delete(scanFailureLane);
     }
 
+    const discovered = pageApplier.discovered;
     if (discovered > 0) {
       this.log.info(ctx, `Discovered ${discovered} new context graph(s) from chain`);
     }
@@ -2692,18 +2607,19 @@ export class DKGAgent extends DKGAgentBase {
     await this.chainPoller?.waitForCurrentPoll();
   }
 
-  /**
-   * The node begins to stop (GH#3052): a share held back by a legacy SWM fence is refused at once
-   * from now on, so its queued job is recorded and retried after the restart instead of being cut
-   * off by the shutdown deadline. The daemon calls it first thing; `stop()` calls it too.
-   */
-  endLegacySwmShareAdmissionWaits(): void {
+  /** End admission waits synchronously before the daemon drains HTTP or SDK stop drains work. */
+  beginShutdown(): void {
     endRfc64LegacySwmBoundaryAdmissionWaitsV1(this);
+    this.rfc64BackgroundWorkDispatcherV1.close();
   }
+  /** @deprecated Call the lifecycle boundary beginShutdown(). */
+  endLegacySwmShareAdmissionWaits(): void { this.beginShutdown(); }
 
   async stop(): Promise<void> {
     if (!this.started) return;
-    this.endLegacySwmShareAdmissionWaits();
+    sharedMemoryAuthorityRecheckOf(this.gossipSession).close();
+    this.graphScopedStoreClosed = true;
+    this.beginShutdown();
     // Fence ACK routes, retries, and self sends before shutdown awaits.
     const storageACKDrain = this.storageACKRegistrationRuntime.closeAndDrain();
     void storageACKDrain.catch(() => {});
@@ -2750,7 +2666,6 @@ export class DKGAgent extends DKGAgentBase {
     // A poll can be inside the KACG nudge's self-prime lookup; aborting the
     // lifecycle first lets that lookup's bounded race release poller shutdown.
     this.vmReconcileRuntimeReady = false;
-    this.graphScopedStoreClosed = true;
     this.workLifetime?.close();
     this.closeVmReconcileRotationState();
     const chainPoller = this.chainPoller;
@@ -2759,6 +2674,7 @@ export class DKGAgent extends DKGAgentBase {
     // ignores cancellation must quarantine shutdown instead of preventing the
     // retirement timeout from ever being reached.
     const chainPollerDrain = chainPoller?.stop();
+    const pendingPublishDrain = this.legacyPublishHandler?.pausePendingExpiry();
     if (this.swmCleanupTimer) {
       clearInterval(this.swmCleanupTimer);
       this.swmCleanupTimer = null;
@@ -2806,7 +2722,7 @@ export class DKGAgent extends DKGAgentBase {
     // Exact-absence rotations were cleared before stopping the chain poller,
     // so a late in-flight response cannot restore process-local suppression.
     const vmReconcileScheduling = this.vmReconcileScheduling;
-    const priorRetirement = this.vmReconcileRetirement;
+    const retirementOwner = backgroundWorkRetirementOf(this);
     // close() fences admission synchronously before the physical-set drain is
     // sampled, so no dispatcher worker can appear behind an observed empty set.
     const dispatcherDrain = vmReconcileScheduling?.close();
@@ -2820,11 +2736,10 @@ export class DKGAgent extends DKGAgentBase {
     if (authorityRetryDrain) drains.push(authorityRetryDrain);
     if (rehydrationPromotionDrain) drains.push(rehydrationPromotionDrain);
     if (chainPollerDrain) drains.push(chainPollerDrain);
-    if (priorRetirement) drains.push(priorRetirement.catch(() => undefined));
+    if (pendingPublishDrain) drains.push(pendingPublishDrain);
     if (dispatcherDrain) drains.push(dispatcherDrain);
 
-    let retirement!: Promise<void>;
-    retirement = Promise.allSettled(drains).then(async () => {
+    const retirement = retirementOwner.retire('graph', drains, async () => {
       // All agent-owned producers are fenced and physically drained before
       // sampling the reader's GLOBAL activity. Its idle boundary also owns
       // detached adapter work, including readers without snapshots.close().
@@ -2836,56 +2751,24 @@ export class DKGAgent extends DKGAgentBase {
       if (this.chainPoller === chainPoller) {
         this.chainPoller = null;
       }
-      if (this.vmReconcileRetirement === retirement) {
-        this.vmReconcileRetirement = null;
-      }
     });
-    this.vmReconcileRetirement = retirement;
-
-    let drainTimedOut = false;
-    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<void>((resolve) => {
-      timeoutHandle = setTimeout(() => {
-        drainTimedOut = true;
-        resolve();
-      }, DKGAgentBase.VM_RECONCILE_SHUTDOWN_TIMEOUT_MS);
-      timeoutHandle.unref?.();
-    });
-    await Promise.race([retirement, timeout]);
-    if (timeoutHandle) clearTimeout(timeoutHandle);
-    if (drainTimedOut) {
-      this.vmReconcileShutdownBlocked = true;
-      this.log.warn(
+    await retirementOwner.drainWithTimeout('graph', retirement,
+      DKGAgentBase.VM_RECONCILE_SHUTDOWN_TIMEOUT_MS,
+      () => new VmReconcileShutdownTimeoutError(DKGAgentBase.VM_RECONCILE_SHUTDOWN_TIMEOUT_MS),
+      () => this.log.warn(
         createOperationContext('system'),
         `DKGAgent.stop: graph-scoped sync/reconciliation work did not physically retire within ${DKGAgentBase.VM_RECONCILE_SHUTDOWN_TIMEOUT_MS}ms; store/network teardown is blocked until stop() is retried`,
-      );
-      throw new VmReconcileShutdownTimeoutError(DKGAgentBase.VM_RECONCILE_SHUTDOWN_TIMEOUT_MS);
-    }
-    this.vmReconcileShutdownBlocked = false;
-    let membershipDrainTimedOut = false;
-    let membershipTimeoutHandle: ReturnType<typeof setTimeout> | undefined;
-    const membershipTimeout = new Promise<void>((resolve) => {
-      membershipTimeoutHandle = setTimeout(() => {
-        membershipDrainTimedOut = true;
-        resolve();
-      }, DKGAgentBase.CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS);
-      membershipTimeoutHandle.unref?.();
-    });
-    await Promise.race([membershipPersistDrain, membershipTimeout]);
-    if (membershipTimeoutHandle) clearTimeout(membershipTimeoutHandle);
-    if (membershipDrainTimedOut) {
-      this.contextGraphMembershipPersistenceShutdownBlocked = true;
-      this.log.warn(
+      ));
+    await retirementOwner.drainWithTimeout('membership', membershipPersistDrain,
+      DKGAgentBase.CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS,
+      () => new ContextGraphMembershipPersistShutdownTimeoutError(
+        DKGAgentBase.CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS),
+      () => this.log.warn(
         createOperationContext('system'),
         `DKGAgent.stop: context-graph membership persistence did not drain within `
         + `${DKGAgentBase.CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS}ms; `
         + `store teardown is blocked until stop() is retried`,
-      );
-      throw new ContextGraphMembershipPersistShutdownTimeoutError(
-        DKGAgentBase.CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS,
-      );
-    }
-    this.contextGraphMembershipPersistenceShutdownBlocked = false;
+      ));
     // A core-host recording persists its host row through the strict
     // subscription queue, so it has to retire while that queue still admits
     // writes. Fence new recordings first, then drain the tracked ones: a
@@ -2919,22 +2802,17 @@ export class DKGAgent extends DKGAgentBase {
     // write admitted, and only a late network callback finds the queue closed.
     // The drain has the same bounded budget as membership's, and a timeout
     // blocks store teardown until stop() is retried.
-    if (!await drainsWithin(
+    await retirementOwner.drainWithTimeout('subscription',
       this.contextGraphSubscriptionPersistence.closeAndDrain(),
       DKGAgentBase.CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS,
-    )) {
-      this.contextGraphSubscriptionPersistenceShutdownBlocked = true;
-      this.log.warn(
+      () => new ContextGraphSubscriptionPersistShutdownTimeoutError(
+        DKGAgentBase.CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS),
+      () => this.log.warn(
         createOperationContext('system'),
         `DKGAgent.stop: context-graph subscription persistence did not drain within `
         + `${DKGAgentBase.CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS}ms; `
         + `store teardown is blocked until stop() is retried`,
-      );
-      throw new ContextGraphSubscriptionPersistShutdownTimeoutError(
-        DKGAgentBase.CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS,
-      );
-    }
-    this.contextGraphSubscriptionPersistenceShutdownBlocked = false;
+      ));
     if (this.messengerOutboxTimer) {
       clearInterval(this.messengerOutboxTimer);
       this.messengerOutboxTimer = null;
@@ -4266,6 +4144,10 @@ export class DKGAgent extends DKGAgentBase {
       async reconcileShare(input: import('@origintrail-official/dkg-publisher').ShareReconciliationInput) {
         return agent.promoteQueue.reconcileShare(input);
       },
+      /** How full a graph's signed share inventories are, from their heads alone. Null until the store opens. */
+      async readShareInventory(filter: ShareInventorySizeFilterV1) {
+        return readShareInventorySizeV1(agent.rfc64PersistenceV1?.swmInventorySummaries, filter);
+      },
       async listPromoteAsyncJobs(filter?: PromoteListFilter): Promise<PromoteJob[]> {
         return agent.promoteQueue.list(filter);
       },
@@ -4295,7 +4177,7 @@ export class DKGAgent extends DKGAgentBase {
    * `recordCommitMarker` / `recoverOnStartup`) without the assertion
    * subsurface having to leak those methods to user-facing callers.
    */
-  get promoteQueue(): AsyncPromoteQueue & PromoteTerminalJobClearer & PromoteShareReconciler & PromoteJobRetirer {
+  get promoteQueue(): AsyncPromoteQueue & PromoteTerminalJobClearer & PromoteShareReconciler & PromoteJobRetirer & PromoteRetentionOwner {
     if (!this._promoteQueue) {
       this._promoteQueue = new TripleStoreAsyncPromoteQueue(this.store, this._promoteQueueConfig ?? {});
     }
@@ -4321,5 +4203,5 @@ export class DKGAgent extends DKGAgentBase {
   }
 }
 
-export interface DKGAgent extends PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods, ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, LifecycleSyncMethods, WorkspaceCryptoMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods {}
-applyMixins(DKGAgent, [PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods,ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, LifecycleSyncMethods, WorkspaceCryptoMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods]);
+export interface DKGAgent extends PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods, ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods {}
+applyMixins(DKGAgent, [PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods,ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods]);

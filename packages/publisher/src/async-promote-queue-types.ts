@@ -1,4 +1,5 @@
 import type { PromoteExecutionAuthority } from './assertion-promote-types.js';
+import { PROMOTE_COMMIT_MARKER_FORMAT, PROMOTE_IMMUTABLE_RECOVERY_FORMAT } from './async-promote-format.js';
 import type { ShareReconciliationInput, ShareReconciliationResult } from './share-reconciliation.js';
 import type { ShareCompletionEvidence } from './share-completion-evidence.js';
 import type { PromoteNoEffectProof } from './promote-no-effect-rejection.js';
@@ -56,7 +57,7 @@ export const ASYNC_PROMOTE_QUEUE_FORMAT_VERSION = 4;
  * worker crashed before `promoteStarted=true`. Version 2 introduced the
  * marker contract; version 3 only adds the optional storage-lane field.
  */
-export const ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION = 2;
+export const ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION = PROMOTE_COMMIT_MARKER_FORMAT;
 
 /**
  * Classification of a promote failure, used by the queue's retry policy.
@@ -98,7 +99,7 @@ export interface BoundPromoteRequest extends PromoteRequestScope {
 }
 
 export type PromoteRequest = OrdinaryPromoteRequest | BoundPromoteRequest;
-export type BoundPromoteJob = PromoteJob & { request: BoundPromoteRequest; formatVersion: 4 };
+export type BoundPromoteJob = PromoteJob & { request: BoundPromoteRequest; formatVersion: typeof PROMOTE_IMMUTABLE_RECOVERY_FORMAT };
 
 /**
  * Per-attempt lease metadata. Present only when state is `running`.

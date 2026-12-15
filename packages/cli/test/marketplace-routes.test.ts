@@ -206,8 +206,8 @@ describe('the catalog routes', () => {
       epoch, sessionKey: OTHER, planDigest: ethers.ZeroHash,
       budgets: [{ serviceId: A, serviceClass: 1, value: 10n ** 6n, maxPricePerUnit: 100n }],
     });
-    vi.spyOn(gateway!, 'heldValue').mockReturnValue(7n);
-    expect((await api('GET', '/api/marketplace/subscriptions?epoch=current')).body.subscriptions[0].budgets[0]).toMatchObject({ held: '7', left: String(10n ** 6n) });
+    vi.spyOn(gateway!, 'budgetExposure').mockReturnValue({ held: 7n, reserved: 3n });
+    expect((await api('GET', '/api/marketplace/subscriptions?epoch=current')).body.subscriptions[0].budgets[0]).toMatchObject({ held: '7', heldReserved: '3', heldReservedTrac: '0.000000000000000003', left: String(10n ** 6n) });
     gateway = undefined;
     expect((await api('GET', '/api/marketplace/subscriptions?epoch=current')).body.subscriptions[0].budgets[0]).toMatchObject({ held: '0' });
   });
@@ -222,6 +222,38 @@ describe('the catalog routes', () => {
     expect(refused.fx).toEqual({ tracUsd: null, source: 'none', asOf: null });
     expect(log).toHaveBeenCalledWith(expect.stringMatching(/tracUsd .*no USD/));
     await refused.stop();
+  });
+
+  it("give the buyer's automatic top-ups the gateway's calls once the gateway has looked which landed", async () => {
+    const { epoch } = await chain.getEpochTimes();
+    await chain.approveServiceSubscriptionsWallet(10n ** 24n);
+    await chain.fundFromWallet({
+      epoch, sessionKey: OTHER, planDigest: ethers.ZeroHash,
+      budgets: [{ serviceId: A, serviceClass: 1, value: 10n * TRAC, maxPricePerUnit: 1000n }],
+    });
+    expect((await api('PUT', '/api/marketplace/plan', plan)).status).toBe(200);
+    // Without the node's calls, the buyer cannot tell when a budget runs low: the plan shows no top-ups.
+    expect((await api('GET', '/api/marketplace/plan')).body).not.toHaveProperty('topUps');
+    const agentStub = { sendMarketplaceMessage: vi.fn(), subscribeToContextGraph: vi.fn(), query: vi.fn(async () => ({ bindings: [] })) };
+    // The gateway's first tick waits: until it has looked which calls landed, the buyer has none of them.
+    let release!: () => void;
+    const first = vi.spyOn(Gateway.prototype, 'tick').mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+    const started = await startMarketplaceGateway({ config: { marketplace: {} }, agent: agentStub, buyer: buyer!, dataDir: dir, log: vi.fn() });
+    expect(first).toHaveBeenCalledTimes(1);
+    expect((await api('GET', '/api/marketplace/plan')).body).not.toHaveProperty('topUps');
+    first.mockRestore();
+    release();
+    await started.tick();
+    await started.looked;
+    expect((await api('GET', '/api/marketplace/plan')).body).toMatchObject({
+      topUps: { epoch, services: [{ serviceId: A, own: String(10n * TRAC), toppedUp: '0', limit: String(10n * TRAC) }] },
+    });
+    // Before it decides a top-up, the buyer has the gateway look again which calls landed.
+    const look = vi.spyOn(Gateway.prototype, 'look');
+    await buyer!.tick();
+    expect(look).toHaveBeenCalledTimes(1);
+    look.mockRestore();
+    await started.stop();
   });
 });
 
@@ -255,10 +287,22 @@ describe('the seller routes', () => {
     expect(await api('POST', '/api/marketplace/seller/land', {})).toMatchObject({ status: 200, body: { batches: [], stopped: 'nothing-ready' } });
     const price = `/api/marketplace/seller/offerings/${SERVICE}/price`;
     expect(await api('PUT', price, { price: '25' }, agent)).toMatchObject({ status: 403, body: { code: 'NodeAdminRequired' } });
-    expect(await api('PUT', price, { price: '25' })).toMatchObject({ status: 200, body: { serviceId: SERVICE, price: '10', nextPrice: '25' } });
-    for (const bad of [{ price: '0' }, { price: 25 }, {}]) expect(await api('PUT', price, bad)).toMatchObject({ status: 400, body: { code: 'InvalidRequest' } });
+    expect(await api('PUT', price, { price: '25' })).toMatchObject({ status: 200, body: { serviceId: SERVICE, price: '10', nextPrice: '25', standing: true } });
+    for (const bad of [{ price: '0' }, { price: 25 }, { price: '25', standing: 'false' }, {}]) expect(await api('PUT', price, bad)).toMatchObject({ status: 400, body: { code: 'InvalidRequest' } });
     expect(await api('PUT', `/api/marketplace/seller/offerings/0x${'99'.repeat(32)}/price`, { price: '5' })).toMatchObject({ status: 404, body: { code: 'ServiceNotFound' } });
     expect((await api('GET', '/api/marketplace/seller/elsewhere')).status).toBe(404);
+  });
+
+  it('keeps an explicit one-epoch price separate from the standing price', async () => {
+    const price = `/api/marketplace/seller/offerings/${SERVICE}/price`;
+    await api('PUT', price, { price: '25', standing: true });
+    mock.__advanceEpoch();
+    expect(await api('PUT', price, { price: '30', standing: false })).toMatchObject({
+      status: 200, body: { price: '25', nextPrice: '30', nextPriceSource: 'set', standing: false },
+    });
+    expect((await api('GET', '/api/marketplace/seller')).body.offerings).toMatchObject([{ nextPrice: '30', standing: false }]);
+    mock.__advanceEpoch();
+    expect((await api('GET', '/api/marketplace/seller')).body.offerings).toMatchObject([{ price: '30', nextPrice: '25', standing: true }]);
   });
 
   it('refuse a next price with 409 once its epoch has started, and keep the price that epoch froze', async () => {
@@ -302,8 +346,11 @@ describe('the marketplace routes', () => {
 
   it('keep the standing plan', async () => {
     expect(await api('GET', '/api/marketplace/plan')).toMatchObject({ status: 404, body: { code: 'PlanNotFound', retryable: false } });
+    // Saved as one plan decision, after any change or tick under way.
+    const decisions = vi.spyOn(buyer!, 'planDecision');
     const put = await api('PUT', '/api/marketplace/plan', plan);
     expect(put).toMatchObject({ status: 200, body: { renew: true, renewUntilEpoch: 3, next: { epoch: 1 } } });
+    expect(decisions).toHaveBeenCalledTimes(1);
     // The same plan; the next renewal's time is the chain's now, read again.
     expect({ ...(await api('GET', '/api/marketplace/plan')).body, next: undefined }).toEqual({ ...put.body, next: undefined });
     expect(await api('PUT', '/api/marketplace/plan', { ...plan, renewUntilEpoch: undefined }))
@@ -626,6 +673,7 @@ describe('dkg marketplace', () => {
     await run('reconciliation', '--epoch', '41');
     await run('reconciliation');
     await run('catalog');
+    await run('agents');
     await run('service', A);
     await run('storefront', '7');
     await run('activity', '--epoch', '4', '--key', 'dkgmk_0011aabb');
@@ -650,6 +698,7 @@ describe('dkg marketplace', () => {
       ['GET', '/reconciliation?epoch=41', undefined],
       ['GET', '/reconciliation', undefined],
       ['GET', '/catalog', undefined],
+      ['GET', '/agent', undefined],
       ['GET', `/services/${A}`, undefined],
       ['GET', '/sellers/7', undefined],
       ['GET', '/activity?epoch=4&key=dkgmk_0011aabb', undefined],
