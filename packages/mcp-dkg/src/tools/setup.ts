@@ -176,8 +176,9 @@ export function registerSetupTools(
         'Publishing Conviction Account pay, pass its positive decimal `pcaAccountId`; the transaction signer must ' +
         'own that PCA or be a currently registered agent of that exact PCA. An eligible active PCA consumes one ' +
         'quota-backed registration-deposit waiver, so the signer needs native gas but no separate liquid TRAC ' +
-        'registration deposit. The PCA gets no right in the graph; before ContextGraphs 10.1.0 it needs curated ' +
-        'contribution.',
+        'registration deposit. The PCA gets no right in the graph. With `pcaAccountId` and no `contribution`, the ' +
+        'graph is registered with curated contribution; pass `contribution: "open"` to have a PCA pay for an open ' +
+        'graph, which needs ContextGraphs 10.1.0 or later.',
       inputSchema: {
         contextGraphId: z.string().min(1).describe(EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION),
         sharing: z
@@ -192,7 +193,7 @@ export function registerSetupTools(
           .string()
           .regex(/^[1-9]\d*$/, 'pcaAccountId must be a positive decimal integer')
           .optional()
-          .describe('Publishing Conviction Account id that pays the registration deposit. This node signer must own or be registered to that exact PCA.'),
+          .describe('Publishing Conviction Account id that pays the registration deposit. This node signer must own or be registered to that exact PCA. Registers curated contribution unless `contribution` is given.'),
         publishers: z
           .array(z.string())
           .max(64)
@@ -204,7 +205,9 @@ export function registerSetupTools(
       const cgId = contextGraphId.trim();
       if (!cgId) return errResult('"contextGraphId" is required.');
       const accessPolicy = sharing === undefined ? undefined : sharing === 'open' ? 0 : 1;
-      const publishPolicy = contribution === undefined ? undefined : contribution === 'open' ? 1 : 0;
+      // A PCA id keeps its curated default; an explicit `contribution` decides (open + PCA needs ContextGraphs 10.1.0).
+      const publishPolicy = contribution !== undefined ? (contribution === 'open' ? 1 : 0)
+        : pcaAccountId !== undefined ? 0 : undefined;
       try {
         const result = await client.registerContextGraph({
           id: cgId,

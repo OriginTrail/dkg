@@ -58,9 +58,10 @@ describe('setup tools — context graph + sub-graph + subscribe', () => {
     });
   });
 
-  // OT-RFC-76: a PCA only pays, so it no longer forces curated contribution; the
-  // daemon refuses a PCA id on an open graph only before ContextGraphs 10.1.0.
-  it('passes the PCA id, the contribution as given and the publisher list to the daemon', async () => {
+  // OT-RFC-76: a PCA only pays. A PCA id still registers curated contribution by
+  // default, as it did before; an explicit contribution decides, so on ContextGraphs
+  // 10.1.0 a PCA can pay for an open graph.
+  it('registers curated with a PCA id unless the contribution is given, and passes the publisher list on', async () => {
     const received: unknown[] = [];
     const localClient = new FakeClient({
       registerContextGraph: async (args) => {
@@ -82,12 +83,18 @@ describe('setup tools — context graph + sub-graph + subscribe', () => {
       pcaAccountId: '8',
       publishers: [author],
     });
+    const defaulted = await localServer.call('dkg_context_graph_register', {
+      contextGraphId: 'default-pca',
+      pcaAccountId: '8',
+    });
 
     expect(open.isError).toBeFalsy();
     expect(listed.isError).toBeFalsy();
+    expect(defaulted.isError).toBeFalsy();
     expect(received).toEqual([
       { id: 'open-pca', publishPolicy: 1, pcaAccountId: '8' },
-      { id: 'listed-pca', pcaAccountId: '8', publishers: [author] },
+      { id: 'listed-pca', publishPolicy: 0, pcaAccountId: '8', publishers: [author] },
+      { id: 'default-pca', publishPolicy: 0, pcaAccountId: '8' },
     ]);
   });
 
