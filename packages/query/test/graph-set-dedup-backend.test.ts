@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { BlazegraphStore, OxigraphStore, sparqlEngineOf, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { MemoryLayer, readGraphIri, readScope } from '@origintrail-official/dkg-core';
+import {
+  BlazegraphStore, noteStoreMayHoldReadGraphPartitions, OxigraphStore, sparqlEngineOf, type Quad, type TripleStore,
+} from '@origintrail-official/dkg-storage';
 import { materializePreparedSparql, prepareSparql } from '@origintrail-official/dkg-rdf-utils/sparql';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 import { planGraphDataset } from '../src/sparql-graph-dataset.js';
@@ -554,5 +557,43 @@ describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
     } }`, options);
     expect(optional.bindings.every(row => row.x === 'urn:kept' && row.turn === undefined)).toBe(true);
     expect(optional.bindings.length).toBeGreaterThan(0);
+  });
+});
+
+describe(`unscoped correlated EXISTS over GRAPH on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
+  // Unscoped reads see every graph of the shared namespace: unique predicates keep other suites' rows out.
+  const tag = randomUUID();
+  const scopeId = `unscoped-exists-${tag}`;
+  const member = `did:dkg:context-graph:${scopeId}/_verifiable_memory/a/1`;
+  const holder = `did:dkg:context-graph:${scopeId}/_verifiable_memory/b/2`;
+  // A read-graph copy that matches ?v = 2: an answer that sees it has read a hidden partition.
+  const readCopy = readGraphIri({ scope: readScope(scopeId), layer: MemoryLayer.VerifiableMemory });
+  const [VALUE, HELD] = [`urn:value:${tag}`, `urn:held:${tag}`];
+  const int = (n: number) => `"${n}"^^<http://www.w3.org/2001/XMLSchema#integer>`;
+  let store: TripleStore;
+  beforeAll(async () => {
+    store = endpoint ? new BlazegraphStore(endpoint, { timeout: 20_000 }) : new OxigraphStore();
+    await store.insert([
+      ...[1, 2, 3].map(n => quad(`urn:x:${n}`, VALUE, int(n), member)),
+      quad('urn:held', HELD, int(1), holder),
+      quad('urn:held', HELD, int(2), readCopy),
+    ]);
+    // As whatever creates read graphs does: unscoped reads now hide the partitions.
+    noteStoreMayHoldReadGraphPartitions(store);
+  });
+  afterAll(async () => {
+    if (!store) return;
+    for (const graph of [member, holder, readCopy]) await store.dropGraph(graph);
+    await store.close();
+  });
+
+  it.each(['EXISTS', 'NOT EXISTS'] as const)('compares inside a GRAPH group within %s, without the read graph', async operator => {
+    const engine = new DKGQueryEngine(store);
+    const body = `GRAPH ?g { ?x <${VALUE}> ?v } FILTER ${operator} { GRAPH ?h { <urn:held> <${HELD}> ?o FILTER(?o = ?v) } }`;
+    for (const pattern of [body, `{ SELECT ?x WHERE { ${body} } }`]) {
+      const result = await engine.query(`SELECT ?x WHERE { ${pattern} }`);
+      expect(result.bindings.map(row => row.x).sort(), pattern)
+        .toEqual(operator === 'EXISTS' ? ['urn:x:1'] : ['urn:x:2', 'urn:x:3']);
+    }
   });
 });

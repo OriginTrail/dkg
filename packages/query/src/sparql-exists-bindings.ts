@@ -9,9 +9,13 @@ import { transitionGraphScope } from './sparql-query-transition.js';
  * in an EXISTS inside a subquery. A one-row UNDEF table declares those variables
  * without binding them. Assignment targets already have a local owner, and a
  * direct SELECT owns its own scope; neither may be preceded by declarations.
+ * A GRAPH clause's group gets its declaration last: unscoped reads that hide
+ * read-graph partitions require such a group to begin with a triple pattern,
+ * and Blazegraph only keeps the correlation when the declaration is inside it.
  */
 export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSparqlQuery {
   const { tokens } = scope.prepared;
+  const graphGroups = new Set(scope.graphTargets.map(target => target.targetTokenIndex + 1));
   type Group = { end: number; filterEnd: number; opening: number; offset: number; directSelect: boolean; wildcardScope: boolean;
     variables: Set<string>; assigned: Set<string>; boundary: boolean };
   const groups: Group[] = [], active: Group[] = [];
@@ -30,7 +34,8 @@ export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSpar
           ? symbol(index + (isSparqlKeyword(tokens, index + 2, 'DISTINCT')
             || isSparqlKeyword(tokens, index + 2, 'REDUCED') ? 3 : 2), '*')
           : !boundary && active.at(-1)?.wildcardScope === true;
-        const group: Group = { end, filterEnd: -1, opening: index, offset: tokens[index].end,
+        const group: Group = { end, filterEnd: -1, opening: index,
+          offset: graphGroups.has(index) ? tokens[end].start : tokens[index].end,
           directSelect, wildcardScope, variables: new Set(), assigned: new Set(), boundary };
         groups.push(group); active.push(group);
       }
@@ -47,7 +52,7 @@ export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSpar
     const token = tokens[index];
     if (token.kind === 'variable' && index <= group.filterEnd) group.variables.add(token.logicalValue.slice(1));
   }
-  let source = '', cursor = 0;
+  const declarations: Array<{ offset: number; text: string }> = [];
   const owners: Array<{ group: Group; counts: Map<string, number> }> = [];
   for (const group of groups) {
     // VALUES in a nested pattern contributes scope to enclosing BINDs and to
@@ -68,9 +73,15 @@ export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSpar
     if (!group.variables.size) continue;
     const variables = [...group.variables].filter(name => !counts.has(name));
     if (!variables.length) continue;
-    source += scope.source.slice(cursor, group.offset)
-      + ` VALUES (${variables.map(name => `?${name}`).join(' ')}) { (${variables.map(() => 'UNDEF').join(' ')}) } `;
-    cursor = group.offset;
+    declarations.push({ offset: group.offset,
+      text: ` VALUES (${variables.map(name => `?${name}`).join(' ')}) { (${variables.map(() => 'UNDEF').join(' ')}) } ` });
   }
-  return cursor === 0 ? scope : transitionGraphScope(scope, source + scope.source.slice(cursor));
+  if (!declarations.length) return scope;
+  // A GRAPH group's declaration follows the declarations of groups nested in it.
+  let source = '', cursor = 0;
+  for (const { offset, text } of declarations.sort((a, b) => a.offset - b.offset)) {
+    source += scope.source.slice(cursor, offset) + text;
+    cursor = offset;
+  }
+  return transitionGraphScope(scope, source + scope.source.slice(cursor));
 }

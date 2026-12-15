@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { materializePreparedSparql, prepareSparql, prepareSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { preserveExistsBindings } from '../src/sparql-exists-bindings.js';
+import { hideReadGraphPartitions } from '../src/unscoped-read-graph-scope.js';
 
 function prepared(source: string) {
   const query = prepareSparql(source);
@@ -92,6 +93,50 @@ describe('correlated EXISTS binding declarations', () => {
       const fixed = preserveExistsBindings(prepared(source));
       expect(await store.query(materializePreparedSparql(fixed.prepared))).toEqual(expected);
       expect(fixed.source).toBe(source);
+    } finally { await store.close(); }
+  });
+
+  it('declares a GRAPH group last, so the group still begins with its triple pattern', () => {
+    // Unscoped reads hide read-graph partitions first; that check refuses a GRAPH ?var group
+    // that does not begin with a triple pattern, and the store receives this rewrite after it.
+    const union = { defaultGraphIsGraphUnion: true } as const;
+    const hidden = hideReadGraphPartitions(prepared(`SELECT ?x WHERE { GRAPH ?g { ?x <urn:val> ?v } FILTER NOT EXISTS {
+      GRAPH ?h { <urn:s> <urn:p> ?o FILTER(?o = ?v) OPTIONAL { ?o <urn:q> ?w FILTER(?w != ?v) } } } }`), union);
+    const fixed = preserveExistsBindings(hidden);
+    expect(fixed.source).toContain('GRAPH ?h { <urn:s> <urn:p> ?o FILTER(?o = ?v) OPTIONAL { VALUES (?w ?v) { (UNDEF UNDEF) }');
+    expect(fixed.source).toMatch(/FILTER\(\?w != \?v\) \}\s+VALUES \(\?o \?v\) \{ \(UNDEF UNDEF\) \}\s+\} FILTER\(!isIRI\(\?h\)/);
+    expect(() => hideReadGraphPartitions(fixed, union)).not.toThrow();
+    const constant = preserveExistsBindings(prepared(
+      'ASK { ?x <urn:val> ?v FILTER EXISTS { GRAPH <urn:g> { <urn:s> <urn:p> ?o FILTER(?o = ?v) } } }')).source;
+    expect(constant).toContain('GRAPH <urn:g> { <urn:s> <urn:p> ?o FILTER(?o = ?v)  VALUES (?o ?v) { (UNDEF UNDEF) } }');
+  });
+
+  it('keeps GRAPH-group answers unchanged on the reference engine', async () => {
+    const store = new OxigraphStore();
+    await store.insert([
+      { graph: 'urn:values', subject: 'urn:x1', predicate: 'urn:val', object: 'urn:o1' },
+      { graph: 'urn:values', subject: 'urn:x2', predicate: 'urn:val', object: 'urn:o2' },
+      { graph: 'urn:held', subject: 'urn:s', predicate: 'urn:p', object: 'urn:o1' },
+    ]);
+    try {
+      for (const operator of ['EXISTS', 'NOT EXISTS']) {
+        for (const body of [
+          `GRAPH ?g { ?x <urn:val> ?v } FILTER ${operator} { GRAPH ?h { <urn:s> <urn:p> ?o FILTER(?o = ?v) } }`,
+          `{ SELECT ?x ?v WHERE { GRAPH ?g { ?x <urn:val> ?v } FILTER ${operator} { GRAPH ?h { <urn:s> <urn:p> ?o FILTER(?o = ?v) } } } }`,
+          `GRAPH ?g { ?x <urn:val> ?v } FILTER ${operator} { GRAPH ?h { <urn:s> <urn:p> ?o OPTIONAL { ?o ?q ?w FILTER(?w != ?v) } FILTER(?o = ?v) } }`,
+        ]) {
+          const source = `SELECT ?x WHERE { ${body} }`;
+          const fixed = preserveExistsBindings(prepared(source));
+          expect(fixed.source, body).not.toBe(source);
+          const rows = async (sparql: string) => {
+            const result = await store.query(sparql);
+            return result.type === 'bindings' ? result.bindings.map(row => row.x).sort() : [];
+          };
+          const expected = await rows(source);
+          expect(expected, body).toEqual(operator === 'EXISTS' ? ['urn:x1'] : ['urn:x2']);
+          expect(await rows(materializePreparedSparql(fixed.prepared)), body).toEqual(expected);
+        }
+      }
     } finally { await store.close(); }
   });
 
