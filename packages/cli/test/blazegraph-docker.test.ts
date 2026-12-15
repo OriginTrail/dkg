@@ -53,6 +53,16 @@ import {
   type DockerRunner,
   type DockerCommandResult,
 } from '../src/daemon/blazegraph-docker.js';
+import {
+  BLAZEGRAPH_MAX_HEAP_MB,
+  BLAZEGRAPH_MIN_HEAP_MB,
+  blazegraphHeapMbForMemory,
+  blazegraphJavaOptions,
+  parseBlazegraphHeapOverride,
+  parseDockerMemTotal,
+} from '../src/daemon/blazegraph-jvm.js';
+
+const GiB = 2 ** 30;
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -292,6 +302,8 @@ describe('provisionBlazegraphDocker', () => {
     expect(result.managedByDkg).toBe(true);
     expect(result.url).toBe('http://127.0.0.1:9999/bigdata/namespace/mynode/sparql');
     expect(calls.some((c) => c[0] === 'run')).toBe(false);
+    // A reused container keeps its JVM options: no heap is chosen for it.
+    expect(calls.some((c) => c[0] === 'info')).toBe(false);
     expect(httpCalls.some((c) => c.url.endsWith('/bigdata/status'))).toBe(true);
   });
 
@@ -444,12 +456,18 @@ describe('provisionBlazegraphDocker', () => {
       docker: runner,
       fetch: fn,
       isPortFree: async () => true,
+      env: {},
+      totalMemoryBytes: () => 16 * GiB,
       log: () => {},
     });
     expect(result.reused).toBe(false);
     expect(result.namespaceCreated).toBe(false);
     expect(calls.some((c) => c[0] === 'rm')).toBe(true);
     expect(calls.some((c) => c[0] === 'run')).toBe(true);
+    // The recreated container gets the bounded heap of a new one.
+    expect(valuesForDockerFlag(calls.find((call) => call[0] === 'run') ?? [], '-e')).toEqual([
+      'TOMCAT_JAVA_OPTS=-Xmx6554m -XX:+ExitOnOutOfMemoryError',
+    ]);
     expect(httpCalls.some((call) => call.url.endsWith('/bigdata/namespace'))).toBe(false);
   });
 
@@ -589,6 +607,91 @@ describe('provisionBlazegraphDocker', () => {
     expect(runtimeAssetPaths('blazegraph-image.json')[0]).toBe(
       resolve(REPO_ROOT, 'blazegraph-image.json'),
     );
+  });
+
+  describe('the JVM heap of a new container', () => {
+    const DOCKER_MEMORY = 8 * GiB;
+    /** Provision a new container; `info` answers `docker info`, and every HTTP probe succeeds. */
+    async function provisionNew(opts: {
+      info?: (args: readonly string[]) => DockerCommandResult;
+      env?: NodeJS.ProcessEnv;
+      totalMemoryBytes?: () => number;
+    }) {
+      const { runner, calls } = mockDocker({
+        matchers: [
+          { when: (a) => a[0] === '--version', respond: dockerVersionOk },
+          { when: (a) => a[0] === 'inspect', respond: dockerInspectNotFound },
+          ...(opts.info ? [{ when: (a: readonly string[]) => a[0] === 'info', respond: opts.info }] : []),
+          { when: (a) => a[0] === 'run', respond: () => ({ stdout: 'id', stderr: '', exitCode: 0 }) },
+        ],
+      });
+      const { fn } = mockFetch((url) => (url.includes('/sparql/properties')
+        ? new Response(null, { status: 404 }) : new Response('ok', { status: 200 })));
+      const logs: string[] = [];
+      await provisionBlazegraphDocker({
+        namespace: 'mynode',
+        docker: runner,
+        fetch: fn,
+        isPortFree: async () => true,
+        env: opts.env ?? {},
+        totalMemoryBytes: opts.totalMemoryBytes ?? (() => 64 * GiB),
+        log: (message) => logs.push(message),
+      });
+      const runArgs = calls.find((call) => call[0] === 'run') ?? [];
+      return { calls, logs, javaOptions: valuesForDockerFlag(runArgs, '-e') };
+    }
+
+    it('bounds the heap at 40% of the memory Docker reports and exits on running out of it', async () => {
+      const { calls, logs, javaOptions } = await provisionNew({
+        info: () => ({ stdout: `${DOCKER_MEMORY}\n`, stderr: '', exitCode: 0 }),
+      });
+      expect(calls.find((call) => call[0] === 'info')).toEqual(['info', '--format', '{{json .MemTotal}}']);
+      expect(javaOptions).toEqual(['TOMCAT_JAVA_OPTS=-Xmx3277m -XX:+ExitOnOutOfMemoryError']);
+      expect(logs).toContain(
+        '  Blazegraph heap: 3277 MiB (40% of the 8.0 GiB Docker reports, kept within 2–8 GiB). '
+        + 'The container restarts if it runs out.',
+      );
+    });
+
+    it.each([
+      ['fails', () => ({ stdout: '', stderr: 'Cannot connect to the Docker daemon', exitCode: 1 })],
+      ['prints no byte count', () => ({ stdout: '<no value>\n', stderr: '', exitCode: 0 })],
+      ['cannot run', () => { throw new Error('docker info timed out'); }],
+    ])('sizes the heap from this host\'s memory when docker info %s', async (_how, info) => {
+      const { logs, javaOptions } = await provisionNew({ info, totalMemoryBytes: () => 10 * GiB });
+      expect(javaOptions).toEqual(['TOMCAT_JAVA_OPTS=-Xmx4096m -XX:+ExitOnOutOfMemoryError']);
+      expect(logs.some((message) => message.includes('(40% of the 10.0 GiB this host has, kept within 2–8 GiB)'))).toBe(true);
+    });
+
+    it('takes DKG_BLAZEGRAPH_HEAP_MB as given, without asking Docker', async () => {
+      const { calls, logs, javaOptions } = await provisionNew({
+        info: () => ({ stdout: `${DOCKER_MEMORY}`, stderr: '', exitCode: 0 }),
+        env: { DKG_BLAZEGRAPH_HEAP_MB: '12000' },
+      });
+      expect(calls.some((call) => call[0] === 'info')).toBe(false);
+      expect(javaOptions).toEqual(['TOMCAT_JAVA_OPTS=-Xmx12000m -XX:+ExitOnOutOfMemoryError']);
+      expect(logs.some((message) => message.includes('Blazegraph heap: 12000 MiB (set by DKG_BLAZEGRAPH_HEAP_MB)'))).toBe(true);
+    });
+
+    it('refuses an invalid DKG_BLAZEGRAPH_HEAP_MB before it starts, removes or creates a container', async () => {
+      // A stopped container whose start fails would otherwise be removed and recreated.
+      const { runner, calls } = mockDocker({
+        matchers: [
+          { when: (a) => a[0] === '--version', respond: dockerVersionOk },
+          { when: (a) => a[0] === 'inspect', respond: () => dockerInspectStopped() },
+          { when: (a) => a[0] === 'start', respond: () => ({ stdout: '', stderr: 'config drift', exitCode: 1 }) },
+        ],
+      });
+      await expect(provisionBlazegraphDocker({
+        namespace: 'mynode',
+        docker: runner,
+        fetch: globalThis.fetch,
+        isPortFree: async () => true,
+        env: { DKG_BLAZEGRAPH_HEAP_MB: '6g' },
+        log: () => {},
+      })).rejects.toThrow('DKG_BLAZEGRAPH_HEAP_MB must be a whole number of MiB above 0, such as 4096; got "6g".');
+      expect(calls).toEqual([]);
+    });
   });
 
   it('executes the devnet Docker path with the shared image, bounded logs, and loopback port', () => {
@@ -874,5 +977,56 @@ describe('provisionBlazegraphDocker with a container published beyond loopback',
     const bindings = [{ HostIp: '127.0.0.1', HostPort: '9999' }, { HostIp: '::1', HostPort: '9999' }];
     const { result } = provision(() => dockerInspectRunning(9999, bindings));
     await expect(result).resolves.toMatchObject({ reused: true, port: 9999 });
+  });
+});
+
+describe('Blazegraph JVM heap rule', () => {
+  it('gives the heap 40% of the memory, kept within 2–8 GiB', () => {
+    expect(blazegraphHeapMbForMemory(7.5 * GiB)).toBe(3072);
+    expect(blazegraphHeapMbForMemory(8 * GiB)).toBe(3277);
+    expect(blazegraphHeapMbForMemory(5 * GiB)).toBe(2048);
+    expect(blazegraphHeapMbForMemory(4 * GiB)).toBe(BLAZEGRAPH_MIN_HEAP_MB);
+    expect(blazegraphHeapMbForMemory(20 * GiB)).toBe(8192);
+    expect(blazegraphHeapMbForMemory(32 * GiB)).toBe(BLAZEGRAPH_MAX_HEAP_MB);
+    expect([BLAZEGRAPH_MIN_HEAP_MB, BLAZEGRAPH_MAX_HEAP_MB]).toEqual([2048, 8192]);
+  });
+
+  it('falls back to the minimum when the memory is unknown', () => {
+    for (const bytes of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(blazegraphHeapMbForMemory(bytes)).toBe(BLAZEGRAPH_MIN_HEAP_MB);
+    }
+  });
+
+  it('takes DKG_BLAZEGRAPH_HEAP_MB as given, outside 2–8 GiB too', () => {
+    expect(parseBlazegraphHeapOverride('6000')).toBe(6000);
+    expect(parseBlazegraphHeapOverride('12000')).toBe(12000);
+    expect(parseBlazegraphHeapOverride('256')).toBe(256);
+    expect(parseBlazegraphHeapOverride(' 4096 ')).toBe(4096);
+  });
+
+  it('treats an unset or blank DKG_BLAZEGRAPH_HEAP_MB as not set', () => {
+    expect(parseBlazegraphHeapOverride(undefined)).toBeUndefined();
+    expect(parseBlazegraphHeapOverride('')).toBeUndefined();
+    expect(parseBlazegraphHeapOverride('   ')).toBeUndefined();
+  });
+
+  it.each(['6g', '6e3', '0x10', '3.5', '-4', '+4096', '0', '000', 'lots', '9007199254740993'])(
+    'refuses DKG_BLAZEGRAPH_HEAP_MB=%s instead of turning it into another heap',
+    (value) => {
+      expect(() => parseBlazegraphHeapOverride(value)).toThrow(
+        `DKG_BLAZEGRAPH_HEAP_MB must be a whole number of MiB above 0, such as 4096; got "${value}".`,
+      );
+    },
+  );
+
+  it('reads the memory Docker reports as a byte count only', () => {
+    expect(parseDockerMemTotal('8588804096\n')).toBe(8588804096);
+    for (const stdout of ['', 'null', '"8588804096"', '0', '-1', '8.5e9', '<no value>']) {
+      expect(parseDockerMemTotal(stdout)).toBeUndefined();
+    }
+  });
+
+  it('bounds the heap and ends the JVM at its first out-of-memory error', () => {
+    expect(blazegraphJavaOptions(3072)).toBe('-Xmx3072m -XX:+ExitOnOutOfMemoryError');
   });
 });
