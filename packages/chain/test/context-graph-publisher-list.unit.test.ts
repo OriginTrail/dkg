@@ -46,12 +46,12 @@ function runtimeCode(...methods: string[]): string {
   return `0x6080604052${methods.map((name) => `63${contextGraphs.getFunction(name)!.selector.slice(2)}`).join('')}00`;
 }
 
-/** What ethers v6 makes of a JSON-RPC error body on `eth_estimateGas` (a provider's HTTP-200 rate limit here). */
-function jsonRpcErrorOnEstimate(): Error {
+/** What ethers v6 makes of a JSON-RPC error body on `eth_call` or `eth_estimateGas` (a provider's HTTP-200 rate limit here). */
+function jsonRpcErrorOn(method: 'eth_call' | 'eth_estimateGas'): Error {
   const provider = new ethers.JsonRpcProvider('http://127.0.0.1:59998', 31337, { staticNetwork: true });
   try {
     return provider.getRpcError(
-      { method: 'eth_estimateGas', params: [{ to: addressN(197), data: '0x' }], id: 1, jsonrpc: '2.0' },
+      { method, params: [{ to: addressN(197), data: '0x' }], id: 1, jsonrpc: '2.0' },
       { id: 1, error: { code: -32005, message: 'rate limit exceeded' } },
     );
   } finally {
@@ -207,7 +207,7 @@ describe('createOnChainContextGraph with a publisher list', () => {
 
   it('fails retryably, as not sent, when the gas estimate fails without revert data on 10.1.0', async () => {
     const adapter = adapterWith({}, runtimeCode('createContextGraphWithPublishers', 'isAuthorizedAuthor'));
-    const estimate = jsonRpcErrorOnEstimate();
+    const estimate = jsonRpcErrorOn('eth_estimateGas');
     adapter.sendContractTransaction = vi.fn(async () => { throw estimate; });
     const error = await adapter.createOnChainContextGraph({ accessPolicy: 1, publishPolicy: 0, publishers: [AUTHOR] })
       .catch((err: unknown) => err);
@@ -323,7 +323,7 @@ describe('reading and changing a publisher list', () => {
 
   it('fails a change retryably when its gas estimate fails without revert data on 10.1.0', async () => {
     const adapter = ownedBy(DEPLOYER, {}, runtimeCode('addPublishers', 'removePublishers'));
-    const estimate = jsonRpcErrorOnEstimate();
+    const estimate = jsonRpcErrorOn('eth_estimateGas');
     adapter.sendContractTransaction = vi.fn(async () => { throw estimate; });
     await expect(adapter.changeContextGraphPublishers(9n, 'remove', [AUTHOR]))
       .rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', cause: estimate });
@@ -335,7 +335,16 @@ describe('roster changes from the wallet that owns the graph', () => {
   const SECOND = new ethers.Wallet(SECOND_PK).address;
   const RECEIPT = { hash: '0xbeef', blockNumber: 3, index: 0, status: 1, logs: [] };
 
-  function pool(additionalKeys: string[], owner: () => Promise<string>, native: Record<string, bigint | null> = {}): any {
+  /**
+   * `native`: wallet balances (1 ETH when not given). `facade`: the ContextGraphs a change asks whether it
+   * keeps publisher lists, which happens only when the owner wallet has no gas and the primary signer has some.
+   */
+  function pool(
+    additionalKeys: string[],
+    owner: () => Promise<string>,
+    native: Record<string, bigint | null> = {},
+    facade: 'before 10.1.0' | '10.1.0' | 'unreadable' = '10.1.0',
+  ): any {
     const adapter: any = new EVMChainAdapter({
       rpcUrl: 'http://127.0.0.1:59998',
       privateKey: DEPLOYER_PK,
@@ -345,7 +354,16 @@ describe('roster changes from the wallet that owns the graph', () => {
       staticNetwork: false,
     });
     adapter.init = async () => undefined;
-    adapter.contracts.contextGraphs = connectable({});
+    const isAuthorizedAuthor = vi.fn(async () => {
+      if (facade === 'before 10.1.0') throw missingRevertData();
+      if (facade === 'unreadable') throw jsonRpcErrorOn('eth_call');
+      return false;
+    });
+    const code = facade === 'before 10.1.0' ? runtimeCode() : runtimeCode('isAuthorizedAuthor');
+    const readProvider = adapter.readProvider.bind(adapter);
+    adapter.readProvider = (label: string, fn: (provider: unknown) => Promise<unknown>, opts?: unknown) =>
+      label === 'contextGraphs.getCode' ? fn({ getCode: async () => code }) : readProvider(label, fn, opts);
+    adapter.contracts.contextGraphs = connectable({ isAuthorizedAuthor, target: addressN(197) });
     adapter.contracts.contextGraphStorage = connectable({ getContextGraphOwner: vi.fn(owner) });
     adapter.sendContractTransaction = vi.fn(async () => RECEIPT);
     adapter.getWalletFunding = vi.fn(async (address: string) => ({
@@ -384,19 +402,35 @@ describe('roster changes from the wallet that owns the graph', () => {
     ]);
   });
 
-  it('sends from the primary wallet when the owner wallet has no gas and the primary has some', async () => {
-    const drained = pool([SECOND_PK], async () => SECOND, { [SECOND]: 0n });
-    await drained.addContextGraphParticipantAgent(9n, AUTHOR);
+  it('sends from the primary wallet when the owner wallet has no gas and the primary has some, only before 10.1.0', async () => {
+    // Before 10.1.0 a curator may change the roster too.
+    const legacy = pool([SECOND_PK], async () => SECOND, { [SECOND]: 0n }, 'before 10.1.0');
+    await legacy.addContextGraphParticipantAgent(9n, AUTHOR);
+    // On 10.1.0 only the owner may, so the owner wallet's "insufficient funds" is the accurate answer. So it
+    // stays when a failed RPC call leaves the facade unknown (a revert without data on a facade with the view).
+    const current = pool([SECOND_PK], async () => SECOND, { [SECOND]: 0n }, '10.1.0');
+    await current.addContextGraphParticipantAgent(9n, AUTHOR);
+    const unknownFacade = pool([SECOND_PK], async () => SECOND, { [SECOND]: 0n }, 'unreadable');
+    await unknownFacade.removeContextGraphParticipantAgent(9n, AUTHOR);
     // Both drained, or a balance that cannot be read: the owner wallet, as before.
-    const bothDrained = pool([SECOND_PK], async () => SECOND, { [SECOND]: 0n, [DEPLOYER]: 0n });
+    const bothDrained = pool([SECOND_PK], async () => SECOND, { [SECOND]: 0n, [DEPLOYER]: 0n }, 'before 10.1.0');
     await bothDrained.addContextGraphParticipantAgent(9n, AUTHOR);
-    const unknownBalance = pool([SECOND_PK], async () => SECOND, { [SECOND]: null });
+    const unknownBalance = pool([SECOND_PK], async () => SECOND, { [SECOND]: null }, 'before 10.1.0');
     await unknownBalance.removeContextGraphParticipantAgent(9n, AUTHOR);
-    expect([...senders(drained), ...senders(bothDrained), ...senders(unknownBalance)]).toEqual([
+    expect([
+      ...senders(legacy), ...senders(current), ...senders(unknownFacade), ...senders(bothDrained), ...senders(unknownBalance),
+    ]).toEqual([
       ['addParticipantAgent', DEPLOYER],
       ['addParticipantAgent', SECOND],
       ['removeParticipantAgent', SECOND],
+      ['addParticipantAgent', SECOND],
+      ['removeParticipantAgent', SECOND],
     ]);
-    expect(drained.getWalletFunding).toHaveBeenCalledWith(SECOND, { metrics: 'native-only' });
+    expect(legacy.getWalletFunding).toHaveBeenCalledWith(SECOND, { metrics: 'native-only' });
+    // The facade is asked only when the owner wallet has no gas and the primary signer has some.
+    expect(current.contracts.contextGraphs.isAuthorizedAuthor).toHaveBeenCalledWith(0n, ethers.ZeroAddress);
+    expect(unknownFacade.contracts.contextGraphs.isAuthorizedAuthor).toHaveBeenCalledTimes(1);
+    expect(bothDrained.contracts.contextGraphs.isAuthorizedAuthor).not.toHaveBeenCalled();
+    expect(unknownBalance.contracts.contextGraphs.isAuthorizedAuthor).not.toHaveBeenCalled();
   });
 });

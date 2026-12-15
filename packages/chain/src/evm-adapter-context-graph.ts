@@ -40,7 +40,7 @@ import { readAdaptiveEvmLogRange } from './evm-log-range.js';
 import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 import { isRetryableRpcError, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
 import { isContextGraphAuthorityIndexRetryableError } from './context-graph-authority-index.js';
-import { contextGraphCreateCall, publisherListUnsupportedError } from './context-graph-publisher-list.js';
+import { contextGraphCreateCall, hasContextGraphPublisherList, publisherListUnsupportedError } from './context-graph-publisher-list.js';
 import {
   contextGraphsCallFailedError,
   contextGraphsMethodAbsent,
@@ -74,6 +74,16 @@ function sendContextGraphAuthorityTransaction<T>(
 ): Promise<T> {
   // Also on failure: a submission whose receipt was lost may still have landed.
   return write().finally(dropProjections);
+}
+
+/**
+ * OT-RFC-76: whether the adapter's ContextGraphs keeps publisher lists (10.1.0 on), as the capability
+ * probe answers it, with a revert without data settled by the bytecode. `undefined` when it cannot be read.
+ */
+function keepsPublisherLists(adapter: unknown): Promise<boolean | undefined> {
+  return hasContextGraphPublisherList(adapter)
+    ? adapter.supportsContextGraphPublisherList().catch(() => undefined)
+    : Promise.resolve(undefined);
 }
 
 export class ContextGraphMethods extends EVMChainAdapterBase {
@@ -750,8 +760,10 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
   /**
    * OT-RFC-76: a roster change goes out from the pool wallet that holds the graph's NFT, because on
    * ContextGraphs 10.1.0 only the owner may change the roster. Otherwise, and when the owner cannot be
-   * read, from the primary signer as before (before 10.1.0 a curator may change it too). So does a change
-   * whose owner wallet has no gas while the primary signer has some. One wallet: no read.
+   * read, from the primary signer as before (before 10.1.0 a curator may change it too). When the owner
+   * wallet has no gas and the primary signer has some, the change goes out from the primary signer only
+   * on a ContextGraphs without publisher lists (before 10.1.0). On 10.1.0, or when the chain cannot say,
+   * it stays with the owner wallet, whose "insufficient funds" is the accurate answer. One wallet: no read.
    */
   private async rosterSigner(contextGraphId: bigint): Promise<EvmSigner> {
     if (this.signerPool.length < 2) return this.signer;
@@ -760,7 +772,8 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     const [owner, primary] = await Promise.all(
       [held, this.signer].map((wallet) => this.getWalletFunding(wallet.address, { metrics: 'native-only' })),
     );
-    return owner.native === 0n && primary.native !== null && primary.native > 0n ? this.signer : held;
+    if (owner.native !== 0n || primary.native === null || primary.native <= 0n) return held;
+    return (await keepsPublisherLists(this)) === false ? this.signer : held;
   }
 
   async addContextGraphParticipantAgent(contextGraphId: bigint, agent: string): Promise<TxResult> {
