@@ -34,25 +34,14 @@ import { isNonexistentContextGraphStorageRevert } from './evm-context-graph-stor
 export class PublisherListMethods extends EVMChainAdapterBase {
   /**
    * The author gate (`ContextGraphs.isAuthorizedAuthor`); see
-   * `ContextGraphAuthorGate` in context-graph-author-gate.ts. One eth_call.
+   * `ContextGraphAuthorGate` in context-graph-author-gate.ts. One eth_call per
+   * endpoint asked: a `false` is asked again on the other configured endpoints
+   * and stands only when they all answer `false`, because an endpoint behind
+   * the chain answers `false` for a graph, a list change or a transfer it has
+   * not seen yet.
    */
   async isAuthorizedAuthor(contextGraphId: bigint, author: string): Promise<boolean | undefined> {
-    await this.init();
-    const contextGraphs = this.contracts.contextGraphs;
-    if (!contextGraphs) return undefined;
-    const normalized = ethers.getAddress(author);
-    try {
-      const allowed: boolean = await this.readContractWith(
-        contextGraphs,
-        'contextGraphs.isAuthorizedAuthor',
-        (c) => c.isAuthorizedAuthor(contextGraphId, normalized),
-        { isRetryable: (err) => isRpcEndpointFailoverEligible(err) && !isAbsentContractViewError(err) },
-      );
-      return Boolean(allowed);
-    } catch (err) {
-      if (await this.contextGraphsLacks(contextGraphs, 'isAuthorizedAuthor', err)) return undefined;
-      throw isRevertWithoutData(err) ? contextGraphsCallFailedError('isAuthorizedAuthor', err) : err;
-    }
+    return this.readContextGraphAuthorGate(contextGraphId, author, true);
   }
 
   /**
@@ -64,7 +53,34 @@ export class PublisherListMethods extends EVMChainAdapterBase {
    * retryably, when the chain cannot be read.
    */
   async supportsContextGraphPublisherList(): Promise<boolean> {
-    return (await this.isAuthorizedAuthor(0n, ethers.ZeroAddress)) !== undefined;
+    return (await this.readContextGraphAuthorGate(0n, ethers.ZeroAddress, false)) !== undefined;
+  }
+
+  /** `ContextGraphs.isAuthorizedAuthor`; with `askOthersOnFalse`, a `false` is checked on the other endpoints. */
+  protected async readContextGraphAuthorGate(
+    contextGraphId: bigint,
+    author: string,
+    askOthersOnFalse: boolean,
+  ): Promise<boolean | undefined> {
+    await this.init();
+    const contextGraphs = this.contracts.contextGraphs;
+    if (!contextGraphs) return undefined;
+    const normalized = ethers.getAddress(author);
+    try {
+      const allowed: boolean = await this.readContractWith(
+        contextGraphs,
+        'contextGraphs.isAuthorizedAuthor',
+        (c) => c.isAuthorizedAuthor(contextGraphId, normalized),
+        {
+          isRetryable: (err) => isRpcEndpointFailoverEligible(err) && !isAbsentContractViewError(err),
+          ...(askOthersOnFalse ? { isEmptyResult: (value: unknown) => value === false } : {}),
+        },
+      );
+      return Boolean(allowed);
+    } catch (err) {
+      if (await this.contextGraphsLacks(contextGraphs, 'isAuthorizedAuthor', err)) return undefined;
+      throw isRevertWithoutData(err) ? contextGraphsCallFailedError('isAuthorizedAuthor', err) : err;
+    }
   }
 
   /** Whether `err`, from calling `method`, proves the deployed ContextGraphs lacks it; see `contextGraphsMethodAbsent`. */

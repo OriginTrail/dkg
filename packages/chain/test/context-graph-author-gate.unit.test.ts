@@ -77,8 +77,8 @@ function jsonRpcErrorOnCall(): Error {
   }
 }
 
-function adapterWith(contextGraphs: unknown, options: { code?: string } = {}) {
-  const adapter = new EVMChainAdapter(minimalConfig());
+function adapterWith(contextGraphs: unknown, options: { code?: string; rpcUrls?: string[] } = {}) {
+  const adapter = new EVMChainAdapter({ ...minimalConfig(), ...(options.rpcUrls ? { rpcUrls: options.rpcUrls } : {}) });
   const getCode = vi.fn(async () => options.code ?? runtimeCode());
   const readProvider = (adapter as any).readProvider.bind(adapter);
   (adapter as any).readProvider = (label: string, fn: (provider: unknown) => Promise<unknown>, opts?: unknown) =>
@@ -214,6 +214,22 @@ describe('EVMChainAdapter.isAuthorizedAuthor', () => {
     // The capability probe that registration and create ask fails the same way, never "before 10.1.0".
     await expect(adapter.supportsContextGraphPublisherList()).rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED' });
     expect(adapter.codeReads).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks the other endpoints before it answers no, since an endpoint behind the chain says no', async () => {
+    const answers = [false, true];
+    const lagging = vi.fn(async () => answers.shift() ?? false);
+    const adapter = adapterWith({ isAuthorizedAuthor: lagging }, { rpcUrls: ['http://127.0.0.1:59997'] });
+    await expect(adapter.isAuthorizedAuthor(7n, AUTHOR)).resolves.toBe(true);
+    expect(lagging).toHaveBeenCalledTimes(2);
+
+    const refused = vi.fn(async () => false);
+    const both = adapterWith({ isAuthorizedAuthor: refused }, { rpcUrls: ['http://127.0.0.1:59997'] });
+    await expect(both.isAuthorizedAuthor(7n, AUTHOR)).resolves.toBe(false);
+    expect(refused).toHaveBeenCalledTimes(2);
+    // The capability probe takes the first answer: 10.1.0 says no to the zero address on every endpoint.
+    await expect(both.supportsContextGraphPublisherList()).resolves.toBe(true);
+    expect(refused).toHaveBeenCalledTimes(3);
   });
 
   it('resolves undefined without a ContextGraphs binding', async () => {

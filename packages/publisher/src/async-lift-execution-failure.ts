@@ -14,8 +14,10 @@ import { isPermanentAuthorCapabilityFailure, decidePublishExceptionFailure, read
 import {
   type LiftJobFailureCode,
   type LiftJobFailureMetadata,
+  type LiftJobRetryMetadata,
   type LiftJobState,
 } from './lift-job.js';
+import { AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER_CODE } from './author-publisher-preflight.js';
 import { isStoreOperationProvenNotStarted } from './promote-replay-safety.js';
 import { isKnowledgeAssetWorkspaceHeadCorruptError } from './workspace-resolution.js';
 
@@ -208,6 +210,21 @@ export interface ExecutionFailureInput {
   readonly evidence?: ExecutionFailureEvidence;
   /** Lazy: read only when a timeout is recorded, so a clock that advances per call is read as often as ever. */
   readonly now: () => number;
+  /** The job's retry record; absent reads as a job that was never retried. See {@link isFirstAuthorListRefusal}. */
+  readonly retries?: Pick<LiftJobRetryMetadata, 'retryCount' | 'maxRetries' | 'lastRetryReason'>;
+}
+
+/**
+ * OT-RFC-76: an endpoint behind the chain refuses an author it has not yet seen added to the
+ * graph's publisher list (a publish right after the author was added, or right after the graph was
+ * registered). So the first such refusal on a job is recorded as the retryable
+ * `authority_unavailable`, while the job still has a retry left; a refusal on the retry that
+ * follows is `authority_forbidden`, terminal.
+ */
+function isFirstAuthorListRefusal(error: unknown, retries: ExecutionFailureInput['retries']): boolean {
+  if (readPublishErrorFacts(error).code !== AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER_CODE) return false;
+  if (!retries) return true;
+  return retries.lastRetryReason !== 'authority_unavailable' && retries.retryCount < retries.maxRetries;
 }
 
 /**
@@ -258,7 +275,9 @@ export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFai
   const errorPayloadRef = `urn:dkg:publisher:error:${jobId}`;
 
   if (origin === 'claimed' || origin === 'validated') {
-    const code = classified.requiresProof && !dependencyRetrySafe ? 'validation_unknown' : classified.code;
+    const code = classified.requiresProof && !dependencyRetrySafe ? 'validation_unknown'
+      : classified.code === 'authority_forbidden' && isFirstAuthorListRefusal(error, input.retries) ? 'authority_unavailable'
+      : classified.code;
     const { cause } = classified;
     // Never serialize the cause: store responses and content guards can embed private payloads.
     const diagnosticMessage = code === 'validation_unknown' ? 'Publication validation failed for an unknown reason'

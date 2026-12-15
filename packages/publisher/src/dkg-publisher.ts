@@ -152,7 +152,7 @@ import {
   type CASCondition,
 } from './errors.js';
 import { RpcPreconditionError, isQuorumUnmetError } from './ack-errors.js';
-import { assertAuthorIsContextGraphPublisher } from './author-publisher-preflight.js';
+import { assertAuthorIsContextGraphPublisher, type AuthorGateRecheckOptions } from './author-publisher-preflight.js';
 import { stripOptionalLiteral } from './sparql-binding-literal.js';
 import {
   runLegacyWorkingMemoryMigration,
@@ -480,6 +480,8 @@ export interface DKGPublisherConfig {
    * the lifecycle subject; the history API returns `events: []` gracefully.
    */
   provenanceEvents?: boolean;
+  /** OT-RFC-76: how a "no" from the author gate is asked again before a publish is refused. */
+  authorGateRecheck?: AuthorGateRecheckOptions;
 }
 
 export type { WorkspaceSenderKeyEncryptInput, WorkspaceSenderKeyEncryptor } from './workspace-agent-recipients.js';
@@ -984,6 +986,7 @@ export class DKGPublisher implements Publisher {
   private readonly reconciledKaAuthors = new Set<string>();
   /** RFC ka-metadata-trim P3.3 — gate for the lifecycle PROV event rows (default true). */
   private readonly provenanceEvents: boolean;
+  private readonly authorGateRecheck: AuthorGateRecheckOptions | undefined;
 
   constructor(config: DKGPublisherConfig) {
     this.store = config.store;
@@ -997,6 +1000,7 @@ export class DKGPublisher implements Publisher {
       config.resolveDurableRootMaterializationAtomicCompanion;
     this.resolveUnregisteredSubGraph = config.resolveUnregisteredSubGraph;
     this.provenanceEvents = config.provenanceEvents !== false;
+    this.authorGateRecheck = config.authorGateRecheck;
     this.eventBus = config.eventBus;
     this.keypair = config.keypair;
     this.publisherNodeIdentityId = config.publisherNodeIdentityId ?? 0n;
@@ -3203,7 +3207,9 @@ export class DKGPublisher implements Publisher {
     // OT-RFC-76: a curated graph binds a KA only from an author on its publisher list.
     // Ask before any core is asked for an ACK; the chain decides if the gate can't answer.
     if (shouldCollectV10ACKs) {
-      await assertAuthorIsContextGraphPublisher(this.chain, v10CgDomain, options.precomputedAttestation?.authorAddress);
+      await assertAuthorIsContextGraphPublisher(
+        this.chain, v10CgDomain, options.precomputedAttestation?.authorAddress, this.authorGateRecheck,
+      );
     }
     let v10ACKs: V10CoreNodeACK[] | undefined;
     if (shouldCollectV10ACKs) {

@@ -224,6 +224,7 @@ export {
   AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER_CODE,
   AuthorNotContextGraphPublisherError,
   assertAuthorIsContextGraphPublisher,
+  type AuthorGateRecheckOptions,
 } from './author-publisher-preflight.js';
 export {
   StorageACKHandler,
