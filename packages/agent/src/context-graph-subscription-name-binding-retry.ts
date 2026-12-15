@@ -38,7 +38,7 @@ import { CONTEXT_GRAPH_NAME_HASH_RESOLUTION_TIMEOUT_MS } from './dkg-agent-const
 
 import { checkSubscriptionAuthority } from './subscription-authority-check.js';
 import type { ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
-import { recoverPersistedSubscriptionRow, type SubscriptionRecoverySchedulingPorts } from './context-graph-subscription-recover-row.js';
+import { recoverPersistedSubscriptionRow, retainUnavailable, type SubscriptionRecoverySchedulingPorts } from './context-graph-subscription-recover-row.js';
 import { SubscriptionRetryExecutor, type SubscriptionRetryRow, type SubscriptionRetryLease } from './subscription-retry-executor.js';
 
 /** Pause after the first unanswered check, and the shortest a wake-up leaves. */
@@ -149,6 +149,7 @@ export class PersistedSubscriptionNameBindingRetry {
     held.checks += 1;
     const outcome = await recoverPersistedSubscriptionRow(row.id, {
       ...this.ports,
+      refused: retainUnavailable(this.ports),
       resolveAuthority: saved => checkSubscriptionAuthority(lease, signal => this.ports.resolveAuthority(saved, signal)),
     }, lease);
     held.lastCheckAt = this.#now();
