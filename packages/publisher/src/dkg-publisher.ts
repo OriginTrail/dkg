@@ -5,7 +5,7 @@ import { assertionLifecycleWriteLockKey, writeLocksForStore } from './store-writ
 import { assertNoUnfinishedBoundShare, unfinishedBoundShareError } from './bound-share-mutation-guard.js';
 import type { BoundPromoteRequest } from './async-promote-queue-types.js';
 import { readAssertionPromoteEvidence, parsePromoteLifecycleLiteral } from './assertion-promote-evidence.js';
-import { confirmedVmSupersedesSeal, verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
+import { verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
 import { snapshotPublisherPromoteOptions, type PublisherAssertionPromoteOptions, type AssertionPromoteResult } from './assertion-promote-types.js';
 export type { PublisherAssertionPromoteOptions } from './assertion-promote-types.js';
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
@@ -39,6 +39,7 @@ import { measureCanonicalPublicationPayload } from './publication-payload-measur
 import { skolemizeByEntity, skolemizeKnowledgeAsset, skolemizeKnowledgeAssetParts } from './auto-partition.js';
 import { rejectUserAuthoredProtocolMetadata } from './protocol-metadata.js';
 import { assertNoKnowledgeAssetPayloadNamedGraphs } from './knowledge-asset-graph-policy.js';
+import type { PreparedSwmObservation } from './ordinary-swm-observation.js';
 import { swmKaWriteLockKey, withKeyedLocks } from './keyed-lock.js';
 import { tagPromoteStep } from './promote-step-tag.js';
 import {
@@ -132,8 +133,8 @@ import { ethers } from 'ethers';
 import {
   parseWorkspaceAgentRecipientResolution,
   projectWorkspaceAgentRecipientFanout,
-  type WorkspaceAgentRecipientResolution,
   type WorkspaceAgentRecipientResolver,
+  type WorkspaceSenderKeyEncryptor,
 } from './workspace-agent-recipients.js';
 import {
   createCapturedWorkspaceGossipPayload, createResolveCurrentWorkspaceGossipPayload,
@@ -457,6 +458,8 @@ export interface DKGPublisherConfig {
   /** Allocate packed mint IDs and reconcile the author floor on first use.
    * Optional for mocks; real EVM publishing requires a reserved ID. */
   kaAllocator?: KaIdAllocator;
+  /** Trusted node-owned handoff, before an ordinary share can become externally visible. */
+  retainPreparedSwmObservation?: (identity: PreparedSwmObservation) => Promise<'durable' | void>;
   /**
    * Synchronous root-only resolver for metadata that must share the SWM graph's
    * atomic commit. It runs after validation and durable operation-intent
@@ -478,23 +481,7 @@ export interface DKGPublisherConfig {
   provenanceEvents?: boolean;
 }
 
-
-export interface WorkspaceSenderKeyEncryptInput {
-  contextGraphId: string;
-  plaintext: Uint8Array;
-  senderAgentAddress: string;
-  operationId: string;
-  shareOperationId: string;
-  timestampMs: number;
-  subGraphName?: string;
-  publisherPeerId: string;
-  /** The exact validated recipients used for both encryption and transport. */
-  resolution: Extract<WorkspaceAgentRecipientResolution, { readonly requiresEncryption: true }>;
-}
-
-export type WorkspaceSenderKeyEncryptor = (
-  input: WorkspaceSenderKeyEncryptInput,
-) => Promise<Uint8Array>;
+export type { WorkspaceSenderKeyEncryptInput, WorkspaceSenderKeyEncryptor } from './workspace-agent-recipients.js';
 
 interface PublisherAddressResolutionOptions {
   includeReservingPublisherProbe?: boolean;
@@ -987,6 +974,7 @@ export class DKGPublisher implements Publisher {
   private readonly publishedSnapshotRetirement: PublishedSnapshotRetirement;
   /** OT-RFC-43 Option 1 — deterministic KA-id allocator (optional; see DKGPublisherConfig). */
   private readonly kaAllocator?: KaIdAllocator;
+  private readonly retainPreparedSwmObservation?: DKGPublisherConfig['retainPreparedSwmObservation'];
   private readonly resolveDurableRootPromotionAtomicCompanion?: DurableRootPromotionAtomicCompanionResolver;
   private readonly resolveDurableRootMaterializationAtomicCompanion?:
     DurableRootAtomicCompanionResolver;
@@ -1001,6 +989,7 @@ export class DKGPublisher implements Publisher {
     this.promoteOwnershipReader = config.promoteOwnershipReader ?? createPromoteOwnershipReader(config.store);
     this.chain = config.chain;
     this.kaAllocator = config.kaAllocator;
+    this.retainPreparedSwmObservation = config.retainPreparedSwmObservation;
     this.resolveDurableRootPromotionAtomicCompanion =
       config.resolveDurableRootPromotionAtomicCompanion;
     this.resolveDurableRootMaterializationAtomicCompanion =
@@ -1829,6 +1818,7 @@ export class DKGPublisher implements Publisher {
       publisherPeerId: string;
     },
     resolveRecipients = this.workspaceAgentRecipientResolver,
+    encryptWithSenderKey = this.workspaceSenderKeyEncryptor,
   ): Promise<EncodedWorkspaceGossipPayload> {
     const scope = { kind: 'known' as const, subGraphName: options.subGraphName ?? null };
     if (options.localOnly || !resolveRecipients) {
@@ -1854,9 +1844,9 @@ export class DKGPublisher implements Publisher {
       options.publisherPeerId,
     );
 
-    if (this.workspaceSenderKeyEncryptor) {
+    if (encryptWithSenderKey) {
       return createCapturedWorkspaceGossipPayload(
-        await this.workspaceSenderKeyEncryptor({
+        await encryptWithSenderKey({
           contextGraphId,
           plaintext,
           senderAgentAddress: options.senderAgentAddress,
@@ -8074,7 +8064,7 @@ export class DKGPublisher implements Publisher {
     await this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
   }
   private verifyCompletedAssertionPromote(contextGraphId: string, name: string, agentAddress: string,
-    seal: AssertionSeal, subGraphName?: string, operationId?: string, authority?: PublisherAssertionPromoteOptions['executionAuthority']): Promise<AssertionPromoteResult | null> {
+    seal: AssertionSeal, subGraphName?: string, operationId?: string, authority?: PublisherAssertionPromoteOptions['executionAuthority'], allowSupersedingVm = false): Promise<AssertionPromoteResult | null> {
     return verifyCompletedLegacyPromote({ store: this.store, privateStore: this.privateStore,
       scopedQuads: graph => this.assertionScopedQuads(graph),
       cleanupVm: async graph => {
@@ -8082,16 +8072,13 @@ export class DKGPublisher implements Publisher {
           await authority?.assertCurrent();
           await this.dropAssertionScopedGraphs(graph, authority);
         }
-        if (await this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName))
-          await this.clearPreparedShareCompletion(contextGraphId, name, agentAddress, subGraphName, authority);
       },
       hasMarker: () => this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName),
       hasTail: (scope, id) => this.hasDurableAssertionPromoteTail(contextGraphId, id, scope.ual, scope.assertionVersion, subGraphName),
-      validatePayload: async (publicQuads, privateQuads) => {
-        try { return await validateGraphScopedPayloadAgainstSeal(seal, publicQuads, privateQuads, 'completed-memory'); }
-        catch (error) { await this.clearPreparedShareCompletion(contextGraphId, name, agentAddress, subGraphName, authority); throw error; }
-      },
-    }, contextGraphId, name, agentAddress, seal, subGraphName, operationId);
+      clearMarker: () => this.clearPreparedShareCompletion(contextGraphId, name, agentAddress, subGraphName, authority),
+      logMismatch: mismatch => this.log.warn(createOperationContext('share'),
+        `Completed VM check failed and its supersession proof could not complete: ${mismatch}`),
+    }, contextGraphId, name, agentAddress, seal, subGraphName, operationId, allowSupersedingVm);
   }
 
   async assertionPromote(contextGraphId: string, name: string, agentAddress: string,
@@ -8218,23 +8205,8 @@ export class DKGPublisher implements Publisher {
       // left stale WM behind. Never re-promote that copy or regress VM lifecycle.
       // A sanctioned reopened draft has a new WM lifecycle/seal instead.
       // Validate the exact VM payload before accepting the stale retry as a no-op.
-      let completed: AssertionPromoteResult | null;
-      try { completed = await this.verifyCompletedAssertionPromote(contextGraphId, name, agentAddress, seal, opts?.subGraphName); } catch (error) {
-        // A bound replay accepts only a proven, strictly newer confirmed version of the same VM graph. It writes no VM, WM,
-        // private content or gossip; a failed payload validation has already cleared the share-complete marker, as the VM no-op does.
-        if (!opts?.recoveryBinding || !await confirmedVmSupersedesSeal({ store: this.store, privateStore: this.privateStore,
-          scopedQuads: graph => this.assertionScopedQuads(graph) }, contextGraphId, seal, opts.subGraphName).catch(proofError => {
-          // Keep the mismatch visible when the proof itself fails; the proof's error decides the retry.
-          const mismatch = error instanceof Error ? error.message : String(error);
-          this.log.warn(createOperationContext('share'), `Completed VM check failed and its supersession proof could not complete: ${mismatch}`);
-          throw proofError;
-        })) throw error;
-        // The caught error may be the marker clear itself: accept the newer version only once the marker is gone, so a
-        // failed deletion keeps the replay failing and its bound owner in place.
-        if (await this.hasSwmShareComplete(contextGraphId, name, agentAddress, opts.subGraphName))
-          await this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, opts.subGraphName);
-        return { promotedCount: 0, promotedAllRoots: false };
-      }
+      const completed = await this.verifyCompletedAssertionPromote(contextGraphId, name, agentAddress, seal,
+        opts?.subGraphName, undefined, opts?.executionAuthority, Boolean(opts?.recoveryBinding));
       if (!completed) throw new Error('Cannot verify completed VM promotion');
       return { promotedCount: 0, promotedAllRoots: false };
     }
@@ -8540,6 +8512,7 @@ export class DKGPublisher implements Publisher {
             publisherPeerId: operationPublisherPeerId,
           },
           opts?.resolveWorkspaceRecipients,
+          opts?.encryptWorkspacePayload,
         ),
       );
 
@@ -8617,6 +8590,11 @@ export class DKGPublisher implements Publisher {
         );
       }
     }
+
+    // The callback is configured by the owning node, never accepted from a share
+    // request. Bound jobs already own recovery; local captures owe no signed catalog row.
+    const swmObservationOwner = !opts?.recoveryBinding && !opts?.localOnly && shareEvidence
+      ? await this.retainPreparedSwmObservation?.(shareEvidence) : undefined;
 
     // Resolve and snapshot the optional root companion before an external
     // confirmer can observe this operation. Its rows are not written yet: the
@@ -8759,6 +8737,7 @@ export class DKGPublisher implements Publisher {
       gossipMessage: gossipPayload?.message,
       promotedAllRoots: true,
       shareOperationId: operationId,
+      ...(swmObservationOwner === 'durable' ? { swmObservationOwner } : {}),
       ...(shareEvidence ? { shareEvidence } : {}),
     };
   }

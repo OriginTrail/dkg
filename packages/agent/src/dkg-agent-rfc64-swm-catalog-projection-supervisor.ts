@@ -34,7 +34,7 @@ import {
   CatalogRepairLaneInactiveErrorV1,
   type CatalogRepairDiagnosticV1,
 } from './rfc64/catalog-repair-diagnostics-v1.js';
-import { CatalogRepairRetryV1, type CatalogRepairRevisionHintV1 } from './rfc64/catalog-repair-retry-v1.js';
+import { CatalogRepairRetryV1, type CatalogRepairObservationV1 } from './rfc64/catalog-repair-retry-v1.js';
 import { finalizedPrivateRepairKeyV1 } from './internal/finalized-private-placement-key.js';
 import {
   FullCatalogParkingV1,
@@ -133,9 +133,9 @@ interface ProjectionOwnerDependenciesV1 {
   readonly readFinalizedPlacementAuthority: (contextGraphId: string) => FinalizedPlacementAuthorityV1;
   /** GH#3134 — the sweep counts of finalized assets' inventory rows, once the node has run a sweep. */
   readonly readFinalizedRowHealCounts?: () => FinalizedRowHealCountsV1 | undefined;
-  readonly readRepairRevision: (
+  readonly readRepairObservation: (
     contextGraphId: ContextGraphIdV1, authorAddress: EvmAddressV1,
-  ) => CatalogRepairRevisionHintV1 | null;
+  ) => CatalogRepairObservationV1;
   readonly listFinalizedPrivateRepairsAsync: (signal: AbortSignal) => Promise<readonly Rfc64FinalizedPrivatePlacementRepairV1[]>;
   readonly listFinalizedPrivateRepairs: () => readonly Readonly<
     Rfc64FinalizedPrivatePlacementRepairV1
@@ -179,7 +179,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
       if (repair.contextGraphId !== contextGraphId) continue;
       try {
         if (!this.#dependencies.acceptsPublicRootLane(repair.contextGraphId)) {
-          repair.retry.observe(null);
+          repair.retry.observe({ kind: 'inactive' });
         }
       } catch { /* Scheduling hints must not reject a subscription transition. */ }
     }
@@ -248,7 +248,7 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     if (this.#admissionClosed) return false;
     if (!this.#dependencies.acceptsPublicRootLane(params.contextGraphId)) {
       this.#state?.repairs.find((repair) => repair.contextGraphId === params.contextGraphId
-        && repair.authorAddress === params.authorAddress)?.retry.observe(null);
+        && repair.authorAddress === params.authorAddress)?.retry.observe({ kind: 'inactive' });
       return false;
     }
     const state = this.#ensureState(params.ctx);
@@ -443,11 +443,10 @@ export class Rfc64SwmCatalogProjectionOwnerV1 implements Rfc64CatalogWorkloadOwn
     authorAddress: EvmAddressV1,
   ): boolean | undefined {
     try {
-      const active = this.#dependencies.acceptsPublicRootLane(contextGraphId);
-      return retry.observe(active
-        ? this.#dependencies.readRepairRevision(contextGraphId, authorAddress) : null);
+      const observation = this.#dependencies.readRepairObservation(contextGraphId, authorAddress);
+      return observation.kind === 'unavailable' ? undefined : retry.observe(observation);
     } catch (error) {
-      if (error instanceof SwmCatalogAuthorityNotReady) return retry.observe(null);
+      if (error instanceof SwmCatalogAuthorityNotReady) return retry.observe({ kind: 'inactive' });
       // Unknown hint failures cannot reset cooldown; only typed lane absence can.
       return undefined;
     }

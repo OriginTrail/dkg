@@ -20,7 +20,7 @@ import {
   type FinalizationRecoveryStore,
 } from './finalization-recovery-store.js';
 import { FinalizationPublisherAuthorityObserver, type FinalizationPublisherAuthorityLiveEntry } from './finalization-publisher-authority-observer.js';
-import { supersedeEntryHeldInVerifiedMemory, type ExactVerifiedMemoryCopy, type ExactVerifiedMemoryCopyQuery } from './finalization-recovery-verified-memory.js';
+import { replayVerifiedMemoryReader, supersedeEntryHeldInVerifiedMemory, type ResolvedVerifiedMemoryCopy, type VerifiedMemoryCopyReader, type ExactVerifiedMemoryCopyQuery } from './finalization-recovery-verified-memory.js';
 
 export type FinalizationRecoveryApplyOutcome =
   | 'applied'
@@ -40,6 +40,7 @@ export interface FinalizationRecoveryLiveInput {
   contextGraphId: string;
   sourcePeerId?: string;
   candidate: ParsedGraphScopedFinalization;
+  verifiedMemory?: VerifiedMemoryCopyReader;
 }
 
 export type FinalizationRecoveryLiveProcessResult =
@@ -189,6 +190,7 @@ export interface FinalizationRecoveryMaterializer<
     evidence: VerifiedGraphScopedFinalizationEvidence;
   }): Promise<FinalizationRecoveryReplayMaterializationOutcome>;
   recoverVerifiedEvidence(input: {
+    verifiedMemory: VerifiedMemoryCopyReader;
     replay: FinalizationRecoveryReplayInput;
     entry: FinalizationRecoveryEntry;
     candidate: ParsedGraphScopedFinalization;
@@ -200,7 +202,7 @@ export interface FinalizationRecoveryMaterializer<
     reason: string;
   }): Promise<FinalizationRecoveryInvalidationOutcome>;
   /** How Verified Memory holds this exact assertion, verified against `merkleRoot`, if it does. */
-  findExactVerifiedMemoryCopy(query: ExactVerifiedMemoryCopyQuery): Promise<ExactVerifiedMemoryCopy | undefined>;
+  resolveVerifiedMemoryCopy(query: ExactVerifiedMemoryCopyQuery): Promise<ResolvedVerifiedMemoryCopy>;
   isRetryableError(error: unknown): boolean;
 }
 
@@ -1954,7 +1956,9 @@ export class FinalizationRecovery<
         );
       }
 
-      const ensured = await this.ensureVerifiedReplayEntry(entry, candidate, input);
+      const verifiedMemory = replayVerifiedMemoryReader(() => this.materializer.resolveVerifiedMemoryCopy({
+        contextGraphId: entry.contextGraphId, candidate, merkleRoot: ethers.getBytes(input.merkleRoot) }));
+      const ensured = await this.ensureVerifiedReplayEntry(entry, candidate, input, verifiedMemory);
       if (ensured.status === 'invalid') return 'none' as const;
       const replayEntry = ensured.entry;
       activeEntry = replayEntry;
@@ -2024,7 +2028,7 @@ export class FinalizationRecovery<
           ?? replayEntry.sourcePeerId;
         result = await this.materialize(
           {
-            rawMessage: replayEntry.rawMessage,
+            verifiedMemory, rawMessage: replayEntry.rawMessage,
             contextGraphId: replayEntry.contextGraphId,
             ...(recoverySourcePeerId ? { sourcePeerId: recoverySourcePeerId } : {}),
             candidate,
@@ -2032,9 +2036,9 @@ export class FinalizationRecovery<
           { kind: 'recovery', entry: replayEntry },
         );
         if (await supersedeEntryHeldInVerifiedMemory({
-          entry: replayEntry, candidate, merkleRoot: input.merkleRoot,
+          entry: replayEntry,
           failureCode: result.outcome === 'deferred' ? result.failureCode : undefined,
-          materializer: this.materializer, log: this.log,
+          verifiedMemory, log: this.log,
           supersede: (reason) => this.transition(replayEntry, 'SUPERSEDED', reason),
         })) return deferredRetryDelay === undefined ? 'none' as const : 'recovered' as const;
       }
@@ -2080,11 +2084,13 @@ export class FinalizationRecovery<
     entry: FinalizationRecoveryEntry,
     candidate: ParsedGraphScopedFinalization,
     replay: FinalizationRecoveryReplayInput,
+    verifiedMemory: VerifiedMemoryCopyReader,
   ): Promise<EnsuredVerifiedReplayEntry> {
     const persistedEvidence = entry.state === 'VERIFIED';
     const evidence = persistedEvidence
       ? entry.verifiedEvidence
       : await this.materializer.recoverVerifiedEvidence({
+          verifiedMemory,
           replay,
           entry,
           candidate,
