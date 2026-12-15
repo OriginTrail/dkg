@@ -1,3 +1,4 @@
+import { SubscriptionRecoveryCoordinator } from '../src/subscription-recovery-owner.js';
 import { recoverDeferredContextGraphSubscriptionAuthorities as recoverRows } from '../src/context-graph-subscription-authority-recovery.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -66,6 +67,7 @@ function host(rows: ContextGraphSubscriptionRecord[], options: {
   let maxInFlight = 0;
   const state = { current: true, capHasRoom: options.capHasRoom ?? true };
   const ports: NameBindingRetryPorts = {
+    recovery: new SubscriptionRecoveryCoordinator(),
     signal: controller.signal,
     isCurrent: () => state.current,
     dormancy: (id) => dormancy.get(id),
@@ -92,9 +94,9 @@ function host(rows: ContextGraphSubscriptionRecord[], options: {
       dormancy.set(id, 'activationCap');
       capped.push(id);
     },
-    activate: async (r, onChainId, revision, isCurrent) => {
+    activate: async (r, onChainId, isCurrent) => {
       if (r.coreHosted !== true && !state.capHasRoom) throw new SubscriptionActivationCapacityError();
-      if (!isCurrent() || (revisions.get(r.id) ?? 0) !== revision) throw new Error('stale');
+      if (!isCurrent()) throw new Error('stale');
       subscriptions.set(r.id, { syncMode: 'always-on', subscribed: r.subscribed, synced: r.synced, onChainId });
       saved.set(r.id, { ...r, ...(onChainId === undefined ? {} : { onChainId }) });
       dormancy.delete(r.id);
@@ -390,12 +392,12 @@ describe('asking again for a row left dormant without its chain name binding', (
     const h = host([row('public-graph')], { answers: { 'public-graph': [ALLOWED(77n)] } });
     const activate = h.ports.activate;
     let failures = 2;
-    h.ports.activate = async (r, onChainId, revision, isCurrent) => {
+    h.ports.activate = async (r, onChainId, isCurrent) => {
       if (failures > 0) {
         failures -= 1;
         throw new Error('store write failed');
       }
-      return activate(r, onChainId, revision, isCurrent);
+      return activate(r, onChainId, isCurrent);
     };
     const retry = h.retry();
 
@@ -498,6 +500,8 @@ describe('background recovery and the name-binding retry', () => {
       ['held', 'authorityUnavailable'],
       ['other', 'authorityUnavailable'],
     ]);
+    const recovery = new SubscriptionRecoveryCoordinator();
+    recovery.claim('held', 1, new AbortController().signal);
     const loaded: string[] = [];
     const resolved: string[] = [];
     const activated: string[] = [];
@@ -523,7 +527,7 @@ describe('background recovery and the name-binding retry', () => {
       activate: async (r) => { activated.push(r.id); dormancy.delete(r.id); },
       warn: () => undefined,
       capped: () => undefined,
-      heldElsewhere: (id) => id === 'held',
+      recovery,
     });
 
     expect(loaded).not.toContain('held');
