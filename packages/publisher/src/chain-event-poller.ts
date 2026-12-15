@@ -396,12 +396,7 @@ export class ChainEventPoller {
             };
           },
         },
-        persistCeiling: () => {
-          const ceilings = [this.collectionUpdateQueue.persistCeiling(), this.collectionUpdatesPersistCeiling?.()]
-            .filter((ceiling): ceiling is number => ceiling !== undefined && Number.isSafeInteger(ceiling));
-          return ceilings.length === 0 ? undefined : Math.min(...ceilings);
-        },
-
+        persistCeiling: this.collectionUpdatesPersistCeiling,
       },
       {
         name: 'allowListUpdates',

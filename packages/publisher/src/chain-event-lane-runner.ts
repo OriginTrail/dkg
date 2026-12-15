@@ -411,10 +411,13 @@ export class ChainEventLaneRunner {
 
   /** The scanned block, held at the lane's persist ceiling when it has one. */
   private persistableCursor(lane: ChainEventPollerLaneRuntime, scannedBlock: number): number {
-    const ceiling = lane.spec.persistCeiling?.();
-    return ceiling === undefined || !Number.isSafeInteger(ceiling)
-      ? scannedBlock
-      : Math.max(0, Math.min(scannedBlock, ceiling));
+    const external = lane.spec.persistCeiling?.();
+    const oldest = lane.spec.replay?.retention?.oldestRetainedBlock();
+    return Math.max(0, Math.min(
+      scannedBlock,
+      external !== undefined && Number.isSafeInteger(external) ? external : Infinity,
+      oldest === undefined ? Infinity : oldest - 1,
+    ));
   }
 
   private async scanLane(
@@ -530,7 +533,12 @@ export class ChainEventLaneRunner {
       signal?.throwIfAborted();
       const completion = replay?.validated(state.lastBlock);
       state.lastBlock = completion?.cursor ?? Math.max(state.lastBlock, upperBound);
-      if (completion?.kind === 'retry') throw completion.error;
+      if (completion?.kind === 'retry') {
+        this.scanFailures.failed(lane.spec.name, fromBlock, false);
+        this.log.error(ctx, `Poll lane ${lane.spec.name} failed: Event replay admission refused`);
+        this.applyLaneSchedule(lane, { kind: 'failure', now });
+        return { lane, blockNumber: state.lastBlock, advanced: reset };
+      }
       advanced = true;
       this.scanFailures.succeeded(lane.spec.name);
       this.applyLaneSchedule(lane, { kind: 'success', now, caughtUp });

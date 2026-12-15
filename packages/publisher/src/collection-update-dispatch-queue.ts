@@ -20,19 +20,13 @@ export class CollectionUpdateDispatchQueue {
     return true;
   }
 
-  persistCeiling(): number | undefined {
-    let ceiling: number | undefined;
+  /** This boundary determines both how far to replay and how far to persist. */
+  oldestRetainedBlock(): number | undefined {
+    let oldest: number | undefined;
     for (const { event } of this.pending.values()) {
-      const before = Math.max(0, event.blockNumber - 1);
-      ceiling = ceiling === undefined ? before : Math.min(ceiling, before);
+      if (oldest === undefined || event.blockNumber < oldest) oldest = event.blockNumber;
     }
-    return ceiling;
-  }
-
-  /** Keep every retained callback inside a subsequent canonical scan. */
-  replayFromBlock(): number | undefined {
-    const ceiling = this.persistCeiling();
-    return ceiling === undefined ? undefined : ceiling + 1;
+    return oldest;
   }
 
   resetPastHead(head: number): void {
