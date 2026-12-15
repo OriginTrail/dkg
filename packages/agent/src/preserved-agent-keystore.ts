@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { ethers } from 'ethers';
 import { agentKeyWallet } from './author-signer.js';
 import {
   decodeWorkspaceEncryptionKey,
@@ -114,4 +115,35 @@ export function agentFromPreservedKeystore(
   } catch {
     throw unowned ?? invalid();
   }
+}
+
+/** Only an explicit, still-pending registration can bypass default-wallet recovery. */
+export function pendingAgentRegistrations(entries: Record<string, KeystoreEntry>, path: string): AgentKeyRecord[] {
+  const records: AgentKeyRecord[] = [];
+  for (const [address, entry] of Object.entries(entries)) {
+    const pending = entry.pendingRegistration;
+    if (!pending) continue;
+    const { name, framework, mode, createdAt, publicKey } = pending;
+    try {
+      if (!entry.authToken?.trim() || new Date(createdAt).toISOString() !== createdAt) throw new Error();
+      const agentAddress = ethers.computeAddress(publicKey);
+      if (agentAddress.toLowerCase() !== address) throw new Error();
+      if (mode === 'custodial') {
+        if (!entry.privateKey || !entry.workspaceEncryptionKeys?.length) throw new Error();
+        const { record } = agentFromPreservedKeystore(entry.privateKey, name, framework, entry, path);
+        if (record.publicKey !== publicKey) throw new Error();
+        records.push({ ...record, createdAt });
+      } else {
+        const keys = entry.workspaceEncryptionKeys ?? [];
+        if (entry.privateKey || keys.some(k => !verifyWorkspaceEncryptionKeyBinding(
+          agentAddress, k.encryptionKeyAlgorithm, k.publicEncryptionKey, k.encryptionKeyProof,
+        ))) throw new Error();
+        records.push({ name, framework, mode, publicKey, createdAt, agentAddress,
+          authToken: entry.authToken, workspaceEncryptionKeys: keys });
+      }
+    } catch {
+      throw new Error('Invalid pending agent registration in keystore. Restore the original credentials before starting.');
+    }
+  }
+  return records;
 }

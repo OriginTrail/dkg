@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, stat, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -569,6 +569,56 @@ describe('cold default-agent registration with an existing keystore', () => {
     const after = JSON.parse(await readFile(path, 'utf8'))[record.agentAddress.toLowerCase()];
     for (const key of saved.workspaceEncryptionKeys) expect(after.workspaceEncryptionKeys).toContainEqual(key);
     expect(record.workspaceEncryptionKeys.find(k => k.encryptionKeyId === keyId)?.revocationProof).toBeTruthy();
+  });
+
+  it.each(['custodial', 'self-sovereign'])('recovers a %s first registration missing from RDF on restart', async mode => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-registration-replay-')); dirs.push(dir);
+    const operational = ethers.Wallet.createRandom().privateKey;
+    const agent = await coldAgent(operational, dir);
+    const path = join(dir, 'agent-keystore.json');
+    const publicKey = mode === 'self-sovereign' ? ethers.Wallet.createRandom().publicKey : undefined;
+    vi.spyOn(agent, 'persistAgentToStore').mockRejectedValueOnce(new Error('RDF offline'));
+    await expect(agent.registerAgent('writer', { publicKey, framework: 'example' })).rejects.toThrow('RDF offline');
+    const [saved] = agent.listLocalAgents();
+    const address = saved.agentAddress.toLowerCase();
+    await agent.store.close();
+    agents.splice(agents.indexOf(agent), 1);
+
+    const restarted = await coldAgent(operational, dir);
+    const before = await readFile(path);
+    vi.spyOn(restarted, 'persistAgentToStore').mockRejectedValueOnce(new Error('still offline'));
+    await expect(restarted.loadAgentsFromStore()).rejects.toThrow('still offline');
+    expect(await readFile(path)).toEqual(before);
+    expect(restarted.listLocalAgents()).toEqual([]);
+    vi.restoreAllMocks();
+    await restarted.loadAgentsFromStore();
+    await restarted.reconcileDefaultAgent();
+    expect(restarted.listLocalAgents()).toMatchObject([{
+      agentAddress: saved.agentAddress, authToken: saved.authToken, createdAt: saved.createdAt,
+      name: 'writer', framework: 'example', mode,
+    }]);
+    expect(restarted.resolveAgentByToken(saved.authToken)).toBe(saved.agentAddress);
+    expect(JSON.parse(await readFile(path, 'utf8'))[address].pendingRegistration).toBeUndefined();
+    await expect(restarted.registerAgent('writer')).rejects.toThrow(/already/);
+    const replay = vi.spyOn(restarted, 'persistAgentToStore');
+    await restarted.loadAgentsFromStore();
+    expect(replay).not.toHaveBeenCalled();
+  });
+
+  it('preserves valid credentials and tightens restored POSIX permissions', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-registration-permissions-')); dirs.push(dir);
+    const wallet = ethers.Wallet.createRandom();
+    const agent = await coldAgent(wallet.privateKey, dir);
+    await agent.autoRegisterDefaultAgent();
+    const path = join(dir, 'agent-keystore.json');
+    const before = await readFile(path);
+    if (process.platform !== 'win32') await chmod(path, 0o644);
+    await agent.store.close(); agents.splice(agents.indexOf(agent), 1);
+    const restarted = await coldAgent(wallet.privateKey, dir);
+    await restarted.autoRegisterDefaultAgent();
+    expect(restarted.listLocalAgents()[0].agentAddress).toBe(wallet.address);
+    if (process.platform !== 'win32') expect((await stat(path)).mode & 0o777).toBe(0o600);
+    expect(await readFile(path)).toEqual(before);
   });
 
   it('retains the registered identity and name after an acknowledged-lost RDF write', async () => {

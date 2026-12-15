@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, readFile } from 'node:fs/promises';
 import { WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519 } from '@origintrail-official/dkg-core';
 import type { KeystoreEntry } from './agent-keystore.js';
 
@@ -15,6 +16,11 @@ function entryShape(value: unknown): value is KeystoreEntry {
   ])) return false;
   if (value.encryptionKeyAlgorithm !== undefined
     && value.encryptionKeyAlgorithm !== WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519) return false;
+  const registration = value.pendingRegistration;
+  if (registration !== undefined && (!object(registration)
+    || !['name', 'createdAt', 'publicKey'].every(field => typeof registration[field] === 'string')
+    || !optionalStrings(registration, ['framework'])
+    || (registration.mode !== 'custodial' && registration.mode !== 'self-sovereign'))) return false;
   const keys = value.workspaceEncryptionKeys;
   return keys === undefined || (Array.isArray(keys) && keys.every(key =>
     object(key) && key.encryptionKeyAlgorithm === WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519
@@ -83,5 +89,19 @@ export class AgentKeystoreReadError extends Error {
   constructor(readonly reason: 'read' | 'syntax' | 'shape', path: string, problem: string, advice: string) {
     super(`Cannot load agent keystore: ${reason} failure at ${path}: ${problem}. ${advice}`);
     this.name = 'AgentKeystoreReadError';
+  }
+}
+
+/** Backup tools may restore a valid keystore with overly permissive POSIX modes. */
+export async function secureAgentKeystore(path: string): Promise<void> {
+  if (process.platform === 'win32') return;
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.uid !== process.getuid?.()) throw new Error('Expected a regular keystore owned by this user');
+    if ((info.mode & 0o777) !== 0o600) await file.chmod(0o600);
+    if (((await file.stat()).mode & 0o777) !== 0o600) throw new Error('Cannot secure agent keystore permissions');
+  } finally {
+    await file.close();
   }
 }

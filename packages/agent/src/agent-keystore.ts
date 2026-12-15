@@ -60,6 +60,8 @@ export interface WorkspaceEncryptionKeyEntry {
  * a daemon binary rolled back to v1 can still read the default key.
  */
 export interface KeystoreEntry {
+  /** Exists only until the first RDF write is acknowledged. */
+  pendingRegistration?: Pick<AgentKeyRecord, 'name' | 'framework' | 'mode' | 'publicKey' | 'createdAt'>;
   authToken?: string;
   privateKey?: string;
   workspaceEncryptionKeys?: WorkspaceEncryptionKeyEntry[];
@@ -169,7 +171,22 @@ const keystoreWriteLocks = new Map<string, Promise<void>>();
 export function writeKeystoreEntry(path: string, address: string, entry: KeystoreEntry): Promise<void> {
   return withKeyedLocks(keystoreWriteLocks, [path], async () => {
     const existing = await readAgentKeystore(path);
+    const prior = existing[address.toLowerCase()];
+    // A rotation or revocation can follow a failed registration before restart.
+    if (!entry.pendingRegistration && prior?.pendingRegistration && prior.authToken === entry.authToken) {
+      entry = { ...entry, pendingRegistration: prior.pendingRegistration };
+    }
     existing[address.toLowerCase()] = entry;
+    await writePrivateJson(path, existing);
+  });
+}
+
+export async function acknowledgeAgentRegistration(path: string, record: AgentKeyRecord): Promise<void> {
+  await withKeyedLocks(keystoreWriteLocks, [path], async () => {
+    const existing = await readAgentKeystore(path);
+    const entry = existing[record.agentAddress.toLowerCase()];
+    if (!entry?.pendingRegistration || entry.authToken !== record.authToken) return;
+    delete entry.pendingRegistration;
     await writePrivateJson(path, existing);
   });
 }
@@ -183,10 +200,12 @@ export function withAgentCredentialMutation<T>(owner: object, mutate: () => Prom
 }
 
 /** A credential save is strict, including a sync failure after replacement. */
-export async function saveAgentRecord(ksPath: string | null, record: AgentKeyRecord): Promise<void> {
+export async function saveAgentRecord(ksPath: string | null, record: AgentKeyRecord, registration = false): Promise<void> {
   if (!ksPath) throw new Error('Durable keystore is required');
   const defaultActive = activeWorkspaceEncryptionKeys(record)[0];
+  const { name, framework, mode, publicKey, createdAt } = record;
   await writeKeystoreEntry(ksPath, record.agentAddress, {
+    ...(registration ? { pendingRegistration: { name, framework, mode, publicKey, createdAt } } : {}),
     authToken: record.authToken,
     ...(record.privateKey ? { privateKey: record.privateKey } : {}),
     ...(record.workspaceEncryptionKeys.length
