@@ -1,6 +1,6 @@
 {
   "name": "@origintrail-official/dkg",
-  "version": "10.1.4",
+  "version": "10.2.0",
   "description": "Shared memory for AI agents. Runs an OriginTrail DKG node: a local knowledge graph your agents can write to, share with other agents and verify on-chain when it matters. Includes the dkg CLI and an MCP server for Claude Code, Cursor, Codex and other MCP clients.",
   "type": "module",
   "dkgBuildIdentity": "compiler",
@@ -95,14 +95,14 @@
     "better-sqlite3": "12.11.1",
     "commander": "^13",
     "ethers": "^6",
-    "js-yaml": "^4.1.1",
+    "js-yaml": "^4.3.2",
     "jsonc-parser": "3.3.1",
     "jsonld": "^8.3.3",
     "n3": "^2.0.1",
     "retimeable-signal": "1.0.1",
     "semver": "^7.7.4",
     "typescript": "^5.7",
-    "undici": "^7.29.1"
+    "undici": "^7.30.1"
   },
   "devDependencies": {
     "@origintrail-official/dkg-query": "workspace:*",
@@ -111,7 +111,7 @@
     "@types/n3": "^1.26.1",
     "@types/semver": "^7.8.0",
     "@vitest/coverage-v8": "^4.0.18",
-    "esbuild": "0.27.7",
+    "esbuild": "0.28.2",
     "vitest": "^4.0.18",
     "@types/jsonld": "^1.5.15"
   },

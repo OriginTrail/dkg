@@ -231,7 +231,8 @@ describe('marketplace funding whose answer is lost or comes late', () => {
       await waitForText(c, 'Epoch 664 is funded with 1 TRAC');
       expect(byTestId(c, 'mkt-key-step')).toBeTruthy();
       expect(fundings(node.writes).map((w) => w.body)).toEqual([CONFIRMED]);
-      expect(planSaves(node.writes).map((w) => w.body)).toEqual([{ plan: { services: CONFIRMED.services, source: { kind: 'wallet' }, renew: true, renewUntilEpoch: 670 }, fromEpoch: 665 }]);
+      // A first plan carries the node's default limit on automatic top-ups.
+      expect(planSaves(node.writes).map((w) => w.body)).toEqual([{ plan: { services: CONFIRMED.services, source: { kind: 'wallet' }, renew: true, renewUntilEpoch: 670, topUpLimit: 1 }, fromEpoch: 665 }]);
       // The transaction is not shown: the answer that named it was lost.
       expect(byTestId(c, 'mkt-funded')?.querySelector('[data-copy="flow.tx"]')).toBeNull();
     });

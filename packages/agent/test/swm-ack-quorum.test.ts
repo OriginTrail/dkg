@@ -1193,3 +1193,135 @@ describe('createSwmAckQuorum: direct members', () => {
     expect(q.inspect('op-stray')).toBeUndefined();
   });
 });
+
+// A share's tracking hands the members it still waits for to its caller when it
+// ends: a root write that a member declined for now is then offered to that
+// member again (`swm/pending-root-shares.ts`), past the hard deadline.
+describe('createSwmAckQuorum: onEnded hands over the members still waited for', () => {
+  function trackEnded(now: { t: number }, input: { expectedMembers: string[]; quorumThreshold?: number }) {
+    const ended: string[][] = [];
+    const q = makeQuorum({ now: () => now.t });
+    q.track({
+      shareOperationId: 'op-ended',
+      cgId: 'cg-1',
+      expectedMembers: input.expectedMembers,
+      payload: PAYLOAD,
+      enumerationSource: 'allowlist',
+      quorumThreshold: input.quorumThreshold ?? 1,
+      onEnded: (missingPeers) => { ended.push([...missingPeers]); },
+    });
+    return { q, ended };
+  }
+
+  it('reports the members that never acknowledged when the hard deadline reaps the record', () => {
+    const now = { t: 0 };
+    const { q, ended } = trackEnded(now, { expectedMembers: ['curator', 'member'] });
+    q.onAck('op-ended', 'member');
+    now.t = 5 * 60_000;
+    q.tick();
+    expect(q.inspect('op-ended')).toBeUndefined();
+    expect(ended).toEqual([['curator']]);
+    q.tick();
+    expect(ended).toHaveLength(1);
+  });
+
+  it('reports nobody when every member acknowledged, and leaves out a dropped member', () => {
+    const now = { t: 0 };
+    const { q, ended } = trackEnded(now, { expectedMembers: ['curator', 'member', 'gone'] });
+    q.dropPeer('op-ended', 'gone');
+    q.onAck('op-ended', 'member');
+    expect(ended).toEqual([]);
+    q.onAck('op-ended', 'curator');
+    expect(ended).toEqual([[]]);
+  });
+
+  it('reports which of them declined the share for now, on the first send or a top-up', () => {
+    const now = { t: 0 };
+    const reported: string[][] = [];
+    const q = makeQuorum({ now: () => now.t });
+    q.track({
+      shareOperationId: 'op-declined',
+      cgId: 'cg-1',
+      expectedMembers: ['curator', 'late', 'refused', 'took', 'silent'],
+      payload: PAYLOAD,
+      enumerationSource: 'allowlist',
+      quorumThreshold: 1,
+      onEnded: (missingPeers, declinedForNow) => { reported.push([...missingPeers], [...declinedForNow]); },
+    });
+    const noteDeclinedForNow = q.declinedForNowNoter('op-declined')!;
+    expect(q.declinedForNowNoter('op-unknown')).toBeUndefined();
+    // The first send: three members decline it for now; one that is not a member changes nothing.
+    for (const peerId of ['curator', 'refused', 'took', 'stranger']) noteDeclinedForNow(peerId);
+    // Top-ups: one declines it for good, one takes it, and one that was not reached before declines it for now.
+    q.dropPeer('op-declined', 'refused');
+    q.onAck('op-declined', 'took');
+    noteDeclinedForNow('late');
+    now.t = 5 * 60_000;
+    q.tick();
+    expect(reported).toEqual([['curator', 'late', 'silent'], ['curator', 'late']]);
+  });
+
+  it('reports on its own, once, a member whose answer "retryable" comes after the record ended', () => {
+    const now = { t: 0 };
+    const reported: Array<{ op: string; missing: string[]; declined: string[] }> = [];
+    const q = makeQuorum({ now: () => now.t });
+    const track = (op: string, expectedMembers: string[], quorumThreshold: number) => q.track({
+      shareOperationId: op,
+      cgId: 'cg-1',
+      expectedMembers,
+      payload: PAYLOAD,
+      enumerationSource: 'agent-roster',
+      quorumThreshold,
+      onEnded: (missing, declined) => { reported.push({ op, missing: [...missing], declined: [...declined] }); },
+    });
+    // Completed by its quorum while the tenth member's answer is on its way.
+    const members = Array.from({ length: 10 }, (_, index) => `m${index}`);
+    track('op-quorum', members, 0.9);
+    const noteQuorum = q.declinedForNowNoter('op-quorum')!;
+    for (const peerId of members.slice(0, 9)) q.onAck('op-quorum', peerId);
+    expect(reported).toEqual([{ op: 'op-quorum', missing: ['m9'], declined: [] }]);
+    for (const peerId of ['m9', 'm9', 'm0', 'stranger']) noteQuorum(peerId);
+    // Reaped by the hard deadline while a top-up's answer is on its way.
+    track('op-deadline', ['declined', 'answering', 'refused'], 1);
+    const noteDeadline = q.declinedForNowNoter('op-deadline')!;
+    noteDeadline('declined');
+    q.dropPeer('op-deadline', 'refused');
+    now.t = 5 * 60_000;
+    q.tick();
+    for (const peerId of ['answering', 'declined', 'refused']) noteDeadline(peerId);
+    expect(q.declinedForNowNoter('op-deadline')).toBeUndefined();
+    expect(reported).toEqual([
+      { op: 'op-quorum', missing: ['m9'], declined: [] },
+      { op: 'op-quorum', missing: ['m9'], declined: ['m9'] },
+      { op: 'op-deadline', missing: ['declined', 'answering'], declined: ['declined'] },
+      { op: 'op-deadline', missing: ['answering'], declined: ['answering'] },
+    ]);
+  });
+
+  it('reports the members a quorum below one left out when it completes', () => {
+    const now = { t: 0 };
+    const { q, ended } = trackEnded(now, { expectedMembers: ['a', 'b'], quorumThreshold: 0.5 });
+    q.onAck('op-ended', 'a');
+    expect(ended).toEqual([['b']]);
+  });
+
+  it('reports nobody when every member was dropped, and survives a callback that throws', () => {
+    const q = makeQuorum();
+    const ended: string[][] = [];
+    q.track({
+      shareOperationId: 'op-throws',
+      cgId: 'cg-1',
+      expectedMembers: ['only'],
+      payload: PAYLOAD,
+      enumerationSource: 'allowlist',
+      quorumThreshold: 1,
+      onEnded: (missingPeers) => {
+        ended.push([...missingPeers]);
+        throw new Error('caller failed');
+      },
+    });
+    expect(() => q.dropPeer('op-throws', 'only')).not.toThrow();
+    expect(ended).toEqual([[]]);
+    expect(q.stats()).toMatchObject({ pending: 0, deadlineExpired: 1 });
+  });
+});
