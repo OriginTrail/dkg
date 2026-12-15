@@ -183,7 +183,11 @@ export async function collectStateSummary(deps: DoctorDeps): Promise<StateSummar
   const nodeRole: 'edge' | 'core' | null =
     nodeRoleRaw === 'core' ? 'core' : nodeRoleRaw === 'edge' ? 'edge' : 'edge';
 
-  const autoUpdateRaw = (config as { autoUpdate?: Record<string, unknown> }).autoUpdate ?? {};
+  const autoUpdateValue = (config as { autoUpdate?: unknown }).autoUpdate;
+  // `"autoUpdate": false` is short for `{ "enabled": false }`, as the daemon reads it.
+  const autoUpdateRaw: Record<string, unknown> = typeof autoUpdateValue === 'boolean'
+    ? { enabled: autoUpdateValue }
+    : (autoUpdateValue ?? {}) as Record<string, unknown>;
   const enabled = autoUpdateRaw.enabled === false ? false : true;
   const checkIntervalMinutes =
     typeof autoUpdateRaw.checkIntervalMinutes === 'number'
