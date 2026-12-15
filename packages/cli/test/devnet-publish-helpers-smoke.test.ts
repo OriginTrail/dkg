@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
@@ -56,9 +56,12 @@ api_call() {
   if [ "$method" = "POST" ] && [[ "$path" == /api/knowledge-assets/*/vm/publish ]]; then
     BODY="$data" node -e '
       const body = JSON.parse(process.env.BODY);
+      const calls = require("fs").readFileSync(process.env.CALLS_FILE, "utf8").trim().split("\n").map(JSON.parse);
+      const kaId = String(100 + calls.filter(call => call.path.endsWith("/vm/publish")).length);
       console.log(JSON.stringify({
         status: "confirmed",
-        ual: "did:dkg:31337/0x1111111111111111111111111111111111111111/1",
+        kaId,
+        ual: "did:dkg:31337/0x1111111111111111111111111111111111111111/" + kaId,
         contextGraphId: body.contextGraphId,
       }));
     '
@@ -69,14 +72,16 @@ api_call() {
 }
 
 tr -d '\r' < scripts/devnet-publish-helpers.sh > "$DEVNET_DIR/devnet-publish-helpers.sh"
+mkdir -p "$DEVNET_DIR/lib"
+cp scripts/lib/devnet-ka-publish.mjs "$DEVNET_DIR/lib/"
 source "$DEVNET_DIR/devnet-publish-helpers.sh"
 
-payload='{"contextGraphId":"cg-smoke","quads":[{"subject":"urn:root:a","predicate":"http://schema.org/name","object":"\"A\""},{"subject":"urn:root:b","predicate":"http://schema.org/name","object":"\"B\""}]}'
+payload='{"contextGraphId":"cg-smoke","subGraphName":"pending-part","quads":[{"subject":"urn:root:a","predicate":"http://schema.org/name","object":"\"A\""},{"subject":"urn:root:b","predicate":"http://schema.org/name","object":"\"B\""}]}'
 create_resp="$(devnet_create_shared_ka node-a "$payload" smoke)"
 devnet_publish_load_state
-publish_resp="$(devnet_publish_swm_all_roots node-a cg-smoke true)"
+publish_resp="$(devnet_publish_swm_all_roots node-a cg-smoke true '"publishEpochs":3,"nested":{"flag":true}')"
 
-CREATE_RESP="$create_resp" PUBLISH_RESP="$publish_resp" node <<'NODE'
+STATE_FILE="$DEVNET_PUBLISH_STATE_FILE" CREATE_RESP="$create_resp" PUBLISH_RESP="$publish_resp" node <<'NODE'
 const fs = require('fs');
 const calls = fs.readFileSync(process.env.CALLS_FILE, 'utf8')
   .trim()
@@ -105,12 +110,37 @@ if (publishCalls[0].data.options.clearAfter !== false) {
 if (publishCalls[1].data.options.clearAfter !== true) {
   throw new Error('last publish should honor caller clearAfter=true: ' + JSON.stringify(publishCalls[1]));
 }
+const persisted = JSON.parse(fs.readFileSync(process.env.STATE_FILE, 'utf8'));
+if (JSON.stringify(persisted.pendingAssets) !== '[]' || persisted.publishNode !== 'node-a') {
+  throw new Error('completed publish state was not persisted: ' + JSON.stringify(persisted));
+}
+if (JSON.stringify(persisted.rootEntities) !== JSON.stringify(['urn:root:a', 'urn:root:b'])) {
+  throw new Error('root order was not persisted');
+}
+for (let i = 0; i < publishCalls.length; i++) {
+  const call = publishCalls[i];
+  if (call.path !== '/api/knowledge-assets/' + encodeURIComponent(createCalls[i].data.name) + '/vm/publish') {
+    throw new Error('publish order changed');
+  }
+  if (call.data.subGraphName !== 'pending-part' || call.data.options.publishEpochs !== 3 || call.data.options.nested.flag !== true) {
+    throw new Error('planned subgraph/options were not executed: ' + JSON.stringify(call));
+  }
+  if (persisted.assetNames[i] !== createCalls[i].data.name || persisted.allResponses[i].status !== 'confirmed') {
+    throw new Error('ordered publish responses/names were not persisted');
+  }
+}
 const create = JSON.parse(process.env.CREATE_RESP);
 if (create.triplesWritten !== 2 || create.names.length !== 2 || create.rootEntities.length !== 2) {
   throw new Error('unexpected create response: ' + process.env.CREATE_RESP);
 }
 const publish = JSON.parse(process.env.PUBLISH_RESP);
-if (publish.status !== 'confirmed') throw new Error('unexpected publish response: ' + process.env.PUBLISH_RESP);
+const expectedResponses = ['101', '102'].map(kaId => ({ status: 'confirmed', kaId,
+  ual: 'did:dkg:31337/0x1111111111111111111111111111111111111111/' + kaId, contextGraphId: 'cg-smoke' }));
+const assert = require('node:assert/strict');
+assert.deepEqual(persisted.allResponses, expectedResponses);
+assert.deepEqual(persisted.assetNames, create.names);
+assert.deepEqual(persisted.rootEntities, create.rootEntities);
+assert.deepEqual(publish, expectedResponses[1]);
 NODE
 `;
 
@@ -123,6 +153,45 @@ NODE
         timeout: 30_000,
         maxBuffer: 1024 * 1024,
       });
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('stops on a rejected publish without replacing pending assets or the prior completed batch', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'dkg-devnet-rejected-'));
+    const scriptPath = join(tempDir, 'reject.sh');
+    const statePath = join(tempDir, 'state.json');
+    const pendingAssets = ['a', 'b', 'c'].map(name => ({ name, root: 'urn:root:' + name }));
+    const before = JSON.stringify({
+      allResponses: [{ status: 'confirmed', kaId: '99' }], publishNode: 'previous',
+      rootEntities: ['urn:root:previous'], assetNames: pendingAssets.map(asset => asset.name), pendingAssets,
+    });
+    const script = String.raw`
+set -euo pipefail
+DEVNET_DIR="$(dirname "$0")"
+DEVNET_PUBLISH_STATE_FILE="$DEVNET_DIR/state.json"
+api_call() {
+  printf '%s\n' "$3" >> "$DEVNET_DIR/requests"
+  case "$3" in
+    /api/knowledge-assets/a/vm/publish) printf '%s' '{"status":"confirmed","kaId":"100"}' ;;
+    /api/knowledge-assets/b/vm/publish) printf '%s' '{"status":"failed","error":"rejected"}' ;;
+    *) return 2 ;;
+  esac
+}
+source scripts/devnet-publish-helpers.sh
+devnet_publish_swm_all_roots node-a cg-smoke true
+`;
+    try {
+      await writeFile(statePath, before);
+      await writeFile(scriptPath, script.replace(/\r\n/g, '\n'));
+      await expect(execFileAsync('bash', [toWslPath(scriptPath)], {
+        cwd: resolve(process.cwd(), '../..'), timeout: 30_000,
+      })).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('"error":"rejected"') });
+      expect((await readFile(join(tempDir, 'requests'), 'utf8')).trim().split(/\r?\n/)).toEqual([
+        '/api/knowledge-assets/a/vm/publish', '/api/knowledge-assets/b/vm/publish',
+      ]);
+      expect(await readFile(statePath, 'utf8')).toBe(before);
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
@@ -167,6 +236,8 @@ api_call() {
 }
 
 tr -d '\r' < scripts/devnet-publish-helpers.sh > "$DEVNET_DIR/devnet-publish-helpers.sh"
+mkdir -p "$DEVNET_DIR/lib"
+cp scripts/lib/devnet-ka-publish.mjs "$DEVNET_DIR/lib/"
 source "$DEVNET_DIR/devnet-publish-helpers.sh"
 
 payload="$(node <<'NODE'
@@ -311,6 +382,8 @@ api_call() {
 }
 
 tr -d '\r' < scripts/devnet-publish-helpers.sh > "$DEVNET_DIR/devnet-publish-helpers.sh"
+mkdir -p "$DEVNET_DIR/lib"
+cp scripts/lib/devnet-ka-publish.mjs "$DEVNET_DIR/lib/"
 source "$DEVNET_DIR/devnet-publish-helpers.sh"
 
 payload='{"contextGraphId":"cg-verify","quads":[{"subject":"urn:root:a","predicate":"http://schema.org/name","object":"\"A\""},{"subject":"urn:root:b","predicate":"http://schema.org/name","object":"\"B\""}]}'

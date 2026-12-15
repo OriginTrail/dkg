@@ -491,6 +491,7 @@ export default defineConfig({
           'test/knowledge-asset-cli-smoke-validation.test.ts',
           'test/knowledge-asset-cli-smoke-mapping.test.ts',
           'test/knowledge-asset-cli-smoke-lifecycle.test.ts',
+          'test/devnet-publish-helpers-smoke.test.ts',
           'test/knowledge-asset-share-catalog-handoff.test.ts',
           'test/async-job-failure-cli.test.ts',
           'test/okf-lifecycle-importer.test.ts',
