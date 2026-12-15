@@ -225,6 +225,9 @@ function printCatchupStatus(status: Awaited<ReturnType<ApiClient['catchupStatus'
       `Result:        peers ${status.result.peersTried}/${status.result.syncCapablePeers} (connected ${totalConnectedPeers}`
       + `${notAttempted > 0 ? `, ${notAttempted} not needed` : ''}), data ${status.result.dataSynced}, shared memory ${status.result.sharedMemorySynced}`,
     );
+    if (status.result.planesNotAttempted?.durable === 'catalog-owned') {
+      console.log("VM Plane:      synced by the graph's catalog, not by catch-up jobs");
+    }
     if (status.result.deferredBackpressure > 0) {
       console.log(`Deferred:      ${status.result.deferredBackpressure} phase(s) by local scheduler backpressure`);
     }

@@ -6,7 +6,8 @@ import {
   AUTHOR_AGENT_ADDRESS,
   PRE_SIGNED_AUTHOR_ATTESTATION,
   openSmokeEnvironment,
-  runCli,
+  runCli as runPackagedCli,
+  runCliInProcess as runCli,
   testInvocation,
   type SmokeCall,
   type SmokeEnvironment,
@@ -51,12 +52,12 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     if (!address || typeof address === 'string') throw new Error('Expected a TCP smoke endpoint');
     const overridden = { ...invocation, env: { ...invocation.env, DKG_API_PORT: String(address.port) } };
     try {
-      const cancelled = expect(runCli(['ka', 'query', 'paper', '-c', 'research'], overridden))
+      const cancelled = expect(runPackagedCli(['ka', 'query', 'paper', '-c', 'research'], overridden))
         .rejects.toMatchObject({ name: 'AbortError' });
       await arrived; finish();
       await cancelled; await closed;
       expect(overridden.signal.aborted).toBe(true);
-      await expect(runCli(['--help'], { ...overridden, env: { ...overridden.env, SOME_FLAG: '1' } }))
+      await expect(runPackagedCli(['--help'], { ...overridden, env: { ...overridden.env, SOME_FLAG: '1' } }))
         .rejects.toMatchObject({ name: 'AbortError' });
       expect(requests).toBe(1);
     } finally { finish(); await cleanup(); }
@@ -64,24 +65,24 @@ describe.sequential('knowledge-asset CLI smoke', () => {
 
   it('registers canonical command and ka alias help', async () => {
     const invocation = testInvocation(dkgHome, smokeApiPort);
-    const top = await runCli(['--help'], invocation);
+    const top = await runPackagedCli(['--help'], invocation);
     expect(top.stdout).toContain('knowledge-asset');
 
-    const canonical = await runCli(['knowledge-asset', '--help'], invocation);
+    const canonical = await runPackagedCli(['knowledge-asset', '--help'], invocation);
     expect(canonical.stdout).toContain('Knowledge Asset lifecycle commands');
     expect(canonical.stdout).toContain('publish-async');
 
-    const alias = await runCli(['ka', 'create', '--help'], invocation);
+    const alias = await runPackagedCli(['ka', 'create', '--help'], invocation);
     expect(alias.stdout).toContain('--input-file <path>');
     expect(alias.stdout).toContain('--share');
     expect(alias.stdout).not.toContain('alsoPublishVm');
 
-    const publish = await runCli(['ka', 'publish', '--help'], invocation);
+    const publish = await runPackagedCli(['ka', 'publish', '--help'], invocation);
     expect(publish.stdout).toContain('--publish-epochs <count>');
     expect(publish.stdout).toContain('--pricing-policy <policy>');
     expect(publish.stdout).not.toContain('--clear-after');
 
-    const publishAsync = await runCli(['ka', 'publish-async', '--help'], invocation);
+    const publishAsync = await runPackagedCli(['ka', 'publish-async', '--help'], invocation);
     expect(publishAsync.stdout).toContain('--publish-epochs <count>');
     expect(publishAsync.stdout).toContain('--pricing-policy <policy>');
     expect(publishAsync.stdout).not.toContain('--clear-after');

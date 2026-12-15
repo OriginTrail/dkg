@@ -33,6 +33,7 @@ type AssertionPromotePreCommitHostMethod =
   | 'resolveWorkspaceGossipSigningAgent'
   | 'buildCuratorAckConfirmer'
   | 'resolveWorkspaceRecipientsGated'
+  | 'encryptWorkspacePayloadWithSenderKey'
   | 'getContextGraphOnChainPolicy'
   | 'readLocalAccessPolicyEnum';
 
@@ -200,6 +201,12 @@ export async function prepareAssertionPromote(
             () => host.resolveWorkspaceRecipientsGated(request),
             recipientRetryTiming,
           ),
+        ),
+        // Sender Key setup reads the agent gate again for this node's own agents
+        // among the recipients. It runs right after the recipient read, before
+        // the promote records its operation or writes Shared Memory.
+        encryptWorkspacePayload: (request) => resolvePromoteAuthority(
+          () => host.encryptWorkspacePayloadWithSenderKey(request),
         ),
         ...(shareAccessPolicy !== undefined ? { accessPolicy: shareAccessPolicy } : {}),
         ...(input.options?.allowedPeers !== undefined
