@@ -1,3 +1,4 @@
+import { freshSwmRowsPattern } from './fresh-swm-rows-pattern.js';
 import { snapshotBuildLimits, snapshotResponseByteLimit } from './snapshot-build-limits.js';
 import {
   DKG_ONTOLOGY,
@@ -2545,9 +2546,7 @@ async function buildFreshSwmDataGraphPlan(
         SELECT (<${assertSafeIri(graph)}> AS ?g) (COUNT(*) AS ?count) WHERE {
           {
             SELECT DISTINCT ?s ?p ?o WHERE {
-              VALUES ?root { ${graphValues(roots)} }
-              GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o }
-              FILTER(?s = ?root || STRSTARTS(STR(?s), CONCAT(STR(?root), "/.well-known/genid/")))
+              ${freshSwmRowsPattern(graph, roots)}
             }
           }
         }
@@ -2592,9 +2591,7 @@ async function readFreshSwmDataRowsPageFromPlan(
     }
     const selection = entry.roots === null
       ? `GRAPH <${assertSafeIri(entry.graph)}> { ?s ?p ?o }`
-      : `VALUES ?root { ${graphValues(entry.roots)} }
-        GRAPH <${assertSafeIri(entry.graph)}> { ?s ?p ?o }
-        FILTER(?s = ?root || STRSTARTS(STR(?s), CONCAT(STR(?root), "/.well-known/genid/")))`;
+      : freshSwmRowsPattern(entry.graph, entry.roots);
     // sparql-scan-allow: R3 -- the retained session plan pre-counts each exact admitted graph, bounds skip to that graph rowCount, and LIMIT is the remaining response page
     const result = await store.query(`
       SELECT DISTINCT ?s ?p ?o WHERE {
