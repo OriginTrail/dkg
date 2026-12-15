@@ -3,6 +3,7 @@ import { isSparqlKeyword, type PreparedSparqlQuery } from '@origintrail-official
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { createBlankNodeRenamer, createVariableAllocator } from './sparql-rewrite-names.js';
+import { readBindAssignment, readFilterExpressionEnd, readSparqlAssignment } from './sparql-expression-readers.js';
 import { graphBlockNeedsList } from './sparql-graph-block.js';
 
 const MAX_CALLER_GRAPH_BRANCHES = 128;
@@ -20,10 +21,8 @@ function assignsGraphVariable(scope: PreparedSparqlQuery, opening: number, closi
   const depth = scope.structure.braces.depthBefore[opening] + 1;
   for (let index = opening + 1; index < closing; index++) {
     if (scope.structure.braces.depthBefore[index] !== depth || !isSparqlKeyword(tokens, index, 'BIND')) continue;
-    const end = scope.structure.parentheses.matchingTokenIndexes[index + 1] ?? -1;
-    const target = tokens[end - 1];
-    if (end > index && end < closing && isSparqlKeyword(tokens, end - 2, 'AS')
-      && target?.kind === 'variable' && target.logicalValue.slice(1) === variable) return true;
+    const assignment = readBindAssignment(scope, index);
+    if (assignment && assignment.closing < closing && assignment.name === variable) return true;
   }
   return false;
 }
@@ -44,24 +43,18 @@ function visitGroupBindings(
 ): void {
   const { tokens } = scope.prepared;
   const braces = scope.structure.braces.matchingTokenIndexes;
-  const parentheses = scope.structure.parentheses.matchingTokenIndexes;
   const isSymbol = (index: number, value: string) => tokens[index]?.kind === 'symbol' && tokens[index].logicalValue === value;
   for (let index = opening + 1; index < closing; index++) {
     let end = -1;
     if ((isSparqlKeyword(tokens, index, 'MINUS') || isSparqlKeyword(tokens, index, 'EXISTS')) && isSymbol(index + 1, '{')) {
       end = braces[index + 1] ?? -1;
     } else if (isSparqlKeyword(tokens, index, 'FILTER')) {
-      // FILTER ( … ), or a call: FILTER regex( … ), FILTER <f>( … ), FILTER x:f( … ).
-      const call = isSymbol(index + 1, '(') ? index + 1 : index + 2;
-      if (isSymbol(call, '(')) end = parentheses[call] ?? -1;
+      end = readFilterExpressionEnd(scope, index);
     } else if (isSymbol(index, '(')) {
-      const last = parentheses[index] ?? -1;
-      const target = tokens[last - 1];
-      if (last > index && isSparqlKeyword(tokens, last - 2, 'AS') && target?.kind === 'variable') {
-        const term = tokens[index + 1];
-        const constant = last - 2 === index + 2 && (term?.kind === 'iri' || term?.kind === 'prefixed-name');
-        visit(last - 1, target.logicalValue.slice(1), constant ? 'constant' : 'expression');
-        end = last;
+      const assignment = readSparqlAssignment(scope, index);
+      if (assignment) {
+        visit(assignment.targetIndex, assignment.name, assignment.kind);
+        end = assignment.closing;
       }
     } else {
       const token = tokens[index];

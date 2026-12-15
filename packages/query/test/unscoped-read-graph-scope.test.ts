@@ -236,7 +236,7 @@ describe('DKGQueryEngine on a store that cannot restrict its dataset', () => {
     noteStoreMayHoldReadGraphPartitions(union as unknown as TripleStore);
     const engine = new DKGQueryEngine(union as unknown as TripleStore);
     await engine.query('SELECT ?s WHERE { ?s <urn:p> ?o }');
-    expect(union.sent.at(-1)).toContain(`FILTER EXISTS { GRAPH ?_holder { ?s <urn:p> ?o } ${readGraphPartitionExclusionFilter('?_holder')} }`);
+    expect(union.sent.at(-1)).toContain(`FILTER EXISTS { VALUES (?_holder) { (UNDEF) }  GRAPH ?_holder { ?s <urn:p> ?o } ${readGraphPartitionExclusionFilter('?_holder')} }`);
     await expect(engine.query('SELECT ?s WHERE { ?s <urn:p>* ?o }')).rejects.toBeInstanceOf(UnscopedReadGraphQueryError);
     await expect(engine.query('DESCRIBE *')).rejects.toBeInstanceOf(UnscopedReadGraphQueryError);
     expect(union.sent).toHaveLength(1);
