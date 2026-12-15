@@ -383,6 +383,10 @@ reverts.
   - Under the older builds, a set treasury stops every Conviction Account
     service spend (`ServiceFundingPausedTreasuryWired`), and wallet purchases
     pay no fee. Do not set it while any of them is registered.
+  - Nodes make the same check before they send. A node release from before
+    this check read the builds' versions refuses every account purchase while
+    a treasury is set, whatever is registered, so set the treasury once the
+    nodes that buy from accounts run a newer release.
 - The marketplace settings live in `ParametersStorage` from 10.1.0: λ
   (`lambdaBps`, 5,000), the batch bounds (`maxItemsPerBatch` 256,
   `maxGroupsPerBatch` 32), the budgets per subscription
