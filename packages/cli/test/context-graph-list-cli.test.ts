@@ -327,7 +327,7 @@ describe('dkg context-graph publishers / add-publisher / remove-publisher (OT-RF
     publishers = {
       list: vi.fn().mockResolvedValue({ contextGraphId: 'team', onChainId: '7', publishers: [AUTHOR, OTHER] }),
       add: vi.fn().mockResolvedValue({ contextGraphId: 'team', onChainId: '7', publishers: [AUTHOR, OTHER], changed: [OTHER], txHash: '0xfeed' }),
-      remove: vi.fn().mockResolvedValue({ contextGraphId: 'team', onChainId: '7', publishers: [], changed: [], }),
+      remove: vi.fn().mockResolvedValue({ contextGraphId: 'team', onChainId: '7', publishers: [], changed: [], txHash: '0xbeef' }),
     };
     vi.spyOn(ApiClient, 'connect').mockResolvedValue({ publishers } as unknown as ApiClient);
   });
@@ -354,17 +354,19 @@ describe('dkg context-graph publishers / add-publisher / remove-publisher (OT-RF
     expect(logLines).toEqual([`Added: ${OTHER}`, '  Transaction: 0xfeed', `  Publishers:  ${AUTHOR}, ${OTHER}`]);
   });
 
-  it('says when a removal changes nothing, and when the list is left empty', async () => {
+  it('says when the list read showed nothing to change, prints the transaction sent anyway, and when the list is left empty', async () => {
     await run('remove-publisher', 'team', '--publisher', AUTHOR);
     expect(publishers.remove).toHaveBeenCalledWith('team', [AUTHOR]);
     expect(logLines).toEqual([
-      'Nothing to change: no key is listed.',
+      'No change expected: no key was listed when the list was read.',
+      '  Transaction: 0xbeef',
       '  Publishers:  (none: nobody can publish into the graph while it is curated)',
     ]);
+    // An answer without a transaction prints no transaction line.
     publishers.add.mockResolvedValueOnce({ contextGraphId: 'team', onChainId: '7', publishers: [AUTHOR], changed: [] });
     logLines.length = 0;
     await run('add-publisher', 'team', '--publisher', AUTHOR);
-    expect(logLines[0]).toBe('Nothing to change: every key is already listed.');
+    expect(logLines).toEqual(['No change expected: every key was already listed when the list was read.', `  Publishers:  ${AUTHOR}`]);
   });
 
   it('exits non-zero without a key, and on a refusal', async () => {

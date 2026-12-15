@@ -361,11 +361,11 @@ for (const change of ['add', 'remove'] as const) {
         const client = await ApiClient.connect();
         const result = await client.publishers[change](contextGraphId, publishers);
         if (result.changed.length === 0) {
-          console.log(`Nothing to change: ${change === 'add' ? 'every key is already listed' : 'no key is listed'}.`);
+          console.log(`No change expected: ${change === 'add' ? 'every key was already listed' : 'no key was listed'} when the list was read.`);
         } else {
           console.log(`${change === 'add' ? 'Added' : 'Removed'}: ${result.changed.join(', ')}`);
-          console.log(`  Transaction: ${result.txHash}`);
         }
+        if (result.txHash) console.log(`  Transaction: ${result.txHash}`);
         console.log(`  Publishers:  ${result.publishers.join(', ') || '(none: nobody can publish into the graph while it is curated)'}`);
       } catch (err) {
         console.error(toErrorMessage(err));

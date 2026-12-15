@@ -7,7 +7,7 @@ export interface ContextGraphPublishersResponse {
   publishers: string[];
 }
 
-/** The list after a change, the keys it added or removed, and its transaction (none when nothing changed). */
+/** The list after a change and the keys it added or removed, both going by the list read before it, and its transaction. */
 export interface ContextGraphPublishersChangeResponse extends ContextGraphPublishersResponse {
   changed: string[];
   txHash?: string;

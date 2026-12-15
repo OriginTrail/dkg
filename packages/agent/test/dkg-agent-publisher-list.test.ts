@@ -60,28 +60,32 @@ describe('reading a publisher list', () => {
 });
 
 describe('changing a publisher list', () => {
-  it('adds only the keys not listed yet, and answers with the list after the change', async () => {
+  it('sends every key it adds, and answers with what the list read shows it changed and the list after it', async () => {
     const { agent, chain } = standIn({ list: [A] });
     await expect(change(agent, 'add', [A.toLowerCase(), B])).resolves.toEqual({
       contextGraphId: 'cg', onChainId: '9', publishers: [A, B], changed: [B], txHash: '0xfeed',
     });
-    expect(chain.changeContextGraphPublishers).toHaveBeenCalledWith(9n, 'add', [B]);
+    expect(chain.changeContextGraphPublishers).toHaveBeenCalledWith(9n, 'add', [A, B]);
     expect(agent.assertContextGraphOwner).toHaveBeenCalledWith('cg', CURATOR, 'change its publisher list');
   });
 
-  it('removes only the keys on the list', async () => {
+  it('sends every key it removes, including one the list read does not show', async () => {
     const { agent, chain } = standIn({ list: [A, B] });
     await expect(change(agent, 'remove', [B.toLowerCase(), C])).resolves.toEqual({
       contextGraphId: 'cg', onChainId: '9', publishers: [A], changed: [B], txHash: '0xfeed',
     });
-    expect(chain.changeContextGraphPublishers).toHaveBeenCalledWith(9n, 'remove', [B]);
+    expect(chain.changeContextGraphPublishers).toHaveBeenCalledWith(9n, 'remove', [B, C]);
   });
 
-  it('sends nothing when every key is already in, or already out', async () => {
+  it('sends the change even when the list read shows nothing to change, because the read can lag the chain', async () => {
+    // The read has not seen B's addition yet. The removal still goes out, or B could go on publishing.
     const { agent, chain } = standIn({ list: [A] });
-    await expect(change(agent, 'add', [A])).resolves.toEqual({ contextGraphId: 'cg', onChainId: '9', publishers: [A], changed: [] });
-    await expect(change(agent, 'remove', [B])).resolves.toMatchObject({ publishers: [A], changed: [] });
-    expect(chain.changeContextGraphPublishers).not.toHaveBeenCalled();
+    await expect(change(agent, 'remove', [B])).resolves.toEqual({
+      contextGraphId: 'cg', onChainId: '9', publishers: [A], changed: [], txHash: '0xfeed',
+    });
+    expect(chain.changeContextGraphPublishers).toHaveBeenCalledWith(9n, 'remove', [B]);
+    await expect(change(agent, 'add', [A])).resolves.toMatchObject({ publishers: [A], changed: [], txHash: '0xfeed' });
+    expect(chain.changeContextGraphPublishers).toHaveBeenLastCalledWith(9n, 'add', [A]);
   });
 
   it('checks the keys, then the curator, before it reads the chain', async () => {

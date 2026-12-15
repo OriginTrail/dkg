@@ -31,12 +31,13 @@ export interface ContextGraphPublisherListView {
 
 export interface ContextGraphPublisherListChangeResult extends ContextGraphPublisherListView {
   /**
-   * The keys this change added or removed. Empty when every key was already
-   * in (add) or already out of (remove) the list: then nothing was sent.
+   * The keys this change added or removed, going by the list read before it.
+   * Empty when that read showed every key already in (add) or out (remove).
+   * The change is sent either way, because the read can lag the chain.
    */
   changed: string[];
-  /** The transaction, when one was sent. */
-  txHash?: string;
+  /** The transaction. */
+  txHash: string;
 }
 
 function publisherListsUnsupported(): Error {
@@ -60,9 +61,10 @@ export class PublisherListAgentMethods extends DKGAgentBase {
   /**
    * Add `publishers` to the graph's list, or remove them from it, in one
    * transaction. Only the graph's curator on this node may ask; a node wallet
-   * must own the graph. Keys already in (add) or out of (remove) the list are
-   * left out, and nothing is sent when none is left. Removing every key
-   * freezes a curated graph: nobody can publish into it.
+   * must own the graph. Every key is sent, including one the list read shows
+   * already in (add) or out (remove): that read can lag the chain, and the
+   * contract skips such keys itself. Removing every key freezes a curated
+   * graph: nobody can publish into it.
    */
   async changeContextGraphPublishers(
     this: DKGAgent,
@@ -87,8 +89,9 @@ export class PublisherListAgentMethods extends DKGAgentBase {
       );
     }
     const view = { contextGraphId, onChainId: onChainId.toString() };
-    if (changed.length === 0) return { ...view, publishers: current, changed };
-    const tx = await chain.changeContextGraphPublishers(onChainId, change, changed);
+    // Not only the keys the read says would change: a read can miss a change it has not seen yet,
+    // and a removal dropped on its word would leave that author able to publish.
+    const tx = await chain.changeContextGraphPublishers(onChainId, change, requested);
     if (!tx.success) {
       throw new Error(`Changing the publisher list of context graph "${contextGraphId}" failed: transaction ${tx.hash} reverted.`);
     }
