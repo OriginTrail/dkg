@@ -732,12 +732,8 @@ describe('VM recovery microbatch host — adversarial integration', () => {
       localCgId,
       onChainCgId: 1n,
       peerId,
-      attempts: harness.targets.map((target, index) => ({
-        entry: {
-          index,
-          target,
-          prepared: { slotKey: harness.internals.vmReconcileRotationPolicy.slotKey(target), suppressed: false },
-        },
+      attempts: harness.targets.map((target) => ({
+        entry: { target, record: undefined },
         installedRecord: undefined,
         candidatePeerIds: [peerId],
       })),
@@ -786,12 +782,8 @@ describe('VM recovery microbatch host — adversarial integration', () => {
       localCgId,
       onChainCgId: 1n,
       peerId,
-      attempts: harness.targets.map((target, index) => ({
-        entry: {
-          index,
-          target,
-          prepared: { slotKey: harness.internals.vmReconcileRotationPolicy.slotKey(target), suppressed: false },
-        },
+      attempts: harness.targets.map((target) => ({
+        entry: { target, record: undefined },
         installedRecord: undefined,
         candidatePeerIds: [peerId],
       })),
@@ -818,7 +810,6 @@ describe('VM recovery microbatch host — adversarial integration', () => {
     });
     agents.push(harness.agent);
     const target = harness.targets[0]!;
-    const slotKey = harness.internals.vmReconcileRotationPolicy.slotKey(target);
     const replication = vi.spyOn(
       harness.agent as unknown as { emitReplication(event: unknown): void },
       'emitReplication',
@@ -829,11 +820,7 @@ describe('VM recovery microbatch host — adversarial integration', () => {
       onChainCgId: 1n,
       peerId,
       attempts: [{
-        entry: {
-          index: 0,
-          target,
-          prepared: { slotKey, suppressed: false },
-        },
+        entry: { target, record: undefined },
         installedRecord: undefined,
         candidatePeerIds: [peerId],
       }],

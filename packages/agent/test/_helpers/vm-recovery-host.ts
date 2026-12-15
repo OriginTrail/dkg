@@ -1,4 +1,4 @@
-import type { VmRecoveryRotationPolicy } from '../../src/vm-recovery-rotation-policy.js';
+import type { VmRecoveryExecutionEntry, VmRecoveryRotationPolicy } from '../../src/vm-recovery-rotation-policy.js';
 import { AgentWorkLifetime } from '../../src/agent-work-lifetime.js';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import type { OperationContext } from '@origintrail-official/dkg-core';
@@ -78,7 +78,6 @@ export interface VmRecoveryHostInternals {
   vmReconcileRotationPolicy: VmRecoveryRotationPolicy;
   vmReconcileTransportBudgetPolicy: VmRecoveryTransportBudgetPolicy;
   vmReconcileRotationNow(): number;
-  vmReconcileRotationSlotKey(target: OrdinalRecoveryTarget): string;
   selectVmReconcileExactCandidate(
     record: VmReconcileRotationRecord | undefined,
     fallbackCandidatePeerIds: readonly string[],
@@ -133,11 +132,7 @@ export interface VmRecoveryHostInternals {
     onChainCgId: bigint;
     peerId: string;
     attempts: readonly {
-      entry: {
-        index: number;
-        target: OrdinalRecoveryTarget;
-        prepared: { slotKey: string; suppressed: boolean };
-      };
+      entry: VmRecoveryExecutionEntry;
       installedRecord: VmReconcileRotationRecord | undefined;
       candidatePeerIds: readonly string[];
     }[];

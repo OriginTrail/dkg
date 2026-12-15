@@ -86,7 +86,7 @@ describe('experimental public Core streaming recovery host', () => {
       onChainCgId: h.contextGraphId,
       peerId: older,
       attempts: [{
-        entry: { index: 0, target: h.targets[0]!, prepared: { slotKey: 'fixture', suppressed: false } },
+        entry: { target: h.targets[0]!, record: undefined },
         installedRecord: undefined,
         candidatePeerIds: [older, core],
       }],
@@ -132,7 +132,7 @@ describe('experimental public Core streaming recovery host', () => {
       onChainCgId: h.contextGraphId,
       peerId: older,
       attempts: [{
-        entry: { index: 0, target: h.targets[0]!, prepared: { slotKey: 'fixture', suppressed: false } },
+        entry: { target: h.targets[0]!, record: undefined },
         installedRecord: undefined,
         candidatePeerIds: [older, core],
       }],
