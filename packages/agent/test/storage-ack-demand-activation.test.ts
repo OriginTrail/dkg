@@ -1,6 +1,8 @@
 import { SubscriptionRecoveryCoordinator } from '../src/subscription-recovery-owner.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  peekStorageAckDemandActivations,
+  requestStorageAckDemandActivation,
   STORAGE_ACK_DEMAND_IDLE_MS,
   STORAGE_ACK_DEMAND_MAX_MS,
   StorageAckDemandActivations,
@@ -105,6 +107,21 @@ function row(id: string, extra: Partial<ContextGraphSubscriptionRecord> = {}): C
 describe('StorageACK demand activation', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
+
+  it('admits only canonical uint256 graph IDs before scheduling recovery', async () => {
+    const h = host([row('target')]);
+    const max = (1n << 256n) - 1n;
+    const request = (id: string) => requestStorageAckDemandActivation(h, h.ports, 'target', id);
+    for (const invalid of [String(max + 1n), '0', '-1', '01', '0x01', ' 1', '9'.repeat(1024)]) {
+      expect(request(invalid)).toBe(false);
+    }
+    expect(peekStorageAckDemandActivations(h)).toBeUndefined();
+    expect(request(String(max))).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    await peekStorageAckDemandActivations(h)!.whenIdle();
+    expect(h.activations.map(a => a.onChainId)).toEqual([String(max)]);
+    h.controller.abort();
+  });
 
   it('aborts an in-flight authority read at its deadline and releases the slot to another graph', async () => {
     const h = host([row('stalled'), row('ready')]);

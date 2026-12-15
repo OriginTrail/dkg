@@ -29,6 +29,7 @@
  * the paced owners, as before.
  */
 
+import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 import { checkSubscriptionAuthority } from './subscription-authority-check.js';
 import { recoverPersistedSubscriptionRow, retainUnavailable, type SubscriptionRecoverySchedulingPorts } from './context-graph-subscription-recover-row.js';
 import { SubscriptionRetryExecutor, type SubscriptionRetryRow, type SubscriptionRetryLease } from './subscription-retry-executor.js';
@@ -163,15 +164,13 @@ export function requestStorageAckDemandActivation(
   ownerKey: object, ports: StorageAckDemandActivationPorts, contextGraphId: string, onChainId: string,
 ): boolean {
   if (ports.signal.aborted || !ports.isCurrent()) return false;
-  let canonical: bigint;
-  try { canonical = BigInt(onChainId); } catch { return false; }
-  if (canonical <= 0n) return false;
+  if (!isCanonicalAuthoritativeContextGraphId(onChainId)) return false;
   let owner = owners.get(ownerKey);
   if (owner === undefined || owner.signal !== ports.signal) {
     owner = { signal: ports.signal, activations: new StorageAckDemandActivations(ports) };
     owners.set(ownerKey, owner);
   }
-  return owner.activations.request(contextGraphId, canonical.toString());
+  return owner.activations.request(contextGraphId, onChainId);
 }
 
 /** The agent's demand activations of this run, if any started (for tests and status). */
