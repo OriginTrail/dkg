@@ -21,7 +21,8 @@
 //   - nothing is booked to the staker pool and no TRAC moves, whether the spend
 //     comes from the window or the top-up buffer: the whole cost is returned
 //     for ServiceSubscriptions to book, while a publish of the same cost books
-//     it over the Knowledge Asset's epochs;
+//     it over the Knowledge Asset's epochs, with the whole cost as what the
+//     treasury fee is taken on (`feeBasis`, 10.5.0);
 //   - the closed windows of an account that a build older than 10.0.8
 //     created are booked before the spend, and no window more.
 
@@ -354,6 +355,8 @@ describe('@integration PublishingConviction 10.5.0 coverServiceCost', function (
         expect(spend.window).to.equal(0n);
         expect(spend.epoch).to.equal(epoch);
         expect(spend.discountBps).to.equal(bps);
+        // An account paying at use time pays the treasury fee on the whole cost (10.5.0).
+        expect(spend.feeBasis).to.equal(cost);
 
         await expect(receipt)
           .to.emit(Logic, 'ServiceCostCovered')
@@ -431,6 +434,7 @@ describe('@integration PublishingConviction 10.5.0 coverServiceCost', function (
       expect(spend.spentFromWindow).to.equal(B);
       expect(spend.spentFromTopUp).to.equal(overflow);
       expect(spend.spentFromWindow + spend.spentFromTopUp).to.equal(spend.cost);
+      expect(spend.feeBasis).to.equal(spend.cost);
       expect(spend.epoch).to.equal(e0);
       await expect(receipt)
         .to.emit(Logic, 'ServiceCostCovered')

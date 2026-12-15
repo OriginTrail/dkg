@@ -236,9 +236,10 @@ export async function publishingConvictionAfterRun(
  *     view reverts for every account. The pair is registered together, as
  *     above.
  *   - `ServiceSubscriptions` 1.5.0 or later takes the protocol treasury fee
- *     of an account funding, and needs `PublishingConviction` 10.5.0 or
- *     later, which runs a service spend while a treasury is set. Beside 10.4.0
- *     a set treasury would refuse every account funding again. The pair is
+ *     of an account funding on the `feeBasis` that `PublishingConviction`
+ *     10.5.0 or later returns with each spend, and needs that version, which
+ *     also runs a service spend while a treasury is set. Beside 10.4.0, which
+ *     returns no `feeBasis`, every account funding would revert. The pair is
  *     registered together, as above.
  *   - `PublishingConviction` 10.5.0 or later leaves the treasury fee of a
  *     service spend to the `ServiceSubscriptions` that calls it, so it needs
@@ -318,9 +319,9 @@ export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironmen
   const publishingAfter: { version: string; address?: string } = publishing ?? {
     version: await checkoutVersion(hre, 'PublishingConviction'),
   };
-  // ServiceSubscriptions 1.5.0 takes the treasury fee, relying on PublishingConviction 10.5.0 to run while a treasury
-  // is set; 1.4.0 reads serviceBaseRemaining, which PublishingConviction 10.4.0 added; 1.3.0 lets an account scheduled
-  // in full opt in, which PublishingConviction 10.2.0 refuses to spend for.
+  // ServiceSubscriptions 1.5.0 takes the treasury fee on the feeBasis PublishingConviction 10.5.0 returns, relying on it
+  // to run while a treasury is set; 1.4.0 reads serviceBaseRemaining, which PublishingConviction 10.4.0 added; 1.3.0
+  // lets an account scheduled in full opt in, which PublishingConviction 10.2.0 refuses to spend for.
   const takesFee = versionAtLeast(subscriptions.version, [1, 5, 0]);
   const reads = versionAtLeast(subscriptions.version, [1, 4, 0]);
   const neededPublishing: [number, number, number] | undefined = takesFee

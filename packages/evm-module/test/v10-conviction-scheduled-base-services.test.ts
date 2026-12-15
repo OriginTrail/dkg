@@ -19,6 +19,15 @@
 //   - the schedule books a treasury fee only while a treasury recipient is
 //     wired; with none, as on every chain, the whole base is the staker pool's,
 //     so spending it on services takes no epoch past its pool;
+//   - an account scheduled while a recipient was wired spends none of its base
+//     on services, whose staker share its schedule booked less the fee: its
+//     buffer pays, the fee on the whole cost, and the vault holds every TRAC
+//     owed; that holds for a schedule made in the network's first epoch,
+//     which finalizes no shard, and once anything is booked to the treasury
+//     shard after it, no account scheduled in full spends its base on
+//     services, one scheduled with no fee included (PublishingConviction
+//     10.5.0);
+//   - coverServiceCost returns what the fee is taken on (10.5.0);
 //   - rounding: a window spent in awkward pieces moves no more than the
 //     booking put in its first and middle epochs, at most a few wei a spend
 //     more in its last, and exactly what was spent;
@@ -286,6 +295,118 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     const { accountId: withFee } = await h.createAccountFor(owner, SMALL);
     const split = eventsOf((await (await Harness.scheduleInFull(withFee)).wait())!, Harness, 'EmissionScheduled');
     expect([split[0].scheduled, split[0].treasuryFee]).to.deep.equal([SMALL - 360n * TRAC, 360n * TRAC]);
+  });
+
+  it("an account scheduled while a treasury recipient was wired, in the network's first epoch, spends none of its base on services, whose staker share the schedule booked less the fee: every window's base, spent on services, comes from its buffer and pays the fee on the whole cost, and every TRAC owed stays in the vault", async () => {
+    const treasury = f.accounts[9];
+    await f.Params.setProtocolTreasuryFee(300);
+    await f.Params.setProtocolTreasury(treasury.address);
+    const vault = await f.Vault.getAddress();
+    const vaultBefore = await f.Token.balanceOf(vault);
+    const { accountId, createdAt, booking } = await openScheduled();
+    const [schedule] = eventsOf(booking, Harness, 'EmissionScheduled');
+    expect([schedule.scheduled, schedule.treasuryFee]).to.deep.equal([SMALL - 360n * TRAC, 360n * TRAC]);
+    // The first epoch finalizes no shard, so only what the treasury shard holds shows the fee.
+    expect((await f.PCS.getAccount(accountId)).createdAtEpoch).to.equal(1n);
+    expect(await f.ES.lastFinalizedEpoch(TREASURY_SHARD_ID)).to.equal(0n);
+
+    const B = SMALL / lock;
+    await setCap(B);
+    expect(await f.PC.serviceBaseRemaining(accountId)).to.equal(0n);
+    await expect(f.SS.connect(buyer).fundFromAccount(await h.inference(accountId, B)))
+      .to.be.revertedWithCustomError(f.SS, 'InsufficientAllowance')
+      .withArgs(accountId, await h.epochNow(), B, 0n);
+
+    // Every window's base, spent on services from the buffer, each spend paying the fee on its whole cost.
+    await h.topUp(accountId, B * lock);
+    const fee = (B * 300n) / 10_000n;
+    const treasuryBefore = await f.Token.balanceOf(treasury.address);
+    for (let w = 0n; w < lock; w++) {
+      if (w > 0n) await time.increaseTo(createdAt + w * epLen + 60n);
+      expect((await f.SS.currentWindowAllowance(accountId))[1], `window ${w}`).to.equal(0n);
+      const { receipt, subscriptionId } = await h.fund(await h.inference(accountId, B));
+      const [covered] = eventsOf(receipt, f.PC, 'ServiceCostCovered');
+      expect([covered.spentFromWindow, covered.spentFromTopUp], `window ${w}`).to.deep.equal([0n, B]);
+      expect([...eventsOf(receipt, f.SS, 'SubscriptionFeePaid')[0]]).to.deep.equal([subscriptionId, treasury.address, fee]);
+      expect(recorded(receipt), `window ${w}`).to.deep.equal([]);
+    }
+    expect(await f.PCS.topUpBalance(accountId)).to.equal(0n);
+
+    // Nothing moved out of the staker pool, which holds the schedule's net part, the treasury shard its fee.
+    const first = (await curve(createdAt, 0n, B)).firstEpoch;
+    expect(sum(await spendsFrom(first, 2n * lock + 1n))).to.equal(0n);
+    const credited = (shard: bigint) => sum(poolCredits(f.ES, booking, shard).map(([, , amount]) => amount));
+    expect([credited(STAKER_SHARD_ID), credited(TREASURY_SHARD_ID)]).to.deep.equal([SMALL - 360n * TRAC, 360n * TRAC]);
+    // The query/inference pool owes the spends less their fees, which the treasury received; the vault holds
+    // the commitment and the top-up less those fees, what the three pools are owed.
+    let due = 0n;
+    for (let e = 1n; e <= (await h.epochNow()) + 1n; e++) due += await f.QIS.accountFunding(e);
+    const received = (await f.Token.balanceOf(treasury.address)) - treasuryBefore;
+    expect([due, received]).to.deep.equal([lock * (B - fee), lock * fee]);
+    expect((await f.Token.balanceOf(vault)) - vaultBefore).to.equal(SMALL + lock * B - received);
+    expect(credited(STAKER_SHARD_ID) + credited(TREASURY_SHARD_ID) + due + received).to.equal(SMALL + lock * B);
+  });
+
+  it("once anything is booked to the treasury shard after the network's first epoch, no account scheduled in full spends its base on services, since no schedule's split can be told: one scheduled with no fee pays from its buffer from then on, the fee on the whole cost", async () => {
+    const treasury = f.accounts[9];
+    await f.Params.setProtocolTreasuryFee(300);
+    await time.increase(epLen);
+    const { accountId } = await openScheduled();
+    expect((await f.PCS.getAccount(accountId)).createdAtEpoch > 1n).to.equal(true);
+    await setCap(CAP);
+    // Scheduled with no recipient wired, so its whole base is the staker pool's: services spend it up to the cap.
+    const { receipt: before } = await h.fund(await h.inference(accountId, 10n * TRAC));
+    expect(recorded(before).map((r) => r.amount)).to.deep.equal([10n * TRAC]);
+    // Wiring a recipient books nothing by itself.
+    await f.Params.setProtocolTreasury(treasury.address);
+    expect(await f.PC.serviceBaseRemaining(accountId)).to.equal(CAP - 10n * TRAC);
+
+    // An account paying at use time books its first window, unspent, once it closes: the net part to the staker
+    // shard and the fee to the treasury shard, which that finalizes.
+    const { accountId: atUse } = await h.createAccountFor(owner, SMALL);
+    await time.increase(epLen + 60n);
+    const settled = (await (await f.PC.settle(atUse)).wait())!;
+    expect(poolCredits(f.ES, settled, TREASURY_SHARD_ID)).to.not.deep.equal([]);
+    expect((await f.ES.lastFinalizedEpoch(TREASURY_SHARD_ID)) > 0n).to.equal(true);
+
+    expect(await f.PC.serviceBaseRemaining(accountId)).to.equal(0n);
+    expect((await f.SS.currentWindowAllowance(accountId))[1]).to.equal(0n);
+    await expect(f.SS.connect(buyer).fundFromAccount(await h.inference(accountId, 1n)))
+      .to.be.revertedWithCustomError(f.SS, 'InsufficientAllowance')
+      .withArgs(accountId, await h.epochNow(), 1n, 0n);
+    await h.topUp(accountId, 20n * TRAC);
+    const { receipt, subscriptionId } = await h.fund(await h.inference(accountId, 20n * TRAC));
+    const [covered] = eventsOf(receipt, f.PC, 'ServiceCostCovered');
+    expect([covered.spentFromWindow, covered.spentFromTopUp]).to.deep.equal([0n, 20n * TRAC]);
+    expect(recorded(receipt)).to.deep.equal([]);
+    expect([...eventsOf(receipt, f.SS, 'SubscriptionFeePaid')[0]]).to.deep.equal([
+      subscriptionId,
+      treasury.address,
+      (20n * TRAC * 300n) / 10_000n,
+    ]);
+  });
+
+  it('coverServiceCost returns what the treasury fee is taken on: the top-up part for an account scheduled in full, the whole cost for one paying at use time', async () => {
+    const { accountId } = await openScheduled();
+    await setCap(CAP);
+    await h.topUp(accountId, 50n * TRAC);
+    const ss = await h.impersonate(await f.SS.getAddress());
+    const id = hre.ethers.id('fee-basis');
+    const scheduled = await f.PC.connect(ss).coverServiceCost.staticCall(accountId, buyer.address, id, 130n * TRAC);
+    expect([scheduled.cost, scheduled.spentFromWindow, scheduled.spentFromTopUp, scheduled.feeBasis]).to.deep.equal([
+      130n * TRAC,
+      CAP,
+      30n * TRAC,
+      30n * TRAC,
+    ]);
+    const { accountId: atUse } = await h.createAccountFor(owner, SMALL);
+    const spend = await f.PC.connect(ss).coverServiceCost.staticCall(atUse, buyer.address, id, 130n * TRAC);
+    expect([spend.cost, spend.spentFromWindow, spend.spentFromTopUp, spend.feeBasis]).to.deep.equal([
+      130n * TRAC,
+      130n * TRAC,
+      0n,
+      130n * TRAC,
+    ]);
   });
 
   it('a window spent in awkward pieces moves no more than it booked in its first and middle epochs, a few wei a spend more at most in its last, and exactly what was spent', async () => {

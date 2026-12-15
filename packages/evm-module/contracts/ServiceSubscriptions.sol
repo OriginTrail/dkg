@@ -53,7 +53,9 @@ import {ECDSA} from "solady/src/utils/ECDSA.sol";
  * (`SubscriptionFeePaid`). As for a publish, an account that
  * `PublishingConviction` 10.0.8 or 10.1.0 scheduled in full pays it only on
  * the part its top-up buffer pays: its base was booked by its schedule, with
- * the fee of that time, so the part from the base pays none. While no
+ * the fee of that time, so the part from the base pays none.
+ * `PublishingConviction` reports which (`ServiceSpend.feeBasis`, 10.5.0), so
+ * this contract reads no account's class. While no
  * treasury is set the fee is 0 and nothing moves, as before. The
  * subscription's `cost`, in its record and its events, is the whole spend, the
  * fee included.
@@ -181,7 +183,8 @@ contract ServiceSubscriptions is
     //   1.5.0 — the marketplace before it opens. The protocol treasury fee:
     //           each funding and top-up pays `protocolTreasuryFee` of its cost
     //           (of its top-up part, for an account scheduled in full, as for
-    //           a publish) to `protocolTreasury` out of the vault
+    //           a publish: the `feeBasis` `PublishingConviction` 10.5.0 returns)
+    //           to `protocolTreasury` out of the vault
     //           (`ConvictionStakingStorage.transferStake`, wired at
     //           `initialize()`), books the cost less the fee in
     //           `QueryInferenceStorage`, and emits `SubscriptionFeePaid`; 0
@@ -606,7 +609,7 @@ contract ServiceSubscriptions is
         // 7. The usage, and the cost less the treasury fee under the
         //    subscription's epoch, as a wallet funding books its value.
         subs.recordUsage(r.accountId, buyer);
-        (address treasury, uint96 fee) = SubscriptionLib.treasuryFee(parametersStorage, _feeBasis(acct, spend));
+        (address treasury, uint96 fee) = SubscriptionLib.treasuryFee(parametersStorage, spend.feeBasis);
         qis.addAccountFunding(r.epoch, spend.cost - fee);
 
         // 8. The record, which names the grant it is funded under.
@@ -735,7 +738,7 @@ contract ServiceSubscriptions is
 
         // 6. The cost less the treasury fee under the subscription's epoch,
         //    and the record.
-        (address treasury, uint96 fee) = SubscriptionLib.treasuryFee(parametersStorage, _feeBasis(acct, spend));
+        (address treasury, uint96 fee) = SubscriptionLib.treasuryFee(parametersStorage, spend.feeBasis);
         qis.addAccountFunding(s.epoch, spend.cost - fee);
         subs.applyTopUp(
             subscriptionId,
@@ -809,8 +812,9 @@ contract ServiceSubscriptions is
      *         base allowance (`PublishingConviction.serviceBaseRemaining`,
      *         1.4.0): what is not yet spent, for an account that
      *         `PublishingConviction` 10.0.8 or 10.1.0 scheduled in full at most
-     *         the room its window has left under the cap, and 0 once the
-     *         account has expired.
+     *         the room its window has left under the cap, none once
+     *         `PublishingConviction` 10.5.0 cannot tell its base is all the
+     *         staker pool's, and 0 once the account has expired.
      * @return topUpBuffer The top-up buffer.
      * @return expired Whether the account has expired.
      * @dev Unlike `PublishingConviction.getRemainingAllowance`, it does not map
@@ -912,7 +916,7 @@ contract ServiceSubscriptions is
      * @dev Spend `value` through `coverServiceCost`, which must return the cost
      *      and the window computed here, or the funding reverts
      *      `SpendMismatch`. The caller books `spend.cost`, the whole spend, less
-     *      the treasury fee it pays (1.5.0).
+     *      the treasury fee it pays on `spend.feeBasis` (1.5.0).
      */
     function _spend(
         uint256 accountId,
@@ -973,20 +977,6 @@ contract ServiceSubscriptions is
 
     function _requireOwner(uint256 accountId) internal view {
         if (_nft().ownerOf(accountId) != msg.sender) revert NotAccountOwner(accountId, msg.sender);
-    }
-
-    /// @dev What a service spend's treasury fee is taken on, as a publish's is
-    ///      (1.5.0): the whole cost of a use-time account's spend, and only the
-    ///      top-up part of a spend of an account that `PublishingConviction`
-    ///      10.0.8 or 10.1.0 scheduled in full, whose base its schedule already
-    ///      booked, with the fee of its time. `acct` is read before the spend,
-    ///      as `PublishingConviction` reads the account's class, which the
-    ///      spend cannot change.
-    function _feeBasis(
-        PublishingConvictionStorage.Account memory acct,
-        PublishingConviction.ServiceSpend memory spend
-    ) internal pure returns (uint96) {
-        return acct.lastSettledWindow >= acct.lockDurationEpochs ? spend.spentFromTopUp : spend.cost;
     }
 
     /// @dev Pay `fee` to `treasury` out of the vault, after every storage

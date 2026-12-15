@@ -349,10 +349,12 @@ const PINNED_DIGESTS: Record<string, string> = {
   // ServiceSubscriptions 1.5.0 and ServiceSubscriptionsWallet 1.1.0 add the
   // event `SubscriptionFeePaid(bytes32,address,uint96)` and the getter of the
   // contract each now wires, `convictionStakingStorage()` and
-  // `parametersStorage()`. PublishingConviction 10.5.0 keeps its surface: its
-  // `coverServiceCost` no longer refuses while a treasury is set, and
-  // `ServiceFundingPausedTreasuryWired` stays declared. Every other entry is
-  // unchanged. Additive surface change → new digests.
+  // `parametersStorage()`. PublishingConviction 10.5.0 keeps its pin: its
+  // `coverServiceCost` no longer refuses while a treasury is set, and the
+  // spend it returns gains `feeBasis`, the amount the fee is taken on, a tuple
+  // component this digest does not hash. `ServiceFundingPausedTreasuryWired`
+  // stays declared. Every other entry is unchanged. Additive surface change →
+  // new digests.
   // Repinned (the marketplace settings move into ParametersStorage 10.1.0):
   // QueryInferenceStorage 1.1.0 drops the `lambdaBps`, `maxItemsPerBatch` and
   // `maxGroupsPerBatch` getters, their setters and events, and `initialize()`;

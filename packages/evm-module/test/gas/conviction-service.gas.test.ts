@@ -17,7 +17,13 @@
 // out of the publishing pool: the first spend of a window writes a slot
 // for each of the lock's epochs and one more, and the window's spent slot; a
 // later one in the window rewrites them. The development deploy registers the
-// storage with its cap at 0, so every scheduled case reads it.
+// storage with its cap at 0, so every scheduled case reads it. Each such
+// account is created after the network's first epoch, as on a live network, so
+// PublishingConviction 10.5.0 reads one slot of EpochStorage to tell that the
+// treasury shard holds no part of its base. For an account created in the
+// first epoch, while that shard has finalized nothing, it reads the shard over
+// the epochs the account's schedule covered, 2 x lock + 1: one case measures
+// that path.
 //
 // `measured` is the gas the transaction used when this file was written
 // (Hardhat, the repository's compiler settings); the test prints the current
@@ -83,12 +89,16 @@ const GAS: Record<string, Case> = {
   'fundFromAccount, a later subscription, one window closed': { target: 700_000n, measured: 662_306n },
   // The whole cost from the buffer: no window written. It reads the storage's
   // room for the window, 0 at a cap of 0.
-  'fundFromAccount, scheduled account, from the top-up buffer': { target: 600_000n, measured: 522_795n },
+  'fundFromAccount, scheduled account, from the top-up buffer': { target: 600_000n, measured: 548_081n },
+  // The same for an account created in the network's first epoch, while the
+  // treasury shard has finalized nothing: its 25 epochs that the schedule
+  // covered are read too (a lock of 12).
+  'fundFromAccount, scheduled account created in the first epoch, from the top-up buffer': { target: 700_000n, measured: 621_327n },
   // The whole cost from the base, within the cap: the window's spent slot, the
   // storage's spent slot and the 13 epoch slots of the spend are new.
-  'fundFromAccount, scheduled account, base within the cap, first spend of the window': { target: 1_000_000n, measured: 920_942n },
+  'fundFromAccount, scheduled account, base within the cap, first spend of the window': { target: 1_000_000n, measured: 951_891n },
   // The same slots, written before in the window.
-  'fundFromAccount, scheduled account, base within the cap, a later spend in the window': { target: 700_000n, measured: 630_091n },
+  'fundFromAccount, scheduled account, base within the cap, a later spend in the window': { target: 700_000n, measured: 661_040n },
   'topUpFromAccount, one stored budget': { target: 300_000n, measured: 231_914n },
 };
 
@@ -244,6 +254,11 @@ describe('@gas Conviction Account service spending', () => {
   const setCap = async (cap: bigint) =>
     Params.connect(await hre.ethers.getSigner(await HubContract.owner())).setBaseServiceCapPerWindow(cap);
 
+  /** Past the network's first epoch, where every account on a live network was created. */
+  const pastFirstEpoch = async () => {
+    if ((await ChronosContract.getCurrentEpoch()) === 1n) await time.increase(epLen);
+  };
+
   const topUpBy = async (accountId: bigint, amount: bigint) => {
     await Token.mint(owner.address, amount);
     await Token.connect(owner).approve(await NFT.getAddress(), amount);
@@ -328,6 +343,7 @@ describe('@gas Conviction Account service spending', () => {
   });
 
   it('fundFromAccount, scheduled account, from the top-up buffer', async () => {
+    await pastFirstEpoch();
     const { accountId } = await createAccount();
     await (await deployScheduleHarness(HubContract)).scheduleInFull(accountId);
     await optInAndAddBuyer(accountId);
@@ -341,7 +357,22 @@ describe('@gas Conviction Account service spending', () => {
     record('fundFromAccount, scheduled account, from the top-up buffer', receipt);
   });
 
+  it('fundFromAccount, scheduled account created in the first epoch, from the top-up buffer', async () => {
+    const { accountId } = await createAccount();
+    expect((await PCS.getAccount(accountId)).createdAtEpoch).to.equal(1n);
+    await (await deployScheduleHarness(HubContract)).scheduleInFull(accountId);
+    await optInAndAddBuyer(accountId);
+    await topUpBy(accountId, 1_000n * TRAC);
+    const epoch = await ChronosContract.getCurrentEpoch();
+    const receipt = await fundBase(accountId, 100n * TRAC);
+    const [covered] = await eventsOf(receipt, PC, 'ServiceCostCovered');
+    expect([covered.spentFromWindow, covered.spentFromTopUp]).to.deep.equal([0n, 100n * TRAC]);
+    await expectBooked(receipt, 100n * TRAC, epoch);
+    record('fundFromAccount, scheduled account created in the first epoch, from the top-up buffer', receipt);
+  });
+
   it('fundFromAccount, scheduled account, base within the cap, first spend of the window', async () => {
+    await pastFirstEpoch();
     const { accountId } = await createAccount();
     await (await deployScheduleHarness(HubContract)).scheduleInFull(accountId);
     await optInAndAddBuyer(accountId);
@@ -357,6 +388,7 @@ describe('@gas Conviction Account service spending', () => {
   });
 
   it('fundFromAccount, scheduled account, base within the cap, a later spend in the window', async () => {
+    await pastFirstEpoch();
     const { accountId } = await createAccount();
     await (await deployScheduleHarness(HubContract)).scheduleInFull(accountId);
     await optInAndAddBuyer(accountId);
