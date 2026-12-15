@@ -7,6 +7,18 @@
 import { brief, waitFor } from './devnet.mjs';
 import { subscriptionState } from '../qa/context-graph-listing.mjs';
 
+/** A completed subscribe response which did not confirm the subscription. */
+export class SettledSubscribeRefusal extends Error {}
+
+function requireSubscribeResponse(node, graph, answer) {
+  if (answer.status === 200) return;
+  const message = `${node.label} could not subscribe to ${graph.key}: ${brief(answer)}`;
+  // A direct response from the local daemon means the handler has answered.
+  // A transport failure has no such settlement evidence.
+  if (answer.status > 0) throw new SettledSubscribeRefusal(message);
+  throw new Error(message);
+}
+
 /** `edges` is the TemporaryEdges fixture; `say` prints a line of the run. */
 export function createGraphs(devnet, edges, { stamp, sub, say }) {
   const { api } = devnet;
@@ -87,10 +99,10 @@ export function createGraphs(devnet, edges, { stamp, sub, say }) {
       }, 120_000, 2000);
       if (!ready.ok) throw new Error(`${node.label} never saw itself among the participants: ${ready.why}`);
       const answer = await api(node, 'POST', '/api/subscribe', { contextGraphId: graph.id, includeSharedMemory: true }, { token });
-      if (answer.status !== 200) throw new Error(`${node.label} could not subscribe to ${graph.key}: ${brief(answer)}`);
+      requireSubscribeResponse(node, graph, answer);
     } else {
       const answer = await api(node, 'POST', '/api/context-graph/subscribe', { contextGraphId: graph.id, includeSharedMemory: true });
-      if (answer.status !== 200) throw new Error(`${node.label} could not subscribe to ${graph.key}: ${brief(answer)}`);
+      requireSubscribeResponse(node, graph, answer);
     }
     return Date.now();
   }

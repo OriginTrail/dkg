@@ -64,7 +64,7 @@ describe('marketplace top-ups', () => {
     const c = await topUpLlama();
     await click(byTestId(c, 'mkt-topup-confirm'));
     // The answer is lost and the transaction is still on its way: the budget holds what it did.
-    await waitForText(c, 'The budget holds 0.5 TRAC: it does not show the top-up, which may still land.');
+    await waitForText(c, 'The budget holds 0.5 TRAC: it does not show the top-up, which may still go through.');
     expect(byTestId(c, 'mkt-topup')?.getAttribute('data-phase')).toBe('unknown');
     expect(byTestId(c, 'mkt-topup-unsure')?.getAttribute('data-state')).toBe('missing');
     expect(byTestId(c, 'mkt-topup-confirm')).toBeNull();

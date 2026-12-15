@@ -97,7 +97,7 @@ function finalizePrivateEmptyVmEvidence(
     // disposition, and it is not a proof either way.
     if (signal?.aborted || !isSubscribed()) return { ...UNPROVEN_PRIVATE_EMPTY_VM, inspection };
     if (inspection.authority.outcome === 'denied' && !holdsLocalApproval()) {
-      return { ...UNPROVEN_PRIVATE_EMPTY_VM, final: true, stage: 'authority-denied', inspection };
+      return { ...UNPROVEN_PRIVATE_EMPTY_VM, retry: 'never', stage: 'authority-denied', inspection };
     }
     return { ...attempt, inspection };
   }

@@ -670,6 +670,8 @@ SharedMemorySyncFromPeerOptions,
   selectedSwmPriority: true;
   /** Exact scope whose terminal verdict generic retry accounting consumes. */
   requestedScope: SelectedSharedMemoryRequestedScope;
+  /** The caller already holds the graph's shared memory from another peer (`runSelectedSwmContinuations`). */
+  coveredElsewhere?: (contextGraphId: string) => boolean;
 }
 
 interface OrdinarySharedMemorySyncExecution {
@@ -1877,7 +1879,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // poller can still confirm them, and otherwise they expire and their data
     // is removed.
     const journal = this.config.dataDir ? new PublishJournal(this.config.dataDir) : undefined;
-    const publishHandler = new PublishHandler(this.store, this.eventBus, { journal });
+    const publishHandler = this.legacyPublishHandler = new PublishHandler(this.store, this.eventBus, {
+      journal, confirmationRecovery: this.chain.chainId !== 'none'
+        && typeof this.chain.getBlockNumber === 'function' ? 'enabled' : 'disabled',
+    });
     if (journal) {
       try {
         await publishHandler.restorePendingPublishes();
@@ -6256,6 +6261,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       const syncPublicContextGraph = async (
         contextGraphId: string,
         remainingContextGraphs: number,
+        maxRoundMs?: number,
       ): Promise<SharedMemorySyncResult> => {
         const mode = selectedSwmEnabled
           ? (() => {
@@ -6277,6 +6283,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           remotePeerId,
           contextGraphId,
           remainingContextGraphs,
+          ...(maxRoundMs === undefined ? {} : { maxRoundMs }),
           includeRootScope: requestedScope !== null
             || this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId),
           stopOnBackoffWorthyFailure,
@@ -6387,8 +6394,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             selectedContinuationUnits.push({
               work: {
                 ...item,
-                run: async (remainingContextGraphs) => {
-                  const nextResult = await item.run(remainingContextGraphs);
+                run: async (remainingContextGraphs, pass) => {
+                  // The same round as `item.run`, within the pass's own limit.
+                  const nextResult = await syncPublicContextGraph(
+                    item.contextGraphId,
+                    remainingContextGraphs,
+                    pass?.maxDurationMs,
+                  );
                   return {
                     result: nextResult,
                     metadataContinuation: selectedMetaFetcher!.continuation(
@@ -6462,6 +6474,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         isPeerTransportFailure: (part) => Boolean(
           stopOnBackoffWorthyFailure && part.failedPeers > 0,
         ),
+        coveredElsewhere: options?.selectedSwmPriority === true ? options.coveredElsewhere : undefined,
         onDeferred: (item, error) => this.log.info(
           ctx,
           `Deferring ${item.lane} at CG ${item.contextGraphId} due to local backpressure: ${error.message}`,
