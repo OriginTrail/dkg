@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
@@ -153,6 +153,45 @@ NODE
         timeout: 30_000,
         maxBuffer: 1024 * 1024,
       });
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('stops on a rejected publish without replacing pending assets or the prior completed batch', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'dkg-devnet-rejected-'));
+    const scriptPath = join(tempDir, 'reject.sh');
+    const statePath = join(tempDir, 'state.json');
+    const pendingAssets = ['a', 'b', 'c'].map(name => ({ name, root: 'urn:root:' + name }));
+    const before = JSON.stringify({
+      allResponses: [{ status: 'confirmed', kaId: '99' }], publishNode: 'previous',
+      rootEntities: ['urn:root:previous'], assetNames: pendingAssets.map(asset => asset.name), pendingAssets,
+    });
+    const script = String.raw`
+set -euo pipefail
+DEVNET_DIR="$(dirname "$0")"
+DEVNET_PUBLISH_STATE_FILE="$DEVNET_DIR/state.json"
+api_call() {
+  printf '%s\n' "$3" >> "$DEVNET_DIR/requests"
+  case "$3" in
+    /api/knowledge-assets/a/vm/publish) printf '%s' '{"status":"confirmed","kaId":"100"}' ;;
+    /api/knowledge-assets/b/vm/publish) printf '%s' '{"status":"failed","error":"rejected"}' ;;
+    *) return 2 ;;
+  esac
+}
+source scripts/devnet-publish-helpers.sh
+devnet_publish_swm_all_roots node-a cg-smoke true
+`;
+    try {
+      await writeFile(statePath, before);
+      await writeFile(scriptPath, script.replace(/\r\n/g, '\n'));
+      await expect(execFileAsync('bash', [toWslPath(scriptPath)], {
+        cwd: resolve(process.cwd(), '../..'), timeout: 30_000,
+      })).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('"error":"rejected"') });
+      expect((await readFile(join(tempDir, 'requests'), 'utf8')).trim().split(/\r?\n/)).toEqual([
+        '/api/knowledge-assets/a/vm/publish', '/api/knowledge-assets/b/vm/publish',
+      ]);
+      expect(await readFile(statePath, 'utf8')).toBe(before);
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
