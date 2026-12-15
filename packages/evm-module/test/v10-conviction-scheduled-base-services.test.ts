@@ -432,7 +432,7 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     expect(await Spending.epochServiceSpend(now)).to.equal(CAP - 1n);
     expect(await Spending.epochServiceSpend(now + 1n)).to.equal(2n);
     expect(await Spending.name()).to.equal('ServiceSpendingStorage');
-    expect(await Spending.version()).to.equal('1.0.0');
+    expect(await Spending.version()).to.equal('1.1.0');
   });
 
   // -------------------------------------------------------------------------

@@ -101,7 +101,8 @@ describe('@integration Subscription funding for the query/inference pool', funct
   /**
    * Point the Hub at a fresh QueryInferenceStorage whose activation epoch is
    * unset, and re-initialize both funding contracts onto it: the state between
-   * a deployment's Hub transaction and its activation.
+   * a deployment's Hub transaction and its activation. The storage itself has
+   * no initialize() from 1.1.0: its settings are ParametersStorage's.
    */
   const useInactiveStorage = async () => {
     const fresh = (await (
@@ -109,7 +110,6 @@ describe('@integration Subscription funding for the query/inference pool', funct
     ).deploy(await f.Hub.getAddress())) as unknown as QueryInferenceStorage;
     await fresh.waitForDeployment();
     await f.Hub.setContractAddress('QueryInferenceStorage', await fresh.getAddress());
-    await forward(fresh, 'initialize');
     await forward(f.SS, 'initialize');
     await forward(f.SSW, 'initialize');
     // The settlement too, which the activation needs reading this storage.
