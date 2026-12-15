@@ -131,6 +131,7 @@ export default defineConfig({
       "test/public-swm-data-phase.test.ts",
       "test/dkg-agent-swm-target-executor-composition.test.ts",
       "test/private-swm-recovery-lifecycle-budget.test.ts",
+      'test/ordinary-swm-observation.test.ts',
       'test/private-access-request-owner.test.ts',
       'test/private-access-client-messenger.test.ts',
       'test/private-access-request.test.ts',

@@ -112,6 +112,7 @@ export async function promoteAssertion(agent: DKGAgent, contextGraphId: string, 
     promotedAllRoots,
     shareOperationId,
     shareEvidence,
+    swmObservationOwner,
   } = await agent.publisher.assertionPromote(
     contextGraphId,
     name,
@@ -151,7 +152,7 @@ export async function promoteAssertion(agent: DKGAgent, contextGraphId: string, 
         lifecycleAgentAddress: promoteAgentAddress,
         ctx: createOperationContext('share'),
         ...(execution.kind === 'bound' ? { recoveryBinding: execution.binding }
-          : { shareOperationId: shareOperationId ?? null }),
+          : { shareOperationId: shareOperationId ?? null, swmObservationOwner }),
       });
     }
     if (!promotedAllRoots && execution.kind === 'bound' && execution.binding.inventoryRequired) {
