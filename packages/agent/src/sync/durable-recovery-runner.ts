@@ -435,8 +435,8 @@ export class DurableRecoveryRunner {
       const result = round.result;
       if (round.admission === 'local-admission-deferred') return deferredAction(recoveryActionDiagnostics(result));
       const after = deps.checkpointStore.get(checkpointKey);
-      resume.recordSlice({ peerId: action.peerId, checkpointKey, before, after,
-        rejectedOffset: round.decision.rejectedResumeOffset, candidate: seed?.kind === 'candidate' ? seed.boundary : undefined });
+      resume.recordSlice({ peerId: action.peerId, checkpointKey, after,
+        rejection: round.decision.resumeRejection, candidate: seed?.kind === 'candidate' ? seed.boundary : undefined });
       const manifestDigest = after?.manifestDigest ?? before?.manifestDigest;
       const checkpointOffset = after?.offset ?? before?.offset ?? 0;
       if (manifestDigest && manifestDigest !== owner.manifestDigest) {
