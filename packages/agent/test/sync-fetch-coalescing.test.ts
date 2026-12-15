@@ -1,3 +1,4 @@
+import { backgroundWorkRetirementOf } from '../src/background-work-retirement.js';
 import { stubDurableSync } from './_helpers/stub-durable-sync.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -334,7 +335,7 @@ describe('exact VM recovery lifecycle', () => {
       await expect(agent.start()).rejects.toBeInstanceOf(VmReconcileShutdownTimeoutError);
 
       releaseTarget.resolve();
-      await (agent as any).vmReconcileRetirement;
+      await backgroundWorkRetirementOf(agent).pending('graph');
       expect(heal).not.toHaveBeenCalled();
       await agent.stop();
 

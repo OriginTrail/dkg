@@ -131,4 +131,3 @@ function snapshotGcInteger(
   }
   return resolved;
 }
-

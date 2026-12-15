@@ -1,3 +1,4 @@
+import { expectOvertakenBuild } from './helpers/read-graph-overtaken-build.js';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -52,7 +53,7 @@ import {
   servingReadGraphGeneration,
   type ReadGraphStateRow,
 } from '../src/read-graph/state.js';
-import { readGraphBackfillBatch, readGraphFencedDrop, readGraphHoldsTripleAsk } from '../src/read-graph/statements.js';
+import { readGraphBackfillBatch, readGraphHoldsTripleAsk } from '../src/read-graph/statements.js';
 import { startReadGraphs, type ReadGraphStartOptions } from '../src/read-graph/startup.js';
 import {
   READ_GRAPH_WORKING_MEMORY_IDENTITY_FILE,
@@ -652,36 +653,11 @@ describe('building a read graph', () => {
   it('ends without effect when a newer dirty mark overtakes it, and nothing of it lands after a newer ready', async () => {
     const { adapter, fixture, layer, context } = await open();
     const [vm] = fixture.keys as [ReadGraphKey];
-    const { wholeVm } = fixture.readGraphs;
-    const runtime = layer.runtime;
-    let marked: Promise<void> | undefined;
-    adapter.onUpdate = (sparql) => {
-      if (marked || !sparql.includes('VALUES ?g')) return;
-      // A dirty mark, as the layer or a check makes one, queued behind the batch's lock hold.
-      marked = runtime.locks.withLocks([wholeVm], async () => {
-        const current = runtime.mirror.get(wholeVm)!;
-        const dirty = { ...current, state: 'dirty' as const, generation: current.generation + 1 };
-        runtime.mirror.set(dirty);
-        await adapter.update!(readGraphStateCompareAndSet(current, dirty));
-      });
-    };
-    const lost = await buildReadGraph(context, vm);
-    await marked;
-    expect(lost).toMatchObject({ outcome: 'lost', row: { state: 'dirty' } });
-    const overtaken = lost.row!.generation - 1;
-    expect(runtime.mirror.get(wholeVm)).toEqual(lost.row);
-    adapter.onUpdate = undefined;
-    const done = await buildReadGraph(context, vm);
-    expect(done).toMatchObject({ outcome: 'done', row: { state: 'ready', generation: lost.row!.generation + 1 } });
-    const before = await triplesOf(adapter, wholeVm);
-    // Operations of the overtaken build land late: a copy of a graph that is no member, and a drop.
-    const stale = { state: 'building' as const, generation: overtaken };
-    await adapter.update!(readGraphBackfillBatch(wholeVm, stale, [fixture.graphs[9]!]));
-    await adapter.update!(readGraphFencedDrop(wholeVm, stale));
-    await adapter.update!(readGraphStateCompareAndSet(row(wholeVm, 'building', overtaken), row(wholeVm, 'ready', overtaken)));
-    expect(await triplesOf(adapter, wholeVm)).toEqual(before);
-    expect(await storedRows(adapter)).toEqual({ [wholeVm]: `ready@${done.row!.generation}` });
-    await expectUnion(adapter, layer, fixture, vm);
+    await expectOvertakenBuild({
+      adapter, layer, context, key: vm, nonMemberGraph: fixture.graphs[9]!,
+      watchUpdate: (hook) => { adapter.onUpdate = hook; },
+      expectMembers: () => expectUnion(adapter, layer, fixture, vm),
+    });
   });
 
   it('reports a member graph whose name no operation can carry, and leaves the read graph out of service', async () => {
@@ -1728,6 +1704,32 @@ describe('read-graph start-up', () => {
     expect(partitions(earlier.second)).toEqual([false]);
     expect(await startReadGraphs(earlier.other, { dataDir: earlier.second, maintains: () => true })).toEqual({ marked: 0, maintained: 1 });
     expect(partitions(earlier.second)).toEqual([true]);
+  });
+
+  it('upgrades a literal version-1 ready row without a membership witness through startup and rebuilding', async () => {
+    const { adapter, fixture, layer, store, context } = await open();
+    const { wholeVm } = fixture.readGraphs;
+    // Persist the previous release's actual four-field shape, not a current row helper.
+    await adapter.update!(`INSERT DATA { GRAPH <${fixture.root}/_~read/state> {
+      <${wholeVm}> <http://dkg.io/ontology/readGraphState> "ready" ;
+        <http://dkg.io/ontology/readGraphGeneration> 7 ;
+        <http://dkg.io/ontology/readGraphRuleVersion> 1 ;
+        <http://dkg.io/ontology/readGraphBuilderVersion> 1 .
+    } }`);
+    await adapter.insert([q('urn:stale:legacy', '"must disappear"', wholeVm)]);
+    expect((await readStoredReadGraphRow(adapter, wholeVm)).damaged).toBe(true);
+    expect(await startReadGraphs(store, { dataDir: context.dataDir, maintains: () => true })).toEqual({ marked: 1, maintained: 1 });
+    expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
+    expect(servingReadGraphGeneration(layer.runtime.mirror.get(wholeVm))).toBeUndefined();
+    expect((await buildReadGraph(context, fixture.keys[0]!)).outcome).toBe('done');
+    const result = await adapter.query(readGraphStateRowQuery(wholeVm));
+    const parsed = parseReadGraphStateRows(result.type === 'bindings' ? result.bindings : []);
+    expect(parsed.damaged).toEqual([]);
+    expect(parsed.rows).toHaveLength(1);
+    expect(parsed.rows[0]).toMatchObject({ state: 'ready', builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion });
+    expect(parsed.rows[0]!.memberRevision.length).toBeGreaterThan(0);
+    expect(servingReadGraphGeneration(layer.runtime.mirror.get(wholeVm))).toBeDefined();
+    await expectUnion(adapter, layer, fixture, fixture.keys[0]!);
   });
 
   it('replaces damaged rows and rows whose generation cannot grow, and notes nothing without rows', async () => {

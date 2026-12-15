@@ -22,6 +22,20 @@ export class RefreshCoordinator<T> {
   private readonly flights = new Map<string, RefreshFlight<T>>();
   private nextScanSequence = 0;
   private latestPublishedScanSequence = 0;
+  private background: Promise<void> | undefined;
+
+  /** One background observer for the same priority-promoted refresh flights. */
+  runInBackground(start: () => Promise<T>, onFailure: (error: unknown) => void): Promise<void> {
+    if (this.background) return this.background;
+    const publishedBefore = this.latestPublishedScanSequence;
+    const task = Promise.resolve().then(async () => { await start(); }).catch((error: unknown) => {
+      if (this.latestPublishedScanSequence === publishedBefore) onFailure(error);
+    }).finally(() => {
+      if (this.background === task) this.background = undefined;
+    });
+    this.background = task;
+    return task;
+  }
 
   run(
     priority: StoreWorkPriority,
