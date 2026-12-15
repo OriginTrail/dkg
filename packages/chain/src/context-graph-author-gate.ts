@@ -53,26 +53,40 @@ const EMPTY_REVERT_REASON = 'require(false)';
 
 /**
  * True for the shapes a call takes when the deployed contract has no such
- * view (no matching selector and no fallback): a revert without any revert
- * data, an empty `0x` result that does not decode, or an explicit selector
- * message from the node. ethers v6 reports the revert without data in one of
+ * view: a revert without any revert data (no matching selector and no
+ * fallback), an empty `0x` result that does not decode (a fallback that
+ * returns nothing), or an explicit selector message from the node. ethers v6
+ * reports the revert without data in one of
  * two ways, depending on whether the node echoes the empty data: `data` null
  * with "missing revert data" (geth), or `data` `0x` with the reason
  * `require(false)` (Hardhat and others). The OT-RFC-76 views never revert
  * without data by themselves (they check that a graph exists before reading
  * it, and the capability probe `isAuthorizedAuthor(0, address(0))` returns
  * before any call). A revert that carries data or a reason of its own is
- * never "absent". A revert without data is not proof either: see
- * {@link isRevertWithoutData} and {@link contextGraphsMethodAbsent}.
+ * never "absent". A revert without data, or an empty result, is not proof
+ * either: see {@link isRevertWithoutData}, {@link isEmptyCallResult} and
+ * {@link contextGraphsMethodAbsent}.
  */
 export function isAbsentContractViewError(err: unknown): boolean {
   if (err instanceof Error) enrichEvmError(err);
   const message = errorMessage(err).toLowerCase();
   if (message.includes('function selector') || message.includes('selector not recognized')) return true;
-  if (errorCode(err) === 'BAD_DATA') {
-    return message.includes('could not decode result data') && message.includes('value="0x"');
-  }
+  if (errorCode(err) === 'BAD_DATA') return isEmptyCallResult(err);
   return isRevertWithoutData(err);
+}
+
+/**
+ * True for ethers' BAD_DATA on a call that returned no data (`0x`). Besides a
+ * fallback that returns nothing, that is what a call to an address without
+ * code returns, and so what an endpoint that has not seen a contract's
+ * deployment answers. So on its own it does not show that a method is absent;
+ * {@link contextGraphsMethodAbsent} checks the bytecode.
+ */
+export function isEmptyCallResult(err: unknown): boolean {
+  if (err instanceof Error) enrichEvmError(err);
+  if (errorCode(err) !== 'BAD_DATA') return false;
+  const message = errorMessage(err).toLowerCase();
+  return message.includes('could not decode result data') && message.includes('value="0x"');
 }
 
 /**
@@ -135,13 +149,15 @@ async function contractHandleAddress(contract: unknown): Promise<string> {
 /**
  * Whether `err`, thrown by calling `method` on the deployed ContextGraphs
  * `contract`, proves that the facade lacks the method (a facade before
- * 10.1.0). An explicit selector message or an empty `0x` result is proof. A
- * revert without data is proof only when the deployed bytecode has no
+ * 10.1.0). An explicit selector message is proof. A revert without data, or
+ * an empty `0x` result, is proof only when the deployed bytecode has no
  * dispatcher entry for the method; when it has one, the call failed for
- * another reason, usually a JSON-RPC error, and this answers `false`.
- * ContextGraphs is resolved from the Hub, not through a proxy, so its bytecode
- * holds its own dispatcher. `readCode` is `eth_getCode` with endpoint
- * failover; its answer is kept per `cacheOwner` and address.
+ * another reason (a JSON-RPC error, or an endpoint that has not seen the
+ * deployment), and this answers `false`. ContextGraphs is resolved from the
+ * Hub, not through a proxy, so its bytecode holds its own dispatcher.
+ * `readCode` is `eth_getCode` with endpoint failover; its answer is kept per
+ * `cacheOwner` and address. When it shows no code at the address, nothing is
+ * known or kept, and this rejects retryably.
  */
 export async function contextGraphsMethodAbsent(
   cacheOwner: object,
@@ -151,7 +167,7 @@ export async function contextGraphsMethodAbsent(
   readCode: (address: string) => Promise<string>,
 ): Promise<boolean> {
   if (!isAbsentContractViewError(err)) return false;
-  if (!isRevertWithoutData(err)) return true;
+  if (!isRevertWithoutData(err) && !isEmptyCallResult(err)) return true;
   const address = await contractHandleAddress(contract);
   const selector = ethers.id(CONTEXT_GRAPHS_PUBLISHER_LIST_METHODS[method]).slice(0, 10);
   const key = `${address}:${selector}`;
@@ -159,7 +175,11 @@ export async function contextGraphsMethodAbsent(
   if (cached !== undefined) return !cached;
   const code = await readCode(address);
   if (!code || code === '0x') {
-    throw new Error(`ContextGraphs resolved to ${address}, but no contract code is deployed there.`);
+    // An endpoint behind the deployment, or a wrong address: either way not proof of an older facade.
+    throw new RpcEndpointsExhaustedError(
+      `ContextGraphs resolved to ${address}, but the chain RPC shows no contract code there, ` +
+        'so whether it keeps publisher lists is unknown. Try again.',
+    );
   }
   const present = codeHasDispatcherSelector(code, selector);
   let known = contextGraphsMethodPresence.get(cacheOwner);
@@ -172,17 +192,17 @@ export async function contextGraphsMethodAbsent(
 }
 
 /**
- * The retryable error for a call to `method` that failed without revert data
- * on a ContextGraphs that has the method: the chain could not be read, so the
- * call says nothing about the facade or the answer. Carries the transport code
- * the daemon answers with a retryable 503.
+ * The retryable error for a call to `method` that failed without revert data,
+ * or returned no data, on a ContextGraphs that has the method: the chain could
+ * not be read, so the call says nothing about the facade or the answer.
+ * Carries the transport code the daemon answers with a retryable 503.
  */
 export function contextGraphsCallFailedError(
   method: ContextGraphsPublisherListMethod,
   cause: unknown,
 ): RpcEndpointsExhaustedError {
   return new RpcEndpointsExhaustedError(
-    `ContextGraphs.${method} failed without revert data, and the deployed ContextGraphs has that method, ` +
+    `ContextGraphs.${method} failed without revert data or returned no data, and the deployed ContextGraphs has that method, ` +
       'so the chain RPC failed the call. Try again.',
     { cause },
   );

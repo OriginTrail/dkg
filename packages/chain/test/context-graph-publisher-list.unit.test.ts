@@ -59,6 +59,16 @@ function jsonRpcErrorOn(method: 'eth_call' | 'eth_estimateGas'): Error {
   }
 }
 
+/** What ethers throws for a view whose eth_call returns no data, as an endpoint without the contract's code answers. */
+function emptyResult(): Error {
+  try {
+    contextGraphs.decodeFunctionResult('isAuthorizedAuthor', '0x');
+  } catch (err) {
+    return err as Error;
+  }
+  throw new Error('decoding 0x did not fail');
+}
+
 function adapterWith(facade: Record<string, unknown>, code = runtimeCode(), rpcUrls?: string[]): any {
   const adapter: any = new EVMChainAdapter({
     rpcUrl: 'http://127.0.0.1:59998',
@@ -376,6 +386,54 @@ describe('a read that one endpoint fails without revert data', () => {
     expect(legacy.failing.getPublishers).toHaveBeenCalledTimes(1);
     expect(legacy.answering.isAuthorizedAuthor).not.toHaveBeenCalled();
     expect(legacy.answering.getPublishers).not.toHaveBeenCalled();
+  });
+});
+
+describe('an empty result, which an endpoint without the contract code answers', () => {
+  const ENDPOINTS = ['http://127.0.0.1:59998', 'http://127.0.0.1:59997'];
+  const CURRENT = runtimeCode('isAuthorizedAuthor', 'getPublishers');
+  const empty = () => { throw emptyResult(); };
+
+  it('is not taken for a facade before 10.1.0 when the code has the method, so legacy registration is never picked', async () => {
+    expect(emptyResult()).toMatchObject({ code: 'BAD_DATA', value: '0x' });
+    const adapter = adapterWith({ isAuthorizedAuthor: vi.fn(async () => empty()), getPublishers: vi.fn(async () => empty()) }, CURRENT);
+    // `false` here makes the agent register with the legacy create, which on 10.1.0 lists the roster.
+    await expect(adapter.supportsContextGraphPublisherList()).rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED' });
+    await expect(adapter.isAuthorizedAuthor(9n, AUTHOR)).rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED' });
+    await expect(adapter.getContextGraphPublishers(9n)).rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED' });
+  });
+
+  it('asks the other endpoints, for the call and for the code', async () => {
+    const isAuthorizedAuthor = vi.fn(async (_id: bigint, author: string) => author === AUTHOR);
+    let adapter: any;
+    adapter = adapterWith({
+      connect: (runner: unknown) => (runner === adapter.providers[0]
+        ? { isAuthorizedAuthor: async () => empty(), getPublishers: async () => empty() }
+        : { isAuthorizedAuthor, getPublishers: async () => [AUTHOR] }),
+    }, CURRENT, ENDPOINTS);
+    // The real code read: the first endpoint has not seen the deployment either.
+    delete adapter.readProvider;
+    adapter.providers[0].getCode = vi.fn(async () => '0x');
+    adapter.providers[1].getCode = vi.fn(async () => CURRENT);
+    await expect(adapter.supportsContextGraphPublisherList()).resolves.toBe(true);
+    await expect(adapter.isAuthorizedAuthor(9n, AUTHOR)).resolves.toBe(true);
+    await expect(adapter.getContextGraphPublishers(9n)).resolves.toEqual([AUTHOR]);
+    expect(adapter.providers[1].getCode).toHaveBeenCalled();
+  });
+
+  it('still answers that a facade without the method is older', async () => {
+    const adapter = adapterWith({ isAuthorizedAuthor: vi.fn(async () => empty()), getPublishers: vi.fn(async () => empty()) });
+    await expect(adapter.supportsContextGraphPublisherList()).resolves.toBe(false);
+    await expect(adapter.getContextGraphPublishers(9n)).resolves.toBeUndefined();
+  });
+
+  it('fails retryably, and checks again next time, when no endpoint shows code at the address', async () => {
+    const adapter = adapterWith({ isAuthorizedAuthor: vi.fn(async () => empty()) }, '0x');
+    const getCode = vi.fn(async () => '0x');
+    adapter.readProvider = (label: string, fn: (provider: unknown) => Promise<unknown>) => fn({ getCode });
+    await expect(adapter.supportsContextGraphPublisherList()).rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED' });
+    await expect(adapter.supportsContextGraphPublisherList()).rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED' });
+    expect(getCode).toHaveBeenCalledTimes(2);
   });
 });
 

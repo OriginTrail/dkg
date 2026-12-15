@@ -7,10 +7,12 @@
  * Every call works against both facades: on a facade before 10.1.0 the
  * selector is absent, which is deterministic on every endpoint, so it is
  * neither failed over nor retried, and the call answers `undefined`. A revert
- * without data counts as "absent" only once the facade's bytecode confirms it
- * (`contextGraphsMethodAbsent`); otherwise the endpoint failed the call (ethers
- * reads any JSON-RPC error on eth_call that way), so a read asks the other
- * endpoints, and fails retryably when none answers.
+ * without data, or an empty result, counts as "absent" only once the facade's
+ * bytecode confirms it (`contextGraphsMethodAbsent`). Otherwise the endpoint
+ * failed the call: ethers reads any JSON-RPC error on eth_call as a revert
+ * without data, and an endpoint that has not seen the deployment returns
+ * nothing. So a read asks the other endpoints, and fails retryably when none
+ * answers.
  */
 import { ethers, type Contract } from 'ethers';
 import type { TxResult } from './chain-adapter.js';
@@ -20,6 +22,7 @@ import {
   contextGraphsCallFailedError,
   contextGraphsMethodAbsent,
   isAbsentContractViewError,
+  isEmptyCallResult,
   isPreSendCallFailure,
   isRevertWithoutData,
   type ContextGraphsPublisherListMethod,
@@ -32,6 +35,11 @@ import {
   type ContextGraphPublisherListChange,
 } from './context-graph-publisher-list.js';
 import { isNonexistentContextGraphStorageRevert } from './evm-context-graph-storage-enumeration.js';
+
+/** A call that failed without revert data or returned nothing: on a facade that has the method, the endpoint failed it. */
+function isEmptyCallFailure(err: unknown): boolean {
+  return isRevertWithoutData(err) || isEmptyCallResult(err);
+}
 
 export class PublisherListMethods extends EVMChainAdapterBase {
   /**
@@ -74,11 +82,11 @@ export class PublisherListMethods extends EVMChainAdapterBase {
 
   /**
    * A ContextGraphs view that 10.1.0 added; `undefined` on an older facade. A
-   * revert without data does not move the read to the next endpoint, as an
-   * older facade sends one from every endpoint. When the bytecode shows the
-   * method is there, the endpoint failed the call: with more than one endpoint
-   * the read runs again, now moving on past such a revert, so the endpoint that
-   * failed may be asked once more.
+   * revert without data or an empty result does not move the read to the next
+   * endpoint, as an older facade answers so from every endpoint. When the
+   * bytecode shows the method is there, the endpoint failed the call: with
+   * more than one endpoint the read runs again, now moving on past such an
+   * answer, so the endpoint that failed may be asked once more.
    */
   protected async readContextGraphsView<T>(
     method: ContextGraphsPublisherListMethod,
@@ -88,9 +96,9 @@ export class PublisherListMethods extends EVMChainAdapterBase {
     await this.init();
     const contextGraphs = this.contracts.contextGraphs;
     if (!contextGraphs) return undefined;
-    const read = (askOthersOnEmptyRevert: boolean) => this.readContractWith(contextGraphs, `contextGraphs.${method}`, call, {
+    const read = (askOthersOnEmptyFailure: boolean) => this.readContractWith(contextGraphs, `contextGraphs.${method}`, call, {
       isRetryable: (err) =>
-        (askOthersOnEmptyRevert && isRevertWithoutData(err)) ||
+        (askOthersOnEmptyFailure && isEmptyCallFailure(err)) ||
         (isRpcEndpointFailoverEligible(err) && !isAbsentContractViewError(err)),
       ...(isEmptyResult ? { isEmptyResult } : {}),
     });
@@ -98,7 +106,7 @@ export class PublisherListMethods extends EVMChainAdapterBase {
       return await read(false);
     } catch (err) {
       if (await this.contextGraphsLacks(contextGraphs, method, err)) return undefined;
-      if (!isRevertWithoutData(err)) throw err;
+      if (!isEmptyCallFailure(err)) throw err;
       if (this.rpcUrls.length < 2) throw contextGraphsCallFailedError(method, err);
       return read(true);
     }
@@ -111,7 +119,10 @@ export class PublisherListMethods extends EVMChainAdapterBase {
     err: unknown,
   ): Promise<boolean> {
     return contextGraphsMethodAbsent(this, contextGraphs, method, err, (address) =>
-      this.readProvider('contextGraphs.getCode', (provider) => provider.getCode(address)));
+      // An endpoint that has not seen the deployment answers `0x`, so the others are asked.
+      this.readProvider('contextGraphs.getCode', (provider) => provider.getCode(address), {
+        isEmptyResult: (code) => !code || code === '0x',
+      }));
   }
 
   /**

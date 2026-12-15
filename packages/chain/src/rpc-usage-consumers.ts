@@ -271,7 +271,7 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  * `contextGraphs.getPublishers` and `cgStorage.getContextGraphOwner`, which
  * read a graph's publisher list and the wallet that may change it, and
  * `contextGraphs.getCode`, which checks whether a ContextGraphs facade has a
- * method when a call to it failed without revert data.
+ * method when a call to it failed without revert data or returned no data.
  */
 export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 7 as const;
 
