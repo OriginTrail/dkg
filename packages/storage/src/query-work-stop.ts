@@ -115,3 +115,20 @@ export function workStoppedError(
   if (!callerLeft && !limitPassed) return error;
   return new QueryWorkStoppedError(backend, outcome, callerLeft ? options.signal!.reason : error);
 }
+
+/** Called only once the supervisor has confirmed that the dispatched read ended.
+ * The abort timer can run a fraction of a millisecond before performance.now()
+ * reaches the deadline. A shorter store timeout must retain its own classification.
+ */
+export function managedReadStoppedError(
+  error: unknown,
+  options: QueryWorkLimitOptions & { readonly signal?: AbortSignal },
+  timer: AbortSignal,
+  timeoutMs: number,
+  storeTimeoutMs: number,
+): unknown {
+  if (timer.aborted && Number.isFinite(options.workDeadline) && (storeTimeoutMs === 0 || timeoutMs < storeTimeoutMs)) {
+    return new QueryWorkStoppedError('oxigraph-server', 'stopped', options.signal?.aborted ? options.signal.reason : error);
+  }
+  return workStoppedError('oxigraph-server', error, options);
+}

@@ -69,6 +69,26 @@ describe('SPARQL HTTP read with a work deadline', () => {
     } finally { await store.close(); }
   });
 
+  it.each([10_000, 20])('classifies a slightly early timer by its binding limit (store %i ms)', async timeout => {
+    hangingEndpoint();
+    const store = createManagedOxigraphSparqlStoreV1({ queryEndpoint: 'http://127.0.0.1:7878/query', timeout }, {
+      getRecoveryState: () => ({ recovering: false, generation: 0 }),
+      requestRecovery: generation => ({ generation, subscribe(observe) { observe('terminated'); return () => {}; } }),
+    });
+    const timer = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 5);
+      return controller.signal;
+    });
+    try {
+      await expect(store.query('SELECT ?s WHERE { ?s ?p ?o }', { workDeadline: performance.now() + 1_000 }))
+        .rejects.toMatchObject({ code: timeout > 1_000 ? 'QUERY_WORK_STOPPED' : 'STORE_OPERATION_TIMEOUT' });
+    } finally {
+      timer.mockRestore();
+      await store.close();
+    }
+  });
+
   it('managed: requests recovery at the deadline without claiming a pending restart completed', async () => {
     hangingEndpoint();
     const { store, recover } = managedStore();
