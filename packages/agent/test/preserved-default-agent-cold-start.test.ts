@@ -571,7 +571,28 @@ describe('cold default-agent registration with an existing keystore', () => {
     expect(record.workspaceEncryptionKeys.find(k => k.encryptionKeyId === keyId)?.revocationProof).toBeTruthy();
   });
 
-  it.each(['custodial', 'self-sovereign'])('recovers a %s first registration missing from RDF on restart', async mode => {
+  it.each([null, 42])('rejects a framework of %j without committing malformed metadata', async framework => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-registration-input-')); dirs.push(dir);
+    const operational = ethers.Wallet.createRandom().privateKey;
+    const agent = await coldAgent(operational, dir);
+    await agent.autoRegisterDefaultAgent();
+    const path = join(dir, 'agent-keystore.json');
+    const before = await readFile(path);
+    await expect(agent.registerAgent('writer', { framework: framework as unknown as string })).rejects.toThrow(/framework/);
+    expect(await readFile(path)).toEqual(before);
+    const valid = await agent.registerAgent('writer', { framework: 'example' });
+    await agent.store.close(); agents.splice(agents.indexOf(agent), 1);
+    const restarted = await coldAgent(operational, dir);
+    await restarted.loadAgentsFromStore();
+    await restarted.reconcileDefaultAgent();
+    expect(restarted.resolveAgentByToken(valid.authToken)).toBe(valid.agentAddress);
+  });
+
+  it.each([
+    { mode: 'custodial', rotate: false },
+    { mode: 'self-sovereign', rotate: false },
+    { mode: 'custodial', rotate: true },
+  ])('recovers a $mode registration missing from RDF after restart (rotation $rotate)', async ({ mode, rotate }) => {
     const dir = await mkdtemp(join(tmpdir(), 'dkg-registration-replay-')); dirs.push(dir);
     const operational = ethers.Wallet.createRandom().privateKey;
     const agent = await coldAgent(operational, dir);
@@ -581,6 +602,13 @@ describe('cold default-agent registration with an existing keystore', () => {
     await expect(agent.registerAgent('writer', { publicKey, framework: 'example' })).rejects.toThrow('RDF offline');
     const [saved] = agent.listLocalAgents();
     const address = saved.agentAddress.toLowerCase();
+    if (rotate) {
+      vi.spyOn(agent, 'persistAgentToStore').mockRejectedValueOnce(new Error('rotation offline'));
+      await expect(agent.rotateWorkspaceEncryptionKey(saved.agentAddress)).rejects.toThrow('rotation offline');
+    }
+    const entry = JSON.parse(await readFile(path, 'utf8'))[address];
+    expect(entry.pendingRegistration).toMatchObject({ name: 'writer', mode, createdAt: saved.createdAt });
+    if (rotate) expect(entry.workspaceEncryptionKeys).toHaveLength(2);
     await agent.store.close();
     agents.splice(agents.indexOf(agent), 1);
 
@@ -598,7 +626,11 @@ describe('cold default-agent registration with an existing keystore', () => {
       name: 'writer', framework: 'example', mode,
     }]);
     expect(restarted.resolveAgentByToken(saved.authToken)).toBe(saved.agentAddress);
-    expect(JSON.parse(await readFile(path, 'utf8'))[address].pendingRegistration).toBeUndefined();
+    const credentials = { ...entry };
+    delete credentials.pendingRegistration;
+    expect(JSON.parse(await readFile(path, 'utf8'))[address]).toEqual(credentials);
+    const restored = (restarted as any).localAgents.get(saved.agentAddress);
+    expect(restored.workspaceEncryptionKeys).toEqual(entry.workspaceEncryptionKeys ?? []);
     await expect(restarted.registerAgent('writer')).rejects.toThrow(/already/);
     const replay = vi.spyOn(restarted, 'persistAgentToStore');
     await restarted.loadAgentsFromStore();

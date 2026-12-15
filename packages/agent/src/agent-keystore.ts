@@ -25,7 +25,7 @@ import {
   workspaceAgentEncryptionKeyId,
 } from '@origintrail-official/dkg-core';
 import { agentKeyWallet } from './author-signer.js';
-import { readAgentKeystoreFile, AgentKeystoreReadError } from './agent-keystore-file.js';
+import { readAgentKeystoreFile, AgentKeystoreReadError, validKeystoreEntry } from './agent-keystore-file.js';
 import { PrivateFileReplacedError, writePrivateJson } from './private-json-file.js';
 
 /**
@@ -176,6 +176,7 @@ export function writeKeystoreEntry(path: string, address: string, entry: Keystor
     if (!entry.pendingRegistration && prior?.pendingRegistration && prior.authToken === entry.authToken) {
       entry = { ...entry, pendingRegistration: prior.pendingRegistration };
     }
+    if (!validKeystoreEntry(entry)) throw new Error('Cannot save invalid agent credentials or registration metadata');
     existing[address.toLowerCase()] = entry;
     await writePrivateJson(path, existing);
   });
@@ -295,7 +296,7 @@ export function agentFromPrivateKey(
 
 /** Shared wallet-derived identity; restoring credentials must not mint new secrets. */
 export function createCustodialAgentRecord(
-  privateKey: string, name: string, framework?: string, authToken = generateAgentToken(),
+  privateKey: string, name: string, framework?: string, authToken = generateAgentToken(), createdAt = new Date().toISOString(),
 ): AgentKeyRecord {
   const wallet = agentKeyWallet(privateKey);
   return {
@@ -303,8 +304,7 @@ export function createCustodialAgentRecord(
     publicKey: wallet.signingKey.publicKey,
     privateKey,
     workspaceEncryptionKeys: [],
-    name, framework, mode: 'custodial', authToken,
-    createdAt: new Date().toISOString(),
+    name, framework, mode: 'custodial', authToken, createdAt,
   };
 }
 

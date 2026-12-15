@@ -28,6 +28,64 @@ export function preservedKeystoreWalletMismatch(keystorePath: string, operationa
   );
 }
 
+class NoOwnedEncryptionKey extends Error {}
+
+/** Reconstruct only saved credentials. The caller owns wallet selection and legacy upgrades. */
+function hydrateCustodialCredentials(
+  entry: KeystoreEntry,
+  { name, framework, createdAt }: Pick<AgentKeyRecord, 'name' | 'framework' | 'createdAt'>,
+): AgentKeyRecord {
+  const invalid = () => new Error('Invalid saved custodial credentials');
+  if (!entry?.privateKey || !entry.authToken?.trim() || !createdAt) throw invalid();
+  const record = createCustodialAgentRecord(entry.privateKey, name, framework, entry.authToken, createdAt);
+  record.workspaceEncryptionKeys = structuredClone(entry.workspaceEncryptionKeys ?? []);
+  record.encryptionKeyAlgorithm = entry.encryptionKeyAlgorithm;
+  record.publicEncryptionKey = entry.publicEncryptionKey;
+  record.privateEncryptionKey = entry.privateEncryptionKey;
+  record.encryptionKeyProof = entry.encryptionKeyProof;
+  if (!entry.workspaceEncryptionKeys?.length) {
+    migrateLegacyWorkspaceEncryptionFields(record);
+  }
+  if (!record.workspaceEncryptionKeys.length) {
+    if (entry.encryptionKeyAlgorithm !== undefined || entry.publicEncryptionKey !== undefined
+      || entry.privateEncryptionKey !== undefined || entry.encryptionKeyProof !== undefined) throw invalid();
+    return record;
+  }
+  let activePrivateKeys = 0;
+  const seen = new Set<string>();
+  for (const key of record.workspaceEncryptionKeys) {
+    if (!key || typeof key !== 'object'
+      || typeof key.encryptionKeyId !== 'string'
+      || typeof key.publicEncryptionKey !== 'string'
+      || typeof key.encryptionKeyProof !== 'string'
+      || !verifyWorkspaceEncryptionKeyBinding(
+        record.agentAddress, key.encryptionKeyAlgorithm,
+        key.publicEncryptionKey, key.encryptionKeyProof,
+      )) throw invalid();
+    if (seen.has(key.encryptionKeyId)) throw invalid();
+    seen.add(key.encryptionKeyId);
+    if (key.revokedAt !== undefined || key.revocationProof !== undefined) {
+      if (!key.revokedAt || !key.revocationProof) throw invalid();
+      assertWorkspaceEncryptionKeyRevocation(record.agentAddress, key, key.revokedAt, key.revocationProof);
+    }
+    const publicBytes = decodeWorkspaceEncryptionKey(key.publicEncryptionKey);
+    if (key.encryptionKeyId !== workspaceAgentEncryptionKeyId(record.agentAddress, publicBytes)) throw invalid();
+    if (key.privateEncryptionKey !== undefined) {
+      if (typeof key.privateEncryptionKey !== 'string') throw invalid();
+      const privateBytes = decodeWorkspaceEncryptionKey(key.privateEncryptionKey);
+      const publicKeyBytes = deriveWorkspaceEncryptionPublicKey(privateBytes);
+      if (encodeWorkspaceEncryptionKey(publicKeyBytes) !== key.publicEncryptionKey) throw invalid();
+      if (!key.revokedAt) activePrivateKeys++;
+    }
+  }
+  if (activePrivateKeys === 0) throw new NoOwnedEncryptionKey();
+  refreshDefaultEncryptionKeyView(record);
+  for (const field of ['encryptionKeyAlgorithm', 'publicEncryptionKey', 'privateEncryptionKey', 'encryptionKeyProof'] as const) {
+    if (entry[field] !== undefined && entry[field] !== record[field]) throw invalid();
+  }
+  return record;
+}
+
 /** Rehydrate a custodial default agent when its RDF store was deliberately reset. */
 export function agentFromPreservedKeystore(
   operationalPrivateKey: string,
@@ -45,80 +103,26 @@ export function agentFromPreservedKeystore(
     'fails its checks of the signing key, token, encryption keys, proofs or revocations',
     'Repair that entry in place, keeping its keys',
   );
-  let unowned: Error | undefined;
   try {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)
-      || typeof entry.privateKey !== 'string'
-      || agentKeyWallet(entry.privateKey).address !== operational.address
-      || typeof entry.authToken !== 'string' || entry.authToken.trim().length === 0) {
-      throw invalid();
-    }
-    if (entry.workspaceEncryptionKeys !== undefined && !Array.isArray(entry.workspaceEncryptionKeys)) {
-      throw invalid();
-    }
-    const record = createCustodialAgentRecord(entry.privateKey, name, framework, entry.authToken);
-    record.workspaceEncryptionKeys = structuredClone(entry.workspaceEncryptionKeys ?? []);
-    record.encryptionKeyAlgorithm = entry.encryptionKeyAlgorithm;
-    record.publicEncryptionKey = entry.publicEncryptionKey;
-    record.privateEncryptionKey = entry.privateEncryptionKey;
-    record.encryptionKeyProof = entry.encryptionKeyProof;
-    if (!entry.workspaceEncryptionKeys?.length) {
-      migrateLegacyWorkspaceEncryptionFields(record);
-    }
-    let needsKeystoreWrite = false;
-    if (record.workspaceEncryptionKeys.length === 0) {
-      if (entry.encryptionKeyAlgorithm || entry.publicEncryptionKey
-        || entry.privateEncryptionKey || entry.encryptionKeyProof) throw invalid();
-      needsKeystoreWrite = ensureWorkspaceEncryptionKey(record);
-    }
-    let activePrivateKeys = 0;
-    const seen = new Set<string>();
-    for (const key of record.workspaceEncryptionKeys) {
-      if (!key || typeof key !== 'object'
-        || typeof key.encryptionKeyId !== 'string'
-        || typeof key.publicEncryptionKey !== 'string'
-        || typeof key.encryptionKeyProof !== 'string'
-        || !verifyWorkspaceEncryptionKeyBinding(
-          record.agentAddress, key.encryptionKeyAlgorithm,
-          key.publicEncryptionKey, key.encryptionKeyProof,
-        )) throw invalid();
-      if (seen.has(key.encryptionKeyId)) throw invalid();
-      seen.add(key.encryptionKeyId);
-      if (key.revokedAt !== undefined || key.revocationProof !== undefined) {
-        if (!key.revokedAt || !key.revocationProof) throw invalid();
-        assertWorkspaceEncryptionKeyRevocation(record.agentAddress, key, key.revokedAt, key.revocationProof);
-      }
-      const publicBytes = decodeWorkspaceEncryptionKey(key.publicEncryptionKey);
-      if (key.encryptionKeyId !== workspaceAgentEncryptionKeyId(record.agentAddress, publicBytes)) throw invalid();
-      if (key.privateEncryptionKey !== undefined) {
-        if (typeof key.privateEncryptionKey !== 'string') throw invalid();
-        const privateBytes = decodeWorkspaceEncryptionKey(key.privateEncryptionKey);
-        const publicKeyBytes = deriveWorkspaceEncryptionPublicKey(privateBytes);
-        if (encodeWorkspaceEncryptionKey(publicKeyBytes) !== key.publicEncryptionKey) throw invalid();
-        if (!key.revokedAt) activePrivateKeys++;
-      }
-    }
-    if (activePrivateKeys === 0) {
-      unowned = refuse(
+    const record = hydrateCustodialCredentials(entry, { name, framework, createdAt: new Date().toISOString() });
+    if (record.agentAddress !== operational.address) throw invalid();
+    const needsKeystoreWrite = !record.workspaceEncryptionKeys.length && ensureWorkspaceEncryptionKey(record);
+    return { record, needsKeystoreWrite };
+  } catch (error) {
+    if (error instanceof NoOwnedEncryptionKey) {
+      throw refuse(
         'has no active encryption key whose private half is in the file, so the agent could not decrypt what '
         + 'peers encrypt to it',
         'Put the private half (privateEncryptionKey) of one of its active keys back into that entry, for example '
         + 'from a copy of this file that still has it',
       );
-      throw unowned;
     }
-    refreshDefaultEncryptionKeyView(record);
-    for (const field of ['encryptionKeyAlgorithm', 'publicEncryptionKey', 'privateEncryptionKey', 'encryptionKeyProof'] as const) {
-      if (entry[field] !== undefined && entry[field] !== record[field]) throw invalid();
-    }
-    return { record, needsKeystoreWrite };
-  } catch {
-    throw unowned ?? invalid();
+    throw invalid();
   }
 }
 
 /** Only an explicit, still-pending registration can bypass default-wallet recovery. */
-export function pendingAgentRegistrations(entries: Record<string, KeystoreEntry>, path: string): AgentKeyRecord[] {
+export function pendingAgentRegistrations(entries: Record<string, KeystoreEntry>): AgentKeyRecord[] {
   const records: AgentKeyRecord[] = [];
   for (const [address, entry] of Object.entries(entries)) {
     const pending = entry.pendingRegistration;
@@ -129,10 +133,9 @@ export function pendingAgentRegistrations(entries: Record<string, KeystoreEntry>
       const agentAddress = ethers.computeAddress(publicKey);
       if (agentAddress.toLowerCase() !== address) throw new Error();
       if (mode === 'custodial') {
-        if (!entry.privateKey || !entry.workspaceEncryptionKeys?.length) throw new Error();
-        const { record } = agentFromPreservedKeystore(entry.privateKey, name, framework, entry, path);
-        if (record.publicKey !== publicKey) throw new Error();
-        records.push({ ...record, createdAt });
+        const record = hydrateCustodialCredentials(entry, pending);
+        if (!record.workspaceEncryptionKeys.length || record.publicKey !== publicKey) throw new Error();
+        records.push(record);
       } else {
         const keys = entry.workspaceEncryptionKeys ?? [];
         if (entry.privateKey || keys.some(k => !verifyWorkspaceEncryptionKeyBinding(

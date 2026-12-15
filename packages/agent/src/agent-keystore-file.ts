@@ -9,7 +9,7 @@ const object = (value: unknown): value is Record<string, unknown> =>
 const optionalStrings = (value: Record<string, unknown>, fields: readonly string[]): boolean =>
   fields.every(field => value[field] === undefined || typeof value[field] === 'string');
 
-function entryShape(value: unknown): value is KeystoreEntry {
+export function validKeystoreEntry(value: unknown): value is KeystoreEntry {
   if (!object(value) || !optionalStrings(value, [
     'authToken', 'privateKey', 'encryptionKeyAlgorithm', 'publicEncryptionKey',
     'privateEncryptionKey', 'encryptionKeyProof',
@@ -71,7 +71,7 @@ export async function readAgentKeystoreFile(path: string): Promise<Record<string
   if (!object(parsed)) throw malformed('the file is not one JSON object keyed by agent address');
   const entries: Record<string, KeystoreEntry> = Object.create(null);
   for (const [address, entry] of Object.entries(parsed)) {
-    if (!entryShape(entry)) throw malformed(`${entryName(address)} is not in the expected format`);
+    if (!validKeystoreEntry(entry)) throw malformed(`${entryName(address)} is not in the expected format`);
     const canonical = address.toLowerCase();
     if (Object.hasOwn(entries, canonical)) {
       throw malformed(`${entryName(canonical)} appears twice, under spellings that differ only in letter case`);

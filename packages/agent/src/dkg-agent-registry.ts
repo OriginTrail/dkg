@@ -324,6 +324,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
       encryptionKeyProof?: string;
     },
   ): Promise<AgentKeyRecord> {
+    if (opts?.framework !== undefined && typeof opts.framework !== 'string') throw new Error('Agent framework must be a string');
     assertAgentNameFree(this.localAgents.values(), name);
     const publicKey = opts?.address === undefined ? opts?.publicKey : await externalSignerAgentPublicKey(this.config?.authorSigners, opts.address, name, opts.publicKey);
     return withAgentCredentialMutation(this, async () => {
@@ -866,7 +867,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
     if (keystorePath && signing?.external) assertKeystoreHoldsNoPayerKey(keystore, signing.payerAddresses, keystorePath);
 
     // Replay before discovery so a missing first insert cannot look like an unrelated wallet.
-    const pending = keystorePath ? pendingAgentRegistrations(keystore, keystorePath) : [];
+    const pending = pendingAgentRegistrations(keystore);
     for (const record of pending) await this.persistAgentToStore(record);
 
     // Encryption keys live in BOTH the keystore (private halves; authoritative
