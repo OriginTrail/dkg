@@ -1,3 +1,4 @@
+import { createShareRetention, type ShareRetentionOptions } from './async-promote-retention.js';
 import { isSupportedPromoteFormat, hasPromoteCommitMarkerFormat, isPreCommitMarkerPromoteFormat, hasPromoteStorageLaneFormat } from './async-promote-format.js';
 import { retireFailedPromote, type PromoteRetirementApproval } from './promote-job-retirement.js';
 import type { PromoteLockOperation } from './promote-lock-timing.js';
@@ -109,6 +110,11 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   private readonly admissions: PromoteAdmissionCoordinator;
   private readonly admissionTimeoutMs: number;
   private readonly listing: PromoteListingHost;
+
+  /** Bind the passive sweep to this queue's exact store, graph and admission lifetime. */
+  createRetention(options: ShareRetentionOptions) {
+    return createShareRetention({ ...options, store: this.store, graphUri: this.graphUri, admissions: this.admissions });
+  }
 
   /** Compose lifecycle ownership independently of constructing a polling queue. */
   static ownershipReader(store: TripleStore, config: Pick<AsyncPromoteQueueConfig, 'graphUri'> = {}) {

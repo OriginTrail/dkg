@@ -1,4 +1,5 @@
 export { defaultEmbeddedStoreConfig } from './default-embedded-store.js';
+export { withReadGraphSnapshotImport } from './read-graph/snapshot-import.js';
 export { asQueryReadAdmissionCapability, type QueryReadAdmissionCapability } from './query-read-admission-capability.js';
 export {
   sparqlEngineOf, storeDefaultGraphIsGraphUnion, storeRestrictsQueryDataset, type SparqlEngineFamily,
@@ -456,6 +457,7 @@ export {
   type ReadGraphState,
   type ReadGraphStateMirror,
   type ReadGraphStateRow,
+  type ReadGraphStoredStateRow,
   type ReadGraphTransition,
   type ReadGraphVersions,
 } from './read-graph/state.js';
@@ -579,3 +581,5 @@ export {
 export { quadToBlazegraphNQuad } from './adapters/blazegraph-nquads.js';
 
 export { ShareStoreHold, withoutShareStoreHold } from './share-store-timing.js';
+
+export { readStoredReadGraphSnapshot } from './read-graph/stored-snapshot.js';

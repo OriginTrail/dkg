@@ -32,7 +32,7 @@ import { configuredStoreGraphCatalogMaxBytes } from '../graph-catalog-internal-l
 import type { OxigraphStoreOptions } from './oxigraph-read-only.js';
 import { createOxigraphWorkerTimeoutError } from './oxigraph-worker-timeout-error.js';
 import { OXIGRAPH_WORKER_READ_GRAPH_CAPABILITIES, readGraphPlanArgs, type ReadGraphCapableAdapter } from './oxigraph-read-graph-writes.js';
-import { refuseReadGraphOperations, withReadGraphs } from './read-graph-request.js';
+import { withReadGraphs } from './read-graph-request.js';
 export type { OxigraphWorkerTimeoutError } from './oxigraph-worker-timeout-error.js';
 
 /**
@@ -731,10 +731,9 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
   // head-of-line fairness should run on an external SPARQL server, not by
   // silently fragmenting this insert into non-atomic chunks.
   async insert(quads: Quad[], options?: TripleStoreQueryOptions): Promise<void> {
-    refuseReadGraphOperations(options, 'OxigraphWorkerStore.insert');
     await runTrackedStoreWrite(this.writeGen,
-      { kind: 'graphs', graphs: [...new Set(quads.map((q) => q.graph || ''))] },
-      () => this.call('insert', quads),
+      withReadGraphs({ kind: 'graphs', graphs: [...new Set(quads.map((q) => q.graph || ''))] }, options),
+      () => this.call('insert', quads, ...readGraphPlanArgs(options)),
     );
   }
   async delete(quads: Quad[], options?: TripleStoreQueryOptions): Promise<void> {
