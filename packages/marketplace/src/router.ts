@@ -4,7 +4,7 @@
  * The buyer's router (OT-RFC-27): which seller serves a call, per service.
  *   1. Candidates: the epoch's offers at or under the budget's price cap, from
  *      sellers in the sharding table.
- *   2. Order: pinned sellers, then price, then this node's measured latency.
+ *   2. Order: demoted sellers last, then pins, the previous seller, price and measured latency.
  *   3. Quotes from the first three, kept five minutes, and only for their own
  *      epoch, each from the peer its offer names, which must answer as the
  *      offer's seller. A quote that does not read as one
@@ -20,8 +20,8 @@
  *   did not read, or one that cannot serve now but may take them (unreachable,
  *   now or in the ten minutes after, or saying it takes them), makes it a pick
  *   with no route for now (`no_seller`).
- *   4. It stays with the seller that answered, so each seller gets one run of
- *      nonces, and moves on when a seller is unreachable, for ten minutes, or
+ *   4. Among equally preferred sellers it stays with the one that answered,
+ *      keeping nonces together. It moves on when a seller is unreachable, for ten minutes, or
  *      returns a receipt that fails the buyer's checks, for the rest of the epoch.
  *      A seller that refuses a call for good (a refusal not to retry) goes to
  *      the back of the order for ten minutes: tried only when no other can serve.
@@ -163,8 +163,8 @@ export class Router {
     }
     const rank = (o: Offer | CallOffer) => [
       (this.demotedUntil.get(o.seller.toString()) ?? 0) > now ? 1 : 0,
-      o.seller === stays ? 0 : 1,
       pinned.includes(o.seller) ? 0 : 1,
+      o.seller === stays ? 0 : 1,
     ];
     searched.sort((a, b) => {
       const [ra, rb] = [rank(a), rank(b)];
