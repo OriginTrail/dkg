@@ -16,6 +16,9 @@ import type { Quad, TripleStore } from '../../src/triple-store.js';
 import { AGENT, layerFixture, q, type LayerFixture } from './read-graph-layer-conformance.js';
 
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
+const XSD_INTEGER = 'http://www.w3.org/2001/XMLSchema#integer';
+/** Plain, language-tagged, typed and ill-typed literals, which a copy by triple names by their parts. */
+const LITERALS = [(i: number) => `"h${i}"`, (i: number) => `"h${i}"@en`, (i: number) => `"${i}"^^<${XSD_INTEGER}>`, (i: number) => `"x${i}"^^<${XSD_INTEGER}>`];
 const SUB_GRAPH = 'http://dkg.io/ontology/SubGraph';
 const CONTEXT_GRAPH = 'https://dkg.network/ontology#ContextGraph';
 /** The working-memory identity rule of the fixture's default agent. */
@@ -32,6 +35,18 @@ export function subGraphFacts(fixture: LayerFixture, name: string): Quad[] {
 /** The registry fact that registers `${root}/${name}` as a child context graph, in its own `_meta`. */
 export function childFact(fixture: LayerFixture, name: string): Quad {
   return { subject: `${fixture.root}/${name}`, predicate: RDF_TYPE, object: CONTEXT_GRAPH, graph: `${fixture.root}/${name}/_meta` };
+}
+
+/**
+ * Count, before it runs, what one copy into `readGraph` names: the solutions of its `WHERE`, its fence included. A
+ * copy of triples the read graph already holds adds nothing to it, so what a copy adds would not measure it.
+ */
+async function namedByCopy(query: TripleStore['query'], sparql: string): Promise<number> {
+  const where = sparql.slice(sparql.indexOf('WHERE {') + 'WHERE {'.length, sparql.lastIndexOf('}'));
+  // A sub-select: Blazegraph counts one row for a COUNT(*) over a VALUES row join whose variables the VALUES bind.
+  const result = await query(`SELECT (COUNT(*) AS ?n) WHERE {\n  { SELECT ?s ?p ?o WHERE {\n${where}\n  } }\n}`);
+  if (result.type !== 'bindings') throw new Error('expected a count');
+  return Number(/^"?(\d+)/.exec(result.bindings[0]!.n!)![1]);
 }
 
 /** Three triples in every fixture graph, one of them shared by all, and none of the registry facts. */
@@ -149,8 +164,8 @@ export function readGraphBuilderQualificationSuite(backend: 'oxigraph' | 'blazeg
         const readGraph = readGraphIri(vm);
         const budget = 10;
         // The root graph, a member each build copies on its own, holds 60 plain triples, two with a blank node and a
-        // subject of 26 triples that no window holds whole; six more member graphs hold four triples each, and the
-        // fixture's graphs three each.
+        // subject of 26 triples that no window holds whole, with literals of every kind; six more member graphs hold four
+        // triples each, and the fixture's graphs three each.
         const root = fixture.root;
         const listed = Array.from({ length: 6 }, (_, i) => `${root}/_verifiable_memory/${AGENT}/page${i}`);
         await adapter.insert([
@@ -158,17 +173,17 @@ export function readGraphBuilderQualificationSuite(backend: 'oxigraph' | 'blazeg
           ...Array.from({ length: 57 }, (_, i) => q(`urn:s:big${i}`, `"b${i}"`, root)),
           { subject: '_:held', predicate: 'urn:p:blank', object: '"blank"', graph: root },
           { subject: 'urn:s:holder', predicate: 'urn:p:blank', object: '_:held', graph: root },
-          ...Array.from({ length: 12 }, (_, i) => ({ subject: 'urn:s:heavy', predicate: 'urn:p:h1', object: `"h${i}"`, graph: root })),
+          ...Array.from({ length: 12 }, (_, i) => ({ subject: 'urn:s:heavy', predicate: 'urn:p:h1', object: LITERALS[i % 4]!(i), graph: root })),
           ...Array.from({ length: 12 }, (_, i) => ({ subject: 'urn:s:heavy', predicate: 'urn:p:h2', object: `urn:o:h${i}`, graph: root })),
           { subject: 'urn:s:heavy', predicate: 'urn:p:h2', object: '_:part', graph: root },
           { subject: '_:part', predicate: 'urn:p:h3', object: '"inner"', graph: root },
           ...listed.flatMap((graph, i) => Array.from({ length: 4 }, (_, j) => q(`urn:s:l${i}-${j}`, `"l${j}"`, graph))),
         ]);
 
-        // Below the layer, measure how much each copy operation adds to the read graph. After the first window of each
-        // start of the root graph's copy, a write through the layer deletes a triple of that window. Between two holds it
-        // moves the next window's start, so the copy starts over; the third start copies in one hold, which the write waits for.
-        const size = async () => Number(/^"?(\d+)/.exec(((await adapter.query(`SELECT (COUNT(*) AS ?n) WHERE { GRAPH <${readGraph}> { ?s ?p ?o } }`)) as { bindings: Array<Record<string, string>> }).bindings[0]!.n!)![1]);
+        // Below the layer, count what each copy operation names as it is sent. After the first window of each start of
+        // the root graph's copy, a write through the layer deletes a triple of that window. Between two holds it moves
+        // the next window's start, so the copy starts over, and copies again what it copied; the third start copies in
+        // one hold, which the write waits for.
         const firstWindowReads = new Set((['offset', 'slice'] as const).map((form) => readGraphMemberPageQuery(root, { offset: 0, limit: budget }, form)));
         let firstWindow: Array<Record<string, string>> | undefined;
         const query = adapter.query.bind(adapter);
@@ -192,15 +207,14 @@ export function readGraphBuilderQualificationSuite(backend: 'oxigraph' | 'blazeg
           writes.push(write());
           await asked;
         };
-        const grown: number[] = [];
+        const named: number[] = [];
         const writes: Promise<unknown>[] = [];
         let starts = 0;
         const update = adapter.update!.bind(adapter);
         adapter.update = async (sparql, options) => {
           if (!sparql.startsWith(`INSERT { GRAPH <${readGraph}> { ?s ?p ?o } }`)) return update(sparql, options);
-          const before = await size();
+          named.push(await namedByCopy(query, sparql));
           await update(sparql, options);
-          grown.push((await size()) - before);
           if (firstWindow !== undefined && (starts += 1) <= 3) {
             const plain = firstWindow.find((row) => row.s!.startsWith('urn:s:') && row.s !== 'urn:s:holder' && !row.o!.startsWith('_:'))!;
             firstWindow = undefined;
@@ -212,8 +226,8 @@ export function readGraphBuilderQualificationSuite(backend: 'oxigraph' | 'blazeg
         expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
         await Promise.all(writes);
         expect(starts).toBe(3);
-        expect(Math.max(...grown)).toBeLessThanOrEqual(budget);
-        expect(grown.length).toBeGreaterThan(12);
+        expect(Math.max(...named)).toBeLessThanOrEqual(budget);
+        expect(named.length).toBeGreaterThan(12);
         const held = await expectEqualToMembers(opened, vm, fixture.registry, 'after a build in windows');
         expect(held).toContain('urn:s:holder urn:p:blank ' + held.find((triple) => triple.endsWith(' urn:p:blank "blank"'))!.split(' ')[0]);
         expect(held.filter((triple) => triple.startsWith('urn:s:late'))).toHaveLength(3);
@@ -234,7 +248,6 @@ export function readGraphBuilderQualificationSuite(backend: 'oxigraph' | 'blazeg
           ...Array.from({ length: 20 }, (_, i) => q(`urn:s:plain${i}`, `"p${i}"`, fixture.root)),
           ...Array.from({ length: 10 }, (_, i) => ['urn:p:b0', 'urn:p:b1', 'urn:p:b2'].map((predicate) => ({ subject: `_:n${i}`, predicate, object: `"n${i}"`, graph: fixture.root }))).flat(),
         ]);
-        const size = async () => Number(/^"?(\d+)/.exec(((await adapter.query(`SELECT (COUNT(*) AS ?n) WHERE { GRAPH <${readGraph}> { ?s ?p ?o } }`)) as { bindings: Array<Record<string, string>> }).bindings[0]!.n!)![1]);
         // The counts of keys for blank-node subjects: one over the budget is a part the job halved.
         const counted: number[] = [];
         const query = adapter.query.bind(adapter);
@@ -243,18 +256,18 @@ export function readGraphBuilderQualificationSuite(backend: 'oxigraph' | 'blazeg
           if (sparql.includes('COUNT(*)') && sparql.includes('isBlank(?s)') && result.type === 'bindings') counted.push(Number(/^"?(\d+)/.exec(result.bindings[0]!.n!)![1]));
           return result;
         };
-        const grown: number[] = [];
+        // What each copy operation names, counted as it is sent.
+        const named: number[] = [];
         const update = adapter.update!.bind(adapter);
         adapter.update = async (sparql, options) => {
-          if (!sparql.startsWith(`INSERT { GRAPH <${readGraph}> { ?s ?p ?o } }`)) return update(sparql, options);
-          const before = await size();
-          await update(sparql, options);
-          grown.push((await size()) - before);
+          if (sparql.startsWith(`INSERT { GRAPH <${readGraph}> { ?s ?p ?o } }`)) named.push(await namedByCopy(query, sparql));
+          return update(sparql, options);
         };
         const context: ReadGraphJobContext = { store, batching: { graphsPerBatch: 8, maxGraphsPerBatch: 8, triplesPerCopy: budget, pauseRatio: 0 } };
         expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
         expect(Math.max(...counted)).toBeGreaterThan(budget);
-        expect(Math.max(...grown)).toBeLessThanOrEqual(budget);
+        expect(Math.max(...named)).toBeLessThanOrEqual(budget);
+        expect(named.filter((n) => n > 0).length).toBeGreaterThanOrEqual(3);
         const held = await expectEqualToMembers(opened, vm, fixture.registry, 'after a build of blank-node triples in windows');
         expect(held.filter((triple) => / urn:p:b\d /.test(triple))).toHaveLength(30);
       } finally { await opened.close(); }

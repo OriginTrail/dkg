@@ -164,6 +164,12 @@ export interface ReadGraphAdapterCapabilities {
    * read graphs dirty and sends the delete without one.
    */
   readonly plansBlankNodeDeletes?: boolean;
+  /**
+   * How a build reads a member graph by position, to copy one too large for one copy in windows
+   * (`./member-window-copy.ts`). Absent means `'offset'`, which needs an engine whose `OFFSET` reads take the same
+   * triples from one request to the next. `'slice'` is Blazegraph's positional read, whose `OFFSET` reads do not.
+   */
+  readonly memberPages?: 'offset' | 'slice';
 }
 
 /** An adapter that declares its read-graph capabilities. */

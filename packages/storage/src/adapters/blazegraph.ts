@@ -70,13 +70,17 @@ const NQUADS_CONTENT_TYPE = 'text/x-nquads';
 
 export const DEFAULT_BLAZEGRAPH_OPERATION_TIMEOUT_MS = 30_000;
 
-/** Every planned write sends its read-graph operations in one request; the engine runs one update at a time. */
+/**
+ * Every planned write sends its read-graph operations in one request; the engine runs one update at a time. A build
+ * reads a member graph by position with `bd:slice`: an `OFFSET` read takes other triples from one request to the next.
+ */
 const READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
   methods: Object.freeze([
     'insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceAssetGroup',
     'replaceGraph', 'replaceGraphAndSubject', 'replaceSubject', 'replaceSubjectAndInsert', 'rfc64AuthorCommitCasV1', 'update',
   ] as const),
   serialUpdates: true,
+  memberPages: 'slice',
 });
 
 /**

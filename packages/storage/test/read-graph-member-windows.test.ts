@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
+import { parseRdfLiteralTerm, XSD_STRING_DATATYPE } from '@origintrail-official/dkg-rdf-utils';
 import {
   copyKeyParts,
   noCopyKeys,
@@ -12,16 +12,23 @@ import type { ReadGraphCopyKeys } from '../src/read-graph/statements.js';
 import { propertyOptions } from '../../../scripts/testing/property-options.js';
 
 const t = (s: string, p: string, o: string): MemberTriple => [s, p, o];
+const XSD_INTEGER = 'http://www.w3.org/2001/XMLSchema#integer';
 
 /** The triples of `graph` that `keys` name, as the keyed copy statement names them. */
 function named(graph: readonly MemberTriple[], keys: ReadGraphCopyKeys): MemberTriple[] {
   const blank = (term: string) => term.startsWith('_:');
-  const lexical = (term: string) => (term.startsWith('"') ? parseRdfLiteralTerm(term, { combineSurrogatePairs: true })?.value : undefined);
+  // A literal key names the one literal of its lexical form and its language tag or datatype (neither when plain).
+  const literal = (term: string, lexical: string, language: string, datatype: string) => {
+    const parsed = term.startsWith('"') ? parseRdfLiteralTerm(term, { combineSurrogatePairs: true }) : null;
+    if (parsed === null || parsed.value !== lexical) return false;
+    if (parsed.kind === 'language') return parsed.language === language;
+    return language === '' && (parsed.kind === 'typed' && parsed.datatype !== XSD_STRING_DATATYPE ? parsed.datatype : '') === datatype;
+  };
   return graph.filter(([s, p, o]) =>
     (keys.subjects ?? []).includes(s)
     || (keys.pairs ?? []).some(([ks, kp]) => ks === s && kp === p)
     || (keys.triples ?? []).some(([ks, kp, ko]) => ks === s && kp === p && ko === o)
-    || (keys.literals ?? []).some(([ks, kp, kl]) => ks === s && kp === p && lexical(o) === kl)
+    || (keys.literals ?? []).some(([ks, kp, lexical, language, datatype]) => ks === s && kp === p && literal(o, lexical, language, datatype))
     || (keys.blankObjects ?? []).some(([ks, kp]) => ks === s && kp === p && blank(o))
     || (keys.blankSubjects ?? []).some((kp) => kp === p && blank(s)));
 }
@@ -65,7 +72,7 @@ describe('read-graph member windows', () => {
         subjects: ['urn:b'],
         pairs: [['urn:c', 'urn:p'], ['urn:a', 'urn:q']],
         triples: [['urn:c', 'urn:q', 'urn:o1']],
-        literals: [['urn:c', 'urn:q', '4'], ['urn:a', 'urn:p', '1']],
+        literals: [['urn:c', 'urn:q', '4', '', 'urn:dt'], ['urn:a', 'urn:p', '1', '', '']],
       },
       spread: { blankObjects: [['urn:c', 'urn:q']], blankSubjects: [] },
     });
@@ -78,10 +85,21 @@ describe('read-graph member windows', () => {
     const rows = [t('_:b1', 'urn:p', '"1"'), t('_:b1', 'urn:q', '_:b2'), t('_:b2', 'urn:p', '"2"'), t('urn:a', 'urn:p', '_:b1'), t('urn:a', 'urn:p', '"3"^^<urn:dt>')];
     expect(planMemberWindow(rows, undefined, undefined)).toMatchObject({ exact: { subjects: ['urn:a'] }, spread: { blankObjects: [], blankSubjects: ['urn:p', 'urn:q'] } });
     expect(planMemberWindow(rows, undefined, undefined, { byTriple: true })).toEqual({
-      exact: { subjects: [], pairs: [], triples: [], literals: [['urn:a', 'urn:p', '3']] },
+      exact: { subjects: [], pairs: [], triples: [], literals: [['urn:a', 'urn:p', '3', '', 'urn:dt']] },
       spread: { blankObjects: [['urn:a', 'urn:p']], blankSubjects: ['urn:p', 'urn:q'] },
     });
     expect(() => planMemberWindow([t('urn:a', 'urn:p', '"unclosed')], undefined, undefined, { byTriple: true })).toThrow(/cannot read the literal/);
+  });
+
+  it('names a literal by its lexical form with its language tag or datatype, so one key names one triple', () => {
+    const rows = [t('urn:a', 'urn:p', '"7"'), t('urn:a', 'urn:p', '"7"@en-us'), t('urn:a', 'urn:p', `"7"^^<${XSD_INTEGER}>`), t('urn:a', 'urn:p', `"x"^^<${XSD_INTEGER}>`)];
+    const { exact } = planMemberWindow(rows, undefined, undefined, { byTriple: true });
+    expect(exact.literals).toEqual([
+      ['urn:a', 'urn:p', '7', '', ''], ['urn:a', 'urn:p', '7', 'en-us', ''], ['urn:a', 'urn:p', '7', '', XSD_INTEGER], ['urn:a', 'urn:p', 'x', '', XSD_INTEGER],
+    ]);
+    // A literal typed xsd:string is plain in the form a store reads it, and keyed as one.
+    expect(planMemberWindow([t('urn:a', 'urn:p', `"7"^^<${XSD_STRING_DATATYPE}>`)], undefined, undefined, { byTriple: true }).exact.literals).toEqual([['urn:a', 'urn:p', '7', '', '']]);
+    for (const key of exact.literals!) expect(named(rows, { literals: [key] })).toHaveLength(1);
   });
 
   it('gives each wider key once, and cuts keys into parts of one kind', () => {

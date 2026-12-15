@@ -14,7 +14,7 @@
  * or of a job that a newer change of the row overtook, changes nothing. A copy
  * batch moves at most `triplesPerCopy` triples, which reads in its hold check
  * first, and a member graph that holds more is copied in windows of that many
- * triples, each named by keys ({@link planMemberWindow}).
+ * triples, each named by keys (`./member-window-copy.ts`).
  *
  * Every change of a row is checked ({@link ReadGraphJob.transition}): the
  * mirror first for a change that takes the read graph out of service, then the
@@ -47,8 +47,7 @@ import {
 import { readGraphInventoryByPrefix } from '../graph-inventory-materialization.js';
 import { assertGraphCatalogWithinInternalLimit, readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
-import { findTripleStoreCapability, type QueryOptions, type QueryResult, type TripleStore } from '../triple-store.js';
-import { BlazegraphStore } from '../adapters/blazegraph.js';
+import type { QueryOptions, TripleStore } from '../triple-store.js';
 import { missingReadGraphMethods } from './adapter-contract.js';
 import { memberGraphListingQuery } from './check.js';
 import { matchesGraphNameTest, readGraphMembership, type GraphNameTest } from './membership.js';
@@ -66,18 +65,14 @@ import {
 } from './state.js';
 import {
   readGraphBackfillBatch,
-  readGraphCopyKeyed,
   readGraphFencedDrop,
   readGraphHoldsTripleAsk,
-  readGraphKeyedTriplesWithin,
-  readGraphMemberPageQuery,
-  readGraphMemberSizeQuery,
   readGraphMemberTriplesWithin,
   readGraphRepairLeave,
-  type ReadGraphCopyKeys,
   type ReadGraphFence,
+  type ReadGraphPageForm,
 } from './statements.js';
-import { copyKeyCount, copyKeyParts, planMemberWindow, spreadKeysNotDone, type MemberTriple, type MemberWindowKeys } from './member-windows.js';
+import { countOf, MemberWindowCopy } from './member-window-copy.js';
 
 /** How a job cuts its work. Each batch is one lock hold and one request. */
 export interface ReadGraphBatching {
@@ -166,10 +161,6 @@ const DROPS_PER_ROW_CHECK = 32;
 /** The fewest triples a drop batch removes once its size follows its time. */
 const MIN_TRIPLES_PER_DROP = 500;
 const MAX_PAUSE_MS = 2_000;
-/** Starts of a copy of one graph in windows, after which it copies the graph in one lock hold. */
-const WINDOWED_STARTS = 2;
-/** The most keys one copy of a window names, so no operation's text grows with the window. */
-const KEYS_PER_COPY = 5_000;
 const PRESSURE_POLL_MS = 50;
 const MAX_PRESSURE_WAIT_MS = 5_000;
 
@@ -367,6 +358,8 @@ class ReadGraphJob extends ReadGraphLifecycle {
   private batches = 0;
   /** The runtime's recovery generation when the job began (`./recovery.ts`). */
   private readonly recovery: number | undefined;
+  /** How the adapter reads a member graph by position, for a copy in windows. */
+  private readonly memberPages: ReadGraphPageForm;
 
   constructor(private readonly context: ReadGraphJobContext, readGraph: string, private readonly kind: ReadGraphJobKind) {
     const layer = readGraphLayerOf(context.store);
@@ -379,6 +372,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
       versions: context.versions, options: jobOptions(context), dataDir: context.dataDir }, readGraph);
     this.recovery = readGraphRecoveryGeneration(context.store, this.runtime);
     this.batching = { ...DEFAULT_READ_GRAPH_BATCHING, ...context.batching };
+    this.memberPages = layer.adapterCapabilities?.memberPages ?? 'offset';
   }
 
   locked<T>(work: () => Promise<T>): Promise<T> {
@@ -489,7 +483,8 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * Copy member graphs in fenced batches, `size` graphs at a time or sized by
    * time. A batch first counts its triples up to `triplesPerCopy`, in the same
    * lock hold, and is cut in half until it fits; one graph that holds more is
-   * copied in windows ({@link copyWindows}). `false` when the row moved on.
+   * a batch of its own, copied in windows ({@link copyWindows}) before the
+   * batch ends. `false` when the row moved on.
    */
   async copy(row: ReadGraphStateRow, graphs: readonly string[], inService: () => boolean, size?: number): Promise<boolean> {
     const fence = fenceOf(row);
@@ -498,11 +493,9 @@ class ReadGraphJob extends ReadGraphLifecycle {
       const began = performance.now();
       const copied = await this.held(inService, () => this.copyWithin(fence, graphs.slice(at, at + next)));
       if (copied === undefined) return false;
+      if (copied.over !== undefined && !(await this.copyWindows(fence, copied.over, inService))) return false;
       at += copied.graphs;
-      if (copied.over !== undefined) {
-        if (!(await this.copyWindows(fence, copied.over, inService))) return false;
-        continue;
-      }
+      if (copied.over !== undefined) continue;
       const elapsed = performance.now() - began;
       if (size === undefined) next = nextBatchSize(copied.graphs, elapsed, this.batching);
       await this.pause(elapsed);
@@ -529,98 +522,27 @@ class ReadGraphJob extends ReadGraphLifecycle {
 
   /**
    * Copy one member graph that holds more than `triplesPerCopy` triples in
-   * windows of at most that many, in the store's order of the graph, one lock
-   * hold each ({@link planMemberWindow}), named by triple where naming whole
-   * subjects would name more than that. Between two holds the layer maintains
-   * writes to the graph, and one that removes triples before the next window
-   * moves triples the copy has not reached behind its start. So a hold first
-   * reads the triple just before its window, which has to be the last one the
-   * window before copied: then every triple after it is still ahead, and each
-   * one before it was copied or written through the layer since. When it is
-   * not, the copy starts the graph over, and after {@link WINDOWED_STARTS} starts
-   * copies it in one hold.
+   * windows of at most that many, one lock hold each, and each copy counted
+   * within the budget before it is sent (`./member-window-copy.ts`). `false`
+   * when the row moved on.
    */
   private async copyWindows(fence: ReadGraphFence, graph: string, inService: () => boolean): Promise<boolean> {
-    const size = this.batching.triplesPerCopy;
-    const slice = findTripleStoreCapability(this.maintenance, (candidate): candidate is BlazegraphStore => candidate instanceof BlazegraphStore) !== null;
-    const done = new Set<string>();
-    let position = 0;
-    let previous: MemberTriple | undefined;
-    for (let starts = 1; ;) {
+    const windows = new MemberWindowCopy({
+      store: this.maintenance,
+      options: this.options,
+      readGraph: this.readGraph,
+      fence,
+      budget: this.batching.triplesPerCopy,
+      pages: this.memberPages,
+      send: (update) => this.sendBatch(update),
+    }, graph);
+    for (;;) {
       const began = performance.now();
-      const whole = starts > WINDOWED_STARTS;
-      const step = await this.held(inService, async (): Promise<'done' | 'next' | 'moved' | 'lost'> => {
-        const pages = new MemberPages(this.maintenance, this.options, graph, slice);
-        if (position > 0 && !sameTriple((await pages.read(position - 1, 1))[0], previous)) return 'moved';
-        for (;;) {
-          const triples = await pages.read(position, size);
-          if (triples.length === 0) return 'done';
-          // The window's last triple and the one after it, each read alone: a read of more may come back in another order.
-          const [last] = await pages.read(position + triples.length - 1, 1);
-          const [next] = await pages.read(position + triples.length, 1);
-          if (last === undefined) throw new Error(`A read-graph copy of ${graph} lost the end of its window`);
-          let keys = planMemberWindow(triples, previous, next);
-          if ((await this.namedWithin(graph, keys.exact, size + 1)) > size) keys = planMemberWindow(triples, previous, next, { byTriple: true });
-          await this.copyWindow(fence, graph, keys, done);
-          previous = last;
-          position += triples.length;
-          if (next === undefined) return 'done';
-          if (!whole) return 'next';
-          if (this.restarted() || !inService()) return 'lost';
-        }
-      });
-      if (step === undefined || step === 'lost') return false;
-      if (step === 'done') return true;
-      if (step === 'moved') {
-        starts += 1;
-        position = 0;
-        previous = undefined;
-      }
+      const copied = await this.held(inService, () => windows.advance(() => !this.restarted() && inService()));
+      if (copied === undefined) return false;
+      if (copied) return true;
       await this.pause(performance.now() - began);
     }
-  }
-
-  /** Under the lock: copy one window, its wider keys first, each once per copy of the graph. */
-  private async copyWindow(fence: ReadGraphFence, graph: string, window: MemberWindowKeys, done: Set<string>): Promise<void> {
-    for (const keys of await this.spreadWithin(graph, spreadKeysNotDone(window.spread, done))) {
-      await this.sendBatch(readGraphCopyKeyed(this.readGraph, fence, graph, keys));
-    }
-    for (const keys of copyKeyParts(window.exact, KEYS_PER_COPY)) await this.sendBatch(readGraphCopyKeyed(this.readGraph, fence, graph, keys));
-  }
-
-  /** How many triples of `graph` keys that name no triple twice name, counted part by part up to `bound`. */
-  private async namedWithin(graph: string, keys: ReadGraphCopyKeys, bound: number): Promise<number> {
-    let named = 0;
-    for (const part of copyKeyParts(keys, KEYS_PER_COPY)) {
-      named += await this.count(readGraphKeyedTriplesWithin(graph, part, bound - named));
-      if (named >= bound) break;
-    }
-    return named;
-  }
-
-  /**
-   * The wider keys in parts that each name some triple and at most the
-   * budget: a part that names more is halved, and a key that names more ends
-   * the job, as no copy within the budget can name those triples apart.
-   */
-  private async spreadWithin(graph: string, keys: ReadGraphCopyKeys): Promise<ReadGraphCopyKeys[]> {
-    const budget = this.batching.triplesPerCopy;
-    const parts: ReadGraphCopyKeys[] = [];
-    const split = async (part: ReadGraphCopyKeys): Promise<void> => {
-      const held = await this.count(readGraphKeyedTriplesWithin(graph, part, budget + 1));
-      if (held === 0) return;
-      if (held <= budget) {
-        parts.push(part);
-        return;
-      }
-      const size = copyKeyCount(part);
-      if (size === 1) {
-        throw new ReadGraphJobError(`${graph}, a member of ${this.readGraph}, holds more than ${budget} triples that blank nodes keep under one key, which no copy within the budget can name apart`);
-      }
-      for (const half of copyKeyParts(part, Math.ceil(size / 2))) await split(half);
-    };
-    for (const part of copyKeyParts(keys, KEYS_PER_COPY)) await split(part);
-    return parts;
   }
 
   private async count(sparql: string): Promise<number> {
@@ -698,47 +620,6 @@ class ReadGraphJob extends ReadGraphLifecycle {
       await sleep(PRESSURE_POLL_MS, undefined, signal ? { signal } : undefined);
     }
   }
-}
-
-/**
- * Reads by position of one member graph during one lock hold, in the store's
- * order of the graph: the triples at the positions, which a read of more than
- * a few triples may return in another order. On Blazegraph a read finds its
- * position in the index, and is kept within the graph's size, read once per
- * hold: the graph does not change while the hold lasts.
- */
-class MemberPages {
-  private size: Promise<number> | undefined;
-
-  constructor(private readonly store: TripleStore, private readonly options: QueryOptions, private readonly graph: string, private readonly slice: boolean) {}
-
-  /** Up to `count` triples from `position` on: fewer past the end of the graph. */
-  async read(position: number, count: number): Promise<MemberTriple[]> {
-    let limit = count;
-    if (this.slice) {
-      this.size ??= this.store.query(readGraphMemberSizeQuery(this.graph), this.options).then(countOf);
-      limit = Math.min(count, (await this.size) - position);
-      if (limit < 1) return [];
-    }
-    const result = await this.store.query(readGraphMemberPageQuery(this.graph, { offset: position, limit }, this.slice ? 'slice' : 'offset'), this.options);
-    if (result.type !== 'bindings') throw new Error('A read-graph copy expected triples');
-    return result.bindings.map((row) => {
-      const { s, p, o } = row;
-      if (s === undefined || p === undefined || o === undefined) throw new Error('A read-graph copy read a triple without a term');
-      return [s, p, o] as const;
-    });
-  }
-}
-
-function sameTriple(a: MemberTriple | undefined, b: MemberTriple | undefined): boolean {
-  return a !== undefined && b !== undefined && a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
-}
-
-function countOf(result: QueryResult): number {
-  const value = result.type === 'bindings' ? result.bindings[0]?.['n'] : undefined;
-  const match = value === undefined ? null : /^"?(\d+)/.exec(value);
-  if (!match) throw new Error('A read-graph copy expected a count');
-  return Number(match[1]);
 }
 
 function jobOptions(context: ReadGraphJobContext): QueryOptions {

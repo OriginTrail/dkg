@@ -897,6 +897,40 @@ describe('BlazegraphStore (mocked HTTP)', () => {
       expect(await outcomeWithin(update, 1_000)).toMatchObject({ name: 'TimeoutError', outcome: 'indeterminate' });
     });
 
+    it('stops waiting for a cancel that never answers at the cancel deadline, keeps its error and frees its slot', async () => {
+      // The cancel's own deadline: five seconds of real time, so the test fires it by hand.
+      const cancelDeadlines: number[] = [];
+      const cancelDeadline = new AbortController();
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      const spy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+        if (ms !== 5_000) return timeout(ms);
+        cancelDeadlines.push(ms);
+        return cancelDeadline.signal;
+      });
+      try {
+        let held = true;
+        setFetch(async (_url, init) => {
+          if (!held) return new Response(null, { status: 200 });
+          // An update held until its request is aborted, and a cancel that is never answered.
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+          });
+        });
+        const s = new BlazegraphStore(baseUrl, { timeout: 20 });
+        const update = s.update('DELETE WHERE { ?s ?p ?o }');
+        await waitForCondition(() => fetchCalls.length === 2, 'the cancel was not sent');
+        expect(new URL(String(fetchCalls[1]![0])).searchParams.has('cancelQuery')).toBe(true);
+        expect(cancelDeadlines).toEqual([5_000]);
+        expect(await outcomeWithin(update, 50)).toBe('still-pending');
+        cancelDeadline.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+        expect(await outcomeWithin(update, 1_000)).toMatchObject({ name: 'TimeoutError', operation: 'update', outcome: 'indeterminate' });
+        held = false;
+        expect(await outcomeWithin(s.update('INSERT DATA { GRAPH <http://g> { <http://s> <http://p> "o" } }'), 1_000)).toBe('resolved');
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
     it('is not cancelled once Blazegraph answered it, even with an error', async () => {
       setFetch(async () => new Response('MALFORMED QUERY', { status: 400 }));
       const s = new BlazegraphStore(baseUrl);

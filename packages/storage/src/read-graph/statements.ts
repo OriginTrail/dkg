@@ -45,6 +45,7 @@ import {
   escapeSparqlLiteral,
   isReadGraphPartitionIri,
 } from '@origintrail-official/dkg-core';
+import { XSD_STRING_DATATYPE } from '@origintrail-official/dkg-rdf-utils';
 import type { SparqlTermRenderer } from '../adapters/sparql-term-policy.js';
 import type { Quad } from '../triple-store.js';
 import type { GraphNameTest } from './membership.js';
@@ -260,6 +261,9 @@ export interface ReadGraphPage {
   readonly limit: number;
 }
 
+/** How a store reads a member graph by position: `OFFSET`, or Blazegraph's positional read (`bd:slice`). */
+export type ReadGraphPageForm = 'offset' | 'slice';
+
 /**
  * The triples of some member graphs counted up to `bound`, as `?n`: whether
  * one backfill batch of them stays within a budget, without reading further.
@@ -282,7 +286,7 @@ export function readGraphMemberSizeQuery(graph: string): string {
  * ({@link readGraphCopyKeyed}). A key that names a subject, or a subject and a
  * predicate, names every triple of it; the others name single triples, or the
  * triples that a blank node keeps from being named one by one. Terms are in
- * the form a store reads them: bare IRIs, and a literal key's lexical form.
+ * the form a store reads them: bare IRIs, and a literal's parts.
  */
 export interface ReadGraphCopyKeys {
   /** Every triple of each subject. */
@@ -291,8 +295,12 @@ export interface ReadGraphCopyKeys {
   readonly pairs?: readonly (readonly [subject: string, predicate: string])[];
   /** Each triple, which has an IRI object. */
   readonly triples?: readonly (readonly [subject: string, predicate: string, object: string])[];
-  /** The triples of a subject and predicate whose object is a literal of this lexical form. */
-  readonly literals?: readonly (readonly [subject: string, predicate: string, lexical: string])[];
+  /**
+   * Each triple, which has a literal object: its lexical form, and its language tag or else its datatype, the other
+   * part `''`. A plain literal has neither, and names the literal with or without `xsd:string`: an engine on RDF 1.0
+   * (Blazegraph 2.1.5) holds them as two terms, which it reads back alike.
+   */
+  readonly literals?: readonly (readonly [subject: string, predicate: string, lexical: string, language: string, datatype: string])[];
   /** The triples of a subject and predicate whose object is a blank node. */
   readonly blankObjects?: readonly (readonly [subject: string, predicate: string])[];
   /** The triples of a predicate whose subject is a blank node. */
@@ -316,7 +324,13 @@ export function readGraphKeyedTriplesWithin(graph: string, keys: ReadGraphCopyKe
   return `SELECT (COUNT(*) AS ?n) WHERE {\n  { SELECT ?s WHERE {\n${keyedTriples(graph, keys)}\n  } LIMIT ${bound} }\n}`;
 }
 
-/** One group per kind of key: `VALUES` rows joined with the graph, so each key is a lookup in the store's indexes. */
+/**
+ * One group per kind of key: `VALUES` rows joined with the graph, so each key is a lookup in the store's indexes. A
+ * literal is made a term from its parts as the query runs, which finds the stored literal again however the store
+ * reads it back: a store that keeps a number or a date as a value reads it in its own form, and Blazegraph refuses a
+ * query that writes out a literal its datatype does not accept, though it stores and reads one. A plain literal is
+ * looked for as itself and typed `xsd:string`, the second left out where the two are one term.
+ */
 function keyedTriples(graph: string, keys: ReadGraphCopyKeys): string {
   const source = `GRAPH <${checkedGraph(graph)}> { ?s ?p ?o }`;
   const iri = (term: string) => `<${assertSafeIri(term)}>`;
@@ -328,11 +342,29 @@ function keyedTriples(graph: string, keys: ReadGraphCopyKeys): string {
   add('?s', (keys.subjects ?? []).map(iri));
   add('(?s ?p)', (keys.pairs ?? []).map(([s, p]) => row([iri(s), iri(p)])));
   add('(?s ?p ?o)', (keys.triples ?? []).map(([s, p, o]) => row([iri(s), iri(p), iri(o)])));
-  add('(?s ?p ?lexical)', (keys.literals ?? []).map(([s, p, lexical]) => row([iri(s), iri(p), literal(lexical)])), 'isLiteral(?o) && STR(?o) = ?lexical');
+  const literals = (keys.literals ?? []).flatMap(([s, p, lexical, language, datatype]) => {
+    const head = [iri(s), iri(p), literal(lexical)];
+    if (language !== '') return [row([...head, literal(checkedLanguage(language)), 'UNDEF'])];
+    if (datatype !== '' && datatype !== XSD_STRING_DATATYPE) return [row([...head, 'UNDEF', iri(datatype)])];
+    return [row([...head, 'UNDEF', 'UNDEF']), row([...head, 'UNDEF', iri(XSD_STRING_DATATYPE)])];
+  });
+  if (literals.length > 0) {
+    // No BOUND of a VALUES variable: Blazegraph makes the variables of a single row constants in an update, and refuses
+    // BOUND of a constant.
+    groups.push(`{ { VALUES (?s ?p ?lexical ?language ?datatype) { ${literals.join(' ')} }\n    `
+      + 'BIND(COALESCE(STRLANG(?lexical, ?language), STRDT(?lexical, ?datatype), ?lexical) AS ?o)\n    '
+      + `FILTER(BOUND(?o) && (COALESCE(!sameTerm(?datatype, <${XSD_STRING_DATATYPE}>), true) || !sameTerm(?o, ?lexical))) } ${source} }`);
+  }
   add('(?s ?p)', (keys.blankObjects ?? []).map(([s, p]) => row([iri(s), iri(p)])), 'isBlank(?o)');
   add('?p', (keys.blankSubjects ?? []).map(iri), 'isBlank(?s)');
   if (groups.length === 0) throw new Error('A keyed copy names no triple');
   return `  ${groups.join('\n  UNION ')}`;
+}
+
+/** A language tag in SPARQL's and N-Quads' form, which allows longer parts than BCP 47: a store may hold one. */
+function checkedLanguage(tag: string): string {
+  if (!/^[A-Za-z]+(?:-[A-Za-z0-9]+)*$/.test(tag)) throw new Error(`Invalid language tag: ${tag.slice(0, 40)}`);
+  return tag;
 }
 
 /**
@@ -347,7 +379,7 @@ function keyedTriples(graph: string, keys: ReadGraphCopyKeys): string {
  * only in queries, not in updates, and fails it at or past the end of the
  * graph: the caller keeps it within the graph's size.
  */
-export function readGraphMemberPageQuery(graph: string, page: ReadGraphPage, form: 'offset' | 'slice'): string {
+export function readGraphMemberPageQuery(graph: string, page: ReadGraphPage, form: ReadGraphPageForm): string {
   const source = checkedGraph(graph);
   // sparql-scan-allow: R3 -- reads a window of a build, or the triple before it, on engines without a positional read
   if (form === 'offset') return `SELECT ?s ?p ?o WHERE { GRAPH <${source}> { ?s ?p ?o } }${pageModifiers(page)}`;

@@ -19,7 +19,8 @@
  * a window but the one it starts in and the one that runs on past it lies
  * whole in it, and is named whole. The two subjects at its edges are named by
  * subject and predicate, and the predicate cut at an edge triple by triple:
- * an IRI object by itself and a literal by its lexical form. An order that
+ * by its object, a literal by its lexical form and its language tag or
+ * datatype, which name it alone in a lookup by index. An order that
  * scatters a subject's triples (Oxigraph's in-memory store reads a graph in
  * the reverse order of its writes) makes a whole subject name more than the
  * window, so the build counts what the keys name and plans the window again
@@ -33,7 +34,7 @@
  * one a triple of the graph.
  */
 
-import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
+import { parseRdfLiteralTerm, XSD_STRING_DATATYPE } from '@origintrail-official/dkg-rdf-utils';
 import type { ReadGraphCopyKeys } from './statements.js';
 
 /** One triple of a member graph as a store reads it: a bare IRI, a `_:` blank node or a canonical literal in each place. */
@@ -116,7 +117,7 @@ class WindowKeys {
   private readonly subjects = new Set<string>();
   private readonly pairs = new Map<string, readonly [string, string]>();
   private readonly triples = new Map<string, readonly [string, string, string]>();
-  private readonly literals = new Map<string, readonly [string, string, string]>();
+  private readonly literals = new Map<string, readonly [string, string, string, string, string]>();
   private readonly blankObjects = new Map<string, readonly [string, string]>();
   private readonly blankSubjects = new Set<string>();
 
@@ -139,7 +140,10 @@ class WindowKeys {
     }
     const literal = parseRdfLiteralTerm(object, { combineSurrogatePairs: true });
     if (literal === null) throw new Error(`A read-graph copy cannot read the literal ${object.slice(0, 80)}`);
-    this.literals.set(JSON.stringify([subject, predicate, literal.value]), [subject, predicate, literal.value]);
+    const language = literal.kind === 'language' ? literal.language : '';
+    const datatype = literal.kind === 'typed' && literal.datatype !== XSD_STRING_DATATYPE ? literal.datatype : '';
+    const key = [subject, predicate, literal.value, language, datatype] as const;
+    this.literals.set(JSON.stringify(key), key);
   }
 
   blankSubject(predicate: string): void {

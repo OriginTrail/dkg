@@ -61,6 +61,9 @@ import {
 import { noCopyKeys, planMemberWindow, type MemberTriple } from '../../src/read-graph/member-windows.js';
 import { propertyOptions } from '../../../../scripts/testing/property-options.js';
 
+const XSD_STRING = 'http://www.w3.org/2001/XMLSchema#string';
+const XSD_INTEGER = 'http://www.w3.org/2001/XMLSchema#integer';
+
 const AGENT = '0x' + 'ab'.repeat(20);
 const AGENT_MIXED = '0x' + 'aB'.repeat(20);
 const PEER = '12D3KooWQYhTNQdmr3ArTeUHRYzFg94BKyTkoWBDWez9kSCVe2Xo';
@@ -452,10 +455,11 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
       const special = 'quote " back \\ line \n tab \t smile \u{1F600}';
       await update(`INSERT DATA { GRAPH <${g}> { ${plain.join(' . ')} . _:b <urn:p> "blank" . <urn:t> <urn:q> _:b . _:c <urn:q> _:b . `
         + `<urn:t> <urn:q> <urn:o1> . <urn:t> <urn:q> <urn:o2> . <urn:lit> <urn:p> "${escapeSparqlLiteral(special)}" . `
-        + '<urn:lit> <urn:r> "7" . <urn:lit> <urn:r> "7"@en . <urn:lit> <urn:r> "7"^^<http://www.w3.org/2001/XMLSchema#integer> . <urn:lit> <urn:r> "8" } '
+        + `<urn:lit> <urn:r> "7" . <urn:lit> <urn:r> "7"@en . <urn:lit> <urn:r> "7"^^<${XSD_INTEGER}> . <urn:lit> <urn:r> "eight"^^<${XSD_INTEGER}> } `
         + `GRAPH <${other}> { <urn:o> <urn:p> "other" . <urn:s0> <urn:p9> "elsewhere" } }`);
       const all = await triples(g);
       const of = (prefix: string) => all.filter((triple) => triple.startsWith(prefix));
+      const exactly = (...wanted: string[]) => all.filter((triple) => wanted.includes(triple));
       expect(all).toHaveLength(50);
       expect(await count(readGraphMemberSizeQuery(g))).toBe(50);
       // A batch's count stops at its bound.
@@ -509,8 +513,14 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
       await copy({ subjects: ['urn:s0', 'urn:s1'] }, [...of('urn:s0 '), ...of('urn:s1 ')]);
       await copy({ pairs: [['urn:s2', 'urn:p1']] }, of('urn:s2 urn:p1 '));
       await copy({ triples: [['urn:t', 'urn:q', 'urn:o1']] }, ['urn:t urn:q urn:o1']);
-      await copy({ literals: [['urn:lit', 'urn:p', special]] }, of('urn:lit urn:p '));
-      await copy({ literals: [['urn:lit', 'urn:r', '7']] }, of('urn:lit urn:r ').filter((triple) => !triple.endsWith('"8"')));
+      await copy({ literals: [['urn:lit', 'urn:p', special, '', '']] }, of('urn:lit urn:p '));
+      // A literal key names its literal alone, not another of the same lexical form with another language tag or datatype.
+      await copy({ literals: [['urn:lit', 'urn:r', '7', 'en', '']] }, exactly('urn:lit urn:r "7"@en'));
+      await copy({ literals: [['urn:lit', 'urn:r', '7', '', ''], ['urn:lit', 'urn:r', '7', '', XSD_INTEGER]] },
+        exactly('urn:lit urn:r "7"', `urn:lit urn:r "7"^^<${XSD_INTEGER}>`));
+      // A literal its datatype does not accept, which Blazegraph stores and reads but refuses as a constant in a query.
+      await copy({ literals: [['urn:lit', 'urn:r', 'eight', '', XSD_INTEGER]] }, exactly(`urn:lit urn:r "eight"^^<${XSD_INTEGER}>`));
+      expect(copied.size).toBe(of('urn:s0 ').length + of('urn:s1 ').length + of('urn:s2 urn:p1 ').length + 1 + of('urn:lit ').length);
       await copy({ blankObjects: [['urn:t', 'urn:q']] }, of('urn:t urn:q _:'));
       await copy({ blankSubjects: ['urn:q'] }, all.filter((triple) => triple.startsWith('_:') && triple.split(' ')[1] === 'urn:q'));
       // Their count stops at its bound.
@@ -534,15 +544,33 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
           byTriple += 1;
         }
         if (!noCopyKeys(keys.spread)) await update(readGraphCopyKeyed(R, building, g, keys.spread));
-        const before = await count(readGraphSizeQuery(R));
-        if (!noCopyKeys(keys.exact)) await update(readGraphCopyKeyed(R, building, g, keys.exact));
-        expect(await count(readGraphSizeQuery(R)) - before, `window at ${position}`).toBeLessThanOrEqual(5);
+        if (!noCopyKeys(keys.exact)) {
+          // What the copy names, counted in the graph before it is sent: no more than the window.
+          expect(await count(readGraphKeyedTriplesWithin(g, keys.exact, 100)), `window at ${position}`).toBeLessThanOrEqual(5);
+          await update(readGraphCopyKeyed(R, building, g, keys.exact));
+        }
         previous = last;
         position += rows.length;
       }
       expect(await triples(R)).toEqual(all);
       expect(await ask(readGraphMissingTripleAsk(R, g))).toBe(false);
       if (backend === 'blazegraph') expect(byTriple).toBe(0);
+    });
+
+    it('copies a plain literal by key as the store holds it, with xsd:string or without', async () => {
+      const cg = freshContextGraph();
+      const root = `did:dkg:context-graph:${cg}`;
+      const g = `${root}/_verifiable_memory/${AGENT}/1`;
+      const R = readGraphIri({ scope: readScope(cg), layer: MemoryLayer.VerifiableMemory });
+      // An engine on RDF 1.0 (Blazegraph 2.1.5) holds these as two terms, which read back alike; one on RDF 1.1 as one.
+      await update(`INSERT DATA { GRAPH <${g}> { <urn:a> <urn:p> "same" . <urn:a> <urn:p> "same"^^<${XSD_STRING}> . <urn:b> <urn:p> "typed"^^<${XSD_STRING}> } }`);
+      const held = await triples(g);
+      const building = await setState({ readGraph: R, state: 'building', generation: 3, ...versions() });
+      const keys: ReadGraphCopyKeys = { literals: [['urn:a', 'urn:p', 'same', '', ''], ['urn:b', 'urn:p', 'typed', '', '']] };
+      expect(await count(readGraphKeyedTriplesWithin(g, keys, 10))).toBe(await count(readGraphMemberSizeQuery(g)));
+      await update(readGraphCopyKeyed(R, building, g, keys));
+      expect(await triples(R)).toEqual(held);
+      expect(await ask(readGraphMissingTripleAsk(R, g))).toBe(false);
     });
 
     it('leaves the read graph unchanged for a guarded change that does not apply, and for an exact replay', async () => {
