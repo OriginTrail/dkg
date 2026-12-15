@@ -7,8 +7,10 @@ import { HardhatRuntimeEnvironment } from 'hardhat/types';
 // ServiceSubscriptions and a PublishingConviction that do not work together,
 // leave a PublishingConviction 10.4.0 or later without the contracts it needs
 // (from 10.5.0, a ServiceSubscriptions that takes the treasury fee),
-// redeploy or replace a ServiceSpendingStorage, or leave a StakingV10 or
-// a StakingKPI that does not read it; 052d (ServiceSubscriptions) reads the
+// redeploy or replace a ServiceSpendingStorage, leave a StakingV10 or
+// a StakingKPI that does not read it, or leave a marketplace build that reads
+// its settings from ParametersStorage beside one older than 10.1.0
+// (`MARKETPLACE_SETTINGS_READERS`); 052d (ServiceSubscriptions) reads the
 // PublishingConviction build a run leaves, and 052e (QueryInferenceStorage) the
 // StakingKPI build a run keeps. `skipsServiceSpending` says where 000, 052c to
 // 052g and 998b do nothing.
@@ -30,6 +32,27 @@ export const SERVICE_SPENDING_MAINNETS: readonly string[] = ['base_mainnet', 'gn
 export function skipsServiceSpending(hre: HardhatRuntimeEnvironment): boolean {
   return hre.network.config.environment === 'mainnet' && !SERVICE_SPENDING_MAINNETS.includes(hre.network.name);
 }
+
+/**
+ * The marketplace builds that read their settings from `ParametersStorage`
+ * (10.1.0 or later), by the version from which each does: λ and the batch
+ * bounds (`QueryInferenceStorage`, `QueryInferenceSettlement`), the most
+ * budgets per subscription and the subscription lead
+ * (`ServiceSubscriptionsStorage`, `ServiceSubscriptions`,
+ * `ServiceSubscriptionsWallet`), and the base-service cap per window
+ * (`ServiceSpendingStorage`). Beside an older `ParametersStorage`, which has
+ * none of these getters, each read reverts: every funding, every receipt batch,
+ * and the storages' `batchState` and `maxBudgetsPerSubscription` views, which
+ * nodes read.
+ */
+export const MARKETPLACE_SETTINGS_READERS: Readonly<Record<string, [number, number, number]>> = {
+  QueryInferenceStorage: [1, 1, 0],
+  QueryInferenceSettlement: [1, 1, 0],
+  ServiceSubscriptionsStorage: [1, 3, 0],
+  ServiceSubscriptions: [1, 5, 0],
+  ServiceSubscriptionsWallet: [1, 1, 0],
+  ServiceSpendingStorage: [1, 1, 0],
+};
 
 /** Whether a `major.minor.patch` version is at least `minimum`. */
 export function versionAtLeast(version: string, minimum: [number, number, number]): boolean {
@@ -244,6 +267,8 @@ export async function publishingConvictionAfterRun(
 export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironment): Promise<void> {
   if (skipsServiceSpending(hre) || hre.network.config.environment === 'development') return;
 
+  await requireMarketplaceSettings(hre);
+
   const publishing = await reusedDeployment(hre, 'PublishingConviction');
   if (publishing) await requireRegistered(hre, 'PublishingConviction', publishing.address);
   if (publishing && versionAtLeast(publishing.version, [10, 1, 0]) && !versionAtLeast(publishing.version, [10, 2, 0])) {
@@ -321,6 +346,39 @@ export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironmen
   }
 
   await requireServiceSpendingReaders(hre, publishingAfter, subscriptions, staking);
+}
+
+/**
+ * Refuse a run that would leave a marketplace build that reads its settings from
+ * `ParametersStorage` (`MARKETPLACE_SETTINGS_READERS`) beside a
+ * `ParametersStorage` older than 10.1.0, which has none of them. Each version is
+ * the one the Hub will name once the run's contracts are registered: a reused
+ * deployment's, or this checkout's build. A `ParametersStorage` from 10.1.0 on
+ * keeps every getter of the versions before it, so older builds run beside it.
+ */
+async function requireMarketplaceSettings(hre: HardhatRuntimeEnvironment): Promise<void> {
+  const params = await versionAfterRun(hre, 'ParametersStorage');
+  if (versionAtLeast(params.version, [10, 1, 0])) return;
+  const readers: string[] = [];
+  for (const [name, from] of Object.entries(MARKETPLACE_SETTINGS_READERS)) {
+    const after = await versionAfterRun(hre, name);
+    if (versionAtLeast(after.version, from)) {
+      readers.push(`${name} ${after.version} (${after.address ? `the deployed ${after.address}` : "this checkout's build"})`);
+    }
+  }
+  if (readers.length === 0) return;
+  const file = `deployments/${hre.network.name}_contracts.json`;
+  throw new Error(
+    `This run would leave ${readers.join(', ')} beside ParametersStorage ${params.version}` +
+      `${params.address ? ` at ${params.address}` : ''} on ${hre.network.name}. They read the marketplace settings ` +
+      '(λ, the batch bounds, the budgets per subscription, the subscription lead and the base-service cap) from ' +
+      'ParametersStorage 10.1.0 or later, so beside it every funding, every receipt batch and the batchState and ' +
+      'maxBudgetsPerSubscription views nodes read would revert. ' +
+      (params.address
+        ? `Set contracts.ParametersStorage.deployed to false in ${file}, so this run redeploys it with the values of ` +
+          'deployments/parameters.json, and run the deploy again.'
+        : 'Deploy from a checkout whose ParametersStorage is 10.1.0 or later.'),
+  );
 }
 
 /**

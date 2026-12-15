@@ -383,9 +383,27 @@ reverts.
   - Under the older builds, a set treasury stops every Conviction Account
     service spend (`ServiceFundingPausedTreasuryWired`), and wallet purchases
     pay no fee. Do not set it while any of them is registered.
-- λ, `QueryInferenceStorage.lambdaBps` (5,000 on testnet), is taken by an epoch
-  when its first value counts, and kept. A change through `setLambdaBps` applies
-  to every epoch with no value yet, and moves no other.
+- The marketplace settings live in `ParametersStorage` from 10.1.0: λ
+  (`lambdaBps`, 5,000), the batch bounds (`maxItemsPerBatch` 256,
+  `maxGroupsPerBatch` 32), the budgets per subscription
+  (`maxBudgetsPerSubscription` 16), the subscription lead
+  (`subscriptionLeadEpochs` 1: the current epoch or the next) and the
+  base-service cap (`baseServiceCapPerWindow` 0). `deployments/parameters.json`
+  lists them under `ParametersStorage`, and the storages keep no copy:
+  `QueryInferenceStorage.batchState` and
+  `ServiceSubscriptionsStorage.maxBudgetsPerSubscription` answer from it. Each
+  setter is `onlyOwnerOrMultiSigOwner`, as every setter there, so it is sent by
+  the Hub owner or through `Hub.forwardCall(ParametersStorage, ...)`.
+- λ is taken by an epoch when its first value counts, and kept. A change
+  through `ParametersStorage.setLambdaBps` applies to every epoch with no value
+  yet, and moves no other.
+- A deploy that brings these builds redeploys `ParametersStorage`
+  (`deployed: false` for it), and the run re-initializes every contract that
+  caches its address. Values `deployments/parameters.json` does not list take
+  the new constructor defaults: the ACK quorum `minimumRequiredSignatures` is 2
+  by default from 10.1.0, and Gnosis mainnet keeps 3 through the file's
+  `gnosis_mainnet` override. Step 000 refuses a run that would leave these
+  builds beside a `ParametersStorage` older than 10.1.0.
 
 ## 8. After the deploy
 

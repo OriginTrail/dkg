@@ -1,7 +1,8 @@
 // Accounts that PublishingConviction 10.0.8 or 10.1.0 scheduled in full pay for
 // services from their current window's base again, up to a cap per window, then
 // from their top-up buffer (PublishingConviction 10.4.0, ServiceSubscriptions
-// 1.4.0, ServiceSpendingStorage 1.0.0), end to end on the real account
+// 1.4.0, ServiceSpendingStorage 1.0.0; since ServiceSpendingStorage 1.1.0 the
+// cap is ParametersStorage's), end to end on the real account
 // and service stacks. Their base is already the staker pool's, so the base part
 // of a spend is recorded as moved from the staker pool along the curve its window
 // was booked on, one amount per epoch, and the cost is counted once, in the
@@ -24,8 +25,9 @@
 //   - no spend reaches an epoch that has ended;
 //   - a cap of 0 is 10.3.0: the buffer alone pays, with the same refusal, and
 //     nothing is recorded;
-//   - the cap is the Hub owner's alone, and takes effect only while StakingV10
-//     reads the storage; only the Hub's PublishingConviction records a spend,
+//   - the cap is ParametersStorage's, set as its other settings, and takes
+//     effect only while StakingV10 reads the storage, whatever it is set to;
+//     only the Hub's PublishingConviction records a spend,
 //     and the storage checks the sum, the cap and the epoch itself;
 //   - the views: what a service spend may take from the base, and
 //     getRemainingAllowance as before;
@@ -113,7 +115,7 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     return { accountId, createdAt, booking };
   };
 
-  const setCap = (cap: bigint) => Spending.connect(hubOwner).setBaseServiceCapPerWindow(cap);
+  const setCap = (cap: bigint) => f.Params.connect(hubOwner).setBaseServiceCapPerWindow(cap);
 
   const curve = (createdAt: bigint, window: bigint, amount: bigint) =>
     spendCurve(f.Chronos, createdAt, window, amount, lock, epLen);
@@ -341,7 +343,8 @@ describe('@integration Accounts scheduled in full pay for services from their ba
 
   it('a cap of 0, as deployed, is 10.3.0: the buffer alone pays, with the same refusal, and nothing is recorded', async () => {
     const { accountId } = await openScheduled();
-    expect(await Spending.baseServiceCapPerWindow()).to.equal(0n);
+    expect(await f.Params.baseServiceCapPerWindow()).to.equal(0n);
+    expect(await Spending.effectiveBaseServiceCap()).to.equal(0n);
     const e0 = await h.epochNow();
 
     await expect(f.SS.connect(buyer).fundFromAccount(await h.inference(accountId, 1n)))
@@ -361,40 +364,43 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     expect(await f.SS.currentWindowAllowance(accountId)).to.deep.equal([0n, 0n, 4n * TRAC, false]);
   });
 
-  it("the cap is the Hub owner's alone, and takes effect only while the Hub's StakingV10 reads the storage", async () => {
-    // Not through the Hub, not by anyone else.
-    await expect(Spending.connect(owner).setBaseServiceCapPerWindow(CAP))
-      .to.be.revertedWithCustomError(Spending, 'UnauthorizedAccess')
-      .withArgs('Only Hub Owner');
-    await expect(
-      f.Hub.forwardCall(
-        await Spending.getAddress(),
-        Spending.interface.encodeFunctionData('setBaseServiceCapPerWindow', [CAP]),
-      ),
-    ).to.be.reverted;
-    await expect(setCap(CAP)).to.emit(Spending, 'BaseServiceCapPerWindowSet').withArgs(0n, CAP);
+  it("the cap is ParametersStorage's, and takes effect only while the Hub's StakingV10 reads the storage", async () => {
+    // As every ParametersStorage setting: the Hub owner, or the Hub through forwardCall, and no one else.
+    await expect(f.Params.connect(owner).setBaseServiceCapPerWindow(CAP)).to.be.revertedWith(
+      'Only Hub Owner, Hub, or Multisig Owner can call',
+    );
+    await f.Hub.forwardCall(
+      await f.Params.getAddress(),
+      f.Params.interface.encodeFunctionData('setBaseServiceCapPerWindow', [CAP / 2n]),
+    );
+    expect(await f.Params.baseServiceCapPerWindow()).to.equal(CAP / 2n);
+    expect(await Spending.effectiveBaseServiceCap()).to.equal(CAP / 2n);
+    await expect(setCap(CAP)).to.emit(f.Params, 'ParameterChanged').withArgs('baseServiceCapPerWindow', CAP);
     expect(await f.StakingV10.serviceSpendingStorage()).to.equal(await Spending.getAddress());
     expect(await Spending.effectiveBaseServiceCap()).to.equal(CAP);
 
     const { accountId } = await openScheduled();
     await h.topUp(accountId, 20n * TRAC);
 
-    // A StakingV10 that does not read the storage, as one before 10.2.0: no base for services, and no new cap above 0.
+    // A StakingV10 that does not read the storage, as one before 10.2.0: no base for services, whatever the cap is set
+    // to.
     const staking = await f.StakingV10.getAddress();
     const standIn = await (await hre.ethers.getContractFactory('ServiceSpendingStorage')).deploy(await f.Hub.getAddress());
     await f.Hub.setContractAddress('StakingV10', await standIn.getAddress());
     expect(await Spending.effectiveBaseServiceCap()).to.equal(0n);
     expect(await Spending.baseServiceRoom(accountId, 0n)).to.equal(0n);
     expect(await f.PC.serviceBaseRemaining(accountId)).to.equal(0n);
-    await expect(setCap(2n * CAP)).to.be.revertedWithCustomError(Spending, 'PoolNotWired').withArgs('StakingV10');
+    await setCap(2n * CAP);
+    expect(await Spending.effectiveBaseServiceCap()).to.equal(0n);
     const { receipt } = await h.fund(await h.inference(accountId, 5n * TRAC));
     const [covered] = eventsOf(receipt, f.PC, 'ServiceCostCovered');
     expect([covered.spentFromWindow, covered.spentFromTopUp]).to.deep.equal([0n, 5n * TRAC]);
     expect(recorded(receipt)).to.deep.equal([]);
     // 0 switches it off whatever StakingV10 reads.
-    await expect(setCap(0n)).to.emit(Spending, 'BaseServiceCapPerWindowSet').withArgs(CAP, 0n);
+    await expect(setCap(0n)).to.emit(f.Params, 'ParameterChanged').withArgs('baseServiceCapPerWindow', 0n);
 
     await f.Hub.setContractAddress('StakingV10', staking);
+    expect(await Spending.effectiveBaseServiceCap()).to.equal(0n);
     await setCap(CAP);
     expect(await f.PC.serviceBaseRemaining(accountId)).to.equal(CAP);
   });

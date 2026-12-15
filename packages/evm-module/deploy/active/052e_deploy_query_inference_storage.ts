@@ -11,14 +11,16 @@ import {
 /**
  * V10 — deploys `QueryInferenceStorage`, the state store of the query/inference
  * reward pool (OT-RFC-27): the money per epoch from funded subscriptions, the
- * QIF inputs, what each budget has used and the replay bitmap, and its
- * parameters (the activation epoch, the batch bounds, the pause and λ).
+ * QIF inputs, what each budget has used and the replay bitmap, and its two
+ * switches (the activation epoch and the pause).
+ *
+ * Its settings, λ and the batch bounds, are `ParametersStorage`'s (003) since
+ * 1.1.0, read from the Hub at each use, so it has no `initialize()` and no
+ * entry in `deployments/parameters.json`.
  *
  * It is registered in the Hub's contract set: its mutators are `onlyContracts`,
  * which reads the contract set. On a live network `998_initialize_contracts.ts`
- * registers it, runs its `initialize()` (which seeds the bounds where unset)
- * and then forwards the parameters of `deployments/parameters.json`, all in one
- * `Hub.setAndReinitializeContracts`.
+ * registers it in the one `Hub.setAndReinitializeContracts` of the run.
  *
  * StakingV10 pays the pool, so a run that would keep a StakingV10 below 10.1.0
  * is refused by 000: the deployments file marks it deployed, and the run reuses
@@ -62,12 +64,11 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
     );
   }
 
-  const QueryInferenceStorage = await hre.helpers.deploy({
+  await hre.helpers.deploy({
     newContractName: 'QueryInferenceStorage',
   });
-  await hre.helpers.updateContractParameters('QueryInferenceStorage', QueryInferenceStorage);
 };
 
 export default func;
 func.tags = ['QueryInferenceStorage', 'v10'];
-func.dependencies = ['ServiceSpendingBuilds', 'Hub', 'Chronos'];
+func.dependencies = ['ServiceSpendingBuilds', 'Hub', 'Chronos', 'ParametersStorage'];

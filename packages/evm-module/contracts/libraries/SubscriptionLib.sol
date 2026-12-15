@@ -20,8 +20,9 @@ import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
  *         same code and no library is linked.
  *
  * A subscription is for one chain epoch. A buyer funds at most one subscription
- * per epoch, for the current epoch or the next one, so a buyer node can fund
- * the next subscription before the boundary.
+ * per epoch, for the current epoch or one of the next
+ * `ParametersStorage.subscriptionLeadEpochs` (1 by default: the next one), so a
+ * buyer node can fund the next subscription before the boundary.
  */
 library SubscriptionLib {
     uint8 internal constant CLASS_INFERENCE = 1;
@@ -54,18 +55,20 @@ library SubscriptionLib {
         }
     }
 
-    /// @dev The subscription of `epoch`, which must be the current epoch or the
-    ///      next one. It ends where the next epoch starts, and starts at the
-    ///      later of the block time and its epoch's start: a subscription
-    ///      funded during its epoch runs from now, a subscription funded ahead
-    ///      from its epoch's start. Neither is ever 0, so the record always
-    ///      reads as existing.
+    /// @dev The subscription of `epoch`, which must be the current epoch or at
+    ///      most `lead` epochs after it (`ParametersStorage.subscriptionLeadEpochs`;
+    ///      1 allows the next one). It ends where the next epoch starts, and
+    ///      starts at the later of the block time and its epoch's start: a
+    ///      subscription funded during its epoch runs from now, a subscription
+    ///      funded ahead from its epoch's start. Neither is ever 0, so the
+    ///      record always reads as existing.
     function timesOf(
         Chronos chronos,
         uint256 epoch,
-        uint256 currentEpoch
+        uint256 currentEpoch,
+        uint256 lead
     ) internal view returns (uint40 startsAt, uint40 endsAt) {
-        if (epoch != currentEpoch && epoch != currentEpoch + 1) {
+        if (epoch < currentEpoch || epoch - currentEpoch > lead) {
             revert ISubscriptionFunding.InvalidFundingRequest("epoch");
         }
         uint256 start = chronos.timestampForEpoch(epoch);

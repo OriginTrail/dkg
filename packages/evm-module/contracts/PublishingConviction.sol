@@ -88,9 +88,10 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
  * service spend from the base would count it twice. From 10.4.0 it pays for
  * services from the current window's base up to a cap per window, then from
  * its top-up buffer, which was never scheduled:
- *   - the cap is `ServiceSpendingStorage.baseServiceCapPerWindow`, set
- *     by the Hub owner and 0 at deploy, and with a cap of 0, or no such storage
- *     in the Hub, the buffer alone pays;
+ *   - the cap is `ServiceSpendingStorage.effectiveBaseServiceCap`: since
+ *     `ServiceSpendingStorage` 1.1.0, `ParametersStorage.baseServiceCapPerWindow`
+ *     (before, the storage's own setting), 0 by default; with a cap of 0, or no
+ *     such storage in the Hub, the buffer alone pays;
  *   - the base part is written to `windowSpent`, as a publish's is, so the
  *     window's budget is one for publishing and services;
  *   - the storage records the base part as moved from the staker pool, along
@@ -318,7 +319,10 @@ contract PublishingConviction is
     //          Publishing and every view are unchanged. Needs
     //          `ServiceSubscriptions` 1.5.0 or later, which takes the fee: an
     //          older one would book a service spend with no fee while a
-    //          treasury is set.
+    //          treasury is set. The cap per window it reads through
+    //          `ServiceSpendingStorage.baseServiceRoom` is
+    //          `ParametersStorage.baseServiceCapPerWindow` from that storage's
+    //          1.1.0 on; this contract reads it the same way.
     string private constant _VERSION = "10.5.0";
 
     uint256 public constant BPS_DENOMINATOR = 10_000;

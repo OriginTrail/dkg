@@ -549,11 +549,18 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
       expect(expectedParameterIn(config, 'Thing', ['missing'])).to.equal(undefined);
     });
 
-    it('reads the tracked file\'s query/inference parameters', () => {
-      expect(requireParameter('QueryInferenceStorage', ['lambdaBps'])).to.deep.equal({ key: 'lambdaBps', value: 5000n });
-      expect(requireParameter('QueryInferenceStorage', ['maxItemsPerBatch']).value).to.equal(256n);
-      expect(requireParameter('QueryInferenceStorage', ['maxGroupsPerBatch']).value).to.equal(32n);
-      expect(requireParameter('ServiceSubscriptionsStorage', ['maxBudgetsPerSubscription']).value).to.equal(16n);
+    it('reads the tracked file\'s marketplace settings, which are ParametersStorage\'s', () => {
+      expect(requireParameter('ParametersStorage', ['lambdaBps'])).to.deep.equal({ key: 'lambdaBps', value: 5000n });
+      expect(requireParameter('ParametersStorage', ['maxItemsPerBatch']).value).to.equal(256n);
+      expect(requireParameter('ParametersStorage', ['maxGroupsPerBatch']).value).to.equal(32n);
+      expect(requireParameter('ParametersStorage', ['maxBudgetsPerSubscription']).value).to.equal(16n);
+      expect(requireParameter('ParametersStorage', ['subscriptionLeadEpochs']).value).to.equal(1n);
+      expect(requireParameter('ParametersStorage', ['baseServiceCapPerWindow']).value).to.equal(0n);
+      // The storages that held them before ParametersStorage 10.1.0 hold none.
+      expect(() => requireParameter('QueryInferenceStorage', ['lambdaBps'])).to.throw(/sets none of lambdaBps on QueryInferenceStorage/);
+      expect(() => requireParameter('ServiceSubscriptionsStorage', ['maxBudgetsPerSubscription'])).to.throw(
+        /sets none of maxBudgetsPerSubscription on ServiceSubscriptionsStorage/,
+      );
     });
   });
 
@@ -690,9 +697,10 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
   });
 
   describe('the versions the scripts accept', () => {
-    it("are the testnet's, as minimums: PublishingConviction 10.2.0 and ServiceSubscriptions 1.2.0", () => {
+    it("are the testnet's, as minimums: PublishingConviction 10.2.0 and ServiceSubscriptions 1.2.0, and ParametersStorage 10.1.0, which holds the marketplace settings", () => {
       expect(MINIMUM_VERSIONS.PublishingConviction).to.equal('10.2.0');
       expect(MINIMUM_VERSIONS.ServiceSubscriptions).to.equal('1.2.0');
+      expect(MINIMUM_VERSIONS.ParametersStorage).to.equal('10.1.0');
       for (const version of Object.values(MINIMUM_VERSIONS)) expect(atLeastVersion(version, version), version).to.equal(true);
     });
 

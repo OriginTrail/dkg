@@ -202,7 +202,7 @@ describe('@integration Conviction Account conservation over a whole lock (Publis
       const cap = run.baseCap === 'all' ? committed / lock : run.baseCap === 'half' ? committed / lock / 2n : 0n;
       if (cap > 0n) {
         expect(await f.StakingV10.serviceSpendingStorage()).to.equal(await f.Spending.getAddress());
-        await f.Spending.connect(await hre.ethers.getSigner(await f.Hub.owner())).setBaseServiceCapPerWindow(cap);
+        await f.Params.connect(await hre.ethers.getSigner(await f.Hub.owner())).setBaseServiceCapPerWindow(cap);
       }
 
       const added = new Set<string>();

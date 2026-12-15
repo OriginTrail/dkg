@@ -188,7 +188,10 @@ contract ServiceSubscriptions is
     //           while no treasury is set. The opt-in no longer reverts
     //           `ServiceFundingPausedTreasuryWired`. Needs
     //           `PublishingConviction` 10.5.0 or later, whose
-    //           `coverServiceCost` runs while a treasury is set.
+    //           `coverServiceCost` runs while a treasury is set. The most
+    //           budgets per subscription and how many epochs ahead a
+    //           subscription may be funded for (`subscriptionLeadEpochs`, 1 as
+    //           before) are read from `ParametersStorage` (10.1.0 or later).
     string private constant _VERSION = "1.5.0";
 
     uint256 public constant BPS_DENOMINATOR = 10_000;
@@ -228,7 +231,7 @@ contract ServiceSubscriptions is
         uint256 epoch; // the subscription's epoch: the current one or the next
         address sessionKey; // the buyer's request-signing key; never zero
         bytes32 planDigest; // the buyer's commitment to its plan, opaque here
-        // 1 to maxBudgetsPerSubscription, in strictly increasing serviceId.
+        // 1 to ParametersStorage.maxBudgetsPerSubscription, in strictly increasing serviceId.
         ServiceSubscriptionsStorage.ServiceBudget[] budgets;
     }
 
@@ -561,10 +564,15 @@ contract ServiceSubscriptions is
         address buyer = msg.sender;
 
         // 1. Funding is live, a session key, and the subscription of the
-        //    current epoch or the next one.
+        //    current epoch or one within the lead after it.
         uint256 currentEpoch = SubscriptionLib.requireLive(qis, chronos);
         if (r.sessionKey == address(0)) revert ZeroSessionKey();
-        (uint40 startsAt, uint40 endsAt) = SubscriptionLib.timesOf(chronos, r.epoch, currentEpoch);
+        (uint40 startsAt, uint40 endsAt) = SubscriptionLib.timesOf(
+            chronos,
+            r.epoch,
+            currentEpoch,
+            parametersStorage.subscriptionLeadEpochs()
+        );
 
         // 2. The opt-in and a live grant, both made by the account's current
         //    owner, the grant still live when the subscription starts.
@@ -573,7 +581,7 @@ contract ServiceSubscriptions is
         _requireLiveAtStart(r.accountId, buyer, grant, startsAt);
 
         // 3. The budgets and their value.
-        uint96 value = SubscriptionLib.fundingValue(r.budgets, subs.maxBudgetsPerSubscription());
+        uint96 value = SubscriptionLib.fundingValue(r.budgets, parametersStorage.maxBudgetsPerSubscription());
 
         // 4. One subscription per buyer and epoch.
         subscriptionId = SubscriptionLib.subscriptionIdOf(buyer, r.epoch);
@@ -702,7 +710,7 @@ contract ServiceSubscriptions is
         SubscriptionLib.TopUp memory t = SubscriptionLib.mergeTopUp(
             subs.getBudgets(subscriptionId),
             additions,
-            subs.maxBudgetsPerSubscription(),
+            parametersStorage.maxBudgetsPerSubscription(),
             s.value
         );
 

@@ -363,7 +363,8 @@ deploy_contracts() {
 
   echo "$hub_addr" > "$DEVNET_DIR/hardhat/hub_address"
 
-  # Pin minimumRequiredSignatures to 3 — the protocol default / production value.
+  # Pin minimumRequiredSignatures to 3 — the strictest production value (Gnosis
+  # mainnet); the ParametersStorage default is 2 from 10.1.0, as on Base mainnet.
   # ─────────────────────────────────────────────────────────────────────────
   # NEVER lower this (e.g. to 1). The devnet MUST exercise the real 3-of-N
   # StorageACK quorum so publish/consensus behaviour matches mainnet. A lower

@@ -242,7 +242,7 @@ describe('@gas Conviction Account service spending', () => {
   };
 
   const setCap = async (cap: bigint) =>
-    Spending.connect(await hre.ethers.getSigner(await HubContract.owner())).setBaseServiceCapPerWindow(cap);
+    Params.connect(await hre.ethers.getSigner(await HubContract.owner())).setBaseServiceCapPerWindow(cap);
 
   const topUpBy = async (accountId: bigint, amount: bigint) => {
     await Token.mint(owner.address, amount);

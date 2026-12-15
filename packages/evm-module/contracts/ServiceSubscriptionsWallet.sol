@@ -77,7 +77,10 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
     //           `protocolTreasury` (`transferStake`, `SubscriptionFeePaid`),
     //           and `QueryInferenceStorage` books the value less it; 0 while no
     //           treasury is set. `ParametersStorage` is wired at
-    //           `initialize()`.
+    //           `initialize()`, and the most budgets per subscription and how
+    //           many epochs ahead a subscription may be funded for
+    //           (`subscriptionLeadEpochs`, 1 as before) are read there
+    //           (10.1.0 or later).
     string private constant _VERSION = "1.1.0";
 
     /// @notice A buyer's request to fund one subscription from its wallet: the
@@ -86,7 +89,7 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
         uint256 epoch; // the subscription's epoch: the current one or the next
         address sessionKey; // the buyer's request-signing key; never zero
         bytes32 planDigest; // the buyer's commitment to its plan, opaque here
-        // 1 to maxBudgetsPerSubscription, in strictly increasing serviceId.
+        // 1 to ParametersStorage.maxBudgetsPerSubscription, in strictly increasing serviceId.
         ServiceSubscriptionsStorage.ServiceBudget[] budgets;
     }
 
@@ -138,13 +141,13 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
      *         `msg.sender`: the budgets' whole value moves into the vault.
      *         Atomic: every refusal reverts the whole transaction.
      * @dev In order: funding is live, the session key, the subscription's epoch
-     *      (the current one or the next), the budgets and the value by the
-     *      funding rules, and one subscription per buyer and epoch. Then the
-     *      value less the treasury fee is booked under the subscription's
-     *      epoch, the record is written under account 0 with a cost equal to
-     *      the value and no discount, window or spend, and last the payment is
-     *      pulled and the fee paid out of the vault. The buyer approves this
-     *      contract for the value beforehand.
+     *      (the current one or one within the lead), the budgets and the
+     *      value by the funding rules, and one subscription per buyer and
+     *      epoch. Then the value less the treasury fee is booked under the
+     *      subscription's epoch, the record is written under account 0 with a
+     *      cost equal to the value and no discount, window or spend, and last
+     *      the payment is pulled and the fee paid out of the vault. The buyer
+     *      approves this contract for the value beforehand.
      * @return subscriptionId `ServiceSubscriptions.subscriptionIdOf(msg.sender, r.epoch)`.
      */
     function fundFromWallet(WalletFundingRequest calldata r) external returns (bytes32 subscriptionId) {
@@ -153,13 +156,18 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
         address buyer = msg.sender;
 
         // 1. Funding is live, a session key, and the subscription of the
-        //    current epoch or the next one.
+        //    current epoch or one within the lead after it.
         uint256 currentEpoch = SubscriptionLib.requireLive(qis, chronos);
         if (r.sessionKey == address(0)) revert ZeroSessionKey();
-        (uint40 startsAt, uint40 endsAt) = SubscriptionLib.timesOf(chronos, r.epoch, currentEpoch);
+        (uint40 startsAt, uint40 endsAt) = SubscriptionLib.timesOf(
+            chronos,
+            r.epoch,
+            currentEpoch,
+            parametersStorage.subscriptionLeadEpochs()
+        );
 
         // 2. The budgets and their value.
-        uint96 value = SubscriptionLib.fundingValue(r.budgets, subs.maxBudgetsPerSubscription());
+        uint96 value = SubscriptionLib.fundingValue(r.budgets, parametersStorage.maxBudgetsPerSubscription());
 
         // 3. One subscription per buyer and epoch, shared with account
         // subscriptions.
@@ -246,7 +254,7 @@ contract ServiceSubscriptionsWallet is INamed, IVersioned, ContractStatus, IInit
         SubscriptionLib.TopUp memory t = SubscriptionLib.mergeTopUp(
             subs.getBudgets(subscriptionId),
             additions,
-            subs.maxBudgetsPerSubscription(),
+            parametersStorage.maxBudgetsPerSubscription(),
             s.value
         );
         value = t.value;

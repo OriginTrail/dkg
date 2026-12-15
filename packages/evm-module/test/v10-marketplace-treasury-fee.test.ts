@@ -283,9 +283,9 @@ describe('@integration The protocol treasury fee on marketplace purchases', func
         nonce: await f.SSS.grantNonce(accountId),
       };
       await f.SS.connect(owner).addBuyer(terms, '0x', await signTerms(buyer, f.SS, terms));
-      // Its services may take up to 100 TRAC of a window's base (ServiceSpendingStorage, 10.4.0).
-      const spending = await hre.ethers.getContractAt('ServiceSpendingStorage', await f.Hub.getContractAddress('ServiceSpendingStorage'));
-      await spending.setBaseServiceCapPerWindow(100n * TRAC);
+      // Its services may take up to 100 TRAC of a window's base (PublishingConviction 10.4.0; the cap is
+      // ParametersStorage's since ServiceSpendingStorage 1.1.0).
+      await f.Params.setBaseServiceCapPerWindow(100n * TRAC);
       await f.Params.setProtocolTreasury(treasury.address);
       const bps = await f.Params.protocolTreasuryFee();
 

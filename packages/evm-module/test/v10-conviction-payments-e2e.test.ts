@@ -75,7 +75,7 @@ describe('@integration A Conviction Account subscription reaches the query/infer
     const vault = await h.vault();
 
     // λ applies at once to an epoch with no value yet.
-    await h.forward(f.QIS, 'setLambdaBps', [0n]);
+    await h.forward(f.Params, 'setLambdaBps', [0n]);
 
     // 1. The account, opted in with Buyer 2 added: no discount, and 1,000 per
     //    window.

@@ -81,9 +81,11 @@ export const NEW_CONTRACTS: readonly string[] = [
 
 /**
  * The lowest version of each contract the scripts accept after the deploy: what
- * the testnet holds. A later build passes too, so a checkout ahead of the
- * testnet, such as `PublishingConviction` 10.5.0 with `ServiceSubscriptions`
- * 1.5.0 and `StakingV10` and `StakingKPI` 10.2.0, still runs against it.
+ * the testnet holds, and `ParametersStorage` 10.1.0, which holds the
+ * marketplace settings the scripts read. A later build passes too, so a
+ * checkout ahead of the testnet, such as `PublishingConviction` 10.5.0 with
+ * `ServiceSubscriptions` 1.5.0 and `StakingV10` and `StakingKPI` 10.2.0, still
+ * runs against it.
  */
 export const MINIMUM_VERSIONS: Readonly<Record<string, string>> = {
   ServiceSubscriptionsStorage: '1.2.0',
@@ -96,6 +98,7 @@ export const MINIMUM_VERSIONS: Readonly<Record<string, string>> = {
   PublishingConviction: '10.2.0',
   StakingV10: '10.1.0',
   StakingKPI: '10.1.0',
+  ParametersStorage: '10.1.0',
 };
 
 /**

@@ -4,18 +4,21 @@ import { DeployFunction } from 'hardhat-deploy/types';
 import { SERVICE_SPENDING_MAINNETS, skipsServiceSpending } from '../../utils/conviction-service-deploy';
 
 /**
- * V10 — deploys `ServiceSpendingStorage` 1.0.0: what the Conviction Accounts
+ * V10 — deploys `ServiceSpendingStorage` 1.1.0: what the Conviction Accounts
  * that `PublishingConviction` 10.0.8 or 10.1.0 booked in full up front spend on
- * services from their base allowance, epoch by epoch, and the cap per billing
- * window on that spend. `PublishingConviction` 10.4.0 records the spends, and
- * `StakingV10` and `StakingKPI` 10.2.0 read each epoch's publishing pool net of
- * them: that TRAC is paid from the query/inference pool instead.
+ * services from their base allowance, epoch by epoch, held to the cap per
+ * billing window on that spend. `PublishingConviction` 10.4.0 records the
+ * spends, and `StakingV10` and `StakingKPI` 10.2.0 read each epoch's publishing
+ * pool net of them: that TRAC is paid from the query/inference pool instead.
  *
  * It is registered in the Hub's contract set. It has no `initialize()` and no
- * parameters in `deployments/parameters.json`: the cap is 0 when it deploys, so
- * such an account pays for services from its top-up buffer alone until the Hub
- * owner sets one (`setBaseServiceCapPerWindow`, `onlyHubOwner`, refused until
- * the Hub's `StakingV10` reads the storage). On a live network
+ * entry in `deployments/parameters.json`: the cap is
+ * `ParametersStorage.baseServiceCapPerWindow` (003; 0 by default), read from
+ * the Hub at each use, so such an account pays for services from its top-up
+ * buffer alone until the cap is raised there, and the storage applies a cap
+ * above 0 only while the Hub's `StakingV10` reads it. A network that keeps a
+ * 1.0.0 storage (this step never replaces one) keeps that storage's own cap,
+ * which its Hub owner sets there. On a live network
  * `998_initialize_contracts.ts` registers it in the same
  * `Hub.setAndReinitializeContracts` as the contracts that read it; on
  * development the helper registers it at once. `PublishingConviction`,
@@ -49,4 +52,4 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
 
 export default func;
 func.tags = ['ServiceSpendingStorage', 'v10'];
-func.dependencies = ['ServiceSpendingBuilds', 'Hub', 'Chronos'];
+func.dependencies = ['ServiceSpendingBuilds', 'Hub', 'Chronos', 'ParametersStorage'];

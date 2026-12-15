@@ -156,19 +156,22 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
   const STAKING_V10 = '0x1000000000000000000000000000000000000009';
   const STAKING_KPI = '0x1000000000000000000000000000000000000011';
   const SPENDING = '0x1000000000000000000000000000000000000012';
+  const PARAMETERS = '0x1000000000000000000000000000000000000013';
   const addressOf: Record<string, string> = {
     PublishingConviction: PUBLISHING_CONVICTION,
     ServiceSubscriptions: SS,
     StakingV10: STAKING_V10,
     StakingKPI: STAKING_KPI,
     ServiceSpendingStorage: SPENDING,
+    ParametersStorage: PARAMETERS,
   };
 
   /**
    * A run on `network` that reuses the recorded contracts of `reused`, at those
    * versions, and deploys the rest from this checkout's builds, read from the
    * real build info: PublishingConviction 10.5.0, ServiceSubscriptions 1.5.0,
-   * StakingV10 and StakingKPI 10.2.0, and ServiceSpendingStorage 1.0.0.
+   * StakingV10 and StakingKPI 10.2.0, ServiceSpendingStorage 1.1.0 and
+   * ParametersStorage 10.1.0.
    * The Hub names each reused contract at its recorded address, and nothing
    * else, unless `hubNames` says otherwise (undefined: it names no such
    * contract), and `hubFails` makes its reads fail. `records` adds entries to
@@ -235,7 +238,44 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     expect(await checkoutVersion(hardhat, 'ServiceSubscriptions')).to.equal('1.5.0');
     expect(await checkoutVersion(hardhat, 'StakingV10')).to.equal('10.2.0');
     expect(await checkoutVersion(hardhat, 'StakingKPI')).to.equal('10.2.0');
-    expect(await checkoutVersion(hardhat, 'ServiceSpendingStorage')).to.equal('1.0.0');
+    expect(await checkoutVersion(hardhat, 'ServiceSpendingStorage')).to.equal('1.1.0');
+    expect(await checkoutVersion(hardhat, 'ParametersStorage')).to.equal('10.1.0');
+    expect(await checkoutVersion(hardhat, 'QueryInferenceStorage')).to.equal('1.1.0');
+    expect(await checkoutVersion(hardhat, 'ServiceSubscriptionsStorage')).to.equal('1.3.0');
+    expect(await checkoutVersion(hardhat, 'QueryInferenceSettlement')).to.equal('1.1.0');
+  });
+
+  it('refuses to leave the builds that read the marketplace settings from ParametersStorage beside one older than 10.1.0, and says to redeploy it', async () => {
+    const { hre } = buildsHre({ ParametersStorage: '10.0.4' });
+    const error = await failureOf(() => checkBuilds(hre as never));
+    for (const reader of [
+      'QueryInferenceStorage 1.1.0',
+      'QueryInferenceSettlement 1.1.0',
+      'ServiceSubscriptionsStorage 1.3.0',
+      'ServiceSubscriptions 1.5.0',
+      'ServiceSubscriptionsWallet 1.1.0',
+      'ServiceSpendingStorage 1.1.0',
+    ]) {
+      expect(error?.message).to.contain(`${reader} (this checkout's build)`);
+    }
+    expect(error?.message).to.contain(`beside ParametersStorage 10.0.4 at ${PARAMETERS} on base_sepolia_v10`);
+    expect(error?.message).to.contain('the batchState and maxBudgetsPerSubscription views nodes read would revert');
+    expect(error?.message).to.match(
+      /Set contracts\.ParametersStorage\.deployed to false in deployments\/base_sepolia_v10_contracts\.json, so this run redeploys it/,
+    );
+
+    // The same checkout with ParametersStorage built older: deploy from a newer checkout.
+    const { hre: older } = buildsHre({});
+    const built = await failureOf(() => checkBuilds({ ...older, artifacts: builtAs('ParametersStorage', '10.0.4') } as never));
+    expect(built?.message).to.contain("beside ParametersStorage 10.0.4 on base_sepolia_v10");
+    expect(built?.message).to.match(/Deploy from a checkout whose ParametersStorage is 10\.1\.0 or later\.$/);
+  });
+
+  it('lets those builds run beside a ParametersStorage of 10.1.0 or later, reused or deployed by the run', async () => {
+    for (const reused of [{ ParametersStorage: '10.1.0' }, { ParametersStorage: '10.10.0' }, {}] as Record<string, string>[]) {
+      const { hre } = buildsHre(reused);
+      expect(await failureOf(() => checkBuilds(hre as never)), JSON.stringify(reused)).to.equal(undefined);
+    }
   });
 
   /** This checkout's build info, with the `_VERSION` of `contract`'s source read as `version`. */
@@ -257,11 +297,20 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       [{ input: { sources: { [artifact.sourceName]: { content: 'contract ServiceSubscriptions {}' } } } }, 'declares no _VERSION'],
     ] as const) {
       const { hre } = buildsHre({ PublishingConviction: '10.3.0' });
-      const artifacts = { readArtifact: hardhat.artifacts.readArtifact.bind(hardhat.artifacts), getBuildInfo: async () => buildInfo };
+      const artifacts = {
+        readArtifact: hardhat.artifacts.readArtifact.bind(hardhat.artifacts),
+        getBuildInfo: async (fqn: string) =>
+          fqn.endsWith(':ServiceSubscriptions') ? buildInfo : hardhat.artifacts.getBuildInfo(fqn),
+      };
       const error = await failureOf(() => checkBuilds({ ...hre, artifacts } as never));
       expect(error?.message).to.contain('Cannot read the version of the ServiceSubscriptions build this run would deploy');
       expect(error?.message).to.contain(why);
     }
+    // ParametersStorage, read first, as the marketplace builds read their settings from it.
+    const { hre } = buildsHre({ PublishingConviction: '10.3.0' });
+    const artifacts = { readArtifact: hardhat.artifacts.readArtifact.bind(hardhat.artifacts), getBuildInfo: async () => undefined };
+    const error = await failureOf(() => checkBuilds({ ...hre, artifacts } as never));
+    expect(error?.message).to.contain('Cannot read the version of the ParametersStorage build this run would deploy');
   });
 
   it("lets this checkout's builds through when all are deployed from it, ServiceSpendingStorage among them, and asks the Hub only whether it names one and which PublishingConviction it names", async () => {
@@ -1172,7 +1221,7 @@ describe('@unit deploy/052c — ServiceSubscriptionsStorage', () => {
     );
   });
 
-  it('elsewhere, Base and Gnosis mainnet included, deploys and sets the parameters, with no reads of any other contract', async () => {
+  it('elsewhere, Base and Gnosis mainnet included, deploys, with no parameters to set (ParametersStorage holds them) and no reads of any other contract', async () => {
     for (const where of [
       { network: 'base_sepolia_v10', environment: 'testnet' },
       { network: 'hardhat', environment: 'development' },
@@ -1182,13 +1231,13 @@ describe('@unit deploy/052c — ServiceSubscriptionsStorage', () => {
       const { hre, deployed, updates } = storageHre(where);
       const lines = await captured(() => deployStorage(hre as never));
       expect(deployed).to.deep.equal(['ServiceSubscriptionsStorage']);
-      expect(updates).to.deep.equal(['ServiceSubscriptionsStorage']);
+      expect(updates).to.have.length(0);
       expect(lines).to.have.length(0);
     }
   });
 
-  it('needs only the Hub, and the parameters hold no schedule cut-over any more', () => {
-    expect(deployStorage.dependencies).to.deep.equal(['Hub']);
+  it('runs after the check of the builds and ParametersStorage, and the parameters hold no schedule cut-over any more', () => {
+    expect(deployStorage.dependencies).to.deep.equal(['ServiceSpendingBuilds', 'Hub', 'ParametersStorage']);
     const parameters = JSON.parse(
       fs.readFileSync(path.join(__dirname, '..', 'deployments', 'parameters.json'), 'utf-8'),
     ) as Record<string, unknown>;
@@ -1290,7 +1339,7 @@ describe('@unit deploy/052e — QueryInferenceStorage, and the StakingV10 and St
     return { hre, deployed, updates };
   };
 
-  it('deploys and sets the parameters when the run deploys StakingV10 and StakingKPI, or keeps 10.1.0 or later; the activation waits for 998b', async () => {
+  it('deploys, with no parameters to set (ParametersStorage holds them), when the run deploys StakingV10 and StakingKPI, or keeps 10.1.0 or later; the activation waits for 998b', async () => {
     for (const reused of [{}, { StakingV10: '10.1.0', StakingKPI: '10.1.0' }, { StakingV10: '10.2.3', StakingKPI: '11.0.0' }] as Record<string, string>[]) {
       for (const [network, environment] of [
         ['hardhat', 'development'],
@@ -1301,7 +1350,7 @@ describe('@unit deploy/052e — QueryInferenceStorage, and the StakingV10 and St
         const { hre, deployed, updates } = qisHre({ network, environment, reused });
         const lines = await captured(() => deployQueryInferenceStorage(hre as never));
         expect(deployed).to.deep.equal(['QueryInferenceStorage']);
-        expect(updates).to.deep.equal(['QueryInferenceStorage']);
+        expect(updates).to.have.length(0);
         expect(lines).to.have.length(0);
       }
     }
@@ -1329,28 +1378,46 @@ describe('@unit deploy/052e — QueryInferenceStorage, and the StakingV10 and St
     );
   });
 
-  it('the parameters of development and testnet are the batch bounds and λ, each with its getter and setter, so a run of the step finds them all', () => {
+  it("the marketplace settings of development, testnet and mainnet are ParametersStorage's, each with its getter and setter there, so a run of its step finds them all", () => {
     const parameters = JSON.parse(
       fs.readFileSync(path.join(__dirname, '..', 'deployments', 'parameters.json'), 'utf-8'),
     ) as Record<string, Record<string, Record<string, string>>>;
-    const qis = new Interface(abiOf('QueryInferenceStorage'));
-    for (const environment of ['development', 'testnet']) {
-      const config = parameters[environment].QueryInferenceStorage;
-      expect(config, environment).to.deep.equal({ maxItemsPerBatch: '256', maxGroupsPerBatch: '32', lambdaBps: '5000' });
-      for (const getter of Object.keys(config)) {
-        expect(qis.getFunction(getter), getter).to.not.equal(null);
-        expect(qis.getFunction(`set${getter[0].toUpperCase()}${getter.slice(1)}`), getter).to.not.equal(null);
+    const params = new Interface(abiOf('ParametersStorage'));
+    const settings = {
+      lambdaBps: '5000',
+      maxItemsPerBatch: '256',
+      maxGroupsPerBatch: '32',
+      maxBudgetsPerSubscription: '16',
+      subscriptionLeadEpochs: '1',
+      baseServiceCapPerWindow: '0',
+    };
+    for (const environment of ['development', 'testnet', 'mainnet']) {
+      const config = parameters[environment].ParametersStorage;
+      expect(Object.fromEntries(Object.keys(settings).map((k) => [k, config[k]])), environment).to.deep.equal(settings);
+      for (const getter of Object.keys(settings)) {
+        expect(params.getFunction(getter), getter).to.not.equal(null);
+        expect(params.getFunction(`set${getter[0].toUpperCase()}${getter.slice(1)}`), getter).to.not.equal(null);
       }
     }
+    expect(new Interface(abiOf('QueryInferenceStorage')).getFunction('lambdaBps')).to.equal(null);
+    expect(new Interface(abiOf('ServiceSubscriptionsStorage')).getFunction('setMaxBudgetsPerSubscription')).to.equal(null);
   });
 
-  it('mainnet sets none of the parameters of the two storages: λ stays unset, and initialize() seeds the bounds', () => {
-    const mainnet = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'deployments', 'parameters.json'), 'utf-8'))
-      .mainnet as Record<string, unknown> & { overrides?: Record<string, Record<string, unknown>> };
-    for (const scope of [mainnet, ...Object.values(mainnet.overrides ?? {})]) {
-      expect(scope).to.not.have.property('QueryInferenceStorage');
-      expect(scope).to.not.have.property('ServiceSubscriptionsStorage');
+  it('no environment or network sets a parameter of the two storages, which hold none; Gnosis mainnet keeps its quorum of 3, and Base takes the default of 2', () => {
+    const parameters = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'deployments', 'parameters.json'), 'utf-8')) as Record<
+      string,
+      Record<string, unknown> & { overrides?: Record<string, Record<string, Record<string, string>>> }
+    >;
+    for (const [environment, scope] of Object.entries(parameters)) {
+      for (const s of [scope, ...Object.values(scope.overrides ?? {})]) {
+        expect(s, environment).to.not.have.property('QueryInferenceStorage');
+        expect(s, environment).to.not.have.property('ServiceSubscriptionsStorage');
+      }
     }
+    const mainnet = parameters.mainnet;
+    expect((mainnet.ParametersStorage as Record<string, string>).minimumRequiredSignatures).to.equal(undefined);
+    expect(mainnet.overrides?.gnosis_mainnet?.ParametersStorage?.minimumRequiredSignatures).to.equal('3');
+    expect(mainnet.overrides?.base_mainnet?.ParametersStorage?.minimumRequiredSignatures).to.equal(undefined);
   });
 });
 
@@ -1383,12 +1450,15 @@ describe('@unit deploy/052g — ServiceSpendingStorage', () => {
     }
   });
 
-  it('has no parameters in deployments/parameters.json, and runs after the check of the builds', () => {
+  it('has no parameters in deployments/parameters.json, its cap being ParametersStorage\'s, and runs after the check of the builds', () => {
     const parameters = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'deployments', 'parameters.json'), 'utf-8'));
     for (const environment of Object.keys(parameters)) {
       expect(parameters[environment].ServiceSpendingStorage, environment).to.equal(undefined);
     }
-    expect(deployServiceSpendingStorage.dependencies).to.deep.equal(['ServiceSpendingBuilds', 'Hub', 'Chronos']);
+    for (const environment of ['development', 'testnet', 'mainnet']) {
+      expect(parameters[environment].ParametersStorage.baseServiceCapPerWindow, environment).to.equal('0');
+    }
+    expect(deployServiceSpendingStorage.dependencies).to.deep.equal(['ServiceSpendingBuilds', 'Hub', 'Chronos', 'ParametersStorage']);
     expect(deployServiceSpendingStorage.tags).to.have.members(['ServiceSpendingStorage', 'v10']);
   });
 });
@@ -1523,18 +1593,18 @@ describe('@unit deploy/052f — QueryInferenceSettlement', () => {
 
 describe('@unit deploy/998 — the Hub transaction, sent or printed for the Hub owner', () => {
   const hubInterface = new Interface(abiOf('Hub'));
-  const cssInterface = new Interface(abiOf('ServiceSubscriptionsStorage'));
+  const paramsInterface = new Interface(abiOf('ParametersStorage'));
   const lists = () => ({
     newContracts: [
       { name: 'ServiceSubscriptionsStorage', addr: SSS },
       { name: 'ServiceSubscriptions', addr: SS },
     ],
     newAssetStorageContracts: [],
-    contractsForReinitialization: [SSS, SS],
+    contractsForReinitialization: [SS],
     setParametersEncodedData: [
       {
-        contractName: 'ServiceSubscriptionsStorage',
-        encodedData: [cssInterface.encodeFunctionData('setMaxBudgetsPerSubscription', [12n])],
+        contractName: 'ParametersStorage',
+        encodedData: [paramsInterface.encodeFunctionData('setMaxBudgetsPerSubscription', [12n])],
       },
     ],
   });
@@ -1626,8 +1696,8 @@ describe('@unit deploy/998 — the Hub transaction, sent or printed for the Hub 
     for (const printed of [
       `to:    ${HUB}`,
       'ServiceSubscriptionsStorage -> ' + SSS,
-      `1. ${SSS} (ServiceSubscriptionsStorage)`,
-      'ServiceSubscriptionsStorage.setMaxBudgetsPerSubscription(12)',
+      `1. ${SS} (ServiceSubscriptions)`,
+      'ParametersStorage.setMaxBudgetsPerSubscription(12)',
     ]) {
       const at = lines.findIndex((x) => x.includes(printed));
       expect(at, printed).to.be.greaterThan(header);
@@ -1704,8 +1774,8 @@ describe('@unit deploy/998 — the Hub transaction, sent or printed for the Hub 
       expect(lines).to.not.include(SENDS);
       expect(out).to.contain(`to:    ${HUB}`);
       expect(out).to.contain('ServiceSubscriptionsStorage -> ' + SSS);
-      expect(out).to.contain(`1. ${SSS} (ServiceSubscriptionsStorage)`);
-      expect(out).to.contain('ServiceSubscriptionsStorage.setMaxBudgetsPerSubscription(12)');
+      expect(out).to.contain(`1. ${SS} (ServiceSubscriptions)`);
+      expect(out).to.contain('ParametersStorage.setMaxBudgetsPerSubscription(12)');
       expect(out).to.match(/Send it before any further deploy run on this network/);
 
       const json = lines.find((x) => x.includes('Hub owner transaction (JSON): '))!;
@@ -1719,22 +1789,22 @@ describe('@unit deploy/998 — the Hub transaction, sent or printed for the Hub 
       );
       expect(decoded[1]).to.have.length(0);
       expect([...decoded[2]]).to.deep.equal(l.contractsForReinitialization);
-      expect(decoded[3][0][0]).to.equal('ServiceSubscriptionsStorage');
+      expect(decoded[3][0][0]).to.equal('ParametersStorage');
       expect([...decoded[3][0][1]]).to.deep.equal(l.setParametersEncodedData[0].encodedData);
     }
   });
 
-  it('decodes the query/inference parameters it forwards', async () => {
-    const qisInterface = new Interface(abiOf('QueryInferenceStorage'));
+  it('decodes the marketplace settings it forwards to ParametersStorage', async () => {
     const { hre } = hubHre({ multisigOwners: 'reverts' });
     const helpers = (hre as unknown as { helpers: Record<string, unknown> }).helpers;
     (helpers.newContracts as unknown[]).push({ name: 'QueryInferenceStorage', addr: QIS });
-    (helpers.contractsForReinitialization as unknown[]).unshift(QIS);
     (helpers.setParametersEncodedData as unknown[]).push({
-      contractName: 'QueryInferenceStorage',
+      contractName: 'ParametersStorage',
       encodedData: [
-        qisInterface.encodeFunctionData('setMaxItemsPerBatch', [256n]),
-        qisInterface.encodeFunctionData('setLambdaBps', [5_000n]),
+        paramsInterface.encodeFunctionData('setMaxItemsPerBatch', [256n]),
+        paramsInterface.encodeFunctionData('setLambdaBps', [5_000n]),
+        paramsInterface.encodeFunctionData('setSubscriptionLeadEpochs', [1n]),
+        paramsInterface.encodeFunctionData('setBaseServiceCapPerWindow', [0n]),
       ],
     });
     (helpers.contractDeployments as { contracts: Record<string, unknown> }).contracts.QueryInferenceStorage = {
@@ -1742,9 +1812,11 @@ describe('@unit deploy/998 — the Hub transaction, sent or printed for the Hub 
     };
     const out = (await captured(() => initializeContracts(hre as never))).join('\n');
     expect(out).to.contain('QueryInferenceStorage -> ' + QIS);
-    expect(out).to.contain(`1. ${QIS} (QueryInferenceStorage)`);
-    expect(out).to.contain('QueryInferenceStorage.setMaxItemsPerBatch(256)');
-    expect(out).to.contain('QueryInferenceStorage.setLambdaBps(5000)');
+    expect(out).to.not.contain(`(QueryInferenceStorage)`);
+    expect(out).to.contain('ParametersStorage.setMaxItemsPerBatch(256)');
+    expect(out).to.contain('ParametersStorage.setLambdaBps(5000)');
+    expect(out).to.contain('ParametersStorage.setSubscriptionLeadEpochs(1)');
+    expect(out).to.contain('ParametersStorage.setBaseServiceCapPerWindow(0)');
   });
 
   it('sends nothing in development, or when nothing changed', async () => {
