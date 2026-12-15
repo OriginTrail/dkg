@@ -27,6 +27,7 @@ export function buildMemoryTools(ctx: DkgToolHost): OpenClawTool[] {
             type: 'string',
             description: 'Free-text search query. Case-insensitive keyword match (≥2 chars).',
           },
+          sub_graph_name: { type: 'string', description: 'Optional project-only subgraph scope; agent-context recall is unchanged.' },
           limit: {
             type: ['number', 'string'],
             description: 'Max hits to return. Integer in [1, 100]. Default 20.',

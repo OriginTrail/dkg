@@ -373,8 +373,9 @@ export function contextGraphSharedMemoryMetaUri(contextGraphId: string, subGraph
   return `did:dkg:context-graph:${contextGraphId}/_shared_memory_meta`;
 }
 
-export function contextGraphVerifiableMemoryUri(contextGraphId: string, verifiableMemoryId: string): string {
-  return `did:dkg:context-graph:${contextGraphId}/_verifiable_memory/${verifiableMemoryId}`;
+export function contextGraphVerifiableMemoryUri(contextGraphId: string, verifiableMemoryId: string, subGraphName?: string): string {
+  const scope = subGraphName ? `/${subGraphName}` : '';
+  return `did:dkg:context-graph:${contextGraphId}${scope}/_verifiable_memory/${verifiableMemoryId}`;
 }
 
 export function contextGraphVerifiableMemoryMetaUri(contextGraphId: string, verifiableMemoryId: string): string {
