@@ -568,34 +568,39 @@ describe('cold default-agent registration with an existing keystore', () => {
     finally { release(); await Promise.all([change, registration]); }
   });
 
-  it('retains a committed rotation and revocation through directory sync failure, retry and restart', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'dkg-rotation-sync-')); dirs.push(dir);
-    const wallet = ethers.Wallet.createRandom();
-    const agent = await coldAgent(wallet.privateKey, dir);
-    await agent.autoRegisterDefaultAgent();
-    const record = (agent as any).localAgents.get(wallet.address);
-    const original = record.workspaceEncryptionKeys[0].encryptionKeyId;
-    const path = join(dir, 'agent-keystore.json');
-    const load = async () => JSON.parse(await readFile(path, 'utf8'))[wallet.address.toLowerCase()].workspaceEncryptionKeys;
-    failingSyncs.add(dir);
-    await expect(agent.rotateWorkspaceEncryptionKey(wallet.address, { retireOld: true }))
-      .rejects.toThrow(/directory sync/i);
-    const saved = await load();
-    expect(saved).toHaveLength(2);
-    expect(saved.find((k: any) => k.encryptionKeyId === original).revocationProof).toBeTruthy();
-    expect(saved.find((k: any) => k.encryptionKeyId !== original).privateEncryptionKey).toBeTruthy();
-    expect(record.workspaceEncryptionKeys).toEqual(saved);
-    await agent.rotateWorkspaceEncryptionKey(wallet.address);
-    const after = await load();
-    expect(after).toHaveLength(3);
-    for (const key of saved) expect(after).toContainEqual(key);
-    await agent.store.close();
-    agents.splice(agents.indexOf(agent), 1);
-    const restarted = await coldAgent(wallet.privateKey, dir);
-    await restarted.autoRegisterDefaultAgent();
-    expect((restarted as any).localAgents.get(wallet.address).workspaceEncryptionKeys).toEqual(after);
-    expect(await load()).toEqual(after);
-  });
+  it.each(['immediate restart', 'retry then restart'] as const)(
+    'retains the rotation and revocation after a directory sync failure and %s', async recovery => {
+      const dir = await mkdtemp(join(tmpdir(), 'dkg-rotation-sync-')); dirs.push(dir);
+      const wallet = ethers.Wallet.createRandom();
+      const agent = await coldAgent(wallet.privateKey, dir);
+      await agent.autoRegisterDefaultAgent();
+      const record = (agent as any).localAgents.get(wallet.address);
+      const original = record.workspaceEncryptionKeys[0].encryptionKeyId;
+      const path = join(dir, 'agent-keystore.json');
+      const load = async () => JSON.parse(await readFile(path, 'utf8'))[wallet.address.toLowerCase()].workspaceEncryptionKeys;
+      failingSyncs.add(dir);
+      await expect(agent.rotateWorkspaceEncryptionKey(wallet.address, { retireOld: true }))
+        .rejects.toThrow(/directory sync/i);
+      const saved = await load();
+      expect(saved).toHaveLength(2);
+      expect(saved.find((k: any) => k.encryptionKeyId === original).revocationProof).toBeTruthy();
+      expect(saved.find((k: any) => k.encryptionKeyId !== original).privateEncryptionKey).toBeTruthy();
+      expect(record.workspaceEncryptionKeys).toEqual(saved);
+      if (recovery === 'retry then restart') await agent.rotateWorkspaceEncryptionKey(wallet.address);
+      const after = await load();
+      expect(after).toHaveLength(recovery === 'immediate restart' ? 2 : 3);
+      for (const key of saved) expect(after).toContainEqual(key);
+      await agent.store.close();
+      agents.splice(agents.indexOf(agent), 1);
+      const restarted = await coldAgent(wallet.privateKey, dir);
+      // On immediate restart RDF only knows the old key. Hydrate before resolving the default.
+      await restarted.loadAgentsFromStore();
+      expect((restarted as any).localAgents.get(wallet.address)?.workspaceEncryptionKeys).toEqual(after);
+      await restarted.reconcileDefaultAgent();
+      expect((restarted as any).localAgents.get(wallet.address).workspaceEncryptionKeys).toEqual(after);
+      expect(await load()).toEqual(after);
+    },
+  );
 
   it('starts from the saved keystore after a save failed between its temp write and the rename', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dkg-interrupted-save-')); dirs.push(dir);

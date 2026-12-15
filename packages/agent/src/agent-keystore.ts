@@ -25,7 +25,8 @@ import {
   workspaceAgentEncryptionKeyId,
 } from '@origintrail-official/dkg-core';
 import { agentKeyWallet } from './author-signer.js';
-import { readAgentKeystoreFile, AgentKeystoreReadError, KeystoreReplacedError, writePrivateJson } from './agent-keystore-file.js';
+import { readAgentKeystoreFile, AgentKeystoreReadError } from './agent-keystore-file.js';
+import { PrivateFileReplacedError, writePrivateJson } from './private-json-file.js';
 
 /**
  * One workspace X25519 encryption key registered to a DKG agent.
@@ -187,7 +188,7 @@ export async function activateSavedCredentials(save: Promise<void>, activate: ()
   try {
     await save;
   } catch (error) {
-    if (error instanceof KeystoreReplacedError) activate();
+    if (error instanceof PrivateFileReplacedError) activate();
     throw error;
   }
   activate();
@@ -215,7 +216,7 @@ export async function saveAgentRecord(
       ...(defaultActive?.encryptionKeyProof ? { encryptionKeyProof: defaultActive.encryptionKeyProof } : {}),
     });
   } catch (error) {
-    if (options.strict || error instanceof AgentKeystoreReadError || error instanceof KeystoreReplacedError) throw error;
+    if (options.strict || error instanceof AgentKeystoreReadError || error instanceof PrivateFileReplacedError) throw error;
     // Non-fatal — agent still works, just won't survive restart
   }
 }

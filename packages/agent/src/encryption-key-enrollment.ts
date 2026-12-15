@@ -7,7 +7,7 @@ import {
   workspaceAgentEncryptionKeyId,
 } from '@origintrail-official/dkg-core';
 import { verifyWorkspaceEncryptionKeyBinding, type WorkspaceEncryptionKeyEntry } from './agent-keystore.js';
-import { writePrivateJson } from './agent-keystore-file.js';
+import { writePrivateJson } from './private-json-file.js';
 
 export interface EncryptionKeyEnrollment {
   version: 1;

@@ -209,7 +209,7 @@ describe('keystore replacement', () => {
     const path = join(dir, 'agent-keystore.json');
     disk.failingSyncs.add(dir);
     await expect(writeKeystoreEntry(path, '0xA1', { authToken: 'saved' }))
-      .rejects.toMatchObject({ name: 'KeystoreReplacedError', cause: { code: 'EIO' } });
+      .rejects.toMatchObject({ name: 'PrivateFileReplacedError', cause: { code: 'EIO' } });
     expect(disk.events).toEqual([tempSynced(path), `rename ${path}`]);
     expect(entriesOf(path)['0xa1'].authToken).toBe('saved');
     await writeKeystoreEntry(path, '0xA2', { authToken: 'next' });
