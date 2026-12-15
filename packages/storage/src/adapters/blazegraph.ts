@@ -35,6 +35,8 @@ import {
   type Rfc64ExactBindingsReadOperationV1,
 } from '../rfc64-exact-bindings-read-capability.js';
 import { blazegraphSchedulers, type BlazegraphStoreOptions } from './blazegraph-scheduler.js';
+import { BlazegraphReadStop, MAX_QUERY_MILLIS_HEADER, SERVER_QUERY_DEADLINE_SLACK_MS } from './blazegraph-read-stop.js';
+import { boundByWorkDeadline } from '../query-work-stop.js';
 export type { BlazegraphStoreOptions } from './blazegraph-scheduler.js';
 import { storeGraphEnumerationVisibility } from '../graph-enumeration-visibility.js';
 import {
@@ -77,53 +79,6 @@ const READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
   ] as const),
   serialUpdates: true,
 });
-
-/**
- * Blazegraph's per-request server-side query deadline. The deployed 2.1.x
- * engine honours this header (`BigdataRDFContext$AbstractQueryTask` reads it
- * via `getQueryTimeout`); `web.xml`'s `queryTimeout` context-param is the
- * global equivalent and ships as `0` — unbounded.
- */
-const MAX_QUERY_MILLIS_HEADER = 'X-BIGDATA-MAX-QUERY-MILLIS';
-
-/**
- * Slack added to the client deadline to derive the server-side bound.
- *
- * The server deadline must be WIDER than the client's, never tighter. Two
- * reasons, and the second is a correctness trap:
- *
- * 1. The problem being solved is *abandoned* work. When the client aborts at
- *    its deadline the HTTP connection goes away but Blazegraph keeps executing
- *    the query — observed on mainnet running 10-32+ minutes past a 30s client
- *    abort, with `queryErrorCount = 0` across 20,953 queries confirming the
- *    server never cancelled anything. A handful of these saturate a core. Any
- *    finite server bound caps that work.
- *
- * 2. A tight bound introduces silent data loss. Blazegraph commits `200 OK`
- *    and begins streaming before the deadline fires, then appends its error
- *    into the already-committed body. A CONSTRUCT killed mid-stream therefore
- *    returns a SHORT BUT STRUCTURALLY VALID n-quads document. If the client
- *    were still reading at that point, it would parse the truncated result as
- *    a complete one — a sync page that looks whole and is not. The server
- *    bound must therefore expire after the client deadline, so the client
- *    always aborts first and no caller ever parses a truncated body.
- *    ({@link parseBlazegraphConstructNQuads} is the belt-and-braces guard for the
- *    residual case.)
- *
- * A fixed slack is enough for that ordering. The client deadline starts before
- * store admission and covers every request sent under it, while Blazegraph
- * starts its own clock only when a request arrives, so any server bound of at
- * least the client budget expires after the client has aborted; a body that
- * completes later is rejected by the deadline check. Width beyond that only
- * buys abandoned work: a read the client gave up on keeps running until the
- * server bound, and under overload those reads pile up behind the retries
- * that replace them (a loop retrying the same read every 30s can keep up to
- * four copies running under a 4x bound), which can keep a degraded store
- * saturated. With the slack, an abandoned read outlives its client by roughly
- * its admission wait plus five seconds, whatever the configured timeout; the
- * 30s default yields a 35s server bound.
- */
-const SERVER_QUERY_DEADLINE_SLACK_MS = 5_000;
 
 interface StoreOperationDeadline extends AdmittedReadDeadline {
   markStarted(): void;
@@ -345,7 +300,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       return Promise.reject(new Error('Mutations are not allowed inside a query read admission'));
     }
     const deadline = createStoreOperationDeadline(
-      this.operationTimeoutMs,
+      boundByWorkDeadline(this.operationTimeoutMs, options?.workDeadline),
       options?.signal,
       operation,
     );
@@ -623,13 +578,19 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
 
   async query(sparql: string, options?: TripleStoreQueryOptions): Promise<QueryResult> {
     refuseWithheldGraphQuery(options, 'BlazegraphStore');
-    return this.queryWithOperation(sparql, options);
+    if (options?.workDeadline === undefined) return this.queryWithOperation(sparql, options);
+    // A read with a work deadline is stopped on the server too (BlazegraphReadStop).
+    const stop = new BlazegraphReadStop(this.url, sparql, this.operationTimeoutMs, options.workDeadline);
+    try { return await this.queryWithOperation(stop.sparql, options, undefined, stop); }
+    catch (error) { throw await stop.failed(error, options.signal); }
+    finally { stop.done(); }
   }
 
   private async queryWithOperation(
     sparql: string,
     options: TripleStoreQueryOptions | undefined,
     storeOperation?: StoreOperation,
+    stop?: BlazegraphReadStop,
   ): Promise<QueryResult> {
     const trimmed = sparql.trim();
     // PREFIX / BASE prologues precede the query form. Classify through the
@@ -646,7 +607,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       async (deadline) => {
 
       if (isConstruct) {
-        return this.queryConstruct(trimmed, deadline, options);
+        return this.queryConstruct(trimmed, deadline, options, stop);
       }
 
       // Direct POST (W3C SPARQL 1.1 Protocol): send the query as the raw
@@ -663,6 +624,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
         deadline,
         options?.maxResponseBytes,
         'query',
+        stop,
       );
 
       const text = options?.maxResponseBytes === undefined
@@ -695,8 +657,9 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     deadline: AdmittedReadDeadline,
     errorResponseByteCeiling: number | undefined,
     failureLabel: 'query' | 'construct',
+    stop?: BlazegraphReadStop,
   ): Promise<Response> {
-    const res = await this.postReadRequest(sparql, accept, deadline);
+    const res = await this.postReadRequest(sparql, accept, deadline, stop);
     if (!res.ok) {
       const text = await deadline.waitFor((errorResponseByteCeiling === undefined
         ? res.text()
@@ -711,13 +674,15 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     sparql: string,
     accept: string,
     deadline: AdmittedReadDeadline,
+    stop?: BlazegraphReadStop,
   ): Promise<Response> {
+    stop?.dispatched(deadline.signal);
     return deadline.waitFor(fetch(this.url, {
       method: 'POST',
       headers: {
         'Content-Type': SPARQL_QUERY_CONTENT_TYPE,
         Accept: accept,
-        [MAX_QUERY_MILLIS_HEADER]: String(this.serverQueryDeadlineMs()),
+        [MAX_QUERY_MILLIS_HEADER]: String(stop?.serverDeadlineMs ?? this.serverQueryDeadlineMs()),
       },
       body: sparql,
       signal: deadline.signal,
@@ -728,6 +693,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     sparql: string,
     deadline: AdmittedReadDeadline,
     options?: TripleStoreQueryOptions,
+    stop?: BlazegraphReadStop,
   ): Promise<ConstructResult> {
     const res = await this.postReadQuery(
       sparql,
@@ -735,6 +701,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       deadline,
       options?.maxResponseBytes,
       'construct',
+      stop,
     );
     const text = await deadline.waitFor(options?.maxResponseBytes === undefined
       ? res.text()

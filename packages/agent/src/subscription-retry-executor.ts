@@ -1,3 +1,4 @@
+import type { SubscriptionRecoveryCoordinator, SubscriptionRecoveryLease, SubscriptionRecoveryAttempt } from './subscription-recovery-owner.js';
 import { runBoundedOperation, createAbortError, BoundedOperationTimeoutError } from './bounded-operation.js';
 
 export interface SubscriptionRetryRow<T> {
@@ -8,11 +9,16 @@ export interface SubscriptionRetryRow<T> {
   checking: boolean;
   readonly order: number;
 }
-export interface SubscriptionRetryLease {
-  isCurrent(): boolean;
+interface RetryEntry<T> extends SubscriptionRetryRow<T> {
+  readonly owner: SubscriptionRecoveryLease;
+}
+
+export interface SubscriptionRetryLease extends SubscriptionRecoveryAttempt {
   check<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T>;
 }
 interface SubscriptionRetryPolicy<T> {
+  recovery: SubscriptionRecoveryCoordinator;
+  priority?: number;
   signal: AbortSignal;
   isCurrent(): boolean;
   eligible(row: Readonly<SubscriptionRetryRow<T>>): boolean;
@@ -29,7 +35,7 @@ interface SubscriptionRetryPolicy<T> {
 /** One bounded keyed queue, one scheduling timer, and explicit due/expiry times.
  * Policy owners retain their own backoff, wake-up and idle-window rules. */
 export class SubscriptionRetryExecutor<T> {
-  readonly #rows = new Map<string, SubscriptionRetryRow<T>>();
+  readonly #rows = new Map<string, RetryEntry<T>>();
   readonly #idle = new Set<() => void>();
   #timer: ReturnType<typeof setTimeout> | undefined;
   #checking = 0;
@@ -40,7 +46,10 @@ export class SubscriptionRetryExecutor<T> {
 
   take(id: string, value: T, expiresAt: number): boolean {
     if (!this.current() || this.#rows.has(id) || this.#rows.size >= this.policy.maxRows) return false;
-    this.#rows.set(id, { id, value, expiresAt, dueAt: this.policy.now(), checking: false, order: this.#order++ });
+    const owner = this.policy.recovery.claim(id, this.policy.priority ?? 0, this.policy.signal);
+    if (!owner) return false;
+    owner.signal.addEventListener('abort', () => this.#pump(), { once: true });
+    this.#rows.set(id, { id, owner, value, expiresAt, dueAt: this.policy.now(), checking: false, order: this.#order++ });
     this.#pump();
     return true;
   }
@@ -62,13 +71,14 @@ export class SubscriptionRetryExecutor<T> {
     return this.#rows.size === 0 && this.#checking === 0 ? Promise.resolve()
       : new Promise(resolve => { this.#idle.add(resolve); });
   }
-  #retire(row: SubscriptionRetryRow<T>): void {
+  #retire(row: RetryEntry<T>): void {
     if (this.#rows.get(row.id) !== row) return;
     this.#rows.delete(row.id);
+    row.owner.release();
     this.policy.retired(row, this.policy.now() >= row.expiresAt);
   }
-  #valid(row: SubscriptionRetryRow<T>): boolean {
-    return this.current() && this.#rows.get(row.id) === row
+  #valid(row: RetryEntry<T>): boolean {
+    return this.current() && row.owner.isCurrent() && this.#rows.get(row.id) === row
       && this.policy.now() < row.expiresAt && this.policy.eligible(row);
   }
 
@@ -80,17 +90,19 @@ export class SubscriptionRetryExecutor<T> {
     for (const row of due) {
       if (this.#checking >= this.policy.maxConcurrent) break;
       row.checking = true; this.#checking += 1;
+      const { owner } = row;
       const lease: SubscriptionRetryLease = {
+        signal: owner.signal,
         isCurrent: () => this.#valid(row),
         check: async work => {
           const timeoutMs = Math.min(this.policy.checkTimeoutMs, row.expiresAt - this.policy.now());
           if (!this.#valid(row)) throw createAbortError('Subscription retry retired');
           if (timeoutMs <= 0) throw new BoundedOperationTimeoutError('Subscription retry', 0);
-          return runBoundedOperation(work, { timeoutMs, signal: this.policy.signal,
+          return runBoundedOperation(work, { timeoutMs, signal: owner.signal,
             label: 'Subscription retry' });
         },
       };
-      const run = Promise.resolve().then(() => this.#valid(row) ? this.policy.attempt(row, lease) : undefined)
+      const run = owner.ready.then(() => this.#valid(row) ? this.policy.attempt(row, lease) : undefined)
         .then(next => { if (next === undefined) this.#retire(row); else row.dueAt = next; })
         .catch(error => { this.policy.failed(row, error); this.#retire(row); })
         .finally(() => { row.checking = false; this.#checking -= 1; this.#pump(); });
