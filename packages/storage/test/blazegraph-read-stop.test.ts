@@ -61,11 +61,11 @@ describe('BlazegraphStore read with a work deadline', () => {
     expect(serverMs).toBeLessThanOrEqual(6_000);
   });
 
-  it('keeps the wide server deadline and the plain query without a work deadline', async () => {
+  it('keeps five seconds of server slack and the plain query without a work deadline', async () => {
     const store = new BlazegraphStore(ENDPOINT, { timeout: 30_000 });
     await store.query('SELECT ?s WHERE { ?s ?p ?o }');
     expect(sent[0].body).toBe('SELECT ?s WHERE { ?s ?p ?o }');
-    expect(sent[0].headers['X-BIGDATA-MAX-QUERY-MILLIS']).toBe('120000');
+    expect(sent[0].headers['X-BIGDATA-MAX-QUERY-MILLIS']).toBe('35000');
   });
 
   it('cancels the server query by its id when the caller leaves, and says it stopped it', async () => {

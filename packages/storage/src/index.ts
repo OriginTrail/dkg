@@ -1,3 +1,4 @@
+export { withReadGraphSnapshotImport } from './read-graph/snapshot-import.js';
 export { asQueryReadAdmissionCapability, type QueryReadAdmissionCapability } from './query-read-admission-capability.js';
 export {
   sparqlEngineOf, storeDefaultGraphIsGraphUnion, storeRestrictsQueryDataset, type SparqlEngineFamily,
@@ -422,10 +423,12 @@ export {
   configureStoreGraphCatalogMaxBytes,
   graphCatalogMaxBytesProblem,
   isStoreInternalLimitError,
+  readStoreInternalLimit,
   recordStoreInternalLimit,
   storeGraphCatalogMaxBytes,
   type GraphCatalogStoreConfig,
   type StoreInternalLimitErrorLike,
+  type StoreInternalLimitFields,
 } from './graph-catalog-internal-limit.js';
 
 // Read graphs: membership, state rows and the contract with the adapters.
@@ -464,6 +467,7 @@ export {
   type ReadGraphState,
   type ReadGraphStateMirror,
   type ReadGraphStateRow,
+  type ReadGraphStoredStateRow,
   type ReadGraphTransition,
   type ReadGraphVersions,
 } from './read-graph/state.js';
@@ -587,3 +591,5 @@ export {
 export { quadToBlazegraphNQuad } from './adapters/blazegraph-nquads.js';
 
 export { ShareStoreHold, withoutShareStoreHold } from './share-store-timing.js';
+
+export { readStoredReadGraphSnapshot } from './read-graph/stored-snapshot.js';

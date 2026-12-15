@@ -160,6 +160,21 @@ describe('NotificationsPane — interaction + a11y (happy-dom)', () => {
     expect(buttonByText(/Retry/)).toBeTruthy();
   });
 
+  it('Retry runs the failed action again', async () => {
+    const results: ActionResult[] = [{ ok: false, error: 'HTTP 503', roleError: false }, { ok: true }];
+    const approve = vi.fn(async (): Promise<ActionResult> => results.shift()!);
+    render(makeFeed({ joinRequests: [joinItem()], approve }));
+    await act(async () => {
+      buttonByText(/^Approve$/)!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      buttonByText(/Retry/)!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(approve).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('Approved');
+    expect(buttonByText(/Retry/)).toBeFalsy();
+  });
+
   it('role-error failure surfaces the no-longer-curator copy', async () => {
     const approve = vi.fn(
       async (): Promise<ActionResult> => ({

@@ -220,6 +220,11 @@ test('a pair is held, missing (with what each read last saw) or not written, as 
     check: 'held', outcome: 'fail',
     text: '"member1 live sub-graph (9)" by node8 (member1) in registered root at node9 (member2): NOT in the cross-partition read (holds another value: "other") 60 s after the member subscribed (found in view after 2 s)',
   });
+  // A share the node could not confirm in time, followed through its job: the pair says so, held or not.
+  const followed = pairResult({ record: { ...record, admission: 'indeterminate' }, node, progress: { view: 3_000, partitions: 4_400 }, last: {} }, { boundMs: 60_000 });
+  assert.equal(followed.text, '"member1 live sub-graph (9)" by node8 (member1) in registered/s at node9 (member2): held 4 s after the share; the node could not confirm the share in time, so its job was followed');
+  const followedMissing = pairResult({ record: { ...record, admission: 'indeterminate' }, node, progress: { view: null, partitions: null }, last: {} }, { boundMs: 60_000 });
+  assert.match(followedMissing.text, /: NOT in the shared-working-memory view nor in the cross-partition read 60 s after the share; the node could not confirm the share in time, so its job was followed$/);
   const refused = pairResult({ record: { ...record, error: 'the author refused the asset: HTTP 404', errorCode: 'CONTEXT_GRAPH_NOT_FOUND', definitionHeld: false }, node }, { boundMs: 60_000, definitionSeen: false });
   assert.deepEqual(refused, {
     check: 'write-refused', outcome: 'fail',

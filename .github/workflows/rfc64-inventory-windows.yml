@@ -98,7 +98,14 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        # Merge groups can't restore the canary pnpm cache, so each one downloads
+        # better-sqlite3's prebuilt binary. That download sometimes fails, and the
+        # source build it falls back to can't find Visual Studio 2026 with the
+        # node-gyp pnpm bundles, so install again after a pause before failing.
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { Start-Sleep -Seconds 20; pnpm install --frozen-lockfile }
+          if ($LASTEXITCODE -ne 0) { Start-Sleep -Seconds 60; pnpm install --frozen-lockfile }
 
       - name: Check regression proof launcher and process cleanup
         run: pnpm qa:check-regression-launcher

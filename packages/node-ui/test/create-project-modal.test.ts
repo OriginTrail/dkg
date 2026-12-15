@@ -266,6 +266,21 @@ describe('CreateProjectModal partial registration flow', () => {
   // tested separately).
   // ─────────────────────────────────────────────────────────────────────
 
+  it('Retry loads the agent again after the agent request fails', async () => {
+    fetchCurrentAgentMock.mockRejectedValueOnce(new Error('HTTP 401'));
+    await renderModal();
+    expect(container!.textContent).toContain('Agent unavailable');
+    const retry = Array.from(container!.querySelectorAll('button')).find((button) => button.textContent === 'Retry');
+    expect(retry).toBeTruthy();
+    await act(async () => {
+      retry!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    expect(fetchCurrentAgentMock).toHaveBeenCalledTimes(2);
+    expect(container!.textContent).not.toContain('Agent unavailable');
+    expect(Array.from(container!.querySelectorAll('button')).some((button) => button.textContent === 'Retry')).toBe(false);
+  });
+
   it('renders role="dialog" + aria-modal="true" + an explicit close button (BUG-017 a11y wiring)', async () => {
     await renderModal();
     const dialog = container!.querySelector('[role="dialog"]') as HTMLElement | null;

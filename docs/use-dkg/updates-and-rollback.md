@@ -63,6 +63,13 @@ A release can move a local store to a newer schema that older releases refuse.
 - 10.0.26 moves the RFC-64 inventory database
   (`rfc64-sync/inventory-v1.sqlite3`) to schema v6. Releases from 10.0.17 to
   10.0.25 open schema v5 at most and stop at start-up on schema v6.
+- A local author inventory that grows beyond the v1 envelope limit persists a
+  signed V2 head. The current rollback targets, including 10.1.3, only read v1
+  heads. After the first V2 write, an attempted rollback refuses while that
+  head persists, even if the SQLite schema version matches or a pre-migration
+  copy exists. Keep the complete inventory with a qualified reader. Before a
+  V2 head exists, normal store rollback rules apply.
+
 - `dkg rollback` lowers the database from v6 to v5. Schema v6 adds only the
   retry history of private placement repairs, which 10.0.25 does not use, so
   every row 10.0.25 reads is kept, including those written after the update.
@@ -80,6 +87,21 @@ A release can move a local store to a newer schema that older releases refuse.
   copy lacks what the node recorded after the update.
 - If neither works, `dkg rollback` refuses, names the database and its schema,
   and changes nothing.
+
+10.1.4 keeps the marketplace buyer's access keys, nonce counters and calls in
+one ledger, `marketplace/buyer-ledger.jsonl`, in place of the three journals
+earlier releases keep there (`access-keys.jsonl`, `buyer-nonces.jsonl` and
+`buyer-receipts.jsonl`). It reads them once, at its first start, and leaves
+them as they are.
+
+- `dkg rollback` to an earlier release writes the ledger's state back to the
+  three journals: each key with what it has spent and whether it is revoked,
+  the last nonce each counter took, and the calls whose epoch is not final
+  yet. It keeps the ledger as `marketplace/buyer-ledger.before-rollback.jsonl`,
+  and the next update reads the journals again.
+- If the journals changed after 10.1.4 read them, `dkg rollback` refuses,
+  names the files and changes nothing. This happens when an earlier release
+  ran on them after the update without `dkg rollback`.
 
 To install an older version by hand, for example with
 `npm install -g @origintrail-official/dkg@<version>` or by switching a git
@@ -105,6 +127,15 @@ dkg publisher clear failed
 ```
 
 It keeps failed jobs that may still have a transaction on chain.
+
+### Marketplace plans with automatic top-ups
+
+An earlier release ignores a plan's `topUpLimit` and makes no automatic
+top-ups: each service gets its monthly amount, and a budget that runs out
+waits for a top-up you send, or for the next epoch. A plan that release
+saves has no limit, so after you update again it gets the default limit,
+`1`. If you had turned automatic top-ups off with `topUpLimit: 0`, save it
+again. See [Paying for Marketplace Services](marketplace-buying.md).
 
 ## Updating from 10.0.27
 
@@ -198,9 +229,9 @@ you start 10.0.26 that you installed by hand, run
 
 ## Node.js security releases
 
-Run every node on Node.js 22.23.5, 24.22.3 or 26.13.1, or a later release on
+Run every node on Node.js 22.24.0, 24.24.0 or 26.15.0, or a later release on
 the same line. These are the
-[Node.js security releases of 11 November 2026](https://nodejs.org/en/blog/vulnerability/november-2026-security-releases),
+[Node.js security releases of 9 December 2026](https://nodejs.org/en/blog/vulnerability/december-2026-security-releases),
 and they include the fixes of the earlier security releases on their line.
 `dkg start` and `dkg doctor` warn when a node runs an older release. The 23
 and 25 lines get no fixes: move to 22, 24 or 26. A running node keeps the

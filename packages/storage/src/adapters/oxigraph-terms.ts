@@ -54,4 +54,3 @@ export function fromOxQuad(oxq: oxigraph.Quad): DKGQuad {
 export function termToString(t: oxigraph.Term): string {
   return formatCanonicalRdfTerm(t);
 }
-

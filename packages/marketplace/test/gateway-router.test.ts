@@ -2,13 +2,14 @@
 /**
  * The router's demotion of a seller that refuses a call for good: behind
  * every other seller for ten minutes, still tried when no other can serve.
+ * A seller left out for a while, as long as it is told and never less.
  * And a call with tools among sellers that take them and sellers that do not:
  * which it goes to, in what order, and when it is told none takes them.
  */
 import { describe, expect, it } from 'vitest';
 import { ethers } from 'ethers';
 import { requestDomain, type MarketplaceContracts } from '@origintrail-official/dkg-chain';
-import { QUOTES_PER_PICK, Router, hashServiceOffer, serviceIdOf, type ServiceOffer } from '../src/index.js';
+import { CALL_RETRY_MS, QUOTES_PER_PICK, Router, UNREACHABLE_MS, hashServiceOffer, serviceIdOf, type ServiceOffer } from '../src/index.js';
 
 const MODEL = 'urn:test:model:router-demotion';
 const SERVICE = serviceIdOf(MODEL);
@@ -50,6 +51,37 @@ describe('a seller that refuses for good', () => {
     list = [offer(1n, 10n), offer(2n, 20n)];
     router.demote(1n);
     clock += 10 * 60_000;
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+  });
+
+  it('is left out for as long as it is told, and a shorter time never cuts a longer one short', async () => {
+    let clock = 0;
+    const router = new Router({
+      chain: {
+        isShardingTableMember: async () => true,
+        getMarketplaceContracts: async () => ({ requestDomain: domain }) as MarketplaceContracts,
+        getIdentityIdForAddress: async (address) => [...wallets].find(([, w]) => w.address === address)?.[0] ?? 0n,
+      },
+      offers: async () => [offer(1n, 10n), offer(2n, 20n)],
+      quote: async (peer, services) => ({
+        seller: peer.slice(5), epoch: 1,
+        offers: services.map((s) => ({ serviceId: s, pricePerUnit: peer === 'peer-1' ? '10' : '20', available: true, capacity: null })),
+      }),
+      clock: () => clock,
+    });
+    // A call service's refusal to retry: thirty seconds. Seller 2, out for ten minutes, leaves seller 1 alone to pick.
+    router.unreachable(1n, CALL_RETRY_MS);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+    router.unreachable(2n);
+    expect(await router.pick(SERVICE, 1, 100n)).toBeNull();
+    clock += CALL_RETRY_MS;
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    // Out for ten minutes, a later thirty seconds keeps it out for the ten.
+    router.unreachable(1n);
+    router.unreachable(1n, CALL_RETRY_MS);
+    clock += CALL_RETRY_MS;
+    expect(await router.pick(SERVICE, 1, 100n)).toBeNull();
+    clock += UNREACHABLE_MS;
     expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
   });
 });

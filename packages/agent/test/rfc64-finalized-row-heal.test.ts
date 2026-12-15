@@ -17,11 +17,14 @@ import {
   storeKnowledgeAssetOperationPublicQuads,
   storeKnowledgeAssetWorkspaceHead,
 } from '@origintrail-official/dkg-publisher';
-import { GraphManager, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
-import { describe, expect, it } from 'vitest';
+import { BlazegraphStore, GraphManager, OxigraphStore, StorePriorityScheduler, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { describe, expect, it, vi } from 'vitest';
+import { setImmediate } from 'node:timers/promises';
+import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 
 import {
   FINALIZED_ROW_RESWEEP_INTERVAL_MS_V1,
+  type FinalizedRowRemovalOutcomeV1,
   finalizedRowHealCountsV1,
   healFinalizedSwmInventoryRowsV1,
 } from '../src/internal/finalized-row-heal.js';
@@ -113,6 +116,147 @@ describe('the sweep of rows of finalized assets (GH#3134)', () => {
     expect(inventory.current.rows).toEqual([]);
     expect(finalizedRowHealCountsV1(inventory)).toEqual({ finalizedRowHealPasses: 2, finalizedRowsHealed: 1 });
   });
+  it('does not credit an already-removed row and memoizes the successfully examined head', async () => {
+    const store = new OxigraphStore(), stale = row(1n, '1');
+    await finalize(store, stale, '1');
+    const inventory = fakeInventory([stale]);
+    const input = { ...sweep(store, inventory), removeRow: vi.fn(async (target: Readonly<SwmAuthorInventoryRowV1>) => {
+      await inventory.removeRow(target); // A competing exact removal wins first.
+      return inventory.removeRow(target);
+    }) };
+    try {
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, input)).toBe(0);
+      expect(inventory.current.rows).toEqual([]);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, input)).toBe(0);
+      expect(input.removeRow).toHaveBeenCalledOnce();
+      expect(finalizedRowHealCountsV1(inventory)).toEqual({ finalizedRowHealPasses: 1, finalizedRowsHealed: 0 });
+    } finally { await store.close(); }
+  });
+
+  it('rejects an invalid runtime removal result without memoizing the head as swept', async () => {
+    const store = new OxigraphStore(), stale = row(1n, '1');
+    await finalize(store, stale, '1');
+    const inventory = fakeInventory([stale]);
+    try {
+      // A runtime callback can violate its TypeScript contract; it must not certify completion.
+      await expect(healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory),
+        removeRow: async () => 'invalid' as FinalizedRowRemovalOutcomeV1,
+      })).rejects.toThrow('Unexpected finalized-row removal outcome');
+      expect(inventory.current.rows).toEqual([stale]);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, sweep(store, inventory))).toBe(1);
+      expect(finalizedRowHealCountsV1(inventory)).toEqual({ finalizedRowHealPasses: 2, finalizedRowsHealed: 1 });
+    } finally { await store.close(); }
+  });
+
+  it('bounds concurrent eligibility reads and serializes exact removals in snapshot order', async () => {
+    const store = new OxigraphStore();
+    const rows = Array.from({ length: 20 }, (_, i) => row(BigInt(i + 1), '1'));
+    for (const asset of rows) await finalize(store, asset, '1');
+    const inventory = fakeInventory(rows);
+    let activeReads = 0, maxReads = 0, readCalls = 0;
+    let releaseReads!: () => void, releaseRemoval!: () => void, enteredRemoval!: () => void;
+    const reads = new Promise<void>(resolve => { releaseReads = resolve; });
+    const removal = new Promise<void>(resolve => { releaseRemoval = resolve; });
+    const entered = new Promise<void>(resolve => { enteredRemoval = resolve; });
+    const query = store.query.bind(store);
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (!sparql.includes('SELECT ?predicate ?object')) return query(sparql, options);
+      readCalls++; activeReads++; maxReads = Math.max(maxReads, activeReads);
+      try { await reads; return await query(sparql, options); } finally { activeReads--; }
+    });
+    let activeRemovals = 0, maxRemovals = 0, removalCalls = 0;
+    const result = healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), removeRow: async target => {
+      removalCalls++; activeRemovals++; maxRemovals = Math.max(maxRemovals, activeRemovals);
+      try {
+        if (removalCalls === 1) { enteredRemoval(); await removal; }
+        return await inventory.removeRow(target);
+      } finally { activeRemovals--; }
+    } }).then(value => ({ value }), error => ({ error }));
+    try {
+      await expect.poll(() => activeReads).toBe(8);
+      expect(readCalls).toBe(8); expect(inventory.removed).toEqual([]);
+      releaseReads(); await entered;
+      expect(removalCalls).toBe(1); expect(activeRemovals).toBe(1);
+      releaseRemoval(); expect(await result).toEqual({ value: 20 });
+      expect(maxReads).toBe(8); expect(maxRemovals).toBe(1);
+      expect(inventory.removed).toEqual(rows.map(asset => asset.kaUal));
+    } finally { releaseReads(); releaseRemoval(); await result; await store.close(); }
+  });
+
+  it('heals eight retired rows through an HTTP scheduler with a one-entry queue', async () => {
+    const endpoint = await startOxigraphSparqlEndpoint();
+    const scheduler = new StorePriorityScheduler({ maxConcurrent: 4, queueLimits: 1 });
+    const store = new BlazegraphStore(endpoint.queryEndpoint, { isolatedScheduler: scheduler });
+    const rows = Array.from({ length: 8 }, (_, i) => row(BigInt(i + 1), '1'));
+    const inventory = fakeInventory(rows);
+    const fetch = globalThis.fetch;
+    let delayed = 0;
+    try {
+      for (const asset of rows) await finalize(store, asset, '1');
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (...args) => {
+        if (String(args[0]) === endpoint.queryEndpoint) {
+          delayed++;
+          await new Promise(resolve => setTimeout(resolve, 15));
+        }
+        return fetch(...args);
+      });
+      expect(store.getPressureSnapshot().backgroundInflightLimit).toBeLessThan(8);
+      await expect(healFinalizedSwmInventoryRowsV1(inventory, sweep(store, inventory))).resolves.toBe(8);
+      expect(delayed).toBeGreaterThan(8);
+      expect(inventory.removed).toEqual(rows.map(asset => asset.kaUal));
+      expect(scheduler.snapshot).toMatchObject({ normalInflight: 0, backgroundInflight: 0, normalQueued: 0, backgroundQueued: 0 });
+    } finally { vi.restoreAllMocks(); await store.close(); await endpoint.close(); }
+  });
+
+  it('drains a cancelled eligibility batch without starting more reads or deleting any row', async () => {
+    const store = new OxigraphStore();
+    const rows = Array.from({ length: 20 }, (_, i) => row(BigInt(i + 1), '1'));
+    for (const asset of rows) await finalize(store, asset, '1');
+    const inventory = fakeInventory(rows), abort = new AbortController(), reason = new Error('stop sweep');
+    let reads = 0, active = 0, settled = false;
+    const releases: Array<() => void> = [];
+    const query = store.query.bind(store);
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      reads++; active++;
+      try {
+        await new Promise<void>(resolve => { releases.push(resolve); });
+        return await query(sparql, options);
+      } finally { active--; }
+    });
+    const result = healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), signal: abort.signal })
+      .then(value => ({ value }), error => ({ error })).finally(() => { settled = true; });
+    try {
+      await expect.poll(() => active).toBe(8);
+      abort.abort(reason);
+      releases[0]!();
+      await expect.poll(() => active).toBe(7);
+      await setImmediate(); // Let rejection handlers run while the other seven reads stay blocked.
+      expect(settled).toBe(false);
+      for (const release of releases) release();
+      expect(await result).toEqual({ error: reason });
+      expect(active).toBe(0); expect(reads).toBe(8); expect(inventory.removed).toEqual([]);
+      expect(finalizedRowHealCountsV1(inventory)).toEqual({ finalizedRowHealPasses: 1, finalizedRowsHealed: 0 });
+      vi.restoreAllMocks();
+      // Cancellation must not memoize the unchanged head as swept.
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, sweep(store, inventory))).toBe(20);
+    } finally { for (const release of releases) release(); await result; await store.close(); }
+  });
+
+  it('rechecks a batched candidate whose shared copy returns while an earlier removal waits', async () => {
+    const store = new OxigraphStore();
+    const first = row(1n, '1'), restored = row(2n, '1');
+    await finalize(store, first, '1'); await finalize(store, restored, '1');
+    const inventory = fakeInventory([first, restored]);
+    try {
+      const removed = await healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), removeRow: async target => {
+        if (target === first) await shareCopy(store, restored);
+        return inventory.removeRow(target);
+      } });
+      expect(removed).toBe(1); expect(inventory.current.rows).toEqual([restored]);
+      expect(inventory.removed).toEqual([first.kaUal]);
+    } finally { await store.close(); }
+  });
+
 });
 
 function row(kaNumber: bigint, assertionVersion: string): SwmAuthorInventoryRowV1 {
@@ -126,7 +270,7 @@ function row(kaNumber: bigint, assertionVersion: string): SwmAuthorInventoryRowV
 }
 
 /** The asset's confirmed VM metadata at `version`, as a finalization stores it. */
-async function finalize(store: OxigraphStore, asset: SwmAuthorInventoryRowV1, version: string): Promise<void> {
+async function finalize(store: TripleStore, asset: SwmAuthorInventoryRowV1, version: string): Promise<void> {
   const vmGraph = knowledgeAssetLayerGraphUri(
     CONTEXT_GRAPH_ID,
     MemoryLayer.VerifiableMemory,
@@ -202,7 +346,7 @@ function fakeInventory(rows: readonly SwmAuthorInventoryRowV1[]) {
     failNextRemoval(kaUal: string) {
       failing.add(kaUal);
     },
-    async removeRow(target: Readonly<SwmAuthorInventoryRowV1>): Promise<'applied' | 'absent' | 'failed'> {
+    async removeRow(target: Readonly<SwmAuthorInventoryRowV1>): Promise<'removed' | 'missing' | 'failed'> {
       if (failing.delete(target.kaUal)) return 'failed';
       const hold = held.get(target.kaUal);
       if (hold !== undefined) {
@@ -210,10 +354,10 @@ function fakeInventory(rows: readonly SwmAuthorInventoryRowV1[]) {
         hold.meanwhile();
         await hold.until;
       }
-      if (!inventory.current.rows.includes(target as SwmAuthorInventoryRowV1)) return 'absent' as const;
+      if (!inventory.current.rows.includes(target as SwmAuthorInventoryRowV1)) return 'missing' as const;
       inventory.removed.push(target.kaUal);
       inventory.commit(inventory.current.rows.filter((candidate) => candidate !== target));
-      return 'applied' as const;
+      return 'removed' as const;
     },
   };
   return inventory;
@@ -226,7 +370,7 @@ function snapshotOf(rows: readonly SwmAuthorInventoryRowV1[], head: number): Swm
   }) as unknown as SwmAuthorInventorySnapshotV1;
 }
 
-function sweep(store: OxigraphStore, inventory: ReturnType<typeof fakeInventory>) {
+function sweep(store: TripleStore, inventory: ReturnType<typeof fakeInventory>) {
   return {
     store,
     contextGraphId: CONTEXT_GRAPH_ID,

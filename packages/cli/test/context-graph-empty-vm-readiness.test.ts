@@ -1,3 +1,4 @@
+import { recoverApprovedMemberReadinessAtStartup } from '../src/context-graph-empty-vm-startup.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   DKGAgent,
@@ -641,4 +642,60 @@ describe('private empty-VM settlement after join metadata', () => {
       expect(node.announcedReady).not.toHaveBeenCalled();
     },
   );
+  it('recovers confirmed metadata after restart without a new metadata event', async () => {
+    const node = memberNode();
+    node.agent.getPendingApprovedMemberReadiness = () => [{ contextGraphId: 'graph', agentAddress: CALLER }];
+    await recoverApprovedMemberReadinessAtStartup({ ...node });
+    expect(node.proof).toHaveBeenCalledOnce();
+    expect(node.subscription()).toMatchObject({ synced: true });
+    expect(node.readiness()).toMatchObject({ durableVerified: true, sharedMemoryVerified: false });
+    expect(node.announcedReady).toHaveBeenCalledOnce();
+  });
+
+  it('starts no restored proof after shutdown', async () => {
+    const stop = new AbortController(); stop.abort();
+    const node = memberNode({ stopSignal: stop.signal });
+    node.agent.getPendingApprovedMemberReadiness = () => [{ contextGraphId: 'graph', agentAddress: CALLER }];
+    await recoverApprovedMemberReadinessAtStartup({ ...node });
+    expect(node.proof).not.toHaveBeenCalled();
+  });
+
+  it('continues the bounded startup pass after one graph fails', async () => {
+    const node = memberNode({ proof: async (id, caller, commit, signal) => {
+      if (id === 'failed') throw new Error('store unavailable');
+      return provenProof(id, caller, commit, signal);
+    } });
+    const subscriptions = node.agent.getSubscribedContextGraphs() as Map<string, any>;
+    subscriptions.set('failed', { subscribed: true, synced: false });
+    node.agent.getPendingApprovedMemberReadiness = () => [
+      { contextGraphId: 'failed', agentAddress: CALLER }, { contextGraphId: 'graph', agentAddress: CALLER },
+    ];
+    await recoverApprovedMemberReadinessAtStartup({ ...node });
+    expect(node.proof.mock.calls.map(call => call[0])).toEqual(['failed', 'graph']);
+    expect(node.log).toHaveBeenCalledWith(expect.stringContaining('Startup readiness proof for "failed" failed'));
+    expect(node.subscription()).toMatchObject({ synced: true });
+  });
+
+  it('serializes restored graphs and stops before the next graph when shutdown interrupts one', async () => {
+    const stop = new AbortController();
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const node = memberNode({ stopSignal: stop.signal, proof: async () => {
+      await hold; return { proven: false };
+    } });
+    const subscriptions = node.agent.getSubscribedContextGraphs() as Map<string, any>;
+    subscriptions.set('next', { subscribed: true, synced: false });
+    node.agent.getPendingApprovedMemberReadiness = () => [
+      { contextGraphId: 'graph', agentAddress: CALLER }, { contextGraphId: 'next', agentAddress: CALLER },
+    ];
+    const pass = recoverApprovedMemberReadinessAtStartup({ ...node });
+    await vi.waitFor(() => expect(node.proof).toHaveBeenCalledOnce());
+    expect(node.proof.mock.calls[0]?.[0]).toBe('graph');
+    stop.abort();
+    await pass;
+    release();
+    expect(node.proof).toHaveBeenCalledOnce();
+    expect(node.announcedReady).not.toHaveBeenCalled();
+  });
+
 });

@@ -29,44 +29,18 @@ const UNFINALIZED: SharedMemoryAuthorityWait = {
   detail: 'last refresh: registered-authority-unfinalized',
 };
 
-function rfc64Reads(state: {
-  transportActive: boolean;
-  accepted: boolean;
-  refreshFailure?: string;
-}) {
-  return {
-    isRfc64CatalogTransportAuthorityActiveV1: vi.fn(() => state.transportActive),
-    readAcceptedRfc64CatalogAccessSnapshotV1: vi.fn(() => (state.accepted ? { policy: {} } : null)),
-    rfc64CatalogAuthorityRefreshFailureReasonV1: vi.fn(() => state.refreshFailure ?? null),
-  };
-}
-
-describe('what a "no" from the graph\'s RFC-64 authority waits for', () => {
-  it('waits while the graph\'s authority does not govern its transport, accepted policy or not', () => {
-    for (const accepted of [false, true]) {
-      expect(rfc64SharedMemoryAuthorityWaitV1(rfc64Reads({ transportActive: false, accepted }), CG))
-        .toEqual(NOT_ACCEPTED);
-    }
+describe('reporting the canonical authority decision', () => {
+  it('names pending authority and the last failed refresh', () => {
+    const reads = { rfc64CatalogAuthorityRefreshFailureReasonV1: vi.fn(() => null as string | null) };
+    expect(rfc64SharedMemoryAuthorityWaitV1('pending', reads, CG)).toEqual(NOT_ACCEPTED);
+    reads.rfc64CatalogAuthorityRefreshFailureReasonV1.mockReturnValue('registered-authority-unfinalized');
+    expect(rfc64SharedMemoryAuthorityWaitV1('pending', reads, CG)).toEqual(UNFINALIZED);
+    expect(reads.rfc64CatalogAuthorityRefreshFailureReasonV1).toHaveBeenCalledWith(CG);
   });
 
-  it('waits while no policy is accepted for a governed transport', () => {
-    expect(rfc64SharedMemoryAuthorityWaitV1(rfc64Reads({ transportActive: true, accepted: false }), CG))
-      .toEqual(NOT_ACCEPTED);
-  });
-
-  it('names the last failed refresh', () => {
-    expect(rfc64SharedMemoryAuthorityWaitV1(rfc64Reads({
-      transportActive: false,
-      accepted: false,
-      refreshFailure: 'registered-authority-unfinalized',
-    }), CG)).toEqual(UNFINALIZED);
-  });
-
-  it('is a refusal when an accepted policy governs the transport', () => {
-    const reads = rfc64Reads({ transportActive: true, accepted: true, refreshFailure: 'stale' });
-    expect(rfc64SharedMemoryAuthorityWaitV1(reads, CG)).toBeUndefined();
-    expect(reads.isRfc64CatalogTransportAuthorityActiveV1).toHaveBeenCalledWith(CG);
-    expect(reads.readAcceptedRfc64CatalogAccessSnapshotV1).toHaveBeenCalledWith(CG);
+  it.each(['allowed', 'denied', 'legacy'] as const)('does not describe %s as waiting or re-read its state', authority => {
+    const reads = { rfc64CatalogAuthorityRefreshFailureReasonV1: vi.fn(() => 'stale') };
+    expect(rfc64SharedMemoryAuthorityWaitV1(authority, reads, CG)).toBeUndefined();
     expect(reads.rfc64CatalogAuthorityRefreshFailureReasonV1).not.toHaveBeenCalled();
   });
 

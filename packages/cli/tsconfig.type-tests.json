@@ -10,6 +10,7 @@
   },
   "include": [
     "test/**/*.typecheck.ts",
+    "test/helpers/wallet-rpc-init-boundary.ts",
     "test/_helpers/catchup-readiness-fixtures.ts",
     "test/context-graph-route-read-authority.test.ts",
     "test/query-time-limit.test.ts",
@@ -32,6 +33,7 @@
     "test/cpu-profile-real.test.ts",
     "test/cpu-profile-live.test.ts",
     "test/read-graphs-route.test.ts",
+    "test/merged-member-revision-native.test.ts",
     "test/read-graphs-command.test.ts",
     "test/fixtures/cpu-profile-real.fixture.ts"
   ]

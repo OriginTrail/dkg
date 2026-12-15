@@ -115,4 +115,3 @@ export function workStoppedError(
   if (!callerLeft && !limitPassed) return error;
   return new QueryWorkStoppedError(backend, outcome, callerLeft ? options.signal!.reason : error);
 }
-

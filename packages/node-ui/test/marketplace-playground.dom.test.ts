@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MarketplaceView } from '../src/ui/marketplace/views/MarketplaceView.js';
 import { PLAYGROUND_KEY_STORAGE, forgetPlaygroundKey } from '../src/ui/marketplace/views/Playground.js';
 import { marketplaceGateway } from '../src/ui/marketplace/api/client.js';
-import { FIXTURE_IDS, FIXTURE_SECRET, fixtureFetch } from '../src/ui/marketplace/api/fixtures.js';
+import { FIXTURE_IDS, FIXTURE_SECRET } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { byTestId, click, flush, render, type, unmountAll, waitForText } from './helpers/marketplace-render.js';
 import { waitUntil } from './helpers/marketplace-nodes.js';
 
@@ -272,7 +273,7 @@ describe('marketplace playground key', () => {
     await send(c, 'first');
     node.topUp(500_000_000_000_000_000n);
     // Opened again, the playground reads the subscription as it is now.
-    await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Models'));
+    await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Services'));
     await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Playground'));
     await waitForText(c, 'qwen2.5-14b-instruct ·');
     await type(byTestId(c, 'mkt-play-input'), 'second');
@@ -297,7 +298,7 @@ describe('marketplace playground key', () => {
       await click(byTestId(c, 'mkt-play-send'));
       await waitUntil(() => node.heldKeys === 1, 'the first key to be asked for');
       // The playground goes and comes back, and the new one sends while that key is on its way.
-      await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Models'));
+      await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Services'));
       await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Playground'));
       await waitForText(c, 'qwen2.5-14b-instruct ·');
       await type(byTestId(c, 'mkt-play-input'), 'second');

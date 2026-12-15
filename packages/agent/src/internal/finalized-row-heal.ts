@@ -11,16 +11,20 @@ import type {
   ContextGraphIdV1,
   EvmAddressV1,
   SwmAuthorInventoryRowV1,
-  SwmAuthorInventorySnapshotV1,
+  LocalSwmInventorySnapshot,
 } from '@origintrail-official/dkg-core';
 import {
   KnowledgeAssetWorkspaceHeadCorruptError,
   readConfirmedGraphKnowledgeAssetMetadataEnvelope,
   resolvePublishedKnowledgeAssetWorkspaceHead,
 } from '@origintrail-official/dkg-publisher';
-import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, storeLaneInflightLimit, type TripleStore } from '@origintrail-official/dkg-storage';
 
-import type { Rfc64SwmAuthorInventoryShadowMutationResultV1 } from '../rfc64/swm-inventory-shadow-runtime-v1.js';
+import { mapWithConcurrencyDrained } from '../map-with-concurrency.js';
+
+/** A failed removal remains retryable; cancellation rejects the callback and drains the sweep. */
+export type FinalizedRowRemovalOutcomeV1 = 'removed' | 'missing' | 'failed';
+const ELIGIBILITY_BATCH_SIZE = 8;
 
 /** Since the node started: the sweeps run, and the rows they removed. */
 export interface FinalizedRowHealCountsV1 {
@@ -66,10 +70,10 @@ export async function healFinalizedSwmInventoryRowsV1(
     store: TripleStore;
     contextGraphId: ContextGraphIdV1;
     authorAddress: EvmAddressV1;
-    snapshot: SwmAuthorInventorySnapshotV1;
+    snapshot: LocalSwmInventorySnapshot;
     signal?: AbortSignal;
     /** One exact removal: the row, if it is still the inventory's, goes in its own successor. */
-    removeRow: (row: Readonly<SwmAuthorInventoryRowV1>) => Promise<Rfc64SwmAuthorInventoryShadowMutationResultV1['status']>;
+    removeRow: (row: Readonly<SwmAuthorInventoryRowV1>) => Promise<FinalizedRowRemovalOutcomeV1>;
     now?: () => number;
   }>,
 ): Promise<number> {
@@ -88,13 +92,37 @@ export async function healFinalizedSwmInventoryRowsV1(
   let removed = 0;
   let failed = false;
   try {
-    for (const row of input.snapshot.rows) {
+    const eligible = async (row: Readonly<SwmAuthorInventoryRowV1>) => {
       input.signal?.throwIfAborted();
-      if (!await finalizedAtOrAboveV1(input.store, input.contextGraphId, row)) continue;
-      if (!await sharedCopyRetiredV1(input.store, graphManager, input.contextGraphId, row, input.signal)) continue;
-      const outcome = await input.removeRow(row);
-      if (outcome === 'applied') removed += 1;
-      else if (outcome === 'failed') failed = true;
+      const finalized = await finalizedAtOrAboveV1(input.store, input.contextGraphId, row);
+      input.signal?.throwIfAborted();
+      return finalized && await sharedCopyRetiredV1(input.store, graphManager, input.contextGraphId, row, input.signal);
+    };
+    // Each candidate moves between normal metadata and background workspace reads. Do not
+    // oversubscribe either lane; a small queue must not make every retry overflow itself.
+    const fallback = input.store.getPressureSnapshot?.() ? 1 : ELIGIBILITY_BATCH_SIZE;
+    const concurrency = Math.min(ELIGIBILITY_BATCH_SIZE, storeLaneInflightLimit(input.store) ?? fallback,
+      storeLaneInflightLimit(input.store, 'background') ?? fallback);
+    for (let offset = 0; offset < input.snapshot.rows.length; offset += ELIGIBILITY_BATCH_SIZE) {
+      const batch = input.snapshot.rows.slice(offset, offset + ELIGIBILITY_BATCH_SIZE);
+      const candidates = await mapWithConcurrencyDrained(batch, concurrency, eligible);
+      for (const [index, row] of batch.entries()) {
+        input.signal?.throwIfAborted();
+        // Another removal may wait on a signer or commit. Recheck this candidate's current
+        // metadata before its exact-row mutation; a shared copy may have returned meanwhile.
+        if (!candidates[index] || !await eligible(row)) continue;
+        input.signal?.throwIfAborted();
+        const outcome = await input.removeRow(row);
+        switch (outcome) {
+          case 'removed': removed += 1; break;
+          case 'missing': break;
+          case 'failed': failed = true; break;
+          default: {
+            const unexpected: never = outcome;
+            throw new Error(`Unexpected finalized-row removal outcome: ${String(unexpected)}`);
+          }
+        }
+      }
     }
   } finally {
     state.rows += removed;
