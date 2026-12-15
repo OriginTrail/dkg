@@ -549,11 +549,18 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
       expect(expectedParameterIn(config, 'Thing', ['missing'])).to.equal(undefined);
     });
 
-    it('reads the tracked file\'s query/inference parameters', () => {
-      expect(requireParameter('QueryInferenceStorage', ['lambdaBps'])).to.deep.equal({ key: 'lambdaBps', value: 5000n });
-      expect(requireParameter('QueryInferenceStorage', ['maxItemsPerBatch']).value).to.equal(256n);
-      expect(requireParameter('QueryInferenceStorage', ['maxGroupsPerBatch']).value).to.equal(32n);
-      expect(requireParameter('ServiceSubscriptionsStorage', ['maxBudgetsPerSubscription']).value).to.equal(16n);
+    it('reads the tracked file\'s marketplace settings, which are ParametersStorage\'s', () => {
+      expect(requireParameter('ParametersStorage', ['lambdaBps'])).to.deep.equal({ key: 'lambdaBps', value: 5000n });
+      expect(requireParameter('ParametersStorage', ['maxItemsPerBatch']).value).to.equal(256n);
+      expect(requireParameter('ParametersStorage', ['maxGroupsPerBatch']).value).to.equal(32n);
+      expect(requireParameter('ParametersStorage', ['maxBudgetsPerSubscription']).value).to.equal(16n);
+      expect(requireParameter('ParametersStorage', ['subscriptionLeadEpochs']).value).to.equal(1n);
+      expect(requireParameter('ParametersStorage', ['baseServiceCapPerWindow']).value).to.equal(0n);
+      // The storages that held them before ParametersStorage 10.1.0 hold none.
+      expect(() => requireParameter('QueryInferenceStorage', ['lambdaBps'])).to.throw(/sets none of lambdaBps on QueryInferenceStorage/);
+      expect(() => requireParameter('ServiceSubscriptionsStorage', ['maxBudgetsPerSubscription'])).to.throw(
+        /sets none of maxBudgetsPerSubscription on ServiceSubscriptionsStorage/,
+      );
     });
   });
 
@@ -690,9 +697,10 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
   });
 
   describe('the versions the scripts accept', () => {
-    it("are the testnet's, as minimums: PublishingConviction 10.2.0 and ServiceSubscriptions 1.2.0", () => {
+    it("are the testnet's, as minimums: PublishingConviction 10.2.0 and ServiceSubscriptions 1.2.0, and ParametersStorage 10.1.0, which holds the marketplace settings", () => {
       expect(MINIMUM_VERSIONS.PublishingConviction).to.equal('10.2.0');
       expect(MINIMUM_VERSIONS.ServiceSubscriptions).to.equal('1.2.0');
+      expect(MINIMUM_VERSIONS.ParametersStorage).to.equal('10.1.0');
       for (const version of Object.values(MINIMUM_VERSIONS)) expect(atLeastVersion(version, version), version).to.equal(true);
     });
 
@@ -706,10 +714,12 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
       expect(atLeastVersion('10.3.0', 'any')).to.equal(false);
     });
 
-    it('accept ServiceSubscriptions 1.4.0 or later only beside PublishingConviction 10.4.0 or later, and the reverse, as the deploy does', () => {
+    it('accept ServiceSubscriptions 1.4.0 or later only beside PublishingConviction 10.4.0 or later, 1.5.0 or later only beside 10.5.0 or later, and the reverse, as the deploy does', () => {
       for (const [subscriptions, publishing] of [
         ['1.4.0', '10.4.0'],
-        ['1.4.1', '10.10.0'],
+        ['1.4.1', '10.4.2'],
+        ['1.5.0', '10.5.0'],
+        ['1.5.1', '10.10.0'],
         ['2.0.0', '11.0.0'],
         // Older builds of both, as the testnet keeps them, go together; 1.3.0 and 10.3.0 were never released.
         ['1.2.0', '10.2.0'],
@@ -727,6 +737,11 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
         ['1.2.0', '10.4.0'],
         ['1.3.0', '10.4.0'],
         ['1.3.0', '10.2.0'],
+        // The treasury fee: 1.5.0 takes it and needs 10.5.0, which leaves it to 1.5.0.
+        ['1.5.0', '10.4.0'],
+        ['1.4.0', '10.5.0'],
+        ['1.4.1', '10.10.0'],
+        ['1.2.0', '10.5.0'],
       ]) {
         expect(servicePairWorks(subscriptions, publishing), `${subscriptions} ${publishing}`).to.equal(false);
       }
