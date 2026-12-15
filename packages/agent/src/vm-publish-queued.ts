@@ -6,7 +6,7 @@ import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publi
 import { finalizeQueuedKnowledgeAssetVmPublish } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from './internal/knowledge-asset-vm-publish-request.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
-import { computeFlatKCRootV10 as computeFlatKCRoot, computePrivateRootV10 as computePrivateRoot, skolemizeKnowledgeAssetParts, type PublishOptions, type PublishResult, type AsyncKnowledgeAssetVmPublishExecutionResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
+import { validateSealedKnowledgeAssetPayload, type PublishOptions, type PublishResult, type AsyncKnowledgeAssetVmPublishExecutionResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
 import { pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { normalizeOptionalContextGraphId, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope } from './vm-publish-workflow-helpers.js';
@@ -87,48 +87,28 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
 
     await validateVmPublishDeployment(this.chain, seal, 'publishQueuedKnowledgeAssetVmPublish');
 
-    const snapshotParts = await skolemizeKnowledgeAssetParts(
+    const {
+      normalizedPublicQuads: snapshotQuads,
+      normalizedPrivateQuads: snapshotPrivateQuads,
+      privateMerkleRoot: snapshotPrivateRoot,
+    } = await validateSealedKnowledgeAssetPayload(
+      seal,
       publishOptions.quads.map((q) => ({ ...q, graph: '' })),
       (publishOptions.privateQuads ?? []).map((q) => ({ ...q, graph: '' })),
-      { allowCanonicalSkolemTerms: true },
+      {
+        emptyPayload: () => new Error(
+          `No queued shared-memory snapshot quads for context graph ${request.contextGraphId} ` +
+            `share operation ${request.shareOperationId}`,
+        ),
+        countMismatch: (_part, publicCount, privateCount) => new Error(
+          `Queued graph-scoped VM publish triple-count mismatch for ${graphScope.ual}: ` +
+            `seal=${seal.publicTripleCount}/${seal.privateTripleCount}, ` +
+            `snapshot=${publicCount}/${privateCount}`,
+        ),
+        privateRootMismatch: () => new Error(`Queued graph-scoped VM publish private Merkle mismatch for ${graphScope.ual}`),
+        rootMismatch: () => new Error(`Queued graph-scoped VM publish Merkle mismatch for ${graphScope.ual}`),
+      },
     );
-    const snapshotQuads = snapshotParts.publicQuads;
-    const snapshotPrivateQuads = snapshotParts.privateQuads;
-    if (snapshotQuads.length === 0 && snapshotPrivateQuads.length === 0) {
-      throw new Error(
-        `No queued shared-memory snapshot quads for context graph ${request.contextGraphId} ` +
-          `share operation ${request.shareOperationId}`,
-      );
-    }
-    if (
-      snapshotQuads.length !== seal.publicTripleCount
-      || snapshotPrivateQuads.length !== seal.privateTripleCount
-    ) {
-      throw new Error(
-        `Queued graph-scoped VM publish triple-count mismatch for ${graphScope.ual}: ` +
-          `seal=${seal.publicTripleCount}/${seal.privateTripleCount}, ` +
-          `snapshot=${snapshotQuads.length}/${snapshotPrivateQuads.length}`,
-      );
-    }
-    const snapshotPrivateRoot = computePrivateRoot(snapshotPrivateQuads);
-    const privateRootMatches = seal.privateMerkleRoot === undefined
-      ? snapshotPrivateRoot === undefined
-      : snapshotPrivateRoot !== undefined
-        && seal.privateMerkleRoot.length === snapshotPrivateRoot.length
-        && seal.privateMerkleRoot.every((byte, index) => byte === snapshotPrivateRoot[index]);
-    if (!privateRootMatches) {
-      throw new Error(`Queued graph-scoped VM publish private Merkle mismatch for ${graphScope.ual}`);
-    }
-    const snapshotMerkleRoot = computeFlatKCRoot(
-      snapshotQuads,
-      snapshotPrivateRoot ? [snapshotPrivateRoot] : [],
-    );
-    if (
-      snapshotMerkleRoot.length !== seal.merkleRoot.length
-      || !snapshotMerkleRoot.every((byte, index) => byte === seal.merkleRoot[index])
-    ) {
-      throw new Error(`Queued graph-scoped VM publish Merkle mismatch for ${graphScope.ual}`);
-    }
 
     const pointerRes = await this.store.query(
       `SELECT ?vm ?kaNum WHERE { GRAPH <${metaGraph}> {

@@ -1,6 +1,3 @@
-import { VmPublishIntentMethods } from './vm-publish-intent.js';
-import { FinalizedVmPublishMethods } from './vm-publish-finalized.js';
-import { QueuedVmPublishMethods } from './vm-publish-queued.js';
 import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { queryAssertionHistory } from './assertion-history-query.js';
@@ -555,6 +552,9 @@ import { SwmSenderKeyReceiveMethods } from './internal/swm-sender-key-receive.js
 import { SubscriptionRecoveryMethods } from './dkg-agent-subscription-recovery.js';
 import { LifecycleSyncMethods } from './dkg-agent-lifecycle.js';
 import { PublishMethods } from './dkg-agent-publish.js';
+import { VmPublishIntentMethods } from './vm-publish-intent.js';
+import { FinalizedVmPublishMethods } from './vm-publish-finalized.js';
+import { QueuedVmPublishMethods } from './vm-publish-queued.js';
 import { SwmHostModeMethods } from './dkg-agent-swm-host.js';
 import { VmReconcileSchedulingMethods } from './dkg-agent-vm-reconcile-scheduling.js';
 import { VmPromotionMethods } from './dkg-agent-vm-promotion.js';

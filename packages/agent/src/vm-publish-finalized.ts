@@ -6,7 +6,7 @@ import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOption
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
-import { computeFlatKCRootV10 as computeFlatKCRoot, computePrivateRootV10 as computePrivateRoot, skolemizeKnowledgeAssetParts, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 
@@ -185,51 +185,26 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
           `KA ${graphScope.ual} (neither public nor private content is present)`,
       );
     }
-    const canonicalParts = await skolemizeKnowledgeAssetParts(
-      scopedSwmQuads,
-      scopedPrivateQuads,
-      { allowCanonicalSkolemTerms: true },
-    );
-    const canonicalSwmQuads = canonicalParts.publicQuads;
-    const canonicalPrivateQuads = canonicalParts.privateQuads;
-    if (canonicalSwmQuads.length !== seal.publicTripleCount) {
-      throw new Error(
-        `Graph-scoped SWM triple count mismatch for ${graphScope.ual}: ` +
-          `seal=${seal.publicTripleCount}, store=${canonicalSwmQuads.length}`,
-      );
-    }
-    if (canonicalPrivateQuads.length !== seal.privateTripleCount) {
-      throw new Error(
-        `Graph-scoped private triple count mismatch for ${graphScope.ual}: ` +
-          `seal=${seal.privateTripleCount}, store=${canonicalPrivateQuads.length}`,
-      );
-    }
-    const privateMerkleRoot = computePrivateRoot(canonicalPrivateQuads);
-    const privateRootMatches = seal.privateMerkleRoot === undefined
-      ? privateMerkleRoot === undefined
-      : privateMerkleRoot !== undefined
-        && seal.privateMerkleRoot.length === privateMerkleRoot.length
-        && seal.privateMerkleRoot.every((byte, index) => byte === privateMerkleRoot[index]);
-    if (!privateRootMatches) {
-      throw new Error(
+    const {
+      normalizedPublicQuads: canonicalSwmQuads,
+      normalizedPrivateQuads: canonicalPrivateQuads,
+      privateMerkleRoot,
+    } = await validateSealedKnowledgeAssetPayload(seal, scopedSwmQuads, scopedPrivateQuads, {
+      countMismatch: (part, publicCount, privateCount) => part === 'public'
+        ? new Error(`Graph-scoped SWM triple count mismatch for ${graphScope.ual}: ` +
+            `seal=${seal.publicTripleCount}, store=${publicCount}`)
+        : new Error(`Graph-scoped private triple count mismatch for ${graphScope.ual}: ` +
+            `seal=${seal.privateTripleCount}, store=${privateCount}`),
+      privateRootMismatch: root => new Error(
         `Graph-scoped private Merkle root mismatch for ${graphScope.ual}: ` +
           `seal=${seal.privateMerkleRoot ? ethers.hexlify(seal.privateMerkleRoot) : '(none)'}, ` +
-          `store=${privateMerkleRoot ? ethers.hexlify(privateMerkleRoot) : '(none)'}`,
-      );
-    }
-    const swmMerkleRoot = computeFlatKCRoot(
-      canonicalSwmQuads,
-      privateMerkleRoot ? [privateMerkleRoot] : [],
-    );
-    if (
-      swmMerkleRoot.length !== seal.merkleRoot.length
-      || !swmMerkleRoot.every((byte, index) => byte === seal.merkleRoot[index])
-    ) {
-      throw new Error(
+          `store=${root ? ethers.hexlify(root) : '(none)'}`,
+      ),
+      rootMismatch: root => new Error(
         `Graph-scoped SWM Merkle root mismatch for ${graphScope.ual}: ` +
-          `seal=${ethers.hexlify(seal.merkleRoot)}, store=${ethers.hexlify(swmMerkleRoot)}`,
-      );
-    }
+          `seal=${ethers.hexlify(seal.merkleRoot)}, store=${ethers.hexlify(root)}`,
+      ),
+    });
 
     let result: PublishResult;
     if (operationPlan.kind === 'update') {

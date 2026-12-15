@@ -18,7 +18,6 @@ export default defineConfig({
     allowOnly: false,
     coverage: coverageForPackage("agent"),
     include: [
-      "test/vm-publish-workflow.test.ts",
       "test/encryption-key-enrollment.test.ts",
       "test/private-recipient-admission.test.ts",
       "test/join-encryption-key-cache.test.ts",
@@ -150,6 +149,7 @@ export default defineConfig({
       "test/sqlite-module-loader.test.ts",
       "test/imported-artifact.test.ts",
       "test/publish-finalized-agent-lane.test.ts",
+      "test/vm-publish-workflow.test.ts",
       "test/publish-foreign-author-resolution.test.ts",
       "test/async-vm-publish-seal-control.test.ts",
       "test/finalize-version-after-abandoned-update.test.ts",

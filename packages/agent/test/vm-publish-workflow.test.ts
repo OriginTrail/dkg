@@ -4,10 +4,10 @@ import { validateVmPublishDeployment } from '../src/vm-publish-workflow.js';
 import { QueuedVmPublishMethods } from '../src/vm-publish-queued.js';
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertionLifecycleUri, buildAssertionSealQuads,
+import { GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertionLifecycleUri, buildAssertionSealQuads, createGraphKnowledgeAssetScope,
   contextGraphAssertionUri, contextGraphLayerUri, contextGraphMetaUri, type AssertionSeal } from '@origintrail-official/dkg-core';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
-import { VM_CURRENT_ASSERTION_PRED, computeFlatKCRootV10, type KnowledgeAssetVmPublishRequest,
+import { GraphManager, PrivateContentStore, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { VM_CURRENT_ASSERTION_PRED, computeFlatKCRootV10, computePrivateRootV10, type KnowledgeAssetVmPublishRequest,
   type PublishOptions, type PublishResult } from '@origintrail-official/dkg-publisher';
 import type { DKGAgent } from '../src/dkg-agent.js';
 import { resolveCuratedV2CatalogCapability, PublishMethods } from '../src/dkg-agent-publish.js';
@@ -106,6 +106,68 @@ describe('shared named KA VM publication', () => {
           <http://www.w3.org/ns/prov#wasRevisionOf> <${lifecycle}#assertion-${prior}> .
       } }`)).toMatchObject({ type: 'boolean', value: true });
       expect(marker).toHaveBeenCalledExactlyOnceWith(contextGraphId, name, author, undefined);
+    } finally { await store.close(); }
+  });
+});
+
+describe.each(['direct', 'queued'] as const)('%s verifies both parts of the seal before update', mode => {
+  const secret = [{ ...quads[0]!, predicate: 'urn:secret', object: '"private"' }];
+  const privateRoot = computePrivateRootV10(secret)!;
+  const combined = computeFlatKCRootV10(quads, [privateRoot]);
+  const hex = ethers.hexlify(combined) as `0x${string}`;
+  const sealed = { ...seal, merkleRoot: combined, privateMerkleRoot: privateRoot, privateTripleCount: 1 };
+  const request: KnowledgeAssetVmPublishRequest = {
+    ...queued, sealMerkleRoot: hex, seal: { ...queued.seal, merkleRoot: hex },
+    privateTripleCount: 1, privateMerkleRoot: ethers.hexlify(privateRoot) as `0x${string}`,
+  };
+
+  it.each(['valid', 'public', 'private', 'missing private'] as const)('handles %s content', async scenario => {
+    const store = new OxigraphStore();
+    const publicPart = scenario === 'public' ? [{ ...quads[0]!, object: '"changed"' }] : quads;
+    const privatePart = scenario === 'missing private' ? []
+      : scenario === 'private' ? [{ ...secret[0]!, object: '"changed"' }] : secret;
+    const update = vi.fn().mockRejectedValue(new Error('reached update'));
+    const attest = vi.fn();
+    const host = Object.setPrototypeOf({
+      store, chain: {}, peerId: 'peer', defaultAgentAddress: author,
+      config: confirmedPublicationCatalogConfigV1(false), log: { warn: vi.fn(), info: vi.fn() },
+      publisher: { hasSwmShareComplete: async () => true },
+      resolveFinalizedAssertionPublishAuthor: async () => author,
+      _loadSelectedSWMQuads: async () => publicPart,
+      _buildPrecomputedUpdateAttestationForSeal: attest, update,
+    }, PublishMethods.prototype) as unknown as DKGAgent;
+    try {
+      const metaGraph = contextGraphMetaUri(contextGraphId);
+      await store.insert([
+        ...buildAssertionSealQuads({ ...sealed, assertionUri: contextGraphAssertionUri(contextGraphId, author, name), metaGraph }),
+        { subject: assertionLifecycleUri(contextGraphId, author, name), predicate: VM_CURRENT_ASSERTION_PRED,
+          object: `"${prior}"`, graph: metaGraph },
+      ]);
+      if (mode === 'direct' && privatePart.length) {
+        await new PrivateContentStore(store, new GraphManager(store)).replaceKnowledgeAssetPrivateTriples(
+          contextGraphId, createGraphKnowledgeAssetScope(ual, '2'), privatePart,
+        );
+      }
+      const output = mode === 'direct'
+        ? FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name)
+        : QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, request, {
+            contextGraphId, quads: publicPart.map(q => ({ ...q, graph: 'urn:swm' })),
+            privateQuads: privatePart.map(q => ({ ...q, graph: 'urn:private' })),
+          } as PublishOptions);
+      if (scenario === 'valid') {
+        await expect(output).rejects.toThrow('reached update');
+        expect(update).toHaveBeenCalledExactlyOnceWith(kaId, contextGraphId, quads, secret,
+          expect.objectContaining({ privateMerkleRoot: privateRoot, privateTripleCount: 1 }));
+      } else {
+        const reasons = {
+          public: ['SWM Merkle root mismatch', 'VM publish Merkle mismatch'],
+          private: ['private Merkle root mismatch', 'VM publish private Merkle mismatch'],
+          'missing private': ['private triple count mismatch', 'VM publish triple-count mismatch'],
+        } as const;
+        await expect(output).rejects.toThrow(reasons[scenario][mode === 'direct' ? 0 : 1]);
+        expect(attest).not.toHaveBeenCalled();
+        expect(update).not.toHaveBeenCalled();
+      }
     } finally { await store.close(); }
   });
 });
