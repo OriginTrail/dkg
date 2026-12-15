@@ -12,10 +12,10 @@ import { EVMChainAdapter, MockChainAdapter, NoChainAdapter, marketplaceChainOf }
 const MARKETPLACE_METHODS = [
   'getMarketplaceContracts', 'getEpochTimes',
   'setServiceSpending', 'addBuyer', 'removeBuyer', 'setBuyerLimits', 'advanceGrantNonce',
-  'signBuyerGrant', 'fundFromAccount', 'topUpFromAccount', 'previewCost', 'currentWindowAllowance',
+  'signBuyerGrant', 'fundFromAccount', 'topUpFromAccount', 'previewCost', 'currentWindowAllowance', 'getServiceSubscriptionsVersion', 'getPublishingConvictionVersion',
   'fundFromWallet', 'topUpFromWallet', 'approveServiceSubscriptionsWallet', 'getServiceSubscriptionsWalletAllowance',
   'getSubscription', 'getBudgets', 'subscriptionExists', 'getGrant', 'grantEnd', 'grantNonce', 'getServiceSpending',
-  'maxBudgetsPerSubscription', 'getAccountBuyers', 'listBuyerAccounts',
+  'maxBudgetsPerSubscription', 'getAccountBuyers', 'listBuyerAccounts', 'grantDigest',
   'submitReceiptBatch', 'rebroadcastReceiptBatch', 'getReceiptBatchOutcome', 'listReceiptsLanded', 'budgetLeft', 'stakeFactor', 'epochPool', 'queryInferenceGross',
   'batchState', 'nonceWord', 'budgetUsed', 'fundingIn', 'getEpochTotals', 'getNodeEpoch',
   'getShardingTableNodeId', 'getNodeEpochScore', 'profileExists', 'getNodeStake', 'getMinimumStake',

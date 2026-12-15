@@ -13,12 +13,12 @@ import {
 describe('read-graph adapter contract', () => {
   it('names the write methods that carry a plan', () => {
     expect(READ_GRAPH_PLANNED_METHODS).toEqual([
-      'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph',
+      'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'insert',
       'replaceAssetGroup', 'replaceGraph', 'replaceGraphAndSubject', 'replaceSubject', 'replaceSubjectAndInsert',
       'rfc64AuthorCommitCasV1', 'update',
     ]);
     expect(READ_GRAPH_METHOD_MAINTENANCE.insert).toBe('insert');
-    expect(READ_GRAPH_PLANNED_METHODS).not.toContain('insert');
+    expect(READ_GRAPH_PLANNED_METHODS).toContain('insert');
     expect(READ_GRAPH_METHOD_MAINTENANCE.createGraph).toBe('none');
     expect(READ_GRAPH_METHOD_MAINTENANCE.query).toBe('read');
     expect(READ_GRAPH_METHOD_MAINTENANCE.replaceSubject).toBe('reference-subject');
@@ -29,7 +29,7 @@ describe('read-graph adapter contract', () => {
     const store = new OxigraphStore();
     // A store with the write methods and no declaration of its own.
     const undeclared = Object.fromEntries(
-      ['insert', ...READ_GRAPH_PLANNED_METHODS].map((method) => [method, (store as unknown as Record<string, unknown>)[method]]),
+      READ_GRAPH_PLANNED_METHODS.map((method) => [method, (store as unknown as Record<string, unknown>)[method]]),
     );
     expect(readGraphCapabilitiesOf(undeclared)).toBeUndefined();
     const missing = missingReadGraphMethods(undeclared as never, undefined);

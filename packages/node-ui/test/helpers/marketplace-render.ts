@@ -1,14 +1,18 @@
 // Render helpers for the marketplace section's DOM tests: mount a view on the
 // fixture node (a stubbed fetch answering /api/marketplace), pick its state,
 // and wait for text.
+import './on-fixture-node.js';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
 import { vi } from 'vitest';
-import { fixtureFetch, type FixtureScenario } from '../../src/ui/marketplace/api/fixtures.js';
+import { type FixtureScenario } from '../../src/ui/marketplace/api/fixtures.js';
+import { createFixtureNode, fixtureFetch, fixtureNodeFetch, type FixtureNode } from '../../src/ui/marketplace/api/fixture-node.js';
 import { forgetFundings } from '../../src/ui/marketplace/purchase/fundings.js';
 import { forgetPlanSaves } from '../../src/ui/marketplace/purchase/planSaves.js';
 import { forgetTopUpAttempts } from '../../src/ui/marketplace/purchase/topUpAttempts.js';
 import { forgetPlaygroundKey } from '../../src/ui/marketplace/views/Playground.js';
+import { forgetStatus } from '../../src/ui/marketplace/parts/status.js';
 
 /** What `copy()` prints for a key the string table lacks. */
 export const MISSING_COPY = '⟦missing copy';
@@ -20,11 +24,22 @@ export function useFixtureNode(scenario: FixtureScenario): void {
   vi.stubGlobal('fetch', fixtureFetch(scenario));
 }
 
+/**
+ * Answer the section's API calls from a fixture node in `scenario` that keeps what each write changed; the node, to read its writes.
+ * With `extras`, the running epoch also funds a knowledge budget, as the click-through's sample node does.
+ */
+export function useNode(scenario: FixtureScenario, options: { extras?: boolean } = {}): FixtureNode {
+  const node = createFixtureNode(scenario, options);
+  vi.stubGlobal('fetch', fixtureNodeFetch(node));
+  return node;
+}
+
 export async function flush(ms = 0): Promise<void> {
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
 }
 
-export async function render(node: React.ReactElement): Promise<HTMLElement> {
+/** Mount a tree as it is. A test that brings its own router (the shell's) mounts with this. */
+export async function mount(node: React.ReactElement): Promise<HTMLElement> {
   (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -34,6 +49,11 @@ export async function render(node: React.ReactElement): Promise<HTMLElement> {
   await flush();
   await flush();
   return container;
+}
+
+/** Render a marketplace view inside a router, as the app mounts every view (links between pages go to an address). */
+export async function render(node: React.ReactElement): Promise<HTMLElement> {
+  return mount(React.createElement(MemoryRouter, null, node));
 }
 
 export async function unmountAll(): Promise<void> {
@@ -49,6 +69,7 @@ export async function unmountAll(): Promise<void> {
   forgetPlanSaves();
   forgetFundings();
   forgetTopUpAttempts();
+  forgetStatus();
 }
 
 /** One view goes, as a tab change takes it away: the page, its stores and the node stay. */

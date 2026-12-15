@@ -561,7 +561,7 @@ describe('priority admission queue pools', () => {
   function queueWithoutCapacity() {
     return new PriorityAdmissionQueue<string>({
       canRun: () => false,
-      onStart: () => () => {},
+      claim: () => () => {},
     });
   }
 
@@ -607,7 +607,7 @@ describe('priority admission queue pools', () => {
     let running = 0;
     const queue = new PriorityAdmissionQueue<string>({
       canRun: () => running < 1,
-      onStart: () => {
+      claim: () => {
         running += 1;
         return () => { running -= 1; };
       },

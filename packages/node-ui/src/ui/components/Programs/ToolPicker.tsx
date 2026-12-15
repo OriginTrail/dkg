@@ -110,7 +110,7 @@ export default function ToolPicker({ graphId, toolsText, permissionsText, onChan
             const next = { ...permissions }; delete next[tool.kind]; write(next, iris.filter(value => value !== iri));
           }}>Remove</button></div>
           <p className="program-editor-help">{tool.description}</p>
-          <details><summary>Advanced · tool identifier</summary><code className="program-editor-reference">{iri ?? 'Missing tool IRI — edit Advanced'}</code></details>
+          <details><summary>Advanced: tool identifier</summary><code className="program-editor-reference">{iri ?? 'Missing tool IRI — edit Advanced'}</code></details>
           {tool.kind === 'sparqlRead' && permissions.sparqlRead && <>
             <label>Read from<select value={permissions.sparqlRead.layer} onChange={event => write({ ...permissions, sparqlRead: { ...permissions.sparqlRead!, layer: event.target.value as 'wm' | 'swm' | 'vm' } })}>
               <option value="wm">Working Memory</option><option value="swm">Shared Working Memory</option><option value="vm">Verifiable Memory</option></select></label>
@@ -128,9 +128,9 @@ export default function ToolPicker({ graphId, toolsText, permissionsText, onChan
             <label>Saved query<select value={permissions.query!.selector} onChange={event => write({ ...permissions, query: { ...permissions.query!, selector: event.target.value } })}>
               <option value="">Select a saved query</option>
               {permissions.query!.selector && !queries.some(item => item.queryIri === permissions.query!.selector) && <option value={permissions.query!.selector}>{permissions.query!.selector} (stored selector)</option>}
-              {queries.filter(item => item.queryIri === permissions.query!.selector || `${item.name} ${item.queryIri}`.toLowerCase().includes(querySearch.toLowerCase())).map(item => <option key={item.queryIri} value={item.queryIri}>{item.name} · {item.catalogName}</option>)}
+              {queries.filter(item => item.queryIri === permissions.query!.selector || `${item.name} ${item.queryIri}`.toLowerCase().includes(querySearch.toLowerCase())).map(item => <option key={item.queryIri} value={item.queryIri}>{item.name} ({item.catalogName})</option>)}
             </select></label>{queryStatus && <p className="program-editor-help">{queryStatus}</p>}
-            {query && <details><summary>Query and parameters</summary><pre>{query.sparql}</pre><p className="program-editor-reference">Scope: {query.subGraph || 'Entire graph'}</p>{query.parameters.map(param => <p key={param.name}>{param.name} · {param.type}{param.required ? ' · required' : ''}</p>)}</details>}
+            {query && <details><summary>Query and parameters</summary><pre>{query.sparql}</pre><p className="program-editor-reference">Scope: {query.subGraph || 'Entire graph'}</p>{query.parameters.map(param => <p key={param.name}>{param.name}: {param.type}{param.required ? ', required' : ''}</p>)}</details>}
             {simpleRows(permissions.query!.outputSchema) && <label>Row limit<input type="number" min={1} max={1000} value={simpleRows(permissions.query!.outputSchema)!.rows.maxItems} onChange={event => {
               const rows = simpleRows(permissions.query!.outputSchema)!;
               updateSchema('query', { ...permissions.query!.outputSchema, properties: { bindings: { ...rows.rows, maxItems: Number(event.target.value) } } } as OutputSchema);
@@ -150,7 +150,7 @@ export default function ToolPicker({ graphId, toolsText, permissionsText, onChan
         <option value="wm">Working Memory</option><option value="swm">Shared Working Memory</option><option value="vm">Verifiable Memory</option>
       </select></label>}
     </>}
-    <details className="program-tool-advanced" open={!!parseError || undefined}><summary>Advanced · tool IDs and permissions JSON</summary>
+    <details className="program-tool-advanced" open={!!parseError || undefined}><summary>Advanced: tool IDs and permissions JSON</summary>
       <p className="program-editor-help">Custom IDs name the supported capabilities; they do not install new tools. Changes here are reflected in the forms.</p>
       <label>Tool IRIs<textarea rows={3} value={toolsText} onChange={event => onChange(event.target.value, permissionsText)} /></label>
       <label>Requested tool permissions (JSON)<textarea rows={9} value={permissionsText} onChange={event => onChange(toolsText, event.target.value)} /></label>

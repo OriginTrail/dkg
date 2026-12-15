@@ -125,7 +125,7 @@ function abbrev(n: number): string {
 // fails 3:1 non-text on its own — ui-lead). Exact counts on hover.
 function LayerBar({ counts }: { counts: LayerCounts }) {
   const sum = counts.wm + counts.swm + counts.vm;
-  const summary = LAYERS.map((l) => `${l.short} ${counts[l.key]}`).join(' · ');
+  const summary = LAYERS.map((l) => `${l.short} ${counts[l.key]}`).join(', ');
   // No parent `title` — each segment already carries a descriptive
   // tooltip and a parent title bleeds through the 1px gap/track edge
   // (round-3 feedback). `aria-label` keeps the bar accessible as a
@@ -170,7 +170,7 @@ function LayerLegend() {
 // card so the two top cards read as one system (round-2 feedback).
 function RoleBar({ curator, joined, refreshing }: { curator: number; joined: number; refreshing?: boolean }) {
   const sum = curator + joined;
-  const summary = `Curator ${curator} · Joined ${joined}`;
+  const summary = `Curator: ${curator}. Joined: ${joined}`;
   return (
     <div
       className={`v10-cg-rolesplit${refreshing ? ' is-refreshing' : ''}`}
@@ -433,17 +433,17 @@ function CgRow({
               // bare — so the row isn't empty while the card is
               // populated; triples have no summary fallback (Codex).
               <span title="Live entity count unavailable — showing the published Knowledge-Asset summary, not the full WM/SWM/VM entity total">
-                {abbrev(entities.total)} <span className="v10-cg-dim">Knowledge Assets (summary)</span> · <span className="v10-cg-dim">— triples</span>
+                {abbrev(entities.total)} <span className="v10-cg-dim">Knowledge Assets (summary)</span>, <span className="v10-cg-dim">— triples</span>
               </span>
             )
             : mem.partial
               ? (
                 // More layers can reveal residue and reduce canonical triple totals.
                 <span title="Only part of the memory is loaded: some layers are capped or unavailable, so the triple total can rise or fall as they load">
-                  {formatNumber(entities.total)}+ <span className="v10-cg-dim">entities</span> · ~{formatNumber(triples.total)} <span className="v10-cg-dim">triples · loaded so far</span>
+                  {formatNumber(entities.total)}+ <span className="v10-cg-dim">entities</span>, ~{formatNumber(triples.total)} <span className="v10-cg-dim">triples loaded so far</span>
                 </span>
               )
-              : <>{abbrev(entities.total)} <span className="v10-cg-dim">entities</span> · {abbrev(triples.total)} <span className="v10-cg-dim">triples</span></>}
+              : <>{abbrev(entities.total)} <span className="v10-cg-dim">entities</span>, {abbrev(triples.total)} <span className="v10-cg-dim">triples</span></>}
       </span>
       <span className="v10-cg-cell v10-cg-agents">
         {effectiveAgents === null

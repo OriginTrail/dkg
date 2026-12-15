@@ -27,6 +27,9 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
 export default func;
 func.tags = ['DKGPublishingConvictionNFT', 'v10'];
 func.dependencies = [
+  // 000 first: this step reaches 052b (PublishingConviction), whose builds 000
+  // checks before anything deploys.
+  'ServiceSpendingBuilds',
   'Hub',
   'Token',
   // Split-out V10 deps (storage is cached; logic is resolved lazily).

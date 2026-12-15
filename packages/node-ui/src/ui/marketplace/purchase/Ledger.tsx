@@ -4,16 +4,18 @@
 // gateway's recent calls, by key.
 import { Badge } from '../../components/ds/Badge.js';
 import React, { useState } from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { copy } from '../copy.generated.js';
 import { marketplaceApi, needsNodeAdmin } from '../api/client.js';
 import type { Call, CatalogAnswer, ReconciliationAnswer } from '../api/types.js';
-import { fmtCount, fmtHex, fmtTime, fmtTrac, modelName } from '../amounts.js';
+import { fmtCount, fmtHex, fmtTime, fmtTrac } from '../amounts.js';
 import { ErrorCard, sellerName, useLoad } from '../shared.js';
+import { nameIn } from '../parts/names.js';
 
 export function Reconciliation({ catalog, epoch }: { catalog: CatalogAnswer; epoch: number }): React.ReactElement {
   const [asked, setAsked] = useState(epoch);
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-reconciliation" data-epoch={asked}>
+    <Card data-testid="mkt-reconciliation" data-epoch={asked}>
       <div className="mkt-mhead">
         <h2 data-copy="recon.title">{copy('recon.title', { n: asked })}</h2>
         <span className="mkt-fchips">
@@ -26,20 +28,20 @@ export function Reconciliation({ catalog, epoch }: { catalog: CatalogAnswer; epo
       </div>
       <ReconciledRows key={asked} catalog={catalog} epoch={asked} />
       <div className="mkt-muted mkt-xs" data-copy="recon.note">{copy('recon.note')}</div>
-    </div>
+    </Card>
   );
 }
 
 /** One epoch's reconciliation, loaded afresh for each epoch asked. */
 function ReconciledRows({ catalog, epoch }: { catalog: CatalogAnswer; epoch: number }): React.ReactElement {
   const r = useLoad<ReconciliationAnswer>(() => marketplaceApi.reconciliation(epoch));
-  const label = (id: string) => modelName(catalog.services.find((x) => x.serviceId === id)?.label ?? id);
+  const label = (id: string) => nameIn(catalog.services, id);
   const rows = r.data?.rows ?? [];
   const held = rows.reduce((s, x) => s + x.held.count, 0);
   const landed = rows.reduce((s, x) => s + x.landed.count, 0);
   const matched = rows.reduce((s, x) => s + x.landed.matched, 0);
   return (
-    <div data-testid="mkt-recon-body" data-final={r.data?.final ?? false}>
+    <div className="mkt-callpanel" data-testid="mkt-recon-body" data-final={r.data?.final ?? false}>
       {r.err && !r.data ? <ErrorCard err={r.err} onRetry={r.reload} /> : null}
       {r.data && (
         <div className={r.data.final ? 'mkt-stmtline' : 'mkt-muted mkt-xs'} data-copy={r.data.final ? 'recon.line.final' : 'recon.line.open'}>
@@ -49,7 +51,8 @@ function ReconciledRows({ catalog, epoch }: { catalog: CatalogAnswer; epoch: num
       {r.data && rows.length === 0 && <div className="mkt-muted mkt-xs" data-copy="recon.none">{copy('recon.none')}</div>}
       {rows.length > 0 && (
         <div className="ds-table-scroll">
-        <table className="mkt-act" data-testid="mkt-recon-rows">
+        <table className="data-table ds-table-pin mkt-rows" data-testid="mkt-recon-rows">
+          <thead><tr><th data-copy="history.col.service">{copy('history.col.service')}</th><th data-copy="history.col.seller">{copy('history.col.seller')}</th><th data-copy="recon.col.held">{copy('recon.col.held')}</th><th data-copy="recon.col.landed">{copy('recon.col.landed')}</th><th data-copy="history.col.txs">{copy('history.col.txs')}</th></tr></thead>
           <tbody>
             {rows.map((x) => (
               <tr key={`${x.subscriptionId}:${x.budgetIndex}:${x.seller}`}>
@@ -70,12 +73,13 @@ function ReconciledRows({ catalog, epoch }: { catalog: CatalogAnswer; epoch: num
 
 export function Activity({ catalog, calls, err }: { catalog: CatalogAnswer; calls: Call[] | null; err: unknown }): React.ReactElement {
   const [keyFilter, setKeyFilter] = useState<string | null>(null);
-  const label = (id: string) => modelName(catalog.services.find((x) => x.serviceId === id)?.label ?? id);
+  const label = (id: string) => nameIn(catalog.services, id);
   const all = calls ?? [];
   const keys = [...new Set(all.map((c) => c.keyId))];
   const shown = all.filter((c) => !keyFilter || c.keyId === keyFilter);
+  const isCall = (id: string) => catalog.services.find((x) => x.serviceId === id)?.serviceClass === 'query';
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-activity">
+    <Card data-testid="mkt-activity">
       <div className="mkt-mhead">
         <h2 data-copy="activity.title">{copy('activity.title')}</h2>
         <span className="mkt-fchips">
@@ -85,14 +89,15 @@ export function Activity({ catalog, calls, err }: { catalog: CatalogAnswer; call
       </div>
       {needsNodeAdmin(err) ? <div className="mkt-muted mkt-xs" data-copy="activity.admin">{copy('activity.admin')}</div> : err ? <ErrorCard err={err} /> : null}
       <div className="ds-table-scroll">
-      <table className="mkt-act">
+      <table className="data-table mkt-rows">
+        <thead><tr><th data-copy="activity.col.at">{copy('activity.col.at')}</th><th data-copy="history.col.service">{copy('history.col.service')}</th><th data-copy="history.col.seller">{copy('history.col.seller')}</th><th data-copy="activity.col.usage">{copy('activity.col.usage')}</th><th data-copy="activity.col.status">{copy('activity.col.status')}</th><th data-copy="activity.col.key">{copy('activity.col.key')}</th></tr></thead>
         <tbody>
           {shown.slice(0, 20).map((c) => (
             <tr key={c.callId} data-state={c.state}>
-              <td className="mkt-mono" data-copy="_data">{fmtTime(c.at)}</td>
+              <td data-copy="_data">{fmtTime(c.at)}</td>
               <td data-copy="_data">{label(c.serviceId)}</td>
               <td className="mkt-muted" data-copy="_data">{sellerName(c.seller)}</td>
-              <td data-copy="activity.units">{copy('activity.units', { n: c.units.toLocaleString('en-US'), trac: fmtTrac(c.value) })}</td>
+              <td data-copy="activity.units">{copy(isCall(c.serviceId) ? (c.units === 1 ? 'activity.units.call' : 'activity.units.calls') : 'activity.units', { n: c.units.toLocaleString('en-US'), trac: fmtTrac(c.value) })}</td>
               <td data-copy={`activity.state.${c.state}`}><Badge tone={c.state === 'missed' ? 'danger' : c.state === 'held' ? 'warning' : 'success'}>{copy(`activity.state.${c.state}`)}</Badge></td>
               <td className="mkt-muted mkt-mono" data-copy="_data">{c.keyId}</td>
             </tr>
@@ -102,6 +107,6 @@ export function Activity({ catalog, calls, err }: { catalog: CatalogAnswer; call
       </div>
       {calls && shown.length === 0 && <div className="mkt-muted mkt-xs" data-copy="empty.activity">{copy('empty.activity')}</div>}
       <div className="mkt-muted mkt-xs" data-copy="activity.note">{copy('activity.note')}</div>
-    </div>
+    </Card>
   );
 }
