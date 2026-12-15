@@ -132,8 +132,8 @@ import { ethers } from 'ethers';
 import {
   parseWorkspaceAgentRecipientResolution,
   projectWorkspaceAgentRecipientFanout,
-  type WorkspaceAgentRecipientResolution,
   type WorkspaceAgentRecipientResolver,
+  type WorkspaceSenderKeyEncryptor,
 } from './workspace-agent-recipients.js';
 import {
   createCapturedWorkspaceGossipPayload, createResolveCurrentWorkspaceGossipPayload,
@@ -478,23 +478,7 @@ export interface DKGPublisherConfig {
   provenanceEvents?: boolean;
 }
 
-
-export interface WorkspaceSenderKeyEncryptInput {
-  contextGraphId: string;
-  plaintext: Uint8Array;
-  senderAgentAddress: string;
-  operationId: string;
-  shareOperationId: string;
-  timestampMs: number;
-  subGraphName?: string;
-  publisherPeerId: string;
-  /** The exact validated recipients used for both encryption and transport. */
-  resolution: Extract<WorkspaceAgentRecipientResolution, { readonly requiresEncryption: true }>;
-}
-
-export type WorkspaceSenderKeyEncryptor = (
-  input: WorkspaceSenderKeyEncryptInput,
-) => Promise<Uint8Array>;
+export type { WorkspaceSenderKeyEncryptInput, WorkspaceSenderKeyEncryptor } from './workspace-agent-recipients.js';
 
 interface PublisherAddressResolutionOptions {
   includeReservingPublisherProbe?: boolean;
@@ -1829,6 +1813,7 @@ export class DKGPublisher implements Publisher {
       publisherPeerId: string;
     },
     resolveRecipients = this.workspaceAgentRecipientResolver,
+    encryptWithSenderKey = this.workspaceSenderKeyEncryptor,
   ): Promise<EncodedWorkspaceGossipPayload> {
     const scope = { kind: 'known' as const, subGraphName: options.subGraphName ?? null };
     if (options.localOnly || !resolveRecipients) {
@@ -1854,9 +1839,9 @@ export class DKGPublisher implements Publisher {
       options.publisherPeerId,
     );
 
-    if (this.workspaceSenderKeyEncryptor) {
+    if (encryptWithSenderKey) {
       return createCapturedWorkspaceGossipPayload(
-        await this.workspaceSenderKeyEncryptor({
+        await encryptWithSenderKey({
           contextGraphId,
           plaintext,
           senderAgentAddress: options.senderAgentAddress,
@@ -8540,6 +8525,7 @@ export class DKGPublisher implements Publisher {
             publisherPeerId: operationPublisherPeerId,
           },
           opts?.resolveWorkspaceRecipients,
+          opts?.encryptWorkspacePayload,
         ),
       );
 
