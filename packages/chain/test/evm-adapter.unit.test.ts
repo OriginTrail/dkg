@@ -4987,6 +4987,50 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
     },
   );
 
+  it.each(['agentToAccountId', 'accounts', 'getAccountInfo', 'getRemainingAllowance'])(
+    'keeps a real PCA %s CALL_EXCEPTION unknown through publisher planning', async (failedMethod) => {
+      const { a, walletA, walletB, nativeByAddr, tracByAddr, sendSpy, signSpy } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+      for (const wallet of [walletA, walletB]) {
+        nativeByAddr.set(lc(wallet.address), ONE);
+        tracByAddr.set(lc(wallet.address), 0n);
+      }
+      (a as any).contracts.dkgPublishingConvictionNFT = {};
+      const failure = Object.assign(new Error('PCA read failed'), { code: 'CALL_EXCEPTION' });
+      const originalRead = (a as any).readContract.bind(a);
+      const read = recorder(async (contract: unknown, label: string, method: string, ...args: unknown[]) => {
+        if (method === failedMethod) throw failure;
+        if (method === 'agentToAccountId') return 7n;
+        if (method === 'accounts') return [0n, 0n, 0n, 0n, 0n, 12n];
+        if (method === 'getAccountInfo') return [walletA.address, 1000n, 1000n, 0n, 100n, 0n, 0n, 0n, 0n, 2n, 0n, false];
+        if (method === 'getRemainingAllowance') return 1000n;
+        return originalRead(contract, label, method, ...args);
+      });
+      (a as any).readContract = read;
+      (a as any).getCurrentEpoch = async () => 1n;
+      (a as any).quoteRequiredPublishTokenAmount = async () => 1000n;
+      const account = vi.spyOn(a, 'getConvictionAgentAccountId');
+      const lock = vi.spyOn(a, 'getConvictionAccountLockDurationEpochs');
+      const coverage = vi.spyOn(a, 'convictionAccountCanCover');
+      const info = vi.spyOn(a, 'getPublishingConvictionAccountInfo');
+
+      await expect(a.resolvePublisherPublishPlan({
+        contextGraphId: CG, billableByteSize: 100n, effectiveByteSize: 100n,
+        explicitPublishEpochs: 12, defaultPublishEpochs: 12,
+      })).rejects.toMatchObject({ code: 'PCA_FUNDING_UNKNOWN', readCode: 'CALL_EXCEPTION' });
+      expect(read.calls.some(([, , method]) => method === failedMethod)).toBe(true);
+      expect(account.mock.calls.some(([, opts]) => opts?.strict === true)).toBe(true);
+      if (failedMethod !== 'agentToAccountId') {
+        expect(lock.mock.calls.some(([, opts]) => opts?.strict === true)).toBe(true);
+      }
+      if (failedMethod === 'getAccountInfo' || failedMethod === 'getRemainingAllowance') {
+        expect(coverage.mock.calls.some(([, , opts]) => opts?.strict === true)).toBe(true);
+        expect(info.mock.calls.some(([, opts]) => opts?.strict === true)).toBe(true);
+      }
+      expect(sendSpy.calls).toHaveLength(0);
+      expect(signSpy.calls).toHaveLength(0);
+    },
+  );
+
   it('retains a transient publish-plan PCA read failure through the direct-spend fallback', async () => {
     const { a, walletA, nativeByAddr, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
     nativeByAddr.set(lc(walletA.address), ONE);
