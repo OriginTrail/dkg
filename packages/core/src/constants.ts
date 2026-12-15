@@ -341,8 +341,7 @@ export function contextGraphPrivateUri(contextGraphId: string): string {
 }
 
 export function contextGraphSharedMemoryUri(contextGraphId: string, subGraphName?: string): string {
-  if (subGraphName) return `did:dkg:context-graph:${contextGraphId}/${subGraphName}/_shared_memory`;
-  return `did:dkg:context-graph:${contextGraphId}/_shared_memory`;
+  return contextGraphLayerBaseUri(contextGraphId, MemoryLayer.SharedWorkingMemory, subGraphName);
 }
 
 /**
@@ -373,12 +372,17 @@ export function contextGraphSharedMemoryMetaUri(contextGraphId: string, subGraph
   return `did:dkg:context-graph:${contextGraphId}/_shared_memory_meta`;
 }
 
+/** The VM layer root shared by writers and graph-family selection. */
+export function contextGraphVerifiableMemoryRootUri(contextGraphId: string, subGraphName?: string): string {
+  return contextGraphLayerBaseUri(contextGraphId, MemoryLayer.VerifiableMemory, subGraphName);
+}
+
 export function contextGraphVerifiableMemoryUri(contextGraphId: string, verifiableMemoryId: string): string {
-  return `did:dkg:context-graph:${contextGraphId}/_verifiable_memory/${verifiableMemoryId}`;
+  return `${contextGraphVerifiableMemoryRootUri(contextGraphId)}/${verifiableMemoryId}`;
 }
 
 export function contextGraphVerifiableMemoryMetaUri(contextGraphId: string, verifiableMemoryId: string): string {
-  return `did:dkg:context-graph:${contextGraphId}/_verifiable_memory/${verifiableMemoryId}/_meta`;
+  return `${contextGraphVerifiableMemoryUri(contextGraphId, verifiableMemoryId)}/_meta`;
 }
 
 export function contextGraphAssertionUri(contextGraphId: string, agentAddress: string, name: string, subGraphName?: string): string {
