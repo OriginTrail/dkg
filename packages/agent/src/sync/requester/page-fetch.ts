@@ -17,6 +17,7 @@ import {
   isSyncBackoffWorthyError,
   isSyncTransportFailure,
   isSyncValidationRejection,
+  toSyncFailedAfterAnswerError,
   toSyncPeerRespondedError,
 } from '../error-tags.js';
 import { syncPlaneFor } from '../attempt-telemetry.js';
@@ -202,6 +203,13 @@ interface SyncPageResultFields {
   /** Raw responder-session coordinate after the last accepted page. */
   rawNextOffset?: number;
   checkpointKey: string;
+  /**
+   * Retryable transport interruptions this fetch went through: page attempts
+   * that were sent again, and the one that ended the fetch with an accepted
+   * prefix. Omitted when there were none, so a fetch that ran into its
+   * deadline on a quiet transport and one whose stream kept breaking differ.
+   */
+  transportInterruptions?: number;
 }
 
 /**
@@ -734,6 +742,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   };
   let acceptedHeapBytesEstimate = 0;
   let responsePages = 0;
+  let transportInterruptions = 0;
   let admissionOutcome: SyncAdmissionTerminalOutcome | undefined;
   let yielded = false;
   // Ordinary unknown paths start conservatively; a bounded exact singleton
@@ -940,6 +949,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         curOffset,
         () => adaptivePageSizer.current(),
         (attempt, delay, err) => {
+          if (isKnownRetryableSyncTransportInterruption(err)) transportInterruptions += 1;
           const adjustment = adaptivePageSizer.onRetryFailure(err, signal);
           const pageSizeNote = adjustment.currentPageSize < adjustment.previousPageSize
             ? `; reducing page size ${adjustment.previousPageSize}->${adjustment.currentPageSize}`
@@ -1239,6 +1249,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         nextOffset: offset,
         rawNextOffset: offset,
         checkpointKey,
+        // The attempts that were sent again, and this last one.
+        transportInterruptions: transportInterruptions + 1,
       });
     }
 
@@ -1251,6 +1263,22 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     }
 
     phaseTelemetry.finish('error', allQuads.length);
+    // A shared-memory phase whose transport broke off after the peer began to
+    // answer it (a page accepted here, or this peer's responder session resumed
+    // past its start) did not fail before its first page. Say so: the requester
+    // then counts a failed phase of a peer that answered, not a peer it never
+    // reached (`shared-memory-sync.ts`), and only the second may stand aside
+    // from a catch-up's empty verdict. Durable phases keep the plain transport
+    // tag, by which a sub-graph lookup asks a peer again.
+    if (includeSharedMemory && (responsePages > 0 || rawResumedFromOffset > 0) && isSyncTransportFailure(err)) {
+      throw toSyncPeerRespondedError(err);
+    }
+    // A durable phase keeps that plain tag and only notes that the responder had
+    // answered a page of it, for exact recovery to tell an interrupted transfer
+    // from a peer it never reached.
+    if (!includeSharedMemory && responsePages > 0 && isSyncTransportFailure(err)) {
+      throw toSyncFailedAfterAnswerError(err);
+    }
     throw err;
     }
   }
@@ -1309,6 +1337,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     nextOffset: offset,
     rawNextOffset: offset,
     checkpointKey,
+    ...(transportInterruptions > 0 ? { transportInterruptions } : {}),
     ...sharedMemoryCompletionFields(
       admissionOutcome ?? (yielded ? 'incomplete' : 'completed'),
     ),

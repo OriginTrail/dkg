@@ -2,9 +2,7 @@
 
 import {
   chainEventLogCoverageIsComplete,
-  chainEventLogTopicSetVersion,
   extendChainEventLogCoverage,
-  findChainEventLogCoverage,
   normalizeChainEventLogAddress,
   normalizeChainEventLogHash,
   type ChainEventLogCoverage,
@@ -14,6 +12,7 @@ import {
   type ChainEventLogState,
   type ChainEventLogStore,
 } from './chain-event-log.js';
+import { extendChainEventLogFamilyCoverage } from './chain-event-log-family-coverage.js';
 import { tombstoneChainEventLogScope } from './chain-event-log-tombstones.js';
 import {
   CHAIN_EVENT_LOG_FAMILIES,
@@ -309,11 +308,15 @@ export class ChainIndexTick {
       });
     }
 
-    const topicSetVersion = chainEventLogTopicSetVersion(registry.topicSet());
+    const topicSetVersion = registry.topicSetVersion();
     const headUnchanged = observedHead.number === cursor.head.number
       && observedHead.hash === cursor.head.hash
       && topicSetVersion === cursor.topicSetVersion;
-    const fetchFrom = cursor.settledBlockNumber + 1;
+    // With no tail and an unchanged head, a filter change still needs one
+    // fetched block to establish honest coverage for its new families.
+    const fetchFrom = topicSetVersion !== cursor.topicSetVersion
+      ? Math.min(cursor.settledBlockNumber + 1, observedHead.number)
+      : cursor.settledBlockNumber + 1;
     if (headUnchanged && fetchFrom > observedHead.number) {
       // Nothing above the cursor and nothing new subscribed: record the fresh
       // head so the age guards see a live tick, and issue no log request.
@@ -356,7 +359,7 @@ export class ChainIndexTick {
     const coverage = this.#extendCoverage(
       state.coverage,
       fetch,
-      topicSetVersion !== cursor.topicSetVersion,
+      cursor.topicSetVersion,
     );
     const revision = await store.commit(scope, cursor.revision, {
       cursor: nextCursor,
@@ -397,6 +400,10 @@ export class ChainIndexTick {
     const { scope, store } = this.#options;
     const state = await store.load(scope);
     if (state === undefined) {
+      return this.#result('idle', { pendingWork: true, blockRequests: 0, logRequests: 0 });
+    }
+    // A forward pass must first reset only the families whose filters changed.
+    if (state.cursor.topicSetVersion !== this.#options.registry.topicSetVersion()) {
       return this.#result('idle', { pendingWork: true, blockRequests: 0, logRequests: 0 });
     }
     const incomplete = state.coverage.find((entry) => !chainEventLogCoverageIsComplete(entry));
@@ -541,8 +548,8 @@ export class ChainIndexTick {
       : { number: liveFrom - 1, hash: CHAIN_EVENT_LOG_ZERO_HASH, blockRequests: 0 };
     blockRequests += settled.blockRequests;
 
-    const topicSetVersion = chainEventLogTopicSetVersion(registry.topicSet());
-    const coverage = this.#extendCoverage([], fetch, true);
+    const topicSetVersion = registry.topicSetVersion();
+    const coverage = this.#extendCoverage([], fetch, undefined);
     const revision = await store.commit(scope, undefined, {
       cursor: {
         lineage,
@@ -862,36 +869,13 @@ export class ChainIndexTick {
   #extendCoverage(
     previous: readonly ChainEventLogCoverage[],
     fetch: ChainIndexFetchResult,
-    topicSetChanged: boolean,
+    previousVersion: string | undefined,
   ): readonly ChainEventLogCoverage[] {
-    const extended: ChainEventLogCoverage[] = [];
-    for (const family of CHAIN_EVENT_LOG_FAMILIES) {
-      for (const { address, floorBlock } of this.#coveredAddresses(family, fetch.successions)) {
-        const from = fetch.lookedFrom.get(address);
-        const through = fetch.lookedThrough.get(address);
-        if (from === undefined || through === undefined) continue;
-        // A retired address whose ceiling has fallen below everything this pass
-        // looked at claims NOTHING new. Omitting the row leaves the stored one
-        // exactly where the rebind stopped it (the store upserts per entry), so
-        // every reader above that block refuses and keeps its own scan.
-        if (through < from) continue;
-        const next: ChainEventLogCoverage = Object.freeze({
-          family,
-          address,
-          floorBlock,
-          coveredFromBlock: from,
-          coveredThroughBlock: through,
-        });
-        // A widened filter invalidates what the already-walked blocks PROVE:
-        // they were walked without this topic. Restart that family's coverage
-        // at the newly looked-at range so the backfill re-opens.
-        const held = topicSetChanged
-          ? undefined
-          : findChainEventLogCoverage(previous, family, address);
-        extended.push(extendChainEventLogCoverage(held, next));
-      }
-    }
-    return Object.freeze(extended);
+    return extendChainEventLogFamilyCoverage({ previous, previousVersion,
+      currentVersion: this.#options.registry.topicSetVersion(),
+      families: CHAIN_EVENT_LOG_FAMILIES.map(family => ({ family,
+        addresses: this.#coveredAddresses(family, fetch.successions) })),
+      lookedFrom: fetch.lookedFrom, lookedThrough: fetch.lookedThrough });
   }
 
   #normalizeHead(head: ChainIndexObservedHead): ChainIndexObservedHead {

@@ -149,6 +149,26 @@ function useFakeClock(): void {
 afterEach(() => { vi.useRealTimers(); });
 
 describe('VM reconcile whose asset-count read the node did not send', () => {
+  it('retires a parked refused-read retry when its graph is unsubscribed', async () => {
+    const host = await subscribedHost({ count: scripted<[bigint], bigint>(refuse('cgStorage.getContextGraphKaCount'), () => 0n) });
+    const execute = vi.spyOn(host.h.agent, 'executeVmReconcileForCg');
+    useFakeClock();
+    try {
+      host.runtime.triggerLive(localCgId);
+      await host.runtime.waitForIdle();
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(host.logged.info()).toHaveLength(1);
+      host.seams.subscribedContextGraphs.delete(localCgId);
+      await vi.advanceTimersByTimeAsync(10 * RETRY_MS);
+      await host.runtime.waitForIdle();
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(host.logged.warn()).toEqual([]);
+    } finally {
+      execute.mockRestore();
+      await host.close();
+    }
+  });
+
   it('asks again after one delay, without the periodic sweep', async () => {
     const host = await subscribedHost({
       count: scripted<[bigint], bigint>(refuse('cgStorage.getContextGraphKaCount'), () => 0n),

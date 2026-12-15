@@ -762,7 +762,7 @@ describe('recent shared-memory pull runtime (#3251)', () => {
       (agent.node.libp2p as any).getPeers = () => [peerIdFromString(OTHER)];
       const dialed: string[] = [];
       const followers: string[] = [];
-      vi.spyOn(internals, 'graphOwnerRoutePortsV1').mockReturnValue({
+      vi.spyOn(internals, 'graphOwnerConnectionPortsV1').mockReturnValue({
         ownerPeerIds: async () => [OWNER],
         isConnected: (peerId: string) => dialed.includes(peerId),
         connect: async (peerId: string) => { dialed.push(peerId); return true; },
@@ -789,7 +789,7 @@ describe('recent shared-memory pull runtime (#3251)', () => {
       expect(await runtime.tick()).toBe(1);
       await vi.waitFor(() => expect(pulled).toEqual([OTHER, OWNER]));
       expect(dialed).toEqual([OWNER]);
-      expect(followers).toEqual([OWNER]);
+      expect(followers).toEqual([]);
 
       // Not confirmed for the graph any more: nobody is asked, the owner neither.
       internals.canUseSharedMemoryForContextGraph = async () => false;

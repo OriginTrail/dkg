@@ -1,6 +1,6 @@
 {
   "name": "@origintrail-official/dkg-epcis",
-  "version": "10.1.2",
+  "version": "10.2.0",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

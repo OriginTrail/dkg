@@ -7,10 +7,13 @@ import {
 import {
   CURRENT_READ_GRAPH_VERSIONS, servingReadGraphGeneration,
   type ReadGraphStateRow, type ReadGraphVersions, type WorkingMemoryIdentityRule,
+  type SparqlEngineFamily, type QueryOptions as StoreQueryOptions,
 } from '@origintrail-official/dkg-storage';
 import type { QueryOptions } from './query-engine.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { withDatasetClauses } from './sparql-graph-dataset.js';
+import { withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteReady, boundByGraphDataset, needsCallerGraphBinding, prepareCallerGraphAssignments } from './sparql-graph-dataset.js';
+import { bindCallerGraphsBeforeRead, callerGraphBranchesFit, emptyCallerGraphOperands } from './sparql-caller-graph-read.js';
+import { constrainGraphVariablesToAllowedSet, requireGraphScopeRewrite } from './sparql-graph-scope.js';
 import type { PreparedGraphScope } from './sparql-graph-scope.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 
@@ -25,6 +28,8 @@ export interface ViewReadGraphs {
   serves?(key: ReadGraphKey): boolean;
   /** The state row of a read graph in the node's process-wide copy, or `undefined` while it has none. */
   state(readGraph: string): ReadGraphStateRow | undefined;
+  /** Refresh an externally rebuilt ready row under the writer's locks; never clear a local dirty fence. */
+  refreshReadyState?(readGraph: string, options?: StoreQueryOptions): Promise<void>;
   /** Which agent owns the drafts written under a working-memory address. */
   readonly identity: WorkingMemoryIdentityRule;
   /** What a view query without `semantics` gets on a context graph; `per-asset` when absent. */
@@ -167,20 +172,33 @@ export function isViewDatasetPlanCurrent(plan: MergedViewDatasetPlan, readGraphs
   return servingGeneration(readGraphs, plan.readGraph) === plan.generation;
 }
 
+/** Constrain only the named portions of a merged read, retaining its default-graph patterns. */
+export function prepareMergedNamedGraphs(
+  scope: PreparedGraphScope, graphs: readonly string[], engine: SparqlEngineFamily | null,
+): PreparedGraphScope {
+  if (graphs.length === 0) return emptyCallerGraphOperands(scope);
+  const constrained = prepareCallerGraphAssignments(engine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(scope, graphs,
+    { boundByDataset: boundByGraphDataset(engine, scope, graphs), allowDefaultGraphPatterns: true })));
+  const bound = needsCallerGraphBinding(constrained, engine)
+    && (engine !== 'oxigraph' || callerGraphBranchesFit(constrained, graphs))
+    ? bindCallerGraphsBeforeRead(constrained, graphs) : constrained;
+  return bound;
+}
+
 /**
  * A merged query with its dataset: the read graph as its default graph, and the given named
  * graphs, the authorized graphs of its GRAPH portions, as its named graphs.
  */
 export function withMergedViewDataset(
   scope: PreparedGraphScope, readGraph: string, namedGraphs: readonly string[],
-): PreparedGraphScope {
+): GraphDatasetRewriteReady {
   const placed = (current: PreparedGraphScope, graphs: readonly string[], keyword: 'FROM' | 'FROM NAMED') => {
     const source = withDatasetClauses(current, graphs, keyword);
     if (source === null) throw new ScopedQueryViolationError('This query has no place for a dataset');
     return transitionGraphScope(current, source);
   };
   const withDefault = placed(scope, [readGraph], 'FROM');
-  return namedGraphs.length ? placed(withDefault, namedGraphs, 'FROM NAMED') : withDefault;
+  return graphDatasetRewriteReady(namedGraphs.length ? placed(withDefault, namedGraphs, 'FROM NAMED') : withDefault, [readGraph, ...namedGraphs]);
 }
 
 function servingGeneration(readGraphs: ViewReadGraphs, readGraph: string): number | undefined {

@@ -18,12 +18,14 @@ const CALL = { messages: [{ role: 'user' as const, content: 'q' }], maxTokens: 7
 const TEST_KEY = ['test', 'backend', 'value', '1234'].join('-');
 const OTHER_BEARER = ['unrelated', 'token', '5678'].join('-');
 
-/** `fetch` answering `body` with `status`; each request's URL and body are kept. */
-function stubFetch(status: number, body: unknown): Array<{ url: string; body: Record<string, unknown> }> {
+/** `fetch` answering `body` as JSON with `status`, or `raw` text as it is; each request's URL and body are kept. */
+function stubFetch(status: number, body: unknown, raw?: { text: string; type: string }): Array<{ url: string; body: Record<string, unknown> }> {
   const seen: Array<{ url: string; body: Record<string, unknown> }> = [];
   vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
     seen.push({ url: String(url), body: JSON.parse(String(init?.body)) });
-    return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+    return raw
+      ? new Response(raw.text, { status, headers: { 'content-type': raw.type } })
+      : new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   }));
   return seen;
 }
@@ -84,7 +86,7 @@ describe("a backend's reasoning effort with tools", () => {
   it('is sent as the settings name it with a call that carries tools, and with no other', async () => {
     const seen = stubFetch(200, OK);
     const backend = connectorOf({ ...SOL, reasoningEffortWithTools: 'none' });
-    await backend.complete({ ...CALL, tools: TOOLS, toolChoice: 'auto' });
+    await backend.complete({ ...CALL, tools: TOOLS, tool_choice: 'auto' });
     expect(seen[0]!.body).toEqual({
       model: 'gpt-5.6-sol', messages: CALL.messages, max_completion_tokens: 7, stream: false, tools: TOOLS, tool_choice: 'auto', reasoning_effort: 'none',
     });
@@ -148,8 +150,31 @@ describe("a backend's refusal", () => {
     // Each by its own rule: the key itself, anything shaped as an API key, and any bearer token.
     expect((err as Error).message).toBe('the backend answered 401: Incorrect API key provided: [redacted] Sent: [redacted]. Forwarded: Authorization: Bearer [redacted]');
     for (const secret of [TEST_KEY, 'sk-proj', OTHER_BEARER]) expect((err as Error).message).not.toContain(secret);
-    stubFetch(502, '<html>bad gateway</html>');
+    // A proxy's page, not JSON at all: reading it as JSON fails, and the refusal says its status alone.
+    stubFetch(502, undefined, { text: '<html><body>502 Bad Gateway</body></html>', type: 'text/html' });
     await expect(connectorOf({ kind: 'openai', baseUrl: 'http://127.0.0.1:1/v1', model: 'm' }).complete(CALL)).rejects.toMatchObject(upstream('the backend answered 502', 502));
+  });
+
+  it('takes out the key it is given, and the address user and password given beside it', () => {
+    expect(backendMessageOf({ error: `invalid key ${TEST_KEY}` }, TEST_KEY)).toBe('invalid key [redacted]');
+    expect(backendMessageOf({ error: `refused https://usr x1:pwd x2@gpu-1.example/v1 for ${TEST_KEY}` }, TEST_KEY, ['usr x1:pwd x2']))
+      .toBe('refused https://[redacted]@gpu-1.example for [redacted]');
+  });
+
+  it('cuts any URL it quotes to its scheme and host, as a path or query may carry a key', () => {
+    expect(backendMessageOf({ error: 'no route for https://gpu-1.example/path-x3?key=query-x4/chat/completions (see "https://docs.example/errors/404")' }, undefined))
+      .toBe('no route for https://gpu-1.example (see "https://docs.example")');
+  });
+
+  it('takes time in step with the length of what it cleans, however long a run of letters and dashes it holds', () => {
+    const started = performance.now();
+    const long = backendMessageOf({ error: { message: 'a-'.repeat(64_000) } }, undefined)!;
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(long).toHaveLength(200);
+    // A URL after such a run is cut all the same, and so is what follows a `://` that no scheme leads.
+    expect(backendMessageOf({ error: `${'a-'.repeat(40)}https://usr-x5:pwd-x6@gpu-1.example/v1?key=query-x7` }, undefined))
+      .toBe(`${'a-'.repeat(40)}https://[redacted]@gpu-1.example`);
+    expect(backendMessageOf({ error: 'see 9-://usr-x8@gpu-2.example/path-x9' }, undefined)).toBe('see 9-://[redacted]@gpu-2.example');
   });
 
   it('is on one line and cut short, from an OpenAI error or a bare one', () => {

@@ -10,7 +10,7 @@ describe('shared memory admission dependency outcomes', () => {
     const legacy = () => resolvePrivateRootLegacyLaneAdmission({ authorityId: () => '1',
       mergedMembership: fail, ownMembership: async () => true });
     await expect(legacy()).resolves.toEqual({ outcome: 'unavailable', source: 'legacy-membership', error });
-    const reads = { acceptedAuthority: undefined, legacyLane: legacy,
+    const reads = { authority: 'legacy' as const, legacyLane: legacy,
       confirmedMetadata: async () => ({ outcome: 'confirmed' as const }), readAuthority: async () => ({ outcome: 'allowed' as const, grantScope: 'public' as const, source: 'system' as const, reason: 'fixture', metadataBootstrap: 'eligible' as const }) };
     await expect(resolveSharedMemoryAdmission({ ...reads, confirmedMetadata: fail })).rejects.toBe(error);
     const agent = Object.create(DKGAgent.prototype) as DKGAgent;
@@ -24,7 +24,7 @@ describe('shared memory admission dependency outcomes', () => {
     const confirmation = { outcome: 'unavailable' as const, source: 'chain-proof' as const, proof };
     const decision = { outcome: 'unavailable' as const, source: 'registered-chain' as const,
       reason: 'fixture', dependency: 'chain' as const, metadataBootstrap: 'eligible' as const };
-    const reads = { acceptedAuthority: undefined, legacyLane: async () => ({ outcome: 'denied' as const }),
+    const reads = { authority: 'legacy' as const, legacyLane: async () => ({ outcome: 'denied' as const }),
       confirmedMetadata: async () => confirmation, readAuthority: async () => decision };
     const metadata = await resolveSharedMemoryAdmission(reads);
     expect(metadata).toEqual({ outcome: 'unavailable', source: 'confirmed-metadata', confirmation });
@@ -36,7 +36,7 @@ describe('shared memory admission dependency outcomes', () => {
 
   it('preserves cancellation during a dependency failure as cancellation', async () => {
     const controller = new AbortController(), reason = new Error('cancelled');
-    await expect(resolveSharedMemoryAdmission({ acceptedAuthority: undefined,
+    await expect(resolveSharedMemoryAdmission({ authority: 'legacy' as const,
       legacyLane: async () => ({ outcome: 'denied' }), signal: controller.signal,
       confirmedMetadata: async () => { controller.abort(reason); throw new Error('transport closed'); },
       readAuthority: async () => { throw new Error('not reached'); } })).rejects.toBe(reason);

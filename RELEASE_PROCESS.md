@@ -376,6 +376,71 @@ moves only the tags still missing. Dry-run performs reads only, asks for no code
 and never prints OTPs or registry credentials. The supported wrapper cannot prevent
 a credential holder bypassing it with direct npm commands.
 
+### 6b.1) Staged publication: one npm approval for every package
+
+A direct `publish-prepared` run needs npm's second factor once per package. With
+`--staged` the same command uses npm staged publishing instead: `npm stage publish`
+puts each certified tarball in the registry as a staged version, which is not
+public until a maintainer approves it and needs no one-time code, and npmjs.com
+approves up to 100 staged versions, one per package, with one 2FA challenge.
+Staging needs npm 11.15.0 or newer on Node 22.14.0 or newer; the command checks
+both versions before anything else. It takes no `--otp`, so leave
+`NPM_CONFIG_OTP` unset.
+
+```bash
+npm --version   # 11.15.0 or newer; otherwise npm install --global npm@11
+npm whoami      # the maintainer account that approves the batch
+# Dry run: the same preflight as a direct publish, plus what npm already holds staged.
+pnpm release:publish-prepared --bundle "$BUNDLE" --certificate "$ATTEMPT/receipt.json" \
+  --commit "$COMMIT" --version "$VERSION" --profile installed-local-rdf-v1 \
+  --tag "v$VERSION" --dist-tag canary --staged --dry-run
+# Stage every unpublished package; the run ends with the versions to approve.
+pnpm release:publish-prepared --bundle "$BUNDLE" --certificate "$ATTEMPT/receipt.json" \
+  --commit "$COMMIT" --version "$VERSION" --profile installed-local-rdf-v1 \
+  --tag "v$VERSION" --dist-tag canary --staged
+# After approving them on npmjs.com, run the staged command again until it reports
+# "Every package is published", then verify as after a direct publish.
+pnpm release:verify-published --bundle "$BUNDLE" --commit "$COMMIT" --version "$VERSION" \
+  --profile installed-local-rdf-v1 --tags canary
+```
+
+To approve, open **Staged Packages** in the npmjs.com account settings, choose
+**Add to batch** on each version the command listed (npmjs.com shows the same
+name, version, `canary` tag and shasum), check that the **Batched** list holds
+exactly those, choose **Approve (N)**, then **Approve packages**, and answer the
+one 2FA challenge. Approve stays off while a selected version is still
+validating. npm is rolling batch approval out gradually; if the account does not
+offer it yet, approve the versions one at a time in the order listed, which puts
+dependencies first, or reject them and publish directly as above.
+
+A staged run keeps every check of a direct publish: the certificate, signed-tag
+and ancestry preflight, the integrity check of every existing registry version,
+the recheck of package and evidence bytes just before the first write,
+dependency order, and the identity of each tarball before and after its
+`npm stage publish`. It also downloads each staged copy (`npm stage download`)
+and compares its size, SHA-256 and integrity with the certified tarball, and its
+tag with the requested one, both for copies staged by an earlier run and right
+after staging. npm names the file it downloads after the archive's own name and
+version, so that download runs under Node's permission model, with npm allowed to
+write only inside a fresh scratch folder: an archive whose name or version leads
+elsewhere fails there with `ERR_ACCESS_DENIED` and writes nothing. A copy that
+differs, or fails that way, stops the run before anything more is staged and
+names the stage id to reject. Each run reuses what is published, checks again
+what is staged, leaves alone a version whose approval is still processing (the
+tag is on it, but npm does not show the version yet), and stages only the rest,
+so after a failure or a partial approval the same command runs again. Failures
+carry npm's error code at most, never its output.
+
+npm approves each version of a batch on its own and does not roll back the ones
+that succeeded, so a batch can end partly published; the next run names every
+published package whose internal dependency is not published yet. For that
+reason `--staged` refuses the tags nodes update from (`latest`, `dev`, `beta`,
+`next`, `mainnet` and `testnet`): stage with `canary`, and move the others with
+`release:promote` once `verify-published --tags canary` passes. A staged version
+keeps the tag it was staged with; to change it, reject the version and run the
+command again. Staging a package name npm has never seen also publishes a public
+`0.0.0-stage` placeholder version of it.
+
 ### 6c) Create the GitHub Release (manual)
 
 Because there is no tag-triggered release workflow, make the Release by hand from the signed tag. **This section owns GitHub Release note generation.** The notes are the matching `CHANGELOG.md` section copied *verbatim* — including its `### Upgrading from <PRIOR>` matrix, if §10 put one there — with only fixed metadata added around it. Do not reword, reorder, or drop bullets while assembling; if the notes need to say something the CHANGELOG does not, fix the CHANGELOG first so the two cannot drift.

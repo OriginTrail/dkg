@@ -226,6 +226,7 @@ function runtimePrivateQueryAgent(options: {
     resolveContextGraphReadAuthority:
       QueryMethods.prototype.resolveContextGraphReadAuthority,
     canReadContextGraph: QueryMethods.prototype.canReadContextGraph,
+    assertSharedMemoryQueryReadinessV1: ContextGraphPartitionQueryMethods.prototype.assertSharedMemoryQueryReadinessV1,
   };
   return {
     agent,

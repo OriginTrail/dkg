@@ -443,6 +443,12 @@ function scrollRoot(key: string): HTMLElement {
   return el;
 }
 
+function retryIn(selector: string): HTMLButtonElement {
+  const button = [...document.querySelectorAll<HTMLButtonElement>(`${selector} button`)].find(b => b.textContent === 'Retry');
+  if (!button) throw new Error(`Missing Retry in ${selector}`);
+  return button;
+}
+
 async function click(testId: string): Promise<void> {
   await act(async () => {
     query(testId).dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -530,6 +536,52 @@ describe('ProjectView entity detail navigation', () => {
     await click('open-activity-entity'); await flush();
     expect(document.querySelector('[data-testid="entity-detail"]')).toBeNull();
     expect(document.body.textContent).toContain('has no details in this view');
+  });
+
+  it('retries a failed resource detail read', async () => {
+    const uri = 'urn:remote:record';
+    fetchMemoryEntityMock.mockRejectedValueOnce(new Error('Resource details unavailable'));
+    await act(async () => window.dispatchEvent(new CustomEvent('v10:open-entity', {
+      detail: { contextGraphId: 'cg-test', entityUri: uri },
+    })));
+    await flush();
+    expect(document.body.textContent).toContain('Resource details unavailable');
+    fetchMemoryEntityMock.mockResolvedValueOnce({ partial: false, blankGraphs: [], triples: [
+      { subject: uri, predicate: NAME, object: '"Remote record"', layer: 'working', subGraph: 'remote' },
+    ] });
+    await act(async () => retryIn('.v10-layer-action-note').click());
+    await flush();
+    expect(query('entity-detail').dataset.entity).toBe(uri);
+    expect(document.body.textContent).not.toContain('Resource details unavailable');
+  });
+
+  it('retries a context graph list that failed to load', async () => {
+    await act(async () => root.unmount());
+    apiWrapperMock.fetchContextGraphs.mockRejectedValueOnce(new Error('HTTP 503'));
+    root = createRoot(document.getElementById('root')!);
+    await act(async () => {
+      root.render(React.createElement(ProjectView, { contextGraphId: 'cg-test' }));
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Couldn’t load context graph.');
+    const calls = apiWrapperMock.fetchContextGraphs.mock.calls.length;
+    await act(async () => retryIn('.v10-view-placeholder').click());
+    await flush();
+    expect(apiWrapperMock.fetchContextGraphs).toHaveBeenCalledTimes(calls + 1);
+    expect(document.body.textContent).not.toContain('Couldn’t load context graph.');
+  });
+
+  it('keeps the loaded context graph when a refresh fails, and retries it', async () => {
+    apiWrapperMock.fetchContextGraphs.mockRejectedValueOnce(new Error('HTTP 503'));
+    // Coming back to the tab refreshes the list at once.
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    await flush();
+    expect(document.body.textContent).toContain('Couldn’t refresh this context graph. Showing what was last loaded.');
+    const calls = apiWrapperMock.fetchContextGraphs.mock.calls.length;
+    await act(async () => retryIn('.v10-stale-banner').click());
+    await flush();
+    expect(apiWrapperMock.fetchContextGraphs).toHaveBeenCalledTimes(calls + 1);
+    expect(document.querySelector('.v10-stale-banner')).toBeNull();
   });
 
   it('keeps fetched details for the current selection when an older request finishes late', async () => {

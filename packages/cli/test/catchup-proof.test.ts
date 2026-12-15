@@ -5,6 +5,7 @@ import {
   catchupPlaneProvenByData,
   catchupPlaneProvenByUnanimousEmpty,
   catchupPlaneReady,
+  catchupUnanimousEmptyPersistable,
 } from '../src/catchup-proof.js';
 
 describe('catch-up plane proof predicates', () => {
@@ -383,5 +384,58 @@ describe('catch-up plane proof predicates', () => {
       { ...cleanEmptyRound, emptyResponses: 1 },
       { isPrivate: false },
     )).toBe(false);
+  });
+
+  // On testnet a relay-only peer on an older build opened the shared-memory
+  // fetch on every round and reset it before the first page while 15 peers
+  // answered empty, and the joining node could not write into the new graph.
+  describe('a peer that fails before its first page', () => {
+    /** What the requester reports for that peer: a transport failure, nothing else. */
+    const resetBeforeFirstPage = { failedPeers: 1, backoffWorthyFailures: 1 };
+    const fifteenEmptyPeers = { ...noEvidence, emptyPeers: 15 };
+    const round = { ...cleanEmptyRound, emptyResponses: 15, failedPeers: 1 };
+
+    it('stands aside: the empty shared-memory round is proven and may be written down', () => {
+      expect(catchupPeerPlaneEvidence(resetBeforeFirstPage, {
+        plane: 'shared-memory',
+        completedWithoutFailure: false,
+      })).toEqual({ verifiedDataPeers: 0, verifiedPrivateOnlyPeers: 0, emptyPeers: 0, authorityEmptyPeers: 0 });
+      expect(catchupPlaneReady(fifteenEmptyPeers, round, { isPrivate: false })).toBe(true);
+      expect(catchupUnanimousEmptyPersistable(round, { plane: 'shared-memory' })).toBe(true);
+    });
+
+    it('still keeps a durable empty verdict from being written down', () => {
+      // A hosted empty graph has its curator's own word on the durable plane,
+      // so the whole-round verdict there keeps waiting for every peer.
+      expect(catchupUnanimousEmptyPersistable(round, { plane: 'durable' })).toBe(false);
+      expect(catchupUnanimousEmptyPersistable(cleanEmptyRound, { plane: 'durable' })).toBe(true);
+      expect(catchupUnanimousEmptyPersistable(undefined, { plane: 'durable' })).toBe(true);
+    });
+
+    it.each([
+      ['its transport failed after it delivered a page', { failedPhases: 1, backoffWorthyFailures: 1 }],
+      ['its metadata ran out of time after it delivered a page', { timedOutPhases: 1, bytesReceived: 2_048 }],
+    ])('voids the verdict when instead %s', (_label, peerRound) => {
+      const evidence = catchupPeerPlaneEvidence(peerRound, {
+        plane: 'shared-memory',
+        completedWithoutFailure: false,
+      });
+      expect(evidence.incompleteResponders).toBe(1);
+      const completion = { ...fifteenEmptyPeers, incompleteResponders: 1 };
+      const diagnostics = { ...cleanEmptyRound, emptyResponses: 15, ...peerRound };
+      expect(catchupPlaneReady(completion, diagnostics, { isPrivate: false })).toBe(false);
+    });
+
+    it('does not stand in for a curator that did not answer', () => {
+      expect(catchupPlaneReady(fifteenEmptyPeers, { ...round, authorityUnanswered: true }, { isPrivate: false }))
+        .toBe(false);
+    });
+
+    it('does not hide content that another peer delivered', () => {
+      const withData = { ...round, fetchedDataTriples: 40 };
+      expect(catchupPlaneReady(fifteenEmptyPeers, withData, { isPrivate: false })).toBe(false);
+      expect(catchupPlaneReady({ ...fifteenEmptyPeers, verifiedDataPeers: 1 }, withData, { isPrivate: false }))
+        .toBe(true);
+    });
   });
 });
