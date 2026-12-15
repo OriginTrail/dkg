@@ -890,7 +890,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         emitMemoryGraphChanged?.({ contextGraphId: resolvedContextGraphId, layers: ["wm"], subGraphName, operation: "assertion_finalized", source: "api" });
       }
 
-      const errors: Array<{ phase: string; error: string }> = [];
+      const errors: Array<{ phase: string; error: string; code?: string; retryable?: boolean }> = [];
       const respondWithPartialStoreFailure = (
         error: unknown,
         phase: 'swm-share' | 'vm-publish',
@@ -944,7 +944,9 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             return jsonResponse(res, failure.status, partialDurableShareFailure(result, failure.body, name), undefined, failure.headers);
           }
           Object.assign(result, decision.recovery);
-          errors.push({ phase: "swm-share", error: decision.message });
+          const { code, retryable } = decision.response.body;
+          errors.push({ phase: "swm-share", error: decision.message,
+            ...(typeof code === 'string' ? { code } : {}), ...(typeof retryable === 'boolean' ? { retryable } : {}) });
         }
       }
       if (alsoPublishVm === true || (typeof alsoPublishVm === "object" && alsoPublishVm !== null)) {
