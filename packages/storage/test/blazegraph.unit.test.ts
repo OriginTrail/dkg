@@ -8,6 +8,7 @@ import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import {
   externalStorePriorityScheduler,
   getExternalStorePrioritySchedulerSnapshot,
+  StorePriorityScheduler,
 } from '../src/store-priority-scheduler.js';
 import { SparqlTermValidationError } from '@origintrail-official/dkg-core';
 import { observeInvalidSparqlTerms } from './helpers/invalid-sparql-term-observer.js';
@@ -877,24 +878,46 @@ describe('BlazegraphStore (mocked HTTP)', () => {
       expect(cancelled).toEqual([sentId()]);
     });
 
-    it('keeps its slot until the cancel is answered, and still fails when the cancel cannot be sent', async () => {
-      let answerCancel!: () => void;
-      const cancelAnswered = new Promise<void>((resolve) => { answerCancel = resolve; });
+    /**
+     * Two stores on one single-slot scheduler, as one Blazegraph's requests share their admission: the first gives up
+     * on an update after 20 ms, and the second has an update waiting for the slot. Blazegraph holds the first update
+     * until its request is aborted, answers the cancel as `cancel` says, and answers the waiting update at once.
+     */
+    function oneSlot(cancel: (init?: RequestInit) => Promise<Response>) {
+      const slot = new StorePriorityScheduler({ maxConcurrent: 1, queueWaitTimeoutMs: 10_000 });
+      const waiting = 'INSERT DATA { GRAPH <http://g> { <http://s> <http://p> "waiting" } }';
       setFetch(async (url, init) => {
-        if (String(url).includes('cancelQuery')) {
-          await cancelAnswered;
-          throw new Error('connection refused');
-        }
+        if (new URL(String(url)).searchParams.has('cancelQuery')) return cancel(init);
+        if (String(init?.body) === waiting) return new Response(null, { status: 200 });
         return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
         });
       });
-      const s = new BlazegraphStore(baseUrl, { timeout: 20 });
-      const update = s.update('DELETE WHERE { ?s ?p ?o }');
+      const giving = new BlazegraphStore(baseUrl, { isolatedScheduler: slot, timeout: 20 });
+      const other = new BlazegraphStore(baseUrl, { isolatedScheduler: slot, timeout: 10_000 });
+      const sent = (body: string) => fetchCalls.some(([, init]) => String(init?.body) === body);
+      return { giving, waits: () => other.update(waiting), waitingSent: () => sent(waiting) };
+    }
+
+    it('keeps its slot until the cancel is answered, and still fails when the cancel cannot be sent', async () => {
+      let answerCancel!: () => void;
+      const cancelAnswered = new Promise<void>((resolve) => { answerCancel = resolve; });
+      const { giving, waits, waitingSent } = oneSlot(async () => {
+        await cancelAnswered;
+        throw new Error('connection refused');
+      });
+      const update = giving.update('DELETE WHERE { ?s ?p ?o }');
       await waitForCondition(() => fetchCalls.length === 2, 'the cancel was not sent');
+      const waiting = waits();
+      // The slot is still the abandoned update's: the waiting update is not sent while the cancel is unanswered.
       expect(await outcomeWithin(update, 50)).toBe('still-pending');
+      expect(await outcomeWithin(waiting, 50)).toBe('still-pending');
+      expect(waitingSent()).toBe(false);
       answerCancel();
-      expect(await outcomeWithin(update, 1_000)).toMatchObject({ name: 'TimeoutError', outcome: 'indeterminate' });
+      expect(await outcomeWithin(update, 1_000)).toMatchObject({ name: 'TimeoutError', operation: 'update', outcome: 'indeterminate' });
+      // Then it frees the slot, and the waiting update goes.
+      expect(await outcomeWithin(waiting, 1_000)).toBe('resolved');
+      expect(fetchCalls).toHaveLength(3);
     });
 
     it('stops waiting for a cancel that never answers at the cancel deadline, keeps its error and frees its slot', async () => {
@@ -908,24 +931,22 @@ describe('BlazegraphStore (mocked HTTP)', () => {
         return cancelDeadline.signal;
       });
       try {
-        let held = true;
-        setFetch(async (_url, init) => {
-          if (!held) return new Response(null, { status: 200 });
-          // An update held until its request is aborted, and a cancel that is never answered.
-          return new Promise<Response>((_resolve, reject) => {
-            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
-          });
-        });
-        const s = new BlazegraphStore(baseUrl, { timeout: 20 });
-        const update = s.update('DELETE WHERE { ?s ?p ?o }');
+        // A cancel that is never answered: its request ends only when its own signal aborts.
+        const { giving, waits, waitingSent } = oneSlot((init) => new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+        }));
+        const update = giving.update('DELETE WHERE { ?s ?p ?o }');
         await waitForCondition(() => fetchCalls.length === 2, 'the cancel was not sent');
         expect(new URL(String(fetchCalls[1]![0])).searchParams.has('cancelQuery')).toBe(true);
         expect(cancelDeadlines).toEqual([5_000]);
+        const waiting = waits();
         expect(await outcomeWithin(update, 50)).toBe('still-pending');
+        expect(await outcomeWithin(waiting, 50)).toBe('still-pending');
+        expect(waitingSent()).toBe(false);
         cancelDeadline.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
         expect(await outcomeWithin(update, 1_000)).toMatchObject({ name: 'TimeoutError', operation: 'update', outcome: 'indeterminate' });
-        held = false;
-        expect(await outcomeWithin(s.update('INSERT DATA { GRAPH <http://g> { <http://s> <http://p> "o" } }'), 1_000)).toBe('resolved');
+        expect(await outcomeWithin(waiting, 1_000)).toBe('resolved');
+        expect(fetchCalls).toHaveLength(3);
       } finally {
         spy.mockRestore();
       }
