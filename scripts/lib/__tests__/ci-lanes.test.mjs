@@ -69,7 +69,7 @@ test('emitted agent deadlines cover both inventories when policy counts and lane
     fs.writeFileSync(path.join(root, 'scripts/ci/agent-shard-policy.json'), JSON.stringify(policy));
     const env = { ...process.env }; delete env.GITHUB_OUTPUT;
     const matrices = JSON.parse(execFileSync(process.execPath, [path.join(root, 'scripts/ci/emit-test-matrices.mjs')], { env, encoding: 'utf8' }));
-    const expected = policy.lanes.flatMap(lane => lane.shards.map(() => 12));
+    const expected = policy.lanes.flatMap(lane => lane.shards.map(() => 15));
     assert.deepEqual(matrices['tornado-agent'].include.map(row => row.timeoutMinutes), expected);
     for (const [job, { include }] of Object.entries(matrices)) {
       if (job !== 'tornado-agent') assert.ok(include.every(row => row.timeoutMinutes === undefined), job);

@@ -32,7 +32,7 @@ interface Internals {
   defaultAgentAddress?: string;
   resolveRfc64CatalogReceiverAuthorityV1(contextGraphId: string): unknown;
   resolveRfc64AcceptedCompatibilityAuthorityV1(contextGraphId: string): unknown;
-  resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId: string): boolean | undefined;
+  resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId: string): 'allowed' | 'denied' | 'pending' | 'legacy';
   getExplicitAccessPolicy(contextGraphId: string): Promise<'private' | 'public' | null>;
   resolveSwmTransportAuthority(contextGraphId: string, options: unknown): Promise<unknown>;
   resolveMetadataConfirmation(contextGraphId: string): Promise<import("../src/context-graph-meta-confirmation.js").ContextGraphMetadataConfirmation>;
@@ -297,7 +297,7 @@ describe('private root SWM on the legacy member lane (#2858)', () => {
   });
 
   it('admits SWM for a member of a blocked private graph through the legacy checks', async () => {
-    vi.spyOn(internals, 'resolveAcceptedRfc64SharedMemoryAuthorityV1').mockReturnValue(false);
+    vi.spyOn(internals, 'resolveAcceptedRfc64SharedMemoryAuthorityV1').mockReturnValue('denied');
     const lane = vi.spyOn(internals, 'resolvePrivateRootSwmLegacyLaneV1').mockResolvedValue({ outcome: 'allowed' });
     vi.spyOn(internals, 'resolveMetadataConfirmation').mockResolvedValue({ outcome: 'confirmed' });
     const canRead = vi.spyOn(internals, 'resolveContextGraphReadAuthority').mockResolvedValue({ outcome: 'allowed', grantScope: 'caller', source: 'registered-chain', reason: 'private-roster', metadataBootstrap: 'forbidden' });
@@ -315,7 +315,7 @@ describe('private root SWM on the legacy member lane (#2858)', () => {
     expect(canRead).not.toHaveBeenCalled();
 
     // An accepted RFC-64 admission needs neither.
-    vi.mocked(internals.resolveAcceptedRfc64SharedMemoryAuthorityV1).mockReturnValue(true);
+    vi.mocked(internals.resolveAcceptedRfc64SharedMemoryAuthorityV1).mockReturnValue('allowed');
     lane.mockClear();
     await expect(internals.canUseSharedMemoryForContextGraph(PRIVATE_CG)).resolves.toBe(true);
     expect(lane).not.toHaveBeenCalled();

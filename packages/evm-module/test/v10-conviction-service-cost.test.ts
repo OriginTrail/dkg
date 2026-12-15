@@ -1,4 +1,4 @@
-// PublishingConviction 10.2.0 — coverServiceCost, the allowance spend behind
+// PublishingConviction 10.4.0 — coverServiceCost, the allowance spend behind
 // Conviction Account service spending (OT-RFC-27).
 //
 // Every call goes through MockServiceSubscriptions, a stub registered in the
@@ -9,11 +9,15 @@
 //   - the gate: only the contract the Hub names ServiceSubscriptions, looked up
 //     on every call;
 //   - the refusals and their order: a zero value, a wired treasury, an unknown
-//     or expired account, an account that 10.0.8 or 10.1.0 scheduled, and an
-//     allowance short of the cost, with no partial effect;
+//     or expired account, and an allowance short of the cost, the top-up buffer
+//     alone for an account that 10.0.8 or 10.1.0 scheduled, with no partial
+//     effect;
 //   - the spend, exactly as publishing spends: every discount tier, the 1-wei
 //     floor, the window allowance first and then the top-up buffer, a window
 //     shared with publishing, and a later window's own allowance;
+//   - an account that 10.0.8 or 10.1.0 scheduled spends from its top-up buffer
+//     alone while the cap is 0, at its discount tier, and its window is not
+//     written;
 //   - nothing is booked to the staker pool and no TRAC moves, whether the spend
 //     comes from the window or the top-up buffer: the whole cost is returned
 //     for ServiceSubscriptions to book, while a publish of the same cost books
@@ -66,7 +70,7 @@ async function deployFixture() {
   return { ...stack, EpochStorage, ParametersStorage, ConvictionStakingStorage, PublishingConviction, Stub };
 }
 
-describe('@integration PublishingConviction 10.2.0 coverServiceCost', function () {
+describe('@integration PublishingConviction 10.4.0 coverServiceCost', function () {
   let accounts: SignerWithAddress[];
   let HubContract: Hub;
   let Token: Token;
@@ -251,20 +255,31 @@ describe('@integration PublishingConviction 10.2.0 coverServiceCost', function (
         .withArgs(accountId, acct.expiresAtEpoch);
     });
 
-    it('an account that 10.0.8 or 10.1.0 scheduled reverts EmissionAlreadyScheduled, after the expiry check, with no partial effect', async () => {
+    it('an account that 10.0.8 or 10.1.0 scheduled has only its top-up buffer to spend: a cost its base would cover but its buffer not reverts InsufficientAllowance, with no partial effect', async () => {
       const harness = await deployScheduleHarness(HubContract);
       const { accountId } = await createAccountFor(owner);
       await harness.scheduleInFull(accountId);
       expect((await PCS.getAccount(accountId)).lastSettledWindow).to.equal(lock);
-      await topUp(owner, accountId, 100n * TRAC);
+      const B = COMMITTED_TRAC / lock;
+      const epoch = await ChronosContract.getCurrentEpoch();
 
-      await expect(coverCall(accountId, TRAC))
-        .to.be.revertedWithCustomError(Logic, 'EmissionAlreadyScheduled')
-        .withArgs(accountId);
+      // No buffer: not even 1 wei, with the window's base untouched.
+      await expect(coverCall(accountId, 1n))
+        .to.be.revertedWithCustomError(Logic, 'InsufficientAllowance')
+        .withArgs(accountId, epoch, 1n, 0n);
+
+      const buffer = 100n * TRAC;
+      await topUp(owner, accountId, buffer);
+      const value = valueFor(buffer + 1n);
+      expect(costOf(value, 2_000n)).to.equal(buffer + 1n);
+      expect(buffer + 1n).to.be.lessThan(B);
+      await expect(coverCall(accountId, value))
+        .to.be.revertedWithCustomError(Logic, 'InsufficientAllowance')
+        .withArgs(accountId, epoch, buffer + 1n, buffer);
       expect(await PCS.windowSpent(accountId, 0n)).to.equal(0n);
-      expect(await PCS.topUpBalance(accountId)).to.equal(100n * TRAC);
+      expect(await PCS.topUpBalance(accountId)).to.equal(buffer);
 
-      // The zero value and the treasury come first; an expired account reports its expiry.
+      // The zero value comes first; an expired account reports its expiry.
       await expect(coverCall(accountId, 0n)).to.be.revertedWithCustomError(Logic, 'ZeroServiceValue');
       const acct = await PCS.getAccount(accountId);
       await time.increaseTo(acct.expiresAtTimestamp);
@@ -436,6 +451,48 @@ describe('@integration PublishingConviction 10.2.0 coverServiceCost', function (
       expect(next.spend.cost).to.equal(80n * TRAC);
       expect(await creditedRanges(next.receipt)).to.deep.equal([]);
       expect(await PCS.topUpBalance(accountId)).to.equal(buffer - overflow - 80n * TRAC);
+    });
+
+    it('an account that 10.0.8 or 10.1.0 scheduled spends from its top-up buffer alone while the cap is 0, at its discount tier: its window is not written, and nothing is booked or moved', async () => {
+      const harness = await deployScheduleHarness(HubContract);
+      const vaultAddress = await Vault.getAddress();
+      const buffer = 20n * TRAC;
+      const value = 17n * TRAC;
+      for (const [committedTrac, bps] of [
+        [50_000n, 2_000n],
+        [1_000_000n, 7_500n],
+      ] as Array<[bigint, bigint]>) {
+        const { accountId } = await createAccountFor(owner, committedTrac * TRAC);
+        await harness.scheduleInFull(accountId);
+        await topUp(owner, accountId, buffer);
+        expect((await PCS.getAccount(accountId)).discountBps).to.equal(bps);
+        const cost = costOf(value, bps);
+        const epoch = await ChronosContract.getCurrentEpoch();
+        const vaultBefore = await Token.balanceOf(vaultAddress);
+        const carryBefore = await ES.accumulatedRemainder(STAKER_SHARD_ID);
+
+        const { receipt, spend } = await cover(accountId, value);
+
+        expect(spend.cost, `cost at ${bps} bps`).to.equal(cost);
+        expect(spend.discountBps).to.equal(bps);
+        expect(spend.spentFromWindow).to.equal(0n);
+        expect(spend.spentFromTopUp).to.equal(cost);
+        expect(spend.window).to.equal(0n);
+        expect(spend.epoch).to.equal(epoch);
+        await expect(receipt)
+          .to.emit(Logic, 'ServiceCostCovered')
+          .withArgs(accountId, buyer.address, SUBSCRIPTION_ID, value, cost, epoch, 0n, 0n, cost);
+
+        expect(await PCS.windowSpent(accountId, 0n)).to.equal(0n);
+        expect(await PCS.topUpBalance(accountId)).to.equal(buffer - cost);
+        expect((await PCS.getAccount(accountId)).lastSettledWindow).to.equal(lock);
+        expect(await creditedRanges(receipt)).to.deep.equal([]);
+        expect(await ES.accumulatedRemainder(STAKER_SHARD_ID)).to.equal(carryBefore);
+        expect(await tokenLogCount(receipt)).to.equal(0);
+        expect(await Token.balanceOf(vaultAddress)).to.equal(vaultBefore);
+      }
+      // At the 7,500 bps tier 17 TRAC costs 4.25 TRAC.
+      expect(costOf(value, 7_500n)).to.equal((425n * TRAC) / 100n);
     });
 
     it('in one block, a service spend and a publish of the same cost spend the same split; only the publish books it, over the Knowledge Asset epochs', async () => {

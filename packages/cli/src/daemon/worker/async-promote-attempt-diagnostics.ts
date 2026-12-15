@@ -144,6 +144,12 @@ export function promoteFailureReason(job: PromoteJob, message: string, log: Prom
   return reason;
 }
 
+/** A classified diagnostic that names its stage keeps it; otherwise the publisher's message tag decides. */
+function promoteAttemptStage(classified: ClassifiedPromoteError, message: string) {
+  const diagnostic = classified.diagnostic;
+  return diagnostic !== undefined && 'stage' in diagnostic ? diagnostic.stage : diagnosticPromoteStage(message);
+}
+
 /**
  * Emit privacy-bounded evidence before queue.fail() makes a terminal row
  * externally clearable. Diagnostics are best-effort and can never change the
@@ -178,7 +184,7 @@ export function logPromoteAttemptFailure(input: {
         maxAttempts: input.job.attempt.maxRetries,
         promoteStartedMarkerPersisted: input.promoteStarted,
         swmCommitObserved: false,
-        stage: diagnosticPromoteStage(input.message),
+        stage: promoteAttemptStage(input.classified, input.message),
         classification: input.classified.classification,
         retryable: input.classified.retryable,
         errorName: input.classified.diagnostic?.name

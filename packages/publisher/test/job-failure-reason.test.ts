@@ -159,7 +159,7 @@ describe('a publish job failure records a short reason', () => {
   });
   afterEach(() => Logger.setSink(null));
 
-  it('keeps the code, and logs the whole reduced text only when the reason was cut', () => {
+  it('keeps the code and remains pure when reducing a long reason', () => {
     const failure = createLiftJobFailureMetadata({
       failedFromState: 'broadcast',
       code: 'rpc_unavailable',
@@ -169,13 +169,8 @@ describe('a publish job failure records a short reason', () => {
     expect(failure.code).toBe('rpc_unavailable');
     expect(failure.message.length).toBeLessThanOrEqual(JOB_FAILURE_REASON_MAX_LENGTH);
     expect(failure.message.endsWith('…')).toBe(true);
-    expect(logged).toHaveLength(1);
-    expect(logged[0]!.level).toBe('warn');
-    expect(logged[0]!.message).toContain('urn:dkg:publisher:error:job-long failed (rpc_unavailable): endpoint refused');
-    expect(logged[0]!.message).toContain('server response 429 Too Many Requests (code=SERVER_ERROR)');
-    expect(logged[0]!.message).not.toContain('SECRET-API-KEY');
+    expect(logged).toHaveLength(0);
 
-    logged.length = 0;
     const short = createLiftJobFailureMetadata({
       failedFromState: 'broadcast', code: 'tx_reverted', message: ETHERS_REVERT, errorPayloadRef: 'urn:dkg:publisher:error:job-short',
     });
@@ -192,9 +187,7 @@ describe('a publish job failure records a short reason', () => {
       errorPayloadRef: 'urn:dkg:publisher:error:job-cut',
     });
     expect(failure.message.length).toBeLessThanOrEqual(JOB_FAILURE_REASON_MAX_LENGTH);
-    expect(logged).toHaveLength(1);
-    expect(logged[0]!.message.endsWith('endpoint refused the request; send failed…')).toBe(true);
-    expect(logged[0]!.message).not.toContain('SECRET');
+    expect(logged).toHaveLength(0);
   });
 
   it('on the broadcast path, with the code the raw text classifies to', () => {
@@ -215,6 +208,7 @@ describe('a publish job failure records a short reason', () => {
     expect(failure.message.startsWith('authority read failed: no answer;')).toBe(true);
     expect(failure.message.length).toBeLessThanOrEqual(JOB_FAILURE_REASON_MAX_LENGTH);
     expect(failure.message.endsWith('…')).toBe(true);
+    expect(logged).toHaveLength(0);
   });
 });
 

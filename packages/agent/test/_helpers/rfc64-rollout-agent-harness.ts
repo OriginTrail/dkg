@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  assertUnsignedContextGraphPolicyEnvelopeV1,
   computeNetworkId,
   type CatalogSealDeploymentProfileV1,
   type ContextGraphIdV1,
@@ -37,11 +38,13 @@ export const RFC64_ROLLOUT_DEPLOYMENT = Object.freeze({
 }) as CatalogSealDeploymentProfileV1;
 
 export function rfc64RolloutPolicyEnvelope() {
-  return unsignedOpenContextGraphPolicyEnvelopeV1(buildOpenOwnerContextGraphPolicyV1({
+  const envelope = unsignedOpenContextGraphPolicyEnvelopeV1(buildOpenOwnerContextGraphPolicyV1({
     networkId: RFC64_ROLLOUT_NETWORK_ID,
     contextGraphId: RFC64_ROLLOUT_CONTEXT_GRAPH_ID,
     ownerAddress: RFC64_ROLLOUT_AUTHOR,
   }));
+  assertUnsignedContextGraphPolicyEnvelopeV1(envelope);
+  return envelope;
 }
 
 export function rfc64RolloutActivation(

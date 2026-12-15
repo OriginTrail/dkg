@@ -9,10 +9,10 @@
 import { jobFailureReason, type IntentLookupResult, type PersistedLiftJob } from '@origintrail-official/dkg-publisher';
 
 export function publisherJobView<T extends PersistedLiftJob>(job: T): T {
-  const { failure } = job as { failure?: { message?: unknown } };
-  if (typeof failure?.message !== 'string') return job;
+  if (job.status !== 'failed') return job;
+  const { failure } = job;
   const message = jobFailureReason(failure.message);
-  return message === failure.message ? job : { ...job, failure: { ...failure, message } } as T;
+  return message === failure.message ? job : { ...job, failure: { ...failure, message } };
 }
 
 /** The jobs an intent lookup answers with, each as {@link publisherJobView}; any other answer is left as it is. */

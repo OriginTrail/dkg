@@ -1,8 +1,8 @@
+import { hasPromoteCommitMarkerFormat, usesLegacyPromoteStorageLane } from './async-promote-format.js';
 import { recordUnstartedPromoteAttempt, canRetireBoundRejection, PROMOTE_NO_EFFECT_REJECTION_CODE } from './promote-no-effect-rejection.js';
 import { asyncAdmissionUsage } from '@origintrail-official/dkg-core';
 import { isBoundPromoteJob } from './bound-promote-job.js';
 import {
-  ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION,
   type PromoteAttemptError,
   type PromoteAttemptState,
   type PromoteJob,
@@ -65,15 +65,14 @@ export function isAutomaticallyRecoverablePostCommitFailure(job: PromoteJob): bo
   return job.state === 'failed'
     && job.reason === undefined
     && job.commitMarker?.swmInserted !== true
-    && (job.formatVersion ?? 0) >= ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION
-    && (job.formatVersion ?? 0) <= 4
+    && hasPromoteCommitMarkerFormat(job.formatVersion)
     && !missingStorageLaneForAuthorOnlyJob(job)
     && !requiresManualInspection(job)
     && isPromotePostCommitAttemptError(job.attempt.lastError);
 }
 
 export function missingStorageLaneForAuthorOnlyJob(job: PromoteJob): boolean {
-  return (job.formatVersion ?? 0) < 3
+  return usesLegacyPromoteStorageLane(job.formatVersion)
     && job.request.agentAddress === undefined
     && job.request.authorAgentAddress !== undefined;
 }

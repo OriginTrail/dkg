@@ -13,12 +13,16 @@
  * the owner signs its consent; and any other buyer brings its signature.
  *
  * An old account, one that `PublishingConviction` 10.0.8 or 10.1.0 scheduled
- * in full, cannot opt in (`EmissionAlreadyScheduled`): the way on is a new
- * account (`POST /api/pca`), opted in, with the buyer wallet added.
+ * in full, opts in from `ServiceSubscriptions` 1.4.0 and `PublishingConviction`
+ * 10.4.0 on and pays for services from its window's base, up to the cap per
+ * window the Hub owner sets, and then from its top-up buffer; older contracts
+ * refuse it (`EmissionAlreadyScheduled`), and there the way on is a new account
+ * (`POST /api/pca`), opted in, with the buyer wallet added.
  */
 import { ethers } from 'ethers';
 import type { BuyerGrantTerms, BuyerLimits, TxResult } from '@origintrail-official/dkg-chain';
 import { MarketplaceRefusal, type Buyer } from './buyer.js';
+import { keepConsent, type Consent } from './consents.js';
 
 export interface GrantRequest {
   /** By default the buyer wallet. */
@@ -70,15 +74,16 @@ export async function removeBuyer(buyer: Buyer, accountId: bigint, grantee: stri
 
 /**
  * The buyer wallet's consent to a grant on the account at its current nonce,
- * for the owner's browser wallet to send with `addBuyer`. Sends nothing.
+ * for the owner's browser wallet to send with `addBuyer`, kept so the account
+ * read can say what became of it (consents.ts). Sends nothing.
  */
-export async function buyerConsent(buyer: Buyer, accountId: bigint, limits: BuyerLimits) {
+export async function buyerConsent(buyer: Buyer, accountId: bigint, limits: BuyerLimits): Promise<Consent> {
   if (!(await buyer.chain.getPublishingConvictionAccountInfo(accountId))) {
     throw new MarketplaceRefusal('ERC721NonexistentToken', [String(accountId)]);
   }
   const terms: BuyerGrantTerms = { accountId, buyer: buyer.buyerWallet, ...limits, nonce: await buyer.chain.grantNonce(accountId) };
   const { digest, signature } = await buyer.chain.signBuyerGrant(terms);
-  return {
+  const consent: Consent = {
     terms: {
       accountId: accountId.toString(),
       buyer: terms.buyer,
@@ -89,4 +94,6 @@ export async function buyerConsent(buyer: Buyer, accountId: bigint, limits: Buye
     digest,
     buyerSignature: signature,
   };
+  await keepConsent(buyer.store.dir, consent, (await buyer.chain.getEpochTimes()).now);
+  return consent;
 }
