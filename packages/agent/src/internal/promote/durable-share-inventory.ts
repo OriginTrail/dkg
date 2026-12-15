@@ -1,3 +1,5 @@
+import { withRpcRequestContext, withRpcRequestTimeout } from '@origintrail-official/dkg-chain';
+import { withDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
 import { inventoryHandoffPendingFailure, inventoryHandoffPendingReason, throwInventoryRecoveryFailure } from './inventory-recovery-failure.js';
 import { rfc64SwmInventorySettlementCanConvergeV1 } from '../../rfc64/swm-inventory-settlement-outlook-v1.js';
 import { commitConfirmedDurableShareInventory } from './durable-vm-share-inventory.js';
@@ -36,7 +38,10 @@ async function reopenedLaneAfterAdmission(agent: DKGAgent, contextGraphId: strin
   if (reason !== 'inactive-lane' && reason !== 'authority-transition') return false;
   try {
     if (!rfc64SwmInventorySettlementCanConvergeV1(agent.rfc64CatalogAuthorityRefreshFailureReasonV1(contextGraphId))) return false;
-    const selection = await agent.reconcileRfc64CatalogResponsibilityV1(contextGraphId);
+    // This is a best-effort repair of a committed share, with its durable job still owning retries.
+    const selection = await withDefaultStoreWorkPriority('background', () => withRpcRequestContext(
+      { requestClass: 'background' }, () => withRpcRequestTimeout(5_000, 'Committed share responsibility repair',
+        () => agent.reconcileRfc64CatalogResponsibilityV1(contextGraphId))));
     return selection.active && selection.mode !== 'legacy';
   } catch { return false; }
 }

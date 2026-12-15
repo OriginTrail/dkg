@@ -2,8 +2,8 @@
 // tests, its fixture node (fixture-node.ts) and its screenshots: a node with a
 // subscription this epoch and the next, a node that never subscribed, one
 // whose plan ended, one with the marketplace off, a caller without the
-// node-admin token, an epoch that is ending, a Core node that has not started
-// selling, and an Edge node, which buys but cannot sell. Addresses, hashes,
+// node-admin token, an epoch that is ending, a Core Node that has not started
+// selling, and an Edge Node, which buys but can't sell. Addresses, hashes,
 // keys and service ids are synthetic.
 import type {
   Account, ActivityAnswer, Budget, Call, CatalogAnswer, ChatCompletion, Consent, Contracts, FundedAnswer, Funding,
@@ -18,7 +18,7 @@ export const FIXTURE_SCENARIOS = ['active', 'none', 'ended', 'off', 'viewer', 'e
 export const fundedScenario = (s: FixtureScenario): boolean => s === 'active' || s === 'viewer' || s === 'ending' || s === 'edge';
 /** The scenarios of a node that never bought: no plan, no subscription. */
 export const neverBought = (s: FixtureScenario): boolean => s === 'none' || s === 'starting';
-/** The scenarios of a node that does not sell: an Edge node, or a Core node whose selling is not set up. */
+/** The scenarios of a node that does not sell: an Edge Node, or a Core Node whose selling is not set up. */
 export const notSelling = (s: FixtureScenario): boolean => s === 'starting' || s === 'edge';
 export type FixtureScenario = (typeof FIXTURE_SCENARIOS)[number];
 
@@ -264,9 +264,21 @@ export function fixtureWorld(nowMs = Date.now()) {
       marketplace: { callId: txHash(0x70), serviceId, seller: offers[serviceId][0].seller, units: 412, ...amount('value', price * 412n), ...amount('budgetLeft', left > 0n ? left : 0n) },
     };
   };
+  // The running epoch's automatic top-ups: none yet, each budget's limit its own value while the plan renews, and the
+  // budget at its soft ceiling due one now.
+  const topUps = (renew: boolean): Plan['topUps'] => ({
+    epoch,
+    services: current.budgets.map((b) => {
+      const due = BigInt(b.used) + BigInt(b.held) >= BigInt(b.softCeiling);
+      return {
+        serviceId: b.serviceId, ...amount('own', BigInt(b.value)), ...amount('toppedUp', 0n), ...amount('limit', renew ? BigInt(b.value) : 0n),
+        runsOutAt: due ? now : null, topUpAt: due && renew ? now : null,
+      };
+    }),
+  });
   const plan = (renew: boolean): Plan => ({
     services: current.budgets.map((b) => ({ serviceId: b.serviceId, serviceClass: 'inference', ...amount('value', BigInt(b.value)), ...amount('maxPricePerUnit', BigInt(b.maxPricePerUnit)) })),
-    source: wallet, renew, ...(renew ? { renewUntilEpoch: epoch + 6 } : {}),
+    source: wallet, renew, ...(renew ? { renewUntilEpoch: epoch + 6 } : {}), topUpLimit: 1, topUps: topUps(renew),
   });
   return {
     now, epoch, startsAt, endsAt, fx, offers, current, next, catalog, detail, storefront, accounts, funding, contracts,
@@ -314,6 +326,7 @@ function planOf(world: FixtureWorld, r: PlanRequest): Plan {
   return {
     services: r.services.map((s) => ({ serviceId: s.serviceId, serviceClass: s.serviceClass, ...amount('value', BigInt(s.value)), ...amount('maxPricePerUnit', BigInt(s.maxPricePerUnit)), ...(s.pinnedSeller !== undefined ? { pinnedSeller: s.pinnedSeller } : {}) })),
     source: sourceOf(world, r.source), renew: r.renew, ...(r.renewUntilEpoch !== undefined ? { renewUntilEpoch: r.renewUntilEpoch } : {}),
+    topUpLimit: r.topUpLimit ?? 1,
   };
 }
 

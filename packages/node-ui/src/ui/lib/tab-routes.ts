@@ -1,30 +1,26 @@
 /**
  * Web address ⇄ centre tab id. Every tab has an address, so refresh, back,
- * forward and bookmarks all land on the same tab (DESIGN.md · Navigation).
+ * forward and bookmarks all land on the same tab (DESIGN.md, Navigation).
  *
  * Places get short paths; things you open get readable paths with their id.
  * Anything else round-trips through `/open/<encoded tab id>`.
  */
 import { PLACES, decodeTabId, type PlaceId } from './tab-target.js';
-import { MARKETPLACE_TABS, marketplaceEnabled } from '../marketplace/tabs.js';
+import { MARKETPLACE_TAB, MARKETPLACE_PAGES, marketplaceEnabled, marketplacePageAt } from '../marketplace/tabs.js';
 
 export interface TabRoute { id: string; label: string }
 
 const PLACE_BY_PATH = new Map<string, PlaceId>((Object.keys(PLACES) as PlaceId[]).map((id) => [PLACES[id].path, id]));
 /** Legacy paths that still land on a place. */
 const ALIASES: Record<string, PlaceId> = { '/operations': 'operations' };
-/** Marketplace tabs have their own paths; they route only once the section is enabled. */
-const MARKETPLACE = Object.values(MARKETPLACE_TABS);
-const MARKETPLACE_BY_PATH = new Map<string, (typeof MARKETPLACE)[number]>(MARKETPLACE.map((t) => [t.path, t]));
-const MARKETPLACE_BY_ID = new Map<string, (typeof MARKETPLACE)[number]>(MARKETPLACE.map((t) => [t.id, t]));
 
 // Keep ':' readable in paths (it's valid in a path segment).
 const enc = (s: string) => encodeURIComponent(s).replace(/%3A/gi, ':');
 const dec = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
 
+/** A tab's own address (the marketplace tab's: Overview). Where a tab was last is lib/tabLocations. */
 export function tabIdToPath(id: string): string {
-  const market = MARKETPLACE_BY_ID.get(id);
-  if (market) return market.path;
+  if (id === MARKETPLACE_TAB.id) return MARKETPLACE_PAGES.overview.path;
   const t = decodeTabId(id);
   switch (t.kind) {
     case 'place': return PLACES[t.id].path;
@@ -41,8 +37,8 @@ export function pathToTab(pathname: string): TabRoute | null {
   const path = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
   const place = PLACE_BY_PATH.get(path) ?? ALIASES[path];
   if (place) return { id: place, label: PLACES[place].label };
-  const market = MARKETPLACE_BY_PATH.get(path);
-  if (market) return marketplaceEnabled() ? { id: market.id, label: market.label } : null;
+  // Every marketplace page is the one marketplace tab; it routes only once the section is enabled.
+  if (marketplacePageAt(path)) return marketplaceEnabled() ? { id: MARKETPLACE_TAB.id, label: MARKETPLACE_TAB.label } : null;
   let m = /^\/graph\/([^/]+)$/.exec(path);
   if (m) { const cg = dec(m[1]); return { id: `project:${cg}`, label: cg.slice(0, 16) }; }
   m = /^\/pca\/(\d+)$/.exec(path);

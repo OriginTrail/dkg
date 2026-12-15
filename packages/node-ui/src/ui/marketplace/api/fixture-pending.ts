@@ -73,6 +73,7 @@ function planOf(world: FixtureWorld, r: PlanRequest): Plan {
       ...(s.pinnedSeller !== undefined ? { pinnedSeller: s.pinnedSeller } : {}),
     })),
     source: sourceOf(world, r.source), renew: r.renew, ...(r.renewUntilEpoch !== undefined ? { renewUntilEpoch: r.renewUntilEpoch } : {}),
+    topUpLimit: r.topUpLimit ?? 1,
   };
 }
 
@@ -205,6 +206,8 @@ function schedule(c: Ctx): PaySchedule {
 function changePlan(c: Ctx): FixtureAnswer {
   const r = c.body as unknown as PlanChangeRequest;
   if (!r?.plan || !Number.isInteger(r.fromEpoch)) return refuse(400, 'InvalidRequest');
+  // As the node: an addition goes with a key, without which a retry could not tell it landed from a second one.
+  if (r.addNow && r.idempotencyKey === undefined) return refuse(400, 'IdempotencyKeyRequired');
   if (r.fromEpoch <= c.world.epoch) return refuse(409, 'PlanStartsInRunningEpoch', [String(r.fromEpoch)]);
   if (r.addNow && r.addNow.epoch !== c.world.epoch) return refuse(409, 'EpochStarted', [String(r.addNow.epoch)]);
   const plan = planOf(c.world, r.plan);
@@ -548,7 +551,7 @@ export function pendingAnswer(scenario: FixtureScenario, memory: FixtureMemory, 
       memory.seller.services.set(svc.serviceId, next);
       return ok(offeringOf(next));
     }
-    // A Core node that started selling from the UI: its seller status, with the services it added.
+    // A Core Node that started selling from the UI: its seller status, with the services it added.
     if (method === 'GET' && route === '/seller' && notSelling(scenario) && sellingOn(scenario, memory)) return ok(startedSeller(world, memory));
     return callOverlay({ scenario, memory, world, nowMs }, req, method, route) ?? buyerOverlay(scenario, memory, world, req, method, route, nowMs);
   }

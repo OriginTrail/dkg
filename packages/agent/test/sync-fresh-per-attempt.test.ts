@@ -1544,6 +1544,56 @@ describe('fetchSyncPages: fresh envelope + fresh messageId per retry attempt', (
     }
   });
 
+  it.each([
+    { resets: 2, reported: 2 },
+    { resets: 0, reported: undefined },
+  ])(
+    'reports the transport interruptions a completed fetch went through (stream resets: $resets)',
+    async ({ resets, reported }) => {
+      let sendAttempts = 0;
+
+      const result = await runFetchWithFakeTimers(
+        fetchSyncPages({
+          ctx: makeCtx(),
+          remotePeerId: REMOTE_PEER_ID,
+          contextGraphId: CG_ID,
+          includeSharedMemory: false,
+          phase: 'data',
+          graphUri: GRAPH_URI,
+          deadline: Date.now() + 60_000,
+          syncPageTimeoutMs: 5_000,
+          syncRouterAttempts: 1,
+          syncPageRetryAttempts: 3,
+          syncPageSize: 100,
+          syncDeniedResponse: '#DENIED',
+          debugSyncProgress: false,
+          protocolSync: PROTOCOL_ID,
+          checkpointStore: {
+            get: () => undefined,
+            set: () => {},
+            delete: () => {},
+          },
+          buildSyncRequest: async () => new TextEncoder().encode('request'),
+          parseAndFilter: singleQuadParser,
+          send: async () => {
+            sendAttempts++;
+            if (sendAttempts <= resets) throw new Error('The stream has been reset');
+            return new TextEncoder().encode('one-quad-line');
+          },
+          logWarn: noopLog,
+          logInfo: noopLog,
+          logDebug: noopLog,
+        }),
+      );
+
+      expect(sendAttempts).toBe(resets + 1);
+      expect(result.completed).toBe(true);
+      // A fetch nothing interrupted says nothing, so a quiet deadline and a
+      // stream that kept breaking stay apart for the caller.
+      expect(result.transportInterruptions).toBe(reported);
+    },
+  );
+
   /**
    * Codex review #569 follow-up #8: stable messageId across retries
    * is unsafe because the substrate's 24h outbox-retry window can

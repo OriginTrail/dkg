@@ -45,6 +45,7 @@ import {
   resolveRfc64PublicCatalogActivationChainIdentityV1,
   resolveStorageAckTiming,
 } from '../src/config.js';
+import { daemonState, resolveAutoUpdateEnabled } from '../src/daemon/state.js';
 import { rfc64PublicCatalogPolicy as policy } from './helpers/rfc64-public-catalog.js';
 import { anotherGroup } from './_helpers/file-groups.js';
 
@@ -2423,5 +2424,54 @@ describe('resolveApprovalPolicy (YAML/JSON config → runtime ApprovalPolicy)', 
     })).toBeUndefined();
     expect(approvalPolicyMigrationWarning({ mode: 'per-publish' })).toBeUndefined();
     expect(approvalPolicyMigrationWarning(undefined)).toBeUndefined();
+  });
+});
+
+describe('"autoUpdate": true/false in config.json', () => {
+  const origHome = process.env.DKG_HOME;
+  const origStandalone = daemonState.standaloneCache;
+  let tempDir = '';
+  // Auto-update is on for the network (as on mainnet and testnet); the node's own config opts out.
+  const network = { autoUpdate: { enabled: true, checkIntervalMinutes: 5, channel: 'mainnet' } };
+
+  beforeEach(async () => {
+    tempDir = join(tmpdir(), `dkg-config-autoupdate-${randomBytes(4).toString('hex')}`);
+    await mkdir(tempDir, { recursive: true });
+    process.env.DKG_HOME = tempDir;
+  });
+
+  afterEach(async () => {
+    daemonState.standaloneCache = origStandalone;
+    if (origHome === undefined) delete process.env.DKG_HOME;
+    else process.env.DKG_HOME = origHome;
+    if (tempDir) await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const loadWith = async (autoUpdate: unknown) => {
+    const files = new DkgHomeFiles();
+    await writeFile(files.configPath, JSON.stringify({ name: 'node', autoUpdate }));
+    return files.loadConfig();
+  };
+
+  it('loads "autoUpdate": false as { enabled: false }, so auto-update stays off', async () => {
+    const config = await loadWith(false);
+    expect(config.autoUpdate).toEqual({ enabled: false });
+    expect(resolveAutoUpdateConfig(config, network)).toBeNull();
+    // An npm install treats auto-update as on unless the config says enabled: false.
+    daemonState.standaloneCache = true;
+    expect(resolveAutoUpdateEnabled(config)).toBe(false);
+  });
+
+  it('loads "autoUpdate": true as { enabled: true }', async () => {
+    const config = await loadWith(true);
+    expect(config.autoUpdate).toEqual({ enabled: true });
+    expect(resolveAutoUpdateConfig(config, network)).toMatchObject({ enabled: true, channel: 'mainnet', checkIntervalMinutes: 5 });
+  });
+
+  it('leaves the object form as it is', async () => {
+    const config = await loadWith({ enabled: false, channel: 'testnet' });
+    expect(config.autoUpdate).toEqual({ enabled: false, channel: 'testnet' });
+    daemonState.standaloneCache = true;
+    expect(resolveAutoUpdateEnabled(config)).toBe(false);
   });
 });

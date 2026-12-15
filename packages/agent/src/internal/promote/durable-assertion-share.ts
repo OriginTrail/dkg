@@ -169,7 +169,7 @@ export async function promoteAssertion(agent: DKGAgent, contextGraphId: string, 
     // The bound job keeps the obligation, so the failure is still thrown; it carries the
     // committed share only for the one-shot answer of a pending catalog handoff.
     if (execution.kind === 'bound' && promotedAllRoots && shareOperationId) {
-      attachCommittedShare(error, { promotedCount, sealed: true, publishReady: true, shareOperationId });
+      throw attachCommittedShare(error, { promotedCount, sealed: true, publishReady: true, shareOperationId });
     }
     throw error;
   }

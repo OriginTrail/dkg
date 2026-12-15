@@ -1,10 +1,11 @@
+import { fullHistoryCursorPolicy, liveTailCursorPolicy } from '../src/chain-event-cursor-policy.js';
+import type { ChainEventCursorPolicy } from '../src/chain-event-cursor-state.js';
 import { describe, expect, it } from 'vitest';
 import type { EventScanHorizonLease } from '@origintrail-official/dkg-chain';
 import { ChainEventPoller } from '../src/chain-event-poller.js';
 import type { ChainEventPollerLane, LaneCursorPersistence } from '../src/chain-event-poller.js';
 import { ChainEventLaneRunner } from '../src/chain-event-lane-runner.js';
 import type {
-  ChainEventPollerLaneCursorStrategy,
   ChainEventPollerLaneSpec,
 } from '../src/chain-event-lane-runner.js';
 import { makeChain, makeHandler } from './helpers/chain-event-lane-fixture.js';
@@ -38,14 +39,14 @@ function recordingLog() {
 
 function lane(
   name: ChainEventPollerLane,
-  cursorStrategy: ChainEventPollerLaneCursorStrategy,
+  cursorPolicy: ChainEventCursorPolicy,
   eventTypes: readonly string[] = ['ContextGraphCreated'],
 ): ChainEventPollerLaneSpec {
   return {
     name,
     enabled: () => true,
     eventTypes: () => eventTypes,
-    cursorStrategy: () => cursorStrategy,
+    cursorPolicy: () => cursorPolicy,
     cadenceMs: 20,
     dispatch: async () => { /* sink */ },
   };
@@ -73,7 +74,7 @@ describe('chain event lane head bound', () => {
     const { log, warnings } = recordingLog();
     const runner = new ChainEventLaneRunner({
       chain: adapter,
-      lanes: [lane('contextGraphDiscovery', { kind: 'live-tail', legacyAggregateCursor: true })],
+      lanes: [lane('contextGraphDiscovery', liveTailCursorPolicy({ legacyAggregateCursor: true }))],
       maxRange: 9_000,
       clock: () => now,
       log,
@@ -106,7 +107,7 @@ describe('chain event lane head bound', () => {
     delete (adapter as { getBlockNumber?: unknown }).getBlockNumber;
     const runner = new ChainEventLaneRunner({
       chain: adapter,
-      lanes: [lane('contextGraphDiscovery', { kind: 'live-tail', legacyAggregateCursor: true })],
+      lanes: [lane('contextGraphDiscovery', liveTailCursorPolicy({ legacyAggregateCursor: true }))],
       maxRange: 9_000,
       clock: () => 0,
       log: recordingLog().log,
@@ -121,14 +122,14 @@ describe('chain event lane head bound', () => {
     {
       kind: 'live-tail' as const,
       name: 'contextGraphDiscovery' as const,
-      strategy: { kind: 'live-tail', legacyAggregateCursor: true, liveSeedLookbackBlocks: 300 } as const,
+      strategy: liveTailCursorPolicy({ legacyAggregateCursor: true, liveSeedLookbackBlocks: 300 }),
       resetTo: 49_700,
       firstScans: [[49_701, 50_000]],
     },
     {
       kind: 'full-history' as const,
       name: 'allocatorReconcile' as const,
-      strategy: { kind: 'full-history', legacyAggregateCursor: false } as const,
+      strategy: fullHistoryCursorPolicy({ legacyAggregateCursor: false }),
       resetTo: 50_000,
       firstScans: [],
     },
@@ -184,7 +185,7 @@ describe('chain event lane head bound', () => {
       chain: adapter,
       lanes: [lane(
         'vmReconcile',
-        { kind: 'live-tail', legacyAggregateCursor: true },
+        liveTailCursorPolicy({ legacyAggregateCursor: true }),
         ['KnowledgeAssetRegisteredToContextGraph'],
       )],
       maxRange: 9_000,
@@ -244,7 +245,7 @@ describe('chain event lane head bound', () => {
       chain: adapter,
       lanes: [lane(
         'vmReconcile',
-        { kind: 'live-tail', legacyAggregateCursor: true },
+        liveTailCursorPolicy({ legacyAggregateCursor: true }),
         ['KnowledgeAssetRegisteredToContextGraph'],
       )],
       maxRange: 9_000,
@@ -275,7 +276,7 @@ describe('chain event lane head bound', () => {
       chain: adapter,
       lanes: [lane(
         'vmReconcile',
-        { kind: 'live-tail', legacyAggregateCursor: true },
+        liveTailCursorPolicy({ legacyAggregateCursor: true }),
         ['KnowledgeAssetRegisteredToContextGraph'],
       )],
       maxRange: 9_000,
@@ -300,10 +301,10 @@ describe('chain event lane head bound', () => {
     const runner = new ChainEventLaneRunner({
       chain: adapter,
       lanes: [
-        lane('contextGraphDiscovery', { kind: 'live-tail', legacyAggregateCursor: true }),
+        lane('contextGraphDiscovery', liveTailCursorPolicy({ legacyAggregateCursor: true })),
         lane(
           'vmReconcile',
-          { kind: 'live-tail', legacyAggregateCursor: true },
+          liveTailCursorPolicy({ legacyAggregateCursor: true }),
           ['KnowledgeAssetRegisteredToContextGraph'],
         ),
       ],

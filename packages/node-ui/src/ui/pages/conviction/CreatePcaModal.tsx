@@ -216,7 +216,7 @@ export function CreatePcaModal({
       if (!hardwarePrimaryLive) {
         onPrimaryNodeRejected();
         refreshNodes();
-        setError('The selected primary node is no longer an active Core node. Pick another one before signing.');
+        setError('The selected primary node is no longer an active Core Node. Pick another one before signing.');
         return;
       }
     }
@@ -538,9 +538,9 @@ export function CreatePcaModal({
             alternative. Never a redirect that prevents Create. */}
         {noOwnIdentity && !replacingAccountId && (
           <div className="v10-modal-tip ds-card-nested" role="status" data-testid="pca-create-no-identity-note">
-            Every PCA needs a primary node: an active Core node on the network, with TRAC staked on it.
-            {nodeStatus?.nodeRole === 'edge' ? ' This node is an Edge node' : ' This node isn’t registered on the network yet'},
-            so pick a Core node below. The primary node gets credit for the PCA’s TRAC when the protocol shares
+            Every PCA needs a primary node: an active Core Node on the network, with TRAC staked on it.
+            {nodeStatus?.nodeRole === 'edge' ? ' This node is an Edge Node' : ' This node isn’t registered on the network yet'},
+            so pick a Core Node below. The primary node gets credit for the PCA’s TRAC when the protocol shares
             out rewards. It doesn’t change who gets the discount.
           </div>
         )}
