@@ -1,10 +1,12 @@
 import { SignerWithAddress } from '@nomicfoundation/hardhat-ethers/signers';
 import { loadFixture } from '@nomicfoundation/hardhat-network-helpers';
 import { expect } from 'chai';
-import { Interface } from 'ethers';
+import { Contract, Interface } from 'ethers';
 import hre from 'hardhat';
 
+import parameters from '../../deployments/parameters.json';
 import { ParametersStorage, Hub } from '../../typechain';
+import { Helpers } from '../../utils/helpers';
 
 type ParametersStorageFixture = {
   accounts: SignerWithAddress[];
@@ -355,5 +357,55 @@ describe('@unit ParametersStorage contract', function () {
         expect(await valueOf(name)).to.equal(before);
       });
     }
+  });
+
+  describe("the testnet's values in deployments/parameters.json", () => {
+    it('reach a new ParametersStorage through the Hub transaction that registers it, the registration deposit of 100 TRAC and no treasury fee among them, which its constructor sets to 0 and 300', async () => {
+      const config = parameters.testnet.ParametersStorage;
+      // As step 003 deploys it on the testnet.
+      const fresh = (await (
+        await hre.ethers.getContractFactory('ParametersStorage')
+      ).deploy(await Hub.getAddress(), config.v81ReleaseEpoch)) as unknown as ParametersStorage;
+      await fresh.waitForDeployment();
+      expect(await fresh.contextGraphRegistrationDeposit()).to.equal(0n);
+      expect(await fresh.protocolTreasuryFee()).to.equal(300n);
+
+      // Its parameter step, which on the testnet leaves each call to the Hub transaction.
+      const run = {
+        parametersConfig: parameters,
+        hre: { network: { name: 'base_sepolia_v10', config: { environment: 'testnet' } } },
+        setParametersEncodedData: [] as { contractName: string; encodedData: string[] }[],
+      };
+      const log = console.log;
+      console.log = () => undefined;
+      try {
+        await Helpers.prototype.updateContractParameters.call(
+          run as unknown as Helpers,
+          'ParametersStorage',
+          fresh as unknown as Contract,
+        );
+      } finally {
+        console.log = log;
+      }
+      const calls = run.setParametersEncodedData.flatMap((f) => f.encodedData);
+      expect(calls.map((data) => fresh.interface.parseTransaction({ data })?.name)).to.include.members([
+        'setContextGraphRegistrationDeposit',
+        'setProtocolTreasuryFee',
+      ]);
+
+      // Step 998's Hub transaction registers it and forwards the calls, as the Hub, which both setters accept.
+      await Hub.setAndReinitializeContracts(
+        [{ name: 'ParametersStorage', addr: await fresh.getAddress() }],
+        [],
+        [],
+        run.setParametersEncodedData,
+      );
+      expect(await fresh.contextGraphRegistrationDeposit()).to.equal(100n * 10n ** 18n);
+      expect(await fresh.protocolTreasuryFee()).to.equal(0n);
+      for (const [getter, value] of Object.entries(config)) {
+        const read = await (fresh as unknown as Record<string, () => Promise<bigint>>)[getter]();
+        expect(read.toString(), getter).to.equal(value);
+      }
+    });
   });
 });

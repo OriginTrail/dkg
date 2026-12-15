@@ -85,6 +85,8 @@
             "askUpperBoundFactor": "1467000000000000000",
             "askLowerBoundFactor": "533000000000000000",
             "v81ReleaseEpoch": "162",
+            "contextGraphRegistrationDeposit": "100000000000000000000",
+            "protocolTreasuryFee": "0",
             "lambdaBps": "5000",
             "maxItemsPerBatch": "256",
             "maxGroupsPerBatch": "32",
