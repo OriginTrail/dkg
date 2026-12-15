@@ -155,6 +155,17 @@ export interface ReadGraphAdapterCapabilities {
    */
   readonly serialUpdates: boolean;
   /**
+   * Whether every update an earlier process of the node sent has landed or
+   * been dropped before the store answers this process: the store is a
+   * process the node itself runs, which each start of the node replaces and
+   * never adopts. Only the start-up that lets builds an earlier process left
+   * go on reads it (`./startup.ts`); within one process {@link serialUpdates}
+   * still decides. Absent means it is not known. A store that applies one
+   * update at a time needs no such promise: start-up's first request waits
+   * behind whatever the earlier process sent.
+   */
+  readonly settlesEarlierProcessUpdates?: boolean;
+  /**
    * Whether the adapter sends, in one request like any other delete, a planned
    * `delete` whose quads include a blank node and a planned `deleteByPattern`
    * whose pattern holds one. Absent means it does. `false` means it refuses

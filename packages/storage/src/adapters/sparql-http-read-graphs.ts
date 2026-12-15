@@ -22,17 +22,29 @@ export type { ReadGraphCapableAdapter } from '../read-graph/adapter-contract.js'
  * oxigraph-server runs update requests side by side, each on its own snapshot,
  * so `serialUpdates` is false: a request whose response was lost may still be
  * running when the next one starts.
+ *
+ * The Oxigraph server the daemon runs itself (a store built with the managed
+ * runtime's construction authority, never one a configuration names) also
+ * declares `settlesEarlierProcessUpdates`. Each start of the daemon stops the
+ * server an earlier process left running before it starts its own, and the
+ * store's lock keeps a second server from opening it, so an update the earlier
+ * process sent has committed or ended before this process's first request.
  */
 const METHODS: readonly ReadGraphPlannedMethod[] = Object.freeze([
   'insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceAssetGroup',
   'replaceGraph', 'replaceGraphAndSubject', 'replaceSubject', 'replaceSubjectAndInsert', 'rfc64AuthorCommitCasV1', 'update',
 ]);
 const ATOMIC_UPDATES: ReadGraphAdapterCapabilities = Object.freeze({ methods: METHODS, serialUpdates: false });
+const MANAGED_SERVER: ReadGraphAdapterCapabilities = Object.freeze({ ...ATOMIC_UPDATES, settlesEarlierProcessUpdates: true });
 const BEST_EFFORT: ReadGraphAdapterCapabilities = Object.freeze({ methods: Object.freeze([]), serialUpdates: false });
 
-/** The capabilities of a SparqlHttpStore whose endpoint does, or does not, run a multi-operation update as one transaction. */
-export function sparqlHttpReadGraphCapabilities(atomicUpdates: boolean): ReadGraphAdapterCapabilities {
-  return atomicUpdates ? ATOMIC_UPDATES : BEST_EFFORT;
+/**
+ * The capabilities of a SparqlHttpStore whose endpoint does, or does not, run a multi-operation update as one
+ * transaction, and is or is not the Oxigraph server the daemon runs itself.
+ */
+export function sparqlHttpReadGraphCapabilities(atomicUpdates: boolean, daemonOwnedServer = false): ReadGraphAdapterCapabilities {
+  if (!atomicUpdates) return BEST_EFFORT;
+  return daemonOwnedServer ? MANAGED_SERVER : ATOMIC_UPDATES;
 }
 
 /**

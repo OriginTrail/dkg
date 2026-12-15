@@ -23,10 +23,12 @@
  * maintain take the rule of a release that does not maintain read graphs:
  * dirty, unless they already are. A build an earlier process left in the
  * middle goes on from its record of progress (`./build-progress.ts`) only on
- * a store that applies one update at a time, where no copy that process sent
- * can land past the fences start-up moves: with a data directory the record
- * names, whose journal names its read graph at no generation, start-up starts
- * its rebuild after the mark and carries the record over.
+ * a store where no copy that process sent can land past the fences start-up
+ * moves: one that applies one update at a time, or the Oxigraph server the
+ * daemon runs itself, which each start replaces (`settlesEarlierProcessUpdates`).
+ * With a data directory the record names, whose journal names its read graph
+ * at no generation, start-up starts its rebuild after the mark and carries the
+ * record over.
  *
  * It then reads the rows back, makes the backend's mirror hold exactly the
  * maintained ones, reads the registry of each context graph that has one, so
@@ -217,11 +219,13 @@ async function loadReadGraphs(
   }
   // Only where the journal kept every mark the store refused and names none of the read graph, and in working memory
   // only under a recorded identity. A store that runs updates side by side may still apply a copy the earlier process
-  // sent, from the snapshot it read, after the fences moved: there every build starts over.
+  // sent, from the snapshot it read, after the fences moved: there every build starts over, unless the store is a
+  // process the node replaces at each start, so the earlier process's updates ended with the process that ran them.
   const markedNow = new Set(marked);
   const own = options.dataDir === undefined ? undefined : readGraphDataDirectoryId(options.dataDir);
   const all = readGraphMarkJournalIds(layer.runtime);
-  const journals = own !== undefined && all.includes(own) && layer.adapterCapabilities?.serialUpdates === true ? { own, all } : undefined;
+  const settled = layer.adapterCapabilities?.serialUpdates === true || layer.adapterCapabilities?.settlesEarlierProcessUpdates === true;
+  const journals = own !== undefined && all.includes(own) && settled ? { own, all } : undefined;
   const resumable = journals === undefined ? [] : found.rows.filter((row) => markedNow.has(row.readGraph) && maintained(row.readGraph)
     && !journaled.has(row.readGraph)
     && (recorded !== undefined || parseReadGraphIri(row.readGraph)?.layer !== MemoryLayer.WorkingMemory));

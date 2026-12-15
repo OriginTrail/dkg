@@ -227,7 +227,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   readonly writeRevisionCoverage = 'process-local' as const;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
   readonly queryCancellation = 'interruptible' as const;
-  get readGraphCapabilities() { return sparqlHttpReadGraphCapabilities(this.supportsConsistency('atomic-update')); }
+  get readGraphCapabilities() { return sparqlHttpReadGraphCapabilities(this.supportsConsistency('atomic-update'), this.managedOxigraph); }
   /**
    * RFC-64 stream capability installed only for a storage-created managed
    * Oxigraph runtime configuration, never for an arbitrary SPARQL URL.

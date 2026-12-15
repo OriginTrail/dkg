@@ -955,6 +955,34 @@ describe('a start-up after a build an earlier process left', () => {
     await expectUnion(adapter, next.layer, next.store, fixture, vm);
   });
 
+  it('goes on at start on the Oxigraph server the daemon runs itself, though that server runs updates side by side', async () => {
+    // Each start of the daemon replaces that server, so a copy the earlier process sent has landed or ended before the
+    // next process reads the record.
+    const adapter = new HookedStore();
+    Object.defineProperty(adapter, 'readGraphCapabilities', {
+      value: Object.freeze({ ...adapter.readGraphCapabilities, serialUpdates: false, settlesEarlierProcessUpdates: true }),
+    });
+    const opened = await open(adapter);
+    const { fixture, dataDir, vm, order, wholeVm } = opened;
+    let copies = 0;
+    adapter.onUpdate = (sparql) => {
+      if (copiedGraphs(sparql) !== undefined && (copies += 1) === 4) throw timeout('not_started');
+    };
+    await expect(buildReadGraph({ ...opened.context, batching: { ...BATCHING, batchAttempts: 1 } }, vm)).rejects.toMatchObject({ outcome: 'not_started' });
+    adapter.onUpdate = undefined;
+    const stopped = (await readStoredReadGraphRow(adapter, wholeVm)).row!;
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject({ generation: stopped.generation, after: order[2] });
+    const next = restart(adapter);
+    const logs: string[] = [];
+    await startReadGraphs(next.store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) });
+    expect(logs).toContain('1 read-graph build(s) an earlier process left go on where they stopped');
+    const sent = watchCopies(adapter);
+    const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, vm);
+    expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' }, resumed: 3 });
+    expect(sent).toEqual(order.slice(3));
+    await expectUnion(adapter, next.layer, next.store, fixture, vm);
+  });
+
   it('lets a build go on only in the data directory that recorded it, not in one made again at its path or a copy', async () => {
     // Another volume mounted at the path, or the directory made again there, lost the journal and its mark of a write
     // the layer did not maintain, in a member graph the build copied. A copy made before the mark never had it.
