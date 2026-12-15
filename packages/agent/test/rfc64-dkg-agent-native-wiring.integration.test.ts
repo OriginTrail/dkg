@@ -7038,6 +7038,7 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
     });
     const author = await startNativeAgentWithOptions({
       name: 'inherited-deprecated-public-catalog-publisher',
+      operationalPrivateKey: AUTHOR_WALLET.privateKey,
       syncContextGraphs: [CONTEXT_GRAPH_ID],
       catalogActivation: {
         rollout: { defaultMode: 'legacy' },

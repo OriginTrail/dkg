@@ -404,6 +404,7 @@ import {
 } from './context-graph-read-authority.js';
 import { observedReadAuthorityDecision } from './internal/context-graph-authority/unanswered-authority-read.js';
 import { runBoundedOperation } from './bounded-operation.js';
+import { logCompletedQuery, queryPreview } from './query-log.js';
 import { isRfc64UnregisteredOwnerUnresolvedErrorV1 } from './dkg-agent-rfc64-catalog.js';
 import type { Rfc64UnregisteredAuthoritySeedFetchOutcomeV1 } from './dkg-agent-rfc64-seed-fetch.js';
 import {
@@ -436,9 +437,7 @@ export class QueryMethods extends DKGAgentBase {
     };
     opts.signal?.throwIfAborted();
     const ctx = opts.operationCtx ?? createOperationContext('query');
-    const sgLabel = opts.subGraphName ? `/${opts.subGraphName}` : '';
-    const viewLabel = opts.view ? ` view=${opts.view}` : '';
-    this.log.info(ctx, `Query on contextGraph="${opts.contextGraphId ?? 'all'}"${sgLabel}${viewLabel} sparql="${opts.redactQuery ? '[redacted]' : sparql.slice(0, 80)}"`);
+    const started = performance.now();
 
     // Validate the SPARQL query is read-only BEFORE any access-denied
     // fast-path. `DKGQueryEngine.query` runs this guard too, but the
@@ -522,7 +521,7 @@ export class QueryMethods extends DKGAgentBase {
         );
       }
       if (scopedReadAuthority.outcome === 'denied') {
-        this.log.info(ctx, `Query denied for context graph "${opts.contextGraphId}"`);
+        this.log.info(ctx, `Query denied for context graph "${opts.contextGraphId}" sparql=${queryPreview(sparql, opts.redactQuery)}`);
         // A-1 follow-up review: synthetic deny must match the SPARQL form
         // so ASK / CONSTRUCT / DESCRIBE clients get `false` / empty-quads
         // instead of a SELECT-shaped `{ bindings: [] }`.
@@ -678,7 +677,7 @@ export class QueryMethods extends DKGAgentBase {
           return deniedResult(sparql, opts.accessDenied);
         },
     }));
-    this.log.info(ctx, `Query returned ${result.bindings?.length ?? 0} bindings`);
+    logCompletedQuery(this, this.log, ctx, started, result.bindings?.length ?? 0, sparql, opts.redactQuery);
     return result;
   }
 

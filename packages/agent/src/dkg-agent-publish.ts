@@ -1621,6 +1621,7 @@ export class PublishMethods extends DKGAgentBase {
         assertionCoordinate: assertionName,
         lifecycleAgentAddress,
         shareOperationId: promoted.shareOperationId,
+        swmObservationOwner: promoted.swmObservationOwner,
         ctx,
       });
     } catch {
