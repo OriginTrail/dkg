@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { assertQuadLiteralsMutf8Safe, formatSparqlTerm } from '@origintrail-official/dkg-core';
-import { formatCanonicalRdfLiteralTerm, parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
+import { formatCanonicalRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { hashAgentToken, type AgentKeyRecord } from './agent-keystore.js';
 
@@ -9,10 +9,6 @@ function metadataLiteral(field: string, value: string): string {
     throw new Error(`Agent ${field} must be a valid Unicode string`);
   }
   return formatCanonicalRdfLiteralTerm({ kind: 'plain', value });
-}
-
-export function registrationText(term: string | undefined): string | undefined {
-  return term === undefined ? undefined : parseRdfLiteralTerm(term)?.value ?? term;
 }
 
 /** Check the exact RDF terms before durable credentials or replay metadata can become visible. */

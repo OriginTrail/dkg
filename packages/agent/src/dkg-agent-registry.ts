@@ -14,7 +14,8 @@ import { secureAgentKeystore } from './agent-keystore-file.js';
 import { agentFromPreservedKeystore, pendingAgentRegistrations, preservedKeystoreWalletMismatch } from './preserved-agent-keystore.js';
 import { EncryptionKeyEnrollments } from './encryption-key-enrollment.js';
 import { PROTOCOL_MESSAGE, SYSTEM_CONTEXT_GRAPHS, createOperationContext, WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519, computeWorkspaceAgentEncryptionKeyProofPayload, computeWorkspaceAgentEncryptionKeyRevocationPayload, decodeWorkspaceEncryptionKey, workspaceAgentEncryptionKeyId, type OperationContext, type ProtocolOutboxMetadata, type ProtocolOutboxEntry } from '@origintrail-official/dkg-core';
-import { agentRegistrationQuads, registrationText } from './agent-registration-rdf.js';
+import { agentRegistrationQuads } from './agent-registration-rdf.js';
+import { stripMetadataLiteral } from './sync/metadata-literal.js';
 import { PcaUnavailableError, operationalSigningOf, type TxResult, type V10PublishingConvictionAccountInfo, type NodePublishingConvictionAccount, type PcaAccountRelation, type ShardingTableNode, type PcaContracts, type PcaRpcMethod, type BrowserWalletRpcMethod, type IdentityWalletContracts } from '@origintrail-official/dkg-chain';
 import { type PublishResult } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
@@ -879,8 +880,8 @@ export class AgentRegistryMethods extends DKGAgentBase {
           agentAddress: addr,
           publicKey: strip(row['publicKey']) || '',
           workspaceEncryptionKeys: [],
-          name: registrationText(row['name']) ?? '',
-          framework: registrationText(row['framework']),
+          name: stripMetadataLiteral(row['name']) ?? '',
+          framework: stripMetadataLiteral(row['framework']),
           mode: strip(row['mode']) as 'custodial' | 'self-sovereign',
           authToken,
           createdAt: strip(row['createdAt']) || '',

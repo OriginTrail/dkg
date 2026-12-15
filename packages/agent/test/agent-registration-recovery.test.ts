@@ -97,6 +97,32 @@ describe('durable agent registration', () => {
     }
   });
 
+  it.each(['rotate', 'revoke'] as const)('%s releases the credential lock before profile publication', async operation => {
+    const record = await agent.registerAgent('writer');
+    if (operation === 'revoke') await agent.rotateWorkspaceEncryptionKey(record.agentAddress);
+    let release!: () => void;
+    let entered!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const publishing = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(agent, 'publishProfileAfterKeyChange').mockImplementationOnce(async () => {
+      entered(); await held; return { published: true };
+    }).mockResolvedValueOnce({ published: true });
+    const change = operation === 'rotate' ? agent.rotateWorkspaceEncryptionKey(record.agentAddress)
+      : agent.revokeWorkspaceEncryptionKey(record.agentAddress, record.workspaceEncryptionKeys[0].encryptionKeyId);
+    await publishing;
+    // The second operation must acquire the very same address lock before publication resumes.
+    let rotated: string | undefined;
+    const next = agent.rotateWorkspaceEncryptionKey(record.agentAddress).then(result => { rotated = result.newKeyId; });
+    try {
+      await vi.waitFor(() => expect(rotated).toBeTruthy(), { timeout: 2500 });
+      const entries = JSON.parse(await saved());
+      expect(entries[record.agentAddress.toLowerCase()].workspaceEncryptionKeys.at(-1).encryptionKeyId).toBe(rotated);
+    } finally {
+      release();
+      await Promise.all([change, next]);
+    }
+  });
+
   it('serializes one address across case variants while another agent can rotate during a held write', async () => {
     const a = await agent.registerAgent('first');
     const b = await agent.registerAgent('second');

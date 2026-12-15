@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { chmod, stat, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, rename, stat, symlink, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -11,6 +11,7 @@ import {
 } from '../src/index.js';
 
 /** A keystore save fails at the rename onto a path set here: its temp file was written and synced. */
+const failingChmods = vi.hoisted(() => new Set<string>());
 const failingSyncs = vi.hoisted(() => new Set<string>());
 const failingReplaces = vi.hoisted(() => new Map<string, Error>());
 vi.mock('node:fs/promises', async importOriginal => {
@@ -19,6 +20,9 @@ vi.mock('node:fs/promises', async importOriginal => {
     ...actual,
     open: async (...args: Parameters<typeof actual.open>) => {
       const handle = await actual.open(...args);
+      if (failingChmods.has(String(args[0]))) {
+        handle.chmod = async () => { throw Object.assign(new Error('permission repair denied'), { code: 'EACCES' }); };
+      }
       if (failingSyncs.delete(String(args[0]))) {
         handle.sync = async () => { throw Object.assign(new Error('directory sync failed'), { code: 'EIO' }); };
       }
@@ -41,6 +45,7 @@ const dirs: string[] = [];
 const agents: DKGAgent[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
+  failingChmods.clear();
   failingSyncs.clear();
   failingReplaces.clear();
   await Promise.all(agents.splice(0).map(agent => agent.store.close()));
@@ -637,7 +642,9 @@ describe('cold default-agent registration with an existing keystore', () => {
     expect(replay).not.toHaveBeenCalled();
   });
 
-  it('preserves valid credentials and tightens restored POSIX permissions', async () => {
+  // Windows does not use POSIX mode bits or O_NOFOLLOW.
+  const restoreCases = process.platform === 'win32' ? ['restore'] : ['restore', 'chmod denied', 'symlink'];
+  it.each(restoreCases)('guards restored credential permissions on startup (%s)', async scenario => {
     const dir = await mkdtemp(join(tmpdir(), 'dkg-registration-permissions-')); dirs.push(dir);
     const wallet = ethers.Wallet.createRandom();
     const agent = await coldAgent(wallet.privateKey, dir);
@@ -646,7 +653,24 @@ describe('cold default-agent registration with an existing keystore', () => {
     const before = await readFile(path);
     if (process.platform !== 'win32') await chmod(path, 0o644);
     await agent.store.close(); agents.splice(agents.indexOf(agent), 1);
+    if (scenario === 'chmod denied') failingChmods.add(path);
+    if (scenario === 'symlink') {
+      await rename(path, path + '.backup');
+      await symlink(path + '.backup', path);
+    }
     const restarted = await coldAgent(wallet.privateKey, dir);
+    if (scenario !== 'restore') {
+      const insert = vi.spyOn(restarted.store, 'insert');
+      const code = scenario === 'chmod denied' ? 'EACCES' : 'ELOOP';
+      await expect(restarted.loadAgentsFromStore()).rejects.toMatchObject({ code });
+      await expect(restarted.autoRegisterDefaultAgent()).rejects.toMatchObject({ code });
+      expect(insert).not.toHaveBeenCalled();
+      expect(restarted.listLocalAgents()).toEqual([]);
+      expect(restarted.resolveAgentByToken(agent.listLocalAgents()[0].authToken)).toBeUndefined();
+      expect((await stat(path)).mode & 0o777).toBe(0o644);
+      expect(await readFile(path)).toEqual(before);
+      return;
+    }
     await restarted.autoRegisterDefaultAgent();
     expect(restarted.listLocalAgents()[0].agentAddress).toBe(wallet.address);
     if (process.platform !== 'win32') expect((await stat(path)).mode & 0o777).toBe(0o600);
@@ -667,34 +691,6 @@ describe('cold default-agent registration with an existing keystore', () => {
     expect(agent.resolveAgentByToken(record.authToken)).toBe(record.agentAddress);
     const saved = JSON.parse(await readFile(join(dir, 'agent-keystore.json'), 'utf8'));
     expect(saved[record.agentAddress.toLowerCase()].authToken).toBe(record.authToken);
-  });
-
-  it.each(['rotate', 'revoke'] as const)('%s releases the credential lock before profile publication', async operation => {
-    const dir = await mkdtemp(join(tmpdir(), 'dkg-key-publication-lock-')); dirs.push(dir);
-    const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
-    const record = await agent.registerAgent('writer');
-    if (operation === 'revoke') await agent.rotateWorkspaceEncryptionKey(record.agentAddress);
-    let release!: () => void;
-    let entered!: () => void;
-    const held = new Promise<void>(resolve => { release = resolve; });
-    const publishing = new Promise<void>(resolve => { entered = resolve; });
-    vi.spyOn(agent, 'publishProfileAfterKeyChange').mockImplementationOnce(async () => {
-      entered(); await held; return { published: true };
-    }).mockResolvedValueOnce({ published: true });
-    const change = operation === 'rotate' ? agent.rotateWorkspaceEncryptionKey(record.agentAddress)
-      : agent.revokeWorkspaceEncryptionKey(record.agentAddress, record.workspaceEncryptionKeys[0].encryptionKeyId);
-    await publishing;
-    // The second operation must acquire the very same address lock before publication resumes.
-    let rotated: string | undefined;
-    const next = agent.rotateWorkspaceEncryptionKey(record.agentAddress).then(result => { rotated = result.newKeyId; });
-    try {
-      await vi.waitFor(() => expect(rotated).toBeTruthy(), { timeout: 2500 });
-      const entries = JSON.parse(await readFile(join(dir, 'agent-keystore.json'), 'utf8'));
-      expect(entries[record.agentAddress.toLowerCase()].workspaceEncryptionKeys.at(-1).encryptionKeyId).toBe(rotated);
-    } finally {
-      release();
-      await Promise.all([change, next]);
-    }
   });
 
   it.each(['immediate restart', 'retry then restart'] as const)(
