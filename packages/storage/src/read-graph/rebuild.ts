@@ -532,7 +532,9 @@ class ReadGraphJob extends ReadGraphLifecycle {
   /**
    * Record a build's progress, fenced by its row, under the lock the caller holds, naming the data directories whose
    * journals hold every mark this process could not store. Best effort: a record the store does not take only leaves
-   * a later build more to copy.
+   * a later build more to copy. A restore of the store while the record is on its way may take back copies it counts
+   * and keep the row it lands under; as for a publication a restore overlaps, the journal then keeps a start-up from
+   * going on from it.
    */
   async recordHeld(row: ReadGraphStateRow, progress: ReadGraphBuildProgress): Promise<void> {
     this.recorded = true;
@@ -540,6 +542,8 @@ class ReadGraphJob extends ReadGraphLifecycle {
       await this.send(readGraphBuildProgressUpdate(this.readGraph, row.state, progress, readGraphMarkJournalIds(this.runtime)));
     } catch {
       this.context.signal?.throwIfAborted();
+    } finally {
+      if (this.restarted()) noteUnstoredReadGraphMark(this.runtime, this.readGraph, row.generation);
     }
   }
 
