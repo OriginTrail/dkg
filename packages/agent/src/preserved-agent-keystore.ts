@@ -10,16 +10,42 @@ import {
   type AgentKeyRecord, type KeystoreEntry,
 } from './agent-keystore.js';
 
+const KEEP_THE_FILE = 'Do not delete the file: the node would then run without the keys and tokens it holds.';
+
+/**
+ * Start refuses a keystore that holds agents but none for the first
+ * operational wallet while the store lists no agents, rather than register a
+ * new default agent in place of the saved one.
+ */
+export function preservedKeystoreWalletMismatch(keystorePath: string, operationalAddress: string, entries: number): Error {
+  return new Error(
+    `Preserved default-agent keystore does not match operational wallet: ${keystorePath} holds ${entries} agent `
+    + `${entries === 1 ? 'entry' : 'entries'} but none for the first operational wallet ${operationalAddress}, and the `
+    + "node's store lists no agents, so starting would create a new default agent instead of restoring the saved one. "
+    + 'Make the wallet the default agent was created from the first operational wallet again (for the dkg daemon, '
+    + 'the first wallet in wallets.json in the same directory), then start the node again. ' + KEEP_THE_FILE,
+  );
+}
+
 /** Rehydrate a custodial default agent when its RDF store was deliberately reset. */
 export function agentFromPreservedKeystore(
   operationalPrivateKey: string,
   name: string,
   framework: string | undefined,
   entry: KeystoreEntry,
+  keystorePath: string,
 ): { record: AgentKeyRecord; needsKeystoreWrite: boolean } {
-  const invalid = () => new Error('Preserved default-agent keystore is invalid');
+  const operational = agentKeyWallet(operationalPrivateKey);
+  const refuse = (problem: string, remedy: string) => new Error(
+    `Preserved default-agent keystore is invalid: the entry for ${operational.address} in ${keystorePath} ${problem}. `
+    + `${remedy}, then start the node again. ${KEEP_THE_FILE}`,
+  );
+  const invalid = () => refuse(
+    'fails its checks of the signing key, token, encryption keys, proofs or revocations',
+    'Repair that entry in place, keeping its keys',
+  );
+  let unowned: Error | undefined;
   try {
-    const operational = agentKeyWallet(operationalPrivateKey);
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)
       || typeof entry.privateKey !== 'string'
       || agentKeyWallet(entry.privateKey).address !== operational.address
@@ -73,13 +99,21 @@ export function agentFromPreservedKeystore(
         if (!key.revokedAt) activePrivateKeys++;
       }
     }
-    if (activePrivateKeys === 0) throw invalid();
+    if (activePrivateKeys === 0) {
+      unowned = refuse(
+        'has no active encryption key whose private half is in the file, so the agent could not decrypt what '
+        + 'peers encrypt to it',
+        'Put the private half (privateEncryptionKey) of one of its active keys back into that entry, for example '
+        + 'from a copy of this file that still has it',
+      );
+      throw unowned;
+    }
     for (const field of ['encryptionKeyAlgorithm', 'publicEncryptionKey', 'privateEncryptionKey', 'encryptionKeyProof'] as const) {
       if (entry[field] !== undefined && entry[field] !== record[field]) throw invalid();
     }
     return { record, needsKeystoreWrite };
   } catch {
-    throw invalid();
+    throw unowned ?? invalid();
   }
 }
 

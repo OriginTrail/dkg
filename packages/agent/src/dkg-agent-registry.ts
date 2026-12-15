@@ -10,7 +10,7 @@
 
 
 import { agentKeyWallet } from './author-signer.js';
-import { agentFromPreservedKeystore } from './preserved-agent-keystore.js';
+import { agentFromPreservedKeystore, preservedKeystoreWalletMismatch } from './preserved-agent-keystore.js';
 import { EncryptionKeyEnrollments } from './encryption-key-enrollment.js';
 import { PROTOCOL_MESSAGE, SYSTEM_CONTEXT_GRAPHS, createOperationContext, escapeSparqlLiteral, WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519, computeWorkspaceAgentEncryptionKeyProofPayload, computeWorkspaceAgentEncryptionKeyRevocationPayload, decodeWorkspaceEncryptionKey, workspaceAgentEncryptionKeyId, type OperationContext, type ProtocolOutboxMetadata, type ProtocolOutboxEntry } from '@origintrail-official/dkg-core';
 import { type Quad } from '@origintrail-official/dkg-storage';
@@ -1081,13 +1081,13 @@ export class AgentRegistryMethods extends DKGAgentBase {
 
     const path = this.keystorePath();
     const preserved = path ? await readAgentKeystore(path) : {};
-    const address = agentKeyWallet(opKey).address.toLowerCase();
-    const entry = preserved[address];
-    if (!entry && Object.keys(preserved).length > 0) {
-      throw new Error('Preserved default-agent keystore does not match operational wallet');
+    const operational = agentKeyWallet(opKey).address;
+    const entry = preserved[operational.toLowerCase()];
+    if (path && !entry && Object.keys(preserved).length > 0) {
+      throw preservedKeystoreWalletMismatch(path, operational, Object.keys(preserved).length);
     }
-    const restored = entry
-      ? agentFromPreservedKeystore(opKey, this.config.name ?? 'owner', this.config.framework, entry)
+    const restored = path && entry
+      ? agentFromPreservedKeystore(opKey, this.config.name ?? 'owner', this.config.framework, entry, path)
       : undefined;
     const record = restored?.record ?? agentFromPrivateKey(opKey, this.config.name ?? 'owner', this.config.framework);
     // Save newly generated credentials before publishing their RDF identity.

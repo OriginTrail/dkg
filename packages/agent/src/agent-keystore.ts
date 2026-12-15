@@ -14,8 +14,6 @@
 
 import { ethers } from 'ethers';
 import { randomBytes, createHash } from 'node:crypto';
-import { chmod, mkdir, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
 import { withKeyedLocks } from '@origintrail-official/dkg-publisher';
 import {
   WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519,
@@ -27,7 +25,7 @@ import {
   workspaceAgentEncryptionKeyId,
 } from '@origintrail-official/dkg-core';
 import { agentKeyWallet } from './author-signer.js';
-import { readAgentKeystoreFile, AgentKeystoreReadError } from './agent-keystore-file.js';
+import { readAgentKeystoreFile, AgentKeystoreReadError, writePrivateJson } from './agent-keystore-file.js';
 
 /**
  * One workspace X25519 encryption key registered to a DKG agent.
@@ -162,15 +160,16 @@ const keystoreWriteLocks = new Map<string, Promise<void>>();
 /**
  * Add or replace `address`'s entry in the keystore file at `path`. The writes
  * to one file run one at a time, so concurrent registrations never drop each
- * other's entries in the read-modify-write.
+ * other's entries in the read-modify-write. Each write replaces the whole file
+ * atomically and owner-only ({@link writePrivateJson}), so a failed write or a
+ * crash leaves the previous keystore whole, never a torn one that would stop
+ * the next start.
  */
 export function writeKeystoreEntry(path: string, address: string, entry: KeystoreEntry): Promise<void> {
   return withKeyedLocks(keystoreWriteLocks, [path], async () => {
     const existing = await readAgentKeystore(path);
     existing[address.toLowerCase()] = entry;
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, JSON.stringify(existing, null, 2), { mode: 0o600 });
-    await chmod(path, 0o600);
+    await writePrivateJson(path, existing);
   });
 }
 
