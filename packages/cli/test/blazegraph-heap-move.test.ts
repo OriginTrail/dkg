@@ -4,6 +4,9 @@
  * dry run shows, the docker commands of a move, and the old container put back
  * when a step fails. Docker is the in-memory one of _helpers/fake-blazegraph-docker.ts.
  */
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { BLAZEGRAPH_IMAGE } from '../src/daemon/blazegraph-docker.js';
 import {
@@ -11,7 +14,9 @@ import {
   blazegraphHeapMoveBackupName,
   managedBlazegraphStore,
   planBlazegraphHeapMove,
+  processIsAlive,
   readBlazegraphJavaOptions,
+  takeBlazegraphHeapMoveLock,
   type BlazegraphHeapMove,
   type BlazegraphHeapMoveDeps,
 } from '../src/daemon/blazegraph-heap-move.js';
@@ -22,8 +27,8 @@ const BACKUP = blazegraphHeapMoveBackupName(NAME);
 const PORT = 9999;
 const STORE = { backend: 'blazegraph', options: { url: `http://127.0.0.1:${PORT}/bigdata/namespace/node-one/sparql`, managedByDkg: true } };
 const BOUNDED = 'TOMCAT_JAVA_OPTS=-Xmx3277m -XX:+ExitOnOutOfMemoryError';
-const RUN_ARGS = [
-  'run', '-d', '--restart', 'unless-stopped', '--name', NAME, '-p', `127.0.0.1:${PORT}:8080`,
+const CREATE_ARGS = [
+  'create', '--restart', 'unless-stopped', '--name', NAME, '-p', `127.0.0.1:${PORT}:8080`,
   '-e', 'TOMCAT_JAVA_OPTS=-Xmx3277m -XX:+ExitOnOutOfMemoryError',
   '--mount', `type=volume,source=${NAME}-data,target=/data`,
   '--log-driver', 'local', '--log-opt', 'max-size=200m', '--log-opt', 'max-file=20', BLAZEGRAPH_IMAGE,
@@ -104,7 +109,7 @@ describe('planBlazegraphHeapMove', () => {
     expect(plan.outcome).toBe('move');
     if (plan.outcome !== 'move') return;
     expect(plan.move).toEqual({
-      store: managedBlazegraphStore(STORE), containerId: `${NAME}-id-0`, running: true, heapMb: 3277, runArgs: RUN_ARGS,
+      store: managedBlazegraphStore(STORE), containerId: `${NAME}-id-0`, running: true, heapMb: 3277, createArgs: CREATE_ARGS,
     });
     expect(plan.lines).toEqual([
       `Blazegraph container "${NAME}" (namespace "node-one", http://127.0.0.1:9999):`,
@@ -115,12 +120,13 @@ describe('planBlazegraphHeapMove', () => {
       'With the node stopped, "dkg store blazegraph-heap --apply":',
       `  1. counts its statements, and stops it: docker stop -t 120 ${NAME}`,
       `  2. keeps it, stopped: docker rename ${NAME} ${BACKUP}; docker update --restart no ${BACKUP}`,
-      `  3. creates the new container on the same volume and port: docker run -d --restart unless-stopped --name ${NAME} `
+      `  3. creates the new container on the same volume and port, and starts it: docker create --restart unless-stopped --name ${NAME} `
         + `-p 127.0.0.1:9999:8080 -e 'TOMCAT_JAVA_OPTS=-Xmx3277m -XX:+ExitOnOutOfMemoryError' `
-        + `--mount type=volume,source=${NAME}-data,target=/data --log-driver local --log-opt max-size=200m --log-opt max-file=20 ${BLAZEGRAPH_IMAGE}`,
+        + `--mount type=volume,source=${NAME}-data,target=/data --log-driver local --log-opt max-size=200m --log-opt max-file=20 ${BLAZEGRAPH_IMAGE}`
+        + ` && docker start ${NAME}`,
       '  4. checks that the new Java VM runs with the heap and the exit flag, and that the statement count is unchanged',
       `  5. removes the old container and its Docker logs, keeping the "${NAME}-data" volume: docker rm ${BACKUP}`,
-      'If a check fails, it removes the new container and starts the old one again.',
+      'If a check fails, it removes the new container it created and starts the old one again.',
     ]);
     expect(docker.changes).toEqual([]);
     expect(context.lines).toEqual([]);
@@ -263,10 +269,11 @@ describe('applyBlazegraphHeapMove', () => {
       ['stop', '-t', '120', `${NAME}-id-0`],
       ['rename', `${NAME}-id-0`, BACKUP],
       ['update', '--restart', 'no', `${NAME}-id-0`],
-      RUN_ARGS,
+      CREATE_ARGS,
+      ['start', `${NAME}-id-1`],
       ['rm', `${NAME}-id-0`],
     ]);
-    expect(docker.calls).toContainEqual(['exec', '-u', 'tomcat', NAME, 'sh', '-c', '"$JAVA_HOME/bin/jcmd" org.apache.catalina.startup.Bootstrap VM.flags']);
+    expect(docker.calls).toContainEqual(['exec', '-u', 'tomcat', `${NAME}-id-1`, 'sh', '-c', '"$JAVA_HOME/bin/jcmd" org.apache.catalina.startup.Bootstrap VM.flags']);
     expect(docker.containers.map((c) => [c.name, c.running, c.config.Env.at(-1)])).toEqual([[NAME, true, BOUNDED]]);
     expect(context.lines).toEqual([
       `"${NAME}" holds 1234 statements.`,
@@ -310,13 +317,17 @@ describe('applyBlazegraphHeapMove', () => {
   });
 
   it.each<[string, (docker: FakeDocker) => void, string]>([
-    ['docker run fails after creating the container', (docker) => {
-      docker.fail((args, self) => {
-        if (args[0] !== 'run') return undefined;
-        self.containers.push({ ...legacyContainer(NAME, PORT), id: 'created', running: false });
-        return { stdout: '', stderr: 'port is already allocated', exitCode: 125 };
-      });
-    }, 'docker run exited 125: port is already allocated'],
+    ['the new container is created but cannot start', (docker) => {
+      // Another container took the port meanwhile: Docker keeps the new container, created and stopped.
+      docker.fail((args) => (args[0] === 'start' && args[1] === `${NAME}-id-1`
+        ? { stdout: '', stderr: 'port is already allocated', exitCode: 1 } : undefined));
+    }, 'docker start exited 1: port is already allocated'],
+    ['docker create prints no container id', (docker) => {
+      docker.fail((args) => (args[0] === 'create' ? { stdout: '\n', stderr: '', exitCode: 0 } : undefined));
+    }, 'docker create printed no container id'],
+    ['docker create fails', (docker) => {
+      docker.fail((args) => (args[0] === 'create' ? { stdout: '', stderr: 'no space left on device', exitCode: 125 } : undefined));
+    }, 'docker create exited 125: no space left on device'],
     ['the new container never answers', (docker) => { docker.newContainerAnswers = false; }, `Blazegraph in "${NAME}" does not answer at http://127.0.0.1:9999/bigdata/status after 0 s`],
     ['the new Java VM lacks the exit flag', (docker) => { docker.jvmFlags = () => '-XX:MaxHeapSize=3436183552'; }, 'the new Java VM runs with MaxHeapSize=3436183552 and without -XX:+ExitOnOutOfMemoryError, not with a 3277 MiB heap and the exit flag'],
     ['the new Java VM has another heap', (docker) => { docker.jvmFlags = () => '-XX:+ExitOnOutOfMemoryError -XX:MaxHeapSize=2147483648'; }, 'the new Java VM runs with MaxHeapSize=2147483648 and -XX:+ExitOnOutOfMemoryError, not with a 3277 MiB heap and the exit flag'],
@@ -345,10 +356,61 @@ describe('applyBlazegraphHeapMove', () => {
     expect(await applyBlazegraphHeapMove(move, context)).toBe('failed');
     expect(context.lines.slice(-2)).toEqual([
       'Could not put the old container back: docker rename exited 1: rename refused.',
-      `The journal is in the "${NAME}-data" volume. To put the old container back by hand, remove any new "${NAME}" (docker rm -f ${NAME}), `
-        + `then run: docker rename ${BACKUP} ${NAME} && docker update --restart unless-stopped ${NAME} && docker start ${NAME}`,
+      `The journal is in the "${NAME}-data" volume. To put the old container back by hand, run: `
+        + `docker rename ${BACKUP} ${NAME} && docker update --restart unless-stopped ${NAME} && docker start ${NAME}`,
     ]);
     expect(docker.find(BACKUP)).toMatchObject({ id: `${NAME}-id-0`, running: false });
+  });
+
+  it('changes nothing when the container is not the one the plan was made for', async () => {
+    const docker = new FakeDocker(legacyContainer(NAME, PORT));
+    const context = deps(docker);
+    const move = await plannedMove(docker);
+    // Another run moved it meanwhile: the planned container is gone, and a new one has the name.
+    docker.containers.splice(0, 1, withEnv(legacyContainer(NAME, PORT, { id: 'other-run' }), BOUNDED));
+    expect(await applyBlazegraphHeapMove(move, context)).toBe('unchanged');
+    expect(context.lines).toEqual([`Nothing was changed: "${NAME}" is not the container the plan was made for any more; run the command again.`]);
+    expect(docker.changes).toEqual([]);
+  });
+
+  it('never removes a container another run created, even when it cannot put the old one back', async () => {
+    // Two runs planned the same container, and the other one finished first: it removed the old container and
+    // created a bounded one. This run's stop then fails, and its rollback must leave the other run's container be.
+    const docker = new FakeDocker(legacyContainer(NAME, PORT));
+    const context = deps(docker);
+    const move = await plannedMove(docker);
+    docker.fail((args, self) => {
+      if (args[0] !== 'stop') return undefined;
+      self.containers.splice(0, self.containers.length, withEnv(legacyContainer(NAME, PORT, { id: 'other-run' }), BOUNDED));
+      return { stdout: '', stderr: `Error response from daemon: No such container: ${NAME}-id-0`, exitCode: 1 };
+    });
+    expect(await applyBlazegraphHeapMove(move, context)).toBe('failed');
+    expect(context.lines.slice(-3)).toEqual([
+      `The move did not finish: docker stop exited 1: Error response from daemon: No such container: ${NAME}-id-0. Putting the old container back.`,
+      `Could not put the old container back: "${NAME}" is container other-run, which this run did not create, so it is left as it is.`,
+      `The journal is in the "${NAME}-data" volume. The old container is gone. Run "dkg store blazegraph-heap" to see what runs as "${NAME}" now.`,
+    ]);
+    expect(docker.containers.map((c) => [c.id, c.name, c.running])).toEqual([['other-run', NAME, true]]);
+    expect(docker.calls.filter((args) => args[0] === 'rm')).toEqual([]);
+  });
+
+  it('says which two containers to choose from when another one took the name during its rollback', async () => {
+    const docker = new FakeDocker(legacyContainer(NAME, PORT));
+    const context = deps(docker);
+    const move = await plannedMove(docker);
+    docker.newContainerStatements = 1;
+    // While this run removes the container it created, someone else creates one with the name.
+    docker.fail((args, self) => {
+      if (args[0] !== 'rm' || args[1] !== '-f') return undefined;
+      self.containers.splice(self.containers.findIndex((c) => c.id === args[2]), 1, legacyContainer(NAME, PORT, { id: 'someone-else', running: false }));
+      return { stdout: `${args[2]}\n`, stderr: '', exitCode: 0 };
+    });
+    expect(await applyBlazegraphHeapMove(move, context)).toBe('failed');
+    expect(context.lines.slice(-2)).toEqual([
+      `Could not put the old container back: docker rename exited 1: Error response from daemon: Conflict. The name "/${NAME}" is already in use.`,
+      `The journal is in the "${NAME}-data" volume. The old container is "${BACKUP}", and "${NAME}" is container someone-else, `
+        + 'which this run did not create. Decide which of the two to keep before you start the node.',
+    ]);
   });
 
   it('finishes the move when only the old container cannot be removed', async () => {
@@ -358,5 +420,58 @@ describe('applyBlazegraphHeapMove', () => {
     docker.fail((args) => (args[0] === 'rm' ? { stdout: '', stderr: 'device busy', exitCode: 1 } : undefined));
     expect(await applyBlazegraphHeapMove(move, context)).toBe('moved');
     expect(context.lines.at(-1)).toBe(`The move is done, but the old container could not be removed (docker rm exited 1: device busy). Remove it with: docker rm ${BACKUP}`);
+  });
+});
+
+describe('takeBlazegraphHeapMoveLock', () => {
+  it('lets one run at a time hold the lock, and takes over the lock of a run that has exited', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-heap-move-lock-'));
+    const path = join(dir, `${NAME}.heap-move.lock`);
+    try {
+      const first = await takeBlazegraphHeapMoveLock(path);
+      expect(first).toMatchObject({ taken: true, path });
+      expect(await readFile(join(path, 'owner'), 'utf8')).toMatch(new RegExp(`^${process.pid} [0-9a-f-]{36}$`, 'u'));
+      expect(await takeBlazegraphHeapMoveLock(path)).toEqual({ taken: false, holderPid: process.pid, path });
+      if (first.taken) await first.release();
+      const second = await takeBlazegraphHeapMoveLock(path);
+      expect(second.taken).toBe(true);
+      // The run that holds it has exited without releasing it: the next run takes it over.
+      const third = await takeBlazegraphHeapMoveLock(path, () => false);
+      expect(third.taken).toBe(true);
+      // The run it was taken from releases only its own lock, so the lock stays with the run that took it over.
+      if (second.taken) await second.release();
+      expect(await takeBlazegraphHeapMoveLock(path)).toEqual({ taken: false, holderPid: process.pid, path });
+      // A lock without a readable PID is taken over too.
+      await rm(path, { recursive: true });
+      await mkdir(path);
+      await writeFile(join(path, 'owner'), 'not a pid');
+      expect((await takeBlazegraphHeapMoveLock(path)).taken).toBe(true);
+      // Nothing else is left beside it.
+      expect(await readdir(dir)).toEqual([`${NAME}.heap-move.lock`]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('gives the lock to exactly one of several runs that take it at once', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-heap-move-lock-'));
+    try {
+      const path = join(dir, 'x.heap-move.lock');
+      const results = await Promise.all(Array.from({ length: 8 }, () => takeBlazegraphHeapMoveLock(path)));
+      expect(results.filter((result) => result.taken)).toHaveLength(1);
+      expect(results.filter((result) => !result.taken)).toEqual(Array.from({ length: 7 }, () => ({ taken: false, holderPid: process.pid, path })));
+      expect(await readdir(dir)).toEqual(['x.heap-move.lock']);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('processIsAlive', () => {
+  it('counts this process and one owned by another user as alive, and an unused pid as not', () => {
+    expect(processIsAlive(process.pid)).toBe(true);
+    // Pid 1 belongs to the system: signal 0 answers EPERM unless we are root, and succeeds if we are.
+    expect(processIsAlive(1)).toBe(true);
+    expect(processIsAlive(2 ** 22 + 12_345)).toBe(false);
   });
 });

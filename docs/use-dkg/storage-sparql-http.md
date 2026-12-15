@@ -197,7 +197,7 @@ With `--apply`, and the node stopped, the command:
 4. checks that the new Java VM runs with that heap and the exit flag, and that the statement count is unchanged;
 5. removes the old container with `docker rm`, which keeps the journal volume. The old container's Docker logs go with it, so save them first (`docker logs <name>`) if you want them.
 
-If any check fails, it removes the new container and starts the old one again, as it was. The heap follows the rule for new containers, or `DKG_BLAZEGRAPH_HEAP_MB` when it is set; run the command again with `DKG_BLAZEGRAPH_HEAP_MB` to change the heap of a container that already has one. The command exits 0 when the container runs with a bounded heap, and 1 otherwise, including after a dry run that found a move to make.
+If any check fails, it removes the new container and starts the old one again, as it was. It only ever removes a container it created itself, never one that another run or someone else created. One `--apply` at a time moves a container: it holds a lock, `<name>.heap-move.lock` in the node home, from its plan to its end, and a second run started meanwhile changes nothing. A lock left by a run that has exited is taken over. The heap follows the rule for new containers, or `DKG_BLAZEGRAPH_HEAP_MB` when it is set; run the command again with `DKG_BLAZEGRAPH_HEAP_MB` to change the heap of a container that already has one. The command exits 0 when the container runs with a bounded heap, and 1 otherwise, including after a dry run that found a move to make.
 
 It reads the node's config from the node home (`DKG_HOME`, or the default). If the node runs as a service with `DKG_HOME` set, set the same `DKG_HOME` when you run the command. The command changes nothing, and says why, when:
 

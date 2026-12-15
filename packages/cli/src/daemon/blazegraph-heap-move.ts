@@ -27,7 +27,15 @@
  * statements as the old one did. Otherwise the new one is removed and the old
  * one is put back. Statements are counted with Blazegraph's exact range count
  * (`ESTCARD`), which reads an index rather than the statements.
+ *
+ * One run at a time moves a container: `--apply` holds a lock from its plan to
+ * its end (takeBlazegraphHeapMoveLock). The move also checks that the
+ * container is still the one it planned for, and a rollback removes only the
+ * container this run created, by its id, never another run's.
  */
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
   BLAZEGRAPH_CONTAINER_PORT,
   BLAZEGRAPH_IMAGE,
@@ -55,11 +63,78 @@ const RUNNING_ANSWER_TIMEOUT_MS = 30_000;
 /** Each readiness probe gets its own deadline, so a server that never answers cannot hold one. */
 const PROBE_TIMEOUT_MS = 10_000;
 const COUNT_TIMEOUT_MS = 120_000;
+/** `docker create` pulls the image if it is missing, so it may take a while. */
+const CREATE_TIMEOUT_MS = 600_000;
 const DOCS = 'docs/use-dkg/storage-sparql-http.md, "Move an existing container onto the bounded heap"';
 
 /** The name the old container has while the new one is checked. */
 export function blazegraphHeapMoveBackupName(containerName: string): string {
   return `${containerName}-before-heap-move`;
+}
+
+export type BlazegraphHeapMoveLock =
+  | { readonly taken: true; readonly path: string; readonly release: () => Promise<void> }
+  | { readonly taken: false; readonly holderPid: number | undefined; readonly path: string };
+
+/**
+ * Lets one run at a time move a container, from its plan to its end. The lock is a directory at `path` whose
+ * `owner` file names the run that holds it: its PID and a random token. A run prepares its directory beside `path`
+ * and renames it into place, which fails while another run's lock is there. A lock left by a run that has exited
+ * is taken over. A lock is only removed after it is moved aside and found to be the one meant, so no run removes
+ * a lock that another run has just taken.
+ */
+export async function takeBlazegraphHeapMoveLock(
+  path: string,
+  isAlive: (pid: number) => boolean = processIsAlive,
+): Promise<BlazegraphHeapMoveLock> {
+  const owner = `${process.pid} ${randomUUID()}`;
+  const prepared = `${path}.${randomUUID()}`;
+  await mkdir(prepared);
+  try {
+    await writeFile(join(prepared, 'owner'), owner);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (await renamedOnto(prepared, path)) return { taken: true, path, release: () => removeLock(path, owner) };
+      const holder = await readFile(join(path, 'owner'), 'utf8').catch(() => '');
+      const holderPid = Number.parseInt(holder, 10);
+      if (holderPid > 0 && isAlive(holderPid)) return { taken: false, holderPid, path };
+      await removeLock(path, holder);
+    }
+    return { taken: false, holderPid: undefined, path };
+  } finally {
+    await rm(prepared, { recursive: true, force: true });
+  }
+}
+
+/** Removes the lock at `path` if `owner` holds it. It is moved aside first, and back if it is another run's. */
+async function removeLock(path: string, owner: string): Promise<void> {
+  const aside = `${path}.${randomUUID()}`;
+  if (!await renamedOnto(path, aside)) return;
+  if (await readFile(join(aside, 'owner'), 'utf8').catch(() => '') === owner) {
+    await rm(aside, { recursive: true, force: true });
+    return;
+  }
+  await rename(aside, path).catch(() => undefined);
+}
+
+/** Renames `from` to `to`, or returns false when `to` is there already or `from` is gone (another run won). */
+async function renamedOnto(from: string, to: string): Promise<boolean> {
+  try {
+    await rename(from, to);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' || await stat(to).then(() => true, () => false)) return false;
+    throw error;
+  }
+}
+
+/** A process another user runs answers signal 0 with EPERM: it is alive all the same. */
+export function processIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 
 export interface ManagedBlazegraphStore {
@@ -78,8 +153,8 @@ export interface BlazegraphHeapMove {
   readonly containerId: string;
   readonly running: boolean;
   readonly heapMb: number;
-  /** `docker` arguments that create the new container. */
-  readonly runArgs: readonly string[];
+  /** `docker` arguments that create the new container, stopped: `docker create …`. */
+  readonly createArgs: readonly string[];
 }
 
 export type BlazegraphHeapMovePlan =
@@ -246,7 +321,7 @@ async function planFor(
     containerId: container.id,
     running: container.running,
     heapMb: heap.heapMb,
-    runArgs: spec.dockerRunArgs(store.port, blazegraphJavaOptions(heap.heapMb)),
+    createArgs: createArgsOf(spec.dockerRunArgs(store.port, blazegraphJavaOptions(heap.heapMb))),
   };
   const statements = container.running
     ? await countStatements(deps.fetch, store.sparqlUrl).then(String, (error) => `not counted (${messageOf(error)})`)
@@ -284,11 +359,18 @@ function movePlanLines(move: BlazegraphHeapMove, spec: BlazegraphContainerSpec):
     'With the node stopped, "dkg store blazegraph-heap --apply":',
     `  1. ${move.running ? 'counts' : 'starts the container and counts'} its statements, and stops it: docker stop -t ${STOP_GRACE_SECONDS} ${name}`,
     `  2. keeps it, stopped: docker rename ${name} ${backupName}; docker update --restart no ${backupName}`,
-    `  3. creates the new container on the same volume and port: docker ${move.runArgs.map(shellWord).join(' ')}`,
+    `  3. creates the new container on the same volume and port, and starts it: docker ${move.createArgs.map(shellWord).join(' ')} && docker start ${name}`,
     '  4. checks that the new Java VM runs with the heap and the exit flag, and that the statement count is unchanged',
     `  5. removes the old container and its Docker logs, keeping the "${spec.volumeName}" volume: docker rm ${backupName}`,
-    'If a check fails, it removes the new container and starts the old one again.',
+    'If a check fails, it removes the new container it created and starts the old one again.',
   ];
+}
+
+/** `docker run -d <options> <image>` as `docker create <options> <image>`: the same container, not started yet. */
+function createArgsOf(runArgs: readonly string[]): string[] {
+  const [command, detach, ...options] = runArgs;
+  if (command !== 'run' || detach !== '-d') throw new Error(`unexpected container arguments: ${runArgs.join(' ')}`);
+  return ['create', ...options];
 }
 
 /** Moves the container: see the module comment. Logs each step. */
@@ -297,31 +379,41 @@ export async function applyBlazegraphHeapMove(move: BlazegraphHeapMove, deps: Bl
   const name = move.store.containerName;
   const backupName = blazegraphHeapMoveBackupName(name);
   let before: number;
+  let started = false;
   try {
+    // Someone may have moved or replaced the container since the plan: then the plan no longer holds.
+    const planned = await inspectContainer(docker, move.containerId);
+    if (planned?.info.Name !== `/${name}`) throw new Error(`"${name}" is not the container the plan was made for any more; run the command again`);
     if (move.running) {
       await answering(move.store, deps, Math.min(RUNNING_ANSWER_TIMEOUT_MS, deps.readyTimeoutMs), () => {});
     } else {
       log(`Starting "${name}" to count its statements.`);
       await mustRun(docker, ['start', move.containerId]);
+      started = true;
       await answering(move.store, deps, deps.readyTimeoutMs);
     }
     before = await countStatements(deps.fetch, move.store.sparqlUrl);
     const pid = await deps.runningNodePid();
     if (pid !== null) throw new Error(`the node is running (PID ${pid}); stop it first`);
   } catch (error) {
-    log(`Nothing was changed${move.running ? '' : `, except that "${name}" was started`}: ${messageOf(error)}.`);
+    log(`Nothing was changed${started ? `, except that "${name}" was started` : ''}: ${messageOf(error)}.`);
     return 'unchanged';
   }
   log(`"${name}" holds ${before} statements.`);
+  // The id of the container this run creates: the only one a rollback may remove.
+  let created: string | undefined;
   try {
     log(`Stopping "${name}" and keeping it as "${backupName}".`);
     await mustRun(docker, ['stop', '-t', String(STOP_GRACE_SECONDS), move.containerId], (STOP_GRACE_SECONDS + 60) * 1000);
     await mustRun(docker, ['rename', move.containerId, backupName]);
     await mustRun(docker, ['update', '--restart', 'no', move.containerId]);
     log(`Creating the new "${name}" with a ${move.heapMb} MiB heap.`);
-    await mustRun(docker, move.runArgs, 600_000);
+    // docker create prints the new container's id last, after any image pull.
+    created = (await mustRun(docker, move.createArgs, CREATE_TIMEOUT_MS)).stdout.trim().split('\n').at(-1)?.trim() || undefined;
+    if (created === undefined) throw new Error('docker create printed no container id');
+    await mustRun(docker, ['start', created], 120_000);
     await answering(move.store, deps, deps.readyTimeoutMs);
-    const flags = await readJvmHeapFlags(docker, name);
+    const flags = await readJvmHeapFlags(docker, created);
     const heapBytes = move.heapMb * MIB;
     if (!flags.exitsOnOutOfMemory || flags.maxHeapBytes === undefined
       || flags.maxHeapBytes < heapBytes || flags.maxHeapBytes >= heapBytes + HEAP_ROUNDING_BYTES) {
@@ -334,7 +426,7 @@ export async function applyBlazegraphHeapMove(move: BlazegraphHeapMove, deps: Bl
     log(`The new container holds ${after} statements, as the old one did.`);
   } catch (error) {
     log(`The move did not finish: ${messageOf(error)}. Putting the old container back.`);
-    return await putOldContainerBack(move, deps) ? 'restored' : 'failed';
+    return await putOldContainerBack(move, deps, created) ? 'restored' : 'failed';
   }
   try {
     await mustRun(docker, ['rm', move.containerId]);
@@ -345,13 +437,19 @@ export async function applyBlazegraphHeapMove(move: BlazegraphHeapMove, deps: Bl
   return 'moved';
 }
 
-/** Removes any other container named like the old one, then renames, re-arms and starts the old one. */
-async function putOldContainerBack(move: BlazegraphHeapMove, deps: BlazegraphHeapMoveDeps): Promise<boolean> {
+/**
+ * Removes the container this run created, then renames, re-arms and starts the old one. A container with the
+ * name that this run did not create is left as it is: another run, or someone else, made it.
+ */
+async function putOldContainerBack(move: BlazegraphHeapMove, deps: BlazegraphHeapMoveDeps, created: string | undefined): Promise<boolean> {
   const { docker, log } = deps;
   const name = move.store.containerName;
   try {
     const holder = await inspectContainer(docker, name);
-    if (holder && holder.id !== move.containerId) await mustRun(docker, ['rm', '-f', holder.id]);
+    if (holder && holder.id !== move.containerId) {
+      if (holder.id !== created) throw new Error(`"${name}" is container ${holder.id.slice(0, 12)}, which this run did not create, so it is left as it is`);
+      await mustRun(docker, ['rm', '-f', holder.id]);
+    }
     const old = await inspectContainer(docker, move.containerId);
     if (!old) throw new Error('the old container is gone');
     if (old.info.Name !== `/${name}`) await mustRun(docker, ['rename', move.containerId, name]);
@@ -362,13 +460,31 @@ async function putOldContainerBack(move: BlazegraphHeapMove, deps: BlazegraphHea
     log(`The old container runs again as "${name}", with ${statements} statements and its old Java options.`);
     return true;
   } catch (error) {
-    const backupName = blazegraphHeapMoveBackupName(name);
     log(`Could not put the old container back: ${messageOf(error)}.`);
-    log(`The journal is in the "${createBlazegraphContainerSpec(name).volumeName}" volume. To put the old container back by hand, `
-      + `remove any new "${name}" (docker rm -f ${name}), then run: docker rename ${backupName} ${name} && `
-      + `docker update --restart unless-stopped ${name} && docker start ${name}`);
+    log(await byHand(move, docker, created).catch((reason: unknown) => `Docker could not be asked what is left: ${messageOf(reason)}.`));
     return false;
   }
+}
+
+/** What is left after a failed rollback, and the commands that put the old container back. */
+async function byHand(move: BlazegraphHeapMove, docker: DockerRunner, created: string | undefined): Promise<string> {
+  const name = move.store.containerName;
+  const journal = `The journal is in the "${createBlazegraphContainerSpec(name).volumeName}" volume.`;
+  const old = await inspectContainer(docker, move.containerId);
+  const holder = await inspectContainer(docker, name);
+  if (!old) return `${journal} The old container is gone. Run "dkg store blazegraph-heap" to see what runs as "${name}" now.`;
+  const oldName = String(old.info.Name).replace(/^\//u, '');
+  if (holder && holder.id !== old.id && holder.id !== created) {
+    return `${journal} The old container is "${oldName}", and "${name}" is container ${holder.id.slice(0, 12)}, which this run did not create. `
+      + 'Decide which of the two to keep before you start the node.';
+  }
+  const steps = [
+    ...(holder && holder.id === created ? [`docker rm -f ${holder.id.slice(0, 12)}`] : []),
+    ...(oldName === name ? [] : [`docker rename ${oldName} ${name}`]),
+    `docker update --restart unless-stopped ${name}`,
+    `docker start ${name}`,
+  ];
+  return `${journal} To put the old container back by hand, run: ${steps.join(' && ')}`;
 }
 
 function interruptedMoveLines(name: string, backupName: string, newExists: boolean): string[] {

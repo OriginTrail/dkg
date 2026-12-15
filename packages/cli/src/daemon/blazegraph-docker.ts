@@ -177,11 +177,11 @@ export interface ProvisionBlazegraphDockerResult {
 // Default real-world implementations of the injectables.
 // --------------------------------------------------------------------
 
-export function defaultDockerRunner(command = 'docker'): DockerRunner {
+export function defaultDockerRunner(): DockerRunner {
   return {
     run(args, opts) {
       return new Promise<DockerCommandResult>((resolve, reject) => {
-        const child = spawn(command, [...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+        const child = spawn('docker', [...args], { stdio: ['ignore', 'pipe', 'pipe'] });
         let stdout = '';
         let stderr = '';
         child.stdout.on('data', (b) => { stdout += b.toString('utf-8'); });

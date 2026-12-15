@@ -1,10 +1,12 @@
 /**
  * `dkg store blazegraph-heap` on real Docker with the image pinned in
  * blazegraph-image.json: a container created the way `dkg init` created one
- * before 10.2.2 (a journal volume, no JVM options) is moved onto the bounded
- * heap with its statements, its volume, its port and its other settings; a run
- * after that finds nothing to do; and a container that keeps its journal inside
- * itself is refused and left as it was (#2974).
+ * before 10.2.2 (a journal volume, no JVM options) comes back as it was, with
+ * its statements readable, when a check fails after the new container answers;
+ * it is then moved onto the bounded heap with its statements, its volume, its
+ * port and its other settings; a run after that finds nothing to do; and a
+ * container that keeps its journal inside itself is refused and left as it was
+ * (#2974).
  *
  * Needs Docker and the built CLI dependencies; CI runs it in the Blazegraph
  * lane (test-policy/test-routes.json). Locally, from packages/cli:
@@ -12,6 +14,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import * as os from 'node:os';
+import { join } from 'node:path';
 import { afterAll, expect, it } from 'vitest';
 import { BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromBaseUrl } from '@origintrail-official/dkg-storage';
 import { runBlazegraphHeapCommand, type BlazegraphHeapCommandIo } from '../src/commands/blazegraph-heap.js';
@@ -21,7 +24,7 @@ import {
   BLAZEGRAPH_LOG_MAX_SIZE,
   defaultDockerRunner,
 } from '../src/daemon/blazegraph-docker.js';
-import { blazegraphHeapMoveBackupName } from '../src/daemon/blazegraph-heap-move.js';
+import { blazegraphHeapMoveBackupName, takeBlazegraphHeapMoveLock } from '../src/daemon/blazegraph-heap-move.js';
 
 const HEAP_MB = 301;
 // Clear of the lane's own Blazegraph on 9999 and of the out-of-memory test's 19990-19999.
@@ -67,6 +70,7 @@ function commandIo(ns: string, port = PORT): BlazegraphHeapCommandIo & { stdout:
       options: { url: `http://127.0.0.1:${port}/bigdata/namespace/${ns}/sparql`, managedByDkg: true },
     }),
     runningNodePid: async () => null,
+    lockMove: (name) => takeBlazegraphHeapMoveLock(join(os.tmpdir(), `${name}.heap-move.lock`)),
     docker: defaultDockerRunner(),
     fetch: globalThis.fetch,
     env: { DKG_BLAZEGRAPH_HEAP_MB: String(HEAP_MB) },
@@ -95,6 +99,15 @@ async function statementCount(sparqlUrl: string): Promise<number> {
   return Number(/rangeCount="(\d+)"/u.exec(body)?.[1]);
 }
 
+async function holds1999(sparqlUrl: string): Promise<boolean | undefined> {
+  const ask = await fetch(sparqlUrl, {
+    method: 'POST',
+    headers: { Accept: 'application/sparql-results+json' },
+    body: new URLSearchParams({ query: 'ASK { GRAPH <urn:dkg-ci:heap-move:g3> { <urn:dkg-ci:s1999> <urn:dkg-ci:p> "1999" } }' }),
+  });
+  return ((await ask.json()) as { boolean?: boolean }).boolean;
+}
+
 function jvmFlags(name: string): string {
   return docker(['exec', '-u', 'tomcat', name, 'sh', '-c', '"$JAVA_HOME/bin/jcmd" org.apache.catalina.startup.Bootstrap VM.flags']);
 }
@@ -107,7 +120,7 @@ afterAll(() => {
   spawnSync('docker', ['volume', 'rm', '-f', volumeName], { timeout: 60_000 });
 });
 
-it('moves a container created before 10.2.2 onto the bounded heap, with its statements and settings', async () => {
+it('puts the old container back when a check fails, then moves it onto the bounded heap with its statements and settings', async () => {
   // The run arguments the provisioner used before 10.2.2: no TOMCAT_JAVA_OPTS.
   docker(['run', '-d', '--restart', 'unless-stopped', '--name', containerName, '-p', `127.0.0.1:${PORT}:8080`,
     '--mount', `type=volume,source=${volumeName},target=/data`, '--log-driver', 'local',
@@ -129,6 +142,28 @@ it('moves a container created before 10.2.2 onto the bounded heap, with its stat
   expect(dryRun.stdout).toContain(`  statements: ${STATEMENTS}`);
   expect(dryRun.stdout).toContain(`New heap: ${HEAP_MB} MiB (set by DKG_BLAZEGRAPH_HEAP_MB), and the container restarts if Blazegraph runs out of it.`);
   expect(inspect(containerName)).toMatchObject({ Id: before.Id, State: { Running: true } });
+
+  // A check that fails once the new container answers: the old container runs again on the journal, as it was.
+  const failing = commandIo(namespace);
+  const realDocker = defaultDockerRunner();
+  const failingCheck: BlazegraphHeapCommandIo = {
+    ...failing,
+    docker: {
+      run: (args, opts) => (args[0] === 'exec'
+        ? Promise.resolve({ stdout: '', stderr: 'jcmd fails on purpose', exitCode: 1 })
+        : realDocker.run(args, opts)),
+    },
+  };
+  expect(await runBlazegraphHeapCommand({ apply: true }, failingCheck)).toBe(1);
+  expect(failing.stdout).toContain('The move did not finish: docker exec exited 1: jcmd fails on purpose. Putting the old container back.');
+  expect(failing.stdout.at(-1)).toBe(`The old container runs again as "${containerName}", with ${STATEMENTS} statements and its old Java options.`);
+  expect(failing.stderr).toEqual(['The container was not moved; the node can start on the old one as before.']);
+  const restored = inspect(containerName);
+  expect(restored).toMatchObject({ Id: before.Id, State: { Running: true }, HostConfig: { RestartPolicy: { Name: 'unless-stopped' } } });
+  expect(restored.Config.Env).toEqual(before.Config.Env);
+  expect(exists(blazegraphHeapMoveBackupName(containerName))).toBe(false);
+  expect(await statementCount(sparqlUrl)).toBe(STATEMENTS);
+  expect(await holds1999(sparqlUrl)).toBe(true);
 
   const applied = commandIo(namespace);
   expect(await runBlazegraphHeapCommand({ apply: true }, applied), [...applied.stdout, ...applied.stderr].join('\n')).toBe(0);
@@ -156,12 +191,7 @@ it('moves a container created before 10.2.2 onto the bounded heap, with its stat
   expect(maxHeap).toBeLessThan((HEAP_MB + 32) * 2 ** 20);
   // The statements, counted and read.
   expect(await statementCount(sparqlUrl)).toBe(STATEMENTS);
-  const ask = await fetch(sparqlUrl, {
-    method: 'POST',
-    headers: { Accept: 'application/sparql-results+json' },
-    body: new URLSearchParams({ query: 'ASK { GRAPH <urn:dkg-ci:heap-move:g3> { <urn:dkg-ci:s1999> <urn:dkg-ci:p> "1999" } }' }),
-  });
-  expect(((await ask.json()) as { boolean?: boolean }).boolean).toBe(true);
+  expect(await holds1999(sparqlUrl)).toBe(true);
 
   const again = commandIo(namespace);
   expect(await runBlazegraphHeapCommand({ apply: true }, again)).toBe(0);

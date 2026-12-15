@@ -60,9 +60,9 @@ export class FakeDocker implements DockerRunner {
   readonly volumes = new Map<string, number>();
   readonly calls: string[][] = [];
   memTotal = 8 * 2 ** 30;
-  /** Statements the next container a `docker run` creates reports instead of its volume's. */
+  /** Statements the next container `docker create` makes reports instead of its volume's. */
   newContainerStatements: number | undefined;
-  /** Whether a container that `docker run` creates answers HTTP. */
+  /** Whether a container that `docker create` makes answers HTTP. */
   newContainerAnswers = true;
   /** The image's config as `docker image inspect` prints it. */
   imageConfig: Record<string, unknown> = { ...IMAGE_CONFIG };
@@ -138,6 +138,10 @@ export class FakeDocker implements DockerRunner {
       case 'start': case 'stop': {
         const container = this.find(target);
         if (!container) return failed(`Error: No such container: ${target}`);
+        if (command === 'start' && !container.running
+          && this.containers.some((other) => other !== container && other.running && portOf(other) === portOf(container))) {
+          return failed('Error response from daemon: driver failed programming external connectivity: port is already allocated');
+        }
         container.running = command === 'start';
         return ok(target);
       }
@@ -161,7 +165,7 @@ export class FakeDocker implements DockerRunner {
         this.containers.splice(this.containers.indexOf(container), 1);
         return ok(target);
       }
-      case 'run':
+      case 'create':
         return this.create(rest);
       case 'exec': {
         const container = this.find(rest[2]);
@@ -198,10 +202,6 @@ export class FakeDocker implements DockerRunner {
     if (this.newContainerStatements !== undefined) Object.assign(container, { statements: this.newContainerStatements });
     this.containers.push(container);
     if (!this.volumes.has(source)) this.volumes.set(source, 0);
-    if (this.containers.some((other) => other !== container && other.running && portOf(other) === Number(hostPort))) {
-      return failed('docker: Error response from daemon: driver failed programming external connectivity: port is already allocated.', 125);
-    }
-    container.running = true;
     return ok(`${container.id}\n`);
   }
 }
