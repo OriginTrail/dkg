@@ -151,6 +151,7 @@ export default defineConfig({
       'test/promote-replay-safety.test.ts',
       'test/promote-post-commit-recovery.test.ts',
       'test/completed-vm-supersession.test.ts',
+      'test/promote-scoped-encryptor.test.ts',
       'test/promote-operation-intent.test.ts',
       'test/ka-graph-skolemization.test.ts',
       'test/ka-graph-workspace-snapshot.test.ts',

@@ -387,14 +387,13 @@ export class ChainEventPoller {
         replay: {
           // Includes the index's 50-block reorg repair overlap.
           lookbackBlocks: 64,
-          retention: {
-            fromBlock: () => this.collectionUpdateQueue.replayFromBlock(),
-            beginScan: (from, to) => this.collectionUpdateQueue.beginReplayScan(from, to),
-          },
+          retention: this.collectionUpdateQueue,
           prepare: incoming => {
-            const prepared = prepareCollectionUpdateEvent(incoming);
-            return { ...prepared, dispatch: async ctx =>
-              this.collectionUpdateQueue.record(prepared.payload, ctx) ? undefined : false };
+            const payload = prepareCollectionUpdateEvent(incoming);
+            return {
+              blockNumber: payload.blockNumber, replayKey: payload.replayKey,
+              dispatch: async ctx => this.collectionUpdateQueue.record(payload, ctx) ? undefined : false,
+            };
           },
         },
         persistCeiling: () => {

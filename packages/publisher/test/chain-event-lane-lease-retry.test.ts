@@ -10,7 +10,6 @@ import type { OnCollectionUpdated } from '../src/chain-event-poller.js';
 import { ChainEventLaneRunner } from '../src/chain-event-lane-runner.js';
 import { prepareCollectionUpdateEvent } from '../src/chain-event-boundary.js';
 import { Logger } from '@origintrail-official/dkg-core';
-import { ethers } from 'ethers';
 import { makeChain } from './helpers/chain-event-lane-fixture.js';
 
 const CADENCE_MS = 60_000;
@@ -64,11 +63,8 @@ function collectionUpdatesPoller(
       cadenceMs: CADENCE_MS, replay: { lookbackBlocks,
       prepare: incoming => {
         const prepared = prepareCollectionUpdateEvent(incoming);
-        return { ...prepared, dispatch: async () => onCollectionUpdated({
-          batchId: BigInt(prepared.event.data.batchId as string),
-          merkleRoot: ethers.getBytes(prepared.event.data.merkleRoot as string),
-          eventIdentity: prepared.event.updateIdentity, blockNumber: prepared.event.blockNumber,
-        }) };
+        return { blockNumber: prepared.blockNumber, replayKey: prepared.replayKey,
+          dispatch: async () => onCollectionUpdated(prepared) };
       } },
     }],
   });

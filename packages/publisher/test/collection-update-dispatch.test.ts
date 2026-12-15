@@ -12,7 +12,7 @@ const update = (block: number): ChainEvent => ({ type: 'KnowledgeAssetUpdated', 
 const context = createOperationContext('sync');
 function record(queue: CollectionUpdateDispatchQueue, block: number) {
   const item = prepareCollectionUpdateEvent(update(block));
-  return queue.record(item.payload, context);
+  return queue.record(item, context);
 }
 const poll = async (owner: ChainEventPoller) => {
   await (owner as unknown as { poll(): Promise<void> }).poll();
@@ -20,6 +20,64 @@ const poll = async (owner: ChainEventPoller) => {
 };
 
 describe('collection update delivery outside scan leases', () => {
+  it('retires updates above a reset live head and forgets their replay evidence', async () => {
+    let now = 0; let head = 95_000;
+    const events = [update(head)];
+    const { adapter } = makeChain({ head: () => head, events });
+    const seen: number[] = []; const saved: number[] = [];
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: makeHandler(), clock: () => now,
+      cursorPersistence: { loadLane: async () => undefined, saveLane: async (_lane, block) => { saved.push(block); } },
+      onCollectionUpdated: async ({ blockNumber }) => {
+        seen.push(blockNumber);
+        if (blockNumber === 95_000) throw new Error('reverted update');
+      },
+    });
+    await poll(owner);
+    head = 50_000; events.push(update(head)); now += 60_000; await poll(owner);
+    expect(seen).toEqual([95_000, 50_000]);
+    expect(saved.at(-1)).toBe(49_999);
+    now += 60_000; await poll(owner);
+    expect(saved.at(-1)).toBe(50_000);
+    expect(seen).toEqual([95_000, 50_000]);
+    // A later canonical occurrence of the same identity must be eligible again.
+    for (head = 55_000; head <= 95_000; head += 5_000) { now += 60_000; await poll(owner); }
+    expect(seen).toEqual([95_000, 50_000, 95_000]);
+  });
+
+  it('keeps retained work when only the index horizon regresses', async () => {
+    let horizon = 200; let now = 0;
+    const { adapter } = makeChain({ head: 200, events: [update(160)],
+      eventScanLease: () => ({ throughBlockNumber: horizon, holds: async () => true }) });
+    const seen: number[] = [];
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: makeHandler(), clock: () => now,
+      onCollectionUpdated: async ({ blockNumber }) => {
+        seen.push(blockNumber);
+        if (seen.length === 1) throw new Error('retry');
+      },
+    });
+    await poll(owner);
+    horizon = 100; now = 60_000; await poll(owner);
+    expect(seen).toEqual([160, 160]);
+  });
+
+  it('keeps the failed ceiling while independent retained and new updates make progress', async () => {
+    const queue = new CollectionUpdateDispatchQueue(3, 10);
+    record(queue, 50); record(queue, 51);
+    const failed = vi.fn(); const healthy: number[] = [];
+    const deliver = async ({ blockNumber }: { blockNumber: number }) => {
+      if (blockNumber === 50) throw new Error('persistent');
+      healthy.push(blockNumber);
+    };
+    for (const time of [0, 10, 11, 30, 70]) {
+      if (time === 11) record(queue, 52);
+      await queue.drain(time, deliver, failed);
+      expect(queue.persistCeiling()).toBe(49);
+    }
+    expect(failed.mock.calls.map(call => call[2])).toEqual([1, 2, 3, 4]);
+    expect(healthy).toEqual([51, 52]);
+  });
+
+
   it('persists a recoverable scan before a blocked callback can expire its lease', async () => {
     let revision = 0;
     const { adapter, filters } = makeChain({ head: 100, events: [update(50), update(51)],
@@ -296,7 +354,7 @@ describe('bounded retained update nudges', () => {
     const bytes = new Uint8Array(32).fill(7);
     incoming.data.merkleRoot = bytes;
     const item = prepareCollectionUpdateEvent(incoming);
-    queue.record(item.payload, context);
+    queue.record(item, context);
     incoming.data.batchId = 'wrong'; bytes.fill(9);
     const deliver = vi.fn(async () => {});
     await queue.drain(0, deliver, vi.fn());

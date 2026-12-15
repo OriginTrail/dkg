@@ -22,6 +22,7 @@
 // attempt. It does not start an ended sequence: that wake-up comes with every
 // authority refresh of an approved graph, so the repeat would have no bound.
 
+import { BoundedRepeatLifecycle, createUnrefRepeatTimers } from './bounded-repeat-lifecycle.js';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 
 /** The wait before each repeat, in order: its length bounds how many a sequence makes. */
@@ -32,22 +33,11 @@ export const PRIVATE_EMPTY_VM_REPEAT_DELAYS_MS: readonly number[] = Object.freez
 export const PRIVATE_EMPTY_VM_REPEAT_WINDOW_MS = 30 * 60_000;
 
 /** Test seam: the timers repeats are armed with. They never hold the process open. */
-export const privateEmptyVmRepeatTimers = {
-  set(callback: () => void, delayMs: number): unknown {
-    const timer = setTimeout(callback, delayMs);
-    timer.unref?.();
-    return timer;
-  },
-  clear(handle: unknown): void {
-    clearTimeout(handle as ReturnType<typeof setTimeout>);
-  },
-};
+export const privateEmptyVmRepeatTimers = createUnrefRepeatTimers();
 
-export interface PrivateEmptyVmRepeatOutcome {
-  readonly proven: boolean;
-  /** Nothing a later attempt can see changes this answer. */
-  readonly final?: boolean;
-}
+export type PrivateEmptyVmRepeatOutcome =
+  | { readonly proven: true }
+  | { readonly proven: false; readonly retry: 'soon' | 'later' | 'never' };
 
 type RepeatAttempt = () => Promise<PrivateEmptyVmRepeatOutcome>;
 
@@ -89,13 +79,10 @@ class PrivateEmptyVmRepeatSequence {
   readonly contextGraphId: string;
   readonly #agent: DKGAgent;
   readonly #onEnd: () => void;
-  readonly #startedAt = Date.now();
   readonly #stopSignal: AbortSignal | undefined;
   readonly #onStop = (): void => this.#end();
   readonly #attempt: RepeatAttempt;
-  #repeatsRun = 0;
-  #timer: unknown;
-  #ended = false;
+  readonly #schedule: BoundedRepeatLifecycle;
   /** The armed repeat was already started early once: the next one keeps its delay. */
   #expedited = false;
 
@@ -105,6 +92,10 @@ class PrivateEmptyVmRepeatSequence {
     this.#attempt = attempt;
     this.#onEnd = onEnd;
     this.#stopSignal = agent.node?.stopSignal;
+    this.#schedule = new BoundedRepeatLifecycle(PRIVATE_EMPTY_VM_REPEAT_DELAYS_MS, privateEmptyVmRepeatTimers, () => {
+      this.#stopSignal?.removeEventListener('abort', this.#onStop);
+      this.#onEnd();
+    }, PRIVATE_EMPTY_VM_REPEAT_WINDOW_MS);
   }
 
   start(): void {
@@ -113,28 +104,20 @@ class PrivateEmptyVmRepeatSequence {
   }
 
   expedite(): void {
-    if (this.#ended || this.#timer === undefined || this.#expedited) return;
-    privateEmptyVmRepeatTimers.clear(this.#timer);
-    this.#timer = undefined;
+    if (this.#expedited || !this.#schedule.takeArmed()) return;
     this.#expedited = true;
     void this.#repeat();
   }
 
   #armNext(): void {
-    const delayMs = PRIVATE_EMPTY_VM_REPEAT_DELAYS_MS[this.#repeatsRun];
-    if (delayMs === undefined || Date.now() - this.#startedAt + delayMs > PRIVATE_EMPTY_VM_REPEAT_WINDOW_MS) {
-      console.info(
-        `[private-empty-vm] "${this.contextGraphId}" is still not proven after ${this.#repeatsRun} repeated `
-          + 'attempt(s); subscribe again to start over',
-      );
-      this.#end();
-      return;
-    }
-    this.#timer = privateEmptyVmRepeatTimers.set(() => {
-      this.#timer = undefined;
+    if (!this.#schedule.arm(() => {
       this.#expedited = false;
       void this.#repeat();
-    }, delayMs);
+    })) {
+      console.info(`[private-empty-vm] "${this.contextGraphId}" is still not proven after ${this.#schedule.attempts} repeated `
+        + 'attempt(s); subscribe again to start over');
+      this.#end();
+    }
   }
 
   #wanted(): boolean {
@@ -143,16 +126,16 @@ class PrivateEmptyVmRepeatSequence {
   }
 
   async #repeat(): Promise<void> {
-    if (this.#ended) return;
+    if (this.#schedule.ended) return;
     try {
       if (!this.#wanted()) {
         this.#end();
         return;
       }
-      this.#repeatsRun += 1;
+      this.#schedule.beginAttempt();
       const outcome = await this.#attempt();
-      if (this.#ended) return;
-      if (outcome.proven || outcome.final === true || !this.#wanted()) {
+      if (this.#schedule.ended) return;
+      if (outcome.proven || outcome.retry === 'never' || !this.#wanted()) {
         this.#end();
         return;
       }
@@ -165,11 +148,5 @@ class PrivateEmptyVmRepeatSequence {
     }
   }
 
-  #end(): void {
-    this.#ended = true;
-    if (this.#timer !== undefined) privateEmptyVmRepeatTimers.clear(this.#timer);
-    this.#timer = undefined;
-    this.#stopSignal?.removeEventListener('abort', this.#onStop);
-    this.#onEnd();
-  }
+  #end(): void { this.#schedule.cancel(); }
 }
