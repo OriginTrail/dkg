@@ -107,7 +107,7 @@ export function EntityList({
     );
   }
 
-  const hint = sortLabel ?? (externallySorted ? 'click to open' : 'sorted by triples · click to open');
+  const hint = sortLabel ?? (externallySorted ? 'click to open' : 'sorted by triples, click to open');
 
   return (
     <div className="v10-entity-list">
@@ -569,7 +569,7 @@ export function DocumentsList({
                 <button type="button" className="v10-item-name ds-row-open">{e.label}</button>
                 <div className="v10-item-meta-row">
                   {contentType && <span className="v10-item-type">{contentType}</span>}
-                  {size && <span className="v10-item-count">· {Math.round(parseInt(size) / 1024)}KB</span>}
+                  {size && <span className="v10-item-count">({Math.round(parseInt(size) / 1024)} KB)</span>}
                 </div>
               </div>
               <button className="v10-item-promote-btn ds-btn ds-swm ds-sm" onClick={ev => { ev.stopPropagation(); handleOpenDoc(e); }}>Open →</button>

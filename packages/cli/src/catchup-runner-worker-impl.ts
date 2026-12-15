@@ -1,3 +1,4 @@
+import { normalizeCatchupSharedMemoryResult, type CatchupSharedMemoryRpcResult, type CatchupSharedMemoryPlane, type CatchupSharedMemoryPolicy } from './catchup-shared-memory-result.js';
 import { parentPort } from 'node:worker_threads';
 import {
   CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
@@ -5,8 +6,6 @@ import {
   SwmCatchupPassTracker,
   catchupPassNowMs,
   catchupWaveSizes,
-  classifyDurableProgress,
-  classifySharedMemoryFreshness,
   createFailedPeerDurableSyncResult,
   emptySharedMemorySyncResult,
   mapWithConcurrency,
@@ -15,10 +14,8 @@ import {
   runCatchupPlaneWithPolicy,
   runCatchupPlanesWithPolicy,
   type CatchupPlaneContext,
-  type DurableProgressClassification,
   type DurableSyncResult,
   type SharedMemorySyncResult,
-  type SelectedSharedMemorySyncResult,
   type SwmSnapshotCoverage,
 } from '@origintrail-official/dkg-agent';
 import {
@@ -38,10 +35,10 @@ import {
   catchupPeerSucceeded,
   isCatchupPlaneNotAttempted,
   type CatchupJobResult,
-  type CatchupLegacySharedMemoryFallback,
   type CatchupPlaneNotAttempted,
   type CatchupRunRequest,
 } from './catchup-runner.js';
+import { CatchupDurableRequests } from './catchup-durable-lane.js';
 
 type InvokeResultMessage = {
   type: 'invoke-result';
@@ -89,21 +86,6 @@ parentPort!.on('message', async (message: any) => {
 type CatchupDurableResult = DurableSyncResult & { verifiedPrivateOnlyResponses: number };
 
 /**
- * One peer's shared-memory plane, as returned across the Worker RPC.
- *
- * Ordinary fan-out keeps the historical raw result. An RFC-64 selected
- * provider returns its discriminated terminal verdict as well, so the Worker
- * never has to infer completion from diagnostic counters that deliberately
- * retain resolved voluntary yields. A typed legacy fallback preserves the
- * host's lane switch even when the worker requested selected scheduling.
- */
-type CatchupSharedMemoryRpcResult =
-  | SharedMemorySyncResult
-  | SelectedSharedMemorySyncResult
-  | CatchupLegacySharedMemoryFallback
-  | CatchupPlaneNotAttempted;
-
-/**
  * A plane the host declined to run, as the plane policy sees it: the policy
  * retries on `deferredBackpressure`, and a plane that never ran has none.
  */
@@ -112,73 +94,6 @@ type NotAttemptedPlane = CatchupPlaneNotAttempted & { readonly deferredBackpress
 /** A plane the host declined to run is absent from the round, like a skipped one. */
 function attemptedPlane<T>(plane: T | NotAttemptedPlane | null): T | null {
   return plane === null || isCatchupPlaneNotAttempted(plane) ? null : plane;
-}
-
-function selectedSharedMemoryResult(
-  result: CatchupSharedMemoryRpcResult | null | undefined,
-): SelectedSharedMemorySyncResult | undefined {
-  return result && 'kind' in result && result.kind === 'selected-shared-memory'
-    ? result
-    : undefined;
-}
-
-/**
- * Normalized worker boundary for one shared-memory RPC.
- *
- * The raw/discriminated wire union ends here. Every reducer below receives the
- * same payload plus an explicit completion policy, so flattening `.shared`
- * cannot silently discard an RFC-64 terminal verdict.
- */
-interface CatchupSharedMemoryPlane {
-  readonly payload: SharedMemorySyncResult;
-  readonly progress: DurableProgressClassification;
-  readonly terminalBoundaryRequired: boolean;
-  readonly selectedScopeProven: boolean;
-  /** A selected provider whose active lane was revoked is only an ordinary peer. */
-  readonly legacyFallback: boolean;
-  /** Projected for the generic catch-up admission retry policy. */
-  readonly deferredBackpressure?: number;
-}
-
-interface CatchupSharedMemoryPolicy {
-  /** Request the selected scheduler/continuation lane for this explicit public CG. */
-  readonly selectedSchedulingRequested: boolean;
-  /** Require a graph-complete provider's typed terminal boundary. */
-  readonly terminalBoundaryRequired: boolean;
-}
-
-function normalizeCatchupSharedMemoryResult(
-  result: CatchupSharedMemoryRpcResult,
-  policy: CatchupSharedMemoryPolicy,
-): CatchupSharedMemoryPlane {
-  const selected = selectedSharedMemoryResult(result);
-  const legacyFallback = 'kind' in result && result.kind === 'legacy-shared-memory-fallback'
-    ? result
-    : undefined;
-  const payload = selected?.shared ?? legacyFallback?.shared ?? result as SharedMemorySyncResult;
-  // Only an operator-pinned graph-complete provider may terminate the whole
-  // selected SWM scope. Every explicitly subscribed PUBLIC CG still uses the
-  // selected scheduler/continuation lane by default, but an ordinary peer's
-  // terminal verdict describes only that peer's local manifest and must not
-  // replace multi-peer union convergence. A complete-provider request that
-  // receives an older/raw host response remains fail-closed.
-  const progress = policy.selectedSchedulingRequested && !legacyFallback
-    ? classifySharedMemoryFreshness(payload, {
-      complete: policy.terminalBoundaryRequired
-        ? selected?.scopeComplete === true
-        : true,
-    })
-    : classifyDurableProgress(payload);
-  return {
-    payload,
-    progress,
-    terminalBoundaryRequired: policy.terminalBoundaryRequired && !legacyFallback,
-    selectedScopeProven: policy.terminalBoundaryRequired && !legacyFallback
-      && selected?.scopeComplete === true
-      && progress.completedWithoutFailure,
-    legacyFallback: legacyFallback !== undefined,
-    deferredBackpressure: payload.deferredBackpressure,
-  };
 }
 
 /**
@@ -239,6 +154,7 @@ function emptyShared(): SharedMemorySyncResult {
 }
 
 async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult> {
+  let selectedLaneFoundInactive = false;
   const prepared = await invoke<{
     preferredPeerId?: string;
     /**
@@ -276,6 +192,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
   // made the two drivers disagree on the semantics of a field they both return.
   const deniedPeers = new Set<string>();
   let noProtocolPeers = 0;
+  const durableRequests = new CatchupDurableRequests();
 
   const cleanPlaneCompletions: NonNullable<CatchupJobResult['cleanPlaneCompletions']> = {
     durable: {
@@ -478,12 +395,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
         source,
       )
         .catch(() => createFailedPeerDurableSyncResult())
-        .then((rawDurable) => (isCatchupPlaneNotAttempted(rawDurable)
-          ? rawDurable
-          : {
-            ...rawDurable,
-            verifiedPrivateOnlyResponses: rawDurable.verifiedPrivateOnlyResponses ?? 0,
-          }));
+        .then((answer) => durableRequests.record(answer));
     const syncSharedMemory = (
       { priority, source }: CatchupPlaneContext,
     ): Promise<CatchupSharedMemoryPlane | NotAttemptedPlane> => {
@@ -506,9 +418,13 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
         source,
         policy.selectedSchedulingRequested,
       )
-        .then((result) => (isCatchupPlaneNotAttempted(result)
-          ? result
-          : normalizeCatchupSharedMemoryResult(result, policy)))
+        .then((result) => {
+          if (isCatchupPlaneNotAttempted(result)) {
+            if (result.selectedLaneFoundInactive === true) selectedLaneFoundInactive = true;
+            return result;
+          }
+          return normalizeCatchupSharedMemoryResult(result, policy);
+        })
         .catch(() => normalizeCatchupSharedMemoryResult(emptyShared(), policy));
     };
 
@@ -922,6 +838,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
   }
 
   return {
+    ...(selectedLaneFoundInactive ? { selectedLaneFoundInactive: true as const } : {}),
     connectedPeers: prepared.connectedPeers,
     totalPeers: prepared.connectedPeers,
     selectedPeers: prepared.peerIds.length,
@@ -937,6 +854,8 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     deniedPeers: deniedPeers.size,
     cleanPlaneCompletions,
     diagnostics,
+    // Asked after the walk: the graph's RFC-64 authority can arrive while it runs.
+    ...await durableRequests.report(() => invoke('catalogOwnsDurablePlane', request.contextGraphId)),
   };
 }
 

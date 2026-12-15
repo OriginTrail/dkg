@@ -124,13 +124,13 @@ describe('DashboardDB — notifications', () => {
     expect(notifications[0].peer).toBeNull();
   });
 
-  it('pruning removes old notifications', () => {
+  it('pruning removes old notifications', async () => {
     const db2 = new DashboardDB({ dataDir: dir, retentionDays: 0 });
 
     db2.insertNotification(makeNotification({ ts: Date.now() - 100_000 }));
     db2.insertNotification(makeNotification({ ts: Date.now() - 200_000 }));
 
-    db2.prune();
+    await db2.prune();
 
     const { notifications, unreadCount } = db2.getNotifications();
     expect(notifications).toHaveLength(0);

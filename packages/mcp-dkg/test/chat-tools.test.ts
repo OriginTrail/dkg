@@ -57,9 +57,8 @@ describe('chat tools — dkg_send_message + dkg_check_inbox', () => {
     const tool = server.get('dkg_send_message');
     const cgField = (tool.config.inputSchema as Record<string, unknown>)
       .contextGraphId;
-    // zod field's `.describe()` text is on the internal `_def.description`.
     const description = String(
-      (cgField as { _def?: { description?: string } })._def?.description ?? '',
+      (cgField as { description?: string }).description ?? '',
     );
     expect(description).toMatch(/[Mm]ust be supplied explicitly/);
     expect(description).toMatch(/does NOT auto-fill from the local node's ACL config/);

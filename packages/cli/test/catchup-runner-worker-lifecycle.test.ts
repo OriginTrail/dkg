@@ -564,7 +564,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
 
   it('runs the selected SWM lane only while an accepted public policy is active', async () => {
     // The same rule the agent's recovery lease applies when the lane runs.
-    const notAttempted = { kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' };
+    const notAttempted = { kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused', selectedLaneFoundInactive: true };
     const runsSelectedLane = async (authority: unknown): Promise<boolean> => {
       const { agent, calls } = bridgeAgent({
         resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => authority,
@@ -651,7 +651,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
 
     const outsider = await invokeThroughBridge(agent, 'syncSharedMemory',
       ['peer-curator', 'cg-outsider', 2000, 'catchup-foreground', true]);
-    expect(outsider.result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' });
+    expect(outsider.result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused', selectedLaneFoundInactive: true });
     expect(calls.shared).toHaveLength(1);
     expect(privateMember).toHaveBeenCalledWith('cg-private-member');
     expect(privateMember).toHaveBeenCalledWith('cg-outsider');
@@ -675,7 +675,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     );
 
     expect(posted.result).toEqual({
-      kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused',
+      kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused', selectedLaneFoundInactive: true,
     });
     expect(calls.selectedShared).toEqual([]);
     expect(calls.shared).toEqual([]);
@@ -762,6 +762,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(first.result).toEqual({
       kind: 'catchup-plane-not-attempted',
       reason: 'selected-lane-refused',
+      selectedLaneFoundInactive: true,
     });
     expect(calls.selectedShared).toHaveLength(0);
 

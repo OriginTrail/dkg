@@ -46,6 +46,7 @@ describe('POST /api/knowledge-assets/:name/vm/publish — a briefly unavailable 
       },
       resolveAgentByToken: () => undefined,
       publishFromFinalizedAssertion: publish,
+      ensureRegisteredForPublish: vi.fn(async () => undefined),
     };
     server = createServer(async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -73,6 +74,7 @@ describe('POST /api/knowledge-assets/:name/vm/publish — a briefly unavailable 
     const addr = server!.address();
     if (!addr || typeof addr === 'string') throw new Error('server did not bind');
     baseUrl = `http://127.0.0.1:${addr.port}`;
+    return agent;
   }
 
   async function postPublish() {
@@ -128,6 +130,75 @@ describe('POST /api/knowledge-assets/:name/vm/publish — a briefly unavailable 
     expect(event).toMatchObject({ causeReason: 'chain-access-policy-timeout' });
     expect(event).not.toHaveProperty('causeSite');
   });
+
+  it.each([42, { endpoint: 'https://rpc.internal.example/secret' }, null, undefined])(
+    'accepts a serialized marker with a non-string message (%j)', async message => {
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      await startWithPublishFailure({
+        code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', reason: 'chain-access-policy-timeout',
+        message, site: { privateDiagnostic: 'do not serialize' },
+      });
+      const res = await postPublish();
+      expect(res).toEqual({ status: 503, retryAfter: '1', body: {
+        code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE',
+        error: 'Context graph authority is temporarily unavailable', retryable: true,
+      } });
+      const [event] = daemonEvents(stderr).filter(logged => logged.event === 'knowledge_asset_publish_authority_unavailable');
+      expect(event).not.toHaveProperty('causeSite');
+    },
+  );
+
+  it('ignores unreadable optional diagnostics on an otherwise valid authority marker', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const marker = { code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', reason: 'chain-access-policy-timeout' };
+    for (const field of ['message', 'site']) Object.defineProperty(marker, field, {
+      get() { throw new Error('unreadable diagnostic'); },
+    });
+    await startWithPublishFailure(marker);
+    const res = await postPublish();
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ code: marker.code, error: 'Context graph authority is temporarily unavailable', retryable: true });
+  });
+
+  it('uses the typed authority reason even when its text resembles a publish precondition', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    await startWithPublishFailure({ code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE',
+      reason: 'chain-access-policy-timeout', message: 'Authority is not finalized yet', site: 'revision-moved' });
+    const res = await postPublish();
+    expect(res.status).toBe(503);
+    expect(res.body).toMatchObject({ code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', retryable: true });
+  });
+
+  it.each(['throwing diagnostic', 'precondition-like text'])(
+    'classifies authority errors after automatic registration with %s', async diagnostic => {
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      const marker = { code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE',
+        reason: 'chain-access-policy-timeout', message: 'Authority is not finalized yet' };
+      if (diagnostic === 'throwing diagnostic') Object.defineProperty(marker, 'message', {
+        get() { throw new Error('unreadable diagnostic'); },
+      });
+      const publish = vi.fn()
+        .mockRejectedValueOnce(Object.assign(new Error('Graph requires registration'), { code: 'CG_NOT_REGISTERED' }))
+        .mockRejectedValueOnce(marker);
+      const agent = await startWithPublish(publish);
+
+      const res = await postPublish();
+      expect(res).toEqual({ status: 503, retryAfter: '1', body: {
+        code: marker.code, retryable: true,
+        error: diagnostic === 'throwing diagnostic'
+          ? 'Context graph authority is temporarily unavailable' : 'Authority is not finalized yet',
+      } });
+      expect(agent.ensureRegisteredForPublish).toHaveBeenCalledExactlyOnceWith(CG_ID, {
+        callerAgentAddress: 'did:dkg:agent:test',
+      });
+      expect(publish).toHaveBeenCalledTimes(2);
+      expect(publish.mock.calls[1]).toEqual(publish.mock.calls[0]);
+      expect(daemonEvents(stderr)).toContainEqual(expect.objectContaining({
+        event: 'knowledge_asset_publish_authority_unavailable',
+        causeReason: 'chain-access-policy-timeout', contextGraphId: CG_ID, name: ASSERTION_NAME,
+      }));
+    },
+  );
 
   it('keeps an authority failure that needs a change a server error', async () => {
     await startWithPublishFailure(createContextGraphAuthorityError(

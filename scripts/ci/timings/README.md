@@ -70,8 +70,10 @@ New files still get the 60-second fallback until a refresh measures them.
 measured yet, passed as `--estimate test/NAME.test.ts=MS`. The planner treats
 them as known, and the refresher refuses an estimate for a file it measured, so
 the next refresh retires them. The current estimates are for the three suites
-split from `knowledge-asset-cli-smoke.test.ts`: each is the sum of its tests'
-median durations in the source runs.
+split from `knowledge-asset-cli-smoke.test.ts`, each the sum of its tests'
+median durations in the source runs, and for `share-inventory-route.test.ts`:
+its median local duration times the median CI-to-local ratio of the files that
+ran with it, rounded up.
 
 To refresh, put each recent successful run's shard job logs (push or merge
 queue) into a directory of its own. Logs carry the import summary and outlive the

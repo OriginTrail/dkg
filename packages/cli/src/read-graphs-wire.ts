@@ -19,12 +19,29 @@ export type ReadGraphCheckModeLabel = (typeof READ_GRAPH_CHECK_MODES)[number];
  * graph, or those of one context graph, one layer, or both; `check` takes
  * every ready read graph, and a mode.
  */
-export interface ReadGraphsRequest {
+interface ReadGraphsScopeRequest {
   readonly contextGraphId?: string;
   readonly layer?: ReadGraphLayerLabel;
-  /** For `check` only; `full` when absent. */
-  readonly mode?: ReadGraphCheckModeLabel;
+  readonly mode?: never;
 }
+
+interface ReadGraphsCheckRequest {
+  /** `full` when absent. */
+  readonly mode?: ReadGraphCheckModeLabel;
+  readonly contextGraphId?: never;
+  readonly layer?: never;
+}
+
+/** Each operator action owns both its accepted fields and its answer. */
+export interface ReadGraphsActionMap {
+  readonly status: { readonly request: ReadGraphsScopeRequest; readonly answer: ReadGraphsStatusAnswer };
+  readonly check: { readonly request: ReadGraphsCheckRequest; readonly answer: ReadGraphsCheckAnswer };
+  readonly rebuild: { readonly request: ReadGraphsScopeRequest; readonly answer: ReadGraphsRebuildAnswer };
+  readonly drop: { readonly request: ReadGraphsScopeRequest; readonly answer: ReadGraphsDropAnswer };
+}
+
+export type ReadGraphsRequest<Action extends ReadGraphsAction = ReadGraphsAction> = ReadGraphsActionMap[Action]['request'];
+export type ReadGraphsAnswer<Action extends ReadGraphsAction = ReadGraphsAction> = ReadGraphsActionMap[Action]['answer'];
 
 /** One read graph as the node holds it. */
 export interface ReadGraphView {
@@ -79,7 +96,8 @@ export interface ReadGraphsDropAnswer {
   readonly removed: readonly { readonly readGraph: string; readonly outcome: string; readonly error?: string }[];
 }
 
-export type ReadGraphsRequestParse = { readonly request: ReadGraphsRequest } | { readonly error: string };
+export type ReadGraphsRequestParse<Action extends ReadGraphsAction = ReadGraphsAction> =
+  { readonly request: ReadGraphsRequest<Action> } | { readonly error: string };
 
 const FIELDS: Readonly<Record<ReadGraphsAction, readonly string[]>> = {
   status: ['contextGraphId', 'layer'],
@@ -93,7 +111,7 @@ const FIELDS: Readonly<Record<ReadGraphsAction, readonly string[]>> = {
  * wm, swm and vm, and `mode` full or sampled, each only where the action
  * takes it. Anything else is refused.
  */
-export function parseReadGraphsRequest(action: ReadGraphsAction, raw: unknown): ReadGraphsRequestParse {
+export function parseReadGraphsRequest<Action extends ReadGraphsAction>(action: Action, raw: unknown): ReadGraphsRequestParse<Action> {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     return { error: 'The read-graphs request must be a JSON object, for example {"contextGraphId": "my-graph"}.' };
   }
@@ -117,12 +135,12 @@ export function parseReadGraphsRequest(action: ReadGraphsAction, raw: unknown): 
       ...(contextGraphId === undefined ? {} : { contextGraphId: contextGraphId as string }),
       ...(layer === undefined ? {} : { layer: layer as ReadGraphLayerLabel }),
       ...(mode === undefined ? {} : { mode: mode as ReadGraphCheckModeLabel }),
-    },
+    } as ReadGraphsRequest<Action>, // The action's allowed fields and each value were checked above.
   };
 }
 
 /** The query string of a `status` request. */
-export function readGraphsStatusPath(request: ReadGraphsRequest = {}): string {
+export function readGraphsStatusPath(request: Pick<ReadGraphsRequest<'status'>, 'contextGraphId' | 'layer'> = {}): string {
   const query = new URLSearchParams();
   if (request.contextGraphId !== undefined) query.set('contextGraphId', request.contextGraphId);
   if (request.layer !== undefined) query.set('layer', request.layer);

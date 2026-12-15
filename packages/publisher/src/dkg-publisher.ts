@@ -5,7 +5,7 @@ import { assertionLifecycleWriteLockKey, writeLocksForStore } from './store-writ
 import { assertNoUnfinishedBoundShare, unfinishedBoundShareError } from './bound-share-mutation-guard.js';
 import type { BoundPromoteRequest } from './async-promote-queue-types.js';
 import { readAssertionPromoteEvidence, parsePromoteLifecycleLiteral } from './assertion-promote-evidence.js';
-import { confirmedVmSupersedesSeal, verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
+import { verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
 import { snapshotPublisherPromoteOptions, type PublisherAssertionPromoteOptions, type AssertionPromoteResult } from './assertion-promote-types.js';
 export type { PublisherAssertionPromoteOptions } from './assertion-promote-types.js';
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
@@ -75,9 +75,11 @@ import {
 } from './validation.js';
 import { isFailClosedInlineEncrypt } from './async-lift-publish-options.js';
 import {
-  assertionOriginalGraph,
+  readAssertionScopedQuads,
+  assertionScopedHasQuads,
+  deleteAssertionScopedQuads,
+  dropAssertionScopedGraphs,
   assertionScopedGraphUri,
-  listAssertionScopedGraphUris,
   listGraphsByPrefix,
 } from './assertion-scoped-graphs.js';
 import {
@@ -130,8 +132,8 @@ import { ethers } from 'ethers';
 import {
   parseWorkspaceAgentRecipientResolution,
   projectWorkspaceAgentRecipientFanout,
-  type WorkspaceAgentRecipientResolution,
   type WorkspaceAgentRecipientResolver,
+  type WorkspaceSenderKeyEncryptor,
 } from './workspace-agent-recipients.js';
 import {
   createCapturedWorkspaceGossipPayload, createResolveCurrentWorkspaceGossipPayload,
@@ -476,23 +478,7 @@ export interface DKGPublisherConfig {
   provenanceEvents?: boolean;
 }
 
-
-export interface WorkspaceSenderKeyEncryptInput {
-  contextGraphId: string;
-  plaintext: Uint8Array;
-  senderAgentAddress: string;
-  operationId: string;
-  shareOperationId: string;
-  timestampMs: number;
-  subGraphName?: string;
-  publisherPeerId: string;
-  /** The exact validated recipients used for both encryption and transport. */
-  resolution: Extract<WorkspaceAgentRecipientResolution, { readonly requiresEncryption: true }>;
-}
-
-export type WorkspaceSenderKeyEncryptor = (
-  input: WorkspaceSenderKeyEncryptInput,
-) => Promise<Uint8Array>;
+export type { WorkspaceSenderKeyEncryptInput, WorkspaceSenderKeyEncryptor } from './workspace-agent-recipients.js';
 
 interface PublisherAddressResolutionOptions {
   includeReservingPublisherProbe?: boolean;
@@ -1827,9 +1813,11 @@ export class DKGPublisher implements Publisher {
       publisherPeerId: string;
     },
     resolveRecipients = this.workspaceAgentRecipientResolver,
+    encryptWithSenderKey = this.workspaceSenderKeyEncryptor,
   ): Promise<EncodedWorkspaceGossipPayload> {
+    const scope = { kind: 'known' as const, subGraphName: options.subGraphName ?? null };
     if (options.localOnly || !resolveRecipients) {
-      return createResolveCurrentWorkspaceGossipPayload(plaintext);
+      return createResolveCurrentWorkspaceGossipPayload(plaintext, scope);
     }
 
     const resolution = parseWorkspaceAgentRecipientResolution(
@@ -1840,7 +1828,7 @@ export class DKGPublisher implements Publisher {
       contextGraphId,
     );
     if (!resolution.requiresEncryption) {
-      return createResolveCurrentWorkspaceGossipPayload(plaintext);
+      return createResolveCurrentWorkspaceGossipPayload(plaintext, scope);
     }
     if (!options.senderAgentAddress) {
       throw new Error(`Context graph "${contextGraphId}" requires a DKG agent sender identity for encrypted SWM gossip`);
@@ -1851,9 +1839,9 @@ export class DKGPublisher implements Publisher {
       options.publisherPeerId,
     );
 
-    if (this.workspaceSenderKeyEncryptor) {
+    if (encryptWithSenderKey) {
       return createCapturedWorkspaceGossipPayload(
-        await this.workspaceSenderKeyEncryptor({
+        await encryptWithSenderKey({
           contextGraphId,
           plaintext,
           senderAgentAddress: options.senderAgentAddress,
@@ -1865,6 +1853,7 @@ export class DKGPublisher implements Publisher {
           resolution,
         }),
         gossipFanoutSnapshot,
+        scope,
       );
     }
 
@@ -1881,6 +1870,7 @@ export class DKGPublisher implements Publisher {
         recipients: resolution.recipients,
       })),
       gossipFanoutSnapshot,
+      scope,
     );
   }
 
@@ -6968,61 +6958,20 @@ export class DKGPublisher implements Publisher {
       : contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
   }
 
-  private async assertionScopedGraphUris(wmGraphUri: string): Promise<string[]> {
-    return listAssertionScopedGraphUris(this.store, wmGraphUri);
+  private assertionScopedQuads(wmGraphUri: string): Promise<Quad[]> {
+    return readAssertionScopedQuads(this.store, wmGraphUri);
   }
 
-  private async assertionScopedQuads(wmGraphUri: string): Promise<Quad[]> {
-    const quads: Quad[] = [];
-    for (const graph of await this.assertionScopedGraphUris(wmGraphUri)) {
-      const result = await this.store.query(
-        `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`,
-      );
-      if (result.type !== 'quads') continue;
-      const originalGraph = assertionOriginalGraph(wmGraphUri, graph);
-      quads.push(...result.quads.map((quad) => ({ ...quad, graph: originalGraph })));
-    }
-    return quads;
+  private assertionScopedHasQuads(wmGraphUri: string): Promise<boolean> {
+    return assertionScopedHasQuads(this.store, wmGraphUri);
   }
 
-  private async assertionScopedHasQuads(wmGraphUri: string): Promise<boolean> {
-    for (const graph of await this.assertionScopedGraphUris(wmGraphUri)) {
-      const result = await this.store.query(`ASK { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`);
-      if (result.type === 'boolean' && result.value) return true;
-    }
-    return false;
+  private deleteAssertionScopedQuads(wmGraphUri: string, quads: Quad[]): Promise<void> {
+    return deleteAssertionScopedQuads(this.store, wmGraphUri, quads);
   }
 
-  private async deleteAssertionScopedQuads(wmGraphUri: string, quads: Quad[]): Promise<void> {
-    const byGraph = new Map<string, Quad[]>();
-    for (const quad of quads) {
-      const graph = assertionScopedGraphUri(wmGraphUri, quad.graph);
-      const scopedQuad = { ...quad, graph };
-      const bucket = byGraph.get(graph);
-      if (bucket) {
-        bucket.push(scopedQuad);
-      } else {
-        byGraph.set(graph, [scopedQuad]);
-      }
-    }
-    for (const [graph, bucket] of byGraph.entries()) {
-      await this.store.delete(bucket);
-      if (graph !== wmGraphUri) {
-        const stillHasQuads = await this.store.query(`ASK { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`);
-        if (stillHasQuads.type === 'boolean' && !stillHasQuads.value) {
-          await this.store.dropGraph(graph);
-        }
-      }
-    }
-  }
-
-  private async dropAssertionScopedGraphs(wmGraphUri: string, authority?: PublisherAssertionPromoteOptions['executionAuthority']): Promise<void> {
-    for (const graph of await listAssertionScopedGraphUris(this.store, wmGraphUri, 'named-only')) {
-      await authority?.assertCurrent();
-      await this.store.dropGraph(graph);
-    }
-    await authority?.assertCurrent();
-    await this.store.dropGraph(wmGraphUri);
+  private dropAssertionScopedGraphs(wmGraphUri: string, authority?: PublisherAssertionPromoteOptions['executionAuthority']): Promise<void> {
+    return dropAssertionScopedGraphs(this.store, wmGraphUri, { beforeDrop: authority ? () => authority.assertCurrent() : undefined });
   }
 
   private async replaceExactKnowledgeAssetGraph(
@@ -7189,17 +7138,10 @@ export class DKGPublisher implements Publisher {
     const nameKeyedSource = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
     const sources = new Set([nameKeyedSource, ...additionalSourceGraphUris]);
     for (const sourceGraphUri of sources) {
-      for (const graph of await listAssertionScopedGraphUris(
-        this.store,
-        sourceGraphUri,
-        'named-only',
-      )) {
-        if (graph !== canonicalGraphUri) { await authority?.assertCurrent(); await this.store.dropGraph(graph); }
-      }
-      if (sourceGraphUri !== canonicalGraphUri) {
-        await authority?.assertCurrent();
-        await this.store.dropGraph(sourceGraphUri);
-      }
+      await dropAssertionScopedGraphs(this.store, sourceGraphUri, {
+        preserveGraph: canonicalGraphUri,
+        beforeDrop: authority ? () => authority.assertCurrent() : undefined,
+      });
     }
   }
 
@@ -8117,7 +8059,7 @@ export class DKGPublisher implements Publisher {
     await this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName);
   }
   private verifyCompletedAssertionPromote(contextGraphId: string, name: string, agentAddress: string,
-    seal: AssertionSeal, subGraphName?: string, operationId?: string, authority?: PublisherAssertionPromoteOptions['executionAuthority']): Promise<AssertionPromoteResult | null> {
+    seal: AssertionSeal, subGraphName?: string, operationId?: string, authority?: PublisherAssertionPromoteOptions['executionAuthority'], allowSupersedingVm = false): Promise<AssertionPromoteResult | null> {
     return verifyCompletedLegacyPromote({ store: this.store, privateStore: this.privateStore,
       scopedQuads: graph => this.assertionScopedQuads(graph),
       cleanupVm: async graph => {
@@ -8125,16 +8067,13 @@ export class DKGPublisher implements Publisher {
           await authority?.assertCurrent();
           await this.dropAssertionScopedGraphs(graph, authority);
         }
-        if (await this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName))
-          await this.clearPreparedShareCompletion(contextGraphId, name, agentAddress, subGraphName, authority);
       },
       hasMarker: () => this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName),
       hasTail: (scope, id) => this.hasDurableAssertionPromoteTail(contextGraphId, id, scope.ual, scope.assertionVersion, subGraphName),
-      validatePayload: async (publicQuads, privateQuads) => {
-        try { return await validateGraphScopedPayloadAgainstSeal(seal, publicQuads, privateQuads, 'completed-memory'); }
-        catch (error) { await this.clearPreparedShareCompletion(contextGraphId, name, agentAddress, subGraphName, authority); throw error; }
-      },
-    }, contextGraphId, name, agentAddress, seal, subGraphName, operationId);
+      clearMarker: () => this.clearPreparedShareCompletion(contextGraphId, name, agentAddress, subGraphName, authority),
+      logMismatch: mismatch => this.log.warn(createOperationContext('share'),
+        `Completed VM check failed and its supersession proof could not complete: ${mismatch}`),
+    }, contextGraphId, name, agentAddress, seal, subGraphName, operationId, allowSupersedingVm);
   }
 
   async assertionPromote(contextGraphId: string, name: string, agentAddress: string,
@@ -8261,23 +8200,8 @@ export class DKGPublisher implements Publisher {
       // left stale WM behind. Never re-promote that copy or regress VM lifecycle.
       // A sanctioned reopened draft has a new WM lifecycle/seal instead.
       // Validate the exact VM payload before accepting the stale retry as a no-op.
-      let completed: AssertionPromoteResult | null;
-      try { completed = await this.verifyCompletedAssertionPromote(contextGraphId, name, agentAddress, seal, opts?.subGraphName); } catch (error) {
-        // A bound replay accepts only a proven, strictly newer confirmed version of the same VM graph. It writes no VM, WM,
-        // private content or gossip; a failed payload validation has already cleared the share-complete marker, as the VM no-op does.
-        if (!opts?.recoveryBinding || !await confirmedVmSupersedesSeal({ store: this.store, privateStore: this.privateStore,
-          scopedQuads: graph => this.assertionScopedQuads(graph) }, contextGraphId, seal, opts.subGraphName).catch(proofError => {
-          // Keep the mismatch visible when the proof itself fails; the proof's error decides the retry.
-          const mismatch = error instanceof Error ? error.message : String(error);
-          this.log.warn(createOperationContext('share'), `Completed VM check failed and its supersession proof could not complete: ${mismatch}`);
-          throw proofError;
-        })) throw error;
-        // The caught error may be the marker clear itself: accept the newer version only once the marker is gone, so a
-        // failed deletion keeps the replay failing and its bound owner in place.
-        if (await this.hasSwmShareComplete(contextGraphId, name, agentAddress, opts.subGraphName))
-          await this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, opts.subGraphName);
-        return { promotedCount: 0, promotedAllRoots: false };
-      }
+      const completed = await this.verifyCompletedAssertionPromote(contextGraphId, name, agentAddress, seal,
+        opts?.subGraphName, undefined, opts?.executionAuthority, Boolean(opts?.recoveryBinding));
       if (!completed) throw new Error('Cannot verify completed VM promotion');
       return { promotedCount: 0, promotedAllRoots: false };
     }
@@ -8583,6 +8507,7 @@ export class DKGPublisher implements Publisher {
             publisherPeerId: operationPublisherPeerId,
           },
           opts?.resolveWorkspaceRecipients,
+          opts?.encryptWorkspacePayload,
         ),
       );
 

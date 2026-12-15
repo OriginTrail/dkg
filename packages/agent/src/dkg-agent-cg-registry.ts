@@ -105,7 +105,7 @@ import {
   contextGraphMetadataHomeGraph,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, createTripleStore, deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type TripleStore, type TripleStoreConfig, type Quad, type LargeLiteralStorageConfig } from '@origintrail-official/dkg-storage';
-import { EVMChainAdapter, NoChainAdapter, enrichEvmError, buildKnowledgeAssetUal, CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcRequestContext, withRpcUsageSite, type EVMAdapterConfig, type ChainAdapter, type ContextGraphAuthorityProjectionServedEvidence, type ContextGraphAuthorityReadOptions, type ContextGraphAuthoritySnapshot, type CreateContextGraphParams, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult, type TxResult, type V10PublishingConvictionAccountInfo } from '@origintrail-official/dkg-chain';
+import { EVMChainAdapter, NoChainAdapter, enrichEvmError, buildKnowledgeAssetUal, CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcRequestContext, withRpcUsageSite, type EVMAdapterConfig, type ChainAdapter, type ContextGraphAuthorityReadOptions, type ContextGraphAuthoritySnapshot, type CreateContextGraphParams, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult, type TxResult, type V10PublishingConvictionAccountInfo } from '@origintrail-official/dkg-chain';
 import {
   DKGPublisher, PublishHandler, SharedMemoryHandler, UpdateHandler, ChainEventPoller, AccessHandler, AccessClient,
   PublishJournal, StaleWriteError,
@@ -327,10 +327,6 @@ import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import { finalizedAuthorityColdResolutionOf } from
   './finalized-authority-cold-resolution.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation } from './bounded-operation.js';
-import { parseRfc64AuthoritySnapshotV1 } from
-  './rfc64/release-native-catalog-authority-v1.js';
-import type { FinalizedContextGraphAuthoritySnapshotReadV1 } from
-  './dkg-agent-cg-resolve.js';
 import { raceWithBootTimeout, isTransientBootChainError } from './dkg-agent-boot.js';
 import * as diagnostics from './dkg-agent-diagnostics.js';
 import {
@@ -411,6 +407,11 @@ import {
   isCanonicalPositiveContextGraphId,
   localContextGraphIdMatchesCommittedNameHash,
 } from './context-graph-binding-state.js';
+import { contextGraphPolicyCacheKeyOf, localGraphSpeaksForSlot } from './context-graph-policy-cache-slot.js';
+import {
+  finalizedPublishPolicyIsFreshV1,
+  readBoundFinalizedContextGraphAuthorityV1,
+} from './context-graph-finalized-authority.js';
 import {
   createContextGraphRegistrationReadPlan,
   type ContextGraphRegistrationReadPlan,
@@ -506,142 +507,6 @@ function selectContextGraphRegistrationRoute(
   if (target !== null) return { kind: 'local', target };
   if (isCanonicalPositiveContextGraphId(contextGraphId)) return { kind: 'numeric' };
   return { kind: 'name-hash' };
-}
-
-/** Explicit dependencies of one finalized policy read; prototype-bound test hosts may lack them. */
-interface FinalizedContextGraphPolicyDependencies {
-  /** Absent when the adapter (or a partial test host) has no finalized capability. */
-  readonly readSnapshot:
-    | ((
-        numericId: bigint,
-        options: { label: string },
-      ) => Promise<FinalizedContextGraphAuthoritySnapshotReadV1>)
-    | undefined;
-  readonly isWireIdKeyedSubscription: (localId: string) => boolean;
-  readonly warn: (ctx: OperationContext, message: string) => void;
-}
-
-/**
- * Whether a finalized snapshot may answer the MUTABLE publish-policy bit for a
- * caller that accepts a publish bit at most `maxAgeMs` old.
- *
- * `publishPolicy` changes on chain (`PublishPolicyUpdated`), so the projection
- * behind the snapshot must be demonstrably fresh: the reader reported how it
- * served it, did not serve it DESPITE a failed refresh (`stale-cache`, which
- * can be up to `min(max(3T, 15s), 5m)` old), and the data is no older than the
- * caller's bound. An unreported provenance proves nothing, and a negative age
- * (a wall clock that stepped backwards) proves no age at all. The access bit
- * is immutable on chain and never needs this check.
- */
-function finalizedPublishPolicyIsFreshV1(
-  served: ContextGraphAuthorityProjectionServedEvidence | undefined,
-  maxAgeMs: number,
-): served is ContextGraphAuthorityProjectionServedEvidence {
-  return served !== undefined
-    && served.source !== 'stale-cache'
-    && served.ageMs >= 0
-    && served.ageMs <= maxAgeMs;
-}
-
-/**
- * Both policy bits of a registered graph from the finalized authority
- * index, bound to the caller's identity for that graph. `absent` and
- * `unsupported` are the only outcomes that permit the current-state RPC
- * fallback for both bits: an inactive or mis-bound snapshot is affirmative
- * evidence against the graph, and a timed-out read keeps its detached
- * resolution running so the next call is answered from the retained
- * projection.
- *
- * `policies` carries how the reader served the projection (`served`), when it
- * reported that: the access bit is immutable and answers at any provenance,
- * while the caller consumes the mutable publish bit only from a fresh
- * projection (see {@link finalizedPublishPolicyIsFreshV1}).
- *
- * A host without the finalized capability (an older adapter, or a
- * prototype-bound test host that never composed the resolver mixin) is
- * `unsupported`, exactly as an adapter without the index reader is.
- */
-async function readFinalizedContextGraphPolicyV1(
-  dependencies: FinalizedContextGraphPolicyDependencies,
-  contextGraphId: string,
-  onChainId: string,
-  numericId: bigint,
-  ctx: OperationContext,
-): Promise<
-  | {
-      kind: 'policies';
-      accessPolicy: 0 | 1;
-      publishPolicy: 0 | 1;
-      served?: ContextGraphAuthorityProjectionServedEvidence;
-    }
-  | { kind: 'absent' }
-  | { kind: 'unsupported' }
-  | { kind: 'unknown' }
-  | { kind: 'unavailable' }
-> {
-  const { readSnapshot, warn } = dependencies;
-  if (readSnapshot === undefined) return { kind: 'unsupported' };
-  let read: FinalizedContextGraphAuthoritySnapshotReadV1;
-  try {
-    read = await readSnapshot(numericId, {
-      label: `getContextGraphOnChainPolicy finalized(${onChainId})`,
-    });
-  } catch (err) {
-    warn(
-      ctx,
-      `getContextGraphOnChainPolicy: finalized authority read for ${onChainId} `
-      + `${isBoundedOperationTimeoutError(err) ? 'timed out' : 'failed'} — treating as UNKNOWN `
-      + `(fail-closed; the finalized resolution continues in the background): `
-      + `${err instanceof Error ? err.message : String(err)}`,
-    );
-    return { kind: 'unavailable' };
-  }
-  if (read.kind !== 'snapshot') return read;
-  let snapshot: ReturnType<typeof parseRfc64AuthoritySnapshotV1>;
-  try {
-    snapshot = parseRfc64AuthoritySnapshotV1(read.snapshot, numericId);
-  } catch (err) {
-    warn(
-      ctx,
-      `getContextGraphOnChainPolicy: finalized authority snapshot for ${onChainId} is invalid — `
-      + `treating as UNKNOWN (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
-    );
-    return { kind: 'unknown' };
-  }
-  if (snapshot.active !== true) {
-    warn(
-      ctx,
-      `getContextGraphOnChainPolicy: finalized authority snapshot for ${onChainId} is inactive — `
-      + 'treating as UNKNOWN (fail-closed)',
-    );
-    return { kind: 'unknown' };
-  }
-  // A locally mapped id must still be THIS graph on the current chain: the
-  // persisted mapping survives a devnet reset and can point at a reused
-  // slot. A caller that addressed the numeric slot directly has no local
-  // identity to bind.
-  if (
-    onChainId !== contextGraphId.trim()
-    && !localContextGraphIdMatchesCommittedNameHash(
-      contextGraphId,
-      snapshot.nameHash,
-      (localId) => dependencies.isWireIdKeyedSubscription(localId),
-    )
-  ) {
-    warn(
-      ctx,
-      `getContextGraphOnChainPolicy: finalized authority snapshot for ${onChainId} commits `
-      + `name-hash ${snapshot.nameHash} that does not match Context Graph "${contextGraphId}" — `
-      + 'local mapping is STALE; treating as UNKNOWN (fail-closed)',
-    );
-    return { kind: 'unknown' };
-  }
-  return {
-    kind: 'policies',
-    accessPolicy: snapshot.accessPolicy,
-    publishPolicy: snapshot.publishPolicy,
-    served: read.served,
-  };
 }
 
 export class ContextGraphRegistryMethods extends DKGAgentBase {
@@ -1732,7 +1597,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
    *
    * Resolution order is ACK-specific and intentional:
    *   1. An immutable chain-event cache hit is authoritative (public or curated).
-   *   2. On cache miss, the local projection may provide a cheap curated shortcut.
+   *   2. On cache miss, a local projection bound to this very slot may shortcut to curated.
    *   3. Otherwise, lazily read the numeric target id from chain and cache a
    *      valid public/curated enum for subsequent ACKs.
    *
@@ -1750,7 +1615,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     }
 
     try {
-      if (await this.isPrivateContextGraph(cgId)) return true;
+      if (localGraphSpeaksForSlot(this.subscribedContextGraphs.get(cgId), cgId) && await this.isPrivateContextGraph(cgId)) return true;
     } catch {
       // A failed local projection is not authoritative; continue to chain.
     }
@@ -1899,7 +1764,14 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       }
     }
 
-    let accessPolicy = this.onChainAccessPolicyCache.get(contextGraphId);
+    // Keyed by slot id, which an all-digit name can equal: see contextGraphPolicyCacheKeyOf.
+    const cacheKey = await contextGraphPolicyCacheKeyOf(contextGraphId, {
+      subscriptionOf: (id) => this.subscribedContextGraphs.get(id),
+      hasLocalBindingTarget: (id) => this.resolveContextGraphNameHashBindingTarget(id) !== null,
+      localGraphExists: (id) => this.contextGraphExists(id, { signal }),
+      resolveOnChainId,
+    });
+    let accessPolicy = cacheKey === undefined ? undefined : this.onChainAccessPolicyCache.get(cacheKey);
     // Codex review on #872 — `publishPolicy` is mutable on-chain
     // (`PublishPolicyUpdated`) but the cache is only seeded by
     // `ContextGraphCreated`. Treat entries older than
@@ -1922,8 +1794,8 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       if (fetchedAt === undefined) return false;
       return Date.now() - fetchedAt <= publishPolicyMaxAgeMs;
     };
-    let publishPolicy = isPublishPolicyCacheFresh(contextGraphId)
-      ? this.onChainPublishPolicyCache.get(contextGraphId)
+    let publishPolicy = cacheKey !== undefined && isPublishPolicyCacheFresh(cacheKey)
+      ? this.onChainPublishPolicyCache.get(cacheKey)
       : undefined;
     // Track the resolved numeric on-chain id so we can both look it
     // up in the cache (round-2) and use it as the chain-RPC fallback
@@ -2062,15 +1934,20 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
               this.readFinalizedContextGraphAuthoritySnapshotV1(id, { ...readOptions, signal })
             )
           : undefined;
-        const finalizedPolicy = await readFinalizedContextGraphPolicyV1(
+        const finalizedPolicy = await readBoundFinalizedContextGraphAuthorityV1(
           {
             readSnapshot: readFinalizedSnapshot,
             isWireIdKeyedSubscription: (localId) => this.isWireIdKeyedSubscription(localId),
             warn: (warnCtx, message) => this.log.warn(warnCtx, message),
           },
-          contextGraphId,
-          onChainId!,
-          numericId,
+          {
+            reader: 'getContextGraphOnChainPolicy',
+            contextGraphId,
+            onChainId: onChainId!,
+            numericId,
+            // An id spelled as its slot addressed the slot itself: nothing local to bind.
+            namedBy: onChainId !== contextGraphId.trim() ? 'name' : 'slot',
+          },
           rpcCtx,
         );
         if (finalizedPolicy.kind === 'policies') {
@@ -2189,6 +2066,55 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       ...(accessPolicy === 0 || accessPolicy === 1 ? { accessPolicy } : {}),
       ...(publishPolicy === 0 || publishPolicy === 1 ? { publishPolicy } : {}),
     };
+  }
+
+  /**
+   * A context graph's access policy and owner now, both from one finalized authority snapshot of the graph this id is
+   * registered as: active, and bound to the name the chain committed. Never from the policy cache, whose keys mix slot
+   * numbers with local names (a local graph named "42" would take slot 42's entry), nor from local metadata, which can
+   * lag a transfer.
+   * - `accessPolicy` (0 public, 1 private) never changes on chain: a projection served stale still says it.
+   * - `owner`, lowercased, moves on chain: only a projection served fresh says it.
+   * `undefined` when the index cannot tell (none, a graph not registered, inactive or bound to another name, an unread
+   * projection): a caller deciding what this node may do with the graph fails closed.
+   */
+  async getContextGraphOnChainAccess(
+    this: DKGAgent,
+    contextGraphId: string,
+    options: { signal?: AbortSignal; maxAgeMs?: number } = {},
+  ): Promise<{ accessPolicy: 0 | 1; owner?: string } | undefined> {
+    const { signal } = options;
+    if (
+      this.chain?.contextGraphAuthorityIndexRevisionReader?.readContextGraphAuthorityIndexSnapshots === undefined
+      || typeof this.readFinalizedContextGraphAuthoritySnapshotV1 !== 'function'
+    ) return undefined;
+    // Through its registration, a number too: a local graph named "42" may be bound to another slot than 42.
+    const binding = typeof this.resolveContextGraphRegistrationBinding === 'function'
+      ? await this.resolveContextGraphRegistrationBinding(contextGraphId, { signal }).catch(() => null)
+      : null;
+    if (binding?.kind !== 'registered') return undefined;
+    const onChainId = binding.onChainId.toString();
+    const read = await readBoundFinalizedContextGraphAuthorityV1(
+      {
+        readSnapshot: (id, readOptions) => this.readFinalizedContextGraphAuthoritySnapshotV1(id, { ...readOptions, signal }),
+        isWireIdKeyedSubscription: (localId) => this.isWireIdKeyedSubscription(localId),
+        warn: (ctx, message) => this.log.warn(ctx, message),
+      },
+      {
+        reader: 'getContextGraphOnChainAccess',
+        contextGraphId,
+        onChainId,
+        numericId: BigInt(onChainId),
+        // Only a bare slot reference goes unchecked: the id is the slot's own number, and its registration says the
+        // caller passed the slot. A name bound to the slot of its own number is still a name.
+        namedBy: binding.provenance === 'numeric-id' && onChainId === contextGraphId.trim() ? 'slot' : 'name',
+      },
+      createOperationContext('resolve'),
+    );
+    if (read.kind !== 'policies') return undefined;
+    // Ownership moves on chain, as the publish bit does: it is taken only from a projection served fresh.
+    const fresh = finalizedPublishPolicyIsFreshV1(read.served, options.maxAgeMs ?? ON_CHAIN_PUBLISH_POLICY_CACHE_TTL_MS);
+    return { accessPolicy: read.accessPolicy, ...(fresh ? { owner: read.owner.toLowerCase() } : {}) };
   }
 
   /**

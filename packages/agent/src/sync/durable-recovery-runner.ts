@@ -174,8 +174,9 @@ export class DurableRecoveryRunner {
   }): Promise<DurableRecoveryExecution> {
     const { contextGraphId, dependencies } = input;
     const retry: DurableRecoveryRetry = {
-      // One macrotask later, so that the coordinator no longer lists the refused owner this retry follows.
-      run: () => setImmediate(() => {
+      run: () => queueMicrotask(() => {
+        // Ownership is already released. A microtask bounds the stack when skipped graphs
+        // immediately hand their turn to the next waiter, without a macrotask delay.
         // An unsubscribed graph is not retried: its turn ends here and it leaves the line.
         if (dependencies.inRecoveryScope?.() === false) {
           this.turns.roundEnded(contextGraphId);
@@ -194,16 +195,8 @@ export class DurableRecoveryRunner {
     }
     return this.coordinator.join({
       contextGraphId,
-      runOwner: (owner) => {
-        // A round hands its turn on when it settles its result, so nothing can be woken in between.
-        let ended = false;
-        const endRound = () => {
-          if (ended) return;
-          ended = true;
-          this.turns.roundEnded(contextGraphId);
-        };
-        return this.runOwner(contextGraphId, input.options ?? {}, owner, dependencies, retry, endRound).finally(endRound);
-      },
+      runOwner: owner => this.runOwner(contextGraphId, input.options ?? {}, owner, dependencies, retry),
+      onOwnerSettled: () => this.turns.roundEnded(contextGraphId),
     });
   }
 
@@ -238,7 +231,6 @@ export class DurableRecoveryRunner {
     owner: DurableRecoveryOwnerControl,
     deps: DurableRecoveryRunnerDependencies,
     retry: DurableRecoveryRetry,
-    endRound: () => void,
   ): Promise<DurableRecoveryExecution> {
     const progressTotals = createProgressTotals();
     const attemptedWithoutProgress = new Set<string>();
@@ -271,7 +263,7 @@ export class DurableRecoveryRunner {
     const finish = (
       outcome: DurableRecoveryExecutionOutcome,
     ): DurableRecoveryExecution => {
-      endRound();
+      owner.settle();
       for (const continuation of metaContinuations.values()) {
         if (continuation.state) {
           deleteSyncPageCheckpoint(deps.checkpointStore, continuation.state.checkpointKey);
@@ -443,8 +435,8 @@ export class DurableRecoveryRunner {
       const result = round.result;
       if (round.admission === 'local-admission-deferred') return deferredAction(recoveryActionDiagnostics(result));
       const after = deps.checkpointStore.get(checkpointKey);
-      resume.recordSlice({ peerId: action.peerId, checkpointKey, before, after,
-        rejectedOffset: round.decision.rejectedResumeOffset, candidate: seed?.kind === 'candidate' ? seed.boundary : undefined });
+      resume.recordSlice({ peerId: action.peerId, checkpointKey, after,
+        rejection: round.decision.resumeRejection, candidate: seed?.kind === 'candidate' ? seed.boundary : undefined });
       const manifestDigest = after?.manifestDigest ?? before?.manifestDigest;
       const checkpointOffset = after?.offset ?? before?.offset ?? 0;
       if (manifestDigest && manifestDigest !== owner.manifestDigest) {
