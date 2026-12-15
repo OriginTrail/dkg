@@ -84,6 +84,8 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+const syncsDirectory = process.platform !== 'win32';
+
 describe('keystore writes', () => {
   it('writes one file one entry at a time, without waiting on other files', async () => {
     const a = join(dir, 'a.json');
@@ -205,11 +207,15 @@ describe('keystore replacement', () => {
     expect(entriesOf(path)).toEqual({ '0xa1': { authToken: 'kept' }, '0xa2': { authToken: 'next' } });
   });
 
-  it('reports a directory sync failure with the replacement already visible to subsequent writes', async () => {
+  it('keeps the replacement visible to subsequent writes even when directory sync fails where supported', async () => {
     const path = join(dir, 'agent-keystore.json');
-    disk.failingSyncs.add(dir);
-    await expect(writeKeystoreEntry(path, '0xA1', { authToken: 'saved' }))
-      .rejects.toMatchObject({ name: 'PrivateFileReplacedError', cause: { code: 'EIO' } });
+    if (syncsDirectory) disk.failingSyncs.add(dir);
+    const write = writeKeystoreEntry(path, '0xA1', { authToken: 'saved' });
+    if (syncsDirectory) {
+      await expect(write).rejects.toMatchObject({ name: 'PrivateFileReplacedError', cause: { code: 'EIO' } });
+    } else {
+      await expect(write).resolves.toBeUndefined();
+    }
     expect(disk.events).toEqual([tempSynced(path), `rename ${path}`]);
     expect(entriesOf(path)['0xa1'].authToken).toBe('saved');
     await writeKeystoreEntry(path, '0xA2', { authToken: 'next' });
@@ -217,14 +223,14 @@ describe('keystore replacement', () => {
     expect(leftovers()).toEqual([]);
   });
 
-  it('replaces the file owner-only, syncing the temp file before the rename and the directory after it', async () => {
+  it('syncs the temp file before replacement and the directory afterwards where supported', async () => {
     const path = join(dir, 'agent-keystore.json');
     writeFileSync(path, '{"0xa1":{"authToken":"kept"}}');
-    chmodSync(path, 0o644);
+    if (process.platform !== 'win32') chmodSync(path, 0o644);
 
     await writeKeystoreEntry(path, '0xA2', { authToken: 'new' });
-    expect(disk.events).toEqual([tempSynced(path), `rename ${path}`, `sync ${dir}`]);
-    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(disk.events).toEqual([tempSynced(path), `rename ${path}`, ...(syncsDirectory ? [`sync ${dir}`] : [])]);
+    if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(entriesOf(path)).toEqual({ '0xa1': { authToken: 'kept' }, '0xa2': { authToken: 'new' } });
     expect(leftovers()).toEqual([]);
   });

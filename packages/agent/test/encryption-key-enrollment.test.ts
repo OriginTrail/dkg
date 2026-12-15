@@ -52,7 +52,7 @@ describe('encryption-only node custody for external agents', () => {
     const wallet = ethers.Wallet.createRandom();
     const challenge = await new EncryptionKeyEnrollments(path, 'receiver').prepare(wallet.address);
     expect(JSON.stringify(challenge)).not.toContain('private');
-    expect((await stat(path)).mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') expect((await stat(path)).mode & 0o777).toBe(0o600);
     const restarted = new EncryptionKeyEnrollments(path, 'receiver');
     const persist = vi.fn(async (_publicKey, key) => key.encryptionKeyId);
     const input = await signed(challenge, wallet);
