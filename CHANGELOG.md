@@ -72,8 +72,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   stopped. The build records how far it got at most every 10 seconds. A
   build that a restart of the node interrupts goes on too, on Blazegraph
   and on the embedded Oxigraph store, when the node starts again with the
-  same data directory. On the Oxigraph server that `dkg init` sets up, and
-  on other SPARQL-over-HTTP stores, it still starts over after a restart.
+  same data directory. On the Oxigraph server that `dkg init` sets up, it
+  goes on after a crash or a killed process, and starts over after a
+  graceful stop in the middle of a copy. On other SPARQL-over-HTTP stores
+  it still starts over after a restart.
   A copy or drop batch that times out at the store is sent again, with
   fewer graphs or triples, up to four times in all before the job fails.
   On a SPARQL endpoint that may still apply a request after its deadline,
