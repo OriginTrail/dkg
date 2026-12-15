@@ -307,7 +307,8 @@ it('starts over a stopped build whose member graph a suppressed import write cha
       sent.push(...(copiedGraphs(sparql) ?? []));
       return update(sparql, options);
     });
-    const result = await buildReadGraph({ store: f.layer, batching }, key);
+    // Batches of the default size: a build that starts over sends every member graph however it batches them.
+    const result = await buildReadGraph({ store: f.layer, batching: { pauseRatio: 0 } }, key);
     expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
     expect(result.resumed).toBeUndefined();
     expect(sent).toEqual(expect.arrayContaining(copied));

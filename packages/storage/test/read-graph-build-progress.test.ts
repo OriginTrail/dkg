@@ -47,6 +47,7 @@ import {
   type ReadGraphStateRow,
 } from '../src/read-graph/state.js';
 import { startReadGraphs } from '../src/read-graph/startup.js';
+import { noteReadGraphStoreRestored } from '../src/read-graph/store-restored.js';
 import { StoreOperationTimeoutError } from '../src/store-operation-timeout.js';
 import type { TripleStore, UpdateOptions } from '../src/triple-store.js';
 import {
@@ -897,6 +898,32 @@ describe('a start-up after a build an earlier process left', () => {
     expect(await storedRows(adapter)).toEqual({ [wholeVm]: `dirty@${stopped.generation + 3}` });
     const sent = watchCopies(adapter);
     const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, vm);
+    expect(result.resumed).toBeUndefined();
+    expect(sent).toEqual(order);
+    await expectUnion(adapter, next.layer, next.store, fixture, vm);
+  });
+
+  it('starts the build over when a restore of the store overlapped the record of its copies', async () => {
+    // The store went back to a snapshot with the first constant's copy and not the second's, as the record counting both
+    // was on its way: the record landed under the row the snapshot kept. The process stopped before its next pass.
+    const opened = await open();
+    const { adapter, fixture, dataDir, vm, order, wholeVm, store } = opened;
+    adapter.onUpdate = async (sparql) => {
+      if (!sparql.includes(READ_GRAPH_BUILD_PROGRESS_PREDICATE) || !/"v2 \d+ 2 /.test(sparql)) return;
+      adapter.onUpdate = undefined;
+      await adapter.update(`DELETE { GRAPH <${wholeVm}> { ?s ?p ?o } } WHERE { GRAPH <${order[1]}> { ?s ?p ?o } FILTER(?s != <urn:s:shared>) }`);
+      noteReadGraphStoreRestored(store);
+    };
+    expect(await buildReadGraph(opened.context, vm)).toMatchObject({ outcome: 'lost', row: { state: 'building' } });
+    const stopped = (await readStoredReadGraphRow(adapter, wholeVm)).row!;
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject({ generation: stopped.generation, constants: 2 });
+    const next = restart(adapter);
+    const logs: string[] = [];
+    await startReadGraphs(next.store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) });
+    expect(logs).not.toContain('1 read-graph build(s) an earlier process left go on where they stopped');
+    const sent = watchCopies(adapter);
+    const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, vm);
+    expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
     expect(result.resumed).toBeUndefined();
     expect(sent).toEqual(order);
     await expectUnion(adapter, next.layer, next.store, fixture, vm);
