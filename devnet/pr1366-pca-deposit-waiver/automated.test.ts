@@ -9,6 +9,10 @@
  * (`ParametersStorage.minPcaCommitmentForCgWaiver`) gates the perk so a
  * dust / sub-floor PCA gets no free CGs.
  *
+ * Since ContextGraphs 10.1.0 (OT-RFC-76) a PCA only pays: the PCA id given at
+ * creation sponsors the graph for this waiver and is never stored on it (the
+ * graph stores account id 0).
+ *
  * The deposit charge + waiver decision live in `ContextGraphs.createContextGraph`
  * (gated on `deposit > 0`): it calls `ContextGraphWaiverStorage.tryConsumeWaiver`
  * once and, when that returns false, `transferFrom`s the deposit from the creator.
@@ -76,6 +80,7 @@ const PARAMS_ABI = [
 const CG_ABI = [
   'function createContextGraph(address[] participantAgents, uint256 metadataBatchId, uint8 accessPolicy, uint8 publishPolicy, address publishAuthority, uint256 publishAuthorityAccountId, bytes32 nameHash) returns (uint256)',
   'function contextGraphStorage() view returns (address)',
+  'function getPublishers(uint256 contextGraphId) view returns (address[])',
   'event ContextGraphRegistrationDepositWaived(uint256 indexed contextGraphId, uint256 indexed accountId, address indexed creator)',
   'event ContextGraphRegistrationDeposited(uint256 indexed contextGraphId, address indexed payer, uint96 amount)',
 ];
@@ -338,9 +343,11 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
     );
   });
 
-  it('createContextGraph in PCA mode wires the PCA authority + owner into storage', async () => {
-    // End-to-end: a fresh PCA owner mints a curated, PCA-mode CG; the waiver
-    // fires (well-funded PCA) and storage records the authority + owner.
+  it('createContextGraph with a PCA id: the PCA sponsors the waiver but is not stored on the graph', async () => {
+    // End-to-end: a fresh PCA owner mints a curated CG with a well-funded PCA
+    // id. The waiver is consumed for that PCA, while storage records account
+    // id 0 (ContextGraphs 10.1.0, OT-RFC-76: a PCA only pays) and the creator
+    // as owner.
     const pca = await createFreshPca(state, { committedTrac: ethers.parseEther('500000') });
     const W = pca.admin;
 
@@ -348,10 +355,20 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
     const cgId = cgIdFromReceipt(receipt);
     expect(cgId, 'a context graph must be minted').toBeGreaterThan(0n);
 
+    expect(depositMarkers(receipt).waived, 'ContextGraphRegistrationDepositWaived must fire').toBe(true);
+    const ev = parseWaivedEvent(receipt);
+    expect(ev, 'the sponsoring PCA must consume the waiver').not.toBeNull();
+    expect(ev!.accountId, 'the waiver is charged to the PCA given at creation').toBe(pca.accountId);
+
     expect(
       await cgStorage.getPublishAuthorityAccountId(cgId),
-      'PCA-mode CG must store the PCA accountId as its publish authority',
-    ).toBe(pca.accountId);
+      'the PCA only sponsors the graph: storage keeps account id 0',
+    ).toBe(0n);
+    const publishers: string[] = await new ethers.Contract(cgAddr, CG_ABI, state.provider).getPublishers(cgId);
+    expect(
+      publishers.map((address) => address.toLowerCase()),
+      'the curated graph lists its creator as its only publisher',
+    ).toEqual([W.address.toLowerCase()]);
     expect(
       (await cgStorage.getContextGraphOwner(cgId)).toLowerCase(),
       'the creator wallet owns the CG',
