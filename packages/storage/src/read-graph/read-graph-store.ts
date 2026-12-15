@@ -44,6 +44,7 @@
  * its row existed (`runtime.writes.settled()`): they were sent unmaintained.
  */
 
+import { dispatchSubjectProjection, PreparedSubjectProjection } from '../subject-projection.js';
 import { compareCodePoint, isSparqlUpdateOperation, parseReadGraphIri, readGraphIri, SparqlTermValidationError, type ReadGraphKey } from '@origintrail-official/dkg-core';
 import { createSparqlTermPolicy, legacyStrippedIriValue, type SparqlTermRenderer, type SparqlTermSite } from '../adapters/sparql-term-policy.js';
 import type { AtomicAssetReplacement } from '../atomic-asset-group.js';
@@ -181,6 +182,7 @@ export class ReadGraphStore implements TripleStoreDecorator {
   readonly replaceSubject?: TripleStore['replaceSubject'];
   readonly replaceSubjectAndInsert?: TripleStore['replaceSubjectAndInsert'];
   readonly rfc64AuthorCommitCasV1?: TripleStore['rfc64AuthorCommitCasV1'];
+  readonly replaceSubjectProjection?: TripleStore['replaceSubjectProjection'];
   readonly update?: TripleStore['update'];
   readonly readGraphInventory?: TripleStore['readGraphInventory'];
   readonly listGraphsByPrefix?: TripleStore['listGraphsByPrefix'];
@@ -231,6 +233,14 @@ export class ReadGraphStore implements TripleStoreDecorator {
     if (inner.rfc64AuthorCommitCasV1) this.rfc64AuthorCommitCasV1 = (input, options) =>
       this.maintain('rfc64AuthorCommitCasV1', replaceOf(authorCommitGraphs(input), []), options, (sent) => inner.rfc64AuthorCommitCasV1!(input, sent),
         { kind: 'opaque', graphs: authorCommitGraphs(input) });
+    if (inner.replaceSubjectProjection || inner.update) {
+      this.replaceSubjectProjection = (projection, options) => {
+        const { graph } = PreparedSubjectProjection.read(projection);
+        const method = inner.replaceSubjectProjection ? 'replaceSubjectProjection' : 'update';
+        return this.declaredUpdate({ ...options, writtenGraphs: [graph], touchedGraphs: [graph] },
+          sent => dispatchSubjectProjection(inner, projection, sent), method);
+      };
+    }
     if (inner.update) this.update = (sparql, options) => this.declaredUpdate(options, (sent) => inner.update!(sparql, sent));
     if (inner.readGraphInventory) this.readGraphInventory = (prefix, options) => inner.readGraphInventory!(prefix, options);
     if (inner.listGraphsByPrefix) this.listGraphsByPrefix = (prefix, options) => inner.listGraphsByPrefix!(prefix, options);
@@ -319,14 +329,18 @@ export class ReadGraphStore implements TripleStoreDecorator {
       { kind: 'match', graph: pattern.graph, ...(subject ? { subject } : {}), ...(predicate ? { predicate } : {}), ...(object ? { object } : {}) });
   }
 
-  private declaredUpdate(options: UpdateOptions | undefined, send: (options: UpdateOptions | undefined) => Promise<void>): Promise<void> {
+  private declaredUpdate(
+    options: UpdateOptions | undefined,
+    send: (options: UpdateOptions | undefined) => Promise<void>,
+    method: 'update' | 'replaceSubjectProjection' = 'update',
+  ): Promise<void> {
     this.syncRecovery();
     const written = options?.writtenGraphs;
     if (this.runtime.mirror.size === 0 && written === undefined) return this.runtime.writes.track(send(options));
     if (written === undefined) {
       return Promise.reject(new ReadGraphWriteRefusedError('update', 'it does not declare the graphs it writes (writtenGraphs)'));
     }
-    return this.maintain('update', { kind: 'replace', graphs: written }, options, send, { kind: 'opaque', graphs: written });
+    return this.maintain(method, { kind: 'replace', graphs: written }, options, send, { kind: 'opaque', graphs: written });
   }
 
   /**
@@ -736,6 +750,7 @@ function namesBlankNode(write: ReadGraphWrite): boolean {
 }
 
 function storeOperationOf(method: ReadGraphPlannedMethod): StoreOperation {
+  if (method === 'replaceSubjectProjection') return 'update';
   return method === 'deleteByPatternWithoutCount' ? 'deleteByPattern' : method;
 }
 

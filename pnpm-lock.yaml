@@ -1517,6 +1517,9 @@ importers:
       postcss:
         specifier: ^8.5.23
         version: 8.5.35
+      postcss-selector-parser:
+        specifier: ^7.2.1
+        version: 7.2.1
       react:
         specifier: ^19
         version: 19.2.4
@@ -7495,6 +7498,10 @@ packages:
         optional: true
       yaml:
         optional: true
+
+  postcss-selector-parser@7.2.1:
+    resolution: {integrity: sha512-GwxlMgTTXwIom+ebC7an3k6RaJDwklRQQnfiXsLPGicu8FYV/k/+1/9YY2OU2+r938H2t4X0TDxoif+HP2rjzQ==}
+    engines: {node: '>=4'}
 
   postcss@8.5.23:
     resolution: {integrity: sha512-g50586zr4bZmwFiTlflMu8E0bDTb5I5gertgwAKmsdUlTQIhZtunzUlD1WSzwcVWPoAVpsrA6vlfCD7oXvRwgg==}
@@ -15269,6 +15276,10 @@ snapshots:
       postcss: 8.5.35
       tsx: 4.21.0
       yaml: 2.9.0
+
+  postcss-selector-parser@7.2.1:
+    dependencies:
+      util-deprecate: 1.0.2
 
   postcss@8.5.23:
     dependencies:

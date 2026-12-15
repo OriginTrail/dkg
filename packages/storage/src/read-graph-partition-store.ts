@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { dispatchSubjectProjection, PreparedSubjectProjection } from './subject-projection.js';
 import { isSparqlUpdateOperation, parseReadGraphIri } from '@origintrail-official/dkg-core';
 import { decodeNTriplesIriEscapesPreservingLegacy } from '@origintrail-official/dkg-rdf-utils';
 import { REGISTERED_NAMED_GRAPH_ENUMERATION_QUERY } from './adapters/graph-enumeration-query.js';
@@ -113,6 +114,7 @@ export class ReadGraphPartitionStore implements TripleStoreDecorator {
   readonly replaceSubject?: TripleStore['replaceSubject'];
   readonly replaceSubjectAndInsert?: TripleStore['replaceSubjectAndInsert'];
   readonly rfc64AuthorCommitCasV1?: TripleStore['rfc64AuthorCommitCasV1'];
+  readonly replaceSubjectProjection?: TripleStore['replaceSubjectProjection'];
   readonly update?: TripleStore['update'];
   readonly readGraphInventory?: TripleStore['readGraphInventory'];
   readonly listGraphsByPrefix?: TripleStore['listGraphsByPrefix'];
@@ -166,6 +168,14 @@ export class ReadGraphPartitionStore implements TripleStoreDecorator {
       refuseQuads(described?.quads ?? [], 'rfc64AuthorCommitCasV1');
       return inner.rfc64AuthorCommitCasV1!(input, options);
     };
+    if (inner.replaceSubjectProjection || inner.update) {
+      this.replaceSubjectProjection = async (projection, options) => {
+        // A prepared replacement only writes its validated graph. Payload IRIs
+        // can name a partition without becoming write destinations.
+        refuseGraph(PreparedSubjectProjection.read(projection).graph, 'update');
+        return dispatchSubjectProjection(inner, projection, options);
+      };
+    }
     if (inner.update) this.update = async (sparql, options) => {
       for (const graph of options?.touchedGraphs ?? []) refuseGraph(graph, 'update');
       refuseSparql(inner, sparql, 'update');
