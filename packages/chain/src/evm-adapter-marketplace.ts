@@ -30,7 +30,7 @@ import { EVMChainAdapterBase, type ScanProvider } from './evm-adapter-base.js';
 import { BUYER_SCAN_PAGE_BLOCKS } from './evm-adapter-constants.js';
 import type { EvmSigner } from './evm-signer.js';
 import type { EVMChainAdapter } from './evm-adapter.js';
-import type { ScannedEvent } from './incremental-event-scan.js';
+import type { IncrementalEventScanPlan, IncrementalEventScanProgress } from './incremental-event-scan.js';
 import {
   BUYER_GRANT_TYPES,
   compactSignature,
@@ -132,7 +132,7 @@ function landedOf(g: ethers.Result): ReceiptsLanded {
 /** The batch a successful receipt of `QueryInferenceSettlement` records; `null` when it logged none. */
 function landedBatchOf(receipt: ethers.TransactionReceipt): ReceiptBatch | null {
   const batch = decodeReceiptBatch(receipt.logs, receipt.to ?? '');
-  return batch ? { ...txResultOf(receipt), gasUsed: receipt.gasUsed, ...batch } : null;
+  return batch ? { ...txResultOf(receipt), gasUsed: receipt.gasUsed, gasPrice: receipt.gasPrice, ...batch } : null;
 }
 
 function budgetArgs(budgets: readonly ServiceBudget[]): ServiceBudget[] {
@@ -280,6 +280,18 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     };
   }
 
+  async getServiceSubscriptionsVersion(): Promise<string> {
+    await this.init();
+    const ss = await this.resolveContract('ServiceSubscriptions');
+    return String(await this.readContract(ss, 'serviceSubscriptions.version', 'version'));
+  }
+
+  async getPublishingConvictionVersion(): Promise<string> {
+    await this.init();
+    const pc = await this.resolveContract('PublishingConviction');
+    return String(await this.readContract(pc, 'publishingConviction.version', 'version'));
+  }
+
   // ------------------------------------------- ServiceSubscriptionsWallet
 
   async fundFromWallet(request: WalletFundingRequest, opts?: MarketplaceWriteOptions): Promise<SubscriptionFunding> {
@@ -425,38 +437,64 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     await this.init();
     const ss = await this.resolveContract('ServiceSubscriptions');
     const address = await ss.getAddress();
-    const label = 'listBuyerAccounts';
-    const filter = ss.filters.BuyerAdded(null, buyer);
     const accounts = await this.buyerAccountScan.read(
       `${address.toLowerCase()}:${buyer.toLowerCase()}`,
-      async (progress) => {
-        // Once the scan has read from its anchor, a later read only needs the head. That also keeps a deploy-block
-        // search that fell back to genesis (which is not cached) from running again on every read.
-        let anchor: number;
-        let head: number;
-        let scanProviders: ReadonlyArray<ScanProvider>;
-        if (progress) {
-          ({ head, scanProviders } = await this.resolveLogScanHead(label));
-          anchor = progress.anchor;
-        } else {
-          const resolved = await this.resolveContractDeployBlock(address, label, 'ServiceSubscriptions');
-          ({ head, scanProviders } = resolved);
-          anchor = resolved.fromBlock;
-        }
-        // The page reader of this read, on the backends it resolved, keeping to the one that last answered.
-        const connected = new Map<JsonRpcProvider, Contract>();
-        let preferred: JsonRpcProvider | undefined;
-        const readPage = async (lo: number, hi: number): Promise<ScannedEvent<bigint>[]> => {
-          const page = await this.queryEventLogsPage(ss, filter, lo, hi, scanProviders, connected, `${label} BuyerAdded`, preferred);
-          preferred = page.provider;
-          // topics: the event, the indexed accountId, the indexed buyer.
-          return page.logs.map((log) => ({ item: BigInt(log.topics[1]!), block: log.blockNumber }));
-        };
-        return { anchor, head, readPage };
-      },
+      // topics: the event, the indexed accountId, the indexed buyer.
+      this.buyerAddedPlan(ss, address, buyer, 'listBuyerAccounts', (log) => BigInt(log.topics[1]!)),
       (accountId) => accountId.toString(),
     );
     return [...accounts].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  }
+
+  /** Read as `listBuyerAccounts` reads, from the same events, in a scan of its own. */
+  async grantDigest(accountId: bigint, buyer: string, nonce: bigint): Promise<string | null> {
+    await this.init();
+    const ss = await this.resolveContract('ServiceSubscriptions');
+    const address = await ss.getAddress();
+    const grants = await this.buyerGrantScan.read(
+      `${address.toLowerCase()}:${buyer.toLowerCase()}`,
+      this.buyerAddedPlan(ss, address, buyer, 'grantDigest', (log) => {
+        const { args } = ss.interface.parseLog(log)!;
+        return { accountId: BigInt(log.topics[1]!), nonce: BigInt(args.nonce), digest: String(args.termsDigest) };
+      }),
+      (grant) => `${grant.accountId}:${grant.nonce}`,
+    );
+    return grants.find((g) => g.accountId === accountId && g.nonce === nonce)?.digest ?? null;
+  }
+
+  /** How a scan of the `BuyerAdded` events naming `buyer` reads: in pages, each event as `itemOf` makes it. */
+  private buyerAddedPlan<T>(
+    ss: Contract,
+    address: string,
+    buyer: string,
+    label: string,
+    itemOf: (log: ethers.EventLog | ethers.Log) => T,
+  ): (progress: IncrementalEventScanProgress | undefined) => Promise<IncrementalEventScanPlan<T>> {
+    const filter = ss.filters.BuyerAdded(null, buyer);
+    return async (progress) => {
+      // Once the scan has read from its anchor, a later read only needs the head. That also keeps a deploy-block
+      // search that fell back to genesis (which is not cached) from running again on every read.
+      let anchor: number;
+      let head: number;
+      let scanProviders: ReadonlyArray<ScanProvider>;
+      if (progress) {
+        ({ head, scanProviders } = await this.resolveLogScanHead(label));
+        anchor = progress.anchor;
+      } else {
+        const resolved = await this.resolveContractDeployBlock(address, label, 'ServiceSubscriptions');
+        ({ head, scanProviders } = resolved);
+        anchor = resolved.fromBlock;
+      }
+      // The page reader of this read, on the backends it resolved, keeping to the one that last answered.
+      const connected = new Map<JsonRpcProvider, Contract>();
+      let preferred: JsonRpcProvider | undefined;
+      const readPage = async (lo: number, hi: number) => {
+        const page = await this.queryEventLogsPage(ss, filter, lo, hi, scanProviders, connected, `${label} BuyerAdded`, preferred);
+        preferred = page.provider;
+        return page.logs.map((log) => ({ item: itemOf(log), block: log.blockNumber }));
+      };
+      return { anchor, head, readPage };
+    };
   }
 
   // --------------------------------------------- QueryInferenceSettlement
@@ -599,8 +637,14 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     const lifecycle = () => this.resolveContract('KnowledgeAssetsLifecycle');
     await this.ensureV10ApproveTrac(signer, await (await lifecycle()).getAddress(), tokenAmount, 'extend knowledge asset');
     const receipt = await this.marketplaceSend(lifecycle, 'extendKnowledgeAssetLifetime', [kaId, epochs, tokenAmount], { from: signer.address });
-    const { endEpoch } = await this.readKnowledgeAssetUpdateContext(kas, kaId);
-    return { ...txResultOf(receipt), tokenAmount, endEpoch: Number(endEpoch) };
+    // The epoch it was paid in, by its block's time. It is paid by now: a read of that which fails leaves the epoch out.
+    const paidIn = async (): Promise<number | undefined> => {
+      const minedAt = await this.getBlockTimestamp(receipt.blockNumber);
+      if (minedAt <= 0) return undefined;
+      return Number(await this.readContract(await this.resolveContract('Chronos'), 'chronos.epochAtTimestamp', 'epochAtTimestamp', minedAt));
+    };
+    const [{ endEpoch }, epoch] = await Promise.all([this.readKnowledgeAssetUpdateContext(kas, kaId), paidIn().catch(() => undefined)]);
+    return { ...txResultOf(receipt), tokenAmount, endEpoch: Number(endEpoch), ...(epoch === undefined ? {} : { epoch }) };
   }
 
 

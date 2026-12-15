@@ -72,6 +72,7 @@ const NO_CHAIN_METHODS = collectMethodNames(NoChainAdapter);
 // ChainAdapter API. Keeping this boundary explicit prevents production method
 // shape from being chosen merely to evade the runtime parity audit.
 const EVM_INTERNAL_METHODS = new Set<string>([
+  'readContractView',
   'getContextGraphNameHashResolver',
   // Shared protected transport dispatcher behind the two public browser-wallet
   // RPC capabilities. MockChainAdapter mirrors those public methods directly;
@@ -97,6 +98,9 @@ const EVM_INTERNAL_METHODS = new Set<string>([
   // its in-memory membership state and has no contract handle to bind.
   'readRandomSamplingLifecycleMembership',
   'contractBindingAddress',
+  // TS-private plan of the two marketplace `BuyerAdded` scans, behind the public `listBuyerAccounts` and
+  // `grantDigest`. The mock answers both from its in-memory grants and has no event logs to page through.
+  'buyerAddedPlan',
 ]);
 
 // Methods that are *intentionally* absent from the mock or from NoChainAdapter.

@@ -99,7 +99,7 @@ describe('RFC-64 restart-safe SWM author inventory persistence', () => {
       const prepare = vi.spyOn(DatabaseSync.prototype, 'prepare');
       try {
         expect(second.swmAuthorInventory.listSwmAuthorInventoryScopesV1()).toEqual(expect.arrayContaining([SCOPE, otherScope]));
-        expect(prepare.mock.calls.map(([sql]) => sql)).toEqual([INVENTORY_V1_STATEMENT_SQL.listSwmAuthorHeads]);
+        expect(prepare.mock.calls.map(([sql]) => sql)).toEqual([INVENTORY_V1_STATEMENT_SQL.listSwmAuthorHeads, 'SELECT namespace,head_json FROM rfc64_swm_paged_heads']);
       } finally { prepare.mockRestore(); }
     } finally { await second.close(); }
   });
@@ -135,7 +135,7 @@ describe('RFC-64 restart-safe SWM author inventory persistence', () => {
         expect(inventory.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, rows[333].kaUal))
           .toEqual(rows[333]);
         expect(prepare.mock.calls.map(([sql]) => sql))
-          .toEqual([INVENTORY_V1_STATEMENT_SQL.getSwmAuthorRow]);
+          .toEqual(['SELECT head_json FROM rfc64_swm_paged_heads WHERE namespace=?', INVENTORY_V1_STATEMENT_SQL.getSwmAuthorRow]);
       } finally { prepare.mockRestore(); }
       expect(inventory.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row('9999', 'absent', 'absent-share', '11', '22').kaUal))
         .toBeNull();
@@ -188,7 +188,7 @@ describe('RFC-64 restart-safe SWM author inventory persistence', () => {
         expect(inventory.readSwmAuthorInventoryHeadDigestV1(SCOPE_DIGEST, AUTHOR))
           .toBe(genesis.head.objectDigest);
         expect(prepare.mock.calls.map(([sql]) => sql))
-          .toEqual([INVENTORY_V1_STATEMENT_SQL.getSwmAuthorHead]);
+          .toEqual(['SELECT head_json FROM rfc64_swm_paged_heads WHERE namespace=?', INVENTORY_V1_STATEMENT_SQL.getSwmAuthorHead]);
       } finally {
         prepare.mockRestore();
       }
@@ -893,6 +893,9 @@ describe('RFC-64 restart-safe SWM author inventory persistence', () => {
     }
     v2.exec(`
       PRAGMA journal_mode = DELETE;
+      DROP TABLE rfc64_swm_paged_heads;
+      DROP TABLE rfc64_swm_paged_migrations;
+      DROP TABLE rfc64_swm_paged_nodes;
       DROP TABLE rfc64_unregistered_authority_seeds_v1;
       DROP TABLE rfc64_private_placement_failures_v1;
       DROP TABLE rfc64_finalized_private_placement_repairs_v1;

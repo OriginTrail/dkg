@@ -10,7 +10,7 @@
  *   2. {@link isHeldForChainProof} — otherwise, is a transaction unaccounted for? A held job is
  *      never republished, keeps its lifecycle subject, and survives bulk cleanup.
  *   3. {@link classifyRetryAction} — the WRITE decision for a retry pass, over the job alone.
- *   4. {@link isOccupyingLifecycleJob} / {@link isBulkClearableTerminalLiftJob} — the admission
+ *   4. {@link isOccupyingLifecycleJob} / {@link isClearableTerminalLiftJob} — the admission
  *      and cleanup consequences of 2.
  *   5. {@link describeRetryProjection} — the READ view of 3, plus the operator's kill-switch.
  *
@@ -319,7 +319,7 @@ export function selectLifecycleBindingJobs(
 
 /**
  * #1837 — the single terminal-clear authority, reused by both `clear(status)` (bulk, through
- * {@link isBulkClearableTerminalLiftJob}) and `clearTerminalJob(jobId)` so they cannot drift. A job
+ * {@link isClearableTerminalLiftJob}) and `clearTerminalJob(jobId)` so they cannot drift. A job
  * is clearable iff it is in a native terminal state (finalized|failed) AND is not a failed job
  * {@link needsPendingTransactionOverride} names. A `retry_recovery` failure may still carry a
  * pending on-chain tx that periodic recovery will finalize. Deleting a job held for chain proof
@@ -502,14 +502,6 @@ export function isTargetedClearableLiftJob(
   }
   if (job.status === 'validated' || job.status === 'broadcast' || job.status === 'included') return true;
   return needsPendingTransactionOverride(job);
-}
-
-/**
- * What BULK `clear(status)` may delete: exactly what the by-id clear may without the override (never
- * a held job), before the bulk lane's sibling guard (async-lift-guarded-clear.ts).
- */
-export function isBulkClearableTerminalLiftJob(job: PersistedLiftJob): boolean {
-  return isClearableTerminalLiftJob(job);
 }
 
 /**

@@ -1,4 +1,4 @@
-# OriginTrail DKG V10 Node — your multi-agent memory 🦞
+# OriginTrail DKG: shared memory for AI agents
 <video src="https://github.com/user-attachments/assets/869cecf2-c7e7-4d29-9a6e-9e5e6108b6a1" poster="https://github.com/OriginTrail/dkg/raw/main/docs/assets/dkg-v10.png" width="1536" autoplay loop muted playsinline controls>
   <img width="1536" height="1024" alt="dkg_img" src="docs/assets/dkg-v10.png" />
 </video>
@@ -9,9 +9,9 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/OriginTrail/dkg/blob/main/LICENSE)
 [![Discord](https://img.shields.io/badge/discord-join-5865F2?logo=discord&logoColor=white)](https://discord.com/invite/xCaY7hvNwD)
 
-**Give your AI agents the ultimate memory that survives the session.**
+**Open-source memory that several AI agents can share, and verify when it matters.**
 
-The Decentralized Knowledge Graph V10 is the shared, verifiable memory layer for multi-agent AI systems. Every finding your agents produce can flow from a private draft to a team-visible share to a durable, cryptographically anchored record — queryable by permitted agents and owned by the publisher. No black boxes. No vendor lock-in. No context that evaporates when the session ends.
+The OriginTrail Decentralized Knowledge Graph (DKG) gives each agent a local knowledge graph that survives the session. Agents keep private drafts in Working Memory and share them with other agents in a context graph, peer to peer. What matters can be published to Verifiable Memory: a fingerprint of the facts and the author's signature are recorded on-chain, so anyone with access can check them. Connect Claude Code, Cursor, Codex and other MCP clients with `npm install -g @origintrail-official/dkg` and `dkg mcp setup`. Apache-2.0.
 
 ---
 
@@ -64,7 +64,7 @@ the writer, but do not encrypt GossipSub payload bytes.
 
 ## Quick Start
 
-**Prerequisites:** Node.js 22.23.5+, 24.22.3+ or 26.13.1+, npm 10+. DKG starts on Node.js 22.13+ (or 23.4+), but older releases miss the [2026-11-11 Node.js security fixes](https://nodejs.org/en/blog/vulnerability/november-2026-security-releases), and `dkg start` and `dkg doctor` warn about them. macOS, Linux, and Windows (PowerShell 5.1+ or WSL2) all supported.
+**Prerequisites:** Node.js 22.24.0+, 24.24.0+ or 26.15.0+, npm 10+. DKG starts on Node.js 22.13+ (or 23.4+), but older releases miss the [2026-12-09 Node.js security fixes](https://nodejs.org/en/blog/vulnerability/december-2026-security-releases), and `dkg start` and `dkg doctor` warn about them. macOS, Linux, and Windows (PowerShell 5.1+ or WSL2) all supported.
 
 ### Hermes adapter
 
@@ -586,7 +586,7 @@ This is a pnpm + Turborepo monorepo.
 
 ## Development
 
-Clone the repo and use pnpm (v10+) with Node.js 22.23.5+ (22.13+ or 23.4+ still runs, without the 2026-11-11 security fixes) to work across all workspace packages:
+Clone the repo and use pnpm (v10+) with Node.js 22.24.0+ (22.13+ or 23.4+ still runs, without the 2026-12-09 security fixes) to work across all workspace packages:
 
 ```bash
 pnpm install                                     # install all workspace deps

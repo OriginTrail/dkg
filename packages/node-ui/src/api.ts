@@ -404,7 +404,8 @@ export async function handleNodeUIRequest(
       return json(res, 400, { error: 'retentionDays must be an integer 1-365' });
     }
     db.setRetentionDays(days as number);
-    db.prune();
+    // Short steps after the reply; a failed run is retried by the 6-hourly prune.
+    db.prune().catch(() => undefined);
     return json(res, 200, { ok: true, retentionDays: db.getRetentionDays() });
   }
 

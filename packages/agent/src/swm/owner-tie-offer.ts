@@ -89,12 +89,17 @@ export class OwnerTieOffers {
       const wallet = rfc64UnregisteredAuthorityOwnerV1(contextGraphId);
       if (wallet === null || !this.#ports.holdsKeyOf(wallet)) return [];
       if (!isCanonicalAuthoritativeContextGraphId(this.#ports.localOnChainId(contextGraphId))) return [];
-      const now = this.#now();
-      const due = (await this.#ports.cores()).filter((peerId) => {
+      const cores = await this.#ports.cores();
+      const dueAt = (now: number) => cores.filter((peerId) => {
         const at = this.#offeredAt.get(`${contextGraphId}\0${peerId}`);
         return at === undefined || now - at >= OWNER_TIE_OFFER_INTERVAL_MS;
       });
-      if (due.length === 0 || !(await this.#ports.isPublic(contextGraphId))) return [];
+      if (dueAt(this.#now()).length === 0 || !(await this.#ports.isPublic(contextGraphId))) return [];
+      // A concurrent offer may have reserved these Cores while policy was read.
+      // Recheck and reserve without an await, using the actual reservation time.
+      const now = this.#now();
+      const due = dueAt(now);
+      if (due.length === 0) return [];
       // Marked before the signature: a failed one is not tried again before the interval ends.
       for (const peerId of due) rememberBounded(this.#offeredAt, `${contextGraphId}\0${peerId}`, now, OWNER_TIE_OFFER_MEMORY_MAX);
       const wire = await this.#ports.sign(contextGraphId, wallet, ownerTieOfferRequest(contextGraphId, this.#ports.selfPeerId(), now));

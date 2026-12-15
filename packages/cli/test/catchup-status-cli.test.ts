@@ -7,6 +7,34 @@ describe('catch-up status CLI', () => {
     vi.restoreAllMocks();
   });
 
+  it('says when the graph\'s catalog, not the job, syncs the VM plane', async () => {
+    const result = {
+      connectedPeers: 3, syncCapablePeers: 3, peersTried: 3, peersResponded: 3, peersSucceeded: 3,
+      deferredBackpressure: 0, dataSynced: 0, sharedMemorySynced: 0, denied: false, deniedPeers: 0,
+    };
+    const job = {
+      jobId: 'registered-job', contextGraphId: 'cg-registered', includeWorkspace: true,
+      status: 'done', jobStatus: 'done', queuedAt: 1, durablePlane: 'required',
+    };
+    const catchupStatus = vi.fn()
+      .mockResolvedValueOnce({ ...job, result: { ...result, planesNotAttempted: { durable: 'catalog-owned' } } })
+      .mockResolvedValueOnce({ ...job, result });
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue({ catchupStatus } as unknown as ApiClient);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const vmLine = "VM Plane:      synced by the graph's catalog, not by catch-up jobs";
+
+    await runCatchupStatusCommand('cg-registered', {});
+    let output = log.mock.calls.map(([line]) => String(line)).join('\n');
+    expect(output).toContain('Job Status:    done');
+    expect(output).toContain(vmLine);
+
+    log.mockClear();
+    await runCatchupStatusCommand('cg-registered', {});
+    output = log.mock.calls.map(([line]) => String(line)).join('\n');
+    expect(output).toContain('Job Status:    done');
+    expect(output).not.toContain('VM Plane:');
+  });
+
   it('prints graph continuation and exits watch mode for a partial bounded job', async () => {
     const catchupStatus = vi.fn().mockResolvedValue({
       jobId: 'partial-job',

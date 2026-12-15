@@ -11,7 +11,7 @@ import type {
   ContextGraphIdV1,
   EvmAddressV1,
   SwmAuthorInventoryRowV1,
-  SwmAuthorInventorySnapshotV1,
+  LocalSwmInventorySnapshot,
 } from '@origintrail-official/dkg-core';
 import {
   KnowledgeAssetWorkspaceHeadCorruptError,
@@ -70,7 +70,7 @@ export async function healFinalizedSwmInventoryRowsV1(
     store: TripleStore;
     contextGraphId: ContextGraphIdV1;
     authorAddress: EvmAddressV1;
-    snapshot: SwmAuthorInventorySnapshotV1;
+    snapshot: LocalSwmInventorySnapshot;
     signal?: AbortSignal;
     /** One exact removal: the row, if it is still the inventory's, goes in its own successor. */
     removeRow: (row: Readonly<SwmAuthorInventoryRowV1>) => Promise<FinalizedRowRemovalOutcomeV1>;

@@ -36,7 +36,7 @@ import { contextGraphDataUri, contextGraphMetaUri, escapeSparqlLiteral, assertSa
 import { canonicalizeRdfObjectTerm, parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { Quad, QueryOptions, TripleStore } from '../triple-store.js';
 import type { ReadGraphRegistrySnapshot } from './membership.js';
-import { READ_GRAPH_REGISTRY_PREDICATES as P, registeredSubGraphName } from './registry.js';
+import { READ_GRAPH_REGISTRY_PREDICATES as P, literalLexicalForm, registeredSubGraphName } from './registry.js';
 
 /** One registry fact, with the `_meta` graph that holds it. */
 export interface ReadGraphRegistryFact {
@@ -215,7 +215,7 @@ export function isExactRegistryWrite(contextGraphId: string, write: ReadGraphReg
   // datatype other than a string another lexical form (`"01"^^xsd:integer` is kept as `"1"`).
   const unreadable = (quads: readonly Quad[]) => ownerFactsAmong(contextGraphId, quads)
     .some((fact) => fact.object.startsWith('"')
-      && (parseRdfLiteralTerm(fact.object, { combineSurrogatePairs: true }) === null || /"\^\^<[^>]*>$/.test(fact.object)));
+      && (parseRdfLiteralTerm(fact.object, { combineSurrogatePairs: true }) === null || endsWithBracketedDatatype(fact.object)));
   // A removal is judged by its predicate alone: a SPARQL adapter deletes a blank-node term as a variable,
   // so a type removal whose object is a blank node can remove a registration type.
   // So is one that names an IRI in angle brackets, which the adapters do not all delete: the embedded engine skips it.
@@ -268,6 +268,15 @@ function isUnsafeIri(term: string): boolean {
 /** An IRI written in angle brackets: a SPARQL adapter takes it as the IRI, the embedded engine's own delete skips it. */
 function isBracketedIri(term: string): boolean {
   return term.startsWith('<') && term.endsWith('>');
+}
+
+/**
+ * Whether a term ends in `"^^<datatype>`: in a `>`, with no other `>` after
+ * its last `"^^<`. It takes time linear in the term's length.
+ */
+export function endsWithBracketedDatatype(term: string): boolean {
+  const start = term.lastIndexOf('"^^<');
+  return start >= 0 && term.endsWith('>') && term.indexOf('>', start + 4) === term.length - 1;
 }
 
 /**
@@ -384,5 +393,5 @@ function storedTerm(term: string): string {
 }
 
 function lexical(term: string): string {
-  return term.startsWith('"') ? term.replace(/^"/, '').replace(/"(?:\^\^<[^>]+>|@[a-zA-Z-]+)?$/, '') : term;
+  return term.startsWith('"') ? literalLexicalForm(term) : term;
 }
