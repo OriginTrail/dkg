@@ -44,10 +44,11 @@ import {
 import { FinalizationHandler } from '../src/finalization-handler.js';
 import { parseGraphScopedFinalization } from '../src/finalization-graph-envelope.js';
 import {
-  findExactVerifiedMemoryCopy,
+  resolveExactVerifiedMemoryCopy,
   reportUnmatchedGraphScopedSwmHead,
 } from '../src/finalization-verified-memory-copy.js';
 import { resolveConfirmedGraphScopedVm } from '../src/confirmed-graph-scoped-vm-resolver.js';
+import * as confirmedVm from '../src/confirmed-graph-scoped-vm-resolver.js';
 import { verifyExactGraphContent } from '../src/exact-graph-content-verifier.js';
 import {
   openSqliteFinalizationRecoveryStore,
@@ -3879,11 +3880,14 @@ describe('graph-scoped finalization handler', () => {
           const received = await inbox.list();
           // The source's single slot is full, and the node stays ready.
           const fullHealth = await inbox.health();
-          const outcome = await recoveryHandler.handleExactChainReconciledKC(
-            graphReconcileInput(message),
-            createOperationContext('system'),
-          );
-          return { inbox, entries, received, fullHealth, outcome };
+          const reads = vi.spyOn(confirmedVm, 'resolveConfirmedGraphScopedVm');
+          try {
+            const outcome = await recoveryHandler.handleExactChainReconciledKC(
+              graphReconcileInput(message),
+              createOperationContext('system'),
+            );
+            return { inbox, entries, received, fullHealth, outcome, vmReads: reads.mock.calls.length };
+          } finally { reads.mockRestore(); }
         } finally {
           Logger.setSink(null);
         }
@@ -3911,6 +3915,8 @@ describe('graph-scoped finalization handler', () => {
         });
         expect(run.fullHealth).not.toHaveProperty('degradedReason');
         expect(run.outcome).toBe('already-confirmed');
+        // One lookup serves all replay phases; the caller's independent exact reconciliation reads once more.
+        expect(run.vmReads).toBe(2);
         expect(await inbox.list()).toMatchObject([{
           state: 'SUPERSEDED',
           lastError: 'exact assertion is already confirmed in Verified Memory',
@@ -3967,20 +3973,20 @@ describe('graph-scoped finalization handler', () => {
     it.each([
       ['the exact assertion', {}, undefined, 'receiptless'],
       ['another transaction, which the receiptless copy does not record', { txHash: `0x${'ef'.repeat(32)}` }, undefined, 'receiptless'],
-      ['another assertion version', { assertionVersion: '2' }, undefined, undefined],
-      ['another public triple count', { publicTripleCount: 3 }, undefined, undefined],
-      ['another private triple count', { privateTripleCount: 2 }, undefined, undefined],
-      ['another private commitment', { privateMerkleRoot: new Uint8Array(32).fill(9) }, undefined, undefined],
-      ['another batch', { batchId: 42n }, undefined, undefined],
-      ['another namespace', { subGraphName: 'other-scope' }, undefined, undefined],
-      ['another root', {}, new Uint8Array(32).fill(7), undefined],
+      ['another assertion version', { assertionVersion: '2' }, undefined, 'unmatched'],
+      ['another public triple count', { publicTripleCount: 3 }, undefined, 'unmatched'],
+      ['another private triple count', { privateTripleCount: 2 }, undefined, 'unmatched'],
+      ['another private commitment', { privateMerkleRoot: new Uint8Array(32).fill(9) }, undefined, 'unmatched'],
+      ['another batch', { batchId: 42n }, undefined, 'unmatched'],
+      ['another namespace', { subGraphName: 'other-scope' }, undefined, 'unmatched'],
+      ['another root', {}, new Uint8Array(32).fill(7), 'unmatched'],
     ] as const)('recognizes only the exact VM assertion: %s', async (_label, variant, merkleRoot, expected) => {
       const { message } = await holdReceiptlessVmCopyOnly();
-      await expect(findExactVerifiedMemoryCopy(store, {
+      await expect(resolveExactVerifiedMemoryCopy(store, {
         contextGraphId: CG,
         candidate: candidateFor({ ...message, ...variant }),
         merkleRoot: merkleRoot ?? message.kcMerkleRoot,
-      })).resolves.toBe(expected);
+      })).resolves.toEqual({ kind: expected });
     });
 
     it('does not take a copy recorded under another transaction for this assertion', async () => {
@@ -3991,16 +3997,16 @@ describe('graph-scoped finalization handler', () => {
       await dropWorkspaceCopy(staged.swmGraph);
       const query = { contextGraphId: CG, merkleRoot: message.kcMerkleRoot };
 
-      await expect(findExactVerifiedMemoryCopy(store, { ...query, candidate: candidateFor(message) }))
-        .resolves.toBe('receipt-backed');
-      await expect(findExactVerifiedMemoryCopy(store, {
+      await expect(resolveExactVerifiedMemoryCopy(store, { ...query, candidate: candidateFor(message) }))
+        .resolves.toMatchObject({ kind: 'receipt-backed', resolution: { status: 'verified' } });
+      await expect(resolveExactVerifiedMemoryCopy(store, {
         ...query,
         candidate: candidateFor({ ...message, txHash: `0x${'EF'.repeat(32)}` }),
-      })).resolves.toBeUndefined();
-      await expect(findExactVerifiedMemoryCopy(store, {
+      })).resolves.toEqual({ kind: 'unmatched' });
+      await expect(resolveExactVerifiedMemoryCopy(store, {
         ...query,
         candidate: candidateFor({ ...message, txHash: message.txHash.toUpperCase().replace('0X', '0x') }),
-      })).resolves.toBe('receipt-backed');
+      })).resolves.toMatchObject({ kind: 'receipt-backed', resolution: { status: 'verified' } });
     });
 
     it('leaves a receipt-backed copy to evidence recovery until its pending receipt moves, then settles', async () => {

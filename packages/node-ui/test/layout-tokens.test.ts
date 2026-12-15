@@ -1,5 +1,5 @@
 // Layers, breakpoints, motion and line height come from fixed scales (see
-// DESIGN.md · Layout and overlays).
+// DESIGN.md, Layout and overlays).
 import { describe, expect, it } from 'vitest';
 import { classify, declarations, type Kind } from '../scripts/design-rules.mjs';
 import { cssFiles as css, findAll, read, tsxFiles as tsx, where, withoutCssComments as strip } from './helpers/source.js';

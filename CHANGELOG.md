@@ -64,6 +64,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
   A new database returns free space as it goes. An existing one switches
   over the next time the node starts with at least a quarter of it free;
   that start rewrites it once, about a minute per 2 GB.
+- A Blazegraph container that `dkg init` creates now has a bounded heap
+  and restarts when Blazegraph runs out of it. Before, an out-of-memory
+  error could leave Blazegraph running without answering, and Docker never
+  restarted it. The heap is 40% of the memory Docker reports, kept within
+  2–8 GiB; `DKG_BLAZEGRAPH_HEAP_MB` sets it in MiB instead. Containers
+  created before this change keep the settings they were created with.
 - A read-graph build or rebuild that fails now goes on where it stopped.
   It keeps the member graphs it had copied and copies only the rest,
   instead of emptying the read graph and copying them all again. Until the

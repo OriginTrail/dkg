@@ -219,29 +219,29 @@ describe('RFC-64 bounded public root native reconciler v1', () => {
       catalogHeadObjectDigest: `0x${'18'.repeat(32)}` as Digest32V1,
     });
     const readAppliedCatalogHeadV1 = vi.fn(() => snapshot(newer));
-    const requiresAppliedHeadPrecommit = vi.fn(() => true);
+    const resolveAppliedHeadReplay = vi.fn(() => ({ kind: 'required' as const }));
     const reconciler = createRfc64BoundedPublicRootCatalogNativeReconcilerV1({
       nativeReceiver: receiver(vi.fn()),
       inventory: { readAppliedCatalogHeadV1 },
       resolveTrustedCatalogScope,
       resolveDeployment: async () => DEPLOYMENT,
-      requiresAppliedHeadPrecommit,
+      resolveAppliedHeadReplay,
     });
 
     await expect(reconciler.isHeadSatisfied(stale)).resolves.toBe(true);
-    expect(requiresAppliedHeadPrecommit).not.toHaveBeenCalled();
+    expect(resolveAppliedHeadReplay).not.toHaveBeenCalled();
 
     const conflicting = announcement('8', {
       catalogHeadObjectDigest: `0x${'19'.repeat(32)}` as Digest32V1,
     });
     await expect(reconciler.isHeadSatisfied(conflicting)).resolves.toBe(false);
-    expect(requiresAppliedHeadPrecommit).toHaveBeenCalledWith(conflicting);
+    expect(resolveAppliedHeadReplay).toHaveBeenCalledWith(conflicting);
   });
 
   it('replays a durable private finalized head when current chain inventory changes', async () => {
     const current = announcement('1');
     const readAppliedCatalogHeadV1 = vi.fn(() => snapshot(current));
-    const requiresAppliedHeadPrecommit = vi.fn(() => true);
+    const resolveAppliedHeadReplay = vi.fn(() => ({ kind: 'required' as const }));
     let finalizedChainAssetCount = 1;
     const incomplete = new Rfc64PublicCatalogNativeReceiverErrorV1(
       'catalog-native-receiver-activation',
@@ -262,7 +262,7 @@ describe('RFC-64 bounded public root native reconciler v1', () => {
       inventory: { readAppliedCatalogHeadV1 },
       resolveTrustedCatalogScope,
       resolveDeployment: async () => DEPLOYMENT,
-      requiresAppliedHeadPrecommit,
+      resolveAppliedHeadReplay,
     });
     const signal = new AbortController().signal;
 
@@ -275,7 +275,7 @@ describe('RFC-64 bounded public root native reconciler v1', () => {
     await expect(failedReplay).rejects.toBe(incomplete);
     expect(classifyRfc64CatalogReconciliationTerminalReasonV1(incomplete))
       .toBe('no-authorized-provider');
-    expect(requiresAppliedHeadPrecommit).toHaveBeenCalledWith(current);
+    expect(resolveAppliedHeadReplay).toHaveBeenCalledWith(current);
     expect(readAppliedCatalogHeadV1).toHaveBeenCalledTimes(2);
     expect(synchronize).toHaveBeenCalledTimes(2);
   });
@@ -487,7 +487,7 @@ describe('RFC-64 bounded public root native reconciler v1', () => {
       resolveTrustedCatalogScope,
       resolveDeployment: async () => DEPLOYMENT,
       stagedCatalogHeads: staged,
-      requiresAppliedHeadPrecommit: () => requiresPrecommit,
+      resolveAppliedHeadReplay: () => ({ kind: requiresPrecommit ? 'required' : 'none' }),
     });
     await expect(reconciler.isHeadSatisfied(applied)).resolves.toBe(true);
     expect(reconciler.isHeadKnownSatisfied!(applied)).toBe(true);
@@ -522,10 +522,12 @@ describe('RFC-64 bounded public root native reconciler v1', () => {
     }))).toBe(true);
 
     requiresPrecommit = true;
+    await expect(reconciler.isHeadDurablySatisfied!(applied)).resolves.toBe(false);
     expect(reconciler.isHeadKnownSatisfied!(applied)).toBe(false);
     await expect(reconciler.isHeadSatisfied(applied)).resolves.toBe(false);
 
     requiresPrecommit = false;
+    await expect(reconciler.isHeadDurablySatisfied!(applied)).resolves.toBe(true);
     readAppliedCatalogHeadV1.mockImplementation(() => {
       throw new Error('inventory unavailable');
     });
@@ -548,7 +550,7 @@ describe('RFC-64 bounded public root native reconciler v1', () => {
       stagedCatalogHeads: createRfc64VerifiedStagedCatalogHeadMemoV1(async () => (
         stagedHead(applied, '1')
       )),
-      requiresAppliedHeadPrecommit: () => lateBoundaryCount > 0,
+      resolveAppliedHeadReplay: () => lateBoundaryCount > 0 ? { kind: 'cleanup', revision: 'one' } : { kind: 'none' },
     });
 
     await expect(reconciler.isHeadSatisfied(applied)).resolves.toBe(true);
@@ -559,6 +561,40 @@ describe('RFC-64 bounded public root native reconciler v1', () => {
       .resolves.toBe('applied');
     expect(synchronize).toHaveBeenCalledOnce();
     await expect(reconciler.isHeadSatisfied(applied)).resolves.toBe(true);
+  });
+
+  it('bounds successful cleanup replays until the marker generation changes or a minute passes', async () => {
+    const applied = announcement('1');
+    let revision = 'one';
+    const synchronize = vi.fn(async () => ({ inventoryRowCount: 1 }) as never);
+    const reconciler = createRfc64BoundedPublicRootCatalogNativeReconcilerV1({
+      nativeReceiver: receiver(synchronize), inventory: { readAppliedCatalogHeadV1: () => snapshot(applied) },
+      resolveTrustedCatalogScope, resolveDeployment: async () => DEPLOYMENT,
+      resolveAppliedHeadReplay: () => ({ kind: 'cleanup', revision }),
+    });
+    vi.useFakeTimers();
+    try {
+      await expect(reconciler.isHeadDurablySatisfied!(applied)).resolves.toBe(true);
+      await expect(reconciler.isHeadSatisfied(applied)).resolves.toBe(false);
+      await reconciler.reconcileHead('peer', applied, new AbortController().signal);
+      for (let hint = 0; hint < 50; hint++) {
+        expect(reconciler.isHeadKnownSatisfied!(applied)).toBe(true);
+        await expect(reconciler.isHeadSatisfied(applied)).resolves.toBe(true);
+      }
+      // A same-count replacement is new work, not a count-based cache hit.
+      revision = 'two';
+      await expect(reconciler.isHeadSatisfied(applied)).resolves.toBe(false);
+      synchronize.mockRejectedValueOnce(new Error('failed cleanup'));
+      await expect(reconciler.reconcileHead('peer', applied, new AbortController().signal)).rejects.toThrow('failed cleanup');
+      await expect(reconciler.isHeadSatisfied(applied)).resolves.toBe(false);
+      await reconciler.reconcileHead('peer', applied, new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(reconciler.isHeadKnownSatisfied!(applied)).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reconciler.isHeadKnownSatisfied!(applied)).toBe(false);
+      const conflicting = announcement('1', { catalogHeadObjectDigest: `0x${'19'.repeat(32)}` as Digest32V1 });
+      await expect(reconciler.isHeadDurablySatisfied!(conflicting)).resolves.toBe(false);
+    } finally { vi.useRealTimers(); }
   });
 
   it('remembers only exact verified staged heads, within its bound', async () => {

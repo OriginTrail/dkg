@@ -33,7 +33,7 @@ import { RetryButton } from '../../components/ds/RetryButton.js';
 const ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
 
 /**
- * Approve publishing wallets (self · sponsor). Self prefills this node's operational
+ * Approve publishing wallets (self or sponsor). Self prefills this node's operational
  * wallets ("0/100 covers nothing" framing); sponsor is the address bulk paste.
  * Approvals run as a SEQUENTIAL per-row loop in a `role="status"` region with a Stop
  * control. The 409-AgentAlreadyRegistered branch re-probes THIS account: registered
@@ -303,7 +303,7 @@ export function ApproveWalletsModal({
               disabled={running}
             />
             <p className="v10-pca-approve-counts">
-              {parsed.valid.length} valid · {parsed.invalid} invalid ·{' '}
+              {parsed.valid.length} valid, {parsed.invalid} invalid.{' '}
               {agentCount} → {agentCount + parsed.valid.length} of 100 after this
             </p>
             {deregisterFrom ? (
@@ -372,12 +372,12 @@ export function ApproveWalletsModal({
             {done && (
               <p className="v10-pca-approve-summary">
                 Approved {counts.confirmed} confirmed
-                {counts.submitted > 0 ? ` · ${counts.submitted} submitted (verify)` : ''}
-                {' '}· {counts.skipped} already here · {counts.conflict} conflict
-                {counts.sponsored > 0 ? ` · ${counts.sponsored} left on another PCA` : ''}
-                {counts.stranded > 0 ? ` · ${counts.stranded} need a retry` : ''}
-                {counts.error > 0 ? ` · ${counts.error} failed` : ''}
-                {counts.unverified > 0 ? ` · ${counts.unverified} unverified` : ''} (of {order.length}).
+                {counts.submitted > 0 ? `, ${counts.submitted} submitted (verify)` : ''}
+                , {counts.skipped} already here, {counts.conflict} conflict
+                {counts.sponsored > 0 ? `, ${counts.sponsored} left on another PCA` : ''}
+                {counts.stranded > 0 ? `, ${counts.stranded} need a retry` : ''}
+                {counts.error > 0 ? `, ${counts.error} failed` : ''}
+                {counts.unverified > 0 ? `, ${counts.unverified} unverified` : ''} (of {order.length}).
               </p>
             )}
           </div>
