@@ -10,6 +10,7 @@ import { checkReadGraph } from '../../src/read-graph/check.js';
 import { matchesGraphNameTest, readGraphMembership, workingMemoryIdentityRule, type ReadGraphRegistrySnapshot } from '../../src/read-graph/membership.js';
 import { wrapReadGraphLayer } from '../../src/read-graph/read-graph-store.js';
 import { buildReadGraph, readStoredReadGraphRow, type ReadGraphJobContext } from '../../src/read-graph/rebuild.js';
+import { readGraphMemberPageQuery } from '../../src/read-graph/statements.js';
 import type { TripleStoreConfig } from '../../src/triple-store-composition.js';
 import type { Quad, TripleStore } from '../../src/triple-store.js';
 import { AGENT, layerFixture, q, type LayerFixture } from './read-graph-layer-conformance.js';
@@ -137,6 +138,141 @@ export function readGraphBuilderQualificationSuite(backend: 'oxigraph' | 'blazeg
           watchUpdate: (hook) => { watch.onUpdate = hook; },
           expectMembers: async (after) => { await expectEqualToMembers(opened, vm, fixture.registry, after); },
         });
+      } finally { await opened.close(); }
+    }, 180_000);
+
+    it('copies members past the copy budget in bounded operations, through deletes between windows, to its members', async () => {
+      const opened = await open();
+      const { fixture, adapter, store } = opened;
+      try {
+        const [vm] = fixture.keys as [ReadGraphKey];
+        const readGraph = readGraphIri(vm);
+        const budget = 10;
+        // The root graph, a member each build copies on its own, holds 60 plain triples, two with a blank node and a
+        // subject of 26 triples that no window holds whole; six more member graphs hold four triples each, and the
+        // fixture's graphs three each.
+        const root = fixture.root;
+        const listed = Array.from({ length: 6 }, (_, i) => `${root}/_verifiable_memory/${AGENT}/page${i}`);
+        await adapter.insert([
+          ...fixture.facts, ...memberData(fixture),
+          ...Array.from({ length: 57 }, (_, i) => q(`urn:s:big${i}`, `"b${i}"`, root)),
+          { subject: '_:held', predicate: 'urn:p:blank', object: '"blank"', graph: root },
+          { subject: 'urn:s:holder', predicate: 'urn:p:blank', object: '_:held', graph: root },
+          ...Array.from({ length: 12 }, (_, i) => ({ subject: 'urn:s:heavy', predicate: 'urn:p:h1', object: `"h${i}"`, graph: root })),
+          ...Array.from({ length: 12 }, (_, i) => ({ subject: 'urn:s:heavy', predicate: 'urn:p:h2', object: `urn:o:h${i}`, graph: root })),
+          { subject: 'urn:s:heavy', predicate: 'urn:p:h2', object: '_:part', graph: root },
+          { subject: '_:part', predicate: 'urn:p:h3', object: '"inner"', graph: root },
+          ...listed.flatMap((graph, i) => Array.from({ length: 4 }, (_, j) => q(`urn:s:l${i}-${j}`, `"l${j}"`, graph))),
+        ]);
+
+        // Below the layer, measure how much each copy operation adds to the read graph. After the first window of each
+        // start of the root graph's copy, a write through the layer deletes a triple of that window. Between two holds it
+        // moves the next window's start, so the copy starts over; the third start copies in one hold, which the write waits for.
+        const size = async () => Number(/^"?(\d+)/.exec(((await adapter.query(`SELECT (COUNT(*) AS ?n) WHERE { GRAPH <${readGraph}> { ?s ?p ?o } }`)) as { bindings: Array<Record<string, string>> }).bindings[0]!.n!)![1]);
+        const firstWindowReads = new Set((['offset', 'slice'] as const).map((form) => readGraphMemberPageQuery(root, { offset: 0, limit: budget }, form)));
+        let firstWindow: Array<Record<string, string>> | undefined;
+        const query = adapter.query.bind(adapter);
+        adapter.query = async (sparql, options) => {
+          const result = await query(sparql, options);
+          if (firstWindowReads.has(sparql) && result.type === 'bindings') firstWindow = result.bindings;
+          return result;
+        };
+        // A write is queued for the read graph's lock once the layer asks for it, after its own reads.
+        const locks = opened.layer.runtime.locks;
+        const withLocks = locks.withLocks.bind(locks);
+        let queued: (() => void) | undefined;
+        locks.withLocks = (readGraphs, work) => {
+          const names = [...readGraphs];
+          const held = withLocks(names, work);
+          if (queued && names.includes(readGraph)) { queued(); queued = undefined; }
+          return held;
+        };
+        const queue = async (write: () => Promise<unknown>) => {
+          const asked = new Promise<void>((resolve) => { queued = resolve; });
+          writes.push(write());
+          await asked;
+        };
+        const grown: number[] = [];
+        const writes: Promise<unknown>[] = [];
+        let starts = 0;
+        const update = adapter.update!.bind(adapter);
+        adapter.update = async (sparql, options) => {
+          if (!sparql.startsWith(`INSERT { GRAPH <${readGraph}> { ?s ?p ?o } }`)) return update(sparql, options);
+          const before = await size();
+          await update(sparql, options);
+          grown.push((await size()) - before);
+          if (firstWindow !== undefined && (starts += 1) <= 3) {
+            const plain = firstWindow.find((row) => row.s!.startsWith('urn:s:') && row.s !== 'urn:s:holder' && !row.o!.startsWith('_:'))!;
+            firstWindow = undefined;
+            await queue(() => store.delete([{ subject: plain.s!, predicate: plain.p!, object: plain.o!, graph: root }]));
+            await queue(() => store.insert([q(`urn:s:late${starts}`, '"late"', listed[0]!)]));
+          }
+        };
+        const context: ReadGraphJobContext = { store, batching: { graphsPerBatch: 8, maxGraphsPerBatch: 8, triplesPerCopy: budget, pauseRatio: 0 } };
+        expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        await Promise.all(writes);
+        expect(starts).toBe(3);
+        expect(Math.max(...grown)).toBeLessThanOrEqual(budget);
+        expect(grown.length).toBeGreaterThan(12);
+        const held = await expectEqualToMembers(opened, vm, fixture.registry, 'after a build in windows');
+        expect(held).toContain('urn:s:holder urn:p:blank ' + held.find((triple) => triple.endsWith(' urn:p:blank "blank"'))!.split(' ')[0]);
+        expect(held.filter((triple) => triple.startsWith('urn:s:late'))).toHaveLength(3);
+      } finally { await opened.close(); }
+    }, 180_000);
+
+    it('copies blank-node triples past the copy budget under keys it halves until each copy fits', async () => {
+      const opened = await open();
+      const { fixture, adapter, store } = opened;
+      try {
+        const [vm] = fixture.keys as [ReadGraphKey];
+        const readGraph = readGraphIri(vm);
+        const budget = 10;
+        // Ten blank nodes with a triple under each of three predicates: the keys of a window that holds one name 30
+        // triples, which the job halves to one predicate a copy. Twenty plain triples put the root over the budget.
+        await adapter.insert([
+          ...fixture.facts, ...memberData(fixture),
+          ...Array.from({ length: 20 }, (_, i) => q(`urn:s:plain${i}`, `"p${i}"`, fixture.root)),
+          ...Array.from({ length: 10 }, (_, i) => ['urn:p:b0', 'urn:p:b1', 'urn:p:b2'].map((predicate) => ({ subject: `_:n${i}`, predicate, object: `"n${i}"`, graph: fixture.root }))).flat(),
+        ]);
+        const size = async () => Number(/^"?(\d+)/.exec(((await adapter.query(`SELECT (COUNT(*) AS ?n) WHERE { GRAPH <${readGraph}> { ?s ?p ?o } }`)) as { bindings: Array<Record<string, string>> }).bindings[0]!.n!)![1]);
+        // The counts of keys for blank-node subjects: one over the budget is a part the job halved.
+        const counted: number[] = [];
+        const query = adapter.query.bind(adapter);
+        adapter.query = async (sparql, options) => {
+          const result = await query(sparql, options);
+          if (sparql.includes('COUNT(*)') && sparql.includes('isBlank(?s)') && result.type === 'bindings') counted.push(Number(/^"?(\d+)/.exec(result.bindings[0]!.n!)![1]));
+          return result;
+        };
+        const grown: number[] = [];
+        const update = adapter.update!.bind(adapter);
+        adapter.update = async (sparql, options) => {
+          if (!sparql.startsWith(`INSERT { GRAPH <${readGraph}> { ?s ?p ?o } }`)) return update(sparql, options);
+          const before = await size();
+          await update(sparql, options);
+          grown.push((await size()) - before);
+        };
+        const context: ReadGraphJobContext = { store, batching: { graphsPerBatch: 8, maxGraphsPerBatch: 8, triplesPerCopy: budget, pauseRatio: 0 } };
+        expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        expect(Math.max(...counted)).toBeGreaterThan(budget);
+        expect(Math.max(...grown)).toBeLessThanOrEqual(budget);
+        const held = await expectEqualToMembers(opened, vm, fixture.registry, 'after a build of blank-node triples in windows');
+        expect(held.filter((triple) => / urn:p:b\d /.test(triple))).toHaveLength(30);
+      } finally { await opened.close(); }
+    }, 180_000);
+
+    it('ends a build when one key of blank-node triples names more than one copy may move', async () => {
+      const opened = await open();
+      const { fixture, adapter, store } = opened;
+      try {
+        const [vm] = fixture.keys as [ReadGraphKey];
+        await adapter.insert([
+          ...fixture.facts, ...memberData(fixture),
+          ...Array.from({ length: 20 }, (_, i) => q(`urn:s:plain${i}`, `"p${i}"`, fixture.root)),
+          ...Array.from({ length: 11 }, (_, i) => ({ subject: `_:n${i}`, predicate: 'urn:p:b0', object: `"n${i}"`, graph: fixture.root })),
+        ]);
+        const context: ReadGraphJobContext = { store, batching: { graphsPerBatch: 8, maxGraphsPerBatch: 8, triplesPerCopy: 10, pauseRatio: 0 } };
+        await expect(buildReadGraph(context, vm)).rejects.toThrow(/more than 10 triples that blank nodes keep under one key/);
+        expect((await readStoredReadGraphRow(adapter, readGraphIri(vm))).row?.state).not.toBe('ready');
       } finally { await opened.close(); }
     }, 180_000);
 

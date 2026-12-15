@@ -4,6 +4,7 @@ import fc from 'fast-check';
 import {
   MemoryLayer,
   READ_GRAPH_SEGMENT,
+  escapeSparqlLiteral,
   readGraphIri,
   readGraphStateGraphIri,
   readScope,
@@ -36,12 +37,17 @@ import {
 import {
   readGraphBackfillBatch,
   readGraphCopy,
+  readGraphCopyKeyed,
   readGraphDeltaDelete,
   readGraphDeltaDeleteBySubjectPrefix,
   readGraphDeltaDeleteMatching,
   readGraphFencedDrop,
   readGraphFirstHolderCountQuery,
   readGraphInsertQuads,
+  readGraphKeyedTriplesWithin,
+  readGraphMemberPageQuery,
+  readGraphMemberSizeQuery,
+  readGraphMemberTriplesWithin,
   readGraphMissingTripleAsk,
   readGraphRepairLeave,
   readGraphReferenceProcedure,
@@ -49,8 +55,10 @@ import {
   readGraphSizeQuery,
   readGraphUnheldSubjectAsk,
   renderGraphNameTest,
+  type ReadGraphCopyKeys,
   type ReadGraphTarget,
 } from '../../src/read-graph/statements.js';
+import { noCopyKeys, planMemberWindow, type MemberTriple } from '../../src/read-graph/member-windows.js';
 import { propertyOptions } from '../../../../scripts/testing/property-options.js';
 
 const AGENT = '0x' + 'ab'.repeat(20);
@@ -432,6 +440,109 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
       expect(await triples(R)).toHaveLength(1);
       await update(readGraphFencedDrop(R, repairing, { limit: 2 }));
       expect(await count(readGraphSizeQuery(R))).toBe(0);
+    });
+
+    it('copies a member graph in windows its page reads name, by keys, blank nodes included', async () => {
+      const cg = freshContextGraph();
+      const root = `did:dkg:context-graph:${cg}`;
+      const g = `${root}/_verifiable_memory/${AGENT}/1`, other = `${root}/_verifiable_memory/${AGENT}/2`;
+      const key: ReadGraphKey = { scope: readScope(cg), layer: MemoryLayer.VerifiableMemory };
+      const R = readGraphIri(key);
+      const plain = Array.from({ length: 40 }, (_, i) => `<urn:s${i % 7}> <urn:p${i % 3}> "v${i}"`);
+      const special = 'quote " back \\ line \n tab \t smile \u{1F600}';
+      await update(`INSERT DATA { GRAPH <${g}> { ${plain.join(' . ')} . _:b <urn:p> "blank" . <urn:t> <urn:q> _:b . _:c <urn:q> _:b . `
+        + `<urn:t> <urn:q> <urn:o1> . <urn:t> <urn:q> <urn:o2> . <urn:lit> <urn:p> "${escapeSparqlLiteral(special)}" . `
+        + '<urn:lit> <urn:r> "7" . <urn:lit> <urn:r> "7"@en . <urn:lit> <urn:r> "7"^^<http://www.w3.org/2001/XMLSchema#integer> . <urn:lit> <urn:r> "8" } '
+        + `GRAPH <${other}> { <urn:o> <urn:p> "other" . <urn:s0> <urn:p9> "elsewhere" } }`);
+      const all = await triples(g);
+      const of = (prefix: string) => all.filter((triple) => triple.startsWith(prefix));
+      expect(all).toHaveLength(50);
+      expect(await count(readGraphMemberSizeQuery(g))).toBe(50);
+      // A batch's count stops at its bound.
+      expect(await count(readGraphMemberTriplesWithin([g, other], 10))).toBe(10);
+      expect(await count(readGraphMemberTriplesWithin([g, other], 100))).toBe(52);
+      expect(await count(readGraphMemberTriplesWithin([`${root}/_verifiable_memory/${AGENT}/none`], 10))).toBe(0);
+
+      // Both forms of page read name the same triples at every position, up to the end of the graph.
+      const form = backend === 'blazegraph' ? 'slice' : 'offset';
+      const read = async (offset: number, limit: number, by: 'offset' | 'slice' = form): Promise<MemberTriple[]> => {
+        const within = by === 'slice' ? Math.min(limit, 50 - offset) : limit;
+        if (within < 1) return [];
+        return (await select(readGraphMemberPageQuery(g, { offset, limit: within }, by))).map((row) => [row.s!, row.p!, row.o!] as const);
+      };
+      // Reads of one triple come back in the store's order; a read of many may not (Blazegraph returns chunks in any order).
+      const order: string[] = [];
+      for (let at = 0; at < 50; at += 1) order.push((await read(at, 1))[0]!.join(' '));
+      expect([...order].sort()).toEqual(all);
+      expect((await read(0, 50)).map((triple) => triple.join(' ')).sort()).toEqual(all);
+      for (const by of backend === 'blazegraph' ? ['offset', 'slice'] as const : ['offset'] as const) {
+        for (const offset of [0, 1, 9, 10, 48, 49]) expect((await read(offset, 2, by)).map((triple) => triple.join(' ')), `${by} at ${offset}`).toEqual(order.slice(offset, offset + 2));
+      }
+      expect(await read(50, 2, 'offset')).toEqual([]);
+      // Blazegraph's order keeps each subject's triples together, and each predicate's within them, so a window names its
+      // subjects whole. Oxigraph's in-memory store reads a graph in the reverse order of its writes, which scatters them.
+      const together = (keyOf: (triple: string) => string) => {
+        const seen = new Set<string>();
+        return order.every((triple, at) => {
+          const k = keyOf(triple);
+          if (at > 0 && keyOf(order[at - 1]!) === k) return true;
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        });
+      };
+      expect(together((triple) => triple.split(' ')[0]!)).toBe(backend === 'blazegraph');
+      if (backend === 'blazegraph') expect(together((triple) => triple.split(' ').slice(0, 2).join(' '))).toBe(true);
+
+      // A copy under another state or generation copies nothing.
+      const building = await setState({ readGraph: R, state: 'building', generation: 7, ...versions() });
+      await update(readGraphCopyKeyed(R, { state: 'building', generation: 6 }, g, { subjects: ['urn:s0'] }));
+      await update(readGraphCopyKeyed(R, { state: 'rebuilding', generation: 7 }, g, { subjects: ['urn:s0'] }));
+      expect(await count(readGraphSizeQuery(R))).toBe(0);
+      // Each kind of key copies the triples it names, of the graph alone.
+      const copied = new Set<string>();
+      const copy = async (keys: ReadGraphCopyKeys, adds: readonly string[]) => {
+        await update(readGraphCopyKeyed(R, building, g, keys));
+        for (const triple of adds) copied.add(triple);
+        expect(await triples(R), JSON.stringify(keys)).toEqual([...copied].sort());
+      };
+      await copy({ subjects: ['urn:s0', 'urn:s1'] }, [...of('urn:s0 '), ...of('urn:s1 ')]);
+      await copy({ pairs: [['urn:s2', 'urn:p1']] }, of('urn:s2 urn:p1 '));
+      await copy({ triples: [['urn:t', 'urn:q', 'urn:o1']] }, ['urn:t urn:q urn:o1']);
+      await copy({ literals: [['urn:lit', 'urn:p', special]] }, of('urn:lit urn:p '));
+      await copy({ literals: [['urn:lit', 'urn:r', '7']] }, of('urn:lit urn:r ').filter((triple) => !triple.endsWith('"8"')));
+      await copy({ blankObjects: [['urn:t', 'urn:q']] }, of('urn:t urn:q _:'));
+      await copy({ blankSubjects: ['urn:q'] }, all.filter((triple) => triple.startsWith('_:') && triple.split(' ')[1] === 'urn:q'));
+      // Their count stops at its bound.
+      expect(await count(readGraphKeyedTriplesWithin(g, { subjects: ['urn:s0', 'urn:s1'], blankSubjects: ['urn:p', 'urn:q'] }, 100)))
+        .toBe(of('urn:s0 ').length + of('urn:s1 ').length + 2);
+      expect(await count(readGraphKeyedTriplesWithin(g, { subjects: ['urn:s0', 'urn:s1'], blankSubjects: ['urn:p', 'urn:q'] }, 3))).toBe(3);
+
+      // Windows of five, as a build reads and plans them, copy the graph once over, with its own blank nodes: by subject
+      // where that names no more than the window, and by triple where it would.
+      await update(readGraphFencedDrop(R, building));
+      expect(await count(readGraphSizeQuery(R))).toBe(0);
+      let previous: MemberTriple | undefined;
+      let byTriple = 0;
+      for (let position = 0; position < 50;) {
+        const rows = await read(position, 5);
+        const [last] = await read(position + rows.length - 1, 1);
+        const [next] = await read(position + rows.length, 1);
+        let keys = planMemberWindow(rows, previous, next);
+        if (!noCopyKeys(keys.exact) && await count(readGraphKeyedTriplesWithin(g, keys.exact, 6)) > 5) {
+          keys = planMemberWindow(rows, previous, next, { byTriple: true });
+          byTriple += 1;
+        }
+        if (!noCopyKeys(keys.spread)) await update(readGraphCopyKeyed(R, building, g, keys.spread));
+        const before = await count(readGraphSizeQuery(R));
+        if (!noCopyKeys(keys.exact)) await update(readGraphCopyKeyed(R, building, g, keys.exact));
+        expect(await count(readGraphSizeQuery(R)) - before, `window at ${position}`).toBeLessThanOrEqual(5);
+        previous = last;
+        position += rows.length;
+      }
+      expect(await triples(R)).toEqual(all);
+      expect(await ask(readGraphMissingTripleAsk(R, g))).toBe(false);
+      if (backend === 'blazegraph') expect(byTriple).toBe(0);
     });
 
     it('leaves the read graph unchanged for a guarded change that does not apply, and for an exact replay', async () => {

@@ -55,6 +55,7 @@ import { operationsOf, withReadGraphOperations, withReadGraphOperationsAroundCal
 import type { ReadGraphAdapterCapabilities, ReadGraphCapableAdapter } from '../read-graph/adapter-contract.js';
 import { BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCEPT } from './blazegraph-graph-list.js';
 import { StoreOperationTimeoutError } from '../store-operation-timeout.js';
+import { blazegraphUpdateRequest, cancelBlazegraphUpdate } from './blazegraph-update-cancel.js';
 import { isReadOnlyStoreOperation, type StoreOperation, type StoreOperationOutcome } from '../store-operation-outcome.js';
 import {
   createRfc64HttpSharedProjectionRunnerV1,
@@ -826,9 +827,17 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     responsePolicy: 'insert' | 'update' | 'bulk group',
   ): Promise<void> {
     deadline.check();
-    const response = await deadline.waitFor(fetch(this.url, {
-      method: 'POST', headers: { 'Content-Type': contentType }, body, signal: deadline.signal,
-    }));
+    // A SPARQL update carries an ID, so that one given up on before its response can be cancelled (./blazegraph-update-cancel.ts).
+    const update = contentType === SPARQL_UPDATE_CONTENT_TYPE ? blazegraphUpdateRequest(this.url) : undefined;
+    let response: Response;
+    try {
+      response = await deadline.waitFor(fetch(update?.url ?? this.url, {
+        method: 'POST', headers: { 'Content-Type': contentType }, body, signal: deadline.signal,
+      }));
+    } catch (error) {
+      if (update) await cancelBlazegraphUpdate(this.url, update.id);
+      throw error;
+    }
     if (responsePolicy === 'bulk group') {
       // Bulk staging bounds and drains every response before the next write.
       await deadline.waitFor(readResponseTextBounded(response, 64 * 1024));
