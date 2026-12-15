@@ -21,13 +21,15 @@ import {
  * source, and every view query on it is per asset.
  */
 export function viewReadGraphsOf(store: unknown): ViewReadGraphs | undefined {
-  const runtime = readGraphLayerOf(store)?.runtime;
+  const layer = readGraphLayerOf(store);
+  const runtime = layer?.runtime;
   if (runtime === undefined) return undefined;
   return {
     keeps: (key) => readGraphModeOf(runtime.modes, key) !== 'off',
     serves: (key) => readGraphModeOf(runtime.modes, key) === 'serve',
     withWriteLock: (readGraph, work) => runtime.locks.withLocks([readGraph], work),
     state: (readGraph) => runtime.mirror.get(readGraph),
+    refreshReadyState: (readGraph, options) => layer!.refreshReadyState(readGraph, options),
     get identity() {
       return runtime.workingMemoryIdentity;
     },

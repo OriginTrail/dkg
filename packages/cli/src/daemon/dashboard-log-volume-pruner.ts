@@ -12,7 +12,10 @@ export interface DashboardLogVolumePrunerIntervals {
 
 export const DEFAULT_DASHBOARD_LOG_VOLUME_PRUNER_INTERVALS: DashboardLogVolumePrunerIntervals = {
   initialDelayMs: 60_000,
-  catchupIntervalMs: 15_000,
+  // A step is one short batch of rows (250), or one slice of free pages, on
+  // the daemon's thread: about 10 ms on a 2 GB node-ui.db. A step every
+  // 150 ms keeps the earlier catch-up rate of 25,000 rows per 15 s.
+  catchupIntervalMs: 150,
   reclaimRetryMs: 10 * 60_000,
   steadyIntervalMs: 6 * 60 * 60_000,
 };

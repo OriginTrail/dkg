@@ -339,6 +339,10 @@ export default defineConfig({
       "test/sync-responder-snapshot-failure-policy.test.ts",
       "test/sync-responder-cursor.test.ts",
       "test/sync-responder-oversized-fallback.test.ts",
+      "test/sync-responder-durable-meta-plan.test.ts",
+      "test/sync-responder-serve-cooling.test.ts",
+      "test/sync-peer-graph-holds.test.ts",
+      "test/sync-peer-graph-holds-lifecycle.test.ts",
       "test/sync-responder-swm-meta-ceiling.test.ts",
       "test/sync-responder-large-graph-stack-overflow.test.ts",
       "test/sync-page-frame-budget.test.ts",
@@ -375,6 +379,7 @@ export default defineConfig({
       "test/sync-control-plane-refusals.test.ts",
       // #3251 — the safety-net pull of public graphs in use on an Edge.
       "test/recent-shared-memory-pulls.test.ts",
+      "test/recent-shared-memory-membership.test.ts",
       "test/sync-admission-trace.test.ts",
       "test/sync-policy.test.ts",
       "test/catchup-policy.test.ts",
@@ -583,6 +588,8 @@ export default defineConfig({
       "test/public-allowlist-peers.test.ts",
       "test/swm-share-holder-cores.test.ts",
       "test/swm-owed-public-share-wiring.test.ts",
+      "test/swm-pending-root-shares.test.ts",
+      "test/swm-pending-root-share-wiring.test.ts",
       // #2827 — SWM authority and plaintext decisions for a joined member of a
       // public, unregistered context graph.
       "test/public-unregistered-member-swm.test.ts",

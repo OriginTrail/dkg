@@ -26,25 +26,6 @@ import { waitForRfc64ScheduledResponsibilityDelayV1 } from './rfc64/abort-v1.js'
  * Gate-1 boundary: staging a fetched head is the terminal step. Nothing here
  * admits candidate rows or activates KA / SWM / VM state.
  */
-
-// SPDX-License-Identifier: Apache-2.0
-/**
- * RFC-64 Gate 1 public author-catalog wiring, extracted as a DKGAgent mixin
- * holder. Methods take `this: DKGAgent` so cross-mixin calls resolve against
- * the composed class.
- *
- * Responsibilities:
- *   - construct + start {@link Rfc64PublicCatalogServiceV1} on the production
- *     router during `start()` (dormant when no `dataDir` opened the RFC-64
- *     persistence), and drain + close it during `stop()`;
- *   - expose the author path (sign + durably stage the direct-author issuer
- *     delegation, produce + durably stage + best-effort announce its bound
- *     genesis head) and the accepted-open-policy seed used by both sides;
- *   - expose read-only observability for tests / evidence.
- *
- * Gate-1 boundary: staging a fetched head is the terminal step. Nothing here
- * admits candidate rows or activates KA / SWM / VM state.
- */
 import { type Rfc64CatalogTargetLeaseV1, Rfc64CatalogTargetTrackerV1, rfc64CatalogTargetExactIdentityKeyV1 } from './rfc64/catalog-operational-targets-v1.js';
 import { evaluateRfc64CatalogCompletionV1 } from './rfc64/catalog-completion-evidence-v1.js';
 export { RFC64_CATALOG_TARGET_MAX_ENTRIES_V1, RFC64_CATALOG_TARGET_MAX_CONTEXT_OVERFLOWS_V1, type Rfc64CatalogTargetLeaseV1, Rfc64CatalogTargetTrackerV1, rfc64CatalogTargetExactIdentityKeyV1, projectRfc64OperationalRowCountsV1 } from './rfc64/catalog-operational-targets-v1.js';
@@ -359,6 +340,9 @@ const rfc64CatalogResponsibilityRevisionsV1 =
   new WeakMap<DKGAgent, Map<string, number>>();
 const rfc64CatalogAuthorityProgressV1 =
   new WeakMap<DKGAgent, Map<string, Rfc64CatalogAuthorityProgressV1>>();
+/** Whether a graph's accepted authority on `agent` is kept only until a refresh that has not finished ends. */
+export const rfc64CatalogAuthorityRetainedDuringRefreshV1 = (agent: DKGAgent, contextGraphId: string): boolean =>
+  rfc64CatalogAuthorityProgressV1.get(agent)?.get(contextGraphId)?.retainsAcceptedAuthorityDuringRefresh === true;
 const rfc64CatalogAuthorityRevisionsV1 =
   new WeakMap<DKGAgent, Map<string, number>>();
 const rfc64AuthorityAcceptedCatchupBatchesV1 =
@@ -5103,6 +5087,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
               evidence.catalogHeadDigest,
               observed,
             );
+            if (evidence.appliedHeadStatus === 'applied' && evidence.activatedTripleCount > 0) {
+              this.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { contextGraphId: trustedCatalogScope.contextGraphId, layers: ['swm'] });
+            }
             return evidence;
           };
         const nativeReceiverClient: Rfc64BoundedPublicRootCatalogNativeReceiverClientV1 =
