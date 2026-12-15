@@ -25,6 +25,7 @@ export default defineConfig({
       'test/trust-metadata.test.ts',
       'test/dkg-publisher-compat.test.ts',
       'test/shared-memory-publish-boundary.test.ts',
+      'test/ordinary-swm-observation.test.ts',
       'test/swm-public-gated-plaintext-accept.test.ts',
       'test/storage-ack-roster-and-verify-mofn-extra.test.ts',
       'test/verification-metadata.test.ts',

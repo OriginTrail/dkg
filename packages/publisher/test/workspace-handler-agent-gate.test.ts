@@ -12,6 +12,9 @@ import {
   encodeEncryptedWorkspacePayload,
   encodeGossipEnvelope,
   encryptWorkspacePayload,
+  encryptSwmSenderKeyMessage,
+  encodeSwmSenderKeyMessage,
+  generateEd25519Keypair,
   generateWorkspaceRecipientEncryptionKey,
   GOSSIP_ENVELOPE_VERSION,
   GOSSIP_TYPE_WORKSPACE_PUBLISH,
@@ -496,6 +499,37 @@ describe('SharedMemoryHandler agent-gated gossip', () => {
 
     await expectWorkspaceEmpty();
     expect(recipientLookups).toBe(0);
+  });
+
+  it.each(['malformed', 'other-context'] as const)('returns a terminal Sender Key refusal for %s plaintext without applying it', async kind => {
+    const allowed = ethers.Wallet.createRandom();
+    const plaintext = kind === 'malformed' ? new Uint8Array([0xff]) : encodeRootlessWorkspaceRequest({
+      contextGraphId: 'other-context-graph', publisherPeerId: PEER_ID,
+      shareOperationId: 'sender-key-other-context', timestampMs: Date.now(),
+      nquads: new TextEncoder().encode('<urn:other> <urn:p> "private" <urn:other-graph> .'),
+    });
+    let receives = 0;
+    handler = new SharedMemoryHandler(store, new TypedEventBus(), {
+      sharedMemoryOwnedEntities: workspaceOwned,
+      localAgentAddresses: () => [allowed.address],
+      workspaceSenderKeyReceiver: async (_message, _contextGraphId, _ctx, apply) => {
+        receives++;
+        return apply(plaintext);
+      },
+    });
+    await insertAgentGate(DKG_ONTOLOGY.DKG_ALLOWED_AGENT, allowed.address);
+    const signing = await generateEd25519Keypair();
+    const { message } = await encryptSwmSenderKeyMessage({
+      chainKey: new Uint8Array(32).fill(7), plaintext, senderSigningSecretKey: signing.secretKey,
+      contextGraphId: CONTEXT_GRAPH_ID, senderAgentAddress: allowed.address, epochId: 'terminal-test',
+      membershipHash: 'test-members', messageIndex: 0,
+    });
+    const outcome = await handler.handle(await signWorkspaceMessage(allowed, encodeSwmSenderKeyMessage(message)), PEER_ID);
+    expect(outcome).toMatchObject({ applied: false, retryable: false,
+      reason: expect.stringContaining(kind === 'malformed' ? 'Sender Key payload decode failed' : 'does not match envelope') });
+    expect(receives).toBe(1);
+    await expectWorkspaceEmpty();
+    expect(await store.hasGraph('urn:other-graph')).toBe(false);
   });
 
   it.each([

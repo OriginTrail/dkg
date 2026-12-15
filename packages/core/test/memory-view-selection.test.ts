@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { contextGraphVerifiableMemoryUri } from '../src/constants.js';
 import {
   graphBelongsToContextGraphRoots,
   memoryViewDiscoveredGraph,
@@ -9,6 +10,11 @@ import {
 const root = 'did:dkg:context-graph:research';
 
 describe('shared memory-view graph selection', () => {
+  it.each([undefined, '', 'equipment'])('matches exact VM reads to the selected family for %j', partition => {
+    const selection = sharedViewGraphSelection('verifiable-memory', 'research', [partition]);
+    expect(contextGraphVerifiableMemoryUri('research', 'v1', partition)).toBe(selection.graphPrefixes[0] + 'v1');
+  });
+
   it('fans out only whole-graph requests and preserves registry order', () => {
     const registry = new Set(['equipment', 'people']);
     expect(memoryViewPartitions(undefined, registry)).toEqual([undefined, 'equipment', 'people']);
