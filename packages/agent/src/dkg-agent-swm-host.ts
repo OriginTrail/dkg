@@ -1,4 +1,4 @@
-import { type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
+import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -660,18 +660,8 @@ const HOST_MODE_PUBLISH_POLICY_MAX_CACHE_AGE_MS = 5_000;
  */
 const VM_RECONCILE_UNREAD_MERKLE_ROOT = '';
 
-interface VmRecoveryPreparedEntry {
-  readonly index: number;
-  readonly target: VmRecoveryRotationTarget;
-  readonly prepared: {
-    readonly slotKey: string;
-    readonly record?: VmReconcileRotationRecord;
-    readonly suppressed: boolean;
-  };
-}
-
 interface VmRecoveryBatchAttempt {
-  readonly entry: VmRecoveryPreparedEntry;
+  readonly entry: VmRecoveryExecutionEntry;
   readonly installedRecord: VmReconcileRotationRecord | undefined;
   readonly candidatePeerIds: readonly string[];
 }
@@ -6422,14 +6412,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const observedCandidatePeerIds = this.vmReconcileObservedCandidatePeerIds(localCgId);
     const now = this.vmReconcileRotationNow();
     const admission = this.vmReconcileRotationPolicy.beginBatch(currentTargets, observedCandidatePeerIds);
-    const { initialPreparations } = admission;
-    const initiallyEligible = initialPreparations
-      .filter(({ prepared }) => !prepared.suppressed)
-      .map(({ target }) => target);
-    if (initiallyEligible.length === 0) {
-      const suppressedRecords = initialPreparations
-        .map(({ prepared }) => prepared.record)
-        .filter((record): record is VmReconcileRotationRecord => record !== undefined);
+    const { firstEligibleOrdinal, suppressedRecords } = admission;
+    if (firstEligibleOrdinal === undefined) {
       const nextRetryInMs = suppressedRecords.length === 0
         ? 0
         : Math.max(0, Math.min(...suppressedRecords.map((record) => record.nextRetryAt)) - now);
@@ -6451,7 +6435,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // transient/incomplete attempts retain this sweep-interval cooldown.
     if (!this.shouldRunVmReconcileActiveFetch(localCgId)) {
       this.log.info(ctx, `VM exact fetch for "${localCgId}" skipped by per-CG cooldown`);
-      return noRecovery(initiallyEligible[0]?.ordinal, true);
+      return noRecovery(firstEligibleOrdinal, true);
     }
     activeFetchCooldownOwner = this.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
 
@@ -6687,7 +6671,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       const { target } = entry;
       if (handledBatchOrdinals.has(target.ordinal)) continue;
       const batchTiming = timing.beginBatch();
-      const record = entry.prepared.record;
+      const record = entry.record;
       const installedRecord = record ? this.vmReconcileRotationPolicy.current(target, record) : undefined;
       const candidatePeerIds = installedRecord
         ? [...installedRecord.candidatePeerIds]
@@ -6801,7 +6785,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           const candidateEntry = eligible[candidateIndex]!;
           const candidateTarget = candidateEntry.target;
           if (handledBatchOrdinals.has(candidateTarget.ordinal)) continue;
-          const candidateRecord = candidateEntry.prepared.record;
+          const candidateRecord = candidateEntry.record;
           const candidateInstalledRecord = candidateRecord ? this.vmReconcileRotationPolicy.current(candidateTarget, candidateRecord) : undefined;
           // The current target already passed connection/network admission.
           // Later candidates must still prove

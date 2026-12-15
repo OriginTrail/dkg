@@ -30,6 +30,19 @@ describe('VM recovery rotation policy', () => {
     expect(policy.prepare(target, ['peer']).suppressed).toBe(false);
   });
 
+  it('hands only the target and original installed record to execution', () => {
+    const policy = fixture({ now: 0 }, 1, 2);
+    const target = vmRecoveryTarget('graph-a', 0);
+    const admission = policy.beginBatch([target], ['peer']);
+    expect(admission.firstEligibleOrdinal).toBe(0);
+    const [entry] = admission.finish(['peer'], true);
+    expect(Object.keys(entry!).sort()).toEqual(['record', 'target']);
+    expect(entry!.target).toBe(target);
+    expect(entry!.record).toBeDefined();
+    expect(entry!.record).toBe(policy.current(target));
+    expect(() => admission.finish(['peer'], true)).toThrow('already finished');
+  });
+
   it('bounds admission cursors internally and preserves recency and overflow fairness', () => {
     const clock = { now: 0 };
     const policy = fixture(clock, 1, 2);

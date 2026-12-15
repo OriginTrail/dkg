@@ -52,10 +52,10 @@ export type VmReconcileRotationRecord = {
   readonly [Key in keyof MutableRotationRecord]: ReadonlyRotationField<MutableRotationRecord[Key]>;
 };
 
-export interface VmRecoveryPreparedEntry {
-  index: number;
-  target: VmRecoveryRotationTarget;
-  prepared: { slotKey: string; record?: VmReconcileRotationRecord; suppressed: boolean };
+/** Only eligible targets reach transport. Keep the captured record by identity. */
+export interface VmRecoveryExecutionEntry {
+  readonly target: VmRecoveryRotationTarget;
+  readonly record: VmReconcileRotationRecord | undefined;
 }
 
 interface RotationOptions {
@@ -86,10 +86,11 @@ export class VmRecoveryRotationPolicy {
 
   /** Snapshot admission before network work; finish once the authoritative roster is known. */
   beginBatch(currentTargets: readonly VmRecoveryRotationTarget[], observedCandidatePeerIds: readonly string[]): {
-    initialPreparations: VmRecoveryPreparedEntry[];
-    finish(orderedPeerIds: readonly string[], curatorRosterConfirmed: boolean): VmRecoveryPreparedEntry[];
+    readonly firstEligibleOrdinal: number | undefined;
+    readonly suppressedRecords: readonly VmReconcileRotationRecord[];
+    finish(orderedPeerIds: readonly string[], curatorRosterConfirmed: boolean): readonly VmRecoveryExecutionEntry[];
   } {
-    if (currentTargets.length === 0) return { initialPreparations: [], finish: () => [] };
+    if (currentTargets.length === 0) return { firstEligibleOrdinal: undefined, suppressedRecords: [], finish: () => [] };
     const localCgId = currentTargets[0]!.localCgId;
     const admissionCursor = (
       this.admissionCursors.get(localCgId) ?? 0
@@ -159,7 +160,10 @@ export class VmRecoveryRotationPolicy {
       })
       .sort((left, right) => left.index - right.index);
     let finished = false;
-    return { initialPreparations, finish: (orderedPeerIds, curatorRosterConfirmed) => {
+    const firstEligibleOrdinal = initialPreparations.find(entry => !entry.prepared.suppressed)?.target.ordinal;
+    const suppressedRecords = initialPreparations.flatMap(({ prepared }) =>
+      prepared.suppressed && prepared.record ? [prepared.record] : []);
+    return { firstEligibleOrdinal, suppressedRecords, finish: (orderedPeerIds, curatorRosterConfirmed) => {
       if (finished) throw new Error('VM recovery batch admission already finished');
       finished = true;
       const preparedEntries = admissionPlan
@@ -213,7 +217,7 @@ export class VmRecoveryRotationPolicy {
             ? 1 : 0;
           return rightInstalled - leftInstalled || left.index - right.index;
         });
-      return eligible;
+      return eligible.map(({ target, prepared }) => ({ target, record: prepared.record }));
     } };
   }
 
