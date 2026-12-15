@@ -136,6 +136,32 @@ describe('relay reservation timer repair', () => {
     expect((signal.reason as Error).message).toBe('Relay reservation expired');
   });
 
+  it('keeps the signal held by existing circuits until the final refreshed deadline', async () => {
+    const create = buildRelayServer({ reservations: { reservationTtl: 2 * hour } }, quiet);
+    const { reservationStore: store } = create({ logger: silentLogger } as never) as unknown as RelayService;
+    const peer = await newPeer();
+    vi.useFakeTimers();
+    store.reserve(peer, addr);
+    const circuit = store.reservations.get(peer)!.signal;
+    const expectLive = () => {
+      expect(store.reservations.get(peer)?.signal).toBe(circuit);
+      expect(circuit.aborted).toBe(false);
+    };
+    // Refresh at minutes 115 and 230. Check the old deadlines at 120 and 235.
+    for (const minutes of [115, 110]) {
+      vi.advanceTimersByTime(minutes * 60_000);
+      store.reserve(peer, addr);
+      expectLive();
+      vi.advanceTimersByTime(5 * 60_000); // previous deadline
+      expectLive();
+    }
+    vi.advanceTimersByTime(115 * 60_000 - 1);
+    expectLive();
+    vi.advanceTimersByTime(1);
+    expect(circuit.aborted).toBe(true);
+    expect(store.reservations.get(peer)).toBeUndefined();
+  });
+
   it('repairs at construction before any reservation and clears every timer on stop', async () => {
     const create = buildRelayServer({ reservations: { reservationTtl: 2 * hour } }, quiet);
     const relay = create({ logger: silentLogger } as never) as unknown as RelayService;
