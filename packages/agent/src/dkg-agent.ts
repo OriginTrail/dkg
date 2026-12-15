@@ -149,7 +149,7 @@ import {
   FileWorkspacePublicSnapshotStore,
   parseWorkspacePublicSnapshotNQuads,
   type AsyncPromoteQueue, type AsyncPromoteQueueConfig,
-  type PromoteJobRetirer, type PromoteTerminalJobClearer, type PromoteShareReconciler, type TerminalJobClearOutcome,
+  type PromoteRetentionOwner, type PromoteJobRetirer, type PromoteTerminalJobClearer, type PromoteShareReconciler, type TerminalJobClearOutcome,
   type PromoteJob, type PromoteListFilter,
   wrapAsRpcPreconditionIfApplicable,
   resolveStorageAckTiming,
@@ -479,7 +479,7 @@ import { mapWithConcurrency } from './map-with-concurrency.js';
 import { VmReconcileShutdownTimeoutError } from './vm-reconcile-service.js';
 import { ContextGraphMembershipPersistShutdownTimeoutError } from './context-graph-membership-persist-scheduler.js';
 import { ContextGraphSubscriptionPersistShutdownTimeoutError } from './context-graph-subscription-persist-scheduler.js';
-import { drainsWithin } from './keyed-persist-scheduler.js';
+import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { reconcileAndAllocateKaNumber } from './allocator.js';
 import { resolveReservedKaIdAllocationV1 } from './reserved-ka-id-allocation.js';
 import { chainAuthorityReadBudgetsOf, resolveChainAuthorityReadBudgets } from './chain-authority-read-budgets.js';
@@ -1055,18 +1055,18 @@ export class DKGAgent extends DKGAgentBase {
         },
         readFinalizedPlacementAuthority: (contextGraphId) => this.resolveRfc64FinalizedPlacementAuthorityV1(contextGraphId),
         readFinalizedRowHealCounts: () => finalizedRowHealCountsV1(this),
-        readRepairRevision: (contextGraphId, authorAddress) => {
+        readRepairObservation: (contextGraphId, authorAddress) => {
           const lane = this.resolveRfc64CatalogAuthoringLaneV1(contextGraphId, null);
-          if (lane === null) return null;
+          if (lane === null) return { kind: 'inactive' };
           const scopeDigest = computeSwmAuthorInventoryScopeDigestV1({
             ...lane.scopeBase, authorAddress,
           });
           const headDigest = this.rfc64PersistenceV1?.swmAuthorInventory
             .readSwmAuthorInventoryHeadDigestV1(scopeDigest, authorAddress) ?? null;
-          return {
+          return { kind: 'active', revision: {
             scopeIdentity: JSON.stringify([lane.kind, lane.projectionTargetPolicy, scopeDigest]),
             headRevision: headDigest,
-          };
+          } };
         },
         listFinalizedPrivateRepairsAsync: async signal => this.rfc64PersistenceV1?.finalizedPrivatePlacementRepairs.listAsync(signal) ?? [],
         listFinalizedPrivateRepairs: () => this.rfc64PersistenceV1?.finalizedPrivatePlacementRepairs.list() ?? [],
@@ -2610,6 +2610,7 @@ export class DKGAgent extends DKGAgentBase {
   /** End admission waits synchronously before the daemon drains HTTP or SDK stop drains work. */
   beginShutdown(): void {
     endRfc64LegacySwmBoundaryAdmissionWaitsV1(this);
+    this.rfc64BackgroundWorkDispatcherV1.close();
   }
   /** @deprecated Call the lifecycle boundary beginShutdown(). */
   endLegacySwmShareAdmissionWaits(): void { this.beginShutdown(); }
@@ -2673,6 +2674,7 @@ export class DKGAgent extends DKGAgentBase {
     // ignores cancellation must quarantine shutdown instead of preventing the
     // retirement timeout from ever being reached.
     const chainPollerDrain = chainPoller?.stop();
+    const pendingPublishDrain = this.legacyPublishHandler?.pausePendingExpiry();
     if (this.swmCleanupTimer) {
       clearInterval(this.swmCleanupTimer);
       this.swmCleanupTimer = null;
@@ -2720,7 +2722,7 @@ export class DKGAgent extends DKGAgentBase {
     // Exact-absence rotations were cleared before stopping the chain poller,
     // so a late in-flight response cannot restore process-local suppression.
     const vmReconcileScheduling = this.vmReconcileScheduling;
-    const priorRetirement = this.vmReconcileRetirement;
+    const retirementOwner = backgroundWorkRetirementOf(this);
     // close() fences admission synchronously before the physical-set drain is
     // sampled, so no dispatcher worker can appear behind an observed empty set.
     const dispatcherDrain = vmReconcileScheduling?.close();
@@ -2734,11 +2736,10 @@ export class DKGAgent extends DKGAgentBase {
     if (authorityRetryDrain) drains.push(authorityRetryDrain);
     if (rehydrationPromotionDrain) drains.push(rehydrationPromotionDrain);
     if (chainPollerDrain) drains.push(chainPollerDrain);
-    if (priorRetirement) drains.push(priorRetirement.catch(() => undefined));
+    if (pendingPublishDrain) drains.push(pendingPublishDrain);
     if (dispatcherDrain) drains.push(dispatcherDrain);
 
-    let retirement!: Promise<void>;
-    retirement = Promise.allSettled(drains).then(async () => {
+    const retirement = retirementOwner.retire('graph', drains, async () => {
       // All agent-owned producers are fenced and physically drained before
       // sampling the reader's GLOBAL activity. Its idle boundary also owns
       // detached adapter work, including readers without snapshots.close().
@@ -2750,56 +2751,24 @@ export class DKGAgent extends DKGAgentBase {
       if (this.chainPoller === chainPoller) {
         this.chainPoller = null;
       }
-      if (this.vmReconcileRetirement === retirement) {
-        this.vmReconcileRetirement = null;
-      }
     });
-    this.vmReconcileRetirement = retirement;
-
-    let drainTimedOut = false;
-    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<void>((resolve) => {
-      timeoutHandle = setTimeout(() => {
-        drainTimedOut = true;
-        resolve();
-      }, DKGAgentBase.VM_RECONCILE_SHUTDOWN_TIMEOUT_MS);
-      timeoutHandle.unref?.();
-    });
-    await Promise.race([retirement, timeout]);
-    if (timeoutHandle) clearTimeout(timeoutHandle);
-    if (drainTimedOut) {
-      this.vmReconcileShutdownBlocked = true;
-      this.log.warn(
+    await retirementOwner.drainWithTimeout('graph', retirement,
+      DKGAgentBase.VM_RECONCILE_SHUTDOWN_TIMEOUT_MS,
+      () => new VmReconcileShutdownTimeoutError(DKGAgentBase.VM_RECONCILE_SHUTDOWN_TIMEOUT_MS),
+      () => this.log.warn(
         createOperationContext('system'),
         `DKGAgent.stop: graph-scoped sync/reconciliation work did not physically retire within ${DKGAgentBase.VM_RECONCILE_SHUTDOWN_TIMEOUT_MS}ms; store/network teardown is blocked until stop() is retried`,
-      );
-      throw new VmReconcileShutdownTimeoutError(DKGAgentBase.VM_RECONCILE_SHUTDOWN_TIMEOUT_MS);
-    }
-    this.vmReconcileShutdownBlocked = false;
-    let membershipDrainTimedOut = false;
-    let membershipTimeoutHandle: ReturnType<typeof setTimeout> | undefined;
-    const membershipTimeout = new Promise<void>((resolve) => {
-      membershipTimeoutHandle = setTimeout(() => {
-        membershipDrainTimedOut = true;
-        resolve();
-      }, DKGAgentBase.CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS);
-      membershipTimeoutHandle.unref?.();
-    });
-    await Promise.race([membershipPersistDrain, membershipTimeout]);
-    if (membershipTimeoutHandle) clearTimeout(membershipTimeoutHandle);
-    if (membershipDrainTimedOut) {
-      this.contextGraphMembershipPersistenceShutdownBlocked = true;
-      this.log.warn(
+      ));
+    await retirementOwner.drainWithTimeout('membership', membershipPersistDrain,
+      DKGAgentBase.CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS,
+      () => new ContextGraphMembershipPersistShutdownTimeoutError(
+        DKGAgentBase.CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS),
+      () => this.log.warn(
         createOperationContext('system'),
         `DKGAgent.stop: context-graph membership persistence did not drain within `
         + `${DKGAgentBase.CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS}ms; `
         + `store teardown is blocked until stop() is retried`,
-      );
-      throw new ContextGraphMembershipPersistShutdownTimeoutError(
-        DKGAgentBase.CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS,
-      );
-    }
-    this.contextGraphMembershipPersistenceShutdownBlocked = false;
+      ));
     // A core-host recording persists its host row through the strict
     // subscription queue, so it has to retire while that queue still admits
     // writes. Fence new recordings first, then drain the tracked ones: a
@@ -2833,22 +2802,17 @@ export class DKGAgent extends DKGAgentBase {
     // write admitted, and only a late network callback finds the queue closed.
     // The drain has the same bounded budget as membership's, and a timeout
     // blocks store teardown until stop() is retried.
-    if (!await drainsWithin(
+    await retirementOwner.drainWithTimeout('subscription',
       this.contextGraphSubscriptionPersistence.closeAndDrain(),
       DKGAgentBase.CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS,
-    )) {
-      this.contextGraphSubscriptionPersistenceShutdownBlocked = true;
-      this.log.warn(
+      () => new ContextGraphSubscriptionPersistShutdownTimeoutError(
+        DKGAgentBase.CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS),
+      () => this.log.warn(
         createOperationContext('system'),
         `DKGAgent.stop: context-graph subscription persistence did not drain within `
         + `${DKGAgentBase.CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS}ms; `
         + `store teardown is blocked until stop() is retried`,
-      );
-      throw new ContextGraphSubscriptionPersistShutdownTimeoutError(
-        DKGAgentBase.CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS,
-      );
-    }
-    this.contextGraphSubscriptionPersistenceShutdownBlocked = false;
+      ));
     if (this.messengerOutboxTimer) {
       clearInterval(this.messengerOutboxTimer);
       this.messengerOutboxTimer = null;
@@ -4213,7 +4177,7 @@ export class DKGAgent extends DKGAgentBase {
    * `recordCommitMarker` / `recoverOnStartup`) without the assertion
    * subsurface having to leak those methods to user-facing callers.
    */
-  get promoteQueue(): AsyncPromoteQueue & PromoteTerminalJobClearer & PromoteShareReconciler & PromoteJobRetirer {
+  get promoteQueue(): AsyncPromoteQueue & PromoteTerminalJobClearer & PromoteShareReconciler & PromoteJobRetirer & PromoteRetentionOwner {
     if (!this._promoteQueue) {
       this._promoteQueue = new TripleStoreAsyncPromoteQueue(this.store, this._promoteQueueConfig ?? {});
     }

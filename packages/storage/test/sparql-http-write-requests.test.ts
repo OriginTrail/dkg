@@ -21,8 +21,7 @@ const TODAY: Readonly<Record<string, readonly string[]>> = JSON.parse(
 );
 
 describe('SparqlHttpStore write requests with read-graph operations', () => {
-  // The layer adds an insert's read-graph quads to the same call; insert refuses operations (below).
-  const plannedCases = SPARQL_HTTP_WRITE_CASES.filter((c) => c.name !== 'insert');
+  const plannedCases = SPARQL_HTTP_WRITE_CASES;
   const plannedMethods = [...new Set(plannedCases.map((c) => c.name.split(' ')[0]!))].sort();
 
   it('replaceGraph sends its cleanup after a failed update without the operations', async () => {
@@ -79,10 +78,9 @@ describe('SparqlHttpStore write requests with read-graph operations', () => {
 
 registerWriteRequestContract({
   name: 'SparqlHttpStore common write contract', cases: SPARQL_HTTP_WRITE_CASES,
-  plannedCases: SPARQL_HTTP_WRITE_CASES.filter(c => c.name !== 'insert'),
+  plannedCases: SPARQL_HTTP_WRITE_CASES,
   fixture: TODAY, record: recordSparqlHttpWrite,
   expectedPlan: (write, baseline, plan) => baseline.map((request, index) =>
     index === write.dataRequest ? carrying(request, plan) : request),
-  insertError: /SparqlHttpStore\.insert cannot send read-graph operations in its request/,
 });
 registerHttpUpdateTextContract('SparqlHttpStore caller update text', recordSparqlHttpWrite);

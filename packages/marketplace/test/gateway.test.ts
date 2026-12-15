@@ -533,6 +533,33 @@ describe('the router', () => {
     }
   });
 
+  it('returns to the pinned seller once it can take calls after a hold-out', async () => {
+    list = [offer(1n, 10n), offer(2n, 20n)];
+    const router = routerWith([2n]);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+
+    router.unreachable(2n);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    clock += UNREACHABLE_MS;
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+
+    router.demote(2n);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    clock += UNREACHABLE_MS;
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+  });
+
+  it('tries the pinned seller again in a new epoch after receipt failure', async () => {
+    list = [offer(1n, 10n), offer(2n, 20n)];
+    const router = routerWith([2n]);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+
+    router.failed(2n, 1);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    quotedEpoch = 2;
+    expect(await router.pick(SERVICE, 2, 100n)).toMatchObject({ seller: 2n });
+  });
+
   it('no longer stays with a seller it demoted, once the demotion is over', async () => {
     list = [offer(2n, 20n)];
     const router = routerWith();
@@ -662,10 +689,15 @@ describe('landing, reconciliation and pruning', () => {
     tamper = (answer) => (answer.ok ? { ...answer, receiptSignature: '0x00' } : answer);
     expect(body(await call())).toMatchObject({ problem: 'bad_signature' });
     tamper = undefined;
+    const { epoch } = await chain.getEpochTimes();
+    const id = subscriptionIdOf(NODE.address, epoch);
+    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 740n, reserved: 620n });
     laterBy(31);
     await landAll();
     await gateway.tick();
-    const { epoch } = await chain.getEpochTimes();
+    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 0n, reserved: 0n });
+    await gateway.tick();
+    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 0n, reserved: 0n });
     const rows = (await gateway.reconciliation()).rows;
     expect(rows).toMatchObject([{ held: { count: 0 }, landed: { count: 2, matched: 0, value: '240' } }]);
 
@@ -690,17 +722,51 @@ describe('landing, reconciliation and pruning', () => {
     expect(await restarted.reconciliation(epoch)).toEqual({ epoch, final: true, rows });
   });
 
-  it('runs its job at start and on a timer, and logs a tick that fails', async () => {
+  it('runs its job at start and on a timer, and logs a tick that fails, which has not looked which calls landed', async () => {
     await setUp();
     const logs: string[] = [];
     const job = new Gateway({ ...gatewayDeps, log: (m) => logs.push(m) });
     await job.load();
+    let looked = false;
+    void job.looked.then(() => { looked = true; });
     vi.spyOn(chain, 'getEpochTimes').mockRejectedValueOnce(new Error('socket hang up'));
     job.start(3_600);
     job.start(3_600);
     await vi.waitFor(() => expect(logs).toEqual([expect.stringMatching(/gateway tick failed: socket hang up/)]));
+    expect(looked).toBe(false);
+    await job.tick();
+    await job.looked;
+    expect(looked).toBe(true);
     await job.stop();
     await job.stop();
+  });
+
+  it('has looked which calls landed only once a tick has read their nonces', async () => {
+    await setUp();
+    expect((await call()).status).toBe(200);
+    let looked = false;
+    void gateway.looked.then(() => { looked = true; });
+    vi.spyOn(chain, 'nonceWord').mockRejectedValueOnce(new Error('socket hang up'));
+    await expect(gateway.tick()).rejects.toThrow('socket hang up');
+    expect(looked).toBe(false);
+    await gateway.tick();
+    await gateway.looked;
+    expect(looked).toBe(true);
+  });
+
+  it('looks which calls landed when asked, the first step of its tick, without the rest of it', async () => {
+    // 1,000 wei: the soft ceiling is 950, and a call costs 120 and may cost 620.
+    await setUp(1_000n);
+    expect((await call()).status).toBe(200);
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    expect(body(await call()).error.code).toBe('soft_ceiling');
+    const tick = vi.spyOn(gateway, 'tick');
+    await gateway.look();
+    // The two that landed leave the held value: a call fits again.
+    expect((await call()).status).toBe(200);
+    expect(tick).not.toHaveBeenCalled();
   });
 
   it('keeps a revocation when it folds the keys', async () => {

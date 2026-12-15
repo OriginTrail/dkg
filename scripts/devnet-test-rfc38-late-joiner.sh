@@ -676,6 +676,12 @@ EOF
   sparql_count "$response"
 }
 
+# A private share reaches the member through the curator's direct send or,
+# when that send times out after 15 s (for example while the member is busy
+# with recovery syncs after a restart), through the 30 s share watchdog's
+# resend. Wait for two watchdog rounds, not less than one.
+MEMBER_SHARE_WAIT_S=90
+
 for N in "$CURATOR_NODE" "$MEMBER_NODE"; do
   CR=$(api_call_agent "$N" POST /api/context-graph/create "$(cat <<EOF
 { "id": "$CG_D", "name": "lj-D ${STAMP}",
@@ -709,7 +715,7 @@ D0_PAYLOAD=$(CG_ID="$CG_D" node -e '
 WROTE_D0=$(devnet_create_shared_ka_agent "$CURATOR_NODE" "$D0_PAYLOAD")
 [ "$(parse_json "$WROTE_D0" '.triplesWritten')" = 1 ] || fail "CG_D handshake write failed: $WROTE_D0"
 N_D_HANDSHAKE=""
-for _ in $(seq 1 30); do
+for _ in $(seq 1 "$MEMBER_SHARE_WAIT_S"); do
   N_D_HANDSHAKE=$(query_member_count "$CG_D")
   [ "$N_D_HANDSHAKE" = 1 ] && break
   sleep 1
@@ -784,7 +790,7 @@ E_PAYLOAD=$(CG_ID="$CG_E" node -e '
 WROTE_E=$(devnet_create_shared_ka_agent "$CURATOR_NODE" "$E_PAYLOAD")
 [ "$(parse_json "$WROTE_E" '.triplesWritten')" = 1 ] || fail "CG_E write failed: $WROTE_E"
 N_E_MEMBER=""
-for _ in $(seq 1 30); do
+for _ in $(seq 1 "$MEMBER_SHARE_WAIT_S"); do
   N_E_MEMBER=$(query_member_count "$CG_E")
   [ "$N_E_MEMBER" = 1 ] && break
   sleep 1

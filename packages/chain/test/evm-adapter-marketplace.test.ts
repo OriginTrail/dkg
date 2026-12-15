@@ -222,6 +222,11 @@ describe('the marketplace mixin on Hardhat', () => {
     expect(quote).toEqual({ cost: 400n * TRAC, discountBps: 2000 });
     const before = await node.currentWindowAllowance(accountId);
     expect(before.expired).toBe(false);
+    // The versions the buyer reads before it funds an account scheduled in full: each contract's own.
+    const hub = contractAt('Hub', hubAddress);
+    const versionOf = async (name: string) => String(await contractAt(name, await hub.getContractAddress(name)).version());
+    expect(await node.getServiceSubscriptionsVersion()).toBe(await versionOf('ServiceSubscriptions'));
+    expect(await node.getPublishingConvictionVersion()).toBe(await versionOf('PublishingConviction'));
     const request = { accountId, epoch: epoch + 1, sessionKey: Wallet.createRandom().address, planDigest: PLAN, budgets: [budget(FIRST, value)] };
     const funded = await node.fundFromAccount(request, { from: buyer });
     expect(funded).toMatchObject({ success: true, subscriptionId: subscriptionIdOf(buyer, epoch + 1), value, cost: quote.cost });

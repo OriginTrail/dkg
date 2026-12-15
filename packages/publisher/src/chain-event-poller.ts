@@ -1,3 +1,4 @@
+import { fullHistoryCursorPolicy, liveTailCursorPolicy } from './chain-event-cursor-policy.js';
 import { prepareCollectionUpdateEvent, type NormalizedCollectionUpdateEvent } from './chain-event-boundary.js';
 import {
   withRpcRequestContext,
@@ -199,6 +200,9 @@ export class ChainEventPoller {
   constructor(config: ChainEventPollerConfig) {
     this.chain = config.chain;
     this.publishHandler = config.publishHandler;
+    this.publishHandler.bindPendingConfirmationRecovery(
+      this.chain.chainId !== 'none' && typeof this.chain.getBlockNumber === 'function',
+    );
     this.intervalMs = config.intervalMs ?? 12_000;
     this.clock = config.clock ?? (() => Date.now());
     this.onContextGraphCreated = config.onContextGraphCreated;
@@ -224,12 +228,23 @@ export class ChainEventPoller {
       this.pollLifecycle = new AbortController();
     }
     const lifecycle = this.pollLifecycle;
+    this.publishHandler.resumePendingExpiry();
     this.running = true;
 
     const ctx = createOperationContext('system');
 
     // Restore cursor from persistent storage (spec §5.1: scan from last processed block)
-    await this.laneRunner.restoreCurrentlyActive(ctx);
+    try {
+      await this.publishHandler.initializePendingConfirmationRecovery();
+      await this.laneRunner.restoreCurrentlyActive(ctx);
+    } catch (error) {
+      if (this.pollLifecycle === lifecycle) {
+        this.running = false;
+        lifecycle.abort(error);
+        await this.publishHandler.pausePendingExpiry();
+      }
+      throw error;
+    }
     if (!this.running || this.pollLifecycle !== lifecycle) return;
 
     this.log.info(ctx, `Starting chain event poller (interval=${this.intervalMs}ms)`);
@@ -309,6 +324,7 @@ export class ChainEventPoller {
       try { await pending; } catch { /* already logged or swallowed */ }
     }
 
+    await this.publishHandler.pausePendingExpiry();
     const ctx = createOperationContext('system');
     this.log.info(ctx, 'Chain event poller stopped');
   }
@@ -319,18 +335,7 @@ export class ChainEventPoller {
         name: 'publish',
         enabled: () => this.publishHandler.hasPendingPublishes,
         eventTypes: () => ['KCCreated'],
-        cursorStrategy: () => this.publishHandler.hasRestoredPendingPublishes
-          ? { kind: 'full-history', legacyAggregateCursor: true }
-          : {
-            kind: 'live-tail',
-            // A live publish has no pre-restart history to recover, so it must
-            // stay out of the shared legacy cursor.
-            legacyAggregateCursor: false,
-            // A live publish can be activated after its KCCreated event is
-            // beyond the generic live-tail window on fast chains. Scan one
-            // full RPC page on activation without a genesis backfill.
-            liveSeedLookbackBlocks: ChainEventPoller.MAX_RANGE,
-          },
+        cursorPolicy: () => this.publishHandler.pendingConfirmationPolicy(this.chain),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleBatchCreated(event, ctx, signal),
       },
@@ -338,8 +343,7 @@ export class ChainEventPoller {
         name: 'allocatorReconcile',
         enabled: () => !!this.onKnowledgeAssetCreated,
         eventTypes: () => ['KCCreated'],
-        cursorStrategy: () => ({
-          kind: 'full-history',
+        cursorPolicy: () => fullHistoryCursorPolicy({
           // A shared cursor that other live-tail lanes advanced near head would
           // skip the genesis backfill this lane exists to perform.
           legacyAggregateCursor: false,
@@ -358,7 +362,7 @@ export class ChainEventPoller {
         // This poller is the low-latency live tail for new context graphs.
         // Historical recovery is handled by the daemon's
         // discoverContextGraphsFromChain scan and incremental watermark.
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleContextGraphCreated(event, ctx, signal),
       },
@@ -366,7 +370,7 @@ export class ChainEventPoller {
         name: 'vmReconcile',
         enabled: () => !!this.onKARegisteredToContextGraph,
         eventTypes: () => ['KnowledgeAssetRegisteredToContextGraph'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleKARegistered(event, ctx, signal),
       },
@@ -374,7 +378,7 @@ export class ChainEventPoller {
         name: 'collectionUpdates',
         enabled: () => !!this.onCollectionUpdated,
         eventTypes: () => ['KnowledgeAssetUpdated'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         // VM refresh is background recovery; avoid a head/log read every 12 seconds.
         cadenceMs: Math.max(this.intervalMs, 60_000),
         prepare: (incoming) => {
@@ -390,7 +394,7 @@ export class ChainEventPoller {
         name: 'allowListUpdates',
         enabled: () => !!this.onAllowListUpdated,
         eventTypes: () => ['AllowListUpdated'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleAllowListUpdated(event, ctx, signal),
       },
@@ -398,7 +402,7 @@ export class ChainEventPoller {
         name: 'profileEvents',
         enabled: () => !!this.onProfileEvent,
         eventTypes: () => ['ProfileCreated', 'ProfileUpdated'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleProfileEvent(event, ctx, signal),
       },
@@ -406,6 +410,7 @@ export class ChainEventPoller {
   }
 
   private async poll(): Promise<void> {
+    await this.publishHandler.initializePendingConfirmationRecovery();
     await withRpcRequestContext(
       { requestClass: 'background', signal: this.pollLifecycle.signal },
       () => this.laneRunner.poll(this.pollLifecycle.signal),
