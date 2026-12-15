@@ -2,29 +2,7 @@ import { Interface } from 'ethers';
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 import { DeployFunction } from 'hardhat-deploy/types';
 
-/**
- * `Hub.setAndReinitializeContracts` is `onlyOwnerOrMultiSigOwner`: the Hub
- * owner, or one of the owners a multisig Hub owner reports through
- * `getOwners()`. True when the deployer is one of them.
- */
-async function deployerMayCallHub(
-  hre: HardhatRuntimeEnvironment,
-  hubOwner: string,
-  deployer: string,
-): Promise<boolean> {
-  if (hubOwner.toLowerCase() === deployer.toLowerCase()) return true;
-  try {
-    const multisig = await hre.ethers.getContractAt(
-      ['function getOwners() view returns (address[])'],
-      hubOwner,
-    );
-    const owners: string[] = await multisig.getOwners();
-    return owners.some((o) => o.toLowerCase() === deployer.toLowerCase());
-  } catch {
-    // Not a multisig that reports its owners (an EOA, or another account).
-    return false;
-  }
-}
+import { deployerMayCallHub } from '../../utils/hub-owner';
 
 /** One forwarded call, decoded against its target's ABI when that is available. */
 function describeCall(
