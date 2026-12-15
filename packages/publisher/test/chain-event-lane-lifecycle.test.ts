@@ -40,7 +40,7 @@ describe('ChainEventPoller lifecycle', () => {
   it('does not install a timer or initial poll when stopped during async startup restore', async () => {
     const { adapter, filters } = makeChain({ head: 100, events: [] });
     const handler = makeHandler();
-    markPending(handler, true);
+    await markPending(handler, true);
     let releaseRestore: () => void = () => {};
     let restoreStarted: () => void = () => {};
     const restoreStartedPromise = new Promise<void>((resolve) => { restoreStarted = resolve; });

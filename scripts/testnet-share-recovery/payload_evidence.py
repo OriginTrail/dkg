@@ -2,27 +2,22 @@
 from collections import defaultdict
 
 
-XSD_STRING = 'http://www.w3.org/2001/XMLSchema#string'
-RDF_LANG_STRING = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString'
-
-
-def rdf_tuple(row):
-    obj = row['o']
-    language = obj.get('xml:lang', '').lower()
-    kind = 'literal' if obj['type'] == 'typed-literal' else obj['type']
-    datatype = obj.get('datatype', RDF_LANG_STRING if language else XSD_STRING) if kind == 'literal' else None
-    return (row['s']['type'], row['s']['value'], row['p']['type'], row['p']['value'], kind, obj['value'], datatype, language)
+from rdf_identity import XSD_STRING, RDF_LANG_STRING, triple_identity, quad_multiset
 
 
 def expected_payload(arm, name, triples_per_asset):
-    return sorted(('uri', f'urn:2963:{arm}:{name}', 'uri', f'https://schema.org/p{i}', 'literal', f'{name} value {i}', XSD_STRING, '') for i in range(triples_per_asset))
+    return sorted(triple_identity({
+        's': {'type': 'uri', 'value': f'urn:2963:{arm}:{name}'},
+        'p': {'type': 'uri', 'value': f'https://schema.org/p{i}'},
+        'o': {'type': 'literal', 'value': f'{name} value {i}'},
+    }) for i in range(triples_per_asset))
 
 
 def audit_graphs(rows, cg, arm, coordinates, published, on_chain_id=None, triples_per_asset=8):
     by_graph = defaultdict(list)
     for row in rows:
         if row['g']['type'] == 'uri':
-            by_graph[row['g']['value']].append(rdf_tuple(row))
+            by_graph[row['g']['value']].append(triple_identity(row))
     prefix = f'did:dkg:context-graph:{cg}/'
     allowed = set()
     assets = {}
@@ -54,6 +49,6 @@ def audit_graphs(rows, cg, arm, coordinates, published, on_chain_id=None, triple
 
 def same_payload_graphs(before, after, graphs):
     def canonical(rows):
-        return sorted((r['g']['type'], r['g']['value'], *rdf_tuple(r)) for r in rows if r['g']['value'] in graphs)
+        return quad_multiset(r for r in rows if r['g']['value'] in graphs)
     original = canonical(before)
     return bool(original) and original == canonical(after)

@@ -3,12 +3,14 @@
 // extend, change), each from the next epoch on. Nothing here pays for the
 // running epoch.
 import React, { useState } from 'react';
+import { Card } from '../../../components/ds/Card.js';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import { pendingApi } from '../../api/pending-client.js';
 import type { PaySchedule, PayStep } from '../../api/pending-types.js';
 import type { CatalogAnswer, Plan, PlanRequest, Subscription } from '../../api/types.js';
 import { fmtTrac } from '../../amounts.js';
+import { topUpCostMost } from '../../purchase/model.js';
 import { ErrorCard, refusalCopy, refusalKey, relAt } from '../../shared.js';
 import { DestructiveAction } from '../../parts/Confirm.js';
 
@@ -18,6 +20,7 @@ export function requestOf(plan: Plan): PlanRequest {
     services: plan.services.map((s) => ({ serviceId: s.serviceId, serviceClass: s.serviceClass, value: s.value, maxPricePerUnit: s.maxPricePerUnit, ...(s.pinnedSeller !== undefined ? { pinnedSeller: s.pinnedSeller } : {}) })),
     source: plan.source.kind === 'account' ? { kind: 'account', accountId: plan.source.accountId } : { kind: 'wallet' },
     renew: plan.renew, ...(plan.renewUntilEpoch !== undefined ? { renewUntilEpoch: plan.renewUntilEpoch } : {}),
+    ...(plan.topUpLimit !== undefined ? { topUpLimit: plan.topUpLimit } : {}),
   };
 }
 
@@ -47,6 +50,10 @@ export function PayNext({ catalog, next, plan, planUnknown, schedule, scheduleEr
   const [extendTo, setExtendTo] = useState('');
   const [saved, setSaved] = useState<{ key: CopyKey; vars: Record<string, string | number> } | null>(null);
   const planKey = planUnknown ? 'plan.unknown' : plan?.renew ? 'plan.renews' : plan ? 'plan.once' : 'plan.none';
+  // The plan's automatic top-ups while it renews, from a node that says their limit: the most they add to each epoch's
+  // cost is that many times it, paid from the epoch's own source at its discount.
+  const topUpLimit = planKey === 'plan.renews' && plan?.topUpLimit !== undefined && plan.topUpLimit > 0 ? plan.topUpLimit : null;
+  const scheduledKey = topUpLimit === null ? 'next.scheduled.body' : 'next.scheduled.body.topups';
   const renewalRefusal = plan?.next?.refusal ? refusalCopy(plan.next.refusal, plan.next.refusalArgs) : null;
   const change = (req: PlanRequest, done: { key: CopyKey; vars: Record<string, string | number> }) => {
     if (busy) return;
@@ -60,7 +67,7 @@ export function PayNext({ catalog, next, plan, planUnknown, schedule, scheduleEr
     : s.state === 'scheduled' ? <Badge tone="neutral" data-copy="next.state.scheduled">{copy('next.state.scheduled')}</Badge>
       : s.state === 'refused' ? <Badge tone="danger" data-copy="next.state.refused">{copy('next.state.refused')}</Badge> : null);
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-next-epoch" data-funded={!!next}>
+    <Card data-testid="mkt-next-epoch" data-funded={!!next}>
       <div className="mkt-cardhead">
         <h2 data-copy="next.title.pay">{copy('next.title.pay')}</h2>
         <span className="mkt-fork">
@@ -75,10 +82,10 @@ export function PayNext({ catalog, next, plan, planUnknown, schedule, scheduleEr
         <div className="mkt-paylist" data-testid="mkt-pay-steps">
           {schedule.steps.map((s) => (
             <div key={`${s.fromEpoch}-${s.state}`} className="mkt-payrow" data-state={s.state}>
-              <span className="mkt-mono mkt-muted" data-copy="_data">{when(s, catalog.epoch)}</span>
+              <span className="mkt-figure mkt-muted" data-copy="_data">{when(s, catalog.epoch)}</span>
               <span className="mkt-payrow-main">
                 {s.state === 'paid' && <><strong data-copy="next.paid">{copy('next.paid', { n: s.fromEpoch })}</strong><span className="mkt-muted mkt-xs" data-copy="next.paid.body">{copy('next.paid.body', { trac: fmtTrac(s.each ?? '0'), n: s.budgets ?? 0, source: sourceName(s.source) })}</span></>}
-                {s.state === 'scheduled' && <><strong data-copy="next.scheduled">{copy('next.scheduled')}</strong><span className="mkt-muted mkt-xs" data-copy="next.scheduled.body">{copy('next.scheduled.body', { each: fmtTrac(s.each ?? '0'), total: fmtTrac(s.total ?? '0'), source: sourceName(s.source), holds: fmtTrac(schedule.sourceHolds?.trac ?? '0') })}</span></>}
+                {s.state === 'scheduled' && <><strong data-copy="next.scheduled">{copy('next.scheduled')}</strong><span className="mkt-muted mkt-xs" data-copy={scheduledKey}>{copy(scheduledKey, { each: fmtTrac(s.each ?? '0'), total: fmtTrac(s.total ?? '0'), topups: fmtTrac(topUpCostMost(BigInt(s.total ?? '0'), topUpLimit ?? 0)), source: sourceName(s.source), holds: fmtTrac(schedule.sourceHolds?.trac ?? '0') })}</span></>}
                 {s.state === 'refused' && <><strong data-copy="next.refused">{copy('next.refused', { n: s.fromEpoch })}</strong><span className="mkt-errline mkt-xs" data-copy={refusalKey(s.refusal)}>{copy(refusalKey(s.refusal))}</span></>}
                 {s.state === 'none' && <><strong data-copy="next.none.title">{copy('next.none.title')}</strong><span className="mkt-muted mkt-xs" data-copy="next.none.body">{copy('next.none.body')}</span></>}
               </span>
@@ -86,7 +93,7 @@ export function PayNext({ catalog, next, plan, planUnknown, schedule, scheduleEr
                 {badge(s)}
                 {s.state === 'none' && plan && !planUnknown && (
                   <span className="mkt-fork">
-                    <input className="ds-input ds-sm mkt-input mkt-input--short mkt-mono" inputMode="numeric" value={extendTo} placeholder={String(last + 5)} aria-label={copy('next.extend.until')} data-testid="mkt-extend-until" onChange={(e) => setExtendTo(e.target.value)} />
+                    <input className="ds-input ds-sm mkt-input mkt-input--short" inputMode="numeric" value={extendTo} placeholder={String(last + 5)} aria-label={copy('next.extend.until')} data-testid="mkt-extend-until" onChange={(e) => setExtendTo(e.target.value)} />
                     <button type="button" className="ds-btn ds-sm" data-testid="mkt-extend" data-copy="next.extend" disabled={!extOk || busy}
                       onClick={() => change({ ...requestOf(plan), renew: true, renewUntilEpoch: ext }, { key: 'next.extended', vars: { n: ext, from: n } })}>{copy('next.extend')}</button>
                   </span>
@@ -109,8 +116,9 @@ export function PayNext({ catalog, next, plan, planUnknown, schedule, scheduleEr
       <div className="mkt-muted mkt-xs" data-copy={planKey}>
         {plan && planKey === 'plan.renews' ? copy('plan.renews', { n: plan.renewUntilEpoch ?? '—', source: sourceName(plan.source) }) : copy(planKey)}
       </div>
+      {topUpLimit !== null && <div className="mkt-muted mkt-xs" data-testid="mkt-plan-topups" data-copy="plan.topups">{copy('plan.topups', { times: topUpLimit })}</div>}
       {saved && <div className="mkt-yours" role="status" data-testid="mkt-plan-changed" data-copy={saved.key}>{copy(saved.key, saved.vars)}</div>}
       {err ? <ErrorCard err={err} /> : null}
-    </div>
+    </Card>
   );
 }

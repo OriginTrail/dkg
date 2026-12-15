@@ -7,7 +7,9 @@ import {
   getPromoteFailureDisposition,
 } from '@origintrail-official/dkg-publisher';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { TypedEventBus, generateEd25519Keypair } from '@origintrail-official/dkg-core';
+import {
+  TypedEventBus, generateEd25519Keypair, generateWorkspaceRecipientEncryptionKey,
+} from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { finalizeRootlessAssertionForTest } from '../../publisher/test/_helpers/rootless-lifecycle.js';
 import {
@@ -109,6 +111,7 @@ describe('DKGAgent assertion promote boundary', () => {
           senderAgentAddress: signer.agentAddress,
           confirmBeforeCommit: expect.any(Function),
           resolveWorkspaceRecipients: expect.any(Function),
+          encryptWorkspacePayload: expect.any(Function),
           ...(expectedPolicy === undefined ? {} : { accessPolicy: expectedPolicy }),
           ...(options.allowedPeers === undefined ? {} : { allowedPeers: ['peer-a'] }),
         },
@@ -359,6 +362,7 @@ describe('concrete promote authority callbacks with the real publisher', () => {
   it.each([
     ['recipient', 'transient'], ['recipient', 'terminal'], ['recipient', 'ordinary'],
     ['curator', 'transient'], ['curator', 'terminal'], ['curator', 'ordinary'],
+    ['encryptor', 'transient'], ['encryptor', 'terminal'], ['encryptor', 'ordinary'],
   ] as const)('preserves the %s callback %s disposition before SWM mutation', async (stage, kind) => {
     const store = new OxigraphStore();
     const publisher = new DKGPublisher({
@@ -378,7 +382,17 @@ describe('concrete promote authority callbacks with the real publisher', () => {
       });
     const prerequisite = vi.fn(async () => { throw failure; });
     if (stage === 'recipient') agent.resolveWorkspaceRecipientsGated = prerequisite;
-    else agent.buildCuratorAckConfirmer = async () => prerequisite;
+    else if (stage === 'curator') agent.buildCuratorAckConfirmer = async () => prerequisite;
+    else {
+      // Sender Key setup runs only for a graph whose recipients need encryption.
+      const sender = agent.defaultAgentAddress;
+      const key = generateWorkspaceRecipientEncryptionKey(`did:dkg:agent:${sender}`, `did:dkg:agent:${sender}#x25519`);
+      agent.resolveWorkspaceGossipSigningAgent = async () => ({ agentAddress: sender });
+      agent.resolveWorkspaceRecipientsGated = async () => ({
+        requiresEncryption: true, recipients: [{ ...key, agentAddress: sender }],
+      });
+      agent.encryptWorkspacePayloadWithSenderKey = prerequisite;
+    }
 
     await publisher.assertionCreate('cg-1', 'asset-1', agent.defaultAgentAddress);
     await publisher.assertionWrite('cg-1', 'asset-1', agent.defaultAgentAddress, [{
@@ -396,6 +410,11 @@ describe('concrete promote authority callbacks with the real publisher', () => {
     expect(prerequisite).toHaveBeenCalledTimes(
       stage === 'recipient' && kind === 'transient' ? RECIPIENT_READS_UNTIL_REPORTED : 1,
     );
+    if (stage === 'encryptor') {
+      expect(prerequisite).toHaveBeenCalledWith(expect.objectContaining({
+        contextGraphId: 'cg-1', senderAgentAddress: agent.defaultAgentAddress,
+      }));
+    }
     if (kind === 'transient') {
       expect(caught).toMatchObject({ cause: failure });
       expect(getPromoteFailureDisposition(caught)).toMatchObject({

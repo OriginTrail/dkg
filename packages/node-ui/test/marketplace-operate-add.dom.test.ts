@@ -2,8 +2,9 @@
 // Add a service in six steps, without the config file: a model behind its
 // API, or a saved query or approved Graph Computer program of a graph this
 // node may sell. What is saved is the node's own settings shape; a pasted
-// backend key never goes with a test call; a query the node may not sell says
-// why; and listing the first service is what starts selling.
+// backend key goes with the test call, which keeps nothing, and with the
+// listing, which keeps it; a query the node may not sell says why; and listing
+// the first service is what starts selling.
 import React from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { OperateView } from '../src/ui/marketplace/views/OperateView.js';
@@ -20,7 +21,7 @@ const QUERY = 'urn:dkg:profile:pharma-drug-interactions:query:compounds-by-class
 describe('marketplace Operate › Add a service', () => {
   afterEach(async () => { await unmountAll(); useSubpages.setState({ operate: 'services' }); });
 
-  it('adds a model in six steps and saves it as the node\'s settings take it, with the key only on listing', async () => {
+  it('adds a model in six steps and saves it as the node\'s settings take it, testing the backend with its key', async () => {
     const node = useNode('active');
     const c = await render(operate());
     await waitForText(c, 'qwen2.5-14b-instruct');
@@ -51,7 +52,8 @@ describe('marketplace Operate › Add a service', () => {
 
     const [test, add] = node.writes;
     expect(test!.path).toBe('/api/marketplace/seller/offerings/test');
-    expect(JSON.stringify(test!.body)).not.toContain('sk-test-only');
+    // A backend that needs its key answers a test call only with it.
+    expect(test!.body).toMatchObject({ setup: { kind: 'model', backendKey: 'sk-test-only' } });
     expect(add).toEqual({
       method: 'POST', path: '/api/marketplace/seller/offerings',
       body: {
@@ -64,6 +66,32 @@ describe('marketplace Operate › Add a service', () => {
     });
     expect(c.textContent).not.toContain('sk-test-only');
     expect(c.textContent).not.toContain(MISSING_COPY);
+  });
+
+  it('asks for another test call when the backend key changes after one passed', async () => {
+    const node = useNode('active');
+    const c = await render(operate());
+    await waitForText(c, 'qwen2.5-14b-instruct');
+    await click(byTestId(c, 'mkt-services-add'));
+    await type(byTestId(c, 'mkt-add-url'), 'http://gpu-3.local:8000/v1');
+    await type(byTestId(c, 'mkt-add-backendmodel'), 'qwen2.5-32b-instruct');
+    await type(byTestId(c, 'mkt-add-urn'), 'urn:dkg:model:qwen2.5-32b-instruct');
+    await type(byTestId(c, 'mkt-add-key'), 'sk-test-only');
+    await next(c);
+    await click(byTestId(c, 'mkt-add-test-run'));
+    await waitForText(c, 'Answered in 412 ms: 38 tokens');
+    expect(byTestId(c, 'mkt-add-next')?.hasAttribute('disabled')).toBe(false);
+    // Back on Connect, another key replaces the one tested: the test that passed says nothing of it.
+    await click(byTestId(c, 'mkt-add-back'));
+    await type(byTestId(c, 'mkt-add-key'), 'sk-another-key');
+    await next(c);
+    expect(byTestId(c, 'mkt-add-test-result')).toBeNull();
+    expect(byTestId(c, 'mkt-add-next')?.hasAttribute('disabled')).toBe(true);
+    await click(byTestId(c, 'mkt-add-test-run'));
+    await waitForText(c, 'Answered in 412 ms: 38 tokens');
+    expect(byTestId(c, 'mkt-add-next')?.hasAttribute('disabled')).toBe(false);
+    const tests = node.writes.filter((w) => w.path === '/api/marketplace/seller/offerings/test');
+    expect(tests.map((w) => (w.body as { setup: { backendKey?: string } }).setup.backendKey)).toEqual(['sk-test-only', 'sk-another-key']);
   });
 
   it('sells a saved query per call, says why the others can\'t be sold, and saves the settings a call service takes', async () => {
@@ -84,12 +112,12 @@ describe('marketplace Operate › Add a service', () => {
     await click(byTestId(c, 'mkt-add-test-run'));
     await waitForText(c, 'Answered in 85 ms: 3 rows, 612 bytes');
     await next(c);
-    expect(text(c, 'mkt-add-describe')).toContain('A saved query\'s name, description and parameters are part of what is sold.');
+    expect(text(c, 'mkt-add-describe')).toContain('Buyers see this name, description and these parameters.');
     await type(byTestId(c, 'mkt-add-timeout'), '20');
     await next(c);
     await type(byTestId(c, 'mkt-add-price-input'), '0.015');
     await next(c);
-    expect(text(c, 'mkt-add-preview')).toContain('Saved query · pharma-drug-interactions · 1 seller');
+    expect(text(c, 'mkt-add-preview')).toContain('Saved query on pharma-drug-interactions, 1 seller');
     await next(c);
     await click(byTestId(c, 'mkt-add-list-cta'));
     await waitForText(c, 'Saved to the node config. Compounds by class is served, and listed from epoch 665, once the node restarts.');
@@ -128,7 +156,7 @@ describe('marketplace Operate › Add a service', () => {
     });
   });
 
-  it('starts selling on a Core node with its first service, once the node restarts', async () => {
+  it('starts selling on a Core Node with its first service, once the node restarts', async () => {
     const node = useNode('starting');
     const c = await render(operate());
     await waitForText(c, '2 steps left');

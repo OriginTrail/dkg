@@ -228,7 +228,7 @@ export function ImportFilesModal({ open, onClose, contextGraphId, contextGraphNa
                     ))}
                   </div>
                   <div className="v10-import-lead">
-                    {files.length} file{files.length !== 1 ? 's' : ''} selected · {formatBytes(files.reduce((s, f) => s + f.file.size, 0))} total
+                    {files.length} file{files.length !== 1 ? 's' : ''} selected, {formatBytes(files.reduce((s, f) => s + f.file.size, 0))} in total
                   </div>
                 </>
               )}

@@ -51,9 +51,9 @@ describe('who may build or start a sweep', () => {
     expect(SOURCES.some(file => file.startsWith('scripts/'))).toBe(true);
   });
 
-  it('the share core is constructed in one place: the daemon\'s share sweep factory (the definition and the package export aside)', () => {
+  it('the share core is constructed by its queue owner (the definition and the package export aside)', () => {
     expect(filesMatching(/\bcreateShareRetention\b/)).toEqual([
-      'packages/cli/src/daemon/retention-share-sweep.ts',
+      'packages/publisher/src/async-promote-queue-impl.ts',
       'packages/publisher/src/async-promote-retention.ts',
       'packages/publisher/src/index.ts',
     ]);

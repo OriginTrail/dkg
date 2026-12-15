@@ -36,6 +36,7 @@
 * [OKF Import, Export, and Verify](use-dkg/okf.md)
 * [Funding](use-dkg/funding.md)
 * [Publishing Conviction](use-dkg/publishing-conviction.md)
+* [Paying for Marketplace Services](use-dkg/marketplace-buying.md)
 * [Relays & Peers](use-dkg/relays-and-peers.md)
 * [Storage Backends](use-dkg/storage-sparql-http.md)
 * [Read Graphs](use-dkg/read-graphs.md)
@@ -93,6 +94,7 @@
 
 ## General
 
+* [Towards a quantum-resistant OriginTrail](general/towards-a-quantum-resistant-origintrail.md)
 * [Networks & RPCs](general/networks.md)
 * [Contract addresses](general/contract-addresses.md)
 * [Bridging TRAC](general/bridging-trac.md)

@@ -1,3 +1,5 @@
+import { readLiftJobPage, readLiftJobStats } from './lift-job-listing-selectors.js';
+import type { LiftJobPageRequest, LiftJobPage } from './lift-job-page.js';
 import { controlStoreOptions, type QueryOptions, type QueryResult, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { LiftJobAccepted, LiftJobState, PersistedLiftJob } from './lift-job.js';
 import {
@@ -17,7 +19,7 @@ import {
   isKnowledgeAssetVmPublishJobRequest,
   projectListedLiftJobs,
 } from './async-lift-publisher-utils.js';
-import { decodeLiftJobPayload, decodedLiftJobOrThrow } from './lift-job-payload-codec.js';
+import { decodeLiftJobPayload, parseInventoryPayload, decodedLiftJobOrThrow } from './lift-job-payload-codec.js';
 import { LiftJobPayloadUnreadableError } from './lift-job-payload-unreadable.js';
 import { LiftLegacyScanMemo } from './lift-legacy-scan-memo.js';
 
@@ -51,15 +53,25 @@ export function lifecycleKeyOfJob(job: PersistedLiftJob): string | null {
  * OT-RFC-73 S1: a read that runs under the global claim lock (the admission duplicate check, claim candidate
  * selection, and a bulk retry's list when its caller passes the control options) is tagged for the publisher's
  * control path. The unlocked reads (`list()`, `reconciliationInventory`, the boot backfill, and the bounded page and
- * COUNT reads of `LiftJobListingSelectors`) keep the caller's lane.
+ * COUNT reads of `LiftJobStoreSelectors`) keep the caller's lane.
  */
+export { parseInventoryPayload } from './lift-job-payload-codec.js';
+
 export class LiftJobStoreSelectors {
   constructor(
-    protected readonly store: Pick<TripleStore, 'query'>,
-    protected readonly graphUri: string,
-    protected readonly project: (job: PersistedLiftJob) => PersistedLiftJob,
+    private readonly store: Pick<TripleStore, 'query'>,
+    private readonly graphUri: string,
+    private readonly project: (job: PersistedLiftJob) => PersistedLiftJob,
     private readonly legacyScan = new LiftLegacyScanMemo(store, graphUri),
   ) {}
+
+  page(request: LiftJobPageRequest = {}): Promise<LiftJobPage> {
+    return readLiftJobPage(this.store, this.graphUri, this.project, request);
+  }
+
+  stats(): Promise<Record<LiftJobState, number>> {
+    return readLiftJobStats(this.store, this.graphUri);
+  }
 
   /** Raw lifecycle-key terms for a safe job id; callers retain admission and lane policy. */
   async readStoredLifecycleKeys(jobId: string, options: QueryOptions): Promise<Set<string>> {
@@ -251,11 +263,6 @@ function refuseTwoRecordsOfOneJob(rows: ReadonlyArray<Record<string, string>>): 
     }
     payloads.set(job.jobId, payload);
   }
-}
-
-export function parseInventoryPayload(binding?: string): PersistedLiftJob | null {
-  const decoded = decodeLiftJobPayload(binding);
-  return decoded.kind === 'canonical' || decoded.kind === 'compatibility' ? decoded.job : null;
 }
 
 function selectAccepted(rows: Array<Record<string, string>>): LiftJobAccepted | undefined {
