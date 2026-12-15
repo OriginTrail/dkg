@@ -76,7 +76,7 @@ import {
   type ReadGraphWritePlan,
 } from './adapter-contract.js';
 import { readGraphMembership, readGraphsOfMemberGraph, type ReadGraphRegistrySnapshot, type WorkingMemoryIdentityRule } from './membership.js';
-import { endReadGraphFences, fenceReadGraphs, liftReadGraphFences, type ReadGraphFence } from './registry-fences.js';
+import { fenceReadGraphs, liftReadGraphFences, type ReadGraphFence } from './registry-fences.js';
 import {
   isExactRegistryWrite,
   readNamesOfNewSubGraphs,
@@ -91,12 +91,11 @@ import {
 } from './registry-recognition.js';
 import { readGraphBackendIdentity, readGraphBackendRuntime, type ReadGraphBackendRuntime } from './runtime.js';
 import { keepsAnyReadGraph, type ReadGraphModes, type ViewSemanticsSettings } from './settings.js';
-import { bulkInvalidationUnderLock, markReadGraphDirtyUnderLock, noteUnstoredDirtyMark } from './dirty-mark.js';
+import { dirtyMarksUnderLock, markReadGraphDirtyUnderLock, noteUnstoredDirtyMark } from './dirty-mark.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import { refreshReadyReadGraphState } from './stored-lifecycle.js';
 import { withReadGraphImportWrite, type ReadGraphImportWrite } from './snapshot-import-state.js';
 import { ReadGraphsUnsupportedError } from './read-graphs-unsupported.js';
-import { nextReadGraphState, readGraphStateMarkDirty } from './state.js';
 import {
   joinReadGraphWriteChanges,
   readGraphWriteChange,
@@ -363,15 +362,15 @@ export class ReadGraphStore implements TripleStoreDecorator {
     refuseRewrittenGraphNames(method, write);
     return this.withMaintainedReadGraphs(storeOperationOf(method), write, options, async (targets) => {
       const readGraphs = targets.map(t => t.readGraph);
+      const invalidated = targets.flatMap(t => t.kind === 'bulk' ? [t.readGraph] : []);
+      bulk?.hold(invalidated);
       if (targets.length > 0 && this.adapterCapabilities?.plansBlankNodeDeletes === false && namesBlankNode(write)) {
         // The adapter deletes a stored blank node by its identity, which no read-graph operation can name: the
         // read graphs are marked dirty first, and the delete goes without a plan, with its own exact semantics.
         await this.markDirtyStrict(readGraphs, storeOperationOf(method));
         return send(options, []);
       }
-      const invalidated = targets.flatMap(t => t.kind === 'bulk' ? [t.readGraph] : []);
-      bulk?.hold(invalidated);
-      const fences = bulkInvalidationUnderLock(this.runtime, invalidated);
+      const fences = dirtyMarksUnderLock(this.runtime, invalidated).map(mark => mark.update);
       const change = this.changeOf(method, write, targets.flatMap(t => t.kind === 'incremental' ? [t.maintenance] : []));
       if (fences.length + change.before.length + change.after.length === 0) return send(options, []);
       if (!this.adapterCapabilities?.methods.includes(method)) {
@@ -584,18 +583,14 @@ export class ReadGraphStore implements TripleStoreDecorator {
    * journal keeps the mark for a start-up.
    */
   private async markDirtyStrict(readGraphs: readonly string[], unsent?: StoreOperation): Promise<void> {
-    // An explicit mark ends any fence a registry write set on these read graphs: they stay out of service.
-    endReadGraphFences(this.runtime, readGraphs);
-    const rows = readGraphs.flatMap((readGraph) => this.runtime.mirror.get(readGraph) ?? []);
-    for (const row of rows) if (row.state !== 'dirty') this.runtime.mirror.set(nextReadGraphState(row, { kind: 'mark-dirty' })!);
-    for (const row of rows) {
+    for (const { row, update } of dirtyMarksUnderLock(this.runtime, readGraphs)) {
       try {
         if (!this.innerStore.update) throw new Error('its adapter has no update()');
-        await this.innerStore.update(readGraphStateMarkDirty(row.readGraph), { source: 'storage.readGraphDirtyMark' });
+        await this.innerStore.update(update, { source: 'storage.readGraphDirtyMark' });
       } catch (error) {
         // The registry changed already, by a write or apart from one: a start-up must not keep the stored row ready.
         if (unsent === undefined) {
-          noteUnstoredDirtyMark(this.runtime, row);
+          if (row) noteUnstoredDirtyMark(this.runtime, row);
           throw error;
         }
         const reason = error instanceof Error ? error.message : String(error);
