@@ -177,11 +177,11 @@ export interface ProvisionBlazegraphDockerResult {
 // Default real-world implementations of the injectables.
 // --------------------------------------------------------------------
 
-function defaultDockerRunner(): DockerRunner {
+export function defaultDockerRunner(command = 'docker'): DockerRunner {
   return {
     run(args, opts) {
       return new Promise<DockerCommandResult>((resolve, reject) => {
-        const child = spawn('docker', [...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+        const child = spawn(command, [...args], { stdio: ['ignore', 'pipe', 'pipe'] });
         let stdout = '';
         let stderr = '';
         child.stdout.on('data', (b) => { stdout += b.toString('utf-8'); });
@@ -203,9 +203,11 @@ function defaultDockerRunner(): DockerRunner {
           }
           reject(err);
         });
-        child.once('close', (exitCode) => {
+        child.once('close', (exitCode, signal) => {
           if (timer) clearTimeout(timer);
-          resolve({ stdout, stderr, exitCode: exitCode ?? 0 });
+          // Killed by its timeout or another signal, the command has no exit code: that is a failure, not a 0.
+          if (exitCode === null) stderr += `${stderr && !stderr.endsWith('\n') ? '\n' : ''}docker ${args[0] ?? ''} was killed (${signal ?? 'signal'})`;
+          resolve({ stdout, stderr, exitCode: exitCode ?? 1 });
         });
       });
     },
@@ -235,7 +237,7 @@ async function defaultIsPortFree(port: number): Promise<boolean> {
 // Internals
 // --------------------------------------------------------------------
 
-function sanitiseContainerName(namespace: string): string {
+export function sanitiseContainerName(namespace: string): string {
   // Docker container names: [a-zA-Z0-9_.-]+. Slugify so user-provided
   // node names like "Bob's Node" don't blow up `docker run`.
   const slug = namespace
@@ -273,7 +275,7 @@ async function findFreePort(
  * 40% of the memory Docker reports (this host's memory when it reports none),
  * kept within 2–8 GiB. `basis` says which, for the provisioning log.
  */
-async function chooseBlazegraphHeap(
+export async function chooseBlazegraphHeap(
   docker: DockerRunner,
   heapOverrideMb: number | undefined,
   totalMemoryBytes: () => number,
@@ -292,12 +294,12 @@ async function chooseBlazegraphHeap(
   };
 }
 
-interface BlazegraphContainerPolicyStatus {
+export interface BlazegraphContainerPolicyStatus {
   durableStorage: boolean;
   boundedLogs: boolean;
 }
 
-interface BlazegraphContainerSpec {
+export interface BlazegraphContainerSpec {
   containerName: string;
   volumeName: string;
   dataPath: string;
@@ -313,7 +315,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function createBlazegraphContainerSpec(containerName: string): BlazegraphContainerSpec {
+export function createBlazegraphContainerSpec(containerName: string): BlazegraphContainerSpec {
   const volumeName = `${containerName}-data`;
   const dataPath = BLAZEGRAPH_DATA_PATH;
   const mountSpec = `type=volume,source=${volumeName},target=${dataPath}`;
@@ -521,7 +523,7 @@ function warnForLegacyContainerConfiguration(
  * timeout elapses. Mirrors the 30-attempt loop in devnet.sh but
  * surfaces the failure as a thrown error.
  */
-async function waitForBlazegraphReady(opts: {
+export async function waitForBlazegraphReady(opts: {
   url: string;
   fetch: typeof globalThis.fetch;
   intervalMs: number;

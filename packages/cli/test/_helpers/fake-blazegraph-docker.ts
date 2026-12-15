@@ -1,0 +1,247 @@
+/**
+ * An in-memory Docker for the Blazegraph heap move tests: containers, the
+ * journal volumes they share, the `docker` commands the move sends, and a
+ * fetch that answers `/bigdata/status` and `ESTCARD` for the running container
+ * that publishes the requested port. Faults are injected per command.
+ */
+import {
+  BLAZEGRAPH_CONTAINER_PORT,
+  BLAZEGRAPH_DATA_PATH,
+  BLAZEGRAPH_IMAGE,
+  BLAZEGRAPH_LOG_MAX_FILE,
+  BLAZEGRAPH_LOG_MAX_SIZE,
+  type DockerCommandResult,
+  type DockerRunner,
+} from '../../src/daemon/blazegraph-docker.js';
+
+export const IMAGE_ENV = ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'JAVA_HOME=/usr/lib/jvm/default-jvm',
+  'TOMCAT_CATALINA_OPTS=', 'TOMCAT_JAVA_OPTS='];
+export const IMAGE_LABELS = { License: 'MIT License' };
+const IMAGE_CONFIG = { Env: IMAGE_ENV, Entrypoint: ['/init'], Cmd: null, User: '', WorkingDir: '', Labels: IMAGE_LABELS };
+
+export interface FakeContainer {
+  id: string;
+  name: string;
+  running: boolean;
+  /** Whether Blazegraph answers HTTP while the container runs. */
+  answers: boolean;
+  config: Record<string, unknown> & { Image: string; Env: string[] };
+  hostConfig: Record<string, unknown>;
+  mounts: Record<string, unknown>[];
+}
+
+const MIB = 2 ** 20;
+
+/** The settings `provisionBlazegraphDocker` gave a new container before 10.2.2: no JVM options. */
+export function legacyContainer(name: string, port: number, overrides: Partial<FakeContainer> = {}): FakeContainer {
+  return {
+    id: `${name}-id-0`,
+    name,
+    running: true,
+    answers: true,
+    config: { Image: BLAZEGRAPH_IMAGE, Env: [...IMAGE_ENV], Entrypoint: ['/init'], Cmd: null, User: '', WorkingDir: '', Labels: { ...IMAGE_LABELS } },
+    hostConfig: {
+      RestartPolicy: { Name: 'unless-stopped', MaximumRetryCount: 0 },
+      LogConfig: { Type: 'local', Config: { 'max-file': BLAZEGRAPH_LOG_MAX_FILE, 'max-size': BLAZEGRAPH_LOG_MAX_SIZE } },
+      PortBindings: { [`${BLAZEGRAPH_CONTAINER_PORT}/tcp`]: [{ HostIp: '127.0.0.1', HostPort: String(port) }] },
+      NetworkMode: 'default', Memory: 0, MemoryReservation: 0, NanoCpus: 0, CpuShares: 0, CpuQuota: 0, CpuPeriod: 0,
+      CpusetCpus: '', PidsLimit: null, AutoRemove: false, Privileged: false,
+    },
+    mounts: [{ Type: 'volume', Name: `${name}-data`, Destination: BLAZEGRAPH_DATA_PATH, Driver: 'local', RW: true }],
+    ...overrides,
+  };
+}
+
+type Fault = (args: readonly string[], docker: FakeDocker) => DockerCommandResult | undefined;
+
+export class FakeDocker implements DockerRunner {
+  readonly containers: FakeContainer[] = [];
+  /** Statements per journal volume. */
+  readonly volumes = new Map<string, number>();
+  readonly calls: string[][] = [];
+  memTotal = 8 * 2 ** 30;
+  /** Statements the next container a `docker run` creates reports instead of its volume's. */
+  newContainerStatements: number | undefined;
+  /** Whether a container that `docker run` creates answers HTTP. */
+  newContainerAnswers = true;
+  /** The image's config as `docker image inspect` prints it. */
+  imageConfig: Record<string, unknown> = { ...IMAGE_CONFIG };
+  /** What jcmd reports for a container: by default the heap and flags its options set. */
+  jvmFlags: ((container: FakeContainer) => string) | undefined;
+  private faults: Fault[] = [];
+  private nextId = 1;
+
+  constructor(...containers: FakeContainer[]) {
+    for (const container of containers) this.add(container);
+  }
+
+  add(container: FakeContainer, statements = 1234): this {
+    this.containers.push(container);
+    for (const mount of container.mounts) if (mount.Type === 'volume' && !this.volumes.has(String(mount.Name))) this.volumes.set(String(mount.Name), statements);
+    return this;
+  }
+
+  /** Answer every command that `fault` returns a result for with that result. */
+  fail(fault: Fault): this {
+    this.faults.push(fault);
+    return this;
+  }
+
+  find(nameOrId: string): FakeContainer | undefined {
+    return this.containers.find((container) => container.id === nameOrId || container.name === nameOrId);
+  }
+
+  /** Commands that changed something, as `docker` argument lists. */
+  get changes(): string[][] {
+    const reads = new Set(['container', 'image', 'info', 'exec']);
+    return this.calls.filter((args) => !reads.has(args[0]));
+  }
+
+  async run(args: readonly string[]): Promise<DockerCommandResult> {
+    this.calls.push([...args]);
+    for (const fault of this.faults) {
+      const result = fault(args, this);
+      if (result) return result;
+    }
+    return this.execute(args);
+  }
+
+  readonly fetch: typeof globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    const container = this.containers.find((candidate) => candidate.running
+      && portOf(candidate) === Number(url.port));
+    if (!container?.answers) throw new TypeError('fetch failed: connection refused');
+    if (url.pathname === '/bigdata/status') return new Response('ok', { status: 200 });
+    if (url.pathname.endsWith('/sparql') && url.search === '?ESTCARD&exact=true') {
+      const statements = (container as FakeContainer & { statements?: number }).statements
+        ?? this.volumes.get(String(container.mounts[0]?.Name)) ?? 0;
+      return new Response(`<?xml version="1.0"?><data rangeCount="${statements}" milliseconds="0"/>`, { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  private execute(args: readonly string[]): DockerCommandResult {
+    const [command, ...rest] = args;
+    const target = rest[rest.length - 1];
+    switch (command) {
+      case 'container': {
+        const container = this.find(target);
+        return container ? ok(JSON.stringify([inspectJson(container)])) : failed(`Error: No such container: ${target}`);
+      }
+      case 'image': {
+        const image = target.startsWith('sha256:') ? Buffer.from(target.slice('sha256:'.length), 'hex').toString() : target;
+        return image === BLAZEGRAPH_IMAGE || image.startsWith('other/')
+          ? ok(JSON.stringify([{ Id: imageIdOf(image), Config: this.imageConfig }])) : failed(`Error: No such image: ${target}`);
+      }
+      case 'info':
+        return ok(String(this.memTotal));
+      case 'start': case 'stop': {
+        const container = this.find(target);
+        if (!container) return failed(`Error: No such container: ${target}`);
+        container.running = command === 'start';
+        return ok(target);
+      }
+      case 'rename': {
+        const container = this.find(rest[0]);
+        if (!container) return failed(`Error: No such container: ${rest[0]}`);
+        if (this.find(rest[1])) return failed(`Error response from daemon: Conflict. The name "/${rest[1]}" is already in use`);
+        container.name = rest[1];
+        return ok('');
+      }
+      case 'update': {
+        const container = this.find(target);
+        if (!container) return failed(`Error: No such container: ${target}`);
+        container.hostConfig.RestartPolicy = { Name: rest[1], MaximumRetryCount: 0 };
+        return ok(target);
+      }
+      case 'rm': {
+        const container = this.find(target);
+        if (!container) return failed(`Error: No such container: ${target}`);
+        if (container.running && !rest.includes('-f')) return failed('Error response from daemon: You cannot remove a running container');
+        this.containers.splice(this.containers.indexOf(container), 1);
+        return ok(target);
+      }
+      case 'run':
+        return this.create(rest);
+      case 'exec': {
+        const container = this.find(rest[2]);
+        if (!container?.running) return failed(`Error: container ${rest[2]} is not running`);
+        return ok(`1:\n${this.jvmFlags ? this.jvmFlags(container) : flagsFor(container)}\n`);
+      }
+      default:
+        return failed(`unknown docker command ${command}`);
+    }
+  }
+
+  private create(rest: readonly string[]): DockerCommandResult {
+    const value = (flag: string): string[] => rest.flatMap((arg, index) => (arg === flag ? [rest[index + 1]] : []));
+    const name = value('--name')[0];
+    if (this.find(name)) return failed(`docker: Error response from daemon: Conflict. The container name "/${name}" is already in use.`, 125);
+    const [hostIp, hostPort, containerPort] = value('-p')[0].split(':');
+    const source = /source=([^,]+)/u.exec(value('--mount')[0])?.[1] ?? '';
+    const env = [...IMAGE_ENV.filter((entry) => !value('-e').some((set) => set.split('=', 1)[0] === entry.split('=', 1)[0])), ...value('-e')];
+    const logOptions = Object.fromEntries(value('--log-opt').map((option) => option.split('=') as [string, string]));
+    const container: FakeContainer = {
+      id: `${name}-id-${this.nextId++}`,
+      name,
+      running: false,
+      answers: this.newContainerAnswers,
+      config: { Image: rest[rest.length - 1], Env: env, Entrypoint: ['/init'], Cmd: null, User: '', WorkingDir: '', Labels: { ...IMAGE_LABELS } },
+      hostConfig: {
+        RestartPolicy: { Name: value('--restart')[0], MaximumRetryCount: 0 },
+        LogConfig: { Type: value('--log-driver')[0], Config: logOptions },
+        PortBindings: { [`${containerPort}/tcp`]: [{ HostIp: hostIp, HostPort: hostPort }] },
+        NetworkMode: 'default',
+      },
+      mounts: [{ Type: 'volume', Name: source, Destination: BLAZEGRAPH_DATA_PATH, Driver: 'local', RW: true }],
+    };
+    if (this.newContainerStatements !== undefined) Object.assign(container, { statements: this.newContainerStatements });
+    this.containers.push(container);
+    if (!this.volumes.has(source)) this.volumes.set(source, 0);
+    if (this.containers.some((other) => other !== container && other.running && portOf(other) === Number(hostPort))) {
+      return failed('docker: Error response from daemon: driver failed programming external connectivity: port is already allocated.', 125);
+    }
+    container.running = true;
+    return ok(`${container.id}\n`);
+  }
+}
+
+function portOf(container: FakeContainer): number | undefined {
+  const bindings = (container.hostConfig.PortBindings ?? {}) as Record<string, { HostPort: string }[]>;
+  const first = Object.values(bindings)[0]?.[0];
+  return first ? Number(first.HostPort) : undefined;
+}
+
+function inspectJson(container: FakeContainer): Record<string, unknown> {
+  return {
+    Id: container.id,
+    Name: `/${container.name}`,
+    Image: imageIdOf(container.config.Image),
+    State: { Running: container.running, Status: container.running ? 'running' : 'exited' },
+    Config: { Hostname: container.id.slice(0, 12), ...container.config },
+    HostConfig: container.hostConfig,
+    Mounts: container.mounts,
+  };
+}
+
+/** A made-up image ID that names its image, so `docker image inspect` can find the image by either. */
+function imageIdOf(image: string): string {
+  return `sha256:${Buffer.from(image).toString('hex')}`;
+}
+
+/** What jcmd's VM.flags shows for a container's TOMCAT_JAVA_OPTS: G1 rounds the heap up to 2 MiB. */
+function flagsFor(container: FakeContainer): string {
+  const options = container.config.Env.filter((entry) => entry.startsWith('TOMCAT_JAVA_OPTS=')).pop() ?? '';
+  const heapMb = Number(/-Xmx(\d+)m/u.exec(options)?.[1] ?? 2048);
+  const maxHeap = Math.ceil(heapMb / 2) * 2 * MIB;
+  const exit = options.includes('-XX:+ExitOnOutOfMemoryError') ? ' -XX:+ExitOnOutOfMemoryError' : '';
+  return `-XX:CICompilerCount=3${exit} -XX:G1HeapRegionSize=1048576 -XX:MaxHeapSize=${maxHeap} -XX:+UseG1GC`;
+}
+
+function ok(stdout: string): DockerCommandResult {
+  return { stdout, stderr: '', exitCode: 0 };
+}
+
+function failed(stderr: string, exitCode = 1): DockerCommandResult {
+  return { stdout: '', stderr, exitCode };
+}

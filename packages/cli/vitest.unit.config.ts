@@ -369,6 +369,8 @@ export default defineConfig({
           'test/store-wizard.test.ts',
           'test/blazegraph-docker.test.ts',
           'test/blazegraph-jvm.test.ts',
+          'test/blazegraph-heap-move.test.ts',
+          'test/blazegraph-heap-command.test.ts',
           'test/blazegraph-image-metadata.test.ts',
           'test/store-identity-tag.test.ts',
           'test/publisher-runner-lu11.test.ts',
