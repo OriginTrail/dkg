@@ -11,7 +11,7 @@ import type { ContextGraphDormancyReason } from './context-graph-subscription-do
 import { mapWithConcurrency } from './map-with-concurrency.js';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 import { CoalescingRecurringTask } from './coalescing-recurring-task.js';
-import { recoverPersistedSubscriptionRow, type SubscriptionRecoverySchedulingPorts } from './context-graph-subscription-recover-row.js';
+import { recoverPersistedSubscriptionRow, retainUnavailable, type SubscriptionRecoveryRowPorts, type SubscriptionRecoverySchedulingPorts } from './context-graph-subscription-recover-row.js';
 import type { RollingSubscriptionChecks } from './context-graph-subscription-rolling-checks.js';
 
 const MAX_CONCURRENT_DEFERRED_ROW_LOADS = 4;
@@ -127,12 +127,13 @@ export interface DeferredContextGraphSubscriptionAuthorityRecoveryPorts {
 async function recoverScheduledSubscriptionRow(
   id: string, ports: SubscriptionRecoverySchedulingPorts, signal: AbortSignal,
   options: Parameters<typeof recoverPersistedSubscriptionRow>[3],
+  refused: SubscriptionRecoveryRowPorts['refused'],
 ): ReturnType<typeof recoverPersistedSubscriptionRow> {
   const owner = ports.recovery.claim(id, 0, signal);
   if (!owner) return { kind: 'again' };
   try {
     await owner.ready;
-    return await recoverPersistedSubscriptionRow(id, ports, {
+    return await recoverPersistedSubscriptionRow(id, { ...ports, refused }, {
       signal: owner.signal, isCurrent: () => owner.isCurrent() && ports.isCurrent(),
     }, options);
   } finally { owner.release(); }
@@ -214,7 +215,8 @@ export async function recoverDeferredContextGraphSubscriptionAuthorities(
     },
   };
   for (const { contextGraphId, revision, candidate } of candidates) {
-    const outcome = await recoverScheduledSubscriptionRow(contextGraphId, rowPorts, signal, { snapshot: { row: candidate, revision } });
+    const outcome = await recoverScheduledSubscriptionRow(contextGraphId, rowPorts, signal,
+      { snapshot: { row: candidate, revision } }, retainUnavailable(rowPorts));
     if (outcome.kind === 'activation-failed') ports.warn(contextGraphId, outcome.error);
     if (!ports.row.isCurrent()) return;
   }
@@ -321,17 +323,16 @@ export async function promoteDormantContextGraphSubscriptions(
         ...ports.row,
         isCurrent: () => current() && ports.contextGraphSubscriptionRehydrationPendingIds.has(contextGraphId),
         resolveAuthority: (row, readSignal) => pass.read(() => ports.row.resolveAuthority(row, readSignal)),
-        retire: (id, reason, authority) => {
-          if (authority) pass.leftDormant(id, authority);
-          ports.row.retire(id, reason, authority);
-        },
-        unavailable: (id, authority) => {
-          ports.row.retire(id, pass.leftDormant(id, authority), authority);
-          ports.wakeAuthorityRecovery();
-        },
         capped: () => {},
         canActivate: () => ports.contextGraphSubscriptionRehydrationSlotIds.size < status.activationCap,
-      }, signal, { reason: 'activationCap' });
+      }, signal, { reason: 'activationCap' }, (id, authority) => {
+        // A rolling check hands transient refusals to background recovery.
+        // Commit the transition before waking it, still under the row lease.
+        const reason = pass.leftDormant(id, authority);
+        ports.row.retire(id, reason);
+        if (reason === 'authorityUnavailable') ports.wakeAuthorityRecovery();
+        return { kind: 'done' };
+      });
       signal.throwIfAborted();
       if (!current()) return 'idle';
       if (outcome.kind === 'activation-failed') {
