@@ -25,7 +25,7 @@ import {
   workspaceAgentEncryptionKeyId,
 } from '@origintrail-official/dkg-core';
 import { agentKeyWallet } from './author-signer.js';
-import { readAgentKeystoreFile, AgentKeystoreReadError, writePrivateJson } from './agent-keystore-file.js';
+import { readAgentKeystoreFile, AgentKeystoreReadError, KeystoreReplacedError, writePrivateJson } from './agent-keystore-file.js';
 
 /**
  * One workspace X25519 encryption key registered to a DKG agent.
@@ -181,6 +181,18 @@ export function withAgentCredentialMutation<T>(owner: object, mutate: () => Prom
   return withKeyedLocks(locks, ['credentials'], mutate);
 }
 
+/** Reconcile visible disk contents under the credential lock, even when durability is uncertain.
+ * Propagate the failure so callers do not publish a durability acknowledgement or update RDF. */
+export async function activateSavedCredentials(save: Promise<void>, activate: () => void): Promise<void> {
+  try {
+    await save;
+  } catch (error) {
+    if (error instanceof KeystoreReplacedError) activate();
+    throw error;
+  }
+  activate();
+}
+
 /** Persist the complete record through the same strict file parser used by recovery. */
 export async function saveAgentRecord(
   ksPath: string | null, record: AgentKeyRecord, options: { strict?: boolean } = {},
@@ -203,7 +215,7 @@ export async function saveAgentRecord(
       ...(defaultActive?.encryptionKeyProof ? { encryptionKeyProof: defaultActive.encryptionKeyProof } : {}),
     });
   } catch (error) {
-    if (options.strict || error instanceof AgentKeystoreReadError) throw error;
+    if (options.strict || error instanceof AgentKeystoreReadError || error instanceof KeystoreReplacedError) throw error;
     // Non-fatal — agent still works, just won't survive restart
   }
 }
@@ -351,6 +363,23 @@ export function revokeCustodialWorkspaceEncryptionKey(
   return entry;
 }
 
+/** Validate a signed revocation without changing the record or its default key. */
+export function assertWorkspaceEncryptionKeyRevocation(
+  agentAddress: string, entry: WorkspaceEncryptionKeyEntry, revokedAt: string, revocationProof: string,
+): void {
+  const publicKeyBytes = decodeWorkspaceEncryptionKey(entry.publicEncryptionKey);
+  const payload = computeWorkspaceAgentEncryptionKeyRevocationPayload({
+    agentAddress: ethers.getAddress(agentAddress),
+    encryptionKeyAlgorithm: WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519,
+    publicKeyBytes,
+    revokedAt,
+  });
+  const recovered = ethers.verifyMessage(payload, revocationProof);
+  if (recovered.toLowerCase() !== agentAddress.toLowerCase()) {
+    throw new Error(`Revocation proof for ${entry.encryptionKeyId} did not recover agent address ${agentAddress}`);
+  }
+}
+
 /**
  * Attach a pre-computed wallet-signed revocation to an existing entry (used by
  * self-sovereign agents whose wallet lives outside this node). Verifies the
@@ -366,17 +395,7 @@ export function attachRevocationToWorkspaceEncryptionKey(
   if (!entry) {
     throw new Error(`Encryption key ${keyId} not found for agent ${record.agentAddress}`);
   }
-  const publicKeyBytes = decodeWorkspaceEncryptionKey(entry.publicEncryptionKey);
-  const payload = computeWorkspaceAgentEncryptionKeyRevocationPayload({
-    agentAddress: ethers.getAddress(record.agentAddress),
-    encryptionKeyAlgorithm: WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519,
-    publicKeyBytes,
-    revokedAt,
-  });
-  const recovered = ethers.verifyMessage(payload, revocationProof);
-  if (recovered.toLowerCase() !== record.agentAddress.toLowerCase()) {
-    throw new Error(`Revocation proof for ${keyId} did not recover agent address ${record.agentAddress}`);
-  }
+  assertWorkspaceEncryptionKeyRevocation(record.agentAddress, entry, revokedAt, revocationProof);
   entry.revokedAt = revokedAt;
   entry.revocationProof = revocationProof;
   refreshDefaultEncryptionKeyView(record);

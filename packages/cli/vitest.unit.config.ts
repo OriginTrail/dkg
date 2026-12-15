@@ -189,6 +189,7 @@ export default defineConfig({
           'test/approved-member-empty-graph-first-write.test.ts',
           'test/context-graph-empty-vm-readiness.test.ts',
           'test/context-graph-empty-vm-repeat.test.ts',
+      'test/context-graph-settlement-coordinator.test.ts',
           'test/context-graph-subscribe-empty-vm.test.ts',
           // A public graph its subscribe job left unproven gets the job again
           // (#3207). The real catch-up worker behind a fake thread; no hardhat.
@@ -482,6 +483,7 @@ export default defineConfig({
           'test/knowledge-asset-cli-smoke-lifecycle.test.ts',
           'test/knowledge-asset-share-catalog-handoff.test.ts',
           'test/async-job-failure-cli.test.ts',
+          'test/okf-lifecycle-importer.test.ts',
           'test/okf-subcommands.test.ts',
           'test/okf-private-lifecycle.test.ts',
           'test/okf-subgraph-roundtrip.test.ts',

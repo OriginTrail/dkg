@@ -23,7 +23,7 @@ import { advertisedRelayAddress, collectPublishableMultiaddrs, type AgentProfile
 import { connectToMultiaddr } from './p2p/peer-connect.js';
 import { NetworkAdmissionRejectedError, NetworkAdmissionInvalidPeerIdError, type NetworkAdmissionAttemptOptions } from './p2p/network-admission-coordinator.js';
 import { MultiaddrPeerTargetParseError, parseExplicitConnectTarget as parseMultiaddrExplicitConnectTarget } from './p2p/multiaddr-peer-target.js';
-import { assertAgentNameFree, generateCustodialAgent, registerSelfSovereignAgent, agentFromPrivateKey, saveAgentRecord, withAgentCredentialMutation, agentKeystorePath, readAgentKeystore, assertKeystoreHoldsNoPayerKey, ensureWorkspaceEncryptionKey, hashAgentToken, activeWorkspaceEncryptionKeys, appendCustodialWorkspaceEncryptionKey, revokeCustodialWorkspaceEncryptionKey, migrateLegacyWorkspaceEncryptionFields, refreshDefaultEncryptionKeyView, type AgentKeyRecord, type KeystoreEntry, type WorkspaceEncryptionKeyEntry } from './agent-keystore.js';
+import { assertAgentNameFree, generateCustodialAgent, registerSelfSovereignAgent, agentFromPrivateKey, saveAgentRecord, activateSavedCredentials, withAgentCredentialMutation, agentKeystorePath, readAgentKeystore, assertKeystoreHoldsNoPayerKey, ensureWorkspaceEncryptionKey, hashAgentToken, activeWorkspaceEncryptionKeys, appendCustodialWorkspaceEncryptionKey, revokeCustodialWorkspaceEncryptionKey, migrateLegacyWorkspaceEncryptionFields, refreshDefaultEncryptionKeyView, type AgentKeyRecord, type KeystoreEntry, type WorkspaceEncryptionKeyEntry } from './agent-keystore.js';
 import { externalSignerAgentPublicKey, signsThroughExternalSigner } from './external-author-signing.js';
 import { externalSignerDefaultAgent } from './default-agent.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
@@ -345,9 +345,10 @@ export class AgentRegistryMethods extends DKGAgentBase {
         )
         : generateCustodialAgent(name, opts?.framework);
 
-      await this.saveToKeystore(record, { strict: this.keystorePath() !== null });
-      this.localAgents.set(record.agentAddress, record);
-      this.agentTokenIndex.set(record.authToken, record.agentAddress);
+      await activateSavedCredentials(this.saveToKeystore(record, { strict: this.keystorePath() !== null }), () => {
+        this.localAgents.set(record.agentAddress, record);
+        this.agentTokenIndex.set(record.authToken, record.agentAddress);
+      });
       await this.persistAgentToStore(record);
 
       const ctx = createOperationContext('system');
@@ -380,8 +381,8 @@ export class AgentRegistryMethods extends DKGAgentBase {
       refreshDefaultEncryptionKeyView(record);
       // Never advertise a key whose private half has not been saved. A failed RDF
       // write leaves the pending challenge retryable, including after restart.
-      await this.saveToKeystore(record, { strict: true });
-      this.localAgents.set(record.agentAddress, record);
+      await activateSavedCredentials(this.saveToKeystore(record, { strict: true }),
+        () => this.localAgents.set(record.agentAddress, record));
       await this.persistAgentToStore(record);
       this.log.info(createOperationContext('system'),
         `Activated agent-approved encryption custody: agent=${record.agentAddress} peer=${this.peerId} key=${key.encryptionKeyId}`);
@@ -519,10 +520,9 @@ export class AgentRegistryMethods extends DKGAgentBase {
       if (!current) throw new Error(`Unknown local agent ${agentAddress}`);
       const candidate = structuredClone(current);
       const metadata = mutate(candidate);
-      await this.saveToKeystore(candidate, { strict: this.keystorePath() !== null });
-      // Preserve identity and saved changes even if the following RDF write fails.
-      // A failed save above leaves the current record untouched.
-      Object.assign(current, candidate);
+      // Preserve object identity as soon as the replacement is visible, before any RDF work.
+      await activateSavedCredentials(this.saveToKeystore(candidate, { strict: this.keystorePath() !== null }),
+        () => Object.assign(current, candidate));
       await this.persistAgentToStore(candidate);
       return { record: current, metadata };
     });

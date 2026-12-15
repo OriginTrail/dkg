@@ -1,9 +1,9 @@
 import type { DKGAgent } from '../src/dkg-agent.js';
 import type {
-  AsyncPromoteQueue, PromoteJobRetirer, PromoteRetirementResult, PromoteShareReconciler, PromoteTerminalJobClearer,
+  AsyncPromoteQueue, PromoteRetentionOwner, PromoteJobRetirer, PromoteRetirementResult, PromoteShareReconciler, PromoteTerminalJobClearer,
 } from '@origintrail-official/dkg-publisher';
 
-type ClearableQueue = AsyncPromoteQueue & PromoteTerminalJobClearer;
+type ClearableQueue = AsyncPromoteQueue & PromoteTerminalJobClearer & PromoteRetentionOwner;
 declare const lacksReconciliation: ClearableQueue & PromoteJobRetirer;
 declare const lacksRetirement: ClearableQueue & PromoteShareReconciler;
 declare const complete: ClearableQueue & PromoteShareReconciler & PromoteJobRetirer;
@@ -14,6 +14,9 @@ acceptAgentQueue(lacksReconciliation);
 // @ts-expect-error The agent exposes operator retirement on its queue.
 acceptAgentQueue(lacksRetirement);
 acceptAgentQueue(complete);
+declare const lacksRetention: Omit<typeof complete, 'createRetention'>;
+// @ts-expect-error The agent queue owns retention dependencies.
+acceptAgentQueue(lacksRetention);
 
 declare const result: PromoteRetirementResult;
 declare function acceptTimestamp(value: number): void;

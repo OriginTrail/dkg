@@ -89,6 +89,14 @@ export class AgentKeystoreReadError extends Error {
   }
 }
 
+/** Rename committed the new contents, but crash durability is uncertain. */
+export class KeystoreReplacedError extends Error {
+  constructor(cause: unknown) {
+    super('Keystore replaced but directory sync failed', { cause });
+    this.name = 'KeystoreReplacedError';
+  }
+}
+
 /**
  * Replace `path` with `value` as owner-only JSON, all or nothing: the bytes go
  * to a sibling temp file, created 0600 and synced, which is renamed over
@@ -115,5 +123,9 @@ export async function writePrivateJson(path: string, value: unknown): Promise<vo
     await rm(temporary, { force: true }).catch(() => undefined);
     throw error;
   }
-  await fsyncRfc64DirectoryV1(directory);
+  try {
+    await fsyncRfc64DirectoryV1(directory);
+  } catch (cause) {
+    throw new KeystoreReplacedError(cause);
+  }
 }

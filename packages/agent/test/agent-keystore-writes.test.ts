@@ -16,6 +16,7 @@ import { readAgentKeystore, writeKeystoreEntry, generateCustodialAgent } from '.
 
 const disk = vi.hoisted(() => ({
   heldReads: new Map<string, Promise<void>>(),
+  failingSyncs: new Set<string>(),
   failingRenames: new Set<string>(),
   reads: [] as string[],
   unreadable: new Set<string>(),
@@ -36,6 +37,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       const handle = await actual.open(...args);
       const sync = handle.sync.bind(handle);
       handle.sync = async () => {
+        if (disk.failingSyncs.delete(String(args[0]))) throw Object.assign(new Error('sync failed'), { code: 'EIO' });
         await sync();
         disk.events.push(`sync ${String(args[0])}`);
       };
@@ -72,6 +74,7 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'dkg-keystore-writes-'));
   disk.heldReads.clear();
   disk.failingRenames.clear();
+  disk.failingSyncs.clear();
   disk.reads.length = 0;
   disk.unreadable.clear();
   disk.events.length = 0;
@@ -200,6 +203,18 @@ describe('keystore replacement', () => {
     expect(await readAgentKeystore(path)).toEqual({ '0xa1': { authToken: 'kept' } });
     await writeKeystoreEntry(path, '0xA2', { authToken: 'next' });
     expect(entriesOf(path)).toEqual({ '0xa1': { authToken: 'kept' }, '0xa2': { authToken: 'next' } });
+  });
+
+  it('reports a directory sync failure with the replacement already visible to subsequent writes', async () => {
+    const path = join(dir, 'agent-keystore.json');
+    disk.failingSyncs.add(dir);
+    await expect(writeKeystoreEntry(path, '0xA1', { authToken: 'saved' }))
+      .rejects.toMatchObject({ name: 'KeystoreReplacedError', cause: { code: 'EIO' } });
+    expect(disk.events).toEqual([tempSynced(path), `rename ${path}`]);
+    expect(entriesOf(path)['0xa1'].authToken).toBe('saved');
+    await writeKeystoreEntry(path, '0xA2', { authToken: 'next' });
+    expect(entriesOf(path)).toEqual({ '0xa1': { authToken: 'saved' }, '0xa2': { authToken: 'next' } });
+    expect(leftovers()).toEqual([]);
   });
 
   it('replaces the file owner-only, syncing the temp file before the rename and the directory after it', async () => {

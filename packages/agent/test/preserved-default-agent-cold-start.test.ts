@@ -11,11 +11,19 @@ import {
 } from '../src/index.js';
 
 /** A keystore save fails at the rename onto a path set here: its temp file was written and synced. */
+const failingSyncs = vi.hoisted(() => new Set<string>());
 const failingReplaces = vi.hoisted(() => new Map<string, Error>());
 vi.mock('node:fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args);
+      if (failingSyncs.delete(String(args[0]))) {
+        handle.sync = async () => { throw Object.assign(new Error('directory sync failed'), { code: 'EIO' }); };
+      }
+      return handle;
+    },
     rename: async (from: string, to: string) => {
       const failure = failingReplaces.get(to);
       if (!failure) return actual.rename(from, to);
@@ -33,6 +41,7 @@ const dirs: string[] = [];
 const agents: DKGAgent[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
+  failingSyncs.clear();
   failingReplaces.clear();
   await Promise.all(agents.splice(0).map(agent => agent.store.close()));
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
@@ -557,6 +566,35 @@ describe('cold default-agent registration with an existing keystore', () => {
     const registration = agent.registerAgent('unrelated').then(() => { registered = true; });
     try { await vi.waitFor(() => expect(registered).toBe(true)); }
     finally { release(); await Promise.all([change, registration]); }
+  });
+
+  it('retains a committed rotation and revocation through directory sync failure, retry and restart', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-rotation-sync-')); dirs.push(dir);
+    const wallet = ethers.Wallet.createRandom();
+    const agent = await coldAgent(wallet.privateKey, dir);
+    await agent.autoRegisterDefaultAgent();
+    const record = (agent as any).localAgents.get(wallet.address);
+    const original = record.workspaceEncryptionKeys[0].encryptionKeyId;
+    const path = join(dir, 'agent-keystore.json');
+    const load = async () => JSON.parse(await readFile(path, 'utf8'))[wallet.address.toLowerCase()].workspaceEncryptionKeys;
+    failingSyncs.add(dir);
+    await expect(agent.rotateWorkspaceEncryptionKey(wallet.address, { retireOld: true }))
+      .rejects.toThrow(/directory sync/i);
+    const saved = await load();
+    expect(saved).toHaveLength(2);
+    expect(saved.find((k: any) => k.encryptionKeyId === original).revocationProof).toBeTruthy();
+    expect(saved.find((k: any) => k.encryptionKeyId !== original).privateEncryptionKey).toBeTruthy();
+    expect(record.workspaceEncryptionKeys).toEqual(saved);
+    await agent.rotateWorkspaceEncryptionKey(wallet.address);
+    const after = await load();
+    expect(after).toHaveLength(3);
+    for (const key of saved) expect(after).toContainEqual(key);
+    await agent.store.close();
+    agents.splice(agents.indexOf(agent), 1);
+    const restarted = await coldAgent(wallet.privateKey, dir);
+    await restarted.autoRegisterDefaultAgent();
+    expect((restarted as any).localAgents.get(wallet.address).workspaceEncryptionKeys).toEqual(after);
+    expect(await load()).toEqual(after);
   });
 
   it('starts from the saved keystore after a save failed between its temp write and the rename', async () => {

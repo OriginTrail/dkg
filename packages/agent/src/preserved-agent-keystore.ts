@@ -6,7 +6,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import {
   createCustodialAgentRecord, ensureWorkspaceEncryptionKey, migrateLegacyWorkspaceEncryptionFields,
-  refreshDefaultEncryptionKeyView, verifyWorkspaceEncryptionKeyBinding, attachRevocationToWorkspaceEncryptionKey,
+  refreshDefaultEncryptionKeyView, verifyWorkspaceEncryptionKeyBinding, assertWorkspaceEncryptionKeyRevocation,
   type AgentKeyRecord, type KeystoreEntry,
 } from './agent-keystore.js';
 
@@ -63,8 +63,6 @@ export function agentFromPreservedKeystore(
     record.encryptionKeyProof = entry.encryptionKeyProof;
     if (!entry.workspaceEncryptionKeys?.length) {
       migrateLegacyWorkspaceEncryptionFields(record);
-    } else {
-      refreshDefaultEncryptionKeyView(record);
     }
     let needsKeystoreWrite = false;
     if (record.workspaceEncryptionKeys.length === 0) {
@@ -87,7 +85,7 @@ export function agentFromPreservedKeystore(
       seen.add(key.encryptionKeyId);
       if (key.revokedAt !== undefined || key.revocationProof !== undefined) {
         if (!key.revokedAt || !key.revocationProof) throw invalid();
-        attachRevocationToWorkspaceEncryptionKey(record, key.encryptionKeyId, key.revokedAt, key.revocationProof);
+        assertWorkspaceEncryptionKeyRevocation(record.agentAddress, key, key.revokedAt, key.revocationProof);
       }
       const publicBytes = decodeWorkspaceEncryptionKey(key.publicEncryptionKey);
       if (key.encryptionKeyId !== workspaceAgentEncryptionKeyId(record.agentAddress, publicBytes)) throw invalid();
@@ -108,6 +106,7 @@ export function agentFromPreservedKeystore(
       );
       throw unowned;
     }
+    refreshDefaultEncryptionKeyView(record);
     for (const field of ['encryptionKeyAlgorithm', 'publicEncryptionKey', 'privateEncryptionKey', 'encryptionKeyProof'] as const) {
       if (entry[field] !== undefined && entry[field] !== record[field]) throw invalid();
     }
@@ -116,4 +115,3 @@ export function agentFromPreservedKeystore(
     throw unowned ?? invalid();
   }
 }
-
