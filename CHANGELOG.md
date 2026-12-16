@@ -70,6 +70,15 @@ All notable changes to the DKG V10 node are documented here. The format is based
   restarted it. The heap is 40% of the memory Docker reports, kept within
   2–8 GiB; `DKG_BLAZEGRAPH_HEAP_MB` sets it in MiB instead. Containers
   created before this change keep the settings they were created with.
+- `dkg store blazegraph-heap` moves a Blazegraph container that `dkg init`
+  created before this release onto the bounded heap. Without `--apply` it
+  only shows what it would do. With `--apply`, and the node stopped, it
+  creates the container again on its journal volume with the same settings
+  and networks plus the heap options, checks the new Java options and that
+  the store holds as many statements as before, and puts the old container
+  back if a check fails. It does not change a container that keeps its
+  journal inside itself (created before 10.0.13), and says how to back that
+  journal up.
 
 ## [10.2.0] - 2026-12-13
 
