@@ -122,6 +122,7 @@ export default defineConfig({
       "test/swm-change-notice.test.ts",
       "test/swm-change-notice-wiring.test.ts",
       "test/core-hosted-sub-graph-share.test.ts",
+      "test/restart-curator-reconnect.test.ts",
       "test/relay-only-share-routes.test.ts",
       "test/owed-public-shares.test.ts",
       "test/owner-share-forward.test.ts",

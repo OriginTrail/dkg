@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { OperationContext } from '@origintrail-official/dkg-core';
-import { ensureCuratorConnected } from '../src/curator-peer-connection.js';
+import { ensureCuratorConnected, reconnectRestoredCurators } from '../src/curator-peer-connection.js';
 
 const CURATOR_PEER_ID = '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M';
 const OTHER_PEER_ID = '12D3KooWR5C8ajtPigVGnBwDGTZ4XAtCepRs2WCgfPuBPrgGqcNK';
@@ -81,4 +81,21 @@ describe('curator connection recovery request', () => {
     expect(agent.log.debug).toHaveBeenCalledWith(CONTEXT, 'Connection candidate /ip4/10.0.0.4/tcp/4001 failed: timed out');
     expect(agent.log.warn).toHaveBeenCalledWith(CONTEXT, expect.stringContaining('NO_RESERVATION'));
   });
+});
+
+it('recovers one curator at a time and drops the remaining work on stop', async () => {
+  const agent = makeAgent();
+  const stop = new AbortController();
+  const first = Promise.withResolvers<void>();
+  agent.peerResolver.connect.mockImplementationOnce(async () => {
+    await first.promise;
+    return { status: 'connected', resolvedAddresses: [] };
+  });
+  const routes = new Map([CURATOR_PEER_ID, OTHER_PEER_ID].map(id => [id, `/ip4/127.0.0.1/tcp/9090/p2p/${id}`]));
+  const done = reconnectRestoredCurators(agent, routes, stop.signal, CONTEXT);
+  expect(agent.peerResolver.connect).toHaveBeenCalledOnce();
+  stop.abort();
+  first.resolve();
+  await done;
+  expect(agent.peerResolver.connect).toHaveBeenCalledOnce();
 });
