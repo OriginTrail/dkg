@@ -174,7 +174,7 @@ describe("the network's Marketplace Context Graph", () => {
     await parts.marketplace!.stop();
   });
 
-  it('leaves a node without one on a network that names none, as on mainnet', async () => {
+  it('leaves a node without one on a network that names none, as on Gnosis mainnet', async () => {
     const parts = await startMarketplace({ ...options({ enabled: true, tickSeconds: 3_600, seller: SELLING }), network: { networkName: 'mainnet' } });
     expect(parts.marketplaceSeller?.seller).toBeDefined();
     // Two turns of the event loop: room for an admission read, had either part a graph.

@@ -552,6 +552,8 @@ describe('loadNetworkConfig', () => {
         hubAddress: '0x99Aa571fD5e681c2D27ee08A7b7989DB02541d13',
         // Relays populated + pre-deployment gate lifted (#1292).
         pending: false,
+        // OT-RFC-27: the Base mainnet Marketplace Context Graph, the default for a node whose config names none.
+        marketplace: { contextGraphId: 'mainnet-base-marketplace' },
       },
       {
         name: 'mainnet-gnosis',
@@ -593,8 +595,8 @@ describe('loadNetworkConfig', () => {
       // must match the committed values.
       expect(cfg.networkId).not.toBe(testnetNetworkId);
       expect(cfg.relays).not.toEqual(testnetRelays);
-      // OT-RFC-27: no mainnet chain has the marketplace contracts, so no mainnet names a Marketplace Context Graph.
-      expect(cfg.marketplace).toBeUndefined();
+      // OT-RFC-27: Base mainnet names its Marketplace Context Graph; the other mainnets name none yet.
+      expect(cfg.marketplace).toEqual(expected.marketplace);
       expect(cfg.networkName).toBe(expected.networkName);
       expect(cfg.genesisId).toBe(expected.genesisId);
       expect(cfg.networkId).toBe(expected.networkId);
