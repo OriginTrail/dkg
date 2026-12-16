@@ -460,7 +460,7 @@ describe('handleNodeUIRequest node-admin scope', () => {
       searchLogs: () => { calls.push('searchLogs'); return { total: 0, logs: [] }; },
       getRetentionDays: () => retentionDays,
       setRetentionDays: (days: number) => { calls.push(`setRetentionDays:${days}`); retentionDays = days; },
-      prune: () => { calls.push('prune'); },
+      prune: async () => { calls.push('prune'); },
     };
     return { db, calls };
   }
@@ -519,6 +519,43 @@ describe('handleNodeUIRequest node-admin scope', () => {
     const res = await fetch(`${baseUrl}/api/settings/retention`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ retentionDays: 7 });
+  });
+
+  it('replies to a retention change before the prune ends, and a failed prune is no unhandled rejection', async () => {
+    const { db, calls } = recordingDb();
+    let failPrune: (error: Error) => void = () => {};
+    db.prune = () => {
+      calls.push('prune');
+      return new Promise<void>((_resolve, reject) => { failPrune = reject; });
+    };
+    harness.setArgs(scopedArgs({ admin: true, db }));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    let waited: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const reply = await Promise.race([
+        put('/api/settings/retention', { retentionDays: 30 }),
+        new Promise<'no reply while the prune runs'>((resolve) => {
+          waited = setTimeout(() => resolve('no reply while the prune runs'), 2_000);
+        }),
+      ]);
+      expect(reply).toBeInstanceOf(Response);
+      const res = reply as Response;
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true, retentionDays: 30 });
+      expect(calls).toEqual(['setRetentionDays:30', 'prune']);
+
+      failPrune(new Error('disk I/O error'));
+      // Node reports an unhandled rejection after the turn it happened in.
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      clearTimeout(waited);
+      failPrune(new Error('test ended'));
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 
   it('serves node-admin callers as before', async () => {

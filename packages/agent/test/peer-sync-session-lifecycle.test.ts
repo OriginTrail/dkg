@@ -254,7 +254,7 @@ describe('peer sync session lifecycle', () => {
         f.peerId,
         () => {},
         0,
-        { authorityScopeChanged: true },
+        { authorityCatchup: { contextGraphIds: null } },
       )).toBe(true);
       expect(f.state.session.snapshot(f.peerId).backoff).toBeUndefined();
     } finally { await f.close(); }
@@ -276,7 +276,7 @@ describe('peer sync session lifecycle', () => {
         f.peerId,
         () => {},
         0,
-        { authorityScopeChanged: true, authorityScopeContextGraphIds: changed },
+        { authorityCatchup: { contextGraphIds: changed } },
       )).toBe(true);
       expect(f.state.session.snapshot(f.peerId).lastQueued).toBe(0);
       await vi.waitFor(() => expect(trySync).toHaveBeenCalledOnce());

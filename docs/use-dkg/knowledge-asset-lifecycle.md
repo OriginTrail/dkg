@@ -68,7 +68,7 @@ A core that already ACK-signed the abandoned draft declines its replacement tran
 |---|---|---|
 | `PROMOTE_RETRYABLE_FAILURE` | Something the share depends on was temporarily unavailable, so the share did not complete. | Observe the recovery job when owned; otherwise wait for the prerequisite and retry the same asset. |
 | `KA_SHARE_INVENTORY_SIGNER_UNAVAILABLE` | The graph requires a signed inventory head, but the node cannot sign as this asset’s author. | Configure that local or external author signer, then retry the same sealed asset. No recovery owner was admitted and WM was not consumed. |
-| `SWM_INVENTORY_TOO_LARGE` | The author's signed share inventory in this graph reached its size limit while the share was processed. The job stays `failed` with `lastError.code: fatal`. | Keep the original job ID. Once assets have left the inventory (publishing removes them from a public graph's inventory), recover that same job and wait for its succeeded receipt before publishing it. |
+| `SWM_INVENTORY_TOO_LARGE` | The author's signed share inventory in this graph reached its size limit while the share was processed. The job stays `failed` with `lastError.code: fatal`. | Keep the original job ID. Once assets have left the inventory (publishing removes them from a public graph's inventory), recover that same job and wait for its succeeded receipt before publishing it. In a registered private graph assets stay in the inventory, which holds up to 1,000,000 of them per author; at that limit, share into another graph. |
 | `PROMOTE_POST_COMMIT_FAILURE` | Shared Working Memory was written, but a step after it failed. | Observe the recovery job; the worker repairs the same operation automatically. |
 
 `PROMOTE_RETRYABLE_FAILURE` usually means the node could not confirm, at that moment, who may read the Context Graph. A share into a private Context Graph is encrypted to the graph's current members, and the node accepts a member list only if it could read it from the chain and from its own metadata without either changing during the read. For a private roster the node checks the roster again after the lookup, and both the graph's peer allowlist and the members' keys and routes by revisions that only a write to that allowlist, a key, a route or a revocation moves, so unrelated writes (queue bookkeeping, other graphs, knowledge-asset content) do not make it refuse. This is most likely straight after a Context Graph is registered, while the node is still settling the new graph's subscriptions, and while chain RPC is slow or unreachable. The node repeats the read on its own for a short time (about two seconds at most) before it answers, so a brief gap is not visible to the caller.
@@ -136,3 +136,27 @@ Durable synchronous sharing requires an available share worker and a store suppo
 | `dkg ka history <name> -c <cg>` | Read lifecycle descriptor |
 
 `dkg assertion ...` remains as compatibility for older document import/query/promote flows. New docs and agents should prefer `dkg ka ...`.
+
+## Ordinary share observation recovery
+
+Persistent nodes retain unfinished local SWM inventory observation before a new
+ordinary catalog-enabled share commits. After restart, the existing owner rechecks
+the exact committed share and current authority before writing its signed inventory
+row. An inactive lane waits; a newer shared head or confirmed public version excludes
+the obsolete row. Reopening a WM draft preserves recovery of the previous shared head.
+A crash after inventory commit is replayed idempotently. Projection still runs
+asynchronously, and this observer never submits a chain transaction.
+
+Preserve the node data directory. Inspect retained recovery warnings for signing,
+authority or storage failures instead of creating a replacement Knowledge Asset.
+An interrupted promotion must finish through its existing share operation before
+inventory observation can proceed. Corrupt or permanently failing evidence is kept
+for inspection. Completed and deliberately excluded markers are removed automatically.
+
+This source change applies to new local ordinary shares. It does not infer signing
+ownership from remote captures, legacy records or already completed shares without
+an observation marker. The queue accepts old version-1 records; new write-ahead
+records use version 2. Drain pending version-2 records with this version before
+downgrading, because older binaries preserve but cannot consume them. Ephemeral
+nodes have no restart guarantee. Local persistent-agent regressions cover these
+windows; live-network release validation is separate.

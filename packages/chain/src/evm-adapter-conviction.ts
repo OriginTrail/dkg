@@ -149,24 +149,20 @@ export class ConvictionMethods extends EVMChainAdapterBase implements Conviction
       return 0n;
     }
     if (!ethers.isAddress(agent)) return 0n;
-    const strict = !!opts?.strict;
-    return this.pcaReadCache.getAgentAccountId(agent, strict, async (normalized) => {
-      try {
+    try {
+      return await this.pcaReadCache.getAgentAccountId(agent, async (normalized) => {
         const id: bigint = await this.readContract(
           convictionNft, 'pcaNFT.agentToAccountId', 'agentToAccountId', normalized,
         );
         return BigInt(id);
-      } catch (err: any) {
-        // `agentToAccountId` is a plain mapping getter — it returns 0 (NOT a
-        // revert) for an unregistered address, so a CALL_EXCEPTION here is a real
-        // read failure, never a normal "unregistered". The selector fail-safe
-        // masks it as 0n (publish at full price, safe); the discovery path
-        // (strict) rethrows so a transient blip stays inconclusive instead of
-        // flipping a covered wallet to a confirmed "registered nowhere".
-        if (err?.code === 'CALL_EXCEPTION' && !strict) return 0n;
-        throw err;
-      }
-    });
+      });
+    } catch (err: any) {
+      // Interpret the shared read failure at the caller boundary, never in
+      // the cache. A mapping getter returns 0 for an unregistered address;
+      // CALL_EXCEPTION means unknown, even when a soft caller returns 0.
+      if (err?.code === 'CALL_EXCEPTION' && !opts?.strict) return 0n;
+      throw err;
+    }
   }
 
   async getConvictionAccountLockDurationEpochs(
@@ -403,8 +399,8 @@ export class ConvictionMethods extends EVMChainAdapterBase implements Conviction
     // for a genuine account-missing revert so the route can disambiguate.
     const convictionNft = this.contracts.dkgPublishingConvictionNFT;
     if (!convictionNft) throw new PcaUnavailableError();
-    return this.pcaReadCache.getAccountInfo(accountId, !!opts?.extended, async () => {
-      try {
+    try {
+      return await this.pcaReadCache.getAccountInfo(accountId, !!opts?.extended, async () => {
         const t = await this.readContract(
           convictionNft, 'pcaNFT.getAccountInfo', 'getAccountInfo', accountId,
         );
@@ -446,13 +442,11 @@ export class ConvictionMethods extends EVMChainAdapterBase implements Conviction
           } catch { /* extended enrichment is best-effort; leave fields undefined */ }
         }
         return info;
-      } catch (err: any) {
-        if (err?.code === 'CALL_EXCEPTION' && !opts?.strict) {
-          return null;
-        }
-        throw err;
-      }
-    }, !!opts?.strict);
+      });
+    } catch (err: any) {
+      if (err?.code === 'CALL_EXCEPTION' && !opts?.strict) return null;
+      throw err;
+    }
   }
 
   async topUpPublishingConvictionAccount(accountId: bigint, amount: bigint): Promise<TxResult> {

@@ -1,3 +1,4 @@
+import { snapshotBuildLimits, snapshotResponseByteLimit } from './snapshot-build-limits.js';
 import type { SessionPlanMemo } from './session-plan-memo.js';
 import { assertSafeIri, compareCodePoint, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer,
   createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, validateSubGraphName } from '@origintrail-official/dkg-core';
@@ -7,9 +8,9 @@ import { SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE, SYNC_RESPONDER_SNAPSH
   type SyncRow } from './snapshot-cache.js';
 import { SyncRowSnapshotBudgetError } from './snapshot-budget.js';
 import { estimateStringRowHeapBytes } from '../memory-telemetry.js';
-import { compareRows } from './row-serialization.js';
+import { loadExactGraphPayload, type ExactGraphPayload } from './exact-graph-payload.js';
 import { exactGraphCursorFilter, hasUnsupportedExactGraphCursorTerm } from './exact-graph-cursor-filter.js';
-import { raceAgainstAbort, throwIfAborted, type RowListCache } from './responder-row-page.js';
+import { throwIfAborted, type RowListCache } from './responder-row-page.js';
 import { exactGraphSnapshotBatchWidth, readExactGraphSnapshotBatch } from './exact-graph-snapshot-batch.js';
 const DKG = 'http://dkg.io/ontology/';
 const DKG_CONTENT_SCOPE_VERSION = `${DKG}contentScopeVersion`;
@@ -70,7 +71,7 @@ export interface ExactGraphPagePlan {
   };
   activeGraphRowsLoad?: {
     graph: string;
-    promise: Promise<readonly SyncRow[] | null>;
+    promise: Promise<ExactGraphPayload>;
   };
   /** Graphs that exceeded the bounded local snapshot and require ordered paging. */
   pagedGraphs: Set<string>;
@@ -107,6 +108,11 @@ export async function readGraphScopedVmManifest(
   if (assetUals?.length === 0) return {
     confirmedEntries: [], confirmedGraphs: new Set(), knownGraphs: new Set(),
   };
+  // Both reads below put this selection inside the GRAPH pattern, ahead of the
+  // descriptor join. With the VALUES block outside GRAPH, Oxigraph's cost for a
+  // one-asset descriptor read grew with the square of the metadata graph's
+  // asset count (about 10 s at 4,000 assets on the Oxigraph server); inside,
+  // the read takes a few milliseconds and returns the same rows.
   const selection = assetUals === undefined ? ''
     : `VALUES ?ual { ${[...new Set(assetUals)].map(ual => `<${assertSafeIri(ual)}>`).join(' ')} }`;
   const metaGraph = contextGraphMetaGraphUri(contextGraphId);
@@ -153,8 +159,8 @@ export async function readGraphScopedVmManifest(
   // legacy compatibility lane.
   const markerBindings = await readBoundedBindings(`
     SELECT ?ual ?scopeVersion WHERE {
-      ${selection}
       GRAPH <${assertSafeIri(metaGraph)}> {
+        ${selection}
         ?ual <${DKG_CONTENT_SCOPE_VERSION}> ?scopeVersion .
       }
     }
@@ -197,8 +203,8 @@ export async function readGraphScopedVmManifest(
       SELECT ?ual ?scopeVersion ?kaUal ?assertionVersion ?assertionGraph
              ?contextGraph ?publicTripleCount ?privateTripleCount ?status ?subGraphName
       WHERE {
-        ${selection}
         GRAPH <${assertSafeIri(metaGraph)}> {
+          ${selection}
           ?ual <${DKG_CONTENT_SCOPE_VERSION}> ?scopeVersion ;
                <${DKG_KA_UAL}> ?kaUal ;
                <${DKG_ASSERTION_VERSION}> ?assertionVersion ;
@@ -447,17 +453,6 @@ function rememberExactGraphPageCursor(
   }
 }
 
-export function snapshotResponseByteLimit(maxBytesEstimate: number): number {
-  // SPARQL JSON adds field names and escaping around each RDF term. Bound the
-  // transport body independently while leaving enough headroom for that wire
-  // overhead. HTTP adapters enforce this before parsing; embedded adapters are
-  // still bounded by the row LIMIT below.
-  return Math.max(
-    1,
-    Math.min(Number.MAX_SAFE_INTEGER, Math.floor(maxBytesEstimate) * 2),
-  );
-}
-
 /** Clamp a store response-cap overshoot (possibly bigint) into a safe number. */
 export function storeResponseActualBytes(error: StoreResponseTooLargeError): number {
   return typeof error.actualBytes === 'bigint'
@@ -477,87 +472,14 @@ export function snapshotBudgetError(params: {
   return new SyncRowSnapshotBudgetError(params);
 }
 
-async function loadExactGraphRowsSnapshot(
-  store: TripleStore,
-  plan: ExactGraphPagePlan,
-  entry: ExactGraphPagePlanEntry,
-  limits: ExactGraphSnapshotLimits,
-  signal?: AbortSignal,
-): Promise<readonly SyncRow[] | null> {
-  if (entry.rowCount > limits.maxRows || plan.pagedGraphs.has(entry.graph)) return null;
-  if (plan.activeGraphRows?.graph === entry.graph) return plan.activeGraphRows.rows;
-  if (plan.activeGraphRowsLoad?.graph === entry.graph) {
-    return raceAgainstAbort(plan.activeGraphRowsLoad.promise, signal);
-  }
-
-  const load = (async (): Promise<readonly SyncRow[] | null> => {
-    try {
-      const result = await store.query(`
-        SELECT ?s ?p ?o WHERE {
-          GRAPH <${assertSafeIri(entry.graph)}> { ?s ?p ?o }
-        }
-        LIMIT ${limits.maxRows + 1}
-      `, {
-        ...syncResponderStoreOptions(undefined, 'sync.responder.readExactGraphSnapshot'),
-        maxResponseBytes: snapshotResponseByteLimit(limits.maxBytesEstimate),
-      });
-      if (result.type !== 'bindings') return [];
-      const rows: SyncRow[] = [];
-      let bytesEstimate = 0;
-      for (const row of result.bindings) {
-        const s = row['s'];
-        const p = row['p'];
-        const o = row['o'];
-        if (!s || !p || !o) continue;
-        const nextBytes = bytesEstimate + estimateStringRowHeapBytes(s, p, o, entry.graph);
-        if (rows.length + 1 > limits.maxRows || nextBytes > limits.maxBytesEstimate) {
-          plan.pagedGraphs.add(entry.graph);
-          return null;
-        }
-        rows.push({ s, p, o, g: entry.graph });
-        bytesEstimate = nextBytes;
-      }
-      // The plan count and payload must describe one immutable graph snapshot.
-      // A mismatch means the graph changed between COUNT and SELECT; fail the
-      // session rather than silently skipping or duplicating rows.
-      if (rows.length !== entry.rowCount) {
-        throw new Error(
-          `Sync exact-graph plan changed while reading ${entry.graph}: ` +
-          `expected ${entry.rowCount} rows, found ${rows.length}`,
-        );
-      }
-      rows.sort(compareRows);
-      plan.activeGraphRows = { graph: entry.graph, rows };
-      return rows;
-    } catch (error) {
-      if (error instanceof StoreResponseTooLargeError) {
-        plan.pagedGraphs.add(entry.graph);
-        return null;
-      }
-      throw error;
-    }
-  })().finally(() => {
-    if (plan.activeGraphRowsLoad?.promise === load) plan.activeGraphRowsLoad = undefined;
-  });
-  plan.activeGraphRowsLoad = { graph: entry.graph, promise: load };
-  return raceAgainstAbort(load, signal);
-}
-
 export async function readExactGraphPlanSnapshot(
   store: TripleStore,
   plan: ExactGraphPagePlan,
   cache: RowListCache,
   limits: ExactGraphSnapshotLimits,
 ): Promise<readonly SyncRow[]> {
-  if (plan.totalRows > limits.maxRows) {
-    throw snapshotBudgetError({
-      key: cache.key,
-      reason: 'snapshot_rows',
-      rows: plan.totalRows,
-      bytesEstimate: 0,
-      limit: limits.maxRows,
-    });
-  }
+  const build = snapshotBuildLimits(cache, limits);
+  build.checkPlan(plan.totalRows);
   const rows: SyncRow[] = [];
   let bytesEstimate = 0;
   // Each graph load is sorted. Ordering the much smaller graph catalog lets
@@ -568,40 +490,31 @@ export async function readExactGraphPlanSnapshot(
     const width = plan.activeGraphRows?.graph === entry.graph || plan.activeGraphRowsLoad?.graph === entry.graph
       ? 1
       : exactGraphSnapshotBatchWidth(store, entries, index, limits.maxRows - rows.length, plan.pagedGraphs);
-    let graphRows: readonly SyncRow[] | null;
-    try {
-      graphRows = width === 1
-        ? await loadExactGraphRowsSnapshot(store, plan, entry, limits)
-        : await readExactGraphSnapshotBatch(store, entries.slice(index, index + width),
-          snapshotResponseByteLimit(limits.maxBytesEstimate - bytesEstimate));
-    } catch (error) {
-      if (!(error instanceof StoreResponseTooLargeError)) throw error;
-      throw snapshotBudgetError({
-        key: cache.key, reason: 'snapshot_bytes', rows: rows.length,
-        bytesEstimate: bytesEstimate + storeResponseActualBytes(error), limit: limits.maxBytesEstimate,
-      });
+    const remainingBytes = build.maxBytesEstimate - bytesEstimate;
+    let graphRows: readonly SyncRow[];
+    if (width === 1) {
+      if (plan.pagedGraphs.has(entry.graph)) {
+        throw snapshotBudgetError({ key: cache.key, reason: 'snapshot_bytes', rows: plan.totalRows,
+          bytesEstimate: limits.maxBytesEstimate + 1, limit: limits.maxBytesEstimate });
+      }
+      const payload = await loadExactGraphPayload(store, plan, entry, remainingBytes);
+      if (payload.kind === 'overflow') {
+        throw build.overflow('bytes', rows.length, bytesEstimate + payload.limit + 1);
+      }
+      graphRows = payload.rows;
+    } else {
+      try {
+        graphRows = await readExactGraphSnapshotBatch(store, entries.slice(index, index + width),
+          snapshotResponseByteLimit(remainingBytes));
+      } catch (error) {
+        if (!(error instanceof StoreResponseTooLargeError)) throw error;
+        throw build.overflow('bytes', rows.length, bytesEstimate + storeResponseActualBytes(error));
+      }
     }
     index += width;
-    if (!graphRows) {
-      throw snapshotBudgetError({
-        key: cache.key,
-        reason: 'snapshot_bytes',
-        rows: rows.length,
-        bytesEstimate: limits.maxBytesEstimate + 1,
-        limit: limits.maxBytesEstimate,
-      });
-    }
     for (const row of graphRows) {
       const nextBytes = bytesEstimate + estimateStringRowHeapBytes(row.s, row.p, row.o, row.g);
-      if (nextBytes > limits.maxBytesEstimate) {
-        throw snapshotBudgetError({
-          key: cache.key,
-          reason: 'snapshot_bytes',
-          rows: rows.length + 1,
-          bytesEstimate: nextBytes,
-          limit: limits.maxBytesEstimate,
-        });
-      }
+      if (nextBytes > build.maxBytesEstimate) throw build.overflow('bytes', rows.length + 1, nextBytes);
       rows.push(row);
       bytesEstimate = nextBytes;
     }
@@ -687,15 +600,13 @@ export async function readRowsPageFromExactGraphPlan(
       continue;
     }
     let added = 0;
-    const graphRows = await loadExactGraphRowsSnapshot(
-      store,
-      plan,
-      entry,
-      snapshotLimits,
-      signal,
-    );
-    if (graphRows) {
-      const page = graphRows.slice(entryOffset, entryOffset + expectedRows);
+    // Only a refusal under the graph's own limit may select persistent paging.
+    const payload = entry.rowCount <= snapshotLimits.maxRows && !plan.pagedGraphs.has(entry.graph)
+      ? await loadExactGraphPayload(store, plan, entry, snapshotLimits.maxBytesEstimate, signal)
+      : undefined;
+    if (payload?.kind === 'overflow') plan.pagedGraphs.add(entry.graph);
+    if (payload?.kind === 'loaded') {
+      const page = payload.rows.slice(entryOffset, entryOffset + expectedRows);
       rows.push(...page);
       added = page.length;
     } else {

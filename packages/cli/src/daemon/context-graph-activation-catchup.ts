@@ -1,3 +1,4 @@
+import { migrateActivatedContextGraphReadiness } from '../context-graph-readiness-migration.js';
 // daemon/context-graph-activation-catchup.ts
 //
 // Catches up a persisted subscription that came back unsynced.
@@ -24,7 +25,6 @@
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { DKGEvent, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import {
-  migrateLegacyContextGraphReadiness,
   type ContextGraphReadinessStore,
 } from '../context-graph-readiness.js';
 import { startContextGraphCatchupJob } from './context-graph-catchup-job.js';
@@ -148,12 +148,7 @@ export function startActivationCatchups(input: ActivationCatchupInput): () => vo
     if (typeof contextGraphId === 'string') activated(contextGraphId);
   };
 
-  agent.eventBus.on(DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED, onActivated);
-  // Subscriptions the agent restored before this listener existed.
-  for (const [contextGraphId, subscription] of agent.getSubscribedContextGraphs()) {
-    if (subscription.subscribed === true && subscription.synced !== true) activated(contextGraphId);
-  }
-  return () => {
+  const stop = () => {
     stopped = true;
     unregisterProgress();
     queue.length = 0;
@@ -163,6 +158,17 @@ export function startActivationCatchups(input: ActivationCatchupInput): () => vo
     retries.clear();
     agent.eventBus.off(DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED, onActivated);
   };
+  try {
+    agent.eventBus.on(DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED, onActivated);
+    // Subscriptions the agent restored before this listener existed.
+    for (const [contextGraphId, subscription] of agent.getSubscribedContextGraphs()) {
+      if (subscription.subscribed === true && subscription.synced !== true) activated(contextGraphId);
+    }
+  } catch (error) {
+    stop();
+    throw error;
+  }
+  return stop;
 }
 
 /**
@@ -198,7 +204,11 @@ async function catchUp(
   if (!input.agent.isContextGraphSubscriptionCommitted(currentContextGraphId(input, queuedContextGraphId))) return 'skipped';
   // A no-op for rows that carry current provenance; a row that was dormant
   // when the startup pass ran is classified here instead.
-  await migrateLegacyContextGraphReadiness({ agent: input.agent, store: input.store, log: input.log });
+  await migrateActivatedContextGraphReadiness({
+    agent: input.agent, store: input.store, log: input.log,
+    contextGraphId: currentContextGraphId(input, queuedContextGraphId),
+    isCurrent: () => live() && daemonState.catchupAcceptingJobs,
+  });
   const contextGraphId = currentContextGraphId(input, queuedContextGraphId);
   if (!wanted(input, contextGraphId, live)) return 'skipped';
   const admission = await readLocalAgentSubscriptionAdmission(input.agent, contextGraphId);

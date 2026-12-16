@@ -1,3 +1,4 @@
+import type { PreparedSubjectProjection } from './subject-projection.js';
 import type { MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import { configureStoreGraphCatalogMaxBytes } from './graph-catalog-internal-limit.js';
 /**
@@ -95,6 +96,10 @@ export interface StorePressureSnapshot {
 }
 
 export interface QueryOptions {
+  /** Internal durable membership fence: a catalog must have scanned after observing this revision. */
+  graphInventoryRevision?: Readonly<{ key: string; revision: string }>;
+  /** Wait for a due graph-catalog revalidation even when warm reads normally refresh in the background. */
+  currentCatalog?: boolean;
   /** Human-readable caller tag used by adapters for diagnostics/telemetry. */
   source?: string;
   /**
@@ -273,6 +278,9 @@ export interface TripleStore {
     metadataQuads: Quad[],
     options?: QueryOptions,
   ): Promise<void>;
+  /** Decorators can preserve the typed target of a prepared, single-graph MODIFY. */
+  replaceSubjectProjection?(projection: PreparedSubjectProjection, options?: QueryOptions): Promise<void>;
+
   /**
    * Atomically replace every row for one subject inside a shared named graph,
    * leaving all other subjects in that graph untouched. Implementations MUST
@@ -698,7 +706,14 @@ export async function createTripleStore(
   const constructionAuthority = getManagedOxigraphRuntimeConstructionAuthorityV1(config);
   // The read-graph layer sits directly above the adapter and under the partition guard.
   const adapter = await factory(resolveAdapterOptions(config), constructionAuthority);
-  const store = guardReadGraphPartition(wrapReadGraphLayer(adapter, config));
+  let store: TripleStore;
+  try {
+    store = guardReadGraphPartition(wrapReadGraphLayer(adapter, config));
+  } catch (error) {
+    // Construction owns the adapter until it can return a usable store.
+    try { await adapter.close(); } catch { /* preserve the construction refusal */ }
+    throw error;
+  }
   const largeLiteralStorage = resolveLargeLiteralStorageOptions(config);
   const withLargeLiteralStorage = largeLiteralStorage
     ? new SharedMemoryLiteralBlobStore(store, largeLiteralStorage)

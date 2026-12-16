@@ -11,16 +11,11 @@
  * text is final, so the asset graphs and the read graphs change together or
  * not at all. The adapter keeps its own staging, cleanup and receipt handling.
  *
- * An `insert` never carries a plan: the layer adds the read-graph quads to the
- * same call, which is one request on every adapter. When the inserted quads
- * change membership (a registry fact in a `_meta` graph) and so need
- * operations, the layer sends that write as one `update` instead: the
- * `INSERT DATA` with its operations around it. Every other write that changes
- * triples carries a plan, and an adapter declares which of those methods it
- * can send in one request ({@link ReadGraphAdapterCapabilities}). The layer
- * never hands a plan to a method its adapter has not declared, and the daemon
- * refuses read graphs on a store whose adapter leaves any of them out
- * ({@link missingReadGraphMethods}).
+ * An insert adds the read-graph quads to the caller's quads and carries the
+ * membership-revision operations in the same request. Every data-changing
+ * method declares whether it can send such a plan atomically. The layer never
+ * hands a plan to an undeclared method; daemon startup refuses read graphs if
+ * the adapter leaves out any implemented write method.
  *
  * With no plan, or a plan with no operations, an adapter sends exactly the
  * request it sends today.
@@ -101,6 +96,7 @@ export const READ_GRAPH_METHOD_MAINTENANCE = Object.freeze({
   readGraphInventory: 'read',
   listGraphsByPrefix: 'read',
   deleteBySubjectPrefix: 'delete-matching',
+  replaceSubjectProjection: 'declared',
   update: 'declared',
   countQuads: 'read',
   flush: 'read',
@@ -108,7 +104,7 @@ export const READ_GRAPH_METHOD_MAINTENANCE = Object.freeze({
 } as const satisfies Record<TripleStoreMethodName, ReadGraphMaintenance>);
 
 type MethodsCarryingPlans<T extends Record<string, ReadGraphMaintenance>> = {
-  [K in keyof T]: T[K] extends 'read' | 'none' | 'insert' ? never : K;
+  [K in keyof T]: T[K] extends 'read' | 'none' ? never : K;
 }[keyof T];
 
 /** The write methods whose adapter sends a {@link ReadGraphWritePlan} in the request that changes the data. */
@@ -117,7 +113,7 @@ export type ReadGraphPlannedMethod = MethodsCarryingPlans<typeof READ_GRAPH_METH
 /** Every method in {@link ReadGraphPlannedMethod}, in a fixed order. */
 export const READ_GRAPH_PLANNED_METHODS: readonly ReadGraphPlannedMethod[] = Object.freeze(
   (Object.keys(READ_GRAPH_METHOD_MAINTENANCE) as TripleStoreMethodName[])
-    .filter((method): method is ReadGraphPlannedMethod => !['read', 'none', 'insert'].includes(READ_GRAPH_METHOD_MAINTENANCE[method]))
+    .filter((method): method is ReadGraphPlannedMethod => !['read', 'none'].includes(READ_GRAPH_METHOD_MAINTENANCE[method]))
     .sort(),
 );
 
@@ -169,6 +165,37 @@ export interface ReadGraphAdapterCapabilities {
    * read graphs dirty and sends the delete without one.
    */
   readonly plansBlankNodeDeletes?: boolean;
+  /**
+   * How a build reads a member graph too large for one copy, to copy it in windows (`./member-window-copy.ts`):
+   * - `'offset'`: in pages by `OFFSET`, for an engine that reads an unchanged graph in one order on every request;
+   * - `'stream'`: in one read, streamed ({@link ReadGraphStreamingAdapter}), for an engine that keeps no position in
+   *   a graph. Blazegraph's `OFFSET` pages take other triples from one request to the next, and its positional read
+   *   (`bd:slice`) caches where a graph starts, which goes stale when a graph before it changes.
+   *
+   * Absent means the adapter knows of no such read, as for an endpoint behind the generic SPARQL adapter: a window
+   * read in an order of its own could leave triples out of every copy. A build then copies a member graph over the
+   * budget whole, in one operation, as it did before windows.
+   */
+  readonly memberPages?: 'offset' | 'stream';
+}
+
+/** One SELECT whose rows are read a batch at a time: the answer is read no further until the batch is taken. */
+export interface SelectRowStream {
+  /** Hand the rows to `consume` in batches of at most `batchSize`. Resolves with the number of rows. */
+  read(batchSize: number, consume: (rows: Array<Record<string, string>>) => Promise<void>): Promise<number>;
+  /** Stop reading, and ask the store to end the query. Nothing once the rows are all read. */
+  cancel(): Promise<void>;
+}
+
+/** An adapter that declares `memberPages: 'stream'`: it sends one SELECT and streams its rows. */
+export interface ReadGraphStreamingAdapter {
+  streamSelect(sparql: string, options?: QueryOptions): Promise<SelectRowStream>;
+}
+
+/** The streamed reads of a store object, or `undefined` when it has none. */
+export function streamingAdapterOf(store: unknown): ReadGraphStreamingAdapter | undefined {
+  return typeof store === 'object' && store !== null && typeof (store as Partial<ReadGraphStreamingAdapter>).streamSelect === 'function'
+    ? store as ReadGraphStreamingAdapter : undefined;
 }
 
 /** An adapter that declares its read-graph capabilities. */

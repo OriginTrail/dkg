@@ -74,7 +74,7 @@ export class ContextGraphSubscriptionPersistScheduler extends KeyedPersistSchedu
     });
   }
 
-  override enqueue(key: string, write: () => Promise<void>): Promise<void> {
+  override enqueue(key: string, write: () => Promise<void>): Promise<'applied'> {
     // Each write is deferred on its own, including one that reaches the head of
     // its lane behind another write. A synchronous throw from `write` becomes
     // this caller's rejection, and the lane keeps draining.

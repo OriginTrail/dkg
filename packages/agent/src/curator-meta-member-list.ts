@@ -20,7 +20,7 @@ import {
   contextGraphDataGraphUri,
   DKG_ONTOLOGY,
 } from '@origintrail-official/dkg-core';
-import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
+import { PreparedSubjectProjection, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { stripLiteral } from './dkg-agent-utils.js';
 
 /** The root `_meta` predicates of a graph's member list. */
@@ -39,6 +39,15 @@ export const MEMBER_LIST_ROOT_PREDICATES: readonly string[] = Object.freeze([
 export const ACCESS_ROW_ROOT_PREDICATES: ReadonlySet<string> = new Set([
   ...MEMBER_LIST_ROOT_PREDICATES,
   DKG_ONTOLOGY.DKG_PARTICIPANT_IDENTITY_ID,
+]);
+
+/** Include delegations that retain only timestamps after an interrupted write. */
+export const DELEGATION_SUBJECT_PREDICATES: readonly string[] = Object.freeze([
+  DKG_ONTOLOGY.DKG_DELEGATION_AGENT,
+  DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT,
+  DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT,
+  DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER,
+  DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY,
 ]);
 
 /** The subject prefix of a graph's agent delegations. */
@@ -78,60 +87,40 @@ export function snapshotNamesCurator(
   ));
 }
 
-/** The member-list rows of the graph's root this node holds, revocations aside (read separately). */
-export async function readLocalMemberListRootRows(
+/** A local revocation alone must not prevent a relayed member list from filling an empty one. */
+export async function hasLocalMemberList(
   store: TripleStore,
   metaGraph: string,
   contextGraphUri: string,
-): Promise<Quad[]> {
+): Promise<boolean> {
   const kept = MEMBER_LIST_ROOT_PREDICATES.filter((predicate) => predicate !== DKG_ONTOLOGY.DKG_REVOKED_AGENT);
   const result = await store.query(`
-    SELECT ?p ?o WHERE {
+    ASK WHERE {
       GRAPH <${assertSafeIri(metaGraph)}> {
         <${assertSafeIri(contextGraphUri)}> ?p ?o .
         VALUES ?p { ${kept.map((predicate) => `<${assertSafeIri(predicate)}>`).join(' ')} }
       }
     }
   `, { source: 'agent.metaRefresh.readLocalMemberList' });
-  if (result.type !== 'bindings') throw new Error('Curator metadata replacement requires control-plane bindings');
-  return result.bindings
-    .filter((row) => typeof row['p'] === 'string' && typeof row['o'] === 'string')
-    .map((row) => ({ subject: contextGraphUri, predicate: row['p']!, object: row['o']!, graph: metaGraph }));
+  if (result.type !== 'boolean' || typeof result.value !== 'boolean') {
+    throw new Error('Curator metadata replacement requires a boolean member-list result');
+  }
+  return result.value;
 }
 
 /**
- * Replace the definition in a graph's root `_meta` with the staged one and keep
- * the member list this node holds: the root's member-list rows and the
- * delegations are not touched. A row the staged definition repeats stays in
- * place instead of being deleted and inserted again, so the result does not
- * depend on the order in which a store applies the two halves.
+ * A definition-only refresh keeps the local member list. For an authoritative
+ * snapshot, also replace delegations with any protocol anchor (including
+ * timestamp-only remnants), retaining the node-local root revocation rows.
  */
-export function replaceCuratorMetaDefinitionSparql(
-  contextGraphId: string,
-  metaGraph: string,
-  stagingGraph: string,
-): string {
-  const root = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
-  assertSafeIri(metaGraph);
-  assertSafeIri(stagingGraph);
-  const memberList = MEMBER_LIST_ROOT_PREDICATES.map((predicate) => `<${assertSafeIri(predicate)}>`).join(', ');
-  return `DELETE {
-    GRAPH <${metaGraph}> { <${root}> ?stalePredicate ?staleObject . }
-  }
-  INSERT {
-    GRAPH <${metaGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
-  }
-  WHERE {
-    {
-      GRAPH <${metaGraph}> {
-        <${root}> ?stalePredicate ?staleObject .
-        FILTER (?stalePredicate NOT IN (${memberList}))
-        FILTER NOT EXISTS { GRAPH <${stagingGraph}> { <${root}> ?stalePredicate ?staleObject . } }
-      }
-    }
-    UNION
-    {
-      GRAPH <${stagingGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
-    }
-  }`;
+export function prepareCuratorMetaReplacement(
+  contextGraphId: string, graph: string, snapshot: readonly Quad[], keepLocalMembers: boolean,
+) {
+  const root = contextGraphDataGraphUri(contextGraphId);
+  return new PreparedSubjectProjection(keepLocalMembers
+    ? { graph, root, keepPredicates: MEMBER_LIST_ROOT_PREDICATES }
+    : {
+      graph, root, keepPredicates: [DKG_ONTOLOGY.DKG_REVOKED_AGENT],
+      related: { subjectPrefix: memberDelegationPrefix(contextGraphId), anchors: DELEGATION_SUBJECT_PREDICATES },
+    }, snapshot);
 }

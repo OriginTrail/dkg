@@ -15,6 +15,10 @@
  * retracts and copies on the server: no write skips maintenance.
  */
 
+import {
+  MemoryLayer, compareCodePoint, contextGraphDataGraphUri, readGraphIri, readScope, validateSubGraphName,
+} from '@origintrail-official/dkg-core';
+import { memberRevisionChange } from './member-revision.js';
 import type { SparqlTermRenderer } from '../adapters/sparql-term-policy.js';
 import type { Quad } from '../triple-store.js';
 import {
@@ -27,6 +31,42 @@ import {
   readGraphReferenceProcedure,
   type ReadGraphTarget,
 } from './statements.js';
+
+export interface MaintainedReadGraph {
+  readonly target: ReadGraphTarget;
+  readonly members: ReadonlySet<string>;
+}
+
+export type ReadGraphWriteTarget =
+  | { readonly readGraph: string; readonly kind: 'incremental'; readonly maintenance: MaintainedReadGraph }
+  | { readonly readGraph: string; readonly kind: 'bulk' };
+
+/** Recompute under the locks. Bulk supersedes incremental maintenance even for
+ * a graph with no local row, since another process may have built it. */
+export function readGraphWriteTargets(maintained: readonly MaintainedReadGraph[], bulk: readonly string[]): ReadGraphWriteTarget[] {
+  const targets = new Map<string, ReadGraphWriteTarget>();
+  for (const maintenance of maintained) {
+    const { readGraph } = maintenance.target;
+    targets.set(readGraph, { readGraph, kind: 'incremental', maintenance });
+  }
+  for (const readGraph of bulk) targets.set(readGraph, { readGraph, kind: 'bulk' });
+  return [...targets.values()];
+}
+
+/** Conservative root/subgraph candidates, derived without a process-local registry. */
+export function importReadGraphs(contextGraphId: string, write: ReadGraphWrite): string[] {
+  const prefix = `${contextGraphDataGraphUri(contextGraphId)}/`;
+  const graphs = new Set<string>();
+  for (const graph of readGraphWriteGraphs(write)) {
+    if (!graph.startsWith(prefix)) continue;
+    const parts = graph.slice(prefix.length).split('/');
+    const layerAt = parts.indexOf('_shared_memory');
+    if (layerAt !== 0 && (layerAt !== 1 || !validateSubGraphName(parts[0]!).valid)) continue;
+    graphs.add(readGraphIri({ scope: readScope(contextGraphId), layer: MemoryLayer.SharedWorkingMemory }));
+    if (layerAt === 1) graphs.add(readGraphIri({ scope: readScope(contextGraphId, parts[0]!), layer: MemoryLayer.SharedWorkingMemory }));
+  }
+  return [...graphs].sort(compareCodePoint);
+}
 
 /** A write, as the read-graph layer sees it. */
 export type ReadGraphWrite =
@@ -75,7 +115,7 @@ export interface ReadGraphWriteChange {
  * write that are members of the read graph; the others are ignored. `render`
  * is the renderer the adapter uses for its own statement.
  */
-export function readGraphWriteChange(
+function dataChange(
   write: ReadGraphWrite,
   target: ReadGraphTarget,
   members: ReadonlySet<string>,
@@ -111,6 +151,12 @@ export function readGraphWriteChange(
       };
     }
   }
+}
+
+export function readGraphWriteChange(write: ReadGraphWrite, target: ReadGraphTarget, members: ReadonlySet<string>, render: SparqlTermRenderer, serialUpdates = true): ReadGraphWriteChange {
+  const data = dataChange(write, target, members, render);
+  const revision = memberRevisionChange(target.readGraph, readGraphWriteGraphs(write).filter(graph => members.has(graph)), serialUpdates);
+  return { ...data, before: [...revision.before, ...data.before], after: [...data.after, ...revision.after] };
 }
 
 /** Join the changes of several read graphs into one write's quads and operations. */

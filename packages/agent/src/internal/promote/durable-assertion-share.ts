@@ -112,6 +112,7 @@ export async function promoteAssertion(agent: DKGAgent, contextGraphId: string, 
     promotedAllRoots,
     shareOperationId,
     shareEvidence,
+    swmObservationOwner,
   } = await agent.publisher.assertionPromote(
     contextGraphId,
     name,
@@ -132,7 +133,6 @@ export async function promoteAssertion(agent: DKGAgent, contextGraphId: string, 
           createOperationContext('share'),
           gossipSigner,
           shareOperationId,
-          { subGraphName: options.subGraphName ?? null },
         );
       } catch (err: any) {
         warn(`Promote gossip failed (local SWM committed): ${err?.message ?? err}`);
@@ -152,7 +152,7 @@ export async function promoteAssertion(agent: DKGAgent, contextGraphId: string, 
         lifecycleAgentAddress: promoteAgentAddress,
         ctx: createOperationContext('share'),
         ...(execution.kind === 'bound' ? { recoveryBinding: execution.binding }
-          : { shareOperationId: shareOperationId ?? null }),
+          : { shareOperationId: shareOperationId ?? null, swmObservationOwner }),
       });
     }
     if (!promotedAllRoots && execution.kind === 'bound' && execution.binding.inventoryRequired) {
@@ -170,7 +170,7 @@ export async function promoteAssertion(agent: DKGAgent, contextGraphId: string, 
     // The bound job keeps the obligation, so the failure is still thrown; it carries the
     // committed share only for the one-shot answer of a pending catalog handoff.
     if (execution.kind === 'bound' && promotedAllRoots && shareOperationId) {
-      attachCommittedShare(error, { promotedCount, sealed: true, publishReady: true, shareOperationId });
+      throw attachCommittedShare(error, { promotedCount, sealed: true, publishReady: true, shareOperationId });
     }
     throw error;
   }

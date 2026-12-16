@@ -17,6 +17,7 @@ import {
   isSyncBackoffWorthyError,
   isSyncTransportFailure,
   isSyncValidationRejection,
+  toSyncFailedAfterAnswerError,
   toSyncPeerRespondedError,
 } from '../error-tags.js';
 import { syncPlaneFor } from '../attempt-telemetry.js';
@@ -202,6 +203,13 @@ interface SyncPageResultFields {
   /** Raw responder-session coordinate after the last accepted page. */
   rawNextOffset?: number;
   checkpointKey: string;
+  /**
+   * Retryable transport interruptions this fetch went through: page attempts
+   * that were sent again, and the one that ended the fetch with an accepted
+   * prefix. Omitted when there were none, so a fetch that ran into its
+   * deadline on a quiet transport and one whose stream kept breaking differ.
+   */
+  transportInterruptions?: number;
 }
 
 /**
@@ -655,7 +663,9 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
 
   const allQuads: Quad[] = [];
   const allQuadRawOffsets: number[] = [];
-  let hasCompleteQuadRawOffsetMapping = true;
+  // Only durable DATA uses row coordinates for a partial checkpoint.
+  // Metadata and shared-memory fetches retain the phase cursor alone.
+  let hasCompleteQuadRawOffsetMapping = !includeSharedMemory && phase === 'data';
   // Check for a pre-aborted signal BEFORE starting phase telemetry so a caller
   // that passes an already-aborted signal never records a phase_start without a
   // terminal outcome. Every started phase is guaranteed a finish() below.
@@ -734,6 +744,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   };
   let acceptedHeapBytesEstimate = 0;
   let responsePages = 0;
+  let transportInterruptions = 0;
   let admissionOutcome: SyncAdmissionTerminalOutcome | undefined;
   let yielded = false;
   // Ordinary unknown paths start conservatively; a bounded exact singleton
@@ -940,6 +951,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         curOffset,
         () => adaptivePageSizer.current(),
         (attempt, delay, err) => {
+          if (isKnownRetryableSyncTransportInterruption(err)) transportInterruptions += 1;
           const adjustment = adaptivePageSizer.onRetryFailure(err, signal);
           const pageSizeNote = adjustment.currentPageSize < adjustment.previousPageSize
             ? `; reducing page size ${adjustment.previousPageSize}->${adjustment.currentPageSize}`
@@ -1010,22 +1022,22 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
           );
         }
         acceptedHeapBytesEstimate = nextAcceptedHeapBytesEstimate;
-        const sourceIndexes = parsed.sourceIndexes;
-        if (
-          sourceIndexes !== undefined
-          && sourceIndexes.length === parsed.quads.length
-          && sourceIndexes.every(
-            (index, position) => Number.isSafeInteger(index)
-              && index >= 0
-              && index < parsed.totalQuads
-              && (position === 0 || index > sourceIndexes[position - 1]!),
-          )
-        ) {
-          allQuadRawOffsets.push(...sourceIndexes.map((index) => curOffset + index));
-        } else if (parsed.totalQuads === parsed.quads.length) {
-          allQuadRawOffsets.push(...parsed.quads.map((_, index) => curOffset + index));
-        } else if (parsed.quads.length > 0) {
-          hasCompleteQuadRawOffsetMapping = false;
+        if (hasCompleteQuadRawOffsetMapping) {
+          const indexes = parsed.sourceIndexes;
+          const dense = parsed.totalQuads === parsed.quads.length;
+          const start = allQuadRawOffsets.length;
+          for (let i = 0; i < parsed.quads.length; i++) {
+            const index = dense ? i : indexes?.[i];
+            if (index === undefined || (!dense && indexes?.length !== parsed.quads.length)
+              || !Number.isSafeInteger(index) || index < 0 || index >= parsed.totalQuads
+              || (i > 0 && index + curOffset <= allQuadRawOffsets[start + i - 1]!)) {
+              // A later page cannot repair a missing raw coordinate.
+              hasCompleteQuadRawOffsetMapping = false;
+              allQuadRawOffsets.length = 0;
+              break;
+            }
+            allQuadRawOffsets.push(curOffset + index);
+          }
         }
       } catch (error) {
         throw toSyncPeerRespondedError(error);
@@ -1239,6 +1251,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         nextOffset: offset,
         rawNextOffset: offset,
         checkpointKey,
+        // The attempts that were sent again, and this last one.
+        transportInterruptions: transportInterruptions + 1,
       });
     }
 
@@ -1260,6 +1274,12 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     // tag, by which a sub-graph lookup asks a peer again.
     if (includeSharedMemory && (responsePages > 0 || rawResumedFromOffset > 0) && isSyncTransportFailure(err)) {
       throw toSyncPeerRespondedError(err);
+    }
+    // A durable phase keeps that plain tag and only notes that the responder had
+    // answered a page of it, for exact recovery to tell an interrupted transfer
+    // from a peer it never reached.
+    if (!includeSharedMemory && responsePages > 0 && isSyncTransportFailure(err)) {
+      throw toSyncFailedAfterAnswerError(err);
     }
     throw err;
     }
@@ -1319,6 +1339,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     nextOffset: offset,
     rawNextOffset: offset,
     checkpointKey,
+    ...(transportInterruptions > 0 ? { transportInterruptions } : {}),
     ...sharedMemoryCompletionFields(
       admissionOutcome ?? (yielded ? 'incomplete' : 'completed'),
     ),

@@ -91,6 +91,7 @@ export {
 } from './rfc64/recoverable-author-attestation-v1.js';
 export * from './rfc64/author-catalog-producer.js';
 export * from './rfc64/swm-author-inventory-producer-v1.js';
+export * from './rfc64/swm-inventory-size-v1.js';
 export * from './rfc64/swm-inventory-catalog-reconciler-v1.js';
 export * from './rfc64/public-catalog-transport-v1.js';
 export * from './rfc64/public-catalog-current-head-discovery-v1.js';
@@ -696,3 +697,22 @@ export type { PreparedSnapshotCheckpoint, SnapshotCheckpointManifest, VerifiedNa
 export { ListContextGraphsBudgetExceeded, isListContextGraphsBudgetExceeded, type ListContextGraphsBudgetExceededLike } from './context-graph-list-budget-error.js';
 
 export { readableViewSemanticsDeltaReport } from './view-semantics-delta-report.js';
+
+export type { PublishAuthorSelection } from './internal/knowledge-asset-vm-publish-request.js';
+
+export { SwmCatchupRounds, type SwmCatchupDiagnostics } from './sync/swm-catchup-rounds.js';
+export {
+  addCatchupPlaneEvidence,
+  catchupPeerPlaneEvidence,
+  catchupPlaneCompletedWithoutFailure,
+  catchupPlaneProvenByAuthorityHostedEmpty,
+  catchupPlaneProvenByData,
+  catchupPlaneProvenByHeldContent,
+  catchupPlaneProvenBySelectedScope,
+  catchupPlaneProvenByUnanimousEmpty,
+  catchupPlaneReady,
+  catchupUnanimousEmptyPersistable,
+  type CatchupPhaseProgress,
+  type CatchupPlaneCompletionEvidence,
+  type CatchupPlaneRoundDiagnostics,
+} from './sync/catchup-proof.js';

@@ -14,6 +14,7 @@ import { applyPublishedNamedKaVmLifecycle, type PublishedNamedKaVmLifecycleWrite
 
 export { createListContextGraphsCacheInvalidatingStore } from './internal/context-graph-cache-invalidating-store.js';
 import type { VmRecoveryCoreTransportPreferencePolicy } from './vm-recovery-core-transport-preference.js';
+import { VmRecoveryRotationPolicy } from './vm-recovery-rotation-policy.js';
 import { VmRecoveryTransportBudgetPolicy } from './vm-recovery-transport-budget-policy.js';
 import { VmRecoveryStreamSetbackPolicy } from './vm-recovery-stream-setback-policy.js';
 import type { RandomSamplingRuntime } from './random-sampling-runtime.js';
@@ -229,7 +230,7 @@ import { clearDischargedStorageAckCopies, type StorageAckCopyCleanupWriter,
   FileWorkspacePublicSnapshotStore,
   parseWorkspacePublicSnapshotNQuads,
   type AsyncPromoteQueue, type AsyncPromoteQueueConfig,
-  type PromoteJobRetirer, type PromoteTerminalJobClearer, type PromoteShareReconciler,
+  type PromoteRetentionOwner, type PromoteJobRetirer, type PromoteTerminalJobClearer, type PromoteShareReconciler,
   type PromoteJob, type PromoteListFilter,
   wrapAsRpcPreconditionIfApplicable,
   type PublishOptions, type PublishResult, type PhaseCallback, type KAMetadata, type CASCondition,
@@ -466,7 +467,6 @@ import {
   type ContextGraphSubscriptionRehydrationInternalStatus,
   type ContextGraphSubscriptionStore,
   type SelectedVmReconcileCursorRecord,
-  type VmReconcileRotationRecord,
   type ContextGraphMemberPrincipalType,
   type ContextGraphMemberStatus,
   type ContextGraphMembershipRecord,
@@ -695,7 +695,7 @@ export class DKGAgentBase {
   // Typed with the terminal-clear capability at the ownership boundary (not cast at the
   // getter): the only assigned value is `TripleStoreAsyncPromoteQueue`, which implements it,
   // and any test/subclass substituting a queue must now satisfy the clearer at compile time.
-  protected _promoteQueue?: AsyncPromoteQueue & PromoteTerminalJobClearer & PromoteShareReconciler & PromoteJobRetirer;
+  protected _promoteQueue?: AsyncPromoteQueue & PromoteTerminalJobClearer & PromoteShareReconciler & PromoteJobRetirer & PromoteRetentionOwner;
   /**
    * Override for tests / future operator config. When set before
    * `promoteQueue` is first accessed, the queue is constructed with
@@ -1186,6 +1186,8 @@ export class DKGAgentBase {
    * peers.
    */
   static readonly VM_REFRESH_PEER_STEP_TIMEOUT_MS = 20_000;
+  /** Bound each chain read independently of the longer transfer budget. */
+  static readonly VM_REFRESH_CHAIN_READ_TIMEOUT_MS = 20_000;
   /**
    * Backstop for one whole refresh attempt, above the per-step bounds and the
    * durable sync's own transfer budget for up to `VM_RECONCILE_EXACT_PEER_MAX`
@@ -1229,6 +1231,7 @@ export class DKGAgentBase {
 
   protected messageHandler: MessageHandler | null = null;
   protected chainPoller: ChainEventPoller | null = null;
+  protected legacyPublishHandler?: PublishHandler;
   /** Owns peer-event admission for the current node lifetime. */
   protected peerSyncSession = PeerSyncSession.stopped();
   protected swmCleanupTimer: ReturnType<typeof setInterval> | null = null;
@@ -1238,16 +1241,12 @@ export class DKGAgentBase {
   protected vmReconcileTimer: ReturnType<typeof setInterval> | null = null;
   /** One host-owned runtime for foreground dispatch and retained sweep admission. */
   protected vmReconcileScheduling?: VmReconcileSchedulingRuntime<ContextGraphReconcileResult>;
-  /** Closed dispatcher retained until every physically active worker settles. */
-  protected vmReconcileRetirement: Promise<void> | null = null;
   /** Node-owned cancellation, generation fencing and physical retirement. */
   protected readonly workLifetime = new AgentWorkLifetime();
   /** Admitted authenticated graph-scoped stores must physically drain before backing-store teardown. */
   protected graphScopedStoreClosed = false;
   /** True only after startup has installed every dependency the VM worker uses. */
   protected vmReconcileRuntimeReady = false;
-  /** A timed-out physical retirement quarantines this instance until stop is retried. */
-  protected vmReconcileShutdownBlocked = false;
   /** Deterministically staggered cold-start prime, separate from the interval. */
   protected vmReconcileStartupTimer: ReturnType<typeof setTimeout> | null = null;
   /** Phase B — in-memory reconcile cursor per local CG id (watermark + `ahead`). */
@@ -1332,17 +1331,17 @@ export class DKGAgentBase {
   }
   /** StorageACK declines per minute bucket and code, for the last hour. */
   protected readonly storageAckDeclineBuckets = new Map<number, Map<string, number>>();
-  /** Bounded, process-local clean-absence rotations for production VM recovery. */
-  protected readonly vmReconcileRotationState = new Map<string, VmReconcileRotationRecord>();
+  vmReconcileRotationNow(): number { return performance.now(); }
+  protected readonly vmReconcileRotationPolicy = new VmRecoveryRotationPolicy({
+    closed: () => this.vmReconcileRotationClosed,
+    now: () => this.vmReconcileRotationNow(), peerId: () => this.node.peerId.toString(),
+    maxEntries: DKGAgentBase.VM_RECONCILE_CACHE_MAX_ENTRIES, maxAdmissionCursors: DKGAgentBase.VM_RECONCILE_CG_STATE_MAX_ENTRIES,
+    maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS, baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
+  });
   protected readonly vmReconcileTransportBudgetPolicy = new VmRecoveryTransportBudgetPolicy();
   /** What a busy or broken exact-batch stream costs its peer in a graph's recovery. */
   protected readonly vmReconcileStreamSetbackPolicy = new VmRecoveryStreamSetbackPolicy();
-  /**
-   * #2858 — confirmed VM copies behind an on-chain update, queued by the
-   * `KnowledgeAssetUpdated` nudge and worked off by a refresh worker each
-   * graph's reconcile pass starts. Retries follow the recovery backoff (sweep
-   * interval, doubling, to the recovery ceiling).
-   */
+  /** Confirmed copies behind chain updates; graph workers retry with bounded backoff (#2858). */
   protected readonly vmRefreshQueue = new VmRefreshQueue({
     maxEntries: DKGAgentBase.VM_REFRESH_MAX_ENTRIES,
     baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
@@ -1351,8 +1350,6 @@ export class DKGAgentBase {
   });
   /** #2858 — the running refresh worker of each graph, at most one per graph. */
   protected readonly vmRefreshWorkers = new Map<string, Promise<void>>();
-  /** Next stable batch index to consider when the bounded rotation cache has waiters. */
-  protected readonly vmReconcileRotationAdmissionCursorByCg = new Map<string, number>();
   /** Last resolved curator peers, used to keep the capped exact-recovery roster authoritative. */
   protected readonly vmReconcileCuratorPeersByCg = new Map<string, string[]>();
   /**
@@ -1370,7 +1367,6 @@ export class DKGAgentBase {
   protected readonly vmReconcileCuratorPageCursorByCg = new Map<string, string>();
   /** Bounded per-principal persistence lanes keep compensation ordered without heap backlog. */
   protected readonly contextGraphMembershipPersistence = new ContextGraphMembershipPersistScheduler();
-  protected contextGraphMembershipPersistenceShutdownBlocked = false;
   static readonly CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS = 5_000;
   /**
    * Per-context-graph subscription store writes. Membership and subscription
@@ -1379,7 +1375,6 @@ export class DKGAgentBase {
    * the two to make progress independently.
    */
   protected readonly contextGraphSubscriptionPersistence = new ContextGraphSubscriptionPersistScheduler();
-  protected contextGraphSubscriptionPersistenceShutdownBlocked = false;
   static readonly CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS = 5_000;
   /** Late exact responses must not mutate rotation state after shutdown begins. */
   protected vmReconcileRotationClosed = false;

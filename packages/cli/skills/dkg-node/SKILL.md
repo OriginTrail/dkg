@@ -21,20 +21,12 @@ If the Node UI injects a target context graph for the turn, use that target dire
 
 ### Context Graph IDs
 
-For write or mutation routes, always pass the injected target context graph id,
-an exact existing context graph id from `dkg_list_context_graphs` /
-`GET /api/context-graph/list`, or the full `did:dkg:context-graph:<id>` URI.
+For writes and mutations, pass the injected target, an exact context graph ID from `dkg_list_context_graphs` / `GET /api/context-graph/list`, or its full `did:dkg:context-graph:<id>` URI.
 
-- A context graph created locally can have a bare canonical id, for example
-  `local-notes`, with full URI `did:dkg:context-graph:local-notes`.
-- A joined or curated context graph can have a curator-scoped canonical id, for
-  example `0x1234567890abcdef1234567890abcdef12345678/team-notes`, with full
-  URI `did:dkg:context-graph:0x1234567890abcdef1234567890abcdef12345678/team-notes`.
+- Local graphs can have bare IDs: `local-notes`, with URI `did:dkg:context-graph:local-notes`.
+- Joined or curated graphs can have curator-scoped IDs: `0x1234567890abcdef1234567890abcdef12345678/team-notes`, with URI `did:dkg:context-graph:0x1234567890abcdef1234567890abcdef12345678/team-notes`.
 
-Do not guess from the display name, shorten a curator-scoped id, or pass only a
-suffix slug such as `team-notes` when the listed id is
-`0x.../team-notes`. Write routes reject unknown, ambiguous, or non-canonical
-targets before writing so they cannot accidentally create shadow context graphs.
+Do not guess from display names, shorten curator-scoped IDs, or pass `team-notes` for `0x.../team-notes`. Write routes reject unknown, ambiguous, or non-canonical targets before writing to prevent shadow context graphs.
 
 ## 1a. Operating the node (install, update, troubleshoot)
 
@@ -230,6 +222,8 @@ Drop to HTTP when the operation isn't in the table — participant self-service 
 | `dkg_marketplace_call` | `POST /api/marketplace/agent/chat` | Call a model service through the node, charged to the access key the node operator named; the agent never holds a key |
 | `dkg_marketplace_budget` | `GET /api/marketplace/agent` | What each budget of the running and the next epoch used and has left, what agents may still spend, and the calls' key |
 
+**Paying for marketplace services.** The node's plan pays each service's monthly amount up front for every epoch, and unused budget is not refunded. So when you help set a plan, suggest a reasonable monthly amount, not the most a month could need. While a renewing plan is saved, the node tops up a budget of the running epoch automatically before it runs out. The top-up covers the rest of the epoch, up to the plan's `topUpLimit` (by default one more monthly amount per service and epoch; `0` turns it off; at most `10`, with up to four decimals). A refused top-up raises an alert, and the node sends no other that epoch until someone tops the budget up by hand, even once the cause is fixed. A budget keeps its price cap until its epoch ends: a higher cap in the plan applies from the next epoch, and a seller priced above the old cap waits until then.
+
 P2P tools fail gracefully when the peer is offline. **Publishing to Verifiable Memory has exactly one
 agent tool:** `dkg_knowledge_asset_publish` (`/vm/publish`) — it publishes one sealed assertion by name, takes
 **no selector** (the seal commits the whole assertion), is multi-root-safe, auto-registers the CG on first
@@ -270,7 +264,7 @@ writable only by your peer ID, never gossiped. Use them to stage knowledge befor
   Body: `{ "contextGraphId": "...", "layer": "swm" | "vm", "onConflict"?: "reject" | "replace", "subGraphName"?: "..." }`. Returns `{ wmDraft: "open", seededFrom: { layer }, ... }`; an existing dirty draft → `409 WM_DRAFT_CONFLICT` unless `onConflict: "replace"`. For exact lost-response recovery, add `recoverExact: { kaUal, assertionVersion, merkleRoot }` retained before the original pull (reject mode only). This verifies both existing draft partitions under the lifecycle lock without returning private payload or changing the draft; success adds `recovered:true` and scope-bound `draftEvidence`. It is a snapshot, not authorization for later replacement. See the [recovery contract and CLI flags](https://github.com/OriginTrail/dkg/blob/testnet-canary/docs/use-dkg/wm-draft-recovery.md).
 - `POST /api/knowledge-assets/{name}/swm/share` — share assertion triples to SWM (synchronous; returns once SWM insert + gossip complete). Formerly "promote". A **full** share (`entities` omitted or `"all"`) **seals by default** and is then publish-ready; `"skipSeal": true` is refused with `400 { code: "UNSEALED_SHARE_UNSUPPORTED" }`. Shares are **atomic**: any `entities` array (a subset of root entities) is refused with `400 { code: "KA_ATOMIC_SHARE_REQUIRED" }` — to share some entities on their own, put them in a separate Knowledge Asset. If a default (sealing) full share cannot seal — a rare residual capability gap (no local key / non-V10 adapter; an unregistered CG is no longer a gap) — it **fails closed**: `409 { code: "UNSEALED_SHARE_BLOCKED", error, recovery }` with **Working Memory preserved** (no silent unsealed share); resolve the signing capability (a local agent key + a V10 chain adapter), then retry.
   Body: `{ "contextGraphId": "...", "subGraphName"?: "..." }` (`"entities": "all"` and `"skipSeal": false` are still accepted and change nothing). Returns `{ swmShared: true, promotedCount, sealed, publishReady }` — `sealed`/`publishReady` describe THIS share.
-- `POST /api/knowledge-assets/{name}/swm/share-async` — enqueue the same promote for an in-daemon worker to handle in the background. Returns `200 { jobId, state: "queued" }` once the job is stored; the share runs later, so poll the job. Use this for bulk importers where waiting for the synchronous round-trip is the bottleneck (the Graphify import RFC `docs/archive/internal/specs/SPEC_ASYNC_PROMOTE_QUEUE.md` explains the motivation). See §8 "Async promote queue" for the inspection routes.
+- `POST /api/knowledge-assets/{name}/swm/share-async` — enqueue the same promote for an in-daemon worker to handle in the background. Returns `200 { jobId, state: "queued" }` once the job is stored; the share runs later, so poll the job. Use this for bulk importers where waiting for the synchronous round-trip is the bottleneck (the Graphify import RFC `docs/archive/internal/specs/SPEC_ASYNC_PROMOTE_QUEUE.md` explains the motivation). See §8 "Async promote queue" for the inspection routes. Persistent nodes also retain unfinished local catalog-inventory observation across restart; keep the node data directory and resolve logged authority/signer failures without creating a replacement KA. This recovery observes a committed share and never submits a VM transaction.
 - `POST /api/knowledge-assets/{name}/wm/discard` — drop the assertion graph
   Body: `{ "contextGraphId": "...", "subGraphName"?: "..." }`
 - `POST /api/knowledge-assets/{name}/wm/import-file` — import a document (multipart/form-data) — see §7
@@ -296,6 +290,10 @@ SWM is for knowledge you've shared from WM and want peers to see. Agents put dat
 
 - `POST /api/knowledge-assets/{name}/swm/share` — the canonical way an agent puts a named assertion into SWM (after `create` → `write`); a full share seals by default and is publish-ready. **This is the agent path** — see §5 WM and the lifecycle in §3.
 - `POST /api/knowledge-assets/{name}/swm/share-async` — enqueue the same WM→SWM share for the in-daemon worker. Use this for bulk importers that should not block on the synchronous share round.
+
+A successful synchronous share (or one-shot create with `alsoShareSwm: true`) may include `catalogHandoff: { state: "pending", reason, recoveryJobId, recoveryStatusUrl }` alongside `swmShared: true`, `sealed: true`, and `publishReady: true`. The share is already committed, but its durable recovery job still owes the catalog handoff. Follow `GET recoveryStatusUrl` or `dkg ka share-job <recoveryJobId>` until it succeeds; inspect a stopped job using the share recovery operations. Do not resend the share or create another asset for the same content.
+
+Until that original job releases the asset, write, discard and reopen can return `409 KA_PROMOTE_RECOVERY_REQUIRED` with the recovery job details. Wait for recovery before editing. `publishReady: true` does not assert completed catalog delivery.
 
 > **No loose SWM writes.** Agent-facing producers must author a named knowledge
 > asset and move it through WM→SWM→VM. The legacy loose-write SWM routes were
@@ -326,21 +324,17 @@ assertion** — it never confers authorship. It must be **top level** (inside `o
 rejected `400`), and an address that is not a resident candidate is rejected
 `409 { code: "ASSERTION_AUTHOR_NOT_RESIDENT", candidates: [...] }` rather than publishing
 anything. Publishing another author's KA works for the initial **mint** (their sealed
-attestation is replayed), but an **update** of a foreign author's KA needs that author's key
-to be custodial on this node — otherwise use `/api/update` with a pre-signed
-`UpdateAuthorAttestation`.
+attestation is replayed), but an **update** requires a signer for that author.
+A local custodial key, configured external author signer or matching publisher wallet can
+supply the signature. Otherwise use `/api/update` with a pre-signed `UpdateAuthorAttestation`.
 
-How that surfaces differs by lane, deliberately. On the **synchronous** `vm/publish` the node
-knows the signer, so it answers `409 PUBLISH_AUTHOR_NOT_CUSTODIAL` immediately. On
-**`vm/publish-async`** the publisher wallet is chosen later by whichever worker claims the
-job, so at accept time the node cannot know which signer will run it; rather than refuse a
-publish a different wallet could have made, it accepts (`202`) and the condition surfaces
-when the worker runs — as a **terminal** job failure with
-`code: "authority_forbidden"` (`retryable: false`, `resolution: "fail_job"`), carrying the
-signer's message. It is deliberately *not* retried: no amount of retrying makes the node able
-to sign for that author. Poll `/api/publisher/job` for that failure, or read the
-`agentAddress` echoed in the 202 body to confirm which author was selected before the job
-runs.
+The synchronous `vm/publish` checks the executing publisher. The `vm/publish-async` lane
+returns `409 PUBLISH_AUTHOR_NOT_CUSTODIAL` before enqueue only when all candidate publishers
+definitively refuse the update. A possible signer or an inconclusive lookup permits
+admission. A `202` response does not reserve a wallet. If the claiming worker cannot sign,
+the job can still end with `authority_forbidden` (`retryable: false`). Check the selected
+`agentAddress` in the response and poll `/api/publisher/job` for the outcome.
+
 **Preconditions:** the assertion must be finalized **and** present in SWM (else
 `409 VM_PUBLISH_PRECONDITION`), and the context graph must be registered on-chain — which
 `vm/publish` does **automatically on first publish** (no flag needed; costs gas/TRAC). Returns the
@@ -878,7 +872,7 @@ Failure classifications you'll see in the job's `lastError.code`:
 | `cap_exceeded` | no | `Promoted assertion too large for gossip` (4 MiB) or `Request body too large` (256 KB) | Split the content into smaller Knowledge Assets and enqueue each one — shares are atomic, and the queue can't subdivide on its own. |
 | `fatal` | no | Bad request, missing assertion, etc. | Inspect the error message, fix the cause, then `POST /api/knowledge-assets/swm/share-jobs/{jobId}/recover`. |
 
-A `fatal` job with `lastError.diagnosticCode: "SWM_INVENTORY_TOO_LARGE"` reached the author's signed share inventory limit in that graph. Keep the job; recover it only after assets have left the inventory (see `docs/use-dkg/knowledge-asset-lifecycle.md`).
+A `fatal` job with `lastError.diagnosticCode: "SWM_INVENTORY_TOO_LARGE"` reached the author's signed share inventory limit in that graph. Keep the job; recover it only after assets have left the inventory (see `docs/use-dkg/knowledge-asset-lifecycle.md`). In a registered private graph, assets stay in the inventory, which holds up to 1,000,000 of them per author.
 
 ### TRAC auto-approve policy (V10 publish + update)
 
@@ -932,7 +926,7 @@ This entire surface was empirically driven by [PR #720](https://github.com/Origi
 | 409 | Conflict — name collision, concurrent modification, or another job holding this KA (`existingJobId`, from `share-async` or `publish-async`) | Read the error. With `existingJobId`, read that job, and poll it if it is a share or carries your seal (`docs/build/async-jobs.md`). Never rename a Knowledge Asset to get past a conflict |
 | 429 | Rate limited | Wait and retry with backoff |
 | 502 | Chain/upstream error — incl. `vm/publish` "did not confirm" | Retry — transient blockchain issue (do not blind-retry a confirmed mint) |
-| 503 | Service unavailable: the node is starting or stopping, or retryable store pressure (`retryable: true`, `Retry-After` header). Store pressure is `code: "STORE_SCHEDULER_BUSY"` (its `priority` names the refusing lane: `ack`, `health`, `normal`, `background`, or `control` for the async queues' own store slots) or `STORE_OPERATION_TIMEOUT`; `share-async` answers `PROMOTE_ADMISSION_UNAVAILABLE` with `admissionOutcome` | Wait `Retry-After` seconds. Retry reads as they are (a list cursor stays valid); resend a publish only on `jobCreated: false`, else find its job first (`GET /api/publisher/job?id=` or `job-by-intent`; see `docs/build/async-jobs.md`). Never re-share under a new name. On `admissionOutcome: "indeterminate"` poll `statusPath` and do not resend; a missing job there does not prove it was not admitted |
+| 503 | Service unavailable: the node is starting or stopping, or retryable store pressure (`retryable: true`, `Retry-After` header). Store pressure is `code: "STORE_SCHEDULER_BUSY"` (its `priority` names the refusing lane: `ack`, `health`, `normal`, `background`, or `control` for the async queues' own store slots) or `STORE_OPERATION_TIMEOUT`; `share-async` answers `PROMOTE_ADMISSION_UNAVAILABLE` with `admissionOutcome`; `PROMOTE_RETRYABLE_FAILURE` means a share prerequisite is temporarily unavailable | Wait `Retry-After` seconds. Retry reads as they are (a list cursor stays valid); resend a publish only on `jobCreated: false`, else find its job first (`GET /api/publisher/job?id=` or `job-by-intent`; see `docs/build/async-jobs.md`). For `PROMOTE_RETRYABLE_FAILURE`, honor `Retry-After` and share the same name again; a one-shot create can instead carry this code with `retryable: true` in its 207 `errors` entry, so retry only the share. Never re-share under a new name. On `admissionOutcome: "indeterminate"` poll `statusPath` and do not resend; a missing job there does not prove it was not admitted |
 
 ## 10. Common Workflows
 
@@ -945,13 +939,9 @@ This entire surface was empirically driven by [PR #720](https://github.com/Origi
 5. **Share** to SWM when ready for peers (`POST /api/knowledge-assets/{name}/swm/share`, `entities: "all"`)
 6. **Publish** the sealed assertion to VM (`POST /api/knowledge-assets/{name}/vm/publish`) — mints on chain and returns the **UAL** in the response body (`{ kaId, ual, txHash, ... }`); store the UAL to reference the asset later. **On a brand-new project** the CG isn't registered on-chain yet — `vm/publish` now **auto-registers** it on first publish (no flag needed; see §5 "Registering the CG for VM").
 
-> Shortcut: a full `swm/share` **seals by default**, so steps 4–5 collapse into a single
-> `swm/share` for the common case (see §5 VM). The explicit finalize in step 4 is still
-> available when you want custom attestation options. You can also pass `quads` directly to
-> `dkg_knowledge_asset_create` (step 2) to write+seal in one call (stops at a sealed WM
-> draft) — add **`alsoShareSwm:true`** to also share to SWM in the same call, landing a
-> publish-ready KA (`dkg_knowledge_asset_create({ quads, alsoShareSwm:true })`). It stops at
-> SWM; mint with `dkg_knowledge_asset_publish` (which auto-registers a never-registered CG).
+> Shortcut: a full `swm/share` **seals by default**, combining steps 4–5 (see §5 VM). Explicit finalize remains available for custom attestation options.
+> Pass `quads` to `dkg_knowledge_asset_create` to write and seal in one call, stopping at a sealed WM draft. Add **`alsoShareSwm:true`** to also share it: `dkg_knowledge_asset_create({ quads, alsoShareSwm:true })`.
+> This stops at SWM; mint with `dkg_knowledge_asset_publish`, which auto-registers a never-registered CG.
 
 **Private project for me alone (the default):**
 

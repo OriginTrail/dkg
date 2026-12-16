@@ -1051,8 +1051,6 @@ function makeQueuedAgentHarness(options: {
     _stampPointer: recorder(async () => undefined),
     resolveRfc64CatalogAuthoringLaneV1: () => null,
   };
-  agentLike.afterConfirmedGraphScopedVmPublishV1 =
-    (DKGAgent.prototype as any).afterConfirmedGraphScopedVmPublishV1;
   agentLike.retireLegacySwmAfterConfirmedLocalPublish =
     (DKGAgent.prototype as any).retireLegacySwmAfterConfirmedLocalPublish;
   agentLike.retireLegacySwmAfterVerifiedVmTwin = recorder(async () => undefined);
@@ -1726,6 +1724,8 @@ describe('curated inline context per publish attempt', () => {
         address === sender.address ? { agentAddress: sender.address, privateKey: sender.privateKey } : undefined
       ),
       resolveWorkspaceAgentRecipientsForCurrentAuthority: vi.fn(async () => ({ requiresEncryption: true, recipients: host.recipients })),
+      writeLocks: new Map(),
+      acquireWorkspaceSenderKeyEpoch: DKGAgent.prototype.acquireWorkspaceSenderKeyEpoch,
       swmSenderKeySendStates: new Map(), prunePendingSenderKeysForEpochRotation: () => 0,
       saveSwmSenderKeyState: async () => undefined,
       // Each epoch has its own key bytes, so a test can tell which one a resolution returned.

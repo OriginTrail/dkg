@@ -26,6 +26,18 @@ const chainAuthorityReadBudgets = await import(
   '@origintrail-official/dkg-agent/chain-authority-read-budgets'
 );
 const inventoryRollback = await import('@origintrail-official/dkg-agent/rfc64/inventory-v1/rollback');
+const inventoryOpener = await import('@origintrail-official/dkg-agent/dist/rfc64/inventory-v1/open.js');
+for (const name of [
+  'acquireInventoryLease', 'releaseInventoryLease', 'readIdentity', 'schemaMatches',
+  'isBusySqliteError', 'readValidSqliteHeaderIdentity', 'prepareSecureDirectory',
+  'assertOwnedUnitOwners', 'rejectOwnedFileSymlinks', 'rejectOrphanedSqliteSidecars',
+  'assertOwnedRegularFile', 'fsyncRegularFile', 'pathEntryExists', 'recoveryMarkerPath',
+  'fsyncDirectory', 'assertTargetJournalModeCoherence',
+]) {
+  if (typeof inventoryOpener[name] !== 'function') {
+    throw new Error(`published inventory opener lost compatibility export ${name}`);
+  }
+}
 const registeredAuthorityContract = await import(
   '@origintrail-official/dkg-agent/dist/registered-context-graph-authority.js'
 );
@@ -286,6 +298,15 @@ const blockedRfc64Modules = [
   'private-placement-failure-state-v1.js',
   'inventory-v1/finalized-private-repair-persistence.js',
   'inventory-v1/schema-migrations.js',
+  'inventory-v1/candidate-swm-author-inventory.js',
+  'inventory-v1/paged-inventory-authority.js',
+  'inventory-v1/paged-inventory-head.js',
+  'inventory-v1/paged-inventory-sql.js',
+  'inventory-v1/paged-inventory.js',
+  'swm-author-inventory-input-v1.js',
+  'swm-inventory-lane-writer-v1.js',
+  'swm-author-inventory-coordinator-v1.js',
+  'swm-author-inventory-paged-producer-v1.js',
   'inventory-v1/pre-migration-copy.js',
   'inventory-v1/rollback.js',
   'catalog-projection-discovery-v1.js',
@@ -334,6 +355,9 @@ const blockedRfc64Modules = [
   'inventory-persistence-failure.js',
   'inventory-v1/open-error.js',
   'inventory-v1/sqlite-header.js',
+  'inventory-v1/database-identity.js',
+  'inventory-v1/lease.js',
+  'inventory-v1/owned-files.js',
   'inventory-v1/swm-author-inventory-auth-v1.js',
   'inventory-v1/swm-author-inventory-commit-plan.js',
   'inventory-v1/swm-author-inventory-contracts.js',
@@ -341,6 +365,7 @@ const blockedRfc64Modules = [
   'inventory-v1/swm-author-inventory-persistence.js',
   'inventory-v1/swm-author-inventory-sql-codec.js',
   'inventory-v1/swm-author-inventory-stored-rows.js',
+  'inventory-v1/swm-inventory-summary-v1.js',
   'finalized-policy-agent-precommit-v1.js',
   'finalized-policy-verifier-v1.js',
   'finalized-private-placement-repair-store-v1.js',
@@ -370,7 +395,9 @@ const blockedRfc64Modules = [
   'public-catalog-reconciliation-outcome-v1.js',
   'public-catalog-receiver-task-lifecycle-v1.js',
   'announced-current-head-retry-v1.js',
+  'applied-head-replay-budget-v1.js',
   'public-catalog-receiver-v1.js',
+  'public-catalog-reconciler-contract-v1.js',
   'public-catalog-service-v1.js',
   'public-catalog-head-delivery-v1.js',
   'public-catalog-head-fanout-v1.js',
@@ -384,6 +411,7 @@ const blockedRfc64Modules = [
   'swm-recovery-coordinator-v1.js',
   'swm-recovery-plan-v1.js',
   'swm-inventory-catalog-reconciler-v1.js',
+  'swm-inventory-size-v1.js',
   'swm-catalog-durable-asset-resolver-v1.js',
   'swm-inventory-shadow-runtime-v1.js',
   'swm-inventory-observation-retry-v1.js',

@@ -1,24 +1,20 @@
+import { normalizeCatchupSharedMemoryResult, type CatchupSharedMemoryRpcResult, type CatchupSharedMemoryPlane, type CatchupSharedMemoryPolicy } from './catchup-shared-memory-result.js';
 import { parentPort } from 'node:worker_threads';
 import {
   CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
   CATCHUP_STOP_ON_PROOF,
-  SwmCatchupPassTracker,
+  SwmCatchupRounds,
   catchupPassNowMs,
   catchupWaveSizes,
-  classifyDurableProgress,
-  classifySharedMemoryFreshness,
   createFailedPeerDurableSyncResult,
   emptySharedMemorySyncResult,
   mapWithConcurrency,
-  mergeFleetSharedMemoryDiagnostics,
   resolveSwmCatchupPassConfig,
   runCatchupPlaneWithPolicy,
   runCatchupPlanesWithPolicy,
   type CatchupPlaneContext,
-  type DurableProgressClassification,
   type DurableSyncResult,
   type SharedMemorySyncResult,
-  type SelectedSharedMemorySyncResult,
   type SwmSnapshotCoverage,
 } from '@origintrail-official/dkg-agent';
 import {
@@ -38,7 +34,6 @@ import {
   catchupPeerSucceeded,
   isCatchupPlaneNotAttempted,
   type CatchupJobResult,
-  type CatchupLegacySharedMemoryFallback,
   type CatchupPlaneNotAttempted,
   type CatchupRunRequest,
 } from './catchup-runner.js';
@@ -90,21 +85,6 @@ parentPort!.on('message', async (message: any) => {
 type CatchupDurableResult = DurableSyncResult & { verifiedPrivateOnlyResponses: number };
 
 /**
- * One peer's shared-memory plane, as returned across the Worker RPC.
- *
- * Ordinary fan-out keeps the historical raw result. An RFC-64 selected
- * provider returns its discriminated terminal verdict as well, so the Worker
- * never has to infer completion from diagnostic counters that deliberately
- * retain resolved voluntary yields. A typed legacy fallback preserves the
- * host's lane switch even when the worker requested selected scheduling.
- */
-type CatchupSharedMemoryRpcResult =
-  | SharedMemorySyncResult
-  | SelectedSharedMemorySyncResult
-  | CatchupLegacySharedMemoryFallback
-  | CatchupPlaneNotAttempted;
-
-/**
  * A plane the host declined to run, as the plane policy sees it: the policy
  * retries on `deferredBackpressure`, and a plane that never ran has none.
  */
@@ -113,73 +93,6 @@ type NotAttemptedPlane = CatchupPlaneNotAttempted & { readonly deferredBackpress
 /** A plane the host declined to run is absent from the round, like a skipped one. */
 function attemptedPlane<T>(plane: T | NotAttemptedPlane | null): T | null {
   return plane === null || isCatchupPlaneNotAttempted(plane) ? null : plane;
-}
-
-function selectedSharedMemoryResult(
-  result: CatchupSharedMemoryRpcResult | null | undefined,
-): SelectedSharedMemorySyncResult | undefined {
-  return result && 'kind' in result && result.kind === 'selected-shared-memory'
-    ? result
-    : undefined;
-}
-
-/**
- * Normalized worker boundary for one shared-memory RPC.
- *
- * The raw/discriminated wire union ends here. Every reducer below receives the
- * same payload plus an explicit completion policy, so flattening `.shared`
- * cannot silently discard an RFC-64 terminal verdict.
- */
-interface CatchupSharedMemoryPlane {
-  readonly payload: SharedMemorySyncResult;
-  readonly progress: DurableProgressClassification;
-  readonly terminalBoundaryRequired: boolean;
-  readonly selectedScopeProven: boolean;
-  /** A selected provider whose active lane was revoked is only an ordinary peer. */
-  readonly legacyFallback: boolean;
-  /** Projected for the generic catch-up admission retry policy. */
-  readonly deferredBackpressure?: number;
-}
-
-interface CatchupSharedMemoryPolicy {
-  /** Request the selected scheduler/continuation lane for this explicit public CG. */
-  readonly selectedSchedulingRequested: boolean;
-  /** Require a graph-complete provider's typed terminal boundary. */
-  readonly terminalBoundaryRequired: boolean;
-}
-
-function normalizeCatchupSharedMemoryResult(
-  result: CatchupSharedMemoryRpcResult,
-  policy: CatchupSharedMemoryPolicy,
-): CatchupSharedMemoryPlane {
-  const selected = selectedSharedMemoryResult(result);
-  const legacyFallback = 'kind' in result && result.kind === 'legacy-shared-memory-fallback'
-    ? result
-    : undefined;
-  const payload = selected?.shared ?? legacyFallback?.shared ?? result as SharedMemorySyncResult;
-  // Only an operator-pinned graph-complete provider may terminate the whole
-  // selected SWM scope. Every explicitly subscribed PUBLIC CG still uses the
-  // selected scheduler/continuation lane by default, but an ordinary peer's
-  // terminal verdict describes only that peer's local manifest and must not
-  // replace multi-peer union convergence. A complete-provider request that
-  // receives an older/raw host response remains fail-closed.
-  const progress = policy.selectedSchedulingRequested && !legacyFallback
-    ? classifySharedMemoryFreshness(payload, {
-      complete: policy.terminalBoundaryRequired
-        ? selected?.scopeComplete === true
-        : true,
-    })
-    : classifyDurableProgress(payload);
-  return {
-    payload,
-    progress,
-    terminalBoundaryRequired: policy.terminalBoundaryRequired && !legacyFallback,
-    selectedScopeProven: policy.terminalBoundaryRequired && !legacyFallback
-      && selected?.scopeComplete === true
-      && progress.completedWithoutFailure,
-    legacyFallback: legacyFallback !== undefined,
-    deferredBackpressure: payload.deferredBackpressure,
-  };
 }
 
 /**
@@ -240,6 +153,7 @@ function emptyShared(): SharedMemorySyncResult {
 }
 
 async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult> {
+  let selectedLaneFoundInactive = false;
   const prepared = await invoke<{
     preferredPeerId?: string;
     /**
@@ -267,10 +181,10 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
   const peersTried = new Set<string>();
   const peersResponded = new Set<string>();
   const peersSucceeded = new Set<string>();
-  const passTracker = new SwmCatchupPassTracker<SwmSnapshotCoverage>();
+  const sharedRounds = new SwmCatchupRounds();
+  const passTracker = sharedRounds.tracker;
   let deferredBackpressure = 0;
   let dataSynced = 0;
-  let sharedMemorySynced = 0;
   // Also DISTINCT peers, for the reason above — a peer that denies on every
   // pass would otherwise be counted once per pass. The agent driver already
   // models this as a set (`accessDeniedPeers`), so a scalar here additionally
@@ -286,7 +200,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
       emptyPeers: 0,
       authorityEmptyPeers: 0,
     },
-    sharedMemory: { verifiedDataPeers: 0, emptyPeers: 0, authorityEmptyPeers: 0 },
+    sharedMemory: sharedRounds.completion,
   };
 
   const diagnostics: NonNullable<CatchupJobResult['diagnostics']> = {
@@ -311,27 +225,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
       deferredBackpressure: 0,
       deniedPhases: 0,
     },
-    sharedMemory: {
-      snapshotPlaneIncomplete: 0,
-      fetchedMetaTriples: 0,
-      fetchedDataTriples: 0,
-      insertedMetaTriples: 0,
-      insertedDataTriples: 0,
-      bytesReceived: 0,
-      resumedPhases: 0,
-      timedOutPhases: 0,
-      completedPhases: 0,
-      checkpointAdvances: 0,
-      emptyResponses: 0,
-      droppedDataTriples: 0,
-      failedPeers: 0,
-      failedPhases: 0,
-      deferredBackpressure: 0,
-      deniedPhases: 0,
-      continuationPasses: 0,
-      replayPhaseBytesReceived: 0,
-      snapshotPhaseBytesReceived: 0,
-    },
+    sharedMemory: sharedRounds.diagnostics,
   };
 
   // Probe every connected peer for PROTOCOL_SYNC up front, bounded by the shared
@@ -503,9 +397,13 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
         source,
         policy.selectedSchedulingRequested,
       )
-        .then((result) => (isCatchupPlaneNotAttempted(result)
-          ? result
-          : normalizeCatchupSharedMemoryResult(result, policy)))
+        .then((result) => {
+          if (isCatchupPlaneNotAttempted(result)) {
+            if (result.selectedLaneFoundInactive === true) selectedLaneFoundInactive = true;
+            return result;
+          }
+          return normalizeCatchupSharedMemoryResult(result, policy);
+        })
         .catch(() => normalizeCatchupSharedMemoryResult(emptyShared(), policy));
     };
 
@@ -597,13 +495,6 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     // kill switch revoked its selected lane. The typed fallback still carries
     // useful ordinary progress, but it no longer speaks for the whole graph.
     const sharedFromAuthority = fromSharedMemoryAuthority && !sharedResult?.legacyFallback;
-    if (shared) {
-      passTracker.recordPeerRound(
-        peerId,
-        shared.swmCoverage,
-        sharedCompletedWithoutFailure,
-      );
-    }
     if (durable) {
       dataSynced += durable.insertedDataTriples ?? 0;
       diagnostics.durable.fetchedMetaTriples += durable.fetchedMetaTriples;
@@ -644,7 +535,6 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     }
 
     if (shared) {
-      sharedMemorySynced += shared.insertedDataTriples ?? 0;
       const sharedForDiagnostics = shared.swmCoverage
         ? {
           ...shared,
@@ -654,10 +544,11 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
           },
         }
         : shared;
-      diagnostics.sharedMemory = mergeFleetSharedMemoryDiagnostics(
-        diagnostics.sharedMemory,
-        sharedForDiagnostics,
-      );
+      const sharedEvidence = sharedRounds.fold(peerId, sharedForDiagnostics, {
+        completedWithoutFailure: sharedCompletedWithoutFailure,
+        fromAuthority: sharedFromAuthority,
+        selectedScopeProven: sharedResult?.selectedScopeProven,
+      });
       // The DIAGNOSTIC above counts every deferral, including continuation
       // ones — that is the honest observability number. The JOB-LEVEL scalar
       // below must not, and the reason is a behaviour change rather than a
@@ -684,17 +575,6 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
       }
       peerDenied = peerDenied || shared.deniedPhases > 0;
 
-      // Shared memory carries no verified-private-only signal, so the shared
-      // evidence only ever has data/empty set — the same reducer still applies.
-      const sharedEvidence = catchupPeerPlaneEvidence(shared, {
-        completedWithoutFailure: sharedCompletedWithoutFailure,
-        fromAuthority: sharedFromAuthority,
-        plane: 'shared-memory',
-      });
-      if (sharedResult?.selectedScopeProven) {
-        sharedEvidence.selectedScopeCompletePeers = 1;
-      }
-      addCatchupPlaneEvidence(cleanPlaneCompletions.sharedMemory, sharedEvidence);
       if (sharedFromAuthority) {
         addCatchupPlaneEvidence(authorityEvidence.sharedMemory, sharedEvidence);
         if (sharedCompletedWithoutFailure) {
@@ -914,11 +794,13 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
   }
 
   diagnostics.noProtocolPeers = noProtocolPeers;
+  const sharedMemorySynced = sharedRounds.diagnostics.insertedDataTriples;
   if (deferredBackpressure === 0) {
     await invoke('finalizeCatchup', request.contextGraphId, dataSynced, sharedMemorySynced);
   }
 
   return {
+    ...(selectedLaneFoundInactive ? { selectedLaneFoundInactive: true as const } : {}),
     connectedPeers: prepared.connectedPeers,
     totalPeers: prepared.connectedPeers,
     selectedPeers: prepared.peerIds.length,

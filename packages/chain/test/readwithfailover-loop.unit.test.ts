@@ -82,7 +82,7 @@ const NEVER_PREPARE: PrepareForSigningFn = async () => {
  */
 function makeClient(providers: unknown[], rpcUrls: string[], prepareForSigning: PrepareForSigningFn = NEVER_PREPARE, options?: RpcFailoverClientOptions): RpcFailoverClient {
   return new RpcFailoverClient(
-    () => providers.map((p, i) => ({ provider: p as any, rpcUrl: rpcUrls[i] })),
+    () => providers.map((p, i) => ({ providerForRequest: async () => p as any, rpcUrl: rpcUrls[i] })),
     () => 'evm:31337',
     { ...options, prepareForSigning },
   );

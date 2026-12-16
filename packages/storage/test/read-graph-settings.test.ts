@@ -57,6 +57,20 @@ describe('read-graph modes', () => {
     }
   });
 
+  it('ignores defaults overridden to off for every layer, while honoring inherited and graph-specific modes', async () => {
+    const off = { [MemoryLayer.WorkingMemory]: 'off', [MemoryLayer.SharedWorkingMemory]: 'off', [MemoryLayer.VerifiableMemory]: 'off' } as const;
+    const modes: ReadGraphModes = { default: 'serve', layers: off,
+      contextGraphs: { notes: { default: 'build', layers: off } } };
+    expect(keepsAnyReadGraph(modes)).toBe(false);
+    const adapter = { delete: async () => undefined, close: async () => undefined } as unknown as TripleStore;
+    const wrapped = wrapReadGraphLayer(adapter, { backend: 'off-only', readGraphs: { modes } });
+    expect(wrapped.runtime.modes).toBe(modes);
+    await wrapped.close();
+    expect(keepsAnyReadGraph({ ...modes, contextGraphs: { notes: { default: 'build' } } })).toBe(true);
+    expect(keepsAnyReadGraph({ default: 'serve', contextGraphs: { notes: { layers: off } } })).toBe(true);
+    expect(keepsAnyReadGraph({ default: 'build', layers: { ...off, [MemoryLayer.VerifiableMemory]: undefined } })).toBe(true);
+  });
+
   it('keeps a read graph when any mode is other than off', () => {
     expect(keepsAnyReadGraph(undefined)).toBe(false);
     expect(keepsAnyReadGraph({ default: 'off', layers: { [MemoryLayer.VerifiableMemory]: 'off' } })).toBe(false);
@@ -107,7 +121,8 @@ describe('read-graph settings on an adapter that cannot keep read graphs', () =>
       expect((error as ReadGraphsUnsupportedError).code).toBe('READ_GRAPHS_UNSUPPORTED');
       expect((error as ReadGraphsUnsupportedError).missingMethods).toContain('delete');
     }
-    expect(closed).toBe(true);
+    // Wrapping a caller-owned adapter reports refusal; construction owns cleanup.
+    expect(closed).toBe(false);
     // Settings that keep none are accepted, and the same adapter with every method declared keeps them.
     const off = wrapReadGraphLayer(new OxigraphStore(), { ...config, readGraphs: { modes: { default: 'off' }, viewSemantics: { default: 'merged' } } });
     expect(off.runtime.modes).toEqual({ default: 'off' });

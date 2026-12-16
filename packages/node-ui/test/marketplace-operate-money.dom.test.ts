@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-// Operate › Earnings, Landing and Wallets: how this node is paid (from served
+// Operate › Earnings, Settlement and Wallets: how this node is paid (from served
 // to reward, the share in its two parts, who receives it), why receipts earn
 // only once landed in their epoch (with what the last landing came to), and
 // every wallet with its job.
@@ -36,15 +36,15 @@ describe('marketplace Operate › Earnings', () => {
     const c = await render(operate());
     await waitForText(c, 'How this node is paid: epoch 664');
     const flow = text(c, 'mkt-earn-flow');
-    for (const step of ['Served0.25 TRAC414 calls answered', 'Landed0.23 TRAC360 receipts on chain', 'Counted0.2 TRACinside the buyers\' budgets', 'Share of the pool4.0%of 12.5 TRAC funded so far', 'Reward≈ 0.5 TRACgross, before the split']) {
+    for (const step of ['Served0.25 TRAC414 calls answered', 'Settled0.23 TRAC360 receipts on chain', 'Counted0.2 TRACinside the buyers\' budgets', 'Share of the pool4.0%of 12.5 TRAC funded so far', 'Reward≈ 0.5 TRACgross, before the split']) {
       expect(flow).toContain(step);
     }
-    expect(text(c, 'mkt-earn-waiting')).toContain('52 receipts worth 0.0213 TRAC wait to land.');
+    expect(text(c, 'mkt-earn-waiting')).toContain('52 receipts worth 0.0213 TRAC wait to settle.');
     const share = text(c, 'mkt-earn-share');
-    expect(share).toContain('By value landed5.0%');
-    expect(share).toContain('By value at the stake factor3.0%');
-    expect(share).toContain('0.12 of the 4 TRAC counted across the network, each node\'s value at its stake factor');
-    expect(share).toContain('The chain blends the two by the epoch\'s λ of 0.5: 50.0% by value, 50.0% at the stake factor.');
+    expect(share).toContain('By value5.0%');
+    expect(share).toContain('By value and stake factor3.0%');
+    expect(share).toContain('0.12 of 4 TRAC, after each seller\'s value is multiplied by its stake factor');
+    expect(share).toContain('50.0% of the pool is split by value, and 50.0% by value and stake factor.');
     expect(share).not.toContain('average');
     expect(byTestId(c, 'mkt-earn-noproof')).toBeNull();
     expect(share).toContain('Share used for the reward4.0%');
@@ -52,7 +52,7 @@ describe('marketplace Operate › Earnings', () => {
     expect(text(c, 'mkt-earn-split')).toContain('90.0%: about 0.45 TRAC, shared by stake');
     expect(byTestId(c, 'mkt-earn-ended')?.querySelectorAll('tbody tr')).toHaveLength(3);
     expect(text(c, 'mkt-earn-ended')).toContain('5.8%');
-    expect(text(c, 'mkt-earn-costs')).toContain('3 batches · 0.0012 ETH of gas from the operational wallet');
+    expect(text(c, 'mkt-earn-costs')).toContain('0.0012 ETH of gas for 3 batches, from the operational wallet');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
@@ -68,40 +68,40 @@ describe('marketplace Operate › Earnings', () => {
     const node = useNode('active');
     on('earnings');
     const c = await render(operate());
-    await waitForText(c, 'wait to land');
+    await waitForText(c, 'wait to settle');
     await click(byTestId(c, 'mkt-earn-land'));
     expect(node.writes.map((w) => `${w.method} ${w.path}`)).toEqual(['POST /api/marketplace/seller/land']);
   });
 });
 
-describe('marketplace Operate › Landing', () => {
+describe('marketplace Operate › Settlement', () => {
   afterEach(async () => { await unmountAll(); useSubpages.setState({ operate: 'services' }); });
 
   it('says what waits to land and by when, what landing depends on, and what would be lost on shutdown', async () => {
     useNode('active');
     on('landing');
     const c = await render(operate());
-    await waitForText(c, '52 receipts wait to land');
+    await waitForText(c, '52 receipts wait to settle');
     expect(text(c, 'mkt-landing-proof')).toContain('Proved this epoch');
     expect(text(c, 'mkt-landing-gas')).toContain('The 2 operational wallets hold 0.048 ETH');
-    expect(text(c, 'mkt-landing-gas')).toContain('Enough for about 114 batches at this epoch\'s gas. Each batch is sent from one that has gas.');
+    expect(text(c, 'mkt-landing-gas')).toContain('Enough to settle about 114 more batches at the current gas price.');
     const flow = text(c, 'mkt-landing-flow');
     // Each receipt in the state it is in now: not running totals.
-    for (const step of ['Waiting to be sent32served, in no batch yet', 'On their way20in a batch sent, not landed yet', 'Landed3600.23 TRAC · 3 batches', 'Not counted22 refused on chain · 0 missed']) expect(flow).toContain(step);
-    expect(text(c, 'mkt-landing-epoch')).toContain('Each of this epoch\'s 414 receipts is counted once, in the state it is in now.');
+    for (const step of ['Waiting to be sent32served, in no batch yet', 'On their way20in a batch sent, not settled yet', 'Settled3600.23 TRAC in 3 batches', 'Not counted22 refused on chain, 0 missed']) expect(flow).toContain(step);
+    expect(text(c, 'mkt-landing-epoch')).toContain('All 414 receipts from this epoch, by where they are now.');
     const batches = byTestId(c, 'mkt-landing-batches')!;
     expect(batches.querySelectorAll('tbody tr')).toHaveLength(4);
     expect(batches.querySelector('tr[data-reverted="true"]')?.textContent).toContain('Reverted');
     expect(batches.querySelector('a[href^="https://base-sepolia.blockscout.com/tx/0x"]')).not.toBeNull();
-    expect(text(c, 'mkt-landing-shutdown')).toContain('52 receipts worth 0.0213 TRAC are not landed. They count only if they land before epoch 664 ends.');
-    expect(text(c, 'mkt-land-result')).toBe('Batches landed: 1 · 120 receipts · 0 refused');
+    expect(text(c, 'mkt-landing-shutdown')).toContain('52 receipts worth 0.0213 TRAC are not settled. They count only if they settle before epoch 664 ends.');
+    expect(text(c, 'mkt-land-result')).toBe('Batches settled: 1, with 120 receipts. 0 refused.');
   });
 
   it('saves the landing settings to the node, from now', async () => {
     const node = useNode('active');
     on('landing');
     const c = await render(operate());
-    await waitForText(c, 'Landing settings');
+    await waitForText(c, 'Settlement settings');
     expect(byTestId(c, 'mkt-landing-save')?.hasAttribute('disabled')).toBe(true);
     // The node's own defaults, in its config's terms: every 120 minutes, sooner at half of what a budget has left, stop 180 s before the end.
     expect((byTestId(c, 'mkt-landing-every') as HTMLInputElement).value).toBe('120');
@@ -118,33 +118,33 @@ describe('marketplace Operate › Landing', () => {
 
   const tx = `0x${'b1'.repeat(32)}`;
   const reports: Array<[string, unknown, string]> = [
-    ['stopped', { stopped: 'end-margin' }, 'Nothing landed: too close to the epoch\'s end'],
-    ['waiting', { sent: [], refused: 2, waiting: true }, 'Nothing landed yet: receipts are waiting to be ready · 2 refused'],
-    ['empty', { sent: [], refused: 1, waiting: false }, 'Nothing landed · 1 refused'],
+    ['stopped', { stopped: 'end-margin' }, 'Nothing settled: too close to the epoch\'s end'],
+    ['waiting', { sent: [], refused: 2, waiting: true }, 'Nothing settled yet: receipts are waiting to be ready. 2 refused.'],
+    ['empty', { sent: [], refused: 1, waiting: false }, 'Nothing settled. 1 refused.'],
     ['sent', { sent: [{ txHash: tx, items: 120, value: '1', valueTrac: '0.0', counted: '1', countedTrac: '0.0' }, { txHash: tx, items: 30, value: '1', valueTrac: '0.0', counted: '1', countedTrac: '0.0' }], refused: 3, waiting: false },
-      'Batches landed: 2 · 150 receipts · 3 refused'],
+      'Batches settled: 2, with 150 receipts. 3 refused.'],
   ];
   for (const [what, lastLanding, words] of reports) {
     it(`words the last landing when it ${what === 'sent' ? 'sent batches' : `was ${what}`}`, async () => {
       landingNode(lastLanding);
       on('landing');
       const c = await render(operate());
-      await waitForText(c, 'wait to land');
+      await waitForText(c, 'wait to settle');
       expect(text(c, 'mkt-land-result')).toBe(words);
     });
   }
 
   const answers: Array<[string, unknown, string]> = [
-    ['stopped', { batches: [], stopped: 'not-due' }, 'Nothing landed: no landing is due yet'],
-    ['waiting', { batches: [], refused: 0, waiting: true }, 'Nothing landed yet: receipts are waiting to be ready · 0 refused'],
-    ['empty', { batches: [], refused: 4, waiting: false }, 'Nothing landed · 4 refused'],
+    ['stopped', { batches: [], stopped: 'not-due' }, 'Nothing settled: no settlement is due yet'],
+    ['waiting', { batches: [], refused: 0, waiting: true }, 'Nothing settled yet: receipts are waiting to be ready. 0 refused.'],
+    ['empty', { batches: [], refused: 4, waiting: false }, 'Nothing settled. 4 refused.'],
   ];
   for (const [what, answer, words] of answers) {
-    it(`words a Land now that was ${what}`, async () => {
+    it(`words a Settle now that was ${what}`, async () => {
       landingNode(null, answer);
       on('landing');
       const c = await render(operate());
-      await waitForText(c, 'wait to land');
+      await waitForText(c, 'wait to settle');
       expect(byTestId(c, 'mkt-land-result')).toBeNull();
       await click(byTestId(c, 'mkt-landing-land'));
       await waitForText(c, words);
@@ -160,10 +160,10 @@ describe('marketplace Operate › Wallets', () => {
     useNode('active');
     on('wallets');
     const c = await render(operate());
-    await waitForText(c, 'No wallet is fixed for gas or for offers');
+    await waitForText(c, 'Operational wallets pay for settlements and offers');
     const row = (address: string) => byTestId(c, `mkt-wallet-${address}`);
     expect(row(FIXTURE_IDS.sellerWallet)?.textContent).toContain('Operational');
-    expect(row(FIXTURE_IDS.sellerWallet)?.textContent).toContain('Can pay the gas for landings, not offers: an offer costs about 0.4 TRAC.');
+    expect(row(FIXTURE_IDS.sellerWallet)?.textContent).toContain('Can pay the gas for settlements, not offers: an offer costs about 0.4 TRAC.');
     expect(row(FIXTURE_IDS.nodeWallet)?.textContent).toContain('Operational');
     expect(row(FIXTURE_IDS.buyerWallet)?.textContent).toContain('Pays the plan: enough for about 8 more epochs.');
     expect(row(FIXTURE_IDS.publisherWallet)?.textContent).toContain('Publishes this node\'s knowledge. The marketplace does not use it.');
@@ -176,7 +176,7 @@ describe('marketplace Operate › Wallets', () => {
     useNode('ended');
     on('wallets');
     const c = await render(operate());
-    await waitForText(c, 'is also an operational wallet');
+    await waitForText(c, 'can also use it to publish offers and settle receipts');
     expect(byTestId(c, `mkt-wallet-${FIXTURE_IDS.buyerWallet}`)?.textContent).toContain('Operational');
   });
 });

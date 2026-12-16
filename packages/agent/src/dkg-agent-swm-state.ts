@@ -17,6 +17,7 @@
 import { createHash } from 'node:crypto';
 import { ethers } from 'ethers';
 import {
+  computeSwmSenderKeyMembershipHash,
   encodeWorkspaceEncryptionKey,
   decodeWorkspaceEncryptionKey,
 } from '@origintrail-official/dkg-core';
@@ -28,6 +29,18 @@ import type {
 
 export function swmSenderStateKey(contextGraphId: string, subGraphName: string | undefined, senderAgentAddress: string): string {
   return `${contextGraphId}\0${subGraphName ?? ''}\0${senderAgentAddress.toLowerCase()}`;
+}
+
+export function swmSenderKeyRecipientHashes(input: Parameters<typeof computeSwmSenderKeyRecipientRouteHash>[0]): {
+  membershipHash: string; recipientRouteHash: string;
+} {
+  return {
+    membershipHash: computeSwmSenderKeyMembershipHash({
+      contextGraphId: input.contextGraphId, subGraphName: input.subGraphName,
+      members: input.recipients.map(({ agentAddress, recipientKeyId }) => ({ agentAddress, recipientKeyId })),
+    }),
+    recipientRouteHash: computeSwmSenderKeyRecipientRouteHash(input),
+  };
 }
 
 export function swmReceiverStateKey(

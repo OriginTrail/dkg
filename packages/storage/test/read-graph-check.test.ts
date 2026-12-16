@@ -1,18 +1,30 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { nonEmptyNamedGraphEnumerationPattern } from '../src/adapters/graph-enumeration-query.js';
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
 import { GraphSetIndexStore } from '../src/graph-set-index-store.js';
-import { checkReadGraph, memberGraphListingQuery } from '../src/read-graph/check.js';
+import { checkReadGraph, memberGraphListingQuery, readGraphCheckCounting } from '../src/read-graph/check.js';
 import { ReadGraphCheckSchedule, startReadGraphChecks } from '../src/read-graph/check-schedule.js';
 import { withReadGraphBackgroundSlot } from '../src/read-graph/rebuild.js';
+import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
 import { readGraphStateCompareAndSet } from '../src/read-graph/state.js';
+import { markReadGraphDirtyUnderLock } from '../src/read-graph/dirty-mark.js';
+import { readUnstoredReadGraphMarks, useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
+import { readGraphRegistryRecordUpdate } from '../src/read-graph/registry-record.js';
+import { startReadGraphs } from '../src/read-graph/startup.js';
+import { wrapReadGraphLayer } from '../src/read-graph/read-graph-store.js';
+import { guardReadGraphPartition } from '../src/read-graph-partition-store.js';
+import { readStoredReadGraphRow } from '../src/read-graph/stored-state.js';
 import type { QueryOptions, QueryResult } from '../src/triple-store.js';
 import { captureMetrics, readGraphCheckConformance } from './helpers/read-graph-check-conformance.js';
 import { AGENT, layerFixture, layeredStore, q, readyRow } from './helpers/read-graph-layer-conformance.js';
 import { PlanningOxigraphStore } from './helpers/read-graph-planning-store.js';
 
 readGraphCheckConformance('oxigraph');
+readGraphCheckConformance('oxigraph', { counting: true });
 
 /**
  * An adapter that runs `before` ahead of each query whose text `matches`,
@@ -45,6 +57,65 @@ const isMissingProbe = (sparql: string) => sparql.startsWith('ASK {') && sparql.
 const isMemberEnumeration = (sparql: string) => sparql.startsWith('SELECT ?g WHERE { GRAPH ?g {}');
 
 describe('read-graph checks under concurrent writes', () => {
+  it('bounds read-graph sampling by rows without sorting, deduplicating or skipping a graph prefix', async () => {
+    const { adapter, fixture, store } = await hooked();
+    const { wholeVm } = fixture.readGraphs;
+    const query = vi.spyOn(adapter, 'query');
+    try {
+      expect((await checkReadGraph(store, wholeVm, 'sampled', { sampleGraphs: 0, sampleSubjects: 2 })).outcome).toBe('consistent');
+      const samples = query.mock.calls.filter(([text]) => text.startsWith('SELECT ?s WHERE'));
+      expect(samples).toHaveLength(1);
+      expect(samples[0]![0]).toBe(`SELECT ?s WHERE { GRAPH <${wholeVm}> { ?s ?p ?o } } LIMIT 2`);
+      expect(samples[0]![1]).toMatchObject({ priority: 'background', source: 'storage.readGraphCheck' });
+    } finally { await adapter.close(); }
+  });
+
+  it('journals the newer stored generation after losing a dirty-mark compare-and-set, so restart marks it dirty', async () => {
+    const { adapter, fixture, layer } = await hooked();
+    const { wholeVm } = fixture.readGraphs;
+    const dataDir = mkdtempSync(join(tmpdir(), 'read-graph-lost-cas-'));
+    try {
+      useReadGraphMarkJournal(layer.runtime, dataDir);
+      await adapter.update!(readGraphRegistryRecordUpdate(fixture.registry));
+      await adapter.update!(readGraphStateCompareAndSet(undefined, readyRow(wholeVm, 3)));
+      const mark = await layer.runtime.locks.withLocks([wholeVm], () =>
+        markReadGraphDirtyUnderLock(layer.runtime, adapter, readyRow(wholeVm), {}));
+      expect(mark).toMatchObject({ stored: false, error: expect.any(Error) });
+      expect(layer.runtime.mirror.get(wholeVm)).toMatchObject({ state: 'dirty', generation: 2 });
+      expect((await readStoredReadGraphRow(adapter, wholeVm)).row).toMatchObject({ state: 'ready', generation: 3 });
+      expect(readUnstoredReadGraphMarks(dataDir)).toEqual(new Map([[wholeVm, new Set([3])]]));
+      // With a matching registry record, only the journal prevents ready@3 from surviving startup.
+      // This planning adapter implements only its declared write methods, as in the builder startup fixture.
+      for (const method of missingReadGraphMethods(adapter, adapter.readGraphCapabilities)) {
+        Object.defineProperty(adapter, method, { value: undefined, configurable: true });
+      }
+      const restarted = guardReadGraphPartition(wrapReadGraphLayer(adapter, { backend: 'oxigraph' }));
+      expect(await startReadGraphs(restarted, { dataDir, maintains: () => true })).toEqual({ marked: 1, maintained: 1 });
+      expect((await readStoredReadGraphRow(adapter, wholeVm)).row).toMatchObject({ state: 'dirty', generation: 4 });
+      expect(readUnstoredReadGraphMarks(dataDir)).toEqual(new Map());
+    } finally {
+      await adapter.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries an unstored dirty mark from the stored row even when the mirror already says dirty', async () => {
+    const { adapter, fixture, layer } = await hooked();
+    const { wholeVm } = fixture.readGraphs;
+    try {
+      await adapter.update!(readGraphStateCompareAndSet(undefined, readyRow(wholeVm)));
+      const failure = new Error('store unavailable');
+      vi.spyOn(adapter, 'update').mockRejectedValueOnce(failure);
+      const mark = () => layer.runtime.locks.withLocks([wholeVm], () => markReadGraphDirtyUnderLock(
+        layer.runtime, adapter, layer.runtime.mirror.get(wholeVm)!, {}, 'stored',
+      ));
+      expect(await mark()).toEqual({ stored: false, error: failure });
+      expect(layer.runtime.mirror.get(wholeVm)).toMatchObject({ state: 'dirty', generation: 2 });
+      expect(await mark()).toEqual({ stored: true });
+      expect((await readStoredReadGraphRow(adapter, wholeVm)).row).toMatchObject({ state: 'dirty', generation: 2 });
+    } finally { await adapter.close(); }
+  });
+
   it('lists member graphs in the form the adapter lists its graphs with, so the store narrows the list', () => {
     const root = 'did:dkg:context-graph:listing';
     const under = `FILTER(?g = <${root}> || STRSTARTS(STR(?g), "${root}/"))`;
@@ -194,6 +265,74 @@ describe('read-graph checks under concurrent writes', () => {
     expect(recorded.find((entry) => entry.metric === 'dkg.store.read_graph_checks_total')?.attributes)
       .toEqual({ mode: 'full', outcome: 'error', layer: 'vm' });
     await adapter.close();
+  });
+});
+
+describe('read-graph checks by counting', () => {
+  const everything = { sampleGraphs: 100, sampleSubjects: 100 } as const;
+
+  it('counts on Blazegraph unless told otherwise, and elsewhere only when told to', async () => {
+    const blazegraph = new BlazegraphStore('http://fixture.invalid/sparql');
+    expect(readGraphCheckCounting(blazegraph)).toEqual({ subjectHead: 50_000, engine: 'blazegraph' });
+    // Through a decorator, as below the read-graph layer.
+    expect(readGraphCheckCounting({ innerStore: blazegraph } as unknown as OxigraphStore, { subjectHead: 64 })).toEqual({ subjectHead: 64, engine: 'blazegraph' });
+    expect(readGraphCheckCounting(blazegraph, { counting: false })).toBeUndefined();
+    const oxigraph = new OxigraphStore();
+    try {
+      expect(readGraphCheckCounting(oxigraph)).toBeUndefined();
+      expect(readGraphCheckCounting(oxigraph, { counting: true, subjectHead: 3 })).toEqual({ subjectHead: 3, engine: 'standard' });
+      for (const subjectHead of [0, -1, 1.5, Number.NaN]) {
+        expect(() => readGraphCheckCounting(oxigraph, { counting: true, subjectHead }), String(subjectHead)).toThrow(/Invalid read-graph check subject head/);
+      }
+    } finally { await oxigraph.close(); }
+  });
+
+  it('runs no anti-join over a member graph when counting, only over the head of a sampled subject', async () => {
+    const { adapter, fixture, store } = await hooked();
+    const query = vi.spyOn(adapter, 'query');
+    try {
+      for (const mode of ['sampled', 'full'] as const) {
+        for (const readGraph of Object.values(fixture.readGraphs)) {
+          expect((await checkReadGraph(store, readGraph, mode, { counting: true, subjectHead: 2, ...everything })).outcome, `${mode} ${readGraph}`).toBe('consistent');
+        }
+      }
+      const sent = query.mock.calls.map(([sparql]) => sparql);
+      const antiJoins = sent.filter((sparql) => /NOT EXISTS|MINUS/.test(sparql));
+      expect(antiJoins.length).toBeGreaterThan(0);
+      for (const sparql of antiJoins) expect(sparql).toMatch(/\{ SELECT \?p \?o WHERE \{ GRAPH <[^>]+> \{ <[^>]+> \?p \?o \} \} LIMIT 2 \}\n {4}FILTER NOT EXISTS /);
+      // Every member graph's triples are counted, in both checks, and a full check counts its earlier members' triples.
+      expect(sent.filter((sparql) => sparql.includes('{ SELECT (COUNT(*) AS ?n) WHERE { GRAPH <')).length).toBeGreaterThan(0);
+      expect(sent.filter((sparql) => sparql.includes('SELECT DISTINCT ?s ?p ?o WHERE')).length).toBeGreaterThan(0);
+    } finally { await adapter.close(); }
+  });
+
+  it('probes a sampled subject on the head of its triples, and leaves a triple past the head to the full check', async () => {
+    const opened = [await hooked(), await hooked()];
+    try {
+      const [{ adapter, fixture, store }, other] = opened as [Awaited<ReturnType<typeof hooked>>, Awaited<ReturnType<typeof hooked>>];
+      const { agentWm } = fixture.readGraphs;
+      // A triple that only the read graph holds, written below the layer, of a subject its member graph holds two triples
+      // of, then a third held one through the layer. This store lists a subject's triples newest first, so a head of one
+      // reads only the held triple.
+      await adapter.insert([q('urn:s:7', '"ghost"', agentWm)]);
+      await store.insert([q('urn:s:7', '"later"', fixture.graphs[7]!)]);
+      const listed = await adapter.query(`SELECT ?o WHERE { GRAPH <${agentWm}> { <urn:s:7> ?p ?o } }`);
+      // Where the store's order puts the ghost among the read graph's triples of the subject, which a head reads in that order.
+      const at = (listed.type === 'bindings' ? listed.bindings : []).findIndex((row) => row['o'] === '"ghost"');
+      expect(at).toBeGreaterThan(0);
+      for (let head = 1; head <= at; head += 1) {
+        expect(await checkReadGraph(store, agentWm, 'sampled', { counting: true, subjectHead: head, ...everything }), `head of ${head}`)
+          .toEqual({ readGraph: agentWm, mode: 'sampled', outcome: 'consistent' });
+      }
+      expect(await checkReadGraph(store, agentWm, 'sampled', { counting: true, subjectHead: at + 1, ...everything }))
+        .toEqual({ readGraph: agentWm, mode: 'sampled', outcome: 'mismatch', direction: 'unheld' });
+      const otherWm = other.fixture.readGraphs.agentWm;
+      await other.adapter.insert([q('urn:s:7', '"ghost"', otherWm)]);
+      expect(await checkReadGraph(other.store, otherWm, 'full', { counting: true, subjectHead: 1, ...everything }))
+        .toEqual({ readGraph: otherWm, mode: 'full', outcome: 'mismatch', direction: 'unheld' });
+    } finally {
+      for (const { adapter } of opened) await adapter.close();
+    }
   });
 });
 

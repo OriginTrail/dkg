@@ -13,7 +13,6 @@ import {
   type PromoteFailureClassification,
 } from '@origintrail-official/dkg-publisher';
 import { isShareInventorySizeFailure, SHARE_INVENTORY_SIZE_DIAGNOSTIC } from '../share-inventory-limit.js';
-import { untagPromoteMessage } from '../promote-stage-diagnostics.js';
 
 // Keep the publisher's discriminated union intact. Legacy prose/store results
 // cannot claim a publisher diagnostic with a contradictory queue disposition.
@@ -136,7 +135,7 @@ function classifyLegacyPromote(err: unknown): ClassifiedPromoteError {
 
 function errorText(err: unknown): { code: string; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
-  return { message: untagPromoteMessage(raw ?? '').toLowerCase(),
+  return { message: (raw ?? '').toLowerCase(),
     code: err && typeof err === 'object' && 'code' in err
       ? String((err as { code?: unknown }).code ?? '').toLowerCase() : '' };
 }

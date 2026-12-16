@@ -350,6 +350,37 @@ describe('sync responder workspace branch — sub-graph SWM coverage', () => {
       expect(graphs.has(SUB_SWM)).toBe(true);
     });
 
+    it.each(['urn:test:é', 'urn:test:base/.well-known/genid/nested'])(
+      'keeps the full skolem subtree for %s and excludes adjacent roots across pages',
+      async root => {
+        const marker = '/.well-known/genid/';
+        const child = root + marker + 'a';
+        const accepted = [root, child, child + marker + 'b'];
+        const adjacent = [root + '-other', root + marker.slice(0, -1), root + '-other' + marker + 'c'];
+        await storeTtl.insert([
+          ...workspaceOpQuads('op-skolem', root, ROOT_SWM_META, new Date().toISOString()),
+          ...[...accepted, ...adjacent].map(subject => ({
+            graph: ROOT_SWM, subject, predicate: 'http://schema.org/n', object: '"candidate"',
+          })),
+          { graph: SUB_SWM, subject: child, predicate: 'http://schema.org/n', object: '"other-graph"' },
+        ]);
+        const lines: string[] = [];
+        for (let offset = 0; offset < 10; offset += 2) {
+          const page = await capTtl.invoke({
+            contextGraphId: CG_ID, offset, limit: 2, includeSharedMemory: true,
+            phase: 'data', syncSessionId: 'skolem-pagination',
+          });
+          const rows = page.trim().split('\n').filter(Boolean);
+          lines.push(...rows);
+          if (rows.length < 2) break;
+        }
+        expect(lines.filter(row => row.includes('"candidate"')).map(row => row.split(' ')[0]).sort())
+          .toEqual(accepted.map(subject => `<${subject}>`).sort());
+        expect(lines.join('\n')).not.toContain('other-graph');
+        expect(lines).toHaveLength(accepted.length + 2);
+      },
+    );
+
     it('plans fresh roots independently of the historical per-KA graph count', async () => {
       const freshIso = new Date(Date.now() - 1_000).toISOString();
       const targetRoot = 'urn:swm:fresh:historical-descendant';

@@ -1,3 +1,4 @@
+import { inventoryWorkspaceState } from './internal/swm-inventory-workspace.js';
 import type { ObserveRfc64ConfirmedVmParamsV1 } from './internal/confirmed-publication-types.js';
 export type { ObserveRfc64ConfirmedVmParamsV1 } from './internal/confirmed-publication-types.js';
 import { rfc64CatalogLaneAcceptsWorkspaceHeadV1 } from './internal/catalog-workspace-policy.js';
@@ -51,7 +52,6 @@ import {
   readConfirmedGraphKnowledgeAssetMetadataEnvelope,
   resolveKnowledgeAssetOperationPublicQuads,
   resolvePublishedKnowledgeAssetWorkspaceHead,
-  workspaceHeadIncludesShareOperationId,
 } from '@origintrail-official/dkg-publisher';
 import { observeConfirmedCatalogObligationV1, selectConfirmedCatalogObligationForAgentV1 } from './internal/confirmed-catalog-obligation.js';
 import { captureConfirmedCatalogRecoveryFenceV1, recoverRetainedCatalogObligationV1 } from './internal/confirmed-catalog-obligation-recovery.js';
@@ -65,13 +65,8 @@ import {
   InventoryV1CandidateError,
   type AppliedCatalogHeadSnapshotV1,
 } from './rfc64/inventory-v1/index.js';
-import {
-  maintainRfc64SwmAuthorInventoryV1,
-  mergeRfc64SwmAuthorInventoryRowsV1,
-  removeRfc64SwmAuthorInventoryRowV1,
-  type Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1,
-  type RemoveRfc64SwmAuthorInventoryResultV1,
-} from './rfc64/swm-author-inventory-producer-v1.js';
+import { mergeRfc64SwmAuthorInventoryRowsV1, type Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1 } from './rfc64/swm-author-inventory-producer-v1.js';
+import { maintainLaneSwmInventoryV1, removeLaneSwmInventoryV1 } from './rfc64/swm-inventory-lane-writer-v1.js';
 import {
   rfc64SwmInventoryAssetKeyV1,
   rfc64SwmInventoryShadowRuntimeV1,
@@ -109,7 +104,7 @@ type PreparedRfc64SwmAuthorInventoryRowV1 = Readonly<{
   issuedAt: TimestampMsV1;
 }> | Readonly<{
   status: 'stale';
-  reason: 'vm-confirmed' | 'missing-seal' | 'workspace-mismatch' | 'policy-mismatch';
+  reason: 'vm-confirmed' | 'missing-seal' | 'workspace-mismatch' | 'policy-mismatch' | 'uncommitted';
 }>;
 
 function rfc64PromotionInventoryRowIdentityV1(row: SwmAuthorInventoryRowV1): string {
@@ -397,7 +392,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
               if (prepared.status === 'stale') {
                 staleRows.push(Object.freeze({
                   assertionCoordinate: row.assertionCoordinate,
-                  reason: prepared.reason,
+                  reason: prepared.reason === 'uncommitted' ? 'workspace-mismatch' : prepared.reason,
                 }));
                 continue;
               }
@@ -579,8 +574,8 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
    * (the queue retries it directly), anything else becomes a post-commit
    * failure, and a replay of the same committed operation repairs both. The
    * Bound synchronous jobs await the authorized inventory CAS under the asset
-   * write lock before completion. Other callers retain the detached RFC-64
-   * shadow observer, scheduled even when the pointer stamp fails.
+   * write lock before completion. Retained ordinary shares wake their durable
+   * owner; other callers keep the detached observer, even if stamping fails.
    */
   async afterDurableSwmPromotionV1(
     this: DKGAgent,
@@ -786,15 +781,9 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
       kaUal: canonicalSeal.kaUal,
       subGraphName: params.subGraphName ?? undefined,
     });
-    if (
-      head === undefined
-      || !workspaceHeadIncludesShareOperationId(head, shareOperationId)
-      || head.assertionVersion !== canonicalSeal.assertionVersion
-      || head.publicTripleCount !== Number(canonicalSeal.publicTripleCount)
-      || head.privateTripleCount !== Number(canonicalSeal.privateTripleCount)
-    ) {
-      return Object.freeze({ status: 'stale', reason: 'workspace-mismatch' });
-    }
+    const workspace = inventoryWorkspaceState(head, canonicalSeal, shareOperationId);
+    if (workspace !== 'live') return Object.freeze({ status: 'stale', reason: workspace });
+    if (!head) throw new Error('Live SWM inventory requires a workspace head');
     if (!rfc64CatalogLaneAcceptsWorkspaceHeadV1(lane, head.access.accessPolicy)) {
       return Object.freeze({ status: 'stale', reason: 'policy-mismatch' });
     }
@@ -838,8 +827,8 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
     this: DKGAgent, params: RecordRfc64SwmAuthorInventoryShadowParamsV1,
   ): Promise<SwmInventoryWriteOutcome> {
     const result = await this.tryCommitRfc64SwmAuthorInventoryV1(params);
-    if (result.status !== 'superseded') return result;
-    throw new SwmInventoryWriteFailure('preparation-read', null, new Error(result.reason === 'missing-seal'
+    if (result.status !== 'superseded' && result.status !== 'uncommitted') return result;
+    throw new SwmInventoryWriteFailure('preparation-read', null, new Error(result.status === 'superseded' && result.reason === 'missing-seal'
       ? 'durable SWM assertion has no strict graph-scoped author seal'
       : 'durable SWM head does not match the committed share and author seal'));
   }
@@ -856,6 +845,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
       if (this.resolveRfc64CatalogAuthoringLaneV1(params.contextGraphId, params.subGraphName) === null) return dormant('inactive-lane');
       phase = 'preparation-read';
       const prepared = await this.prepareRfc64SwmAuthorInventoryRowV1(params);
+      if (prepared.status === 'stale' && prepared.reason === 'uncommitted') return { status: 'uncommitted' };
       if (prepared.status === 'stale' && (prepared.reason === 'missing-seal' || prepared.reason === 'workspace-mismatch')) return { status: 'superseded', reason: prepared.reason };
       if (prepared.status === 'stale') return dormant(prepared.reason === 'policy-mismatch' ? 'policy-mismatch' : 'vm-confirmed');
       kaUal = prepared.row.kaUal;
@@ -872,13 +862,12 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
           const currentScope = Object.freeze({ ...currentLane.scopeBase, authorAddress: prepared.scope.authorAddress }) as SwmAuthorInventoryScopeV1;
           if (computeSwmAuthorInventoryScopeDigestV1(currentScope) !== inventoryScopeDigest) throw new Rfc64SwmInventoryAuthorityTransitionV1();
           phase = 'inventory-maintenance';
-          return maintainRfc64SwmAuthorInventoryV1(persistence.swmAuthorInventory, {
+          return maintainLaneSwmInventoryV1(persistence.swmAuthorInventory, currentLane, {
             scope: currentScope, row: prepared.row, issuedAt: prepared.issuedAt,
             signer: Object.freeze({ issuer: signer.address as EvmAddressV1, signDigest: signer.signMessage }),
           });
         });
-      return { status: maintained.status, attempts: maintained.attempts,
-        headObjectDigest: maintained.snapshot.head.objectDigest, kaUal };
+      return { ...maintained, kaUal };
     } catch (cause) {
       if (cause instanceof Rfc64SwmInventoryAuthorityTransitionV1) return dormant('authority-transition');
       throw new SwmInventoryWriteFailure(phase, kaUal, cause);
@@ -945,7 +934,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
     removed: ConfirmedInventoryRemovalOutcomeV1): Rfc64SwmAuthorInventoryShadowMutationResultV1 {
     return this.recordRfc64SwmAuthorInventoryShadowStatsV1(removed.status === 'inactive'
       ? shadowResult('dormant', 'remove', 0, null, null, 'inactive-lane')
-      : shadowResult(removed.status, 'remove', removed.attempts, removed.snapshot?.head.objectDigest ?? null, null),
+      : shadowResult(removed.status, 'remove', removed.attempts, removed.headObjectDigest, null),
     params.contextGraphId, removed.status === 'inactive' ? null : params.seal.kaUal ?? null);
   }
 
@@ -981,7 +970,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
     params: Parameters<DKGAgent['removeRfc64SwmAuthorInventoryConfirmedRowV1']>[0] & { readonly contextGraphId: string }): Promise<Rfc64SwmAuthorInventoryShadowMutationResultV1> {
     const removed = await this.removeRfc64SwmAuthorInventoryConfirmedRowV1(params);
     return this.recordRfc64SwmAuthorInventoryShadowStatsV1(
-      shadowResult(removed.status, 'remove', removed.attempts, removed.snapshot?.head.objectDigest ?? null, null),
+      shadowResult(removed.status, 'remove', removed.attempts, removed.headObjectDigest, null),
       params.contextGraphId, params.expectedRow.kaUal);
   }
 
@@ -994,7 +983,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
       /** The caller's cancellation: it ends the wait for the scope and the signer, and no successor commits after it. */
       readonly signal?: AbortSignal;
     }>,
-  ): Promise<RemoveRfc64SwmAuthorInventoryResultV1> {
+  ): Promise<Exclude<ConfirmedInventoryRemovalOutcomeV1, {status: 'inactive'}>> {
     const persistence = this.rfc64PersistenceV1;
     if (persistence === undefined) throw new Error('RFC-64 persistence is unavailable');
     const signer = this.createRfc64CatalogAuthorSignerV1(params.scope.authorAddress, params.signal);
@@ -1015,22 +1004,19 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
         if (computeSwmAuthorInventoryScopeDigestV1(currentScope) !== inventoryScopeDigest) {
           throw new Error('RFC-64 SWM inventory scope changed before removal');
         }
-        return removeRfc64SwmAuthorInventoryRowV1(
-          persistence.swmAuthorInventory,
-          {
-            scope: currentScope,
-            expectedRow: params.expectedRow,
-            issuedAt: Date.now().toString() as TimestampMsV1,
-            signer: Object.freeze({
-              issuer: signer.address as EvmAddressV1,
-              signDigest: async (digest: Uint8Array) => {
-                const signature = await signer.signMessage(digest);
-                throwIfAbortedV1(params.signal);
-                return signature;
-              },
-            }),
-          },
-        );
+        return removeLaneSwmInventoryV1(persistence.swmAuthorInventory, currentLane, {
+          scope: currentScope,
+          expectedRow: params.expectedRow,
+          issuedAt: Date.now().toString() as TimestampMsV1,
+          signer: Object.freeze({
+            issuer: signer.address as EvmAddressV1,
+            signDigest: async (digest: Uint8Array) => {
+              const signature = await signer.signMessage(digest);
+              throwIfAbortedV1(params.signal);
+              return signature;
+            },
+          }),
+        });
       },
       params.signal,
     );

@@ -29,17 +29,19 @@ export type { ReadGraphCapableAdapter } from '../read-graph/adapter-contract.js'
  * subjects; one update could not delete exactly what the caller asked for.
  */
 const METHODS: readonly ReadGraphPlannedMethod[] = Object.freeze([
-  'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceAssetGroup',
+  'insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceAssetGroup',
   'replaceGraph', 'replaceGraphAndSubject', 'replaceSubject', 'replaceSubjectAndInsert', 'rfc64AuthorCommitCasV1', 'update',
 ]);
+/** The engine reads an unchanged graph in one order on every request, so its `OFFSET` pages keep their triples. */
 export const OXIGRAPH_READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
-  methods: METHODS, serialUpdates: true, plansBlankNodeDeletes: false,
+  methods: METHODS, serialUpdates: true, plansBlankNodeDeletes: false, memberPages: 'offset',
 });
 /** The worker store has no `replaceAssetGroup`. */
 export const OXIGRAPH_WORKER_READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
   methods: Object.freeze(METHODS.filter((method) => method !== 'replaceAssetGroup')),
   serialUpdates: true,
   plansBlankNodeDeletes: false,
+  memberPages: 'offset',
 });
 
 const statements = sparqlStatements('oxigraph');

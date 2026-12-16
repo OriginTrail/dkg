@@ -1,3 +1,4 @@
+import type { VmRecoveryExecutionEntry, VmRecoveryRotationPolicy } from '../../src/vm-recovery-rotation-policy.js';
 import { AgentWorkLifetime } from '../../src/agent-work-lifetime.js';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import type { OperationContext } from '@origintrail-official/dkg-core';
@@ -16,6 +17,7 @@ import type { CuratorPeerIdsResolution } from '../../src/dkg-agent-lifecycle.js'
 import { DKGAgent } from '../../src/index.js';
 import { exactAssetUalsForSelection, type ExactAssetSelection } from '../../src/sync/exact-assets.js';
 import type { ExactBatchStreamOutcome, ExactRecoveryTransportMode } from '../../src/sync/requester/exact-recovery-transport.js';
+import type { ExactExchangeInterruption } from '../../src/sync/requester/exact-durable-fetch.js';
 import type {
   VmRecoveryProviderPolicy,
   VmRecoveryUalDisposition,
@@ -34,12 +36,14 @@ interface ExactFetchResult {
     insertedTriples: number;
     failedPeers: number;
     failedPhases: number;
-    deferredBackpressure: number;
+    deferredBackpressure?: number;
   };
   disposition: VmRecoveryUalDisposition;
   responderCapability?: 'legacy-filter-unsupported';
   /** Set by a fixture that plays the exact-batch stream; the default fixture never does. */
   streamOutcome?: ExactBatchStreamOutcome;
+  /** How a paged exchange stopped early once the peer had begun to answer it. */
+  interruption?: ExactExchangeInterruption;
 }
 
 /**
@@ -71,11 +75,9 @@ export interface VmRecoveryHostInternals {
   closeVmReconcileRotationState(): void;
   openVmReconcileRotationState(): void;
   clearNetworkRejectedPeerState(peerId: string): void;
-  vmReconcileRotationState: Map<string, VmReconcileRotationRecord>;
-  vmReconcileRotationAdmissionCursorByCg: Map<string, number>;
+  vmReconcileRotationPolicy: VmRecoveryRotationPolicy;
   vmReconcileTransportBudgetPolicy: VmRecoveryTransportBudgetPolicy;
   vmReconcileRotationNow(): number;
-  vmReconcileRotationSlotKey(target: OrdinalRecoveryTarget): string;
   selectVmReconcileExactCandidate(
     record: VmReconcileRotationRecord | undefined,
     fallbackCandidatePeerIds: readonly string[],
@@ -130,11 +132,7 @@ export interface VmRecoveryHostInternals {
     onChainCgId: bigint;
     peerId: string;
     attempts: readonly {
-      entry: {
-        index: number;
-        target: OrdinalRecoveryTarget;
-        prepared: { slotKey: string; suppressed: boolean };
-      };
+      entry: VmRecoveryExecutionEntry;
       installedRecord: VmReconcileRotationRecord | undefined;
       candidatePeerIds: readonly string[];
     }[];
@@ -162,6 +160,11 @@ export interface VmRecoveryExactFetch {
   readonly peerId: string;
   readonly uals: readonly string[];
 }
+
+/** What a fixture peer answers: a disposition, or an exchange interrupted after it began to answer. */
+export type VmRecoveryFetchAnswer =
+  | VmRecoveryUalDisposition
+  | { readonly disposition: 'incomplete'; readonly interruption: ExactExchangeInterruption };
 
 export interface VmRecoveryHostHarness<TTarget extends OrdinalRecoveryTarget> {
   readonly agent: DKGAgent;
@@ -198,7 +201,7 @@ export interface VmRecoveryHostHarnessOptions<TTarget extends OrdinalRecoveryTar
     targets: readonly TTarget[],
     recovered: Set<number>,
     signal?: AbortSignal,
-  ) => VmRecoveryUalDisposition | Promise<VmRecoveryUalDisposition>;
+  ) => VmRecoveryFetchAnswer | Promise<VmRecoveryFetchAnswer>;
 }
 
 export async function createVmRecoveryHostHarness<
@@ -281,12 +284,13 @@ export async function createVmRecoveryHostHarness<
         return target;
       });
       fetched.push({ peerId, uals: [...uals] });
-      const disposition = await options.onFetch(
+      const answer = await options.onFetch(
         peerId,
         requested,
         recovered,
         requestOptions?.signal,
       );
+      const disposition = typeof answer === 'string' ? answer : answer.disposition;
       return {
         admission: 'work-started',
         result: {
@@ -298,6 +302,7 @@ export async function createVmRecoveryHostHarness<
           deferredBackpressure: 0,
         },
         disposition,
+        ...(typeof answer === 'string' ? {} : { interruption: answer.interruption }),
       };
     } finally {
       activeFetches -= 1;

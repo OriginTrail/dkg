@@ -11,7 +11,6 @@ import { sparqlHttpReadGraphCapabilities, sparqlHttpWriteRequest, type ReadGraph
 /**
  * SparqlHttpStore — TripleStore adapter for any SPARQL 1.1 Protocol endpoint.
  *
- * Uses standard W3C SPARQL 1.1 Protocol "direct POST":
  * - Query: POST to queryEndpoint (Content-Type: application/sparql-query, raw body)
  * - Update: POST to updateEndpoint (Content-Type: application/sparql-update, raw body)
  *
@@ -227,6 +226,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   readonly writeRevisionCoverage = 'process-local' as const;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
   readonly queryCancellation = 'interruptible' as const;
+  get atomicSparqlModify(): true | undefined { return this.supportsConsistency('atomic-update') ? true : undefined; }
   get readGraphCapabilities() { return sparqlHttpReadGraphCapabilities(this.supportsConsistency('atomic-update')); }
   /**
    * RFC-64 stream capability installed only for a storage-created managed
@@ -1178,21 +1178,24 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   }
 
   async listGraphs(options?: QueryOptions): Promise<string[]> {
-    if (!this.managedByDkg) {
-      return this.listGraphsDirect(options);
-    }
+    if (!this.managedByDkg) return this.listGraphsDirect(options);
     throwIfAborted(options?.signal);
     if (
-      this.listGraphsCache &&
+      !options?.graphInventoryRevision && this.listGraphsCache &&
       this.now() - this.listGraphsCachedAt < MANAGED_LIST_GRAPHS_CACHE_MS
     ) {
       return [...this.listGraphsCache];
     }
 
     // Cancellation is caller-local; the internal catalog ceiling and telemetry stay on the shared flight.
-    const refreshOptions = internalCatalogReadOptions({ source: options?.source, priority: options?.priority });
+    const refreshOptions = internalCatalogReadOptions({ source: options?.source, priority: options?.priority,
+      graphInventoryRevision: options?.graphInventoryRevision });
     const key = JSON.stringify([graphCatalogFlightKey(refreshOptions), refreshOptions.priority ?? 'normal', refreshOptions.source ?? null]);
-    const inFlight = this.listGraphsInFlight.get(key) ?? this.refreshListGraphsCache(key, refreshOptions);
+    let inFlight = this.listGraphsInFlight.get(key);
+    if (!inFlight) {
+      if (options?.graphInventoryRevision) this.invalidateListGraphsCache();
+      inFlight = this.refreshListGraphsCache(key, refreshOptions);
+    }
     return [...await raceStoreWorkAgainstAbort(inFlight, options?.signal)];
   }
 
@@ -1215,7 +1218,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   }
 
   private refreshListGraphsCache(key: string, options?: QueryOptions): Promise<string[]> {
-    const generation = this.listGraphsGeneration;
+    const generation = ++this.listGraphsGeneration;
     const task = Promise.resolve().then(async () => {
       try {
         const graphs = await this.listGraphsDirect(options);

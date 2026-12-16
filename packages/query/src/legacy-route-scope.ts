@@ -1,13 +1,14 @@
+import { graphCandidates, graphCandidateIris, mergeGraphCandidates, type GraphCandidate } from './graph-candidates.js';
 import type { SparqlEngineFamily } from '@origintrail-official/dkg-storage';
-import { reportRoutedGraphs } from './query-scope-meters.js';
-import { requireGraphScopeRewrite, rewriteGraphRoute, rewriteGraphSet, type GraphRouteSelection, type PreparedGraphScope } from './sparql-graph-scope.js';
+import { reportGraphScopeRewrite } from './query-scope-meters.js';
+import { rewriteGraphRoute, rewriteGraphSet, type GraphRouteSelection, type PreparedGraphScope } from './sparql-graph-scope.js';
 
 interface LegacyRouteScopeOptions {
   root: string;
   family: 'data' | 'shared-memory';
   discover: (prefix: string) => Promise<string[]>;
   authorizedDataset: GraphRouteSelection;
-  selectHeld?: (graphs: readonly string[], fixed: ReadonlySet<string>) => Promise<GraphRouteSelection>;
+  selectHeld?: (candidates: readonly GraphCandidate[]) => Promise<GraphRouteSelection>;
   fallbackPolicy?: 'compatibility' | 'preserve-scope';
   engine?: SparqlEngineFamily | null;
 }
@@ -22,15 +23,16 @@ export async function resolveLegacyRouteScope(scope: PreparedGraphScope, {
 }: LegacyRouteScopeOptions): Promise<PreparedGraphScope> {
   if (scope.hasGraphClause) {
     const rewritten = rewriteGraphSet(scope, authorizedDataset, 'union-only', engine);
-    if (rewritten.kind === 'ready') reportRoutedGraphs('kind' in authorizedDataset ? [] : authorizedDataset);
-    return requireGraphScopeRewrite(rewritten);
+    return reportGraphScopeRewrite(rewritten);
   }
   const data = family === 'data';
   const graphs = await discover(data ? `${root}/_verifiable_memory/` : `${root}/`);
-  const candidates = data && graphs.length ? [root, ...graphs] : graphs.length ? graphs : [root];
+  const candidates = mergeGraphCandidates(
+    graphCandidates(data || !graphs.length ? [root] : [], 'static'), graphCandidates(graphs, 'inventory'),
+  );
   // Execution discovery owns its content families independently of explicit-GRAPH authority.
-  const selected = selectHeld ? await selectHeld(candidates, new Set([root])) : candidates;
-  return requireGraphScopeRewrite(rewriteGraphRoute(scope,
+  const selected = selectHeld ? await selectHeld(candidates) : graphCandidateIris(candidates);
+  return reportGraphScopeRewrite(rewriteGraphRoute(scope,
     selected, root,
-    data ? 'deduplicated-values-union' : 'union-only', fallbackPolicy, engine, reportRoutedGraphs));
+    data ? 'deduplicated-values-union' : 'union-only', fallbackPolicy, engine));
 }

@@ -24,6 +24,16 @@
  * lock, in the state mirror first and then with a compare-and-set in the
  * store, and raises an alert: a log line and `dkg.store.read_graph_mismatches_total`.
  * Checks read the store below the read-graph layer, on the background lane.
+ *
+ * Blazegraph holds the whole outer side of an anti-join in memory, so an
+ * anti-join over a large member graph can run it out of heap. There the check
+ * counts joins instead, which Blazegraph streams: how many of a member graph's
+ * triples the read graph holds ({@link readGraphHeldTripleCount}), and how
+ * many distinct triples of it an earlier member holds
+ * ({@link readGraphEarlierHeldCount}), which holds only that overlap, in
+ * Blazegraph's native memory. The sampled check probes a subject on a head of
+ * the read graph's triples of it ({@link readGraphUnheldSubjectHead}), at most
+ * `subjectHead` of them; the full check counts all of them.
  */
 
 import { assertSafeIri, compareCodePoint, contextGraphDataUri, escapeSparqlLiteral, getMetrics, MemoryLayer, parseReadGraphIri } from '@origintrail-official/dkg-core';
@@ -37,14 +47,18 @@ import { withDefaultStoreWorkPriority } from '../store-priority-scheduler.js';
 import { findTripleStoreCapability, type QueryOptions, type TripleStore } from '../triple-store.js';
 import { matchesGraphNameTest, readGraphMembership } from './membership.js';
 import { readGraphLayerOf, type ReadGraphStore } from './read-graph-store.js';
-import { noteUnstoredReadGraphMark } from './mark-journal.js';
+import { markReadGraphDirtyUnderLock } from './dirty-mark.js';
 import { readReadGraphRegistry } from './registry.js';
-import { nextReadGraphState, readGraphStateCompareAndSet, type ReadGraphStateRow } from './state.js';
+import type { ReadGraphStateRow } from './state.js';
 import {
+  readGraphEarlierHeldCount,
   readGraphFirstHolderCountQuery,
+  readGraphHeldTripleCount,
   readGraphMissingTripleAsk,
   readGraphSizeQuery,
   readGraphUnheldSubjectAsk,
+  readGraphUnheldSubjectHead,
+  type ReadGraphCheckEngine,
   type ReadGraphTarget,
 } from './statements.js';
 
@@ -73,9 +87,17 @@ export interface ReadGraphCheckOptions {
   readonly random?: () => number;
   /** Receives the alert of a mismatch. */
   readonly alert?: (message: string) => void;
+  /**
+   * Whether the check counts joins in place of anti-joins over whole member
+   * graphs, and probes a sampled subject on a head of its triples, which keeps
+   * Blazegraph's memory in bounds. Unless set, on Blazegraph only.
+   */
+  readonly counting?: boolean;
+  /** How many of the read graph's triples of a sampled subject a counting probe reads (50,000 unless set). */
+  readonly subjectHead?: number;
 }
 
-const DEFAULTS = { sampleGraphs: 8, sampleSubjects: 4, chunkGraphs: 64, attempts: 3 } as const;
+const DEFAULTS = { sampleGraphs: 8, sampleSubjects: 4, chunkGraphs: 64, attempts: 3, subjectHead: 50_000 } as const;
 const SOURCE = 'storage.readGraphCheck';
 const INTERRUPTED = Symbol('interrupted');
 
@@ -90,6 +112,26 @@ interface CheckContext {
   readonly read: ReadGraphTarget;
   readonly root: string;
   readonly options: QueryOptions;
+  /** How the check probes: by counting, or, absent, with anti-joins over whole graphs. */
+  readonly counting: ReadGraphCheckCounting | undefined;
+}
+
+/** A check's counting forms, in those of the store's engine, with the head of a sampled subject. */
+export interface ReadGraphCheckCounting {
+  readonly subjectHead: number;
+  readonly engine: ReadGraphCheckEngine;
+}
+
+/**
+ * How a check probes on `target`: by counting on Blazegraph unless `counting`
+ * is `false`, and elsewhere only when it is `true`; `undefined` for anti-joins.
+ */
+export function readGraphCheckCounting(target: TripleStore, options: Pick<ReadGraphCheckOptions, 'counting' | 'subjectHead'> = {}): ReadGraphCheckCounting | undefined {
+  const { subjectHead = DEFAULTS.subjectHead } = options;
+  if (!Number.isSafeInteger(subjectHead) || subjectHead < 1) throw new Error(`Invalid read-graph check subject head: ${subjectHead}`);
+  const blazegraph = isBlazegraph(target);
+  if (!(options.counting ?? blazegraph)) return undefined;
+  return { subjectHead, engine: blazegraph ? 'blazegraph' : 'standard' };
 }
 
 /**
@@ -148,6 +190,7 @@ async function contextOf(store: TripleStore, readGraph: string, options: ReadGra
     read: { readGraph, membership },
     root: contextGraphDataUri(contextGraphId),
     options: queryOptions,
+    counting: readGraphCheckCounting(target, options),
   };
 }
 
@@ -164,11 +207,16 @@ async function sampled(context: CheckContext, options: ReadGraphCheckOptions): P
   return context.layer.runtime.locks.withLocks([context.readGraph], async (): Promise<Verdict> => {
     if (!unchanged(context)) return 'skipped';
     for (const graph of sample) {
-      if (await ask(context, readGraphMissingTripleAsk(context.readGraph, graph))) return mismatch(context, 'missing', 'sampled', options);
+      if (await lacksTriple(context, graph)) return mismatch(context, 'missing', 'sampled', options);
       for (const subject of await subjects(context, graph, options.sampleSubjects ?? DEFAULTS.sampleSubjects)) {
-        const probe = unheldProbe(context, subject);
-        if (probe && await ask(context, probe)) return mismatch(context, 'unheld', 'sampled', options);
+        if (await holdsUnheld(context, subject)) return mismatch(context, 'unheld', 'sampled', options);
       }
+    }
+    // Probe rows from the read graph itself too: a vanished subject cannot be
+    // selected from any member. No DISTINCT, ordering or offset: at most this
+    // many rows are consumed, even when one subject has millions of triples.
+    for (const subject of await readGraphSubjects(context, options.sampleSubjects ?? DEFAULTS.sampleSubjects)) {
+      if (await holdsUnheld(context, subject)) return mismatch(context, 'unheld', 'sampled', options);
     }
     return 'consistent';
   });
@@ -186,7 +234,7 @@ async function full(context: CheckContext, options: ReadGraphCheckOptions): Prom
   const chunk = options.chunkGraphs ?? DEFAULTS.chunkGraphs;
   const missingIn = async (graphs: readonly string[]) => {
     for (const graph of graphs) {
-      if (await ask(context, readGraphMissingTripleAsk(context.readGraph, graph))) return true;
+      if (await lacksTriple(context, graph)) return true;
     }
     return false;
   };
@@ -207,7 +255,7 @@ async function full(context: CheckContext, options: ReadGraphCheckOptions): Prom
     if (await missingIn(graphs.filter((graph) => !probed.has(graph)))) return 'missing' as const;
     let distinct = 0;
     for (const graph of graphs) {
-      distinct += await count(context, readGraphFirstHolderCountQuery(context.read, graph));
+      distinct += await firstHeld(context, graph);
       await yieldLane(options.signal);
     }
     return { distinct, size: await count(context, readGraphSizeQuery(context.readGraph)) };
@@ -228,11 +276,9 @@ async function withoutWrites<T>(context: CheckContext, attempts: number, work: (
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     // Wait for the writes that hold or wait for the lock now.
     await locks.withLocks([context.readGraph], async () => undefined);
-    if (locks.isLocked(context.readGraph)) continue;
-    const turns = locks.turns(context.readGraph);
-    const value = await work();
+    const observed = await locks.observe(context.readGraph, work);
     if (!unchanged(context)) return 'skipped';
-    if (!locks.isLocked(context.readGraph) && locks.turns(context.readGraph) === turns) return value;
+    if (!observed.overlapped) return observed.value;
   }
   return INTERRUPTED;
 }
@@ -245,15 +291,10 @@ async function markUnderLock(context: CheckContext, direction: ReadGraphCheckDir
 
 /** Under the read graph's lock: mark it dirty, in the mirror first, then in the store, and alert. */
 async function mismatch(context: CheckContext, direction: ReadGraphCheckDirection, mode: ReadGraphCheckMode, options: ReadGraphCheckOptions): Promise<Verdict> {
-  const dirty = nextReadGraphState(context.row, { kind: 'mark-dirty' })!;
-  context.layer.runtime.mirror.set(dirty);
-  let stored = 'it is marked dirty';
-  try {
-    await context.target.update?.(readGraphStateCompareAndSet(context.row, dirty), { ...context.options });
-  } catch (error) {
-    stored = `it is marked dirty in this process, but its stored state could not be changed (${error instanceof Error ? error.message : String(error)})`;
-    noteUnstoredReadGraphMark(context.layer.runtime, context.readGraph, context.row.generation);
-  }
+  const mark = await markReadGraphDirtyUnderLock(context.layer.runtime, context.target, context.row, context.options);
+  const stored = mark.stored
+    ? 'it is marked dirty'
+    : `it is marked dirty in this process, but its stored state could not be changed (${mark.error instanceof Error ? mark.error.message : String(mark.error)})`;
   const what = direction === 'missing'
     ? 'a member graph holds a triple it lacks'
     : 'it holds a triple that no member graph holds';
@@ -294,7 +335,7 @@ async function storedMemberGraphs(context: CheckContext): Promise<string[]> {
  */
 export function memberGraphListingQuery(target: TripleStore, root: string): string {
   const under = `FILTER(?g = <${assertSafeIri(root)}> || STRSTARTS(STR(?g), "${escapeSparqlLiteral(`${root}/`)}"))`;
-  if (findTripleStoreCapability(target, (candidate): candidate is BlazegraphStore => candidate instanceof BlazegraphStore)) {
+  if (isBlazegraph(target)) {
     // Materialize distinct graph names before filtering. Filtering the quad pattern
     // directly prevents Blazegraph from using its fast distinct graph enumeration.
     return `SELECT ?g WITH { ${BLAZEGRAPH_GRAPH_LIST_QUERY} } AS %names WHERE { INCLUDE %names . ${under} }`;
@@ -321,13 +362,48 @@ async function subjects(context: CheckContext, graph: string, limit: number): Pr
   return result.bindings.map((row) => row['s']).filter((value): value is string => typeof value === 'string');
 }
 
-/** The unheld probe of a subject, or `undefined` for one the probe cannot name (a blank node, an unsafe IRI). */
-function unheldProbe(context: CheckContext, subject: string): string | undefined {
+/** A bounded row sample; duplicates reduce coverage but never increase scan work. */
+async function readGraphSubjects(context: CheckContext, limit: number): Promise<string[]> {
+  if (!Number.isFinite(limit) || limit < 1) return [];
+  const result = await context.target.query(
+    `SELECT ?s WHERE { GRAPH <${assertSafeIri(context.readGraph)}> { ?s ?p ?o } } LIMIT ${Math.floor(limit)}`,
+    context.options,
+  );
+  if (result.type !== 'bindings') throw new Error('A read-graph subject sample expected bindings');
+  return [...new Set(result.bindings.map((row) => row['s']).filter((value): value is string => typeof value === 'string'))];
+}
+
+/** Whether member graph `graph` holds a triple that R lacks. */
+async function lacksTriple(context: CheckContext, graph: string): Promise<boolean> {
+  if (context.counting === undefined) return ask(context, readGraphMissingTripleAsk(context.readGraph, graph));
+  const row = await firstRow(context, readGraphHeldTripleCount(context.readGraph, graph));
+  return countOf(row['n']) < countOf(row['size']);
+}
+
+/** The triples of member graph `graph` that no member earlier in code-point order holds. */
+async function firstHeld(context: CheckContext, graph: string): Promise<number> {
+  if (context.counting === undefined) return count(context, readGraphFirstHolderCountQuery(context.read, graph));
+  const row = await firstRow(context, readGraphEarlierHeldCount(context.read, graph, context.counting.engine));
+  return countOf(row['size']) - countOf(row['n']);
+}
+
+/**
+ * Whether R holds a triple of `subject` that no member holds, among the head
+ * of its triples when counting; `false` for a subject the probe cannot name
+ * (a blank node, an unsafe IRI).
+ */
+async function holdsUnheld(context: CheckContext, subject: string): Promise<boolean> {
+  const { counting } = context;
+  let probe: string;
   try {
-    return readGraphUnheldSubjectAsk(context.read, subject);
+    probe = counting === undefined
+      ? readGraphUnheldSubjectAsk(context.read, subject)
+      : readGraphUnheldSubjectHead(context.read, subject, { engine: counting.engine, limit: counting.subjectHead });
   } catch {
-    return undefined;
+    return false;
   }
+  if (counting === undefined) return ask(context, probe);
+  return (await count(context, probe)) > 0;
 }
 
 async function ask(context: CheckContext, sparql: string): Promise<boolean> {
@@ -337,11 +413,22 @@ async function ask(context: CheckContext, sparql: string): Promise<boolean> {
 }
 
 async function count(context: CheckContext, sparql: string): Promise<number> {
+  return countOf((await firstRow(context, sparql))['n']);
+}
+
+async function firstRow(context: CheckContext, sparql: string): Promise<Readonly<Record<string, string>>> {
   const result = await context.target.query(sparql, context.options);
-  const value = result.type === 'bindings' ? result.bindings[0]?.['n'] : undefined;
+  return (result.type === 'bindings' ? result.bindings[0] : undefined) ?? {};
+}
+
+function countOf(value: string | undefined): number {
   const match = value === undefined ? null : /^"?(\d+)/.exec(value);
   if (!match) throw new Error('A read-graph check expected a count');
   return Number(match[1]);
+}
+
+function isBlazegraph(target: TripleStore): boolean {
+  return findTripleStoreCapability(target, (candidate): candidate is BlazegraphStore => candidate instanceof BlazegraphStore) !== null;
 }
 
 function pick<T>(items: readonly T[], limit: number, random: () => number): T[] {

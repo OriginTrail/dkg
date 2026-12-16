@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+import { createDurableGraphOrderObserver } from '../durable-prefix.js';
+import type { DurableResumeRejection } from '../durable-recovery-round.js';
 import type { DurableSyncContext, DurableSyncPhaseRequest } from './durable-sync.js';
 import type { PreparedDurableMeta } from './durable-meta-phase.js';
 import type { PreparedDurableDataStrategy } from './durable-holdings-phase.js';
@@ -30,7 +32,7 @@ export async function prepareDurableDataInput(context: PreparationContext, input
   readonly requireCompleteSnapshot: boolean;
   readonly fetchData: (request: DurableSyncPhaseRequest) => Promise<SyncPageResult>;
   readonly settlement: DurableGraphSettlementGuard;
-  readonly events: { peerResponded(): void; rejectResume(offset: number): void };
+  readonly events: { peerResponded(): void; rejectResume(rejection: DurableResumeRejection): void };
 }): Promise<PreparedDurableVerificationInput> {
   const { ctx, signal, deleteCheckpoint, logInfo, logWarn } = context;
   const { contextGraphId: pid, dataGraph, metaResult, preparedMeta, dataPlan, sinceBatchId,
@@ -43,6 +45,13 @@ export async function prepareDurableDataInput(context: PreparationContext, input
       mode: { kind: 'heldMetadata', descriptors: dataPlan.descriptors },
       holdings: dataPlan };
   } else {
+    const roundBoundary = graphScopedManifest && exactAssetUals === undefined && !requireCompleteSnapshot
+      ? createDurableDataRoundBoundary({ manifest: graphScopedManifest, settlementSliceDeadline,
+          onHardLimit: ({ resumedFromOffset, nextOffset, acceptedQuads }) => logWarn(ctx,
+            `Durable data round for "${pid}" reached its hard limit at ${acceptedQuads} rows `
+              + `(offset ${resumedFromOffset}->${nextOffset}) without a complete graph to checkpoint`) })
+      : undefined;
+    const graphOrder = graphScopedManifest ? createDurableGraphOrderObserver() : undefined;
     const rawDataResult = await fetchPhase({
       phase: 'data',
       graphUri: dataGraph,
@@ -55,18 +64,20 @@ export async function prepareDurableDataInput(context: PreparationContext, input
         )?.prefixDigest
         : undefined,
       forceFreshSession: preparedMeta.forceFreshUnboundDataSession || (graphScopedManifest !== null && !context.contentProofs),
-      // A full-graph round holds what it fetched until it is verified and
-      // stored, so it ends at a checkpointable graph within a row/heap budget.
-      // A caller that needs one complete snapshot from row 0 keeps one round.
-      shouldStopAfterPage: graphScopedManifest && exactAssetUals === undefined && !requireCompleteSnapshot
-        ? createDurableDataRoundBoundary({ manifest: graphScopedManifest, settlementSliceDeadline,
-            onHardLimit: ({ resumedFromOffset, nextOffset, acceptedQuads }) => logWarn(ctx,
-              `Durable data round for "${pid}" reached its hard limit at ${acceptedQuads} rows `
-                + `(offset ${resumedFromOffset}->${nextOffset}) without a complete graph to checkpoint`) })
-        : undefined,
+      shouldStopAfterPage: graphOrder ? (progress) =>
+        !graphOrder.observe(progress.pageQuads) || (roundBoundary?.(progress) ?? false) : undefined,
     });
     settlement.assertCurrent();
     events.peerResponded();
+    if (graphOrder && !graphOrder.valid) {
+      // Finish transport before invalidating both its saved checkpoint and responder token.
+      deleteCheckpoint(rawDataResult.checkpointKey);
+      if (rawDataResult.resumedFromOffset > 0) events.rejectResume({
+        manifestDigest: graphScopedManifest!.manifestDigest, offset: rawDataResult.resumedFromOffset,
+      });
+      throw Object.assign(new Error('Durable DATA partitions are not in manifest order'),
+        { code: 'SYNC_DATA_GRAPH_ORDER' });
+    }
     const preparedPayload = prepareDurableVerificationPayload({
       rawDataResult,
       rawMetaResult: metaResult,
@@ -165,7 +176,7 @@ export async function prepareDurableDataInput(context: PreparationContext, input
         : null;
       if (!bounded && graphScopedManifest) {
         deleteCheckpoint(dataResult.checkpointKey);
-        if (dataResult.resumedFromOffset > 0) events.rejectResume(dataResult.resumedFromOffset);
+        if (dataResult.resumedFromOffset > 0) events.rejectResume({ manifestDigest: graphScopedManifest.manifestDigest, offset: dataResult.resumedFromOffset });
         throw Object.assign(
           new Error(
             `Discarding rootless durable response for "${pid}": responder and manifest coordinates cannot be reconciled`,
@@ -213,7 +224,7 @@ export async function prepareDurableDataInput(context: PreparationContext, input
       await settlement.acquire(graphScopedManifest, dataResult.resumedFromOffset, () => {
         deleteCheckpoint(dataResult.checkpointKey);
         deleteCheckpoint(metaResult.checkpointKey);
-        events.rejectResume(dataResult.resumedFromOffset);
+        events.rejectResume({ manifestDigest: graphScopedManifest.manifestDigest, offset: dataResult.resumedFromOffset });
       }, signal);
     } else settlement.releaseUnneededHoldings();
 

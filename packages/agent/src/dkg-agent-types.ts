@@ -1,7 +1,9 @@
+import type { SwmCatchupDiagnostics } from './sync/swm-catchup-rounds.js';
 import type { LocalFirstWriteProvenance } from './context-graph-write-provenance.js';
 import type { CoreChainCacheNetwork } from './core-chain-cache-config.js';
 import type { PreparedContentCacheConfig } from './sync/responder/prepared-content-cache.js';
-import type { ContextGraphJoinPolicyReservationRelease } from './context-graph-join-policy-release.js';
+import type { ContextGraphJoinPolicyReservations } from './context-graph-join-policy-reservations.js';
+export type { ContextGraphJoinPolicyRateReservation } from './context-graph-join-policy-reservations.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Type and error-class surface for `DKGAgent` extracted from
@@ -18,7 +20,6 @@ import type { ContextGraphJoinPolicyReservationRelease } from './context-graph-j
  */
 
 import type { ethers } from 'ethers';
-import type { SharedMemorySyncDiagnostics } from './sync/shared-memory-diagnostics.js';
 import type { ChainAuthorityReadBudgets } from './chain-authority-read-budgets.js';
 export type {
   SharedMemorySyncDiagnostics,
@@ -504,6 +505,14 @@ export interface PeerConnectionSnapshot {
  * is broken; it must not itself break.
  */
 export interface PeerDiagnostics {
+  /** Active whole-graph refusals for this peer. Opt-in operator data. */
+  syncGraphHolds?: {
+    total: number;
+    entries: readonly {
+      contextGraphId: string; scope: string; reason: 'store-deadline' | 'too-large';
+      refusals: number; heldUntil: number;
+    }[];
+  };
   peerId: string;
   /** `true` when at least one open connection to this peer exists. */
   connected: boolean;
@@ -924,37 +933,7 @@ export interface VmReconcilePublicCoreHolderCredit {
 }
 
 /** Process-local evidence for one chain-ordinal exact-recovery rotation. */
-export interface VmReconcileRotationRecord {
-  localCgId: string;
-  onChainCgId: string;
-  ordinal: number;
-  fingerprint: string;
-  phase: 'collecting' | 'backoff';
-  /** Retry suppression is distinct from authenticated clean-absence proof. */
-  backoffKind?: 'clean-absence' | 'incomplete-cycle';
-  candidatePeerIds: Set<string>;
-  /** Peers physically attempted during the current proof cycle. */
-  attemptedPeerIds: Set<string>;
-  cleanAbsentPeerIds: Set<string>;
-  /**
-   * A process-local curator lookup completed (or its bounded cached roster was
-   * reused). This is not cryptographic or network-wide completeness evidence;
-   * observed roster changes invalidate the cycle and backoff is time-bounded.
-   */
-  curatorRosterConfirmed: boolean;
-  /** Monotonic bound after which a partial clean-absence proof restarts. */
-  collectionDeadlineAt: number;
-  /** Cursor only; every physical attempt advances it, regardless of outcome. */
-  lastAttemptedPeerId?: string;
-  /**
-   * Peers whose last attempt for this target ended without a verdict on their
-   * data and left the target its turn at them (a busy answer, a broken
-   * stream). Ordering only: never read as attempted, present or absent.
-   */
-  streamSetbackPeerIds?: Set<string>;
-  failures: number;
-  nextRetryAt: number;
-}
+export type { VmReconcileRotationRecord } from './vm-recovery-rotation-policy.js';
 
 export interface ContextGraphSubscriptionRehydrationStatus extends ContextGraphDormancyProjection {
   /** Whether persisted subscription activation was enabled for this boot. */
@@ -1154,76 +1133,19 @@ export interface ContextGraphJoinPolicyAuditEvent {
   details?: Record<string, unknown>;
 }
 
-export interface ContextGraphJoinPolicyRateReservation {
-  allowed: boolean;
-  contextGraphApprovalsLastHour: number;
-  nodeApprovalsLastHour: number;
-  reason?: 'context-graph-rate-limit' | 'node-rate-limit';
-}
 
 /**
  * Durable policy + audit adapter. Production backs this with node-ui.db.
  * The rate reservation must atomically count and, when allowed, append the
  * reservation row so concurrent admissions cannot overrun either ceiling.
  */
-export interface ContextGraphJoinPolicyStore extends ContextGraphJoinPolicyReservationRelease {
+export interface ContextGraphJoinPolicyStore extends ContextGraphJoinPolicyReservations {
   load(contextGraphId: string): Promise<ContextGraphJoinPolicyRecord | null>;
   save(record: ContextGraphJoinPolicyRecord): Promise<void>;
   appendAudit(event: ContextGraphJoinPolicyAuditEvent): Promise<void>;
   /** Atomically persist a policy transition and its security audit event. */
   saveWithAudit(record: ContextGraphJoinPolicyRecord, event: ContextGraphJoinPolicyAuditEvent): Promise<void>;
-  getAutomaticApprovalUsage(
-    contextGraphId: string,
-    timestamp: number,
-  ): Promise<{
-    contextGraphApprovalsLastHour: number;
-    nodeApprovalsLastHour: number;
-  }>;
-  reserveAutomaticApproval(input: {
-    contextGraphId: string;
-    timestamp: number;
-    contextGraphLimit: number;
-    nodeLimit: number;
-    actor: string;
-    agentAddress: string;
-    requestDigest: string;
-    policyVersion: number;
-    /** Monotonic generation of the exact policy that authorized this request. */
-    policyEpoch: number;
-  }): Promise<ContextGraphJoinPolicyRateReservation>;
-  /**
-   * Durably mark the exact reservation before crossing the membership
-   * mutation boundary. This distinguishes an admission repair from an unused
-   * or abandoned rate-limit reservation after a daemon restart.
-   */
-  markAutomaticApprovalRepairPending(input: {
-    contextGraphId: string;
-    requestDigest: string;
-    policyEpoch: number;
-  }): Promise<boolean>;
-  /** Load an unfinished post-mutation repair without relying on delegation validity. */
-  getAutomaticApprovalRepair(
-    contextGraphId: string,
-    requestDigest: string,
-  ): Promise<{
-    policyEpoch: number;
-    actor: string;
-    agentAddress: string;
-  } | null>;
-  /**
-   * Idempotently record the durable admission authorized by the exact policy
-   * snapshot that reserved it. Returns false when no matching reservation
-   * exists; callers must never infer recency from wall-clock timestamps.
-   */
-  commitAutomaticApproval(input: {
-    contextGraphId: string;
-    timestamp: number;
-    actor: string;
-    agentAddress: string;
-    requestDigest: string;
-    policyEpoch: number;
-    details?: Record<string, unknown>;
-  }): Promise<boolean>;
+
 }
 
 // ── Sync diagnostics ────────────────────────────────────────────────
@@ -1255,8 +1177,8 @@ export interface DurableSyncDiagnostics {
 
 export interface CatchupSyncDiagnostics {
   noProtocolPeers: number;
-  durable: DurableSyncDiagnostics;
-  sharedMemory: SharedMemorySyncDiagnostics;
+  durable: DurableSyncDiagnostics & { deferredBackpressure: number };
+  sharedMemory: SwmCatchupDiagnostics;
 }
 
 export interface DurableSyncResult extends DurableSyncDiagnostics {

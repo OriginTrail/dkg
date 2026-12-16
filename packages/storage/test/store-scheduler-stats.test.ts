@@ -347,10 +347,13 @@ describe('StorePriorityScheduler stats wiring', () => {
     expect(waits(sut.stats)).toEqual({ ack: 0, health: 0, normal: 0, background: 0 });
   });
 
-  it('counts a full queue as a rejection that never waited, and tags the OTel counter with the family', async () => {
+  it.each([false, true])('counts a full queue without a wait and preserves its error when the metric sink fails=%s', async failMetrics => {
     const adds: Array<{ name: string; value: number; attributes: Record<string, unknown> }> = [];
     const instrument = (name: string) => ({
-      record: () => {}, add: (value: number, attributes: Record<string, unknown> = {}) => { adds.push({ name, value, attributes }); },
+      record: () => {}, add: (value: number, attributes: Record<string, unknown> = {}) => {
+        adds.push({ name, value, attributes });
+        if (failMetrics && name === 'dkg.store.scheduler_rejections_total') throw new Error('metric sink unavailable');
+      },
     });
     metrics.setGlobalMeterProvider({ getMeter: () => ({
       createGauge: instrument, createHistogram: instrument, createCounter: instrument, createUpDownCounter: instrument,

@@ -17,7 +17,7 @@ export default defineConfig({
           'test/async-share-bound-recovery.test.ts',
           'test/async-share-completion-lock.test.ts',
           'test/write-preflight-diagnostics.test.ts',
-          'test/durable-synchronous-share.test.ts',
+          'test/durable-synchronous-share*.test.ts',
           'test/durable-share-snapshot-writes.test.ts',
           'test/durable-private-payload-recovery.test.ts',
           'test/durable-gossip-signer-lookup.test.ts',
@@ -66,6 +66,7 @@ export default defineConfig({
           'test/async-admission-usage-retention.test.ts',
           // #1828 — durable-admission recovery lookup route (pure handler, no hardhat).
           'test/publisher-job-by-intent-route.test.ts',
+          'test/publisher-job-failure-routes.test.ts',
           'test/publisher-journal-route.test.ts',
           'test/publisher-clear-job-route.test.ts',
           'test/clear-job-cli.test.ts',
@@ -86,6 +87,8 @@ export default defineConfig({
           'test/lan-addresses.test.ts',
           'test/reconcile-503-mapping.test.ts',
           'test/sealed-create-retry-route.test.ts',
+          // Mock-chain live daemon running scripts/lib/manifest.mjs; no Hardhat.
+          'test/import-manifest-live.test.ts',
           'test/config.test.ts',
           'test/semantic-runtime.test.ts',
           'test/semantic-runtime-inbox.test.ts',
@@ -127,6 +130,7 @@ export default defineConfig({
       'test/status-route-store-quads.test.ts',
       'test/store-reachability.test.ts',
       'test/query-route-lifecycle.test.ts',
+      'test/query-internal-limit-route.test.ts',
       'test/bounded-query.test.ts',
       'test/query-route-unheld-context-graph.test.ts',
       'test/entity-search.test.ts',
@@ -150,6 +154,7 @@ export default defineConfig({
           // Guarded per-view fan-out on the same route (pure handler).
           'test/memory-search-guarded-query-path.test.ts',
           'test/memory-turn-route.test.ts',
+          'test/memory-turn-lifecycle.test.ts',
           'test/chat-turn-persistence-session-recovery.test.ts',
           'test/trust-endpoint-validation.test.ts',
           'test/daemon/plugin-loader.test.ts',
@@ -178,6 +183,8 @@ export default defineConfig({
           'test/cpu-profile-live.test.ts',
           // Node-admin read-graph commands: routes on a real read-graph layer, command and client.
           'test/read-graphs-route.test.ts',
+          'test/daemon-read-graph-rollback-wiring.test.ts',
+          'test/start-read-graph-rollback-wiring.test.ts',
           'test/read-graphs-command.test.ts',
           'test/private-access-route.test.ts',
           // R8 — #1085 /register policy-matrix route tests, extracted from
@@ -190,6 +197,7 @@ export default defineConfig({
           'test/approved-member-empty-graph-first-write.test.ts',
           'test/context-graph-empty-vm-readiness.test.ts',
           'test/context-graph-empty-vm-repeat.test.ts',
+      'test/context-graph-settlement-coordinator.test.ts',
           'test/context-graph-subscribe-empty-vm.test.ts',
           // A public graph its subscribe job left unproven gets the job again
           // (#3207). The real catch-up worker behind a fake thread; no hardhat.
@@ -245,6 +253,7 @@ export default defineConfig({
           // paying the 2-minute hardhat-boot tax of the default config.
           'test/resolve-standalone-install.test.ts',
           'test/auto-update.test.ts',
+          'test/auto-update-lock.test.ts',
           'test/auto-update-jitter.test.ts',
           'test/auto-update-holdoff-gate.test.ts',
           'test/auto-update-holdoff-store.test.ts',
@@ -273,6 +282,10 @@ export default defineConfig({
           // lane, on its own with fake timers; the job-level cases stay in the
           // bridge suite above.
           'test/catchup-selected-lane.test.ts',
+          // A job whose graph one peer gave whole ends with the first pass of a
+          // relay that keeps resetting its streams. Bridge, worker and the
+          // agent's continuation policy, on fake time.
+          'test/catchup-resetting-peer-continuation.test.ts',
           // W1 §6.6/§6.7 — catch-up request/job accounting (I7–I9) and the
           // producer-quiescent shutdown drain. Real WorkerCatchupRunner behind
           // a fake worker thread; no hardhat.
@@ -289,6 +302,7 @@ export default defineConfig({
           // already succeeded (the daemon route short-circuits classification
           // on the job-level scalar), and denial counts DISTINCT peers.
           'test/catchup-runner-worker-continuation-deferral.test.ts',
+          'test/catchup-round-parity.test.ts',
           'test/relay-status-block.test.ts',
           // `/api/status` → `eventLoopDelay`: the gauge with a fake histogram
           // plus one real-histogram smoke test, and the route block shape.
@@ -317,6 +331,7 @@ export default defineConfig({
           'test/async-promote-worker.test.ts',
           'test/async-share-evidence-worker.test.ts',
           'test/share-reconciliation-route.test.ts',
+          'test/share-inventory-route.test.ts',
           // #2315 — privacy-bounded diagnostics and hostile logger isolation.
           'test/async-promote-worker-diagnostics.test.ts',
           'test/async-promote-error-classification.test.ts',
@@ -325,6 +340,12 @@ export default defineConfig({
           'test/async-promote-bookkeeping-recovery.test.ts',
           'test/async-promote-queue-e2e.test.ts',
           'test/knowledge-assets-1116-share-errors.test.ts',
+      'test/knowledge-assets-author-errors.test.ts',
+      'test/knowledge-assets-publish-errors-1.test.ts',
+      'test/knowledge-assets-publish-errors-2.test.ts',
+      'test/knowledge-assets-author-selection.test.ts',
+      'test/knowledge-assets-registration.test.ts',
+      'test/knowledge-assets-stale-update.test.ts',
           'test/knowledge-asset-pull-recovery.test.ts',
           'test/knowledge-assets-sub-graph-refusal.test.ts',
           'test/import-artifact-routes.test.ts',
@@ -341,7 +362,10 @@ export default defineConfig({
           'test/publisher-runtime-cleanup.test.ts',
           'test/publisher-startup-admission.test.ts',
           'test/publisher-startup-lifecycle.test.ts',
+          'test/publisher-deferred-lifecycle.test.ts',
           'test/daemon-publisher-startup-cancellation.test.ts',
+          // Deferred publisher startup retried after chain-unavailable failures, incl. real attempts against refused endpoints.
+          'test/publisher-startup-retry.test.ts',
           'test/daemon-checkpoint-startup.test.ts',
           'test/publisher-availability.test.ts',
           'test/log-sink.test.ts',
@@ -349,6 +373,7 @@ export default defineConfig({
           'test/telemetry-runtime.test.ts',
           'test/update-telemetry-status.test.ts',
           'test/dashboard-log-volume-pruner.test.ts',
+          'test/dashboard-retention-pruner.test.ts',
           // RFC 120 / plan PR 1 + 2 — Blazegraph support. Pure logic
           // (mocked fetch + in-memory config); cheap to keep in the
           // fast unit lane.
@@ -360,6 +385,10 @@ export default defineConfig({
           'test/validate-store-config.test.ts',
           'test/store-wizard.test.ts',
           'test/blazegraph-docker.test.ts',
+          'test/blazegraph-jvm.test.ts',
+          'test/blazegraph-heap-move.test.ts',
+          'test/blazegraph-heap-command.test.ts',
+          'test/blazegraph-container-settings.test.ts',
           'test/blazegraph-image-metadata.test.ts',
           'test/store-identity-tag.test.ts',
           'test/publisher-runner-lu11.test.ts',
@@ -420,6 +449,7 @@ export default defineConfig({
           'test/daemon-startup-wait.test.ts',
           'test/oxigraph-server.test.ts',
           'test/oxigraph-server-native.test.ts',
+          'test/merged-member-revision-native.test.ts',
           // A peer's write with a malformed term, on the pinned real server.
           'test/peer-write-term-validation-oxigraph-server.test.ts',
           'test/oxigraph-server-wal.test.ts',
@@ -435,6 +465,10 @@ export default defineConfig({
           'test/oxigraph-orphan-native.test.ts',
           'test/process-inventory.test.ts',
           'test/oxigraph-managed.test.ts',
+          // The sync responder against the real pinned executable, started as
+          // a node starts its managed store: page cost of a large metadata
+          // graph under the store's own client deadline.
+          'test/sync-large-graph-store-deadline-native.test.ts',
           // Opt-in via BLAZEGRAPH_INTEGRATION_TEST=1. Skips silently
           // (no fetch / no docker spawn) when the env-var is unset, so
           // keeping it in the fast unit lane costs nothing.
@@ -467,8 +501,10 @@ export default defineConfig({
           'test/knowledge-asset-cli-smoke-validation.test.ts',
           'test/knowledge-asset-cli-smoke-mapping.test.ts',
           'test/knowledge-asset-cli-smoke-lifecycle.test.ts',
+          'test/devnet-publish-helpers-smoke.test.ts',
           'test/knowledge-asset-share-catalog-handoff.test.ts',
           'test/async-job-failure-cli.test.ts',
+          'test/okf-lifecycle-importer.test.ts',
           'test/okf-subcommands.test.ts',
           'test/okf-private-lifecycle.test.ts',
           'test/okf-subgraph-roundtrip.test.ts',
@@ -512,12 +548,14 @@ export default defineConfig({
           'test/daemon-context-graph-bootstrap.test.ts',
           'test/daemon-sync-agents-meta-wiring.test.ts',
           'test/daemon-storage-ack-timing-wiring.test.ts',
+          'test/daemon-wallet-rpc-wiring.test.ts',
           'test/daemon-managed-boot-wiring.test.ts',
           // OT-RFC-73 P14 — the store control path's default and its store.controlReservedSlots setting: the
           // config type and loader, and the daemon configuring the path before any store call. No hardhat.
           'test/store-control-path-config.test.ts',
           'test/daemon-store-control-path-wiring.test.ts',
           'test/daemon-api-bind-guard.test.ts',
+          'test/request-origin-guard.test.ts',
         ],
     testTimeout: runsDaemonHttpBehavior ? 120_000 : 60_000,
     globalSetup: runsDaemonHttpBehavior ? ['../chain/test/hardhat-global-setup.ts'] : [],

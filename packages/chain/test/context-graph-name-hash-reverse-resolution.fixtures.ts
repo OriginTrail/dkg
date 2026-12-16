@@ -75,7 +75,6 @@ export function providerQuorumFixture(options: {
   adapter.rpcUrls = options.providers.map(
     (_provider, index) => `http://provider-${index}.invalid`,
   );
-  adapter.ensureConfiguredStaticChainIdValidated = vi.fn(async () => 31337n);
   const storage = {
     getAddress: vi.fn(async () => '0x00000000000000000000000000000000000000c6'),
   };
@@ -131,7 +130,6 @@ export function fixture(
   };
   adapter.providers = [currentProvider];
   adapter.rpcUrls = ['http://127.0.0.1:59998'];
-  adapter.ensureConfiguredStaticChainIdValidated = vi.fn(async () => 31337n);
   let anchorHash = `0x${'11'.repeat(32)}`;
   adapter.readTipProvider = vi.fn(async () => ({ number: 100, hash: anchorHash }));
   adapter.readProviderRetryingNull = vi.fn(async () => anchorHash);

@@ -776,7 +776,8 @@ jobs:
           DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/scoped-catalog-backend.test.ts
           DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/graph-set-dedup-backend.test.ts
           DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/unscoped-read-graph-oracle.test.ts
-          DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/view-merged-query.test.ts
+          DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/view-merged-query.test.ts test/merged-view-cross-process.test.ts
+          DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-storage exec vitest run --no-file-parallelism test/read-graph-member-revision.test.ts test/read-graph-snapshot-import.test.ts
           DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/qualification-merged-meaning.test.ts
           DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/qualification-merged-working-memory.test.ts
 
@@ -823,6 +824,13 @@ jobs:
           BLAZEGRAPH_TEST_URL="http://127.0.0.1:${host_port}/bigdata/namespace/kb/sparql" \
           BLAZEGRAPH_REQUIRE_U001F_COLLAPSE=1 \
           pnpm --filter @origintrail-official/dkg-publisher exec vitest run --config vitest.blazegraph.config.ts test-live/async-promote-bounded-lookup.blazegraph.test.ts
+
+      # #2974: the CLI provisions a container of the same image with a bounded JVM heap that exits on running out of memory. On real Docker, the
+      # options must reach the JVM, and an out-of-memory error must end the container so that its restart policy brings it back with its journal.
+      - name: "Provisioned Blazegraph container restarts after running out of heap (real Docker)"
+        if: matrix.group == 'stores'
+        timeout-minutes: 7
+        run: pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.blazegraph-docker.config.ts
 
       - name: Upload store conformance packet
         if: always() && matrix.group == 'stores'
@@ -1052,7 +1060,7 @@ jobs:
     needs: [changes, build, evm-node-test-artifacts]
     if: needs.changes.outputs.bura_cli == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.test_matrices)['bura-cli'] }}

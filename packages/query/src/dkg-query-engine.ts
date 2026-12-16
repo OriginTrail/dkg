@@ -1,8 +1,11 @@
-import { resolveViewGraphs } from './view-graph-resolution.js';
+import { graphCandidates, graphCandidateIris, mergeGraphCandidates, type GraphCandidate } from './graph-candidates.js';
+import { memoryViewDiscoveredGraph } from '@origintrail-official/dkg-core';
+import { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
+import { mergedViewMemberRevision } from './merged-view-member-revision.js';
 export { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
 import { heldGraphDataset, heldGraphSelection, requiresHeldGraphDataset } from './held-graph-dataset.js';
 import type { ContextGraphPartitionRead, ContextGraphPartitionReadOptions } from './query-types.js';
-import { createScopedContentGraphRoutePolicy, selectScopedRoutePartitions, selectScopedRouteGraphs, selectLegacyScopedRouteGraphs } from './scoped-content-graph-policy.js';
+import { createScopedContentGraphRoutePolicy, selectScopedRoutePartitions, selectScopedRouteGraphs, selectLegacyScopedRouteCandidates } from './scoped-content-graph-policy.js';
 import { normalizeContextGraphPartitionReadOptions, readPartitionStatistics, type NamedGraphStatsBatchGate } from './named-graph-statistics.js';
 import { QueryResultTooLargeError } from './query-result-size-error.js';
 import { type ContentPartition } from './content-partition-policy.js';
@@ -11,12 +14,12 @@ import { stripSparqlLiteralValue } from './query-binding.js';
 import { readScopedContentGraphCatalog, readRegisteredViewSubGraphs, readChildContextGraphAuthority } from './scoped-content-graph-catalog.js';
 import { resolveLegacyRouteScope } from './legacy-route-scope.js';
 import { resolveQueryReadPlan, type QueryReadPlan } from './query-read-plan.js';
-import { classifyMeteredQuery, meterQueryScope, reportRoutedGraphs, startRoutedRead } from './query-scope-meters.js';
+import { classifyMeteredQuery, meterQueryScope, reportRoutedGraphs, reportGraphScopeRewrite, startRoutedRead } from './query-scope-meters.js';
 import { storeOptions } from './query-store-options.js';
 import {
   asGraphWriteRevisionSource, asQueryReadAdmissionCapability,
   isQueryDatasetUnrestrictedError, isSparqlHttpResponseError, preparedSparqlNamesReadGraphPartition, sparqlEngineOf,
-  StoreResponseTooLargeError, storeDefaultGraphIsGraphUnion, storeMayHoldReadGraphPartitions, storeRestrictsQueryDataset,
+  StoreResponseTooLargeError, unscopedDatasetPolicy,
 } from '@origintrail-official/dkg-storage';
 import type {
   SparqlEngineFamily,
@@ -116,12 +119,6 @@ interface ViewRoutingFacts {
 /** Carries a sample's merged plan into the engine's own read; private to this module, so no caller sets it. */
 const SAMPLED_MERGED_PLAN = Symbol('sampled merged plan');
 type SampleReadOptions = QueryOptions & { readonly [SAMPLED_MERGED_PLAN]?: MergedViewDatasetPlan };
-
-/** Whether two lists name the same graphs, whatever their order and repeats. */
-function sameGraphs(left: readonly string[], right: readonly string[]): boolean {
-  const [a, b] = [new Set(left), new Set(right)];
-  return a.size === b.size && [...b].every(graph => a.has(graph));
-}
 
 /**
  * Local-only query engine that executes SPARQL against this node's own
@@ -223,24 +220,18 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       case 'scoped': return this.queryScoped(initialGraphScope, options, plan, this.requireReadDatasets(reads));
       case 'view': return this.queryView(initialGraphScope, plan.options, this.requireReadDatasets(reads), reads.catalog);
       case 'unscoped': {
-        // The store answers over its dataset without the withheld graphs. While
-        // it may hold read-graph partitions, every unscoped query runs over its
-        // visible dataset where the store can restrict it. Any other store gets
-        // a query that leaves the partitions out by itself, or none.
-        const withheld = options?.withheldGraphRoots ?? [];
-        if (withheld.length) assertWithheldGraphQuery(initialGraphScope);
-        const hidesReadGraphs = withheld.length === 0 && storeMayHoldReadGraphPartitions(this.store);
-        if (hidesReadGraphs && !storeRestrictsQueryDataset(this.store)) {
-          return this.execWithExclusions(hideReadGraphPartitions(initialGraphScope,
-            { defaultGraphIsGraphUnion: storeDefaultGraphIsGraphUnion(this.store) }), reads, options?.excludeGraphPrefixes);
+        const policy = unscopedDatasetPolicy(this.store, options?.withheldGraphRoots);
+        if (policy.kind === 'withheld') assertWithheldGraphQuery(initialGraphScope);
+        if (policy.kind === 'rewrite') {
+          const scope = hideReadGraphPartitions(initialGraphScope, policy);
+          return this.execWithExclusions(scope, reads, options?.excludeGraphPrefixes);
         }
         const scopeRequired = () => new ScopedQueryViolationError(
           'this store cannot answer that query without a context graph now; give the query a context graph');
-        if (hidesReadGraphs && initialGraphScope.hasDatasetClause) throw scopeRequired();
-        return this.execWithExclusions(initialGraphScope, withheld.length > 0 || hidesReadGraphs
-          ? reads.withWithheldGraphRoots(withheld) : reads,
-        options?.excludeGraphPrefixes).catch((error: unknown) => {
-          if (hidesReadGraphs && isQueryDatasetUnrestrictedError(error)) throw scopeRequired();
+        if (policy.kind === 'visible' && initialGraphScope.hasDatasetClause) throw scopeRequired();
+        const lane = policy.kind === 'ordinary' ? reads : reads.withWithheldGraphRoots(policy.roots);
+        return this.execWithExclusions(initialGraphScope, lane, options?.excludeGraphPrefixes).catch((error: unknown) => {
+          if (policy.kind === 'visible' && isQueryDatasetUnrestrictedError(error)) throw scopeRequired();
           throw error;
         });
       }
@@ -268,8 +259,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
         // Complete admission needs a store that names its visible graphs, so the discovery reads them
         // with the registry facts in one query; the caller pays for the graph names it returns.
         const discovery = await this.discoverScopedContentGraphDiscovery(plan.policy.contextGraphId, reads.catalog);
-        reads.materializationBudget?.consumeBytes(estimateMaterializedBytes(discovery.inventory));
-        return execute(discovery);
+        return execute(reads.shared.replay(discovery));
       }, storeOptions(options));
     }
   }
@@ -278,7 +268,8 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     plan: ScopedQueryReadPlan, reads: StoreReadLane, variableContentGraphs: readonly string[], catalogReads: StoreReadLane,
     options: QueryOptions | undefined): Promise<QueryResult> {
     const { subGraphName, staticPrivateAllowList } = plan.policy;
-    const allowedGraphs = await this.discoverLegacyRouteGraphs(plan, reads);
+    const allowedCandidates = await this.discoverLegacyRouteGraphs(plan, reads);
+    const allowedGraphs = graphCandidateIris(allowedCandidates);
     const privateAllowList = plan.discovery.privatePartitions
       ? [...staticPrivateAllowList, ...(await this.discoverGraphScopedPrivateGraphs(plan.policy.contextGraphId, catalogReads, subGraphName))]
       : staticPrivateAllowList;
@@ -286,13 +277,13 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     const named = plan.discovery.contentPrefixes.length > 0 ? explicitGraphTargets(initialGraphScope) : null;
     if (named) {
       await this.compareExplicitGraphMembership('legacy route', named, explicitAllowedGraphs, options,
-        async listing => [...(await this.discoverLegacyRouteGraphs(plan, listing)), ...privateAllowList]);
+        async listing => [...graphCandidateIris(await this.discoverLegacyRouteGraphs(plan, listing)), ...privateAllowList]);
     }
     assertExplicitGraphIrisAllowed(initialGraphScope, explicitAllowedGraphs);
-    const variableAllowedGraphs = [...new Set([...explicitAllowedGraphs, ...variableContentGraphs])];
+    const candidates = mergeGraphCandidates(allowedCandidates, graphCandidates(privateAllowList, 'metadata'), graphCandidates(variableContentGraphs, 'inventory'));
+    const variableAllowedGraphs = graphCandidateIris(candidates);
     const datasetGraphs = this.sparqlEngine === 'oxigraph' && initialGraphScope.hasGraphClause && requiresHeldGraphDataset(initialGraphScope)
-      ? await heldGraphSelection(variableAllowedGraphs, new Set([...plan.policy.staticContentGraphs,
-        ...plan.policy.metaAllowList, ...privateAllowList]), catalogReads, options?.signal) : variableAllowedGraphs;
+      ? await heldGraphSelection(candidates, catalogReads, options?.signal) : variableAllowedGraphs;
     // Explicit IRIs retain static route authority; only opted-in variables gain
     // classified same-CG content selected for this caller and sub-graph.
     const routedScope = 'kind' in datasetGraphs ? initialGraphScope : prepareCallerGraphAssignments(this.sparqlEngine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(initialGraphScope,
@@ -301,7 +292,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       routedScope, { ...target, discover: prefix => this.discoverGraphsByPrefix(prefix, reads),
         fallbackPolicy: plan.fallbackPolicy, engine: this.sparqlEngine, authorizedDataset: datasetGraphs,
         selectHeld: this.sparqlEngine === 'oxigraph' && requiresHeldGraphDataset(initialGraphScope)
-          ? (graphs, fixed) => heldGraphSelection(graphs, fixed, catalogReads, options?.signal) : undefined });
+          ? candidates => heldGraphSelection(candidates, catalogReads, options?.signal) : undefined });
     const route = plan.policy.execution;
     if (route.kind === 'combined') {
       const dataScope = await resolve(route.data);
@@ -314,12 +305,12 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
   }
 
   /** The legacy route's graphs: its static graphs and the listed graphs under its content prefixes. */
-  private async discoverLegacyRouteGraphs(plan: ScopedQueryReadPlan, reads: StoreReadLane): Promise<string[]> {
+  private async discoverLegacyRouteGraphs(plan: ScopedQueryReadPlan, reads: StoreReadLane): Promise<GraphCandidate[]> {
     const partitions = new Map<string, string[]>();
     for (const { root, prefix } of plan.discovery.contentPrefixes) {
       partitions.set(root, await this.discoverGraphsByPrefix(prefix, reads));
     }
-    return selectLegacyScopedRouteGraphs(plan.policy, partitions);
+    return selectLegacyScopedRouteCandidates(plan.policy, partitions);
   }
 
   /**
@@ -370,14 +361,14 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
   private async queryView(
     scope: PreparedGraphScope,
     options: QueryOptions & { contextGraphId: string; view: GetView },
-    reads: StoreReadLane,
+    reads: QueryStoreReadContext,
     catalogReads: StoreReadLane,
   ): Promise<QueryResult> {
     const { view, contextGraphId } = options;
     const sampled = (options as SampleReadOptions)[SAMPLED_MERGED_PLAN];
     let plan = sampled ?? planViewDataset(view, contextGraphId, options, this.readGraphs);
     for (let attempt = 1; plan.kind === 'merged'; attempt += 1) {
-      const result = await this.queryMergedView(scope, plan, options, reads, catalogReads, attempt > 1);
+      const result = await this.queryMergedView(scope, plan, options, reads, catalogReads);
       if (result && this.readGraphs && isViewDatasetPlanCurrent(plan, this.readGraphs)) {
         this.offerViewSemanticsSample(scope, options);
         return { ...result, semantics: 'merged' };
@@ -385,6 +376,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       // The read graph, or the member graphs its GRAPH portions read, changed while the query ran:
       // its answer is dropped and the query planned once more. A sample's answer is only dropped.
       if (sampled || attempt === 2) throw new ViewNotReadyError();
+      await this.readGraphs?.refreshReadyState?.(plan.readGraph, { signal: options.signal, priority: options.priority });
       plan = planViewDataset(view, contextGraphId, options, this.readGraphs);
     }
     const result = await this.queryWithView(scope, view, contextGraphId, options, reads, catalogReads);
@@ -422,32 +414,35 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
    * A merged view query: the read graph is its default graph. GRAPH portions read the graphs
    * the per-asset route would, as named graphs, with explicit graph IRIs checked and graph
    * variables constrained as there; patterns outside GRAPH may stand beside them. `undefined`
-   * when its member graphs changed while it ran. A request may keep the first listing of a prefix
-   * for its other reads, so the listing after the read, and the one before a retry, go through the
-   * catalog lane, which always reads.
+   * when stored membership evidence changed while it ran. Read that evidence from storage
+   * before discovery and after execution; a changed stamp requires a fresh catalog listing.
    */
   private async queryMergedView(
     scope: PreparedGraphScope,
     plan: MergedViewDatasetPlan,
     options: QueryOptions & { contextGraphId: string; view: GetView },
-    reads: StoreReadLane,
+    reads: QueryStoreReadContext,
     catalogReads: StoreReadLane,
-    retry = false,
   ): Promise<QueryResult | undefined> {
-    if (!scope.hasGraphClause) return this.execAndNormalize(withMergedViewDataset(scope, plan.readGraph, []), reads);
+    const revision = this.readGraphs && await mergedViewMemberRevision(plan, this.readGraphs, catalogReads);
+    if (revision === undefined) return undefined;
+    const current = async () => this.readGraphs && await mergedViewMemberRevision(plan, this.readGraphs, catalogReads) === revision;
+    if (!scope.hasGraphClause) {
+      const result = await this.execAndNormalize(reportGraphScopeRewrite(withMergedViewDataset(scope, plan.readGraph, [])), reads);
+      return await current() ? result : undefined;
+    }
     // As on the per-asset route, a store other than Oxigraph cannot combine DESCRIBE with a GRAPH clause.
     if (scope.operation === 'DESCRIBE' && this.sparqlEngine !== 'oxigraph') {
       throw new ScopedQueryViolationError('DESCRIBE cannot be combined with a GRAPH clause on this store');
     }
     const { authorized, held: graphs } = await this.resolveViewGraphSet(
-      options.view, options.contextGraphId, options, retry ? catalogReads : reads, catalogReads, requiresHeldGraphDataset(scope));
+      options.view, options.contextGraphId, options,
+      reads.withGraphInventoryRevision({ key: plan.readGraph, revision: `${plan.generation}:${revision}` }),
+      catalogReads, requiresHeldGraphDataset(scope));
     assertExplicitGraphIrisAllowed(scope, authorized);
     const bound = prepareMergedNamedGraphs(scope, graphs, this.sparqlEngine);
-    const result = await this.execAndNormalize(withMergedViewDataset(bound, plan.readGraph, graphs), reads);
-    // A new member graph reaches the read graph as it is written, and the named graphs only when
-    // they are listed again: the answer stands while the member graphs are those it read.
-    const after = await this.resolveViewGraphSet(options.view, options.contextGraphId, options, catalogReads, catalogReads, requiresHeldGraphDataset(scope));
-    return sameGraphs(graphs, after.held) ? result : undefined;
+    const result = await this.execAndNormalize(reportGraphScopeRewrite(withMergedViewDataset(bound, plan.readGraph, graphs)), reads);
+    return await current() ? result : undefined;
   }
 
   /** The graphs a view reads per asset: its families, sub-graph fan-out and per-cgId graphs, without child context graphs. */
@@ -460,8 +455,9 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     requireHeld: boolean,
   ): Promise<{ authorized: string[]; held: string[] }> {
     const facts = await this.readViewRoutingFacts(view, contextGraphId, options, catalogReads);
-    const { authorized, fixed } = await this.collectViewGraphs(view, contextGraphId, options, facts, reads, catalogReads);
-    const held = this.sparqlEngine === 'oxigraph' && requireHeld ? await heldGraphDataset(authorized, fixed, catalogReads, options.signal) : authorized;
+    const candidates = await this.collectViewGraphs(view, contextGraphId, options, facts, reads, catalogReads);
+    const authorized = graphCandidateIris(candidates);
+    const held = this.sparqlEngine === 'oxigraph' && requireHeld ? await heldGraphDataset(candidates, catalogReads, options.signal) : authorized;
     return { authorized, held };
   }
 
@@ -509,8 +505,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     { fanOut, subGraphs, kaNumber }: ViewRoutingFacts,
     reads: StoreReadLane,
     catalogReads: StoreReadLane,
-  ): Promise<{ authorized: string[]; fixed: ReadonlySet<string> }> {
-    const fixedGraphs = new Set<string>();
+  ): Promise<GraphCandidate[]> {
     const resolution = resolveViewGraphs(view, contextGraphId, {
       agentAddress: options.agentAddress,
       agentAddressAliases: options.agentAddressAliases,
@@ -524,23 +519,29 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       minTrust: options.minTrust ?? options._minTrust,
     });
 
-    const allGraphs = [...resolution.graphs];
-    for (const graph of resolution.graphs) fixedGraphs.add(graph);
-
-    for (const prefix of resolution.graphPrefixes) {
-      const discovered = await this.discoverGraphsByPrefix(prefix, reads);
-      allGraphs.push(...discovered);
-    }
+    const candidates: GraphCandidate[] = [];
+    const appendResolution = async (selection: ViewResolution): Promise<void> => {
+      candidates.push(...graphCandidates(selection.graphs, 'static'));
+      for (const prefix of selection.graphPrefixes) {
+        candidates.push(...graphCandidates(await this.discoverGraphsByPrefix(prefix, reads), 'inventory'));
+      }
+      // Per-CG VM data is discovered, even when it is only one segment below the prefix.
+      for (const prefix of selection.oneSegmentPrefixes) {
+        const discovered = (await reads.listGraphsByPrefix(prefix))
+          .filter(graph => memoryViewDiscoveredGraph(graph, prefix, true));
+        candidates.push(...graphCandidates(discovered, 'inventory'));
+      }
+    };
+    await appendResolution(resolution);
 
     // A by-name WM read is pinned to one assertion root to avoid sibling leaks,
     // but named-graph draft content is stored under child graphs of that exact
     // root. Include only the selected assertion's scoped child family.
     if (view === 'working-memory' && options.assertionName) {
       for (const rootGraph of resolution.graphs) {
-        allGraphs.push(...(await this.discoverGraphsByPrefix(
-          `${rootGraph}${ASSERTION_NAMED_GRAPH_PREFIX}`,
-          reads,
-        )));
+        candidates.push(...graphCandidates(await this.discoverGraphsByPrefix(
+          `${rootGraph}${ASSERTION_NAMED_GRAPH_PREFIX}`, reads,
+        ), 'inventory'));
       }
     }
 
@@ -560,36 +561,13 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
           agentAddress: options.agentAddress,
           subGraphName: sub,
         });
-        allGraphs.push(...subResolution.graphs);
-        for (const graph of subResolution.graphs) fixedGraphs.add(graph);
-        for (const prefix of subResolution.graphPrefixes) {
-          allGraphs.push(...(await this.discoverGraphsByPrefix(prefix, reads)));
-        }
+        await appendResolution(subResolution);
       }
-    }
-
-    // GH #1098 — include the per-cgId VM data graph(s) `<cg>/context/<onChainId>`.
-    // Chain-driven VM reconcile (and any per-cgId-only materialisation — e.g. a
-    // peer that subscribed BEFORE publish and recovered via the reconcile sweep,
-    // which writes confirmed data into the per-cgId graph WITHOUT the root-label
-    // dual-write copy) lands confirmed data ONLY in `<cg>/context/<id>`. The base
-    // `verifiable-memory` resolution above only reads the root content graph +
-    // `_verifiable_memory/*`, so that data was invisible to a VM read (the
-    // observable symptom of #1098: a pre-subscribed peer never "saw" the
-    // published KA even though it had materialised it). Union the per-cgId DATA
-    // graphs (resolved from the store, so no subscription state is needed) into
-    // the allow-set for an unscoped VM read.
-    if (view === 'verifiable-memory' && !options.verifiedGraph && !options.subGraphName) {
-      allGraphs.push(...(await this.discoverContextGraphPerCgIdDataGraphs(
-        contextGraphId,
-        reads,
-      )));
     }
 
     // Parent authorization never grants access to a registered child context graph.
     const children = await readChildContextGraphAuthority(contextGraphId, catalogReads.query);
-    const authorized = [...new Set(allGraphs)].filter(graph => !isKnownChildContextGraphPartition(graph, children));
-    return { authorized, fixed: new Set(authorized.filter(graph => fixedGraphs.has(graph))) };
+    return mergeGraphCandidates(candidates).filter(candidate => !isKnownChildContextGraphPartition(candidate.graph, children));
   }
 
   /**
@@ -605,17 +583,17 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
   ): Promise<QueryResult> {
     const sparql = initialScope.source;
     const facts = await this.readViewRoutingFacts(view, contextGraphId, options, catalogReads);
-    const { authorized: allGraphs, fixed: fixedGraphs } = await this.collectViewGraphs(view, contextGraphId, options, facts, reads, catalogReads);
+    const candidates = await this.collectViewGraphs(view, contextGraphId, options, facts, reads, catalogReads);
+    const allGraphs = graphCandidateIris(candidates);
     const named = explicitGraphTargets(initialScope);
     if (named) {
       // Both sides share the registry facts; each reads the child fence after its own listing.
       await this.compareExplicitGraphMembership(`${view} view`, named, allGraphs, options,
-        async (listing, catalog) => (await this.collectViewGraphs(view, contextGraphId, options, facts, listing, catalog)).authorized);
+        async (listing, catalog) => graphCandidateIris(await this.collectViewGraphs(view, contextGraphId, options, facts, listing, catalog)));
     }
 
-    // The scope meter counts the graphs this view routes per asset.
-    reportRoutedGraphs(allGraphs);
     if (allGraphs.length === 0) {
+      reportRoutedGraphs([]);
       // PR #239 / r17-2: a zero-graph resolution (e.g. a `verifiable-memory`
       // query with `minTrust=Endorsed` on a context graph that has not
       // been populated with any `/_verifiable_memory/*` sub-graphs yet) must
@@ -627,7 +605,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     }
 
     assertExplicitGraphIrisAllowed(initialScope, allGraphs);
-    const datasetGraphs = this.sparqlEngine === 'oxigraph' && requiresHeldGraphDataset(initialScope) ? await heldGraphSelection(allGraphs, fixedGraphs, catalogReads, options.signal) : allGraphs;
+    const datasetGraphs = this.sparqlEngine === 'oxigraph' && requiresHeldGraphDataset(initialScope) ? await heldGraphSelection(candidates, catalogReads, options.signal) : allGraphs;
     const constrainedScope = 'kind' in datasetGraphs ? initialScope : requireGraphScopeRewrite(
       constrainGraphVariablesToAllowedSet(initialScope, datasetGraphs, { boundByDataset: boundByGraphDataset(this.sparqlEngine, initialScope, datasetGraphs) }),
     );
@@ -674,7 +652,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     effectiveScope = prepareCallerGraphAssignments(this.sparqlEngine, effectiveScope);
 
     if ('kind' in datasetGraphs) {
-      return this.execAndNormalize(requireGraphScopeRewrite(rewriteGraphSet(effectiveScope, datasetGraphs, 'union-only', this.sparqlEngine)), reads);
+      return this.execAndNormalize(reportGraphScopeRewrite(rewriteGraphSet(effectiveScope, datasetGraphs, 'union-only', this.sparqlEngine)), reads);
     }
 
     // A catalog can opt into a single WM dataset so joins may span KAs.
@@ -686,14 +664,14 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       !effectiveScope.hasGraphClause
     ) {
       return this.execAndNormalize(
-        requireGraphScopeRewrite(mergeDefaultGraphDataset(effectiveScope, datasetGraphs)),
+        reportGraphScopeRewrite(mergeDefaultGraphDataset(effectiveScope, datasetGraphs)),
         reads,
       );
     }
 
     if (datasetGraphs.length === 1) {
       return this.execAndNormalize(
-        requireGraphScopeRewrite(rewriteSingleGraph(effectiveScope, datasetGraphs[0], this.sparqlEngine)),
+        reportGraphScopeRewrite(rewriteSingleGraph(effectiveScope, datasetGraphs[0], this.sparqlEngine)),
         reads,
       );
     }
@@ -706,7 +684,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
         this.sparqlEngine,
       );
       if (rewritten.kind === 'ready') {
-        return this.execAndNormalize(rewritten.value, reads);
+        return this.execAndNormalize(reportGraphScopeRewrite(rewritten), reads);
       }
     }
 
@@ -720,7 +698,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
   ): Promise<QueryResult> {
     const sparql = scope.source;
     if (graphs.length === 0) return { bindings: [] };
-    const oneGraph = (graph: string) => requireGraphScopeRewrite(rewriteSingleGraph(scope, graph, this.sparqlEngine));
+    const oneGraph = (graph: string) => reportGraphScopeRewrite(rewriteSingleGraph(scope, graph, this.sparqlEngine));
     if (graphs.length === 1) {
       return this.execAndNormalize(oneGraph(graphs[0]), reads);
     }
@@ -735,7 +713,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     // around the injected block.
     const graphSetRewrite = rewriteGraphSet(scope, graphs, 'values-union', this.sparqlEngine);
     if (graphSetRewrite.kind === 'ready') {
-      return this.execAndNormalize(graphSetRewrite.value, reads);
+      return this.execAndNormalize(reportGraphScopeRewrite(graphSetRewrite), reads);
     }
     // Residual shapes the graph-set policy declines (an inner top-level
     // UNION or no locatable WHERE block) keep
@@ -807,28 +785,6 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
   ): Promise<string[]> {
     const allGraphs = await reads.listGraphsByPrefix(prefix);
     return filterRouteGraphsByPrefix(allGraphs, prefix);
-  }
-
-  /**
-   * GH #1098 — discover the per-cgId VM DATA graphs `<cg>/context/<onChainId>`
-   * for a context graph. Chain-reconciled / per-cgId-only publishes materialise
-   * confirmed VM content here rather than in the root content graph. We keep
-   * ONLY the bare `<cg>/context/<id>` data graphs: `discoverGraphsByPrefix`
-   * already drops `/_meta` + `/staging/`, and the extra `!rest.includes('/')`
-   * guard excludes any nested per-cgId sub-partition (`…/context/<id>/_private`,
-   * `…/context/<id>/_shared_memory`, …) so a VM content read never pulls
-   * private/SWM rows.
-   */
-  private async discoverContextGraphPerCgIdDataGraphs(
-    contextGraphId: string,
-    reads: StoreReadLane,
-  ): Promise<string[]> {
-    const base = `did:dkg:context-graph:${contextGraphId}/context/`;
-    const discovered = await this.discoverGraphsByPrefix(base, reads);
-    return discovered.filter((g) => {
-      const rest = g.slice(base.length);
-      return rest.length > 0 && !rest.includes('/');
-    });
   }
 
   /**
@@ -947,11 +903,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       signal: reads.signal,
       // The caller pays for the graph names the discovery returns, read by a prefix listing or
       // with the registry facts in one query; the registry and authority answers stay node work.
-      load: async () => {
-        const { snapshot } = await reads.shared.measure(discoveryReads =>
-          this.discoverScopedContentGraphDiscovery(contextGraphId, discoveryReads));
-        return { snapshot, byteCount: estimateMaterializedBytes(snapshot.inventory) };
-      },
+      load: () => this.discoverScopedContentGraphDiscovery(contextGraphId, reads.shared.catalog),
     });
     return reads.shared.replay(discovery);
   }
@@ -959,7 +911,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
   private async discoverScopedContentGraphDiscovery(
     contextGraphId: string,
     reads: StoreReadLane,
-  ): Promise<ScopedContentGraphDiscoverySnapshot> {
+  ): Promise<{ snapshot: ScopedContentGraphDiscoverySnapshot; byteCount: number }> {
     const visible = this.store.graphEnumerationVisibility;
     // A filtered wrapper enumerates first, so authority fences observe child
     // registrations that occurred during enumeration. Complete visibility uses
@@ -979,7 +931,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
         catalog.subGraphs, catalog.assertionGraphs, catalog.childContextGraphs);
       if (partition) partitions.push(partition);
     }
-    return { inventory, partitions };
+    return { snapshot: { inventory, partitions }, byteCount: estimateMaterializedBytes(inventory) };
   }
 
   /**
@@ -1301,5 +1253,5 @@ function hasCrossGraphUnsafeModifier(scope: PreparedGraphScope): boolean {
 
 /** Route visibility is derived from inventory, independently of content authority. */
 function filterRouteGraphsByPrefix(graphs: readonly string[], prefix: string): string[] {
-  return graphs.filter(g => g.startsWith(prefix) && !g.includes('/_meta') && !g.includes('/staging/'));
+  return graphs.filter(graph => memoryViewDiscoveredGraph(graph, prefix));
 }
