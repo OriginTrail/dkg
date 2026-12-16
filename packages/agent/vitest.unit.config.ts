@@ -20,6 +20,9 @@ export default defineConfig({
     include: [
       "test/catchup-proof.test.ts",
       "test/encryption-key-enrollment.test.ts",
+      "test/preserved-default-agent-cold-start.test.ts",
+      "test/agent-keystore-writes.test.ts",
+      "test/agent-registration-recovery.test.ts",
       "test/private-recipient-admission.test.ts",
       "test/join-encryption-key-cache.test.ts",
       "test/agent-rotate-encryption-key.test.ts",
