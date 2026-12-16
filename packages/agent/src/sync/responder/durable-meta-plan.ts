@@ -12,7 +12,8 @@ import {
   durableMetaSubjectAdmissionExpression,
   DURABLE_META_ASSERTION_SUBJECT_MARKER,
 } from './durable-meta-admission.js';
-import { snapshotBudgetError, snapshotResponseByteLimit, storeResponseActualBytes } from './exact-graph-reader.js';
+import { snapshotResponseByteLimit } from './snapshot-build-limits.js';
+import { snapshotBudgetError, storeResponseActualBytes } from './exact-graph-reader.js';
 import { compareRows } from './row-serialization.js';
 import { createSessionPlanMemo, type SessionPlanMemo } from './session-plan-memo.js';
 import { SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE, type SyncRow } from './snapshot-cache.js';

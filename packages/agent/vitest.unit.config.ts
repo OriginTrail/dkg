@@ -339,6 +339,7 @@ export default defineConfig({
       "test/durable-meta-admission.test.ts",
       "test/sync-responder-log-volume.test.ts",
       "test/sync-responder-snapshot-cache.test.ts",
+      "test/sync-responder-snapshot-pressure.test.ts",
       "test/sync-responder-durable-meta-subject-atomic.test.ts",
       "test/sync-responder-snapshot-failure-policy.test.ts",
       "test/sync-responder-cursor.test.ts",
