@@ -36,12 +36,29 @@
   background: var(--warning-bg);
 }
 .v10-pca-create-tx { font-size: var(--fs-label); color: var(--text-secondary); margin: var(--space-8) 0 0; word-break: break-all; }
-.v10-pca-create-review { display: flex; flex-direction: column; gap: var(--space-6); }
-.v10-pca-create-review > div { display: flex; justify-content: space-between; font-size: var(--fs-control); }
+.v10-pca-create-review {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  max-width: 560px;
+}
+.v10-pca-create-review > div {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(120px, auto);
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-16);
+  font-size: var(--fs-control);
+}
 .v10-pca-create-review span { color: var(--text-tertiary); }
 .v10-pca-create-review strong { color: var(--text-primary); }
 .v10-pca-create-owner { display: flex; align-items: center; gap: var(--space-8); margin-top: var(--space-12); }
-.v10-pca-create-owner-note { font-size: var(--fs-label); color: var(--text-tertiary); margin: var(--space-6) 0 0; line-height: var(--lh-body); }
+.v10-pca-create-owner-note {
+  font-size: var(--fs-label);
+  color: var(--text-tertiary);
+  margin: var(--space-12) 0 0;
+  line-height: var(--lh-body);
+}
 .v10-pca-create-success-stats { display: flex; flex-direction: column; gap: var(--space-4); font-size: var(--fs-body); color: var(--text-secondary); margin-bottom: var(--space-8); }
 .v10-pca-create-recon { font-size: var(--fs-control); color: var(--text-secondary); line-height: var(--lh-body); }
 .v10-pca-create-recon code { word-break: break-all; }
@@ -246,19 +263,6 @@
   color: var(--text-primary);
   font-size: var(--fs-body);
   font-weight: 700;
-}
-.v10-pca-create-review {
-  gap: var(--space-8);
-  max-width: 560px;
-}
-.v10-pca-create-review > div {
-  display: grid;
-  grid-template-columns: minmax(120px, 1fr) minmax(120px, auto);
-  align-items: center;
-  gap: var(--space-16);
-}
-.v10-pca-create-owner-note {
-  margin-top: var(--space-12);
 }
 .v10-pca-create-owner-note + .v10-modal-tip {
   margin-top: var(--space-8);
