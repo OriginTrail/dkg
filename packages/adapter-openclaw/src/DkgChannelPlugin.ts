@@ -42,7 +42,7 @@ import {
   scrubStaleWorkspaceAliases,
 } from './openclaw-config.js';
 
-import { CHANNEL_NAME, sanitizeIdentity, turnKey, turnSession } from './channel-turn-key.js';
+import { CHANNEL_NAME, conversationPeer, conversationRoute, turnKey, turnSession } from './channel-turn-key.js';
 export { CHANNEL_NAME };
 const DEFAULT_CHANNEL_ACCOUNT_ID = 'default';
 const TURN_PERSIST_RETRY_DELAYS_MS = [250, 1_000] as const;
@@ -1398,24 +1398,18 @@ export class DkgChannelPlugin {
 
     if (typeof api.routeInboundMessage === 'function') {
       api.logger.info?.(`[dkg-channel] Dispatching via api.routeInboundMessage for: ${correlationId}`);
-      // B13: The plugin-sdk dispatch path (dispatchViaPluginSdk) runs the
-      // turn inside an ALS scope so slot-backed tool calls can observe the
-      // UI-selected `uiContextGraphId`. The `routeInboundMessage` fallback
-      // used when `runtime.channel` is unavailable must do the same, or
-      // tool calls fired during this dispatch will read an empty ALS store
-      // and silently degrade recall to `agent-context` only. We deliberately
-      // do not guess a sessionKey here: legacy routes may resolve a different
-      // OpenClaw session, and sending a synthetic key can split transcript
-      // state from the real route. Marker persistence uses only the key
-      // returned by routeInboundMessage.
+      // Carry the same owner through legacy slot recall and routing.
+      // Unscoped sessions still use the key returned by the runtime.
+      const senderId = conversationPeer(identity, opts?.agentAddress);
+      const sessionKey = opts?.agentAddress ? senderId : undefined;
       const dispatchContext: DkgDispatchContext = {
-        uiContextGraphId, agentAddress: opts?.agentAddress,
+        uiContextGraphId, agentAddress: opts?.agentAddress, sessionKey,
         correlationId,
       };
       const reply = await this.runWithDispatchContext(dispatchContext, () =>
         api.routeInboundMessage!({
           channelName: CHANNEL_NAME,
-          senderId: identity || 'owner',
+          senderId, ...(sessionKey ? { sessionKey, SessionKey: sessionKey } : {}),
           senderIsOwner: true,
           text: buildAgentBody(text, { attachmentRefs: contextAttachmentRefs, contextEntries: sanitizedContextEntries }),
           correlationId,
@@ -1425,7 +1419,7 @@ export class DkgChannelPlugin {
       const replyOpenClawSessionKey = reply.SessionKey;
       const returnedSessionKey =
         (typeof replySessionKey === 'string' ? replySessionKey.trim() : '')
-        || (typeof replyOpenClawSessionKey === 'string' ? replyOpenClawSessionKey.trim() : '');
+        || (typeof replyOpenClawSessionKey === 'string' ? replyOpenClawSessionKey.trim() : '') || sessionKey;
       const normalizedReply = returnedSessionKey
         ? { ...reply, sessionKey: returnedSessionKey }
         : reply;
@@ -1472,15 +1466,9 @@ export class DkgChannelPlugin {
         cfg,
         channel: CHANNEL_NAME,
         accountId: 'default',
-        peer: { kind: 'direct', id: identity || 'owner' },
+        peer: { kind: 'direct', id: conversationPeer(identity, agentAddress) },
       });
-      // Clone to avoid mutating the runtime's cached route object
-      route = { ...resolved };
-      // Give non-owner identities (e.g. background workers) their own session
-      // so they don't pollute the user's chat context.
-      if (identity && identity !== 'owner') {
-        route.sessionKey = `agent:${route.agentId}:${sanitizeIdentity(identity)}`;
-      }
+      route = conversationRoute(resolved, identity, agentAddress);
       log.info?.(`[dkg-channel] Route resolved: agent=${route.agentId}, session=${route.sessionKey}`);
     } catch (err: any) {
       log.warn?.(`[dkg-channel] resolveAgentRoute failed: ${err.message}`);
@@ -1525,7 +1513,7 @@ export class DkgChannelPlugin {
       Surface: CHANNEL_NAME,
       ChatType: 'direct',
       CommandAuthorized: true,  // DKG UI user is the agent owner
-      SenderId: identity || 'owner',
+      SenderId: conversationPeer(identity, agentAddress),
       SenderName: identity || 'Owner',
       Timestamp: Date.now(),
       ConversationLabel: `DKG UI (${identity || 'Owner'})`,
@@ -1736,15 +1724,9 @@ export class DkgChannelPlugin {
     // Resolve route + build context (same as processInbound)
     const resolved = runtime.channel.routing.resolveAgentRoute({
       cfg, channel: CHANNEL_NAME, accountId: 'default',
-      peer: { kind: 'direct', id: identity || 'owner' },
+      peer: { kind: 'direct', id: conversationPeer(identity, opts?.agentAddress) },
     });
-    // Clone to avoid mutating the runtime's cached route object
-    const route = { ...resolved };
-    // Give non-owner identities (e.g. background workers) their own session
-    // so they don't pollute the user's chat context.
-    if (identity && identity !== 'owner') {
-      route.sessionKey = `agent:${route.agentId}:${sanitizeIdentity(identity)}`;
-    }
+    const route = conversationRoute(resolved, identity, opts?.agentAddress);
     // ALS-scoped dispatch context for this streaming turn — see the
     // matching comment in dispatchViaPluginSdk. Codex Bug B6.
     const dispatchContext: DkgDispatchContext = {
@@ -1774,7 +1756,7 @@ export class DkgChannelPlugin {
       From: identity || 'Owner', To: route.agentId,
       SessionKey: route.sessionKey, AccountId: 'default',
       Provider: CHANNEL_NAME, Surface: CHANNEL_NAME, ChatType: 'direct',
-      CommandAuthorized: true, SenderId: identity || 'owner',
+      CommandAuthorized: true, SenderId: conversationPeer(identity, opts?.agentAddress),
       SenderName: identity || 'Owner', Timestamp: Date.now(),
       ConversationLabel: `DKG UI (${identity || 'Owner'})`,
       ...(contextAttachmentRefs?.length ? {
@@ -2503,6 +2485,11 @@ export class DkgChannelPlugin {
   private async handleGatewayRoute(req: any, res: any): Promise<void> {
     try {
       const body = typeof req.body === 'object' ? req.body : JSON.parse(await readBody(req));
+      if (body.agentAddress !== undefined) {
+        res.writeHead?.(409, { 'Content-Type': 'application/json' });
+        res.end?.(JSON.stringify({ error: 'Agent-scoped chat requires the authenticated local bridge' }));
+        return;
+      }
       const attachmentRefs = normalizeAttachmentRefs(body.attachmentRefs);
       const contextEntries = normalizeChatContextEntries(body.contextEntries);
       if (body.attachmentRefs != null && attachmentRefs === undefined) {

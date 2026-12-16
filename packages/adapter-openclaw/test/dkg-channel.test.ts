@@ -4011,7 +4011,7 @@ describe('DkgChannelPlugin', () => {
     plugin: DkgChannelPlugin,
     sessionKey: string,
     observedSessionKey: string,
-    capture: { inScope?: string | undefined; address?: string },
+    capture: { inScope?: string | undefined; address?: string; sessions?: string[] },
   ) {
     return {
       channel: {
@@ -4030,8 +4030,10 @@ describe('DkgChannelPlugin', () => {
             // Simulate a memory-slot tool call happening during dispatch.
             // Captured value lives in the outer closure so the test can
             // assert on it after processInbound resolves.
-            capture.address = plugin.getSessionAgentAddress(observedSessionKey);
-            capture.inScope = plugin.getSessionProjectContextGraphId(observedSessionKey);
+            const key = params.ctx.SessionKey;
+            capture.sessions?.push(key);
+            capture.address = plugin.getSessionAgentAddress(observedSessionKey || key);
+            capture.inScope = plugin.getSessionProjectContextGraphId(observedSessionKey || key);
             await params.dispatcherOptions.deliver({ text: 'ok' });
           },
         },
@@ -4039,9 +4041,35 @@ describe('DkgChannelPlugin', () => {
     };
   }
 
+  it('passes distinct owner transcripts and sender IDs to legacy dispatch', async () => {
+    const sessions = new Map<string, string>();
+    const routeInboundMessage = vi.fn(async (message: any) => {
+      expect(message.senderId).toBe(message.sessionKey);
+      expect(message.SessionKey).toBe(message.sessionKey);
+      expect(sessions.has(message.sessionKey)).toBe(false);
+      const owner = plugin.getSessionAgentAddress(message.sessionKey)!;
+      sessions.set(message.sessionKey, owner);
+      return { text: 'ok', sessionKey: message.sessionKey };
+    });
+    vi.spyOn(client, 'storeChatTurn').mockResolvedValue(undefined);
+    plugin.register(makeApi({ routeInboundMessage }));
+    const owners = ['0x00000000000000000000000000000000000000aa', '0x00000000000000000000000000000000000000bb'];
+    for (const agentAddress of owners) await plugin.processInbound('hello', 'shared', 'owner', { agentAddress });
+    expect([...sessions.values()]).toEqual(owners);
+  });
+
+  it('rejects scoped gateway input without dispatching it', async () => {
+    const process = vi.spyOn(plugin, 'processInbound');
+    const res = { writeHead: vi.fn(), end: vi.fn() };
+    await (plugin as any).handleGatewayRoute({ body: { text: 'hello', correlationId: 'c1', agentAddress: 'owner' } }, res);
+    expect(res.writeHead).toHaveBeenCalledWith(409, expect.any(Object));
+    expect(process).not.toHaveBeenCalled();
+  });
+
   it.each(['/inbound', '/inbound/stream'])('queues identical turn IDs once per agent via %s', async endpoint => {
     const api = makeApi() as any;
-    api.runtime = makeDispatchObservingRuntime(plugin, 'same-session', 'same-session', {});
+    const sessions: string[] = [];
+    api.runtime = makeDispatchObservingRuntime(plugin, 'same-session', '', { sessions });
     api.cfg = { session: { dmScope: 'main' }, agents: {} };
     const agents = ['0x00000000000000000000000000000000000000aa', '0x00000000000000000000000000000000000000bb'];
     let releaseStores!: () => void;
@@ -4063,6 +4091,8 @@ describe('DkgChannelPlugin', () => {
         expect(res.status).toBe(200);
         expect(await res.text()).toContain('ok');
       }
+      const expected = agents.map(address => `agent:agent-1:dkg-ui:${address}:owner`);
+      expect(sessions).toEqual([expected[0], expected[0], expected[1]]);
       expect(persist.mock.calls.map(args => args[3]?.agentAddress)).toEqual(agents);
       releaseStores();
       await vi.waitFor(() => expect(mark).toHaveBeenCalledTimes(2));
@@ -4081,7 +4111,7 @@ describe('DkgChannelPlugin', () => {
     const agentAddress = '0x0000000000000000000000000000000000000002';
     const capture: { address?: string } = {};
     const api = makeApi() as any;
-    api.runtime = makeDispatchObservingRuntime(plugin, 'session-b', 'session-b', capture);
+    api.runtime = makeDispatchObservingRuntime(plugin, 'session-b', '', capture);
     api.cfg = { session: { dmScope: 'main' }, agents: {} };
     const persist = vi.spyOn(client, 'storeChatTurn').mockResolvedValue(undefined);
     plugin.register(api);
@@ -4103,7 +4133,7 @@ describe('DkgChannelPlugin', () => {
   it('processInbound stamps the UI-selected context graph onto an ALS-scoped dispatch store that slot-backed recall can observe (Codex B6)', async () => {
     const capture: { inScope?: string | undefined; address?: string } = {};
     const api = makeApi() as any;
-    api.runtime = makeDispatchObservingRuntime(plugin, 'session-ui', 'session-ui', capture);
+    api.runtime = makeDispatchObservingRuntime(plugin, 'session-ui', '', capture);
     api.cfg = { session: { dmScope: 'main' }, agents: {} };
     vi.spyOn(client, 'storeChatTurn').mockResolvedValue(undefined);
     plugin.register(api);

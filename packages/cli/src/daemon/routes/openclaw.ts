@@ -105,7 +105,7 @@ import {
 } from '../../config.js';
 import { createPublisherControlFromStore, startPublisherRuntimeIfEnabled, type PublisherRuntime } from '../../publisher-runner.js';
 import { createCatchupRunner, type CatchupJobResult, type CatchupRunner } from '../../catchup-runner.js';
-import { loadTokens, httpAuthGuard, extractBearerToken } from '../../auth.js';
+import { authenticatedAgentAddress, loadTokens, httpAuthGuard, extractBearerToken } from '../../auth.js';
 import { ExtractionPipelineRegistry } from '@origintrail-official/dkg-core';
 import { MarkItDownConverter, isMarkItDownAvailable, extractFromMarkdown, extractWithLlm } from '../../extraction/index.js';
 import {
@@ -457,7 +457,6 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
     apiPortRef,
     url,
     path,
-    requestAgentAddress,
   } = ctx;
 
 
@@ -717,6 +716,7 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
       uiContextGraphId,
     } = verifiedPayload.value;
 
+    const owner = ctx.authentication && authenticatedAgentAddress(ctx.authentication);
     const targets = getOpenClawChannelTargets(config);
     let lastFailure: {
       status?: number;
@@ -725,6 +725,10 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
     } | null = null;
 
     for (const target of targets) {
+      if (owner && !buildOpenClawChannelHeaders(target, bridgeAuthToken, target.inboundUrl)["x-dkg-bridge-token"]) {
+        return jsonResponse(res, 409, { code: "SCOPED_CHAT_REQUIRES_BRIDGE",
+          error: "Agent-scoped chat requires the authenticated local OpenClaw bridge" });
+      }
       const availability = await ensureOpenClawBridgeAvailable(
         target,
         bridgeAuthToken,
@@ -745,7 +749,7 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
             correlationId: corrId,
             identity,
             // Only the authenticated daemon actor can select the turn's working-memory namespace.
-            ...(target.name === "bridge" && requestAgentAddress ? { agentAddress: requestAgentAddress } : {}),
+            ...(owner ? { agentAddress: owner } : {}),
             ...(persistUserMessage ? { persistUserMessage } : {}),
             ...(attachmentRefs ? { attachmentRefs } : {}),
             ...(verifiedContextEntries.length > 0
@@ -849,6 +853,7 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
       uiContextGraphId,
     } = verifiedPayload.value;
 
+    const owner = ctx.authentication && authenticatedAgentAddress(ctx.authentication);
     const targets = getOpenClawChannelTargets(config);
     let lastFailure: {
       status?: number;
@@ -857,6 +862,10 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
     } | null = null;
 
     for (const target of targets) {
+      if (owner && !buildOpenClawChannelHeaders(target, bridgeAuthToken, target.streamUrl ?? target.inboundUrl)["x-dkg-bridge-token"]) {
+        return jsonResponse(res, 409, { code: "SCOPED_CHAT_REQUIRES_BRIDGE",
+          error: "Agent-scoped chat requires the authenticated local OpenClaw bridge" });
+      }
       const availability = await ensureOpenClawBridgeAvailable(
         target,
         bridgeAuthToken,
@@ -883,7 +892,7 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
             correlationId: corrId,
             identity,
             // Only the authenticated daemon actor can select the turn's working-memory namespace.
-            ...(target.name === "bridge" && requestAgentAddress ? { agentAddress: requestAgentAddress } : {}),
+            ...(owner ? { agentAddress: owner } : {}),
             ...(persistUserMessage ? { persistUserMessage } : {}),
             ...(attachmentRefs ? { attachmentRefs } : {}),
             ...(verifiedContextEntries.length > 0

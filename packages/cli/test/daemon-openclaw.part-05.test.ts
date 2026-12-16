@@ -1,3 +1,4 @@
+import { requestAuthentication } from './_helpers/request-authentication.js';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -383,6 +384,7 @@ describe('OpenClaw channel routing helpers', () => {
         contextGraphId: 'cg1',
       }, '/api/openclaw-channel/stream');
 
+      ctx.authentication = requestAuthentication({ kind: 'agent', agentAddress: ctx.requestAgentAddress });
       await handleOpenclawRoutes(ctx);
 
       expect(res.statusCode).toBe(200);

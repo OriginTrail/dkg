@@ -91,11 +91,11 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
   it('isolates two agents on the same session in storage, history and graph deltas', async () => {
     const session = newSessionId();
     const owners = ['0x0000000000000000000000000000000000000002', '0x0000000000000000000000000000000000000003'];
-    const ids = owners.map(() => newTurnId());
+    const id = newTurnId();
     for (const [i, address] of owners.entries()) {
-      const body = turn(session, ids[i], { agentAddress: address, userMessage: `agent-${i}` });
-      expect((await persistTurn(body)).status).toBe(200);
-      expect((await persistTurn(body)).body).toMatchObject({ duplicate: true });
+      const body = turn(session, id, { agentAddress: address, userMessage: `agent-${i}` });
+      expect(await persistTurn(body)).toEqual({ status: 200, body: { ok: true, turnId: id } });
+      expect((await persistTurn(body)).body.duplicate).toBe(true);
     }
     expect(await listed(session)).toBeUndefined();
     for (const [i, address] of owners.entries()) {
@@ -104,7 +104,7 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
         `SELECT ?t WHERE { ?t <${RDF_TYPE_IRI}> <${DKG}ChatTurn> . ?t <${SCHEMA_ORG}isPartOf> <${CHAT}session:${session}> }`,
         { contextGraphId: AGENT_CONTEXT_GRAPH, view: 'working-memory', agentAddress: address, assertionName: CHAT_TURNS_ASSERTION },
       );
-      expect(rows.bindings?.map(row => row.t)).toEqual([scopedSubject(session, ids[i]!)]);
+      expect(rows.bindings?.map(row => row.t)).toEqual([scopedSubject(session, id)]);
       const read = fixture.historyAs(address);
       const base = '/api/memory/sessions';
       const path = `${base}/${encodeURIComponent(session)}`;
@@ -112,9 +112,9 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
       expect(sessions.find(row => row.session === session)?.messages.map(m => m.text)).toEqual([`agent-${i}`, ASSISTANT_TEXT]);
       const detail = await read<{ messages: HistoryMessage[] }>(`${path}?agentAddress=${owners[1 - i]}`);
       expect(detail.messages.map(m => m.text)).toEqual([`agent-${i}`, ASSISTANT_TEXT]);
-      const delta = await read<GraphDeltaResponse>(`${path}/graph-delta?turnId=${ids[i]}`);
+      const delta = await read<GraphDeltaResponse>(`${path}/graph-delta?turnId=${id}`);
       expect(delta.watermark.turnCount).toBe(1);
-      expect(summarizeGraphDelta(delta).turns).toEqual([scopedSubject(session, ids[i]!)]);
+      expect(summarizeGraphDelta(delta).turns).toEqual([scopedSubject(session, id)]);
     }
   });
 
@@ -123,21 +123,23 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
     const other = '0x0000000000000000000000000000000000000012';
     const session = channel.newSession();
     const stored = channel.storeSessionId(session);
-    const ids = [newTurnId(), newTurnId()];
+    const id = newTurnId();
     const owners = [address, other];
     for (const [i, owner] of owners.entries()) {
-      const body = turn(session, ids[i], { userMessage: `sender-${i}` });
+      const body = turn(session, id, { userMessage: `sender-${i}` });
       const saved = await fixture.persistTurn(body, channel.path, owner);
       expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      expect(saved.body.duplicate).toBeUndefined();
+      expect((await fixture.persistTurn(body, channel.path, owner)).body.duplicate).toBe(true);
     }
     for (const [i, owner] of owners.entries()) {
       const read = fixture.historyAs(owner);
       const path = `/api/memory/sessions/${encodeURIComponent(stored)}`;
       const detail = await read<{ messages: HistoryMessage[] }>(path);
       expect(detail.messages.map(m => m.text)).toEqual([`sender-${i}`, ASSISTANT_TEXT]);
-      const delta = await read<GraphDeltaResponse>(`${path}/graph-delta?turnId=${ids[i]}`);
+      const delta = await read<GraphDeltaResponse>(`${path}/graph-delta?turnId=${id}`);
       expect(delta.watermark.turnCount).toBe(1);
-      expect(summarizeGraphDelta(delta).turns).toEqual([scopedSubject(stored, ids[i]!)]);
+      expect(summarizeGraphDelta(delta).turns).toEqual([scopedSubject(stored, id)]);
     }
     expect(await listed(stored)).toBeUndefined();
   });

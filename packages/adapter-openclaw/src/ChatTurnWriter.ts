@@ -2420,18 +2420,23 @@ export class ChatTurnWriter {
     const untrustedKeys = allKeys.filter((key) =>
       this.untrustedDaemonCursorKeys.has(key) && this.hasDurableCursorState(key)
     );
-    if (!untrustedKeys.length && !this.externalTurnMarkers.cursors(externalCursorKey)
-      .some(key => this.untrustedDaemonCursorKeys.has(key))) return;
+    const owners = this.externalTurnMarkers.owners(externalCursorKey)
+      .filter(({ key }) => this.untrustedDaemonCursorKeys.has(key));
+    if (!untrustedKeys.length && !owners.length) return;
     const validationSnapshots = this.snapshotDurableCursorKeys(untrustedKeys);
     try {
-      await this.externalTurnMarkers.validateOwners(
-        externalCursorKey, this.untrustedDaemonCursorKeys,
-        owner => statusReader.call(client, [], owner),
-        key => { if (this.client === client) this.markDurableCursorKeyTrusted(key); },
-      );
-      if (this.client !== client || untrustedKeys.length === 0) return;
-      const status = await statusReader.call(client, candidateSessionIds);
+      const [status, checks] = await Promise.all([
+        untrustedKeys.length ? statusReader.call(client, candidateSessionIds) : undefined,
+        Promise.allSettled(owners.map(({ address }) => statusReader.call(client, [], address))),
+      ]);
       if (this.client !== client) return;
+      // A missing store never authorizes replay into another agent's store.
+      // Retain the scoped marker for a later validation if this probe failed.
+      checks.forEach((check, i) => {
+        if (check.status === "rejected") this.logger.warn?.("Unable to check transcript owner", check.reason);
+        else if (check.value.hasAnyChatTurnData) this.markDurableCursorKeyTrusted(owners[i]!.key);
+      });
+      if (!status) return;
       const staleKeys = new Set<string>();
       const untrustedKeySet = new Set(untrustedKeys);
       if (!status.hasAnyChatTurnData) {

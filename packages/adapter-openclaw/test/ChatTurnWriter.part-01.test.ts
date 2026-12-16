@@ -277,6 +277,73 @@ describe("ChatTurnWriter", () => {
     });
 
 
+    it("validates scoped and default stores in parallel without trusting an obsolete client", async () => {
+      const owners = ["0x" + "aa".repeat(20), "0x" + "bb".repeat(20)];
+      const sessionKey = "owner-switch";
+      for (const agentAddress of [...owners, undefined]) {
+        await writer.markExternalTurnPersistedDurable({ sessionKey, agentAddress, turnId: "direct", user: "ask", assistant: "reply" });
+      }
+      let finish!: () => void;
+      const gate = new Promise<void>(resolve => { finish = resolve; });
+      const probe = vi.fn(async (_ids: string[], _owner?: string) => {
+        await gate;
+        return { hasAnyChatTurnData: true, existingSessionIds: [] };
+      });
+      const check = () => (writer as any).validateUntrustedDurableCursorsBeforeW4a(
+        "openclaw:tg:acct:conv:owner-switch", "openclaw:transcript:owner-switch");
+      writer.setClient({ getChatTurnStoreStatus: probe });
+      const pending = check();
+      const started = probe.mock.calls.map(call => call[1]);
+      const next = vi.fn(async (_ids: string[], _owner?: string) => ({ hasAnyChatTurnData: true, existingSessionIds: [] }));
+      writer.setClient({ getChatTurnStoreStatus: next });
+      finish();
+      await pending;
+      expect(started).toEqual([undefined, ...owners]);
+      await check();
+      expect(next.mock.calls.map(call => call[1])).toEqual([undefined, ...owners]);
+      await check();
+      expect(next).toHaveBeenCalledTimes(3);
+    });
+
+    it("consumes only the stripped owner's ticket when replaying a shared transcript after restart", async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chatturnwriter-mixed-"));
+      const sessionKey = "mixed";
+      const ctx = { channelId: "tg", accountId: "acct", conversationId: "conv", sessionKey };
+      const sessionId = "openclaw:tg:acct:conv:mixed";
+      const owners = ["0x" + "aa".repeat(20), "0x" + "bb".repeat(20)];
+      const store = vi.fn().mockResolvedValue(undefined);
+      const client = { storeChatTurn: store, getChatTurnStoreStatus: async () =>
+        ({ hasAnyChatTurnData: true, existingSessionIds: [sessionId] }) };
+      const create = () => new ChatTurnWriter({ client, logger: mockLogger, stateDir: dir, stateLayout: "direct" });
+      const pair = (user: string, turnId?: string) => [
+        { role: "user" as const, content: user, ...(turnId ? { context: { channelId: "dkg-ui", turnId } } : {}) },
+        { role: "assistant" as const, content: "reply" },
+      ];
+      try {
+        const seed = create();
+        await seed.onAgentEnd({ sessionId, messages: pair("before") }, ctx);
+        await seed.flush();
+        for (const [i, agentAddress] of owners.entries()) {
+          await seed.markExternalTurnPersistedDurable({ sessionKey, agentAddress, turnId: `id-${i}`, user: `agent-${i}`, assistant: "reply" });
+        }
+        seed.flushSync();
+        store.mockClear();
+        const restarted = create();
+        await restarted.onAgentEnd({ sessionId, messages: [
+          ...pair("before"), ...pair("agent-0"), ...pair("agent-1", "id-1"), ...pair("live"),
+        ] }, ctx);
+        await restarted.flush();
+        restarted.flushSync();
+        expect(store.mock.calls.map(call => call.slice(1, 3))).toEqual([["live", "reply"]]);
+        const disk = JSON.parse(fs.readFileSync(path.join(dir, "chat-turn-watermarks.json"), "utf-8"));
+        const markers = owners.map(owner => disk[`agent:${owner}:openclaw:transcript:mixed`].m);
+        expect(markers.map(m => m.__external_ordered_turns__ ?? 0)).toEqual([0, 1]);
+        expect(markers.map(m => Object.keys(m).length)).toEqual([2, 3]);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it.each(["restart", "refresh", "empty owner store"])("checks scoped markers in their owner's store after %s", async mode => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chatturnwriter-owner-"));
       const owner = "0x00000000000000000000000000000000000000bc";

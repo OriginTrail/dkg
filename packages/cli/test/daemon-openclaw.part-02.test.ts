@@ -1,3 +1,4 @@
+import { requestAuthentication } from './_helpers/request-authentication.js';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -136,6 +137,24 @@ describe('OpenClaw channel routing helpers', () => {
 
 
 
+  it.each(['send', 'stream'])('rejects agent-scoped %s on gateway transport before sending data', async method => {
+    const { ctx, res } = makeOpenClawRouteContext({ text: 'private', correlationId: 'one' },
+      `/api/openclaw-channel/${method}`, { localAgentIntegrations: { openclaw: {
+        enabled: true, capabilities: { localChat: true },
+        transport: { kind: 'openclaw-channel', gatewayUrl: 'https://openclaw.example.com' },
+      } } });
+    ctx.authentication = requestAuthentication({ kind: 'agent', agentAddress: ctx.requestAgentAddress });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('no outbound request'));
+    try {
+      await handleOpenclawRoutes(ctx);
+      expect(res.statusCode).toBe(409);
+      expect(JSON.parse(res.body).code).toBe('SCOPED_CHAT_REQUIRES_BRIDGE');
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   it('forwards verified attachment refs and import context through channel send', async () => {
     const attachmentRef = {
       assertionUri: 'did:dkg:context-graph:cg1/assertion/chat-doc',
@@ -186,6 +205,7 @@ describe('OpenClaw channel routing helpers', () => {
         contextEntries,
         contextGraphId: 'cg1',
       });
+      ctx.authentication = requestAuthentication({ kind: 'agent', agentAddress: ctx.requestAgentAddress });
       ctx.extractionStatus.set(attachmentRef.assertionUri, {
         status: 'completed',
         fileHash: attachmentRef.fileHash,

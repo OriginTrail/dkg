@@ -43,20 +43,8 @@ export class TranscriptMarkers extends Map<string, Map<string, number>> {
     return base ? [base, ...(this.byTranscript.get(base) ?? [])] : [];
   }
 
-  async validateOwners(
-    base: string | undefined,
-    untrusted: ReadonlySet<string>,
-    probe: (address: string) => Promise<{ hasAnyChatTurnData: boolean }>,
-    trust: (key: string) => void,
-  ): Promise<void> {
-    if (!base) return;
-    for (const key of this.byTranscript.get(base) ?? []) {
-      const owner = scoped.exec(key)?.[1];
-      if (!owner || !untrusted.has(key)) continue;
-      const status = await probe(owner);
-      // A missing agent store does not authorize copying its transcript to
-      // the default store. Keep its marker untrusted for the next probe.
-      if (status.hasAnyChatTurnData) trust(key);
-    }
+  owners(base?: string): Array<{ key: string; address: string }> {
+    if (!base) return [];
+    return Array.from(this.byTranscript.get(base) ?? [], key => ({ key, address: scoped.exec(key)![1]! }));
   }
 }
