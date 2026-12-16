@@ -131,6 +131,26 @@ afterEach(async () => {
 });
 
 describe('a call through the gateway', () => {
+  it('trades through a live Hub replacement with a warm seller, router and gateway and a restarted buyer', async () => {
+    await setUp();
+    expect((await call()).status).toBe(200);
+    const old = await chain.getMarketplaceContracts();
+    const replacement = requestDomain(old.chainId, ethers.Wallet.createRandom().address);
+    vi.spyOn(chain, 'getMarketplaceContracts').mockResolvedValue({
+      ...old, requestDomain: replacement, queryInferenceStorage: replacement.verifyingContract,
+    });
+    await seller.tick();
+    expect(await router.pick(SERVICE, 1, 100n)).toBeNull();
+    const { signature: _before, ...terms } = offers[0]!;
+    offers = [await signServiceOffer(chain, NODE.address, replacement, { ...terms, signedAt: 2 })];
+    expect((await call()).status).toBe(200);
+    const restarted = new Gateway({ ...gatewayDeps, keys: new AccessKeys(join(dir, 'buyer')), router: new Router({
+      chain, offers: async () => offers, quote: async (_peer, services) => seller.quote({ services }),
+    }) });
+    await restarted.load();
+    expect((await call(CHAT, restarted)).status).toBe(200);
+  });
+
   it('is served by the routed seller, its receipt checked and kept, and the answer is OpenAI-shaped', async () => {
     await setUp();
     expect(body(await gateway.models())).toEqual({ object: 'list', data: [{ id: MODEL, object: 'model', owned_by: 'dkg-marketplace', service_id: SERVICE }] });

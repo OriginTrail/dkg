@@ -391,7 +391,18 @@ export class Seller {
     try {
       const identityId = await chain.getIdentityId();
       const open = identityId > 0n && await chain.isShardingTableMember(identityId);
-      this.domain ??= (await chain.getMarketplaceContracts()).requestDomain;
+      const domain = (await chain.getMarketplaceContracts()).requestDomain;
+      const previous = this.domain;
+      this.domain = domain;
+      if (previous && (previous.chainId !== domain.chainId || previous.name !== domain.name
+        || previous.version !== domain.version || previous.verifyingContract.toLowerCase() !== domain.verifyingContract.toLowerCase())) {
+        // Old subscription lookups may still be in flight. Their entry
+        // identity checks prevent a late answer from restoring the cache.
+        this.subscriptions.clear();
+        const outstanding = [...this.ledger.inState('served'), ...this.ledger.inState('sent')];
+        const value = outstanding.reduce((sum, call) => sum + BigInt(call.receipt.valueWei), 0n);
+        this.deps.log?.(`[marketplace] signing domain changed from ${previous.verifyingContract} to ${domain.verifyingContract}. ${outstanding.length} outstanding receipts worth ${value} wei may no longer settle. Already submitted batches still require confirmation.`);
+      }
       this.identityId = identityId;
       this.open = open;
     } catch (err) {
@@ -450,7 +461,10 @@ export class Seller {
     if (!this.open || !this.domain) return refusal('NotServing');
     // The request as this seller would have been named in it: a request for another seller recovers to another key.
     const request: ServiceRequest = { ...call.request, seller: this.identityId };
-    const requestDigest = hashServiceRequest(this.domain, request);
+    // Bind the entire call to its request. A tick may replace the gate
+    // while the backend is running, including before the receipt is signed.
+    const domain = this.domain;
+    const requestDigest = hashServiceRequest(domain, request);
     const repeat = this.repeatOf(requestDigest, call.signature, from, call.body, startedAt);
     if (repeat) return repeat;
 
@@ -525,11 +539,11 @@ export class Seller {
       if (definition) {
         if (unitCap < 1n) return refusal('UnitsTooFew');
         const at = { requestDigest, signature: call.signature, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, from, startedAt, inTime };
-        return this.calls.serve(callService!, definition, request, inputs!, at, this.domain!);
+        return this.calls.serve(callService!, definition, request, inputs!, at, domain);
       }
       const room = unitCap - inputUnitsBound(call.body as InferenceBody);
       if (room <= 0n) return refusal('UnitsTooFew');
-      return this.run(model!, request, call as { signature: string; body: InferenceBody }, { requestDigest, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, unitCap, room, from });
+      return this.run(model!, request, call as { signature: string; body: InferenceBody }, { domain, requestDigest, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, unitCap, room, from });
     });
   }
 
@@ -541,7 +555,7 @@ export class Seller {
     service: SellerService,
     request: ServiceRequest,
     call: { signature: string; body: InferenceBody },
-    at: { requestDigest: string; budgetIndex: number; buyer: string; epoch: number; unitCap: bigint; room: bigint; from: string },
+    at: { domain: MarketplaceDomain; requestDigest: string; budgetIndex: number; buyer: string; epoch: number; unitCap: bigint; room: bigint; from: string },
   ): Promise<ServeResponse> {
     const { requestDigest, unitCap } = at;
     let completion;
@@ -575,7 +589,7 @@ export class Seller {
         valueWei: units * request.pricePerUnit,
         completedAt,
       };
-      const receiptSignature = await this.deps.chain.signTypedDataAs(this.deps.signer, this.domain!, QUERY_INFERENCE_RECEIPT_TYPES, { ...receipt });
+      const receiptSignature = await this.deps.chain.signTypedDataAs(this.deps.signer, at.domain, QUERY_INFERENCE_RECEIPT_TYPES, { ...receipt });
       const served: ServedCall & { result: ServeResult } = {
         requestDigest,
         subscriptionId: request.subscriptionId,

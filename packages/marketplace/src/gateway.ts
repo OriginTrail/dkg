@@ -268,7 +268,6 @@ export class Gateway {
   /** subscription id => the groups landed for it, read up to `toBlock`. */
   private readonly scans = new Map<string, { toBlock: number; groups: LandedGroup[] }>();
   private readonly sessionKeys = new Map<string, ethers.Wallet>();
-  private domain: MarketplaceDomain | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking: Promise<void> | undefined;
   /**
@@ -742,7 +741,6 @@ export class Gateway {
   }
 
   private async domainOf(): Promise<MarketplaceDomain> {
-    this.domain ??= (await this.deps.chain.getMarketplaceContracts()).requestDomain;
-    return this.domain;
+    return (await this.deps.chain.getMarketplaceContracts()).requestDomain;
   }
 }
