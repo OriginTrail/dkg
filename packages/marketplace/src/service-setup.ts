@@ -6,7 +6,7 @@
  *   - A test call: one call to the backend, as a buyer's would go, with a key pasted for it alone. Nothing is
  *     charged, listed or saved, and its answer is never logged.
  *   - Adding it: the service joins the node config's `marketplace` block, checked as the node checks the block when
- *     it starts, listed from an epoch after the running one (`listFromEpoch`). A pasted key goes to a file only the
+ *     it starts, listed from the running epoch or later (`listFromEpoch`). A pasted key goes to a file only the
  *     node's user reads, which the block names (`backend.apiKeyFile`); no answer returns it. The first service starts
  *     selling. The node reads the block when it starts, so it serves the service, and publishes its offer, only once it
  *     restarts: until then the service is answered as waiting for that (`waitsForRestart`).
@@ -57,7 +57,7 @@ export interface TestCallResult {
   problem?: string;
 }
 
-/** `POST /seller/offerings`: the service, and the epoch its offer is first published in, after the running one. */
+/** `POST /seller/offerings`: the normalized service and first listing epoch. */
 export interface AddServiceRequest {
   setup: ServiceSetup;
   fromEpoch: number;
@@ -113,13 +113,14 @@ export function parseTestCall(body: unknown): { setup: ServiceSetup; prompt: str
   return { setup: parseServiceSetup(body.setup), prompt: typeof body.inputs === 'string' ? body.inputs : TEST_CALL_PROMPT };
 }
 
-/** The request to add a service, listed from `fromEpoch`: an epoch after `runningEpoch`. */
+/** The request to add a service, listed from `fromEpoch`: the running epoch by default. Price changes use the separate next-epoch schedule. */
 export function parseAddService(body: unknown, runningEpoch: number): AddServiceRequest {
   if (!isRecord(body)) throw new PlanError('the body must be a JSON object');
-  if (!Number.isSafeInteger(body.fromEpoch) || (body.fromEpoch as number) <= runningEpoch) {
-    throw new PlanError(`fromEpoch must be an epoch after the running one, ${runningEpoch}: an offer prices this epoch and the next only`);
+  const fromEpoch = body.fromEpoch === undefined ? runningEpoch : body.fromEpoch;
+  if (typeof fromEpoch !== 'number' || !Number.isSafeInteger(fromEpoch) || fromEpoch < 1 || fromEpoch < runningEpoch) {
+    throw new PlanError(`fromEpoch must be the running epoch (${runningEpoch}) or a later epoch`);
   }
-  return { setup: parseServiceSetup(body.setup), fromEpoch: body.fromEpoch as number };
+  return { setup: parseServiceSetup(body.setup), fromEpoch };
 }
 
 /** The backend's settings for a call: a time limit within what a seller's backend may take. */

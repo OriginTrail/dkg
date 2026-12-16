@@ -24,6 +24,10 @@ import {
 } from '@origintrail-official/dkg-chain';
 import {
   MARKETPLACE_NS,
+  parseAddService,
+  resolveSellerConfig,
+  serviceEntryOf,
+  withAddedService,
   Seller,
   UpstreamError,
   cutTo,
@@ -163,6 +167,31 @@ afterEach(async () => {
 });
 
 describe('the gate, quotes and offers', () => {
+  it('lists a newly added service on restart and serves a funded buyer at the frozen current price', async () => {
+    const { epoch } = await chain.getEpochTimes();
+    const { setup, fromEpoch } = parseAddService({
+      setup: { kind: 'model', config: {
+        model: MODEL_A, pricePerUnit: String(PRICE),
+        backend: { kind: 'openai', baseUrl: 'https://gpu.example/v1', model: 'm' },
+      } },
+      fromEpoch: epoch,
+    }, epoch);
+    const saved = withAddedService({}, serviceEntryOf(setup, fromEpoch));
+    const resolved = resolveSellerConfig(JSON.parse(JSON.stringify(saved)))!;
+    const seller = new Seller({
+      chain, dir, offers, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
+      services: resolved.services.map(s => ({ ...s, connector })),
+    });
+    await seller.load();
+    await settle(seller);
+    expect(offerIn(published[0]!.quads)).toMatchObject({ serviceId: A, priceEpoch: epoch, pricePerUnit: PRICE });
+    await seller.setNextPrice(A, PRICE + 1n);
+    expect(await seller.pricesOf(A)).toMatchObject({ price: PRICE, nextPrice: PRICE + 1n });
+    expect((await seller.quote({ services: [A] })).offers[0]).toMatchObject({ available: true, pricePerUnit: String(PRICE) });
+    expect(codeOf(await seller.serve(wire(await requestFor(await fund()))))).toBe('ok');
+    expect(backend.calls).toBe(1);
+  });
+
   it('serves nothing before its first tick, nor while it is not a Core Node, and publishes no offer then', async () => {
     const seller = sellerWith({ offers: true });
     await seller.load();
