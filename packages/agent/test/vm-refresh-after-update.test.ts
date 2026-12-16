@@ -29,6 +29,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import {
+  activeRpcRequestAbortSignal,
   MockChainAdapter,
   normalizeKnowledgeAssetUpdateIdentity,
   type KnowledgeAssetUpdateIdentity,
@@ -283,7 +284,7 @@ afterEach(async () => {
 
 /** Shorten one of the refresh lane's time bounds for this test. */
 function overrideRefreshBound(
-  name: 'VM_REFRESH_PEER_STEP_TIMEOUT_MS' | 'VM_REFRESH_ATTEMPT_TIMEOUT_MS',
+  name: 'VM_REFRESH_CHAIN_READ_TIMEOUT_MS' | 'VM_REFRESH_PEER_STEP_TIMEOUT_MS' | 'VM_REFRESH_ATTEMPT_TIMEOUT_MS',
   value: number,
 ): void {
   const original = Object.getOwnPropertyDescriptor(DKGAgentBase, name)!;
@@ -1550,6 +1551,40 @@ describe('VM refresh worker (#2858)', () => {
     expect(triggers.calls).toEqual([[CG]]);
     // Nothing due: no worker starts.
     expect(internals.startVmRefreshWorker(CG, CG, () => true)).toBeUndefined();
+  });
+
+  it.each(['latest root', 'version snapshot'])('backs off a stuck %s read before the transfer deadline and recovers', async step => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 100);
+    overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 1_500);
+    const { internals, kas, chain, updateOnChain, fetches, view } = await bootMember();
+    const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    let ambient: AbortSignal | undefined;
+    let active: AbortSignal | undefined;
+    const stuck = (_id: bigint, options?: { signal?: AbortSignal }) => {
+      active = options?.signal;
+      ambient = activeRpcRequestAbortSignal();
+      return never();
+    };
+    if (step === 'latest root') vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(stuck);
+    else {
+      view.laggingRoot = true;
+      vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(stuck);
+    }
+    const warn = vi.spyOn(internals.log, 'warn');
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(active?.aborted).toBe(true);
+    expect(ambient).toBe(active);
+    expect(ambient?.aborted).toBe(true);
+    expect(logLines(warn)).toContainEqual(expect.stringContaining(`${step} timed out after 100ms`));
+    expect(internals.vmRefreshQueue.snapshot()).toMatchObject([{ failures: 1, nextAttemptAt: Date.now() + 60_000 }]);
+    expect(fetches.calls).toHaveLength(0);
+    vi.setSystemTime(Date.now() + 60_000);
+    view.laggingRoot = false;
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(await localRootHex(internals.store, kas[0]!.ual)).toBe(ethers.hexlify(root));
+    expect(internals.vmRefreshQueue.size).toBe(0);
   });
 
   it('retries an attempt that outlives its deadline instead of dropping it', async () => {

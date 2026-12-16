@@ -1186,6 +1186,8 @@ export class DKGAgentBase {
    * peers.
    */
   static readonly VM_REFRESH_PEER_STEP_TIMEOUT_MS = 20_000;
+  /** Bound each chain read independently of the longer transfer budget. */
+  static readonly VM_REFRESH_CHAIN_READ_TIMEOUT_MS = 20_000;
   /**
    * Backstop for one whole refresh attempt, above the per-step bounds and the
    * durable sync's own transfer budget for up to `VM_RECONCILE_EXACT_PEER_MAX`
