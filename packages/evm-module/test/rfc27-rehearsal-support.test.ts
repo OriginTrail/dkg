@@ -9,7 +9,8 @@ import { PoolModel, scheduleModel } from './helpers/emission-model';
 import { ParametersConfig, contractParameters } from '../utils/helpers';
 import { Fork } from '../scripts/rfc27/fork';
 import { expectedParameterIn, requireParameter } from '../scripts/rfc27/parameters';
-import { capturedFactorHolds, groupFault, grossOf, poolsFromMoney, receiptFault, stakeFactorFrom } from '../scripts/rfc27/reads';
+import { capturedFactorHolds, groupFault, grossOf, poolsFromMoney, receiptFault, scoreIncrement, stakeFactorFrom } from '../scripts/rfc27/reads';
+import type { Boost } from '../scripts/rfc27/reads';
 import { Report, Redactor } from '../scripts/rfc27/report';
 import { TX_GAS_CAP, TxOverGasCap, TxReverted, TxRunner, gasLimitFor } from '../scripts/rfc27/tx';
 import { MINIMUM_VERSIONS, Stack, atLeastVersion, serviceSpendingWorks, servicePairWorks } from '../scripts/rfc27/contracts';
@@ -461,6 +462,42 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
       expect(groupFault(0, 'OutsideEpoch')).to.equal('GroupFault(0, 3)');
       expect(groupFault(1, 'BelowMinCounted')).to.equal('GroupFault(1, 5)');
       expect(receiptFault(0, 2, 'DuplicateNonce')).to.equal('ReceiptFault(0, 2, 8)');
+    });
+  });
+
+  describe("a position's score in an epoch, as StakingV10 integrates it", () => {
+    const TRAC = 10n ** 18n;
+    const RAW = 1_000n * TRAC;
+    // A tier-12 lock at 6x, which expires in epoch 30 at second 9_000.
+    const LOCKED: Boost = { multiplier18: 6n * TRAC, expiryTimestamp: 9_000n, expiryEpoch: 30n };
+    const TIER_0: Boost = { multiplier18: TRAC, expiryTimestamp: 0n, expiryEpoch: 0n };
+    const span = (epoch: bigint, last: bigint, cur: bigint, beforeExpiry = 0n) => ({ epoch, last, cur, beforeExpiry });
+
+    it('earns at raw × multiplier before the epoch the lock expires in, and at raw after it and at tier 0', () => {
+      const before = scoreIncrement(span(29n, 2n * TRAC, 5n * TRAC), RAW, LOCKED);
+      expect(before).to.equal(18_000n * TRAC);
+      expect(before).to.equal(6n * scoreIncrement(span(29n, 2n * TRAC, 5n * TRAC), RAW, TIER_0));
+      expect(scoreIncrement(span(31n, 2n * TRAC, 5n * TRAC), RAW, LOCKED)).to.equal(3_000n * TRAC);
+      expect(scoreIncrement(span(29n, 0n, 1n), 3n, TIER_0)).to.equal(0n);
+    });
+
+    it('splits the epoch the lock expires in at the second before it: boosted up to there, raw after', () => {
+      // 1 of score per stake boosted, then 2 at raw.
+      expect(scoreIncrement(span(30n, 2n * TRAC, 5n * TRAC, 3n * TRAC), RAW, LOCKED)).to.equal(6_000n * TRAC + 2_000n * TRAC);
+      // Each part floored on its own, as the contract does: 5 wei at 1.5x is 7 boosted, and 7 × ½ and 5 × ½ floor
+      // to 3 and 2, where together they would make 6.
+      expect(scoreIncrement(span(30n, 0n, TRAC, TRAC / 2n), 5n, { ...LOCKED, multiplier18: (3n * TRAC) / 2n })).to.equal(3n + 2n);
+      // Settled after the expiry second already: all of it at raw.
+      expect(scoreIncrement(span(30n, 3n * TRAC, 5n * TRAC, 3n * TRAC), RAW, LOCKED)).to.equal(2_000n * TRAC);
+      // A lock at 1x has nothing to split.
+      expect(scoreIncrement(span(30n, 2n * TRAC, 5n * TRAC, 3n * TRAC), RAW, { ...LOCKED, multiplier18: TRAC })).to.equal(3_000n * TRAC);
+    });
+
+    it('earns nothing where the score per stake has not moved since the position last settled', () => {
+      for (const epoch of [29n, 30n, 31n]) {
+        expect(scoreIncrement(span(epoch, 5n * TRAC, 5n * TRAC, 5n * TRAC), RAW, LOCKED)).to.equal(0n);
+        expect(scoreIncrement(span(epoch, 6n * TRAC, 5n * TRAC, 5n * TRAC), RAW, LOCKED)).to.equal(0n);
+      }
     });
   });
 
