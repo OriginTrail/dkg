@@ -262,8 +262,7 @@ import {
   type SignedAgentDelegation,
 } from './auth/agent-delegation.js';
 import { SyncVerifyWorker } from './sync-verify-worker.js';
-import { SelectedSwmMetaTransferCoordinator } from './sync/selected-swm-meta-transfer-coordinator.js';
-import { sharedMemoryPeerDeliveriesFor } from './sync/shared-memory-peer-deliveries.js';
+import { createAgentSelectedSwmMetaTransfers, type SelectedSwmMetaTransferCoordinator } from './sync/selected-swm-meta-transfer-coordinator.js';
 import { connectToMultiaddr, ensurePeerConnected as ensurePeerConnectedAtom, primeCatchupConnections as primeCatchupConnectionsAtom } from './p2p/peer-connect.js';
 import { Messenger, type SloProtocolStats } from './p2p/messenger.js';
 import { NetworkAdmissionService } from './p2p/network-admission.js';
@@ -2022,9 +2021,7 @@ export class DKGAgentBase {
   protected selectedSwmMetaTransfers?: SelectedSwmMetaTransferCoordinator;
 
   protected getSelectedSwmMetaTransfers(): SelectedSwmMetaTransferCoordinator {
-    this.selectedSwmMetaTransfers ??= new SelectedSwmMetaTransferCoordinator({
-      deliveries: sharedMemoryPeerDeliveriesFor(this),
-    });
+    this.selectedSwmMetaTransfers ??= createAgentSelectedSwmMetaTransfers(this);
     return this.selectedSwmMetaTransfers;
   }
 

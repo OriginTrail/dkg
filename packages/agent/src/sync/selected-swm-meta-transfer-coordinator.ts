@@ -4,7 +4,7 @@ import {
   SelectedSwmMetaTransferOwner,
   type SelectedSwmMetaFetcher,
 } from './selected-swm-meta-fetcher.js';
-import type { SharedMemoryPeerDeliveries } from './shared-memory-peer-deliveries.js';
+import { sharedMemoryPeerDeliveriesFor, type SharedMemoryPeerDeliveries } from './shared-memory-peer-deliveries.js';
 
 /** One run of a peer that has not settled yet. */
 interface PendingTransfer {
@@ -174,6 +174,11 @@ export class SelectedSwmMetaTransferCoordinator {
     error.name = 'AbortError';
     return error;
   }
+}
+
+/** The coordinator an agent keeps, counting its kept continuations into that agent's delivery registry. */
+export function createAgentSelectedSwmMetaTransfers(agent: object): SelectedSwmMetaTransferCoordinator {
+  return new SelectedSwmMetaTransferCoordinator({ deliveries: sharedMemoryPeerDeliveriesFor(agent) });
 }
 
 function sideOwnerKey(remotePeerId: string, graphs: ReadonlySet<string>): string {
