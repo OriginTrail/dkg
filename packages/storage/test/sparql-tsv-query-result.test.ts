@@ -35,6 +35,17 @@ describe('SPARQL TSV SELECT decoding', () => {
     }
   });
 
+  it('distinguishes escaped IRIs from quoted IRI text and rejects unsafe decoded terms', async () => {
+    const body = '?v\n<urn:\\u0041>\n"<urn:A>"\n<urn:A>\n';
+    const bytes = new TextEncoder().encode(body);
+    const expected = [{ v: 'urn:A' }, { v: '"<urn:A>"' }, { v: 'urn:A' }];
+    expect(decodeSparqlTsvSelectResult(body).bindings).toEqual(expected);
+    const streamed = await decodeSparqlTsvSelectResponse(chunkedResponse([bytes.slice(0, 11), bytes.slice(11)]));
+    expect(streamed.bindings).toEqual(expected);
+    expect(() => decodeSparqlTsvSelectResult('?v\n<urn:ok>\n<urn:bad\\u0020iri>\n'))
+      .toThrow('SPARQL TSV binding 1.v URI value must be an absolute safe IRI');
+  });
+
   it('keeps precise lazy diagnostics and validates row arity before terms', () => {
     expect(() => decodeSparqlTsvSelectResult('?a\t?b\n<urn:ok>\t"ok"\n\t<relative>\n'))
       .toThrow('SPARQL TSV binding 1.b URI value must be an absolute safe IRI');
