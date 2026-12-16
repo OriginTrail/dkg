@@ -28,6 +28,30 @@ function fixture() {
 }
 
 describe('Responses tool continuation bounds', () => {
+  it('reserves replay cumulatively and keeps the next visible function call and result', () => {
+    const cache = new ResponseContinuations();
+    const first = { type: 'reasoning', encrypted_content: 'first' };
+    const second = { type: 'reasoning', encrypted_content: 'second' };
+    const next = { ...answer, tool_calls: [{ type: 'function' as const, id: 'c2', function: fn }] };
+    const nextCall = { ...call, call_id: 'c2' };
+    const nextResult = { ...result, call_id: 'c2' };
+    const start = { maxTokens: 2048, messages: [user('q')] };
+    const middle = { ...start, messages: [...start.messages, { role: 'assistant' as const, ...answer },
+      { role: 'tool' as const, tool_call_id: 'c1', content: 'value' }] };
+    const messages = [...middle.messages, { role: 'assistant' as const, ...next },
+      { role: 'tool' as const, tool_call_id: 'c2', content: 'value' }];
+    // Each reservation costs 584 output tokens and 8 units per output item.
+    cache.save(start, answer, { output: [first, call] }, 584);
+    cache.save(middle, next, { output: [second, nextCall] }, 584);
+    expect(responsesRequest(settings, { messages, maxTokens: 2048 }, cache)).toMatchObject({
+      input: [user('q'), first, call, result, nextCall, nextResult], max_output_tokens: 1448,
+    });
+    // At the inclusive boundary both entries fit, proving the second was cached.
+    expect(responsesRequest(settings, { messages, maxTokens: 2400 }, cache)).toMatchObject({
+      input: [user('q'), first, call, result, second, nextCall, nextResult], max_output_tokens: 1200,
+    });
+  });
+
   it('evicts only the oldest entry after 128 unique histories', () => {
     const { save, check } = fixture();
     for (let i = 0; i < 128; i++) save(String(i));
