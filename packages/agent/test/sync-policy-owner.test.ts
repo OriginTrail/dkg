@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { backpressureRegistry, createOperationContext } from '@origintrail-official/dkg-core';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
@@ -106,13 +106,30 @@ describe('process sync admission policy', () => {
     }
   });
 
-  it('checks before startup and releases the registration on stop for same-instance restart', async () => {
-    const create = (limit: number) => DKGAgent.create({
-      name: 'Scheduler' + limit, chainAdapter: new MockChainAdapter(), nodeRole: 'edge',
-      listenHost: '127.0.0.1', listenPort: 0, bootstrapPeers: [], syncGlobalMaxInflight: limit,
-      syncOnConnectEnabled: false, syncReconcilerEnabled: false, vmReconcilerEnabled: false,
-      durableSyncEnabled: false, agentProfileHeartbeatMs: 0,
+  const create = (limit: number) => DKGAgent.create({
+    name: 'Scheduler' + limit, chainAdapter: new MockChainAdapter(), nodeRole: 'edge',
+    listenHost: '127.0.0.1', listenPort: 0, bootstrapPeers: [], syncGlobalMaxInflight: limit,
+    syncOnConnectEnabled: false, syncReconcilerEnabled: false, vmReconcilerEnabled: false,
+    durableSyncEnabled: false, agentProfileHeartbeatMs: 0,
+  });
+
+  it('releases a bound policy when node startup fails before stop is called', async () => {
+    const failed = await create(2), next = await create(10);
+    const start = vi.spyOn(failed.node, 'start').mockImplementationOnce(async () => {
+      expect(getSyncBackpressureSnapshot().limit).toBe(2);
+      throw new Error('injected node startup failure');
     });
+    try {
+      await expect(failed.start()).rejects.toThrow('injected node startup failure');
+      await next.start();
+      expect(getSyncBackpressureSnapshot().limit).toBe(10);
+    } finally {
+      start.mockRestore();
+      for (const agent of [failed, next]) { await agent.stop(); await agent.store.close(); }
+    }
+  });
+
+  it('checks before startup and releases the registration on stop for same-instance restart', async () => {
     const a = await create(2), b = await create(10);
     try {
       await a.start();
