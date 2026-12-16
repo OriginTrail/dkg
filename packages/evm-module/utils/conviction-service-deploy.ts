@@ -1,5 +1,13 @@
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 
+import type { ServicePairReason } from './marketplace-versions';
+import {
+  SERVICE_PAIR_BASE,
+  SERVICE_SPENDING_READ_FROM,
+  SERVICE_SPENDING_RECORDED_FROM,
+  servicePairGaps,
+} from './marketplace-versions';
+
 // Shared by the deploy steps of Conviction Account service spending
 // (OT-RFC-27): 000 refuses a run that would keep a PublishingConviction or a
 // StakingV10 these contracts cannot run on, keep a PublishingConviction or a
@@ -19,7 +27,10 @@ import { HardhatRuntimeEnvironment } from 'hardhat/types';
 // (ServiceSubscriptions) reads the PublishingConviction build a run leaves, and
 // 052e (QueryInferenceStorage) the StakingKPI build a run keeps.
 // `skipsServiceSpending` says where 000, 052c to 052g, 998's check and 998b do
-// nothing.
+// nothing. Which `ServiceSubscriptions` and `PublishingConviction` builds go
+// together, and from which builds `ServiceSpendingStorage` is written and read,
+// is stated once, in `marketplace-versions.ts`, which the OT-RFC-27 scripts
+// read too.
 
 /**
  * The mainnet networks, by their Hardhat names, that run service spending and
@@ -149,6 +160,36 @@ export function versionAtLeast(version: string, minimum: [number, number, number
   }
   return true;
 }
+
+/** `versionAtLeast` with `minimum` written `major.minor.patch`, as `marketplace-versions.ts` gives it. */
+function atLeastOf(version: string, minimum: string): boolean {
+  const [major, minor, patch] = minimum.split('.').map((p) => Number.parseInt(p, 10));
+  return versionAtLeast(version, [major, minor, patch]);
+}
+
+/**
+ * What a `ServiceSubscriptions` does beside a `PublishingConviction` older than
+ * it needs, by the tier of the pair that fails first
+ * (`servicePairGaps(...).publishing.reason`): as the Hub names the pair
+ * already, and as a run would leave it.
+ */
+const PUBLISHING_GAP_EFFECT: Readonly<Record<ServicePairReason, { named: string; left: string }>> = {
+  treasuryFee: {
+    named: 'while a treasury is set every account funding reverts. ',
+    left: 'While a treasury is set every account funding would revert. ',
+  },
+  serviceBaseRemaining: {
+    named:
+      'its currentWindowAllowance reads serviceBaseRemaining, which that build lacks, so it reverts for every account. ',
+    left:
+      'Its currentWindowAllowance would read serviceBaseRemaining, which that build lacks, so it would revert ' +
+      'for every account. ',
+  },
+  scheduledOptIn: {
+    named: 'an account scheduled in full can opt in, and every funding of its services reverts. ',
+    left: 'An account scheduled in full could opt in, and every funding of its services would revert. ',
+  },
+};
 
 /**
  * The address and on-chain version of `name` when this run reuses the
@@ -378,9 +419,14 @@ export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironmen
 
   const publishing = await reusedDeployment(hre, 'PublishingConviction');
   if (publishing) await requireRegistered(hre, 'PublishingConviction', publishing.address);
-  if (publishing && versionAtLeast(publishing.version, [10, 1, 0]) && !versionAtLeast(publishing.version, [10, 2, 0])) {
+  if (
+    publishing &&
+    versionAtLeast(publishing.version, [10, 1, 0]) &&
+    !atLeastOf(publishing.version, SERVICE_PAIR_BASE.publishing)
+  ) {
     throw new Error(
-      `ServiceSubscriptions needs PublishingConviction 10.2.0 or later on ${hre.network.name}, but this run ` +
+      `ServiceSubscriptions needs PublishingConviction ${SERVICE_PAIR_BASE.publishing} or later on ` +
+        `${hre.network.name}, but this run ` +
         `would leave ${publishing.version} at ${publishing.address}, which books every account's allowance to the staker ` +
         'pool up front, so an account funding would be counted twice. Set ' +
         `contracts.PublishingConviction.deployed to false in deployments/${hre.network.name}_contracts.json, ` +
@@ -393,52 +439,31 @@ export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironmen
   const publishingAfter: { version: string; address?: string } = publishing ?? {
     version: await checkoutVersion(hre, 'PublishingConviction'),
   };
-  // ServiceSubscriptions 1.5.0 takes the treasury fee on the feeBasis PublishingConviction 10.5.0 returns, relying on it
-  // to run while a treasury is set; 1.4.0 reads serviceBaseRemaining, which PublishingConviction 10.4.0 added; 1.3.0
-  // lets an account scheduled in full opt in, which PublishingConviction 10.2.0 refuses to spend for.
-  const takesFee = versionAtLeast(subscriptions.version, [1, 5, 0]);
-  const reads = versionAtLeast(subscriptions.version, [1, 4, 0]);
-  const neededPublishing: [number, number, number] | undefined = takesFee
-    ? [10, 5, 0]
-    : reads
-      ? [10, 4, 0]
-      : versionAtLeast(subscriptions.version, [1, 3, 0])
-        ? [10, 3, 0]
-        : undefined;
-  if (neededPublishing !== undefined) {
+  // What this ServiceSubscriptions needs of the PublishingConviction beside it: 1.5.0 takes the treasury fee on the
+  // feeBasis 10.5.0 returns, relying on it to run while a treasury is set; 1.4.0 reads serviceBaseRemaining, which
+  // 10.4.0 added; 1.3.0 lets an account scheduled in full opt in, which 10.2.0 refuses to spend for
+  // (SERVICE_PAIR_TIERS).
+  const needed = servicePairGaps(subscriptions.version, publishingAfter.version, atLeastOf).publishing;
+  if (needed !== undefined) {
     const after = publishingAfter;
-    if (!versionAtLeast(after.version, neededPublishing)) {
-      const where = (address?: string) => (address ? `the deployed ${address}` : "this checkout's build");
-      const pair =
-        `ServiceSubscriptions ${subscriptions.version} (${where(subscriptions.address)}) beside ` +
-        `PublishingConviction ${after.version} (${where(after.address)})`;
-      // Both reused, so both registered (checked above): the Hub names the pair already.
-      const named = subscriptions.address !== undefined && after.address !== undefined;
-      const why =
-        takesFee && versionAtLeast(after.version, [10, 4, 0])
-          ? named
-            ? 'while a treasury is set every account funding reverts. '
-            : 'While a treasury is set every account funding would revert. '
-          : reads && versionAtLeast(after.version, [10, 3, 0])
-            ? named
-              ? 'its currentWindowAllowance reads serviceBaseRemaining, which that build lacks, so it reverts for every account. '
-              : 'Its currentWindowAllowance would read serviceBaseRemaining, which that build lacks, so it would revert ' +
-                'for every account. '
-            : named
-              ? 'an account scheduled in full can opt in, and every funding of its services reverts. '
-              : 'An account scheduled in full could opt in, and every funding of its services would revert. ';
-      throw new Error(
-        `ServiceSubscriptions ${subscriptions.version} needs PublishingConviction ${neededPublishing.join('.')} or later ` +
-          `on ${hre.network.name}, ` +
-          (named ? `but the Hub already names ${pair}: ${why}` : `but this run would leave ${pair}. ${why}`) +
-          (after.address
-            ? `Set contracts.PublishingConviction.deployed to false in deployments/${hre.network.name}_contracts.json, ` +
-              (named
-                ? 'so this run redeploys it and its Hub transaction registers it, and run the deploy again.'
-                : 'so this run redeploys it and registers both in the same Hub transaction, and run the deploy again.')
-            : `Deploy from a checkout whose PublishingConviction is ${neededPublishing.join('.')} or later.`),
-      );
-    }
+    const where = (address?: string) => (address ? `the deployed ${address}` : "this checkout's build");
+    const pair =
+      `ServiceSubscriptions ${subscriptions.version} (${where(subscriptions.address)}) beside ` +
+      `PublishingConviction ${after.version} (${where(after.address)})`;
+    // Both reused, so both registered (checked above): the Hub names the pair already.
+    const named = subscriptions.address !== undefined && after.address !== undefined;
+    const why = PUBLISHING_GAP_EFFECT[needed.reason][named ? 'named' : 'left'];
+    throw new Error(
+      `ServiceSubscriptions ${subscriptions.version} needs PublishingConviction ${needed.needs} or later ` +
+        `on ${hre.network.name}, ` +
+        (named ? `but the Hub already names ${pair}: ${why}` : `but this run would leave ${pair}. ${why}`) +
+        (after.address
+          ? `Set contracts.PublishingConviction.deployed to false in deployments/${hre.network.name}_contracts.json, ` +
+            (named
+              ? 'so this run redeploys it and its Hub transaction registers it, and run the deploy again.'
+              : 'so this run redeploys it and registers both in the same Hub transaction, and run the deploy again.')
+          : `Deploy from a checkout whose PublishingConviction is ${needed.needs} or later.`),
+    );
   }
 
   const staking = await reusedDeployment(hre, 'StakingV10');
@@ -616,12 +641,12 @@ async function requireServiceSpendingReaders(
     { name: 'StakingV10', after: stakingAfter },
     { name: 'StakingKPI', after: kpiAfter },
   ];
-  const old = readers.filter((r) => !versionAtLeast(r.after.version, [10, 2, 0]));
+  const old = readers.filter((r) => !atLeastOf(r.after.version, SERVICE_SPENDING_READ_FROM));
 
   if (named !== undefined && old.length > 0) {
     throw new Error(
       `The Hub on ${hre.network.name} names ServiceSpendingStorage ${named}, so StakingV10 and StakingKPI ` +
-        'must be 10.2.0 or later there for good, but this run would leave ' +
+        `must be ${SERVICE_SPENDING_READ_FROM} or later there for good, but this run would leave ` +
         old.map((r) => `${r.name} ${r.after.version} (${where(r.after.address)})`).join(' and ') +
         `, which ${old.length > 1 ? 'do' : 'does'} not read it, so each epoch its spends came from would count in full: a ` +
         'StakingV10 would pay the spends recorded there twice, from the publishing pool and from the ' +
@@ -630,15 +655,14 @@ async function requireServiceSpendingReaders(
     );
   }
 
-  if (versionAtLeast(publishing.version, [10, 4, 0])) {
-    // From 10.5.0 the ServiceSubscriptions that calls it takes the treasury fee.
-    const leavesFee = versionAtLeast(publishing.version, [10, 5, 0]);
-    const feeUnpaid = leavesFee && !versionAtLeast(subscriptions.version, [1, 5, 0]);
+  if (atLeastOf(publishing.version, SERVICE_SPENDING_RECORDED_FROM)) {
+    // What this PublishingConviction needs of the ServiceSubscriptions beside it (SERVICE_PAIR_TIERS): from 10.5.0
+    // the ServiceSubscriptions that calls it takes the treasury fee.
+    const needed = servicePairGaps(subscriptions.version, publishing.version, atLeastOf).subscriptions;
+    const feeUnpaid = needed?.reasons.includes('treasuryFee') ?? false;
     const missing = [
-      ...(versionAtLeast(subscriptions.version, leavesFee ? [1, 5, 0] : [1, 4, 0])
-        ? []
-        : [{ name: 'ServiceSubscriptions', after: subscriptions, needs: leavesFee ? '1.5.0' : '1.4.0' }]),
-      ...old.map((r) => ({ ...r, needs: '10.2.0' })),
+      ...(needed === undefined ? [] : [{ name: 'ServiceSubscriptions', after: subscriptions, needs: needed.needs }]),
+      ...old.map((r) => ({ ...r, needs: SERVICE_SPENDING_READ_FROM })),
     ];
     if (missing.length > 0) {
       throw new Error(
@@ -664,8 +688,9 @@ async function requireServiceSpendingReaders(
     throw new Error(
       `The Hub on ${hre.network.name} names no ServiceSpendingStorage yet. 052g deploys the first one and ` +
         'registers it, in this run or a later one, and the Hub never names one beside a StakingV10 or StakingKPI ' +
-        'older than 10.2.0, which do not read it: once a PublishingConviction from 10.4.0 on records spends there, ' +
-        'each epoch they came from would count in full. So both come to 10.2.0 or later first, but this run would ' +
+        `older than ${SERVICE_SPENDING_READ_FROM}, which do not read it: once a PublishingConviction from ` +
+        `${SERVICE_SPENDING_RECORDED_FROM} on records spends there, each epoch they came from would count in full. ` +
+        `So both come to ${SERVICE_SPENDING_READ_FROM} or later first, but this run would ` +
         'leave ' +
         old.map((r) => `${r.name} ${r.after.version} (${where(r.after.address)})`).join(' and ') +
         '. ' +
@@ -865,12 +890,13 @@ async function requireServiceSpendingStorage(
       : await hubNamedVersion(hre, 'PublishingConviction');
   // The file's word that this network never had one: the zero address with deployed false, which no deploy writes.
   const neverHadOne = record?.deployed === false && record.evmAddress !== undefined && noAddress;
-  if (live !== undefined && versionAtLeast(live.version, [10, 4, 0]) && !neverHadOne) {
+  if (live !== undefined && atLeastOf(live.version, SERVICE_SPENDING_RECORDED_FROM) && !neverHadOne) {
     throw new Error(
       `The Hub ${hubAddress} on ${hre.network.name} names PublishingConviction ${live.version} at ` +
         `${live.address}, which records the base spends of accounts scheduled in full in a ${name}, but it names ` +
         `no ${name}, and ${file} records none. ${never} On a network that runs service spending, a deploy ` +
-        'registers a PublishingConviction from 10.4.0 on only together with its storage, so unless it was ' +
+        `registers a PublishingConviction from ${SERVICE_SPENDING_RECORDED_FROM} on only together with its storage, ` +
+        'so unless it was ' +
         'registered by hand, this network had one: have the Hub ' +
         `owner register it again and record it (contracts.${name}, at its address, deployed true), and run the ` +
         `deploy again. Only if this network never had one, say so in ${file}: record contracts.${name} with ` +

@@ -9,7 +9,7 @@ import * as path from 'path';
 import { ethers } from 'ethers';
 
 import type { HubLib } from '../../../typechain/contracts/storage/Hub';
-import { MINIMUM_VERSIONS, atLeastVersion, errorMessage, serviceSpendingWorks, servicePairWorks } from '../contracts';
+import { MINIMUM_VERSIONS, atLeastVersion, errorMessage, serviceSpendingWorks, servicePairCheck } from '../contracts';
 import { field, rpc } from '../network';
 import { requireParameter } from '../parameters';
 import { toJson } from '../report';
@@ -167,10 +167,11 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
   for (const n of ['PublishingConviction', 'ServiceSubscriptions']) {
     check(`${n} is ${MINIMUM_VERSIONS[n]} or later`, atLeastVersion(versions[n], MINIMUM_VERSIONS[n]), versions[n]);
   }
+  const pair = servicePairCheck(versions.ServiceSubscriptions, versions.PublishingConviction);
   check(
     'ServiceSubscriptions 1.4.0 or later is beside PublishingConviction 10.4.0 or later (1.5.0 or later beside 10.5.0 or later), and an older one beside an older one',
-    servicePairWorks(versions.ServiceSubscriptions, versions.PublishingConviction),
-    `${versions.ServiceSubscriptions} beside ${versions.PublishingConviction}`,
+    pair.ok,
+    pair.detail,
   );
   for (const n of ['StakingV10', 'StakingKPI', 'ParametersStorage']) {
     check(`${n} is ${MINIMUM_VERSIONS[n]} or later`, atLeastVersion(versions[n], MINIMUM_VERSIONS[n]), versions[n]);
