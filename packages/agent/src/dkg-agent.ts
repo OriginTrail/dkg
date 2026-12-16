@@ -1874,25 +1874,17 @@ export class DKGAgent extends DKGAgentBase {
 
   async getPeerDiagnostics(peerId: string, options?: { includeSyncGraphHolds?: boolean }): Promise<PeerDiagnostics> {
     const peerSync = this.peerSyncSession.diagnosticsState();
-    const result = await diagnostics.getPeerDiagnostics(
+    return diagnostics.getPeerDiagnostics(
       {
         node: this.node,
         messenger: this.messenger,
         peerHealth: this.peerHealth,
         lastSuccessfulSyncAt: peerSync.lastSuccessfulSyncAt,
+        graphHolds: options?.includeSyncGraphHolds ? () => syncPeerGraphHoldsFor(this).snapshot() : undefined,
         syncReconcilerBackoff: peerSync.syncReconcilerBackoff,
       },
       peerId,
     );
-    if (!options?.includeSyncGraphHolds) return result;
-    // A per-graph hold can be active while this peer is healthy elsewhere.
-    // Surface the next releases first, without exposing mutable queue records.
-    const holds = syncPeerGraphHoldsFor(this).snapshot()
-      .filter(hold => hold.peerId === result.peerId)
-      .sort((a, b) => a.heldUntil - b.heldUntil);
-    const entries = holds.slice(0, 64).map(({ contextGraphId, scope, reason, refusals, heldUntil }) =>
-      ({ contextGraphId, scope, reason, refusals, heldUntil }));
-    return { ...result, syncGraphHolds: { total: holds.length, entries } };
   }
 
   /**
