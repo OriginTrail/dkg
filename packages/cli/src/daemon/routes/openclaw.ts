@@ -430,6 +430,106 @@ function buildOpenClawAgentTimeoutBody(
 }
 
 
+type VerifiedOpenClawChannelForwardPayload = {
+  text: string;
+  corrId: string;
+  identity: string;
+  persistUserMessage?: string;
+  uiContextGraphId?: string;
+  attachmentRefs?: OpenClawAttachmentRef[];
+  verifiedContextEntries: OpenClawChatContextEntry[];
+};
+
+type ChannelForwardResult =
+  | { kind: "error"; status: number; body: Record<string, unknown> }
+  | { kind: "reply"; reply: { text?: string; correlationId?: string } }
+  | { kind: "stream"; reader: OpenClawStreamReader; target: OpenClawChannelTarget };
+
+function upstreamTimeout(corrId: string, details: string, target: OpenClawChannelTarget) {
+  if (isOpenClawAgentTimeoutDetails(details)) {
+    return buildOpenClawAgentTimeoutBody(corrId, openClawStructuredTimeoutDetails(details));
+  }
+  if (isOpenClawChannelTimeoutDetails(details)) {
+    return buildOpenClawStructuredChannelTimeoutBody(corrId, details) ?? buildOpenClawChannelTimeoutBody(corrId, target);
+  }
+  return buildOpenClawChannelTimeoutBody(corrId, target, details || `${target.name} response timeout`);
+}
+
+// Both endpoints select the owner from the authenticated request. Validate
+// transport eligibility before probing a target or writing any SSE headers.
+async function forwardOpenClawChannel(
+  { authentication, config, bridgeAuthToken }: Pick<RequestContext, "authentication" | "config" | "bridgeAuthToken">,
+  payload: VerifiedOpenClawChannelForwardPayload,
+  stream: boolean,
+): Promise<ChannelForwardResult> {
+  const owner = authentication && authenticatedAgentAddress(authentication);
+  const { text, corrId, identity, persistUserMessage, attachmentRefs, verifiedContextEntries, uiContextGraphId } = payload;
+  const body = JSON.stringify({
+    text, correlationId: corrId, identity,
+    ...(owner ? { agentAddress: owner } : {}),
+    ...(persistUserMessage ? { persistUserMessage } : {}),
+    ...(attachmentRefs ? { attachmentRefs } : {}),
+    ...(verifiedContextEntries.length ? { contextEntries: verifiedContextEntries } : {}),
+    ...(uiContextGraphId ? { uiContextGraphId } : {}),
+  });
+  let lastFailure: { details?: string; offline?: boolean } | undefined;
+  for (const target of getOpenClawChannelTargets(config)) {
+    const url = stream ? target.streamUrl ?? target.inboundUrl : target.inboundUrl;
+    const headers = buildOpenClawChannelHeaders(target, bridgeAuthToken, url, {
+      "Content-Type": "application/json",
+      ...(stream ? { Accept: "text/event-stream" } : {}),
+    });
+    if (owner && !headers["x-dkg-bridge-token"]) {
+      return { kind: "error", status: 409, body: {
+        code: "SCOPED_CHAT_REQUIRES_BRIDGE", error: "Agent-scoped chat requires the authenticated local OpenClaw bridge",
+      } };
+    }
+    const availability = await ensureOpenClawBridgeAvailable(target, bridgeAuthToken);
+    if (!availability.ok) {
+      lastFailure = availability;
+      continue;
+    }
+
+    try {
+      const upstream = await fetch(url, {
+        method: "POST", headers, body, ...localAgentChannelFetchInit(OPENCLAW_CHANNEL_RESPONSE_TIMEOUT_MS),
+      });
+      if (!upstream.ok) {
+        const details = await upstream.text().catch(() => "");
+        if (owner && upstream.status === 409 && parseOpenClawUpstreamDetails(details)?.code === "SCOPED_CHAT_REQUIRES_RUNTIME") {
+          return { kind: "error", status: 409, body: {
+            code: "SCOPED_CHAT_REQUIRES_RUNTIME", error: "Agent-scoped chat requires OpenClaw runtime.channel with session routing",
+          } };
+        }
+        // Never replay a request after a timeout. The agent might have completed it.
+        if (upstream.status === 504) return { kind: "error", status: 504, body: upstreamTimeout(corrId, details, target) };
+        if (shouldTryNextOpenClawTarget(upstream.status)) {
+          lastFailure = { details: details || `${target.name} transport unavailable`, offline: upstream.status === 503 };
+          continue;
+        }
+        return { kind: "error", status: 502, body: { error: "Bridge error", code: "BRIDGE_ERROR", details } };
+      }
+      if (target.name === "bridge") daemonState.openClawBridgeHealth = { ok: true, ts: Date.now() };
+      if (stream && upstream.body && upstream.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
+        return { kind: "stream", reader: upstream.body.getReader(), target };
+      }
+      return { kind: "reply", reply: await upstream.json() };
+    } catch (err: any) {
+      if (isOpenClawBridgeTimeoutError(err)) {
+        return { kind: "error", status: 504, body: buildOpenClawChannelTimeoutBody(corrId, target) };
+      }
+      if (target.name === "bridge") daemonState.openClawBridgeHealth = { ok: false, ts: Date.now() };
+      lastFailure = { details: err.message, offline: true };
+    }
+  }
+  const offline = lastFailure?.offline;
+  return { kind: "error", status: offline ? 503 : 502, body: {
+    error: offline ? "OpenClaw bridge unreachable" : "Bridge error",
+    code: offline ? "BRIDGE_OFFLINE" : "BRIDGE_ERROR",
+    details: lastFailure?.details,
+  } };
+}
+
 export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
   const {
     req,
@@ -442,7 +542,6 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
     opWallets,
     network,
     tracker,
-    bridgeAuthToken,
     nodeVersion,
     nodeCommit,
     catchupTracker,
@@ -577,16 +676,6 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
     contextGraphId?: unknown;
   };
 
-  type VerifiedOpenClawChannelForwardPayload = {
-    text: string;
-    corrId: string;
-    identity: string;
-    persistUserMessage?: string;
-    uiContextGraphId?: string;
-    attachmentRefs?: OpenClawAttachmentRef[];
-    verifiedContextEntries: OpenClawChatContextEntry[];
-  };
-
   const buildVerifiedOpenClawChannelForwardPayload = async (
     payload: OpenClawChannelPayloadInput,
   ): Promise<
@@ -678,328 +767,45 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
     };
   };
 
-  // POST /api/openclaw-channel/send  { text, correlationId, identity?, persistUserMessage?, attachmentRefs?, attachmentImportResults?, contextEntries?, contextGraphId? }
-  // DKG Node UI frontend calls this to send a message to the local OpenClaw
-  // agent.  The daemon forwards to the adapter's channel bridge server and
-  // returns the agent's reply. `contextGraphId` carries the UI-selected
-  // project context graph so the adapter's memory slot can scope
-  // slot-backed recall to the user's current project.
-  if (req.method === "POST" && path === "/api/openclaw-channel/send") {
+  const stream = path === "/api/openclaw-channel/stream";
+  if (req.method === "POST" && (stream || path === "/api/openclaw-channel/send")) {
     const body = await readBody(req, SMALL_BODY_BYTES);
-    let payload: {
-      text?: string;
-      correlationId?: string;
-      identity?: string;
-      persistUserMessage?: unknown;
-      attachmentRefs?: unknown;
-      attachmentImportResults?: unknown;
-      contextEntries?: unknown;
-      contextGraphId?: unknown;
-    };
+    let payload: OpenClawChannelPayloadInput;
     try {
       payload = JSON.parse(body);
     } catch {
       return jsonResponse(res, 400, { error: "Invalid JSON" });
     }
+    const verified = await buildVerifiedOpenClawChannelForwardPayload(payload);
+    if (!verified.ok) return jsonResponse(res, 400, { error: verified.error });
 
-    const verifiedPayload = await buildVerifiedOpenClawChannelForwardPayload(payload);
-    if (!verifiedPayload.ok) {
-      return jsonResponse(res, 400, { error: verifiedPayload.error });
-    }
-    const {
-      text,
-      corrId,
-      identity,
-      persistUserMessage,
-      attachmentRefs,
-      verifiedContextEntries,
-      uiContextGraphId,
-    } = verifiedPayload.value;
-
-    const owner = ctx.authentication && authenticatedAgentAddress(ctx.authentication);
-    const targets = getOpenClawChannelTargets(config);
-    let lastFailure: {
-      status?: number;
-      details?: string;
-      offline?: boolean;
-    } | null = null;
-
-    for (const target of targets) {
-      if (owner && !buildOpenClawChannelHeaders(target, bridgeAuthToken, target.inboundUrl)["x-dkg-bridge-token"]) {
-        return jsonResponse(res, 409, { code: "SCOPED_CHAT_REQUIRES_BRIDGE",
-          error: "Agent-scoped chat requires the authenticated local OpenClaw bridge" });
-      }
-      const availability = await ensureOpenClawBridgeAvailable(
-        target,
-        bridgeAuthToken,
-      );
-      if (!availability.ok) {
-        lastFailure = availability;
-        continue;
-      }
-
-      try {
-        const forwardRes = await fetch(target.inboundUrl, {
-          method: "POST",
-          headers: buildOpenClawChannelHeaders(target, bridgeAuthToken, target.inboundUrl, {
-            "Content-Type": "application/json",
-          }),
-          body: JSON.stringify({
-            text,
-            correlationId: corrId,
-            identity,
-            // Only the authenticated daemon actor can select the turn's working-memory namespace.
-            ...(owner ? { agentAddress: owner } : {}),
-            ...(persistUserMessage ? { persistUserMessage } : {}),
-            ...(attachmentRefs ? { attachmentRefs } : {}),
-            ...(verifiedContextEntries.length > 0
-              ? { contextEntries: verifiedContextEntries }
-              : {}),
-            ...(uiContextGraphId ? { uiContextGraphId } : {}),
-          }),
-          ...localAgentChannelFetchInit(OPENCLAW_CHANNEL_RESPONSE_TIMEOUT_MS),
-        });
-        if (!forwardRes.ok) {
-          const details = await forwardRes.text().catch(() => "");
-          if (owner && forwardRes.status === 409 && parseOpenClawUpstreamDetails(details)?.code === "SCOPED_CHAT_REQUIRES_RUNTIME") {
-            return jsonResponse(res, 409, { code: "SCOPED_CHAT_REQUIRES_RUNTIME",
-              error: "Agent-scoped chat requires OpenClaw runtime.channel with session routing" });
-          }
-          if (forwardRes.status === 504) {
-            if (isOpenClawAgentTimeoutDetails(details)) {
-              return jsonResponse(res, 504, buildOpenClawAgentTimeoutBody(corrId, openClawStructuredTimeoutDetails(details)));
-            }
-            if (isOpenClawChannelTimeoutDetails(details)) {
-              // Only our structured timeout payload proves a DKG local-agent
-              // channel classified the timeout. Preserve its target/source fields;
-              // anonymous 504s keep timeout semantics below without replay.
-              return jsonResponse(res, 504, buildOpenClawStructuredChannelTimeoutBody(
-                corrId,
-                details,
-              ) ?? buildOpenClawChannelTimeoutBody(corrId, target));
-            }
-            return jsonResponse(res, 504, buildOpenClawChannelTimeoutBody(
-              corrId,
-              target,
-              details || `${target.name} response timeout`,
-            ));
-          }
-          if (shouldTryNextOpenClawTarget(forwardRes.status)) {
-            lastFailure = {
-              status: forwardRes.status,
-              details: details || `${target.name} transport unavailable`,
-              offline: forwardRes.status === 503,
-            };
-            continue;
-          }
-          return jsonResponse(res, 502, {
-            error: "Bridge error",
-            code: "BRIDGE_ERROR",
-            details,
-          });
-        }
-        if (target.name === "bridge") {
-          daemonState.openClawBridgeHealth = { ok: true, ts: Date.now() };
-        }
-        const reply = await forwardRes.json();
-        return jsonResponse(res, 200, reply);
-      } catch (err: any) {
-        if (isOpenClawBridgeTimeoutError(err)) {
-          return jsonResponse(res, 504, buildOpenClawChannelTimeoutBody(corrId, target));
-        }
-        if (target.name === "bridge") {
-          daemonState.openClawBridgeHealth = { ok: false, ts: Date.now() };
-        }
-        lastFailure = { details: err.message, offline: true };
-      }
+    const result = await forwardOpenClawChannel(ctx, verified.value, stream);
+    if (result.kind === "error") return jsonResponse(res, result.status, result.body);
+    const { corrId } = verified.value;
+    if (result.kind === "reply") {
+      if (!stream) return jsonResponse(res, 200, result.reply);
+      // Gateways without stream support supply a single JSON reply.
+      const text = result.reply.text ?? "";
+      const correlationId = result.reply.correlationId ?? corrId;
+      writeLocalAgentSseHead(res, corsHeaders(resolveCorsOrigin(req, daemonState.moduleCorsAllowed)));
+      res.write(`data: ${JSON.stringify({ type: "final", text, correlationId })}\n\n`);
+      res.end();
+      return;
     }
 
-    return jsonResponse(res, lastFailure?.offline ? 503 : 502, {
-      error: lastFailure?.offline
-        ? "OpenClaw bridge unreachable"
-        : "Bridge error",
-      code: lastFailure?.offline ? "BRIDGE_OFFLINE" : "BRIDGE_ERROR",
-      details: lastFailure?.details,
-    });
-  }
-
-  // POST /api/openclaw-channel/stream  { text, correlationId, identity?, persistUserMessage?, attachmentRefs?, attachmentImportResults?, contextEntries?, contextGraphId? }
-  // SSE streaming variant — pipes agent response chunks as they arrive.
-  if (req.method === "POST" && path === "/api/openclaw-channel/stream") {
-    const body = await readBody(req, SMALL_BODY_BYTES);
-    let payload: {
-      text?: string;
-      correlationId?: string;
-      identity?: string;
-      persistUserMessage?: unknown;
-      attachmentRefs?: unknown;
-      attachmentImportResults?: unknown;
-      contextEntries?: unknown;
-      contextGraphId?: unknown;
-    };
+    writeLocalAgentSseHead(res, corsHeaders(resolveCorsOrigin(req, daemonState.moduleCorsAllowed)));
     try {
-      payload = JSON.parse(body);
-    } catch {
-      return jsonResponse(res, 400, { error: "Invalid JSON" });
-    }
-
-    const verifiedPayload = await buildVerifiedOpenClawChannelForwardPayload(payload);
-    if (!verifiedPayload.ok) {
-      return jsonResponse(res, 400, { error: verifiedPayload.error });
-    }
-    const {
-      text,
-      corrId,
-      identity,
-      persistUserMessage,
-      attachmentRefs,
-      verifiedContextEntries,
-      uiContextGraphId,
-    } = verifiedPayload.value;
-
-    const owner = ctx.authentication && authenticatedAgentAddress(ctx.authentication);
-    const targets = getOpenClawChannelTargets(config);
-    let lastFailure: {
-      status?: number;
-      details?: string;
-      offline?: boolean;
-    } | null = null;
-
-    for (const target of targets) {
-      if (owner && !buildOpenClawChannelHeaders(target, bridgeAuthToken, target.streamUrl ?? target.inboundUrl)["x-dkg-bridge-token"]) {
-        return jsonResponse(res, 409, { code: "SCOPED_CHAT_REQUIRES_BRIDGE",
-          error: "Agent-scoped chat requires the authenticated local OpenClaw bridge" });
-      }
-      const availability = await ensureOpenClawBridgeAvailable(
-        target,
-        bridgeAuthToken,
-      );
-      if (!availability.ok) {
-        lastFailure = availability;
-        continue;
-      }
-
-      try {
-        const transportRes = await fetch(target.streamUrl ?? target.inboundUrl, {
-          method: 'POST',
-          headers: buildOpenClawChannelHeaders(
-            target,
-            bridgeAuthToken,
-            target.streamUrl ?? target.inboundUrl,
-            {
-              'Content-Type': 'application/json',
-              'Accept': 'text/event-stream',
-            },
-          ),
-          body: JSON.stringify({
-            text,
-            correlationId: corrId,
-            identity,
-            // Only the authenticated daemon actor can select the turn's working-memory namespace.
-            ...(owner ? { agentAddress: owner } : {}),
-            ...(persistUserMessage ? { persistUserMessage } : {}),
-            ...(attachmentRefs ? { attachmentRefs } : {}),
-            ...(verifiedContextEntries.length > 0
-              ? { contextEntries: verifiedContextEntries }
-              : {}),
-            ...(uiContextGraphId ? { uiContextGraphId } : {}),
-          }),
-          ...localAgentChannelFetchInit(OPENCLAW_CHANNEL_RESPONSE_TIMEOUT_MS),
-        });
-
-        if (!transportRes.ok) {
-          const details = await transportRes.text().catch(() => "");
-          if (owner && transportRes.status === 409 && parseOpenClawUpstreamDetails(details)?.code === "SCOPED_CHAT_REQUIRES_RUNTIME") {
-            return jsonResponse(res, 409, { code: "SCOPED_CHAT_REQUIRES_RUNTIME",
-              error: "Agent-scoped chat requires OpenClaw runtime.channel with session routing" });
-          }
-          if (transportRes.status === 504) {
-            if (isOpenClawAgentTimeoutDetails(details)) {
-              return jsonResponse(res, 504, buildOpenClawAgentTimeoutBody(corrId, openClawStructuredTimeoutDetails(details)));
-            }
-            if (isOpenClawChannelTimeoutDetails(details)) {
-              // Only our structured timeout payload proves a DKG local-agent
-              // channel classified the timeout. Preserve its target/source fields;
-              // anonymous 504s keep timeout semantics below without replay.
-              return jsonResponse(res, 504, buildOpenClawStructuredChannelTimeoutBody(
-                corrId,
-                details,
-              ) ?? buildOpenClawChannelTimeoutBody(corrId, target));
-            }
-            return jsonResponse(res, 504, buildOpenClawChannelTimeoutBody(
-              corrId,
-              target,
-              details || `${target.name} response timeout`,
-            ));
-          }
-          if (shouldTryNextOpenClawTarget(transportRes.status)) {
-            lastFailure = {
-              status: transportRes.status,
-              details: details || `${target.name} transport unavailable`,
-              offline: transportRes.status === 503,
-            };
-            continue;
-          }
-          return jsonResponse(res, 502, {
-            error: "Bridge error",
-            code: "BRIDGE_ERROR",
-            details,
-          });
-        }
-
-        if (target.name === "bridge") {
-          daemonState.openClawBridgeHealth = { ok: true, ts: Date.now() };
-        }
-
-        const contentType = (
-          transportRes.headers.get("content-type") ?? ""
-        ).toLowerCase();
-        if (contentType.includes("text/event-stream") && transportRes.body) {
-          writeLocalAgentSseHead(res, corsHeaders(resolveCorsOrigin(req, daemonState.moduleCorsAllowed)));
-
-          try {
-            await pipeOpenClawStream(
-              req,
-              res,
-              (transportRes.body as any).getReader(),
-            );
-          } catch (err: any) {
-            if (!res.writableEnded) {
-              const event = isOpenClawBridgeTimeoutError(err)
-                ? { type: "error", ...buildOpenClawChannelTimeoutBody(corrId, target) }
-                : { type: "error", error: err.message };
-              res.write(`data: ${JSON.stringify(event)}\n\n`);
-            }
-          }
-          if (!res.writableEnded) res.end();
-          return;
-        }
-
-        const reply = await transportRes.json();
-        writeLocalAgentSseHead(res, corsHeaders(resolveCorsOrigin(req, daemonState.moduleCorsAllowed)));
-        res.write(
-          `data: ${JSON.stringify({ type: "final", text: reply.text ?? "", correlationId: reply.correlationId ?? corrId })}\n\n`,
-        );
-        res.end();
-        return;
-      } catch (err: any) {
-        if (isOpenClawBridgeTimeoutError(err)) {
-          return jsonResponse(res, 504, buildOpenClawChannelTimeoutBody(corrId, target));
-        }
-        if (target.name === "bridge") {
-          daemonState.openClawBridgeHealth = { ok: false, ts: Date.now() };
-        }
-        lastFailure = { details: err.message, offline: true };
+      await pipeOpenClawStream(req, res, result.reader);
+    } catch (err: any) {
+      if (!res.writableEnded) {
+        const event = isOpenClawBridgeTimeoutError(err)
+          ? { type: "error", ...buildOpenClawChannelTimeoutBody(corrId, result.target) }
+          : { type: "error", error: err.message };
+        res.write(`data: ${JSON.stringify(event)}\n\n`);
       }
     }
-
-    return jsonResponse(res, lastFailure?.offline ? 503 : 502, {
-      error: lastFailure?.offline
-        ? "OpenClaw bridge unreachable"
-        : "Bridge error",
-      code: lastFailure?.offline ? "BRIDGE_OFFLINE" : "BRIDGE_ERROR",
-      details: lastFailure?.details,
-    });
+    if (!res.writableEnded) res.end();
+    return;
   }
 
   // POST /api/openclaw-channel/persist-turn  { sessionId, userMessage, assistantReply, attachmentRefs?, ... }
@@ -1038,6 +844,6 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
 
   // GET /api/openclaw-channel/health — check if the channel bridge is reachable
   if (req.method === 'GET' && path === '/api/openclaw-channel/health') {
-    return jsonResponse(res, 200, await probeOpenClawChannelHealth(config, bridgeAuthToken));
+    return jsonResponse(res, 200, await probeOpenClawChannelHealth(config, ctx.bridgeAuthToken));
   }
 }

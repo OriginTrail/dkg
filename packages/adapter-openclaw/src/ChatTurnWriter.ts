@@ -1352,11 +1352,8 @@ export class ChatTurnWriter {
       // N turns" no longer maps to the new pair indices. Leaving stale
       // count would skip new pairs in `computeDelta`.
       this.w4bSessionCounts.delete(sessionId);
-      // `runReset` includes `identity.externalCursorKey` in the iteration
-      // set so this call is meaningful only when the loop reaches an
-      // entry of `openclaw:transcript:<sk>` shape; for composed session
-      // ids it's a no-op. The coupling is intentional but easy to miss
-      // when refactoring `runReset` later — keep them in sync.
+      // The reset includes every cursor for this transcript. Clear their
+      // one-shot tickets and retain the durable markers for exact replay.
       this.clearExternalOrderedTurnMarker(sessionId);
       this.markDurableCursorKeyTrusted(sessionId);
     }

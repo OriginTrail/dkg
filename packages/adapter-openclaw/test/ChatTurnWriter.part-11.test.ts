@@ -215,6 +215,42 @@ describe("ChatTurnWriter", () => {
 
 
     for (const hookName of ["onBeforeReset", "onBeforeCompaction"] as const) {
+      it(`${hookName} clears every owner's ordered ticket and preserves both exact turns across restart`, async () => {
+        const ctx = { channelId: "telegram", sessionKey: "shared" };
+        const owners = ["0x" + "aa".repeat(20), "0x" + "bb".repeat(20)];
+        const tickets = () => {
+          const disk = JSON.parse(fs.readFileSync(path.join(stateDir, "dkg-adapter", "chat-turn-watermarks.json"), "utf-8"));
+          return owners.map(owner => disk[`agent:${owner}:openclaw:transcript:shared`].m.__external_ordered_turns__);
+        };
+        for (const [i, agentAddress] of owners.entries()) {
+          await writer.markExternalTurnPersistedDurable({
+            sessionKey: ctx.sessionKey, agentAddress, turnId: `turn-${i}`, user: `private-${i}`, assistant: "reply",
+          });
+        }
+        expect(tickets()).toEqual([1, 1]);
+        await writer[hookName](ctx);
+        expect(tickets()).toEqual([undefined, undefined]);
+        const restarted = new ChatTurnWriter({ client: mockClient, logger: mockLogger, stateDir });
+        const pair = (content: string, id?: string) => [
+          { role: "user" as const, content, ...(id ? { context: { Provider: "dkg-ui", DkgTurnId: id } } : {}) },
+          { role: "assistant" as const, content: "reply" },
+        ];
+        // Seed past the cold-start clamp, then replay the shared transcript.
+        const run = async (messages: ReturnType<typeof pair>) => {
+          await restarted.onAgentEnd({ sessionId: "test", messages }, ctx);
+          await restarted.flush();
+        };
+        await run(pair("seed"));
+        mockClient.storeChatTurn.mockClear();
+        await run([
+          ...pair("seed"), ...pair("unrelated"), ...pair("private-0", "turn-0"),
+          ...pair("private-1", "turn-1"), ...pair("live"),
+        ]);
+        expect(mockClient.storeChatTurn.mock.calls.map(call => call[1])).toEqual(["unrelated", "live"]);
+        restarted.flushSync();
+        expect(tickets()).toEqual([undefined, undefined]);
+      });
+
       it(`T99 - ${hookName} preserves durable external markers for replay dedupe`, async () => {
         const turnId = `node-ui-corr-${hookName}`;
         await writer.markExternalTurnPersistedDurable({
