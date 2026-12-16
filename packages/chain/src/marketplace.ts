@@ -347,6 +347,8 @@ export interface MarketplaceWriteOptions {
  */
 export interface MarketplaceChain {
   getMarketplaceContracts(): Promise<MarketplaceContracts>;
+  /** Historical request domain for receipts accepted by an older gateway. */
+  marketplaceDomainAt?(block: number): Promise<MarketplaceDomain>;
   getEpochTimes(): Promise<EpochTimes>;
 
   // ServiceSubscriptions: an account's owner.

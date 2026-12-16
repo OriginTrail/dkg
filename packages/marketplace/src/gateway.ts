@@ -79,7 +79,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
-import { callOutcome, exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
+import { callOutcome, exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type KeptReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
 import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';
@@ -97,6 +97,7 @@ import {
   encodeMessage,
   inferenceBodyFromWire,
   receiptFromWire,
+  requestFromWire,
   receiptToWire,
   requestToWire,
   type InferenceBody,
@@ -345,6 +346,16 @@ export class Gateway {
   /** Read the calls kept, the epochs made final and the nonce counters (the ledger). Call once before serving. */
   async load(): Promise<void> {
     await this.ledger.load();
+    const legacy = this.ledger.epochsBefore(Infinity).flatMap(e => this.ledger.callsOf(e)).filter(isKept)
+      .filter(r => !r.receiptDigest);
+    if (legacy.length) {
+      // An offline upgrade can retry on reconciliation without blocking the gateway.
+      try {
+        await this.migrateReceipts(legacy, await this.domainOf());
+      } catch {
+        this.deps.log?.('[marketplace] receipt digest migration deferred until reconciliation');
+      }
+    }
     for (const r of this.ledger.openCalls()) this.unsettled(r);
   }
 
@@ -696,6 +707,35 @@ export class Gateway {
     return used;
   }
 
+  private async migrateReceipts(
+    receipts: readonly KeptReceipt[], current: MarketplaceDomain,
+    landed: readonly LandedGroup[] = [], used?: Set<string>,
+  ): Promise<void> {
+    const missing = receipts.filter(r => !r.receiptDigest);
+    if (!missing.length) return;
+    const digests = new Map<string, string>();
+    const apply = (domain: MarketplaceDomain) => {
+      for (const r of missing) {
+        if (digests.has(r.callId) || hashServiceRequest(domain, requestFromWire(r.request)) !== r.callId) continue;
+        digests.set(r.callId, hashQueryInferenceReceipt(domain, receiptFromWire(r.receipt)));
+      }
+    };
+    apply(current);
+    // A nonce alone cannot match a group. Older imported journals can have
+    // spent nonces without any corresponding landing history.
+    const candidates = missing.filter(r => used?.has(r.callId) && landed.some(g =>
+      g.seller.toString() === r.seller && g.budgetIndex === r.budgetIndex));
+    const unresolved = () => candidates.some(r => !digests.has(r.callId));
+    const chain = this.deps.chain;
+    for (const block of new Set(landed.map(g => g.blockNumber))) {
+      if (!unresolved() || !chain.marketplaceDomainAt) break;
+      apply(await chain.marketplaceDomainAt(block));
+    }
+    await this.ledger.saveReceiptDigests(digests);
+    // Keep the journal for a later attempt rather than compacting a false mismatch.
+    if (unresolved()) throw new Error('Could not verify the historical signing domain for a used marketplace receipt');
+  }
+
   private async rowsOf(epoch: number): Promise<ReconciledRow[]> {
     const chain = this.deps.chain;
     const subscriptionId = subscriptionIdOf(this.deps.buyerWallet, epoch);
@@ -703,7 +743,10 @@ export class Gateway {
     if (!(await chain.subscriptionExists(subscriptionId))) return [];
     const budgets = await chain.getBudgets(subscriptionId);
     const used = await this.usedOf(receipts);
-    return reconcileSubscription(await this.domainOf(), receipts, await this.landedFor(subscriptionId), (r) => used.has(r.callId),
+    const domain = await this.domainOf();
+    const landed = await this.landedFor(subscriptionId);
+    await this.migrateReceipts(receipts, domain, landed, used);
+    return reconcileSubscription(domain, receipts, landed, (r) => used.has(r.callId),
       (i) => budgets[i]?.serviceId.toLowerCase() ?? '');
   }
 

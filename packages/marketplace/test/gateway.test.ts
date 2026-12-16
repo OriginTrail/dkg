@@ -8,7 +8,7 @@
  * across epochs, the keys' scopes, and what landed: the held value at the gateway's
  * tick, reconciliation, and an ended epoch made final.
  */
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -649,6 +649,46 @@ describe('landing, reconciliation and pruning', () => {
     seller.lander.landNow();
     expect(await seller.lander.tick()).toMatchObject({ sent: [expect.anything()] });
   }
+
+  it.each([true, false])('upgrades legacy digests before or after a domain change (early=%s)', async early => {
+    await setUp();
+    const { epoch } = await chain.getEpochTimes();
+    const original = (await chain.getMarketplaceContracts()).requestDomain;
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    const file = join(dir, 'buyer', BUYER_LEDGER_FILE);
+    const journal = await readFile(file, 'utf8');
+    expect(journal).toContain('receiptDigest');
+    await writeFile(file, journal.split('\n').map(line => {
+      if (!line) return line;
+      const e = JSON.parse(line);
+      delete e.receiptDigest;
+      return JSON.stringify(e);
+    }).join('\n'));
+    const restart = async () => {
+      const g = new Gateway({ ...gatewayDeps, keys: new AccessKeys(join(dir, 'buyer')) });
+      await g.load();
+      return g;
+    };
+    if (early) await restart();
+    vi.spyOn(mock, 'getEvmChainId').mockResolvedValue((await mock.getEvmChainId()) + 1n);
+    const upgraded = await restart();
+    if (!early) {
+      await expect(upgraded.reconciliation(epoch)).rejects.toThrow('historical signing domain');
+      chain.marketplaceDomainAt = vi.fn(async () => original);
+    }
+    expect((await upgraded.reconciliation(epoch)).rows[0]!.landed.matched).toBe(1);
+    expect(await readFile(file, 'utf8')).toContain('receiptDigest');
+    delete chain.marketplaceDomainAt;
+    const restarted = await restart();
+    mock.__advanceEpoch();
+    mock.__advanceEpoch();
+    await restarted.tick();
+    expect(await restarted.reconciliation(epoch)).toMatchObject({
+      final: true, rows: [{ landed: { count: 1, matched: 1 } }],
+    });
+  });
 
   it('matches both signing domains after a restart and finalization', async () => {
     await setUp();

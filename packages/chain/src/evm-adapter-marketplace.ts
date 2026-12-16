@@ -150,6 +150,13 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     return this;
   }
 
+  async marketplaceDomainAt(block: number) {
+    await this.init();
+    const address = await this.readTipProvider('historical marketplace domain', async provider =>
+      this.contracts.hub.connect(provider).getFunction('getContractAddress').staticCall('QueryInferenceStorage', { blockTag: block }));
+    return requestDomain(await this.getEvmChainId(), address);
+  }
+
   async getMarketplaceContracts(): Promise<MarketplaceContracts> {
     await this.init();
     const contracts = await Promise.all([
