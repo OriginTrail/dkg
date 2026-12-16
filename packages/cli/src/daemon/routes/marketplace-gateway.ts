@@ -14,8 +14,8 @@
 
 import type { EventEmitter } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { PEER_LIMITS, callServicesView, runCall } from '@origintrail-official/dkg-marketplace';
-import { jsonResponse, readBody } from '../http-utils.js';
+import { type ChatCompletionAnswer, type GatewayAnswer, PEER_LIMITS, callServicesView, runCall } from '@origintrail-official/dkg-marketplace';
+import { jsonResponse, readBody, serializeJsonResponse, sendSerializedJsonResponse } from '../http-utils.js';
 import { MARKETPLACE_GATEWAY_ROUTES, isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
 import type { RequestContext } from './context.js';
 
@@ -65,13 +65,38 @@ export async function handleMarketplaceGatewayRoutes(ctx: RequestContext): Promi
   }
   const client = clientSignal(req, res);
   try {
-    const answer = path === MARKETPLACE_GATEWAY_ROUTES.runCall.path
+    const run = path === MARKETPLACE_GATEWAY_ROUTES.runCall.path;
+    const answer = run
       ? await runCall(gateway, checked.caller, body, { signal: client.signal })
       : await gateway.chatCompletion(checked.caller, body, { signal: client.signal });
     // Nobody is left to read it.
     if (client.signal.aborted || res.destroyed) return;
-    return jsonResponse(res, answer.status, answer.body, undefined, answer.headers);
+    return sendMarketplaceAnswer(res, answer, run ? undefined : body);
   } finally {
     client.dispose();
   }
+}
+
+/** Wait for the paid answer before committing headers. Refusals, including 429,
+ * retain their JSON envelope and status. Only the final HTTP encoding changes. */
+export function sendMarketplaceAnswer(res: ServerResponse, answer: GatewayAnswer, chat: unknown): void {
+  if (answer.status !== 200 || (chat as { stream?: unknown } | null)?.stream !== true) {
+    return jsonResponse(res, answer.status, answer.body, undefined, answer.headers);
+  }
+  const { id, created, model, choices, usage, marketplace } = answer.body as ChatCompletionAnswer;
+  const { index, message, finish_reason } = choices[0]!;
+  const delta = {
+    ...message,
+    tool_calls: message.tool_calls?.map((call, index) => ({ ...call, index })),
+  };
+  const chunk = (fields: object) => 'data: ' + serializeJsonResponse(200, {
+    id, object: 'chat.completion.chunk', created, model, ...fields,
+  }) + '\n\n';
+  const frames = chunk({ choices: [{ index, delta, finish_reason: null }] })
+    + chunk({ choices: [{ index, delta: {}, finish_reason }] })
+    + chunk({ choices: [], usage, marketplace })
+    + 'data: [DONE]\n\n';
+  sendSerializedJsonResponse(res, 200, frames, undefined, {
+    ...answer.headers, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
+  });
 }

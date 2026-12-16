@@ -439,7 +439,7 @@ export class Gateway {
       model?: unknown; messages?: unknown; max_tokens?: unknown; stream?: unknown; tools?: unknown; tool_choice?: unknown; parallel_tool_calls?: unknown;
     } | null;
     if (typeof call?.model !== 'string' || call.model === '') return fail(400, 'bad_request', 'model is required');
-    if (call.stream === true) return fail(400, 'bad_request', 'streamed answers are not supported');
+    if (call.stream != null && typeof call.stream !== 'boolean') return fail(400, 'bad_request', 'stream must be a boolean');
     let body: InferenceBody;
     try {
       body = inferenceBodyFromWire({
@@ -749,7 +749,7 @@ export class Gateway {
  * tools when it has any, and OpenAI's answer: the text or the tool calls, the finish reason, and the usage, split into
  * prompt and completion tokens when the seller said how and that adds up to the receipt's units, else the total alone.
  */
-function chatShape(serviceId: string, model: string, body: InferenceBody): CallShape<ServeResult> {
+function chatShape(serviceId: string, model: string, body: InferenceBody) {
   return {
     serviceId,
     serviceClass: SERVICE_CLASS_INFERENCE,
@@ -781,8 +781,10 @@ function chatShape(serviceId: string, model: string, body: InferenceBody): CallS
         },
       };
     },
-  };
+  } satisfies CallShape<ServeResult>;
 }
+
+export type ChatCompletionAnswer = ReturnType<ReturnType<typeof chatShape>['answer']>;
 
 /** The most units a call can take: the most its input can (`inputUnitsBound`, as its seller counts it), and `max_tokens`. */
 export function unitsBound(body: InferenceBody): bigint {
