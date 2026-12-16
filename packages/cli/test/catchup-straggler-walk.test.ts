@@ -3,10 +3,12 @@
 // hung until its round's two-minute bound, or reset its stream after a delay,
 // while every other peer answered empty within seconds. The walk settles on
 // what the peers that finished prove, a short grace after they proved it, and
-// leaves a straggler that delivered no row of the graph to finish in the
-// background (`catchup-straggler-settle.ts`). A straggler that did deliver rows
-// may hold data this node lacks: the walk waits for it, and its broken-off
-// answer still voids the empty proof.
+// leaves a straggler that delivered no row of the graph, and that has left a
+// request of it unanswered for the grace, to finish in the background
+// (`catchup-straggler-settle.ts`). A straggler that did deliver rows may hold
+// data this node lacks: the walk waits for it, and its broken-off answer still
+// voids the empty proof. So it waits for a straggler whose round waits on this
+// node, for local admission or before a retry: its peer was not asked.
 //
 // First: it mocks `node:worker_threads` for the bridge + worker round trip,
 // before `catchup-runner.ts` is loaded below.
@@ -101,6 +103,20 @@ function resetAfterPage() {
   return { kind: 'selected-shared-memory', shared, scopeComplete: false };
 }
 
+/** This node's own admission refused the round: the peer was not asked. */
+function deferredLocally() {
+  return {
+    kind: 'selected-shared-memory',
+    shared: { ...emptySharedMemorySyncResult(), deferredBackpressure: 1 },
+    scopeComplete: false,
+  };
+}
+
+/** The agent sent the straggler a request of the graph, and waits on it until `answered`. */
+function askStraggler(agent: object, peerId = STRAGGLER): () => void {
+  return sharedMemoryPeerDeliveriesFor(agent).asking(peerId, CG);
+}
+
 /** The straggler's round; `attempt` counts its rounds in the job, from 1. */
 type Straggler = (attempt: number, agent: object) => Promise<unknown>;
 
@@ -108,9 +124,13 @@ type Straggler = (attempt: number, agent: object) => Promise<unknown>;
  * `legacyDurableLane`: the node still runs the legacy durable lane for the
  * graph (its catalog kill switch, or legacy or shadow mode). The job then asks
  * one peer, the first, for the graph's durable plane, before its shared memory.
- * `stragglerPeer` is the peer that straggles.
+ * `stragglerPeer` is the peer that straggles. Each of its rounds holds one
+ * request of the graph open to it, as a peer that hangs or resets does, unless
+ * `asksItself`: then the straggler's rounds send their own (`askStraggler`).
  */
-function walkNode(straggler: Straggler, { legacyDurableLane = false, stragglerPeer = STRAGGLER } = {}) {
+function walkNode(straggler: Straggler, {
+  legacyDurableLane = false, stragglerPeer = STRAGGLER, asksItself = false,
+} = {}) {
   const asked: string[] = [];
   let everyPeerAskedAtMs: number | undefined;
   let othersAnswered = 0;
@@ -147,9 +167,11 @@ function walkNode(straggler: Straggler, { legacyDurableLane = false, stragglerPe
       if (everyPeerAskedAtMs === undefined && new Set(asked).size === WALK.length) everyPeerAskedAtMs = Date.now();
       if (peerId === stragglerPeer) {
         stragglerAskedAtMs.push(Date.now());
+        const answered = asksItself ? undefined : askStraggler(agent, stragglerPeer);
         try {
           return await straggler(stragglerAskedAtMs.length, agent);
         } finally {
+          answered?.();
           stragglerEndedAtMs.push(Date.now());
         }
       }
@@ -413,6 +435,63 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
     expect(node.stragglerEndedAtMs).toHaveLength(1);
     expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({ incompleteResponders: 1 });
     expect(classify(result)).toMatchObject(UNSYNCED);
+  });
+
+  it('waits for a peer this node keeps deferring for local backpressure, and keeps the graph unproven when it then delivers rows and breaks off', async () => {
+    // The peer was not asked while its rounds were refused here, so its
+    // silence proved nothing; once admitted it serves the graph's rows.
+    let admittedAtMs: number | undefined;
+    let deliveredAtMs: number | undefined;
+    const node = walkNode(async (_attempt, agent) => {
+      admittedAtMs ??= Date.now() + 30_000;
+      if (Date.now() < admittedAtMs) return deferredLocally();
+      const answered = askStraggler(agent);
+      try {
+        await sleep(1_000);
+        sharedMemoryPeerDeliveriesFor(agent).record(STRAGGLER, CG, PAGE_ROWS);
+        deliveredAtMs = Date.now();
+        await sleep(1_000);
+        return timedOutAfterPage();
+      } finally {
+        answered();
+      }
+    }, { asksItself: true });
+
+    const { result, endedAtMs } = await runJob(node);
+
+    expect(node.stragglerAskedAtMs.length).toBeGreaterThan(2);
+    expect(deliveredAtMs).toBeDefined();
+    expect(endedAtMs).toBeGreaterThanOrEqual(node.stragglerEndedAtMs.at(-1)!);
+    expect(result).toMatchObject({ peersTried: WALK.length, peersResponded: WALK.length });
+    expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({
+      emptyPeers: WALK.length - 1,
+      incompleteResponders: 1,
+    });
+    expect(classify(result)).toMatchObject(UNSYNCED);
+  });
+
+  it('waits for a peer whose round sits in this node\'s admission queue past the grace, and gives it a whole grace once it has the request', async () => {
+    let askedPeerAtMs: number | undefined;
+    const node = walkNode(async (_attempt, agent) => {
+      // Queued here for a slot: nothing is on the wire yet.
+      await sleep(30_000);
+      askedPeerAtMs = Date.now();
+      const answered = askStraggler(agent);
+      try {
+        await sleep(ROUND_BOUND_MS);
+        return timedOutAfterPage();
+      } finally {
+        answered();
+      }
+    }, { asksItself: true });
+
+    const { result, endedAtMs } = await runJob(node);
+
+    expect(askedPeerAtMs).toBeDefined();
+    expect(endedAtMs - askedPeerAtMs!).toBeGreaterThanOrEqual(GRACE_MS);
+    expect(endedAtMs - askedPeerAtMs!).toBeLessThan(GRACE_MS + 2_000);
+    expect(node.stragglerEndedAtMs).toEqual([]);
+    expect(classify(result)).toMatchObject(SYNCED);
   });
 
   it('waits for every peer, as before, with DKG_CATCHUP_STRAGGLER_GRACE_MS=off', async () => {

@@ -210,8 +210,9 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
   const deniedPeers = new Set<string>();
   let noProtocolPeers = 0;
   const durableRequests = new CatchupDurableRequests();
-  // A public graph's walk settles once its shared memory is proven and the
-  // peers still answering have delivered no row (`catchup-straggler-settle.ts`).
+  // A public graph's walk settles once its shared memory is proven and each
+  // peer still answering has left a request of it unanswered for the grace,
+  // with no row delivered (`catchup-straggler-settle.ts`).
   // `DKG_CATCHUP_STRAGGLER_GRACE_MS=off` waits for every peer, as before.
   const jobStartedAtMs = Date.now();
   const stragglerGraceMs = request.includeSharedMemory && !prepared.isPrivateContextGraph
@@ -749,14 +750,17 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
         concurrency,
         run: (peerId) => syncWavePeer(peerId, pass),
         graceMs: stragglerGraceMs,
-        // The retry is bounded by the grace whatever pass 1 proved.
+        // Whatever pass 1 proved, the retry is bounded: it stands aside once
+        // its request has gone a grace unanswered.
         provenWith: (finished) => pass.mode === 'retry' || sharedRounds.provenWith(
           finished.flatMap((round) => sharedMemoryRound(round) ?? []),
           prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0
             ? { answered: authorityAnswered.sharedMemory }
             : undefined,
         ),
-        delivered: peersThatDelivered,
+        quiet: (peerIds) => invoke<string[]>(
+          'sharedMemoryPeersQuiet', request.contextGraphId, peerIds, jobStartedAtMs, stragglerGraceMs,
+        ),
         // The retry asks no durable plane, and every durable answer before it
         // was counted with its round.
         mayLeave: (peerId) => !isPlaneAuthority(peerId)

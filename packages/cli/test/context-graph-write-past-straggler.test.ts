@@ -18,7 +18,7 @@
 import './helpers/catchup-runner-worker-test-harness.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ServerResponse } from 'node:http';
-import { DKGAgent } from '@origintrail-official/dkg-agent';
+import { DKGAgent, sharedMemoryPeerDeliveriesFor } from '@origintrail-official/dkg-agent';
 import { LocalContextGraphProvenance } from '../../agent/src/local-context-graph-provenance.js';
 import { DKG_ONTOLOGY, contextGraphDataGraphUri, contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
@@ -107,7 +107,13 @@ describe('a write into a public graph whose catch-up meets a straggler', () => {
     member.node.answer = async (peerId: string) => {
       asked.push(peerId);
       if (peerId !== STRAGGLER) return emptyAnswer(peerId);
-      await straggling;
+      // The straggler has the request, and leaves it unanswered.
+      const answered = sharedMemoryPeerDeliveriesFor(member.agent).asking(STRAGGLER, CG);
+      try {
+        await straggling;
+      } finally {
+        answered();
+      }
       stragglerAnswered = true;
       return resetBeforeFirstPageAnswer();
     };

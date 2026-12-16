@@ -1,7 +1,8 @@
 // What a catch-up asks the agent about a peer still answering, or one whose
-// answer broke off part-way: did it deliver any row of the graph? The agent
-// notes the rows it accepts page by page, and a phase the peer began to answer
-// that then broke off is counted apart from one it never answered.
+// answer broke off part-way: did it deliver any row of the graph, and how long
+// has it left a request of the graph unanswered? The agent notes the rows it
+// accepts page by page and each request it sends, and a phase the peer began
+// to answer that then broke off is counted apart from one it never answered.
 import { describe, expect, it } from 'vitest';
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
@@ -146,6 +147,41 @@ describe('the rows each peer delivered of a graph', () => {
   });
 });
 
+describe('the requests of a graph a peer has left unanswered', () => {
+  it('tells how long, from the oldest request still open, and nothing once none is', () => {
+    const time = clock();
+    const deliveries = new SharedMemoryPeerDeliveries({ now: time.now });
+    expect(deliveries.unansweredForMs('peer-a', CG)).toBeUndefined();
+
+    const first = deliveries.asking('peer-a', CG);
+    time.advance(4_000);
+    const second = deliveries.asking('peer-a', CG);
+    time.advance(3_000);
+    expect(deliveries.unansweredForMs('peer-a', CG)).toBe(7_000);
+
+    first();
+    expect(deliveries.unansweredForMs('peer-a', CG)).toBe(3_000);
+    // Ending a request twice ends nothing more.
+    first();
+    expect(deliveries.unansweredForMs('peer-a', CG)).toBe(3_000);
+    second();
+    expect(deliveries.unansweredForMs('peer-a', CG)).toBeUndefined();
+  });
+
+  it('keeps peers and graphs apart, and leaves the rows a peer delivered alone', () => {
+    const time = clock();
+    const deliveries = new SharedMemoryPeerDeliveries({ now: time.now });
+    const sinceMs = time.at();
+    deliveries.asking('peer-a', CG);
+    time.advance(1_000);
+
+    expect(deliveries.unansweredForMs('peer-a', 'cg-other')).toBeUndefined();
+    expect(deliveries.unansweredForMs('peer-b', CG)).toBeUndefined();
+    // A request is not a delivery.
+    expect(deliveries.deliveredSince('peer-a', CG, sinceMs)).toBe(false);
+  });
+});
+
 describe('a page fetch tells the rows it accepts', () => {
   const quad = (index: number): Quad => ({
     subject: `urn:s:${index}`, predicate: 'urn:p', object: '"o"', graph: 'urn:g',
@@ -194,6 +230,69 @@ describe('a page fetch tells the rows it accepts', () => {
     expect(sent).toBe(3);
     expect(told).toEqual([2, 1]);
     expect(result.quads).toHaveLength(3);
+  });
+
+  /** A shared-memory metadata fetch from one peer that tells each request as it goes and ends. */
+  function fetchTellingRequests(send: (open: number) => Promise<Uint8Array>) {
+    let open = 0;
+    let told = 0;
+    const fetched = fetchSyncPages({
+      ctx: { operationId: 'page-fetch-requests', operationName: 'sync' } as OperationContext,
+      remotePeerId: 'peer-a',
+      contextGraphId: CG,
+      includeSharedMemory: true,
+      phase: 'meta',
+      graphUri: 'urn:g',
+      deadline: Date.now() + 60_000,
+      syncPageTimeoutMs: 5_000,
+      syncRouterAttempts: 1,
+      syncPageRetryAttempts: 1,
+      syncPageSize: 3,
+      syncDeniedResponse: '#DENIED',
+      debugSyncProgress: false,
+      protocolSync: '/dkg/test/sync',
+      checkpointStore: new MemorySyncCheckpointStore(),
+      buildSyncRequest: async () => new TextEncoder().encode('request'),
+      send: () => send(open),
+      parseAndFilter: async (text: string) => PAGES[text] ?? { quads: [], totalQuads: 0 },
+      onRequestSent: () => {
+        told += 1;
+        open += 1;
+        return () => { open -= 1; };
+      },
+      logWarn: () => {},
+      logInfo: () => {},
+      logDebug: () => {},
+    });
+    return { fetched, open: () => open, told: () => told };
+  }
+
+  it('tells each request while the peer has it, and its end once the peer answered', async () => {
+    const openWhileSent: number[] = [];
+    let sent = 0;
+    const fetch = fetchTellingRequests(async (open) => {
+      openWhileSent.push(open);
+      sent += 1;
+      return new TextEncoder().encode(`page-${sent}`);
+    });
+
+    expect((await fetch.fetched).quads).toHaveLength(3);
+    expect(openWhileSent).toEqual([1, 1, 1]);
+    expect(fetch.told()).toBe(3);
+    expect(fetch.open()).toBe(0);
+  });
+
+  it('tells the end of a request the peer failed to answer', async () => {
+    const openWhileSent: number[] = [];
+    const fetch = fetchTellingRequests(async (open) => {
+      openWhileSent.push(open);
+      throw new Error('stream reset');
+    });
+
+    await fetch.fetched.catch(() => undefined);
+    expect(openWhileSent).toEqual([1]);
+    expect(fetch.told()).toBe(1);
+    expect(fetch.open()).toBe(0);
   });
 });
 

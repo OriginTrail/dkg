@@ -3,9 +3,13 @@
 // A catch-up wave that does not wait out a straggler. Once the peers that
 // finished prove the graph's shared memory by the classifier's own rule, the
 // rest get a short grace; any still answering after it that delivered no row
-// of the graph are left to finish in the background, and the job settles on
-// what the others proved. A peer that delivered rows may hold data this node
-// lacks, so the wave keeps waiting for it, as it did before.
+// of the graph, and whose peer has left a request of it unanswered for a whole
+// grace, are left to finish in the background, and the job settles on what the
+// others proved. A peer that delivered rows may hold data this node lacks, so
+// the wave keeps waiting for it, as it did before. So it does for a round that
+// is waiting on this node rather than on its peer: for local admission, before
+// a retry, or between its requests. Its peer was not asked, so its silence
+// proves nothing, and the round's own outcome (a deferral, say) still counts.
 
 import {
   SHARED_MEMORY_DELIVERY_LOOKBACK_MS,
@@ -18,6 +22,9 @@ export const DEFAULT_CATCHUP_STRAGGLER_GRACE_MS = 10_000;
 
 /** The longest grace accepted: a peer's whole round is bounded at 120 s. */
 const MAX_CATCHUP_STRAGGLER_GRACE_MS = 120_000;
+
+/** How often a wave past its grace looks again at stragglers that are not quiet yet. */
+export const CATCHUP_STRAGGLER_RECHECK_MS = 1_000;
 
 /**
  * `DKG_CATCHUP_STRAGGLER_GRACE_MS`: milliseconds, `0` to settle as soon as the
@@ -40,8 +47,11 @@ export interface SettleOnProofWave<Round> {
    * wave together with these finished rounds of it.
    */
   readonly provenWith: (finished: readonly Round[]) => boolean;
-  /** Of these peers still answering, the ones that delivered a row of the graph. */
-  readonly delivered: (peerIds: readonly string[]) => Promise<readonly string[]>;
+  /**
+   * Of these peers still answering, the quiet ones: each has left a request of
+   * the graph unanswered for the grace, and delivered no row of it.
+   */
+  readonly quiet: (peerIds: readonly string[]) => Promise<readonly string[]>;
   /** Whether this peer, still answering, may be left to finish without the job. */
   readonly mayLeave: (peerId: string) => boolean;
   /** Told, as the wave settles, the peers it leaves answering. */
@@ -66,8 +76,9 @@ export interface SettledWave<Round> {
  *
  * Dispatch only reports progress. Whether the wave settles is decided by one
  * observation at a time, in the order they were asked for: one each time a
- * round finishes, one when the last peer is asked, and one when the grace
- * ends. Early settlement needs every peer asked, so nothing is left to
+ * round finishes, one when the last peer is asked, one when the grace ends,
+ * and then one every `CATCHUP_STRAGGLER_RECHECK_MS` while a straggler is not
+ * quiet yet. Early settlement needs every peer asked, so nothing is left to
  * dispatch once it settles.
  */
 export function runWaveSettlingOnProof<Round>(
@@ -78,7 +89,8 @@ export function runWaveSettlingOnProof<Round>(
   const finished = new Set<number>();
   let asked = 0;
   let settled = false;
-  let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The grace, and after it the next look at stragglers not quiet yet. */
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let graceElapsed = false;
 
   return new Promise((resolve, reject) => {
@@ -90,7 +102,7 @@ export function runWaveSettlingOnProof<Round>(
     const end = (): boolean => {
       if (settled) return false;
       settled = true;
-      if (graceTimer !== undefined) clearTimeout(graceTimer);
+      if (timer !== undefined) clearTimeout(timer);
       return true;
     };
     const settle = (leftRunning: string[]): void => {
@@ -108,26 +120,35 @@ export function runWaveSettlingOnProof<Round>(
       if (settled || asked < peers.length || finished.size === peers.length) return;
       if (!wave.provenWith(finishedRounds())) return;
       if (!graceElapsed) {
-        graceTimer ??= setTimeout(() => {
+        timer ??= setTimeout(() => {
+          timer = undefined;
           graceElapsed = true;
           observe();
         }, wave.graceMs);
         return;
       }
       const stragglers = running();
-      if (!stragglers.every((peerId) => wave.mayLeave(peerId))) return;
-      let delivered: readonly string[];
-      try {
-        delivered = await wave.delivered(stragglers);
-      } catch {
-        // Without the agent's word, any of them may hold rows: keep waiting.
-        delivered = stragglers;
+      let quiet: readonly string[] = [];
+      if (stragglers.every((peerId) => wave.mayLeave(peerId))) {
+        try {
+          quiet = await wave.quiet(stragglers);
+        } catch {
+          // Without the agent's word, any of them may hold rows: keep waiting.
+        }
       }
       // A round that finished meanwhile asked for an observation of its own,
       // which runs next and sees it.
       if (settled || finished.size + stragglers.length !== peers.length) return;
-      if (delivered.some((peerId) => stragglers.includes(peerId))) return;
-      settle(stragglers);
+      if (stragglers.every((peerId) => quiet.includes(peerId))) {
+        settle(stragglers);
+        return;
+      }
+      // A round waiting on this node may yet ask its peer, and a peer asked
+      // may yet leave its request unanswered for the whole grace.
+      timer ??= setTimeout(() => {
+        timer = undefined;
+        observe();
+      }, CATCHUP_STRAGGLER_RECHECK_MS);
     };
     let observing: Promise<void> = Promise.resolve();
     const observe = (): void => {
@@ -161,4 +182,25 @@ export function catchupPeersThatDeliveredRows(
   const deliveries = sharedMemoryPeerDeliveriesFor(agent);
   const sinceMs = jobStartedAtMs - SHARED_MEMORY_DELIVERY_LOOKBACK_MS;
   return peerIds.filter((peerId) => deliveries.deliveredSince(peerId, contextGraphId, sinceMs));
+}
+
+/**
+ * Host side: the quiet peers among `peerIds`. Each has left a request of the
+ * graph from this node unanswered for at least `graceMs`, so the round is
+ * waiting on that peer and not on this node; and none delivered a row of it
+ * (`catchupPeersThatDeliveredRows`). Both are read in one turn of the host.
+ */
+export function catchupPeersQuietForGrace(
+  agent: object,
+  contextGraphId: string,
+  peerIds: readonly string[],
+  jobStartedAtMs: number,
+  graceMs: number,
+): string[] {
+  const deliveries = sharedMemoryPeerDeliveriesFor(agent);
+  const delivered = new Set(catchupPeersThatDeliveredRows(agent, contextGraphId, peerIds, jobStartedAtMs));
+  return peerIds.filter((peerId) => {
+    const unansweredForMs = deliveries.unansweredForMs(peerId, contextGraphId);
+    return unansweredForMs !== undefined && unansweredForMs >= graceMs && !delivered.has(peerId);
+  });
 }

@@ -511,6 +511,11 @@ interface FetchSyncPagesParams {
   shouldStopAfterPage?: (progress: SyncPageProgress) => boolean;
   /** Told the rows of each page as it is accepted; it cannot stop the fetch. */
   onRowsAccepted?: (rows: number) => void;
+  /**
+   * Told as each page request goes to the peer, retries included; the call it
+   * returns is told when that request ends, answered or not.
+   */
+  onRequestSent?: () => () => void;
   /** Optional bounded agent-local profiles keyed inside the requester. */
   pageSizeProfileCache?: SyncPageSizeProfileCache;
   parseAndFilter: (nquadsText: string, graphUri: string, contextGraphId: string) => Promise<{ quads: Quad[]; totalQuads: number }>;
@@ -649,6 +654,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     maxAcceptedHeapBytesEstimate,
     shouldStopAfterPage,
     onRowsAccepted,
+    onRequestSent,
     pageSizeProfileCache,
     parseAndFilter,
     send,
@@ -819,6 +825,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     // single page request so a rejected retry can never leak its sentinel or
     // payload into a later accepted attempt.
     let decodedBody: string | undefined;
+    const requestEnded = onRequestSent?.();
     const bytes = await sendSyncRequest({
       remotePeerId,
       // Leave part of this round for a fresh request after a stalled attempt.
@@ -864,7 +871,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         }
       },
       onRetry,
-    });
+    }).finally(() => requestEnded?.());
     if (decodedBody === undefined) {
       throw new Error('Sync response validator did not decode the accepted page');
     }

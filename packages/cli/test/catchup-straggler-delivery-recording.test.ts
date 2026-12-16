@@ -1,13 +1,16 @@
 // The walk past a straggler (`catchup-straggler-walk.test.ts`) leaves a peer
-// still answering only while the catch-up's delivery query says the agent
-// accepted no row of the graph from it. Here that answer comes from the
-// agent's own page fetch, with nothing recorded by hand: a real agent fetches
-// the graph's shared-memory metadata from a peer through a controlled
-// transport, which delivers one page of the graph's rows and then holds the
-// next request open, as the peer that delivered a page and hung did. While
-// that request is still open the query already names the peer. Without the
-// lifecycle's `onRowsAccepted` wiring it would not, and the walk would take
-// that peer for one that delivered nothing.
+// still answering only while the catch-up's queries say the agent accepted no
+// row of the graph from it, and that the peer has left a request of the graph
+// unanswered for the grace. Here those answers come from the agent's own page
+// fetch, with nothing recorded by hand: a real agent fetches the graph's
+// shared-memory metadata from a peer through a controlled transport, which
+// answers one page and then holds the next request open, as the peer that
+// delivered a page and hung did. While that request is still open the delivery
+// query already names the peer if the page carried rows of the graph, and the
+// quiet query names it if the page carried none. Without the lifecycle's
+// `onRowsAccepted` and `onRequestSent` wiring neither would, and the walk would
+// take that peer for one that delivered nothing, or never take it for one that
+// was asked.
 import { afterEach, describe, expect, it } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import {
@@ -15,7 +18,7 @@ import {
   createOperationContext,
 } from '@origintrail-official/dkg-core';
 import { DKGAgent } from '@origintrail-official/dkg-agent';
-import { catchupPeersThatDeliveredRows } from '../src/catchup-straggler-settle.js';
+import { catchupPeersQuietForGrace, catchupPeersThatDeliveredRows } from '../src/catchup-straggler-settle.js';
 
 const CG = 'cg-delivery-recording';
 const META_GRAPH = contextGraphWorkspaceMetaGraphUri(CG);
@@ -121,5 +124,32 @@ describe('the catch-up delivery query, fed by the agent\'s own page fetch', () =
 
     node.release();
     expect((await fetch).quads).toHaveLength(0);
+  });
+
+  it('names a peer quiet only while the agent waits on its request of the graph, and not one that delivered rows', async () => {
+    const node = await agentWithHeldSecondPage(
+      metadataPage(contextGraphWorkspaceMetaGraphUri('cg-other'), 3),
+    );
+    const jobStartedAtMs = Date.now();
+
+    const fetch = fetchSharedMemoryMetadata(node.agent);
+    await node.secondAsked;
+
+    expect(catchupPeersQuietForGrace(node.agent, CG, [STRAGGLER, QUIET], jobStartedAtMs, 0)).toEqual([STRAGGLER]);
+    // Not yet for a grace that request has not lasted.
+    expect(catchupPeersQuietForGrace(node.agent, CG, [STRAGGLER], jobStartedAtMs, 60_000)).toEqual([]);
+    expect(catchupPeersQuietForGrace(node.agent, 'cg-other', [STRAGGLER], jobStartedAtMs, 0)).toEqual([]);
+
+    node.release();
+    await fetch;
+    // Answered: the agent waits on that peer for nothing now.
+    expect(catchupPeersQuietForGrace(node.agent, CG, [STRAGGLER], jobStartedAtMs, 0)).toEqual([]);
+
+    const delivering = await agentWithHeldSecondPage(metadataPage(META_GRAPH, 3));
+    const deliveringFetch = fetchSharedMemoryMetadata(delivering.agent);
+    await delivering.secondAsked;
+    expect(catchupPeersQuietForGrace(delivering.agent, CG, [STRAGGLER], jobStartedAtMs, 0)).toEqual([]);
+    delivering.release();
+    await deliveringFetch;
   });
 });

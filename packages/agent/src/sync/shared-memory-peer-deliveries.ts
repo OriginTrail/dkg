@@ -13,6 +13,11 @@
  * makes a peer look quiet. Nor does age: while this node keeps a peer's
  * continuation of the graph (`countRetained`), the peer counts as delivered
  * however long ago its rows came.
+ *
+ * It also keeps the requests of a graph this node has sent a peer and is still
+ * waiting on (`asking`). A round with none is waiting on this node instead: for
+ * local admission, before a retry, or between its requests. Its silence then
+ * says nothing about the peer.
  */
 
 /**
@@ -34,6 +39,8 @@ export class SharedMemoryPeerDeliveries {
   #forgottenThroughMs = Number.NEGATIVE_INFINITY;
   /** Whether this node still keeps a continuation from the peer for the graph. */
   readonly #retainers = new Set<(peerId: string, contextGraphId: string) => boolean>();
+  /** When each request still unanswered was sent, by peer and graph. */
+  readonly #unanswered = new Map<string, Set<{ readonly sentAtMs: number }>>();
 
   constructor(options: { readonly now?: () => number } = {}) {
     this.#now = options.now ?? (() => Date.now());
@@ -57,6 +64,38 @@ export class SharedMemoryPeerDeliveries {
   countRetained(retains: (peerId: string, contextGraphId: string) => boolean): () => void {
     this.#retainers.add(retains);
     return () => { this.#retainers.delete(retains); };
+  }
+
+  /**
+   * Note a request of the graph sent to the peer now. The call it returns
+   * notes that the request ended: answered, failed or given up.
+   */
+  asking(peerId: string, contextGraphId: string): () => void {
+    const key = deliveryKey(peerId, contextGraphId);
+    const request = { sentAtMs: this.#now() };
+    let requests = this.#unanswered.get(key);
+    if (!requests) {
+      requests = new Set();
+      this.#unanswered.set(key, requests);
+    }
+    requests.add(request);
+    return () => {
+      const current = this.#unanswered.get(key);
+      if (!current?.delete(request) || current.size > 0) return;
+      this.#unanswered.delete(key);
+    };
+  }
+
+  /**
+   * How long the peer has left a request of the graph unanswered: since the
+   * oldest one this node still waits on. `undefined` while it waits on none.
+   */
+  unansweredForMs(peerId: string, contextGraphId: string): number | undefined {
+    const requests = this.#unanswered.get(deliveryKey(peerId, contextGraphId));
+    if (!requests) return undefined;
+    let oldestMs = Number.POSITIVE_INFINITY;
+    for (const { sentAtMs } of requests) oldestMs = Math.min(oldestMs, sentAtMs);
+    return Math.max(0, this.#now() - oldestMs);
   }
 
   /**
