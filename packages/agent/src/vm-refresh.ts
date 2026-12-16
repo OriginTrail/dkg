@@ -70,10 +70,12 @@ interface GraphPressure {
 }
 
 /** One attempt's outcome and what decided it, for the lane's log line. */
-export interface VmRefreshAttempt {
-  readonly outcome: VmRefreshOutcome;
+type VmRefreshDecision =
+  | { readonly outcome: 'retry'; readonly retryReason: RetryReason }
+  | { readonly outcome: Exclude<VmRefreshOutcome, 'retry'>; readonly retryReason?: never };
+
+export type VmRefreshAttempt = VmRefreshDecision & {
   readonly detail: string;
-  readonly retryReason?: RetryReason;
   /**
    * The chain adapter's report of why it had no version view, when that is why
    * the attempt retries and the adapter said. `detail` has its words.
@@ -256,15 +258,15 @@ export class VmRefreshQueue {
    * a newer event recorded while the attempt ran stays queued and due.
    * Returns when a retried target is due again.
    */
-  settle(target: VmRefreshTarget, outcome: VmRefreshOutcome, reason: RetryReason = 'failed'): number | undefined {
+  settle(target: VmRefreshTarget, decision: VmRefreshDecision): number | undefined {
     const key = recordKey(target.localCgId, target.ual);
     const held = this.#records.get(key);
     if (held === undefined || updateKey(held.target) !== updateKey(target)) return undefined;
-    if (outcome !== 'retry') {
+    if (decision.outcome !== 'retry') {
       this.#records.delete(key);
       return undefined;
     }
-    held.retryReason = reason;
+    held.retryReason = decision.retryReason;
     held.failures += 1;
     const exponent = Math.min(held.failures - 1, 16);
     held.nextAttemptAt = this.#now()

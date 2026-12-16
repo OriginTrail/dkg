@@ -3780,7 +3780,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         };
       }
       if (stopped(target)) return;
-      const retryAt = queue.settle(target, attempt.outcome, attempt.retryReason);
+      const retryAt = queue.settle(target, attempt);
       const subject = `${target.ual} in "${localCgId}"`;
       if (attempt.outcome === 'refreshed') {
         this.log.info(ctx, `VM refresh: ${subject} now holds the current version (${attempt.detail})`);
@@ -3938,9 +3938,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       this.chain.readKnowledgeAssetVersionSnapshot.bind(this.chain), target.kaId, signal,
     );
     if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
-    if (versionRead.view === null) {
-      return { kind: 'settled', attempt: { ...versionRead.retry, retryReason: 'version-unavailable' } };
-    }
+    if (versionRead.view === null) return { kind: 'settled', attempt: versionRead.retry };
     const { view } = versionRead;
     const proofBlock = target.proofBlockNumber ?? target.blockNumber;
     if (proofBlock !== undefined && view.blockNumber < proofBlock) {

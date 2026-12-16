@@ -77,7 +77,7 @@ describe('VM refresh check — why there is no version view', () => {
     await expect(confirm(unavailableRead(NO_ENDPOINT_SERVES))).resolves.toStrictEqual({
       kind: 'settled',
       attempt: {
-        outcome: 'retry',
+        outcome: 'retry', retryReason: 'version-unavailable',
         detail: `${NO_VIEW}: ${NO_ENDPOINT_SERVES_WORDS}`,
         // The report itself, for a caller that needs the endpoints: nothing has to read the detail.
         versionViewUnavailable: NO_ENDPOINT_SERVES,
@@ -88,7 +88,7 @@ describe('VM refresh check — why there is no version view', () => {
   it('says exactly what it said before when the adapter reports nothing', async () => {
     await expect(confirm(async () => null)).resolves.toStrictEqual({
       kind: 'settled',
-      attempt: { outcome: 'retry', detail: NO_VIEW },
+      attempt: { outcome: 'retry', retryReason: 'version-unavailable', detail: NO_VIEW },
     });
   });
 
@@ -105,7 +105,7 @@ describe('VM refresh check — why there is no version view', () => {
     expect(versionViewCause(report)).toMatch(/^: \S/);
     await expect(confirm(unavailableRead(report))).resolves.toStrictEqual({
       kind: 'settled',
-      attempt: { outcome: 'retry', detail: `${NO_VIEW}${versionViewCause(report)}`, versionViewUnavailable: report },
+      attempt: { outcome: 'retry', retryReason: 'version-unavailable', detail: `${NO_VIEW}${versionViewCause(report)}`, versionViewUnavailable: report },
     });
   });
 
@@ -127,7 +127,7 @@ describe('VM refresh check — why there is no version view', () => {
     });
     await expect(confirm(reportingBeside({ ...view, blockNumber: 140 }))).resolves.toStrictEqual({
       kind: 'settled',
-      attempt: { outcome: 'retry', detail: "the chain view at block 140 is behind the update's block 150" },
+      attempt: { outcome: 'retry', retryReason: 'chain-behind', detail: "the chain view at block 140 is behind the update's block 150" },
     });
   });
 
@@ -161,7 +161,7 @@ describe('VM refresh check — why there is no version view', () => {
     expect(confirmed).toStrictEqual({
       kind: 'settled',
       attempt: {
-        outcome: 'retry',
+        outcome: 'retry', retryReason: 'version-unavailable',
         detail: `${NO_VIEW}: ${REFUSING_ENDPOINT_WORDS}`,
         versionViewUnavailable: REFUSING_ENDPOINT_REPORT,
       },
