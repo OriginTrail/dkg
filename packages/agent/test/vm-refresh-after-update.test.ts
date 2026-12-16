@@ -491,6 +491,36 @@ describe('VmRefreshQueue', () => {
     now: clock,
   });
 
+  it('reports bounded graph pressure without disclosing graph names, targets or failure text', () => {
+    let now = 1_000;
+    const queue = queueAt(() => now, 64);
+    const one = { ...target('0xb2'), localCgId: 'private-name' };
+    const two = { ...one, ual: 'other-asset' };
+    queue.offer(one);
+    queue.settle(one, 'retry', 'timeout');
+    now = 2_000;
+    for (let i = 0; i < 36; i++) queue.offer({ ...one, localCgId: `private-${i}` });
+    queue.offer(two);
+    queue.settle(two, 'retry', 'chain-behind');
+    const snapshot = queue.pressure();
+    expect(snapshot.graphs).toHaveLength(32);
+    expect(snapshot.omittedGraphs).toBe(5);
+    expect(snapshot.graphs[0]).toEqual({
+      graphHash: expect.stringMatching(/^[a-f0-9]{16}$/), held: 2, retrying: 2, oldestAgeMs: 1_000,
+      nextRetry: { at: 61_000, failures: 1, reason: 'timeout' },
+    });
+    expect(JSON.stringify(snapshot)).not.toMatch(/private-|other-asset|0xb2/);
+    queue.settle(one, 'current');
+    // Its oldest target is gone, so this graph now falls outside the sample.
+    expect(queue.pressure().graphs.some(row => row.graphHash === snapshot.graphs[0]!.graphHash)).toBe(false);
+    for (let i = 0; i < 5; i++) queue.clearContextGraph(`private-${i}`);
+    expect(queue.pressure().graphs.at(-1)?.nextRetry?.reason).toBe('chain-behind');
+    queue.clearContextGraph('private-name');
+    expect(queue.pressure().graphs).toHaveLength(31);
+    queue.clear();
+    expect(queue.pressure()).toEqual({ graphs: [], omittedGraphs: 0 });
+  });
+
   it('keeps one target per graph and KA: a replayed root keeps its backoff, a new root is due at once', () => {
     let now = 1_000;
     const queue = queueAt(() => now);
@@ -1112,6 +1142,10 @@ describe('VM refresh worker (#2858)', () => {
     expect(internals.vmRefreshQueue.snapshot()).toEqual([
       expect.objectContaining({ failures: 1, nextAttemptAt: Date.now() + 60_000 }),
     ]);
+
+    expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry).toEqual({
+      at: Date.now() + 60_000, failures: 1, reason: 'no-current-copy',
+    });
 
     // Not due yet: the next sweep leaves it alone.
     await internals.runVmRefreshesForCg(CG, CG, () => true);
