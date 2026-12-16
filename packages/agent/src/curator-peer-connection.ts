@@ -78,3 +78,23 @@ export async function recoverCuratorConnectionBeforeQueueing(
     agent.log.warn(ctx, `Curator connection recovery deferred: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
+
+/** A confirmed member no longer runs the pending-metadata recovery that
+ * normally uses its curator's address. Recover the transport only, one
+ * curator at a time. The caller has already checked membership and authority. */
+export async function reconnectRestoredCurators(
+  agent: CuratorPeerConnectionAgent,
+  addresses: ReadonlyMap<string, string>,
+  stopped: AbortSignal,
+  ctx: OperationContext,
+): Promise<void> {
+  for (const [peer, address] of addresses) {
+    if (stopped.aborted) return;
+    try {
+      const signal = AbortSignal.any([stopped, AbortSignal.timeout(25_000)]);
+      await ensureCuratorConnected(agent, peer, signal, ctx, s => s?.throwIfAborted(), address);
+    } catch {
+      if (!stopped.aborted) agent.log.debug(ctx, `Deferred curator reconnect for ${peer.slice(-8)}`);
+    }
+  }
+}
