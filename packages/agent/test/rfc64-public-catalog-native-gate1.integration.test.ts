@@ -1,3 +1,5 @@
+import { Rfc64PublicCatalogReceiverV1 } from '../src/rfc64/public-catalog-receiver-v1.js';
+import { createRfc64BoundedPublicRootCatalogNativeReconcilerV1 } from '../src/rfc64/public-catalog-native-reconciler-v1.js';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -1094,6 +1096,64 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
       inventoryRowCount: '1',
     });
     await expect(fixture.receiverStore.countQuads()).resolves.toBe(16);
+  }, 30_000);
+
+  it('falls back from a real rejected coalesced head 9 to delivered heads 2 and 3 exactly once', async () => {
+    const fixture = await setupLiveReceiver();
+    await fixture.bootstrap(); await fixture.synchronize();
+    let branch = fixture.alternateThirdSuccessor;
+    for (let version = 4; version <= 9; version++) {
+      branch = await produceSparseAuthorCatalogSuccessorV1({
+        previousHead: branch.head, previousDirectoryPath: branch.directoryPath, previousBucket: branch.bucket,
+        selectedBucketId: '0' as never, nextRows: version % 2 === 0 ? [fixture.rowBundle.row, fixture.secondRowBundle.row] : [fixture.rowBundle.row, fixture.secondRowBundle.row, fixture.thirdRowBundle.row],
+        issuedAt: String(1773900001010 + version) as never,
+        signer: { issuer: AUTHOR, signDigest: async digest => AUTHOR_WALLET.signMessage(digest) },
+      });
+      for (const envelope of branch.stagedObjects) {
+        fixture.authorObjects.set(envelope.objectDigest, envelope);
+        await fixture.authorPersistence.controlObjects.stageVerifiedObjects([{ envelope,
+          issuerSignature: await verifyControlEnvelopeIssuerSignatureV1(envelope) }]);
+      }
+    }
+    const head9 = fixture.announcementFor(branch.head);
+    const native = createRfc64BoundedPublicRootCatalogNativeReconcilerV1({
+      nativeReceiver: fixture.receiver, inventory: fixture.receiverPersistence.inventory,
+      resolveTrustedCatalogScope: () => fixture.scope, resolveDeployment: async () => DEPLOYMENT,
+      stagedCatalogHeads: { read: async head => {
+        const object = fixture.authorObjects.get(head.catalogHeadObjectDigest);
+        return object ? { envelope: object as typeof branch.head, signatureVariantDigest: head.signatureVariantDigest } : null;
+      } },
+    });
+    let release!: () => void; let started!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    const versions: string[] = []; const terminal = vi.fn(); const failures = vi.fn();
+    const scheduler = new Rfc64PublicCatalogReceiverV1({
+      isHeadSatisfied: async head => {
+        if (head.catalogVersion === '1') { started(); await held; }
+        return native.isHeadSatisfied(head);
+      },
+      reconcileHead: async (_peer, head, signal) => {
+        versions.push(head.catalogVersion);
+        // Real network fetch, signatures, predecessor verification, native store activation and CAS.
+        await fixture.synchronizeAny(head, fixture.receiver, signal);
+        return 'applied';
+      },
+    }, { maxAttempts: 1, retryBackoffMs: 0, onTerminalEvent: terminal, onError: failures });
+    try {
+      scheduler.schedule(fixture.announcement, 'same-provider'); await entered;
+      for (const head of [fixture.multiAssetAnnouncement, fixture.threeAssetAnnouncement, head9]) scheduler.schedule(head, 'same-provider');
+      release(); await scheduler.whenIdle();
+      expect(versions).toEqual(['9', '2', '3']);
+      expect(failures).toHaveBeenCalledTimes(1);
+      expect(failures.mock.calls[0]![1]).toMatchObject({ code: 'catalog-native-receiver-history' });
+      expect(fixture.receiverPersistence.inventory.readAppliedCatalogHeadV1(fixture.scopeDigest, AUTHOR))
+        .toMatchObject({ catalogVersion: '3', currentCatalogHeadDigest: fixture.threeAssetSuccessor.head.objectDigest });
+      expect(terminal.mock.calls.map(([event]) => [event.announcement.catalogVersion, event.outcome]).sort()).toEqual([
+        ['1', 'already-applied'], ['2', 'applied'], ['3', 'applied'], ['9', 'failed'],
+      ]);
+      expect(scheduler.stats()).toMatchObject({ queued: 0, inFlight: 0, applied: 2, failed: 1 });
+    } finally { release(); await scheduler.close(); }
   }, 30_000);
 
   it('replays a cold-bootstrapped current exact head without staging its predecessor', async () => {

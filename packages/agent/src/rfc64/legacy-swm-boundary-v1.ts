@@ -94,6 +94,8 @@ interface Rfc64LegacySwmBoundaryStateV1 {
     Map<string, Rfc64OutstandingLegacySwmBoundaryEntryV1[]>
   >;
   entryCount: number;
+  readonly revisions: Map<string, number>;
+  revisionSequence: number;
   /** The preparation fences and the chain that serializes retirements. */
   readonly fence: Rfc64LegacySwmFenceCoordinatorV1;
 }
@@ -184,9 +186,14 @@ export async function initializeRfc64LegacySwmBoundaryV1(
     durableFiles,
     store,
     entriesByContextGraph,
-    entryCount,
+    entryCount, revisions: new Map(), revisionSequence: 0,
     fence: createRfc64LegacySwmFenceCoordinatorV1(fenceOptions),
   });
+}
+
+/** Process-local marker generation; replacement at equal count is still new work. */
+export function readRfc64LegacySwmBoundaryRevisionV1(owner: object, contextGraphId: string): number {
+  return rfc64LegacySwmBoundaryStatesV1.get(owner)?.revisions.get(contextGraphId) ?? 0;
 }
 
 /** Privacy-safe status projection: expose a count, never historical UALs. */
@@ -447,6 +454,7 @@ export function prepareRfc64LateLegacySwmBoundaryV1(
       { entry, lateMarker },
     );
     state.entryCount += 1;
+    state.revisions.set(contextGraphId, ++state.revisionSequence);
   }
   // Both scopes are registered only after every throwing statement above, so a refused or failed
   // prepare can never leave a preparation behind that a retirement would wait on forever.
@@ -799,11 +807,13 @@ async function retireCanonicalRfc64LegacySwmAssetsV1(
       }
     }
     state.entryCount -= retired.length;
+    if (retired.length > 0) state.revisions.set(contextGraphId, ++state.revisionSequence);
     if (retained.length === 0) outstanding.delete(kaUal);
     else outstanding.set(kaUal, retained);
   }
   if (outstanding.size === 0) {
     state.entriesByContextGraph.delete(contextGraphId);
+    state.revisions.delete(contextGraphId);
   }
 }
 
@@ -997,9 +1007,10 @@ function removeRfc64OutstandingLegacySwmBoundaryEntryV1(
   );
   if (retained.length === entries.length) return;
   state.entryCount -= entries.length - retained.length;
+  if (retained.length < entries.length) state.revisions.set(contextGraphId, ++state.revisionSequence);
   if (retained.length === 0) byUal.delete(kaUal);
   else byUal.set(kaUal, retained);
-  if (byUal.size === 0) state.entriesByContextGraph.delete(contextGraphId);
+  if (byUal.size === 0) { state.entriesByContextGraph.delete(contextGraphId); state.revisions.delete(contextGraphId); }
 }
 
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {

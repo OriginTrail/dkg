@@ -58,7 +58,12 @@ export async function serveShares(agent: Awaited<ReturnType<typeof setup>>['agen
         extractionStatus: new Map(), assertionImportLocks: new Map(), emitMemoryGraphChanged: () => {}, publisherControl: {},
       } as any);
       if (!res.writableEnded) { res.writeHead(404); res.end('{}'); }
-    } catch (error) { res.writeHead(500); res.end(JSON.stringify({ error: String(error) })); }
+    } catch (error) {
+      // The cause goes to this test's output; the reply carries a fixed JSON body.
+      console.error('share route threw', error);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'share route threw' }));
+    }
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address() as { port: number };

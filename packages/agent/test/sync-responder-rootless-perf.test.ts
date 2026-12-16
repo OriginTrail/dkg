@@ -96,7 +96,8 @@ describePerf('rootless exact-graph sync responder perf guard', () => {
   let cap: CapturedSyncHandler;
   const seededGraphs: string[] = [];
   let exactGraphCounts = 0;
-  let exactGraphSnapshotQueries = 0;
+  const snapshotGraphs: string[] = [];
+  let snapshotBatches = 0;
   let exactGraphPageQueries = 0;
   let largestExactGraphOffset = 0;
 
@@ -124,7 +125,14 @@ describePerf('rootless exact-graph sync responder perf guard', () => {
         && !normalized.includes('ORDER BY')
         && !normalized.includes('OFFSET')
       ) {
-        exactGraphSnapshotQueries += 1;
+        throw new Error('expected manifest-backed graphs to be batched');
+      }
+      if (options?.source === 'sync.responder.readExactGraphSnapshotBatch') {
+        const values = /VALUES \?g \{ ([^}]+) \}/.exec(normalized);
+        expect(values).not.toBeNull();
+        expect(normalized).not.toMatch(/ORDER BY|OFFSET/);
+        for (const match of values![1]!.matchAll(/<([^>]+)>/g)) snapshotGraphs.push(match[1]!);
+        snapshotBatches += 1;
       }
       if (
         normalized.startsWith('SELECT ?s ?p ?o WHERE {')
@@ -203,7 +211,8 @@ describePerf('rootless exact-graph sync responder perf guard', () => {
 
     expect(lines.size).toBe(TOTAL_ROWS);
     expect(exactGraphCounts).toBe(0);
-    expect(exactGraphSnapshotQueries).toBe(KA_COUNT);
+    expect(snapshotGraphs.sort()).toEqual(Array.from({ length: KA_COUNT }, (_, ka) => graphForKa(ka)).sort());
+    expect(snapshotBatches).toBeLessThan(KA_COUNT);
     expect(exactGraphPageQueries).toBe(0);
     expect(largestExactGraphOffset).toBe(0);
     expect(elapsedMs, `rootless exact-graph sync took ${elapsedMs.toFixed(1)}ms`)

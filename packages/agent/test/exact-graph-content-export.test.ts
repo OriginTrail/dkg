@@ -268,8 +268,8 @@ async function coldRecoveryFixture(name: string, localCgId: string) {
     };
   };
   const runBatch = (recovery: unknown) => internals.executeVmRecoveryBatch({ localCgId, onChainCgId: contextGraphId,
-    peerId: '12D3KooWNativeColdProfileSource', attempts: [{ entry: { index: 0, target: recovery,
-      prepared: { slotKey: 'test-profile', suppressed: false } }, installedRecord: undefined, candidatePeerIds: [] }],
+    peerId: '12D3KooWNativeColdProfileSource', attempts: [{ entry: { target: recovery, record: undefined },
+      installedRecord: undefined, candidatePeerIds: [] }],
     unavailablePeerIds: [], headBlock: 100, isRecoveryCurrent: () => true,
     revalidateTarget: targetOptions.revalidateTarget, ctx: createOperationContext('system') });
   return { chain, agent, internals, localCgId, contextGraphId, kaId, targetOptions, installVerifiedFetch, runBatch };

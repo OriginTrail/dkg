@@ -107,7 +107,7 @@ function supervisor(store: Rfc64FinalizedPrivatePlacementRepairStoreV1, calls: C
       calls.authority += 1;
       return authority.status === 'active' ? { status: 'active', lane: { ...authority.lane } } : authority;
     },
-    readRepairRevision: () => null,
+    readRepairObservation: () => ({ kind: 'inactive' }),
     listFinalizedPrivateRepairs: () => store.list(),
     listFinalizedPrivateRepairsAsync: (signal) => store.listAsync(signal),
     readPrivateFailure: (repair) => { calls.failureReads += 1; return store.readFailure(repair); },

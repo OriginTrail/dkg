@@ -60,6 +60,7 @@
 // was active, or whose work failed or was cut short is never counted as
 // stalled, so the delayed repeats still cover peers and faults that pass.
 
+import { BoundedRepeatLifecycle, createUnrefRepeatTimers } from '../bounded-repeat-lifecycle.js';
 import { classifyDurableProgress, type ContextGraphReadAuthorityDecision } from '@origintrail-official/dkg-agent';
 import { selectedSharedMemoryLaneActive } from '../catchup-selected-lane.js';
 import { classifyNameHashOnlyCatchup } from '../context-graph-readiness.js';
@@ -69,8 +70,9 @@ import {
   type ContextGraphCatchupJobInput,
   type StartedContextGraphCatchupJob,
 } from './context-graph-catchup-job.js';
-import { readContextGraphSubscriptionAdmission } from './context-graph-subscription-admission.js';
+import { readContextGraphSubscriptionAdmission, type AllowedContextGraphSubscriptionAuthority } from './context-graph-subscription-admission.js';
 import { daemonState } from './state.js';
+import type { ContextGraphCatchupCoordinator } from './context-graph-catchup-coordinator.js';
 import type { CatchupJob } from './types.js';
 
 /**
@@ -84,24 +86,12 @@ export const CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS: readonly number[] = Objec
 ]);
 
 /** Test seam: the timers repeats are armed with. They never hold the process open. */
-export const readinessRepeatTimers = {
-  set(callback: () => void, delayMs: number): unknown {
-    const timer = setTimeout(callback, delayMs);
-    timer.unref?.();
-    return timer;
-  },
-  clear(handle: unknown): void {
-    clearTimeout(handle as ReturnType<typeof setTimeout>);
-  },
-};
+export const readinessRepeatTimers = createUnrefRepeatTimers();
 
 /** A subscribe call's job input, and the request's agent, whose admission a repeat reads again. */
 export type ContextGraphReadinessRepeatCaller = ContextGraphCatchupJobInput & {
   readonly requestAgentAddress: string | undefined;
 };
-
-/** The current sequence of each graph that has one. */
-const sequences = new Map<string, ReadinessRepeatSequence>();
 
 /**
  * Follow the job a subscribe call started: repeat it while it leaves the
@@ -112,16 +102,14 @@ export function followContextGraphCatchupJob(
   caller: ContextGraphReadinessRepeatCaller,
   started: StartedContextGraphCatchupJob,
 ): void {
-  sequences.get(caller.contextGraphId)?.cancel();
-  const sequence = new ReadinessRepeatSequence(caller);
-  sequences.set(caller.contextGraphId, sequence);
-  sequence.follow(started, caller.admissionAuthority);
+  const owner = daemonState.backgroundCatchups;
+  const sequence = new ReadinessRepeatSequence(caller, owner);
+  if (owner.install(caller.contextGraphId, sequence)) sequence.follow(started, caller.admissionAuthority);
 }
 
 /** End every sequence and its pending repeat: when the daemon shuts down, and between tests. */
 export function cancelContextGraphReadinessRepeats(): void {
-  for (const sequence of sequences.values()) sequence.cancel();
-  sequences.clear();
+  daemonState.backgroundCatchups.cancelReadinessRepeats();
 }
 
 /**
@@ -131,8 +119,8 @@ export function cancelContextGraphReadinessRepeats(): void {
  * repeat waited only for the graph's authority (`expedite`).
  */
 export const readinessRepeatProgress: ContextGraphCatchupProgressSource = Object.freeze({
-  catchingUp: (contextGraphId: string) => sequences.has(contextGraphId),
-  hurry: (contextGraphId: string) => sequences.get(contextGraphId)?.expedite(),
+  catchingUp: (contextGraphId: string) => daemonState.backgroundCatchups.catchingUp(contextGraphId),
+  hurry: (contextGraphId: string) => daemonState.backgroundCatchups.hurry(contextGraphId),
 });
 
 /**
@@ -140,7 +128,7 @@ export const readinessRepeatProgress: ContextGraphCatchupProgressSource = Object
  * not. A private graph has proofs of its own (the member catalog, the empty-VM
  * proof).
  */
-function admitsRepeat(authority: ContextGraphReadAuthorityDecision): boolean {
+function admitsRepeat(authority: ContextGraphReadAuthorityDecision): authority is AllowedContextGraphSubscriptionAuthority {
   return authority.outcome === 'allowed' && authority.grantScope === 'public';
 }
 
@@ -177,9 +165,7 @@ class ReadinessRepeatSequence {
   readonly #caller: ContextGraphReadinessRepeatCaller;
   /** The runner that ran the first job: a daemon that has replaced it is not the one this belongs to. */
   readonly #runner = daemonState.catchupRunner;
-  #repeatsRun = 0;
-  #timer: unknown;
-  #ended = false;
+  readonly #schedule: BoundedRepeatLifecycle;
   /** The last attempt found the graph's selected shared-memory lane not active. */
   #laneFoundInactive = false;
   /** The armed repeat follows a settled attempt, not an admission that could not be read. */
@@ -187,20 +173,18 @@ class ReadinessRepeatSequence {
   /** Attempts in a row whose walk stalled without writing anything new. */
   #stalledInARow = 0;
 
-  constructor(caller: ContextGraphReadinessRepeatCaller) {
+  constructor(caller: ContextGraphReadinessRepeatCaller, owner: ContextGraphCatchupCoordinator) {
     this.#caller = caller;
+    this.#schedule = new BoundedRepeatLifecycle(CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS, readinessRepeatTimers, () => {
+      owner.forget(caller.contextGraphId, this);
+    });
   }
 
   follow(started: StartedContextGraphCatchupJob, authority: ContextGraphReadAuthorityDecision): void {
     void started.settled.then(() => this.#afterAttempt(started.job, authority));
   }
 
-  cancel(): void {
-    this.#ended = true;
-    if (this.#timer !== undefined) readinessRepeatTimers.clear(this.#timer);
-    this.#timer = undefined;
-    if (sequences.get(this.#caller.contextGraphId) === this) sequences.delete(this.#caller.contextGraphId);
-  }
+  cancel(): void { this.#schedule.cancel(); }
 
   /**
    * Run the armed repeat now, when it follows an attempt that ran before the
@@ -209,9 +193,7 @@ class ReadinessRepeatSequence {
    * sequence never spends its repeats faster than its attempts run.
    */
   expedite(): void {
-    if (this.#ended || this.#timer === undefined || !this.#armedAfterAttempt || !this.#laneNowActive()) return;
-    readinessRepeatTimers.clear(this.#timer);
-    this.#timer = undefined;
+    if (!this.#armedAfterAttempt || !this.#laneNowActive() || !this.#schedule.takeArmed()) return;
     this.#armedAfterAttempt = false;
     void this.#repeat();
   }
@@ -231,7 +213,7 @@ class ReadinessRepeatSequence {
    * nothing could prove an unregistered graph.
    */
   #afterAttempt(job: CatchupJob, authority: ContextGraphReadAuthorityDecision): void {
-    if (this.#ended) return;
+    if (this.#schedule.ended) return;
     try {
       const subscription = this.#caller.agent.getSubscribedContextGraphs().get(this.#caller.contextGraphId);
       this.#laneFoundInactive = job.selectedLaneFoundInactive === true;
@@ -267,23 +249,12 @@ class ReadinessRepeatSequence {
   }
 
   #armNext(afterAttempt = false): void {
-    const delayMs = CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS[this.#repeatsRun];
-    if (delayMs === undefined) {
-      console.log(
-        `[catchup] "${this.#caller.contextGraphId}" is still not proven synced after ${this.#repeatsRun} `
-          + 'repeated catch-up job(s); subscribe again to start over',
-      );
-      this.cancel();
-      return;
-    }
     this.#armedAfterAttempt = afterAttempt;
-    // The attempt ran before the graph's authority, which is in place now:
-    // its own authority refresh may have put it there. Nothing to wait for.
-    const dueMs = afterAttempt && this.#laneNowActive() ? 0 : delayMs;
-    this.#timer = readinessRepeatTimers.set(() => {
-      this.#timer = undefined;
-      void this.#repeat();
-    }, dueMs);
+    if (!this.#schedule.arm(() => { void this.#repeat(); }, afterAttempt && this.#laneNowActive())) {
+      console.log(`[catchup] "${this.#caller.contextGraphId}" is still not proven synced after ${this.#schedule.attempts} `
+        + 'repeated catch-up job(s); subscribe again to start over');
+      this.cancel();
+    }
   }
 
   /**
@@ -305,8 +276,8 @@ class ReadinessRepeatSequence {
 
   /** One repeat: fresh admission, then the same job. */
   async #repeat(): Promise<void> {
-    if (this.#ended) return;
-    this.#repeatsRun += 1;
+    if (this.#schedule.ended) return;
+    this.#schedule.beginAttempt();
     const caller = this.#caller;
     try {
       if (!this.#wanted()) {
@@ -317,7 +288,7 @@ class ReadinessRepeatSequence {
         caller.agent, caller.contextGraphId, caller.requestAgentAddress,
       ).catch(() => undefined);
       // A newer subscribe call may have replaced this sequence meanwhile.
-      if (this.#ended) return;
+      if (this.#schedule.ended) return;
       // Admission could not be read now: count the repeat and wait for the next.
       if (admission === undefined || admission.authority.outcome === 'unavailable') {
         this.#armNext();
@@ -329,7 +300,7 @@ class ReadinessRepeatSequence {
         return;
       }
       console.log(
-        `[catchup] repeating the catch-up of "${caller.contextGraphId}" (${this.#repeatsRun} of `
+        `[catchup] repeating the catch-up of "${caller.contextGraphId}" (${this.#schedule.attempts} of `
           + `${CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS.length}): the graph is not proven synced yet`
           + (this.#laneFoundInactive ? '; the last attempt ran before its RFC-64 authority was in place' : ''),
       );

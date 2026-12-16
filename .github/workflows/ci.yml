@@ -825,6 +825,13 @@ jobs:
           BLAZEGRAPH_REQUIRE_U001F_COLLAPSE=1 \
           pnpm --filter @origintrail-official/dkg-publisher exec vitest run --config vitest.blazegraph.config.ts test-live/async-promote-bounded-lookup.blazegraph.test.ts
 
+      # #2974: the CLI provisions a container of the same image with a bounded JVM heap that exits on running out of memory. On real Docker, the
+      # options must reach the JVM, and an out-of-memory error must end the container so that its restart policy brings it back with its journal.
+      - name: "Provisioned Blazegraph container restarts after running out of heap (real Docker)"
+        if: matrix.group == 'stores'
+        timeout-minutes: 7
+        run: pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.blazegraph-docker.config.ts
+
       - name: Upload store conformance packet
         if: always() && matrix.group == 'stores'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

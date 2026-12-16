@@ -12,9 +12,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
+import { DEFAULT_LANDING } from '../src/landing.js';
 import {
   MockChainAdapter,
   SERVICE_CLASS_INFERENCE,
+  hashServiceRequest,
   marketplaceChainOf,
   signServiceRequest,
   type MarketplaceChainAdapter,
@@ -104,7 +106,12 @@ beforeEach(async () => {
     epoch, sessionKey: SESSION.address, planDigest: ethers.ZeroHash,
     budgets: [{ serviceId: A, serviceClass: SERVICE_CLASS_INFERENCE, value: 10n ** 6n, maxPricePerUnit: 100n }],
   }, { from: BUYER })).subscriptionId;
+  await startSeller();
+});
+
+async function startSeller(maxFaultDrops = DEFAULT_LANDING.maxFaultDrops) {
   seller = new Seller({
+    landing: { ...DEFAULT_LANDING, maxFaultDrops },
     chain, dir, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
     services: [MODEL_A, MODEL_B].map((model) => ({
       model, serviceId: serviceIdOf(model), pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed' as const, connector,
@@ -112,7 +119,7 @@ beforeEach(async () => {
   });
   await seller.load();
   await seller.tick();
-});
+}
 afterEach(async () => {
   vi.restoreAllMocks();
   await rm(dir, { recursive: true, force: true });
@@ -220,5 +227,181 @@ describe('the buyer\'s calls', () => {
     expect(codeOf(await seller.serve(wire(requestFor()), BUYER_PEER))).toBe('EpochEnding');
     expect(reads.epochTimes).not.toHaveBeenCalled();
     expect(calls).toBe(0);
+  });
+});
+
+describe('seller read ownership', () => {
+  it.each([
+    { maxFaultDrops: 1, refused: 1, state: 'refused' },
+    { maxFaultDrops: 0, refused: 0, state: 'served' },
+  ])('refreshes the key and budgets after a stale signature with maxFaultDrops=$maxFaultDrops',
+    async ({ maxFaultDrops, refused, state }) => {
+      await startSeller(maxFaultDrops);
+      // A latest-block read saw the old funding. The mock chain settles under the replacement key.
+      const current = (await chain.getSubscription(subscriptionId))!;
+      const reads = chainReads();
+      reads.subscription.mockResolvedValueOnce({ ...current, sessionKey: OTHER_KEY.address });
+      const first = requestFor();
+      const digest = hashServiceRequest(domain, first);
+      expect(codeOf(await seller.serve(wire(first, OTHER_KEY), BUYER_PEER))).toBe('ok');
+      expect(seller.ledger.stateOf(digest)).toBe('served');
+      clock += seller.landing.completedMarginSeconds + 1;
+      expect(await seller.landNow()).toMatchObject({ refused, sent: [] });
+      expect(seller.ledger.stateOf(digest)).toBe(state);
+      expect(codeOf(await seller.serve(wire(requestFor({ nonce: 1n }), OTHER_KEY), BUYER_PEER))).toBe('BadSignature');
+      expect(codeOf(await seller.serve(wire(requestFor({ nonce: 2n })), BUYER_PEER))).toBe('ok');
+      expect(reads.subscription).toHaveBeenCalledTimes(2);
+      expect(reads.budgets).toHaveBeenCalledTimes(2);
+      expect(calls).toBe(2);
+      expect(seller.ledger.stateOf(digest)).toBe(state);
+    });
+
+  it('stops a call blocked on its balance when settlement invalidates the session', async () => {
+    const current = (await chain.getSubscription(subscriptionId))!;
+    const reads = chainReads();
+    reads.subscription.mockResolvedValueOnce({ ...current, sessionKey: OTHER_KEY.address });
+    expect(codeOf(await seller.serve(wire(requestFor(), OTHER_KEY), BUYER_PEER))).toBe('ok');
+    clock += seller.landing.completedMarginSeconds + 1;
+    const paused = Promise.withResolvers<void>();
+    const balance = Promise.withResolvers<bigint>();
+    reads.budgetLeft.mockImplementationOnce(async () => { paused.resolve(); return balance.promise; });
+    const waiting = seller.serve(wire(requestFor({ nonce: 1n }), OTHER_KEY), BUYER_PEER);
+    await paused.promise;
+    try {
+      expect(await seller.landNow()).toMatchObject({ refused: 1 });
+    } finally { balance.resolve(1_000_000n); }
+    expect(codeOf(await waiting)).toBe('Unavailable');
+    expect(calls).toBe(1);
+  });
+
+  it('bounds eight overlapping reads across peers, shares a slot by id and recovers after refusal', async () => {
+    const gate = Promise.withResolvers<void>();
+    const reads = chainReads();
+    reads.subscription.mockImplementation(async () => { await gate.promise; return null; });
+    const ask = (id: number, peer: string) => seller.serve(wire(requestFor({
+      subscriptionId: ethers.zeroPadValue(ethers.toBeHex(id), 32),
+    })), peer).then(codeOf);
+    const pending = Array.from({ length: 8 }, (_, i) => ask(i + 1, 'peer-' + i));
+    const shared = ask(1, 'another');
+    try {
+      expect(await ask(9, 'ninth')).toBe('Unavailable');
+      expect(reads.subscription).toHaveBeenCalledTimes(8);
+    } finally { gate.resolve(); }
+    expect(await Promise.all([...pending, shared])).toEqual(Array(9).fill('SubscriptionNotFound'));
+    expect(await ask(9, 'ninth')).toBe('SubscriptionNotFound');
+    expect(reads.subscription).toHaveBeenCalledTimes(9);
+  });
+
+  it('releases a failed read for a later request even when the adapter throws synchronously', async () => {
+    const reads = chainReads();
+    reads.subscription.mockImplementationOnce(() => { throw new Error('read failed'); });
+    expect(codeOf(await seller.serve(wire(requestFor()), BUYER_PEER))).toBe('Unavailable');
+    expect(codeOf(await seller.serve(wire(requestFor()), BUYER_PEER))).toBe('ok');
+    expect(reads.subscription).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('seller reads across reverted batches', () => {
+  async function broadcast(immediate: boolean) {
+    clock += seller.landing.completedMarginSeconds + 1;
+    const submit = vi.spyOn(chain, 'submitReceiptBatch').mockImplementationOnce(async (_groups, opts) => {
+      await opts!.onBroadcast!({ txHash: ethers.id('submitted'), wallet: SELLER.address, signedTx: ethers.id('signed') });
+      if (immediate) throw Object.assign(new Error('reverted'), { receipt: { status: 0 } });
+      throw new Error('still pending');
+    });
+    expect(await seller.landNow()).toMatchObject({ waiting: !immediate });
+    return submit.mock.calls[0]![0];
+  }
+
+  it.each([true, false])('refreshes keys and caps for every subscription in a reverted batch, immediate=%s', async immediate => {
+    const second = ethers.getAddress('0x' + 'b2'.repeat(20));
+    await chain.approveServiceSubscriptionsWallet(10n ** 24n, { from: second });
+    const other = await chain.fundFromWallet({
+      epoch: (await chain.getEpochTimes()).epoch, sessionKey: SESSION.address, planDigest: ethers.ZeroHash,
+      budgets: [{ serviceId: A, serviceClass: SERVICE_CLASS_INFERENCE, value: 10n ** 6n, maxPricePerUnit: 100n }],
+    }, { from: second });
+    const ids = [subscriptionId, other.subscriptionId];
+    const get = chain.getSubscription.bind(chain);
+    const budgets = chain.getBudgets.bind(chain);
+    const reads = chainReads();
+    for (const id of ids) {
+      expect(codeOf(await seller.serve(wire(requestFor({ subscriptionId: id })), BUYER_PEER))).toBe('ok');
+    }
+    expect(await broadcast(immediate)).toHaveLength(2);
+    if (!immediate) {
+      // An unknown outcome is not a refusal.
+      expect(codeOf(await seller.serve(wire(requestFor({ nonce: 1n }), OTHER_KEY), BUYER_PEER))).toBe('BadSignature');
+      expect(reads.subscription).toHaveBeenCalledTimes(2);
+      vi.spyOn(chain, 'getReceiptBatchOutcome').mockResolvedValueOnce({ reverted: true });
+      await seller.lander.resolve();
+    }
+    reads.subscription.mockImplementation(async id => ({ ...(await get(id))!, sessionKey: OTHER_KEY.address }));
+    reads.budgets.mockImplementation(async id => (await budgets(id)).map(b => ({ ...b, maxPricePerUnit: 1n })));
+    for (const id of ids) {
+      const request = requestFor({ subscriptionId: id, nonce: 2n });
+      expect(codeOf(await seller.serve(wire(request), BUYER_PEER))).toBe('BadSignature');
+      expect(codeOf(await seller.serve(wire(request, OTHER_KEY), BUYER_PEER))).toBe('PriceOverCap');
+    }
+    expect(reads.subscription).toHaveBeenCalledTimes(4);
+    expect(reads.budgets).toHaveBeenCalledTimes(4);
+    expect(calls).toBe(2);
+  });
+
+  // A restart preserves the pending batch but begins with empty read caches.
+  async function pendingOnRestart() {
+    expect(codeOf(await seller.serve(wire(requestFor()), BUYER_PEER))).toBe('ok');
+    await broadcast(false);
+    const outcome = vi.spyOn(chain, 'getReceiptBatchOutcome').mockResolvedValue(null);
+    await startSeller();
+    expect(seller.ledger.pendingBatches()).toHaveLength(1);
+    return async () => {
+      outcome.mockResolvedValueOnce({ reverted: true });
+      await seller.lander.resolve();
+      expect(seller.ledger.pendingBatches()).toHaveLength(0);
+    };
+  }
+
+  it('an obsolete subscription read cannot replace the cache or detach the shared replacement read', async () => {
+    const revert = await pendingOnRestart();
+    const current = (await chain.getSubscription(subscriptionId))!;
+    const reads = chainReads();
+    const old = Promise.withResolvers<typeof current>();
+    const fresh = Promise.withResolvers<typeof current>();
+    reads.subscription.mockImplementationOnce(() => old.promise).mockImplementationOnce(() => fresh.promise);
+    const ask = (nonce: bigint, key = SESSION) => seller.serve(wire(requestFor({ nonce }), key), BUYER_PEER).then(codeOf);
+    const before = ask(1n, OTHER_KEY);
+    await vi.waitFor(() => expect(reads.subscription).toHaveBeenCalledOnce());
+    await revert();
+    const replacement = ask(2n);
+    await vi.waitFor(() => expect(reads.subscription).toHaveBeenCalledTimes(2));
+    old.resolve({ ...current, sessionKey: OTHER_KEY.address });
+    expect(await before).toBe('Unavailable');
+    const shared = ask(3n, OTHER_KEY);
+    fresh.resolve(current);
+    expect(await replacement).toBe('ok');
+    expect(await shared).toBe('BadSignature');
+    expect(await ask(4n, OTHER_KEY)).toBe('BadSignature');
+    expect(reads.subscription).toHaveBeenCalledTimes(2);
+  });
+
+  it('late budgets cannot overwrite a replacement price cap even if the adapter reuses the subscription object', async () => {
+    const revert = await pendingOnRestart();
+    const current = (await chain.getSubscription(subscriptionId))!;
+    const oldBudgets = await chain.getBudgets(subscriptionId);
+    const reads = chainReads();
+    reads.subscription.mockResolvedValue(current);
+    const delayed = Promise.withResolvers<typeof oldBudgets>();
+    reads.budgets.mockImplementationOnce(() => delayed.promise)
+      .mockResolvedValue(oldBudgets.map(b => ({ ...b, maxPricePerUnit: 1n })));
+    const ask = (nonce: bigint) => seller.serve(wire(requestFor({ nonce })), BUYER_PEER).then(codeOf);
+    const before = ask(1n);
+    await vi.waitFor(() => expect(reads.budgets).toHaveBeenCalledOnce());
+    await revert();
+    expect(await ask(2n)).toBe('PriceOverCap');
+    delayed.resolve(oldBudgets);
+    expect(await before).toBe('Unavailable');
+    expect(await ask(3n)).toBe('PriceOverCap');
+    expect(reads.budgets).toHaveBeenCalledTimes(2);
+    expect(calls).toBe(1);
   });
 });

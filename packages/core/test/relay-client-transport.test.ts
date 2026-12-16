@@ -150,16 +150,44 @@ describe('buildRelayClientTransport', () => {
   function fakeLibp2pTransport() {
     const inits: unknown[] = [];
     const stores: FakeReservationStore[] = [];
+    const inputs: Array<{ randomWalk: { walk(): AsyncGenerator<unknown> }; peerStore: unknown }> = [];
     const createTransport = ((init?: unknown) => {
       inits.push(init);
-      return () => {
+      return (components: typeof inputs[number]) => {
+        inputs.push(components);
         const store = new FakeReservationStore();
         stores.push(store);
         return { reservationStore: store };
       };
     }) as unknown as NonNullable<Parameters<typeof buildRelayClientTransport>[0]['createTransport']>;
-    return { inits, stores, createTransport };
+    return { inits, stores, inputs, createTransport };
   }
+
+  it('leaves the DHT walk available to other services and unrestricted transports only', async () => {
+    let walks = 0;
+    const components = {
+      randomWalk: { async *walk() { walks++; yield OUTSIDE; } },
+      get peerStore() { return 'late-bound'; },
+    };
+    const fake = fakeLibp2pTransport();
+    for (const ids of [[LISTED], [], undefined]) {
+      buildRelayClientTransport({
+        relayCaps: null,
+        networkPolicy: ids && buildActiveRelayNetworkPolicy(new Set(ids)),
+        createTransport: fake.createTransport,
+      })(components as never);
+    }
+    const [listed, empty, unrestricted] = fake.inputs;
+    expect(listed!.peerStore).toBe('late-bound');
+    for (let attempt = 0; attempt < 3; attempt++) {
+      expect((await listed!.randomWalk.walk().next()).done).toBe(true);
+    }
+    expect(walks).toBe(0);
+    expect(empty).toBe(components);
+    expect(unrestricted).toBe(components);
+    expect((await components.randomWalk.walk().next()).value).toBe(OUTSIDE);
+    expect(walks).toBe(1);
+  });
 
   it('guards the transport of a node that has a relay allowlist', async () => {
     const fake = fakeLibp2pTransport();

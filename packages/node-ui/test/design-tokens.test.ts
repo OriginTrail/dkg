@@ -1,5 +1,5 @@
 /**
- * Design token check (DESIGN.md · Checks).
+ * Design token check (DESIGN.md, Checks).
  *
  * Fails when the node UI has a hard-coded colour or corner size instead of a
  * token from styles/00-theme.css. There is no allowance list: if no token
@@ -114,15 +114,15 @@ describe('design tokens', { timeout: 20_000 }, () => {
   it('has no hard-coded colours or corner sizes (use the tokens in styles/00-theme.css)', () => {
     const found = Object.entries(collect()).flatMap(([file, hs]) =>
       hs.sort((a, b) => a.line - b.line).map((h) => `  ${file}:${h.line}  ${h.kind === 'colour' ? 'colour' : 'corner'}  ${h.text}`));
-    expect(found, `Use a token instead (DESIGN.md · Colour / Shape and size):\n${found.join('\n')}`).toEqual([]);
+    expect(found, `Use a token instead (DESIGN.md, Colour / Shape and size):\n${found.join('\n')}`).toEqual([]);
   });
 
-  it('has no text below the 11px floor (DESIGN.md · Type)', () => {
+  it('has no text below the 11px floor (DESIGN.md, Type)', () => {
     const small = findInUi(/font-size:\s*(?:[0-9]|10)(?:\.\d+)?px|fontSize:\s*(?:[0-9]|10)(?:\.\d+)?\b/g);
     expect(small, `Use --fs-micro or larger:\n${small.join('\n')}`).toEqual([]);
   });
 
-  it('uses whole pixels for type sizes (DESIGN.md · Type)', () => {
+  it('uses whole pixels for type sizes (DESIGN.md, Type)', () => {
     const fractional = findInUi(/(?:font-size|--fs-[a-z-]+):\s*\d+\.\d+px|fontSize:\s*\d+\.\d+/g);
     expect(fractional, `Use a whole size on the type scale:\n${fractional.join('\n')}`).toEqual([]);
   });
