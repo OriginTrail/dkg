@@ -31,6 +31,7 @@ import { handleOpenclawRoutes } from '../../src/daemon/routes/openclaw.js';
 import { handlePrimeAgentRoutes } from '../../src/daemon/routes/prime-agent.js';
 import { lexicalTerm, readChatTurnFootprint, summarizeGraphDelta } from './chat-turn-footprint.js';
 import { scopedSubject } from './legacy-chat-turn.js';
+import { dashboardChatMemory } from '../../src/daemon/memory-tool-context.js';
 import { requestAuthentication } from './request-authentication.js';
 
 export const PERSIST_TURN = '/api/openclaw-channel/persist-turn';
@@ -106,6 +107,7 @@ export function createPersistTurnFixture() {
   let agent: DKGAgent;
   let memoryManager: ChatMemoryManager;
   let agentAddress: string;
+  const identities = new Map<string, string>();
   let server: Server | undefined;
   let baseUrl: string;
 
@@ -131,6 +133,7 @@ export function createPersistTurnFixture() {
 
       server = createServer(async (req, res) => {
         const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const caller = identities.get(req.headers.authorization ?? '');
         const ctx = {
           req,
           res,
@@ -142,7 +145,8 @@ export function createPersistTurnFixture() {
           url,
           path: url.pathname,
           requestAgentAddress: agentAddress,
-          authentication: requestAuthentication({ kind: 'nodeOperator' }),
+          authentication: caller ? requestAuthentication({ kind: 'agent', agentAddress: caller })
+            : requestAuthentication({ kind: 'nodeOperator' }),
         } as any;
         // The three local-agent channels, each with its own persist-turn route, all
         // in front of the one real chat-memory stack.
@@ -153,7 +157,7 @@ export function createPersistTurnFixture() {
         // The dashboard's chat-history routes, the same handler the daemon runs, over
         // the same real manager.
         if (!res.writableEnded) {
-          await handleNodeUIRequest(req, res, url, {} as any, '.', undefined, undefined, undefined, memoryManager);
+          await handleNodeUIRequest(req, res, url, {} as any, '.', undefined, undefined, undefined, dashboardChatMemory(memoryManager, ctx.authentication));
         }
         if (!res.writableEnded) {
           res.statusCode = 404;
@@ -186,8 +190,14 @@ export function createPersistTurnFixture() {
     return { status: response.status, body: await response.json() as PersistResponse['body'] };
   }
 
-  async function getJson<T>(path: string): Promise<T> {
-    const response = await fetch(`${baseUrl}${path}`);
+  function historyAs(address: string) {
+    const authorization = `Bearer ${randomUUID()}`;
+    identities.set(authorization, address);
+    return <T>(path: string) => getJson<T>(path, { authorization });
+  }
+
+  async function getJson<T>(path: string, headers?: Record<string, string>): Promise<T> {
+    const response = await fetch(`${baseUrl}${path}`, { headers });
     const body = await response.text();
     expect(response.status, `GET ${path}: ${body.slice(0, 300)}`).toBe(200);
     return JSON.parse(body) as T;
@@ -236,6 +246,7 @@ export function createPersistTurnFixture() {
   const footprint = (sessionId: string, turnId: string) => readChatTurnFootprint(select, lexicalTerm, sessionId, turnId);
 
   return {
+    historyAs,
     start,
     stop,
     persistTurn,

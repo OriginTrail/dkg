@@ -47,6 +47,7 @@ import {
   USER_TEXT,
   createPersistTurnFixture,
   turn,
+  type GraphDeltaResponse,
   type HistoryMessage,
   type PersistResponse,
 } from './_helpers/persist-turn-fixture.js';
@@ -87,16 +88,34 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
     expect(await memoryManager.getChatTurnPersistenceState(sessionId, turnId)).toBe('stored');
   });
 
-  it('persists an operator-forwarded turn only in the selected working memory', async () => {
+  it('isolates two agents on the same session in storage, history and graph deltas', async () => {
     const session = newSessionId();
-    const id = newTurnId();
-    const other = '0x0000000000000000000000000000000000000002';
-    const body = turn(session, id, { agentAddress: other });
-    expect((await persistTurn(body)).status).toBe(200);
-    expect((await persistTurn(body)).body).toMatchObject({ duplicate: true });
-    expect(await memoryManager.getSession(session)).toBeNull();
-    const recalled = await memoryManager.forAgent(other).getSession(session);
-    expect(recalled?.messages.map(message => message.text)).toEqual([USER_TEXT, ASSISTANT_TEXT]);
+    const owners = ['0x0000000000000000000000000000000000000002', '0x0000000000000000000000000000000000000003'];
+    const ids = owners.map(() => newTurnId());
+    for (const [i, address] of owners.entries()) {
+      const body = turn(session, ids[i], { agentAddress: address, userMessage: `agent-${i}` });
+      expect((await persistTurn(body)).status).toBe(200);
+      expect((await persistTurn(body)).body).toMatchObject({ duplicate: true });
+    }
+    expect(await listed(session)).toBeUndefined();
+    for (const [i, address] of owners.entries()) {
+      // Query the assertion independently of the manager's namespace selection.
+      const rows = await agent.query(
+        `SELECT ?t WHERE { ?t <${RDF_TYPE_IRI}> <${DKG}ChatTurn> . ?t <${SCHEMA_ORG}isPartOf> <${CHAT}session:${session}> }`,
+        { contextGraphId: AGENT_CONTEXT_GRAPH, view: 'working-memory', agentAddress: address, assertionName: CHAT_TURNS_ASSERTION },
+      );
+      expect(rows.bindings?.map(row => row.t)).toEqual([scopedSubject(session, ids[i]!)]);
+      const read = fixture.historyAs(address);
+      const base = '/api/memory/sessions';
+      const path = `${base}/${encodeURIComponent(session)}`;
+      const { sessions } = await read<{ sessions: { session: string; messages: HistoryMessage[] }[] }>(base);
+      expect(sessions.find(row => row.session === session)?.messages.map(m => m.text)).toEqual([`agent-${i}`, ASSISTANT_TEXT]);
+      const detail = await read<{ messages: HistoryMessage[] }>(`${path}?agentAddress=${owners[1 - i]}`);
+      expect(detail.messages.map(m => m.text)).toEqual([`agent-${i}`, ASSISTANT_TEXT]);
+      const delta = await read<GraphDeltaResponse>(`${path}/graph-delta?turnId=${ids[i]}`);
+      expect(delta.watermark.turnCount).toBe(1);
+      expect(summarizeGraphDelta(delta).turns).toEqual([scopedSubject(session, ids[i]!)]);
+    }
   });
 
   it('suppresses sequential resends of the same (sessionId, turnId)', async () => {

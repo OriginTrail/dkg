@@ -156,25 +156,11 @@ export interface ImportResult {
 }
 
 /**
- * Chat-turn persistence target.
- *
- * V10 architectural note: writes go through Working Memory assertion routes
- * (`agent.assertion.create` + `agent.assertion.write`), not SWM via
- * `agent.share`. The `'chat-turns'` assertion inside the `'agent-context'`
- * context graph is the single canonical home for all chat-turn persistence
- * in the adapter; reads use `view: 'working-memory'` to hit the matching
- * per-agent WM assertion graph.
- *
- * Triple shapes (`schema:Message` / `schema:Conversation` / `dkg:ChatTurn` +
- * custom predicates) are preserved from the pre-v1 adapter for raw
- * persistence. `21_TRI_MODAL_MEMORY.md §3` defines a different target model
- * (markdown Knowledge Assets with YAML frontmatter and structural + semantic
- * extraction). v1 of the openclaw-dkg-primary-memory work intentionally
- * defers that migration; follow-up work tracks it.
+ * All chat-turn writes and reads share these per-agent Working Memory
+ * identifiers, including the daemon's legacy assertion migration (#2149).
+ * Preserve schema:Message, schema:Conversation and dkg:ChatTurn triples
+ * pending the markdown migration in 21_TRI_MODAL_MEMORY.md `3.
  */
-// Exported so the daemon's MemoryToolContext implementation can key
-// chat-specific ensure behavior (the legacy-WM migration for exactly this
-// assertion, #2149) off the same identifiers the manager writes with.
 export const AGENT_CONTEXT_GRAPH = 'agent-context';
 export const CHAT_TURNS_ASSERTION = 'chat-turns';
 const OPENCLAW_LOCAL_SESSION_ID = 'openclaw:dkg-ui';
@@ -303,7 +289,8 @@ Available patterns:
 Always include LIMIT (default 50). Use FILTER with regex or CONTAINS for text search.`;
 
 export class ChatMemoryManager {
-  private initialized = false;
+  private initialization?: Promise<void>;
+  private readonly byAgent = new Map<string, ChatMemoryManager>();
   private knownSessions = new Set<string>();
   private readonly llmClient = new LlmClient();
   private readonly agentContextGraph: string;
@@ -327,17 +314,25 @@ export class ChatMemoryManager {
 
   /** Independent session and initialization state for the selected WM namespace. */
   forAgent(agentAddress: string): ChatMemoryManager {
-    if (this.agentAddress?.toLowerCase() === agentAddress.toLowerCase()) return this;
-    return new ChatMemoryManager(this.tools, this.llmConfig, {
-      agentAddress, contextGraphId: this.agentContextGraph, assertionName: this.chatTurnsAssertion,
-    });
+    const key = agentAddress.toLowerCase();
+    if (this.agentAddress?.toLowerCase() === key) return this;
+    let scoped = this.byAgent.get(key);
+    if (!scoped) {
+      scoped = new ChatMemoryManager(this.tools, this.llmConfig, {
+        agentAddress: key, contextGraphId: this.agentContextGraph, assertionName: this.chatTurnsAssertion,
+      });
+      this.byAgent.set(key, scoped);
+    }
+    return scoped;
   }
+
   get assertionName(): string {
     return this.chatTurnsAssertion;
   }
 
   updateConfig(llmConfig: LlmConfig): void {
     this.llmConfig = llmConfig;
+    for (const scoped of this.byAgent.values()) scoped.updateConfig(llmConfig);
   }
 
   /**
@@ -375,17 +370,16 @@ export class ChatMemoryManager {
     );
   }
 
-  /**
-   * Lazy creation of the chat-turn context graph + assertion. Runs on the
-   * first `storeChatExchange` / `ensureInitialized` call and is idempotent
-   * thereafter.
-   */
-  async ensureInitialized(): Promise<void> {
-    if (this.initialized) return;
+  /** A retry or concurrent history read must not re-create an initialized assertion. */
+  ensureInitialized(): Promise<void> {
+    return this.initialization ??= this.initialize().catch(error => {
+      this.initialization = undefined;
+      throw error;
+    });
+  }
 
-    // (1) Create the context graph. Uses the `#156` free-CG flow —
-    // `createContextGraph` defaults to unregistered, local-only, no chain
-    // cost. `private: true` prevents gossip subscription / broadcast.
+  private async initialize(): Promise<void> {
+    // (1) The context graph stays local and private.
     try {
       const contextGraphs = await this.tools.listContextGraphs();
       const exists = contextGraphs.some(
@@ -437,7 +431,6 @@ export class ChatMemoryManager {
       }
     } catch { /* best-effort */ }
 
-    this.initialized = true;
   }
 
   async storeChatExchange(

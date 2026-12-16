@@ -17,6 +17,12 @@ describe('OpenClaw working-memory authority', () => {
     expect(openClawTurnWriter(ctx, { agentAddress: self })).toEqual({ writer: { address: self } });
   });
 
+  it('keeps anonymous callers on the default manager and rejects cross-agent selection', () => {
+    const anonymous = { ...ctx, authentication: requestAuthentication({ kind: 'anonymous' }) };
+    expect(openClawTurnWriter(anonymous, {})).toEqual({ writer: ctx.memoryManager });
+    expect(openClawTurnWriter(anonymous, { agentAddress: self })).toMatchObject({ status: 403 });
+  });
+
   it('refuses an alternate or malformed agent before opening a writer', () => {
     forAgent.mockClear();
     expect(openClawTurnWriter(ctx, { agentAddress: other })).toMatchObject({ status: 403 });

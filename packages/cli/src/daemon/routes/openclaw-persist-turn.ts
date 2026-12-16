@@ -122,16 +122,16 @@ export async function persistOpenClawTurn(
 // agent calls, including those without an explicit address, stay with that agent.
 export function openClawTurnWriter(ctx: RequestContext, raw: unknown) {
   const selected = (raw as { agentAddress?: unknown }).agentAddress;
-  const actor = ctx.actor ?? (ctx.authentication ? actorFromRequestContext(ctx) : undefined);
-  const own = actor?.authenticatedAgentAddress;
+  const actor = actorFromRequestContext(ctx);
+  const own = actor.authenticatedAgentAddress;
   const address = selected === undefined ? own : selected;
   if (address === undefined) return { writer: ctx.memoryManager };
   if (typeof address !== 'string' || !/^0x[0-9a-f]{40}$/i.test(address)) {
     return { status: 400, error: 'Invalid agent address' };
   }
-  const auth = actor?.authentication;
-  const self = actor?.effectiveAgentAddress?.toLowerCase() === address.toLowerCase();
-  if (!self && !(auth?.acceptedToken && isExplicitNodeOperator(auth))) {
+  const auth = actor.authentication;
+  const self = actor.effectiveAgentAddress.toLowerCase() === address.toLowerCase();
+  if (!self && !(auth.acceptedToken && isExplicitNodeOperator(auth))) {
     return { status: 403, error: 'Cannot persist a chat turn for this agent' };
   }
   return { writer: ctx.memoryManager.forAgent(address) };

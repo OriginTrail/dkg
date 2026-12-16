@@ -1090,6 +1090,19 @@ describe('ChatMemoryManager WM write discipline', () => {
     }
   });
 
+  it('shares initialization across scoped retries, reads and concurrent first use', async () => {
+    const root = createManager();
+    const address = '0x00000000000000000000000000000000000000aa';
+    const writer = root.forAgent(address);
+    const reader = root.forAgent(address.replace('aa', 'AA'));
+    expect(reader).toBe(writer);
+    await Promise.all([writer.ensureInitialized(), reader.ensureInitialized()]);
+    await root.forAgent(address).getChatTurnPersistenceState('session', 't1');
+    expect(mockCreateAssertion.calls).toEqual([['agent-context', 'chat-turns', { agentAddress: address }]]);
+    await root.ensureInitialized();
+    expect(mockCreateAssertion.calls).toHaveLength(2);
+  });
+
   it('createAssertion is called once at ensureInitialized for the chat-turns assertion', async () => {
     const manager = createManager();
     mockQuery.returns.push({ bindings: [] });
