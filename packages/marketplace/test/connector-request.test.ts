@@ -201,6 +201,20 @@ describe('a seller using Responses', () => {
   const output = { type: 'function_call', id: 'fc_1', call_id: 'call_1', ...fn };
   const usage = { input_tokens: 12, output_tokens: 80, output_tokens_details: { reasoning_tokens: 63 } };
 
+  it('preserves a completed refusal and its reported usage, rejecting malformed refusals', async () => {
+    const model = connectorOf(backend);
+    const answer = (refusal: unknown) => {
+      stubFetch(200, { status: 'completed', usage, output: [
+        { type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal }] },
+      ] });
+      return model.complete({ ...CALL, maxTokens: 128 });
+    };
+    await expect(answer('I cannot help with that.')).resolves.toEqual({
+      content: 'I cannot help with that.', promptTokens: 12, completionTokens: 80,
+    });
+    for (const bad of [false, undefined, '  ']) await expect(answer(bad)).rejects.toBeInstanceOf(UpstreamError);
+  });
+
   it('rejects a sub-minimum allowance locally and preserves the boundary', async () => {
     const seen = stubFetch(200, { status: 'completed', output: [output], usage: { input_tokens: 3, output_tokens: 16 } });
     const model = connectorOf(backend);

@@ -459,6 +459,25 @@ it('limits reasoning replay to the signing subscription and its remaining unit a
   expect(seen[3]!.max_output_tokens).toBe(128);
 });
 
+it('serves a refusal as a metered answer without marking the backend down', async () => {
+  const first = connectorOf({ kind: 'openai', baseUrl: 'https://example.invalid/v1', model: 'test', api: 'responses' });
+  const seller = sellerWith({ first });
+  await seller.load();
+  await seller.tick();
+  const refusal = 'I cannot help with that.';
+  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({
+    status: 'completed', usage: { input_tokens: 12, output_tokens: 11 },
+    output: [{ type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal }] }],
+  }));
+  const body = { ...BODY, max_tokens: 128 };
+  const maxUnits = unitsBound(body);
+  const request = await requestFor(await fund(), { maxUnits, maxValueWei: maxUnits * PRICE });
+  const answer = await seller.serve(wire(request, SESSION, body)) as ServeAnswer;
+  expect(answer).toMatchObject({ ok: true, result: { content: refusal } });
+  expect(receiptFromWire(answer.receipt)).toMatchObject({ units: 23n, resultCommitment: resultCommitmentOf(refusal) });
+  expect(seller.backendOf(request.serviceId)).toBe('up');
+});
+
 it('enforces the Responses minimum before dispatch even when a signed cap clips the requested output', async () => {
   const first = connectorOf({ kind: 'openai', baseUrl: 'https://example.invalid/v1', model: 'test', api: 'responses' });
   const seller = sellerWith({ first });

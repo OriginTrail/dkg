@@ -123,8 +123,10 @@ export function responsesChoice(raw: unknown) {
       calls.push({ type: 'function', id: item.call_id, function: { name: item.name, arguments: item.arguments } });
     } else if (item.type === 'message' && item.role === 'assistant' && Array.isArray(item.content)) {
       for (const part of item.content) {
-        if (!record(part) || part.type !== 'output_text' || typeof part.text !== 'string') return null;
-        text.push(part.text);
+        if (!record(part)) return null;
+        if (part.type === 'output_text' && typeof part.text === 'string') text.push(part.text);
+        else if (part.type === 'refusal' && typeof part.refusal === 'string' && part.refusal.trim()) text.push(part.refusal);
+        else return null;
       }
     } else {
       return null;
