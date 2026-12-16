@@ -7,6 +7,6 @@ rows.bind(['1']);
 // @ts-expect-error opaque dependencies cannot be shared across visits
 rows.bind([1], { account: 'owner' });
 // @ts-expect-error a descriptor cannot stand in for a different response shape
-const wrong: ViewRequest<[number], string> = rows;
+const _wrong: ViewRequest<[number], string> = rows;
 // @ts-expect-error the stored response must come from this descriptor's type
 rows.bind([1]).keep(undefined, 'other');
