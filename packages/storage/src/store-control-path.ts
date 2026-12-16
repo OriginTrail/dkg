@@ -5,7 +5,6 @@ import {
   StorePriorityScheduler,
   storeTimeoutDiagnosticSink,
 } from './store-priority-scheduler.js';
-import { registerStoreSchedulerStats } from './store-scheduler-stats.js';
 import type { QueryOptions, StoreControlQueue } from './triple-store.js';
 
 /**
@@ -206,9 +205,7 @@ export function registerStoreControlPath(path: StoreControlPath): () => void {
   const undo: Array<() => void> = [];
   try {
     for (const scheduler of Object.values(path)) {
-      // Two steps: if the second throws, the first's undo has already been recorded and the catch runs it.
       undo.push(backpressureRegistry.register(scheduler));
-      undo.push(registerStoreSchedulerStats(scheduler));
     }
   } catch (error) {
     for (const fn of undo) fn();
