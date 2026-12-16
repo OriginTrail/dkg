@@ -1,3 +1,4 @@
+import { CG_NOT_REGISTERED_CODE, PUBLISH_NOT_FULL_SHARE_CODE, KA_VM_RECOVERY_INCONSISTENT_CODE } from '@origintrail-official/dkg-core';
 import { readFinalizeLifecycle, readFinalizeKaNumber } from './assertion-finalize-lifecycle.js';
 import type { AssertionFinalizeResult, InternalFinalizeOptions, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { parseFinalizeGuard, readGuardedFinalizeLifecycle, requireFinalizeMatch } from './finalize-guard.js';
@@ -25,7 +26,7 @@ import { finalizeQueuedKnowledgeAssetVmPublish, retireLegacySwmAfterConfirmedLoc
 import { buildInlinePayload, buildInlineChunked } from './internal/curated-inline-encryption.js';
 import { createContextGraphAuthorityError } from './internal/context-graph-authority/context-graph-authority.js';
 import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
-import { planKnowledgeAssetVmPublication, isGraphScopedKnowledgeAssetVmPublishRequest, assertionSealFromQueuedKnowledgeAssetVmPublishRequest, type KnowledgeAssetVmPublishRequestWithoutIntentKey, type FinalizedAssertionVmPublishOptions, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
+import { planKnowledgeAssetVmPublication, isGraphScopedKnowledgeAssetVmPublishRequest, assertionSealFromQueuedKnowledgeAssetVmPublishRequest, type KnowledgeAssetVmPublishRequestWithoutIntentKey, type FinalizedAssertionVmPublishOptions, type PublishAuthorSelection, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
 export { type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
 import { randomUUID } from 'node:crypto';
 import { assertConfirmedCatalogPublicationAdmissionV1, assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
@@ -280,6 +281,7 @@ import {
   envelopeSignedAtMs, owedPublicSharesOf, owedShareOutcomeOf, peekOwedPublicShares,
   type OwedPublicShare, type OwedPublicShares, type OwedShareSendOutcome,
 } from './swm/owed-public-shares.js';
+import { publicShareFallbackAfterFanout, type PublicShareFallbackObligation } from './swm/public-share-fallback-delivery.js';
 import { peekPendingRootShares, pendingRootSharesOf, type PendingRootShares } from './swm/pending-root-shares.js';
 import { SwmHostModeStore, type SwmHostModeStoreLimits } from './swm/host-mode-store.js';
 import { ownerTieOffersOf } from './swm/owner-tie-offer.js';
@@ -1026,33 +1028,33 @@ export class PublishMethods extends DKGAgentBase {
    * sent again (`swm/owed-public-shares.ts`) on a running node, when the
    * caller tracks it by an operation id. Never throws.
    */
-  oweUnreachedPublicShareV1(this: DKGAgent, ctx: OperationContext, share: {
+  oweUnreachedPublicShareV1(this: DKGAgent, ctx: OperationContext, share: PublicShareFallbackObligation & {
     readonly contextGraphId: string;
     readonly subGraphName: string | null;
     readonly shareOperationId: string | undefined;
     readonly message: Uint8Array;
     readonly wire: Uint8Array;
     readonly signer: WorkspaceGossipSigner | null | undefined;
-    readonly reachedNobody: boolean;
-    readonly holderWanted: boolean;
-    readonly ownerRouted: boolean;
-    /** It went only to connected Cores, and every one refused it. */
-    readonly refusedByEveryCore?: boolean;
   }): void {
     const shareOperationId = this.started ? share.shareOperationId : undefined;
-    if (share.reachedNobody) {
+    const reachedNobody = share.reason !== undefined;
+    if (share.reason !== undefined) {
       this.log.warn(
         ctx,
         `SWM share into "${share.contextGraphId}"${share.subGraphName === null ? '' : ` sub-graph "${share.subGraphName}"`} `
           + `op=${share.shareOperationId ?? 'none'} `
-          + (share.refusedByEveryCore ? 'refused by every connected Core it went to, its only recipients' : 'reached no peer (no subscriber, follower, owner or connected Core)')
+          + ({
+            'all-refused': 'refused by every connected Core it went to, its only recipients',
+            'unconfirmed': 'not confirmed by any connected Core it went to, its only recipients',
+            'no-recipient': 'reached no peer (no subscriber, follower, owner or connected Core)',
+          }[share.reason])
           + (shareOperationId === undefined ? '' : '; kept for 30 min'),
       );
     }
     const ownerWallet = deriveCuratorDidFromCgId(share.contextGraphId)?.slice('did:dkg:agent:'.length).toLowerCase();
     const owner = !share.ownerRouted && ownerWallet !== undefined
       && ![...this.localAgents.keys()].some((address) => address.toLowerCase() === ownerWallet);
-    if (shareOperationId === undefined || (!share.reachedNobody && !owner)) return;
+    if (shareOperationId === undefined || (!reachedNobody && !owner)) return;
     this.owedPublicSharesV1().owe({
       shareOperationId,
       contextGraphId: share.contextGraphId,
@@ -1061,7 +1063,7 @@ export class PublishMethods extends DKGAgentBase {
       wire: share.wire,
       signedAt: envelopeSignedAtMs(share.wire, Date.now()),
       signer: share.signer,
-      holder: share.reachedNobody && share.holderWanted,
+      holder: reachedNobody && share.holderWanted,
       owner,
     });
   }
@@ -1422,6 +1424,11 @@ export class PublishMethods extends DKGAgentBase {
       ? plan.substrateMembers
       : [...new Set([...plan.substrateMembers, ...directPeers])];
 
+    const retainFallback = (obligation: PublicShareFallbackObligation) => this.oweUnreachedPublicShareV1(ctx, {
+      contextGraphId, subGraphName, shareOperationId, message, wire: wireMessage,
+      signer: resolvedSigner, ...obligation,
+    });
+
     // rc.9 PR-D codex follow-up #D5 (rebased onto PR-G's G2
     // detach): register the SwmAckQuorum tracker BEFORE
     // substrate + gossip fire so a fast receiver's
@@ -1544,7 +1551,6 @@ export class PublishMethods extends DKGAgentBase {
       // operators see WHICH peer is failing rather than just an
       // aggregate "queued=4" with no way to attribute it.
       const perPeerDetail: { peerId: string; outcome: string; error: string }[] = [];
-      const refusedHolders = new Set<string>();
       const substratePromise: Promise<void> = (async () => {
         try {
           const substrateResult = await executeSubstrateFanOut({
@@ -1580,7 +1586,6 @@ export class PublishMethods extends DKGAgentBase {
                 if (record.outcome === 'rejected' && holderCores.has(record.peerId)) {
                   if (trackedQuorum && shareOperationId) trackedQuorum.dropPeer(shareOperationId, record.peerId);
                   shareHolderRefusalsOf(this).noteRefused(contextGraphId, subGraphName, record.peerId);
-                  refusedHolders.add(record.peerId);
                 }
                 // #1227 regression fix: only feed TERMINAL initial-fanout
                 // outcomes (delivered→good, failed/rejected→failed/
@@ -1631,13 +1636,9 @@ export class PublishMethods extends DKGAgentBase {
             + (directFollowers.length > 0 ? ` followers=${directFollowers.length}` : '')
             + (holderCores.size > 0 ? ` cores=${holderCores.size}` : ''),
           );
-          // Refused by every Core, its only recipients: it reached nobody after all.
-          if (refusedHolders.size > 0 && refusedHolders.size === sendMembers.length && plan.enumeratedCount === 0) {
-            this.oweUnreachedPublicShareV1(ctx, {
-              contextGraphId, subGraphName, shareOperationId, message, wire: wireMessage, signer: resolvedSigner,
-              reachedNobody: true, holderWanted: true, ownerRouted: ownerPeers.length > 0, refusedByEveryCore: true,
-            });
-          }
+          const obligation = publicShareFallbackAfterFanout({ publicShare, holders: holderCores,
+            recipients: sendMembers, enumeratedCount: plan.enumeratedCount, ownerRouted: ownerPeers.length > 0 }, substrateResult);
+          if (obligation !== undefined) retainFallback(obligation);
           // PR-J per-peer detail. Logged at WARN so it surfaces in
           // operator dashboards that filter by level (the aggregate
           // INFO line is the steady-state observability; this is the
@@ -1675,14 +1676,10 @@ export class PublishMethods extends DKGAgentBase {
     if (plan.useGossip) {
       await this.publishViaGossip(contextGraphId, topic, wireMessage, ctx);
     }
-    if (publicShare) {
-      this.oweUnreachedPublicShareV1(ctx, {
-        contextGraphId, subGraphName, shareOperationId, message, wire: wireMessage, signer: resolvedSigner,
-        reachedNobody: sendMembers.length === 0 && plan.enumeratedCount === 0,
-        holderWanted: holders.wanted,
-        ownerRouted: ownerPeers.length > 0,
-      });
-    }
+    if (publicShare) retainFallback({
+      reason: sendMembers.length === 0 && plan.enumeratedCount === 0 ? 'no-recipient' : undefined,
+      holderWanted: holders.wanted, ownerRouted: ownerPeers.length > 0,
+    });
 
     if (!plan.useSubstrate && plan.enumerationSource === 'topic-subscribers' && plan.enumeratedCount > this.swmSubstrateMaxMembers) {
       // Public CG above the threshold: gossip-only. Surface the
@@ -2071,6 +2068,7 @@ export class PublishMethods extends DKGAgentBase {
         assertionCoordinate: assertionName,
         lifecycleAgentAddress,
         shareOperationId: promoted.shareOperationId,
+        swmObservationOwner: promoted.swmObservationOwner,
         ctx,
       });
     } catch {
@@ -4564,12 +4562,7 @@ export class PublishMethods extends DKGAgentBase {
   async resolveFinalizedAssertionPublishAuthor(this: DKGAgent,
     contextGraphId: string,
     name: string,
-    opts?: {
-      subGraphName?: string;
-      agentAddress?: string;
-      callerAgentAddress?: string;
-      selectedAuthorAgentAddress?: string;
-    },
+    opts?: PublishAuthorSelection & { subGraphName?: string },
   ): Promise<string> {
     // The two identity fields are mutually exclusive modes: `agentAddress` is an
     // authoritative author selector, `callerAgentAddress` a resolution hint.
@@ -4628,16 +4621,8 @@ export class PublishMethods extends DKGAgentBase {
   async resolveFinalizedAssertionVmPublishIntent(this: DKGAgent,
     contextGraphId: string,
     name: string,
-    opts?: {
+    opts?: PublishAuthorSelection & {
       subGraphName?: string;
-      agentAddress?: string;
-      /** GH#1778 — token/caller identity hint (routes); NOT an author selector. */
-      callerAgentAddress?: string;
-      /**
-       * GH#1786 — selects among the authors already resident at this coordinate.
-       * Coexists with `callerAgentAddress`; never becomes the persisted caller.
-       */
-      selectedAuthorAgentAddress?: string;
       publishEpochs?: number;
       pricingPolicy?: PublishOptions['pricingPolicy'];
       clearSharedMemoryAfter?: boolean;
@@ -4707,18 +4692,12 @@ export class PublishMethods extends DKGAgentBase {
       vmCurrentAssertion: history.vmCurrentAssertion,
       pricingPolicy: opts?.pricingPolicy,
     });
-    if (operationPlan.kind === 'update' && !this.getCustodialAgentPrivateKey(agentAddress)) {
-      let refuse = false;
-      if (opts?.publisherOverride) {
-        try {
-          refuse = !(await this._canReSignUpdateAttestationForAuthor(
-            agentAddress, opts.publisherOverride,
-          ));
-        } catch {
-          refuse = false; // undeterminable — do not block the enqueue
-        }
+    if (operationPlan.kind === 'update' && opts?.publisherOverride) {
+      try { await this._resolveUpdateAttestationSigner(agentAddress, opts.publisherOverride); }
+      catch (error) {
+        // Unknown signer capability still admits the job; only a proved refusal blocks it.
+        if ((error as { code?: unknown } | null)?.code === PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE) throw error;
       }
-      if (refuse) throw updateAttestationNotCustodialError(agentAddress);
     }
     if (!(await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName))) {
       throw Object.assign(
@@ -4726,7 +4705,7 @@ export class PublishMethods extends DKGAgentBase {
           `Cannot publish "${name}" in context graph "${contextGraphId}": it is not a complete full share ` +
             `resident in Shared Memory. Seal and share the full asset before publishing.`,
         ),
-        { code: 'PUBLISH_NOT_FULL_SHARE' },
+        { code: PUBLISH_NOT_FULL_SHARE_CODE },
       );
     }
 
@@ -5244,7 +5223,7 @@ export class PublishMethods extends DKGAgentBase {
           `Named KA recovery rejected for "${request.name}": ` +
             `context graph ${request.contextGraphId} has no local on-chain id binding`,
         ),
-        { code: 'KA_VM_RECOVERY_INCONSISTENT' },
+        { code: KA_VM_RECOVERY_INCONSISTENT_CODE },
       );
     }
 
@@ -5311,7 +5290,7 @@ export class PublishMethods extends DKGAgentBase {
                 + `${request.publicTripleCount} does not match operation snapshot count `
                 + `${operationSnapshot.quads.length}`,
             ),
-            { code: 'KA_VM_RECOVERY_INCONSISTENT' },
+            { code: KA_VM_RECOVERY_INCONSISTENT_CODE },
           );
         }
         trustedPublisherPeerId = operationSnapshot.publisherPeerId ?? trustedPublisherPeerId;
@@ -5327,7 +5306,7 @@ export class PublishMethods extends DKGAgentBase {
             `Named KA recovery rejected for "${request.name}": `
               + 'the configured chain cannot confirm the KA context-graph binding',
           ),
-          { code: 'KA_VM_RECOVERY_INCONSISTENT' },
+          { code: KA_VM_RECOVERY_INCONSISTENT_CODE },
         );
       }
       let boundContextGraphId: bigint;
@@ -5339,7 +5318,7 @@ export class PublishMethods extends DKGAgentBase {
             `Named KA recovery rejected for "${request.name}": `
               + `could not confirm the KA context-graph binding: ${error instanceof Error ? error.message : String(error)}`,
           ),
-          { code: 'KA_VM_RECOVERY_INCONSISTENT' },
+          { code: KA_VM_RECOVERY_INCONSISTENT_CODE },
         );
       }
       if (boundContextGraphId.toString() !== onChainCgId) {
@@ -5349,7 +5328,7 @@ export class PublishMethods extends DKGAgentBase {
               + `${recovered.reservedKaId.toString()} is bound to context graph `
               + `${boundContextGraphId.toString()}, not ${onChainCgId}`,
           ),
-          { code: 'KA_VM_RECOVERY_INCONSISTENT' },
+          { code: KA_VM_RECOVERY_INCONSISTENT_CODE },
         );
       }
       // r29 (🔴 3822354184) — a deadline check immediately before THIS mutation. r28 called this
@@ -5430,7 +5409,7 @@ export class PublishMethods extends DKGAgentBase {
           `Named KA recovery rejected for "${request.name}": ` +
             `VM materialization is not ready (${materialization}); recovery will retry`,
         ),
-        { code: 'KA_VM_RECOVERY_INCONSISTENT' },
+        { code: KA_VM_RECOVERY_INCONSISTENT_CODE },
       );
     }
 
@@ -5468,7 +5447,7 @@ export class PublishMethods extends DKGAgentBase {
       });
       if (!lifecycleRepair.acquired) {
         throw Object.assign(new Error('Named KA lifecycle writer is busy; recovery will retry'),
-          { code: 'KA_VM_RECOVERY_INCONSISTENT' });
+          { code: KA_VM_RECOVERY_INCONSISTENT_CODE });
       }
     }
 
@@ -5737,7 +5716,7 @@ export class PublishMethods extends DKGAgentBase {
       if (onChainCapable && !queuedOnChainContextGraphId) {
         throw Object.assign(
           new Error(`Context graph "${request.contextGraphId}" is not registered on-chain.`),
-          { code: 'CG_NOT_REGISTERED' },
+          { code: CG_NOT_REGISTERED_CODE },
         );
       }
       const publisherPublishOptions = { ...publishOptions };
@@ -5923,7 +5902,7 @@ export class PublishMethods extends DKGAgentBase {
             `resident in Shared Memory (a subset/partial share, an explicitly-unsealed share, or an ` +
             `already-consumed/published share). Seal and share the full asset (entities:"all") before publishing.`,
         ),
-        { code: 'PUBLISH_NOT_FULL_SHARE' },
+        { code: PUBLISH_NOT_FULL_SHARE_CODE },
       );
     }
     // Current graph-scoped shares retain the operation identity needed to
@@ -6450,26 +6429,10 @@ export class PublishMethods extends DKGAgentBase {
       authorAddress: seal.authorAddress,
       schemeVersion: seal.authorSchemeVersion,
     });
-    const authorSigner = await heldAuthorSigner(this, this.config?.authorSigners, seal.authorAddress);
-    // GH#1786 — one predicate owns "can this node re-sign for that author", shared with
-    // the pre-enqueue preflight on the async lane so the two cannot drift.
-    if (!authorSigner
-      // Sync signing path: the publisher resolved here IS the one about to sign.
-      && !(await this._canReSignUpdateAttestationForAuthor(
-        seal.authorAddress, publisherOverride ?? this.publisher,
-      ))) {
-      throw updateAttestationNotCustodialError(seal.authorAddress);
-    }
-    let r: Uint8Array;
-    let vs: Uint8Array;
-    if (authorSigner) {
-      ({ r, vs } = await signAuthorTypedDataCompact(authorSigner, typedData));
-    } else {
-      const publisher = publisherOverride ?? this.publisher;
-      const compact = await publisher.signAuthorAttestationAsPublisher(typedData);
-      r = compact.r;
-      vs = compact.vs;
-    }
+    const strategy = await this._resolveUpdateAttestationSigner(seal.authorAddress, publisherOverride ?? this.publisher);
+    const { r, vs } = strategy.kind === 'author'
+      ? await signAuthorTypedDataCompact(strategy.signer, typedData)
+      : await strategy.publisher.signAuthorAttestationAsPublisher(typedData);
     return {
       expectedNewMerkleRoot: seal.merkleRoot,
       authorAddress: seal.authorAddress,
@@ -6478,26 +6441,15 @@ export class PublishMethods extends DKGAgentBase {
     };
   }
 
-  /**
-   * GH#1786 — can this node re-sign an `UpdateAuthorAttestation` on behalf of
-   * `authorAddress`? True when the author's key is custodial here, or when the author
-   * IS the publisher EOA (the finalize-time fallback). The single source of truth for
-   * both the update signer above and the async lane's pre-enqueue preflight, so the
-   * two cannot drift apart.
-   */
-  async _canReSignUpdateAttestationForAuthor(
-    this: DKGAgent,
-    authorAddress: string,
-    // REQUIRED, deliberately: the answer is only meaningful for the signer actually being
-    // asked about. Defaulting to `this.publisher` would silently give an async caller — where
-    // wallet selection is deferred and the claiming wallet brings its own signer — a
-    // confident answer about the wrong EOA. That was a real bug (GH#1786 review); making the
-    // argument explicit stops the same call from being written again.
-    publisher: DKGPublisher,
-  ): Promise<boolean> {
-    if (await heldAuthorSigner(this, this.config?.authorSigners, authorAddress)) return true;
+  /** Resolve once for the actual publisher; unknown capability still propagates to its caller. */
+  async _resolveUpdateAttestationSigner(this: DKGAgent, authorAddress: string, publisher: DKGPublisher):
+    Promise<{ kind: 'author'; signer: NonNullable<Awaited<ReturnType<typeof heldAuthorSigner>>> }
+      | { kind: 'publisher'; publisher: DKGPublisher }> {
+    const signer = await heldAuthorSigner(this, this.config?.authorSigners, authorAddress);
+    if (signer) return { kind: 'author', signer };
     const fallbackAddress = await publisher.publisherFallbackAuthorAddress();
-    return Boolean(fallbackAddress && fallbackAddress.toLowerCase() === authorAddress.toLowerCase());
+    if (fallbackAddress && fallbackAddress.toLowerCase() === authorAddress.toLowerCase()) return { kind: 'publisher', publisher };
+    throw updateAttestationNotCustodialError(authorAddress);
   }
 
   /**

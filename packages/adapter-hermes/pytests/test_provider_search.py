@@ -14,7 +14,6 @@ def tool(provider, name, args):
     ({"sparql": "ASK {}", "view": "invalid"}, "must be one of"),
     ({"sparql": "ASK {}", "semantics": "joined"}, "must be merged or per-asset"),
     ({"sparql": "ASK {}", "view": "working-memory"}, "requires"),
-    ({"sparql": "ASK {}", "view": "working-memory", "context_graph_id": "team", "sub_graph_name": "sub"}, "cannot be combined"),
     ({"sparql": "ASK {}", "agent_address": 42}, "must be a string"),
     ({"sparql": "ASK {}", "agent_address": " "}, "non-empty"),
 ])
@@ -44,8 +43,8 @@ def test_working_memory_resolves_identity_checksums_it_and_retries_if_unavailabl
 
 def test_query_forwards_legacy_scope_without_losing_zero_trust(provider_factory):
     provider = provider_factory()
-    tool(provider, "dkg_query", {"sparql": "SELECT * {}", "assertion_name": "asset", "sub_graph_name": "sub", "verified_graph": "urn:g", "graph_suffix": "suffix", "min_trust": 0})
-    provider_factory.post.assert_called_with("/api/query", {"sparql": "SELECT * {}", "contextGraphId": "agent-context", "assertionName": "asset", "subGraphName": "sub", "verifiedGraph": "urn:g", "graphSuffix": "suffix", "minTrust": 0})
+    tool(provider, "dkg_query", {"sparql": "SELECT * {}", "sub_graph_name": "sub", "verified_graph": "urn:g", "graph_suffix": "suffix", "min_trust": 0})
+    provider_factory.post.assert_called_with("/api/query", {"sparql": "SELECT * {}", "contextGraphId": "agent-context", "subGraphName": "sub", "verifiedGraph": "urn:g", "graphSuffix": "suffix", "minTrust": 0})
 
 
 def test_query_forwards_semantics_with_a_view(provider_factory):

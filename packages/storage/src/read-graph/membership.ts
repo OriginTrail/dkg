@@ -32,9 +32,8 @@
  */
 
 import {
-  MemoryLayer,
+  MemoryLayer, memoryViewPartitions, sharedViewGraphSelection, MEMORY_VIEW_DISCOVERY_EXCLUDED_TEXT,
   READ_GRAPH_SEGMENT,
-  canonicalKnowledgeAssetAgentAddress,
   compareCodePoint,
   contextGraphDataUri,
   isReadGraphAgentAddress,
@@ -70,48 +69,8 @@ export interface ReadGraphRegistrySnapshot {
   readonly childContextGraphRoots: readonly string[];
 }
 
-/**
- * The node's identity rule for working memory, injected by the agent.
- *
- * `ownerOf` names the agent that owns the drafts written under an address, and
- * `addressesOf` lists every address an agent's drafts are written under. The
- * two must agree: `ownerOf(x) === a` exactly when `x` matches one of
- * `addressesOf(a)` under `knowledgeAssetAgentAddressesEqual`. Addresses are
- * canonical (`canonicalKnowledgeAssetAgentAddress`).
- * {@link workingMemoryIdentityRule} builds a rule that keeps this contract.
- */
-export interface WorkingMemoryIdentityRule {
-  ownerOf(address: string): string | undefined;
-  addressesOf(agentAddress: string): readonly string[];
-}
-
-/**
- * The rule the node applies today: every agent owns its own drafts, in any
- * letter case of an EVM address, and the default agent also owns the drafts
- * written under the node's peer ID before it had a wallet address.
- */
-export function workingMemoryIdentityRule(node: {
-  readonly defaultAgentAddress?: string;
-  readonly peerId?: string;
-}): WorkingMemoryIdentityRule {
-  const canonical = (address: string) => canonicalKnowledgeAssetAgentAddress(address);
-  const defaultAgent = node.defaultAgentAddress ? canonical(node.defaultAgentAddress) : undefined;
-  const peer = defaultAgent && node.peerId && canonical(node.peerId) !== defaultAgent
-    ? canonical(node.peerId)
-    : undefined;
-  return {
-    ownerOf(address) {
-      const agent = canonical(address);
-      if (!isReadGraphAgentAddress(agent)) return undefined;
-      return peer !== undefined && agent === peer ? defaultAgent : agent;
-    },
-    addressesOf(agentAddress) {
-      const agent = canonical(agentAddress);
-      if (!isReadGraphAgentAddress(agent) || (peer !== undefined && agent === peer)) return [];
-      return peer !== undefined && agent === defaultAgent ? [agent, peer] : [agent];
-    },
-  };
-}
+export { workingMemoryIdentityRule, type WorkingMemoryIdentityRule } from '@origintrail-official/dkg-core';
+import type { WorkingMemoryIdentityRule } from '@origintrail-official/dkg-core';
 
 /**
  * A test on a graph name. Every kind maps to one SPARQL string function on
@@ -179,25 +138,21 @@ export function readGraphMembership(
   if (!isReadGraphEligibleContextGraphId(contextGraphId)) return NOTHING;
   const root = contextGraphDataUri(contextGraphId);
   const subGraphs = registeredSubGraphNames(registry);
-  let bases: readonly string[];
-  if (key.scope.kind === 'sub-graph') {
-    // Default deny: an unregistered name has no members.
-    if (!subGraphs.includes(key.scope.subGraphName)) return NOTHING;
-    bases = [`${root}/${key.scope.subGraphName}`];
-  } else {
-    bases = [root, ...subGraphs.map((name) => `${root}/${name}`)];
-  }
+  const subGraphName = key.scope.kind === 'sub-graph' ? key.scope.subGraphName : undefined;
+  if (subGraphName !== undefined && !subGraphs.includes(subGraphName)) return NOTHING;
+  const partitions = memoryViewPartitions(subGraphName, subGraphs);
+  const bases = partitions.map(sub => sub ? `${root}/${sub}` : root);
 
   const routes: GraphNameTest[] = [];
   switch (key.layer) {
     case MemoryLayer.VerifiableMemory:
-      for (const base of bases) routes.push(equals(base), sharedLayerPrefix(`${base}/_verifiable_memory/`));
-      // The per-cgId data graphs `{root}/context/{onChainId}` belong to a whole-context-graph read only.
-      if (key.scope.kind === 'context-graph') routes.push(all(oneSegmentAfter(`${root}/context/`), ...ROUTE_FILTER));
+    case MemoryLayer.SharedWorkingMemory: {
+      const selection = sharedViewGraphSelection(key.layer === MemoryLayer.VerifiableMemory
+        ? 'verifiable-memory' : 'shared-working-memory', contextGraphId, partitions);
+      routes.push(...selection.graphs.map(equals), ...selection.graphPrefixes.map(sharedLayerPrefix),
+        ...selection.oneSegmentPrefixes.map(prefix => all(oneSegmentAfter(prefix), ...ROUTE_FILTER)));
       break;
-    case MemoryLayer.SharedWorkingMemory:
-      for (const base of bases) routes.push(equals(`${base}/_shared_memory`), sharedLayerPrefix(`${base}/_shared_memory/`));
-      break;
+    }
     case MemoryLayer.WorkingMemory: {
       const addresses = identity.addressesOf(key.agentAddress);
       if (addresses.length === 0) return NOTHING;
@@ -296,10 +251,9 @@ function registeredChildContextGraphRoots(registry: ReadGraphRegistrySnapshot, r
 }
 
 // The view route's filter on discovered graphs (`filterRouteGraphsByPrefix` in the query package).
-const ROUTE_FILTER: readonly GraphNameTest[] = Object.freeze([
-  not({ kind: 'contains', text: '/_meta' }),
-  not({ kind: 'contains', text: '/staging/' }),
-]);
+const ROUTE_FILTER: readonly GraphNameTest[] = Object.freeze(
+  MEMORY_VIEW_DISCOVERY_EXCLUDED_TEXT.map(text => not({ kind: 'contains', text })),
+);
 
 /** A shared-layer prefix as the view route reads it, without the layer's bare staging graph. */
 function sharedLayerPrefix(prefix: string): GraphNameTest {

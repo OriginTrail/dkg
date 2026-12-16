@@ -1,3 +1,4 @@
+import type { PreparedSubjectProjection } from './subject-projection.js';
 import type { MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import { configureStoreGraphCatalogMaxBytes } from './graph-catalog-internal-limit.js';
 /**
@@ -277,6 +278,9 @@ export interface TripleStore {
     metadataQuads: Quad[],
     options?: QueryOptions,
   ): Promise<void>;
+  /** Decorators can preserve the typed target of a prepared, single-graph MODIFY. */
+  replaceSubjectProjection?(projection: PreparedSubjectProjection, options?: QueryOptions): Promise<void>;
+
   /**
    * Atomically replace every row for one subject inside a shared named graph,
    * leaving all other subjects in that graph untouched. Implementations MUST

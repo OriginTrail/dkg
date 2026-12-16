@@ -16,6 +16,8 @@ export * from './catalog.js';
 export { parseDotenvValue } from './dotenv.js';
 export * from './memory-model.js';
 export * from './read-graph-names.js';
+export * from './memory-view-selection.js';
+export * from './working-memory-identity.js';
 export * from './ka-content-scope.js';
 export * from './rfc64-shared-projection-address-v1.js';
 export * from './graph-knowledge-asset-metadata.js';
@@ -453,6 +455,10 @@ export {
   AMBIGUOUS_ASSERTION_AUTHOR_CODE,
   ASSERTION_AUTHOR_NOT_RESIDENT_CODE,
   PUBLISH_AUTHOR_SELECTION_CONFLICT_CODE,
+  CG_NOT_REGISTERED_CODE,
+  PUBLISH_NOT_FULL_SHARE_CODE,
+  KA_VM_RECOVERY_INCONSISTENT_CODE,
+
   ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE,
   RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE,
   SWM_INVENTORY_HANDOFF_PENDING_CODE,
