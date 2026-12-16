@@ -22,7 +22,11 @@
  *   ({@link readGraphMissingTripleAsk}), and R holds no triple that no member
  *   holds, by counting ({@link readGraphSizeQuery} against the sum of
  *   {@link readGraphFirstHolderCountQuery} over the members) or by probing the
- *   subjects of a sample ({@link readGraphUnheldSubjectAsk}).
+ *   subjects of a sample ({@link readGraphUnheldSubjectAsk}). Blazegraph
+ *   holds the whole outer side of an anti-join in memory, so there the check
+ *   counts joins, which it streams ({@link readGraphHeldTripleCount},
+ *   {@link readGraphEarlierHeldCount}), and probes a sampled subject on a
+ *   head of its triples ({@link readGraphUnheldSubjectHead}).
  *
  * A removed triple stays in R while another member still holds it. That is an
  * existence probe per triple: `GRAPH ?h { s p o }` with the membership test of
@@ -72,6 +76,7 @@ export class ReadGraphDeltaFormError extends Error {
 }
 
 const HOLDER = '?readGraphHolder';
+const BLAZEGRAPH_HINTS = 'http://www.bigdata.com/queryHints#';
 const EVM_ADDRESS = /^0x[0-9a-f]{40}$/;
 
 /** A membership test as a SPARQL expression on `variable`, with the same answer for every graph name. */
@@ -472,16 +477,96 @@ export function readGraphSizeQuery(readGraph: string): string {
  */
 export function readGraphFirstHolderCountQuery(target: ReadGraphTarget, graph: string): string {
   const source = checkedGraph(graph);
-  return `SELECT (COUNT(*) AS ?n) WHERE {\n  GRAPH <${source}> { ?s ?p ?o }\n`
-    + `  FILTER NOT EXISTS { GRAPH ${HOLDER} { ?s ?p ?o } FILTER(STR(${HOLDER}) < ${literal(source)} && ${renderGraphNameTest(target.membership, HOLDER)}) }\n}`;
+  return `SELECT (COUNT(*) AS ?n) WHERE {\n  GRAPH <${source}> { ?s ?p ?o }\n  FILTER NOT EXISTS { ${earlierHolder(target, source)} }\n}`;
 }
 
 /** Check direction 1 for one subject of a sample: `true` when R holds a triple of it that no member holds. */
 export function readGraphUnheldSubjectAsk(target: ReadGraphTarget, subject: string, render?: SparqlTermRenderer): string {
   const readGraph = checkedReadGraph(target.readGraph);
   const s = subjectTerm(subject, render);
-  return `ASK {\n  GRAPH <${readGraph}> { ${s} ?p ?o }\n`
-    + `  FILTER NOT EXISTS { GRAPH ${HOLDER} { ${s} ?p ?o } FILTER(${renderGraphNameTest(target.membership, HOLDER)}) }\n}`;
+  return `ASK {\n  GRAPH <${readGraph}> { ${s} ?p ?o }\n  FILTER NOT EXISTS { ${memberHolder(target, s)} }\n}`;
+}
+
+/**
+ * Check direction 2 for one member graph, by counting a join: the graph's size
+ * as `?size`, and as `?n` how many of its triples R holds. R lacks a triple of
+ * the graph when `?n` is less than `?size`. Blazegraph streams the join and its
+ * count, where it would hold the whole graph in memory for the anti-join of
+ * {@link readGraphMissingTripleAsk}.
+ */
+export function readGraphHeldTripleCount(readGraph: string, graph: string): string {
+  const target = checkedReadGraph(readGraph);
+  const source = checkedGraph(graph);
+  return `SELECT ?size ?n WHERE {\n  ${sizeOf(source, '?s')}\n  { SELECT (COUNT(*) AS ?n) WHERE { GRAPH <${source}> { ?s ?p ?o } GRAPH <${target}> { ?s ?p ?o } } }\n}`;
+}
+
+/**
+ * Check direction 1 by counting, for one member graph, with a join: the
+ * graph's size as `?size`, and as `?n` how many distinct triples of it a member
+ * earlier in code-point order holds. `?size` less `?n` is the count of
+ * {@link readGraphFirstHolderCountQuery}. Blazegraph streams the join and
+ * holds only the distinct triples it finds, the graph's overlap with earlier
+ * members, where the anti-join holds the whole graph. On Blazegraph a query
+ * hint keeps them in native memory (its analytic mode): a million took about
+ * 90 MB there, where a 256 MB JVM heap ran out. A query that runs out of
+ * native memory fails alone; one that runs out of heap can stop the server.
+ */
+export function readGraphEarlierHeldCount(target: ReadGraphTarget, graph: string, engine: ReadGraphCheckEngine = 'standard'): string {
+  const source = checkedGraph(graph);
+  const analytic = engine === 'blazegraph' ? `  <${BLAZEGRAPH_HINTS}Query> <${BLAZEGRAPH_HINTS}analytic> "true" .\n` : '';
+  return `SELECT ?size ?n WHERE {\n${analytic}  ${sizeOf(source, '?s')}\n  { SELECT (COUNT(*) AS ?n) WHERE { { SELECT DISTINCT ?s ?p ?o WHERE {\n`
+    + `    GRAPH <${source}> { ?s ?p ?o }\n    ${earlierHolder(target, source)}\n  } } } }\n}`;
+}
+
+/**
+ * The forms of a check's counting queries for an engine: Blazegraph gets query
+ * hints, which on other engines would be triple patterns that match nothing.
+ */
+export type ReadGraphCheckEngine = 'blazegraph' | 'standard';
+
+/**
+ * The head of R's triples of a subject that a check probes: up to `limit` of
+ * them, in any order. On Blazegraph a query hint reads the head before
+ * anything it is tested against, which Blazegraph would otherwise read whole
+ * first.
+ */
+export interface ReadGraphCheckHead {
+  readonly engine: ReadGraphCheckEngine;
+  readonly limit: number;
+}
+
+/**
+ * Check direction 1 for the head of R's triples of one sampled subject: how
+ * many triples of the subject R holds, as `?size`, and as `?n` how many triples
+ * of the head no member holds. The anti-join holds only the head: a subject
+ * with more triples than that is probed on the head alone.
+ */
+export function readGraphUnheldSubjectHead(target: ReadGraphTarget, subject: string, head: ReadGraphCheckHead, render?: SparqlTermRenderer): string {
+  const readGraph = checkedReadGraph(target.readGraph);
+  const s = subjectTerm(subject, render);
+  const limit = head.limit;
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error(`Invalid check head size: ${limit}`);
+  const read = `{ SELECT ?p ?o WHERE { GRAPH <${readGraph}> { ${s} ?p ?o } } LIMIT ${limit} }`;
+  // The anti-join sits beside the head, not in a nested `EXISTS`, where Blazegraph would not join its variables to the
+  // head's. The `OPTIONAL` keeps the row when nothing is counted.
+  return `SELECT ?size (COUNT(?p) AS ?n) WHERE {\n  ${sizeOf(readGraph, s)}\n  OPTIONAL {\n`
+    + `    ${head.engine === 'blazegraph' ? `${read} <${BLAZEGRAPH_HINTS}Prior> <${BLAZEGRAPH_HINTS}runFirst> true .` : read}\n`
+    + `    FILTER NOT EXISTS { ${memberHolder(target, s)} }\n  }\n} GROUP BY ?size`;
+}
+
+/** A member graph before `source` in code-point order holds `?s ?p ?o`. */
+function earlierHolder(target: ReadGraphTarget, source: string): string {
+  return `GRAPH ${HOLDER} { ?s ?p ?o } FILTER(STR(${HOLDER}) < ${literal(source)} && ${renderGraphNameTest(target.membership, HOLDER)})`;
+}
+
+/** A member graph holds `s ?p ?o`. */
+function memberHolder(target: ReadGraphTarget, s: string): string {
+  return `GRAPH ${HOLDER} { ${s} ?p ?o } FILTER(${renderGraphNameTest(target.membership, HOLDER)})`;
+}
+
+/** The size of `graph`, or of its triples with subject `s`, as `?size`. */
+function sizeOf(graph: string, s: string): string {
+  return `{ SELECT (COUNT(*) AS ?size) WHERE { GRAPH <${graph}> { ${s} ?p ?o } } }`;
 }
 
 function fenceLines(readGraph: string, fence: ReadGraphFence | undefined): string {
