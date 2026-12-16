@@ -10,8 +10,8 @@ interface PendingTransfer {
   /** The Context Graphs it transfers; absent means every graph. */
   readonly contextGraphIds: ReadonlySet<string> | undefined;
   readonly settled: Promise<void>;
-  /** It runs on the peer's owner, which keeps prefixes between runs. */
-  onPeerOwner: boolean;
+  /** The owner it runs on, once it starts. */
+  owner?: SelectedSwmMetaTransferOwner;
 }
 
 /**
@@ -20,17 +20,22 @@ interface PendingTransfer {
  * A run waits for the earlier runs of the same peer that share a Context Graph
  * with it, in the order they came, and for no others: one graph's transfer
  * that stalls on a peer does not hold the next graph's transfer to that peer.
- * A run goes on the peer's owner, which keeps retained prefixes between runs,
- * unless that owner is busy with other graphs; then it runs beside it on an
- * owner of its own, closed when the run settles. A run that names no graphs
- * waits for every earlier run of its peer, and every later one waits for it.
+ * Every owner keeps retained prefixes between runs. A run goes on the owner
+ * kept for its peer and its exact set of graphs, when an earlier run beside the
+ * peer's owner left one; otherwise on the peer's owner, unless that owner is
+ * busy with other graphs. Then it runs beside it, on an owner kept for its
+ * peer and graphs until that owner holds no prefix (its transfer completed or
+ * the prefix expired) or the coordinator closes, so the next run of those
+ * graphs resumes where this one stopped. A run that names no graphs waits for
+ * every earlier run of its peer, and every later one waits for it.
  */
 export class SelectedSwmMetaTransferCoordinator {
   readonly #owners = new Map<string, SelectedSwmMetaTransferOwner>();
 
   readonly #pending = new Map<string, PendingTransfer[]>();
 
-  readonly #sideOwners = new Set<SelectedSwmMetaTransferOwner>();
+  /** Owners beside the peers' owners, by peer and exact set of graphs. */
+  readonly #sideOwners = new Map<string, SelectedSwmMetaTransferOwner>();
 
   readonly #now: () => number;
 
@@ -61,24 +66,13 @@ export class SelectedSwmMetaTransferCoordinator {
     const entry: PendingTransfer = {
       contextGraphIds: graphs,
       settled: new Promise<void>((resolve) => { markSettled = resolve; }),
-      onPeerOwner: false,
     };
     runs.push(entry);
     const execute = (async (): Promise<T> => {
       await Promise.all(earlier);
       if (this.#closed) throw this.#closedError();
-      if (!runs.some((run) => run.onPeerOwner)) {
-        entry.onPeerOwner = true;
-        return this.#peerOwner(remotePeerId).run(createFetcher, operation);
-      }
-      const side = new SelectedSwmMetaTransferOwner({ now: this.#now });
-      this.#sideOwners.add(side);
-      try {
-        return await side.run(createFetcher, operation);
-      } finally {
-        this.#sideOwners.delete(side);
-        await side.close();
-      }
+      entry.owner = this.#ownerFor(remotePeerId, graphs, runs);
+      return entry.owner.run(createFetcher, operation);
     })();
     const settle = (): void => {
       runs.splice(runs.indexOf(entry), 1);
@@ -93,9 +87,38 @@ export class SelectedSwmMetaTransferCoordinator {
 
   async close(): Promise<void> {
     this.#closed = true;
-    const owners = [...this.#owners.values(), ...this.#sideOwners];
+    const owners = [...this.#owners.values(), ...this.#sideOwners.values()];
     await Promise.all(owners.map((owner) => owner.close()));
     this.#owners.clear();
+    this.#sideOwners.clear();
+  }
+
+  /**
+   * The owner for a run whose earlier runs sharing a graph with it have all
+   * settled: no run of its graphs is running, so the owner kept for exactly
+   * those graphs, which holds their prefixes, is free.
+   */
+  #ownerFor(
+    remotePeerId: string,
+    graphs: ReadonlySet<string> | undefined,
+    runs: readonly PendingTransfer[],
+  ): SelectedSwmMetaTransferOwner {
+    const sideKey = graphs === undefined ? undefined : sideOwnerKey(remotePeerId, graphs);
+    const kept = sideKey === undefined ? undefined : this.#sideOwners.get(sideKey);
+    if (kept) return kept;
+    const peerOwner = this.#peerOwner(remotePeerId);
+    if (sideKey === undefined || !runs.some((run) => run.owner === peerOwner)) return peerOwner;
+    let sideOwner: SelectedSwmMetaTransferOwner;
+    sideOwner = new SelectedSwmMetaTransferOwner({
+      now: this.#now,
+      onIdle: () => {
+        if (this.#sideOwners.get(sideKey) === sideOwner && sideOwner.isIdle()) {
+          this.#sideOwners.delete(sideKey);
+        }
+      },
+    });
+    this.#sideOwners.set(sideKey, sideOwner);
+    return sideOwner;
   }
 
   #peerOwner(remotePeerId: string): SelectedSwmMetaTransferOwner {
@@ -124,6 +147,10 @@ export class SelectedSwmMetaTransferCoordinator {
     error.name = 'AbortError';
     return error;
   }
+}
+
+function sideOwnerKey(remotePeerId: string, graphs: ReadonlySet<string>): string {
+  return [remotePeerId, ...[...graphs].sort()].join('\u0000');
 }
 
 /** Absent graph sets stand for every graph. */

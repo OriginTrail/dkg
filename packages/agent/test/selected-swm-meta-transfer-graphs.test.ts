@@ -2,7 +2,9 @@
 // transfers of its peer that share a graph with it: one graph's transfer that
 // stalls on a peer no longer holds the next graph's transfer to that peer, as
 // a testnet catch-up met it when a peer's stream for one graph hung 82 s
-// before it reset.
+// before it reset. A transfer that runs beside the busy peer owner keeps its
+// prefix for the next run of its graphs, until it expires or the coordinator
+// closes.
 import { describe, expect, it, vi } from 'vitest';
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import { createSelectedSwmMetaFetcher } from '../src/sync/selected-swm-meta-fetcher.js';
@@ -33,6 +35,57 @@ function fetcherFactory(deleteCheckpoint: (key: string) => void = () => {}) {
       timedOut: true,
     }),
   }));
+}
+
+/**
+ * A peer that resumes each graph's metadata where the requester's checkpoint
+ * stopped, one row a page: its Nth page of a graph resumes from offset N - 1.
+ * A fetcher that does not hold that prefix rejects the page, so a run on a
+ * fresh fetcher cannot pass for one that resumed.
+ */
+function resumingFetcherFactory(options: {
+  readonly deleteCheckpoint?: (key: string) => void;
+  readonly now?: () => number;
+  readonly retentionTtlMs?: number;
+} = {}) {
+  const pages = new Map<string, number>();
+  return vi.fn(() => createSelectedSwmMetaFetcher({
+    remotePeerId: PEER,
+    requesterScope: 'selected-swm-meta:retained:graphs-resume',
+    retentionBudget: createSelectedSwmMetaRetentionBudget({
+      maxRows: 100,
+      maxBytesEstimate: 1024 * 1024,
+      maxPrefixRows: 100,
+      maxPrefixBytesEstimate: 1024 * 1024,
+    }),
+    deleteCheckpoint: options.deleteCheckpoint ?? (() => {}),
+    ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.retentionTtlMs === undefined ? {} : { retentionTtlMs: options.retentionTtlMs }),
+    fetchPage: async (request) => {
+      const page = (pages.get(request.contextGraphId) ?? 0) + 1;
+      pages.set(request.contextGraphId, page);
+      return {
+        quads: [{ subject: `urn:${request.contextGraphId}:${page}`, predicate: 'urn:p', object: '"o"', graph: 'urn:meta' }],
+        bytesReceived: 1,
+        resumedFromOffset: page - 1,
+        nextOffset: page,
+        checkpointKey: `${request.contextGraphId}:checkpoint`,
+        completed: false,
+        timedOut: true,
+      };
+    },
+  }));
+}
+
+function metadataRequest(contextGraphId: string, deadline = Date.now() + 1_000) {
+  return {
+    ctx: { operationId: 'graphs-test', operationName: 'sync' } as OperationContext,
+    remotePeerId: PEER,
+    contextGraphId,
+    graphUri: 'urn:meta',
+    deadline,
+    workAdmission: UNRESTRICTED_SYNC_WORK,
+  };
 }
 
 /** A transfer the test holds open until it releases it. */
@@ -142,19 +195,12 @@ describe('selected SWM metadata transfers of one peer across Context Graphs', ()
     }
   });
 
-  it('runs beside a busy peer owner on a fetcher of its own, and leaves no prefix behind it', async () => {
+  it('runs beside a busy peer owner on a fetcher of its own, and leaves the peer owner\'s prefix alone', async () => {
     const deleteCheckpoint = vi.fn();
     const coordinator = new SelectedSwmMetaTransferCoordinator();
     const createFetcher = fetcherFactory(deleteCheckpoint);
     const busy = heldTransfer();
-    const request = (contextGraphId: string) => ({
-      ctx: { operationId: 'graphs-test', operationName: 'sync' } as OperationContext,
-      remotePeerId: PEER,
-      contextGraphId,
-      graphUri: 'urn:meta',
-      deadline: Date.now() + 1_000,
-      workAdmission: UNRESTRICTED_SYNC_WORK,
-    });
+    const request = (contextGraphId: string) => metadataRequest(contextGraphId);
     try {
       // The peer's owner keeps the prefix of a transfer that ran out of time.
       await coordinator.run(PEER, createFetcher, (fetcher) => fetcher.strategy.fetch(request('cg-a')), ['cg-a']);
@@ -169,9 +215,82 @@ describe('selected SWM metadata transfers of one peer across Context Graphs', ()
       }, ['cg-b']);
 
       expect(createFetcher).toHaveBeenCalledTimes(2);
-      expect(besideFetcher?.continuation('cg-b').progress).toBeUndefined();
-      expect(deleteCheckpoint).toHaveBeenCalledWith('cg-b:checkpoint');
+      expect(besideFetcher).toBeDefined();
       expect(deleteCheckpoint).not.toHaveBeenCalledWith('cg-a:checkpoint');
+
+      busy.release();
+      await busyRun;
+    } finally {
+      busy.release();
+      await coordinator.close();
+    }
+  });
+
+  it('keeps the prefix of a transfer that ran beside a busy peer owner, and the next runs of its graph resume it', async () => {
+    const deleteCheckpoint = vi.fn();
+    const coordinator = new SelectedSwmMetaTransferCoordinator();
+    const createFetcher = resumingFetcherFactory({ deleteCheckpoint });
+    const busy = heldTransfer();
+    const fetchB = () => coordinator.run(
+      PEER, createFetcher, (fetcher) => fetcher.strategy.fetch(metadataRequest('cg-b')), ['cg-b'],
+    );
+    try {
+      const busyRun = coordinator.run(PEER, createFetcher, busy.operation, ['cg-a']);
+      await settle();
+
+      const first = await fetchB();
+      const second = await fetchB();
+      expect(busy.started()).toBe(true);
+      // The peer owner's fetcher, and one beside it that both runs of cg-b used.
+      expect(createFetcher).toHaveBeenCalledTimes(2);
+      expect(first.result).toMatchObject({ resumedFromOffset: 0, nextOffset: 1 });
+      expect(second.result).toMatchObject({ resumedFromOffset: 1, nextOffset: 2 });
+      expect(second.result.quads).toHaveLength(2);
+      expect(deleteCheckpoint).not.toHaveBeenCalledWith('cg-b:checkpoint');
+
+      // Once the peer owner is free, cg-b still goes where its prefix is.
+      busy.release();
+      await busyRun;
+      const third = await fetchB();
+      expect(createFetcher).toHaveBeenCalledTimes(2);
+      expect(third.result).toMatchObject({ resumedFromOffset: 2, nextOffset: 3 });
+      expect(third.result.quads).toHaveLength(3);
+
+      // Closing releases it.
+      await coordinator.close();
+      expect(deleteCheckpoint).toHaveBeenCalledWith('cg-b:checkpoint');
+    } finally {
+      busy.release();
+      await coordinator.close();
+    }
+  });
+
+  it('releases a prefix kept beside the peer owner when it expires, and the next run of its graph starts afresh', async () => {
+    const baseNow = Date.now();
+    let elapsedMs = 0;
+    const clock = () => baseNow + elapsedMs;
+    const deleteCheckpoint = vi.fn();
+    const coordinator = new SelectedSwmMetaTransferCoordinator({ now: clock });
+    const createFetcher = resumingFetcherFactory({ deleteCheckpoint, now: clock, retentionTtlMs: 20 });
+    const busy = heldTransfer();
+    try {
+      const busyRun = coordinator.run(PEER, createFetcher, busy.operation, ['cg-a']);
+      await settle();
+      await coordinator.run(
+        PEER, createFetcher, (fetcher) => fetcher.strategy.fetch(metadataRequest('cg-b', clock() + 1_000)), ['cg-b'],
+      );
+      expect(createFetcher).toHaveBeenCalledTimes(2);
+      expect(deleteCheckpoint).not.toHaveBeenCalledWith('cg-b:checkpoint');
+
+      elapsedMs = 21;
+      await vi.waitFor(() => expect(deleteCheckpoint).toHaveBeenCalledWith('cg-b:checkpoint'), { timeout: 250 });
+
+      let afresh: ReturnType<typeof createSelectedSwmMetaFetcher> | undefined;
+      await coordinator.run(PEER, createFetcher, async (fetcher) => {
+        afresh = fetcher as ReturnType<typeof createSelectedSwmMetaFetcher>;
+      }, ['cg-b']);
+      expect(createFetcher).toHaveBeenCalledTimes(3);
+      expect(afresh?.continuation('cg-b').progress).toBeUndefined();
 
       busy.release();
       await busyRun;
