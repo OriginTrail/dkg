@@ -204,9 +204,9 @@ export function buildChatMemoryStack(input: {
   return { chatMemoryIds, toolContext, manager };
 }
 
-/** History and statistics use the authenticated agent only. A session ID or
+/** Chat writes, history and statistics use the authenticated agent only. A session ID or
  * URL parameter cannot select someone else's working memory. */
-export function dashboardChatMemory(manager: ChatMemoryManager, authentication: AllowedHttpAuthentication): ChatMemoryManager {
+export function requestChatMemory(manager: ChatMemoryManager, authentication: AllowedHttpAuthentication): ChatMemoryManager {
   const address = authenticatedAgentAddress(authentication);
   return address ? manager.forAgent(address) : manager;
 }

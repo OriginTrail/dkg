@@ -202,14 +202,14 @@ describe('DkgDaemonClient', () => {
     });
   });
 
-  it('applies a default or explicit WM namespace without changing the bearer or shared reads', async () => {
-    const scoped = new DkgDaemonClient({ apiToken: 'test-client', agentAddress: 'default-agent' });
+  it('forwards only the selected WM namespace without changing the bearer or shared reads', async () => {
+    const scoped = new DkgDaemonClient({ apiToken: 'test-client' });
     for (const addr of [undefined, 'second-agent']) {
       fetchResponses.push(new Response('{}'));
       await scoped.query('ASK {}', { contextGraphId: 'agent-context', view: 'working-memory', agentAddress: addr });
       const init = fetchCalls.at(-1)![1]!;
       expect(init.headers).toMatchObject({ Authorization: 'Bearer test-client' });
-      expect(JSON.parse(String(init.body)).agentAddress).toBe(addr ?? 'default-agent');
+      expect(JSON.parse(String(init.body)).agentAddress).toBe(addr);
     }
     fetchResponses.push(new Response('{}'));
     await scoped.query('ASK {}');

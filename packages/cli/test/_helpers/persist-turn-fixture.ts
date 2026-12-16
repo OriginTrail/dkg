@@ -31,7 +31,7 @@ import { handleOpenclawRoutes } from '../../src/daemon/routes/openclaw.js';
 import { handlePrimeAgentRoutes } from '../../src/daemon/routes/prime-agent.js';
 import { lexicalTerm, readChatTurnFootprint, summarizeGraphDelta } from './chat-turn-footprint.js';
 import { scopedSubject } from './legacy-chat-turn.js';
-import { dashboardChatMemory } from '../../src/daemon/memory-tool-context.js';
+import { requestChatMemory } from '../../src/daemon/memory-tool-context.js';
 import { requestAuthentication } from './request-authentication.js';
 
 export const PERSIST_TURN = '/api/openclaw-channel/persist-turn';
@@ -134,19 +134,21 @@ export function createPersistTurnFixture() {
       server = createServer(async (req, res) => {
         const url = new URL(req.url ?? '/', 'http://127.0.0.1');
         const caller = identities.get(req.headers.authorization ?? '');
+        const authentication = caller ? requestAuthentication({ kind: 'agent', agentAddress: caller })
+          : requestAuthentication({ kind: 'nodeOperator' });
+        const requestMemory = requestChatMemory(memoryManager, authentication);
         const ctx = {
           req,
           res,
           agent,
           config: { name: 'openclaw-persist-turn-e2e', apiPort: 0, listenPort: 0, nodeRole: 'edge' },
-          memoryManager,
+          memoryManager: requestMemory,
           bridgeAuthToken: 'bridge-token',
           extractionStatus: new Map(),
           url,
           path: url.pathname,
-          requestAgentAddress: agentAddress,
-          authentication: caller ? requestAuthentication({ kind: 'agent', agentAddress: caller })
-            : requestAuthentication({ kind: 'nodeOperator' }),
+          requestAgentAddress: caller ?? agentAddress,
+          authentication,
         } as any;
         // The three local-agent channels, each with its own persist-turn route, all
         // in front of the one real chat-memory stack.
@@ -157,7 +159,7 @@ export function createPersistTurnFixture() {
         // The dashboard's chat-history routes, the same handler the daemon runs, over
         // the same real manager.
         if (!res.writableEnded) {
-          await handleNodeUIRequest(req, res, url, {} as any, '.', undefined, undefined, undefined, dashboardChatMemory(memoryManager, ctx.authentication));
+          await handleNodeUIRequest(req, res, url, {} as any, '.', undefined, undefined, undefined, requestMemory);
         }
         if (!res.writableEnded) {
           res.statusCode = 404;
@@ -181,19 +183,24 @@ export function createPersistTurnFixture() {
   }
 
   /** POST one turn the way the OpenClaw adapter's `DkgClient.storeChatTurn` does. */
-  async function persistTurn(payload: Record<string, unknown>, path = PERSIST_TURN): Promise<PersistResponse> {
+  async function persistTurn(payload: Record<string, unknown>, path = PERSIST_TURN, caller?: string): Promise<PersistResponse> {
     const response = await fetch(`${baseUrl}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(caller ? asAgent(caller) : {}) },
       body: JSON.stringify(payload),
     });
     return { status: response.status, body: await response.json() as PersistResponse['body'] };
   }
 
-  function historyAs(address: string) {
+  function asAgent(address: string) {
     const authorization = `Bearer ${randomUUID()}`;
     identities.set(authorization, address);
-    return <T>(path: string) => getJson<T>(path, { authorization });
+    return { authorization };
+  }
+
+  function historyAs(address: string) {
+    const headers = asAgent(address);
+    return <T>(path: string) => getJson<T>(path, headers);
   }
 
   async function getJson<T>(path: string, headers?: Record<string, string>): Promise<T> {

@@ -491,7 +491,7 @@ import { assertQueryConfigFitsNode } from '../update/read-graph-rollback-target.
 import { applyGraphCatalogConfig } from '../graph-catalog-config.js';
 import { loadRoutePlugins, countConfiguredPluginSpecs } from './plugin-loader.js';
 import type { MemoryGraphChangedEvent, MemoryGraphLayer } from './routes/context.js';
-import { buildChatMemoryStack, dashboardChatMemory } from './memory-tool-context.js';
+import { buildChatMemoryStack, requestChatMemory } from './memory-tool-context.js';
 import {
   createPromoteWorkerSupervisor,
   type PromoteWorkerConfig,
@@ -3583,7 +3583,10 @@ async function runDaemonInnerWithStartupOwnership(
       // handler (below) so it only fires after rate-limit, admission, and auth
       // have accepted the request — a rejected/unauthenticated request cannot
       // open the store-metrics gate.
-      const handled = await handleNodeUIRequest(req, res, reqUrl, dashDb, nodeUiStaticDir, undefined, metricsCollector, uiToken, dashboardChatMemory(memoryManager, authentication), llmSettings, telemetrySettings, resolveCorsOrigin(req, corsAllowed), relayStatsProvider, () => metricsPresence.mark(), canAdministerNode(authentication));
+      // Scope both dashboard reads and all channel persistence to the same
+      // authenticated agent, including Prime Agent and Hermes' inline writes.
+      const requestMemory = requestChatMemory(memoryManager, authentication);
+      const handled = await handleNodeUIRequest(req, res, reqUrl, dashDb, nodeUiStaticDir, undefined, metricsCollector, uiToken, requestMemory, llmSettings, telemetrySettings, resolveCorsOrigin(req, corsAllowed), relayStatsProvider, () => metricsPresence.mark(), canAdministerNode(authentication));
       if (handled) return;
 
       await handleRequest({
@@ -3602,7 +3605,7 @@ async function runDaemonInnerWithStartupOwnership(
         opWallets: evmSigning.addresses,
         network,
         tracker,
-        memoryManager,
+        memoryManager: requestMemory,
         bridgeAuthToken,
         nodeVersion,
         nodeCommit,

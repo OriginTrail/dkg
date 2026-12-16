@@ -118,6 +118,26 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
     }
   });
 
+  it.each(CHANNELS)('keeps authenticated $name writes, history and deltas in one namespace', async channel => {
+    const address = '0x0000000000000000000000000000000000000011';
+    const other = '0x0000000000000000000000000000000000000012';
+    const session = channel.newSession();
+    const stored = channel.storeSessionId(session);
+    const id = newTurnId();
+    const saved = await fixture.persistTurn(turn(session, id), channel.path, address);
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+    const read = fixture.historyAs(address);
+    const base = '/api/memory/sessions';
+    const path = `${base}/${encodeURIComponent(stored)}`;
+    const detail = await read<{ messages: HistoryMessage[] }>(path);
+    expect(detail.messages.map(m => m.text)).toEqual([USER_TEXT, ASSISTANT_TEXT]);
+    const delta = await read<GraphDeltaResponse>(`${path}/graph-delta?turnId=${id}`);
+    expect(summarizeGraphDelta(delta).turns).toEqual([scopedSubject(stored, id)]);
+    const isolated = await fixture.historyAs(other)<{ sessions: { session: string }[] }>(base);
+    expect(isolated.sessions.map(s => s.session)).not.toContain(stored);
+    expect(await listed(stored)).toBeUndefined();
+  });
+
   it('suppresses sequential resends of the same (sessionId, turnId)', async () => {
     const sessionId = newSessionId();
     const turnId = newTurnId();
