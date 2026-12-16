@@ -356,6 +356,7 @@ export default defineConfig({
           'test/publisher-runtime-cleanup.test.ts',
           'test/publisher-startup-admission.test.ts',
           'test/publisher-startup-lifecycle.test.ts',
+          'test/publisher-deferred-lifecycle.test.ts',
           'test/daemon-publisher-startup-cancellation.test.ts',
           // Deferred publisher startup retried after chain-unavailable failures, incl. real attempts against refused endpoints.
           'test/publisher-startup-retry.test.ts',

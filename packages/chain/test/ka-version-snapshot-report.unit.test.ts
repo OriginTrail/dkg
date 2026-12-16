@@ -345,7 +345,6 @@ function adapterOverScripts(scripts: Script[], opts: { finalityConfirmations?: n
     config(scripts.map((script) => `https://${script.host}/${SECRET_PATH}?${SECRET_QUERY}`),
       opts.finalityConfirmations),
   );
-  adapter.ensureConfiguredStaticChainIdValidated = async () => 31337n;
   adapter.initialized = true;
   adapter.init = async () => {};
   const storage = { target: KAS_ADDRESS };
