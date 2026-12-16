@@ -40,7 +40,7 @@ import { canAdministerNode } from '../../auth.js';
 import { jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
 import { runningMarketplaceBlock } from '../marketplace-saved-config.js';
 import type { RequestContext } from './context.js';
-import { clientSignal, sendMarketplaceAnswer } from './marketplace-gateway.js';
+import { clientSignal, sendChatAnswer } from './marketplace-gateway.js';
 
 const PREFIX = '/api/marketplace/agent';
 
@@ -123,7 +123,7 @@ async function chat(ctx: RequestContext, gateway: Gateway, settings: AgentSettin
     const answer = await gateway.chatCompletion({ key: check.key }, body, { signal: client.signal });
     // Nobody is left to read it.
     if (client.signal.aborted || res.destroyed) return;
-    return sendMarketplaceAnswer(res, answer, body);
+    return sendChatAnswer(res, answer);
   } finally {
     client.dispose();
   }

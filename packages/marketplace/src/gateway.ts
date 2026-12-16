@@ -82,7 +82,8 @@ import { callOutcome, exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt
 import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';
-import { inputUnitsBound } from './seller-bounds.js';
+import { chatShape, chatResult, type GatewayChatAnswer } from './gateway-chat.js';
+export { unitsBound, type GatewayChatAnswer } from './gateway-chat.js';
 import { reconcileSubscription, type ReconciledRow } from './reconcile.js';
 import { CALL_RETRY_MS, type Route, type RouteNeeds, type Router } from './router.js';
 import { receiptSignerOf, DEFAULT_STOP_SERVING_SECONDS } from './seller.js';
@@ -97,14 +98,10 @@ import {
   receiptFromWire,
   receiptToWire,
   requestToWire,
-  resultCommitmentOf,
-  serveResponseFromWire,
-  usesTools,
   type InferenceBody,
   type ReceiptWire,
   type ServeAnswerReceived,
   type ServeRefusal,
-  type ServeResult,
   type ServeUsage,
 } from './wire.js';
 
@@ -434,12 +431,13 @@ export class Gateway {
     return { caller: { key: check.key } };
   }
 
-  async chatCompletion(caller: GatewayCaller, raw: unknown, options: CallOptions = {}): Promise<GatewayAnswer> {
+  async chatCompletion(caller: GatewayCaller, raw: unknown, options: CallOptions = {}): Promise<GatewayChatAnswer> {
     const call = raw as {
       model?: unknown; messages?: unknown; max_tokens?: unknown; stream?: unknown; tools?: unknown; tool_choice?: unknown; parallel_tool_calls?: unknown;
     } | null;
-    if (typeof call?.model !== 'string' || call.model === '') return fail(400, 'bad_request', 'model is required');
-    if (call.stream != null && typeof call.stream !== 'boolean') return fail(400, 'bad_request', 'stream must be a boolean');
+    const invalid = (message: string): GatewayChatAnswer => ({ ...fail(400, 'bad_request', message), kind: 'refusal' });
+    if (typeof call?.model !== 'string' || call.model === '') return invalid('model is required');
+    if (call.stream != null && typeof call.stream !== 'boolean') return invalid('stream must be a boolean');
     let body: InferenceBody;
     try {
       body = inferenceBodyFromWire({
@@ -447,10 +445,11 @@ export class Gateway {
         tools: call.tools, tool_choice: call.tool_choice, parallel_tool_calls: call.parallel_tool_calls,
       });
     } catch (err) {
-      return fail(400, 'bad_request', err instanceof WireError ? err.message : 'bad request');
+      return invalid(err instanceof WireError ? err.message : 'bad request');
     }
     const serviceId = ethers.isHexString(call.model, 32) ? call.model.toLowerCase() : serviceIdOf(call.model);
-    return this.paidCall(caller, chatShape(serviceId, call.model, body), options);
+    const answer = await this.paidCall(caller, chatShape(serviceId, call.model, body), options);
+    return chatResult(answer, call.stream === true);
   }
 
   /**
@@ -742,56 +741,4 @@ export class Gateway {
     this.domain ??= (await this.deps.chain.getMarketplaceContracts()).requestDomain;
     return this.domain;
   }
-}
-
-/**
- * A chat completion's shape: an inference budget, the units its input and `max_tokens` can take, a seller that takes
- * tools when it has any, and OpenAI's answer: the text or the tool calls, the finish reason, and the usage, split into
- * prompt and completion tokens when the seller said how and that adds up to the receipt's units, else the total alone.
- */
-function chatShape(serviceId: string, model: string, body: InferenceBody) {
-  return {
-    serviceId,
-    serviceClass: SERVICE_CLASS_INFERENCE,
-    maxUnits: unitsBound(body),
-    needs: { tools: usesTools(body) },
-    body,
-    read: serveResponseFromWire,
-    commitmentOf: resultCommitmentOf,
-    answer(result, served) {
-      const { content, tool_calls: toolCalls, finish_reason: finish } = result;
-      const { receipt } = served;
-      const split = usageOf(served.usage, receipt.units);
-      return {
-        id: served.callId,
-        object: 'chat.completion',
-        created: receipt.completedAt,
-        model,
-        choices: [{
-          index: 0,
-          message: toolCalls ? { role: 'assistant', content, tool_calls: toolCalls } : { role: 'assistant', content },
-          finish_reason: finish ?? (toolCalls ? 'tool_calls' : 'stop'),
-        }],
-        usage: split
-          ? { prompt_tokens: split.promptTokens, completion_tokens: split.completionTokens, total_tokens: Number(receipt.units) }
-          : { total_tokens: Number(receipt.units) },
-        marketplace: {
-          callId: served.callId, serviceId, seller: Number(served.seller), units: Number(receipt.units),
-          ...amount('value', receipt.valueWei), ...amount('budgetLeft', served.budgetLeft),
-        },
-      };
-    },
-  } satisfies CallShape<ServeResult>;
-}
-
-export type ChatCompletionAnswer = ReturnType<ReturnType<typeof chatShape>['answer']>;
-
-/** The most units a call can take: the most its input can (`inputUnitsBound`, as its seller counts it), and `max_tokens`. */
-export function unitsBound(body: InferenceBody): bigint {
-  return inputUnitsBound(body) + BigInt(body.max_tokens);
-}
-
-/** A seller's split of a call's units, when it adds up to the receipt's: it is not signed, and the receipt's units are. */
-function usageOf(usage: ServeUsage | undefined, units: bigint): ServeUsage | undefined {
-  return usage && BigInt(usage.promptTokens) + BigInt(usage.completionTokens) === units ? usage : undefined;
 }
