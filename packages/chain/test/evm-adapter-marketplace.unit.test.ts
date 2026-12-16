@@ -6,6 +6,7 @@
  *   so a repeat read covers only the new blocks and the reorg tail.
  */
 import { describe, expect, it } from 'vitest';
+import { requestDomain } from '../src/marketplace.js';
 import { ethers } from 'ethers';
 import { loadAbi } from '../src/evm-adapter-abi.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
@@ -176,5 +177,87 @@ describe('listBuyerAccounts', () => {
     chain.subscriptions = REPLACEMENT;
     expect(await adapter.listBuyerAccounts(BUYER)).toEqual([11n]);
     expect(pagesByContract.get(REPLACEMENT)).toEqual([[15_000, 20_000]]);
+  });
+});
+
+it('lazily probes end, opening and intermediate storage bindings once per landing height', async () => {
+  const hubAddress = ethers.getAddress(ethers.toBeHex(1, 20));
+  const before = ethers.getAddress(ethers.toBeHex(2, 20));
+  const after = ethers.getAddress(ethers.toBeHex(3, 20));
+  const hub = new ethers.Contract(hubAddress, loadAbi('Hub'));
+  const middle = ethers.getAddress(ethers.toBeHex(4, 20));
+  const reads: number[] = [];
+  const events: number[] = [];
+  const runner = {
+    getLogs: async (filter: ethers.Filter) => {
+      events.push(Number(filter.fromBlock));
+      expect(filter).toMatchObject({ address: hubAddress, toBlock: filter.fromBlock });
+      const rotation = (name: string, address: string) => hub.interface.encodeEventLog('ContractChanged', [name, address]);
+      const event = rotation('QueryInferenceStorage', middle);
+      expect(filter.topics?.[0]).toContain(event.topics[0]);
+      return [rotation('Other', ethers.ZeroAddress), event];
+    },
+    call: async (tx: ethers.TransactionRequest) => {
+      reads.push(Number(tx.blockTag));
+      expect(tx.to).toBe(hubAddress);
+      expect(hub.interface.decodeFunctionData('getContractAddress', tx.data!)[0]).toBe('QueryInferenceStorage');
+      return hub.interface.encodeFunctionResult('getContractAddress', [Number(tx.blockTag) < 100 ? before : after]);
+    },
+  };
+  const adapter = new EVMChainAdapter({
+    rpcUrl: 'http://127.0.0.1:1', hubAddress, privateKey: '0x' + '11'.repeat(32), chainId: 'evm:31337', allowNoAdminSigner: true, staticNetwork: false,
+  });
+  Object.assign(adapter, {
+    init: async () => undefined, contracts: { hub }, getEvmChainId: async () => 31337n,
+    readTipProvider: (_label: string, read: (provider: typeof runner) => unknown) => read(runner),
+  });
+  const candidates = [];
+  for await (const domain of adapter.marketplaceDomainHistory!([100, 100, 99])) {
+    candidates.push(domain);
+    if (candidates.length === 1) expect(reads).toEqual([100]);
+    if (candidates.length < 3) expect(events).toEqual([]);
+  }
+  expect(candidates).toEqual([after, before, middle].map(storage => requestDomain(31337n, storage)));
+  expect(reads).toEqual([100, 99, 98]);
+  expect(events).toEqual([100, 99]);
+});
+
+it('recovers from rotation logs without archive state and retains each cause on exhaustion', async () => {
+  const hubAddress = ethers.getAddress(ethers.toBeHex(1, 20));
+  const storage = ethers.getAddress(ethers.toBeHex(5, 20));
+  const hub = new ethers.Contract(hubAddress, loadAbi('Hub'));
+  const event = hub.interface.encodeEventLog('ContractChanged', ['QueryInferenceStorage', storage]);
+  const offline = new Error('archive unavailable');
+  const failedLog = new Error('invalid log response');
+  const reads: number[] = [];
+  const runner = {
+    call: async (tx: ethers.TransactionRequest) => { reads.push(Number(tx.blockTag)); throw offline; },
+    getLogs: async (filter: ethers.Filter) => {
+      if (filter.fromBlock === 101) throw failedLog;
+      return [event];
+    },
+  };
+  const adapter = new EVMChainAdapter({
+    rpcUrl: 'http://127.0.0.1:1', hubAddress, privateKey: '0x' + '11'.repeat(32), chainId: 'evm:31337', allowNoAdminSigner: true, staticNetwork: false,
+  });
+  Object.assign(adapter, {
+    init: async () => undefined, contracts: { hub }, getEvmChainId: async () => 31337n,
+    readTipProvider: (_label: string, read: (provider: typeof runner) => unknown) => read(runner),
+  });
+  const found = [];
+  for await (const candidate of adapter.marketplaceDomainHistory!([100, 101])) {
+    found.push(candidate);
+    break;
+  }
+  expect(reads).toEqual([100, 99]);
+  expect(found).toEqual([requestDomain(31337n, storage)]);
+  const history = adapter.marketplaceDomainHistory!([101])[Symbol.asyncIterator]();
+  await expect(history.next()).rejects.toMatchObject({
+    name: 'AggregateError',
+    errors: [
+      { message: 'Hub storage binding at block 101', cause: offline },
+      { message: 'Hub storage binding at block 100', cause: offline },
+      { message: 'Hub rotation logs at block 101', cause: failedLog },
+    ],
   });
 });

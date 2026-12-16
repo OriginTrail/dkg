@@ -1,3 +1,4 @@
+import { ViewRequest } from '../lib/view-cache.js';
 import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import {
   ResponsiveContainer,
@@ -12,7 +13,7 @@ import {
   Legend,
   ReferenceLine,
 } from 'recharts';
-import { useFetch, formatBytes, formatTime, formatDuration, shortId } from '../hooks.js';
+import { useViewFetch, useFetch, formatBytes, formatTime, formatDuration, shortId } from '../hooks.js';
 import { opTone, opChartColor } from '../op-type-colors.js';
 import { Badge, StatusGlyph } from '../components/ds/Badge.js';
 import { Button } from '../components/ds/Button.js';
@@ -167,6 +168,27 @@ function PeriodSelect({ value, onChange }: { value: string; onChange: (v: string
   );
 }
 
+const readReplicationSummary = new ViewRequest(fetchReplicationSummary);
+const readReplicationPerCg = new ViewRequest(fetchReplicationPerCg);
+const readReplicationCursors = new ViewRequest(fetchReplicationCursors);
+const readTimeline = new ViewRequest((periodMs: number, cg: string | null) =>
+  fetchReplicationTimeline({ periodMs, bucketMs: Math.max(60_000, Math.floor(periodMs / 48)), cg: cg ?? undefined }));
+const readEvents = new ViewRequest((cg: string | null) => cg ? fetchReplicationEvents(cg, 100) : Promise.resolve(null));
+const readErrorHotspots = new ViewRequest(fetchErrorHotspots);
+const readFailures = new ViewRequest((operationName: string | undefined, phase: string | undefined, periodMs: number, search: string) =>
+  operationName === undefined || phase === undefined ? Promise.resolve(null)
+    : fetchFailedOperations({ phase, operationName, periodMs, q: search || undefined }));
+const readSuccessRates = new ViewRequest(fetchSuccessRates);
+const readPerTypeStats = new ViewRequest(fetchPerTypeStats);
+const readHardware = new ViewRequest((period: number) => fetchMetricsHistory(Date.now() - period, Date.now(), 200));
+const readOperations = new ViewRequest((nameFilter: string, statusFilter: string, opIdFilter: string, page: number) => {
+  const params: Record<string, string> = { limit: String(PAGE_SIZE), offset: String(page * PAGE_SIZE) };
+  if (nameFilter) params.name = nameFilter;
+  if (statusFilter) params.status = statusFilter;
+  if (opIdFilter.trim()) params.operationId = opIdFilter.trim();
+  return fetchOperationsWithPhases(params);
+});
+
 export function ObservabilitySection() {
   const [tab, setTab] = useObservabilityTab();
 
@@ -201,19 +223,11 @@ function ReplicationTab() {
   const [selectedCg, setSelectedCg] = useState<string | null>(null);
   const periodMs = periodToMs(period);
 
-  const { data: summary } = useFetch(() => fetchReplicationSummary(periodMs), [periodMs], 5_000);
-  const { data: perCgData } = useFetch(() => fetchReplicationPerCg(periodMs), [periodMs], 5_000);
-  const { data: cursorsData } = useFetch(() => fetchReplicationCursors(), [], 5_000);
-  const { data: timelineData } = useFetch(
-    () => fetchReplicationTimeline({ periodMs, bucketMs: Math.max(60_000, Math.floor(periodMs / 48)), cg: selectedCg ?? undefined }),
-    [periodMs, selectedCg],
-    5_000,
-  );
-  const { data: eventsData } = useFetch(
-    () => (selectedCg ? fetchReplicationEvents(selectedCg, 100) : Promise.resolve(null)),
-    [selectedCg],
-    5_000,
-  );
+  const { data: summary, refreshing: summaryRefreshing } = useViewFetch(readReplicationSummary, [periodMs], 5_000);
+  const { data: perCgData, refreshing: perCgDataRefreshing } = useViewFetch(readReplicationPerCg, [periodMs], 5_000);
+  const { data: cursorsData, refreshing: cursorsDataRefreshing } = useViewFetch(readReplicationCursors, [], 5_000);
+  const { data: timelineData, refreshing: timelineDataRefreshing } = useViewFetch(readTimeline, [periodMs, selectedCg], 5_000);
+  const { data: eventsData, refreshing: eventsDataRefreshing } = useViewFetch(readEvents, [selectedCg], 5_000);
 
   const perCg: ReplicationPerCgRow[] = perCgData?.rows ?? [];
   const cursors = cursorsData?.cursors ?? [];
@@ -224,6 +238,7 @@ function ReplicationTab() {
 
   return (
     <div>
+      {(summaryRefreshing || perCgDataRefreshing || cursorsDataRefreshing || timelineDataRefreshing || eventsDataRefreshing) && <Loading label="Refreshing replication…" />}
       <div className="filters obs-filters-lg">
         <PeriodSelect value={period} onChange={setPeriod} />
         <span className="obs-note">
@@ -367,26 +382,25 @@ export function OperationsPage() {
    Health Tab
    ================================================================ */
 
-function HealthTab() {
+export function HealthTab() {
   const [period, setPeriod] = useState('24h');
   const [search, setSearch] = useState('');
   const [expandedPhase, setExpandedPhase] = useState<string | null>(null);
   const [expandedOp, setExpandedOp] = useState<string | null>(null);
   const periodMs = periodToMs(period);
 
-  const { data } = useFetch(() => fetchErrorHotspots(periodMs), [periodMs], 15_000);
+  const { data, refreshing: dataRefreshing } = useViewFetch(readErrorHotspots, [periodMs], 15_000);
   const hotspots = data?.hotspots ?? [];
 
-  const expandedHotspot = expandedPhase ? hotspots.find((_: any) => `${_.operation_name}-${_.phase}` === expandedPhase) : null;
-  const { data: failedData } = useFetch(
-    () => expandedHotspot ? fetchFailedOperations({ phase: expandedHotspot.phase, operationName: expandedHotspot.operation_name, periodMs, q: search || undefined }) : Promise.resolve(null),
-    [expandedPhase, periodMs, search],
-    10_000,
-  );
+  const expandedHotspot = expandedPhase ? hotspots.find(row => `${row.operation_name}-${row.phase}` === expandedPhase) : null;
+  const { data: failedData, refreshing: failedDataRefreshing } = useViewFetch(
+    readFailures, [expandedHotspot?.operation_name, expandedHotspot?.phase, periodMs, search],
+    10_000, { enabled: !!expandedHotspot });
   const failedOps = failedData?.operations ?? [];
 
   return (
     <div>
+      {(dataRefreshing || failedDataRefreshing) && <Loading label="Refreshing errors…" />}
       <div className="filters obs-filters-lg">
         <PeriodSelect value={period} onChange={setPeriod} />
         <input aria-label="Search errors and operation IDs"
@@ -531,8 +545,8 @@ function OperationStatsSection() {
 
   const pMs = periodToMs(period);
   const bucketMs = granularity === '0' ? undefined : parseInt(granularity, 10);
-  const { data: ratesData } = useFetch(() => fetchSuccessRates(pMs), [pMs], 15_000);
-  const { data: perType } = useFetch(() => fetchPerTypeStats(pMs, bucketMs), [pMs, bucketMs], 15_000);
+  const { data: ratesData, refreshing: ratesDataRefreshing } = useViewFetch(readSuccessRates, [pMs], 15_000);
+  const { data: perType, refreshing: perTypeRefreshing } = useViewFetch(readPerTypeStats, [pMs, bucketMs], 15_000);
   const rates = ratesData?.rates ?? [];
 
   const timeFmt = useMemo((): Intl.DateTimeFormatOptions => {
@@ -578,6 +592,7 @@ function OperationStatsSection() {
 
   return (
     <div className="obs-section">
+      {(ratesDataRefreshing || perTypeRefreshing) && <Loading label="Refreshing rates…" />}
       <div className="filters obs-filters-lg">
         <PeriodSelect value={period} onChange={setPeriod} />
         <div className="obs-period">
@@ -709,10 +724,7 @@ export function HardwareTab() {
     return { month: 'short', day: 'numeric', hour: '2-digit' };
   }, [pMs]);
 
-  const { data: hwData } = useFetch(
-    () => fetchMetricsHistory(Date.now() - pMs, Date.now(), 200),
-    [pMs], 10_000,
-  );
+  const { data: hwData, refreshing: hwDataRefreshing } = useViewFetch(readHardware, [pMs], 10_000);
 
   const hwChartData = useMemo(() => (hwData?.snapshots ?? []).map((s: MetricsSnapshot) => hardwareChartRow(s, timeFmt)), [hwData, timeFmt]);
   const hw = useMemo(() => latestHardwareReading(hwData?.snapshots ?? []), [hwData]);
@@ -746,6 +758,7 @@ export function HardwareTab() {
 
   return (
     <div>
+      {(hwDataRefreshing) && <Loading label="Refreshing hardware…" />}
       <div className="filters obs-filters-lg">
         <PeriodSelect value={period} onChange={setPeriod} />
       </div>
@@ -908,12 +921,7 @@ function OperationsTab() {
 
   useEffect(() => { setPage(0); }, [nameFilter, statusFilter, opIdFilter]);
 
-  const params: Record<string, string> = { limit: String(PAGE_SIZE), offset: String(page * PAGE_SIZE) };
-  if (nameFilter) params.name = nameFilter;
-  if (statusFilter) params.status = statusFilter;
-  if (opIdFilter.trim()) params.operationId = opIdFilter.trim();
-
-  const { data } = useFetch(() => fetchOperationsWithPhases(params), [nameFilter, statusFilter, opIdFilter, page], 5_000);
+  const { data, refreshing: dataRefreshing } = useViewFetch(readOperations, [nameFilter, statusFilter, opIdFilter, page], 5_000);
   const { data: detail } = useFetch(
     () => selectedOp ? fetchOperation(selectedOp) : Promise.resolve(null),
     [selectedOp],
@@ -927,6 +935,7 @@ function OperationsTab() {
 
   return (
     <div>
+      {(dataRefreshing) && <Loading label="Refreshing operations…" />}
       <div className="filters">
         <select aria-label="Operation type" className="input" value={nameFilter} onChange={(e) => setNameFilter(e.target.value)} title="Filter by operation type">
           <option value="">All types</option>

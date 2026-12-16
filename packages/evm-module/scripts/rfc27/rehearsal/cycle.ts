@@ -317,8 +317,8 @@ export async function phaseCycle(ctx: Ctx): Promise<void> {
   );
   check(`the full account budget's R is what was paid for it, its cost, ${fmt(cost)}`, r1.ca + r2.ca === cost);
   check(
-    `the epoch's totals are the nodes', and it took λ ${await c.qis.lambdaBps()} when its first value counted`,
-    totals.totalServed === n1.servedValue + n2.servedValue && totals.totalWeighted === n1.weightedValue + n2.weightedValue && totals.lambdaBps === (await c.qis.lambdaBps()),
+    `the epoch's totals are the nodes', and it took λ ${await c.params.lambdaBps()} when its first value counted`,
+    totals.totalServed === n1.servedValue + n2.servedValue && totals.totalWeighted === n1.weightedValue + n2.weightedValue && totals.lambdaBps === (await c.params.lambdaBps()),
     `ΣR ${fmt(totals.totalServed)}`,
   );
   out.funding = { walletSubscription, caSubscription, rolled: ROLLED_VALUE, walletValue: WALLET_SUBSCRIPTION_VALUE, topUp: WALLET_TOP_UP, topUpGas: topUp.gasUsed, caValue: CA_SUBSCRIPTION_VALUE, cost, publish };

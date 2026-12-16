@@ -9,15 +9,21 @@
 //     leave ServiceSubscriptions 1.3.0 or later beside a PublishingConviction
 //     older than 10.3.0, which would refuse every funding of an account scheduled
 //     in full (1.4.0 or later: older than 10.4.0, whose serviceBaseRemaining it
-//     reads), to keep a StakingV10 below 10.1.0, which would split every epoch
-//     without the pool, to leave PublishingConviction 10.4.0 or later beside a
-//     ServiceSubscriptions older than 1.4.0 or a StakingV10 or StakingKPI older
-//     than 10.2.0, which would pay a base service spend twice, to keep a
+//     reads; 1.5.0 or later: older than 10.5.0, which refuses every account
+//     funding while a treasury is set), to keep a StakingV10 below 10.1.0,
+//     which would split every epoch without the pool, to leave
+//     PublishingConviction 10.4.0 or later beside a ServiceSubscriptions older
+//     than 1.4.0 (10.5.0 or later: older than 1.5.0, which would pay a set
+//     treasury nothing) or a StakingV10 or StakingKPI older than 10.2.0,
+//     which would pay a base service spend twice, to keep a
 //     recorded StakingV10 or StakingKPI the Hub does not name, or a
 //     PublishingConviction 10.4.0 or later the Hub names beside no
 //     ServiceSpendingStorage, to redeploy or replace that storage, or to
 //     leave a StakingV10 or StakingKPI older than 10.2.0 beside it or while the
-//     Hub names none, so such a refused run strands nothing;
+//     Hub names none, so such a refused run strands nothing, and to start the
+//     state of a marketplace storage the Hub names over, but on a network that
+//     is not a mainnet one where DKG_MARKETPLACE_STATE_RESET names it, a
+//     ServiceSpendingStorage only behind the write barrier of a cap of 0;
 //   - deploy/active/052c_deploy_service_subscriptions_storage.ts, which deploys
 //     ServiceSubscriptionsStorage and sets its parameters everywhere but on a
 //     mainnet network other than Base and Gnosis;
@@ -34,7 +40,8 @@
 //   - deploy/active/998_initialize_contracts.ts, which prints the
 //     Hub.setAndReinitializeContracts transaction, decoded, and sends it, with
 //     its hash and block, only when the deployer may, and otherwise leaves it
-//     for the Hub owner to send;
+//     for the Hub owner to send, and first checks again that a storage it
+//     would start over may be, its write barrier included;
 //   - deploy/active/998b_activate_query_inference.ts, which sets the
 //     activation epoch to the deployment epoch on development only, once
 //     every contract is registered and initialized.
@@ -50,6 +57,7 @@ import { expect } from 'chai';
 import { ethers, Interface } from 'ethers';
 import hardhat from 'hardhat';
 import { DeployFunction } from 'hardhat-deploy/types';
+import { BuildInfo } from 'hardhat/types';
 
 import checkBuilds from '../deploy/active/000_check_service_spending_builds';
 import deployStorage from '../deploy/active/052c_deploy_service_subscriptions_storage';
@@ -59,7 +67,14 @@ import deployQueryInferenceSettlement from '../deploy/active/052f_deploy_query_i
 import deployServiceSpendingStorage from '../deploy/active/052g_deploy_service_spending_storage';
 import initializeContracts from '../deploy/active/998_initialize_contracts';
 import activateQueryInference from '../deploy/active/998b_activate_query_inference';
-import { SERVICE_SPENDING_MAINNETS, checkoutVersion, skipsServiceSpending } from '../utils/conviction-service-deploy';
+import {
+  MARKETPLACE_STORAGE_STATE,
+  SERVICE_SPENDING_MAINNETS,
+  STATE_RESET_VARIABLE,
+  checkoutVersion,
+  requireStateResetsBeforeHub,
+  skipsServiceSpending,
+} from '../utils/conviction-service-deploy';
 import { Helpers } from '../utils/helpers';
 
 const abiOf = (name: string) =>
@@ -95,6 +110,34 @@ async function failureOf(fn: () => Promise<unknown>): Promise<Error | undefined>
   }
   return undefined;
 }
+
+/** Run `fn` with STATE_RESET_VARIABLE set to `value`, or unset where undefined, and restore it after. */
+async function withStateReset<T>(value: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const before = process.env[STATE_RESET_VARIABLE];
+  if (value === undefined) delete process.env[STATE_RESET_VARIABLE];
+  else process.env[STATE_RESET_VARIABLE] = value;
+  try {
+    return await fn();
+  } finally {
+    if (before === undefined) delete process.env[STATE_RESET_VARIABLE];
+    else process.env[STATE_RESET_VARIABLE] = before;
+  }
+}
+
+/** Unset STATE_RESET_VARIABLE for the tests of a block, whatever the shell that runs them sets, and restore it after. */
+function withoutStateResetVariable() {
+  let saved: string | undefined;
+  before(() => {
+    saved = process.env[STATE_RESET_VARIABLE];
+    delete process.env[STATE_RESET_VARIABLE];
+  });
+  after(() => {
+    if (saved !== undefined) process.env[STATE_RESET_VARIABLE] = saved;
+  });
+}
+
+/** What the storages of `names` hold that a run starting them over discards, as a refusal lists it. */
+const heldBy = (names: string[]) => names.map((name) => `${name}: ${MARKETPLACE_STORAGE_STATE[name]}`).join('; ');
 
 function storageHre(opts: { network?: string; environment?: string }) {
   const deployed: string[] = [];
@@ -150,27 +193,73 @@ describe('@unit skipsServiceSpending — the mainnet networks that run service s
 });
 
 describe("@unit deploy/000 — the builds service spending needs, checked ahead of a run's deployments", () => {
+  withoutStateResetVariable();
   const STAKING_V10 = '0x1000000000000000000000000000000000000009';
   const STAKING_KPI = '0x1000000000000000000000000000000000000011';
   const SPENDING = '0x1000000000000000000000000000000000000012';
+  const PARAMETERS = '0x1000000000000000000000000000000000000013';
+  // The block a recorded ServiceSpendingStorage was deployed in, and that block's time.
+  const SPENDING_BLOCK = 71_799_706;
+  const DEPLOYED_AT = 1_797_281_810;
+  // The epochs a run reads for spends with `chain` at its usual values: from 660, the one SPENDING_BLOCK falls in,
+  // to 702, the current epoch 689 plus one plus the lock of 12.
+  const SCANNED = Array.from({ length: 43 }, (_, i) => 660 + i);
+  const CHAIN = { block: SPENDING_BLOCK, deployedIn: 660, epoch: 689, lock: 12 };
   const addressOf: Record<string, string> = {
     PublishingConviction: PUBLISHING_CONVICTION,
     ServiceSubscriptions: SS,
     StakingV10: STAKING_V10,
     StakingKPI: STAKING_KPI,
     ServiceSpendingStorage: SPENDING,
+    ParametersStorage: PARAMETERS,
+    QueryInferenceStorage: QIS,
+    ServiceSubscriptionsStorage: SSS,
   };
+
+  // Each check reads this checkout's versions from the build info, a file of
+  // tens of megabytes that Hardhat parses again on every read, and tests below
+  // run the check dozens of times. Read each contract's build info once, keep
+  // one copy of each file, and let them go when these tests end.
+  const buildInfoOf = new Map<string, Promise<BuildInfo | undefined>>();
+  const buildInfoById = new Map<string, BuildInfo>();
+  const checkoutArtifacts = {
+    readArtifact: hardhat.artifacts.readArtifact.bind(hardhat.artifacts),
+    getBuildInfo: (fqn: string): Promise<BuildInfo | undefined> => {
+      let info = buildInfoOf.get(fqn);
+      if (info === undefined) {
+        info = hardhat.artifacts.getBuildInfo(fqn).then((read) => {
+          if (read === undefined) return undefined;
+          if (!buildInfoById.has(read.id)) buildInfoById.set(read.id, read);
+          return buildInfoById.get(read.id);
+        });
+        buildInfoOf.set(fqn, info);
+      }
+      return info;
+    },
+  };
+  after(() => {
+    buildInfoOf.clear();
+    buildInfoById.clear();
+  });
 
   /**
    * A run on `network` that reuses the recorded contracts of `reused`, at those
    * versions, and deploys the rest from this checkout's builds, read from the
-   * real build info: PublishingConviction 10.4.0, ServiceSubscriptions 1.4.0,
-   * StakingV10 and StakingKPI 10.2.0, and ServiceSpendingStorage 1.0.0.
+   * real build info: PublishingConviction 10.5.0, ServiceSubscriptions 1.5.0,
+   * StakingV10 and StakingKPI 10.2.0, ServiceSpendingStorage 1.1.0 and
+   * ParametersStorage 10.1.0.
    * The Hub names each reused contract at its recorded address, and nothing
    * else, unless `hubNames` says otherwise (undefined: it names no such
    * contract), and `hubFails` makes its reads fail. `records` adds entries to
    * the deployments file as they are, `deployed: false` among them, which the
-   * run does not reuse.
+   * run does not reuse. `chain` is what a run reads to tell whether the
+   * `ServiceSpendingStorage` at `SPENDING` holds base spends: the Hub names
+   * Chronos and the `ParametersStorage` at `PARAMETERS`, which sets `lock`;
+   * the current epoch is `epoch`; the block `block` falls in epoch
+   * `deployedIn`; the storage holds `spends`, by epoch, and its effective cap
+   * is `cap` (0 where not given). `scanned` lists the epochs read. A test may
+   * change `chain` between two checks of one run. `newContracts` are the
+   * contracts the run's Hub transaction registers, for step 998's check.
    */
   const buildsHre = (
     reused: Record<string, string>,
@@ -179,14 +268,26 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       environment?: string;
       hubNames?: Record<string, string | undefined>;
       hubFails?: Error;
-      records?: Record<string, { evmAddress?: string; deployed: boolean }>;
+      records?: Record<string, { evmAddress?: string; deployed: boolean; deploymentBlock?: number }>;
       // The version of each contract the Hub names (`hubNames`) that the run does not reuse.
       live?: Record<string, string>;
+      chain?: {
+        block: number;
+        deployedIn: number;
+        epoch: number;
+        lock: number;
+        spends?: Record<number, bigint>;
+        cap?: bigint;
+      };
+      newContracts?: { name: string; addr: string }[];
     } = {},
   ) => {
     const read: string[] = [];
     const hubReads: string[] = [];
+    const scanned: number[] = [];
+    const { chain } = opts;
     const hubNames: Record<string, string | undefined> = {
+      ...(chain ? { Chronos: CHRONOS, ParametersStorage: PARAMETERS } : {}),
       ...Object.fromEntries(Object.keys(reused).map((name) => [name, addressOf[name]])),
       ...opts.hubNames,
     };
@@ -207,39 +308,604 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       ...opts.records,
     };
     const hre = {
-      artifacts: hardhat.artifacts,
+      artifacts: checkoutArtifacts,
       network: { name: opts.network ?? 'base_sepolia_v10', config: { environment: opts.environment ?? 'testnet' } },
       ethers: {
         getContractAt: async (name: string, address: string) => {
           if (name === 'Hub' && address === HUB) return hub;
           read.push(name);
-          if (name in reused && address === addressOf[name]) return { version: async () => reused[name] };
+          const contract: Record<string, unknown> = {};
           const live = opts.live?.[name];
-          if (live !== undefined && address === hubNames[name]) return { version: async () => live };
-          throw new Error(`unexpected getContractAt(${name}, ${address})`);
+          if (name in reused && address === addressOf[name]) contract.version = async () => reused[name];
+          else if (live !== undefined && address === hubNames[name]) contract.version = async () => live;
+          if (chain && name === 'Chronos' && address === CHRONOS) {
+            contract.getCurrentEpoch = async () => BigInt(chain.epoch);
+            contract.epochAtTimestamp = async (timestamp: number) => {
+              if (timestamp !== DEPLOYED_AT) throw new Error(`unexpected epochAtTimestamp(${timestamp})`);
+              return BigInt(chain.deployedIn);
+            };
+          }
+          if (chain && name === 'ParametersStorage' && address === hubNames.ParametersStorage) {
+            contract.publishingConvictionEpochs = async () => BigInt(chain.lock);
+          }
+          if (chain && name === 'ServiceSpendingStorage' && address === SPENDING) {
+            contract.epochServiceSpend = async (epoch: number) => {
+              scanned.push(epoch);
+              return chain.spends?.[epoch] ?? 0n;
+            };
+            contract.effectiveBaseServiceCap = async () => chain.cap ?? 0n;
+          }
+          if (Object.keys(contract).length === 0) throw new Error(`unexpected getContractAt(${name}, ${address})`);
+          return contract;
+        },
+        provider: {
+          getBlock: async (block: number) => (chain && block === chain.block ? { timestamp: DEPLOYED_AT } : null),
         },
       },
       helpers: {
         isDeployed: (name: string) => contracts[name]?.deployed === true,
         contractDeployments: { contracts },
+        newContracts: opts.newContracts ?? [],
       },
     };
-    return { hre, read, hubReads };
+    return { hre, read, hubReads, scanned };
   };
 
-  it("reads this checkout's builds from the build info: PublishingConviction 10.4.0, ServiceSubscriptions 1.4.0, StakingV10 and StakingKPI 10.2.0", async () => {
-    expect(await checkoutVersion(hardhat, 'PublishingConviction')).to.equal('10.4.0');
-    expect(await checkoutVersion(hardhat, 'ServiceSubscriptions')).to.equal('1.4.0');
+  it("reads this checkout's builds from the build info: PublishingConviction 10.5.0, ServiceSubscriptions 1.5.0, StakingV10 and StakingKPI 10.2.0", async () => {
+    expect(await checkoutVersion(hardhat, 'PublishingConviction')).to.equal('10.5.0');
+    expect(await checkoutVersion(hardhat, 'ServiceSubscriptions')).to.equal('1.5.0');
     expect(await checkoutVersion(hardhat, 'StakingV10')).to.equal('10.2.0');
     expect(await checkoutVersion(hardhat, 'StakingKPI')).to.equal('10.2.0');
-    expect(await checkoutVersion(hardhat, 'ServiceSpendingStorage')).to.equal('1.0.0');
+    expect(await checkoutVersion(hardhat, 'ServiceSpendingStorage')).to.equal('1.1.0');
+    expect(await checkoutVersion(hardhat, 'ParametersStorage')).to.equal('10.1.0');
+    expect(await checkoutVersion(hardhat, 'QueryInferenceStorage')).to.equal('1.1.0');
+    expect(await checkoutVersion(hardhat, 'ServiceSubscriptionsStorage')).to.equal('1.3.0');
+    expect(await checkoutVersion(hardhat, 'QueryInferenceSettlement')).to.equal('1.1.0');
+  });
+
+  it('refuses to leave the builds that read the marketplace settings from ParametersStorage beside one older than 10.1.0, and says to redeploy it', async () => {
+    const { hre } = buildsHre({ ParametersStorage: '10.0.4' });
+    const error = await failureOf(() => checkBuilds(hre as never));
+    for (const reader of [
+      'QueryInferenceStorage 1.1.0',
+      'QueryInferenceSettlement 1.1.0',
+      'ServiceSubscriptionsStorage 1.3.0',
+      'ServiceSubscriptions 1.5.0',
+      'ServiceSubscriptionsWallet 1.1.0',
+      'ServiceSpendingStorage 1.1.0',
+    ]) {
+      expect(error?.message).to.contain(`${reader} (this checkout's build)`);
+    }
+    expect(error?.message).to.contain(`beside ParametersStorage 10.0.4 at ${PARAMETERS} on base_sepolia_v10`);
+    expect(error?.message).to.contain('the batchState and maxBudgetsPerSubscription views nodes read would revert');
+    expect(error?.message).to.match(
+      /Set contracts\.ParametersStorage\.deployed to false in deployments\/base_sepolia_v10_contracts\.json, so this run redeploys it/,
+    );
+
+    // The same checkout with ParametersStorage built older: deploy from a newer checkout.
+    const { hre: older } = buildsHre({});
+    const built = await failureOf(() => checkBuilds({ ...older, artifacts: builtAs('ParametersStorage', '10.0.4') } as never));
+    expect(built?.message).to.contain("beside ParametersStorage 10.0.4 on base_sepolia_v10");
+    expect(built?.message).to.match(/Deploy from a checkout whose ParametersStorage is 10\.1\.0 or later\.$/);
+  });
+
+  it('lets those builds run beside a ParametersStorage of 10.1.0 or later, reused or deployed by the run', async () => {
+    for (const reused of [{ ParametersStorage: '10.1.0' }, { ParametersStorage: '10.10.0' }, {}] as Record<string, string>[]) {
+      const { hre } = buildsHre(reused);
+      expect(await failureOf(() => checkBuilds(hre as never)), JSON.stringify(reused)).to.equal(undefined);
+    }
+  });
+
+  it('refuses a reused ParametersStorage of 10.1.0 or later the Hub does not name, as a run that deployed it and stopped before its Hub transaction leaves it, before reading any other build', async () => {
+    // The Hub still names the store it had, 10.0.4, or none: the readers the run registers would read that one.
+    const OLD_PARAMETERS = '0x1000000000000000000000000000000000000014';
+    for (const named of [OLD_PARAMETERS, undefined]) {
+      for (const version of ['10.1.0', '10.10.0']) {
+        const { hre, read } = buildsHre(
+          { ParametersStorage: version },
+          { network: 'base_mainnet', environment: 'mainnet', hubNames: { ParametersStorage: named }, live: { ParametersStorage: '10.0.4' } },
+        );
+        const error = await failureOf(() => checkBuilds(hre as never));
+        expect(error?.message, `${version} ${named}`).to.contain(
+          `deployments/base_mainnet_contracts.json records ParametersStorage as deployed at ${PARAMETERS}, but the Hub ${HUB} ` +
+            `${named ? `names ${named}` : 'names no ParametersStorage'}: it is recorded and not registered.`,
+        );
+        expect(error?.message).to.contain(
+          'Send the Hub transaction the run that deployed it printed, or set contracts.ParametersStorage.deployed to false, ' +
+            'so this run redeploys it, and run the deploy again.',
+        );
+        expect(read, `${version} ${named}`).to.deep.equal(['ParametersStorage']);
+      }
+    }
+  });
+
+  it("refuses to keep a QueryInferenceStorage before 1.1.0 or a ServiceSubscriptionsStorage before 1.3.0 beside a ParametersStorage of 10.1.0 or later, reused or deployed by the run, before reading any other build, and says what replacing each takes: a migration, or, on a network that is not a mainnet one, a run that starts its state over where DKG_MARKETPLACE_STATE_RESET names the network", async () => {
+    const file = 'deployments/base_sepolia_v10_contracts.json';
+    for (const params of [{}, { ParametersStorage: '10.1.0' }] as Record<string, string>[]) {
+      for (const kept of [
+        { QueryInferenceStorage: '1.0.0' },
+        { ServiceSubscriptionsStorage: '1.2.0' },
+        { QueryInferenceStorage: '1.0.0', ServiceSubscriptionsStorage: '1.2.0' },
+      ] as Record<string, string>[]) {
+        // Alone, and beside builds of this release the run keeps, as on a network upgraded in place.
+        for (const others of [{}, { PublishingConviction: '10.5.0', ServiceSpendingStorage: '1.1.0' }] as Record<
+          string,
+          string
+        >[]) {
+          const label = JSON.stringify({ ...params, ...kept, ...others });
+          const { hre, read } = buildsHre({ ...params, ...kept, ...others });
+          const error = await failureOf(() => checkBuilds(hre as never));
+          const storages = Object.keys(kept);
+          expect(error?.message, label).to.contain(
+            `This run would keep ${storages.map((name) => `${name} ${kept[name]} at ${addressOf[name]}`).join(' and ')} ` +
+              `beside ParametersStorage 10.1.0 (${params.ParametersStorage ? `the deployed ${PARAMETERS}` : "this checkout's build"}) ` +
+              'on base_sepolia_v10.',
+          );
+          if (kept.QueryInferenceStorage) {
+            expect(error?.message, label).to.contain(
+              'Before 1.1.0, QueryInferenceStorage keeps its own copy of settings ParametersStorage holds: nodes would ' +
+                'read its own batch bounds from its batchState view',
+            );
+            expect(error?.message, label).to.contain("its countReceipts would fix each epoch's λ at its own value");
+          }
+          if (kept.ServiceSubscriptionsStorage) {
+            expect(error?.message, label).to.contain(
+              'Before 1.3.0, ServiceSubscriptionsStorage keeps its own copy of settings ParametersStorage holds: nodes ' +
+                'would read its own budgets per subscription from its maxBudgetsPerSubscription view',
+            );
+          }
+          const many = storages.length > 1;
+          const advice =
+            `Replacing ${many ? 'them' : 'it'} takes a migration that keeps ${many ? 'their' : 'its'} state, which ` +
+            'this deploy does not do. On a network that is not a mainnet one a run may start ' +
+            `${many ? 'their' : 'its'} state over instead, with ` +
+            storages.map((name) => `contracts.${name}.deployed`).join(' and ') +
+            ` set to false in ${file} and DKG_MARKETPLACE_STATE_RESET=base_sepolia_v10: it registers ` +
+            `${many ? 'new, empty ones' : 'a new, empty one'} in ${many ? 'their' : 'its'} place, which discards ` +
+            `what ${many ? 'each holds' : 'it holds'} (${heldBy(storages)}).`;
+          expect(error?.message?.endsWith(advice), `${label}: ${error?.message}`).to.equal(true);
+          expect(error?.message, label).to.not.match(/redeploys it/);
+          expect(read, label).to.deep.equal([...Object.keys(params), ...storages]);
+          // That followed: each recorded with deployed false, so the run registers this release's in place of the one
+          // the Hub names, which starts its state over: refused unless the variable names the network.
+          const followed = () =>
+            buildsHre(
+              { ...params, ...kept, ...others },
+              {
+                records: Object.fromEntries(storages.map((name) => [name, { evmAddress: addressOf[name], deployed: false }])),
+              },
+            ).hre as never;
+          const opening =
+            `This run would register ${many ? 'new, empty storages' : 'a new, empty storage'} in place of ` +
+            storages.map((name) => `the ${name} at ${addressOf[name]}`).join(' and ') +
+            ` the Hub names on base_sepolia_v10, which starts ${many ? 'their' : 'its'} state over and discards what ` +
+            `${many ? 'each holds' : 'it holds'} (${heldBy(storages)}). `;
+          const unset = await failureOf(() => checkBuilds(followed()));
+          expect(unset?.message, label).to.equal(
+            opening +
+              'A migration that keeps that state is the alternative, which this deploy does not do. On a network that ' +
+              'is not a mainnet one a run may start it over only where DKG_MARKETPLACE_STATE_RESET names the network, ' +
+              'and it is not set. To start it over, run the deploy again with ' +
+              `DKG_MARKETPLACE_STATE_RESET=base_sepolia_v10; to keep ${many ? 'them' : 'it'}, record ` +
+              `${many ? 'each' : 'it'} in ${file} at the address the Hub names, deployed true, and run the deploy again.`,
+          );
+          const another = await withStateReset('base_mainnet', () => failureOf(() => checkBuilds(followed())));
+          expect(another?.message, label).to.contain('names the network, and it names base_mainnet. To start it over');
+          expect(
+            await withStateReset('base_sepolia_v10', () => failureOf(() => checkBuilds(followed()))),
+            label,
+          ).to.equal(undefined);
+        }
+      }
+    }
+    // At the versions that read the settings from ParametersStorage, the storages are kept.
+    const current = buildsHre({ QueryInferenceStorage: '1.1.0', ServiceSubscriptionsStorage: '1.3.0' });
+    expect(await failureOf(() => checkBuilds(current.hre as never))).to.equal(undefined);
+    // On a mainnet network only a migration replaces them, and a run that would start them over is refused, whatever
+    // the variable says.
+    for (const network of SERVICE_SPENDING_MAINNETS) {
+      const at = { network, environment: 'mainnet' };
+      const kept = { QueryInferenceStorage: '1.0.0', ServiceSubscriptionsStorage: '1.2.0' };
+      const error = await withStateReset(network, () => failureOf(() => checkBuilds(buildsHre(kept, at).hre as never)));
+      expect(error?.message, network).to.match(
+        /Replacing them takes a migration that keeps their state, which this deploy does not do, so this network cannot take ParametersStorage 10\.1\.0 until one does\.$/,
+      );
+      expect(error?.message, network).to.not.contain('DKG_MARKETPLACE_STATE_RESET');
+      const records = {
+        QueryInferenceStorage: { evmAddress: QIS, deployed: false },
+        ServiceSubscriptionsStorage: { evmAddress: SSS, deployed: false },
+      };
+      const followed = await withStateReset(network, () =>
+        failureOf(() => checkBuilds(buildsHre(kept, { ...at, records }).hre as never)),
+      );
+      expect(followed?.message, network).to.equal(
+        `This run would register new, empty storages in place of the QueryInferenceStorage at ${QIS} and the ` +
+          `ServiceSubscriptionsStorage at ${SSS} the Hub names on ${network}, which starts their state over and ` +
+          `discards what each holds (${heldBy(['QueryInferenceStorage', 'ServiceSubscriptionsStorage'])}). On a ` +
+          'mainnet network the deploy never does that: keeping that state takes a migration, which this deploy does ' +
+          `not do. To keep them, record each in deployments/${network}_contracts.json at the address the Hub names, ` +
+          'deployed true, and run the deploy again.',
+      );
+    }
+  });
+
+  it('refuses to keep a ServiceSpendingStorage before 1.1.0 beside a ParametersStorage of 10.1.0 or later, after every other check but the last, and says what replacing it takes: a migration, or, on a network that is not a mainnet one and only where it holds no base spends, a run that starts it over', async () => {
+    const records = { ServiceSpendingStorage: { evmAddress: SPENDING, deployed: true, deploymentBlock: SPENDING_BLOCK } };
+    for (const params of [{}, { ParametersStorage: '10.1.0' }] as Record<string, string>[]) {
+      const label = JSON.stringify(params);
+      const kept = { ...params, ServiceSpendingStorage: '1.0.0', PublishingConviction: '10.5.0' };
+      const keeps =
+        `This run would keep ServiceSpendingStorage 1.0.0 at ${SPENDING} beside ParametersStorage 10.1.0 ` +
+        `(${params.ParametersStorage ? `the deployed ${PARAMETERS}` : "this checkout's build"}) on base_sepolia_v10. ` +
+        'Before 1.1.0 it keeps its own base-service cap per window, which it enforces, so ' +
+        "ParametersStorage's cap, the one the deploy sets, would not apply on this network. ";
+      // It holds base spends, which a new one would lose: it needs a migration.
+      const holding = buildsHre(kept, { records, chain: { ...CHAIN, spends: { 661: 7n, 700: 1n } } });
+      const error = await failureOf(() => checkBuilds(holding.hre as never));
+      expect(error?.message, label).to.contain(
+        keeps +
+          'It holds base spends, in 2 epochs, from 661 to 700. A ServiceSpendingStorage is never replaced while it ' +
+          'holds base spends',
+      );
+      expect(error?.message, label).to.match(
+        /Moving them to a new one needs a migration that keeps them, which this deploy does not do, so this network cannot take ParametersStorage 10\.1\.0 until one does\.$/,
+      );
+      expect(error?.message, label).to.not.match(/deployed to false|redeploys it/);
+      // It holds none, read from the epoch it was deployed in to the last a spend can reach: a new one loses nothing.
+      const empty = buildsHre(kept, { records, chain: CHAIN });
+      expect((await failureOf(() => checkBuilds(empty.hre as never)))?.message, label).to.equal(
+        keeps +
+          'It holds no base spends (read from epoch 660 to 702). Replacing it takes a migration that keeps its ' +
+          'state, which this deploy does not do. On a network that is not a mainnet one a run may start its state ' +
+          'over instead, with contracts.ServiceSpendingStorage.deployed set to false in ' +
+          'deployments/base_sepolia_v10_contracts.json and DKG_MARKETPLACE_STATE_RESET=base_sepolia_v10: it ' +
+          `registers a new, empty one in its place, which discards what it holds (${heldBy(['ServiceSpendingStorage'])}).`,
+      );
+      expect(empty.scanned, label).to.deep.equal(SCANNED);
+      // On a mainnet network only a migration replaces it.
+      const mainnet = buildsHre(kept, { network: 'base_mainnet', environment: 'mainnet', records, chain: CHAIN });
+      expect((await failureOf(() => checkBuilds(mainnet.hre as never)))?.message, label).to.match(
+        /It holds no base spends \(read from epoch 660 to 702\)\. Replacing it takes a migration that keeps its state, which this deploy does not do, so this network cannot take ParametersStorage 10\.1\.0 until one does\.$/,
+      );
+      // At 1.1.0 it reads the cap from ParametersStorage, and the run goes through.
+      const current = buildsHre({ ...params, ServiceSpendingStorage: '1.1.0', PublishingConviction: '10.5.0' });
+      expect(await failureOf(() => checkBuilds(current.hre as never)), label).to.equal(undefined);
+    }
+    // Every other refusal comes first: here, a StakingV10 before 10.2.0 beside the storage the Hub names.
+    const { hre } = buildsHre({ ServiceSpendingStorage: '1.0.0', StakingV10: '10.1.0' });
+    const error = await failureOf(() => checkBuilds(hre as never));
+    expect(error?.message).to.contain('StakingV10 and StakingKPI must be 10.2.0 or later there for good');
+    expect(error?.message).to.not.contain('This run would keep ServiceSpendingStorage');
+  });
+
+  /**
+   * testnet-canary's records: every marketplace contract but StakingV10 and
+   * StakingKPI recorded to redeploy at the address the Hub names, at the
+   * version there, StakingV10 and StakingKPI 10.2.0 kept. `chain` changes what
+   * the run reads of the ServiceSpendingStorage, and the Hub transaction of
+   * the run registers `newContracts`.
+   */
+  const QI_SETTLEMENT = '0x1000000000000000000000000000000000000015';
+  const SS_WALLET = '0x1000000000000000000000000000000000000016';
+  const canaryLive: Record<string, [string, string]> = {
+    ParametersStorage: [PARAMETERS, '10.0.4'],
+    QueryInferenceStorage: [QIS, '1.0.0'],
+    QueryInferenceSettlement: [QI_SETTLEMENT, '1.0.0'],
+    ServiceSubscriptionsStorage: [SSS, '1.2.0'],
+    ServiceSubscriptions: [SS, '1.4.0'],
+    ServiceSubscriptionsWallet: [SS_WALLET, '1.0.0'],
+    ServiceSpendingStorage: [SPENDING, '1.0.0'],
+    PublishingConviction: [PUBLISHING_CONVICTION, '10.4.0'],
+  };
+  const canaryHre = (
+    chain: { block: number; deployedIn: number; epoch: number; lock: number; spends?: Record<number, bigint>; cap?: bigint },
+    opts: { network?: string; environment?: string; newContracts?: { name: string; addr: string }[] } = {},
+  ) =>
+    buildsHre(
+      { StakingV10: '10.2.0', StakingKPI: '10.2.0' },
+      {
+        ...opts,
+        hubNames: Object.fromEntries(Object.entries(canaryLive).map(([name, [address]]) => [name, address])),
+        live: Object.fromEntries(Object.entries(canaryLive).map(([name, [, version]]) => [name, version])),
+        records: Object.fromEntries(
+          Object.entries(canaryLive).map(([name, [evmAddress]]) => [
+            name,
+            { evmAddress, deployed: false, ...(name === 'ServiceSpendingStorage' ? { deploymentBlock: SPENDING_BLOCK } : {}) },
+          ]),
+        ),
+        chain,
+      },
+    );
+  const CANARY_STORAGES = ['QueryInferenceStorage', 'ServiceSubscriptionsStorage', 'ServiceSpendingStorage'];
+  /** How a refusal to start the canary's storages over opens, at step 000 or at step 998's Hub transaction. */
+  const canaryOpening = (network: string, hub = false) =>
+    `${hub ? "This run's Hub transaction" : 'This run'} would register new, empty storages in place of the ` +
+    `QueryInferenceStorage at ${QIS}, the ServiceSubscriptionsStorage at ${SSS} and the ServiceSpendingStorage at ` +
+    `${SPENDING} the Hub names on ${network}, which starts their state over and discards what each holds ` +
+    `(${heldBy(CANARY_STORAGES)}). `;
+
+  it("lets testnet-canary's records through, every marketplace contract but StakingV10 and StakingKPI set to redeploy, only where DKG_MARKETPLACE_STATE_RESET names the network, the ServiceSpendingStorage the Hub names holds no base spends and its cap is 0", async () => {
+    const opening = canaryOpening('base_sepolia_v10');
+    // The variable unset: refused, with what each storage holds, the migration that would keep it, and how to start
+    // them over or keep them. The cap is read first, then the storage for spends, from the epoch it was deployed in.
+    const unset = canaryHre({ ...CHAIN });
+    expect((await failureOf(() => checkBuilds(unset.hre as never)))?.message).to.equal(
+      opening +
+        'A migration that keeps that state is the alternative, which this deploy does not do. On a network that is ' +
+        'not a mainnet one a run may start it over only where DKG_MARKETPLACE_STATE_RESET names the network, and it ' +
+        'is not set. To start it over, run the deploy again with DKG_MARKETPLACE_STATE_RESET=base_sepolia_v10; to ' +
+        'keep them, record each in deployments/base_sepolia_v10_contracts.json at the address the Hub names, ' +
+        'deployed true, and run the deploy again.',
+    );
+    expect(unset.scanned).to.deep.equal(SCANNED);
+    expect(unset.read).to.deep.equal([
+      'StakingV10',
+      'StakingKPI',
+      'ServiceSpendingStorage',
+      'Chronos',
+      'ParametersStorage',
+      'ServiceSpendingStorage',
+    ]);
+    // Naming another network, or empty: refused the same way.
+    for (const value of ['base_mainnet', '']) {
+      const other = await withStateReset(value, () => failureOf(() => checkBuilds(canaryHre({ ...CHAIN }).hre as never)));
+      expect(other?.message, value).to.contain(
+        `names the network, and ${value ? `it names ${value}` : 'it is not set'}. To start it over`,
+      );
+    }
+    // Naming this network, with no base spends and a cap of 0: through, and it says what it starts over.
+    const allowed = canaryHre({ ...CHAIN });
+    const lines = await withStateReset('base_sepolia_v10', () => captured(() => checkBuilds(allowed.hre as never)));
+    expect(lines).to.deep.equal([
+      `[DKG_MARKETPLACE_STATE_RESET] ${opening}DKG_MARKETPLACE_STATE_RESET names base_sepolia_v10, so the run goes ` +
+        "on. Keep the ServiceSpendingStorage's cap at 0 until the Hub transaction is mined.",
+    ]);
+    expect(allowed.scanned).to.deep.equal(SCANNED);
+    // A cap above 0: refused, whatever the variable says, until the Hub owner sets it to 0.
+    for (const value of ['base_sepolia_v10', undefined]) {
+      const capped = await withStateReset(value, () =>
+        failureOf(() => checkBuilds(canaryHre({ ...CHAIN, cap: 5n * 10n ** 18n }).hre as never)),
+      );
+      expect(capped?.message, String(value)).to.equal(
+        opening +
+          "The ServiceSpendingStorage's effective cap per window (effectiveBaseServiceCap) is 5000000000000000000, " +
+          'so an account could record a base spend in it before the Hub transaction is mined, which the new one ' +
+          'would not hold. Have the Hub owner set the cap per window to 0 (on the storage itself before 1.1.0, in ' +
+          'ParametersStorage from 1.1.0) and keep it there until the Hub transaction is mined. Then run the deploy ' +
+          'again.',
+      );
+    }
+    // Base spends, in any epoch read, the first and the last included: refused whatever the variable says, before the
+    // cap, and it never says to redeploy it.
+    for (const epoch of [660, 689, 702]) {
+      for (const value of ['base_sepolia_v10', undefined]) {
+        const spends = { [epoch]: epoch === 689 ? 5n * 10n ** 18n : 1n };
+        const holding = await withStateReset(value, () =>
+          failureOf(() => checkBuilds(canaryHre({ ...CHAIN, spends, cap: 1n }).hre as never)),
+        );
+        expect(holding?.message, `${epoch} ${value}`).to.equal(
+          opening +
+            `The ServiceSpendingStorage holds base spends, in epoch ${epoch}. A ServiceSpendingStorage is never ` +
+            'replaced while it holds base spends: a new one starts empty, so every epoch those spends came from ' +
+            'would pay them twice, from the publishing pool and from the query/inference pool. Moving them to a new ' +
+            'one needs a migration that keeps them, which this deploy does not do, whatever ' +
+            'DKG_MARKETPLACE_STATE_RESET says. Set contracts.ServiceSpendingStorage.deployed back to true, so this ' +
+            'run reuses it, and run the deploy again.',
+        );
+      }
+    }
+    // On a mainnet network the same records are refused whatever the variable says, and no storage is read.
+    for (const network of SERVICE_SPENDING_MAINNETS) {
+      const mainnet = canaryHre({ ...CHAIN }, { network, environment: 'mainnet' });
+      const refused = await withStateReset(network, () => failureOf(() => checkBuilds(mainnet.hre as never)));
+      expect(refused?.message, network).to.equal(
+        canaryOpening(network) +
+          'On a mainnet network the deploy never does that: keeping that state takes a migration, which this ' +
+          `deploy does not do. To keep them, record each in deployments/${network}_contracts.json at the address ` +
+          'the Hub names, deployed true, and run the deploy again.',
+      );
+      expect(mainnet.scanned, network).to.deep.equal([]);
+      expect(mainnet.read, network).to.deep.equal(['StakingV10', 'StakingKPI']);
+    }
+  });
+
+  it("checks again at step 998, right before the Hub transaction, that the storages it would start over may be: the variable, and the write barrier since step 000 read the ServiceSpendingStorage", async () => {
+    const NEW: Record<string, string> = {
+      ParametersStorage: '0x4000000000000000000000000000000000000001',
+      QueryInferenceStorage: '0x4000000000000000000000000000000000000002',
+      ServiceSubscriptionsStorage: '0x4000000000000000000000000000000000000003',
+      ServiceSpendingStorage: '0x4000000000000000000000000000000000000004',
+      PublishingConviction: '0x4000000000000000000000000000000000000005',
+    };
+    const newContracts = Object.entries(NEW).map(([name, addr]) => ({ name, addr }));
+    const opening = canaryOpening('base_sepolia_v10', true);
+    const after =
+      'So step 998 neither prints nor sends the Hub transaction: nothing this run deployed is registered, and ' +
+      'deployments/base_sepolia_v10_contracts.json records all of it as deployed, which a later run would reuse and ' +
+      'never register. There, set contracts.ParametersStorage.deployed, contracts.QueryInferenceStorage.deployed, ' +
+      'contracts.ServiceSubscriptionsStorage.deployed, contracts.ServiceSpendingStorage.deployed and ' +
+      'contracts.PublishingConviction.deployed to false, so the next run deploys each again, and record ' +
+      `contracts.QueryInferenceStorage at ${QIS}, contracts.ServiceSubscriptionsStorage at ${SSS} and ` +
+      `contracts.ServiceSpendingStorage at ${SPENDING}, the address the Hub names, where deployed true keeps each. ` +
+      'Then run the deploy again.';
+    /** Step 000 of a run, where it passes, then step 998's check after `between` changed the chain. */
+    const run = async (between: (chain: typeof CHAIN & { spends?: Record<number, bigint>; cap?: bigint }) => void) => {
+      const chain: typeof CHAIN & { spends?: Record<number, bigint>; cap?: bigint } = { ...CHAIN };
+      const built = canaryHre(chain, { newContracts });
+      return withStateReset('base_sepolia_v10', async () => {
+        expect(await failureOf(() => checkBuilds(built.hre as never))).to.equal(undefined);
+        built.scanned.length = 0;
+        between(chain);
+        let lines: string[] = [];
+        const error = await failureOf(async () => {
+          lines = await captured(() => requireStateResetsBeforeHub(built.hre as never));
+        });
+        return { error, lines, scanned: [...built.scanned] };
+      });
+    };
+    // Nothing changed: through, and it says what the transaction starts over. It reads the storage from the epoch 000
+    // saw as current, 689, where a spend recorded since would land, to the last one a spend can reach now.
+    const same = await run((chain) => {
+      chain.epoch = 690;
+    });
+    expect(same.error).to.equal(undefined);
+    expect(same.lines).to.deep.equal([
+      `[DKG_MARKETPLACE_STATE_RESET] ${opening}DKG_MARKETPLACE_STATE_RESET names base_sepolia_v10, so the Hub ` +
+        "transaction goes on. Keep the ServiceSpendingStorage's cap at 0 until the Hub transaction is mined.",
+    ]);
+    expect(same.scanned).to.deep.equal(Array.from({ length: 15 }, (_, i) => 689 + i));
+    // A spend before that epoch was there when 000 read it, so it is not read again.
+    expect((await run((chain) => (chain.spends = { 688: 1n }))).error).to.equal(undefined);
+    // A spend recorded since 000 read it: refused, and it says how to go on.
+    const spent = await run((chain) => (chain.spends = { 689: 2n }));
+    expect(spent.error?.message).to.equal(
+      opening +
+        'The ServiceSpendingStorage holds base spends, in epoch 689, recorded since step 000 of this run read it. A ' +
+        'ServiceSpendingStorage is never replaced while it holds base spends: a new one starts empty, so every epoch ' +
+        'those spends came from would pay them twice, from the publishing pool and from the query/inference pool. ' +
+        'Moving them to a new one needs a migration that keeps them, which this deploy does not do, whatever ' +
+        `DKG_MARKETPLACE_STATE_RESET says. ${after}`,
+    );
+    // A cap raised since: refused.
+    const capped = await run((chain) => (chain.cap = 1n));
+    expect(capped.error?.message).to.equal(
+      opening +
+        "The ServiceSpendingStorage's effective cap per window (effectiveBaseServiceCap) is 1, so an account could " +
+        'record a base spend in it before the Hub transaction is mined, which the new one would not hold. Have the ' +
+        'Hub owner set the cap per window to 0 (on the storage itself before 1.1.0, in ParametersStorage from 1.1.0) ' +
+        `and keep it there until the Hub transaction is mined. ${after}`,
+    );
+    // Step 000 of this run did not read it: refused, as the run cannot tell what was recorded since.
+    const unread = canaryHre({ ...CHAIN }, { newContracts });
+    const error = await withStateReset('base_sepolia_v10', () =>
+      failureOf(() => requireStateResetsBeforeHub(unread.hre as never)),
+    );
+    expect(error?.message).to.equal(
+      opening +
+        'Step 000 of this run did not read the ServiceSpendingStorage for base spends, so this run cannot tell ' +
+        `whether any were recorded since. ${after}`,
+    );
+    // The variable unset by then: refused.
+    const unset = canaryHre({ ...CHAIN }, { newContracts });
+    await withStateReset('base_sepolia_v10', () => failureOf(() => checkBuilds(unset.hre as never)));
+    expect((await failureOf(() => requireStateResetsBeforeHub(unset.hre as never)))?.message).to.equal(
+      opening +
+        'A migration that keeps that state is the alternative, which this deploy does not do. On a network that is ' +
+        'not a mainnet one a run may start it over only where DKG_MARKETPLACE_STATE_RESET names the network, and it ' +
+        `is not set. ${after}`,
+    );
+    // On a mainnet network: refused, whatever the variable says, reading no storage.
+    for (const network of SERVICE_SPENDING_MAINNETS) {
+      const mainnet = canaryHre({ ...CHAIN }, { network, environment: 'mainnet', newContracts });
+      const refused = await withStateReset(network, () =>
+        failureOf(() => requireStateResetsBeforeHub(mainnet.hre as never)),
+      );
+      expect(refused?.message, network).to.contain(
+        `${canaryOpening(network, true)}On a mainnet network the deploy never does that: keeping that state takes a ` +
+          'migration, which this deploy does not do. So step 998 neither prints nor sends the Hub transaction',
+      );
+      expect(mainnet.read, network).to.deep.equal([]);
+    }
+  });
+
+  it("step 998's check lets the fresh path through, reading only whether the Hub names each storage the transaction registers, and reads nothing on NeuroWeb mainnet or a development network", async () => {
+    const newContracts = [
+      { name: 'QueryInferenceStorage', addr: QIS },
+      { name: 'ServiceSubscriptionsStorage', addr: SSS },
+      { name: 'ServiceSpendingStorage', addr: SPENDING },
+      { name: 'ServiceSubscriptions', addr: SS },
+    ];
+    for (const [network, environment] of [
+      ['base_sepolia_v10', 'testnet'],
+      ...SERVICE_SPENDING_MAINNETS.map((name) => [name, 'mainnet']),
+    ]) {
+      const fresh = buildsHre({}, { network, environment, newContracts });
+      expect(await failureOf(() => requireStateResetsBeforeHub(fresh.hre as never)), network).to.equal(undefined);
+      expect(fresh.hubReads, network).to.deep.equal([
+        'QueryInferenceStorage',
+        'ServiceSubscriptionsStorage',
+        'ServiceSpendingStorage',
+      ]);
+      expect(fresh.read, network).to.deep.equal([]);
+      // The Hub names the one the transaction registers: nothing is started over.
+      const same = buildsHre(
+        {},
+        { network, environment, newContracts, hubNames: { QueryInferenceStorage: QIS, ServiceSpendingStorage: SPENDING } },
+      );
+      expect(await failureOf(() => requireStateResetsBeforeHub(same.hre as never)), network).to.equal(undefined);
+    }
+    for (const [network, environment] of [
+      ['neuroweb_mainnet', 'mainnet'],
+      ['hardhat', 'development'],
+    ]) {
+      const skipped = buildsHre({}, { network, environment, newContracts, hubNames: { QueryInferenceStorage: SS } });
+      expect(await failureOf(() => requireStateResetsBeforeHub(skipped.hre as never)), network).to.equal(undefined);
+      expect(skipped.hubReads, network).to.deep.equal([]);
+    }
+  });
+
+  it('refuses a reused QueryInferenceStorage or ServiceSubscriptionsStorage the Hub does not name while it names another, as a run that deployed it and stopped before its Hub transaction leaves it, and never says to redeploy it', async () => {
+    const OLD = '0x3000000000000000000000000000000000000009';
+    for (const name of ['QueryInferenceStorage', 'ServiceSubscriptionsStorage']) {
+      const version = name === 'QueryInferenceStorage' ? '1.1.0' : '1.3.0';
+      for (const [network, environment] of [
+        ['base_sepolia_v10', 'testnet'],
+        ...SERVICE_SPENDING_MAINNETS.map((n) => [n, 'mainnet']),
+      ]) {
+        const label = `${name} ${network}`;
+        const { hre } = buildsHre({ [name]: version }, { network, environment, hubNames: { [name]: OLD } });
+        const error = await failureOf(() => checkBuilds(hre as never));
+        expect(error?.message, label).to.contain(
+          `deployments/${network}_contracts.json records ${name} as deployed at ${addressOf[name]}, but the Hub ` +
+            `${HUB} names ${OLD}: it is recorded and not registered, so this run would neither register it nor keep ` +
+            'the one the Hub names on record. ',
+        );
+        expect(error?.message?.endsWith(
+          `To keep the one the Hub names, record it (contracts.${name}, at ${OLD}, deployed true), and run the ` +
+            'deploy again.',
+        ), label).to.equal(true);
+        if (environment === 'mainnet') expect(error?.message, label).to.not.contain('Hub transaction');
+        else {
+          expect(error?.message, label).to.contain(
+            'If the run that deployed it printed a Hub transaction that is not sent yet, sending it registers it in ' +
+              "place of the one the Hub names, which starts that one's state over. ",
+          );
+        }
+        expect(error?.message, label).to.not.match(/deployed to false|redeploys it/);
+      }
+      // Named at its recorded address: kept.
+      expect(await failureOf(() => checkBuilds(buildsHre({ [name]: version }).hre as never)), name).to.equal(undefined);
+    }
+  });
+
+  it('lets a run through that deploys ParametersStorage and every marketplace storage from this checkout, as on Base and Gnosis mainnet, with no DKG_MARKETPLACE_STATE_RESET, and reads none of them: the Hub names none', async () => {
+    for (const [network, environment] of [
+      ['base_sepolia_v10', 'testnet'],
+      ...SERVICE_SPENDING_MAINNETS.map((name) => [name, 'mainnet']),
+    ]) {
+      const { hre, read, hubReads } = buildsHre(
+        {},
+        {
+          network,
+          environment,
+          records: {
+            ParametersStorage: { evmAddress: PARAMETERS, deployed: false },
+            QueryInferenceStorage: { evmAddress: QIS, deployed: false },
+            ServiceSubscriptionsStorage: { evmAddress: SSS, deployed: false },
+          },
+        },
+      );
+      expect(await failureOf(() => checkBuilds(hre as never)), network).to.equal(undefined);
+      expect(read, network).to.deep.equal([]);
+      expect(hubReads, network).to.include.members(['QueryInferenceStorage', 'ServiceSubscriptionsStorage']);
+    }
   });
 
   /** This checkout's build info, with the `_VERSION` of `contract`'s source read as `version`. */
   const builtAs = (contract: string, version: string) => ({
-    readArtifact: hardhat.artifacts.readArtifact.bind(hardhat.artifacts),
+    readArtifact: checkoutArtifacts.readArtifact,
     getBuildInfo: async (fqn: string) => {
-      const info = await hardhat.artifacts.getBuildInfo(fqn);
+      const info = await checkoutArtifacts.getBuildInfo(fqn);
       const [source, name] = fqn.split(':');
       if (name !== contract) return info;
       const content = info!.input.sources[source].content.replace(/(constant\s+_VERSION\s*=\s*")[^"]+"/, `$1${version}"`);
@@ -254,19 +920,33 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       [{ input: { sources: { [artifact.sourceName]: { content: 'contract ServiceSubscriptions {}' } } } }, 'declares no _VERSION'],
     ] as const) {
       const { hre } = buildsHre({ PublishingConviction: '10.3.0' });
-      const artifacts = { readArtifact: hardhat.artifacts.readArtifact.bind(hardhat.artifacts), getBuildInfo: async () => buildInfo };
+      const artifacts = {
+        readArtifact: checkoutArtifacts.readArtifact,
+        getBuildInfo: async (fqn: string) =>
+          fqn.endsWith(':ServiceSubscriptions') ? buildInfo : checkoutArtifacts.getBuildInfo(fqn),
+      };
       const error = await failureOf(() => checkBuilds({ ...hre, artifacts } as never));
       expect(error?.message).to.contain('Cannot read the version of the ServiceSubscriptions build this run would deploy');
       expect(error?.message).to.contain(why);
     }
+    // ParametersStorage, read first, as the marketplace builds read their settings from it.
+    const { hre } = buildsHre({ PublishingConviction: '10.3.0' });
+    const artifacts = { readArtifact: hardhat.artifacts.readArtifact.bind(hardhat.artifacts), getBuildInfo: async () => undefined };
+    const error = await failureOf(() => checkBuilds({ ...hre, artifacts } as never));
+    expect(error?.message).to.contain('Cannot read the version of the ParametersStorage build this run would deploy');
   });
 
-  it("lets this checkout's builds through when all are deployed from it, ServiceSpendingStorage among them, and asks the Hub only whether it names one and which PublishingConviction it names", async () => {
+  it("lets this checkout's builds through when all are deployed from it, ServiceSpendingStorage among them, and asks the Hub only whether it names one, which PublishingConviction it names, and whether it names a QueryInferenceStorage or a ServiceSubscriptionsStorage the run would start over", async () => {
     for (const network of [undefined, ...SERVICE_SPENDING_MAINNETS]) {
       const { hre, read, hubReads } = buildsHre({}, network ? { network, environment: 'mainnet' } : {});
       expect(await failureOf(() => checkBuilds(hre as never)), network).to.equal(undefined);
       expect(read).to.have.length(0);
-      expect(hubReads).to.deep.equal(['ServiceSpendingStorage', 'PublishingConviction']);
+      expect(hubReads).to.deep.equal([
+        'ServiceSpendingStorage',
+        'PublishingConviction',
+        'QueryInferenceStorage',
+        'ServiceSubscriptionsStorage',
+      ]);
     }
     // The PublishingConviction it names, which this run replaces, older than 10.4.0: read, and let through.
     for (const version of ['10.0.8', '10.2.0', '10.3.0']) {
@@ -276,25 +956,25 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     }
   });
 
-  it('lets a run through that leaves a StakingV10 and StakingKPI from 10.2.0 on, beside PublishingConviction 10.4.0 or later with ServiceSubscriptions 1.4.0 or later and the storage the Hub names, or an older pair', async () => {
+  it('lets a run through that leaves a StakingV10 and StakingKPI from 10.2.0 on, beside PublishingConviction 10.4.0 or later with ServiceSubscriptions 1.4.0 or later (10.5.0 with 1.5.0) and the storage the Hub names, or an older pair', async () => {
     for (const reused of [
       { StakingV10: '10.2.3' },
       { StakingKPI: '10.2.0' },
-      { ServiceSubscriptions: '1.4.0' },
+      { ServiceSubscriptions: '1.5.0' },
       { ServiceSubscriptions: '1.10.0', StakingV10: '10.2.0', StakingKPI: '10.3.0' },
       // A ServiceSpendingStorage the Hub names, beside builds that read it.
-      { ServiceSpendingStorage: '1.0.0' },
-      { ServiceSpendingStorage: '1.0.0', PublishingConviction: '10.4.0' },
-      { ServiceSpendingStorage: '1.0.0', PublishingConviction: '11.0.0', StakingV10: '10.2.0' },
+      { ServiceSpendingStorage: '1.1.0' },
+      { ServiceSpendingStorage: '1.1.0', PublishingConviction: '10.5.0' },
+      { ServiceSpendingStorage: '1.1.0', PublishingConviction: '11.0.0', StakingV10: '10.2.0' },
       {
-        ServiceSpendingStorage: '1.0.0',
-        PublishingConviction: '10.4.1',
+        ServiceSpendingStorage: '1.1.0',
+        PublishingConviction: '10.5.1',
         ServiceSubscriptions: '1.10.0',
         StakingV10: '10.3.0',
         StakingKPI: '10.2.1',
       },
       {
-        ServiceSpendingStorage: '1.0.0',
+        ServiceSpendingStorage: '1.1.0',
         PublishingConviction: '10.4.0',
         ServiceSubscriptions: '1.4.0',
         StakingV10: '10.2.0',
@@ -305,7 +985,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       { PublishingConviction: '10.3.0', ServiceSubscriptions: '1.3.0', StakingV10: '10.2.0', StakingKPI: '10.2.0' },
       { PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0', StakingV10: '10.2.0' },
       { PublishingConviction: '10.0.8', ServiceSubscriptions: '1.2.0' },
-      { ServiceSpendingStorage: '1.0.0', PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0' },
+      { ServiceSpendingStorage: '1.1.0', PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0' },
     ] as Record<string, string>[]) {
       const { hre, read } = buildsHre(reused);
       expect(await failureOf(() => checkBuilds(hre as never)), JSON.stringify(reused)).to.equal(undefined);
@@ -315,10 +995,10 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
 
   it('refuses a run that would leave ServiceSubscriptions 1.3.0 or later beside PublishingConviction 10.2.0 or 10.0.8, and names the redeploy flag', async () => {
     for (const version of ['10.2.0', '10.2.5', '10.0.8', '10.0.7']) {
-      // ServiceSubscriptions 1.4.0 from this checkout, beside a reused PublishingConviction.
+      // ServiceSubscriptions 1.5.0 from this checkout, beside a reused PublishingConviction.
       const error = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: version }).hre as never));
-      expect(error?.message, version).to.contain('ServiceSubscriptions 1.4.0 needs PublishingConviction 10.4.0 or later on base_sepolia_v10');
-      expect(error?.message).to.contain(`ServiceSubscriptions 1.4.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
+      expect(error?.message, version).to.contain('ServiceSubscriptions 1.5.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
+      expect(error?.message).to.contain(`ServiceSubscriptions 1.5.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
       expect(error?.message).to.match(/every funding of its services would revert/);
       expect(error?.message).to.contain('contracts.PublishingConviction.deployed to false in deployments/base_sepolia_v10_contracts.json');
       expect(error?.message).to.match(/same Hub transaction/);
@@ -336,11 +1016,11 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     expect(both?.message).to.not.match(/same Hub transaction|would leave/);
   });
 
-  it('refuses a run that would leave ServiceSubscriptions 1.4.0 beside PublishingConviction 10.3.x, whose budget view would revert, and names the redeploy flag', async () => {
+  it('refuses a run that would leave ServiceSubscriptions 1.4.0 or later beside PublishingConviction 10.3.x, whose budget view would revert, and names the redeploy flag', async () => {
     for (const version of ['10.3.0', '10.3.4']) {
       const error = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: version }).hre as never));
-      expect(error?.message, version).to.contain('ServiceSubscriptions 1.4.0 needs PublishingConviction 10.4.0 or later on base_sepolia_v10');
-      expect(error?.message).to.contain(`ServiceSubscriptions 1.4.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
+      expect(error?.message, version).to.contain('ServiceSubscriptions 1.5.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
+      expect(error?.message).to.contain(`ServiceSubscriptions 1.5.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
       expect(error?.message).to.contain(
         'Its currentWindowAllowance would read serviceBaseRemaining, which that build lacks, so it would revert for every account.',
       );
@@ -358,10 +1038,33 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     expect(both?.message).to.contain('so this run redeploys it and its Hub transaction registers it');
   });
 
+  it('refuses a run that would leave ServiceSubscriptions 1.5.0 or later beside PublishingConviction 10.4.x, which refuses every account funding while a treasury is set, and names the redeploy flag', async () => {
+    for (const version of ['10.4.0', '10.4.2']) {
+      const error = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: version }).hre as never));
+      expect(error?.message, version).to.contain('ServiceSubscriptions 1.5.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
+      expect(error?.message).to.contain(`ServiceSubscriptions 1.5.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
+      expect(error?.message).to.contain(
+        'While a treasury is set every account funding would revert.',
+      );
+      expect(error?.message).to.not.match(/serviceBaseRemaining|every funding of its services/);
+      expect(error?.message).to.contain('contracts.PublishingConviction.deployed to false in deployments/base_sepolia_v10_contracts.json');
+      expect(error?.message).to.match(/same Hub transaction/);
+    }
+    const both = await failureOf(() =>
+      checkBuilds(buildsHre({ PublishingConviction: '10.4.0', ServiceSubscriptions: '1.5.0' }).hre as never),
+    );
+    expect(both?.message).to.contain(
+      `but the Hub already names ServiceSubscriptions 1.5.0 (the deployed ${SS}) beside PublishingConviction 10.4.0 (the deployed ${PUBLISHING_CONVICTION})`,
+    );
+    expect(both?.message).to.contain('while a treasury is set every account funding reverts.');
+    expect(both?.message).to.contain('so this run redeploys it and its Hub transaction registers it');
+  });
+
   it("refuses a reused ServiceSubscriptions beside this checkout's PublishingConviction when that build is older than the one it needs", async () => {
     for (const [subscriptions, publishing, needed] of [
       ['1.3.0', '10.2.0', '10.3.0'],
       ['1.4.0', '10.3.0', '10.4.0'],
+      ['1.5.0', '10.4.0', '10.5.0'],
     ]) {
       const { hre } = buildsHre({ ServiceSubscriptions: subscriptions });
       const error = await failureOf(() => checkBuilds({ ...hre, artifacts: builtAs('PublishingConviction', publishing) } as never));
@@ -398,18 +1101,19 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       [{ StakingV10: '10.1.0' }, { StakingV10: '10.2.0' }],
       [{ StakingKPI: '10.1.0' }, { StakingKPI: '10.2.0' }],
       [{ StakingV10: '10.1.3', StakingKPI: '10.0.2' }, { StakingV10: '10.2.0', StakingKPI: '10.2.0' }],
-      // ServiceSubscriptions 1.3.0 needs no more than 10.3.0, but 10.4.0 needs 1.4.0.
-      [{ ServiceSubscriptions: '1.3.0' }, { ServiceSubscriptions: '1.4.0' }],
+      // ServiceSubscriptions 1.3.0 needs no more than 10.3.0, and 1.4.0 no more than 10.4.0, but 10.5.0 needs 1.5.0.
+      [{ ServiceSubscriptions: '1.3.0' }, { ServiceSubscriptions: '1.5.0' }],
+      [{ ServiceSubscriptions: '1.4.0' }, { ServiceSubscriptions: '1.5.0' }],
       // A deployed 10.4.0, beside the storage the Hub names: a reader older than 10.2.0 there is the refusal below.
       [
-        { ServiceSpendingStorage: '1.0.0', PublishingConviction: '10.4.0', ServiceSubscriptions: '1.3.0' },
+        { ServiceSpendingStorage: '1.1.0', PublishingConviction: '10.4.0', ServiceSubscriptions: '1.3.0' },
         { ServiceSubscriptions: '1.4.0' },
       ],
     ] as [Record<string, string>, Record<string, string>][]) {
       const error = await failureOf(() => checkBuilds(buildsHre(reused).hre as never));
       const publishing = reused.PublishingConviction
         ? `PublishingConviction ${reused.PublishingConviction} (the deployed ${PUBLISHING_CONVICTION})`
-        : "PublishingConviction 10.4.0 (this checkout's build)";
+        : "PublishingConviction 10.5.0 (this checkout's build)";
       expect(error?.message, JSON.stringify(reused)).to.contain(`${publishing} needs `);
       expect(error?.message).to.contain('on base_sepolia_v10, but this run would leave ');
       for (const [name, needs] of Object.entries(behind)) {
@@ -420,6 +1124,12 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
         );
       }
       expect(error?.message).to.match(/would pay it twice/);
+      // From 10.5.0, a ServiceSubscriptions before 1.5.0 would leave a set treasury's fee unpaid.
+      if (behind.ServiceSubscriptions === '1.5.0') {
+        expect(error?.message).to.contain('so one before 1.5.0 would book the whole cost and pay the treasury nothing.');
+      } else {
+        expect(error?.message).to.not.match(/pay the treasury nothing/);
+      }
       expect(error?.message).to.match(/Then run the deploy again\.$/);
     }
   });
@@ -427,7 +1137,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
   it("refuses this checkout's PublishingConviction beside an older StakingKPI of the same checkout, and says to deploy from one whose builds are all new enough", async () => {
     const { hre } = buildsHre({});
     const error = await failureOf(() => checkBuilds({ ...hre, artifacts: builtAs('StakingKPI', '10.1.0') } as never));
-    expect(error?.message).to.contain("PublishingConviction 10.4.0 (this checkout's build) needs StakingKPI 10.2.0 or later on base_sepolia_v10");
+    expect(error?.message).to.contain("PublishingConviction 10.5.0 (this checkout's build) needs StakingKPI 10.2.0 or later on base_sepolia_v10");
     expect(error?.message).to.contain("but this run would leave StakingKPI 10.1.0 (this checkout's build)");
     expect(error?.message).to.match(/Deploy from a checkout whose builds are all at those versions or later\.$/);
   });
@@ -435,16 +1145,16 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
   it('once the Hub names a ServiceSpendingStorage, refuses a run that would leave a StakingV10 or StakingKPI older than 10.2.0, whatever PublishingConviction it leaves', async () => {
     for (const [reused, old] of [
       [
-        { ServiceSpendingStorage: '1.0.0', PublishingConviction: '10.3.0', ServiceSubscriptions: '1.3.0', StakingV10: '10.1.0' },
+        { ServiceSpendingStorage: '1.1.0', PublishingConviction: '10.3.0', ServiceSubscriptions: '1.3.0', StakingV10: '10.1.0' },
         ['StakingV10'],
       ],
       [
-        { ServiceSpendingStorage: '1.0.0', PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0', StakingKPI: '10.1.0' },
+        { ServiceSpendingStorage: '1.1.0', PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0', StakingKPI: '10.1.0' },
         ['StakingKPI'],
       ],
       [
         {
-          ServiceSpendingStorage: '1.0.0',
+          ServiceSpendingStorage: '1.1.0',
           PublishingConviction: '10.2.0',
           ServiceSubscriptions: '1.2.0',
           StakingV10: '10.1.0',
@@ -515,7 +1225,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       expect(error?.message, JSON.stringify(reused)).to.contain(
         `The Hub on base_sepolia_v10 names ServiceSpendingStorage ${SPENDING}, and this run would deploy another and register it in its place.`,
       );
-      expect(error?.message).to.contain('A ServiceSpendingStorage is never redeployed or replaced');
+      expect(error?.message).to.contain('A ServiceSpendingStorage is never replaced while it holds base spends');
       expect(error?.message).to.match(/every epoch those spends came from would pay them twice/);
       expect(error?.message).to.contain(
         `Record it in deployments/base_sepolia_v10_contracts.json (contracts.ServiceSpendingStorage, at ${SPENDING}, deployed true)`,
@@ -523,13 +1233,13 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     }
   });
 
-  it('refuses a recorded ServiceSpendingStorage the Hub does not name, or one recorded to redeploy, and never says to redeploy it', async () => {
+  it('refuses a recorded ServiceSpendingStorage the Hub does not name, or one recorded to redeploy while it holds base spends or the Hub names another, and never says to redeploy it', async () => {
     const OTHER = '0x1000000000000000000000000000000000000010';
     const file = 'deployments/base_sepolia_v10_contracts.json';
     for (const reused of [
-      { ServiceSpendingStorage: '1.0.0' },
-      { ServiceSpendingStorage: '1.0.0', PublishingConviction: '10.4.0', ServiceSubscriptions: '1.4.0' },
-      { ServiceSpendingStorage: '1.0.0', PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0' },
+      { ServiceSpendingStorage: '1.1.0' },
+      { ServiceSpendingStorage: '1.1.0', PublishingConviction: '10.4.0', ServiceSubscriptions: '1.4.0' },
+      { ServiceSpendingStorage: '1.1.0', PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0' },
     ] as Record<string, string>[]) {
       // The Hub names none: a run's Hub transaction not sent yet, or the storage taken out of the Hub since.
       const unnamed = await failureOf(() =>
@@ -537,7 +1247,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       );
       expect(unnamed?.message, JSON.stringify(reused)).to.contain(
         `${file} records ServiceSpendingStorage at ${SPENDING}, but the Hub ${HUB} names no ServiceSpendingStorage. ` +
-          'A ServiceSpendingStorage is never redeployed or replaced',
+          'A ServiceSpendingStorage is never replaced while it holds base spends',
       );
       expect(unnamed?.message).to.contain(
         'Send the Hub transaction the run that deployed it printed, if it printed one and it was never sent, or have ' +
@@ -559,24 +1269,63 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
         expect(message).to.not.match(/deployed to false|redeploys it|recorded and not registered/);
       }
     }
-    // Recorded with deployed false, so a run would deploy a new one in its place, whether the Hub names it or not.
+    // Recorded with deployed false, so a run would deploy a new one in its place, whether the Hub names it or not:
+    // refused while it holds base spends, which a new one would lose, whatever DKG_MARKETPLACE_STATE_RESET says.
     for (const named of [SPENDING, undefined]) {
-      const { hre } = buildsHre(
+      const { hre, scanned } = buildsHre(
         {},
         {
           hubNames: { ServiceSpendingStorage: named },
-          records: { ServiceSpendingStorage: { evmAddress: SPENDING, deployed: false } },
+          records: { ServiceSpendingStorage: { evmAddress: SPENDING, deployed: false, deploymentBlock: SPENDING_BLOCK } },
+          chain: { ...CHAIN, spends: { 690: 3n } },
         },
       );
-      const error = await failureOf(() => checkBuilds(hre as never));
-      expect(error?.message, String(named)).to.contain(
-        `${file} records ServiceSpendingStorage at ${SPENDING} with deployed false, so this run would deploy a ` +
-          'new one in its place. A ServiceSpendingStorage is never redeployed or replaced',
-      );
+      const error = await withStateReset('base_sepolia_v10', () => failureOf(() => checkBuilds(hre as never)));
+      if (named === undefined) {
+        expect(error?.message).to.contain(
+          `${file} records ServiceSpendingStorage at ${SPENDING} with deployed false, so this run would deploy a ` +
+            'new one in its place, but it holds base spends, in epoch 690. A ServiceSpendingStorage is never ' +
+            'replaced while it holds base spends',
+        );
+        expect(error?.message).to.contain(
+          'Moving them to a new one needs a migration that keeps them, which this deploy does not do. The Hub ' +
+            `${HUB} names no ServiceSpendingStorage: have the Hub owner register it again ` +
+            `(Hub.setContractAddress("ServiceSpendingStorage", ${SPENDING})), set contracts.ServiceSpendingStorage.deployed back to true`,
+        );
+      } else {
+        // The Hub names it: a run that starts it over, refused by the last check.
+        expect(error?.message).to.contain(
+          'This run would register a new, empty storage in place of the ServiceSpendingStorage at ' +
+            `${SPENDING} the Hub names on base_sepolia_v10`,
+        );
+        expect(error?.message).to.contain(
+          'The ServiceSpendingStorage holds base spends, in epoch 690. A ServiceSpendingStorage is never replaced ' +
+            'while it holds base spends',
+        );
+        expect(error?.message).to.contain(
+          'Moving them to a new one needs a migration that keeps them, which this deploy does not do, whatever ' +
+            'DKG_MARKETPLACE_STATE_RESET says. ',
+        );
+      }
       expect(error?.message).to.match(
-        /Set contracts\.ServiceSpendingStorage\.deployed back to true, so this run reuses it, and run the deploy again\.$/,
+        /contracts\.ServiceSpendingStorage\.deployed back to true, so this run reuses it, and run the deploy again\.$/,
       );
+      expect(error?.message).to.not.match(/deployed to false|redeploys it/);
+      expect(scanned, String(named)).to.deep.equal(SCANNED);
     }
+    // Recorded with deployed false while the Hub names another: refused as above, reading no spends of either.
+    const another = buildsHre(
+      {},
+      {
+        hubNames: { ServiceSpendingStorage: OTHER },
+        records: { ServiceSpendingStorage: { evmAddress: SPENDING, deployed: false, deploymentBlock: SPENDING_BLOCK } },
+        chain: CHAIN,
+      },
+    );
+    expect((await failureOf(() => checkBuilds(another.hre as never)))?.message).to.contain(
+      `${file} records ServiceSpendingStorage at ${SPENDING}, but the Hub ${HUB} names ${OTHER}. `,
+    );
+    expect(another.scanned).to.deep.equal([]);
     // An entry at the zero address with deployed false records none: the run deploys the network's first.
     const zero = buildsHre({}, { records: { ServiceSpendingStorage: { evmAddress: ethers.ZeroAddress, deployed: false } } });
     expect(await failureOf(() => checkBuilds(zero.hre as never))).to.equal(undefined);
@@ -589,7 +1338,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       for (const evmAddress of [ethers.ZeroAddress, undefined]) {
         for (const reused of [
           {},
-          { PublishingConviction: '10.4.0' },
+          { PublishingConviction: '10.5.0' },
           { PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0' },
         ] as Record<string, string>[]) {
           for (const named of [undefined, SPENDING]) {
@@ -656,7 +1405,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
         `The Hub ${HUB} on base_sepolia_v10 names PublishingConviction ${version} at ${PUBLISHING_CONVICTION}, ` +
           'which records the base spends of accounts scheduled in full in a ServiceSpendingStorage, but it names ' +
           `no ServiceSpendingStorage, and ${file} records none. ` +
-          'A ServiceSpendingStorage is never redeployed or replaced',
+          'A ServiceSpendingStorage is never replaced while it holds base spends',
       );
       expect(message, label).to.contain(
         'On a network that runs service spending, a deploy registers a PublishingConviction from 10.4.0 on only ' +
@@ -670,9 +1419,10 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       expect(message, label).to.not.match(/\.deployed to false|redeploys it/);
     };
     const kept = [
-      { PublishingConviction: '10.4.0' },
+      { PublishingConviction: '10.4.0', ServiceSubscriptions: '1.4.0' },
+      { PublishingConviction: '10.5.0' },
       { PublishingConviction: '11.0.0', StakingV10: '10.2.0' },
-      { PublishingConviction: '10.4.1', ServiceSubscriptions: '1.10.0', StakingV10: '10.3.0', StakingKPI: '10.2.1' },
+      { PublishingConviction: '10.5.1', ServiceSubscriptions: '1.10.0', StakingV10: '10.3.0', StakingKPI: '10.2.1' },
     ] as Record<string, string>[];
     for (const reused of kept) {
       const error = await failureOf(() => checkBuilds(buildsHre(reused).hre as never));
@@ -731,10 +1481,10 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       [{ StakingV10: '10.2.0' }, 'StakingV10', STAKING_V10],
       // Nor is a StakingV10 below 10.1.0 judged, or a StakingV10 or StakingKPI below 10.2.0.
       [{ StakingV10: '10.0.4' }, 'StakingV10', STAKING_V10],
-      [{ ServiceSpendingStorage: '1.0.0', StakingV10: '10.1.0' }, 'StakingV10', STAKING_V10],
+      [{ ServiceSpendingStorage: '1.1.0', StakingV10: '10.1.0' }, 'StakingV10', STAKING_V10],
       // A StakingKPI recorded at 10.2.0 by a run whose Hub transaction was not sent, while the Hub names an older one.
-      [{ ServiceSpendingStorage: '1.0.0', StakingV10: '10.2.0', StakingKPI: '10.2.0' }, 'StakingKPI', STAKING_KPI],
-      [{ ServiceSpendingStorage: '1.0.0', StakingKPI: '10.1.0' }, 'StakingKPI', STAKING_KPI],
+      [{ ServiceSpendingStorage: '1.1.0', StakingV10: '10.2.0', StakingKPI: '10.2.0' }, 'StakingKPI', STAKING_KPI],
+      [{ ServiceSpendingStorage: '1.1.0', StakingKPI: '10.1.0' }, 'StakingKPI', STAKING_KPI],
       [{ StakingKPI: '10.1.0' }, 'StakingKPI', STAKING_KPI],
     ] as const) {
       for (const named of [OTHER, undefined]) {
@@ -750,19 +1500,31 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     }
   });
 
-  it('reads the Hub for a reused PublishingConviction, ServiceSubscriptions, StakingV10, StakingKPI or ServiceSpendingStorage, for whether it names a ServiceSpendingStorage, and, where it names none, for the PublishingConviction a run replaces, and passes a failed read on as it is', async () => {
+  it('reads the Hub for a reused PublishingConviction, ServiceSubscriptions, StakingV10, StakingKPI or ServiceSpendingStorage, for whether it names a ServiceSpendingStorage, and, where it names none, for the PublishingConviction a run replaces, then for whether it names a QueryInferenceStorage or ServiceSubscriptionsStorage, and passes a failed read on as it is', async () => {
     const kept = buildsHre({ StakingV10: '10.2.0' });
     expect(await failureOf(() => checkBuilds(kept.hre as never))).to.equal(undefined);
-    expect(kept.hubReads).to.deep.equal(['StakingV10', 'ServiceSpendingStorage', 'PublishingConviction']);
+    expect(kept.hubReads).to.deep.equal([
+      'StakingV10',
+      'ServiceSpendingStorage',
+      'PublishingConviction',
+      'QueryInferenceStorage',
+      'ServiceSubscriptionsStorage',
+    ]);
     const both = buildsHre({ PublishingConviction: '10.3.0', ServiceSubscriptions: '1.3.0' });
     expect(await failureOf(() => checkBuilds(both.hre as never))).to.equal(undefined);
-    expect(both.hubReads).to.deep.equal(['PublishingConviction', 'ServiceSubscriptions', 'ServiceSpendingStorage']);
+    expect(both.hubReads).to.deep.equal([
+      'PublishingConviction',
+      'ServiceSubscriptions',
+      'ServiceSpendingStorage',
+      'QueryInferenceStorage',
+      'ServiceSubscriptionsStorage',
+    ]);
     const all = buildsHre({
       PublishingConviction: '10.4.0',
       ServiceSubscriptions: '1.4.0',
       StakingV10: '10.2.0',
       StakingKPI: '10.2.0',
-      ServiceSpendingStorage: '1.0.0',
+      ServiceSpendingStorage: '1.1.0',
     });
     expect(await failureOf(() => checkBuilds(all.hre as never))).to.equal(undefined);
     expect(all.hubReads).to.deep.equal([
@@ -771,6 +1533,8 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       'StakingV10',
       'StakingKPI',
       'ServiceSpendingStorage',
+      'QueryInferenceStorage',
+      'ServiceSubscriptionsStorage',
     ]);
     const fault = new Error('header not found');
     for (const reused of [{ PublishingConviction: '10.3.0' }, { StakingV10: '10.2.0' }, { StakingKPI: '10.2.0' }, {}] as Record<string, string>[]) {
@@ -782,12 +1546,12 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
   it('on Base and Gnosis mainnet, refuses what it refuses on a testnet, and names the network and its deployments file', async () => {
     for (const network of SERVICE_SPENDING_MAINNETS) {
       const at = { network, environment: 'mainnet' };
-      const kept = buildsHre({ ServiceSpendingStorage: '1.0.0', PublishingConviction: '10.4.0', StakingV10: '10.2.0' }, at);
+      const kept = buildsHre({ ServiceSpendingStorage: '1.1.0', PublishingConviction: '10.5.0', StakingV10: '10.2.0' }, at);
       expect(await failureOf(() => checkBuilds(kept.hre as never))).to.equal(undefined);
       expect(kept.read).to.have.members(['ServiceSpendingStorage', 'PublishingConviction', 'StakingV10']);
 
-      const unnamed = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: '10.4.0' }, at).hre as never));
-      expect(unnamed?.message).to.contain(`The Hub ${HUB} on ${network} names PublishingConviction 10.4.0 at ${PUBLISHING_CONVICTION}`);
+      const unnamed = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: '10.5.0' }, at).hre as never));
+      expect(unnamed?.message).to.contain(`The Hub ${HUB} on ${network} names PublishingConviction 10.5.0 at ${PUBLISHING_CONVICTION}`);
       expect(unnamed?.message).to.contain(`deployments/${network}_contracts.json records none`);
 
       const first = await failureOf(() =>
@@ -802,7 +1566,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       expect(stale?.message).to.contain(`deployments/${network}_contracts.json records StakingKPI as deployed at ${STAKING_KPI}`);
 
       const pair = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: '10.2.0' }, at).hre as never));
-      expect(pair?.message).to.contain(`ServiceSubscriptions 1.4.0 needs PublishingConviction 10.4.0 or later on ${network}`);
+      expect(pair?.message).to.contain(`ServiceSubscriptions 1.5.0 needs PublishingConviction 10.5.0 or later on ${network}`);
       expect(pair?.message).to.contain(`contracts.PublishingConviction.deployed to false in deployments/${network}_contracts.json`);
 
       const publishing = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: '10.1.0' }, at).hre as never));
@@ -836,7 +1600,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
         getContractAddress: async (name: string) => record[name].evmAddress,
       };
       const hre = {
-        artifacts: hardhat.artifacts,
+        artifacts: checkoutArtifacts,
         network: { name: network, config: { environment: 'mainnet' } },
         ethers: {
           getContractAt: async (name: string) => (name === 'Hub' ? hub : { version: async () => record[name].version }),
@@ -1014,23 +1778,23 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       staking: { version: '10.0.4', deployed: false },
     },
     {
-      // This checkout's ServiceSubscriptions 1.4.0 beside a kept 10.2.0, or a kept 10.3.0.
-      over: 'PublishingConviction 10.2.0 beside ServiceSubscriptions 1.4.0',
-      refused: /ServiceSubscriptions 1\.4\.0 needs PublishingConviction 10\.4\.0 or later/,
+      // This checkout's ServiceSubscriptions 1.5.0 beside a kept 10.2.0, or a kept 10.3.0.
+      over: 'PublishingConviction 10.2.0 beside ServiceSubscriptions 1.5.0',
+      refused: /ServiceSubscriptions 1\.5\.0 needs PublishingConviction 10\.5\.0 or later/,
       flag: 'PublishingConviction',
       publishing: { version: '10.2.0', deployed: true },
       staking: { version: '10.0.4', deployed: false },
     },
     {
-      over: 'PublishingConviction 10.3.0 beside ServiceSubscriptions 1.4.0',
-      refused: /ServiceSubscriptions 1\.4\.0 needs PublishingConviction 10\.4\.0 or later/,
+      over: 'PublishingConviction 10.3.0 beside ServiceSubscriptions 1.5.0',
+      refused: /ServiceSubscriptions 1\.5\.0 needs PublishingConviction 10\.5\.0 or later/,
       flag: 'PublishingConviction',
       publishing: { version: '10.3.0', deployed: true },
       staking: { version: '10.0.4', deployed: false },
     },
     {
-      // This checkout's PublishingConviction 10.4.0 beside a kept StakingV10 10.1.0, which reads no service spends.
-      over: 'StakingV10 10.1.0 beside PublishingConviction 10.4.0',
+      // This checkout's PublishingConviction 10.5.0 beside a kept StakingV10 10.1.0, which reads no service spends.
+      over: 'StakingV10 10.1.0 beside PublishingConviction 10.5.0',
       refused: /needs StakingV10 10\.2\.0 or later/,
       flag: 'StakingV10',
       publishing: { version: '10.0.8', deployed: false },
@@ -1138,7 +1902,7 @@ describe('@unit deploy/052c — ServiceSubscriptionsStorage', () => {
     );
   });
 
-  it('elsewhere, Base and Gnosis mainnet included, deploys and sets the parameters, with no reads of any other contract', async () => {
+  it('elsewhere, Base and Gnosis mainnet included, deploys, with no parameters to set (ParametersStorage holds them) and no reads of any other contract', async () => {
     for (const where of [
       { network: 'base_sepolia_v10', environment: 'testnet' },
       { network: 'hardhat', environment: 'development' },
@@ -1148,13 +1912,13 @@ describe('@unit deploy/052c — ServiceSubscriptionsStorage', () => {
       const { hre, deployed, updates } = storageHre(where);
       const lines = await captured(() => deployStorage(hre as never));
       expect(deployed).to.deep.equal(['ServiceSubscriptionsStorage']);
-      expect(updates).to.deep.equal(['ServiceSubscriptionsStorage']);
+      expect(updates).to.have.length(0);
       expect(lines).to.have.length(0);
     }
   });
 
-  it('needs only the Hub, and the parameters hold no schedule cut-over any more', () => {
-    expect(deployStorage.dependencies).to.deep.equal(['Hub']);
+  it('runs after the check of the builds and ParametersStorage, and the parameters hold no schedule cut-over any more', () => {
+    expect(deployStorage.dependencies).to.deep.equal(['ServiceSpendingBuilds', 'Hub', 'ParametersStorage']);
     const parameters = JSON.parse(
       fs.readFileSync(path.join(__dirname, '..', 'deployments', 'parameters.json'), 'utf-8'),
     ) as Record<string, unknown>;
@@ -1215,7 +1979,7 @@ describe('@unit deploy/052d — ServiceSubscriptions and the PublishingConvictio
         expect(deployed).to.deep.equal(['ServiceSubscriptions', 'ServiceSubscriptionsWallet']);
         const note = lines.find((line) => line.includes(`${network} keeps PublishingConviction ${version},`));
         expect(note, lines.join('\n')).to.contain('stay off');
-        expect(note).to.contain('until PublishingConviction 10.4.0 is registered');
+        expect(note).to.contain('until PublishingConviction 10.5.0 is registered');
       }
     }
   });
@@ -1256,7 +2020,7 @@ describe('@unit deploy/052e — QueryInferenceStorage, and the StakingV10 and St
     return { hre, deployed, updates };
   };
 
-  it('deploys and sets the parameters when the run deploys StakingV10 and StakingKPI, or keeps 10.1.0 or later; the activation waits for 998b', async () => {
+  it('deploys, with no parameters to set (ParametersStorage holds them), when the run deploys StakingV10 and StakingKPI, or keeps 10.1.0 or later; the activation waits for 998b', async () => {
     for (const reused of [{}, { StakingV10: '10.1.0', StakingKPI: '10.1.0' }, { StakingV10: '10.2.3', StakingKPI: '11.0.0' }] as Record<string, string>[]) {
       for (const [network, environment] of [
         ['hardhat', 'development'],
@@ -1267,7 +2031,7 @@ describe('@unit deploy/052e — QueryInferenceStorage, and the StakingV10 and St
         const { hre, deployed, updates } = qisHre({ network, environment, reused });
         const lines = await captured(() => deployQueryInferenceStorage(hre as never));
         expect(deployed).to.deep.equal(['QueryInferenceStorage']);
-        expect(updates).to.deep.equal(['QueryInferenceStorage']);
+        expect(updates).to.have.length(0);
         expect(lines).to.have.length(0);
       }
     }
@@ -1295,28 +2059,46 @@ describe('@unit deploy/052e — QueryInferenceStorage, and the StakingV10 and St
     );
   });
 
-  it('the parameters of development and testnet are the batch bounds and λ, each with its getter and setter, so a run of the step finds them all', () => {
+  it("the marketplace settings of development, testnet and mainnet are ParametersStorage's, each with its getter and setter there, so a run of its step finds them all", () => {
     const parameters = JSON.parse(
       fs.readFileSync(path.join(__dirname, '..', 'deployments', 'parameters.json'), 'utf-8'),
     ) as Record<string, Record<string, Record<string, string>>>;
-    const qis = new Interface(abiOf('QueryInferenceStorage'));
-    for (const environment of ['development', 'testnet']) {
-      const config = parameters[environment].QueryInferenceStorage;
-      expect(config, environment).to.deep.equal({ maxItemsPerBatch: '256', maxGroupsPerBatch: '32', lambdaBps: '5000' });
-      for (const getter of Object.keys(config)) {
-        expect(qis.getFunction(getter), getter).to.not.equal(null);
-        expect(qis.getFunction(`set${getter[0].toUpperCase()}${getter.slice(1)}`), getter).to.not.equal(null);
+    const params = new Interface(abiOf('ParametersStorage'));
+    const settings = {
+      lambdaBps: '5000',
+      maxItemsPerBatch: '256',
+      maxGroupsPerBatch: '32',
+      maxBudgetsPerSubscription: '16',
+      subscriptionLeadEpochs: '1',
+      baseServiceCapPerWindow: '0',
+    };
+    for (const environment of ['development', 'testnet', 'mainnet']) {
+      const config = parameters[environment].ParametersStorage;
+      expect(Object.fromEntries(Object.keys(settings).map((k) => [k, config[k]])), environment).to.deep.equal(settings);
+      for (const getter of Object.keys(settings)) {
+        expect(params.getFunction(getter), getter).to.not.equal(null);
+        expect(params.getFunction(`set${getter[0].toUpperCase()}${getter.slice(1)}`), getter).to.not.equal(null);
       }
     }
+    expect(new Interface(abiOf('QueryInferenceStorage')).getFunction('lambdaBps')).to.equal(null);
+    expect(new Interface(abiOf('ServiceSubscriptionsStorage')).getFunction('setMaxBudgetsPerSubscription')).to.equal(null);
   });
 
-  it('mainnet sets none of the parameters of the two storages: λ stays unset, and initialize() seeds the bounds', () => {
-    const mainnet = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'deployments', 'parameters.json'), 'utf-8'))
-      .mainnet as Record<string, unknown> & { overrides?: Record<string, Record<string, unknown>> };
-    for (const scope of [mainnet, ...Object.values(mainnet.overrides ?? {})]) {
-      expect(scope).to.not.have.property('QueryInferenceStorage');
-      expect(scope).to.not.have.property('ServiceSubscriptionsStorage');
+  it('no environment or network sets a parameter of the two storages, which hold none; Gnosis mainnet keeps its quorum of 3, and Base takes the default of 2', () => {
+    const parameters = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'deployments', 'parameters.json'), 'utf-8')) as Record<
+      string,
+      Record<string, unknown> & { overrides?: Record<string, Record<string, Record<string, string>>> }
+    >;
+    for (const [environment, scope] of Object.entries(parameters)) {
+      for (const s of [scope, ...Object.values(scope.overrides ?? {})]) {
+        expect(s, environment).to.not.have.property('QueryInferenceStorage');
+        expect(s, environment).to.not.have.property('ServiceSubscriptionsStorage');
+      }
     }
+    const mainnet = parameters.mainnet;
+    expect((mainnet.ParametersStorage as Record<string, string>).minimumRequiredSignatures).to.equal(undefined);
+    expect(mainnet.overrides?.gnosis_mainnet?.ParametersStorage?.minimumRequiredSignatures).to.equal('3');
+    expect(mainnet.overrides?.base_mainnet?.ParametersStorage?.minimumRequiredSignatures).to.equal(undefined);
   });
 });
 
@@ -1349,12 +2131,15 @@ describe('@unit deploy/052g — ServiceSpendingStorage', () => {
     }
   });
 
-  it('has no parameters in deployments/parameters.json, and runs after the check of the builds', () => {
+  it('has no parameters in deployments/parameters.json, its cap being ParametersStorage\'s, and runs after the check of the builds', () => {
     const parameters = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'deployments', 'parameters.json'), 'utf-8'));
     for (const environment of Object.keys(parameters)) {
       expect(parameters[environment].ServiceSpendingStorage, environment).to.equal(undefined);
     }
-    expect(deployServiceSpendingStorage.dependencies).to.deep.equal(['ServiceSpendingBuilds', 'Hub', 'Chronos']);
+    for (const environment of ['development', 'testnet', 'mainnet']) {
+      expect(parameters[environment].ParametersStorage.baseServiceCapPerWindow, environment).to.equal('0');
+    }
+    expect(deployServiceSpendingStorage.dependencies).to.deep.equal(['ServiceSpendingBuilds', 'Hub', 'Chronos', 'ParametersStorage']);
     expect(deployServiceSpendingStorage.tags).to.have.members(['ServiceSpendingStorage', 'v10']);
   });
 });
@@ -1488,19 +2273,20 @@ describe('@unit deploy/052f — QueryInferenceSettlement', () => {
 });
 
 describe('@unit deploy/998 — the Hub transaction, sent or printed for the Hub owner', () => {
+  withoutStateResetVariable();
   const hubInterface = new Interface(abiOf('Hub'));
-  const cssInterface = new Interface(abiOf('ServiceSubscriptionsStorage'));
+  const paramsInterface = new Interface(abiOf('ParametersStorage'));
   const lists = () => ({
     newContracts: [
       { name: 'ServiceSubscriptionsStorage', addr: SSS },
       { name: 'ServiceSubscriptions', addr: SS },
     ],
     newAssetStorageContracts: [],
-    contractsForReinitialization: [SSS, SS],
+    contractsForReinitialization: [SS],
     setParametersEncodedData: [
       {
-        contractName: 'ServiceSubscriptionsStorage',
-        encodedData: [cssInterface.encodeFunctionData('setMaxBudgetsPerSubscription', [12n])],
+        contractName: 'ParametersStorage',
+        encodedData: [paramsInterface.encodeFunctionData('setMaxBudgetsPerSubscription', [12n])],
       },
     ],
   });
@@ -1509,11 +2295,18 @@ describe('@unit deploy/998 — the Hub transaction, sent or printed for the Hub 
   const SENDS = '(the Hub transaction goes here)';
   const TX_HASH = `0x${'ab'.repeat(32)}`;
 
+  /**
+   * A run's step 998 on a testnet. Where `named` is given, the deployments file
+   * records the Hub as deployed and the Hub names the contracts of `named`, at
+   * those addresses, for the check of the storages its transaction would start
+   * over; otherwise that check reads nothing.
+   */
   function hubHre(opts: {
     environment?: string;
     multisigOwners?: string[] | 'reverts';
     noChanges?: boolean;
     fails?: 'send' | 'mined';
+    named?: Record<string, string>;
   }) {
     const sent: unknown[][] = [];
     const l = opts.noChanges
@@ -1522,6 +2315,8 @@ describe('@unit deploy/998 — the Hub transaction, sent or printed for the Hub 
     const hub = {
       interface: hubInterface,
       owner: async () => HUB_OWNER,
+      'isContract(string)': async (name: string) => opts.named?.[name] !== undefined,
+      getContractAddress: async (name: string) => opts.named?.[name],
       setAndReinitializeContracts: async (...args: unknown[]) => {
         console.log(SENDS);
         if (opts.fails === 'send') throw new Error('execution reverted: an initializer reverted');
@@ -1558,7 +2353,7 @@ describe('@unit deploy/998 — the Hub transaction, sent or printed for the Hub 
         getAbi: (name: string) => abiOf(name),
         contractDeployments: {
           contracts: {
-            Hub: { evmAddress: HUB },
+            Hub: { evmAddress: HUB, ...(opts.named ? { deployed: true } : {}) },
             ServiceSubscriptionsStorage: { evmAddress: SSS },
             ServiceSubscriptions: { evmAddress: SS },
           },
@@ -1592,8 +2387,8 @@ describe('@unit deploy/998 — the Hub transaction, sent or printed for the Hub 
     for (const printed of [
       `to:    ${HUB}`,
       'ServiceSubscriptionsStorage -> ' + SSS,
-      `1. ${SSS} (ServiceSubscriptionsStorage)`,
-      'ServiceSubscriptionsStorage.setMaxBudgetsPerSubscription(12)',
+      `1. ${SS} (ServiceSubscriptions)`,
+      'ParametersStorage.setMaxBudgetsPerSubscription(12)',
     ]) {
       const at = lines.findIndex((x) => x.includes(printed));
       expect(at, printed).to.be.greaterThan(header);
@@ -1670,8 +2465,8 @@ describe('@unit deploy/998 — the Hub transaction, sent or printed for the Hub 
       expect(lines).to.not.include(SENDS);
       expect(out).to.contain(`to:    ${HUB}`);
       expect(out).to.contain('ServiceSubscriptionsStorage -> ' + SSS);
-      expect(out).to.contain(`1. ${SSS} (ServiceSubscriptionsStorage)`);
-      expect(out).to.contain('ServiceSubscriptionsStorage.setMaxBudgetsPerSubscription(12)');
+      expect(out).to.contain(`1. ${SS} (ServiceSubscriptions)`);
+      expect(out).to.contain('ParametersStorage.setMaxBudgetsPerSubscription(12)');
       expect(out).to.match(/Send it before any further deploy run on this network/);
 
       const json = lines.find((x) => x.includes('Hub owner transaction (JSON): '))!;
@@ -1685,22 +2480,22 @@ describe('@unit deploy/998 — the Hub transaction, sent or printed for the Hub 
       );
       expect(decoded[1]).to.have.length(0);
       expect([...decoded[2]]).to.deep.equal(l.contractsForReinitialization);
-      expect(decoded[3][0][0]).to.equal('ServiceSubscriptionsStorage');
+      expect(decoded[3][0][0]).to.equal('ParametersStorage');
       expect([...decoded[3][0][1]]).to.deep.equal(l.setParametersEncodedData[0].encodedData);
     }
   });
 
-  it('decodes the query/inference parameters it forwards', async () => {
-    const qisInterface = new Interface(abiOf('QueryInferenceStorage'));
+  it('decodes the marketplace settings it forwards to ParametersStorage', async () => {
     const { hre } = hubHre({ multisigOwners: 'reverts' });
     const helpers = (hre as unknown as { helpers: Record<string, unknown> }).helpers;
     (helpers.newContracts as unknown[]).push({ name: 'QueryInferenceStorage', addr: QIS });
-    (helpers.contractsForReinitialization as unknown[]).unshift(QIS);
     (helpers.setParametersEncodedData as unknown[]).push({
-      contractName: 'QueryInferenceStorage',
+      contractName: 'ParametersStorage',
       encodedData: [
-        qisInterface.encodeFunctionData('setMaxItemsPerBatch', [256n]),
-        qisInterface.encodeFunctionData('setLambdaBps', [5_000n]),
+        paramsInterface.encodeFunctionData('setMaxItemsPerBatch', [256n]),
+        paramsInterface.encodeFunctionData('setLambdaBps', [5_000n]),
+        paramsInterface.encodeFunctionData('setSubscriptionLeadEpochs', [1n]),
+        paramsInterface.encodeFunctionData('setBaseServiceCapPerWindow', [0n]),
       ],
     });
     (helpers.contractDeployments as { contracts: Record<string, unknown> }).contracts.QueryInferenceStorage = {
@@ -1708,9 +2503,43 @@ describe('@unit deploy/998 — the Hub transaction, sent or printed for the Hub 
     };
     const out = (await captured(() => initializeContracts(hre as never))).join('\n');
     expect(out).to.contain('QueryInferenceStorage -> ' + QIS);
-    expect(out).to.contain(`1. ${QIS} (QueryInferenceStorage)`);
-    expect(out).to.contain('QueryInferenceStorage.setMaxItemsPerBatch(256)');
-    expect(out).to.contain('QueryInferenceStorage.setLambdaBps(5000)');
+    expect(out).to.not.contain(`(QueryInferenceStorage)`);
+    expect(out).to.contain('ParametersStorage.setMaxItemsPerBatch(256)');
+    expect(out).to.contain('ParametersStorage.setLambdaBps(5000)');
+    expect(out).to.contain('ParametersStorage.setSubscriptionLeadEpochs(1)');
+    expect(out).to.contain('ParametersStorage.setBaseServiceCapPerWindow(0)');
+  });
+
+  it('first checks again that a storage the transaction would start over may be: refused, it prints and sends nothing; allowed, it says so before the transaction', async () => {
+    const OLD_SSS = '0x3000000000000000000000000000000000000004';
+    for (const deployer of [HUB_OWNER, DEPLOYER]) {
+      // The Hub names another ServiceSubscriptionsStorage, and the variable does not name the network.
+      const refused = hubHre({ named: { ServiceSubscriptionsStorage: OLD_SSS } });
+      (refused.hre as { getNamedAccounts: () => Promise<{ deployer: string }> }).getNamedAccounts = async () => ({
+        deployer,
+      });
+      const { lines, error } = await run998(refused.hre);
+      expect(error?.message, deployer).to.contain(
+        "This run's Hub transaction would register a new, empty storage in place of the ServiceSubscriptionsStorage " +
+          `at ${OLD_SSS} the Hub names on base_sepolia_v10, which starts its state over`,
+      );
+      expect(error?.message, deployer).to.contain(
+        'So step 998 neither prints nor sends the Hub transaction: nothing this run deployed is registered',
+      );
+      expect(refused.sent, deployer).to.have.length(0);
+      expect(lines.join('\n'), deployer).to.not.match(/\[Hub\]   to:|Hub owner transaction \(JSON\)|\(the Hub transaction goes here\)/);
+      // The variable names the network: it goes on, and says what it starts over before the transaction.
+      const allowed = hubHre({ named: { ServiceSubscriptionsStorage: OLD_SSS } });
+      (allowed.hre as { getNamedAccounts: () => Promise<{ deployer: string }> }).getNamedAccounts = async () => ({
+        deployer,
+      });
+      const result = await withStateReset('base_sepolia_v10', () => run998(allowed.hre));
+      expect(result.error, deployer).to.equal(undefined);
+      const said = result.lines.findIndex((x) => x.startsWith('[DKG_MARKETPLACE_STATE_RESET] '));
+      expect(said, deployer).to.be.greaterThan(-1);
+      expect(said, deployer).to.be.lessThan(result.lines.findIndex((x) => x.includes(`to:    ${HUB}`)));
+      expect(allowed.sent, deployer).to.have.length(deployer === HUB_OWNER ? 1 : 0);
+    }
   });
 
   it('sends nothing in development, or when nothing changed', async () => {

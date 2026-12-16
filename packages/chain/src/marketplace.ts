@@ -347,6 +347,8 @@ export interface MarketplaceWriteOptions {
  */
 export interface MarketplaceChain {
   getMarketplaceContracts(): Promise<MarketplaceContracts>;
+  /** Candidates for legacy receipts, newest evidence first within each landing block. */
+  marketplaceDomainHistory?(landingBlocks: readonly number[]): AsyncIterable<MarketplaceDomain>;
   getEpochTimes(): Promise<EpochTimes>;
 
   // ServiceSubscriptions: an account's owner.

@@ -12,6 +12,44 @@ All notable changes to the DKG V10 node are documented here. The format is based
   Context Graph, as testnet nodes use `testnet-marketplace`. A node that
   turns the marketplace on needs no `contextGraphId` in its settings; a node
   that names its own graph keeps it.
+
+### Fixed
+
+- A Blazegraph container that `dkg init` creates now has a bounded heap
+  and restarts when Blazegraph runs out of it. Before, an out-of-memory
+  error could leave Blazegraph running without answering, and Docker never
+  restarted it. The heap is 40% of the memory Docker reports, kept within
+  2–8 GiB; `DKG_BLAZEGRAPH_HEAP_MB` sets it in MiB instead. Containers
+  created before this change keep the settings they were created with.
+- `dkg store blazegraph-heap` moves a Blazegraph container that `dkg init`
+  created before this release onto the bounded heap. Without `--apply` it
+  only shows what it would do. With `--apply`, and the node stopped, it
+  creates the container again on its journal volume with the same settings
+  and networks plus the heap options, checks the new Java options and that
+  the store holds as many statements as before, and puts the old container
+  back if a check fails. It does not change a container that keeps its
+  journal inside itself (created before 10.0.13), and says how to back that
+  journal up.
+
+## [10.2.1] - 2026-12-14
+
+10.2.1 keeps a node that serves large context graphs responsive and gets
+the marketplace contracts ready for Conviction Accounts on mainnet. A node
+now serves a syncing peer the metadata of a large context graph page by
+page, from a plan it builds once per sync session, and waits before it runs
+again a request it could not serve in time. A request for one asset of a
+large context graph is answered quickly again, a catch-up job no longer
+waits through a long extra pass of a peer whose streams keep resetting, and
+a node keeps answering while it cleans up a large `node-ui.db`. Read graphs
+stay consistent when another process writes to the same store, and a large
+snapshot import rebuilds them once instead of after every asset.
+`"autoUpdate": false` in `config.json` now turns automatic updates off. A
+Conviction Account that `PublishingConviction` 10.0.8 or 10.1.0 scheduled
+in full can pay for marketplace services from its base once the new
+contracts are deployed.
+
+### Changed
+
 - A Conviction Account that `PublishingConviction` 10.0.8 or 10.1.0
   scheduled in full can opt in and pay for marketplace services from its
   current window's base, up to a cap per window, and then from its top-up
@@ -31,6 +69,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
   up to the cap each window, which leaves that much less of the window for
   publishing, and the buffer that publishing overflow uses; a publish above
   what is left then falls through to a direct spend at full price.
+- This release changes the read-graph builder version. On a node that keeps
+  read graphs, which are off by default, each existing read graph is rebuilt
+  once after the upgrade before it serves merged queries again. Until it is
+  `ready`, merged requests answer `503 VIEW_NOT_READY` with `Retry-After`;
+  per-asset requests are not affected. `dkg store read-graphs status` shows
+  where each one is.
 
 ### Fixed
 
@@ -53,6 +97,45 @@ All notable changes to the DKG V10 node are documented here. The format is based
   syncable from peer … right now` and when it will ask again. The peer's
   other context graphs and the graph's other peers sync as usual, and the
   held graph is not reported as synced.
+- A node answers a peer's request for one asset of a large context graph
+  quickly again. When such a request falls back to the older sync
+  transport, the node reads the asset's manifest in two passes, and both
+  now pick the requested assets before they join the assets' descriptors.
+  On a context graph with about 10,000 assets a one-asset read took 20 to
+  30 seconds or more, and on a managed store that ran past its 30 s query
+  deadline the node stopped its store server and started it again, several
+  times an hour while such requests kept coming.
+- A catch-up job no longer waits through a long extra pass of a peer whose
+  streams keep resetting once another peer has given it the context graph's
+  shared memory. Such a peer's next pass is now a retry of at most 20
+  seconds, and a retry that adds nothing ends its walk. In one testnet run a
+  job ran 3 min 42 s although the publisher had given all 20 snapshots in
+  its first 26 s, because it waited for a second 97 s pass of a relay-only
+  peer that kept resetting its streams. A peer that holds snapshots no other
+  peer gave still gets its full retries, and the job's statuses and fields
+  are unchanged.
+- A node that imports many shared-memory snapshots at once, for example
+  while it catches up, no longer updates the context graph's shared memory
+  read graphs after every asset. After the first 16 writes of a sync round
+  it marks those read graphs out of date in the same store request as each
+  write, and rebuilds each one once the import's writes have settled.
+  Meanwhile merged queries on them answer `view_not_ready`, and per-asset
+  queries keep working. A process stopped during an import leaves the read
+  graphs marked, and its next start rebuilds them. In a local Blazegraph
+  measurement, importing 1,000 graphs took 68 s including the rebuild,
+  instead of 115 s.
+- A merged query over a read graph no longer returns data that its `GRAPH`
+  parts cannot see when another process has added a member graph to the
+  same store. Merged reads now check the store's membership record before
+  they look up the member graphs and after the query runs, look the member
+  graphs up again when the record has changed, and retry once before they
+  answer `view_not_ready`. Every process that writes to a store with read
+  graphs must use this release's read-graph maintenance; writing to such a
+  store directly is not supported.
+- A sampled read-graph check now also finds a subject that is still in the
+  read graph but gone from every member graph. It samples a bounded number
+  of the read graph's own rows without sorting or paging through it, so the
+  check stays cheap; the full check remains the complete one.
 - A node with a large `node-ui.db` no longer stops for about a minute every
   six hours. The routine cleanup rewrote the whole database with a SQLite
   `VACUUM` whenever about 4 MB of it was free, and the daemon could do
@@ -70,21 +153,19 @@ All notable changes to the DKG V10 node are documented here. The format is based
   A new database returns free space as it goes. An existing one switches
   over the next time the node starts with at least a quarter of it free;
   that start rewrites it once, about a minute per 2 GB.
-- A Blazegraph container that `dkg init` creates now has a bounded heap
-  and restarts when Blazegraph runs out of it. Before, an out-of-memory
-  error could leave Blazegraph running without answering, and Docker never
-  restarted it. The heap is 40% of the memory Docker reports, kept within
-  2–8 GiB; `DKG_BLAZEGRAPH_HEAP_MB` sets it in MiB instead. Containers
-  created before this change keep the settings they were created with.
-- `dkg store blazegraph-heap` moves a Blazegraph container that `dkg init`
-  created before this release onto the bounded heap. Without `--apply` it
-  only shows what it would do. With `--apply`, and the node stopped, it
-  creates the container again on its journal volume with the same settings
-  and networks plus the heap options, checks the new Java options and that
-  the store holds as many statements as before, and puts the old container
-  back if a check fails. It does not change a container that keeps its
-  journal inside itself (created before 10.0.13), and says how to back that
-  journal up.
+- `"autoUpdate": false` in `config.json` now turns automatic updates off,
+  like `"autoUpdate": { "enabled": false }`, and `"autoUpdate": true` turns
+  them on. The daemon read the setting only as an object, so a plain
+  `false` was ignored: an npm install kept updating itself on mainnet and
+  testnet, where the network turns automatic updates on. `dkg doctor` now
+  reads a plain `true` or `false` the same way.
+
+### Tests and tooling
+
+- The marketplace contracts' deploy steps and the Base and Gnosis mainnet
+  records are ready for the mainnet deploy. The records name the
+  `PublishingConviction` 10.0.8 that runs there, and the deploy can
+  activate the query/inference pool in the current epoch.
 
 ## [10.2.0] - 2026-12-13
 
