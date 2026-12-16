@@ -61,7 +61,6 @@ export async function readAssertionPromoteEvidence(
   };
 }
 
-
 /** LIMIT 2 distinguishes one binding from at least two. Never retain raw values in diagnostics. */
 function claimColumn(result: QueryResult, column: 'id' | 'intent', expected: string) {
   if (result.type !== 'bindings') return 'not-bindings';
