@@ -3,6 +3,7 @@ import type { HeldAssetFence } from './durable-recovery-materialization.js';
 import type { DurableRecoveryHost } from './durable-recovery-host.js';
 import { type DurableRecoveryAuthority } from './durable-recovery-authority.js';
 import { type OperationContext } from '@origintrail-official/dkg-core';
+import { inDurableMetaTurn } from './sync/requester/fresh-meta-fetch.js';
 import { MemorySyncCheckpointStore } from './sync/checkpoint/state.js';
 import { createDurableSyncBudget, normalizeDurableSyncTimeoutMs } from './sync/requester/durable-sync-budget.js';
 import { runChallengeExactAssetFetch, runDurableSyncDetailed, runGraphOwnedDurableSyncDetailed, type DurableSyncCommonPorts, type DurableSyncPageTransport, type DurableSyncContext } from './sync/requester/durable-sync.js';
@@ -88,15 +89,20 @@ function prepareDurableGraph(request: DurableGraphIdentity & {
 }
 
 /** Each mode supplies only its own transport policy; shared preparation captures no selection. */
-function graphPageTransport(host: DurableGraphHost, options: {
+export function graphPageTransport(host: Pick<DurableGraphHost, 'owner' | 'transport'>, options: {
   readonly forceFreshSession: boolean;
   readonly checkpointStore?: MemorySyncCheckpointStore;
 }): DurableSyncPageTransport {
-  return { fetchSyncPages: request => host.transport.fetchPages(request, {
-    assetUals: request.exactAssetUals,
-    forceFreshSession: options.forceFreshSession,
-    checkpointStore: request.ephemeralRequesterState ? options.checkpointStore : undefined,
-  }) };
+  return { fetchSyncPages(request) {
+    const fetch = () => host.transport.fetchPages(request, {
+      assetUals: request.exactAssetUals,
+      forceFreshSession: options.forceFreshSession,
+      checkpointStore: request.ephemeralRequesterState ? options.checkpointStore : undefined,
+    });
+    return request.phase === 'meta'
+      ? inDurableMetaTurn(host.owner, request.remotePeerId, request.contextGraphId, request.fetchContext, fetch)
+      : fetch();
+  } };
 }
 
 /** Ordinary physical results are independent of graph-owner continuation policy. */

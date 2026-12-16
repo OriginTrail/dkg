@@ -27,7 +27,7 @@
  */
 
 import { contextGraphMetaGraphUri, type OperationContext } from '@origintrail-official/dkg-core';
-import { throwIfOperationAborted, untilOperationAborted } from '../../bounded-operation.js';
+import { BoundedOperationTimeoutError, runBoundedOperation, throwIfOperationAborted, untilOperationAborted } from '../../bounded-operation.js';
 import { hasSyncAdmissionSource } from '../attempt-telemetry.js';
 import type { SyncPhase } from '../auth/request-build.js';
 import { getSyncCheckpointKey, type SyncCheckpointStore } from '../checkpoint/state.js';
@@ -63,7 +63,7 @@ export interface FreshMetaFetchOptions {
 }
 
 /** Per agent: the last fetch's turn for each `<peer>\0<graph>`; it settles when that fetch does. */
-const freshMetaFetchTurns = new WeakMap<object, Map<string, Promise<void>>>();
+const metaFetchTurns = new WeakMap<object, Map<string, Promise<void>>>();
 
 /**
  * `fetch` after every earlier one of `key`. Without an earlier one it starts in
@@ -73,26 +73,50 @@ const freshMetaFetchTurns = new WeakMap<object, Map<string, Promise<void>>>();
  * `signal` aborts is answered at once; a fetch still waiting for its turn
  * then never starts, and the one after it still waits for the one before it.
  */
-function inTurn<T>(
-  turns: Map<string, Promise<void>>,
-  key: string,
-  signal: AbortSignal | undefined,
+export function inDurableMetaTurn<T>(
+  owner: object, peerId: string, contextGraphId: string,
+  options: { readonly signal?: AbortSignal; readonly deadline?: number },
   fetch: () => Promise<T>,
 ): Promise<T> {
+  const { signal, deadline } = options;
+  const key = `${peerId}\0${contextGraphId}`;
+  const turns = metaFetchTurns.get(owner) ?? new Map<string, Promise<void>>();
+  metaFetchTurns.set(owner, turns);
   const previous = turns.get(key);
   let release!: () => void;
-  const turn = new Promise<void>((resolve) => { release = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  // A waiter may expire before its predecessor. Its successor still waits
+  // for the physical fetch, even when the cancelled turn was the tail.
+  const turn = previous ? previous.then(() => released) : released;
   turns.set(key, turn);
+  void turn.then(() => { if (turns.get(key) === turn) turns.delete(key); });
   const run = async (): Promise<T> => {
     try {
       throwIfOperationAborted(signal);
+      if (previous) {
+        // Ordinary recovery already has an absolute fetch deadline. Fresh
+        // lookups determine theirs on admission and cancel via signal.
+        const remaining = (deadline ?? Infinity) - Date.now();
+        const label = 'Durable metadata session wait';
+        if (remaining <= 0) throw new BoundedOperationTimeoutError(label, 0);
+        if (remaining <= 2_147_483_647) {
+          await runBoundedOperation(() => previous, { label, timeoutMs: remaining, signal });
+        } else {
+          await untilOperationAborted(previous, signal);
+        }
+        throwIfOperationAborted(signal);
+        if (deadline !== undefined && Date.now() >= deadline) {
+          throw new BoundedOperationTimeoutError(label, remaining);
+        }
+      }
       return await fetch();
     } finally {
       release();
-      if (turns.get(key) === turn) turns.delete(key);
     }
   };
-  return untilOperationAborted(previous === undefined ? run() : previous.then(run), signal);
+  // Fresh callers can leave immediately. A recovery owner drains its
+  // active transport on cancellation, as it did before queueing.
+  return deadline === undefined ? untilOperationAborted(run(), signal) : run();
 }
 
 /**
@@ -107,13 +131,7 @@ export function fetchFreshContextGraphMeta(
   contextGraphId: string,
   options: FreshMetaFetchOptions,
 ): Promise<SyncPageResult> {
-  let turns = freshMetaFetchTurns.get(agent);
-  if (turns === undefined) {
-    turns = new Map();
-    freshMetaFetchTurns.set(agent, turns);
-  }
-  const peerTurns = turns;
-  const runFetch = () => inTurn(peerTurns, `${peerId}\0${contextGraphId}`, options.signal, () => {
+  const runFetch = () => inDurableMetaTurn(agent, peerId, contextGraphId, { signal: options.signal }, () => {
     agent.syncCheckpoints.delete(getSyncCheckpointKey(peerId, contextGraphId, false, 'meta'));
     return agent.fetchSyncPages(
       ctx,

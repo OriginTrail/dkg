@@ -10,6 +10,7 @@
 import { contextGraphMetaGraphUri, createOperationContext, type OperationContext } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
 
+import { graphPageTransport } from '../src/durable-recovery-graph.js';
 import { withSyncAdmissionSource } from '../src/sync/attempt-telemetry.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
 import { fetchFreshContextGraphMeta } from '../src/sync/requester/fresh-meta-fetch.js';
@@ -82,6 +83,44 @@ describe('fetchFreshContextGraphMeta', () => {
 
     expect(agent.fetchSyncPages).toHaveBeenCalledOnce();
     expect(agent.runContextGraphSyncWithBackpressure).not.toHaveBeenCalled();
+  });
+
+  it.each(['ordinary', 'fresh'])('shares the responder turn with recovery when %s starts first', async first => {
+    const { agent } = fetchAgent();
+    const events: string[] = [];
+    let finish!: () => void;
+    const held = new Promise<void>(resolve => { finish = resolve; });
+    const fetchPages = vi.fn(async (request: { phase: string }) => {
+      events.push(request.phase);
+      if (events.length === 1) await held;
+      return {} as never;
+    });
+    const transport = graphPageTransport({ owner: agent, transport: { fetchPages, stream: vi.fn() } },
+      { forceFreshSession: false });
+    const serve = agent.fetchSyncPages.getMockImplementation()!;
+    agent.fetchSyncPages.mockImplementation(async (...args) => {
+      events.push('fresh');
+      if (events.length === 1) await held;
+      return serve(...args);
+    });
+    const ordinary = (phase: 'meta' | 'data' = 'meta', ms = 10_000) => transport.fetchSyncPages({
+      ctx, remotePeerId: PEER, contextGraphId: GRAPH, phase, graphUri: 'urn:g',
+      fetchContext: { deadline: Date.now() + ms },
+    });
+    const fresh = () => fetchFreshContextGraphMeta(agent, ctx, PEER, GRAPH, { deadline: () => Date.now() + 10_000 });
+    const a = first === 'ordinary' ? ordinary() : fresh();
+    const start = first === 'ordinary' ? 'meta' : 'fresh';
+    try {
+      await expect(ordinary('meta', 10)).rejects.toThrow('metadata session wait');
+      const b = first === 'ordinary' ? fresh() : ordinary();
+      await ordinary('data');
+      expect(events).toEqual([start, 'data']);
+      finish();
+      await Promise.all([a, b]);
+      expect(events).toEqual([start, 'data', start === 'meta' ? 'fresh' : 'meta']);
+    } finally {
+      finish();
+    }
   });
 
   it('runs one fetch from a peer for a graph at a time, and others side by side', async () => {
