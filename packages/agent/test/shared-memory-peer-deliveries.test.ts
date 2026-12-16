@@ -1,8 +1,9 @@
 // What a catch-up asks the agent about a peer still answering, or one whose
 // answer broke off part-way: did it deliver any row of the graph, and how long
 // has it left a request of the graph unanswered? The agent notes the rows it
-// accepts page by page and each request it sends, and a phase the peer began
-// to answer that then broke off is counted apart from one it never answered.
+// accepts page by page and each attempt of a request, from when it is handed
+// to the transport until it ends, and a phase the peer began to answer that
+// then broke off is counted apart from one it never answered.
 import { describe, expect, it } from 'vitest';
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
@@ -233,7 +234,18 @@ describe('a page fetch tells the rows it accepts', () => {
   });
 
   /** A shared-memory metadata fetch from one peer that tells each request as it goes and ends. */
-  function fetchTellingRequests(send: (open: number) => Promise<Uint8Array>) {
+  function fetchTellingRequests(
+    send: (open: number) => Promise<Uint8Array>,
+    options: {
+      /** Also notes each request told in this registry. */
+      deliveries?: SharedMemoryPeerDeliveries;
+      /** Runs as this node builds each request. */
+      build?: () => void;
+      retryAttempts?: number;
+      /** Runs before the pause ahead of each retry. */
+      beforeRetry?: () => void;
+    } = {},
+  ) {
     let open = 0;
     let told = 0;
     const fetched = fetchSyncPages({
@@ -246,21 +258,27 @@ describe('a page fetch tells the rows it accepts', () => {
       deadline: Date.now() + 60_000,
       syncPageTimeoutMs: 5_000,
       syncRouterAttempts: 1,
-      syncPageRetryAttempts: 1,
+      syncPageRetryAttempts: options.retryAttempts ?? 1,
       syncPageSize: 3,
       syncDeniedResponse: '#DENIED',
       debugSyncProgress: false,
       protocolSync: '/dkg/test/sync',
       checkpointStore: new MemorySyncCheckpointStore(),
-      buildSyncRequest: async () => new TextEncoder().encode('request'),
+      buildSyncRequest: async () => {
+        options.build?.();
+        return new TextEncoder().encode('request');
+      },
       send: () => send(open),
       parseAndFilter: async (text: string) => PAGES[text] ?? { quads: [], totalQuads: 0 },
       onRequestSent: () => {
         told += 1;
         open += 1;
-        return () => { open -= 1; };
+        const noted = options.deliveries?.asking('peer-a', CG);
+        return () => { open -= 1; noted?.(); };
       },
-      logWarn: () => {},
+      logWarn: (_ctx, message) => {
+        if (message.startsWith('Sync page retry')) options.beforeRetry?.();
+      },
       logInfo: () => {},
       logDebug: () => {},
     });
@@ -293,6 +311,64 @@ describe('a page fetch tells the rows it accepts', () => {
     expect(openWhileSent).toEqual([1]);
     expect(fetch.told()).toBe(1);
     expect(fetch.open()).toBe(0);
+  });
+
+  it('tells no request while this node still builds it, however long that takes', async () => {
+    const time = clock();
+    const deliveries = new SharedMemoryPeerDeliveries({ now: time.now });
+    const unanswered = () => deliveries.unansweredForMs('peer-a', CG);
+    const whileBuilding: Array<number | undefined> = [];
+    const whenSent: Array<number | undefined> = [];
+    let sent = 0;
+    const fetch = fetchTellingRequests(async () => {
+      whenSent.push(unanswered());
+      time.advance(1_000);
+      sent += 1;
+      return new TextEncoder().encode(`page-${sent}`);
+    }, {
+      deliveries,
+      // Local reads or signing outlast a straggler's grace.
+      build: () => {
+        time.advance(30_000);
+        whileBuilding.push(unanswered());
+      },
+    });
+
+    expect((await fetch.fetched).quads).toHaveLength(3);
+    expect(whileBuilding).toEqual([undefined, undefined, undefined]);
+    expect(whenSent).toEqual([0, 0, 0]);
+    expect(unanswered()).toBeUndefined();
+  });
+
+  it('tells each attempt on its own, and no request in the pause before a retry', async () => {
+    const time = clock();
+    const deliveries = new SharedMemoryPeerDeliveries({ now: time.now });
+    const unanswered = () => deliveries.unansweredForMs('peer-a', CG);
+    const whenSent: Array<number | undefined> = [];
+    const beforeRetry: Array<number | undefined> = [];
+    const fetch = fetchTellingRequests(async () => {
+      whenSent.push(unanswered());
+      // Each attempt is out for 4 s, and the first then breaks off.
+      time.advance(4_000);
+      if (whenSent.length === 1) throw new Error('stream reset');
+      // An empty answer ends the fetch.
+      return new Uint8Array(0);
+    }, {
+      deliveries,
+      retryAttempts: 2,
+      beforeRetry: () => {
+        beforeRetry.push(unanswered());
+        // The pause, on the registry's clock: with the attempt before it,
+        // longer than a straggler's grace.
+        time.advance(8_000);
+      },
+    });
+
+    expect((await fetch.fetched).quads).toHaveLength(0);
+    expect(whenSent).toEqual([0, 0]);
+    expect(beforeRetry).toEqual([undefined]);
+    expect(fetch.told()).toBe(2);
+    expect(unanswered()).toBeUndefined();
   });
 });
 

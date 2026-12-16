@@ -10,7 +10,8 @@
 // quiet query names it if the page carried none. Without the lifecycle's
 // `onRowsAccepted` and `onRequestSent` wiring neither would, and the walk would
 // take that peer for one that delivered nothing, or never take it for one that
-// was asked.
+// was asked. While the agent is still building that request, the peer has not
+// been asked, and the quiet query does not name it.
 import { afterEach, describe, expect, it } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import {
@@ -48,9 +49,10 @@ afterEach(async () => {
 
 /**
  * An agent whose sync transport answers the first request with `firstPage`
- * and holds the second open until the test releases it.
+ * and holds the second open until the test releases it. With `holdSecondBuild`
+ * the agent also takes until the test says so to build that second request.
  */
-async function agentWithHeldSecondPage(firstPage: Uint8Array) {
+async function agentWithHeldSecondPage(firstPage: Uint8Array, options: { holdSecondBuild?: boolean } = {}) {
   const agent = await DKGAgent.create({
     name: 'CatchupDeliveryRecording',
     listenHost: '127.0.0.1',
@@ -72,10 +74,23 @@ async function agentWithHeldSecondPage(firstPage: Uint8Array) {
   };
   // Request signing is covered by the sync wire suites; this test is about
   // what the agent notes as it accepts a page.
-  internals.buildSyncRequest = async () => new Uint8Array([1]);
+  const secondBuilding = deferred<void>();
+  const secondBuilt = deferred<void>();
+  let builds = 0;
+  internals.buildSyncRequest = async () => {
+    builds += 1;
+    if (builds === 2 && options.holdSecondBuild) {
+      secondBuilding.resolve();
+      await secondBuilt.promise;
+    }
+    return new Uint8Array([1]);
+  };
   return {
     agent,
     secondAsked: secondAsked.promise,
+    secondBuilding: secondBuilding.promise,
+    /** Lets the agent finish building the second request. */
+    build: () => secondBuilt.resolve(),
     /** Answers the held request empty: the end of the peer's answer. */
     release: () => secondAnswer.resolve(new Uint8Array(0)),
     requests: () => requests,
@@ -151,5 +166,25 @@ describe('the catch-up delivery query, fed by the agent\'s own page fetch', () =
     expect(catchupPeersQuietForGrace(delivering.agent, CG, [STRAGGLER], jobStartedAtMs, 0)).toEqual([]);
     delivering.release();
     await deliveringFetch;
+  });
+
+  it('names no peer quiet while the agent is still building its request to it', async () => {
+    const node = await agentWithHeldSecondPage(
+      metadataPage(contextGraphWorkspaceMetaGraphUri('cg-other'), 3), { holdSecondBuild: true },
+    );
+    const jobStartedAtMs = Date.now();
+
+    const fetch = fetchSharedMemoryMetadata(node.agent);
+    await node.secondBuilding;
+    // Even for no grace at all: building the request is this node's time.
+    expect(catchupPeersQuietForGrace(node.agent, CG, [STRAGGLER], jobStartedAtMs, 0)).toEqual([]);
+    expect(node.requests()).toBe(1);
+
+    node.build();
+    await node.secondAsked;
+    expect(catchupPeersQuietForGrace(node.agent, CG, [STRAGGLER], jobStartedAtMs, 0)).toEqual([STRAGGLER]);
+
+    node.release();
+    expect((await fetch).quads).toHaveLength(0);
   });
 });

@@ -7,9 +7,10 @@
 // grace, are left to finish in the background, and the job settles on what the
 // others proved. A peer that delivered rows may hold data this node lacks, so
 // the wave keeps waiting for it, as it did before. So it does for a round that
-// is waiting on this node rather than on its peer: for local admission, before
-// a retry, or between its requests. Its peer was not asked, so its silence
-// proves nothing, and the round's own outcome (a deferral, say) still counts.
+// is waiting on this node rather than on its peer: for local admission, while
+// it builds a request, before a retry, or between its requests. Its peer was
+// not asked, so its silence proves nothing, and the round's own outcome (a
+// deferral, say) still counts.
 
 import {
   SHARED_MEMORY_DELIVERY_LOOKBACK_MS,

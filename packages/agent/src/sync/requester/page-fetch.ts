@@ -512,8 +512,10 @@ interface FetchSyncPagesParams {
   /** Told the rows of each page as it is accepted; it cannot stop the fetch. */
   onRowsAccepted?: (rows: number) => void;
   /**
-   * Told as each page request goes to the peer, retries included; the call it
-   * returns is told when that request ends, answered or not.
+   * Told as each attempt of a page request is handed to the transport, once
+   * this node has built and admitted it; the call it returns is told when that
+   * attempt ends, answered or not. Building a request and the pause before a
+   * retry are this node's time, and are never told.
    */
   onRequestSent?: () => () => void;
   /** Optional bounded agent-local profiles keyed inside the requester. */
@@ -816,6 +818,16 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       ? rawResumedFromOffset : offset);
   };
 
+  // The transport calls this once per physical attempt, after the attempt's
+  // request is built and admitted: each attempt is told on its own, from then
+  // until its send settles, and nothing is told while no attempt is out.
+  const sendTellingEachAttempt: SingleUseSyncSender = onRequestSent
+    ? async (...args) => {
+      const attemptEnded = onRequestSent();
+      try { return await send(...args); } finally { attemptEnded(); }
+    }
+    : send;
+
   const requestPage = async (
     requestOffset: number,
     selectPageSize: () => number,
@@ -825,7 +837,6 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     // single page request so a rejected retry can never leak its sentinel or
     // payload into a later accepted attempt.
     let decodedBody: string | undefined;
-    const requestEnded = onRequestSent?.();
     const bytes = await sendSyncRequest({
       remotePeerId,
       // Leave part of this round for a fresh request after a stalled attempt.
@@ -863,7 +874,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         throwIfAborted(signal);
         return request;
       },
-      send,
+      send: sendTellingEachAttempt,
       validateResponse: (responseBytes) => {
         decodedBody = decodeSyncResponse(responseBytes);
         if (decodedBody === LEGACY_SYNC_BUSY_RESPONSE) {
@@ -871,7 +882,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         }
       },
       onRetry,
-    }).finally(() => requestEnded?.());
+    });
     if (decodedBody === undefined) {
       throw new Error('Sync response validator did not decode the accepted page');
     }
