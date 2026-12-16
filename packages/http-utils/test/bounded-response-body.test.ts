@@ -51,6 +51,36 @@ describe('bounded response body collection', () => {
       .resolves.toEqual(new Uint8Array());
   });
 
+  it('copies a fragment before the next read reuses its backing store', async () => {
+    const scratch = new Uint8Array(1024 * 1024);
+    let sent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent === 256) return controller.close();
+        scratch[0] = sent++;
+        controller.enqueue(scratch.subarray(0, 1));
+      },
+    }, { highWaterMark: 0 });
+    const result = await readResponseBodyBytesBounded(new Response(stream), 256);
+    expect(result).toEqual(Uint8Array.from({ length: 256 }, (_, i) => i));
+    expect(result.buffer.byteLength).toBe(256);
+  });
+
+  it('preserves split UTF-8 and empty chunks across multiple blocks with a short tail', async () => {
+    const bytes = new TextEncoder().encode('猫🌐'.repeat(32_769));
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const part of [bytes.subarray(0, 1), new Uint8Array(), bytes.subarray(1, 2), bytes.subarray(2)]) {
+          controller.enqueue(part);
+        }
+        controller.close();
+      },
+    });
+    const result = await readResponseBodyBytesBounded(new Response(stream), Number.MAX_SAFE_INTEGER);
+    expect(result.buffer.byteLength).toBe(bytes.length);
+    expect(new TextDecoder().decode(result)).toBe(new TextDecoder().decode(bytes));
+  });
+
   it('supports incremental consumers and cancels when the consumer rejects', async () => {
     let cancelled = false;
     const body = new ReadableStream<Uint8Array>({
