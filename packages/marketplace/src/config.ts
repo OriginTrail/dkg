@@ -314,6 +314,9 @@ export function resolveSellerConfig(config: MarketplaceConfig | undefined): Reso
       throw new Error(`${at}.provenance must be weights-pinned or upstream-claimed`);
     }
     if (s.listFromEpoch !== undefined && (!Number.isSafeInteger(s.listFromEpoch) || s.listFromEpoch < 1)) throw new Error(`${at}.listFromEpoch must be an epoch`);
+    if (b.api !== undefined && b.api !== 'chat-completions' && (b.api !== 'responses' || b.kind !== 'openai')) {
+      throw new Error(`${at}.backend.api must be chat-completions or, for OpenAI, responses`);
+    }
     if (b.maxTokensField !== undefined && !MAX_TOKENS_FIELDS.includes(b.maxTokensField)) {
       throw new Error(`${at}.backend.maxTokensField must be max_tokens or max_completion_tokens`);
     }

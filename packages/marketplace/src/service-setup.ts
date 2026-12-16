@@ -28,7 +28,7 @@ export interface ModelServiceConfig {
   capacity?: number;
   provenance?: 'weights-pinned' | 'upstream-claimed';
   tools?: boolean;
-  backend: { kind: 'openai' | 'llamacpp'; baseUrl: string; model: string; timeoutMs?: number };
+  backend: Pick<ConnectorSettings, 'kind' | 'baseUrl' | 'model' | 'timeoutMs' | 'api' | 'reasoningEffortWithTools'>;
 }
 
 /** What a new service is: a model and its backend, with the backend's key pasted once, if it needs one. */
@@ -84,6 +84,12 @@ export function parseServiceSetup(raw: unknown): ServiceSetup {
   if (typeof c.pricePerUnit !== 'string') throw new PlanError('setup.config.pricePerUnit must be a decimal string of wei per token');
   if (b.kind !== 'openai' && b.kind !== 'llamacpp') throw new PlanError('setup.config.backend.kind must be openai or llamacpp');
   if (typeof b.baseUrl !== 'string' || typeof b.model !== 'string') throw new PlanError('setup.config.backend must name its base URL and its model');
+  if (b.api !== undefined && b.api !== 'chat-completions' && (b.api !== 'responses' || b.kind !== 'openai')) {
+    throw new PlanError('setup.config.backend.api must be chat-completions or, for OpenAI, responses');
+  }
+  if (b.reasoningEffortWithTools !== undefined && (typeof b.reasoningEffortWithTools !== 'string' || !/^[a-z]{1,16}$/.test(b.reasoningEffortWithTools))) {
+    throw new PlanError('setup.config.backend.reasoningEffortWithTools must name a reasoning effort');
+  }
   if (c.provenance !== undefined && c.provenance !== 'weights-pinned' && c.provenance !== 'upstream-claimed') {
     throw new PlanError('setup.config.provenance must be weights-pinned or upstream-claimed');
   }
@@ -99,6 +105,8 @@ export function parseServiceSetup(raw: unknown): ServiceSetup {
     ...(c.tools !== undefined ? { tools: c.tools as boolean } : {}),
     backend: {
       kind: b.kind, baseUrl: b.baseUrl, model: b.model,
+      ...(b.api !== undefined ? { api: b.api } : {}),
+      ...(b.reasoningEffortWithTools !== undefined ? { reasoningEffortWithTools: b.reasoningEffortWithTools } : {}),
       ...(b.timeoutMs !== undefined ? { timeoutMs: b.timeoutMs as number } : {}),
     },
   };

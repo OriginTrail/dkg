@@ -189,3 +189,66 @@ describe("a backend's refusal", () => {
     }
   });
 });
+
+describe('a seller using Responses', () => {
+  const backend = {
+    kind: 'openai', baseUrl: 'https://api.openai.com/v1/', model: 'reasoner',
+    api: 'responses', reasoningEffortWithTools: 'medium',
+  } as const;
+  const service = { model: 'urn:test:model:a', pricePerUnit: '1000', backend };
+  const tool = { type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } } as const;
+  const fn = { name: 'lookup', arguments: '{}' };
+  const output = { type: 'function_call', id: 'fc_1', call_id: 'call_1', ...fn };
+  const usage = { input_tokens: 12, output_tokens: 80, output_tokens_details: { reasoning_tokens: 63 } };
+
+  it('answers a tool round trip and charges reported output once including reasoning', async () => {
+    const seen = stubFetch(200, { status: 'completed', output: [{ type: 'reasoning' }, output], usage });
+    const setup = (await import('../src/service-setup.js')).parseServiceSetup({ kind: 'model', config: service });
+    expect(setup.config.backend).toEqual(backend);
+    const resolved = resolveSellerConfig({ seller: { enabled: true, services: [service] } });
+    const connector = connectorOf(resolved!.services[0]!.backend);
+    const result = await connector.complete({
+      ...CALL, maxTokens: 128, tools: [tool], tool_choice: { type: 'function', function: { name: 'lookup' } },
+      parallel_tool_calls: false,
+    });
+    expect(seen).toEqual([{ url: 'https://api.openai.com/v1/responses', body: {
+      model: backend.model, input: CALL.messages, store: false, stream: false, max_output_tokens: 128,
+      tools: [{ type: 'function', ...tool.function, strict: false }], reasoning: { effort: 'medium' },
+      tool_choice: { type: 'function', name: 'lookup' }, parallel_tool_calls: false,
+    } }]);
+    expect(result).toEqual({ content: null, tool_calls: [{ id: 'call_1', type: 'function', function: fn }],
+      promptTokens: 12, completionTokens: 80 });
+    const next = stubFetch(200, { status: 'completed', usage, output: [
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'the ' }, { type: 'output_text', text: 'answer' }] },
+    ] });
+    const answer = await connector.complete({ maxTokens: 128, messages: [
+      ...CALL.messages, { role: 'assistant', ...result }, { role: 'tool', tool_call_id: 'call_1', content: '42' },
+    ] });
+    expect(next[0]!.body.input).toEqual([
+      ...CALL.messages, { type: 'function_call', call_id: 'call_1', ...fn },
+      { type: 'function_call_output', call_id: 'call_1', output: '42' },
+    ]);
+    expect(next[0]!.body).not.toHaveProperty('reasoning');
+    expect(answer).toEqual({ content: 'the answer', promptTokens: 12, completionTokens: 80 });
+  });
+
+  it('rejects a broken meter, a failed response and an incomplete call', async () => {
+    for (const bad of [
+      { status: 'completed', output: [output], usage: { input_tokens: 1 } },
+      { status: 'failed', output: [output], usage },
+      { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [output], usage },
+      { status: 'completed', output: [{ ...output, call_id: undefined }], usage },
+    ]) {
+      stubFetch(200, bad);
+      await expect(connectorOf(backend).complete(CALL)).rejects.toBeInstanceOf(UpstreamError);
+    }
+  });
+
+  it('refuses unknown protocols and Responses for llama.cpp', () => {
+    for (const invalid of [{ api: 'magic' }, { kind: 'llamacpp' }]) {
+      expect(() => resolveSellerConfig({ seller: { enabled: true, services: [
+        { ...service, backend: { ...backend, ...invalid } as never },
+      ] } })).toThrow('backend.api');
+    }
+  });
+});

@@ -22,6 +22,7 @@
  * words for why in the error and the seller's log, cut short, the key never,
  * and the error carries the HTTP status it answered (`UpstreamError.status`).
  */
+import { responsesRequest, responsesChoice } from './responses.js';
 import { readFile } from 'node:fs/promises';
 import { WireError, answerFromWire, type Answer, type FinishReason, type InferenceBody } from './wire.js';
 
@@ -56,6 +57,8 @@ export interface Connector {
 }
 
 export interface ConnectorSettings {
+  /** Defaults to chat completions. Responses is opt-in for each OpenAI service. */
+  api?: 'chat-completions' | 'responses';
   kind: 'openai' | 'llamacpp';
   /** The API's base, as OpenAI clients take it, e.g. `http://127.0.0.1:8080/v1`. */
   baseUrl: string;
@@ -222,7 +225,9 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
   if (settings.kind === 'llamacpp' && !LOOPBACK.has(base.hostname)) {
     throw new Error(`a llama.cpp backend is served on loopback only, not ${base.hostname}`);
   }
-  const endpoint = `${withoutTrailingSlashes(settings.baseUrl)}/chat/completions`;
+  const responses = settings.api === 'responses';
+  if (responses && settings.kind !== 'openai') throw new Error('Responses requires an OpenAI backend');
+  const endpoint = `${withoutTrailingSlashes(settings.baseUrl)}/${responses ? 'responses' : 'chat/completions'}`;
   const shape = requestShapeOf(settings);
   const credentials = credentialsOf(settings.baseUrl, base);
   const address = addressOf(settings.baseUrl, base);
@@ -268,14 +273,15 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
       }
       await res.body?.cancel().catch(() => undefined);
     },
-    async complete({ messages, maxTokens, tools, tool_choice, parallel_tool_calls }) {
+    async complete(call) {
+      const { messages, maxTokens, tools, tool_choice, parallel_tool_calls } = call;
       const key = await keyOf();
       let res: Response;
       try {
         res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
-          body: JSON.stringify({
+          body: JSON.stringify(responses ? responsesRequest(settings, call) : {
             model: settings.model, messages, [shape.maxTokensField]: maxTokens,
             ...(shape.temperature !== null ? { temperature: shape.temperature } : {}),
             stream: false,
@@ -295,7 +301,8 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
         const said = backendMessageOf(await res.json().catch(() => null), key, credentials);
         throw new UpstreamError(`the backend answered ${res.status}${said ? `: ${said}` : ''}`, res.status);
       }
-      const out = await res.json().catch(() => null) as {
+      const raw: unknown = await res.json().catch(() => null);
+      const out = responses ? responsesChoice(raw) : raw as {
         choices?: Array<{ message?: { content?: unknown; tool_calls?: unknown }; finish_reason?: unknown }>;
         usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
       } | null;
