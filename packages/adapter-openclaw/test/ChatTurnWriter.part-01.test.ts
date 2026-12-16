@@ -277,6 +277,48 @@ describe("ChatTurnWriter", () => {
     });
 
 
+    it.each(["restart", "refresh", "empty owner store"])("checks scoped markers in their owner's store after %s", async mode => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chatturnwriter-owner-"));
+      const owner = "0x00000000000000000000000000000000000000bc";
+      const makeClient = () => ({
+        storeChatTurn: vi.fn().mockResolvedValue(undefined),
+        getChatTurnStoreStatus: vi.fn(async (_ids: string[], address?: string) => ({
+          hasAnyChatTurnData: address === owner && mode !== "empty owner store", existingSessionIds: [],
+        })),
+      });
+      const create = (client: ReturnType<typeof makeClient>) =>
+        new ChatTurnWriter({ client, logger: mockLogger, stateDir: dir, stateLayout: "direct" });
+      try {
+        const seed = create(makeClient());
+        const sessionKey = "shared-sk";
+        const pair = { sessionKey, turnId: "ui-turn", user: "private", assistant: "answer" };
+        await seed.markExternalTurnPersistedDurable({ ...pair, agentAddress: owner });
+        await seed.markExternalTurnPersistedDurable({ ...pair, user: "legacy" });
+        seed.flushSync();
+        const client = makeClient();
+        const writer = mode === "refresh" ? seed : create(client);
+        if (mode === "refresh") writer.setClient(client);
+        const ctx = { channelId: "tg", accountId: "acct", conversationId: "conv", sessionKey };
+        await writer.onAgentEnd({
+          sessionId: "openclaw:tg:acct:conv:shared-sk",
+          messages: [
+            { role: "user", content: "private", context: { channelId: "dkg-ui", turnId: "ui-turn" } },
+            { role: "assistant", content: "answer" },
+          ],
+        }, ctx);
+        await writer.flush();
+        expect(client.getChatTurnStoreStatus).toHaveBeenCalledWith([], owner);
+        expect(client.getChatTurnStoreStatus).toHaveBeenCalledWith(expect.any(Array));
+        expect(client.storeChatTurn).not.toHaveBeenCalled();
+        writer.flushSync();
+        const disk = JSON.parse(fs.readFileSync(path.join(dir, "chat-turn-watermarks.json"), "utf-8"));
+        expect(disk[`agent:${owner}:openclaw:transcript:shared-sk`]?.m).toBeDefined();
+        expect(disk["openclaw:transcript:shared-sk"]?.m).toBeUndefined();
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it("preserves loaded direct-channel markers when daemon has chat data but the Telegram session is absent", async () => {
       const directStateDir = fs.mkdtempSync(path.join(os.tmpdir(), "chatturnwriter-stale-external-marker-"));
       const sessionId = "openclaw:tg:acct:conv:shared-sk";

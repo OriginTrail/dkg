@@ -827,12 +827,12 @@ export class DkgDaemonClient {
   // Chat turn persistence  (reuses the existing ChatMemoryManager pathway)
   // ---------------------------------------------------------------------------
 
-  async getChatTurnStoreStatus(sessionIds: string[]): Promise<ChatTurnStoreStatus> {
-    const identity = await this.getAgentIdentity();
-    const agentAddress = identity.ok ? identity.identity?.agentAddress?.trim() : '';
+  async getChatTurnStoreStatus(sessionIds: string[], owner?: string): Promise<ChatTurnStoreStatus> {
+    const identity = owner === undefined ? await this.getAgentIdentity() : undefined;
+    const agentAddress = owner?.trim() ?? (identity?.ok ? identity.identity?.agentAddress?.trim() : '');
     if (!agentAddress) {
       throw new Error(
-        `Unable to resolve daemon agent identity for chat-turn WM status: ${identity.error ?? 'missing agentAddress'}`,
+        `Unable to resolve daemon agent identity for chat-turn WM status: ${identity?.error ?? 'missing agentAddress'}`,
       );
     }
     const wmReadOpts = {

@@ -312,6 +312,7 @@ interface PersistTurnOptions {
 }
 
 interface ExternalTurnMarkerPersistOptions {
+  agentAddress?: string;
   queueKey: string;
   sessionKey?: string;
   turnId: string;
@@ -2127,7 +2128,7 @@ export class DkgChannelPlugin {
       return;
     }
     await this.markExternalTurnPersistedAfterStore({
-      queueKey,
+      queueKey, agentAddress: opts?.agentAddress,
       sessionKey: opts?.sessionKey,
       turnId: opts?.turnId ?? correlationId,
       user: opts?.markerUser ?? persistedUserMessage,
@@ -2162,6 +2163,7 @@ export class DkgChannelPlugin {
 
   private async writeExternalTurnMarker(opts: ExternalTurnMarkerPersistOptions): Promise<void> {
     await this.chatTurnWriter?.markExternalTurnPersistedDurable({
+      ...(opts.agentAddress ? { agentAddress: opts.agentAddress } : {}),
       sessionKey: opts.sessionKey,
       turnId: opts.turnId,
       user: opts.user,

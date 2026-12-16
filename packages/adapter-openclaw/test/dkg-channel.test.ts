@@ -4049,7 +4049,7 @@ describe('DkgChannelPlugin', () => {
     const stores = new Promise<void>(resolve => { releaseStores = resolve; });
     const markers = new Promise<void>(resolve => { releaseMarkers = resolve; });
     const persist = vi.spyOn(client, 'storeChatTurn').mockImplementation(() => stores);
-    const mark = vi.fn(() => markers);
+    const mark = vi.fn((_marker: { agentAddress: string }) => markers);
     plugin.setChatTurnWriter({ markExternalTurnPersistedDurable: mark } as any);
     plugin.register(api);
     const port = await waitForBridgePort(plugin);
@@ -4066,6 +4066,7 @@ describe('DkgChannelPlugin', () => {
       expect(persist.mock.calls.map(args => args[3]?.agentAddress)).toEqual(agents);
       releaseStores();
       await vi.waitFor(() => expect(mark).toHaveBeenCalledTimes(2));
+      expect(mark.mock.calls.map(([marker]) => marker.agentAddress)).toEqual(agents);
       expect((plugin as any).pendingMarkerPersistence.size).toBe(2);
     } finally {
       releaseStores();
