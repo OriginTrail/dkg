@@ -12,9 +12,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
+import { DEFAULT_LANDING } from '../src/landing.js';
 import {
   MockChainAdapter,
   SERVICE_CLASS_INFERENCE,
+  hashServiceRequest,
   marketplaceChainOf,
   signServiceRequest,
   type MarketplaceChainAdapter,
@@ -107,8 +109,9 @@ beforeEach(async () => {
   await startSeller();
 });
 
-async function startSeller() {
+async function startSeller(maxFaultDrops = DEFAULT_LANDING.maxFaultDrops) {
   seller = new Seller({
+    landing: { ...DEFAULT_LANDING, maxFaultDrops },
     chain, dir, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
     services: [MODEL_A, MODEL_B].map((model) => ({
       model, serviceId: serviceIdOf(model), pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed' as const, connector,
@@ -228,20 +231,30 @@ describe('the buyer\'s calls', () => {
 });
 
 describe('seller read ownership', () => {
-  it('reads the session key and budgets again after settlement rejects a stale signature', async () => {
-    // A latest-block read saw the old funding. The mock chain settles under the replacement key.
-    const current = (await chain.getSubscription(subscriptionId))!;
-    const reads = chainReads();
-    reads.subscription.mockResolvedValueOnce({ ...current, sessionKey: OTHER_KEY.address });
-    expect(codeOf(await seller.serve(wire(requestFor(), OTHER_KEY), BUYER_PEER))).toBe('ok');
-    clock += seller.landing.completedMarginSeconds + 1;
-    expect(await seller.landNow()).toMatchObject({ refused: 1 });
-    expect(codeOf(await seller.serve(wire(requestFor({ nonce: 1n }), OTHER_KEY), BUYER_PEER))).toBe('BadSignature');
-    expect(codeOf(await seller.serve(wire(requestFor({ nonce: 2n })), BUYER_PEER))).toBe('ok');
-    expect(reads.subscription).toHaveBeenCalledTimes(2);
-    expect(reads.budgets).toHaveBeenCalledTimes(2);
-    expect(calls).toBe(2);
-  });
+  it.each([
+    { maxFaultDrops: 1, refused: 1, state: 'refused' },
+    { maxFaultDrops: 0, refused: 0, state: 'served' },
+  ])('refreshes the key and budgets after a stale signature with maxFaultDrops=$maxFaultDrops',
+    async ({ maxFaultDrops, refused, state }) => {
+      await startSeller(maxFaultDrops);
+      // A latest-block read saw the old funding. The mock chain settles under the replacement key.
+      const current = (await chain.getSubscription(subscriptionId))!;
+      const reads = chainReads();
+      reads.subscription.mockResolvedValueOnce({ ...current, sessionKey: OTHER_KEY.address });
+      const first = requestFor();
+      const digest = hashServiceRequest(domain, first);
+      expect(codeOf(await seller.serve(wire(first, OTHER_KEY), BUYER_PEER))).toBe('ok');
+      expect(seller.ledger.stateOf(digest)).toBe('served');
+      clock += seller.landing.completedMarginSeconds + 1;
+      expect(await seller.landNow()).toMatchObject({ refused, sent: [] });
+      expect(seller.ledger.stateOf(digest)).toBe(state);
+      expect(codeOf(await seller.serve(wire(requestFor({ nonce: 1n }), OTHER_KEY), BUYER_PEER))).toBe('BadSignature');
+      expect(codeOf(await seller.serve(wire(requestFor({ nonce: 2n })), BUYER_PEER))).toBe('ok');
+      expect(reads.subscription).toHaveBeenCalledTimes(2);
+      expect(reads.budgets).toHaveBeenCalledTimes(2);
+      expect(calls).toBe(2);
+      expect(seller.ledger.stateOf(digest)).toBe(state);
+    });
 
   it('stops a call blocked on its balance when settlement invalidates the session', async () => {
     const current = (await chain.getSubscription(subscriptionId))!;
