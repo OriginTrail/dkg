@@ -202,7 +202,8 @@ describe('a seller using Responses', () => {
   const usage = { input_tokens: 12, output_tokens: 80, output_tokens_details: { reasoning_tokens: 63 } };
 
   it('answers a tool round trip and charges reported output once including reasoning', async () => {
-    const seen = stubFetch(200, { status: 'completed', output: [{ type: 'reasoning' }, output], usage });
+    const reasoning = { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'opaque' };
+    const seen = stubFetch(200, { status: 'completed', output: [reasoning, output], usage });
     const setup = (await import('../src/service-setup.js')).parseServiceSetup({ kind: 'model', config: service });
     expect(setup.config.backend).toEqual(backend);
     const resolved = resolveSellerConfig({ seller: { enabled: true, services: [service] } });
@@ -210,9 +211,9 @@ describe('a seller using Responses', () => {
     const result = await connector.complete({
       ...CALL, maxTokens: 128, tools: [tool], tool_choice: { type: 'function', function: { name: 'lookup' } },
       parallel_tool_calls: false,
-    });
+    }, 'buyer-a');
     expect(seen).toEqual([{ url: 'https://api.openai.com/v1/responses', body: {
-      model: backend.model, input: CALL.messages, store: false, stream: false, max_output_tokens: 128,
+      model: backend.model, input: CALL.messages, include: ['reasoning.encrypted_content'], store: false, stream: false, max_output_tokens: 128,
       tools: [{ type: 'function', ...tool.function, strict: false }], reasoning: { effort: 'medium' },
       tool_choice: { type: 'function', name: 'lookup' }, parallel_tool_calls: false,
     } }]);
@@ -223,13 +224,31 @@ describe('a seller using Responses', () => {
     ] });
     const answer = await connector.complete({ maxTokens: 128, messages: [
       ...CALL.messages, { role: 'assistant', ...result }, { role: 'tool', tool_call_id: 'call_1', content: '42' },
-    ] });
+    ] }, 'buyer-a');
     expect(next[0]!.body.input).toEqual([
-      ...CALL.messages, { type: 'function_call', call_id: 'call_1', ...fn },
+      ...CALL.messages, reasoning, output,
       { type: 'function_call_output', call_id: 'call_1', output: '42' },
     ]);
     expect(next[0]!.body).not.toHaveProperty('reasoning');
     expect(answer).toEqual({ content: 'the answer', promptTokens: 12, completionTokens: 80 });
+    for (const [scope, content] of [['buyer-b', 'q'], ['buyer-a', 'different']]) {
+      await connector.complete({ maxTokens: 128, messages: [
+        { role: 'user', content }, { role: 'assistant', ...result }, { role: 'tool', tool_call_id: 'call_1', content: '42' },
+      ] }, scope);
+      expect(JSON.stringify(next.at(-1)!.body)).not.toContain('opaque');
+      expect(next.at(-1)!.body.input).toContainEqual({ type: 'function_call', call_id: 'call_1', ...fn });
+    }
+  });
+
+  it.each([
+    ['max_output_tokens', '', 'length'],
+    ['max_output_tokens', 'partial', 'length'],
+    ['content_filter', 'filtered', 'content_filter'],
+  ])('meters incomplete Responses (%s, %s)', async (reason, content, finishReason) => {
+    const message = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: content }] };
+    stubFetch(200, { status: 'incomplete', incomplete_details: { reason }, usage,
+      output: [{ type: 'reasoning' }, ...(content ? [message] : [])] });
+    expect(await connectorOf(backend).complete(CALL)).toEqual({ content, finishReason, promptTokens: 12, completionTokens: 80 });
   });
 
   it('rejects a broken meter, a failed response and an incomplete call', async () => {

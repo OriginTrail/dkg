@@ -22,7 +22,7 @@
  * words for why in the error and the seller's log, cut short, the key never,
  * and the error carries the HTTP status it answered (`UpstreamError.status`).
  */
-import { responsesRequest, responsesChoice } from './responses.js';
+import { ResponseContinuations, responsesRequest, responsesChoice } from './responses.js';
 import { readFile } from 'node:fs/promises';
 import { WireError, answerFromWire, type Answer, type FinishReason, type InferenceBody } from './wire.js';
 
@@ -47,7 +47,7 @@ export interface Connector {
   readonly kind: 'openai' | 'llamacpp';
   /** The backend's host and port, from its base URL: never its path, query or credentials. */
   readonly host?: string;
-  complete(call: CompletionCall): Promise<Completion>;
+  complete(call: CompletionCall, continuationScope?: string): Promise<Completion>;
   /**
    * Whether the backend answers, at no cost: its model list (`GET <baseUrl>/models`), which spends no tokens, with the
    * key its calls send. Throws `UpstreamError`, with the backend's own words, when it does not answer, or answers with
@@ -225,7 +225,7 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
   if (settings.kind === 'llamacpp' && !LOOPBACK.has(base.hostname)) {
     throw new Error(`a llama.cpp backend is served on loopback only, not ${base.hostname}`);
   }
-  const responses = settings.api === 'responses';
+  const responses = settings.api === 'responses' ? new ResponseContinuations() : undefined;
   if (responses && settings.kind !== 'openai') throw new Error('Responses requires an OpenAI backend');
   const endpoint = `${withoutTrailingSlashes(settings.baseUrl)}/${responses ? 'responses' : 'chat/completions'}`;
   const shape = requestShapeOf(settings);
@@ -273,7 +273,8 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
       }
       await res.body?.cancel().catch(() => undefined);
     },
-    async complete(call) {
+    async complete(input, continuationScope) {
+      const call = { ...input, continuationScope };
       const { messages, maxTokens, tools, tool_choice, parallel_tool_calls } = call;
       const key = await keyOf();
       let res: Response;
@@ -281,7 +282,7 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
         res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
-          body: JSON.stringify(responses ? responsesRequest(settings, call) : {
+          body: JSON.stringify(responses ? responsesRequest(settings, call, responses) : {
             model: settings.model, messages, [shape.maxTokensField]: maxTokens,
             ...(shape.temperature !== null ? { temperature: shape.temperature } : {}),
             stream: false,
@@ -317,6 +318,7 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
       const promptTokens = out?.usage?.prompt_tokens;
       const completionTokens = out?.usage?.completion_tokens;
       if (!isCount(promptTokens) || !isCount(completionTokens)) throw new UpstreamError('the backend answered without token counts');
+      responses?.save(call, answer, raw);
       const finishReason = choice?.finish_reason === 'length' || choice?.finish_reason === 'content_filter' ? choice.finish_reason : undefined;
       return { ...answer, ...(finishReason ? { finishReason } : {}), promptTokens, completionTokens };
     },

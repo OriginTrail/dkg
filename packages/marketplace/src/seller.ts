@@ -549,7 +549,9 @@ export class Seller {
       const { max_tokens: maxTokens, ...body } = call.body;
       // A call with tools refused as made may first wait, within its time limit, for the check of the backend's tools.
       // No more output than the cap pays for once the input takes the most it could.
-      completion = await this.backendFor(service).complete({ ...body, maxTokens: Number(minBig(BigInt(maxTokens), at.room)) });
+      completion = await this.backendFor(service).complete({
+        ...body, maxTokens: Number(minBig(BigInt(maxTokens), at.room)),
+      }, request.subscriptionId);
     } catch (err) {
       // The backend's detail (a missing key's variable, an address, its own words) stays in the log.
       this.deps.log?.(`[marketplace] the backend of ${service.model} failed: ${err instanceof UpstreamError ? err.message : String(err)}`);

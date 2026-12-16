@@ -1,11 +1,69 @@
 // SPDX-License-Identifier: Apache-2.0
+import { createHash } from 'node:crypto';
+import type { Answer, ChatMessage } from './wire.js';
 import type { CompletionCall, ConnectorSettings } from './connector.js';
+
+// Store only opaque, encrypted continuations, scoped to one seller connector,
+// subscription and exact visible message prefix. No provider state crosses the
+// buyer wire. On eviction, restart or a different seller, replay visible history.
+const MAX_CONTINUATIONS = 128;
+const MAX_BYTES = 4 * 1024 * 1024;
+
+function visible(m: ChatMessage) {
+  if (m.role === 'tool') return [m.role, m.tool_call_id, m.content];
+  if (m.role === 'assistant') return [m.role, m.content, m.tool_calls?.map(c => [c.id, c.function.name, c.function.arguments])];
+  return [m.role, m.content];
+}
+
+type ScopedCall = CompletionCall & { continuationScope?: string };
+
+function prefixOf(call: ScopedCall) {
+  return createHash('sha256').update(JSON.stringify([call.continuationScope]));
+}
+
+export class ResponseContinuations {
+  private entries = new Map<string, string>();
+  private bytes = 0;
+
+  get(key: string): unknown[] | undefined {
+    const stored = this.entries.get(key);
+    return stored ? JSON.parse(stored) : undefined;
+  }
+
+  save(call: ScopedCall, answer: Answer, raw: unknown): void {
+    if (!answer.tool_calls || !record(raw) || !Array.isArray(raw.output)) return;
+    if (!raw.output.some(item => record(item) && item.type === 'reasoning' && typeof item.encrypted_content === 'string')) return;
+    const prefix = prefixOf(call);
+    for (const m of call.messages) prefix.update(JSON.stringify(visible(m)));
+    const key = prefix.update(JSON.stringify(visible({ role: 'assistant', ...answer }))).digest('hex');
+    const value = JSON.stringify(raw.output);
+    const bytes = Buffer.byteLength(value);
+    if (bytes > MAX_BYTES) return;
+    const remove = (id: string) => {
+      this.bytes -= Buffer.byteLength(this.entries.get(id)!);
+      this.entries.delete(id);
+    };
+    if (this.entries.has(key)) remove(key);
+    while (this.entries.size >= MAX_CONTINUATIONS || this.bytes + bytes > MAX_BYTES) remove(this.entries.keys().next().value!);
+    this.entries.set(key, value);
+    this.bytes += bytes;
+  }
+}
 
 // Reconstruct a stateless turn from the buyer's chat history. The identifiers
 // linking function results to calls are call_id, never the provider item id.
-export function responsesRequest(settings: ConnectorSettings, call: CompletionCall) {
+export function responsesRequest(settings: ConnectorSettings, call: ScopedCall, continuations: ResponseContinuations) {
   const input: unknown[] = [];
+  const prefix = prefixOf(call);
   for (const m of call.messages) {
+    prefix.update(JSON.stringify(visible(m)));
+    if (m.role === 'assistant' && m.tool_calls) {
+      const items = continuations.get(prefix.copy().digest('hex'));
+      if (items) {
+        for (const item of items) input.push(item);
+        continue;
+      }
+    }
     if (m.role === 'tool') {
       input.push({ type: 'function_call_output', call_id: m.tool_call_id, output: m.content });
       continue;
@@ -19,7 +77,7 @@ export function responsesRequest(settings: ConnectorSettings, call: CompletionCa
   }
   const choice = call.tool_choice;
   return {
-    model: settings.model, input, store: false, stream: false, max_output_tokens: call.maxTokens,
+    model: settings.model, input, include: ['reasoning.encrypted_content'], store: false, stream: false, max_output_tokens: call.maxTokens,
     ...(typeof settings.temperature === 'number' ? { temperature: settings.temperature } : {}),
     ...(call.tools ? {
       // Chat function schemas are non-strict unless explicitly marked.
@@ -59,7 +117,7 @@ export function responsesChoice(raw: unknown) {
       return null;
     }
   }
-  const message = { content: text.length ? text.join('') : null, tool_calls: calls.length ? calls : undefined };
+  const message = { content: text.length || partial ? text.join('') : null, tool_calls: calls.length ? calls : undefined };
   const finish_reason = partial ? (reason === 'content_filter' ? 'content_filter' : 'length') : undefined;
   // output_tokens already includes the reasoning_tokens breakdown.
   const usage = record(raw.usage) ? { prompt_tokens: raw.usage.input_tokens, completion_tokens: raw.usage.output_tokens } : undefined;
