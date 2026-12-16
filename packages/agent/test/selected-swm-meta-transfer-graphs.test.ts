@@ -4,13 +4,16 @@
 // a testnet catch-up met it when a peer's stream for one graph hung 82 s
 // before it reset. A transfer that runs beside the busy peer owner keeps its
 // prefix for the next run of its graphs, until it expires or the coordinator
-// closes. While a peer's transfers keep a continuation of a graph, a prefix
-// or a completed manifest naming snapshots this node does not hold yet, a
-// catch-up counts that peer as having delivered rows of the graph.
+// closes. A run goes on the free owner that keeps the most of its graphs, and
+// the peer's other owners let those graphs go, since the peer keeps one
+// session of a graph. While a peer's transfers keep a continuation of a
+// graph, a prefix or a completed manifest naming snapshots this node does not
+// hold yet, a catch-up counts that peer as having delivered rows of the graph.
 import { describe, expect, it, vi } from 'vitest';
 import type { OperationContext } from '@origintrail-official/dkg-core';
-import { createSelectedSwmMetaFetcher } from '../src/sync/selected-swm-meta-fetcher.js';
+import { createSelectedSwmMetaFetcher, type SelectedSwmMetaFetcher } from '../src/sync/selected-swm-meta-fetcher.js';
 import { SelectedSwmMetaTransferCoordinator } from '../src/sync/selected-swm-meta-transfer-coordinator.js';
+import { getSyncCheckpointKey, type SelectedSwmMetaRetentionScope } from '../src/sync/checkpoint/state.js';
 import { createSelectedSwmMetaRetentionBudget } from '../src/sync/selected-swm-meta-budget.js';
 import {
   SHARED_MEMORY_DELIVERY_LOOKBACK_MS,
@@ -396,6 +399,180 @@ describe('selected SWM metadata transfers of one peer across Context Graphs', ()
     await expect(waiting).rejects.toMatchObject({ name: 'AbortError' });
     await expect(coordinator.run(PEER, createFetcher, async () => 'late', ['cg-c']))
       .rejects.toMatchObject({ name: 'AbortError' });
+  });
+});
+
+/**
+ * A peer that keeps one metadata session of each graph for this node, as a
+ * real peer does. A fetch from a fetcher that keeps no checkpoint of the graph
+ * starts a session at offset zero, which replaces the graph's session there;
+ * a fetcher whose checkpoint belongs to a replaced session has its resume
+ * refused. Each fetcher asks under a requester scope of its own, as an
+ * agent's fetchers do.
+ */
+function oneSessionPeer() {
+  const sessions = new Map<string, string>();
+  const checkpoints = new Map<string, { readonly contextGraphId: string; readonly nextOffset: number }>();
+  const refused: string[] = [];
+  let fetchers = 0;
+  const createFetcher = vi.fn((): SelectedSwmMetaFetcher => {
+    fetchers += 1;
+    const requesterScope: SelectedSwmMetaRetentionScope = `selected-swm-meta:retained:one-session-${fetchers}`;
+    return createSelectedSwmMetaFetcher({
+      remotePeerId: PEER,
+      requesterScope,
+      retentionBudget: createSelectedSwmMetaRetentionBudget({
+        maxRows: 100,
+        maxBytesEstimate: 1024 * 1024,
+        maxPrefixRows: 100,
+        maxPrefixBytesEstimate: 1024 * 1024,
+      }),
+      deleteCheckpoint: (key) => { checkpoints.delete(key); },
+      fetchPage: async (request) => {
+        const { contextGraphId } = request;
+        const checkpointKey = getSyncCheckpointKey(
+          PEER, contextGraphId, true, 'meta', undefined, undefined, undefined, undefined, request.requesterScope,
+        );
+        const resumeFrom = checkpoints.get(checkpointKey)?.nextOffset;
+        if (resumeFrom !== undefined && sessions.get(contextGraphId) !== request.requesterScope) {
+          refused.push(contextGraphId);
+          throw new Error('Shared memory meta sync session was superseded before page completion');
+        }
+        if (resumeFrom === undefined) sessions.set(contextGraphId, request.requesterScope);
+        const offset = resumeFrom ?? 0;
+        checkpoints.set(checkpointKey, { contextGraphId, nextOffset: offset + 1 });
+        return {
+          quads: [{ subject: `urn:${contextGraphId}:${offset + 1}`, predicate: 'urn:p', object: '"o"', graph: 'urn:meta' }],
+          bytesReceived: 1,
+          resumedFromOffset: offset,
+          nextOffset: offset + 1,
+          checkpointKey,
+          completed: false,
+          timedOut: true,
+        };
+      },
+    });
+  });
+  /** How many of this node's fetchers keep a checkpoint of the graph. */
+  const keeping = (contextGraphId: string): number => [...checkpoints.values()]
+    .filter((checkpoint) => checkpoint.contextGraphId === contextGraphId).length;
+  return { createFetcher, refused, keeping };
+}
+
+describe('one continuation of a graph per peer, since the peer keeps one session of it', () => {
+  /** A run of the graphs, a page of each, giving each graph's cursor after its page. */
+  const fetchGraphs = (
+    coordinator: SelectedSwmMetaTransferCoordinator,
+    createFetcher: () => SelectedSwmMetaFetcher,
+    contextGraphIds: string[],
+  ) => coordinator.run(PEER, createFetcher, async (fetcher) => {
+    const cursors: Array<number | undefined> = [];
+    for (const contextGraphId of contextGraphIds) {
+      await fetcher.strategy.fetch(metadataRequest(contextGraphId));
+      cursors.push(fetcher.continuation(contextGraphId).progress);
+    }
+    return cursors;
+  }, contextGraphIds);
+
+  it('resumes a prefix kept by a run of more graphs when a later run names fewer of them', async () => {
+    const peer = oneSessionPeer();
+    const coordinator = new SelectedSwmMetaTransferCoordinator();
+    const busy = heldTransfer();
+    try {
+      const busyRun = coordinator.run(PEER, peer.createFetcher, busy.operation, ['cg-c']);
+      await settle();
+      // While the peer owner is busy, a run of [A, B] keeps both prefixes beside it.
+      expect(await fetchGraphs(coordinator, peer.createFetcher, ['cg-a', 'cg-b'])).toEqual([1, 1]);
+      busy.release();
+      await busyRun;
+
+      // A run of A alone resumes A's prefix where it is kept, not afresh on the free peer owner.
+      expect(await fetchGraphs(coordinator, peer.createFetcher, ['cg-a'])).toEqual([2]);
+      // So the next run of [A, B] resumes both, and the peer refuses no resume.
+      expect(await fetchGraphs(coordinator, peer.createFetcher, ['cg-a', 'cg-b'])).toEqual([3, 2]);
+      expect(peer.refused).toEqual([]);
+      expect(peer.createFetcher).toHaveBeenCalledTimes(2);
+    } finally {
+      busy.release();
+      await coordinator.close();
+    }
+  });
+
+  it('resumes a prefix kept beside the peer owner when a later run names more graphs', async () => {
+    const peer = oneSessionPeer();
+    const coordinator = new SelectedSwmMetaTransferCoordinator();
+    const busy = heldTransfer();
+    try {
+      const busyRun = coordinator.run(PEER, peer.createFetcher, busy.operation, ['cg-a']);
+      await settle();
+      // While the peer owner is busy with A, a run of B keeps B's prefix beside it.
+      expect(await fetchGraphs(coordinator, peer.createFetcher, ['cg-b'])).toEqual([1]);
+      busy.release();
+      await busyRun;
+
+      // A run of [B, C] resumes B where it is kept, not afresh on the free peer owner,
+      // and a later run of B alone resumes it again.
+      expect(await fetchGraphs(coordinator, peer.createFetcher, ['cg-b', 'cg-c'])).toEqual([2, 1]);
+      expect(await fetchGraphs(coordinator, peer.createFetcher, ['cg-b'])).toEqual([3]);
+      expect(peer.refused).toEqual([]);
+      expect(peer.createFetcher).toHaveBeenCalledTimes(2);
+    } finally {
+      busy.release();
+      await coordinator.close();
+    }
+  });
+
+  it('starts a graph afresh beside the busy owner that keeps its prefix, and that owner lets only that prefix go', async () => {
+    const peer = oneSessionPeer();
+    const coordinator = new SelectedSwmMetaTransferCoordinator();
+    const busy = heldTransfer();
+    try {
+      expect(await fetchGraphs(coordinator, peer.createFetcher, ['cg-a', 'cg-c'])).toEqual([1, 1]);
+      const busyRun = coordinator.run(PEER, peer.createFetcher, busy.operation, ['cg-b']);
+      await settle();
+
+      // A's next run does not wait for B's transfer on the peer owner. It starts afresh beside
+      // it, which replaces A's session at the peer, so the peer owner lets A's prefix go at once
+      // and keeps C's.
+      expect(await fetchGraphs(coordinator, peer.createFetcher, ['cg-a'])).toEqual([1]);
+      expect(peer.keeping('cg-a')).toBe(1);
+      expect(peer.keeping('cg-c')).toBe(1);
+
+      busy.release();
+      await busyRun;
+      expect(await fetchGraphs(coordinator, peer.createFetcher, ['cg-a'])).toEqual([2]);
+      expect(await fetchGraphs(coordinator, peer.createFetcher, ['cg-c'])).toEqual([2]);
+      expect(peer.refused).toEqual([]);
+      expect(peer.createFetcher).toHaveBeenCalledTimes(2);
+    } finally {
+      busy.release();
+      await coordinator.close();
+    }
+  });
+
+  it('takes a run to the owner that keeps the most of its graphs, and the other owners let those graphs go', async () => {
+    const peer = oneSessionPeer();
+    const coordinator = new SelectedSwmMetaTransferCoordinator();
+    const busy = heldTransfer();
+    try {
+      expect(await fetchGraphs(coordinator, peer.createFetcher, ['cg-b', 'cg-c'])).toEqual([1, 1]);
+      const busyRun = coordinator.run(PEER, peer.createFetcher, busy.operation, ['cg-d']);
+      await settle();
+      expect(await fetchGraphs(coordinator, peer.createFetcher, ['cg-a'])).toEqual([1]);
+      busy.release();
+      await busyRun;
+
+      // The peer owner keeps B and C, the owner beside it A. A run of all three goes to the
+      // peer owner and starts A afresh there, and the owner beside it lets its A go.
+      expect(await fetchGraphs(coordinator, peer.createFetcher, ['cg-a', 'cg-b', 'cg-c'])).toEqual([1, 2, 2]);
+      expect(peer.keeping('cg-a')).toBe(1);
+      expect(await fetchGraphs(coordinator, peer.createFetcher, ['cg-a'])).toEqual([2]);
+      expect(peer.refused).toEqual([]);
+      expect(peer.createFetcher).toHaveBeenCalledTimes(2);
+    } finally {
+      busy.release();
+      await coordinator.close();
+    }
   });
 });
 

@@ -97,6 +97,11 @@ interface SelectedSwmMetaFetcherLifecycle {
    * or a complete manifest whose snapshot walk is incomplete.
    */
   retains(contextGraphId: string): boolean;
+  /**
+   * Release the graph's continuation, unless a fetch of it is in flight, while
+   * an outer peer operation for other graphs may be live.
+   */
+  forget(contextGraphId: string): SelectedSwmMetaRetentionState;
   cleanup(): void;
 }
 
@@ -195,6 +200,22 @@ export class SelectedSwmMetaTransferOwner {
   /** Whether this owner keeps a continuation of the graph. */
   retains(contextGraphId: string): boolean {
     return this.#fetcher !== undefined && this.#lifecycle(this.#fetcher).retains(contextGraphId);
+  }
+
+  /**
+   * Let the graph's continuation go, since another owner of the peer runs the
+   * graph next. The peer keeps one session of a graph for this node, which the
+   * other owner's fresh start replaces, so this owner's could no longer resume.
+   */
+  forget(contextGraphId: string): void {
+    if (this.#closed || !this.#fetcher) return;
+    const retention = this.#lifecycle(this.#fetcher).forget(contextGraphId);
+    if (retention.retained) {
+      this.#scheduleExpiry(retention.nextExpiryAtMs);
+    } else if (!this.#active) {
+      this.#releaseFetcher();
+      this.#notifyIdle();
+    }
   }
 
   async close(): Promise<void> {
@@ -735,6 +756,13 @@ export function createSelectedSwmMetaFetcher(options: {
       if (!state || !hasRetainedContinuation(state)) return false;
       const expiryAtMs = retainedContinuationExpiry(state);
       return activeContextGraphs.has(contextGraphId) || expiryAtMs === undefined || expiryAtMs > now();
+    },
+    forget(contextGraphId) {
+      if (!activeContextGraphs.has(contextGraphId)) {
+        release(contextGraphId);
+        completedContextGraphs.delete(contextGraphId);
+      }
+      return retentionState();
     },
     cleanup() {
       for (const [contextGraphId, state] of states) release(contextGraphId, state);
