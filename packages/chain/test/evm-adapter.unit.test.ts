@@ -4738,7 +4738,7 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
     expect(caught.cause).toBeDefined(); // original error preserved
   });
 
-  it.each(['available', 'offline'])('attributes a mined PCA publish to the selected wallet with %s history', async history => {
+  it.each(['available', 'offline', 'stalled'])('attributes a mined PCA publish to the selected wallet with %s history', async history => {
     const { getPcaLogicInterface } = await import('../src/evm-adapter-errors.js');
     const { pcaReader } = await import('./pca-attribution-reader.js');
     const { a, walletA, walletB } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
@@ -4755,16 +4755,34 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
     (a as any).dispatchSerializedV10Write = dispatch;
     (a as any).getFinalizedBlockTimestamp = recorder(async () => 1_700);
     const getBlock = recorder(async (_height: number) => {
+      if (history === 'stalled') return new Promise<never>(() => {});
       if (history === 'offline') throw new Error('historical header unavailable');
       return { hash: `0x${'cd'.repeat(32)}` };
     });
     const evidence = pcaReader((a as any).hubAddress, 123, 7n);
-    const readTip = (a as any).readTipProvider.bind(a);
-    (a as any).readTipProvider = (label: string, read: (rpc: unknown) => unknown, opts: unknown) =>
-      label === 'publish.attribution' ? read({ getBlock, call: evidence.call }) : readTip(label, read, opts);
-    const result = await a.createKnowledgeAssets({
+    // Stub only the RPCs. Keep the production tip-read policy and its deadline.
+    Object.assign((a as any).provider, { getBlock, call: evidence.call });
+    const publish = () => a.createKnowledgeAssets({
       ...makeV10PublishParams(walletB.address), publisherNodeIdentityId: 33n,
     });
+    let result: Awaited<ReturnType<typeof publish>> | undefined;
+    if (history === 'stalled') {
+      vi.useFakeTimers();
+      try {
+        const done = publish().then(value => { result = value; });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(getBlock.calls).toEqual([[123]]);
+        await vi.advanceTimersByTimeAsync(1_999);
+        expect(result).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(result).toBeDefined();
+        await done;
+      } finally {
+        vi.useRealTimers();
+      }
+    } else {
+      result = await publish();
+    }
     expect(evidence.lookups).toEqual([walletB.address]);
     expect(getBlock.calls).toEqual([[123]]);
     expect(dispatch.calls).toHaveLength(1);
