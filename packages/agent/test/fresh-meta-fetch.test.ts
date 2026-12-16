@@ -10,6 +10,7 @@
 import { contextGraphMetaGraphUri, createOperationContext, type OperationContext } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
 
+import { fetchDurableMeta } from '../src/sync/requester/durable-meta-transport.js';
 import { graphPageTransport } from '../src/durable-recovery-graph.js';
 import { withSyncAdmissionSource } from '../src/sync/attempt-telemetry.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
@@ -68,7 +69,7 @@ describe('fetchFreshContextGraphMeta', () => {
     expect(result.completed).toBe(true);
     expect(syncCheckpoints.has(checkpoint)).toBe(false);
     expect(agent.fetchSyncPages).toHaveBeenCalledWith(
-      ctx, PEER, GRAPH, false, 'meta', contextGraphMetaGraphUri(GRAPH), 1_234, { signal, forceFreshSession: true },
+      ctx, PEER, GRAPH, false, 'meta', contextGraphMetaGraphUri(GRAPH), 1_234, { signal, forceFreshSession: true, lifetime: { trackPhysicalFetch: expect.any(Function) } },
     );
     expect(agent.runContextGraphSyncWithBackpressure).toHaveBeenCalledWith(
       ctx, GRAPH, 'durable', 'durable:control-plane', expect.any(Function), { operationSignal: signal, source: 'control-plane' },
@@ -157,8 +158,30 @@ describe('fetchFreshContextGraphMeta', () => {
       release();
       await Promise.all([completion, second]);
     }
-    expect(settled).toHaveBeenCalledWith(mode === 'fresh' ? 'AbortError' : 'drained');
+    expect(settled).toHaveBeenCalledWith('AbortError');
     expect(successor).toHaveBeenCalledOnce();
+  });
+
+  it('retains the turn when a waiter fails before its physical request settles', async () => {
+    const owner = {};
+    let release!: () => void;
+    const drained = new Promise<void>(resolve => { release = resolve; });
+    const request = { kind: 'recovery' as const, deadline: Date.now() + 10_000 };
+    const session = fetchDurableMeta(owner, PEER, GRAPH, request, async lifetime => {
+      lifetime.trackPhysicalFetch(drained);
+      throw new Error('waiter detached');
+    });
+    const outcome = expect(session).rejects.toThrow('waiter detached');
+    const next = vi.fn(async () => ({} as never));
+    const successor = fetchDurableMeta(owner, PEER, GRAPH, request, next);
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(next).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await Promise.all([outcome, successor]);
+    }
+    expect(next).toHaveBeenCalledOnce();
   });
 
   it('runs one fetch from a peer for a graph at a time, and others side by side', async () => {

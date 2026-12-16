@@ -3,7 +3,8 @@ import type { HeldAssetFence } from './durable-recovery-materialization.js';
 import type { DurableRecoveryHost } from './durable-recovery-host.js';
 import { type DurableRecoveryAuthority } from './durable-recovery-authority.js';
 import { type OperationContext } from '@origintrail-official/dkg-core';
-import { inDurableMetaTurn } from './sync/requester/fresh-meta-fetch.js';
+import { fetchDurableMeta } from './sync/requester/durable-meta-transport.js';
+import type { PageFetchLifetime } from './sync/requester/sync-page-fetch-options.js';
 import { MemorySyncCheckpointStore } from './sync/checkpoint/state.js';
 import { createDurableSyncBudget, normalizeDurableSyncTimeoutMs } from './sync/requester/durable-sync-budget.js';
 import { runChallengeExactAssetFetch, runDurableSyncDetailed, runGraphOwnedDurableSyncDetailed, type DurableSyncCommonPorts, type DurableSyncPageTransport, type DurableSyncContext } from './sync/requester/durable-sync.js';
@@ -94,13 +95,16 @@ export function graphPageTransport(host: Pick<DurableGraphHost, 'owner' | 'trans
   readonly checkpointStore?: MemorySyncCheckpointStore;
 }): DurableSyncPageTransport {
   return { fetchSyncPages(request) {
-    const fetch = () => host.transport.fetchPages(request, {
+    const fetch = (lifetime?: PageFetchLifetime) => host.transport.fetchPages(request, {
+      lifetime,
       assetUals: request.exactAssetUals,
       forceFreshSession: options.forceFreshSession,
       checkpointStore: request.ephemeralRequesterState ? options.checkpointStore : undefined,
     });
     return request.phase === 'meta'
-      ? inDurableMetaTurn(host.owner, request.remotePeerId, request.contextGraphId, request.fetchContext, fetch)
+      ? fetchDurableMeta(host.owner, request.remotePeerId, request.contextGraphId, {
+        kind: 'recovery', deadline: request.fetchContext.deadline, signal: request.fetchContext.signal,
+      }, fetch)
       : fetch();
   } };
 }

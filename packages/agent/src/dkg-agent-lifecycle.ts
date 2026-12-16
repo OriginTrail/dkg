@@ -999,29 +999,12 @@ function nextSelectedSwmMetaRequesterScope(): SelectedSwmMetaRetentionScope {
   return `selected-swm-meta:retained:${selectedSwmMetaInvocationSequence}`;
 }
 
-// A cancellable durable META request owns its fetch exclusively. Its turn
-// ends at physical completion, even when the fresh caller has already left.
-async function drainExclusiveMetadataFetch(
-  entry: InFlightSyncPageFetch,
-  signal: AbortSignal,
-): Promise<SyncPageResult> {
-  const cancel = () => entry.controller.abort(signal.reason);
-  if (signal.aborted) cancel();
-  else signal.addEventListener('abort', cancel, { once: true });
-  try {
-    const [outcome] = await Promise.allSettled([entry.promise]);
-    if (signal.aborted) throw asSyncFetchAbortError(signal.reason);
-    if (outcome.status === 'rejected') throw outcome.reason;
-    return outcome.value;
-  } finally {
-    signal.removeEventListener('abort', cancel);
-  }
-}
-
 function waitForSyncPageFetch(
   entry: InFlightSyncPageFetch,
-  signal: AbortSignal | undefined,
+  { signal, lifetime }: Pick<SyncPageFetchOptions, 'signal' | 'lifetime'>,
 ): Promise<SyncPageResult> {
+  // Publish the physical lifetime before this waiter can detach.
+  lifetime?.trackPhysicalFetch(entry.promise);
   if (signal?.aborted) return Promise.reject(asSyncFetchAbortError(signal.reason));
   entry.waiters += 1;
 
@@ -5706,7 +5689,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           ownerSource: existing.ownerSource,
           joinerSource: pageFetchSource,
         });
-        return waitForSyncPageFetch(existing, signal);
+        return waitForSyncPageFetch(existing, options);
       }
       if (coalescingKey && existingLane) {
         existingLane.delete(coalescingKey);
@@ -5832,10 +5815,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       }
       coalescingLane.set(coalescingKey, entry);
     }
-    if (!includeSharedMemory && phase === 'meta' && signal && !coalescingKey) {
-      return drainExclusiveMetadataFetch(entry, signal);
-    }
-    return waitForSyncPageFetch(entry, signal);
+    return waitForSyncPageFetch(entry, options);
   }
 
   /**
