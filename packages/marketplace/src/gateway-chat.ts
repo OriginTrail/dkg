@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { SERVICE_CLASS_INFERENCE } from '@origintrail-official/dkg-chain';
-import type { CallShape, GatewayAnswer } from './gateway.js';
+import type { CallShape, PaidAnswer } from './gateway.js';
 import { inputUnitsBound } from './seller-bounds.js';
 import { amount } from './views.js';
 import {
@@ -60,20 +60,8 @@ function usageOf(usage: ServeUsage | undefined, units: bigint): ServeUsage | und
   return usage && BigInt(usage.promptTokens) + BigInt(usage.completionTokens) === units ? usage : undefined;
 }
 
-export type GatewayChatAnswer =
-  | (GatewayAnswer & { kind: 'refusal' })
-  | { kind: 'completion'; stream: boolean; status: 200; body: ChatCompletionAnswer; headers?: Record<string, string> };
-
-// The success encoder is chatShape.answer. Check its discriminant and single
-// choice here, at the return from the generic paid-call path.
-function isCompletion(value: unknown): value is ChatCompletionAnswer {
-  return typeof value === 'object' && value !== null && 'object' in value && value.object === 'chat.completion'
-    && 'choices' in value && Array.isArray(value.choices) && value.choices.length === 1
-    && value.choices[0]?.message?.role === 'assistant';
-}
-
-export function chatResult(answer: GatewayAnswer, stream: boolean): GatewayChatAnswer {
-  if (answer.status !== 200) return { ...answer, kind: 'refusal' };
-  if (!isCompletion(answer.body)) throw new Error('Invalid chat completion from the paid call');
-  return { ...answer, status: 200, body: answer.body, kind: 'completion', stream };
-}
+// Only chat successes carry an HTTP streaming preference. Refusals stay JSON.
+export type GatewayChatAnswer = PaidAnswer<ChatCompletionAnswer> & (
+  | { kind: 'refusal' }
+  | { kind: 'completion'; stream: boolean }
+);
