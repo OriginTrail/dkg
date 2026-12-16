@@ -21,11 +21,6 @@ import { VACUUM_FREE_PAGE_THRESHOLD, shouldVacuumNodeUiDb } from './db-vacuum-po
 export interface NodeUiDbMaintenanceOptions {
   /** Rows one DELETE removes. */
   batchRows: number;
-  /**
-   * Rows one statement reads from a table with no index on its expiry column:
-   * such a table is read in rowid order, this many rows at a time.
-   */
-  scanRows: number;
   /** Free pages one `incremental_vacuum` call returns to the OS. */
   vacuumPages: number;
   /** How long one slice of runtime maintenance may hold the event loop. */
@@ -42,7 +37,6 @@ export interface NodeUiDbMaintenanceOptions {
 
 export const DEFAULT_NODE_UI_DB_MAINTENANCE: Readonly<NodeUiDbMaintenanceOptions> = Object.freeze({
   batchRows: 100,
-  scanRows: 1_000,
   vacuumPages: 256,
   sliceMs: 20,
   pauseMs: 20,
@@ -58,8 +52,6 @@ export interface LogVolumePruneResult {
 export interface NodeUiDbExpiryRule {
   table: string;
   where: string;
-  /** No index serves `where`: read the table by rowid instead of searching it. */
-  scan?: true;
 }
 
 // What prune() deletes, in this order. Per run, @cutoff comes from the
@@ -68,11 +60,11 @@ export interface NodeUiDbExpiryRule {
 export const NODE_UI_DB_EXPIRY_RULES: readonly NodeUiDbExpiryRule[] = Object.freeze<NodeUiDbExpiryRule[]>([
   { table: 'logs', where: 'ts < @cutoff' },
   { table: 'metric_snapshots', where: 'ts < @cutoff' },
-  { table: 'operation_phases', where: 'started_at < @cutoff', scan: true },
+  { table: 'operation_phases', where: 'started_at < @cutoff' },
   { table: 'operations', where: 'started_at < @cutoff' },
   { table: 'query_history', where: 'ts < @cutoff' },
   { table: 'chat_messages', where: 'ts < @cutoff' },
-  { table: 'chat_persistence_jobs', where: "updated_at < @cutoff AND status IN ('stored', 'failed')", scan: true },
+  { table: 'chat_persistence_jobs', where: "updated_at < @cutoff AND status IN ('stored', 'failed')" },
   { table: 'notifications', where: 'ts < @cutoff' },
   { table: 'replication_events', where: 'ts < @cutoff' },
   { table: 'context_graph_join_policy_audit', where: 'ts < @cutoff' },
@@ -95,7 +87,7 @@ const DAY_MS = 86_400_000;
 const AUTO_VACUUM_INCREMENTAL = 2;
 
 type Steps<T = void> = Generator<void, T, void>;
-type ReclaimOutcome = 'done' | 'pending';
+type ReclaimOutcome = 'done' | 'pending' | 'more';
 
 function pragmaNumber(db: Database.Database, name: string): number {
   return Number(db.pragma(name, { simple: true }) ?? 0);
@@ -111,7 +103,7 @@ export class NodeUiDbMaintenance {
   private queue: Promise<void> = Promise.resolve();
   // A reclaim that started above the page floor runs until the freelist is
   // empty, also when the log-volume cleanup spreads it over several calls.
-  private reclaiming = false;
+  private remainingVacuumCalls = 0;
   private logVolumeReclaimed = false;
 
   constructor(
@@ -130,6 +122,12 @@ export class NodeUiDbMaintenance {
    */
   static requestIncrementalAutoVacuum(db: Database.Database): void {
     db.pragma('auto_vacuum = INCREMENTAL');
+  }
+
+  /** Retrofitted at open, including on existing databases at the current schema version. */
+  static ensureExpiryIndexes(db: Database.Database): void {
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_phases_started_at ON operation_phases(started_at);
+      CREATE INDEX IF NOT EXISTS idx_chat_persist_status_updated ON chat_persistence_jobs(status, updated_at);`);
   }
 
   /**
@@ -166,7 +164,11 @@ export class NodeUiDbMaintenance {
     if (batch.hasMore) return { deleted: batch.deleted, status: 'more' };
     // A step that deleted rows does not also return pages: they wait for the next step.
     if (batch.hadOverflow && this.reclaimDue()) return { deleted: batch.deleted, status: 'more' };
-    const reclaim = this.reclaimSlice();
+    const until = performance.now() + this.opts.sliceMs;
+    let reclaim: ReclaimOutcome;
+    do {
+      reclaim = this.reclaimStep(false, true);
+    } while (reclaim === 'more' && performance.now() < until);
     if (reclaim !== 'done') {
       return { deleted: batch.deleted, status: reclaim === 'pending' ? 'reclaim-pending' : 'more' };
     }
@@ -188,7 +190,9 @@ export class NodeUiDbMaintenance {
     }
     // While routine rows above the count cap are still live, the volume pruner
     // is about to free more pages; it returns them when it is done.
-    if (!this.routineLogs.hasOverflow()) yield* this.reclaimSteps(atOpen);
+    if (!this.routineLogs.hasOverflow()) {
+      while (this.reclaimStep(atOpen, false) === 'more') yield;
+    }
     // A TRUNCATE checkpoint returns the WAL file itself to the OS. It runs even
     // when nothing was deleted: an idle node still wants its -wal reclaimed.
     this.truncateWal('prune');
@@ -205,40 +209,10 @@ export class NodeUiDbMaintenance {
 
   private *expireSteps(rule: NodeUiDbExpiryRule, cutoff: number): Steps {
     const { table, where } = rule;
-    const bind = this.bindings(cutoff);
-    if (!rule.scan) {
-      yield* this.deleteInBatches(
-        `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${where} LIMIT @limit)`,
-        bind,
-      );
-      return;
-    }
-    // Searching an unindexed column would read the whole table in one step.
-    // Read it in rowid order instead, `scanRows` rows a window, up to the last
-    // row that existed when the pass began: later rows are newer than any
-    // cutoff. MIN and MAX in separate statements: together they would read
-    // every row.
-    const rowid = (fn: 'MIN' | 'MAX') =>
-      (this.db.prepare(`SELECT ${fn}(rowid) AS id FROM ${table}`).get() as { id: number | null }).id;
-    const first = rowid('MIN');
-    const last = rowid('MAX');
-    if (first === null || last === null) return;
-    const windowEnd = this.db.prepare(
-      `SELECT MAX(rowid) AS id FROM (SELECT rowid FROM ${table} WHERE rowid > @from ORDER BY rowid LIMIT @scan)`,
+    yield* this.deleteInBatches(
+      `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${where} LIMIT @limit)`,
+      this.bindings(cutoff),
     );
-    // NOT INDEXED keeps the planner on the rowid range: an index on part of
-    // `where` (chat jobs' status) would read every matching row.
-    const sql =
-      `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} NOT INDEXED ` +
-      `WHERE rowid > @from AND rowid <= @to AND ${where} LIMIT @limit)`;
-    let from = first - 1;
-    while (from < last) {
-      const end = (windowEnd.get({ from, scan: this.opts.scanRows }) as { id: number | null }).id;
-      if (end === null) return;
-      const to = Math.min(end, last);
-      yield* this.deleteInBatches(sql, { ...bind, from, to });
-      from = to;
-    }
   }
 
   /** Run a DELETE of at most `params.limit` rows until one deletes fewer. */
@@ -257,25 +231,29 @@ export class NodeUiDbMaintenance {
    * which copies every live page: that runs only at open, when at least a
    * quarter of the file is free, and it converts the file to incremental.
    */
-  private *reclaimSteps(atOpen: boolean): Steps<ReclaimOutcome> {
+  private reclaimStep(atOpen: boolean, forLogVolume: boolean): ReclaimOutcome {
     if (this.isIncremental()) {
-      if (!this.reclaimDue()) return 'done';
-      this.reclaiming = true;
-      // Bounded even if other writers keep freeing pages between slices.
-      let calls = Math.ceil(pragmaNumber(this.db, 'freelist_count') / this.opts.vacuumPages) + 1;
-      while (calls > 0 && pragmaNumber(this.db, 'freelist_count') > 0) {
-        try {
-          // Not pragma(..., { simple: true }): that steps the statement once,
-          // which returns a single page.
-          this.db.exec(`PRAGMA incremental_vacuum(${this.opts.vacuumPages})`);
-        } catch {
-          return 'pending';
-        }
-        calls -= 1;
-        yield;
+      const before = pragmaNumber(this.db, 'freelist_count');
+      if (before === 0) {
+        this.remainingVacuumCalls = 0;
+        return 'done';
       }
-      this.reclaiming = false;
-      return 'done';
+      if (this.remainingVacuumCalls === 0) {
+        if (before <= VACUUM_FREE_PAGE_THRESHOLD) return 'done';
+        // Share one bounded pass across both callers, even if writers free more pages.
+        this.remainingVacuumCalls = Math.ceil(before / this.opts.vacuumPages) + 1;
+      }
+      try {
+        // exec runs the whole statement. A simple pragma would only step one page.
+        this.db.exec(`PRAGMA incremental_vacuum(${this.opts.vacuumPages})`);
+      } catch {
+        return 'pending';
+      }
+      this.remainingVacuumCalls -= 1;
+      const after = pragmaNumber(this.db, 'freelist_count');
+      if (forLogVolume && after < before) this.logVolumeReclaimed = true;
+      // Yield after each successful write, including the last, before truncating the WAL.
+      return this.remainingVacuumCalls > 0 ? 'more' : 'done';
     }
     const free = pragmaNumber(this.db, 'freelist_count');
     if (!atOpen || !shouldVacuumNodeUiDb(free, pragmaNumber(this.db, 'page_count'), false)) {
@@ -298,29 +276,7 @@ export class NodeUiDbMaintenance {
   /** An incremental file has pages to return: past the floor, or a return under way. */
   private reclaimDue(): boolean {
     return this.isIncremental()
-      && (this.reclaiming || pragmaNumber(this.db, 'freelist_count') > VACUUM_FREE_PAGE_THRESHOLD);
-  }
-
-  /** As many reclaim steps as fit in one slice. */
-  private reclaimSlice(): ReclaimOutcome | 'more' {
-    const freeBefore = pragmaNumber(this.db, 'freelist_count');
-    const steps = this.reclaimSteps(false);
-    const sliceEnd = performance.now() + this.opts.sliceMs;
-    let outcome: ReclaimOutcome | 'more';
-    for (;;) {
-      const step = steps.next();
-      if (step.done) {
-        outcome = step.value;
-        break;
-      }
-      if (performance.now() >= sliceEnd) {
-        steps.return('done');
-        outcome = 'more';
-        break;
-      }
-    }
-    if (pragmaNumber(this.db, 'freelist_count') < freeBefore) this.logVolumeReclaimed = true;
-    return outcome;
+      && (this.remainingVacuumCalls > 0 || pragmaNumber(this.db, 'freelist_count') > VACUUM_FREE_PAGE_THRESHOLD);
   }
 
   private async runInSlices(steps: Steps): Promise<void> {
