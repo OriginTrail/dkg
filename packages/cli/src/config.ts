@@ -1,4 +1,5 @@
 import { normalizeOxigraphMemoryLimits, oxigraphMemorySupportError } from './oxigraph-memory-limits.js';
+import { programConfigurationForFile } from './semantic-runtime-configuration.js';
 import { resolveBooleanEnvOverride } from './boolean-env-override.js';
 import { readFile, writeFile, mkdir, symlink, rename, unlink, readlink } from 'node:fs/promises';
 import { resolveAsyncLiftRetryTuning, type AsyncLiftRetryTuning, type SharedMemoryPublicSnapshotStorageConfig } from '@origintrail-official/dkg-publisher';
@@ -2442,7 +2443,8 @@ export class DkgHomeFiles {
       await mkdir(this.home, { recursive: true });
       // A config.json made on a node set up from config.yaml takes its owner, group and permissions (newConfigAccess).
       const yaml = existsSync(this.configPath) ? undefined : await newConfigAccess([this.configYamlPath]);
-      await writeFile(this.configPath, JSON.stringify(config, null, 2) + '\n', yaml ? { mode: 0o600 } : undefined);
+      const persisted = config.semanticRuntime ? { ...config, semanticRuntime: programConfigurationForFile(config.semanticRuntime) } : config;
+      await writeFile(this.configPath, JSON.stringify(persisted, null, 2) + '\n', yaml ? { mode: 0o600 } : undefined);
       if (yaml) await withAccess(this.configPath, yaml);
     });
   }
