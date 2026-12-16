@@ -311,6 +311,8 @@ import {
   type DurableSyncAccumulator,
 } from './sync/durable-progress.js';
 import  {
+  bindSyncScheduler,
+  releaseSyncScheduler,
   getSyncBackpressureSnapshot,
   getSyncBackpressureBusyError,
   resolveExactBatchStreamEnabled,
@@ -610,15 +612,8 @@ const DEFAULT_HOST_MODE_RECONCILE_JITTER_RATIO = 0.15;
 const RFC64_SELECTED_SWM_ADMISSION_PRIORITY = 2_000;
 
 function resolveAgentSyncGlobalBackpressure(config: ResolvedDKGAgentConfig) {
-  // `trackSyncContextGraph()` mutates this list when an Edge explicitly
-  // subscribes or starts a foreground catch-up. Those operator-selected graphs
-  // need the same admission guarantee as an RFC-64 pinned scope: otherwise a
-  // mature Edge can fill every global slot with unrelated background VM
-  // recovery and repeatedly reject the graph the user just selected.
-  //
-  // Keep this Edge-only. Core nodes intentionally host the public corpus and
-  // grow `syncContextGraphs` through discovery; treating that all-CG inventory
-  // as one selected scope would permanently reduce Core background throughput.
+  // Re-evaluate Edge subscriptions and RFC-64 selections at each admission.
+  // Discovered Core graphs must not reserve a foreground slot.
   const edgeSelectedContextGraphIds = (config.nodeRole ?? 'edge') === 'edge'
     ? config.syncContextGraphs ?? []
     : [];
@@ -1474,13 +1469,21 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   async start(this: DKGAgent): Promise<void> {
     backgroundWorkRetirementOf(this).assertCanReopen();
     if (this.started) return;
+    bindSyncScheduler(this, resolveAgentSyncGlobalBackpressure(this.config));
+    try {
+      await LifecycleSyncMethods.prototype.startBoundAgent.call(this);
+    } finally {
+      if (!this.started) releaseSyncScheduler(this);
+    }
+  }
+
+  private async startBoundAgent(this: DKGAgent): Promise<void> {
     this.storageACKRegistrationRuntime.retireCurrentGeneration();
     this.chain.contextGraphAuthorityIndexSnapshots?.open();
     // Validate and capture the substrate before persistence/network startup.
     // Caller changes during awaits cannot introduce a late configuration error.
     const outboxDrain = resolveOutboxDrainerOptions(this.config.messengerOutboxDrain);
-    // The daemon supplies durable stores. SDK embedders default to process-local
-    // stores whose reliability state lasts only for this agent lifetime.
+    // SDK defaults last one agent lifetime. The daemon supplies durable stores.
     const idempotencyStore =
       this.config.messengerStores?.idempotencyStore ??
       new InMemoryMessageIdempotencyStore();
@@ -1493,8 +1496,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this.rfc64BackgroundWorkDispatcherV1.reopen();
     peekOwedLegacySwmRetirementsV1(this)?.reopen();
     this.contextGraphMembershipPersistence.reopen();
-    // stop() drained and closed subscription writes; a restarted agent admits
-    // them again. Writes issued before the first start() left it open.
+    // Reopen subscription writes drained by stop().
     this.contextGraphSubscriptionPersistence.reopenIfClosed();
     // stop() aborts detached cold authority flights; a restarted agent admits
     // new ones (the runtime is created lazily on first use otherwise).
@@ -3868,13 +3870,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     options: {
       selectedSwmRetry?: boolean;
       rfc64RecoveryPlan?: Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>;
-      /** Accepted RFC-64 authority exposed a scope hidden from the prior pass. */
-      authorityScopeChanged?: boolean;
-      /**
-       * With `authorityScopeChanged`: the graphs whose authority changed. The
-       * pass syncs only these; without it the pass covers the whole scope.
-       */
-      authorityScopeContextGraphIds?: ReadonlySet<string>;
+      /** Accepted authority exposes this scope; null explicitly requests all graphs. */
+      authorityCatchup?: { readonly contextGraphIds: SyncOnConnectGraphScope };
     } = {},
   ): boolean {
     if (!this.peerSyncSession.checkpoint()) return false;
@@ -3888,10 +3885,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) {
       return false;
     }
-    const authorityScopeChanged = options.authorityScopeChanged === true;
-    const ordinaryScope: SyncOnConnectGraphScope = authorityScopeChanged
-      ? options.authorityScopeContextGraphIds ?? null
-      : null;
+    const authorityScopeChanged = options.authorityCatchup !== undefined;
+    const ordinaryScope: SyncOnConnectGraphScope = options.authorityCatchup?.contextGraphIds ?? null;
     if (authorityScopeChanged) this.peerSyncSession.clearBackoff(remotePeer);
     const now = Date.now();
     const disconnectBoundary = this.syncOnConnectDisconnectBoundary(remotePeer, now);
@@ -4084,6 +4079,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       signal,
       getPeerProtocols: (peerId) => this.getPeerProtocols(peerId),
       peerCapabilities: this.peerCapabilityRegistry,
+      // Discovery is node-wide. Newly discovered graphs get durable catch-up
+      // immediately, even outside an authority catch-up scope, so the prior
+      // whole-peer freshness window cannot strand their first durable read.
       getSyncContextGraphs: () => this.config.syncContextGraphs ?? [],
       getDurableSyncContextGraphs: () => automaticDurableSyncContextGraphs(
         this.config.syncContextGraphs ?? [],

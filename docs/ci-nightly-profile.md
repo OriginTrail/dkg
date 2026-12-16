@@ -18,10 +18,39 @@ The child appears as a `workflow_dispatch` run on `testnet-canary`, rather than
 as a `schedule` run on `main`. To start the same canary campaign manually, use
 **Run workflow** on the dispatcher or the command below with `testnet-canary`.
 
-This schedule change activates when both workflow changes reach `main` through
-normal promotion. Until then, the previous default-branch schedule remains in
-effect. No default-branch change, controller rotation or branch-protection change
-is needed.
+The dispatcher sends one POST. It polls the returned run ID every minute.
+Transport errors, HTTP 404, 408, 429 and 5xx responses get up to five consecutive
+retries (5, 10, 20, 40 and 60 seconds, with 60 seconds for a 429). A valid read
+resets this budget. Only a completed, successful child passes. If polling fails,
+follow the original run link before considering another dispatch.
+
+## Six-node devnet pilot
+
+The nightly profile also runs **Six-node devnet (advisory)** in parallel with
+the required tests. A fresh Ubuntu runner restores the same commit's build
+and devnet EVM artifacts and starts local Hardhat with four core and two edge
+nodes. The job has a 45-minute limit. It runs these suites in order on one
+network, with the edge restart last.
+
+1. `pnpm test:devnet:greenfield-10min` checks publish, owner-signed update,
+   staking and random sampling.
+2. `pnpm test:devnet:node-store-persistence` checks the publish event in all
+   six local stores.
+3. `pnpm test:devnet:agent-restart-gossip` checks delivery after an edge
+   daemon restart and an in-process SDK agent restart.
+
+Check the job summary for the SHA, run, attempt and each phase's outcome.
+A green CI gate alone says nothing about this pilot. Later suites still run
+after a suite failure if startup succeeded. The job requests cleanup even after
+partial startup. The pilot uses the devnet script's default storage backends
+and records the selected backends in the startup log. It does not require
+every optional Docker backend. PRs, protected pushes, merge groups and standard
+dispatches skip the pilot.
+
+The pilot starts with the next nightly after `ci.yml` reaches `testnet-canary`.
+Scheduled polling changes activate when `nightly-ci.yml` reaches `main`.
+Manually running the dispatcher from a candidate branch still targets
+`testnet-canary`. Use the command below to test the candidate's own CI jobs.
 
 ## Candidate validation
 

@@ -13,6 +13,19 @@
     ]
   },
   {
+    "pattern": "packages/http-utils/test/fetch-brotli-refusal.test.ts",
+    "lane": "chain-rpc-node26",
+    "reason": "The required Node 26 lane also qualifies global Brotli refusal on bundled undici 8, including fresh processes and environment proxies.",
+    "cadence": "required",
+    "command": "node scripts/ci/run-chain-rpc-node26.mjs",
+    "prerequisites": [
+      "Node 26 with bundled undici 8",
+      "DKG_REQUIRE_UNDICI8_FETCH=1",
+      "pnpm frozen install",
+      "local TLS loopback"
+    ]
+  },
+  {
     "pattern": "scripts/repro/publisher-live-control-restart.test.mts",
     "lane": "native-crash-campaign",
     "reason": "Five serial runtime starts prove persisted publisher pause, resume, startup override and graceful shutdown fencing in the first required CLI shard",

@@ -14,6 +14,7 @@ import { applyPublishedNamedKaVmLifecycle, type PublishedNamedKaVmLifecycleWrite
 
 export { createListContextGraphsCacheInvalidatingStore } from './internal/context-graph-cache-invalidating-store.js';
 import type { VmRecoveryCoreTransportPreferencePolicy } from './vm-recovery-core-transport-preference.js';
+import { VmRecoveryRotationPolicy } from './vm-recovery-rotation-policy.js';
 import { VmRecoveryTransportBudgetPolicy } from './vm-recovery-transport-budget-policy.js';
 import { VmRecoveryStreamSetbackPolicy } from './vm-recovery-stream-setback-policy.js';
 import type { RandomSamplingRuntime } from './random-sampling-runtime.js';
@@ -467,7 +468,6 @@ import {
   type ContextGraphSubscriptionRehydrationInternalStatus,
   type ContextGraphSubscriptionStore,
   type SelectedVmReconcileCursorRecord,
-  type VmReconcileRotationRecord,
   type ContextGraphMemberPrincipalType,
   type ContextGraphMemberStatus,
   type ContextGraphMembershipRecord,
@@ -1187,6 +1187,8 @@ export class DKGAgentBase {
    * peers.
    */
   static readonly VM_REFRESH_PEER_STEP_TIMEOUT_MS = 20_000;
+  /** Bound each chain read independently of the longer transfer budget. */
+  static readonly VM_REFRESH_CHAIN_READ_TIMEOUT_MS = 20_000;
   /**
    * Backstop for one whole refresh attempt, above the per-step bounds and the
    * durable sync's own transfer budget for up to `VM_RECONCILE_EXACT_PEER_MAX`
@@ -1330,17 +1332,17 @@ export class DKGAgentBase {
   }
   /** StorageACK declines per minute bucket and code, for the last hour. */
   protected readonly storageAckDeclineBuckets = new Map<number, Map<string, number>>();
-  /** Bounded, process-local clean-absence rotations for production VM recovery. */
-  protected readonly vmReconcileRotationState = new Map<string, VmReconcileRotationRecord>();
+  vmReconcileRotationNow(): number { return performance.now(); }
+  protected readonly vmReconcileRotationPolicy = new VmRecoveryRotationPolicy({
+    closed: () => this.vmReconcileRotationClosed,
+    now: () => this.vmReconcileRotationNow(), peerId: () => this.node.peerId.toString(),
+    maxEntries: DKGAgentBase.VM_RECONCILE_CACHE_MAX_ENTRIES, maxAdmissionCursors: DKGAgentBase.VM_RECONCILE_CG_STATE_MAX_ENTRIES,
+    maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS, baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
+  });
   protected readonly vmReconcileTransportBudgetPolicy = new VmRecoveryTransportBudgetPolicy();
   /** What a busy or broken exact-batch stream costs its peer in a graph's recovery. */
   protected readonly vmReconcileStreamSetbackPolicy = new VmRecoveryStreamSetbackPolicy();
-  /**
-   * #2858 — confirmed VM copies behind an on-chain update, queued by the
-   * `KnowledgeAssetUpdated` nudge and worked off by a refresh worker each
-   * graph's reconcile pass starts. Retries follow the recovery backoff (sweep
-   * interval, doubling, to the recovery ceiling).
-   */
+  /** Confirmed copies behind chain updates; graph workers retry with bounded backoff (#2858). */
   protected readonly vmRefreshQueue = new VmRefreshQueue({
     maxEntries: DKGAgentBase.VM_REFRESH_MAX_ENTRIES,
     baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
@@ -1349,8 +1351,6 @@ export class DKGAgentBase {
   });
   /** #2858 — the running refresh worker of each graph, at most one per graph. */
   protected readonly vmRefreshWorkers = new Map<string, Promise<void>>();
-  /** Next stable batch index to consider when the bounded rotation cache has waiters. */
-  protected readonly vmReconcileRotationAdmissionCursorByCg = new Map<string, number>();
   /** Last resolved curator peers, used to keep the capped exact-recovery roster authoritative. */
   protected readonly vmReconcileCuratorPeersByCg = new Map<string, string[]>();
   /**

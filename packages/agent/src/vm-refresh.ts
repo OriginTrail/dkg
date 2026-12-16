@@ -26,6 +26,7 @@
  * and the copy waits for the KA's next update or an explicit asset fetch.
  */
 
+import { createHash } from 'node:crypto';
 import type { KnowledgeAssetUpdateIdentity, KnowledgeAssetVersionSnapshotUnavailable } from '@origintrail-official/dkg-chain';
 
 export type VmRefreshTarget = KnowledgeAssetUpdateIdentity & {
@@ -58,9 +59,22 @@ export type VmRefreshDue = VmRefreshTarget & { readonly failures: number };
  */
 export type VmRefreshOutcome = 'current' | 'refreshed' | 'not-applicable' | 'retry';
 
+type RetryReason = 'timeout' | 'failed' | 'chain-behind' | 'version-unavailable' | 'no-current-copy';
+
+interface GraphPressure {
+  graphHash: string;
+  held: number;
+  retrying: number;
+  oldestAgeMs: number;
+  nextRetry: { at: number; failures: number; reason: RetryReason } | null;
+}
+
 /** One attempt's outcome and what decided it, for the lane's log line. */
-export interface VmRefreshAttempt {
-  readonly outcome: VmRefreshOutcome;
+type VmRefreshDecision =
+  | { readonly outcome: 'retry'; readonly retryReason: RetryReason }
+  | { readonly outcome: Exclude<VmRefreshOutcome, 'retry'>; readonly retryReason?: never };
+
+export type VmRefreshAttempt = VmRefreshDecision & {
   readonly detail: string;
   /**
    * The chain adapter's report of why it had no version view, when that is why
@@ -95,6 +109,7 @@ interface VmRefreshRecord {
   readonly firstOfferedAt: number;
   /** Event identities superseded while this target is held. */
   readonly seenUpdateKeys: Set<string>;
+  retryReason?: RetryReason;
   failures: number;
   nextAttemptAt: number;
 }
@@ -243,14 +258,15 @@ export class VmRefreshQueue {
    * a newer event recorded while the attempt ran stays queued and due.
    * Returns when a retried target is due again.
    */
-  settle(target: VmRefreshTarget, outcome: VmRefreshOutcome): number | undefined {
+  settle(target: VmRefreshTarget, decision: VmRefreshDecision): number | undefined {
     const key = recordKey(target.localCgId, target.ual);
     const held = this.#records.get(key);
     if (held === undefined || updateKey(held.target) !== updateKey(target)) return undefined;
-    if (outcome !== 'retry') {
+    if (decision.outcome !== 'retry') {
       this.#records.delete(key);
       return undefined;
     }
+    held.retryReason = decision.retryReason;
     held.failures += 1;
     const exponent = Math.min(held.failures - 1, 16);
     held.nextAttemptAt = this.#now()
@@ -284,6 +300,36 @@ export class VmRefreshQueue {
 
   clear(): void {
     this.#records.clear();
+  }
+
+  /** Operator snapshot. Only the oldest 32 graphs leave the queue.
+   * Keep the failure and reason paired with the earliest retry in each.
+   * No graph labels are kept after the underlying records are released. */
+  pressure(): { graphs: GraphPressure[]; omittedGraphs: number } {
+    const now = this.#now();
+    const seen = new Set<string>();
+    const byGraph = new Map<string, GraphPressure>();
+    for (const record of this.#records.values()) {
+      const id = record.target.localCgId;
+      seen.add(id);
+      let row = byGraph.get(id);
+      if (!row) {
+        if (byGraph.size >= 32) continue;
+        row = {
+          graphHash: createHash('sha256').update(id).digest('hex').slice(0, 16),
+          held: 0, retrying: 0, oldestAgeMs: 0, nextRetry: null,
+        };
+        byGraph.set(id, row);
+      }
+      row.held++;
+      row.oldestAgeMs = Math.max(row.oldestAgeMs, now - record.firstOfferedAt);
+      if (!record.retryReason) continue;
+      row.retrying++;
+      if (!row.nextRetry || record.nextAttemptAt < row.nextRetry.at) {
+        row.nextRetry = { at: record.nextAttemptAt, failures: record.failures, reason: record.retryReason };
+      }
+    }
+    return { graphs: [...byGraph.values()], omittedGraphs: seen.size - byGraph.size };
   }
 
   /** Every held target with its retry state, oldest first. */

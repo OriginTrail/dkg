@@ -4,9 +4,9 @@ pragma solidity ^0.8.20;
 
 import {INamed} from "../interfaces/INamed.sol";
 import {IVersioned} from "../interfaces/IVersioned.sol";
-import {IInitializable} from "../interfaces/IInitializable.sol";
 import {HubDependent} from "../abstract/HubDependent.sol";
 import {Chronos} from "./Chronos.sol";
+import {ParametersStorage} from "./ParametersStorage.sol";
 
 /**
  * @title QueryInferenceStorage
@@ -26,8 +26,13 @@ import {Chronos} from "./Chronos.sol";
  *     wallet does.
  *   - The QIF inputs per epoch and per node, each epoch's λ, how much of each
  *     budget is used, and the request replay bitmap.
- *   - The parameters: the activation epoch, the batch bounds, the pause switch
- *     and λ.
+ *   - Its two switches: the activation epoch and the pause.
+ *
+ * The settings it applies are `ParametersStorage`'s (1.1.0): λ, which each
+ * epoch copies into its totals when its first value counts and keeps, and the
+ * batch bounds, which `batchState` reports beside the switches. It reads the
+ * Hub's `ParametersStorage` at each use, so it keeps no copy of either, and a
+ * new `ParametersStorage` takes effect here once the Hub names it.
  *
  * The settlement logic (`QueryInferenceSettlement`) writes the counts and the
  * replay bitmap, and the requests it verifies are signed under an EIP-712
@@ -53,10 +58,10 @@ import {Chronos} from "./Chronos.sol";
  *     bit, once set, is never cleared. `countReceipts` remains the normal path:
  *     a writer that calls a narrow setter keeps in step the fields its NatSpec
  *     names.
- *   - The parameter setters are `onlyHub`, so governance reaches them through
+ *   - The switch setters are `onlyHub`, so governance reaches them through
  *     `Hub.forwardCall` (the Hub owner may also call them directly). The current
- *     epoch is read from the Hub's `Chronos` at the call, so no reference is
- *     stored.
+ *     epoch is read from the Hub's `Chronos`, and the settings from its
+ *     `ParametersStorage`, at the call, so no reference is stored.
  *
  * Activation: `activationEpoch` is the first epoch whose rewards include this
  * pool, and the first in which subscriptions can be funded from a wallet. It is
@@ -72,8 +77,8 @@ import {Chronos} from "./Chronos.sol";
  * matters to indexers rather than to migrations, and requests signed against
  * this address stay bound to it. The declaration order of the state below IS
  * the layout:
- *   - slot 0 packs the inherited `hub` with the activation epoch, the pause
- *     switch, the batch bounds and λ (31 of 32 bytes);
+ *   - slot 0 packs the inherited `hub` with the activation epoch and the
+ *     pause switch (26 of 32 bytes);
  *   - slots 1 to 6 the mappings, in order.
  *
  * Replacing it needs a migration, which no deploy step runs. A replacement
@@ -90,17 +95,20 @@ import {Chronos} from "./Chronos.sol";
  * (`addWalletFunding`, `addAccountFunding`). The pause is no substitute: claims
  * go on while paused.
  */
-contract QueryInferenceStorage is INamed, IVersioned, HubDependent, IInitializable {
+contract QueryInferenceStorage is INamed, IVersioned, HubDependent {
     string private constant _NAME = "QueryInferenceStorage";
-    string private constant _VERSION = "1.0.0";
+    // Version history:
+    //   1.0.0 — the pool's money, QIF inputs, budget use and replay bitmap, with
+    //           λ and the batch bounds as its own parameters.
+    //   1.1.0 — λ and the batch bounds are `ParametersStorage`'s (10.1.0),
+    //           read at each use: their fields, setters and events, and
+    //           `initialize()`, which seeded the bounds, are gone. `batchState`
+    //           keeps its signature. Slot 0 keeps the activation epoch and the
+    //           pause; the mappings keep slots 1 to 6.
+    string private constant _VERSION = "1.1.0";
 
-    /// @notice The denominator of `lambdaBps`: 10,000 is λ = 1.
+    /// @notice The denominator of an epoch's `lambdaBps`: 10,000 is λ = 1.
     uint16 public constant BPS_DENOMINATOR = 10_000;
-
-    uint16 internal constant _DEFAULT_MAX_ITEMS_PER_BATCH = 256;
-    uint8 internal constant _DEFAULT_MAX_GROUPS_PER_BATCH = 32;
-
-    uint16 internal constant _ITEMS_PER_BATCH_UPPER_BOUND = 1024;
 
     // ============================================================
     //                          Records
@@ -108,8 +116,8 @@ contract QueryInferenceStorage is INamed, IVersioned, HubDependent, IInitializab
 
     /// @notice An epoch's totals over all nodes: `totalServed` is OT-RFC-27's
     ///         ΣR and `totalWeighted` its ΣQueryInferenceScore. `lambdaBps` is
-    ///         the epoch's λ, taken from the parameter when its first value
-    ///         counts and fixed from then on.
+    ///         the epoch's λ, taken from `ParametersStorage.lambdaBps` when its
+    ///         first value counts and fixed from then on.
     struct EpochTotals {
         uint120 totalServed;
         uint120 totalWeighted;
@@ -125,14 +133,11 @@ contract QueryInferenceStorage is INamed, IVersioned, HubDependent, IInitializab
     }
 
     // ============================================================
-    //                    Events (parameters only)
+    //                    Events (switches only)
     // ============================================================
 
     event ActivationEpochSet(uint40 epoch);
-    event MaxItemsPerBatchSet(uint16 oldValue, uint16 newValue);
-    event MaxGroupsPerBatchSet(uint8 oldValue, uint8 newValue);
     event PausedSet(bool paused);
-    event LambdaBpsSet(uint16 oldValue, uint16 newValue);
 
     // ============================================================
     //                          Errors
@@ -162,13 +167,6 @@ contract QueryInferenceStorage is INamed, IVersioned, HubDependent, IInitializab
     /// @notice While true, no subscription is funded or topped up, and no
     ///         receipt is batched. Claims go on.
     bool public paused;
-    /// @notice The most receipt groups one batch may carry.
-    uint8 public maxGroupsPerBatch;
-    /// @notice The most receipt items one batch may carry.
-    uint16 public maxItemsPerBatch;
-    /// @notice λ, in basis points, for every epoch in which no value has
-    ///         counted yet. An epoch's own λ is in its totals.
-    uint16 public lambdaBps;
 
     // Slots 1 to 6.
     /// @notice epoch => the wallet-funded value of that epoch's subscriptions.
@@ -190,19 +188,6 @@ contract QueryInferenceStorage is INamed, IVersioned, HubDependent, IInitializab
 
     constructor(address hubAddress) HubDependent(hubAddress) {}
 
-    /// @dev Idempotent across redeploys: seeds each bound's default only while
-    ///      it is unset, so a value governance has tuned survives a
-    ///      re-initialization. λ has no default: 0 is a valid value, and the
-    ///      deployment sets it.
-    function initialize() external onlyHub {
-        if (maxItemsPerBatch == 0) {
-            maxItemsPerBatch = _DEFAULT_MAX_ITEMS_PER_BATCH;
-        }
-        if (maxGroupsPerBatch == 0) {
-            maxGroupsPerBatch = _DEFAULT_MAX_GROUPS_PER_BATCH;
-        }
-    }
-
     function name() external pure virtual override returns (string memory) {
         return _NAME;
     }
@@ -212,7 +197,7 @@ contract QueryInferenceStorage is INamed, IVersioned, HubDependent, IInitializab
     }
 
     // ============================================================
-    //               Parameters (onlyHub: Hub.forwardCall)
+    //                Switches (onlyHub: Hub.forwardCall)
     // ============================================================
 
     /**
@@ -235,22 +220,6 @@ contract QueryInferenceStorage is INamed, IVersioned, HubDependent, IInitializab
         emit ActivationEpochSet(epoch);
     }
 
-    /// @notice Set the most items per batch, from 1 to 1,024.
-    function setMaxItemsPerBatch(uint16 value) external onlyHub {
-        if (value == 0 || value > _ITEMS_PER_BATCH_UPPER_BOUND) revert InvalidParameter("maxItemsPerBatch");
-        uint16 old = maxItemsPerBatch;
-        maxItemsPerBatch = value;
-        emit MaxItemsPerBatchSet(old, value);
-    }
-
-    /// @notice Set the most groups per batch, from 1 to 255.
-    function setMaxGroupsPerBatch(uint8 value) external onlyHub {
-        if (value == 0) revert InvalidParameter("maxGroupsPerBatch");
-        uint8 old = maxGroupsPerBatch;
-        maxGroupsPerBatch = value;
-        emit MaxGroupsPerBatchSet(old, value);
-    }
-
     /// @notice Switch the pause on or off. While it is on, no subscription is
     ///         funded or topped up, from a wallet or from a Conviction Account
     ///         alike, and no receipt is batched; claims go on. With the
@@ -260,20 +229,6 @@ contract QueryInferenceStorage is INamed, IVersioned, HubDependent, IInitializab
     function setPaused(bool value) external onlyHub {
         paused = value;
         emit PausedSet(value);
-    }
-
-    /**
-     * @notice Set λ, from 0 to 10,000 basis points.
-     * @dev    An epoch takes λ once, when its first value counts
-     *         (`countReceipts`), and keeps it. So a change applies to every
-     *         epoch in which no value has counted yet, the current one
-     *         included, and moves no epoch that is being paid or still to be.
-     */
-    function setLambdaBps(uint16 value) external onlyHub {
-        if (value > BPS_DENOMINATOR) revert InvalidParameter("lambdaBps");
-        uint16 old = lambdaBps;
-        lambdaBps = value;
-        emit LambdaBpsSet(old, value);
     }
 
     // ============================================================
@@ -304,9 +259,12 @@ contract QueryInferenceStorage is INamed, IVersioned, HubDependent, IInitializab
     /// @notice Count a group of receipts: `counted` of face value is added to
     ///         what the budget has used, and `servedValue` and `weightedValue`
     ///         join the node's and the epoch's totals in `epoch`. The first
-    ///         value to count in an epoch fixes its λ.
+    ///         value to count in an epoch fixes its λ, `ParametersStorage`'s
+    ///         then.
     /// @dev    It refuses an epoch that has ended (`EpochEnded`). The sums are
-    ///         checked.
+    ///         checked. λ is read only while the epoch has no value yet, so a
+    ///         change of `ParametersStorage.lambdaBps` moves no epoch in which
+    ///         value has counted.
     function countReceipts(
         bytes32 subscriptionId,
         uint8 budgetIndex,
@@ -324,7 +282,7 @@ contract QueryInferenceStorage is INamed, IVersioned, HubDependent, IInitializab
         n.weightedValue += weightedValue;
 
         EpochTotals storage t = _epochTotals[epoch];
-        if (t.totalServed == 0) t.lambdaBps = lambdaBps;
+        if (t.totalServed == 0) t.lambdaBps = _parameters().lambdaBps();
         t.totalServed += servedValue;
         t.totalWeighted += weightedValue;
     }
@@ -391,13 +349,15 @@ contract QueryInferenceStorage is INamed, IVersioned, HubDependent, IInitializab
     }
 
     /// @notice What a receipt batch checks, in one call: the activation epoch,
-    ///         the pause switch and the batch bounds.
+    ///         the pause switch and the batch bounds, the last two
+    ///         `ParametersStorage`'s (1.1.0; the signature is 1.0.0's).
     function batchState()
         external
         view
         returns (uint40 activation, bool isPaused, uint8 maxGroups, uint16 maxItems)
     {
-        return (activationEpoch, paused, maxGroupsPerBatch, maxItemsPerBatch);
+        ParametersStorage params = _parameters();
+        return (activationEpoch, paused, params.maxGroupsPerBatch(), params.maxItemsPerBatch());
     }
 
     function getEpochTotals(uint256 epoch) external view returns (EpochTotals memory) {
@@ -430,6 +390,11 @@ contract QueryInferenceStorage is INamed, IVersioned, HubDependent, IInitializab
 
     function _currentEpoch() internal view returns (uint256) {
         return Chronos(hub.getContractAddress("Chronos")).getCurrentEpoch();
+    }
+
+    /// @dev The Hub's `ParametersStorage`, which holds λ and the batch bounds.
+    function _parameters() internal view returns (ParametersStorage) {
+        return ParametersStorage(hub.getContractAddress("ParametersStorage"));
     }
 
     /// @dev Whether the contract the Hub holds as `contractName` reads this

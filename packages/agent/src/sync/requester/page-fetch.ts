@@ -674,7 +674,9 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
 
   const allQuads: Quad[] = [];
   const allQuadRawOffsets: number[] = [];
-  let hasCompleteQuadRawOffsetMapping = true;
+  // Only durable DATA uses row coordinates for a partial checkpoint.
+  // Metadata and shared-memory fetches retain the phase cursor alone.
+  let hasCompleteQuadRawOffsetMapping = !includeSharedMemory && phase === 'data';
   // Check for a pre-aborted signal BEFORE starting phase telemetry so a caller
   // that passes an already-aborted signal never records a phase_start without a
   // terminal outcome. Every started phase is guaranteed a finish() below.
@@ -1041,22 +1043,22 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
           );
         }
         acceptedHeapBytesEstimate = nextAcceptedHeapBytesEstimate;
-        const sourceIndexes = parsed.sourceIndexes;
-        if (
-          sourceIndexes !== undefined
-          && sourceIndexes.length === parsed.quads.length
-          && sourceIndexes.every(
-            (index, position) => Number.isSafeInteger(index)
-              && index >= 0
-              && index < parsed.totalQuads
-              && (position === 0 || index > sourceIndexes[position - 1]!),
-          )
-        ) {
-          allQuadRawOffsets.push(...sourceIndexes.map((index) => curOffset + index));
-        } else if (parsed.totalQuads === parsed.quads.length) {
-          allQuadRawOffsets.push(...parsed.quads.map((_, index) => curOffset + index));
-        } else if (parsed.quads.length > 0) {
-          hasCompleteQuadRawOffsetMapping = false;
+        if (hasCompleteQuadRawOffsetMapping) {
+          const indexes = parsed.sourceIndexes;
+          const dense = parsed.totalQuads === parsed.quads.length;
+          const start = allQuadRawOffsets.length;
+          for (let i = 0; i < parsed.quads.length; i++) {
+            const index = dense ? i : indexes?.[i];
+            if (index === undefined || (!dense && indexes?.length !== parsed.quads.length)
+              || !Number.isSafeInteger(index) || index < 0 || index >= parsed.totalQuads
+              || (i > 0 && index + curOffset <= allQuadRawOffsets[start + i - 1]!)) {
+              // A later page cannot repair a missing raw coordinate.
+              hasCompleteQuadRawOffsetMapping = false;
+              allQuadRawOffsets.length = 0;
+              break;
+            }
+            allQuadRawOffsets.push(curOffset + index);
+          }
         }
       } catch (error) {
         throw toSyncPeerRespondedError(error);

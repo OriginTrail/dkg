@@ -40,6 +40,7 @@ export async function readVmRefreshVersionView(
     view: null,
     retry: {
       outcome: 'retry',
+      retryReason: 'version-unavailable',
       detail: `no coherent chain view confirms the copy${versionViewCause(versionRead.unavailable)}`,
       ...(versionRead.unavailable === undefined ? {} : { versionViewUnavailable: versionRead.unavailable }),
     },

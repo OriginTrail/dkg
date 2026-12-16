@@ -62,9 +62,18 @@ const STAKE_S_90 = 4_050_000n * TRAC; // S = sqrt(0.81) = 0.9
 const COMMITTED_30 = 100_000n * TRAC; // an account's commitment for a 30 % discount
 const COMMITTED_75 = 1_000_000n * TRAC; // and for a 75 % discount
 
-/** This suite's own fixture, so loadFixture keeps a snapshot for it alone. */
+/**
+ * This suite's own fixture, so loadFixture keeps a snapshot for it alone. Its
+ * cases count at λ 0 unless they set another: ParametersStorage, which holds λ,
+ * defaults to 5,000.
+ */
 async function deployFixture() {
-  return deployReceiptsStack();
+  const stack = await deployReceiptsStack();
+  await stack.Hub.forwardCall(
+    await stack.Params.getAddress(),
+    stack.Params.interface.encodeFunctionData('setLambdaBps', [0n]),
+  );
+  return stack;
 }
 
 type Fixture = Awaited<ReturnType<typeof deployFixture>>;
@@ -315,7 +324,7 @@ describe('@integration Counting the receipt batches of the query/inference pool'
       const honest = await seller(STAKE_S_50);
       const own = await seller(STAKE_S_50);
       const e = await h.epochNow();
-      expect(await f.QIS.lambdaBps()).to.equal(0n); // as this stack leaves it
+      expect(await f.Params.lambdaBps()).to.equal(0n); // as this suite's fixture sets it
       const p = await fundOne(e, 100n * TRAC);
       await land(honest, p, 40n * TRAC);
 
@@ -516,7 +525,7 @@ describe('@integration Counting the receipt batches of the query/inference pool'
       const onWallet = await seller(STAKE_S_50);
       const onAccount = await seller(STAKE_S_50);
       const e = await h.epochNow();
-      expect(await f.QIS.lambdaBps()).to.equal(0n);
+      expect(await f.Params.lambdaBps()).to.equal(0n);
       const wallet = await fundOne(e, 25n * TRAC);
       const { p: account } = await accountSubscription(buyer2, e, COMMITTED_75, 100n * TRAC); // a cost of 25
       expect(await f.QIS.fundingIn(e)).to.deep.equal([25n * TRAC, 25n * TRAC]);
@@ -575,7 +584,7 @@ describe('@integration Counting the receipt batches of the query/inference pool'
       expect(await f.QS.epochPool(e)).to.equal(0n);
       expect(await grossOf(e, [s1])).to.deep.equal([0n]);
 
-      await forward(f.QIS, 'setLambdaBps', [4_000n]);
+      await forward(f.Params, 'setLambdaBps', [4_000n]);
       const value = await receiptOf(s1, p, 8n, { pricePerUnit: 1n });
       await h.accept(s1, [groupOf(p, [value])]);
       expect(await lambdaOf(e)).to.equal(4_000n);
@@ -887,7 +896,7 @@ describe('@integration Counting the receipt batches of the query/inference pool'
     it('the first value fixes it: a change after that moves only later epochs, even after two changes, with no reward claimed yet', async () => {
       const { a, b } = await sellers();
       const e = await h.epochNow();
-      await forward(f.QIS, 'setLambdaBps', [5_000n]);
+      await forward(f.Params, 'setLambdaBps', [5_000n]);
       const p = await fundOne(e, POOL);
       expect(await lambdaOf(e)).to.equal(0n); // no value yet: nothing is fixed
 
@@ -895,8 +904,8 @@ describe('@integration Counting the receipt batches of the query/inference pool'
       expect(await lambdaOf(e)).to.equal(5_000n);
 
       // A change within the epoch: its second batch keeps the λ of the first.
-      await forward(f.QIS, 'setLambdaBps', [10_000n]);
-      expect(await f.QIS.lambdaBps()).to.equal(10_000n);
+      await forward(f.Params, 'setLambdaBps', [10_000n]);
+      expect(await f.Params.lambdaBps()).to.equal(10_000n);
       await land(b, p, 800n * TRAC);
       expect(await lambdaOf(e)).to.equal(5_000n);
       expect(await totals(e)).to.deep.equal([1_000n * TRAC, 280n * TRAC]);
@@ -907,7 +916,7 @@ describe('@integration Counting the receipt batches of the query/inference pool'
 
       // A change after its end: the same.
       await toEpoch(e + 1n);
-      await forward(f.QIS, 'setLambdaBps', [2_000n]);
+      await forward(f.Params, 'setLambdaBps', [2_000n]);
       expect(await lambdaOf(e)).to.equal(5_000n);
       expect(await grossOf(e, [a, b])).to.deep.equal(fixed);
       expect(fixed[0] + fixed[1] <= POOL).to.equal(true);
@@ -917,7 +926,7 @@ describe('@integration Counting the receipt batches of the query/inference pool'
       const next = await fundOne(e + 1n, 10n * TRAC);
       await land(a, next, TRAC);
       expect(await lambdaOf(e + 1n)).to.equal(2_000n);
-      await forward(f.QIS, 'setLambdaBps', [7_000n]);
+      await forward(f.Params, 'setLambdaBps', [7_000n]);
       await land(b, next, TRAC);
       expect(await lambdaOf(e + 1n)).to.equal(2_000n);
 
@@ -934,10 +943,10 @@ describe('@integration Counting the receipt batches of the query/inference pool'
     it('an epoch with no value yet takes each change at once, the current one included, whatever money it has', async () => {
       const { a, b } = await sellers();
       const e = await h.epochNow();
-      await forward(f.QIS, 'setLambdaBps', [5_000n]);
+      await forward(f.Params, 'setLambdaBps', [5_000n]);
       const p = await fundOne(e, POOL);
-      await forward(f.QIS, 'setLambdaBps', [1_000n]);
-      await forward(f.QIS, 'setLambdaBps', [3_000n]);
+      await forward(f.Params, 'setLambdaBps', [1_000n]);
+      await forward(f.Params, 'setLambdaBps', [3_000n]);
       expect(await lambdaOf(e)).to.equal(0n);
 
       await land(a, p, 200n * TRAC);
@@ -955,13 +964,13 @@ describe('@integration Counting the receipt batches of the query/inference pool'
         [10_000n, 0n],
       ]) {
         await start.restore();
-        await forward(f.QIS, 'setLambdaBps', [atFirstValue]);
+        await forward(f.Params, 'setLambdaBps', [atFirstValue]);
         const p = await fundOne(e, POOL);
         await land(a, p, 200n * TRAC);
-        await forward(f.QIS, 'setLambdaBps', [after]);
+        await forward(f.Params, 'setLambdaBps', [after]);
         await land(b, p, 800n * TRAC);
         await toEpoch(e + 1n);
-        await forward(f.QIS, 'setLambdaBps', [after]);
+        await forward(f.Params, 'setLambdaBps', [after]);
 
         const gross = await grossOf(e, [a, b]);
         expect(gross).to.deep.equal(grossAt(atFirstValue));
@@ -1003,7 +1012,6 @@ describe('@integration Counting the receipt batches of the query/inference pool'
       ).deploy(await f.Hub.getAddress())) as unknown as QueryInferenceStorage;
       await fresh.waitForDeployment();
       await f.Hub.setContractAddress('QueryInferenceStorage', await fresh.getAddress());
-      await forward(fresh, 'initialize');
       await forward(f.QS, 'initialize');
 
       await expect(send(s1, batch)).to.be.revertedWithCustomError(f.QS, 'QueryInferenceNotActive').withArgs(0n, e);

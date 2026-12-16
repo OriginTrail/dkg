@@ -1,5 +1,5 @@
 // Per-account conservation of a Conviction Account over a whole lock
-// (OT-RFC-27, PublishingConviction 10.4.0, ServiceSubscriptions 1.4.0), as a
+// (OT-RFC-27, PublishingConviction 10.5.0, ServiceSubscriptions 1.5.0), as a
 // property test: seeded random sequences of publishes, subscription fundings
 // and their top-ups, account top-ups, settles and time jumps, through the
 // lock's end and its final sweep.
@@ -14,7 +14,8 @@
 // ServiceSpendingStorage records as moved out of them, the base an account
 // scheduled in full spent on services, the conviction due is
 // QueryInferenceStorage's ledger over the run's epochs, and the fees are the
-// treasury shard's credits plus the TRAC the treasury received. The vault keeps
+// treasury shard's credits plus the TRAC the treasury received, the fee of each
+// service spend while a treasury is set among it (1.5.0). The vault keeps
 // everything but those received fees. For an account an older build created,
 // what that build had already booked for its windows counts on the left. For an
 // account scheduled in full, as 10.0.8 or 10.1.0 left it, the schedule's credits
@@ -27,13 +28,20 @@
 //
 // The runs: services and publishing with no treasury (two seeds); publishing
 // only, with a treasury wired, so every fee term is live; services and
-// publishing until a treasury is wired halfway through the lock, after which
-// services stop and every booking carries its fee; an account a build
-// older than 10.0.8 created, with a window already spent; and an account
-// scheduled in full, which publishes from its base and its buffer and pays for
-// services from its buffer alone while the cap on base service spending is 0,
-// as deployed, and from its base too, up to the cap, once the Hub owner sets
-// one: half of a window's base, or all of it.
+// publishing with a treasury wired, so every service spend pays its fee too;
+// services and publishing until a treasury is wired halfway through the lock,
+// after which every booking and every service spend carries its fee; an
+// account a build older than 10.0.8 created, with a window already spent; and
+// an account scheduled in full, which publishes from its base and its buffer
+// and pays for services from its buffer alone while the cap on base service
+// spending is 0, as deployed, and from its base too, up to the cap, once the
+// Hub owner sets one: half of a window's base, or all of it, the half also
+// with a treasury wired halfway, whose fee its base part of a service spend
+// does not pay, as its base part of a publish does not; and an account
+// scheduled in full while a treasury was wired, whose schedule booked its base
+// to the staker pool less the fee, so that base pays for no service even with
+// the cap at all of a window's: its buffer pays, the fee on the whole cost
+// (PublishingConviction 10.5.0).
 
 import { SignerWithAddress } from '@nomicfoundation/hardhat-ethers/signers';
 import { loadFixture, time } from '@nomicfoundation/hardhat-network-helpers';
@@ -105,7 +113,7 @@ type Run = {
   baseCap?: 'half' | 'all';
 };
 
-describe('@integration Conviction Account conservation over a whole lock (PublishingConviction 10.4.0)', function () {
+describe('@integration Conviction Account conservation over a whole lock (PublishingConviction 10.5.0)', function () {
   let f: Fixture;
   let epLen: bigint;
   let lock: bigint;
@@ -121,19 +129,34 @@ describe('@integration Conviction Account conservation over a whole lock (Publis
     { seed: 1, services: true, treasury: false, legacy: false },
     { seed: 2, services: true, treasury: false, legacy: false },
     { seed: 3, services: false, treasury: true, legacy: false },
+    { seed: 9, services: true, treasury: true, legacy: false },
     { seed: 5, services: true, treasury: false, midway: true, legacy: false },
     { seed: 4, services: true, treasury: false, legacy: true },
     { seed: 6, services: true, treasury: false, legacy: false, scheduled: true },
     { seed: 7, services: true, treasury: false, legacy: false, scheduled: true, baseCap: 'half' },
     { seed: 8, services: true, treasury: false, legacy: false, scheduled: true, baseCap: 'all' },
+    { seed: 10, services: true, treasury: false, midway: true, legacy: false, scheduled: true, baseCap: 'half' },
+    { seed: 11, services: true, treasury: true, legacy: false, scheduled: true, baseCap: 'all' },
   ];
 
   for (const run of runs) {
     const what = [
       run.services ? 'publishing and services' : 'publishing only',
       run.treasury ? 'with a treasury wired' : run.midway ? 'a treasury wired halfway' : 'no treasury',
-      run.legacy ? 'an account an older build created' : run.scheduled ? 'an account scheduled in full' : 'a new account',
-      ...(run.baseCap ? [`its base paying for services up to ${run.baseCap} of a window's`] : []),
+      run.legacy
+        ? 'an account an older build created'
+        : run.scheduled
+          ? run.treasury
+            ? 'an account scheduled in full while a treasury was wired'
+            : 'an account scheduled in full'
+          : 'a new account',
+      ...(run.baseCap
+        ? [
+            run.scheduled && run.treasury
+              ? `its base paying for no service, the cap at ${run.baseCap} of a window's`
+              : `its base paying for services up to ${run.baseCap} of a window's`,
+          ]
+        : []),
     ].join(', ');
 
     it(`seed ${run.seed}: ${what}`, async () => {
@@ -196,7 +219,7 @@ describe('@integration Conviction Account conservation over a whole lock (Publis
       const cap = run.baseCap === 'all' ? committed / lock : run.baseCap === 'half' ? committed / lock / 2n : 0n;
       if (cap > 0n) {
         expect(await f.StakingV10.serviceSpendingStorage()).to.equal(await f.Spending.getAddress());
-        await f.Spending.connect(await hre.ethers.getSigner(await f.Hub.owner())).setBaseServiceCapPerWindow(cap);
+        await f.Params.connect(await hre.ethers.getSigner(await f.Hub.owner())).setBaseServiceCapPerWindow(cap);
       }
 
       const added = new Set<string>();
@@ -225,6 +248,9 @@ describe('@integration Conviction Account conservation over a whole lock (Publis
 
       while (BigInt(await time.latest()) + 2n < acct.expiresAtTimestamp) {
         const [window, baseRemaining, topUpBuffer] = await f.SS.currentWindowAllowance(accountId);
+        // Scheduled while a treasury was wired, so its schedule booked the base less the fee: none of it pays for
+        // a service.
+        if (run.scheduled && run.treasury) expect(baseRemaining, `window ${window}`).to.equal(0n);
         const available = baseRemaining + topUpBuffer;
         // A service spend of an account scheduled in full takes no more base
         // than the cap leaves, which does not bind its publishes.
@@ -234,7 +260,8 @@ describe('@integration Conviction Account conservation over a whole lock (Publis
           await f.Params.setProtocolTreasury(treasury.address);
           treasuryLive = true;
         }
-        const services = run.services && !treasuryLive;
+        // Since 1.5.0 services go on while a treasury is set, and pay its fee.
+        const services = run.services;
 
         if (action < 0.3 && publishable > 0n) {
           // A publish of up to what is left, over a random KA lifetime.
@@ -321,13 +348,36 @@ describe('@integration Conviction Account conservation over a whole lock (Publis
       // The tally of the run's transactions.
       const esAddress = (await f.ES.getAddress()).toLowerCase();
       const spendingAddress = (await f.Spending.getAddress()).toLowerCase();
+      const pcAddress = (await f.PC.getAddress()).toLowerCase();
+      const ssAddress = (await f.SS.getAddress()).toLowerCase();
       let staker = 0n;
       let treasuryShard = 0n;
       let servicesSpent = 0n;
+      let serviceFees = 0n;
       let lastSpendEpoch = 0n;
       const spentInWindow = new Map<bigint, bigint>();
+      const feeBps = await f.Params.protocolTreasuryFee();
       for (const receipt of receipts) {
+        // The service spend of this receipt, if any, which its fee follows.
+        let spend: { cost: bigint; spentFromTopUp: bigint } | undefined;
         for (const log of receipt.logs) {
+          if (log.address.toLowerCase() === pcAddress) {
+            const parsed = f.PC.interface.parseLog({ topics: [...log.topics], data: log.data });
+            if (parsed?.name !== 'ServiceCostCovered') continue;
+            spend = { cost: parsed.args.cost, spentFromTopUp: parsed.args.spentFromTopUp };
+            continue;
+          }
+          if (log.address.toLowerCase() === ssAddress) {
+            const parsed = f.SS.interface.parseLog({ topics: [...log.topics], data: log.data });
+            if (parsed?.name !== 'SubscriptionFeePaid') continue;
+            serviceFees += parsed.args.fee;
+            // The fee is taken on what a publish of the same split books: the whole cost, or for an account
+            // scheduled in full only the part its top-up buffer paid, its base having been booked by its schedule.
+            expect(spend, 'a fee with no service spend').to.not.equal(undefined);
+            const basis = run.scheduled ? spend!.spentFromTopUp : spend!.cost;
+            expect(parsed.args.fee).to.equal((basis * feeBps) / 10_000n);
+            continue;
+          }
           if (log.address.toLowerCase() === spendingAddress) {
             const parsed = f.Spending.interface.parseLog({ topics: [...log.topics], data: log.data });
             if (parsed?.name !== 'BaseServiceSpendRecorded') continue;
@@ -364,17 +414,26 @@ describe('@integration Conviction Account conservation over a whole lock (Publis
         spentInEpochs += epochSpend;
       }
       expect(spentInEpochs).to.equal(servicesSpent);
-      if (cap > 0n) expect(servicesSpent > 0n && spentInWindow.size > 2, `${servicesSpent} over ${spentInWindow.size} windows`).to.equal(true);
-      else expect(servicesSpent).to.equal(0n);
+      if (cap > 0n && !(run.scheduled && run.treasury)) {
+        expect(servicesSpent > 0n && spentInWindow.size > 2, `${servicesSpent} over ${spentInWindow.size} windows`).to.equal(true);
+      } else {
+        expect(servicesSpent).to.equal(0n);
+      }
+      // The fee of each service spend reached the treasury with the rest it received.
+      expect(received >= serviceFees).to.equal(true);
+      if (run.services && run.treasury) expect(serviceFees > 0n, 'no service spend paid a fee').to.equal(true);
+      if (!run.treasury && !run.midway) expect(serviceFees).to.equal(0n);
       // The vault keeps every wei but the fees the treasury received.
       expect((await f.Token.balanceOf(await f.Vault.getAddress())) - vaultBefore).to.equal(
         (run.legacy ? committed : fundedByRun) + topUps - received,
       );
       if (run.treasury) {
         expect(treasuryShard > 0n && received > 0n).to.equal(true);
-        expect(due).to.equal(0n);
+        if (!run.services) expect(due).to.equal(0n);
       } else if (run.midway) {
-        expect(treasuryShard > 0n && received > 0n && due > 0n).to.equal(true);
+        // An account scheduled in full books no window after its schedule, so the treasury shard takes none of it;
+        // its fees are paid at once.
+        expect((treasuryShard > 0n || run.scheduled === true) && received > 0n && due > 0n).to.equal(true);
       } else {
         expect(treasuryShard + received).to.equal(0n);
       }
