@@ -31,6 +31,54 @@ describe('store response-size error contract', () => {
 });
 
 describe('OxigraphStore query result contract', () => {
+  it('releases each owned SELECT term once after all aliases have been read', async () => {
+    const store = new OxigraphStore();
+    const native = (store as unknown as { store: { query(sparql: string): unknown } }).store;
+    let released = false;
+    const dispose = vi.fn(() => { released = true; });
+    const shared = {
+      termType: 'NamedNode',
+      get value() {
+        if (released) throw new Error('read after disposal');
+        return 'urn:shared';
+      },
+      [Symbol.dispose]: dispose,
+    };
+    const plain = { termType: 'NamedNode', value: 'urn:plain' };
+    const query = vi.spyOn(native, 'query').mockReturnValue([
+      new Map([['a', shared], ['b', plain]]), new Map([['a', shared]]),
+    ]);
+    try {
+      await expect(store.query('SELECT * WHERE {}', { maxResponseBytes: 1024 })).resolves.toEqual({
+        type: 'bindings', bindings: [{ a: 'urn:shared', b: 'urn:plain' }, { a: 'urn:shared' }],
+      });
+      expect(dispose).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+      await store.close();
+    }
+  });
+
+  it('bounds cleanup work and leaves oversized or unbounded reads on the GC path', async () => {
+    const store = new OxigraphStore();
+    const native = (store as unknown as { store: { query(sparql: string): unknown } }).store;
+    const dispose = vi.fn();
+    const row = new Map([['v', { termType: 'NamedNode', value: 'urn:test', [Symbol.dispose]: dispose }]]);
+    const query = vi.spyOn(native, 'query').mockReturnValue([row]);
+    try {
+      await store.query('SELECT * WHERE {}');
+      await expect(store.query('SELECT * WHERE {}', { maxResponseBytes: 1 }))
+        .rejects.toBeInstanceOf(StoreResponseTooLargeError);
+      query.mockReturnValue([...Array(8192).fill(new Map()), row]);
+      const result = await store.query('SELECT * WHERE {}', { maxResponseBytes: 100_000 });
+      expect(result.type === 'bindings' && result.bindings.at(-1)).toEqual({ v: 'urn:test' });
+      expect(dispose).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+      await store.close();
+    }
+  });
+
   it('preserves special variable names as own columns and includes them in the response limit', async () => {
     const store = new OxigraphStore();
     const sparql = 'SELECT ("prototype column" AS ?__proto__) (<urn:constructor> AS ?constructor) ("ordinary" AS ?value) WHERE {}';

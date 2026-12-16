@@ -26,7 +26,7 @@ async function seed(store: TripleStore, snapshot: ExactGraphPagePlan) {
 
 describe('bounded exact graph snapshot batches', () => {
   it.each([
-    [undefined, 4], [idle, 2], [{ ...idle, normalInflight: 1 }, 13],
+    [undefined, 7], [idle, 2], [{ ...idle, normalInflight: 1 }, 13],
     [{ ...idle, backgroundQueued: 1 }, 4], [{ ...idle, ackQueued: 1 }, 13],
   ] as const)('keeps complete sorted snapshots under pressure %j', async (pressure, expectedQueries) => {
     const store: TripleStore = new OxigraphStore();
@@ -63,6 +63,14 @@ describe('bounded exact graph snapshot batches', () => {
       expect(await readExactGraphPlanSnapshot(store, snapshot, cache, limits)).toEqual(expected);
       expect(query.mock.calls.map(([text]) => (text.match(/<urn:graph:/g) ?? []).length)).toEqual([64, 8, 8]);
     } finally { await store.close(); }
+  });
+
+  it('only shortens the no-pressure fallback for Oxigraph', () => {
+    const entries = plan(Array(64).fill(2)).entries;
+    const width = (store: TripleStore) => exactGraphSnapshotBatchWidth(store, entries, 0, 10_000, new Set());
+    expect(width({} as TripleStore)).toBe(32);
+    expect(width({ sparqlEngine: 'blazegraph' } as unknown as TripleStore)).toBe(32);
+    expect(width({ sparqlEngine: 'oxigraph' } as unknown as TripleStore)).toBe(16);
   });
 
   it('bounds planned rows and keeps large or already-paged graphs on the existing path', () => {
