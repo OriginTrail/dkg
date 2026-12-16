@@ -8,10 +8,14 @@ import {
   readGraphCopy,
   readGraphDeltaDelete,
   readGraphDeltaDeleteMatching,
+  readGraphEarlierHeldCount,
   readGraphFencedDrop,
+  readGraphFirstHolderCountQuery,
+  readGraphHeldTripleCount,
   readGraphReferenceProcedure,
   readGraphRetraction,
   readGraphUnheldSubjectAsk,
+  readGraphUnheldSubjectHead,
   renderGraphNameTest,
   type ReadGraphTarget,
 } from '../src/read-graph/statements.js';
@@ -62,5 +66,39 @@ describe('read-graph statements, rendering', () => {
     expect(() => readGraphBackfillBatch(R, fence, [])).toThrow(/at least one graph/);
     expect(readGraphBackfillBatch(R, fence, [G, G])).toContain(`VALUES ?g { <${G}> }`);
     for (const limit of [0, 1.5, -1]) expect(() => readGraphFencedDrop(R, fence, { limit }), String(limit)).toThrow(/Invalid drop batch size/);
+  });
+  it('renders the check\'s counts as joins beside the size, and a subject\'s probe as its anti-join over a bounded head', () => {
+    const RUN_FIRST = '<http://www.bigdata.com/queryHints#Prior> <http://www.bigdata.com/queryHints#runFirst> true .';
+    const earlierTest = `GRAPH ?readGraphHolder { ?s ?p ?o } FILTER(STR(?readGraphHolder) < "${G}" && ${renderGraphNameTest(target.membership, '?readGraphHolder')})`;
+    // The anti-joins over whole graphs, which other engines run, as before.
+    expect(readGraphFirstHolderCountQuery(target, G)).toBe(`SELECT (COUNT(*) AS ?n) WHERE {\n  GRAPH <${G}> { ?s ?p ?o }\n  FILTER NOT EXISTS { ${earlierTest} }\n}`);
+    expect(readGraphUnheldSubjectAsk(target, 'urn:s')).toBe(`ASK {\n  GRAPH <${R}> { <urn:s> ?p ?o }\n`
+      + `  FILTER NOT EXISTS { GRAPH ?readGraphHolder { <urn:s> ?p ?o } FILTER(${renderGraphNameTest(target.membership, '?readGraphHolder')}) }\n}`);
+    // The counts: a join beside the member graph's size; for the earlier members' triples, its distinct triples, with the member test of the anti-join.
+    const size = `{ SELECT (COUNT(*) AS ?size) WHERE { GRAPH <${G}> { ?s ?p ?o } } }`;
+    const held = readGraphHeldTripleCount(R, G);
+    const earlier = readGraphEarlierHeldCount(target, G);
+    expect(held).toBe(`SELECT ?size ?n WHERE {\n  ${size}\n  { SELECT (COUNT(*) AS ?n) WHERE { GRAPH <${G}> { ?s ?p ?o } GRAPH <${R}> { ?s ?p ?o } } }\n}`);
+    expect(earlier).toBe(`SELECT ?size ?n WHERE {\n  ${size}\n  { SELECT (COUNT(*) AS ?n) WHERE { { SELECT DISTINCT ?s ?p ?o WHERE {\n`
+      + `    GRAPH <${G}> { ?s ?p ?o }\n    ${earlierTest}\n  } } } }\n}`);
+    for (const query of [held, earlier]) expect(query).not.toMatch(/EXISTS|MINUS|OPTIONAL|LIMIT|OFFSET|SERVICE|queryHints/);
+    // On Blazegraph the analytic query hint holds the DISTINCT in native memory, and only there.
+    expect(readGraphEarlierHeldCount(target, G, 'blazegraph'))
+      .toBe(earlier.replace('SELECT ?size ?n WHERE {\n', 'SELECT ?size ?n WHERE {\n  <http://www.bigdata.com/queryHints#Query> <http://www.bigdata.com/queryHints#analytic> "true" .\n'));
+    // A subject's probe: R's size of it, and the anti-join over at most `limit` of its triples beside it, in an OPTIONAL that keeps the row when it counts nothing.
+    const head = readGraphUnheldSubjectHead(target, 'urn:s', { engine: 'standard', limit: 7 });
+    expect(head).toBe(`SELECT ?size (COUNT(?p) AS ?n) WHERE {\n  { SELECT (COUNT(*) AS ?size) WHERE { GRAPH <${R}> { <urn:s> ?p ?o } } }\n  OPTIONAL {\n`
+      + `    { SELECT ?p ?o WHERE { GRAPH <${R}> { <urn:s> ?p ?o } } LIMIT 7 }\n    ${readGraphUnheldSubjectAsk(target, 'urn:s').split('\n')[2]!.trim()}\n  }\n} GROUP BY ?size`);
+    expect(head.match(/EXISTS/g)).toEqual(['EXISTS']);
+    // Blazegraph reads the head first, by a query hint, and only there: elsewhere the hint is a pattern that matches nothing.
+    expect(readGraphUnheldSubjectHead(target, 'urn:s', { engine: 'blazegraph', limit: 7 })).toBe(head.replace(' LIMIT 7 }', ` LIMIT 7 } ${RUN_FIRST}`));
+    expect(head).not.toContain('queryHints');
+    expect(readGraphUnheldSubjectHead(target, 'urn:s', { engine: 'blazegraph', limit: 1 }, render)).toContain('{ <urn:s> ?p ?o }');
+    expect(() => readGraphUnheldSubjectHead(target, '_:b4', { engine: 'standard', limit: 7 })).toThrow(ReadGraphDeltaFormError);
+    for (const limit of [0, 1.5, -1, Number.NaN]) {
+      expect(() => readGraphUnheldSubjectHead(target, 'urn:s', { engine: 'standard', limit }), String(limit)).toThrow(/Invalid check head size/);
+    }
+    expect(() => readGraphHeldTripleCount(G, G)).toThrow(/Not a read graph/);
+    expect(() => readGraphEarlierHeldCount(target, 'urn:a b')).toThrow(/Unsafe or empty IRI/);
   });
 });

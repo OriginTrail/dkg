@@ -115,7 +115,7 @@ test('what a workspace without a routing rule runs is held to full CI', () => {
   // The graph discovers an unmapped workspace's hooks and scripts like any
   // other; the policy decides what they need. Its install hook runs in every
   // job (full CI); its build's output is met only by full CI, since no rule
-  // says who consumes it. Both named files here plan less, so both report.
+  // says who consumes it. The hook and build entry points plan less; the shared planner already selects full CI.
   const unmapped = { name: '@example/unmapped', scripts: { postinstall: 'node ../../scripts/devnet-publish-helpers.sh', build: 'node ../../scripts/audit-dial-protocol.mjs' } };
   const workspaces = { manifests: new Map([['tools/unmapped', unmapped]]), workspaceByName: new Map([[unmapped.name, 'tools/unmapped']]) };
   const [build] = workflowExecution("jobs:\n  build:\n    if: needs.changes.outputs.run_node == 'true'\n    steps:\n      - run: pnpm install && turbo build\n", { workspaces, rootManifest: {} });
@@ -123,9 +123,10 @@ test('what a workspace without a routing rule runs is held to full CI', () => {
   const required = build.edges.filter(({ kind }) => kind === 'file').map(({ file, chain }) => [file, edgeRequirement(job, chain)]);
   assert.deepEqual(required, [
     ['scripts/devnet-publish-helpers.sh', 'install'],
+    ['scripts/lib/devnet-ka-publish.mjs', 'install'],
     ['scripts/audit-dial-protocol.mjs', 'build-output:tools/unmapped'],
   ]);
   for (const [file, text] of required) {
-    assert.equal(requirementCoveredByPlan(text, pullRequestPlan([change(file)]), file), false, `${text} ${file}`);
+    assert.equal(requirementCoveredByPlan(text, pullRequestPlan([change(file)]), file), file === 'scripts/lib/devnet-ka-publish.mjs', `${text} ${file}`);
   }
 });

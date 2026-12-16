@@ -85,6 +85,8 @@ export default defineConfig({
           'test/lan-addresses.test.ts',
           'test/reconcile-503-mapping.test.ts',
           'test/sealed-create-retry-route.test.ts',
+          // Mock-chain live daemon running scripts/lib/manifest.mjs; no Hardhat.
+          'test/import-manifest-live.test.ts',
           'test/config.test.ts',
           'test/semantic-runtime.test.ts',
           'test/semantic-runtime-inbox.test.ts',
@@ -149,6 +151,7 @@ export default defineConfig({
           // Guarded per-view fan-out on the same route (pure handler).
           'test/memory-search-guarded-query-path.test.ts',
           'test/memory-turn-route.test.ts',
+          'test/memory-turn-lifecycle.test.ts',
           'test/chat-turn-persistence-session-recovery.test.ts',
           'test/trust-endpoint-validation.test.ts',
           'test/daemon/plugin-loader.test.ts',
@@ -354,6 +357,7 @@ export default defineConfig({
           'test/publisher-runtime-cleanup.test.ts',
           'test/publisher-startup-admission.test.ts',
           'test/publisher-startup-lifecycle.test.ts',
+          'test/publisher-deferred-lifecycle.test.ts',
           'test/daemon-publisher-startup-cancellation.test.ts',
           // Deferred publisher startup retried after chain-unavailable failures, incl. real attempts against refused endpoints.
           'test/publisher-startup-retry.test.ts',
@@ -376,6 +380,7 @@ export default defineConfig({
           'test/validate-store-config.test.ts',
           'test/store-wizard.test.ts',
           'test/blazegraph-docker.test.ts',
+          'test/blazegraph-jvm.test.ts',
           'test/blazegraph-image-metadata.test.ts',
           'test/store-identity-tag.test.ts',
           'test/publisher-runner-lu11.test.ts',
@@ -488,6 +493,7 @@ export default defineConfig({
           'test/knowledge-asset-cli-smoke-validation.test.ts',
           'test/knowledge-asset-cli-smoke-mapping.test.ts',
           'test/knowledge-asset-cli-smoke-lifecycle.test.ts',
+          'test/devnet-publish-helpers-smoke.test.ts',
           'test/knowledge-asset-share-catalog-handoff.test.ts',
           'test/async-job-failure-cli.test.ts',
           'test/okf-lifecycle-importer.test.ts',

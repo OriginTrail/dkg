@@ -330,10 +330,14 @@ export function auditPublisherCalls(calls: readonly RecordedStoreCall[], audit: 
 }
 
 /** Labels this PR adds map to the base label of the same operation before families are compared (AC2). */
-export const LABEL_TO_BASE: Readonly<Record<string, string>> = Object.freeze({
+export const LABEL_TO_BASE: Readonly<Record<string, string | undefined>> = Object.freeze({
   'publisher.asyncLift.retryList': 'publisher.asyncLift.list',
   // getStats() was a list() until P9a made it a COUNT: one call before, one call after.
   'publisher.asyncLift.stats': 'publisher.asyncLift.list',
+  // Catalog repair added diagnostics to existing, previously unlabelled reads.
+  // Keep counting these calls under their original method and resolved lane.
+  'publisher.workspaceSnapshot.read': undefined,
+  'publisher.graphMetadata.read': undefined,
 });
 
 /**
@@ -344,7 +348,7 @@ export const ADDED_LABELS: ReadonlySet<string> = new Set(['publisher.asyncLift.c
 
 /** A call's source label with the labels this PR adds mapped back to the base label of the same operation. */
 const baseSourceOf = (call: Pick<RecordedStoreCall, 'source'>): string | undefined =>
-  call.source === undefined ? undefined : (LABEL_TO_BASE[call.source] ?? call.source);
+  call.source !== undefined && Object.hasOwn(LABEL_TO_BASE, call.source) ? LABEL_TO_BASE[call.source] : call.source;
 
 const tally = (keys: Iterable<string>): Record<string, number> => {
   const trace: Record<string, number> = {};

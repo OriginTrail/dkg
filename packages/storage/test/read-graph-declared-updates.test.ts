@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ReadGraphWriteRefusedError } from '../src/read-graph/read-graph-store.js';
+import { PreparedSubjectProjection, tryReplaceSubjectProjection } from '../src/subject-projection.js';
 import { tryUpdateWithTouchedGraphs } from '../src/triple-store.js';
 import { expectLayerUnions, layerFixture, layeredStore, P } from './helpers/read-graph-layer-conformance.js';
 import { PlanningOxigraphStore } from './helpers/read-graph-planning-store.js';
@@ -23,6 +24,20 @@ describe('updates that declare the graphs they write, while read graphs exist', 
     const undeclared = { source: 'test' } as unknown as { readonly writtenGraphs: readonly string[] };
     await expect(tryUpdateWithTouchedGraphs(store, status, [meta], undeclared)).rejects.toBeInstanceOf(ReadGraphWriteRefusedError);
     await expectLayerUnions(adapter, layer, fixture, 'a declared `_meta` update');
+  });
+
+  it('maintains read graphs for a prepared replacement containing a read-graph reference', async () => {
+    const { adapter, fixture, layer, store } = await layered();
+    const graph = fixture.graphs[1]!;
+    const root = 'urn:s:1';
+    const object = fixture.readGraphs.wholeVm;
+    const projection = new PreparedSubjectProjection({ graph, root, keepPredicates: [] }, [
+      { graph, subject: root, predicate: P, object },
+    ]);
+    expect(await tryReplaceSubjectProjection(store, projection)).toBe(true);
+    expect(await adapter.query(`ASK { GRAPH <${object}> { <${root}> <${P}> <${object}> } }`))
+      .toEqual({ type: 'boolean', value: true });
+    await expectLayerUnions(adapter, layer, fixture, 'a prepared member replacement');
   });
 
   it('keep each read graph equal to its members when an update replaces an asset graph and its record', async () => {
