@@ -1,4 +1,5 @@
 export { journalEntriesContextGraphId } from './async-lift-control-plane.js';
+export { validateSealedKnowledgeAssetPayload } from './assertion-seal-recovery.js';
 export { parseExactPullSource } from './assertion-draft-recovery.js';
 export type { ExactPullSource, AssertionPullFromOptions, AssertionPullFromResult, AssertionDraftEvidence } from './assertion-draft-recovery.js';
 export {
@@ -541,6 +542,7 @@ export {
   createKnowledgeAssetVmPublishSnapshotRequest,
 } from './async-lift-publisher-utils.js';
 export { SharedMemoryHandler, WorkspaceHandler } from './workspace-handler.js';
+export type { SharedMemoryApplyOutcome, WorkspaceSenderKeyReceiver } from './workspace-sender-key-receive.js';
 export type { SwmAgentGateRefreshOracle, SwmAgentGateRefreshResult } from './swm-write-gate-refresh.js';
 export {
   FileWorkspacePublicSnapshotStore,
@@ -641,3 +643,5 @@ export { decodeWorkspaceOperationTimestamp, earliestWorkspaceOperationTimestamp,
 export { GRAPH_KNOWLEDGE_ASSET_LOCAL_CONTROL_PREDICATES, GRAPH_KNOWLEDGE_ASSET_REPLAY_CONTROL_PREDICATES, projectGraphKnowledgeAssetReplayControls } from './graph-knowledge-asset-controls.js';
 
 export { isPromoteRetirementApproval, type PromoteJobRetirer, type PromoteRetirementApproval, type PromoteRetirementResult } from './promote-job-retirement.js';
+
+export { readOrdinarySwmObservationIntent, type PreparedSwmObservation } from './ordinary-swm-observation.js';

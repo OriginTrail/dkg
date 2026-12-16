@@ -65,7 +65,7 @@ function scope(source: string) {
 }
 
 function rewrite(source: string): string {
-  const result = wrapWithDeduplicatedGraphValues(scope(source), graphs);
+  const result = rewriteGraphSet(scope(source), graphs, 'deduplicated-values-union', endpoint ? 'blazegraph' : 'oxigraph');
   if (result.kind !== 'ready') throw new Error(`Unexpected fallback: ${result.reason}`);
   return materializePreparedSparql(result.value.prepared);
 }
@@ -471,4 +471,25 @@ describe(`graph-set deduplication on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, {
       await store.update([...selected, forbidden].map(graph => `DROP SILENT GRAPH <${graph}>`).join('; '));
     }
   });
+  it('keeps broad and selective joined/repeated FILTER results across 1,000 graphs', async () => {
+    const selected = Array.from({ length: 1_000 }, (_, n) => `urn:filter-scale:${id}:${n}`);
+    try {
+      await store.insert(selected.flatMap((graph, n) => [
+        quad(`urn:e:${Math.floor(n / 2)}`, 'urn:filter:a', '"x"', graph),
+        quad(`urn:e:${Math.floor(n / 2)}`, 'urn:filter:b', '"y"', graph),
+      ]));
+      for (const repeated of [false, true]) for (const selective of [false, true]) {
+        const pattern = repeated ? '?s ?p ?o . ?s ?p ?o' : '?s <urn:filter:a> ?x . ?s <urn:filter:b> ?y';
+        const filter = selective ? '?s = <urn:e:0>' : 'COALESCE(STRSTARTS(STR(?s), "urn:e:"), false)';
+        const rewritten = rewriteGraphSet(scope(`SELECT (COUNT(*) AS ?n) WHERE { ${pattern} FILTER(${filter}) }`),
+          selected, 'deduplicated-values-union', sparqlEngineOf(store));
+        if (rewritten.kind !== 'ready') throw new Error(rewritten.reason);
+        const result = await store.query(materializePreparedSparql(rewritten.value.prepared));
+        expect(integer(result.bindings[0].n)).toBe((selective ? 1 : 500) * (repeated ? 2 : 1));
+      }
+    } finally {
+      await store.update(selected.map(graph => `DROP SILENT GRAPH <${graph}>`).join('; '));
+    }
+  }, 30_000);
+
 });

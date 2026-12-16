@@ -566,6 +566,22 @@ import {
   withRpcUsageSite,
 } from '@origintrail-official/dkg-chain';
 
+// A delayed read must not spend the whole transfer budget. Propagate the
+// step signal through both the adapter and the ambient RPC request owner.
+function readVmRefreshChainStep<T>(
+  step: 'latest root' | 'version snapshot',
+  signal: AbortSignal | undefined,
+  read: (stepSignal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  return runBoundedOperation(stepSignal => withOwnedRpcRequestContext(
+    { requestClass: 'background', signal: stepSignal }, () => read(stepSignal),
+  ), {
+    label: `VM refresh ${step}`,
+    timeoutMs: DKGAgentBase.VM_REFRESH_CHAIN_READ_TIMEOUT_MS,
+    ...(signal ? { signal } : {}),
+  });
+}
+
 const DEFAULT_HOST_MODE_RECONCILE_BATCH_SIZE = 32;
 
 type VmReconcileEngineResult = Awaited<ReturnType<typeof reconcileContextGraph>>;
@@ -3555,6 +3571,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
     return oldest === undefined ? undefined : oldest - 1;
   }
 
+  getVmRefreshPressure(this: DKGAgent): ReturnType<VmRefreshQueue['pressure']> | undefined {
+    return this.vmRefreshQueue?.pressure();
+  }
+
   /** #2858 — the refresh lane's state, for `/api/status`. */
   getVmRefreshStatus(this: DKGAgent): {
     heldTargets: number;
@@ -3769,13 +3789,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
         failed = true;
         attempt = {
           outcome: 'retry',
+          retryReason: isBoundedOperationTimeoutError(err) ? 'timeout' : 'failed',
           detail: isBoundedOperationTimeoutError(err)
             ? err.message
             : `failed: ${err instanceof Error ? err.message : String(err)}`,
         };
       }
       if (stopped(target)) return;
-      const retryAt = queue.settle(target, attempt.outcome);
+      const retryAt = queue.settle(target, attempt);
       const subject = `${target.ual} in "${localCgId}"`;
       if (attempt.outcome === 'refreshed') {
         this.log.info(ctx, `VM refresh: ${subject} now holds the current version (${attempt.detail})`);
@@ -3825,7 +3846,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
       return { outcome: 'not-applicable', detail: 'the chain adapter reads no latest root' };
     }
     let chainRoot = ethers.hexlify(
-      await this.chain.getLatestMerkleRoot(target.kaId, { signal }),
+      await readVmRefreshChainStep('latest root', signal,
+        step => this.chain.getLatestMerkleRoot!(target.kaId, { signal: step })),
     ).toLowerCase();
     if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
     let chainVersion: bigint | undefined;
@@ -3874,7 +3896,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         return { outcome: 'not-applicable', detail: 'this adapter cannot prove an exact version' };
       }
       if (err instanceof ExactAssetVersionBehindError) {
-        return { outcome: 'retry', detail: err.message };
+        return { outcome: 'retry', retryReason: 'chain-behind', detail: err.message };
       }
       throw err;
     }
@@ -3898,6 +3920,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
     return {
       outcome: 'retry',
+      retryReason: 'no-current-copy',
       detail: `no peer served the current version; ${result.peerAttempts} peer attempt(s)`,
     };
   }
@@ -3928,9 +3951,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
     } as const;
     if (typeof this.chain.readKnowledgeAssetVersionSnapshot !== 'function') return current;
     // Without a view the attempt retries, and says why the adapter had none when it reports that.
-    const versionRead = await readVmRefreshVersionView(
-      this.chain.readKnowledgeAssetVersionSnapshot.bind(this.chain), target.kaId, signal,
-    );
+    const versionRead = await readVmRefreshChainStep('version snapshot', signal, step =>
+      readVmRefreshVersionView(this.chain.readKnowledgeAssetVersionSnapshot!.bind(this.chain), target.kaId, step));
     if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
     if (versionRead.view === null) return { kind: 'settled', attempt: versionRead.retry };
     const { view } = versionRead;
@@ -3940,6 +3962,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         kind: 'settled',
         attempt: {
           outcome: 'retry',
+          retryReason: 'chain-behind',
           detail: `the chain view at block ${view.blockNumber} is behind the update's block `
             + `${proofBlock}`,
         },
@@ -4515,6 +4538,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
           }
         }
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
+      }
+      if (isTargetCurrent() && target.kind === 'subscription') {
+        // A mixed slice can lack a short retry while still missing a read.
+        this.vmReconcileScheduling?.recordSweepOutcome(response, result, refusedReads.met);
       }
       noteVmReconcilePassEnd(this, localCgId, performance.now());
       return response;

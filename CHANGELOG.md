@@ -6,6 +6,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Changed
 
+- The node UI shows its Marketplace section to every user. Opening the UI
+  once with `?marketplace` in its address is no longer needed.
+- Base mainnet nodes use `mainnet-base-marketplace` as their Marketplace
+  Context Graph, as testnet nodes use `testnet-marketplace`. A node that
+  turns the marketplace on needs no `contextGraphId` in its settings; a node
+  that names its own graph keeps it.
 - A Conviction Account that `PublishingConviction` 10.0.8 or 10.1.0
   scheduled in full can opt in and pay for marketplace services from its
   current window's base, up to a cap per window, and then from its top-up
@@ -64,6 +70,21 @@ All notable changes to the DKG V10 node are documented here. The format is based
   A new database returns free space as it goes. An existing one switches
   over the next time the node starts with at least a quarter of it free;
   that start rewrites it once, about a minute per 2 GB.
+- A Blazegraph container that `dkg init` creates now has a bounded heap
+  and restarts when Blazegraph runs out of it. Before, an out-of-memory
+  error could leave Blazegraph running without answering, and Docker never
+  restarted it. The heap is 40% of the memory Docker reports, kept within
+  2–8 GiB; `DKG_BLAZEGRAPH_HEAP_MB` sets it in MiB instead. Containers
+  created before this change keep the settings they were created with.
+- `dkg store blazegraph-heap` moves a Blazegraph container that `dkg init`
+  created before this release onto the bounded heap. Without `--apply` it
+  only shows what it would do. With `--apply`, and the node stopped, it
+  creates the container again on its journal volume with the same settings
+  and networks plus the heap options, checks the new Java options and that
+  the store holds as many statements as before, and puts the old container
+  back if a check fails. It does not change a container that keeps its
+  journal inside itself (created before 10.0.13), and says how to back that
+  journal up.
 
 ## [10.2.0] - 2026-12-13
 

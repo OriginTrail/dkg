@@ -119,12 +119,12 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       // r15 (3814317260) / r17 (3814893080) — every endpoint must prove it is THIS chain before its
       // view is eligible; a configured wrong-chain RPC must not supply a durable version decision.
       //
-      // The shared `ensureConfiguredStaticChainIdValidated` is NOT sufficient here: it returns
+      // The endpoint's cached static validation is NOT sufficient here: it returns
       // immediately when no static chain id is configured, which is exactly the supported
       // `staticNetwork: false` mode — so relying on it alone made this check a no-op in the mode
       // most deployments use. The identity is therefore compared explicitly, against the chain id
       // this adapter was configured with, on every endpoint.
-      await this.ensureConfiguredStaticChainIdValidated(provider);
+      await this.validatedRpcEndpoint(provider).providerForRequest();
       signal.throwIfAborted();
       const expectedChainId = numericChainIdOf(this.chainId);
       if (expectedChainId !== undefined) {
@@ -242,7 +242,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
     const readOne = async (provider: JsonRpcProvider, signal: AbortSignal) => {
       signal.throwIfAborted();
       if (!this.knowledgeAssetStorageBindingIsCurrent(kas, address, generation)) return null;
-      await this.ensureConfiguredStaticChainIdValidated(provider);
+      await this.validatedRpcEndpoint(provider).providerForRequest();
       signal.throwIfAborted();
       const expectedChainId = numericChainIdOf(this.chainId);
       if (expectedChainId !== undefined) {

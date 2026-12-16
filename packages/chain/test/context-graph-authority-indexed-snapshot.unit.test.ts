@@ -331,7 +331,7 @@ function bindProductionRpcTipReader(
 ): void {
   const client = new RpcFailoverClient(
     () => providers.map((provider, index) => ({
-      provider: provider as any,
+      providerForRequest: async () => provider as any,
       rpcUrl: `https://authority-${index + 1}.example`,
     })),
     () => 'evm:31337',
@@ -1000,11 +1000,14 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
     });
     const raw = adapter as any;
     delete raw.resolveContractDeployBlock;
-    raw.ensureConfiguredStaticChainIdValidated = async () => 31337n;
     let headProbes = 0;
     const codeReads: Array<number | undefined> = [];
     raw.providers = [{
       ...provider,
+      send: async (method: string) => {
+        if (method === 'eth_chainId') return '0x7a69';
+        throw new Error(`Unexpected RPC method: ${method}`);
+      },
       getBlockNumber: async () => { headProbes += 1; return 30; },
       getCode: async (_address: string, block?: number) => {
         codeReads.push(block);

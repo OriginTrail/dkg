@@ -9,9 +9,13 @@
  */
 
 
+import { agentKeyWallet } from './author-signer.js';
+import { secureAgentKeystore } from './agent-keystore-file.js';
+import { agentFromPreservedKeystore, pendingAgentRegistrations, preservedKeystoreWalletMismatch } from './preserved-agent-keystore.js';
 import { EncryptionKeyEnrollments } from './encryption-key-enrollment.js';
-import { PROTOCOL_MESSAGE, SYSTEM_CONTEXT_GRAPHS, createOperationContext, escapeSparqlLiteral, WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519, computeWorkspaceAgentEncryptionKeyProofPayload, computeWorkspaceAgentEncryptionKeyRevocationPayload, decodeWorkspaceEncryptionKey, workspaceAgentEncryptionKeyId, type OperationContext, type ProtocolOutboxMetadata, type ProtocolOutboxEntry } from '@origintrail-official/dkg-core';
-import { type Quad } from '@origintrail-official/dkg-storage';
+import { PROTOCOL_MESSAGE, SYSTEM_CONTEXT_GRAPHS, createOperationContext, WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519, computeWorkspaceAgentEncryptionKeyProofPayload, computeWorkspaceAgentEncryptionKeyRevocationPayload, decodeWorkspaceEncryptionKey, workspaceAgentEncryptionKeyId, type OperationContext, type ProtocolOutboxMetadata, type ProtocolOutboxEntry } from '@origintrail-official/dkg-core';
+import { agentEncryptionKeyQuads, agentRegistrationQuads } from './agent-registration-rdf.js';
+import { stripMetadataLiteral } from './sync/metadata-literal.js';
 import { PcaUnavailableError, operationalSigningOf, type TxResult, type V10PublishingConvictionAccountInfo, type NodePublishingConvictionAccount, type PcaAccountRelation, type ShardingTableNode, type PcaContracts, type PcaRpcMethod, type BrowserWalletRpcMethod, type IdentityWalletContracts } from '@origintrail-official/dkg-chain';
 import { type PublishResult } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
@@ -21,7 +25,8 @@ import { advertisedRelayAddress, collectPublishableMultiaddrs, type AgentProfile
 import { connectToMultiaddr } from './p2p/peer-connect.js';
 import { NetworkAdmissionRejectedError, NetworkAdmissionInvalidPeerIdError, type NetworkAdmissionAttemptOptions } from './p2p/network-admission-coordinator.js';
 import { MultiaddrPeerTargetParseError, parseExplicitConnectTarget as parseMultiaddrExplicitConnectTarget } from './p2p/multiaddr-peer-target.js';
-import { assertAgentNameFree, generateCustodialAgent, registerSelfSovereignAgent, agentFromPrivateKey, writeKeystoreEntry, agentKeystorePath, readAgentKeystore, assertKeystoreHoldsNoPayerKey, ensureWorkspaceEncryptionKey, hashAgentToken, activeWorkspaceEncryptionKeys, appendCustodialWorkspaceEncryptionKey, revokeCustodialWorkspaceEncryptionKey, migrateLegacyWorkspaceEncryptionFields, refreshDefaultEncryptionKeyView, type AgentKeyRecord, type KeystoreEntry, type WorkspaceEncryptionKeyEntry } from './agent-keystore.js';
+import { PrivateFileReplacedError } from './private-json-file.js';
+import { acknowledgeAgentRegistration, assertAgentNameFree, generateCustodialAgent, registerSelfSovereignAgent, agentFromPrivateKey, saveAgentRecord, trySaveAgentRecord, withAgentCredentialMutation, agentKeystorePath, readAgentKeystore, assertKeystoreHoldsNoPayerKey, ensureWorkspaceEncryptionKey, hashAgentToken, activeWorkspaceEncryptionKeys, appendCustodialWorkspaceEncryptionKey, revokeCustodialWorkspaceEncryptionKey, migrateLegacyWorkspaceEncryptionFields, refreshDefaultEncryptionKeyView, type AgentKeyRecord, type KeystoreEntry, type WorkspaceEncryptionKeyEntry } from './agent-keystore.js';
 import { externalSignerAgentPublicKey, signsThroughExternalSigner } from './external-author-signing.js';
 import { externalSignerDefaultAgent } from './default-agent.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
@@ -320,10 +325,9 @@ export class AgentRegistryMethods extends DKGAgentBase {
       encryptionKeyProof?: string;
     },
   ): Promise<AgentKeyRecord> {
+    if (opts?.framework !== undefined && typeof opts.framework !== 'string') throw new Error('Agent framework must be a string');
     assertAgentNameFree(this.localAgents.values(), name);
     const publicKey = opts?.address === undefined ? opts?.publicKey : await externalSignerAgentPublicKey(this.config?.authorSigners, opts.address, name, opts.publicKey);
-    // Again after the signer answered: a concurrent registration may have taken the name meanwhile.
-    assertAgentNameFree(this.localAgents.values(), name);
     if (publicKey && (opts?.publicEncryptionKey || opts?.encryptionKeyProof) && !(opts.publicEncryptionKey && opts.encryptionKeyProof)) {
       throw new Error('Self-sovereign agents must provide both publicEncryptionKey and encryptionKeyProof');
     }
@@ -343,15 +347,18 @@ export class AgentRegistryMethods extends DKGAgentBase {
       )
       : generateCustodialAgent(name, opts?.framework);
 
-    this.localAgents.set(record.agentAddress, record);
-    this.agentTokenIndex.set(record.authToken, record.agentAddress);
-    await this.persistAgentToStore(record);
-    await this.saveToKeystore(record);
+    return withAgentCredentialMutation(this, record.agentAddress, async () => {
+      assertAgentNameFree(this.localAgents.values(), name);
+      await this.commitAgentCredentials(record, () => {
+        this.localAgents.set(record.agentAddress, record);
+        this.agentTokenIndex.set(record.authToken, record.agentAddress);
+      }, 'registration');
 
-    const ctx = createOperationContext('system');
-    this.log.info(ctx, `Registered agent "${name}" (${record.mode}) → ${record.agentAddress}`);
-    if (this.config?.nodeHeldAuthor === true) await this.adoptNodeHeldDefaultAgent(record);
-    return record;
+      const ctx = createOperationContext('system');
+      this.log.info(ctx, `Registered agent "${name}" (${record.mode}) → ${record.agentAddress}`);
+      if (this.config?.nodeHeldAuthor === true) await this.adoptNodeHeldDefaultAgent(record);
+      return record;
+    }, name);
   }
 
   /** Operator-prepared key custody. Preparing creates no agent, membership or signing authority. */
@@ -364,7 +371,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
     agentAddress: string; enrollmentId: string; encryptionKeyProof: string; custodyProof: string;
   }) {
     if (!this.config.dataDir) throw new Error('Encryption enrollment requires durable node storage');
-    return new EncryptionKeyEnrollments(`${this.config.dataDir}/encryption-enrollments.json`, this.peerId).activate(input, async (publicKey, key) => {
+    return new EncryptionKeyEnrollments(`${this.config.dataDir}/encryption-enrollments.json`, this.peerId).activate(input, (publicKey, key) => withAgentCredentialMutation(this, input.agentAddress, async () => {
       const address = ethers.getAddress(input.agentAddress);
       const current = this.localAgents.get(this.resolveLocalAgentAddress(address));
       const record: AgentKeyRecord = current ? structuredClone(current) : {
@@ -377,9 +384,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
       refreshDefaultEncryptionKeyView(record);
       // Never advertise a key whose private half has not been saved. A failed RDF
       // write leaves the pending challenge retryable, including after restart.
-      await this.saveToKeystore(record, { strict: true });
-      await this.persistAgentToStore(record);
-      this.localAgents.set(record.agentAddress, record);
+      await this.commitAgentCredentials(record, () => this.localAgents.set(record.agentAddress, record), 'required');
       this.log.info(createOperationContext('system'),
         `Activated agent-approved encryption custody: agent=${record.agentAddress} peer=${this.peerId} key=${key.encryptionKeyId}`);
       return {
@@ -387,7 +392,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
         encryptionKeyAlgorithm: key.encryptionKeyAlgorithm, publicEncryptionKey: key.publicEncryptionKey,
         encryptionKeyProof: key.encryptionKeyProof, targetPeerId: this.peerId,
       };
-    });
+    }));
   }
 
   /**
@@ -426,47 +431,34 @@ export class AgentRegistryMethods extends DKGAgentBase {
     profilePublished: boolean;
     profilePublishError?: string;
   }> {
-    const record = this.localAgents.get(this.resolveLocalAgentAddress(agentAddress));
-    if (!record) {
-      throw new Error(`Unknown local agent ${agentAddress}`);
-    }
-    if (record.mode !== 'custodial' || !record.privateKey) {
-      throw new Error(
-        `Cannot rotate encryption key for non-custodial agent ${record.agentAddress}: ` +
-        'self-sovereign agents must sign rotations off-node and submit them via the revoke endpoint',
-      );
-    }
+    const committed = await this.mutateExistingAgentCredentials(agentAddress, record => {
+      if (record.mode !== 'custodial' || !record.privateKey) {
+        throw new Error(
+          `Cannot rotate encryption key for non-custodial agent ${record.agentAddress}: ` +
+          'self-sovereign agents must sign rotations off-node and submit them via the revoke endpoint',
+        );
+      }
 
-    const priorActive = activeWorkspaceEncryptionKeys(record);
-    const priorDefaultId = priorActive[0]?.encryptionKeyId;
-    const newEntry = appendCustodialWorkspaceEncryptionKey(record);
-    let retiredKeyId: string | undefined;
-    if (opts.retireOld && priorDefaultId && priorDefaultId !== newEntry.encryptionKeyId) {
-      revokeCustodialWorkspaceEncryptionKey(record, priorDefaultId);
-      retiredKeyId = priorDefaultId;
-    }
+      const priorActive = activeWorkspaceEncryptionKeys(record);
+      const priorDefaultId = priorActive[0]?.encryptionKeyId;
+      const newEntry = appendCustodialWorkspaceEncryptionKey(record);
+      let retiredKeyId: string | undefined;
+      if (opts.retireOld && priorDefaultId && priorDefaultId !== newEntry.encryptionKeyId) {
+        revokeCustodialWorkspaceEncryptionKey(record, priorDefaultId);
+        retiredKeyId = priorDefaultId;
+      }
 
-    await this.persistAgentToStore(record);
-    await this.saveToKeystore(record);
 
-    const ctx = createOperationContext('system');
-    this.log.info(
-      ctx,
-      `Rotated workspace encryption key for agent ${record.agentAddress}: ` +
-      `new=${newEntry.encryptionKeyId}${retiredKeyId ? ` retired=${retiredKeyId}` : ''}`,
-    );
-
-    const publishOutcome = await this.publishProfileAfterKeyChange(record, {
-      action: retiredKeyId ? 'rotation (with --retire-old)' : 'rotation',
-      criticalForOtherPeers: !!retiredKeyId,
+      return { newKeyId: newEntry.encryptionKeyId, retiredKeyId };
     });
-
-    return {
-      newKeyId: newEntry.encryptionKeyId,
-      retiredKeyId,
-      profilePublished: publishOutcome.published,
-      profilePublishError: publishOutcome.error,
-    };
+    const { record, metadata: { newKeyId, retiredKeyId } } = committed;
+    this.log.info(createOperationContext('system'),
+      `Rotated workspace encryption key for agent ${record.agentAddress}: ` +
+      `new=${newKeyId}${retiredKeyId ? ` retired=${retiredKeyId}` : ''}`);
+    const outcome = await this.publishProfileAfterKeyChange(record, {
+      action: retiredKeyId ? 'rotation (with --retire-old)' : 'rotation', criticalForOtherPeers: !!retiredKeyId,
+    });
+    return { newKeyId, retiredKeyId, profilePublished: outcome.published, profilePublishError: outcome.error };
   }
 
   /**
@@ -487,49 +479,51 @@ export class AgentRegistryMethods extends DKGAgentBase {
     profilePublished: boolean;
     profilePublishError?: string;
   }> {
-    const record = this.localAgents.get(this.resolveLocalAgentAddress(agentAddress));
-    if (!record) {
-      throw new Error(`Unknown local agent ${agentAddress}`);
-    }
-    if (record.mode !== 'custodial' || !record.privateKey) {
-      throw new Error(
-        `Cannot revoke encryption key on non-custodial agent ${record.agentAddress}: ` +
-        'submit a pre-signed revocation via attachRevocationToWorkspaceEncryptionKey for self-sovereign agents',
-      );
-    }
-    const target = record.workspaceEncryptionKeys.find((k) => k.encryptionKeyId === keyId);
-    if (!target) {
-      throw new Error(`Encryption key ${keyId} not found for agent ${record.agentAddress}`);
-    }
-    if (!target.revokedAt) {
-      const remainingActive = activeWorkspaceEncryptionKeys(record).filter((k) => k.encryptionKeyId !== keyId);
-      if (remainingActive.length === 0) {
+    const committed = await this.mutateExistingAgentCredentials(agentAddress, record => {
+      if (record.mode !== 'custodial' || !record.privateKey) {
         throw new Error(
-          `Refusing to revoke the only active encryption key for agent ${record.agentAddress}: ` +
-          'call rotateWorkspaceEncryptionKey first to mint a replacement',
+          `Cannot revoke encryption key on non-custodial agent ${record.agentAddress}: ` +
+          'submit a pre-signed revocation via attachRevocationToWorkspaceEncryptionKey for self-sovereign agents',
         );
       }
-    }
-    const entry = revokeCustodialWorkspaceEncryptionKey(record, keyId);
-    await this.persistAgentToStore(record);
-    await this.saveToKeystore(record);
+      const target = record.workspaceEncryptionKeys.find((k) => k.encryptionKeyId === keyId);
+      if (!target) {
+        throw new Error(`Encryption key ${keyId} not found for agent ${record.agentAddress}`);
+      }
+      if (!target.revokedAt) {
+        const remainingActive = activeWorkspaceEncryptionKeys(record).filter((k) => k.encryptionKeyId !== keyId);
+        if (remainingActive.length === 0) {
+          throw new Error(
+            `Refusing to revoke the only active encryption key for agent ${record.agentAddress}: ` +
+            'call rotateWorkspaceEncryptionKey first to mint a replacement',
+          );
+        }
+      }
+      const entry = revokeCustodialWorkspaceEncryptionKey(record, keyId);
 
-    const ctx = createOperationContext('system');
-    this.log.info(ctx, `Revoked encryption key ${keyId} for agent ${record.agentAddress}`);
-
-    const publishOutcome = await this.publishProfileAfterKeyChange(record, {
-      action: 'revocation',
-      // Revocation always matters for other peers: without the updated profile
-      // they'll keep encrypting to the supposedly retired key.
-      criticalForOtherPeers: true,
+      return { revokedAt: entry.revokedAt! };
     });
+    this.log.info(createOperationContext('system'),
+      `Revoked encryption key ${keyId} for agent ${committed.record.agentAddress}`);
+    const outcome = await this.publishProfileAfterKeyChange(committed.record, {
+      action: 'revocation', criticalForOtherPeers: true,
+    });
+    return { revokedKeyId: keyId, revokedAt: committed.metadata.revokedAt,
+      profilePublished: outcome.published, profilePublishError: outcome.error };
+  }
 
-    return {
-      revokedKeyId: keyId,
-      revokedAt: entry.revokedAt!,
-      profilePublished: publishOutcome.published,
-      profilePublishError: publishOutcome.error,
-    };
+  /** Own the disk-authoritative commit sequence; profile publication follows outside the lock. */
+  private mutateExistingAgentCredentials<T>(this: DKGAgent, agentAddress: string,
+    mutate: (candidate: AgentKeyRecord) => T,
+  ): Promise<{ record: AgentKeyRecord; metadata: T }> {
+    return withAgentCredentialMutation(this, agentAddress, async () => {
+      const current = this.localAgents.get(this.resolveLocalAgentAddress(agentAddress));
+      if (!current) throw new Error(`Unknown local agent ${agentAddress}`);
+      const candidate = structuredClone(current);
+      const metadata = mutate(candidate);
+      await this.commitAgentCredentials(candidate, () => Object.assign(current, candidate));
+      return { record: current, metadata };
+    });
   }
 
   /**
@@ -814,49 +808,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
   }
 
   async persistAgentToStore(this: DKGAgent, record: AgentKeyRecord): Promise<void> {
-    const graph = DKGAgentBase.AGENT_SYSTEM_GRAPH;
-    const agentUri = `did:dkg:agent:${record.agentAddress}`;
-    const DKG = 'https://dkg.network/ontology#';
-    const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
-    const SCHEMA_NAME = 'https://schema.org/name';
-
-    const quads: Quad[] = [
-      { subject: agentUri, predicate: RDF_TYPE, object: `${DKG}Agent`, graph },
-      { subject: agentUri, predicate: SCHEMA_NAME, object: `"${escapeSparqlLiteral(record.name)}"`, graph },
-      { subject: agentUri, predicate: `${DKG}agentAddress`, object: `"${record.agentAddress}"`, graph },
-      { subject: agentUri, predicate: `${DKG}agentMode`, object: `"${record.mode}"`, graph },
-      { subject: agentUri, predicate: `${DKG}agentAuthTokenHash`, object: `"${hashAgentToken(record.authToken)}"`, graph },
-      { subject: agentUri, predicate: `${DKG}createdAt`, object: `"${record.createdAt}"`, graph },
-    ];
-    if (record.publicKey) {
-      quads.push({ subject: agentUri, predicate: `${DKG}publicKey`, object: `"${record.publicKey}"`, graph });
-    }
-    // Emit one (publicEncryptionKey, algorithm, proof) tuple per registered key
-    // — the resolver collects every authenticated key into the recipient set, so
-    // multi-key agents need all entries present in RDF. For revoked keys we
-    // additionally publish wallet-signed revocation triples on the key URI; the
-    // resolver honours them and skips the key. Self-sovereign agents whose
-    // entries lack a private half are still authenticatable via their proof
-    // (private bytes never leave the originating node anyway).
-    for (const entry of record.workspaceEncryptionKeys) {
-      quads.push(
-        { subject: agentUri, predicate: `${DKG}publicEncryptionKey`, object: `"${entry.publicEncryptionKey}"`, graph },
-        { subject: agentUri, predicate: `${DKG}encryptionKeyAlgorithm`, object: `"${entry.encryptionKeyAlgorithm}"`, graph },
-        { subject: agentUri, predicate: `${DKG}encryptionKeyProof`, object: `"${entry.encryptionKeyProof}"`, graph },
-      );
-      if (entry.revokedAt && entry.revocationProof) {
-        quads.push(
-          { subject: entry.encryptionKeyId, predicate: `${DKG}revokedAt`, object: `"${entry.revokedAt}"`, graph },
-          { subject: entry.encryptionKeyId, predicate: `${DKG}revokedBy`, object: agentUri, graph },
-          { subject: entry.encryptionKeyId, predicate: `${DKG}encryptionKeyRevocationProof`, object: `"${entry.revocationProof}"`, graph },
-        );
-      }
-    }
-    if (record.framework) {
-      quads.push({ subject: agentUri, predicate: 'https://dkg.origintrail.io/skill#framework', object: `"${record.framework}"`, graph });
-    }
-
-    await this.store.insert(quads);
+    await this.store.insert(agentRegistrationQuads(record, DKGAgentBase.AGENT_SYSTEM_GRAPH));
   }
 
   /**
@@ -872,6 +824,10 @@ export class AgentRegistryMethods extends DKGAgentBase {
     const keystorePath = this.keystorePath();
     const signing = operationalSigningOf(this.chain);
     if (keystorePath && signing?.external) assertKeystoreHoldsNoPayerKey(keystore, signing.payerAddresses, keystorePath);
+
+    // Replay before discovery so a missing first insert cannot look like an unrelated wallet.
+    const pending = pendingAgentRegistrations(keystore);
+    for (const record of pending) await this.persistAgentToStore(record);
 
     // Encryption keys live in BOTH the keystore (private halves; authoritative
     // for keys we own) and RDF (public halves + proofs + revocations; what we
@@ -905,6 +861,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
     `;
     let markedDefaultAddr: string | undefined;
     const needsMigration: AgentKeyRecord[] = [];
+    const keysMissingFromRdf: AgentKeyRecord[] = [];
     try {
       const result = await this.store.query(sparql, { source: 'agent.agentKeyMigration' });
       if (result.type !== 'bindings') return;
@@ -924,8 +881,8 @@ export class AgentRegistryMethods extends DKGAgentBase {
           agentAddress: addr,
           publicKey: strip(row['publicKey']) || '',
           workspaceEncryptionKeys: [],
-          name: strip(row['name']),
-          framework: strip(row['framework']) || undefined,
+          name: stripMetadataLiteral(row['name']) ?? '',
+          framework: stripMetadataLiteral(row['framework']),
           mode: strip(row['mode']) as 'custodial' | 'self-sovereign',
           authToken,
           createdAt: strip(row['createdAt']) || '',
@@ -1029,6 +986,12 @@ export class AgentRegistryMethods extends DKGAgentBase {
           );
         }
 
+        // A rotation or revocation the keystore kept can miss RDF when the RDF write failed or the node stopped first.
+        const rdfMissesKeys = (ksEntry?.workspaceEncryptionKeys ?? []).some((key) => {
+          const advertised = rdfKeysForAgent.find((entry) => entry.encryptionKeyId === key.encryptionKeyId);
+          return !advertised || (Boolean(key.revokedAt && key.revocationProof) && !advertised.revokedAt);
+        });
+
         refreshDefaultEncryptionKeyView(record);
         const generatedEncryptionKey = ensureWorkspaceEncryptionKey(record);
 
@@ -1041,16 +1004,12 @@ export class AgentRegistryMethods extends DKGAgentBase {
           markedDefaultAddr = record.agentAddress;
         }
 
-        // Schedule migration: plaintext token in RDF but no keystore entry yet
-        if (legacyToken && !ksEntry?.authToken) {
-          needsMigration.push(record);
-        }
-        // Migrate keystore to v2 shape when we minted a fresh key, or when the
-        // keystore lacks the array but has legacy singular fields we've folded
-        // into it above.
-        if (generatedEncryptionKey || (!ksEntry?.workspaceEncryptionKeys?.length && record.workspaceEncryptionKeys.length > 0)) {
-          needsMigration.push(record);
-        }
+        // A record can need both token and key migration. Attempt one replacement per load.
+        const needsToken = legacyToken && !ksEntry?.authToken;
+        const needsKeys = generatedEncryptionKey ||
+          (!ksEntry?.workspaceEncryptionKeys?.length && record.workspaceEncryptionKeys.length > 0);
+        if (needsToken || needsKeys) needsMigration.push(record);
+        else if (rdfMissesKeys) keysMissingFromRdf.push(record);
       }
       if (markedDefaultAddr) {
         this.defaultAgentAddress = markedDefaultAddr;
@@ -1061,12 +1020,21 @@ export class AgentRegistryMethods extends DKGAgentBase {
       }
       // Migrate legacy plaintext tokens: save to keystore, replace RDF with hash
       for (const rec of needsMigration) {
-        await this.saveToKeystore(rec);
+        if (!await trySaveAgentRecord(this.keystorePath(), rec)) continue;
         await this.persistAgentToStore(rec);
         await this.migrateTokenToHash(rec);
       }
+      // Advertise what the keystore committed, so recipients resolve the same keys and revocations as this node.
+      for (const rec of keysMissingFromRdf) {
+        await this.store.insert(agentEncryptionKeyQuads(rec, DKGAgentBase.AGENT_SYSTEM_GRAPH));
+        this.log.info(createOperationContext('system'), `Wrote the saved encryption keys of agent ${rec.agentAddress} to RDF`);
+      }
     } catch {
       // Graph may not exist yet on first boot
+    }
+    for (const record of pending) {
+      if (this.agentTokenIndex.get(record.authToken) !== record.agentAddress) throw new Error('Agent registration replay failed');
+      if (keystorePath) await acknowledgeAgentRegistration(keystorePath, record);
     }
   }
 
@@ -1075,22 +1043,27 @@ export class AgentRegistryMethods extends DKGAgentBase {
    * Called on boot when no agents have been previously registered.
    */
   public async autoRegisterDefaultAgent(this: DKGAgent): Promise<void> {
-    let opKey = this.config.chainConfig?.operationalKeys?.[0];
-    if (!opKey && typeof (this.chain as any).getOperationalPrivateKey === 'function') {
-      try {
-        opKey = (this.chain as any).getOperationalPrivateKey();
-      } catch { /* adapter without key — skip */ }
-    }
+    const opKey = this.operationalAgentKey();
     if (!opKey) return;
 
-    const record = agentFromPrivateKey(opKey, this.config.name ?? 'owner', this.config.framework);
-
-    this.localAgents.set(record.agentAddress, record);
-    this.agentTokenIndex.set(record.authToken, record.agentAddress);
-    this.defaultAgentAddress = record.agentAddress;
-    await this.persistAgentToStore(record);
+    const path = this.keystorePath();
+    const preserved = await this.loadKeystore();
+    const operational = agentKeyWallet(opKey).address;
+    const entry = preserved[operational.toLowerCase()];
+    if (path && !entry && Object.keys(preserved).length > 0) {
+      throw preservedKeystoreWalletMismatch(path, operational, Object.keys(preserved).length);
+    }
+    const restored = path && entry
+      ? agentFromPreservedKeystore(opKey, this.config.name ?? 'owner', this.config.framework, entry, path)
+      : undefined;
+    const record = restored?.record ?? agentFromPrivateKey(opKey, this.config.name ?? 'owner', this.config.framework);
+    // Preserve valid v1/v2 files byte-for-byte, including the original token.
+    await this.commitAgentCredentials(record, () => {
+      this.localAgents.set(record.agentAddress, record);
+      this.agentTokenIndex.set(record.authToken, record.agentAddress);
+      this.defaultAgentAddress = record.agentAddress;
+    }, entry && !restored?.needsKeystoreWrite ? 'preserved' : 'configured');
     await this.markDefaultAgent(record.agentAddress);
-    await this.saveToKeystore(record);
 
     const ctx = createOperationContext('system');
     this.log.info(ctx, `Auto-registered default agent "${record.name}" → ${record.agentAddress}`);
@@ -1100,10 +1073,12 @@ export class AgentRegistryMethods extends DKGAgentBase {
    * Settle the node's default agent once at start, after `loadAgentsFromStore` restored the persisted one,
    * and persist it when it changes: with an external signer, the account `externalSignerDefaultAgent` picks; with authors
    * held on the node, the agent key `nodeHeldDefaultAgentOr` picks; otherwise (or with no such key) the persisted default, else the first agent, else one from the operational key.
+   * Without an external signer, a default agent the store lost while the keystore kept it is restored first.
    */
   async reconcileDefaultAgent(this: DKGAgent): Promise<void> {
     const authors = signsThroughExternalSigner(this.chain) ? this.config?.authorSigners : undefined;
     if (this.localAgents.size === 0 && authors === undefined) return this.autoRegisterDefaultAgent();
+    if (authors === undefined && await this.savedDefaultAgentMissing()) await this.autoRegisterDefaultAgent();
     const previous = this.defaultAgentAddress;
     const kept = previous ?? this.localAgents.values().next().value?.agentAddress;
     const target = authors === undefined ? (this.config?.nodeHeldAuthor === true ? this.nodeHeldDefaultAgentOr(kept) : kept) : await externalSignerDefaultAgent(this, authors, kept, this.config.name ?? 'owner', this.config.framework);
@@ -1111,6 +1086,30 @@ export class AgentRegistryMethods extends DKGAgentBase {
     this.defaultAgentAddress = target;
     await this.markDefaultAgent(target).catch(() => {});
     this.log.info(createOperationContext('system'), `Default agent is now ${target}${previous === undefined ? '' : ` (was ${previous})`}`);
+  }
+
+  /** The first operational wallet's private key, which the default agent is made from, if the node holds one. */
+  private operationalAgentKey(this: DKGAgent): string | undefined {
+    const configured = this.config.chainConfig?.operationalKeys?.[0];
+    if (configured || typeof (this.chain as any).getOperationalPrivateKey !== 'function') return configured;
+    try {
+      return (this.chain as any).getOperationalPrivateKey();
+    } catch {
+      return undefined; // an adapter without a key
+    }
+  }
+
+  /**
+   * Whether the store lists agents but neither a default one nor the first operational wallet's, while the keystore
+   * holds that wallet's saved credentials. A store reset leaves this when a registration that was still pending is
+   * replayed into the empty store: the default agent's registration is never kept as pending, so nothing replays it.
+   */
+  private async savedDefaultAgentMissing(this: DKGAgent): Promise<boolean> {
+    const opKey = this.defaultAgentAddress === undefined ? this.operationalAgentKey() : undefined;
+    if (!opKey) return false;
+    const operational = agentKeyWallet(opKey).address.toLowerCase();
+    if ([...this.localAgents.keys()].some(address => address.toLowerCase() === operational)) return false;
+    return Object.hasOwn(await this.loadKeystore(), operational);
   }
 
   // ---------------------------------------------------------------------------
@@ -1123,39 +1122,34 @@ export class AgentRegistryMethods extends DKGAgentBase {
 
   async loadKeystore(this: DKGAgent): Promise<Record<string, KeystoreEntry>> {
     const ksPath = this.keystorePath();
-    return ksPath ? readAgentKeystore(ksPath) : {};
+    const entries = ksPath ? await readAgentKeystore(ksPath) : {};
+    if (ksPath && Object.keys(entries).length) await secureAgentKeystore(ksPath);
+    return entries;
   }
 
-  /**
-   * Persist an agent record to disk. We always write the multi-key array
-   * (`workspaceEncryptionKeys`) and also refresh the legacy singular fields to
-   * mirror the default active key — that keeps an older daemon binary that
-   * was downgraded after a rotation able to read its primary key without
-   * crashing, while the v2 daemon reads the array verbatim.
-   */
-  async saveToKeystore(this: DKGAgent, record: AgentKeyRecord, options: { strict?: boolean } = {}): Promise<void> {
-    const ksPath = this.keystorePath();
-    if (!ksPath) {
-      if (options.strict) throw new Error('Durable keystore is required');
-      return;
+  /** A visible replacement must become the source of the next mutation, even if directory sync or RDF fails. */
+  private async commitAgentCredentials(this: DKGAgent, record: AgentKeyRecord, activate: () => void,
+    storage: 'configured' | 'required' | 'preserved' | 'registration' = 'configured',
+  ): Promise<void> {
+    const quads = agentRegistrationQuads(record, DKGAgentBase.AGENT_SYSTEM_GRAPH);
+    const path = this.keystorePath();
+    if (storage === 'required' || (storage !== 'preserved' && path)) {
+      try {
+        await this.saveToKeystore(record, { strict: true, registration: storage === 'registration' });
+      } catch (error) {
+        if (error instanceof PrivateFileReplacedError) activate();
+        throw error;
+      }
     }
-    try {
-      const defaultActive = activeWorkspaceEncryptionKeys(record)[0];
-      await writeKeystoreEntry(ksPath, record.agentAddress, {
-        authToken: record.authToken,
-        ...(record.privateKey ? { privateKey: record.privateKey } : {}),
-        ...(record.workspaceEncryptionKeys.length
-          ? { workspaceEncryptionKeys: record.workspaceEncryptionKeys.map((k) => ({ ...k })) }
-          : {}),
-        ...(defaultActive?.encryptionKeyAlgorithm ? { encryptionKeyAlgorithm: defaultActive.encryptionKeyAlgorithm } : {}),
-        ...(defaultActive?.publicEncryptionKey ? { publicEncryptionKey: defaultActive.publicEncryptionKey } : {}),
-        ...(defaultActive?.privateEncryptionKey ? { privateEncryptionKey: defaultActive.privateEncryptionKey } : {}),
-        ...(defaultActive?.encryptionKeyProof ? { encryptionKeyProof: defaultActive.encryptionKeyProof } : {}),
-      });
-    } catch (error) {
-      if (options.strict) throw error;
-      // Non-fatal — agent still works, just won't survive restart
-    }
+    activate();
+    await this.store.insert(quads);
+    if (storage === 'registration' && path) await acknowledgeAgentRegistration(path, record);
+  }
+
+  /** Keep the legacy best-effort API separate from strict credential commits. */
+  async saveToKeystore(this: DKGAgent, record: AgentKeyRecord, options: { strict?: boolean; registration?: boolean } = {}): Promise<void> {
+    if (options.strict) return saveAgentRecord(this.keystorePath(), record, options.registration);
+    await trySaveAgentRecord(this.keystorePath(), record);
   }
 
   /**

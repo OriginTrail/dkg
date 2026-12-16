@@ -1864,6 +1864,18 @@ describe('/api/status effective sync lifecycle switches', () => {
     expect(overridden.body.syncLifecycle.vmReconcilerEnabled).toBe(true);
   });
 
+  it('only collects graph retry pressure for node administrators', async () => {
+    let calls = 0;
+    const agent = { getVmRefreshPressure() { calls++; return { graphs: [], omittedGraphs: 0 }; } };
+    const guest = await requestStatusWithAgent(agent, {}, '/api/status', null, undefined, undefined,
+      undefined, undefined, requestAuthentication({ kind: 'anonymous' }));
+    expect(guest.status).toBe(200);
+    expect(guest.body).not.toHaveProperty('vmRefreshPressure');
+    expect(calls).toBe(0);
+    expect((await requestStatusWithAgent(agent)).body.vmRefreshPressure).toEqual({ graphs: [], omittedGraphs: 0 });
+    expect(calls).toBe(1);
+  });
+
   it('reports the agent VM promotion state and omits it for agents without it', async () => {
     const vmPromotion = {
       vmReconcilerEnabled: false,

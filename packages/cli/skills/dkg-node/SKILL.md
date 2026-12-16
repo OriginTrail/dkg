@@ -264,7 +264,7 @@ writable only by your peer ID, never gossiped. Use them to stage knowledge befor
   Body: `{ "contextGraphId": "...", "layer": "swm" | "vm", "onConflict"?: "reject" | "replace", "subGraphName"?: "..." }`. Returns `{ wmDraft: "open", seededFrom: { layer }, ... }`; an existing dirty draft → `409 WM_DRAFT_CONFLICT` unless `onConflict: "replace"`. For exact lost-response recovery, add `recoverExact: { kaUal, assertionVersion, merkleRoot }` retained before the original pull (reject mode only). This verifies both existing draft partitions under the lifecycle lock without returning private payload or changing the draft; success adds `recovered:true` and scope-bound `draftEvidence`. It is a snapshot, not authorization for later replacement. See the [recovery contract and CLI flags](https://github.com/OriginTrail/dkg/blob/testnet-canary/docs/use-dkg/wm-draft-recovery.md).
 - `POST /api/knowledge-assets/{name}/swm/share` — share assertion triples to SWM (synchronous; returns once SWM insert + gossip complete). Formerly "promote". A **full** share (`entities` omitted or `"all"`) **seals by default** and is then publish-ready; `"skipSeal": true` is refused with `400 { code: "UNSEALED_SHARE_UNSUPPORTED" }`. Shares are **atomic**: any `entities` array (a subset of root entities) is refused with `400 { code: "KA_ATOMIC_SHARE_REQUIRED" }` — to share some entities on their own, put them in a separate Knowledge Asset. If a default (sealing) full share cannot seal — a rare residual capability gap (no local key / non-V10 adapter; an unregistered CG is no longer a gap) — it **fails closed**: `409 { code: "UNSEALED_SHARE_BLOCKED", error, recovery }` with **Working Memory preserved** (no silent unsealed share); resolve the signing capability (a local agent key + a V10 chain adapter), then retry.
   Body: `{ "contextGraphId": "...", "subGraphName"?: "..." }` (`"entities": "all"` and `"skipSeal": false` are still accepted and change nothing). Returns `{ swmShared: true, promotedCount, sealed, publishReady }` — `sealed`/`publishReady` describe THIS share.
-- `POST /api/knowledge-assets/{name}/swm/share-async` — enqueue the same promote for an in-daemon worker to handle in the background. Returns `200 { jobId, state: "queued" }` once the job is stored; the share runs later, so poll the job. Use this for bulk importers where waiting for the synchronous round-trip is the bottleneck (the Graphify import RFC `docs/archive/internal/specs/SPEC_ASYNC_PROMOTE_QUEUE.md` explains the motivation). See §8 "Async promote queue" for the inspection routes.
+- `POST /api/knowledge-assets/{name}/swm/share-async` — enqueue the same promote for an in-daemon worker to handle in the background. Returns `200 { jobId, state: "queued" }` once the job is stored; the share runs later, so poll the job. Use this for bulk importers where waiting for the synchronous round-trip is the bottleneck (the Graphify import RFC `docs/archive/internal/specs/SPEC_ASYNC_PROMOTE_QUEUE.md` explains the motivation). See §8 "Async promote queue" for the inspection routes. Persistent nodes also retain unfinished local catalog-inventory observation across restart; keep the node data directory and resolve logged authority/signer failures without creating a replacement KA. This recovery observes a committed share and never submits a VM transaction.
 - `POST /api/knowledge-assets/{name}/wm/discard` — drop the assertion graph
   Body: `{ "contextGraphId": "...", "subGraphName"?: "..." }`
 - `POST /api/knowledge-assets/{name}/wm/import-file` — import a document (multipart/form-data) — see §7
@@ -324,21 +324,17 @@ assertion** — it never confers authorship. It must be **top level** (inside `o
 rejected `400`), and an address that is not a resident candidate is rejected
 `409 { code: "ASSERTION_AUTHOR_NOT_RESIDENT", candidates: [...] }` rather than publishing
 anything. Publishing another author's KA works for the initial **mint** (their sealed
-attestation is replayed), but an **update** of a foreign author's KA needs that author's key
-to be custodial on this node — otherwise use `/api/update` with a pre-signed
-`UpdateAuthorAttestation`.
+attestation is replayed), but an **update** requires a signer for that author.
+A local custodial key, configured external author signer or matching publisher wallet can
+supply the signature. Otherwise use `/api/update` with a pre-signed `UpdateAuthorAttestation`.
 
-How that surfaces differs by lane, deliberately. On the **synchronous** `vm/publish` the node
-knows the signer, so it answers `409 PUBLISH_AUTHOR_NOT_CUSTODIAL` immediately. On
-**`vm/publish-async`** the publisher wallet is chosen later by whichever worker claims the
-job, so at accept time the node cannot know which signer will run it; rather than refuse a
-publish a different wallet could have made, it accepts (`202`) and the condition surfaces
-when the worker runs — as a **terminal** job failure with
-`code: "authority_forbidden"` (`retryable: false`, `resolution: "fail_job"`), carrying the
-signer's message. It is deliberately *not* retried: no amount of retrying makes the node able
-to sign for that author. Poll `/api/publisher/job` for that failure, or read the
-`agentAddress` echoed in the 202 body to confirm which author was selected before the job
-runs.
+The synchronous `vm/publish` checks the executing publisher. The `vm/publish-async` lane
+returns `409 PUBLISH_AUTHOR_NOT_CUSTODIAL` before enqueue only when all candidate publishers
+definitively refuse the update. A possible signer or an inconclusive lookup permits
+admission. A `202` response does not reserve a wallet. If the claiming worker cannot sign,
+the job can still end with `authority_forbidden` (`retryable: false`). Check the selected
+`agentAddress` in the response and poll `/api/publisher/job` for the outcome.
+
 **Preconditions:** the assertion must be finalized **and** present in SWM (else
 `409 VM_PUBLISH_PRECONDITION`), and the context graph must be registered on-chain — which
 `vm/publish` does **automatically on first publish** (no flag needed; costs gas/TRAC). Returns the

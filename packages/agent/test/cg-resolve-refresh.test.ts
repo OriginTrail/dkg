@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { DKGQueryEngine } from '@origintrail-official/dkg-query';
+import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 import {
   DKG_ONTOLOGY,
   PeerResolver,
@@ -7,7 +9,7 @@ import {
   contextGraphMetaGraphUri,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { BlazegraphStore, SparqlHttpStore, OxigraphStore, OxigraphWorkerStore, type TripleStore, type Quad } from '@origintrail-official/dkg-storage';
 import {
   resolveApprovedMemberAcceptanceDecision,
   unprovenApprovedMemberAcceptance,
@@ -475,7 +477,7 @@ describe('refreshMetaFromCurator', () => {
         object: '"public"',
         graph: metaGraph,
       }];
-      let staged: Quad[] = [];
+      let replacementUpdate = "";
       let connected = false;
       let resolverCalls = 0;
       let passedHint: string | undefined;
@@ -505,8 +507,9 @@ describe('refreshMetaFromCurator', () => {
           completed: true,
         }),
         store: {
-          insert: async (quads: Quad[]) => { staged = quads; },
-          update: async () => undefined,
+        atomicSparqlModify: true,
+          insert: async () => { throw new Error('Unexpected staging write'); },
+          update: async (sparql: string) => { replacementUpdate = sparql; },
           dropGraph: async () => undefined,
         },
         oversizeTombstoneLog: { record: noop },
@@ -527,7 +530,7 @@ describe('refreshMetaFromCurator', () => {
       );
 
       expect(refreshed).toBe(true);
-      expect(staged).toHaveLength(2);
+      expect(replacementUpdate).toContain(DKG_ONTOLOGY.DKG_CONTEXT_GRAPH);
       expect(passedHint).toBe(connectionPath === 'direct hint' ? directHint
         : connectionPath === 'circuit hint' ? circuitHint : undefined);
       expect(resolverCalls).toBe(1);
@@ -567,6 +570,7 @@ describe('refreshMetaFromCurator', () => {
         completed: true,
       }),
       store: {
+        atomicSparqlModify: true,
         insert: async () => { targetMutated = true; },
         update: async () => { targetMutated = true; },
         dropGraph: async () => { targetMutated = true; },
@@ -679,8 +683,9 @@ describe('refreshMetaFromCurator', () => {
         duringFetch?: () => void;
         /** Sees each write of the staged replacement, in order. */
         onStoreWrite?: (operation: 'insert' | 'update' | 'dropGraph') => void;
-        /** A real store takes the per-subject replacement path instead. */
-        store?: OxigraphStore;
+        /** A real store executes the staged transaction. */
+        store?: TripleStore;
+        onWarning?: (...args: unknown[]) => void;
       } = {},
     ): Promise<{ refreshed: boolean; mutated: boolean }> {
       const proof = memberProof;
@@ -710,6 +715,7 @@ describe('refreshMetaFromCurator', () => {
           };
         },
         store: hooks.store ?? {
+          atomicSparqlModify: true,
           insert: async () => { mutated = true; hooks.onStoreWrite?.('insert'); },
           update: async () => { mutated = true; hooks.onStoreWrite?.('update'); },
           dropGraph: async () => { mutated = true; hooks.onStoreWrite?.('dropGraph'); },
@@ -718,7 +724,7 @@ describe('refreshMetaFromCurator', () => {
         invalidateListContextGraphsCache: noop,
         contextGraphMetaProjection: { markDirty: noop },
         syncCheckpoints: new Map<string, number>(),
-        log: { warn: noop, info: noop },
+        log: { warn: hooks.onWarning ?? noop, info: noop },
       };
       const refreshed = await ContextGraphResolveMethods.prototype.refreshMetaFromCurator.call(
         agent as never,
@@ -777,47 +783,74 @@ describe('refreshMetaFromCurator', () => {
       expect(result).toEqual({ refreshed: false, mutated: false });
     });
 
-    it('does not activate a staged public snapshot once the public authority stops holding', async () => {
-      let publicNow = true;
-      const acceptance = await publicAcceptance(() => publicNow);
-      const writes: string[] = [];
-      const result = await refreshAfterApproval(
-        publicSnapshotWithMember({ includeMember: true }),
-        acceptance,
-        {
-          onStoreWrite: (operation) => {
-            writes.push(operation);
-            // Registered private after the snapshot was validated.
-            if (operation === 'insert') publicNow = false;
-          },
-        },
-      );
-      expect(result.refreshed).toBe(false);
-      // Staged and dropped again: the activating update never ran.
-      expect(writes).toEqual(['insert', 'dropGraph']);
+    it('refuses a store without declared atomic modify before any staging or authority mutation', async () => {
+      const store = new OxigraphStore();
+      try {
+        Object.defineProperty(store, 'atomicSparqlModify', { value: undefined });
+        let writes = 0;
+        const insert = store.insert.bind(store);
+        const update = store.update.bind(store);
+        store.insert = async (...args) => { writes += 1; return insert(...args); };
+        store.update = async (...args) => { writes += 1; return update(...args); };
+        const result = await refreshAfterApproval(publicSnapshotWithMember({ includeMember: true }), 'public', { store });
+        expect(result.refreshed).toBe(false);
+        expect(writes).toBe(0);
+        expect(await store.countQuads()).toBe(0);
+      } finally { await store.close(); }
     });
 
-    it('does not activate a staged private snapshot once the graph turns public', async () => {
-      let publicNow = false;
-      const unproven = await resolveApprovedMemberAcceptanceDecision(
-        memberProof,
-        async () => (publicNow
-          ? { kind: 'plaintext' as const }
-          : { kind: 'private-roster' as const, participantAgents: [memberAddress] }),
-      );
-      expect(unproven.accessPolicy).toBe('unproven');
-      const writes: string[] = [];
-      const result = await refreshAfterApproval(privateSnapshotWithMember(), unproven, {
-        onStoreWrite: (operation) => {
-          writes.push(operation);
-          if (operation === 'insert') publicNow = true;
-        },
+    // HTTP adapters use the hermetic Oxigraph endpoint unless explicitly pointed
+    // at a native engine. Required native Blazegraph qualification lives in test-live.
+    it.each(['embedded', 'worker', 'http', 'blazegraph'].flatMap(backend => [true, false].map(accepted => ({
+      backend, accepted,
+      engine: backend === 'blazegraph' && process.env.BLAZEGRAPH_TEST_URL ? 'native Blazegraph'
+        : backend === 'http' && process.env.CURATOR_META_NATIVE_QUERY_URL ? 'native Oxigraph' : 'embedded Oxigraph',
+    }))))(
+      'keeps prepared metadata invisible with $backend adapter over $engine while activation waits, accepted=$accepted', async ({ backend, accepted }) => {
+      const endpoint = backend === 'http' || backend === 'blazegraph' ? await startOxigraphSparqlEndpoint() : undefined;
+      const store = backend === 'embedded' ? new OxigraphStore() : backend === 'worker' ? new OxigraphWorkerStore()
+        : backend === 'blazegraph' ? new BlazegraphStore(process.env.BLAZEGRAPH_TEST_URL ?? endpoint!.queryEndpoint)
+        : new SparqlHttpStore({ queryEndpoint: process.env.CURATOR_META_NATIVE_QUERY_URL ?? endpoint!.queryEndpoint,
+          updateEndpoint: process.env.CURATOR_META_NATIVE_UPDATE_URL ?? endpoint!.updateEndpoint, consistencyProfile: 'atomic-update' });
+      const root = contextGraphDataGraphUri(contextGraphId);
+      const meta = contextGraphMetaGraphUri(contextGraphId);
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      let reached!: () => void;
+      const waiting = new Promise<void>(resolve => { reached = resolve; });
+      let reads = 0;
+      const acceptance = await resolveApprovedMemberAcceptanceDecision(memberProof, async () => {
+        if (++reads === 3) { reached(); await gate; }
+        return reads >= 3 && !accepted
+          ? { kind: 'private-roster' as const, participantAgents: [memberAddress] }
+          : { kind: 'plaintext' as const };
       });
-      expect(result.refreshed).toBe(false);
-      expect(writes).toEqual(['insert', 'dropGraph']);
+      let running: ReturnType<typeof refreshAfterApproval> | undefined;
+      const warnings: unknown[] = [];
+      try {
+        await store.insert([...publicSnapshotWithMember({ includeMember: true }), { subject: root, predicate: DKG_ONTOLOGY.SCHEMA_NAME, object: '"Old"', graph: meta }]);
+        running = refreshAfterApproval([
+          ...publicSnapshotWithMember({ includeMember: true }),
+          { subject: root, predicate: DKG_ONTOLOGY.SCHEMA_NAME, object: '"New 日本語 č"', graph: meta },
+        ], acceptance, { store, onWarning: (...args) => { warnings.push(args); } });
+        await Promise.race([waiting, running.then(result => {
+          throw new Error(`Refresh ended before activation: ${JSON.stringify({ result, reads, warnings })}`);
+        })]);
+        const query = `SELECT ?g ?name WHERE { GRAPH ?g { <${root}> <${DKG_ONTOLOGY.SCHEMA_NAME}> ?name } }`;
+        const engine = new DKGQueryEngine(store);
+        // Even the raw adapter holds no unpublished triples. Caller dataset
+        // rewrites and graph enumeration are not needed to hide the payload.
+        expect((await engine.query(query)).bindings).toEqual([{ g: meta, name: '"Old"' }]);
+        expect(await store.query(query)).toMatchObject({ type: 'bindings', bindings: [{ g: meta, name: '"Old"' }] });
+        release();
+        expect((await running).refreshed, JSON.stringify(warnings)).toBe(accepted);
+        expect((await engine.query(query)).bindings).toEqual([{ g: meta, name: accepted ? '"New 日本語 č"' : '"Old"' }]);
+        expect(await store.query(`ASK { GRAPH <${meta}> { <${root}> <${DKG_ONTOLOGY.RDF_TYPE}> <${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}> } }`)).toMatchObject({ type: 'boolean', value: true });
+        expect((await store.listGraphs()).filter(graph => graph.startsWith(root))).toEqual([meta]);
+      } finally { release(); await running; await store.dropGraph(meta); await store.close(); await endpoint?.close(); }
     });
 
-    it('leaves the whole projection unchanged when the public authority stops holding before the subject writes', async () => {
+    it('leaves the whole projection unchanged when the public authority stops holding before the atomic projection update', async () => {
       const store = new OxigraphStore();
       try {
         const metaGraph = contextGraphMetaGraphUri(contextGraphId);
@@ -841,13 +874,8 @@ describe('refreshMetaFromCurator', () => {
         const before = await readProjection();
         expect(before).toHaveLength(3);
 
-        let publicNow = true;
-        const acceptance = await publicAcceptance(() => publicNow);
-        store.query = async (sparql, options) => {
-          // Registered private while the replacement reads the current projection.
-          if (options?.source === 'agent.metaRefresh.readLocalDelegations') publicNow = false;
-          return query(sparql, options);
-        };
+        let reads = 0;
+        const acceptance = await publicAcceptance(() => ++reads < 3);
         const replacedSubjects: string[] = [];
         const replaceSubject = store.replaceSubject.bind(store);
         store.replaceSubject = async (graph, subject, quads, options) => {
@@ -927,7 +955,6 @@ describe('refreshMetaFromCurator', () => {
     let fetchPeer: string | undefined;
     let fetchDeadline: number | undefined;
     let forceFreshSession: boolean | undefined;
-    let staged: Quad[] = [];
     let replacementUpdate = '';
     const agent = {
       // A recent auth-driven refresh would suppress a normal call.
@@ -957,7 +984,8 @@ describe('refreshMetaFromCurator', () => {
         };
       },
       store: {
-        insert: async (quads: Quad[]) => { staged = quads; },
+        atomicSparqlModify: true,
+        insert: async () => { throw new Error('Unexpected staging write'); },
         update: async (sparql: string) => { replacementUpdate = sparql; },
         dropGraph: async () => undefined,
       },
@@ -985,13 +1013,9 @@ describe('refreshMetaFromCurator', () => {
       refreshStartedAt + SYNC_TOTAL_TIMEOUT_MS - 100,
     );
     expect(forceFreshSession).toBe(true);
-    expect(staged).toHaveLength(4);
-    expect(staged[0]).toMatchObject({
-      subject: inserted[0].subject,
-      predicate: inserted[0].predicate,
-      object: inserted[0].object,
-    });
-    expect(staged[0].graph).toMatch(/^urn:dkg:curator-meta-refresh:/);
+    expect(replacementUpdate).toContain(inserted[0].subject);
+    expect(replacementUpdate).toContain(inserted[0].predicate);
+    expect(replacementUpdate).toContain(inserted[0].object);
     expect(replacementUpdate).toContain(`GRAPH <${metaGraph}>`);
     expect(replacementUpdate).not.toContain(inserted[4].graph);
     expect(agent.syncCheckpoints.has('trusted-meta-checkpoint')).toBe(false);
@@ -1087,7 +1111,15 @@ describe('refreshMetaFromCurator', () => {
       graph: metaGraph,
     };
     let fetchCount = 0;
-    const storedSnapshots: unknown[] = [];
+    const store = new OxigraphStore();
+    const storedSnapshots: Quad[][] = [];
+    const update = store.update.bind(store);
+    store.update = async (sparql, options) => {
+      await update(sparql, options);
+      const result = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${metaGraph}> { ?s ?p ?o } }`);
+      if (result.type !== 'bindings') throw new Error('Expected projection bindings');
+      storedSnapshots.push(result.bindings.map(row => ({ subject: row.s!, predicate: row.p!, object: row.o!, graph: metaGraph })));
+    };
     const agent = {
       metaRefreshTimestamps: new Map<string, number>(),
       runContextGraphSyncWithBackpressure: runDirectlyWithBackpressure,
@@ -1117,13 +1149,7 @@ describe('refreshMetaFromCurator', () => {
           completed: true,
         };
       },
-      store: {
-        insert: async (quads: Quad[]) => {
-          storedSnapshots.push(quads.map((quad) => ({ ...quad, graph: metaGraph })));
-        },
-        update: async () => undefined,
-        dropGraph: async () => undefined,
-      },
+      store,
       oversizeTombstoneLog: { record: noop },
       invalidateListContextGraphsCache: noop,
       contextGraphMetaProjection: { markDirty: noop },
@@ -1134,6 +1160,7 @@ describe('refreshMetaFromCurator', () => {
       },
     };
 
+    try {
     const firstRefresh = await ContextGraphResolveMethods.prototype.refreshMetaFromCurator.call(
       agent as never,
       contextGraphId,
@@ -1149,7 +1176,10 @@ describe('refreshMetaFromCurator', () => {
       { trustedCuratorPeerId: CURATOR_PEER_ID, force: true },
     );
     expect(secondRefresh).toBe(true);
-    expect(storedSnapshots).toEqual([[firstPage, ...definitionTail, tailPage]]);
+    expect(storedSnapshots).toHaveLength(1);
+    expect(storedSnapshots[0]).toEqual(expect.arrayContaining([firstPage, ...definitionTail, tailPage]));
+    expect(storedSnapshots[0]).toHaveLength(5);
+    } finally { await store.close(); }
   });
 
   it('fails closed on an empty or incomplete definition instead of wiping existing control metadata', async () => {
@@ -1182,6 +1212,7 @@ describe('refreshMetaFromCurator', () => {
         completed: true,
       }),
       store: {
+        atomicSparqlModify: true,
         insert: async () => { targetMutated = true; },
         update: async () => { targetMutated = true; },
         dropGraph: async () => { targetMutated = true; },
@@ -1236,6 +1267,7 @@ describe('refreshMetaFromCurator', () => {
         completed: true,
       }),
       store: {
+        atomicSparqlModify: true,
         insert: async () => undefined,
         update: async () => { targetUpdates += 1; },
         dropGraph: async () => undefined,
@@ -1268,6 +1300,7 @@ describe('refreshMetaFromCurator', () => {
     const freshCurator = 'did:dkg:agent:0x0000000000000000000000000000000000000002';
     const staleAgent = '0x0000000000000000000000000000000000000011';
     const freshAgent = '0x0000000000000000000000000000000000000022';
+    const concurrentRevokedAgent = '0x0000000000000000000000000000000000000044';
     const revokedAgent = '0x0000000000000000000000000000000000000033';
     const staleDelegation = `did:dkg:agent-delegation:${contextGraphId}:${staleAgent}`;
     const freshDelegation = `did:dkg:agent-delegation:${contextGraphId}:${freshAgent}`;
@@ -1290,6 +1323,7 @@ describe('refreshMetaFromCurator', () => {
         return update(sparql, options);
       };
       await store.insert([
+        { subject: contextGraphUri, predicate: DKG_ONTOLOGY.RDF_TYPE, object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH, graph: metaGraph },
         { subject: contextGraphUri, predicate: DKG_ONTOLOGY.DKG_CURATOR, object: staleCurator, graph: metaGraph },
         { subject: contextGraphUri, predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT, object: `"${staleAgent}"`, graph: metaGraph },
         { subject: staleDelegation, predicate: DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER, object: '"stale-peer"', graph: metaGraph },
@@ -1297,6 +1331,30 @@ describe('refreshMetaFromCurator', () => {
         { subject: pendingJoinRequest, predicate: 'https://dkg.network/ontology#requestStatus', object: '"pending"', graph: metaGraph },
         { subject: localDraftLifecycle, predicate: 'https://dkg.network/ontology#kaNumber', object: '"42"', graph: metaGraph },
       ]);
+      const damagedDelegations = [
+        DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER,
+        DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY,
+        DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT,
+        DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT,
+        DKG_ONTOLOGY.DKG_DELEGATION_AGENT,
+      ].map((predicate, index) => ({
+        subject: `${staleDelegation}-damaged-${index}`, predicate,
+        object: '"partial"', graph: metaGraph,
+      }));
+      await store.insert(damagedDelegations.flatMap(quad => [quad, {
+        ...quad, predicate: 'urn:delegation:extension', object: '"obsolete"',
+      }]));
+      const insert = store.insert.bind(store);
+      store.update = async (sparql, options) => {
+        wholeProjectionUpdates += 1;
+        // Local changes while the replacement is awaiting its store admission
+        // survive the selective server-side transaction.
+        await insert([
+          { subject: contextGraphUri, predicate: DKG_ONTOLOGY.DKG_REVOKED_AGENT, object: `"${concurrentRevokedAgent}"`, graph: metaGraph },
+          { subject: 'urn:local:concurrent-ka', predicate: 'urn:local:version', object: '"3"', graph: metaGraph },
+        ]);
+        return update(sparql, options);
+      };
       const freshSnapshot: Quad[] = [
         { subject: contextGraphUri, predicate: DKG_ONTOLOGY.RDF_TYPE, object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH, graph: metaGraph },
         { subject: contextGraphUri, predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY, object: '"private"', graph: metaGraph },
@@ -1357,6 +1415,7 @@ describe('refreshMetaFromCurator', () => {
       expect(result.type).toBe('bindings');
       if (result.type !== 'bindings') throw new Error('expected bindings');
       const rows = result.bindings;
+      expect(rows).toContainEqual({ s: contextGraphUri, p: DKG_ONTOLOGY.RDF_TYPE, o: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH });
       expect(rows).toContainEqual({
         s: contextGraphUri,
         p: DKG_ONTOLOGY.DKG_CURATOR,
@@ -1367,8 +1426,11 @@ describe('refreshMetaFromCurator', () => {
         p: DKG_ONTOLOGY.DKG_REVOKED_AGENT,
         o: `"${revokedAgent}"`,
       });
+      expect(rows).toContainEqual({ s: contextGraphUri, p: DKG_ONTOLOGY.DKG_REVOKED_AGENT, o: `"${concurrentRevokedAgent}"` });
+      expect(rows).toContainEqual({ s: 'urn:local:concurrent-ka', p: 'urn:local:version', o: '"3"' });
       expect(rows.some((row) => row.o === staleCurator || row.o === `"${staleAgent}"`)).toBe(false);
       expect(rows.some((row) => row.s === staleDelegation)).toBe(false);
+      for (const quad of damagedDelegations) expect(rows.some(row => row.s === quad.subject)).toBe(false);
       expect(rows.some((row) => row.s === freshDelegation && row.o === '"fresh-peer"')).toBe(true);
       expect(rows).toContainEqual({
         s: pendingJoinRequest,
@@ -1380,12 +1442,8 @@ describe('refreshMetaFromCurator', () => {
         p: 'https://dkg.network/ontology#kaNumber',
         o: '"42"',
       });
-      expect(replacedSubjects).toEqual([
-        freshDelegation,
-        contextGraphUri,
-        staleDelegation,
-      ]);
-      expect(wholeProjectionUpdates).toBe(0);
+      expect(replacedSubjects).toEqual([]);
+      expect(wholeProjectionUpdates).toBe(1);
       expect(invalidations).toBe(2);
       expect(projectionInvalidations).toBe(2);
       expect(subscription).toEqual({
@@ -1400,27 +1458,25 @@ describe('refreshMetaFromCurator', () => {
 
   it.each([
     {
-      boundary: 'root activation',
-      failedSubject: 'root',
+      boundary: 'before atomic commit',
+      failure: 'before',
       expectedAgent: 'stale',
       rejectedAgent: 'fresh',
     },
     {
-      boundary: 'stale delegation retirement',
-      failedSubject: 'stale',
+      boundary: 'after atomic commit',
+      failure: 'after',
       expectedAgent: 'fresh',
       rejectedAgent: 'stale',
     },
   ] as const)('keeps delegated authorization fail closed across $boundary failure', async ({
-    failedSubject,
+    failure,
     expectedAgent,
     rejectedAgent,
   }) => {
-    const contextGraphId = `private/partial-curator-replacement-${failedSubject}`;
-    const contextGraphUri = contextGraphDataGraphUri(contextGraphId);
+    const contextGraphId = `private/partial-curator-replacement-${failure}`;
     const staleAgent = '0x0000000000000000000000000000000000000011';
     const freshAgent = '0x0000000000000000000000000000000000000022';
-    const staleDelegation = `did:dkg:agent-delegation:${contextGraphId}:${staleAgent}`;
     const stalePeer = '12D3KooWStaleDelegationPeer';
     const freshPeer = '12D3KooWFreshDelegationPeer';
     const nowMs = Date.now();
@@ -1456,15 +1512,10 @@ describe('refreshMetaFromCurator', () => {
         } as never, contextGraphId);
       expect(await readAllowedPeers()).toEqual(new Map([[staleAgent, [stalePeer]]]));
 
-      const originalReplaceSubject = store.replaceSubject.bind(store);
-      store.replaceSubject = async (graph, subject, quads, options) => {
-        if (
-          (failedSubject === 'root' && subject === contextGraphUri)
-          || (failedSubject === 'stale' && subject === staleDelegation)
-        ) {
-          throw new Error(`simulated ${failedSubject} replacement failure`);
-        }
-        return originalReplaceSubject(graph, subject, quads, options);
+      const originalUpdate = store.update.bind(store);
+      store.update = async (sparql, options) => {
+        if (failure === 'after') await originalUpdate(sparql, options);
+        throw new Error(`simulated ${failure}-commit replacement failure`);
       };
       let listInvalidations = 0;
       const agent = {
@@ -1479,7 +1530,7 @@ describe('refreshMetaFromCurator', () => {
         discovery: {},
         fetchSyncPages: async () => ({
           quads: freshSnapshot,
-          checkpointKey: `partial-curator-replacement-${failedSubject}`,
+          checkpointKey: `partial-curator-replacement-${failure}`,
           resumedFromOffset: 0,
           completed: true,
         }),
@@ -1522,10 +1573,6 @@ describe('refreshMetaFromCurator', () => {
     let targetCommitted = false;
     let listInvalidations = 0;
     let projectionInvalidations = 0;
-    let signalCleanupStarted!: () => void;
-    let releaseCleanup!: () => void;
-    const cleanupStarted = new Promise<void>((resolve) => { signalCleanupStarted = resolve; });
-    const cleanupGate = new Promise<void>((resolve) => { releaseCleanup = resolve; });
     const agent = {
       metaRefreshTimestamps: new Map<string, number>(),
       runContextGraphSyncWithBackpressure: runDirectlyWithBackpressure,
@@ -1543,6 +1590,7 @@ describe('refreshMetaFromCurator', () => {
         completed: true,
       }),
       store: {
+        atomicSparqlModify: true,
         insert: async () => undefined,
         update: async () => {
           // Model ChangelogStore.update: inner SPARQL committed, then the
@@ -1550,10 +1598,7 @@ describe('refreshMetaFromCurator', () => {
           targetCommitted = true;
           throw new Error('post-mutation marker append failed');
         },
-        dropGraph: async () => {
-          signalCleanupStarted();
-          await cleanupGate;
-        },
+        dropGraph: async () => { throw new Error('Unexpected scratch cleanup'); },
       },
       oversizeTombstoneLog: { record: noop },
       invalidateListContextGraphsCache: () => { listInvalidations += 1; },
@@ -1568,15 +1613,10 @@ describe('refreshMetaFromCurator', () => {
       { trustedCuratorPeerId: CURATOR_PEER_ID, force: true },
     );
 
-    await cleanupStarted;
-    // The target already committed, but staging cleanup is deliberately
-    // blocked. Both the pre- and post-attempt invalidations must be visible now,
-    // not after cleanup eventually returns.
+    const refreshed = await refresh;
     expect(targetCommitted).toBe(true);
     expect(listInvalidations).toBe(2);
     expect(projectionInvalidations).toBe(2);
-    releaseCleanup();
-    const refreshed = await refresh;
     expect(refreshed).toBe(false);
   });
 
@@ -1615,6 +1655,7 @@ describe('refreshMetaFromCurator', () => {
         };
       },
       store: {
+        atomicSparqlModify: true,
         insert: async () => undefined,
         update: async () => { replacements += 1; },
         dropGraph: async () => undefined,
@@ -1690,6 +1731,7 @@ describe('refreshMetaFromCurator', () => {
         };
       },
       store: {
+        atomicSparqlModify: true,
         insert: async () => undefined,
         update: async () => { replacements += 1; },
         dropGraph: async () => undefined,
