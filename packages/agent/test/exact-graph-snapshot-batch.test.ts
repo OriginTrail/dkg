@@ -116,10 +116,14 @@ describe('bounded exact graph snapshot batches', () => {
     } finally { await store.close(); }
   });
 
-  it('lets queued event-loop work run before a bulk snapshot finishes', async () => {
+  it.each([
+    [32, 20], // Yields within a dense batch.
+    [64, 8],  // Exactly 128 rows per 16-graph batch.
+    [64, 5],  // Every batch stays below the in-batch yield threshold.
+  ])('runs queued work before a snapshot of %i graphs with %i rows each finishes', async (graphs, rowsPerGraph) => {
     const store: TripleStore = new OxigraphStore();
     try {
-      const snapshot = plan(Array(32).fill(20));
+      const snapshot = plan(Array(graphs).fill(rowsPerGraph));
       const expected = await seed(store, snapshot);
       let settled = false;
       const pending = readExactGraphPlanSnapshot(store, snapshot, cache, limits)
