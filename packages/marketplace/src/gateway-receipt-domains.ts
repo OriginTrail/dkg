@@ -27,24 +27,17 @@ export async function migrateReceipts(
   const candidates = missing.filter(r => used?.has(r.callId) && landed.some(g =>
     g.seller.toString() === r.seller && g.budgetIndex === r.budgetIndex));
   const unresolved = () => candidates.some(r => !digests.has(r.callId));
-  // End-of-block state might already contain the new binding. Probe the
-  // opening state too and, only when necessary, intermediate Hub changes.
-  const seen = new Set<number>();
-  for (const block of new Set(landed.map(g => g.blockNumber))) {
-    if (!unresolved()) break;
-    for (const height of [block, block - 1]) {
-      if (!chain.marketplaceDomainAt || !unresolved()) break;
-      if (height < 0 || seen.has(height)) continue;
-      seen.add(height);
-      const domain = await chain.marketplaceDomainAt(height).catch(() => undefined);
-      if (domain) apply(domain);
+  try {
+    if (unresolved() && chain.marketplaceDomainHistory) {
+      for await (const domain of chain.marketplaceDomainHistory(landed.map(group => group.blockNumber))) {
+        apply(domain);
+        if (!unresolved()) break;
+      }
     }
-    if (unresolved() && chain.marketplaceDomainChanges) {
-      const changes = await chain.marketplaceDomainChanges(block).catch(() => []);
-      for (const domain of changes) apply(domain);
-    }
+  } finally {
+    // Keep verified progress even when a provider fails part-way through.
+    await ledger.saveReceiptDigests(digests);
   }
-  await ledger.saveReceiptDigests(digests);
   // Keep the journal for a later attempt rather than compacting a false mismatch.
   if (unresolved()) throw new Error('Could not verify the historical signing domain for a used marketplace receipt');
   return digests;

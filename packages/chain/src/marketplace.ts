@@ -347,10 +347,8 @@ export interface MarketplaceWriteOptions {
  */
 export interface MarketplaceChain {
   getMarketplaceContracts(): Promise<MarketplaceContracts>;
-  /** Historical request domain for receipts accepted by an older gateway. */
-  marketplaceDomainAt?(block: number): Promise<MarketplaceDomain>;
-  /** Intermediate Hub bindings invisible at either block boundary. */
-  marketplaceDomainChanges?(block: number): Promise<MarketplaceDomain[]>;
+  /** Candidates for legacy receipts, newest evidence first within each landing block. */
+  marketplaceDomainHistory?(landingBlocks: readonly number[]): AsyncIterable<MarketplaceDomain>;
   getEpochTimes(): Promise<EpochTimes>;
 
   // ServiceSubscriptions: an account's owner.

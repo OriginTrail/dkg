@@ -650,7 +650,7 @@ describe('landing, reconciliation and pruning', () => {
     expect(await seller.lander.tick()).toMatchObject({ sent: [expect.anything()] });
   }
 
-  it.each(['early', 'end', 'opening', 'intermediate'])('upgrades legacy digests at the %s binding', async binding => {
+  it.each(['early', 'end', 'opening', 'intermediate', 'offline'])('upgrades legacy digests at the %s binding', async binding => {
     const early = binding === 'early';
     await setUp();
     const { epoch } = await chain.getEpochTimes();
@@ -683,16 +683,29 @@ describe('landing, reconciliation and pruning', () => {
       const landed = await chain.listReceiptsLanded(subscriptionIdOf(NODE.address, epoch));
       const block = landed.groups[0]!.blockNumber;
       const current = (await chain.getMarketplaceContracts()).requestDomain;
-      const originalHeight = binding === 'opening' ? block - 1 : block;
-      chain.marketplaceDomainAt = vi.fn(async height =>
-        binding !== 'intermediate' && height === originalHeight ? original : current);
-      chain.marketplaceDomainChanges = vi.fn(async height =>
-        binding === 'intermediate' && height === block ? [current, original] : []);
+      if (binding === 'offline') {
+        const preserved = await readFile(file, 'utf8');
+        const records = preserved.trim().split('\n').map(line => JSON.parse(line));
+        expect(records.map(r => r.type)).toEqual(expect.arrayContaining(['call', 'nonce']));
+        expect(records.some(r => r.type === 'final')).toBe(false);
+        mock.__advanceEpoch();
+        mock.__advanceEpoch();
+        await expect(upgraded.tick()).rejects.toThrow('historical signing domain');
+        expect(await readFile(file, 'utf8')).toBe(preserved);
+      }
+      chain.marketplaceDomainHistory = async function* (blocks) {
+        expect(blocks).toContain(block);
+        if (binding !== 'end') yield current;
+        if (binding === 'intermediate') yield { ...current, chainId: current.chainId + 1 };
+        yield original;
+        throw new Error('should stop after verifying the last receipt');
+      };
     }
-    expect((await upgraded.reconciliation(epoch)).rows[0]!.landed.matched).toBe(1);
-    expect(await readFile(file, 'utf8')).toContain('receiptDigest');
-    delete chain.marketplaceDomainAt;
-    delete chain.marketplaceDomainChanges;
+    const recovered = binding === 'offline' ? await restart() : upgraded;
+    if (binding === 'offline') await recovered.tick();
+    expect((await recovered.reconciliation(epoch)).rows[0]!.landed.matched).toBe(1);
+    if (binding !== 'offline') expect(await readFile(file, 'utf8')).toContain('receiptDigest');
+    delete chain.marketplaceDomainHistory;
     const restarted = await restart();
     mock.__advanceEpoch();
     mock.__advanceEpoch();

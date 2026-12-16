@@ -180,20 +180,25 @@ describe('listBuyerAccounts', () => {
   });
 });
 
-it('reads the signing domain from QueryInferenceStorage at each requested block', async () => {
+it('lazily probes end, opening and intermediate storage bindings once per landing height', async () => {
   const hubAddress = ethers.getAddress(ethers.toBeHex(1, 20));
   const before = ethers.getAddress(ethers.toBeHex(2, 20));
   const after = ethers.getAddress(ethers.toBeHex(3, 20));
   const hub = new ethers.Contract(hubAddress, loadAbi('Hub'));
+  const middle = ethers.getAddress(ethers.toBeHex(4, 20));
+  const reads: number[] = [];
+  const events: number[] = [];
   const runner = {
     getLogs: async (filter: ethers.Filter) => {
-      expect(filter).toMatchObject({ address: hubAddress, fromBlock: 100, toBlock: 100 });
+      events.push(Number(filter.fromBlock));
+      expect(filter).toMatchObject({ address: hubAddress, toBlock: filter.fromBlock });
       const rotation = (name: string, address: string) => hub.interface.encodeEventLog('ContractChanged', [name, address]);
-      const event = rotation('QueryInferenceStorage', before);
+      const event = rotation('QueryInferenceStorage', middle);
       expect(filter.topics?.[0]).toContain(event.topics[0]);
-      return [rotation('Other', after), event];
+      return [rotation('Other', ethers.ZeroAddress), event];
     },
     call: async (tx: ethers.TransactionRequest) => {
+      reads.push(Number(tx.blockTag));
       expect(tx.to).toBe(hubAddress);
       expect(hub.interface.decodeFunctionData('getContractAddress', tx.data!)[0]).toBe('QueryInferenceStorage');
       return hub.interface.encodeFunctionResult('getContractAddress', [Number(tx.blockTag) < 100 ? before : after]);
@@ -206,7 +211,13 @@ it('reads the signing domain from QueryInferenceStorage at each requested block'
     init: async () => undefined, contracts: { hub }, getEvmChainId: async () => 31337n,
     readTipProvider: (_label: string, read: (provider: typeof runner) => unknown) => read(runner),
   });
-  expect(await adapter.marketplaceDomainAt!(99)).toEqual(requestDomain(31337n, before));
-  expect(await adapter.marketplaceDomainAt!(100)).toEqual(requestDomain(31337n, after));
-  expect(await adapter.marketplaceDomainChanges!(100)).toEqual([requestDomain(31337n, before)]);
+  const candidates = [];
+  for await (const domain of adapter.marketplaceDomainHistory!([100, 100, 99])) {
+    candidates.push(domain);
+    if (candidates.length === 1) expect(reads).toEqual([100]);
+    if (candidates.length < 3) expect(events).toEqual([]);
+  }
+  expect(candidates).toEqual([after, before, middle].map(storage => requestDomain(31337n, storage)));
+  expect(reads).toEqual([100, 99, 98]);
+  expect(events).toEqual([100, 99]);
 });

@@ -178,9 +178,9 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   mockBaseFee: bigint | null = 10n ** 6n;
 
   // The mock has fixed storage addresses and no Hub updates.
-  async marketplaceDomainAt(_block: number) { return (await this.getMarketplaceContracts()).requestDomain; }
-  async marketplaceDomainChanges(_block: number) { return []; }
-
+  async *marketplaceDomainHistory(blocks: readonly number[]) {
+    if (blocks.length) yield (await this.getMarketplaceContracts()).requestDomain;
+  }
   async getMarketplaceContracts(): Promise<MarketplaceContracts> {
     const chainId = await this.getEvmChainId();
     return { chainId: Number(chainId), ...ADDRESSES,
