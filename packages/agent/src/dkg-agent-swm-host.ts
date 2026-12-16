@@ -4516,6 +4516,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
         }
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
       }
+      if (isTargetCurrent() && target.kind === 'subscription') {
+        // A mixed slice can lack a short retry while still missing a read.
+        this.vmReconcileScheduling?.recordSweepOutcome(response, result, refusedReads.met);
+      }
       noteVmReconcilePassEnd(this, localCgId, performance.now());
       return response;
     }).catch((err: unknown): never => {

@@ -467,6 +467,7 @@ export default defineConfig({
       "test/chain-reconciler.test.ts",
       "test/vm-reconcile-self-prime.test.ts",
       "test/vm-reconcile-self-prime-budget.test.ts",
+      "test/vm-reconcile-deferred-sweeps.test.ts",
       "test/vm-reconcile-sweep.test.ts",
       // The sweep's unbound lane spaces graphs whose name the chain holds no id for.
       "test/vm-reconcile-absent-target-backoff.test.ts",
