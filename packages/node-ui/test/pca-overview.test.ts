@@ -224,6 +224,28 @@ describe('ConvictionOverview — S1 discovery', () => {
   });
 
 
+  it('distinguishes unreadable node wallets from a successful empty list after Retry', async () => {
+    usePcaStore.setState({ trackedIds: ['7'], createPending: null });
+    mocks.fetchWalletsBalances.mockRejectedValue(new Error('wallets offline'));
+    mocks.fetchPca.mockImplementation(async (id: string) => ({ ...snapFixture(id), owner: HW }));
+    mocks.publicClientFor.mockReturnValue({ readContract: vi.fn(async () => 0n) });
+    useWalletStore.setState({
+      provider: { request: vi.fn() } as any, providerInfo: null, address: HW as `0x${string}`,
+      chainId: 84532, expectedChainId: 84532, bootstrap: CONTRACTS,
+    });
+    const { container, unmount } = await render(React.createElement(ConvictionOverview));
+    try {
+      await waitForText(container, '#7');
+      const mode = () => container.querySelector('[data-testid="pca-account-row"]')?.getAttribute('data-owner-mode');
+      expect(mode()).toBe('unknown');
+      mocks.fetchWalletsBalances.mockResolvedValue({ wallets: [], balances: [], chainId: '84532', rpcUrl: null });
+      const retry = Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Retry')!;
+      await act(async () => { retry.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+      await waitForText(container, 'Your wallet');
+      expect(mode()).toBe('wallet');
+    } finally { await unmount(); }
+  });
+
   it('discovers untracked PCAs owned by the connected wallet via ERC721Enumerable', async () => {
     const readContract = vi.fn(async ({ functionName }: { functionName: string }) => {
       if (functionName === 'balanceOf') return 1n;
