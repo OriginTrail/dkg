@@ -18,7 +18,7 @@ async function loadFresh() {
 }
 
 describe('restoring old per-page marketplace tabs', () => {
-  beforeEach(() => { localStorage.clear(); localStorage.setItem('dkg-marketplace-enabled', '1'); });
+  beforeEach(() => { localStorage.clear(); });
   afterEach(() => localStorage.clear());
 
   it('opens one marketplace tab on the active old tab\'s page', async () => {

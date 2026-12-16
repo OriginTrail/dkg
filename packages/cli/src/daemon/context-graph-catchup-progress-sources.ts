@@ -13,11 +13,16 @@ import { readinessRepeatProgress } from './context-graph-readiness-repeat.js';
 
 /** Report catch-up jobs and readiness repeats; the returned function stops reporting them. */
 export function startContextGraphCatchupProgress(): () => void {
-  const stops = [
-    registerContextGraphCatchupProgress({ catchingUp: catchupJobInFlightFor }),
-    registerContextGraphCatchupProgress(readinessRepeatProgress),
-  ];
-  return () => {
-    for (const stop of stops) stop();
-  };
+  const unregisterJobs = registerContextGraphCatchupProgress({ catchingUp: catchupJobInFlightFor });
+  try {
+    const unregisterRepeats = registerContextGraphCatchupProgress(readinessRepeatProgress);
+    return () => {
+      unregisterRepeats();
+      unregisterJobs();
+    };
+  } catch (error) {
+    // The owner only receives a cleanup function after both registrations succeed.
+    unregisterJobs();
+    throw error;
+  }
 }

@@ -172,9 +172,8 @@ is.
     the first answer, also after a restart.
   - If buying or selling fails to start, that part stays off and the node
     keeps running. The log says why.
-- **The node UI has a new look.** Its Marketplace section stays hidden
-  until you open the node UI once with `?marketplace` in its address; that
-  browser then keeps showing it.
+- **The node UI has a new look,** with a Marketplace section in its
+  sidebar.
 - **RPC usage diagnostics report vocabulary version 4.**
   `GET /api/diagnostics/rpc-usage` reports `consumerVocabularyVersion` 4,
   which adds the marketplace's contract lookups and views to its consumer

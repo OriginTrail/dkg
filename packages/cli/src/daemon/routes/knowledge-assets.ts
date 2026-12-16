@@ -1394,6 +1394,11 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       try {
         const admission = await admitKnowledgeAssetVmPublish(agent, publisherControl, {
           contextGraphId, name, options: admissionOptions,
+          checkUpdateAuthor: async author => {
+            await ctx.publisherState.runtime?.checkVmUpdateAuthor(async publisher => {
+              await agent._resolveUpdateAttestationSigner(author, publisher);
+            });
+          },
           admittedByAgentAddress: requestAgentAddress,
         }, (phase, run) => admissionStep(res, phase, run));
         if (admission.kind === 'failed') return respondAsyncVmPublishError(res, admission.error, admission.phase);

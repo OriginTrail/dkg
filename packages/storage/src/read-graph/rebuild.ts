@@ -9,9 +9,12 @@
  * `readGraphPartitionMaintenanceStore` returns, and holds the read graph's lock
  * in the backend's runtime for each step, so its steps and the writes the layer
  * maintains are serialized per read graph. Each batch is one lock hold and one
- * request with one operation, fenced by the state and generation the job
+ * update with one operation, fenced by the state and generation the job
  * started with (`readGraphStateFencePattern`): an operation of an earlier job,
- * or of a job that a newer change of the row overtook, changes nothing.
+ * or of a job that a newer change of the row overtook, changes nothing. A copy
+ * batch moves at most `triplesPerCopy` triples, which reads in its hold check
+ * first, and a member graph that holds more is copied in windows of that many
+ * triples, each named by keys (`./member-window-copy.ts`).
  *
  * Every change of a row is checked ({@link ReadGraphJob.transition}): the
  * mirror first for a change that takes the read graph out of service, then the
@@ -45,7 +48,7 @@ import { readGraphInventoryByPrefix } from '../graph-inventory-materialization.j
 import { assertGraphCatalogWithinInternalLimit, readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
-import { missingReadGraphMethods } from './adapter-contract.js';
+import { missingReadGraphMethods, streamingAdapterOf, type ReadGraphAdapterCapabilities } from './adapter-contract.js';
 import { memberGraphListingQuery } from './check.js';
 import { matchesGraphNameTest, readGraphMembership, type GraphNameTest } from './membership.js';
 import { readGraphLayerOf } from './read-graph-store.js';
@@ -64,9 +67,11 @@ import {
   readGraphBackfillBatch,
   readGraphFencedDrop,
   readGraphHoldsTripleAsk,
+  readGraphMemberTriplesWithin,
   readGraphRepairLeave,
   type ReadGraphFence,
 } from './statements.js';
+import { countOf, MemberStreamCopy, MemberWindowCopy, type MemberWindowCopyContext } from './member-window-copy.js';
 
 /** How a job cuts its work. Each batch is one lock hold and one request. */
 export interface ReadGraphBatching {
@@ -75,6 +80,13 @@ export interface ReadGraphBatching {
   readonly maxGraphsPerBatch: number;
   /** The most triples one drop batch removes; later batches shrink toward {@link targetBatchMs}. */
   readonly triplesPerDrop: number;
+  /**
+   * The most triples one copy batch moves: the store holds them all at once
+   * while it runs the operation. A batch of graphs that holds more is cut in
+   * half until it fits, and one graph that holds more is copied in windows
+   * of this size.
+   */
+  readonly triplesPerCopy: number;
   /** The time one copy batch should take. */
   readonly targetBatchMs: number;
   /**
@@ -90,6 +102,7 @@ export const DEFAULT_READ_GRAPH_BATCHING: ReadGraphBatching = Object.freeze({
   graphsPerBatch: 16,
   maxGraphsPerBatch: 256,
   triplesPerDrop: 10_000,
+  triplesPerCopy: 50_000,
   targetBatchMs: 200,
   pauseRatio: 1,
 });
@@ -344,6 +357,8 @@ class ReadGraphJob extends ReadGraphLifecycle {
   private batches = 0;
   /** The runtime's recovery generation when the job began (`./recovery.ts`). */
   private readonly recovery: number | undefined;
+  /** How the adapter reads a member graph to take windows from (`ReadGraphAdapterCapabilities.memberPages`); `undefined` when it declares none. */
+  private readonly memberPages: ReadGraphAdapterCapabilities['memberPages'];
 
   constructor(private readonly context: ReadGraphJobContext, readGraph: string, private readonly kind: ReadGraphJobKind) {
     const layer = readGraphLayerOf(context.store);
@@ -356,6 +371,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
       versions: context.versions, options: jobOptions(context), dataDir: context.dataDir }, readGraph);
     this.recovery = readGraphRecoveryGeneration(context.store, this.runtime);
     this.batching = { ...DEFAULT_READ_GRAPH_BATCHING, ...context.batching };
+    this.memberPages = layer.adapterCapabilities?.memberPages;
   }
 
   locked<T>(work: () => Promise<T>): Promise<T> {
@@ -462,20 +478,112 @@ class ReadGraphJob extends ReadGraphLifecycle {
     return { constants, listed: [...listed].sort(compareCodePoint) };
   }
 
-  /** Copy member graphs in fenced batches, `size` graphs at a time or sized by time. `false` when the row moved on. */
+  /**
+   * Copy member graphs in fenced batches, `size` graphs at a time or sized by
+   * time. A batch first counts its triples up to `triplesPerCopy`, in the same
+   * lock hold, and is cut in half until it fits; one graph that holds more is
+   * a batch of its own, copied in windows ({@link copyWindows}) before the
+   * batch ends, or whole where the adapter knows of no read of a graph to take
+   * windows from (`ReadGraphAdapterCapabilities.memberPages`). `false` when
+   * the row moved on.
+   */
   async copy(row: ReadGraphStateRow, graphs: readonly string[], inService: () => boolean, size?: number): Promise<boolean> {
     const fence = fenceOf(row);
     let next = size ?? this.batching.graphsPerBatch;
     for (let at = 0; at < graphs.length;) {
-      const chunk = graphs.slice(at, at + next);
       const began = performance.now();
-      if (!(await this.batch(inService, () => this.send(readGraphBackfillBatch(this.readGraph, fence, chunk)), false))) return false;
-      at += chunk.length;
+      const copied = await this.held(inService, () => this.copyWithin(fence, graphs.slice(at, at + next)));
+      if (copied === undefined) return false;
+      if (copied.over !== undefined && !(await this.copyOver(fence, copied.over, inService))) return false;
+      at += copied.graphs;
+      if (copied.over !== undefined) continue;
       const elapsed = performance.now() - began;
-      if (size === undefined) next = nextBatchSize(next, elapsed, this.batching);
+      if (size === undefined) next = nextBatchSize(copied.graphs, elapsed, this.batching);
       await this.pause(elapsed);
     }
     return true;
+  }
+
+  /**
+   * Under the lock: copy the first graphs of `chunk` whose triples fit the
+   * budget, halving it until they do. Graphs that hold no triple need no
+   * operation. A single graph over the budget is left to {@link copyOver}.
+   */
+  private async copyWithin(fence: ReadGraphFence, chunk: readonly string[]): Promise<{ readonly graphs: number; readonly over?: string }> {
+    const budget = this.batching.triplesPerCopy;
+    for (let graphs = chunk; ; graphs = graphs.slice(0, Math.ceil(graphs.length / 2))) {
+      const held = await this.count(readGraphMemberTriplesWithin(graphs, budget + 1));
+      if (held <= budget) {
+        if (held > 0) await this.sendBatch(readGraphBackfillBatch(this.readGraph, fence, graphs));
+        return { graphs: graphs.length };
+      }
+      if (graphs.length === 1) return { graphs: 1, over: graphs[0] };
+    }
+  }
+
+  /**
+   * Copy one member graph that holds more than `triplesPerCopy` triples: in
+   * windows, or whole in one operation where the adapter declares no read of
+   * a graph to take windows from. `false` when the row moved on.
+   */
+  private async copyOver(fence: ReadGraphFence, graph: string, inService: () => boolean): Promise<boolean> {
+    if (this.memberPages !== undefined) return this.copyWindows(fence, graph, this.memberPages, inService);
+    const copied = await this.held(inService, async () => {
+      await this.sendBatch(readGraphBackfillBatch(this.readGraph, fence, [graph]));
+      return true;
+    });
+    return copied === true;
+  }
+
+  /**
+   * Copy one member graph that holds more than `triplesPerCopy` triples in
+   * windows of at most that many, one lock hold each, and each copy counted
+   * within the budget before it is sent (`./member-window-copy.ts`): pages by
+   * `OFFSET`, or windows of one streamed read, which ends with the copy.
+   * `false` when the row moved on.
+   */
+  private async copyWindows(fence: ReadGraphFence, graph: string, pages: 'offset' | 'stream', inService: () => boolean): Promise<boolean> {
+    const context: MemberWindowCopyContext = {
+      store: this.maintenance,
+      options: this.options,
+      readGraph: this.readGraph,
+      fence,
+      budget: this.batching.triplesPerCopy,
+      send: (update) => this.sendBatch(update),
+    };
+    if (pages === 'offset') {
+      const windows = new MemberWindowCopy(context, graph);
+      return this.inWindows(inService, () => windows.advance(() => !this.restarted() && inService()));
+    }
+    const streaming = streamingAdapterOf(this.maintenance);
+    if (streaming === undefined) throw new ReadGraphJobError('This store\'s adapter declares streamed reads of member graphs but has none');
+    const windows = new MemberStreamCopy(context, graph, (sparql) => streaming.streamSelect(sparql, this.options));
+    try {
+      return await this.inWindows(inService, () => windows.advance());
+    } finally {
+      await windows.close();
+    }
+  }
+
+  /** Advance a copy in windows, one lock hold at a time with a pause between, to its end. `false` when the row moved on. */
+  private async inWindows(inService: () => boolean, advance: () => Promise<boolean>): Promise<boolean> {
+    for (;;) {
+      const began = performance.now();
+      const copied = await this.held(inService, advance);
+      if (copied === undefined) return false;
+      if (copied) return true;
+      await this.pause(performance.now() - began);
+    }
+  }
+
+  private async count(sparql: string): Promise<number> {
+    const result = await this.maintenance.query(sparql, this.options);
+    return countOf(result);
+  }
+
+  private async sendBatch(update: string): Promise<void> {
+    await this.send(update);
+    this.batches += 1;
   }
 
   /** One batch: one lock hold, sent only while the row is still the job's. `false` when it is not. */
@@ -487,16 +595,19 @@ class ReadGraphJob extends ReadGraphLifecycle {
 
   async batch(inService: () => boolean, send: () => Promise<void>, pause = true): Promise<boolean> {
     const began = performance.now();
-    const sent = await this.locked(async () => {
-      if (this.restarted() || !inService()) return false;
+    const sent = await this.held(inService, async () => {
       await send();
       return true;
     });
-    if (sent) {
-      this.batches += 1;
-      if (pause) await this.pause(performance.now() - began);
-    }
-    return sent;
+    if (!sent) return false;
+    this.batches += 1;
+    if (pause) await this.pause(performance.now() - began);
+    return true;
+  }
+
+  /** One lock hold, while the row is still the job's: `undefined` when it is not. */
+  private held<T>(inService: () => boolean, work: () => Promise<T>): Promise<T | undefined> {
+    return this.locked(async () => (this.restarted() || !inService() ? undefined : work()));
   }
 
   /**

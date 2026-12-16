@@ -34,6 +34,7 @@ import { registerLlmCommand } from './commands/llm.js';
 import { registerDebugCommand } from './commands/debug.js';
 import { registerViewSemanticsCommand } from './commands/view-semantics.js';
 import { registerReadGraphsCommand } from './commands/read-graphs.js';
+import { registerBlazegraphHeapCommand } from './commands/blazegraph-heap.js';
 
 const program = new Command();
 program
@@ -93,6 +94,7 @@ registerLlmCommand(program);
 registerDebugCommand(program);
 registerViewSemanticsCommand(program);
 registerReadGraphsCommand(program);
+registerBlazegraphHeapCommand(program);
 
 // ─── dkg integration ─────────────────────────────────────────────────
 
