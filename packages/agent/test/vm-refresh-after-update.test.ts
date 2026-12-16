@@ -492,12 +492,42 @@ describe('VmRefreshQueue', () => {
     now: clock,
   });
 
+  it('reports bounded graph pressure without disclosing graph names, targets or failure text', () => {
+    let now = 1_000;
+    const queue = queueAt(() => now, 64);
+    const one = { ...target('0xb2'), localCgId: 'private-name' };
+    const two = { ...one, ual: 'other-asset' };
+    queue.offer(one);
+    queue.settle(one, { outcome: 'retry', retryReason: 'timeout' });
+    now = 2_000;
+    for (let i = 0; i < 36; i++) queue.offer({ ...one, localCgId: `private-${i}` });
+    queue.offer(two);
+    queue.settle(two, { outcome: 'retry', retryReason: 'chain-behind' });
+    const snapshot = queue.pressure();
+    expect(snapshot.graphs).toHaveLength(32);
+    expect(snapshot.omittedGraphs).toBe(5);
+    expect(snapshot.graphs[0]).toEqual({
+      graphHash: expect.stringMatching(/^[a-f0-9]{16}$/), held: 2, retrying: 2, oldestAgeMs: 1_000,
+      nextRetry: { at: 61_000, failures: 1, reason: 'timeout' },
+    });
+    expect(JSON.stringify(snapshot)).not.toMatch(/private-|other-asset|0xb2/);
+    queue.settle(one, { outcome: 'current' });
+    // Its oldest target is gone, so this graph now falls outside the sample.
+    expect(queue.pressure().graphs.some(row => row.graphHash === snapshot.graphs[0]!.graphHash)).toBe(false);
+    for (let i = 0; i < 5; i++) queue.clearContextGraph(`private-${i}`);
+    expect(queue.pressure().graphs.at(-1)?.nextRetry?.reason).toBe('chain-behind');
+    queue.clearContextGraph('private-name');
+    expect(queue.pressure().graphs).toHaveLength(31);
+    queue.clear();
+    expect(queue.pressure()).toEqual({ graphs: [], omittedGraphs: 0 });
+  });
+
   it('keeps one target per graph and KA: a replayed root keeps its backoff, a new root is due at once', () => {
     let now = 1_000;
     const queue = queueAt(() => now);
     expect(queue.offer(target('0xb2'))).toBe('recorded');
     expect(queue.due(CG, 10)).toEqual([{ ...target('0xb2'), failures: 0 }]);
-    queue.settle(target('0xb2'), 'retry');
+    queue.settle(target('0xb2'), { outcome: 'retry', retryReason: 'failed' });
     expect(queue.due(CG, 10)).toEqual([]);
 
     // The same event replayed (a lane re-scan) cannot defeat the backoff.
@@ -518,11 +548,11 @@ describe('VmRefreshQueue', () => {
     const held = target('0xb2', undefined, blockNumber, undefined, { blockHash: '0xaaa' });
     const replay = target('0xb2', undefined, blockNumber, undefined, { blockHash: '0xbbb' });
     expect(queue.offer(held)).toBe('recorded');
-    queue.settle(held, 'retry');
+    queue.settle(held, { outcome: 'retry', retryReason: 'failed' });
     expect(queue.offer(replay)).toBe('held');
     expect(queue.due(CG, 1)).toEqual([]);
     expect(queue.snapshot()).toMatchObject([{ blockHash: '0xaaa', failures: 1, nextAttemptAt: 61_000 }]);
-    queue.settle(replay, 'current');
+    queue.settle(replay, { outcome: 'current' });
     expect(queue.size).toBe(0);
   });
 
@@ -546,19 +576,19 @@ describe('VmRefreshQueue', () => {
     queue.offer(target('0xb2'));
     // An attempt for B finishes after C was recorded: C must stay.
     queue.offer(target('0xc3'));
-    queue.settle(target('0xb2'), 'current');
+    queue.settle(target('0xb2'), { outcome: 'current' });
     expect(queue.due(CG, 10)).toEqual([{ ...target('0xc3'), failures: 0 }]);
 
     const delays: number[] = [];
     for (let failure = 0; failure < 4; failure += 1) {
-      queue.settle(target('0xc3'), 'retry');
+      queue.settle(target('0xc3'), { outcome: 'retry', retryReason: 'failed' });
       delays.push(queue.snapshot()[0]!.nextAttemptAt - now);
     }
     expect(delays).toEqual([60_000, 120_000, 200_000, 200_000]);
     now = 1_000_000;
     // A due retry carries its attempt count for the caller's peer rotation.
     expect(queue.due(CG, 10)).toEqual([{ ...target('0xc3'), failures: 4 }]);
-    queue.settle(target('0xc3'), 'refreshed');
+    queue.settle(target('0xc3'), { outcome: 'refreshed' });
     expect(queue.size).toBe(0);
   });
 
@@ -573,11 +603,11 @@ describe('VmRefreshQueue', () => {
     expect(queue.offer(second)).toBe('recorded');
     expect(queue.due(CG, 1)).toEqual([{ ...second, checkVersion: true, failures: 0 }]);
     expect(queue.oldestBlockNumber()).toBe(160);
-    queue.settle(attempt!, 'refreshed');
+    queue.settle(attempt!, { outcome: 'refreshed' });
     expect(queue.due(CG, 1)).toEqual([{ ...second, checkVersion: true, failures: 0 }]);
     expect(queue.offer(first)).toBe('held');
     expect(queue.oldestBlockNumber()).toBe(160);
-    queue.settle(second, 'current');
+    queue.settle(second, { outcome: 'current' });
     expect(queue.size).toBe(0);
   });
 
@@ -587,7 +617,7 @@ describe('VmRefreshQueue', () => {
     const second = target('0xb2', undefined, 160, 7);
     expect(queue.offer(first)).toBe('recorded');
     expect(queue.offer(second)).toBe('recorded');
-    queue.settle(first, 'current');
+    queue.settle(first, { outcome: 'current' });
     expect(queue.due(CG, 1)).toEqual([{ ...second, checkVersion: true, failures: 0 }]);
   });
 
@@ -597,7 +627,7 @@ describe('VmRefreshQueue', () => {
     const second = target('0xb2', undefined, 160, undefined, { txHash: '0x02' });
     expect(queue.offer(first)).toBe('recorded');
     expect(queue.offer(second)).toBe('recorded');
-    queue.settle(first, 'refreshed');
+    queue.settle(first, { outcome: 'refreshed' });
     expect(queue.due(CG, 1)).toEqual([{ ...second, checkVersion: true, failures: 0 }]);
   });
 
@@ -605,7 +635,7 @@ describe('VmRefreshQueue', () => {
     const queue = queueAt(() => 1_000);
     const event = target('0xb2', undefined, 160, 7, { txHash: '0x01', blockHash: '0xaaa' });
     expect(queue.offer(event)).toBe('recorded');
-    queue.settle(queue.due(CG, 1)[0]!, 'retry');
+    queue.settle(queue.due(CG, 1)[0]!, { outcome: 'retry', retryReason: 'failed' });
     expect(queue.offer({ ...event })).toBe('held');
     expect(queue.snapshot()).toMatchObject([{ failures: 1, nextAttemptAt: 61_000 }]);
   });
@@ -618,7 +648,7 @@ describe('VmRefreshQueue', () => {
     const attempt = queue.due(CG, 1)[0]!;
     expect(queue.offer(canonical)).toBe('recorded');
     expect(queue.due(CG, 1)).toEqual([{ ...canonical, checkVersion: true, failures: 0 }]);
-    queue.settle(attempt, 'refreshed');
+    queue.settle(attempt, { outcome: 'refreshed' });
     expect(queue.due(CG, 1)).toEqual([{ ...canonical, checkVersion: true, failures: 0 }]);
   });
 
@@ -632,7 +662,7 @@ describe('VmRefreshQueue', () => {
     expect(queue.due(CG, 1)).toEqual([{
       ...canonical, checkVersion: true, proofBlockNumber: 160, failures: 0,
     }]);
-    queue.settle(attempt, 'refreshed');
+    queue.settle(attempt, { outcome: 'refreshed' });
     expect(queue.oldestBlockNumber()).toBe(159);
     expect(queue.offer(oldFork)).toBe('held');
     expect(queue.size).toBe(1);
@@ -644,16 +674,16 @@ describe('VmRefreshQueue', () => {
     const transaction = target('0xb2', undefined, 160, undefined, { txHash: '0x01' });
     const positioned = target('0xb2', undefined, 160, 7, { txHash: '0x01', blockHash: '0xaaa' });
     expect(queue.offer(blockOnly)).toBe('recorded');
-    queue.settle(blockOnly, 'retry');
+    queue.settle(blockOnly, { outcome: 'retry', retryReason: 'failed' });
     expect(queue.offer(transaction)).toBe('recorded');
     expect(queue.offer(positioned)).toBe('recorded');
-    queue.settle(positioned, 'retry');
+    queue.settle(positioned, { outcome: 'retry', retryReason: 'failed' });
     expect(queue.offer(blockOnly)).toBe('held');
     expect(queue.offer(transaction)).toBe('held');
     expect(queue.snapshot()).toMatchObject([{ eventKind: 'log', failures: 1, nextAttemptAt: 61_000 }]);
     const replacement = target('0xb2', undefined, 160, 7, { txHash: '0x01', blockHash: '0xbbb' });
     expect(queue.offer(replacement)).toBe('recorded');
-    queue.settle(positioned, 'current');
+    queue.settle(positioned, { outcome: 'current' });
     expect(queue.due(CG, 1)).toEqual([{ ...replacement, checkVersion: true, failures: 0 }]);
   });
 
@@ -679,7 +709,7 @@ describe('VmRefreshQueue', () => {
     queue.offer(target('0x02', 'ual-2'));
     queue.offer(target('0x03', 'ual-3', 150));
     expect(queue.oldestBlockNumber()).toBe(150);
-    queue.settle(target('0x03', 'ual-3', 150), 'refreshed');
+    queue.settle(target('0x03', 'ual-3', 150), { outcome: 'refreshed' });
     expect(queue.oldestBlockNumber()).toBe(160);
   });
 
@@ -687,7 +717,7 @@ describe('VmRefreshQueue', () => {
     let now = 0;
     const queue = queueAt(() => now, 1);
     queue.offer(target('0x01', 'ual-1', 150));
-    queue.settle(target('0x01', 'ual-1', 150), 'retry');
+    queue.settle(target('0x01', 'ual-1', 150), { outcome: 'retry', retryReason: 'failed' });
     now = 24 * 60 * 60_000 - 1;
     expect(queue.expire()).toEqual([]);
     expect(queue.offer(target('0x02', 'ual-2', 170))).toBe('full');
@@ -1113,6 +1143,10 @@ describe('VM refresh worker (#2858)', () => {
     expect(internals.vmRefreshQueue.snapshot()).toEqual([
       expect.objectContaining({ failures: 1, nextAttemptAt: Date.now() + 60_000 }),
     ]);
+
+    expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry).toEqual({
+      at: Date.now() + 60_000, failures: 1, reason: 'no-current-copy',
+    });
 
     // Not due yet: the next sweep leaves it alone.
     await internals.runVmRefreshesForCg(CG, CG, () => true);
@@ -1713,7 +1747,7 @@ describe('VM refresh worker (#2858)', () => {
       runVmRefreshesForCg: (localCgId: string) => new Promise<void>((resolve) => {
         gates.set(localCgId, () => {
           for (const target of internals.vmRefreshQueue.due(localCgId, 10)) {
-            internals.vmRefreshQueue.settle(target, 'refreshed');
+            internals.vmRefreshQueue.settle(target, { outcome: 'refreshed' });
           }
           resolve();
         });

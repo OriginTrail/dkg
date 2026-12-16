@@ -3571,6 +3571,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
     return oldest === undefined ? undefined : oldest - 1;
   }
 
+  getVmRefreshPressure(this: DKGAgent): ReturnType<VmRefreshQueue['pressure']> | undefined {
+    return this.vmRefreshQueue?.pressure();
+  }
+
   /** #2858 — the refresh lane's state, for `/api/status`. */
   getVmRefreshStatus(this: DKGAgent): {
     heldTargets: number;
@@ -3785,13 +3789,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
         failed = true;
         attempt = {
           outcome: 'retry',
+          retryReason: isBoundedOperationTimeoutError(err) ? 'timeout' : 'failed',
           detail: isBoundedOperationTimeoutError(err)
             ? err.message
             : `failed: ${err instanceof Error ? err.message : String(err)}`,
         };
       }
       if (stopped(target)) return;
-      const retryAt = queue.settle(target, attempt.outcome);
+      const retryAt = queue.settle(target, attempt);
       const subject = `${target.ual} in "${localCgId}"`;
       if (attempt.outcome === 'refreshed') {
         this.log.info(ctx, `VM refresh: ${subject} now holds the current version (${attempt.detail})`);
@@ -3891,7 +3896,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         return { outcome: 'not-applicable', detail: 'this adapter cannot prove an exact version' };
       }
       if (err instanceof ExactAssetVersionBehindError) {
-        return { outcome: 'retry', detail: err.message };
+        return { outcome: 'retry', retryReason: 'chain-behind', detail: err.message };
       }
       throw err;
     }
@@ -3915,6 +3920,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
     return {
       outcome: 'retry',
+      retryReason: 'no-current-copy',
       detail: `no peer served the current version; ${result.peerAttempts} peer attempt(s)`,
     };
   }
@@ -3956,6 +3962,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         kind: 'settled',
         attempt: {
           outcome: 'retry',
+          retryReason: 'chain-behind',
           detail: `the chain view at block ${view.blockNumber} is behind the update's block `
             + `${proofBlock}`,
         },
