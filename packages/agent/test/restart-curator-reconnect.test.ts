@@ -5,7 +5,7 @@ import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
 import { linkConnections, RelayOnlyNetwork } from './_helpers/relay-only-network.js';
 
-it('a member with confirmed metadata restores its curator circuit from durable approval alone', async () => {
+it('starts without waiting for the restored curator, then reconnects over the persisted circuit', async () => {
   const net = await RelayOnlyNetwork.start();
   const agents: DKGAgent[] = [];
   const base = {
@@ -50,8 +50,28 @@ it('a member with confirmed metadata restores its curator circuit from durable a
     vi.spyOn(member, 'resolveContextGraphSubscriptionBootstrapAuthority').mockResolvedValue({
       outcome: 'allowed', source: 'registered-chain', onChainId: 1n,
     } as never);
-    const connect = vi.spyOn(PeerResolver.prototype, 'connect');
-    await member.start();
+    const original = PeerResolver.prototype.connect;
+    const release = Promise.withResolvers<void>();
+    let held = false;
+    const connect = vi.spyOn(PeerResolver.prototype, 'connect').mockImplementation(async function (
+      this: PeerResolver, peer, options,
+    ) {
+      if (peer === curator.peerId && options?.recovery?.verifiedInitialAddress === hint) {
+        held = true;
+        await release.promise;
+      }
+      return original.call(this, peer, options);
+    });
+    let started = false;
+    const startup = member.start().then(() => { started = true; });
+    try {
+      // If startup awaits the resolver, these cannot both be true before release.
+      await vi.waitFor(() => expect({ held, started }).toEqual({ held: true, started: true }), { timeout: 10_000 });
+      expect(linkConnections(net, member, curator)).toHaveLength(0);
+    } finally {
+      release.resolve();
+      await startup;
+    }
     await vi.waitFor(() => expect(linkConnections(net, member, curator)).toContainEqual(
       expect.objectContaining({ relayed: true, direction: 'outbound' }),
     ), { timeout: 15_000 });
