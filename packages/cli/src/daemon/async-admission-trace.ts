@@ -10,6 +10,7 @@ import {
   type AsyncAdmissionRoute,
 } from '@origintrail-official/dkg-core';
 import { reportAdmissionTrace } from './async-admission-trace-diagnostics.js';
+import { parseKnowledgeAssetPath } from './knowledge-asset-path.js';
 
 /**
  * Follows one async admission request (`POST .../swm/share-async` and `.../vm/publish-async`)
@@ -33,21 +34,20 @@ import { reportAdmissionTrace } from './async-admission-trace-diagnostics.js';
  */
 
 const logger = new Logger('async-admission');
-const API_PREFIX = '/api/knowledge-assets/';
 /** The error body is parsed for its `code` only when it is this small. */
 const MAX_PARSED_BODY_CHARS = 16 * 1024;
 
-/** Matches the route's own path parsing (`knowledge-assets.ts`): extra segments are ignored there too. */
+/** The router and trace share decoding; only the router answers malformed paths. */
 export function matchAsyncAdmissionRoute(method: string | undefined, pathname: string): AsyncAdmissionRoute | null {
-  if (method !== 'POST' || !pathname.startsWith(API_PREFIX)) return null;
-  let segments: string[];
+  if (method !== 'POST') return null;
+  let path: ReturnType<typeof parseKnowledgeAssetPath>;
   try {
-    segments = pathname.slice(API_PREFIX.length).split('/').filter(Boolean).map(decodeURIComponent);
+    path = parseKnowledgeAssetPath(pathname);
   } catch {
     return null; // malformed percent-encoding: the route answers 400 before it reaches a verb
   }
-  if (segments[1] === 'swm' && segments[2] === 'share-async') return 'share_async';
-  if (segments[1] === 'vm' && segments[2] === 'publish-async') return 'publish_async';
+  if (path?.layer === 'swm' && path.verb === 'share-async') return 'share_async';
+  if (path?.layer === 'vm' && path.verb === 'publish-async') return 'publish_async';
   return null;
 }
 
