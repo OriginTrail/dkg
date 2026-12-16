@@ -51,6 +51,28 @@ it('keeps small imports incremental and wakes once only after real writes', asyn
   } finally { await f.cleanup(); }
 }, LIVE_TIMEOUT_MS);
 
+it('invalidates SWM but maintains VM in the same write after the import threshold', async () => {
+  const f = await fixture();
+  try {
+    await withReadGraphSnapshotImport(f.store, f.contextGraphId, async () => {
+      await f.fill(16);
+      await f.store.insert([
+        q('urn:mixed:shared', '"shared"', f.graph(17)),
+        q('urn:mixed:verified', '"verified"', f.graphs[1]!),
+      ]);
+      const { wholeSwm, wholeVm } = f.readGraphs;
+      expect((await f.state(wholeSwm))?.state).toBe('dirty');
+      expect((await f.state(wholeVm))?.state).toBe('ready');
+      expect(isReadGraphSnapshotImportHeld(f.layer.runtime, wholeSwm)).toBe(true);
+      expect(isReadGraphSnapshotImportHeld(f.layer.runtime, wholeVm)).toBe(false);
+      expect(await f.raw.query(`ASK { GRAPH <${wholeSwm}> { <urn:mixed:shared> ?p ?o } }`)).toMatchObject({ value: false });
+      expect(await f.raw.query(`ASK { GRAPH <${wholeVm}> { <urn:mixed:verified> ?p ?o } }`)).toMatchObject({ value: true });
+    }, () => {});
+    expect((await f.rebuild()).outcome).toBe('done');
+    await expectLayerUnions(f.raw, f.layer, f, 'mixed import');
+  } finally { await f.cleanup(); }
+});
+
 it('marks bulk writes dirty atomically and rebuilds their exact union once after the round', async () => {
   const f = await fixture(); const wake = vi.fn();
   try {
@@ -81,6 +103,35 @@ it('keeps ordinary maintenance on an adapter that cannot serialize update transa
     await expectLayerUnions(f.raw, f.layer, f, 'snapshot-isolated fallback');
   } finally { await f.cleanup(); }
 }, LIVE_TIMEOUT_MS);
+
+it('dirties an external bulk row before deleting only the named stored blank node', async () => {
+  const f = await fixture(true, 'embedded');
+  const member = f.graph(17);
+  const readGraph = f.readGraphs.wholeSwm;
+  const pointers = async () => {
+    const result = await f.raw.query(`SELECT ?o WHERE { GRAPH <${member}> { <urn:pointer> ?p ?o } }`);
+    return (result.type === 'bindings' ? result.bindings : []).map(row => row.o!).sort();
+  };
+  try {
+    await withReadGraphSnapshotImport(f.store, f.contextGraphId, async () => {
+      await f.fill(16);
+      await f.raw.insert([q('urn:pointer', '_:target', member), q('urn:pointer', '_:twin', member)]);
+      const [named, twin] = await pointers();
+      expect(named).toMatch(/^_:/);
+      expect(twin).toMatch(/^_:/);
+      const other = new ReadGraphStore(f.raw, readGraphBackendRuntime(undefined), 'oxigraph');
+      await buildReadGraph({ store: other, batching: { pauseRatio: 0 } },
+        { scope: readScope(f.contextGraphId), layer: MemoryLayer.SharedWorkingMemory });
+      f.layer.runtime.mirror.remove(readGraph);
+      expect((await f.state())?.state).toBe('ready');
+      await f.store.deleteByPattern({ graph: member, subject: 'urn:pointer', object: named! });
+      expect(await pointers()).toEqual([twin]);
+      expect((await f.state())?.state).toBe('dirty');
+      expect(isReadGraphSnapshotImportHeld(f.layer.runtime, readGraph)).toBe(true);
+    }, () => {});
+    expect(isReadGraphSnapshotImportHeld(f.layer.runtime, readGraph)).toBe(false);
+  } finally { await f.cleanup(); }
+});
 
 it('fences subgraph rows created by another process after the importer cached its local state', async () => {
   const f = await fixture();
