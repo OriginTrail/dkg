@@ -18,6 +18,7 @@ export default defineConfig({
     allowOnly: false,
     coverage: coverageForPackage("agent"),
     include: [
+      "test/catchup-proof.test.ts",
       "test/encryption-key-enrollment.test.ts",
       "test/private-recipient-admission.test.ts",
       "test/join-encryption-key-cache.test.ts",
@@ -339,6 +340,7 @@ export default defineConfig({
       "test/durable-meta-admission.test.ts",
       "test/sync-responder-log-volume.test.ts",
       "test/sync-responder-snapshot-cache.test.ts",
+      "test/sync-responder-snapshot-pressure.test.ts",
       "test/sync-responder-durable-meta-subject-atomic.test.ts",
       "test/sync-responder-snapshot-failure-policy.test.ts",
       "test/sync-responder-cursor.test.ts",

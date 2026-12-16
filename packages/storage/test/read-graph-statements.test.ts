@@ -6,6 +6,7 @@ import {
   ReadGraphDeltaFormError,
   readGraphBackfillBatch,
   readGraphCopy,
+  readGraphCopyKeyed,
   readGraphDeltaDelete,
   readGraphDeltaDeleteMatching,
   readGraphEarlierHeldCount,
@@ -67,6 +68,17 @@ describe('read-graph statements, rendering', () => {
     expect(readGraphBackfillBatch(R, fence, [G, G])).toContain(`VALUES ?g { <${G}> }`);
     for (const limit of [0, 1.5, -1]) expect(() => readGraphFencedDrop(R, fence, { limit }), String(limit)).toThrow(/Invalid drop batch size/);
   });
+
+  it('names a literal by its parts, a plain one also typed xsd:string, and takes any tag SPARQL can write', () => {
+    const fence = { state: 'building' as const, generation: 3 };
+    const copy = (literal: readonly [string, string, string]) => readGraphCopyKeyed(R, fence, G, { literals: [['urn:s', 'urn:p', ...literal]] });
+    expect(copy(['x', '', ''])).toContain('(<urn:s> <urn:p> "x" UNDEF UNDEF) (<urn:s> <urn:p> "x" UNDEF <http://www.w3.org/2001/XMLSchema#string>)');
+    expect(copy(['7', '', 'urn:dt'])).toContain('(<urn:s> <urn:p> "7" UNDEF <urn:dt>) }');
+    expect(copy(['x', 'en-x-longerthan8', ''])).toContain('(<urn:s> <urn:p> "x" "en-x-longerthan8" UNDEF) }');
+    for (const tag of ['en"', 'en-', '-en', 'en_us']) expect(() => copy(['x', tag, '']), tag).toThrow(/Invalid language tag/);
+    expect(() => copy(['x', '', 'urn:a b'])).toThrow(/Unsafe or empty IRI/);
+  });
+
   it('renders the check\'s counts as joins beside the size, and a subject\'s probe as its anti-join over a bounded head', () => {
     const RUN_FIRST = '<http://www.bigdata.com/queryHints#Prior> <http://www.bigdata.com/queryHints#runFirst> true .';
     const earlierTest = `GRAPH ?readGraphHolder { ?s ?p ?o } FILTER(STR(?readGraphHolder) < "${G}" && ${renderGraphNameTest(target.membership, '?readGraphHolder')})`;

@@ -174,9 +174,55 @@ A remote store that is slow because of request latency, not CPU, can sometimes d
 
 When you pick the `blazegraph` backend in `dkg init` and leave the URL blank, the CLI offers to provision a container itself. For new containers, the provisioner uses the pinned multi-architecture image and data path declared in `blazegraph-image.json`, stores the journal in a named Docker volume, and uses `--restart unless-stopped`. Blazegraph output uses Docker's compressed `local` log driver with a 4 GB rotation budget (`200m` × 20 files), so an unattended container cannot fill the host disk. The provisioner auto-bumps the host port if 9999 is taken and is idempotent — re-running `dkg init` against an already-provisioned namespace reuses the running container.
 
-A new container's Java VM gets a bounded heap and `-XX:+ExitOnOutOfMemoryError`. If Blazegraph runs out of heap, the VM exits, the container stops, and its restart policy starts it again on the same journal, instead of leaving Blazegraph running without answering. The heap is 40% of the memory Docker reports (`docker info`: the host's memory on Linux, the virtual machine's under Docker Desktop), kept within 2–8 GiB. To choose it yourself, set `DKG_BLAZEGRAPH_HEAP_MB` to a whole number of MiB, such as `4096`, before `dkg init` creates the container; any other value stops provisioning with an error. The heap is set when the container is created: a container created before this setting existed keeps the options it was created with.
+A new container's Java VM gets a bounded heap and `-XX:+ExitOnOutOfMemoryError`. If Blazegraph runs out of heap, the VM exits, the container stops, and its restart policy starts it again on the same journal, instead of leaving Blazegraph running without answering. The heap is 40% of the memory Docker reports (`docker info`: the host's memory on Linux, the virtual machine's under Docker Desktop), kept within 2–8 GiB. To choose it yourself, set `DKG_BLAZEGRAPH_HEAP_MB` to a whole number of MiB, such as `4096`, before `dkg init` creates the container; any other value stops provisioning with an error. The heap is set when the container is created: a container created before 10.2.2 keeps the Java VM's default heap until it is recreated, as described in [Move an existing container onto the bounded heap](#move-an-existing-container-onto-the-bounded-heap).
 
 A reused legacy container is never recreated automatically, because doing so could discard its journal. If its volume or log policy does not match the current configuration, the CLI prints explicit backup/migration and unbounded-log warnings instead.
+
+#### Move an existing container onto the bounded heap
+
+Docker cannot change the Java options of a container that exists, so a container created before 10.2.2 runs on the Java VM's default heap until it is recreated. `dkg store blazegraph-heap` recreates it for you. On its own it changes nothing: it inspects the container and shows what it would do.
+
+```bash
+dkg store blazegraph-heap            # show the container's Java options, its statement count and the plan
+dkg stop                             # or stop the service that runs the node
+dkg store blazegraph-heap --apply    # move it
+dkg start
+```
+
+With `--apply`, and the node stopped, the command:
+
+1. counts the namespace's statements (starting the container first if it is stopped);
+2. renames the container to `<name>-before-heap-move` and turns off its restart policy;
+3. creates a new container with the same name, image, port, journal volume, restart policy and log options, plus `TOMCAT_JAVA_OPTS=-Xmx<heap>m -XX:+ExitOnOutOfMemoryError`, connects it to every other network the old one is on, with the same aliases, addresses, links and driver options there (`docker network connect`), and checks that it has every other setting of the old one as `docker container inspect` shows them (all of `Config` and `HostConfig`, and each network with its endpoint settings), apart from the few that Docker fills in itself, such as its default network's name;
+4. stops the old container (`docker stop -t 120`) and starts the new one;
+5. checks that the new Java VM runs with that heap and the exit flag, and that the statement count is unchanged;
+6. removes the old container with `docker rm`, which keeps the journal volume. The old container's Docker logs go with it, so save them first (`docker logs <name>`) if you want them.
+
+If any check fails, it removes the new container and starts the old one again, as it was; when the new container lacks a setting, the old one has not stopped at all. It only ever removes a container it created itself, never one that another run or someone else created. One `--apply` at a time moves a container: renaming it in step 2 is the move's lock. Docker renames a container one request at a time, so when several runs start together, one renames it and the others change nothing. The old container gets its name back only when it runs again, as the last step of putting it back. The heap follows the rule for new containers, or `DKG_BLAZEGRAPH_HEAP_MB` when it is set; run the command again with `DKG_BLAZEGRAPH_HEAP_MB` to change the heap of a container that already has one. The command exits 0 when the container runs with a bounded heap, and 1 otherwise, including after a dry run that found a move to make.
+
+It reads the node's config from the node home (`DKG_HOME`, or the default). If the node runs as a service with `DKG_HOME` set, set the same `DKG_HOME` when you run the command. The command changes nothing, and says why, when:
+
+- the node's store is not the Blazegraph container that `dkg init` created (`store.options.managedByDkg` is not `true`). For a Blazegraph you run yourself, add `-Xmx` and `-XX:+ExitOnOutOfMemoryError` to its Java options;
+- the container keeps its journal inside itself instead of in the `<name>-data` volume, as containers created before 10.0.13 do. Recreating it would lose the store. Back up the journal before you change anything: find it with `docker exec <name> find / -name '*.jnl' -not -path '/proc/*'`, then copy it out with the container stopped, with `docker cp <name>:<journal path> <backup folder>`;
+- the container has settings that `dkg init` does not create, such as another image, port binding or network mode, an added environment variable, label or mount, a memory, CPU or open-file limit, swappiness 0, another runtime than Docker's default (`--runtime`), another `docker run` option (`--cap-add`, `--dns`, `--hostname`, `--mac-address`, `--init` and the like), a network setting other than aliases, addresses, links and driver options, or other Java options. A new container would drop them, so the command lists them instead. Settings that depend on Docker's own defaults, such as the shared memory size, are compared with the new container itself before the old one stops, and a difference puts the old container back;
+- a move is under way, or an earlier one stopped part-way. The command prints the `docker` commands that put the old container back or remove it, once no other `--apply` is running.
+
+To move a container by hand instead, for example one with settings you added yourself, keep everything it has and add the Java options:
+
+1. Stop the node. Note what the container runs with: `docker container inspect <name>` (the image in `Config.Image`, the `127.0.0.1:<port>` binding, the `<name>-data` volume at `/data`, the restart policy, the log options, and under `NetworkSettings.Networks` any network besides `bridge`, with its aliases and the address in `IPAMConfig`). Count its statements: `curl -s 'http://127.0.0.1:<port>/bigdata/namespace/<namespace>/sparql?ESTCARD&exact=true'`.
+2. Remove the container without `-v`, so that the volume stays: `docker stop -t 120 <name> && docker rm <name>`.
+3. Create it again with the settings from step 1 and the Java options. For a container that `dkg init` created, that is:
+
+   ```bash
+   docker run -d --restart unless-stopped --name <name> -p 127.0.0.1:<port>:8080 \
+     -e 'TOMCAT_JAVA_OPTS=-Xmx<heap>m -XX:+ExitOnOutOfMemoryError' \
+     --mount type=volume,source=<name>-data,target=/data \
+     --log-driver local --log-opt max-size=200m --log-opt max-file=20 \
+     <image>
+   ```
+
+4. Connect it to each network besides `bridge` from step 1, with the aliases it had there (not the container's short ID, which Docker adds itself) and its address: `docker network connect --alias <alias> --ip <address> <network> <name>` (leave out `--ip` when `IPAMConfig` has no address).
+5. Check the Java VM's flags, `docker exec -u tomcat <name> sh -c '"$JAVA_HOME/bin/jcmd" org.apache.catalina.startup.Bootstrap VM.flags'`, for `-XX:MaxHeapSize` (the heap in bytes, rounded up to a few MiB) and `-XX:+ExitOnOutOfMemoryError`. Count the statements again: the `rangeCount` must be the one from step 1. Then start the node.
 
 ### Blazegraph configured by hand: the graph catalog
 

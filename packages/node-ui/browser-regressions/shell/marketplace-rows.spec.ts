@@ -36,7 +36,7 @@ async function openServices(page: Page, { viewport, panels }: { viewport: { widt
   await page.addInitScript((open) => {
     localStorage.setItem('dkg-layout', JSON.stringify({ leftCollapsed: !open, rightCollapsed: !open }));
   }, panels);
-  await page.goto('/ui/marketplace/operate?marketplace');
+  await page.goto('/ui/marketplace/operate');
   await expect(page.getByTestId('mkt-services')).toBeVisible();
 }
 

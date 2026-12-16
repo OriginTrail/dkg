@@ -26,7 +26,7 @@ import {
   type AgentSidebarIdentity,
 } from '../../lib/contextGraphSidebar.js';
 import { useLocation } from 'react-router-dom';
-import { MARKETPLACE_NAME, MARKETPLACE_TAB, marketplaceEnabled, marketplacePageShown, type MarketplacePage } from '../../marketplace/tabs.js';
+import { MARKETPLACE_NAME, MARKETPLACE_TAB, marketplacePageShown, type MarketplacePage } from '../../marketplace/tabs.js';
 import { SidebarSection } from './SidebarSection.js';
 import { DASHBOARD_ICON, placeIcon } from './nav-icons.js';
 import { NODE_PLACE_IDS, PLACES } from '../../lib/tab-target.js';
@@ -223,8 +223,6 @@ export function PanelLeft() {
     belongsInPublicSidebar(cg, agentIdentity));
   const hiddenCount = contextGraphs.length - visibleContextGraphs.length;
 
-  // The marketplace section is still flagged: `?marketplace` once turns it on.
-  const showMarketplace = marketplaceEnabled();
   // The create and join dialogs belong to the shell (ContextGraphDialogs), so
   // they outlive this panel closing on navigation or a resize.
   const openCreateModal = useContextGraphDialogs((s) => s.openCreate);
@@ -263,14 +261,12 @@ export function PanelLeft() {
           {PLACES['memory-stack'].label}
         </button>
 
-        {showMarketplace && (
-          <MarketplaceSection
-            activeTabId={activeTabId}
-            open={leftSectionMarketplaceOpen}
-            onToggle={toggleLeftSectionMarketplace}
-            onOpen={() => setActiveProject(null)}
-          />
-        )}
+        <MarketplaceSection
+          activeTabId={activeTabId}
+          open={leftSectionMarketplaceOpen}
+          onToggle={toggleLeftSectionMarketplace}
+          onOpen={() => setActiveProject(null)}
+        />
 
         <SidebarSection
           label="My context graphs"

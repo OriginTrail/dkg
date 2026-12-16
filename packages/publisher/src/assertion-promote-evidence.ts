@@ -2,7 +2,7 @@ import {
   assertionLifecycleUri, assertSafeIri, contextGraphAssertionUri, contextGraphMetaUri,
   parseAssertionSealQuads,
 } from '@origintrail-official/dkg-core';
-import type { TripleStore } from '@origintrail-official/dkg-storage';
+import type { QueryResult, TripleStore } from '@origintrail-official/dkg-storage';
 import { parsePromoteOperationIntent, type PromoteOperationIntent } from './promote-operation-intent.js';
 
 export type PersistedPromoteOperation = { kind: 'absent' } | { kind: 'legacy'; operationId: string }
@@ -59,4 +59,39 @@ export async function readAssertionPromoteEvidence(
       return operation;
     },
   };
+}
+
+/** LIMIT 2 distinguishes one binding from at least two. Never retain raw values in diagnostics. */
+function claimColumn(result: QueryResult, column: 'id' | 'intent', expected: string) {
+  if (result.type !== 'bindings') return 'not-bindings';
+  if (!result.bindings.length) return 'missing';
+  if (result.bindings.length > 1) return 'multiple';
+  const raw = result.bindings[0]?.[column];
+  if (raw === undefined) return 'unbound';
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (typeof value === 'string' && value.length > 0) return value === expected ? 'match' : 'different';
+  } catch { /* Only the shape of this result may leave the comparison. */ }
+  return 'malformed';
+}
+
+/** Compare both independent reads. Missing data alone is no evidence of another writer. */
+export function promoteClaimRefusal(
+  ids: QueryResult, intents: QueryResult, operationId: string, serializedIntent: string,
+) {
+  const id = claimColumn(ids, 'id', operationId);
+  const intent = claimColumn(intents, 'intent', serializedIntent);
+  if (id === 'match' && intent === 'match') return;
+  const corrupt = id === 'malformed' || intent === 'malformed';
+  const other = id === 'different' || intent === 'different' || id === 'multiple' || intent === 'multiple';
+  const outcome = corrupt ? 'corrupt' : other ? 'conflicting' : 'inconclusive';
+  const code = id === 'malformed' ? 'KA_SHARE_OPERATION_ID_CORRUPT'
+    : intent === 'malformed' ? 'KA_PROMOTE_OPERATION_INTENT_CORRUPT' : 'KA_SHARE_OPERATION_ID_CONFLICT';
+  const error = Object.assign(
+    new Error(`Promote claim readback ${outcome} (id=${id}, intent=${intent})`),
+    { code, readback: { outcome, id, intent } },
+  );
+  // Malformed literals previously threw before withdrawal. Leave the records
+  // intact in that case. A mismatch withdraws only the two quads we wrote.
+  return { error, withdraw: !corrupt };
 }
