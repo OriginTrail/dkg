@@ -131,8 +131,9 @@ describe('VM refresh check — why there is no version view', () => {
     });
   });
 
-  it('still reads through the adapter itself, with its asset and its signal', async () => {
-    const { signal } = new AbortController();
+  it('keeps the adapter receiver and asset, and links the read deadline to caller cancellation', async () => {
+    const owner = new AbortController();
+    const { signal } = owner;
     const chain = {
       seen: [] as unknown[][],
       // A method that needs its adapter, as the real one does.
@@ -142,15 +143,16 @@ describe('VM refresh check — why there is no version view', () => {
       },
     };
 
-    await SwmHostModeMethods.prototype.confirmVmRefreshCurrentAtEventBlock.call(
-      { chain } as never,
-      TARGET,
-      LOCAL,
-      () => true,
-      signal,
+    const pending = SwmHostModeMethods.prototype.confirmVmRefreshCurrentAtEventBlock.call(
+      { chain } as never, TARGET, LOCAL, () => true, signal,
     );
-
-    expect(chain.seen).toEqual([[KA_ID, { signal, onUnavailable: expect.any(Function) }]]);
+    expect(chain.seen).toEqual([[KA_ID, { signal: expect.any(AbortSignal), onUnavailable: expect.any(Function) }]]);
+    const child = (chain.seen[0]![1] as { signal: AbortSignal }).signal;
+    expect(child).not.toBe(signal);
+    expect(child.aborted).toBe(false);
+    owner.abort(new Error('worker stopped'));
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(child.aborted).toBe(true);
   });
 
   it('from the chain adapter: names an endpoint that refuses the pinned read, and not its URL', async () => {
