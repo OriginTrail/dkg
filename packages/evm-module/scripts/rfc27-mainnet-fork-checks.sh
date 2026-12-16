@@ -30,7 +30,8 @@
 #   - the getter names of those ParametersStorage fields (PS_*_GETTERS override
 #     them, and may name space-separated candidates; the first that answers is
 #     used);
-#   - the contracts that cache ParametersStorage (READERS, EXTRA_READERS);
+#   - the contracts that cache ParametersStorage (READERS; EXTRA_READERS adds
+#     more, held to the same rule);
 #   - EXPECT_VERSIONS, e.g. "PublishingConviction=10.5.0,ServiceSubscriptions=1.6.0".
 # =============================================================================
 set -uo pipefail
@@ -52,12 +53,15 @@ BUDGETS_GETTERS=${PS_BUDGETS_GETTERS:-"maxBudgetsPerSubscription"}
 CAP_GETTERS=${PS_CAP_GETTERS:-"baseServiceCapPerWindow"}
 LEAD_GETTERS=${PS_LEAD_GETTERS:-"subscriptionLeadEpochs"}
 # The contracts that cache ParametersStorage's address at initialize() and
-# expose it as parametersStorage(), at 10.2.1. ShardingTable and
-# ContextGraphWaiverStorage look it up through the Hub on every call instead.
+# expose it as parametersStorage(): every one must be in the Hub and answer the
+# new address, or the check fails. ShardingTable and ContextGraphWaiverStorage
+# look it up through the Hub on every call instead.
+# test/rfc27-mainnet-fork-checks.test.ts keeps this list in step with the contracts.
 READERS="Ask AskStorage ContextGraphs DKGStakingConvictionNFT KnowledgeAssetsLifecycle Profile PublishingConviction
-QueryInferenceSettlement RandomSampling ServiceSubscriptions StakingKPI StakingV10 StakingV10Ledger"
-# Contracts that may cache it as well. Each is checked where it exposes parametersStorage(), and noted where not.
-EXTRA_READERS=${EXTRA_READERS:-"ServiceSubscriptionsWallet QueryInferenceStorage ServiceSubscriptionsStorage ServiceSpendingStorage"}
+QueryInferenceSettlement RandomSampling ServiceSubscriptions ServiceSubscriptionsWallet StakingKPI StakingV10
+StakingV10Ledger"
+# More contracts to check the same way (space-separated), held to the same rule.
+EXTRA_READERS=${EXTRA_READERS:-}
 # ParametersStorage 10.0.4's 17 fields, which a new version must carry over unchanged.
 LEGACY_UINTS="minimumStake maximumStake stakeWithdrawalDelay nodeAskUpdateDelay operatorFeeUpdateDelay
 opWalletsLimitOnProfileCreation shardingTableSizeLimit minimumRequiredSignatures askUpperBoundFactor askLowerBoundFactor
@@ -66,10 +70,9 @@ minPcaCommitmentForCgWaiver"
 ZERO=0x0000000000000000000000000000000000000000
 # ------------------------------------------------------------------------------
 
-PASS=0; FAIL=0; WARN=0
+PASS=0; FAIL=0
 ok() { echo "✓ $*"; PASS=$((PASS + 1)); }
 bad() { echo "✗ $*"; FAIL=$((FAIL + 1)); }
-warn() { echo "! $*"; WARN=$((WARN + 1)); }
 lc() { printf '%s' "$1" | tr 'A-F' 'a-f'; }
 eq() { if [ "$(lc "$2")" = "$(lc "$3")" ]; then ok "$1: $2"; else bad "$1: $2, want $3"; fi; }
 u() { cast call "$1" "$2()(uint256)" -r "$R" 2>/dev/null | awk '{print $1}'; } # a uint getter; empty if absent
@@ -127,17 +130,11 @@ ps_value "old-account service cap per window" "$WANT_CAP" $CAP_GETTERS
 ps_value "subscription lead, epochs" "$WANT_LEAD" $LEAD_GETTERS
 
 echo; echo "== 4. re-initialized onto the new ParametersStorage"
-for n in $READERS; do
+for n in $READERS $EXTRA_READERS; do
   a=$(hubAddr "$n")
   if [ -z "$a" ] || [ "$a" = "$ZERO" ]; then bad "$n: the Hub names no such contract"; continue; fi
   p=$(addr "$a" parametersStorage)
-  if [ -z "$p" ]; then bad "$n ($a): no parametersStorage() getter"; else eq "$n.parametersStorage()" "$p" "$PS"; fi
-done
-for n in $EXTRA_READERS; do
-  a=$(hubAddr "$n")
-  if [ -z "$a" ] || [ "$a" = "$ZERO" ]; then warn "$n: the Hub names no such contract"; continue; fi
-  p=$(addr "$a" parametersStorage)
-  if [ -z "$p" ]; then echo "  ($n exposes no parametersStorage(); not a cached reader)"; else eq "$n.parametersStorage()" "$p" "$PS"; fi
+  if [ -z "$p" ]; then bad "$n ($a): parametersStorage() does not answer"; else eq "$n.parametersStorage()" "$p" "$PS"; fi
 done
 
 echo; echo "== 5. the views the 10.2.1 node calls"
@@ -167,5 +164,5 @@ for n in ParametersStorage PublishingConviction StakingV10 StakingKPI ServiceSub
   if [ -n "$want" ]; then eq "$n version" "$v" "$want"; else echo "  $n $a version $v"; fi
 done
 
-echo; echo "== summary: $PASS passed, $FAIL failed, $WARN warnings"
+echo; echo "== summary: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
