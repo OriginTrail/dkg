@@ -6,6 +6,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Changed
 
+- The node UI shows its Marketplace section to every user. Opening the UI
+  once with `?marketplace` in its address is no longer needed.
+- Base mainnet nodes use `mainnet-base-marketplace` as their Marketplace
+  Context Graph, as testnet nodes use `testnet-marketplace`. A node that
+  turns the marketplace on needs no `contextGraphId` in its settings; a node
+  that names its own graph keeps it.
 - A Conviction Account that `PublishingConviction` 10.0.8 or 10.1.0
   scheduled in full can opt in and pay for marketplace services from its
   current window's base, up to a cap per window, and then from its top-up
