@@ -2432,7 +2432,7 @@ describe('DkgChannelPlugin', () => {
       await plugin.processInbound('Already stored', 'corr-marker-initial-hang', 'owner');
       await vi.advanceTimersByTimeAsync(10);
       expect(markExternalTurnPersistedDurable).toHaveBeenCalledTimes(1);
-      const markerJob = (plugin as any).pendingMarkerPersistence.get('corr-marker-initial-hang');
+      const markerJob = (plugin as any).pendingMarkerPersistence.values().next().value;
       expect(markerJob).toMatchObject({
         attempt: 1,
         timer: null,
@@ -4038,6 +4038,43 @@ describe('DkgChannelPlugin', () => {
       },
     };
   }
+
+  it.each(['/inbound', '/inbound/stream'])('queues identical turn IDs once per agent via %s', async endpoint => {
+    const api = makeApi() as any;
+    api.runtime = makeDispatchObservingRuntime(plugin, 'same-session', 'same-session', {});
+    api.cfg = { session: { dmScope: 'main' }, agents: {} };
+    const agents = ['0x00000000000000000000000000000000000000aa', '0x00000000000000000000000000000000000000bb'];
+    let releaseStores!: () => void;
+    let releaseMarkers!: () => void;
+    const stores = new Promise<void>(resolve => { releaseStores = resolve; });
+    const markers = new Promise<void>(resolve => { releaseMarkers = resolve; });
+    const persist = vi.spyOn(client, 'storeChatTurn').mockImplementation(() => stores);
+    const mark = vi.fn(() => markers);
+    plugin.setChatTurnWriter({ markExternalTurnPersistedDurable: mark } as any);
+    plugin.register(api);
+    const port = await waitForBridgePort(plugin);
+    try {
+      for (const agentAddress of [agents[0], agents[0]!.replace('aa', 'AA'), agents[1]]) {
+        const res = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-dkg-bridge-token': 'test-token' },
+          body: JSON.stringify({ text: 'Hello', correlationId: 'shared', agentAddress }),
+        });
+        expect(res.status).toBe(200);
+        expect(await res.text()).toContain('ok');
+      }
+      expect(persist.mock.calls.map(args => args[3]?.agentAddress)).toEqual(agents);
+      releaseStores();
+      await vi.waitFor(() => expect(mark).toHaveBeenCalledTimes(2));
+      expect((plugin as any).pendingMarkerPersistence.size).toBe(2);
+    } finally {
+      releaseStores();
+      releaseMarkers();
+    }
+    await plugin.stop();
+    expect((plugin as any).pendingTurnPersistence.size).toBe(0);
+    expect((plugin as any).pendingMarkerPersistence.size).toBe(0);
+  });
 
   it.each(['/inbound', '/inbound/stream'])('keeps recall and persistence scoped together via %s', async endpoint => {
     const agentAddress = '0x0000000000000000000000000000000000000002';

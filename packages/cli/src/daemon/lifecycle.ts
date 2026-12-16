@@ -102,7 +102,6 @@ import {
   DashboardDB,
   MetricsCollector,
   OperationTracker,
-  handleNodeUIRequest,
   ChatMemoryManager,
   LogPushWorker,
   OtlpLogWorker,
@@ -232,7 +231,7 @@ import { daemonCpuProfiles } from './cpu-profile.js';
 import { daemonReadGraphRequests } from './routes/read-graphs.js';
 import { observeShareConnections } from './share-connection-timing.js';
 import { beginAsyncAdmissionTrace } from './async-admission-trace.js';
-import { authenticateHttpRequest, canAdministerNode, loadTokens } from '../auth.js';
+import { authenticateHttpRequest, loadTokens } from '../auth.js';
 import { isKnownAgentKeySigner, normalizeOperatorAgentAddresses } from '../agent-http-auth.js';
 import { answerRequestOriginRules } from './request-origin-guard.js';
 import { SqliteAgentHttpNonceStore } from '../agent-http-nonce-store.js';
@@ -481,7 +480,7 @@ import {
   refreshLocalAgentIntegrationFromUi,
 } from './local-agents.js';
 
-import { handleRequest } from './handle-request.js';
+import { dispatchDaemonRequest } from './dispatch-daemon-request.js';
 import { configureApiQueryPriority } from './api-query-priority.js';
 import { configureWritePreflightCoalescing } from './write-preflight-coalescing.js';
 import { startRetention, type RetentionHandle } from './retention-sweeps.js';
@@ -491,7 +490,7 @@ import { assertQueryConfigFitsNode } from '../update/read-graph-rollback-target.
 import { applyGraphCatalogConfig } from '../graph-catalog-config.js';
 import { loadRoutePlugins, countConfiguredPluginSpecs } from './plugin-loader.js';
 import type { MemoryGraphChangedEvent, MemoryGraphLayer } from './routes/context.js';
-import { buildChatMemoryStack, requestChatMemory } from './memory-tool-context.js';
+import { buildChatMemoryStack } from './memory-tool-context.js';
 import {
   createPromoteWorkerSupervisor,
   type PromoteWorkerConfig,
@@ -3583,13 +3582,7 @@ async function runDaemonInnerWithStartupOwnership(
       // handler (below) so it only fires after rate-limit, admission, and auth
       // have accepted the request — a rejected/unauthenticated request cannot
       // open the store-metrics gate.
-      // Scope both dashboard reads and all channel persistence to the same
-      // authenticated agent, including Prime Agent and Hermes' inline writes.
-      const requestMemory = requestChatMemory(memoryManager, authentication);
-      const handled = await handleNodeUIRequest(req, res, reqUrl, dashDb, nodeUiStaticDir, undefined, metricsCollector, uiToken, requestMemory, llmSettings, telemetrySettings, resolveCorsOrigin(req, corsAllowed), relayStatsProvider, () => metricsPresence.mark(), canAdministerNode(authentication));
-      if (handled) return;
-
-      await handleRequest({
+      await dispatchDaemonRequest({
         req,
         res,
         authentication,
@@ -3605,7 +3598,7 @@ async function runDaemonInnerWithStartupOwnership(
         opWallets: evmSigning.addresses,
         network,
         tracker,
-        memoryManager: requestMemory,
+        memoryManager,
         bridgeAuthToken,
         nodeVersion,
         nodeCommit,
@@ -3631,6 +3624,10 @@ async function runDaemonInnerWithStartupOwnership(
         marketplaceSeller: marketplaceSeller?.seller,
         emitMemoryGraphChanged,
         emitNotification,
+      }, {
+        url: reqUrl, staticDir: nodeUiStaticDir, metricsCollector, uiToken, llmSettings,
+        telemetrySettings, corsOrigin: resolveCorsOrigin(req, corsAllowed), relayStatsProvider,
+        markMetricsConsumer: () => metricsPresence.mark(),
       });
     } catch (err: any) {
       // Single top-level error→HTTP mapping (in http-utils.ts

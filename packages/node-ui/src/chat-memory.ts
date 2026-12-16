@@ -290,7 +290,7 @@ Always include LIMIT (default 50). Use FILTER with regex or CONTAINS for text se
 
 export class ChatMemoryManager {
   private initialization?: Promise<void>;
-  private readonly byAgent = new Map<string, ChatMemoryManager>();
+  private registry: { config: LlmConfig; byAgent: Map<string, ChatMemoryManager> };
   private knownSessions = new Set<string>();
   private readonly llmClient = new LlmClient();
   private readonly agentContextGraph: string;
@@ -300,10 +300,12 @@ export class ChatMemoryManager {
 
   constructor(
     private tools: MemoryToolContext,
-    private llmConfig: LlmConfig,
+    llmConfig: LlmConfig,
     options?: ChatMemoryManagerOptions,
   ) {
     this.agentAddress = options?.agentAddress;
+    this.registry = { config: llmConfig, byAgent: new Map() };
+    if (this.agentAddress) this.registry.byAgent.set(this.agentAddress.toLowerCase(), this);
     this.agentContextGraph = options?.contextGraphId ?? AGENT_CONTEXT_GRAPH;
     this.chatTurnsAssertion = options?.assertionName ?? CHAT_TURNS_ASSERTION;
   }
@@ -315,13 +317,13 @@ export class ChatMemoryManager {
   /** Independent session and initialization state for the selected WM namespace. */
   forAgent(agentAddress: string): ChatMemoryManager {
     const key = agentAddress.toLowerCase();
-    if (this.agentAddress?.toLowerCase() === key) return this;
-    let scoped = this.byAgent.get(key);
+    let scoped = this.registry.byAgent.get(key);
     if (!scoped) {
       scoped = new ChatMemoryManager(this.tools, this.llmConfig, {
         agentAddress: key, contextGraphId: this.agentContextGraph, assertionName: this.chatTurnsAssertion,
       });
-      this.byAgent.set(key, scoped);
+      scoped.registry = this.registry;
+      this.registry.byAgent.set(key, scoped);
     }
     return scoped;
   }
@@ -331,8 +333,11 @@ export class ChatMemoryManager {
   }
 
   updateConfig(llmConfig: LlmConfig): void {
-    this.llmConfig = llmConfig;
-    for (const scoped of this.byAgent.values()) scoped.updateConfig(llmConfig);
+    this.registry.config = llmConfig;
+  }
+
+  private get llmConfig(): LlmConfig {
+    return this.registry.config;
   }
 
   /**

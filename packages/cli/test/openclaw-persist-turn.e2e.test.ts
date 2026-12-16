@@ -123,18 +123,22 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
     const other = '0x0000000000000000000000000000000000000012';
     const session = channel.newSession();
     const stored = channel.storeSessionId(session);
-    const id = newTurnId();
-    const saved = await fixture.persistTurn(turn(session, id), channel.path, address);
-    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
-    const read = fixture.historyAs(address);
-    const base = '/api/memory/sessions';
-    const path = `${base}/${encodeURIComponent(stored)}`;
-    const detail = await read<{ messages: HistoryMessage[] }>(path);
-    expect(detail.messages.map(m => m.text)).toEqual([USER_TEXT, ASSISTANT_TEXT]);
-    const delta = await read<GraphDeltaResponse>(`${path}/graph-delta?turnId=${id}`);
-    expect(summarizeGraphDelta(delta).turns).toEqual([scopedSubject(stored, id)]);
-    const isolated = await fixture.historyAs(other)<{ sessions: { session: string }[] }>(base);
-    expect(isolated.sessions.map(s => s.session)).not.toContain(stored);
+    const ids = [newTurnId(), newTurnId()];
+    const owners = [address, other];
+    for (const [i, owner] of owners.entries()) {
+      const body = turn(session, ids[i], { userMessage: `sender-${i}` });
+      const saved = await fixture.persistTurn(body, channel.path, owner);
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+    }
+    for (const [i, owner] of owners.entries()) {
+      const read = fixture.historyAs(owner);
+      const path = `/api/memory/sessions/${encodeURIComponent(stored)}`;
+      const detail = await read<{ messages: HistoryMessage[] }>(path);
+      expect(detail.messages.map(m => m.text)).toEqual([`sender-${i}`, ASSISTANT_TEXT]);
+      const delta = await read<GraphDeltaResponse>(`${path}/graph-delta?turnId=${ids[i]}`);
+      expect(delta.watermark.turnCount).toBe(1);
+      expect(summarizeGraphDelta(delta).turns).toEqual([scopedSubject(stored, ids[i]!)]);
+    }
     expect(await listed(stored)).toBeUndefined();
   });
 

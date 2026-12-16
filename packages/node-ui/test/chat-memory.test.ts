@@ -1095,7 +1095,10 @@ describe('ChatMemoryManager WM write discipline', () => {
     const root = createManager();
     const address = '0x00000000000000000000000000000000000000aa';
     const writer = root.forAgent(address);
-    const reader = root.forAgent(address.replace('aa', 'AA'));
+    const other = root.forAgent(address.replace('aa', 'bb'));
+    const reader = other.forAgent(address.replace('aa', 'AA'));
+    expect(writer.forAgent(other.agentAddress!)).toBe(other);
+    expect(root.forAgent(address)).toBe(reader);
     expect(reader).toBe(writer);
     await Promise.all([writer.ensureInitialized(), reader.ensureInitialized()]);
     await root.forAgent(address).getChatTurnPersistenceState('session', 't1');

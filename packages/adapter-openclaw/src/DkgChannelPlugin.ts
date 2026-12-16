@@ -42,7 +42,8 @@ import {
   scrubStaleWorkspaceAliases,
 } from './openclaw-config.js';
 
-export const CHANNEL_NAME = 'dkg-ui';
+import { CHANNEL_NAME, sanitizeIdentity, turnKey, turnSession } from './channel-turn-key.js';
+export { CHANNEL_NAME };
 const DEFAULT_CHANNEL_ACCOUNT_ID = 'default';
 const TURN_PERSIST_RETRY_DELAYS_MS = [250, 1_000] as const;
 const CHANNEL_RESPONSE_TIMEOUT_MS = 15 * 60_000;
@@ -70,11 +71,6 @@ function buildStreamErrorEvent(err: any): Record<string, unknown> {
   return isAgentResponseTimeoutError(err)
     ? { type: 'error', ...buildAgentTimeoutResponseBody() }
     : { type: 'error', error: err?.message ?? String(err) };
-}
-
-/** Strip identity to safe characters and cap length to prevent injection into session keys / URIs. */
-function sanitizeIdentity(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'unknown';
 }
 
 function finalizeAgentReplyText(text: string): string {
@@ -316,6 +312,7 @@ interface PersistTurnOptions {
 }
 
 interface ExternalTurnMarkerPersistOptions {
+  queueKey: string;
   sessionKey?: string;
   turnId: string;
   user: string;
@@ -1000,16 +997,16 @@ export class DkgChannelPlugin {
     }
   }
 
-  private deletePendingTurnPersistence(correlationId: string): void {
-    const job = this.pendingTurnPersistence.get(correlationId);
+  private deletePendingTurnPersistence(queueKey: string): void {
+    const job = this.pendingTurnPersistence.get(queueKey);
     if (job?.timer) clearTimeout(job.timer);
-    this.pendingTurnPersistence.delete(correlationId);
+    this.pendingTurnPersistence.delete(queueKey);
     this.notifyStopIdle();
   }
 
-  private reservePendingTurnPersistence(correlationId: string, allowDuringShutdown: boolean): void {
-    if (this.pendingTurnPersistence.has(correlationId)) return;
-    this.pendingTurnPersistence.set(correlationId, {
+  private reservePendingTurnPersistence(queueKey: string, allowDuringShutdown: boolean): void {
+    if (this.pendingTurnPersistence.has(queueKey)) return;
+    this.pendingTurnPersistence.set(queueKey, {
       attempt: 0,
       timer: null,
       allowDuringShutdown,
@@ -1025,10 +1022,10 @@ export class DkgChannelPlugin {
     this.notifyStopIdle();
   }
 
-  private deletePendingMarkerPersistence(correlationId: string): void {
-    const job = this.pendingMarkerPersistence.get(correlationId);
+  private deletePendingMarkerPersistence(queueKey: string): void {
+    const job = this.pendingMarkerPersistence.get(queueKey);
     if (job?.timer) clearTimeout(job.timer);
-    this.pendingMarkerPersistence.delete(correlationId);
+    this.pendingMarkerPersistence.delete(queueKey);
     this.notifyStopIdle();
   }
 
@@ -1958,7 +1955,7 @@ export class DkgChannelPlugin {
       aborted = true; // Stop dangling deliver() callbacks from queuing
 
       if (terminalState === 'cancelled' && dispatchTerminal == null) {
-        this.reservePendingTurnPersistence(correlationId, true);
+        this.reservePendingTurnPersistence(turnKey(identity, correlationId, opts?.agentAddress), true);
         void dispatchCompletion.finally(() => {
           persistResolvedTerminalState();
         });
@@ -2108,11 +2105,8 @@ export class DkgChannelPlugin {
     opts?: PersistTurnOptions,
     allowDuringShutdown = false,
   ): Promise<void> {
-    // Non-owner identities (e.g. background workers) get their own session
-    // so they don't pollute the user's DKG UI chat history.
-    const sessionId = identity && identity !== 'owner'
-      ? `openclaw:${CHANNEL_NAME}:${sanitizeIdentity(identity)}`
-      : `openclaw:${CHANNEL_NAME}`;
+    const sessionId = turnSession(identity);
+    const queueKey = turnKey(identity, correlationId, opts?.agentAddress);
     const persistedUserMessage = opts?.persistUserMessage ?? userMessage;
     await this.client.storeChatTurn(
       sessionId,
@@ -2126,13 +2120,14 @@ export class DkgChannelPlugin {
         ...(opts?.failureReason != null ? { failureReason: opts.failureReason } : {}),
       },
     );
-    if (this.stopping && !this.pendingTurnPersistence.has(correlationId)) {
+    if (this.stopping && !this.pendingTurnPersistence.has(queueKey)) {
       this.api?.logger.warn?.(
         `[dkg-channel] Turn persistence for ${correlationId} completed after shutdown marker drain; skipping late ChatTurnWriter marker job.`,
       );
       return;
     }
     await this.markExternalTurnPersistedAfterStore({
+      queueKey,
       sessionKey: opts?.sessionKey,
       turnId: opts?.turnId ?? correlationId,
       user: opts?.markerUser ?? persistedUserMessage,
@@ -2150,7 +2145,7 @@ export class DkgChannelPlugin {
     if (!this.chatTurnWriter) return;
     if (!opts.sessionKey) return;
     const markerWrite = this.writeExternalTurnMarker(opts);
-    this.pendingMarkerPersistence.set(opts.correlationId, {
+    this.pendingMarkerPersistence.set(opts.queueKey, {
       attempt: 1,
       timer: null,
       allowDuringShutdown,
@@ -2159,7 +2154,7 @@ export class DkgChannelPlugin {
     });
     try {
       await markerWrite;
-      this.deletePendingMarkerPersistence(opts.correlationId);
+      this.deletePendingMarkerPersistence(opts.queueKey);
     } catch (err: any) {
       this.scheduleExternalTurnMarkerRetry(opts, 1, allowDuringShutdown, err);
     }
@@ -2182,12 +2177,12 @@ export class DkgChannelPlugin {
     err: any,
   ): void {
     if (!this.chatTurnWriter || !this.canContinuePersistenceAttempt(allowDuringShutdown)) {
-      this.deletePendingMarkerPersistence(opts.correlationId);
+      this.deletePendingMarkerPersistence(opts.queueKey);
       return;
     }
     const retryDelayMs = TURN_PERSIST_RETRY_DELAYS_MS[attempt - 1];
     if (retryDelayMs == null) {
-      this.deletePendingMarkerPersistence(opts.correlationId);
+      this.deletePendingMarkerPersistence(opts.queueKey);
       this.api?.logger.warn?.(
         `[dkg-channel] ChatTurnWriter marker failed permanently after ${attempt} retry attempt(s) for ${opts.correlationId}: ${err?.message ?? err}`,
       );
@@ -2196,15 +2191,15 @@ export class DkgChannelPlugin {
     this.api?.logger.warn?.(
       `[dkg-channel] Turn persisted but ChatTurnWriter marker failed for ${opts.correlationId}; retrying marker in ${retryDelayMs}ms: ${err?.message ?? err}`,
     );
-    const existing = this.pendingMarkerPersistence.get(opts.correlationId);
+    const existing = this.pendingMarkerPersistence.get(opts.queueKey);
     if (existing?.timer) clearTimeout(existing.timer);
     const timer = setTimeout(() => {
       if (!this.chatTurnWriter || !this.canContinuePersistenceAttempt(allowDuringShutdown)) {
-        this.deletePendingMarkerPersistence(opts.correlationId);
+        this.deletePendingMarkerPersistence(opts.queueKey);
         return;
       }
       const markerWrite = this.writeExternalTurnMarker(opts);
-      this.pendingMarkerPersistence.set(opts.correlationId, {
+      this.pendingMarkerPersistence.set(opts.queueKey, {
         attempt: attempt + 1,
         timer: null,
         allowDuringShutdown,
@@ -2213,13 +2208,13 @@ export class DkgChannelPlugin {
       });
       void markerWrite
         .then(() => {
-          this.deletePendingMarkerPersistence(opts.correlationId);
+          this.deletePendingMarkerPersistence(opts.queueKey);
         })
         .catch((nextErr: any) => {
           this.scheduleExternalTurnMarkerRetry(opts, attempt + 1, allowDuringShutdown, nextErr);
         });
     }, retryDelayMs);
-    this.pendingMarkerPersistence.set(opts.correlationId, {
+    this.pendingMarkerPersistence.set(opts.queueKey, {
       attempt,
       timer,
       allowDuringShutdown,
@@ -2237,7 +2232,8 @@ export class DkgChannelPlugin {
     opts?: PersistTurnOptions,
     allowDuringShutdown = false,
   ): void {
-    const existing = this.pendingTurnPersistence.get(correlationId);
+    const queueKey = turnKey(identity, correlationId, opts?.agentAddress);
+    const existing = this.pendingTurnPersistence.get(queueKey);
     if (
       !this.canContinuePersistenceAttempt(allowDuringShutdown)
       || (existing && existing.attempt > 0)
@@ -2246,7 +2242,7 @@ export class DkgChannelPlugin {
     const attemptPersist = (attempt: number): void => {
       if (!this.canContinuePersistenceAttempt(allowDuringShutdown)) return;
       const persistWrite = this.persistTurn(userMessage, assistantReply, correlationId, identity, opts, allowDuringShutdown);
-      this.pendingTurnPersistence.set(correlationId, {
+      this.pendingTurnPersistence.set(queueKey, {
         attempt,
         timer: null,
         allowDuringShutdown,
@@ -2254,21 +2250,21 @@ export class DkgChannelPlugin {
       });
       void persistWrite
         .then(() => {
-          this.deletePendingTurnPersistence(correlationId);
+          this.deletePendingTurnPersistence(queueKey);
         })
         .catch((err: any) => {
-          const currentJob = this.pendingTurnPersistence.get(correlationId);
+          const currentJob = this.pendingTurnPersistence.get(queueKey);
           if (!currentJob) {
             return;
           }
           if (!this.canContinuePersistenceAttempt(allowDuringShutdown)) {
-            this.deletePendingTurnPersistence(correlationId);
+            this.deletePendingTurnPersistence(queueKey);
             return;
           }
 
           const retryDelayMs = TURN_PERSIST_RETRY_DELAYS_MS[attempt - 1];
           if (retryDelayMs == null) {
-            this.deletePendingTurnPersistence(correlationId);
+            this.deletePendingTurnPersistence(queueKey);
             this.api?.logger.warn?.(
               `[dkg-channel] Turn persistence failed permanently after ${attempt} attempt(s): ${err.message}`,
             );
@@ -2280,14 +2276,14 @@ export class DkgChannelPlugin {
           );
           const timer = setTimeout(() => {
             if (!this.canContinuePersistenceAttempt(allowDuringShutdown)) {
-              this.deletePendingTurnPersistence(correlationId);
+              this.deletePendingTurnPersistence(queueKey);
               return;
             }
-            const job = this.pendingTurnPersistence.get(correlationId);
+            const job = this.pendingTurnPersistence.get(queueKey);
             if (!job) return;
             attemptPersist(attempt + 1);
           }, retryDelayMs);
-          this.pendingTurnPersistence.set(correlationId, {
+          this.pendingTurnPersistence.set(queueKey, {
             attempt,
             timer,
             allowDuringShutdown,
