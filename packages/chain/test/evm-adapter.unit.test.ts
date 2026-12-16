@@ -4738,9 +4738,11 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
     expect(caught.cause).toBeDefined(); // original error preserved
   });
 
-  it('keeps the mined publish and PCA amounts if the diagnostic block lookup fails', async () => {
+  it.each(['available', 'offline'])('attributes a mined PCA publish to the selected wallet with %s history', async history => {
     const { getPcaLogicInterface } = await import('../src/evm-adapter-errors.js');
-    const { a } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    const { pcaReader } = await import('./pca-attribution-reader.js');
+    const { a, walletA, walletB } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    expect(walletB.address).not.toBe(walletA.address);
     const kas = new ethers.Interface(['event KnowledgeAssetCreated(uint256 id, address author)']);
     const created = kas.encodeEventLog('KnowledgeAssetCreated', [55n, ethers.ZeroAddress]);
     const covered = getPcaLogicInterface().encodeEventLog('CostCovered', [7n, 42n, 1000n, 700n, 500n, 200n]);
@@ -4752,11 +4754,18 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
     }));
     (a as any).dispatchSerializedV10Write = dispatch;
     (a as any).getFinalizedBlockTimestamp = recorder(async () => 1_700);
-    const getBlock = recorder(async (_height: number) => { throw new Error('historical header unavailable'); });
+    const getBlock = recorder(async (_height: number) => {
+      if (history === 'offline') throw new Error('historical header unavailable');
+      return { hash: `0x${'cd'.repeat(32)}` };
+    });
+    const evidence = pcaReader((a as any).hubAddress, 123, 7n);
     const readTip = (a as any).readTipProvider.bind(a);
     (a as any).readTipProvider = (label: string, read: (rpc: unknown) => unknown, opts: unknown) =>
-      label === 'publish.attribution' ? read({ getBlock }) : readTip(label, read, opts);
-    const result = await a.createKnowledgeAssets(makeV10PublishParams());
+      label === 'publish.attribution' ? read({ getBlock, call: evidence.call }) : readTip(label, read, opts);
+    const result = await a.createKnowledgeAssets({
+      ...makeV10PublishParams(walletB.address), publisherNodeIdentityId: 33n,
+    });
+    expect(evidence.lookups).toEqual([walletB.address]);
     expect(getBlock.calls).toEqual([[123]]);
     expect(dispatch.calls).toHaveLength(1);
     expect(result).toMatchObject({
@@ -4765,8 +4774,14 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
         accountId: 7n, epoch: 42, baseCost: 1000n, discountedCost: 700n, drawnFromEpoch: 500n, drawnFromTopUp: 200n,
       },
       publishAttribution: {
-        pcaAccountId: '7', signerNodeIdentityId: null, allocationStatus: 'unknown',
-        allocationNode: null, pcaPrimaryNode: null, publisherDiffersFromPrimary: null,
+        signerWallet: walletB.address, publisherNodeIdentityId: '33', pcaAccountId: '7',
+        ...(history === 'available' ? {
+          signerNodeIdentityId: '11', pcaPrimaryNode: '22', allocationNode: '22',
+          allocationStatus: 'designated', publisherDiffersFromPrimary: true,
+        } : {
+          signerNodeIdentityId: null, allocationStatus: 'unknown', allocationNode: null,
+          pcaPrimaryNode: null, publisherDiffersFromPrimary: null,
+        }),
       },
     });
   });
