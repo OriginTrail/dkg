@@ -4041,6 +4041,20 @@ describe('DkgChannelPlugin', () => {
     };
   }
 
+  it('keeps a scoped worker named owner! out of the owner transcript and persistence session', async () => {
+    const sessions: string[] = [];
+    const api = makeApi() as any;
+    api.runtime = makeDispatchObservingRuntime(plugin, 'shared', '', { sessions });
+    api.cfg = { session: { dmScope: 'main' }, agents: {} };
+    const store = vi.spyOn(client, 'storeChatTurn').mockResolvedValue(undefined);
+    plugin.register(api);
+    const agentAddress = '0x' + 'aa'.repeat(20);
+    await plugin.processInbound('private', 'turn', 'owner', { agentAddress });
+    await plugin.processInbound('work', 'turn', 'owner!', { agentAddress });
+    expect(sessions).toEqual([`agent:agent-1:dkg-ui:${agentAddress}:owner`, `agent:agent-1:dkg-ui:${agentAddress}:worker:owner`]);
+    expect(store.mock.calls.map(args => args[0])).toEqual(['openclaw:dkg-ui', 'openclaw:dkg-ui:owner']);
+  });
+
   it('passes distinct owner transcripts and sender IDs to legacy dispatch', async () => {
     const sessions = new Map<string, string>();
     const routeInboundMessage = vi.fn(async (message: any) => {

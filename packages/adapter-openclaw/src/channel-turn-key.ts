@@ -21,7 +21,11 @@ export function turnKey(identity: string, turnId: string, address?: string): str
 /** Upstream dmScope can map every peer to one main session. Pin a
  * separate transcript for a verified agent even with owner identity. */
 export function conversationPeer(identity: string, address?: string): string {
-  if (address) return `dkg-ui:${address.toLowerCase()}:${sanitizeIdentity(identity || 'owner')}`;
+  if (address) {
+    // Keep owner distinct from any worker even if its name sanitizes to 'owner'.
+    const slot = identity && identity !== 'owner' ? `worker:${sanitizeIdentity(identity)}` : 'owner';
+    return `dkg-ui:${address.toLowerCase()}:${slot}`;
+  }
   // Reserve the owner prefix even on legacy runtimes routing by sender alone.
   return /^dkg-ui:/i.test(identity) ? sanitizeIdentity(identity) : identity || 'owner';
 }

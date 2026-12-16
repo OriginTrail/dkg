@@ -113,6 +113,9 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
       const detail = await read<{ messages: HistoryMessage[] }>(`${path}?agentAddress=${owners[1 - i]}`);
       expect(detail.messages.map(m => m.text)).toEqual([`agent-${i}`, ASSISTANT_TEXT]);
       const delta = await read<GraphDeltaResponse>(`${path}/graph-delta?turnId=${id}`);
+      const texts = delta.triples.filter(t => t.predicate === `${SCHEMA_ORG}text`).map(t => t.object);
+      expect(texts).toContain(`agent-${i}`);
+      expect(texts).not.toContain(`agent-${1 - i}`);
       expect(delta.watermark.turnCount).toBe(1);
       expect(summarizeGraphDelta(delta).turns).toEqual([scopedSubject(session, id)]);
     }
@@ -138,6 +141,9 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
       const detail = await read<{ messages: HistoryMessage[] }>(path);
       expect(detail.messages.map(m => m.text)).toEqual([`sender-${i}`, ASSISTANT_TEXT]);
       const delta = await read<GraphDeltaResponse>(`${path}/graph-delta?turnId=${id}`);
+      const texts = delta.triples.filter(t => t.predicate === `${SCHEMA_ORG}text`).map(t => t.object);
+      expect(texts).toContain(`sender-${i}`);
+      expect(texts).not.toContain(`sender-${1 - i}`);
       expect(delta.watermark.turnCount).toBe(1);
       expect(summarizeGraphDelta(delta).turns).toEqual([scopedSubject(stored, id)]);
     }
