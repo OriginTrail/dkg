@@ -30,7 +30,7 @@ import {
  * reset/compaction replays skip same-text occurrences safely.
  */
 
-import { markerCursor, TranscriptMarkers } from "./chat-transcript-markers.js";
+import { isScopedMarkerCursor, markerCursor, TranscriptMarkers } from "./chat-transcript-markers.js";
 
 interface Logger {
   info?: (...args: unknown[]) => void;
@@ -96,7 +96,7 @@ interface ChatTurnStoreStatus {
 }
 
 interface ChatTurnStoreStatusClient {
-  getChatTurnStoreStatus?: (sessionIds: string[], agentAddress?: string) => Promise<ChatTurnStoreStatus>;
+  getChatTurnStoreStatus?: (sessionIds: string[]) => Promise<ChatTurnStoreStatus>;
 }
 
 interface DurableCursorKeySnapshot {
@@ -2360,7 +2360,7 @@ export class ChatTurnWriter {
   }
 
   private markDurableCursorKeyUntrusted(key: string | undefined): void {
-    if (typeof key === "string" && key.length > 0) {
+    if (typeof key === "string" && key.length > 0 && !isScopedMarkerCursor(key)) {
       this.untrustedDaemonCursorKeys.add(key);
     }
   }
@@ -2420,23 +2420,11 @@ export class ChatTurnWriter {
     const untrustedKeys = allKeys.filter((key) =>
       this.untrustedDaemonCursorKeys.has(key) && this.hasDurableCursorState(key)
     );
-    const owners = this.externalTurnMarkers.owners(externalCursorKey)
-      .filter(({ key }) => this.untrustedDaemonCursorKeys.has(key));
-    if (!untrustedKeys.length && !owners.length) return;
+    if (!untrustedKeys.length) return;
     const validationSnapshots = this.snapshotDurableCursorKeys(untrustedKeys);
     try {
-      const [status, checks] = await Promise.all([
-        untrustedKeys.length ? statusReader.call(client, candidateSessionIds) : undefined,
-        Promise.allSettled(owners.map(({ address }) => statusReader.call(client, [], address))),
-      ]);
+      const status = await statusReader.call(client, candidateSessionIds);
       if (this.client !== client) return;
-      // A missing store never authorizes replay into another agent's store.
-      // Retain the scoped marker for a later validation if this probe failed.
-      checks.forEach((check, i) => {
-        if (check.status === "rejected") this.logger.warn?.("Unable to check transcript owner", check.reason);
-        else if (check.value.hasAnyChatTurnData) this.markDurableCursorKeyTrusted(owners[i]!.key);
-      });
-      if (!status) return;
       const staleKeys = new Set<string>();
       const untrustedKeySet = new Set(untrustedKeys);
       if (!status.hasAnyChatTurnData) {

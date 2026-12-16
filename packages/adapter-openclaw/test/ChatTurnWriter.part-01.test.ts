@@ -277,15 +277,13 @@ describe("ChatTurnWriter", () => {
     });
 
 
-    it("validates scoped and default stores in parallel without trusting an obsolete client", async () => {
-      const owners = ["0x" + "aa".repeat(20), "0x" + "bb".repeat(20)];
-      const sessionKey = "owner-switch";
-      for (const agentAddress of [...owners, undefined]) {
-        await writer.markExternalTurnPersistedDurable({ sessionKey, agentAddress, turnId: "direct", user: "ask", assistant: "reply" });
-      }
+    it("ignores stale default-store checks from a replaced client", async () => {
+      await writer.markExternalTurnPersistedDurable({
+        sessionKey: "owner-switch", turnId: "direct", user: "ask", assistant: "reply",
+      });
       let finish!: () => void;
       const gate = new Promise<void>(resolve => { finish = resolve; });
-      const probe = vi.fn(async (_ids: string[], _owner?: string) => {
+      const probe = vi.fn(async () => {
         await gate;
         return { hasAnyChatTurnData: true, existingSessionIds: [] };
       });
@@ -293,16 +291,15 @@ describe("ChatTurnWriter", () => {
         "openclaw:tg:acct:conv:owner-switch", "openclaw:transcript:owner-switch");
       writer.setClient({ getChatTurnStoreStatus: probe });
       const pending = check();
-      const started = probe.mock.calls.map(call => call[1]);
-      const next = vi.fn(async (_ids: string[], _owner?: string) => ({ hasAnyChatTurnData: true, existingSessionIds: [] }));
+      expect(probe).toHaveBeenCalledOnce();
+      const next = vi.fn(async () => ({ hasAnyChatTurnData: true, existingSessionIds: [] }));
       writer.setClient({ getChatTurnStoreStatus: next });
       finish();
       await pending;
-      expect(started).toEqual([undefined, ...owners]);
       await check();
-      expect(next.mock.calls.map(call => call[1])).toEqual([undefined, ...owners]);
+      expect(next).toHaveBeenCalledOnce();
       await check();
-      expect(next).toHaveBeenCalledTimes(3);
+      expect(next).toHaveBeenCalledOnce();
     });
 
     it("consumes only the stripped owner's ticket when replaying a shared transcript after restart", async () => {
@@ -344,14 +341,12 @@ describe("ChatTurnWriter", () => {
       }
     });
 
-    it.each(["restart", "refresh", "empty owner store"])("checks scoped markers in their owner's store after %s", async mode => {
+    it.each(["restart", "refresh"])("retains scoped exclusions and clears stale legacy markers after %s", async mode => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chatturnwriter-owner-"));
       const owner = "0x00000000000000000000000000000000000000bc";
       const makeClient = () => ({
         storeChatTurn: vi.fn().mockResolvedValue(undefined),
-        getChatTurnStoreStatus: vi.fn(async (_ids: string[], address?: string) => ({
-          hasAnyChatTurnData: address === owner && mode !== "empty owner store", existingSessionIds: [],
-        })),
+        getChatTurnStoreStatus: vi.fn().mockResolvedValue({ hasAnyChatTurnData: false, existingSessionIds: [] }),
       });
       const create = (client: ReturnType<typeof makeClient>) =>
         new ChatTurnWriter({ client, logger: mockLogger, stateDir: dir, stateLayout: "direct" });
@@ -374,7 +369,7 @@ describe("ChatTurnWriter", () => {
           ],
         }, ctx);
         await writer.flush();
-        expect(client.getChatTurnStoreStatus).toHaveBeenCalledWith([], owner);
+        expect(client.getChatTurnStoreStatus).toHaveBeenCalledOnce();
         expect(client.getChatTurnStoreStatus).toHaveBeenCalledWith(expect.any(Array));
         expect(client.storeChatTurn).not.toHaveBeenCalled();
         writer.flushSync();
@@ -384,6 +379,28 @@ describe("ChatTurnWriter", () => {
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
+    });
+
+    it("skips a scoped turn without probing any store after a client change", async () => {
+      const sessionKey = "scoped-only";
+      await writer.markExternalTurnPersistedDurable({
+        sessionKey, turnId: "scoped", user: "question", assistant: "answer", agentAddress: "0x" + "ab".repeat(20),
+      });
+      const client = {
+        getChatTurnStoreStatus: vi.fn().mockRejectedValue(new Error("store unavailable")),
+        storeChatTurn: vi.fn().mockResolvedValue(undefined),
+      };
+      writer.setClient(client);
+      await writer.onAgentEnd({
+        sessionId: "openclaw:tg:acct:conv:scoped-only",
+        messages: [
+          { role: "user", content: "question", context: { channelId: "dkg-ui", turnId: "scoped" } },
+          { role: "assistant", content: "answer" },
+        ],
+      }, { channelId: "tg", accountId: "acct", conversationId: "conv", sessionKey });
+      await writer.flush();
+      expect(client.getChatTurnStoreStatus).not.toHaveBeenCalled();
+      expect(client.storeChatTurn).not.toHaveBeenCalled();
     });
 
     it("preserves loaded direct-channel markers when daemon has chat data but the Telegram session is absent", async () => {

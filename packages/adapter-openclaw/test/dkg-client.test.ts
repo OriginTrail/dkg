@@ -236,21 +236,6 @@ describe('DkgDaemonClient', () => {
     expect(body.subGraphName).toBe('protocols');
   });
 
-  it('queries the stored marker owner without looking up the default identity', async () => {
-    const owner = '0x00000000000000000000000000000000000000bc';
-    fetchResponses.push(
-      Response.json({ result: { bindings: [{ c: '1' }] } }),
-      Response.json({ result: { bindings: [{ sid: '"openclaw:dkg-ui"' }] } }),
-    );
-    await expect(client.getChatTurnStoreStatus(['openclaw:dkg-ui'], owner)).resolves.toEqual({
-      hasAnyChatTurnData: true, existingSessionIds: ['openclaw:dkg-ui'],
-    });
-    expect(fetchCalls).toHaveLength(2);
-    for (const [, init] of fetchCalls) expect(JSON.parse(init?.body as string)).toMatchObject({
-      agentAddress: owner, assertionName: 'chat-turns', view: 'working-memory',
-    });
-  });
-
   it('getChatTurnStoreStatus queries chat-turn WM status and returns matching sessions', async () => {
     fetchResponses.push(
       new Response(JSON.stringify({

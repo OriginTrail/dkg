@@ -343,8 +343,9 @@ describe("ChatTurnWriter", () => {
     });
 
 
-    it("T84 — external markers are correlation-bound, not content-only", async () => {
+    it.each([undefined, "0x" + "bc".repeat(20)])("T84 — a later exact marker preserves the earlier identical pair for %s", async agentAddress => {
       await writer.markExternalTurnPersistedDurable({
+        agentAddress,
         sessionKey: "agent:main:main",
         turnId: "node-ui-corr-2",
         user: "same question",
@@ -357,17 +358,17 @@ describe("ChatTurnWriter", () => {
       // for both same-content pairs (cold-start clamp would otherwise
       // discard the first pair entirely, defeating this test's
       // verification that markers are correlation-bound, not content-only).
-      restarted.onAgentEnd({
+      await restarted.onAgentEnd({
         sessionId: "seed",
         messages: [
           { role: "user", content: "__seed__" },
           { role: "assistant", content: "__seed__reply__" },
         ],
       }, { channelId: "telegram", sessionKey: "agent:main:main" });
-      await flushMicrotasks();
+      await restarted.flush();
       mockClient.storeChatTurn.mockClear();
 
-      restarted.onAgentEnd({
+      await restarted.onAgentEnd({
         sessionId: "test",
         messages: [
           { role: "user", content: "__seed__" },              // saved
@@ -378,7 +379,7 @@ describe("ChatTurnWriter", () => {
           { role: "assistant", content: "same answer" },
         ],
       }, { channelId: "telegram", sessionKey: "agent:main:main" });
-      await flushMicrotasks();
+      await restarted.flush();
 
       expect(mockClient.storeChatTurn).toHaveBeenCalledTimes(1);
       expect(mockClient.storeChatTurn.mock.calls[0][1]).toBe("same question");

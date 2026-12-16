@@ -2,7 +2,13 @@
 // A transcript can contain direct turns from several agent stores. Keep each
 // store's markers (including ordered counts) in its own durable cursor. Legacy
 // keys are still validated against the daemon's default store.
-const scoped = /^agent:(0x[0-9a-f]{40}):(openclaw:transcript:.+)$/;
+const scoped = /^agent:0x[0-9a-f]{40}:(openclaw:transcript:.+)$/;
+
+// Scoped markers exclude a direct turn from default-store replay even if
+// the original agent store is now empty or unavailable.
+export function isScopedMarkerCursor(key: string): boolean {
+  return scoped.test(key);
+}
 
 export function markerCursor(base: string, owner?: string): string {
   if (!base || owner === undefined) return base;
@@ -16,7 +22,7 @@ export class TranscriptMarkers extends Map<string, Map<string, number>> {
   private readonly byTranscript = new Map<string, Set<string>>();
 
   override set(key: string, markers: Map<string, number>): this {
-    const base = scoped.exec(key)?.[2];
+    const base = scoped.exec(key)?.[1];
     if (base) {
       const keys = this.byTranscript.get(base) ?? new Set<string>();
       this.byTranscript.set(base, keys.add(key));
@@ -25,7 +31,7 @@ export class TranscriptMarkers extends Map<string, Map<string, number>> {
   }
 
   override delete(key: string): boolean {
-    const base = scoped.exec(key)?.[2];
+    const base = scoped.exec(key)?.[1];
     if (base) {
       const keys = this.byTranscript.get(base);
       keys?.delete(key);
@@ -41,10 +47,5 @@ export class TranscriptMarkers extends Map<string, Map<string, number>> {
 
   cursors(base?: string): string[] {
     return base ? [base, ...(this.byTranscript.get(base) ?? [])] : [];
-  }
-
-  owners(base?: string): Array<{ key: string; address: string }> {
-    if (!base) return [];
-    return Array.from(this.byTranscript.get(base) ?? [], key => ({ key, address: scoped.exec(key)![1]! }));
   }
 }
