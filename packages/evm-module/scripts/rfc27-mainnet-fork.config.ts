@@ -53,21 +53,10 @@ import * as path from 'path';
 
 import { task } from 'hardhat/config';
 import { TASK_RUN } from 'hardhat/builtin-tasks/task-names';
-import { HardhatRuntimeEnvironment, HardhatUserConfig } from 'hardhat/types';
+import { HardhatUserConfig } from 'hardhat/types';
 
 import baseConfig from '../hardhat.node.config';
-
-const port = Number(process.env.ANVIL_PORT ?? '8545');
-if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-  throw new Error(`ANVIL_PORT must be a TCP port, got ${process.env.ANVIL_PORT}`);
-}
-export const FORK_URL = `http://127.0.0.1:${port}`;
-
-/** The mainnets this config forks, by network name: their chain ids. */
-export const MAINNET_FORKS: Readonly<Record<string, number>> = {
-  base_mainnet: 8453,
-  gnosis_mainnet: 100,
-};
+import { FORK_URL, MAINNET_FORKS, assertLocalAnvilFork } from './rfc27/mainnet-fork-guard';
 
 const ROOT = path.resolve(__dirname, '..');
 /** The tracked deployments directory: read here, never written. */
@@ -79,37 +68,6 @@ export const SCRATCH_DEPLOYMENTS = path.resolve(ROOT, process.env.REHEARSAL_DIR 
   if (!inside || (!inside.startsWith('..') && !path.isAbsolute(inside))) {
     throw new Error(`REHEARSAL_DIR puts the scratch deployments at ${SCRATCH_DEPLOYMENTS}, inside the tracked ${TRACKED_DEPLOYMENTS}`);
   }
-}
-
-/** Refuse to run against anything but a local anvil fork of the selected mainnet. */
-export async function assertLocalAnvilFork(hre: HardhatRuntimeEnvironment): Promise<void> {
-  const want = MAINNET_FORKS[hre.network.name];
-  if (want === undefined) {
-    throw new Error(`refusing to run: network ${hre.network.name} is not one of ${Object.keys(MAINNET_FORKS).join(', ')}`);
-  }
-  const url = (hre.network.config as { url?: string }).url;
-  if (url !== FORK_URL) {
-    throw new Error(`refusing to run: network ${hre.network.name} is ${url}, not the local fork ${FORK_URL}`);
-  }
-  const client = String(await hre.network.provider.send('web3_clientVersion', []));
-  if (!client.startsWith('anvil/')) {
-    throw new Error(`refusing to run: ${FORK_URL} answers as ${client}, not anvil`);
-  }
-  let forkBlock: unknown;
-  try {
-    const info = (await hre.network.provider.send('anvil_nodeInfo', [])) as { forkConfig?: { forkBlockNumber?: unknown } };
-    forkBlock = info?.forkConfig?.forkBlockNumber;
-  } catch {
-    forkBlock = undefined;
-  }
-  if (typeof forkBlock !== 'number' && typeof forkBlock !== 'string' && typeof forkBlock !== 'bigint') {
-    throw new Error(`refusing to run: the anvil on ${FORK_URL} is not a fork`);
-  }
-  const chainId = BigInt(String(await hre.network.provider.send('eth_chainId', [])));
-  if (chainId !== BigInt(want)) {
-    throw new Error(`refusing to run: chain id ${chainId} is not ${hre.network.name}'s ${want}`);
-  }
-  console.log(`local anvil fork of ${hre.network.name} (chain ${chainId}) at block ${String(forkBlock)}`);
 }
 
 /**

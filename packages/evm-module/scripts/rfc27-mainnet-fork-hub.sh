@@ -7,7 +7,9 @@
 #   2. the activation at the CURRENT epoch,
 #      Hub.forwardCall(QueryInferenceStorage, setActivationEpoch(E)).
 # Each is simulated first (cast call) and must not revert. Then its gas is
-# estimated and checked against 2^24, and it is sent with --unlocked. Nothing
+# estimated and checked against 2^24 and the block gas limit, and it is sent
+# with --unlocked, at the estimate plus a quarter and 50,000 (as gasLimitFor in
+# scripts/rfc27/tx.ts), capped under 2^24 and at the block gas limit. Nothing
 # is signed, and no key is read.
 #
 # Usage, from packages/evm-module, after the fork deploy:
@@ -51,14 +53,27 @@ impersonate() {
   cast rpc anvil_setBalance "$1" 0x56BC75E2D63100000 -r "$R" >/dev/null # 100 ETH, for gas
 }
 
-# Simulate, estimate, check the cap, send; prints the gas used.
+# The gas limit sent for an estimate: a quarter and 50,000 more, as gasLimitFor in scripts/rfc27/tx.ts, never at or
+# above 2^24 and never above the block gas limit. The caller has checked the estimate against both.
+limit_for() { # estimate block-gas-limit
+  local limit=$(( $1 + $1 / 4 + 50000 ))
+  [ "$limit" -lt "$GAS_CAP" ] || limit=$(( GAS_CAP - 1 ))
+  [ "$limit" -le "$2" ] || limit=$2
+  echo "$limit"
+}
+
+# Simulate, estimate, check the caps, send; prints the gas used.
 send_checked() { # label to data
-  local label=$1 to=$2 data=$3 est limit receipt status used
+  local label=$1 to=$2 data=$3 est block limit receipt status used
   cast call "$to" --data "$data" --from "$FROM" -r "$R" >/dev/null || { echo "✗ $label: the simulation reverts" >&2; return 1; }
   est=$(cast estimate "$to" "$data" --from "$FROM" -r "$R" 2>&1) || { echo "✗ $label: the gas estimate failed: $est" >&2; return 1; }
   case "$est" in ''|*[!0-9]*) echo "✗ $label: the gas estimate answered '$est'" >&2; return 1 ;; esac
   if [ "$est" -ge "$GAS_CAP" ]; then echo "✗ $label: estimate $est is not under 2^24" >&2; return 1; fi
-  limit=$(( est + est / 4 + 50000 ))
+  # --field, not --json: cast 1.8 wraps a block's JSON in an envelope. BigInt reads the field in decimal or hex.
+  block=$(cast block latest --field gasLimit -r "$R" | node -p 'BigInt(require("fs").readFileSync(0, "utf8").trim()).toString()') \
+    || { echo "✗ $label: the block gas limit could not be read" >&2; return 1; }
+  if [ "$est" -gt "$block" ]; then echo "✗ $label: estimate $est is above the block gas limit $block" >&2; return 1; fi
+  limit=$(limit_for "$est" "$block")
   receipt=$(cast send "$to" --data "$data" --from "$FROM" --unlocked --gas-limit "$limit" -r "$R" --json)
   status=$(printf '%s' "$receipt" | node -p 'JSON.parse(require("fs").readFileSync(0)).status')
   used=$(printf '%s' "$receipt" | node -p 'BigInt(JSON.parse(require("fs").readFileSync(0)).gasUsed).toString()')
