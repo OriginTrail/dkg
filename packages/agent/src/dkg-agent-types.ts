@@ -1500,9 +1500,12 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig {
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
   /** Construct after the RDF store exists; an explicit publicSnapshotStore takes precedence. */
   publicSnapshotStoreFactory?: (store: TripleStore) => WorkspacePublicSnapshotStore | undefined;
-  /** Options shared by HTTP and agent admission. Zero retries disables automatic retries. */
-  publisherAdmission?: import('./publisher-admission.js').PublisherAdmissionOptions;
-  /** @deprecated Use publisherAdmission.maxRetries. The new setting takes precedence. */
+  /**
+   * Max automatic-retry budget stamped onto async VM-publish jobs admitted
+   * through this agent's `publishAsync` (EPCIS / Kafka plugin paths). Mirrors
+   * the daemon's `publisher.maxRetries`. Nullish → the publisher's built-in
+   * default; `0` disables auto-retry. (#1836)
+   */
   publisherMaxRetries?: number;
   importedArtifactByteStore?: ImportedArtifactByteStore;
   /** When false, peer-connect sync skips SWM catch-up and relies on gossip for new SWM writes. */

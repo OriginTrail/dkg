@@ -2101,7 +2101,10 @@ export class PublishMethods extends DKGAgentBase {
     );
     const asyncPublisher = new TripleStoreAsyncLiftPublisher(this.store, {
       publicSnapshotStore: this.publicSnapshotStore,
-      maxRetries: this.config.publisherAdmission?.maxRetries ?? this.config.publisherMaxRetries,
+      // #1836 — honor the operator's publisher.maxRetries on this admission path
+      // too (EPCIS / Kafka plugins publish through the agent, not the daemon
+      // control instance). Nullish → the publisher's built-in default.
+      maxRetries: this.config.publisherMaxRetries,
     });
     // GH#2270 follow-up (3825162149) — every externally reachable enqueue path must produce an
     // OWNED job. Ownership is the sole authorization for the by-id force-clear that releases a

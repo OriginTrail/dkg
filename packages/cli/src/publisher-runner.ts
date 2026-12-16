@@ -495,8 +495,9 @@ export function createAdmissionRecoveryCapabilityProbe(
 
 export function createPublisherControlFromStore(
   store: TripleStore,
-  options: import('@origintrail-official/dkg-agent').PublisherAdmissionOptions & {
+  options: {
     publicSnapshotStore?: WorkspacePublicSnapshotStore;
+    maxRetries?: number;
     /**
      * GH#2270 — the same knobs the runtime instance gets. This instance runs no
      * scheduler, but it DERIVES the `retryState` the job-detail routes serve, and that

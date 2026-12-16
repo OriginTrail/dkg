@@ -8,7 +8,7 @@ import { resolveShutdownPolicy } from '../src/daemon/shutdown-policy.js';
 // that daemon config was not forwarded into the admission-time publisher, so a
 // helper-only test cannot protect it. These tests drive runDaemonInner and prove
 // config.publisher.maxRetries reaches BOTH admission constructors:
-//   • DKGAgent.create (publisherAdmission → agent publishAsync: EPCIS/Kafka), and
+//   • DKGAgent.create (publisherMaxRetries → agent publishAsync: EPCIS/Kafka), and
 //   • createPublisherControlFromStore (daemon HTTP admission — the reported bug).
 // Removing either forwarding makes one of these fail.
 //
@@ -167,7 +167,11 @@ describe('runDaemonInner publisher admission-config wiring (#1836, #2270)', () =
       listContextGraphs: vi.fn(async () => []),
       drainRpcUsage: vi.fn(() => ({ calls: 0, errors: 0, throttledMs: 0, byEndpoint: {} })),
     };
-    mocks.agentCreate.mockResolvedValue(fakeAgent);
+    mocks.agentCreate.mockImplementation(async () => {
+      // Change the live config across the startup await to catch a second budget read.
+      publisher.maxRetries = 99;
+      return fakeAgent;
+    });
     mocks.createPublisherControlFromStore.mockImplementation(() => {
       throw new Error('after-publisher-control');
     });
@@ -218,10 +222,10 @@ describe('runDaemonInner publisher admission-config wiring (#1836, #2270)', () =
     expect(options.chainProofCapableForWallet?.('0xabc', 'create')).toBe(false);
   });
 
-  it.each([0, undefined])('passes one retry budget (%s) to agent and HTTP admission', async maxRetries => {
+  it.each([0, 4, undefined])('passes one retry budget (%s) to agent and HTTP admission', async maxRetries => {
     const { store, options, agentStore } = await captureAdmissionControlCall({ enabled: true, maxRetries });
     expect(store).toBe(agentStore);
-    expect(mocks.agentCreate.mock.calls[0][0].publisherAdmission).toStrictEqual({ maxRetries });
+    expect(mocks.agentCreate.mock.calls[0][0].publisherMaxRetries).toBe(maxRetries);
     expect(options.maxRetries).toBe(maxRetries);
   });
 

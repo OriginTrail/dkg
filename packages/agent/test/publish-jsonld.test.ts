@@ -315,15 +315,12 @@ describe('publishJsonLd', () => {
     expect(result.status).toBe('confirmed');
   }, CHAIN_JSONLD_TIMEOUT_MS);
 
-  it.each([
-    { publisherMaxRetries: 0 },
-    { publisherAdmission: { maxRetries: 0 }, publisherMaxRetries: 4 },
-  ])('stamps the agent publishAsync retry budget from %j (#1836)', async config => {
+  it('stamps configured publisher.maxRetries onto agent publishAsync jobs (EPCIS/Kafka path, #1836)', async () => {
     // #1836 — the agent's own publishAsync (used by the EPCIS/Kafka plugins) must
     // stamp the operator-configured retry budget onto the queued job, not fall
     // back to the publisher default. Reverting publishAsync to construct
     // TripleStoreAsyncLiftPublisher without maxRetries makes this assert 10.
-    const { agent, store } = await createAgent('AsyncMaxRetriesBot', config);
+    const { agent, store } = await createAgent('AsyncMaxRetriesBot', { publisherMaxRetries: 0 });
     await agent.createContextGraph({ id: 'async-maxretries', name: 'AsyncMaxRetries', description: '' });
     await agent.registerContextGraph('async-maxretries');
     let releaseShadow!: () => void;

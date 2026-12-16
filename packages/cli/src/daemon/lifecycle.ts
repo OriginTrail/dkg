@@ -81,7 +81,6 @@ import {
   refusesPrivateContextGraphByOnChainId,
   KaNumberAllocator,
   planAuthorityIndexBootstrap,
-  publisherAdmissionOptions,
   resolveAuthorityIndexConfig,
   resolveSyncAgentsMeta,
   type ContextGraphOnChainIdResolution,
@@ -1825,7 +1824,8 @@ async function runDaemonInnerWithStartupOwnership(
     graphCatalog,
   });
 
-  const publisherAdmission = publisherAdmissionOptions(config.publisher);
+  // Snapshot the admission budget before agent startup. Both paths stamp the same value.
+  const maxRetries: AsyncLiftPublisherConfig['maxRetries'] = config.publisher?.maxRetries;
   const agentConfig: DKGAgentConfig = {
     ...buildCoreChainCacheConfig({ enabled: config.DKG_Core_chain_cache, role,
       networkName: selectedNetworkConfig, networkId, chain: chainBase, admission: rpcRequestGovernor }),
@@ -1908,7 +1908,7 @@ async function runDaemonInnerWithStartupOwnership(
     syncContextGraphPriorities: config.syncContextGraphPriorities,
     storageAckHandlerDeadlineMs: config.storageAckHandlerDeadlineMs,
     swmAwaitCuratorAck: config.swmAwaitCuratorAck,
-    publisherAdmission,
+    publisherMaxRetries: maxRetries,
     syncAgentsMeta: resolveSyncAgentsMeta(config.syncAgentsMeta, process.env.DKG_SYNC_AGENTS_META),
     // The agent's write-preflight policy: how long sharing stays off after a policy write of unknown outcome (0 = strict).
     writePreflightUnresolvedWriteWindowMs: writePreflightCoalescing.unresolvedWriteWindowMs,
@@ -2146,7 +2146,7 @@ async function runDaemonInnerWithStartupOwnership(
 
   const publisherControl = createPublisherControlFromStore(agent.store, {
     publicSnapshotStore,
-    ...publisherAdmission,
+    maxRetries,
     // GH#2270 — the retry knobs must reach this instance too: it derives the `retryState`
     // the job-detail routes serve. A DORMANT publisher block is deliberately not resolved
     // (a typo there must not stop a node that publishes nothing — the boot gate above skips
