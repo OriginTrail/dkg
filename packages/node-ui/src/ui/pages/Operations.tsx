@@ -12,7 +12,7 @@ import {
   Legend,
   ReferenceLine,
 } from 'recharts';
-import { useFetch, formatBytes, formatTime, formatDuration, shortId } from '../hooks.js';
+import { useViewFetch, useFetch, formatBytes, formatTime, formatDuration, shortId } from '../hooks.js';
 import { opTone, opChartColor } from '../op-type-colors.js';
 import { Badge, StatusGlyph } from '../components/ds/Badge.js';
 import { Button } from '../components/ds/Button.js';
@@ -201,14 +201,14 @@ function ReplicationTab() {
   const [selectedCg, setSelectedCg] = useState<string | null>(null);
   const periodMs = periodToMs(period);
 
-  const { data: summary, refreshing: summaryRefreshing } = useFetch(() => fetchReplicationSummary(periodMs), [periodMs], 5_000, { view: 'operations.replication.summary' });
-  const { data: perCgData, refreshing: perCgDataRefreshing } = useFetch(() => fetchReplicationPerCg(periodMs), [periodMs], 5_000, { view: 'operations.replication.perCgData' });
-  const { data: cursorsData, refreshing: cursorsDataRefreshing } = useFetch(() => fetchReplicationCursors(), [], 5_000, { view: 'operations.replication.cursorsData' });
-  const { data: timelineData, refreshing: timelineDataRefreshing } = useFetch(
+  const { data: summary, refreshing: summaryRefreshing } = useViewFetch(() => fetchReplicationSummary(periodMs), [periodMs], 5_000, { view: 'operations.replication.summary' });
+  const { data: perCgData, refreshing: perCgDataRefreshing } = useViewFetch(() => fetchReplicationPerCg(periodMs), [periodMs], 5_000, { view: 'operations.replication.perCgData' });
+  const { data: cursorsData, refreshing: cursorsDataRefreshing } = useViewFetch(() => fetchReplicationCursors(), [], 5_000, { view: 'operations.replication.cursorsData' });
+  const { data: timelineData, refreshing: timelineDataRefreshing } = useViewFetch(
     () => fetchReplicationTimeline({ periodMs, bucketMs: Math.max(60_000, Math.floor(periodMs / 48)), cg: selectedCg ?? undefined }),
     [periodMs, selectedCg],
     5_000, { view: 'operations.replication.timelineData' });
-  const { data: eventsData, refreshing: eventsDataRefreshing } = useFetch(
+  const { data: eventsData, refreshing: eventsDataRefreshing } = useViewFetch(
     () => (selectedCg ? fetchReplicationEvents(selectedCg, 100) : Promise.resolve(null)),
     [selectedCg],
     5_000, { view: 'operations.replication.eventsData' });
@@ -366,21 +366,21 @@ export function OperationsPage() {
    Health Tab
    ================================================================ */
 
-function HealthTab() {
+export function HealthTab() {
   const [period, setPeriod] = useState('24h');
   const [search, setSearch] = useState('');
   const [expandedPhase, setExpandedPhase] = useState<string | null>(null);
   const [expandedOp, setExpandedOp] = useState<string | null>(null);
   const periodMs = periodToMs(period);
 
-  const { data, refreshing: dataRefreshing } = useFetch(() => fetchErrorHotspots(periodMs), [periodMs], 15_000, { view: 'operations.errors.data' });
+  const { data, refreshing: dataRefreshing } = useViewFetch(() => fetchErrorHotspots(periodMs), [periodMs], 15_000, { view: 'operations.errors.data' });
   const hotspots = data?.hotspots ?? [];
 
   const expandedHotspot = expandedPhase ? hotspots.find((_: any) => `${_.operation_name}-${_.phase}` === expandedPhase) : null;
-  const { data: failedData, refreshing: failedDataRefreshing } = useFetch(
+  const { data: failedData, refreshing: failedDataRefreshing } = useViewFetch(
     () => expandedHotspot ? fetchFailedOperations({ phase: expandedHotspot.phase, operationName: expandedHotspot.operation_name, periodMs, q: search || undefined }) : Promise.resolve(null),
-    [expandedPhase, periodMs, search],
-    10_000, { view: 'operations.errors.failedData' });
+    [expandedHotspot?.operation_name, expandedHotspot?.phase, periodMs, search],
+    10_000, { view: 'operations.errors.failedData', enabled: !!expandedHotspot });
   const failedOps = failedData?.operations ?? [];
 
   return (
@@ -530,8 +530,8 @@ function OperationStatsSection() {
 
   const pMs = periodToMs(period);
   const bucketMs = granularity === '0' ? undefined : parseInt(granularity, 10);
-  const { data: ratesData, refreshing: ratesDataRefreshing } = useFetch(() => fetchSuccessRates(pMs), [pMs], 15_000, { view: 'operations.rates.ratesData' });
-  const { data: perType, refreshing: perTypeRefreshing } = useFetch(() => fetchPerTypeStats(pMs, bucketMs), [pMs, bucketMs], 15_000, { view: 'operations.rates.perType' });
+  const { data: ratesData, refreshing: ratesDataRefreshing } = useViewFetch(() => fetchSuccessRates(pMs), [pMs], 15_000, { view: 'operations.rates.ratesData' });
+  const { data: perType, refreshing: perTypeRefreshing } = useViewFetch(() => fetchPerTypeStats(pMs, bucketMs), [pMs, bucketMs], 15_000, { view: 'operations.rates.perType' });
   const rates = ratesData?.rates ?? [];
 
   const timeFmt = useMemo((): Intl.DateTimeFormatOptions => {
@@ -709,7 +709,7 @@ export function HardwareTab() {
     return { month: 'short', day: 'numeric', hour: '2-digit' };
   }, [pMs]);
 
-  const { data: hwData, refreshing: hwDataRefreshing } = useFetch(
+  const { data: hwData, refreshing: hwDataRefreshing } = useViewFetch(
     () => fetchMetricsHistory(Date.now() - pMs, Date.now(), 200),
     [pMs], 10_000, { view: 'operations.hardware.hwData' });
 
@@ -913,7 +913,7 @@ function OperationsTab() {
   if (statusFilter) params.status = statusFilter;
   if (opIdFilter.trim()) params.operationId = opIdFilter.trim();
 
-  const { data, refreshing: dataRefreshing } = useFetch(() => fetchOperationsWithPhases(params), [nameFilter, statusFilter, opIdFilter, page], 5_000, { view: 'operations.operations.data' });
+  const { data, refreshing: dataRefreshing } = useViewFetch(() => fetchOperationsWithPhases(params), [nameFilter, statusFilter, opIdFilter, page], 5_000, { view: 'operations.operations.data' });
   const { data: detail } = useFetch(
     () => selectedOp ? fetchOperation(selectedOp) : Promise.resolve(null),
     [selectedOp],

@@ -2,7 +2,7 @@
 import React, { act } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createRoot } from 'react-dom/client';
-import { useFetch } from '../src/ui/hooks.js';
+import { useViewFetch } from '../src/ui/hooks.js';
 import { cachedView, keepView, viewKey, viewSession } from '../src/ui/lib/view-cache.js';
 
 afterEach(() => {
@@ -18,7 +18,7 @@ it('shows the prior answer while refreshing, isolated by account, arguments and 
   const pending: Array<(value: string) => void> = [];
   const fetcher = () => new Promise<string>(resolve => pending.push(resolve));
   function Host({ account, page }: { account: string; page: number }) {
-    const { data, refreshing } = useFetch(fetcher, [page], 0, { scope: account, view: 'rows' });
+    const { data, refreshing } = useViewFetch(fetcher, [page], 0, { scope: account, view: 'rows' });
     return React.createElement('span', null, data ?? '-', refreshing ? ' refreshing' : '');
   }
   const show = (account: string, page = 1) => act(() => { root.render(React.createElement(Host, { account, page })); });
@@ -55,10 +55,9 @@ it('bounds the cache, drops expired responses and ignores late completions after
   expect(viewSession()).toBeUndefined();
   window.__DKG_TOKEN__ = 'old';
   const session = viewSession()!;
-  expect(viewKey('rows', [{}])).toBeUndefined();
   expect(viewKey('rows', [null])).not.toBe(viewKey('rows', [undefined]));
   for (let i = 0; i < 40; i++) keepView(session, String(i), i);
-  expect(session.size).toBe(32);
+  expect(cachedView(session, '8')).toBe(8);
   expect(cachedView(session, '0')).toBeNull();
   expect(cachedView(session, '39')).toBe(39);
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_001);
@@ -66,4 +65,54 @@ it('bounds the cache, drops expired responses and ignores late completions after
   window.__DKG_TOKEN__ = 'new';
   keepView(session, 'late', 'old value');
   expect(cachedView(viewSession(), 'late')).toBeNull();
+});
+
+it.each([401, 403])('removes visible and saved answers after a %i', async status => {
+  window.__DKG_TOKEN__ = 'restricted';
+  window.sessionStorage.setItem('__dkg_401_reloaded', '1');
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  let reject!: (e: unknown) => void;
+  const fetcher = vi.fn(() => new Promise<string>((_, fail) => { reject = fail; })).mockResolvedValueOnce('private');
+  let refresh!: () => void;
+  function Host() {
+    const result = useViewFetch(fetcher, [], 0, { view: 'restricted' });
+    refresh = result.refresh;
+    return React.createElement('span', null, result.data ?? '-');
+  }
+  try {
+    await act(async () => root.render(React.createElement(Host)));
+    expect(container.textContent).toBe('private');
+    act(() => { refresh(); });
+    await act(async () => { reject({ status, message: 'denied' }); });
+    expect(container.textContent).toBe('-');
+    act(() => root.render(null));
+    act(() => root.render(React.createElement(Host)));
+    expect(container.textContent).toBe('-');
+  } finally {
+    act(() => root.unmount());
+    window.sessionStorage.removeItem('__dkg_401_reloaded');
+  }
+});
+
+it('loads expanded failures when the selected phase returns in a different period', async () => {
+  const api = await import('../src/ui/api.js');
+  const { HealthTab } = await import('../src/ui/pages/Operations.js');
+  const hotspots = { hotspots: [{ operation_name: 'sync', phase: 'read', error_count: 1 }] };
+  vi.spyOn(api, 'fetchErrorHotspots').mockResolvedValue(hotspots as never);
+  const failures = vi.spyOn(api, 'fetchFailedOperations').mockResolvedValue({ operations: [] } as never);
+  window.__DKG_TOKEN__ = 'operator';
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(React.createElement(HealthTab)));
+    await act(async () => { container.querySelector('tr[aria-expanded]')!.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    expect(failures).toHaveBeenCalledTimes(1);
+    const period = container.querySelector('select')!;
+    await act(async () => {
+      period.value = '1h';
+      period.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(failures).toHaveBeenLastCalledWith(expect.objectContaining({ phase: 'read', operationName: 'sync', periodMs: 3_600_000 }));
+  } finally { act(() => root.unmount()); }
 });

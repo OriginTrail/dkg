@@ -1,4 +1,4 @@
-import { cachedView, keepView, viewKey, viewSession } from './lib/view-cache.js';
+import { cachedView, keepView, viewKey, viewSession, type ViewParam } from './lib/view-cache.js';
 import { useMemo, useState, useEffect, useCallback, useRef } from 'react';
 import { apiTokenSurvivesReload, currentApiToken } from './lib/apiToken.js';
 import { truncateAddress } from './lib/format.js';
@@ -26,6 +26,22 @@ function markReloadedFor401(): boolean {
 
 /** Fetch on mount or an interval. A scope may be a string or a stable opaque request identity. */
 export function useFetch<T>(
+  fetcher: () => Promise<T>, deps: unknown[] = [], intervalMs = 0,
+  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean } = {},
+) {
+  return useRead(fetcher, deps, intervalMs, options);
+}
+
+/** Every primitive request parameter doubles as a cache discriminator and a React dependency. */
+export function useViewFetch<T>(
+  fetcher: () => Promise<T>, params: ViewParam[], intervalMs: number,
+  options: { view: string; scope?: ViewParam; enabled?: boolean },
+) {
+  const key = viewKey(options.view, [options.scope, ...params]);
+  return useRead(fetcher, params, intervalMs, { enabled: options.enabled, view: key });
+}
+
+function useRead<T>(
   fetcher: () => Promise<T>,
   deps: unknown[] = [],
   intervalMs = 0,
@@ -33,7 +49,7 @@ export function useFetch<T>(
 ): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; refresh: () => void } {
   const { enabled = true, view } = options;
   const session = view ? viewSession() : undefined;
-  const key = view ? viewKey(view, [options.scope, ...deps]) : undefined;
+  const key = view;
   const identity = useMemo(() => ({ session, key, scope: options.scope }), [session, key, options.scope]);
   const scope = view ? identity : options.scope;
   const retention = view ? 'scope' : options.retention ?? 'keep';
@@ -62,7 +78,7 @@ export function useFetch<T>(
     } catch (err: any) {
       if (mountedRef.current && generation === generationRef.current) {
         if (view && (err?.status === 401 || err?.status === 403)) {
-          session?.clear();
+          session?.invalidate();
           setData(null);
         }
         if (err?.status === 401) {

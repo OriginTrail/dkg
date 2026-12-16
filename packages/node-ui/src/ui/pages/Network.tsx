@@ -1,5 +1,5 @@
 import React from 'react';
-import { useFetch, shortId, formatDuration } from '../hooks.js';
+import { useViewFetch, shortId, formatDuration } from '../hooks.js';
 import { fetchConnections, fetchAgents } from '../api.js';
 import { Loading } from '../components/ds/Loading.js';
 import { Badge } from '../components/ds/Badge.js';
@@ -30,8 +30,8 @@ function ConnectionBadge({ agent: a }: { agent: any }) {
 }
 
 export function NetworkConnections() {
-  const { data: connData, refreshing: connRefreshing } = useFetch(fetchConnections, [], 10_000, { view: 'network.conn' });
-  const { data: agentData, refreshing: agentRefreshing } = useFetch(fetchAgents, [], 15_000, { view: 'network.agent' });
+  const { data: connData, refreshing: connRefreshing } = useViewFetch(fetchConnections, [], 10_000, { view: 'network.conn' });
+  const { data: agentData, refreshing: agentRefreshing } = useViewFetch(fetchAgents, [], 15_000, { view: 'network.agent' });
 
   const connections = connData?.connections ?? [];
   const agents = agentData?.agents ?? [];
