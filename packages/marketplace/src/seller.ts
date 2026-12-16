@@ -146,6 +146,18 @@ const PEERS_KEPT = 4_096;
  */
 const CALL_REFUSED: ReadonlySet<number> = new Set([400, 404, 413, 415, 422]);
 
+/**
+ * One generation of a subscription. A landing fault detaches the whole entry,
+ * including pending work, even if the chain reuses a Subscription object.
+ */
+interface SubscriptionEntry {
+  readonly id: string;
+  readonly read: Promise<Subscription | null>;
+  /** Absent while the read is in flight. */
+  expiry?: { epoch: number } | { missingUntil: number };
+  budgets?: ServiceBudget[];
+}
+
 export interface SellerService {
   /** The model's URN; `serviceId` is its keccak256. */
   model: string;
@@ -216,15 +228,7 @@ export class Seller {
   private lastTimes: { times: EpochTimes; at: number } | undefined;
   /** request digest => the refusal of a call whose backend ran but gave nothing to sign, oldest first. */
   private readonly failed = new Map<string, ServeRefusal>();
-  /**
-   * subscription id => the subscription as read, `null` when there was none: a found one until its epoch has
-   * passed or landing invalidates it, and a missing one until `missingUntil`.
-   */
-  private readonly subscriptions = new Map<string, { subscription: Subscription | null; missingUntil: number }>();
-  /** subscription id => its read in flight: calls that name it meanwhile wait for that read. */
-  private readonly subscriptionReads = new Map<string, Promise<Subscription | null | 'busy'>>();
-  /** subscription id => its budgets as last read. A top-up only adds to them or appends new ones. */
-  private readonly budgets = new Map<string, ServiceBudget[]>();
+  private readonly subscriptions = new Map<string, SubscriptionEntry>();
   /** peer => the reads of subscriptions not kept it may still start, and when that was counted. */
   private readonly newReads = new Map<string, { left: number; at: number }>();
   private newReadsRunning = 0;
@@ -249,12 +253,7 @@ export class Seller {
     this.ledger = new SellerLedger(deps.dir, deps.log);
     this.lander = new Lander({
       chain: deps.chain, ledger: this.ledger, settings: this.landing, ...(deps.log ? { log: deps.log } : {}),
-      invalidateSubscription: subscriptionId => {
-        const id = subscriptionId.toLowerCase();
-        this.subscriptions.delete(id);
-        this.subscriptionReads.delete(id);
-        this.budgets.delete(id);
-      },
+      invalidateSubscription: id => this.subscriptions.delete(id.toLowerCase()),
     });
     this.calls = new CallServices({
       chain: deps.chain, ledger: this.ledger, signer: deps.signer, services: deps.calls ?? [],
@@ -489,13 +488,16 @@ export class Seller {
     if (request.issuedAt > times.now) return refusal('NotYetValid');
     if (this.expiresTooSoon(service, request, times.now)) return refusal('Expired');
     // 4. A subscription of this epoch, whose session key signed the call, and that funds the service under its price cap.
-    const subscription = await this.subscriptionOf(request.subscriptionId, from);
-    if (subscription === 'busy') return refusal('Unavailable');
+    const entry = this.subscriptionEntry(request.subscriptionId, from);
+    if (!entry) return refusal('Unavailable');
+    const subscription = await entry.read;
+    if (!this.isCurrent(entry)) return refusal('Unavailable');
     if (!subscription) return refusal('SubscriptionNotFound');
     if (subscription.epoch !== times.epoch) return refusal('NotCurrentEpoch');
     if (signer !== ethers.getAddress(subscription.sessionKey)) return refusal('BadSignature');
     if (request.issuedAt < subscription.startsAt) return refusal('NotYetValid');
-    const budgets = await this.budgetsOf(request.subscriptionId, request.serviceId, subscription);
+    const budgets = await this.budgetsOf(entry, request.serviceId);
+    if (!this.isCurrent(entry)) return refusal('Unavailable');
     const budgetIndex = budgets.findIndex((b) => b.serviceId.toLowerCase() === request.serviceId && (!definition || b.serviceClass === SERVICE_CLASS_QUERY));
     if (budgetIndex < 0) return refusal('ServiceNotFunded', definition ? 'no query-class budget of the subscription funds this call service' : undefined);
     if (request.pricePerUnit > budgets[budgetIndex]!.maxPricePerUnit) return refusal('PriceOverCap');
@@ -513,7 +515,7 @@ export class Seller {
       if (this.ledger.nonceUsed(request.subscriptionId, request.nonce.toString())) return refusal('NonceUsed');
       const left = await chain.budgetLeft(request.subscriptionId, budgetIndex);
       // A call may have waited for its turn across a landing disagreement.
-      if (this.subscriptions.get(request.subscriptionId.toLowerCase())?.subscription !== subscription) return refusal('Unavailable');
+      if (!this.isCurrent(entry)) return refusal('Unavailable');
       if (left - this.ledger.unlanded(request.subscriptionId, budgetIndex) < request.maxValueWei) return refusal('BudgetExhausted');
       // 4 again, by the time the calls before it took, on this host's clock.
       const inTime = () => !this.expiresTooSoon(service, request, times.now + Math.ceil((Date.now() - readAt) / 1_000));
@@ -646,43 +648,44 @@ export class Seller {
     return this.timesNow();
   }
 
-  /**
-   * The subscription `subscriptionId` names, as kept or read now; `null` when it has none. `'busy'`, reading
-   * nothing, when it is not kept and `from` may start no more reads now, or `NEW_READS_AT_ONCE` run already. A read
-   * that fails is not kept.
-   */
-  private async subscriptionOf(subscriptionId: string, from: string): Promise<Subscription | null | 'busy'> {
+  private isCurrent(entry: SubscriptionEntry): boolean {
+    return this.subscriptions.get(entry.id) === entry;
+  }
+
+  /** Share even an unfinished read. Only a fresh one consumes the peer and global allowances. */
+  private subscriptionEntry(subscriptionId: string, from: string): SubscriptionEntry | undefined {
     const id = subscriptionId.toLowerCase();
     const now = Date.now();
     const kept = this.subscriptions.get(id);
-    if (kept && (kept.subscription || kept.missingUntil > now)) return kept.subscription;
-    const reading = this.subscriptionReads.get(id);
-    if (reading) return reading;
-    if (!this.startNewRead(from, now)) return 'busy';
+    if (kept && (!kept.expiry || 'epoch' in kept.expiry || kept.expiry.missingUntil > now)) return kept;
+    if (!this.startNewRead(from, now)) return undefined;
     this.newReadsRunning++;
-    // Publish the read before invoking the adapter, including a synchronous throw.
-    const read: Promise<Subscription | null | 'busy'> = Promise.resolve().then(async () => {
-      try {
-        const loaded = await this.deps.chain.getSubscription(subscriptionId);
-        if (this.subscriptionReads.get(id) !== read) return 'busy';
-        // The snapshot owns this generation of budget reads and pending calls.
-        // An adapter can return the same object again after a batch reverts.
-        const subscription = loaded && { ...loaded };
-        this.subscriptions.delete(id);
-        this.subscriptions.set(id, { subscription, missingUntil: Date.now() + SUBSCRIPTION_MISSING_MS });
-        while (this.subscriptions.size > SUBSCRIPTIONS_KEPT) {
-          const oldest = this.subscriptions.keys().next().value!;
-          this.subscriptions.delete(oldest);
-          this.budgets.delete(oldest);
+    // Install the entry before calling an adapter that might throw synchronously.
+    const entry: SubscriptionEntry = { id, read: Promise.resolve().then(() => this.loadSubscription(entry)) };
+    this.subscriptions.set(id, entry);
+    return entry;
+  }
+
+  private async loadSubscription(entry: SubscriptionEntry): Promise<Subscription | null> {
+    try {
+      const subscription = await this.deps.chain.getSubscription(entry.id);
+      if (this.isCurrent(entry)) {
+        entry.expiry = subscription ? { epoch: subscription.epoch } : { missingUntil: Date.now() + SUBSCRIPTION_MISSING_MS };
+        // Preserve completion order. Never evict a read that other callers are still joining.
+        this.subscriptions.delete(entry.id);
+        this.subscriptions.set(entry.id, entry);
+        for (const [id, oldest] of this.subscriptions) {
+          if (this.subscriptions.size <= SUBSCRIPTIONS_KEPT) break;
+          if (oldest.expiry) this.subscriptions.delete(id);
         }
-        return subscription;
-      } finally {
-        this.newReadsRunning--;
-        if (this.subscriptionReads.get(id) === read) this.subscriptionReads.delete(id);
       }
-    });
-    this.subscriptionReads.set(id, read);
-    return read;
+      return subscription;
+    } catch (error) {
+      if (this.isCurrent(entry)) this.subscriptions.delete(entry.id);
+      throw error;
+    } finally {
+      this.newReadsRunning--;
+    }
   }
 
   /** Whether `from` may start a read of a subscription not kept now: a token from its allowance, if one is left. */
@@ -697,22 +700,18 @@ export class Seller {
   }
 
   /** A subscription's budgets, once a call its session key signed names it: as kept, unless they fund no `serviceId`. */
-  private async budgetsOf(subscriptionId: string, serviceId: string, subscription: Subscription): Promise<ServiceBudget[]> {
-    const id = subscriptionId.toLowerCase();
-    const kept = this.budgets.get(id);
-    if (kept?.some((b) => b.serviceId.toLowerCase() === serviceId)) return kept;
-    const budgets = await this.deps.chain.getBudgets(subscriptionId);
-    if (this.subscriptions.get(id)?.subscription === subscription) this.budgets.set(id, budgets);
-    return budgets;
+  private async budgetsOf(entry: SubscriptionEntry, serviceId: string): Promise<ServiceBudget[]> {
+    if (entry.budgets?.some((b) => b.serviceId.toLowerCase() === serviceId)) return entry.budgets;
+    entry.budgets = await this.deps.chain.getBudgets(entry.id);
+    return entry.budgets;
   }
 
-  /** Forget the subscriptions of epochs before `epoch`, their budgets, and the ids found missing a while ago. */
+  /** Keep unfinished reads, current subscriptions and recently missing ids. */
   private forgetSubscriptionsBefore(epoch: number): void {
     const now = Date.now();
-    for (const [id, kept] of this.subscriptions) {
-      if (kept.subscription ? kept.subscription.epoch < epoch : kept.missingUntil <= now) {
+    for (const [id, { expiry }] of this.subscriptions) {
+      if (expiry && ('epoch' in expiry ? expiry.epoch < epoch : expiry.missingUntil <= now)) {
         this.subscriptions.delete(id);
-        this.budgets.delete(id);
       }
     }
   }
