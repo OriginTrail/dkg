@@ -47,7 +47,7 @@ const CONTROL_SOURCES = PUBLISHER_TAGGING_ROWS.filter((row) => row.lane === 'con
 /** The one source only the fallback path of the job-record writer makes. */
 const FALLBACK_ONLY_SOURCE = 'publisher.asyncLift.writeJobRequest';
 /** The sources of the bounded page and COUNT reads (P9a). The scripted workload is the AC2 base and has none; their scenario is below. */
-const PAGE_SOURCES = ['publisher.asyncLift.listPage', 'publisher.asyncLift.stats'];
+const BOUNDED_READ_SOURCES = ['publisher.asyncLift.listPage', 'publisher.asyncLift.stats', 'publisher.asyncLift.hasIncludedJobs'];
 /**
  * The scripted workload is the AC2 base, which has no retention (P11): the sweep's five sources are driven by its own scenario
  * (`async-lift-retention-control-oracle.test.ts`).
@@ -224,16 +224,17 @@ describe.each(STACKS)('publisher queue boundary oracle: %s stack', (stack) => {
 describe.each(STACKS)('publisher queue boundary oracle: bounded page reads (P9a), %s stack', (stack) => {
   const AMBIENTS: ReadonlyArray<StoreWorkPriority | undefined> = [undefined, 'background'];
 
-  it.each(AMBIENTS)('keeps the page and stats reads on the caller\'s lane with the path on and off (ambient %s)', async (ambient) => {
+  it.each(AMBIENTS)('keeps the page, stats and startup reads on the caller\'s lane with the path on and off (ambient %s)', async (ambient) => {
     const run = await runPublisherPagingScenario(stack, { ambient });
     for (const pathOn of [true, false]) {
       const audit = auditPublisherCalls(run.calls, { pathOn });
       expect(audit.violations, `path ${pathOn ? 'on' : 'off'}`).toEqual([]);
-      for (const source of PAGE_SOURCES) expect(audit.sourcesSeen.has(source), source).toBe(true);
+      for (const source of BOUNDED_READ_SOURCES) expect(audit.sourcesSeen.has(source), source).toBe(true);
     }
-    const reads = run.calls.filter((call) => PAGE_SOURCES.includes(call.source!));
+    const reads = run.calls.filter((call) => BOUNDED_READ_SOURCES.includes(call.source!));
     expect(reads.filter((call) => call.source === 'publisher.asyncLift.listPage')).toHaveLength(3);
     expect(reads.filter((call) => call.source === 'publisher.asyncLift.stats')).toHaveLength(1);
+    expect(reads.filter((call) => call.source === 'publisher.asyncLift.hasIncludedJobs')).toHaveLength(1);
     for (const call of reads) {
       expect(call.method).toBe('query');
       expect(call.graphs).toEqual(['job']);
@@ -245,12 +246,12 @@ describe.each(STACKS)('publisher queue boundary oracle: bounded page reads (P9a)
     }
   });
 
-  it('never routes a page or stats read to the publisher\'s control instance, the path being on', async () => {
+  it('never routes a page, stats or startup read to the publisher\'s control instance, the path being on', async () => {
     const run = await runPublisherPagingScenario(stack);
     const on = buildStoreControlPath({ share: 1, publisher: 2 });
     setStoreControlPathForTesting(on);
-    const reads = run.calls.filter((call) => PAGE_SOURCES.includes(call.source!));
-    expect(reads.length).toBe(4);
+    const reads = run.calls.filter((call) => BOUNDED_READ_SOURCES.includes(call.source!));
+    expect(reads.length).toBe(5);
     for (const call of reads) {
       expect(selectStoreScheduler(externalStorePriorityScheduler, call.options), `${call.method} ${call.source}`)
         .toBe(externalStorePriorityScheduler);
