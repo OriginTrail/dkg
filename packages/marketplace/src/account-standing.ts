@@ -21,8 +21,8 @@ export const BASE_CAPPED = 'baseCapped';
 export interface AccountStanding {
   /**
    * Why it cannot, as the contracts refuse it: scheduled in full while the
-   * registered builds refuse such an account, a treasury wired, or service
-   * spending off; `null` when none holds.
+   * registered builds refuse such an account, a treasury wired while they
+   * refuse every funding then, or service spending off; `null` when none holds.
    */
   refusal: { code: string; args: string[] } | null;
   /**
@@ -40,9 +40,12 @@ export interface AccountStanding {
  * later are registered, it pays for services from its window's base, up to the
  * cap per window the Hub owner sets (0 when they are deployed), and then from
  * its top-up buffer, as `currentWindowAllowance` reports; before that it is
- * refused. Throws when a version cannot be read for any reason other than
- * the two that mean an older build (see `servesScheduledAccounts`), so a read
- * that fails never lets such an account pay.
+ * refused. While a protocol treasury is set, every account is refused unless
+ * `ServiceSubscriptions` 1.5.0 or later and `PublishingConviction` 10.5.0 or
+ * later are registered, which fund it and pay the treasury fee
+ * (`chargesTreasuryFee`). Throws when a version cannot be read for any reason
+ * other than the two that mean an older build (see `versionOrOlder`), so a
+ * read that fails never lets an account pay.
  */
 export async function accountStanding(
   chain: MarketplaceChainAdapter,
@@ -58,7 +61,9 @@ export async function accountStanding(
   }
   const standing = (refusal: AccountStanding['refusal']): AccountStanding => ({ refusal, baseCapped: scheduled });
   const treasury = await chain.getProtocolTreasury();
-  if (treasury !== ethers.ZeroAddress) return standing({ code: 'ServiceFundingPausedTreasuryWired', args: [treasury] });
+  if (treasury !== ethers.ZeroAddress && !(await chargesTreasuryFee(chain))) {
+    return standing({ code: 'ServiceFundingPausedTreasuryWired', args: [treasury] });
+  }
   const spending = await chain.getServiceSpending(accountId);
   if (spending.enabledAt === 0 || spending.owner !== ethers.getAddress(account.owner)) {
     return standing({ code: 'ServiceSpendingDisabled', args: [String(accountId)] });
@@ -77,6 +82,20 @@ export async function accountStanding(
 async function servesScheduledAccounts(chain: MarketplaceChainAdapter): Promise<boolean> {
   return versionAtLeast(await versionOrOlder(() => chain.getServiceSubscriptionsVersion()), [1, 4, 0])
     && versionAtLeast(await versionOrOlder(() => chain.getPublishingConvictionVersion()), [10, 4, 0]);
+}
+
+/**
+ * Whether the Hub names a `ServiceSubscriptions` 1.5.0 or later and a
+ * `PublishingConviction` 10.5.0 or later: the pair that funds an account and
+ * tops it up while a protocol treasury is set, and pays the treasury fee out
+ * of the vault. Each older build refuses such a funding on its own
+ * (`ServiceFundingPausedTreasuryWired`), so both must be new.
+ * `ServiceSubscriptions` is read first, and `PublishingConviction` only when
+ * it is new enough. Read only while a treasury is set.
+ */
+async function chargesTreasuryFee(chain: MarketplaceChainAdapter): Promise<boolean> {
+  return versionAtLeast(await versionOrOlder(() => chain.getServiceSubscriptionsVersion()), [1, 5, 0])
+    && versionAtLeast(await versionOrOlder(() => chain.getPublishingConvictionVersion()), [10, 5, 0]);
 }
 
 /**

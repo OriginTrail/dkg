@@ -97,7 +97,7 @@ describe('@integration Query/inference rewards through StakingV10 claims', funct
     expect(await f.StakingV10.queryInferenceStorage()).to.equal(await f.QIS.getAddress());
     expect(await f.KPI.queryInferenceSettlement()).to.equal(await f.QS.getAddress());
     expect(await f.QIS.activationEpoch()).to.equal(await h.epochNow());
-    expect(await f.QIS.lambdaBps()).to.equal(5_000n);
+    expect(await f.Params.lambdaBps()).to.equal(5_000n);
     // The money lives in the vault StakingV10 pays from.
     expect(await f.SSW.stakingStorageAddress()).to.equal(await f.StakingV10.convictionStorage());
     expect(await f.StakingV10.convictionStorage()).to.equal(await h.vault());
@@ -591,7 +591,6 @@ describe('@integration Query/inference rewards through StakingV10 claims', funct
     ).deploy(await f.Hub.getAddress())) as unknown as QueryInferenceStorage;
     await fresh.waitForDeployment();
     await f.Hub.setContractAddress('QueryInferenceStorage', await fresh.getAddress());
-    await h.forward(fresh, 'initialize');
     for (const c of [f.QS, f.StakingV10, f.KPI]) await h.forward(c, 'initialize');
     expect(await f.StakingV10.queryInferenceStorage()).to.equal(await fresh.getAddress());
 
@@ -684,7 +683,6 @@ describe('@integration Query/inference rewards through StakingV10 claims', funct
     ).deploy(await f.Hub.getAddress())) as unknown as QueryInferenceStorage;
     await fresh.waitForDeployment();
     await f.Hub.setContractAddress('QueryInferenceStorage', await fresh.getAddress());
-    await h.forward(fresh, 'initialize');
     await h.forward(f.QS, 'initialize');
     const now = await h.epochNow();
     const staking = await f.StakingV10.getAddress();

@@ -4,8 +4,9 @@
 //
 // Groups:
 //   - opt-in: owner only, an account that 10.0.8 or 10.1.0 scheduled (which
-//     switches on, 1.3.0), an expired account, a wired treasury, a repeated
-//     switch, and an account a build older than 10.0.8 created;
+//     switches on, 1.3.0), an expired account, a wired treasury (which no
+//     longer stops it, 1.5.0), a repeated switch, and an account a build older
+//     than 10.0.8 created;
 //   - grant: consent by sending or by signature (EOA and ERC-1271), the nonce,
 //     replay, the domain, every invalid term, a transferred NFT, high-s and
 //     compact signatures, and the separation from publishing agents;
@@ -164,19 +165,17 @@ describe('@integration Conviction Account service spending (ServiceSubscriptions
           .withArgs(second.accountId, false);
       });
 
-      it('a wired treasury reverts ServiceFundingPausedTreasuryWired; switching off still works', async () => {
+      it('a wired treasury no longer stops it (1.5.0): switching on and off both run', async () => {
         const first = await h.createAccountFor();
         const second = await h.createAccountFor();
         await f.SS.connect(owner).setServiceSpending(second.accountId, true);
         await f.Params.setProtocolTreasury(treasury.address);
         await expect(f.SS.connect(owner).setServiceSpending(first.accountId, true))
-          .to.be.revertedWithCustomError(f.SS, 'ServiceFundingPausedTreasuryWired')
-          .withArgs(treasury.address);
+          .to.emit(f.SS, 'ServiceSpendingSet')
+          .withArgs(first.accountId, true);
         await expect(f.SS.connect(owner).setServiceSpending(second.accountId, false))
           .to.emit(f.SS, 'ServiceSpendingSet')
           .withArgs(second.accountId, false);
-        await f.Params.setProtocolTreasury(ethers.ZeroAddress);
-        await f.SS.connect(owner).setServiceSpending(first.accountId, true);
       });
 
       it('a repeated switch reverts ServiceSpendingUnchanged', async () => {
