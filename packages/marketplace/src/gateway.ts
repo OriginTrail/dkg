@@ -710,10 +710,10 @@ export class Gateway {
   private async migrateReceipts(
     receipts: readonly KeptReceipt[], current: MarketplaceDomain,
     landed: readonly LandedGroup[] = [], used?: Set<string>,
-  ): Promise<void> {
+  ): Promise<ReadonlyMap<string, string>> {
     const missing = receipts.filter(r => !r.receiptDigest);
-    if (!missing.length) return;
     const digests = new Map<string, string>();
+    if (!missing.length) return digests;
     const apply = (domain: MarketplaceDomain) => {
       for (const r of missing) {
         if (digests.has(r.callId) || hashServiceRequest(domain, requestFromWire(r.request)) !== r.callId) continue;
@@ -734,6 +734,7 @@ export class Gateway {
     await this.ledger.saveReceiptDigests(digests);
     // Keep the journal for a later attempt rather than compacting a false mismatch.
     if (unresolved()) throw new Error('Could not verify the historical signing domain for a used marketplace receipt');
+    return digests;
   }
 
   private async rowsOf(epoch: number): Promise<ReconciledRow[]> {
@@ -745,8 +746,12 @@ export class Gateway {
     const used = await this.usedOf(receipts);
     const domain = await this.domainOf();
     const landed = await this.landedFor(subscriptionId);
-    await this.migrateReceipts(receipts, domain, landed, used);
-    return reconcileSubscription(domain, receipts, landed, (r) => used.has(r.callId),
+    const recovered = await this.migrateReceipts(receipts, domain, landed, used);
+    const prepared = receipts.map(r => {
+      const digest = recovered.get(r.callId);
+      return digest ? { ...r, receiptDigest: digest } : r;
+    });
+    return reconcileSubscription(domain, prepared, landed, (r) => used.has(r.callId),
       (i) => budgets[i]?.serviceId.toLowerCase() ?? '');
   }
 

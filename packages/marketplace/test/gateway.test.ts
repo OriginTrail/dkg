@@ -667,7 +667,10 @@ describe('landing, reconciliation and pruning', () => {
       return JSON.stringify(e);
     }).join('\n'));
     const restart = async () => {
-      const g = new Gateway({ ...gatewayDeps, keys: new AccessKeys(join(dir, 'buyer')) });
+      const keys = new AccessKeys(join(dir, 'buyer'));
+      const snapshots = keys.ledger.callsOf.bind(keys.ledger);
+      vi.spyOn(keys.ledger, 'callsOf').mockImplementation(e => snapshots(e).map(r => ({ ...r })));
+      const g = new Gateway({ ...gatewayDeps, keys });
       await g.load();
       return g;
     };

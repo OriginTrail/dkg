@@ -6,6 +6,7 @@
  *   so a repeat read covers only the new blocks and the reorg tail.
  */
 import { describe, expect, it } from 'vitest';
+import { requestDomain } from '../src/marketplace.js';
 import { ethers } from 'ethers';
 import { loadAbi } from '../src/evm-adapter-abi.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
@@ -177,4 +178,27 @@ describe('listBuyerAccounts', () => {
     expect(await adapter.listBuyerAccounts(BUYER)).toEqual([11n]);
     expect(pagesByContract.get(REPLACEMENT)).toEqual([[15_000, 20_000]]);
   });
+});
+
+it('reads the signing domain from QueryInferenceStorage at each requested block', async () => {
+  const hubAddress = ethers.getAddress(ethers.toBeHex(1, 20));
+  const before = ethers.getAddress(ethers.toBeHex(2, 20));
+  const after = ethers.getAddress(ethers.toBeHex(3, 20));
+  const hub = new ethers.Contract(hubAddress, loadAbi('Hub'));
+  const runner = {
+    call: async (tx: ethers.TransactionRequest) => {
+      expect(tx.to).toBe(hubAddress);
+      expect(hub.interface.decodeFunctionData('getContractAddress', tx.data!)[0]).toBe('QueryInferenceStorage');
+      return hub.interface.encodeFunctionResult('getContractAddress', [Number(tx.blockTag) < 100 ? before : after]);
+    },
+  };
+  const adapter = new EVMChainAdapter({
+    rpcUrl: 'http://127.0.0.1:1', hubAddress, privateKey: '0x' + '11'.repeat(32), chainId: 'evm:31337', allowNoAdminSigner: true, staticNetwork: false,
+  });
+  Object.assign(adapter, {
+    init: async () => undefined, contracts: { hub }, getEvmChainId: async () => 31337n,
+    readTipProvider: (_label: string, read: (provider: typeof runner) => unknown) => read(runner),
+  });
+  expect(await adapter.marketplaceDomainAt!(99)).toEqual(requestDomain(31337n, before));
+  expect(await adapter.marketplaceDomainAt!(100)).toEqual(requestDomain(31337n, after));
 });
