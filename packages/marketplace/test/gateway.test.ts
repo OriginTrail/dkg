@@ -268,7 +268,7 @@ describe('a call through the gateway', () => {
 
   it('refuses a bad body, and a call larger than a seller takes without blaming the seller', async () => {
     await setUp(10n ** 12n);
-    for (const bad of [{ ...CHAT, model: '' }, { ...CHAT, stream: true }, { ...CHAT, messages: [] }, null]) {
+    for (const bad of [{ ...CHAT, model: '' }, { ...CHAT, stream: 'yes' }, { ...CHAT, messages: [] }, null]) {
       expect((await call(bad)).status).toBe(400);
     }
     const large = await call({ ...CHAT, messages: [{ role: 'user', content: 'x'.repeat(600 * 1024) }] });

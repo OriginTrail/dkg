@@ -412,21 +412,18 @@ export function planBoundedGraphScopedDurableBatch(
     || rawNextOffset < rawResumedFromOffset
   ) return null;
 
-  const effectiveRawOffsets = quadRawOffsets === undefined
-    ? rawNextOffset - rawResumedFromOffset === dataQuads.length
-      ? dataQuads.map((_, index) => rawResumedFromOffset + index)
-      : null
-    : [...quadRawOffsets];
-  if (
-    effectiveRawOffsets === null
-    || effectiveRawOffsets.length !== dataQuads.length
-    || effectiveRawOffsets.some(
-      (offset, index) => !Number.isSafeInteger(offset)
-        || offset < rawResumedFromOffset
-        || offset >= rawNextOffset
-        || (index > 0 && offset <= effectiveRawOffsets[index - 1]!),
-    )
-  ) return null;
+  // A dense mapping is implicit. Validate sparse coordinates in place
+  // without cloning the whole phase or skipping holes in the array.
+  if (quadRawOffsets === undefined) {
+    if (rawNextOffset - rawResumedFromOffset !== dataQuads.length) return null;
+  } else {
+    if (quadRawOffsets.length !== dataQuads.length) return null;
+    let previous = rawResumedFromOffset - 1;
+    for (const offset of quadRawOffsets) {
+      if (!Number.isSafeInteger(offset) || offset <= previous || offset >= rawNextOffset) return null;
+      previous = offset;
+    }
+  }
 
   const prefix = createGraphScopedDurablePrefix(manifest, resumedFromOffset);
   prefix.observe(dataQuads);
@@ -439,14 +436,15 @@ export function planBoundedGraphScopedDurableBatch(
     .filter(descriptor => descriptor.publicTripleCount === 0).map(descriptor => descriptor.assertionGraph));
   for (let index = 0; index < completedGraphCount; index += 1) completeGraphs.add(prefix.graphs[index]!.graph);
 
-  const boundedData = dataQuads.filter((quad) => completeGraphs.has(quad.graph));
+  const boundedData: Quad[] = [];
+  let safeRawNextOffset = rawResumedFromOffset;
+  for (let i = 0; i < dataQuads.length; i++) {
+    const quad = dataQuads[i]!;
+    if (!completeGraphs.has(quad.graph)) continue;
+    boundedData.push(quad);
+    safeRawNextOffset = (quadRawOffsets?.[i] ?? rawResumedFromOffset + i) + 1;
+  }
   if (boundedData.length !== safeNextOffset - resumedFromOffset) return null;
-  const boundedRawOffsets = effectiveRawOffsets.filter(
-    (_, index) => completeGraphs.has(dataQuads[index]!.graph),
-  );
-  let safeRawNextOffset = boundedRawOffsets.length > 0
-    ? boundedRawOffsets[boundedRawOffsets.length - 1]! + 1
-    : rawResumedFromOffset;
   if (phaseCompleted && safeNextOffset === manifestOffset) {
     // A terminal empty response proves every trailing raw row was either
     // consumed or filtered, so the immutable responder cursor is at EOF.

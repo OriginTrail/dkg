@@ -66,7 +66,6 @@ async function registration(options: { refuse: (data: string) => boolean; tooLow
   adapter.initialized = true;
   adapter.init = async () => {};
   adapter.providers = [{}];
-  adapter.ensureConfiguredStaticChainIdValidated = async () => {};
   adapter.confirmAllowanceVisible = async () => {};
   const token = { connect: () => token, allowance: async () => 0n };
   adapter.contracts = {

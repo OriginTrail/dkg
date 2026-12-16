@@ -3,10 +3,11 @@ import { OxigraphStore, StoreResponseTooLargeError, type StorePressureSnapshot, 
 import { exactGraphSnapshotBatchWidth, readExactGraphSnapshotBatch } from '../src/sync/responder/exact-graph-snapshot-batch.js';
 import { readExactGraphPlanSnapshot, type ExactGraphPagePlan } from '../src/sync/responder/exact-graph-reader.js';
 import { compareRows } from '../src/sync/responder/row-serialization.js';
+import { createResponderSyncRowListMemo } from '../src/sync/responder/snapshot-cache.js';
 import type { RowListCache } from '../src/sync/responder/responder-row-page.js';
 
 const limits = { maxRows: 10_000, maxBytesEstimate: 4 * 1024 * 1024 };
-const cache = { key: 'snapshot-batch-test' } as RowListCache;
+const cache: RowListCache = { key: 'snapshot-batch-test', memo: createResponderSyncRowListMemo() };
 const idle: StorePressureSnapshot = {
   ackInflight: 0, normalInflight: 0, backgroundInflight: 0,
   ackQueued: 0, normalQueued: 0, backgroundQueued: 0, maxConcurrent: 4, ackReservedSlots: 1,

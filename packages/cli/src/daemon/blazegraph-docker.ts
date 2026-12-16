@@ -52,6 +52,7 @@ import {
   parseBlazegraphHeapOverride,
   parseDockerMemTotal,
 } from './blazegraph-jvm.js';
+import { blazegraphRunArgs, type BlazegraphContainerSettings } from './blazegraph-container-settings.js';
 
 const {
   BLAZEGRAPH_NAMESPACE_XML_TEMPLATE: NAMESPACE_XML_TEMPLATE,
@@ -177,7 +178,7 @@ export interface ProvisionBlazegraphDockerResult {
 // Default real-world implementations of the injectables.
 // --------------------------------------------------------------------
 
-function defaultDockerRunner(): DockerRunner {
+export function defaultDockerRunner(): DockerRunner {
   return {
     run(args, opts) {
       return new Promise<DockerCommandResult>((resolve, reject) => {
@@ -203,9 +204,11 @@ function defaultDockerRunner(): DockerRunner {
           }
           reject(err);
         });
-        child.once('close', (exitCode) => {
+        child.once('close', (exitCode, signal) => {
           if (timer) clearTimeout(timer);
-          resolve({ stdout, stderr, exitCode: exitCode ?? 0 });
+          // Killed by its timeout or another signal, the command has no exit code: that is a failure, not a 0.
+          if (exitCode === null) stderr += `${stderr && !stderr.endsWith('\n') ? '\n' : ''}docker ${args[0] ?? ''} was killed (${signal ?? 'signal'})`;
+          resolve({ stdout, stderr, exitCode: exitCode ?? 1 });
         });
       });
     },
@@ -235,7 +238,7 @@ async function defaultIsPortFree(port: number): Promise<boolean> {
 // Internals
 // --------------------------------------------------------------------
 
-function sanitiseContainerName(namespace: string): string {
+export function sanitiseContainerName(namespace: string): string {
   // Docker container names: [a-zA-Z0-9_.-]+. Slugify so user-provided
   // node names like "Bob's Node" don't blow up `docker run`.
   const slug = namespace
@@ -273,7 +276,7 @@ async function findFreePort(
  * 40% of the memory Docker reports (this host's memory when it reports none),
  * kept within 2–8 GiB. `basis` says which, for the provisioning log.
  */
-async function chooseBlazegraphHeap(
+export async function chooseBlazegraphHeap(
   docker: DockerRunner,
   heapOverrideMb: number | undefined,
   totalMemoryBytes: () => number,
@@ -292,18 +295,19 @@ async function chooseBlazegraphHeap(
   };
 }
 
-interface BlazegraphContainerPolicyStatus {
+export interface BlazegraphContainerPolicyStatus {
   durableStorage: boolean;
   boundedLogs: boolean;
 }
 
-interface BlazegraphContainerSpec {
+export interface BlazegraphContainerSpec {
   containerName: string;
   volumeName: string;
   dataPath: string;
   mountSpec: string;
   logDriver: string;
   logOptions: readonly { name: string; value: string }[];
+  settings(hostPort: number, javaOptions: string): BlazegraphContainerSettings;
   dockerRunArgs(hostPort: number, javaOptions: string): readonly string[];
   inspectPolicy(info: unknown): BlazegraphContainerPolicyStatus;
   warningMessages(status: BlazegraphContainerPolicyStatus): string[];
@@ -313,7 +317,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function createBlazegraphContainerSpec(containerName: string): BlazegraphContainerSpec {
+export function createBlazegraphContainerSpec(containerName: string): BlazegraphContainerSpec {
   const volumeName = `${containerName}-data`;
   const dataPath = BLAZEGRAPH_DATA_PATH;
   const mountSpec = `type=volume,source=${volumeName},target=${dataPath}`;
@@ -322,6 +326,21 @@ function createBlazegraphContainerSpec(containerName: string): BlazegraphContain
     { name: 'max-size', value: BLAZEGRAPH_LOG_MAX_SIZE },
     { name: 'max-file', value: BLAZEGRAPH_LOG_MAX_FILE },
   ] as const;
+  const settings = (hostPort: number, javaOptions: string): BlazegraphContainerSettings => ({
+    name: containerName,
+    image: BLAZEGRAPH_IMAGE,
+    restartPolicy: 'unless-stopped',
+    // Blazegraph is an implementation detail of the local node. Do not
+    // publish its unauthenticated SPARQL/update endpoint on every interface.
+    publish: { hostIp: '127.0.0.1', hostPort, containerPort: BLAZEGRAPH_CONTAINER_PORT },
+    // A bounded heap, and an exit on running out of it, which the restart
+    // policy above then recovers.
+    env: { [BLAZEGRAPH_JAVA_OPTS_VARIABLE]: javaOptions },
+    volume: { source: volumeName, target: dataPath },
+    // The local driver rotates and compresses logs. Explicit options keep
+    // the bound independent of host-wide Docker daemon defaults.
+    log: { driver: logDriver, options: Object.fromEntries(logOptions.map(({ name, value }) => [name, value])) },
+  });
 
   return {
     containerName,
@@ -330,25 +349,9 @@ function createBlazegraphContainerSpec(containerName: string): BlazegraphContain
     mountSpec,
     logDriver,
     logOptions,
+    settings,
     dockerRunArgs(hostPort, javaOptions) {
-      return [
-        'run',
-        '-d',
-        '--restart', 'unless-stopped',
-        '--name', containerName,
-        // Blazegraph is an implementation detail of the local node. Do not
-        // publish its unauthenticated SPARQL/update endpoint on every interface.
-        '-p', `127.0.0.1:${hostPort}:${BLAZEGRAPH_CONTAINER_PORT}`,
-        // A bounded heap, and an exit on running out of it, which the restart
-        // policy above then recovers.
-        '-e', `${BLAZEGRAPH_JAVA_OPTS_VARIABLE}=${javaOptions}`,
-        '--mount', mountSpec,
-        // The local driver rotates and compresses logs. Explicit options keep
-        // the bound independent of host-wide Docker daemon defaults.
-        '--log-driver', logDriver,
-        ...logOptions.flatMap(({ name, value }) => ['--log-opt', `${name}=${value}`]),
-        BLAZEGRAPH_IMAGE,
-      ];
+      return blazegraphRunArgs(settings(hostPort, javaOptions));
     },
     inspectPolicy(info) {
       if (!isRecord(info)) return { durableStorage: false, boundedLogs: false };
@@ -521,7 +524,7 @@ function warnForLegacyContainerConfiguration(
  * timeout elapses. Mirrors the 30-attempt loop in devnet.sh but
  * surfaces the failure as a thrown error.
  */
-async function waitForBlazegraphReady(opts: {
+export async function waitForBlazegraphReady(opts: {
   url: string;
   fetch: typeof globalThis.fetch;
   intervalMs: number;

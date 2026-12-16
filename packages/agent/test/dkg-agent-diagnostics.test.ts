@@ -16,6 +16,7 @@
  * focused on the diagnostic shape and don't drag in libp2p / chain /
  * storage initialisation.
  */
+import { syncPeerGraphHoldsFor } from '../src/sync/requester/peer-graph-holds.js';
 import { describe, it, expect } from 'vitest';
 import { DKGAgent } from '../src/dkg-agent.js';
 import { PeerSyncSession } from '../src/sync/peer-sync-session.js';
@@ -186,6 +187,26 @@ async function callDiagnostics(agentLike: any, peerId: string): Promise<any> {
 }
 
 describe('DKGAgent.getPeerDiagnostics', () => {
+  it('reports bounded per-peer graph holds separately from peer backoff on request', async () => {
+    const agent = makeAgentLike({ rawConnections: [] });
+    const holds = syncPeerGraphHoldsFor(agent);
+    const read = () => DKGAgent.prototype.getPeerDiagnostics.call(agent, PEER_A, { includeSyncGraphHolds: true });
+    holds.refused(PEER_B, 'unrelated', 'data', { reason: 'too-large' });
+    const active = holds.refused(PEER_A, 'cg', 'meta', { reason: 'store-deadline' })!;
+    expect(await callDiagnostics(agent, PEER_A)).not.toHaveProperty('syncGraphHolds');
+    expect((await read()).syncGraphHolds).toEqual({ total: 1, entries: [{
+      contextGraphId: 'cg', scope: 'meta', reason: 'store-deadline', refusals: 1, heldUntil: active.heldUntil,
+    }] });
+    holds.served(PEER_A, 'cg', 'meta');
+    expect((await read()).syncGraphHolds).toEqual({ total: 0, entries: [] });
+    for (let n = 0; n < 70; n++) holds.refused(PEER_A, String(n), 'data', { reason: 'too-large' });
+    const result = await read();
+    expect(result.syncGraphHolds?.total).toBe(70);
+    expect(result.syncGraphHolds?.entries).toHaveLength(64);
+    const times = result.syncGraphHolds!.entries.map(entry => entry.heldUntil);
+    expect(times).toEqual([...times].sort((a, b) => a - b));
+  });
+
   describe('connection counts', () => {
     it('returns rawConnectionCount = number of open conns whose remotePeer matches', async () => {
       const conns = [

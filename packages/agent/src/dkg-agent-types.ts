@@ -1,3 +1,4 @@
+import type { SwmCatchupDiagnostics } from './sync/swm-catchup-rounds.js';
 import type { LocalFirstWriteProvenance } from './context-graph-write-provenance.js';
 import type { CoreChainCacheNetwork } from './core-chain-cache-config.js';
 import type { PreparedContentCacheConfig } from './sync/responder/prepared-content-cache.js';
@@ -19,7 +20,6 @@ export type { ContextGraphJoinPolicyRateReservation } from './context-graph-join
  */
 
 import type { ethers } from 'ethers';
-import type { SharedMemorySyncDiagnostics } from './sync/shared-memory-diagnostics.js';
 import type { ChainAuthorityReadBudgets } from './chain-authority-read-budgets.js';
 export type {
   SharedMemorySyncDiagnostics,
@@ -505,6 +505,14 @@ export interface PeerConnectionSnapshot {
  * is broken; it must not itself break.
  */
 export interface PeerDiagnostics {
+  /** Active whole-graph refusals for this peer. Opt-in operator data. */
+  syncGraphHolds?: {
+    total: number;
+    entries: readonly {
+      contextGraphId: string; scope: string; reason: 'store-deadline' | 'too-large';
+      refusals: number; heldUntil: number;
+    }[];
+  };
   peerId: string;
   /** `true` when at least one open connection to this peer exists. */
   connected: boolean;
@@ -1169,8 +1177,8 @@ export interface DurableSyncDiagnostics {
 
 export interface CatchupSyncDiagnostics {
   noProtocolPeers: number;
-  durable: DurableSyncDiagnostics;
-  sharedMemory: SharedMemorySyncDiagnostics;
+  durable: DurableSyncDiagnostics & { deferredBackpressure: number };
+  sharedMemory: SwmCatchupDiagnostics;
 }
 
 export interface DurableSyncResult extends DurableSyncDiagnostics {

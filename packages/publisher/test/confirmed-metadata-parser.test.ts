@@ -36,7 +36,7 @@ async function compareWithReader(rows: readonly Pick<Quad, 'predicate' | 'object
   expect(parseConfirmedGraphKnowledgeAssetMetadataEnvelope(projected, input)).toEqual(parsed);
   expect(await readConfirmedGraphKnowledgeAssetMetadataEnvelope({ query } as unknown as TripleStore, input)).toEqual(parsed);
   expect(query).toHaveBeenCalledOnce();
-  expect(query.mock.calls[0]?.length).toBe(1);
+  expect(query).toHaveBeenCalledWith(expect.any(String), { source: 'publisher.graphMetadata.read' });
   expect(await readGraphKnowledgeAssetMetadataEnvelope({ query } as unknown as TripleStore, input))
     .toEqual(parseGraphKnowledgeAssetMetadataEnvelope(rows, input));
   return parsed;

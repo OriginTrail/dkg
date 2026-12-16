@@ -7,6 +7,8 @@ import {
   OxigraphWorkerStore,
   SparqlHttpStore,
   sparqlEngineOf,
+  noteStoreMayHoldReadGraphPartitions,
+  unscopedDatasetPolicy,
   storeDefaultGraphIsGraphUnion,
   storeRestrictsQueryDataset,
 } from '../src/index.js';
@@ -97,5 +99,27 @@ describe('storeDefaultGraphIsGraphUnion', () => {
     expect(storeDefaultGraphIsGraphUnion(createManagedOxigraphSparqlStoreV1({ queryEndpoint: endpoint }))).toBe(false);
     expect(storeDefaultGraphIsGraphUnion({ defaultGraphIsGraphUnion: 'yes' })).toBe(false);
     expect(storeDefaultGraphIsGraphUnion(null)).toBe(false);
+  });
+});
+
+describe('unscopedDatasetPolicy', () => {
+  it('changes the visible dataset when a decorated store first holds partitions', async () => {
+    const store = new ChangelogStore(new GraphSetIndexStore(new OxigraphStore()));
+    try {
+      expect(unscopedDatasetPolicy(store)).toEqual({ kind: 'ordinary' });
+      noteStoreMayHoldReadGraphPartitions(store);
+      expect(unscopedDatasetPolicy(store)).toEqual({ kind: 'visible', roots: [] });
+      expect(unscopedDatasetPolicy(store, ['urn:held'])).toEqual({ kind: 'withheld', roots: ['urn:held'] });
+    } finally { await store.close(); }
+  });
+
+  it('only permits a rewrite for partition exclusion, never to replace a caller restriction', () => {
+    for (const store of [new BlazegraphStore(endpoint), new SparqlHttpStore({ queryEndpoint: endpoint })]) {
+      noteStoreMayHoldReadGraphPartitions(store);
+      expect(unscopedDatasetPolicy(store)).toEqual({
+        kind: 'rewrite', defaultGraphIsGraphUnion: store instanceof BlazegraphStore,
+      });
+      expect(unscopedDatasetPolicy(store, ['urn:held'])).toEqual({ kind: 'withheld', roots: ['urn:held'] });
+    }
   });
 });

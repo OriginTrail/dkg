@@ -1,3 +1,4 @@
+import { createVmUpdateAuthorCheck } from './knowledge-asset-vm-admission.js';
 import { createPublisherLiveControl } from './publisher-live-control.js';
 import type { PublisherRuntime, PublisherRuntimeWallet } from './publisher-runtime-types.js';
 export type { PublisherRuntime, PublisherRuntimeWallet } from './publisher-runtime-types.js';
@@ -224,9 +225,9 @@ export async function startPublisherRuntimeIfEnabled(args: {
 
   let runtime: PublisherRuntime | undefined;
   const stopStartingRunner = () => {
-    // stop() latches stopping synchronously, including during start's recovery
-    // await. Final stop/adapter cleanup follows once start has settled.
-    void runtime?.runner.stop().catch(() => {});
+    // Cancellation only fences claims here. The startup owner awaits recovery
+    // before the runtime's one memoized stop drains and releases resources.
+    runtime?.runner.beginShutdown();
   };
   try {
     args.startupSignal?.throwIfAborted();
@@ -724,6 +725,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       publisher: asyncPublisher,
       walletIds: validWalletIds,
       wallets: wallets.map(({ address, identityId }) => ({ address, identityId })),
+      checkVmUpdateAuthor: createVmUpdateAuthorCheck(publishers),
       drainRpcUsage: () => mergeRpcUsageWindows(
         ...wallets.map((w) => w.chain.drainRpcUsage?.()),
       ),

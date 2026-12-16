@@ -128,6 +128,7 @@ export default defineConfig({
       'test/status-route-store-quads.test.ts',
       'test/store-reachability.test.ts',
       'test/query-route-lifecycle.test.ts',
+      'test/query-internal-limit-route.test.ts',
       'test/bounded-query.test.ts',
       'test/query-route-unheld-context-graph.test.ts',
       'test/entity-search.test.ts',
@@ -297,6 +298,7 @@ export default defineConfig({
           // already succeeded (the daemon route short-circuits classification
           // on the job-level scalar), and denial counts DISTINCT peers.
           'test/catchup-runner-worker-continuation-deferral.test.ts',
+          'test/catchup-round-parity.test.ts',
           'test/relay-status-block.test.ts',
           // `/api/status` → `eventLoopDelay`: the gauge with a fake histogram
           // plus one real-histogram smoke test, and the route block shape.
@@ -356,6 +358,7 @@ export default defineConfig({
           'test/publisher-runtime-cleanup.test.ts',
           'test/publisher-startup-admission.test.ts',
           'test/publisher-startup-lifecycle.test.ts',
+          'test/publisher-deferred-lifecycle.test.ts',
           'test/daemon-publisher-startup-cancellation.test.ts',
           // Deferred publisher startup retried after chain-unavailable failures, incl. real attempts against refused endpoints.
           'test/publisher-startup-retry.test.ts',
@@ -379,6 +382,9 @@ export default defineConfig({
           'test/store-wizard.test.ts',
           'test/blazegraph-docker.test.ts',
           'test/blazegraph-jvm.test.ts',
+          'test/blazegraph-heap-move.test.ts',
+          'test/blazegraph-heap-command.test.ts',
+          'test/blazegraph-container-settings.test.ts',
           'test/blazegraph-image-metadata.test.ts',
           'test/store-identity-tag.test.ts',
           'test/publisher-runner-lu11.test.ts',
@@ -491,6 +497,7 @@ export default defineConfig({
           'test/knowledge-asset-cli-smoke-validation.test.ts',
           'test/knowledge-asset-cli-smoke-mapping.test.ts',
           'test/knowledge-asset-cli-smoke-lifecycle.test.ts',
+          'test/devnet-publish-helpers-smoke.test.ts',
           'test/knowledge-asset-share-catalog-handoff.test.ts',
           'test/async-job-failure-cli.test.ts',
           'test/okf-lifecycle-importer.test.ts',

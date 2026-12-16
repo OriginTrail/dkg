@@ -17,6 +17,7 @@ import { advertisesSyncProtocol, createOperationContext, PROTOCOL_MESSAGE } from
 import type { DKGNode, Logger } from '@origintrail-official/dkg-core';
 import type { SharedMemoryHandler } from '@origintrail-official/dkg-publisher';
 import type { Messenger } from './p2p/messenger.js';
+import type { SyncPeerGraphHold } from './sync/requester/peer-graph-holds.js';
 import type { PeerHealth, PeerDiagnostics, PeerConnectionSnapshot, SyncReconcilerBackoff } from './dkg-agent-types.js';
 import { SYNC_STALENESS_THRESHOLD_MS } from './dkg-agent-constants.js';
 
@@ -89,6 +90,7 @@ export async function getPeerDiagnostics(
     messenger: Messenger;
     peerHealth: ReadonlyMap<string, PeerHealth>;
     lastSuccessfulSyncAt: ReadonlyMap<string, number>;
+    graphHolds?: () => readonly SyncPeerGraphHold[];
     syncReconcilerBackoff: ReadonlyMap<string, SyncReconcilerBackoff>;
   },
   peerId: string,
@@ -315,6 +317,7 @@ export async function getPeerDiagnostics(
   };
 
   return {
+    ...(deps.graphHolds ? { syncGraphHolds: peerGraphHolds(deps.graphHolds(), peerKey) } : {}),
     peerId: peerKey,
     connected,
     rawConnectionCount: rawConns.length,
@@ -375,4 +378,14 @@ function readConnectionAllowance(limits: unknown): PeerConnectionSnapshot['allow
     bytes: typeof bytes === 'bigint' || (typeof bytes === 'number' && Number.isFinite(bytes)) ? String(bytes) : null,
     seconds: typeof seconds === 'number' && Number.isFinite(seconds) ? seconds : null,
   };
+}
+
+/** Graph refusals can remain active while this peer is healthy elsewhere.
+ * List the next releases first without exposing mutable queue records. */
+function peerGraphHolds(snapshot: readonly SyncPeerGraphHold[], peerKey: string): NonNullable<PeerDiagnostics['syncGraphHolds']> {
+  const holds = snapshot.filter(hold => hold.peerId === peerKey)
+    .sort((a, b) => a.heldUntil - b.heldUntil);
+  const entries = holds.slice(0, 64).map(({ contextGraphId, scope, reason, refusals, heldUntil }) =>
+    ({ contextGraphId, scope, reason, refusals, heldUntil }));
+  return { total: holds.length, entries };
 }

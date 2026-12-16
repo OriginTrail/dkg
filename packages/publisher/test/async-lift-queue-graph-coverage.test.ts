@@ -162,9 +162,9 @@ const QUEUE_FILES: Readonly<Record<string, QueueFile>> = {
   },
   'packages/publisher/src/lift-job-store-selectors.ts': {
     role: 'sites',
-    labels: [L('list'), L('reconciliationInventory'), L('findActiveVmPublish'), L('ensureVmPublishIntentIndex'), L('nextAccepted'),
+    labels: [L('hasIncludedJobs'), L('list'), L('reconciliationInventory'), L('findActiveVmPublish'), L('ensureVmPublishIntentIndex'), L('nextAccepted'),
       L('claimCandidates')].sort(),
-    storeCalls: ['query', 'query', 'query', 'query', 'query', 'query', 'query'],
+    storeCalls: ['query', 'query', 'query', 'query', 'query', 'query', 'query', 'query'],
   },
   'packages/publisher/src/lift-job-listing-selectors.ts': {
     role: 'sites',

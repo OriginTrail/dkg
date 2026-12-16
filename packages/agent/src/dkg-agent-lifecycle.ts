@@ -1,3 +1,5 @@
+import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
+import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
@@ -216,9 +218,7 @@ import {
 import  {
   emptySharedMemorySyncResult,
   mergeSamePeerSharedMemoryDiagnostics,
-  mergeFleetSharedMemoryDiagnostics,
   recordSharedMemoryPhaseFailure,
-  sharedMemoryRoundFoundNothingMissing,
 } from './sync/shared-memory-diagnostics.js';
 import {
   createSelectedSwmMetaFetcher,
@@ -279,7 +279,6 @@ import {
   type CatchupMode,
 } from './sync/catchup-policy.js';
 import {
-  SwmCatchupPassTracker,
   catchupPassNowMs,
   resolveSwmCatchupPassConfig,
   runSwmCatchupContinuations,
@@ -334,16 +333,12 @@ import {
 import {
   activeSyncAdmissionSource,
   monotonicNowMs,
-  recordSyncAttempt,
-  recordSyncAttemptRequestBytes,
-  recordSyncAttemptResponseBytes,
   recordSyncOperationDuration,
   recordSyncOperationRejected,
   recordSyncSingleFlightJoin,
   syncAttemptAttributes,
   syncOperationRejectionReason,
   withSyncAdmissionSource,
-  type SyncAttemptOutcome,
   type SyncOperationLane,
   type SyncOperationOutcome,
 } from './sync/attempt-telemetry.js';
@@ -489,7 +484,6 @@ import  {
   type CatchupSyncDiagnostics,
   type DurableSyncResult,
   type SharedMemorySyncResult,
-  type SwmSnapshotCoverage,
   type ResolvedDKGAgentConfig,
   type SyncReconcilerProbe,
   type SyncReconcilerBackoff,
@@ -3873,13 +3867,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     options: {
       selectedSwmRetry?: boolean;
       rfc64RecoveryPlan?: Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>;
-      /** Accepted RFC-64 authority exposed a scope hidden from the prior pass. */
-      authorityScopeChanged?: boolean;
-      /**
-       * With `authorityScopeChanged`: the graphs whose authority changed. The
-       * pass syncs only these; without it the pass covers the whole scope.
-       */
-      authorityScopeContextGraphIds?: ReadonlySet<string>;
+      /** Accepted authority exposes this scope; null explicitly requests all graphs. */
+      authorityCatchup?: { readonly contextGraphIds: SyncOnConnectGraphScope };
     } = {},
   ): boolean {
     if (!this.peerSyncSession.checkpoint()) return false;
@@ -3893,10 +3882,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) {
       return false;
     }
-    const authorityScopeChanged = options.authorityScopeChanged === true;
-    const ordinaryScope: SyncOnConnectGraphScope = authorityScopeChanged
-      ? options.authorityScopeContextGraphIds ?? null
-      : null;
+    const authorityScopeChanged = options.authorityCatchup !== undefined;
+    const ordinaryScope: SyncOnConnectGraphScope = options.authorityCatchup?.contextGraphIds ?? null;
     if (authorityScopeChanged) this.peerSyncSession.clearBackoff(remotePeer);
     const now = Date.now();
     const disconnectBoundary = this.syncOnConnectDisconnectBoundary(remotePeer, now);
@@ -4089,6 +4076,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       signal,
       getPeerProtocols: (peerId) => this.getPeerProtocols(peerId),
       peerCapabilities: this.peerCapabilityRegistry,
+      // Discovery is node-wide. Newly discovered graphs get durable catch-up
+      // immediately, even outside an authority catch-up scope, so the prior
+      // whole-peer freshness window cannot strand their first durable read.
       getSyncContextGraphs: () => this.config.syncContextGraphs ?? [],
       getDurableSyncContextGraphs: () => automaticDurableSyncContextGraphs(
         this.config.syncContextGraphs ?? [],
@@ -5372,78 +5362,17 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         // attempt to a fabricated `transport_error` failure. `ProtocolRouter`
         // caches the same way for the same reason.
         const stopSignal = this.node.stopSignal;
-        // PRE-SEND BOUNDARY, mirroring `sync-transport.ts`'s `throwIfAborted`
-        // before `sendStarted = true`. An already-aborted signal is rejected by
-        // `ProtocolRouter.sendInner` in its preflight — BEFORE peer admission,
-        // before any dial, before a stream is opened — so nothing is physically
-        // invoked and no bytes cross the boundary. Recording there would mint an
-        // attempt and request bytes for work that never happened, violating I1's
-        // stated contract ("exactly one terminal point per physically invoked
-        // send") and inflating the very denominators W1 exists to make
-        // decision-grade. It is concentrated on the shutdown path: the changelog
-        // driver is abort-unaware, so a stop landing inside `applyPage` surfaces
-        // as the next round's pre-aborted send.
-        //
-        // Throw the COERCED form rather than `stopSignal.throwIfAborted()`: that
-        // throws `reason` raw, and a non-`AbortError` reason would then reach
-        // callers with the wrong `name`, breaking `isSyncOperationCancellation`
-        // and turning a cancellation into an error. `asSyncFetchAbortError`
-        // returns an `AbortError` reason by identity and wraps anything else
-        // with `cause`, which is what the router itself does.
-        if (stopSignal?.aborted === true) throw asSyncFetchAbortError(stopSignal.reason);
-        const attributes = syncAttemptAttributes({
-          transport: 'changelog',
-          plane: 'durable',
-          phase: 'delta',
+        return runSyncSendAttempt({
+          attributes: syncAttemptAttributes({ transport: 'changelog', plane: 'durable', phase: 'delta' }),
+          signal: stopSignal ?? undefined,
+          checkpoint: () => { if (stopSignal?.aborted) throw asSyncFetchAbortError(stopSignal.reason); },
+          request: bytes,
+          admit: (request) => () => this.messenger.sendToPeer(remotePeerId, PROTOCOL_SYNC_CHANGELOG, request, {
+            timeoutMs: SYNC_PAGE_TIMEOUT_MS, signal: stopSignal ?? undefined,
+          }),
+          // The changelog decoder owns validation after delivery; it has no page validator or outer retry.
+          response: 'delivered',
         });
-        recordSyncAttemptRequestBytes(attributes, bytes.byteLength);
-        let outcome: SyncAttemptOutcome = 'transport_error';
-        let responseByteLength: number | undefined;
-        try {
-          const response = await this.messenger.sendToPeer(remotePeerId, PROTOCOL_SYNC_CHANGELOG, bytes, {
-            timeoutMs: SYNC_PAGE_TIMEOUT_MS,
-            signal: stopSignal ?? undefined,
-          });
-          responseByteLength = response.byteLength;
-          outcome = 'response';
-          return response;
-        } catch (error) {
-          // Terminal state, not message text — the same reasoning as the legacy
-          // bracket. This lane has no in-transport validator, so it can never
-          // produce `validation_rejected`: a `denied` changelog response is a
-          // successfully DELIVERED response that the decoder classifies later.
-          //
-          // Classified from the CAPTURED signal — not from the error class, and
-          // not by re-reading `this.node.stopSignal`.
-          //
-          // Not the error class: the router coerces a deadline `TimeoutError`
-          // into an `AbortError` (`asAbortError`), so any predicate keyed on
-          // `name === 'AbortError'` / `code === 'ABORT_ERR'` reports a 45 s
-          // transport timeout as a caller cancellation. That is the rule this
-          // file states twice — `attempt-telemetry.ts`: "Any pre-response
-          // rejection that is not caller cancellation is `transport_error`",
-          // and `sync-transport.ts`: "the caller's own signal is the only
-          // non-textual evidence of caller cancellation that exists".
-          //
-          // Not a re-read: `node.stopSignal` is a getter over a controller
-          // `stop()` nulls in its finally, so a shutdown completing between the
-          // rejection and this line would read "not aborted" and file a real
-          // cancellation as a fabricated FAILURE.
-          //
-          // The captured `AbortSignal` is the durable causal evidence: once
-          // aborted it stays aborted for the object's lifetime, even after the
-          // node clears the controller behind the getter. `Boolean(...)` rather
-          // than `=== true` because the pre-send guard above narrows this to
-          // `false | undefined`, and that narrowing is unsound — the signal
-          // genuinely flips mid-flight, which the control test proves.
-          outcome = Boolean(stopSignal?.aborted) ? 'cancelled' : 'transport_error';
-          throw error;
-        } finally {
-          recordSyncAttempt(attributes, outcome);
-          if (responseByteLength !== undefined) {
-            recordSyncAttemptResponseBytes(attributes, responseByteLength, outcome);
-          }
-        }
       },
       // Resync = the legacy verified lane for just this CG (no re-entry into the changelog
       // branch). Fold its result in, and report completeness so the driver only advances
@@ -6894,9 +6823,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const peersResponded = new Set<string>();
     let deferredBackpressure = 0;
     let dataSynced = 0;
-    let sharedMemorySynced = 0;
     let noProtocolPeers = 0;
-    const cleanSharedMemoryPeerIds = new Set<string>();
+    const sharedRounds = new SwmCatchupRounds();
+    const cleanSharedMemoryPeerIds = sharedRounds.cleanPeerIds;
     const diagnostics: CatchupSyncDiagnostics = {
       noProtocolPeers: 0,
       durable: {
@@ -6918,28 +6847,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         failedPhases: 0,
         deferredBackpressure: 0,
       },
-      sharedMemory: {
-        snapshotPlaneIncomplete: 0,
-        fetchedMetaTriples: 0,
-        fetchedDataTriples: 0,
-        insertedMetaTriples: 0,
-        insertedDataTriples: 0,
-        bytesReceived: 0,
-        resumedPhases: 0,
-        timedOutPhases: 0,
-        completedPhases: 0,
-        checkpointAdvances: 0,
-        emptyResponses: 0,
-        droppedDataTriples: 0,
-        failedPeers: 0,
-        failedPhases: 0,
-        deferredBackpressure: 0,
-        continuationPasses: 0,
-        replayPhaseBytesReceived: 0,
-        snapshotPhaseBytesReceived: 0,
-      },
+      sharedMemory: sharedRounds.diagnostics,
     };
-    const passTracker = new SwmCatchupPassTracker<SwmSnapshotCoverage>();
+    const passTracker = sharedRounds.tracker;
 
     if (DEBUG_SYNC_PROGRESS) {
       this.log.info(
@@ -7062,9 +6972,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     let cleanDurablePrivateOnlyCompletions = 0;
     /** Assets of clean durable rounds that found the whole generation already stored and current. */
     let cleanDurableHeldAssets = 0;
-    let cleanSharedMemoryDataSynced = 0;
-    /** Assets of clean SWM rounds that found nothing missing: already held here. */
-    let cleanSharedMemoryHeldAssets = 0;
     const peersSucceeded = new Set<string>();
     for (const [resultIndex, r] of results.entries()) {
       const remotePeerId = catchupPeers[resultIndex]!;
@@ -7077,16 +6984,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         complete: r.durable.complete,
       });
       const sharedProgress = r.shared ? classifyDurableProgress(r.shared) : null;
-      if (sharedProgress?.completedWithoutFailure) {
-        cleanSharedMemoryPeerIds.add(remotePeerId);
-      }
-      if (r.shared) {
-        passTracker.recordPeerRound(
-          remotePeerId,
-          r.shared.swmCoverage,
-          Boolean(sharedProgress?.completedWithoutFailure),
-        );
-      }
+      if (r.shared) sharedRounds.fold(remotePeerId, r.shared);
       const durableFailed = durableProgress.transportFailed;
       const sharedFailed = Boolean(sharedProgress?.transportFailed);
       const durablePhaseFailed = durableProgress.phaseFailed;
@@ -7124,20 +7022,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       // A plane deferred by local admission pressure did not complete, so it
       // cannot stand as readiness evidence either.
       const durableCompletedCleanly = durableProgress.completedReadinessCleanly;
-      const sharedMemoryCompletedCleanly = r.shared != null
-        && r.shared.insertedDataTriples > 0
-        && Boolean(sharedProgress?.completedWithoutFailure);
       if (durableCompletedCleanly) {
         cleanDurableDataSynced += r.durable.insertedDataTriples;
         cleanDurablePrivateOnlyCompletions +=
           durableProgress.hasVerifiedPrivateOnlyResponse ? 1 : 0;
         cleanDurableHeldAssets += r.durable.verifiedHeldAssets ?? 0;
-      }
-      if (sharedMemoryCompletedCleanly) {
-        cleanSharedMemoryDataSynced += r.shared!.insertedDataTriples;
-      }
-      if (r.shared && sharedProgress?.completedWithoutFailure && sharedMemoryRoundFoundNothingMissing(r.shared)) {
-        cleanSharedMemoryHeldAssets += r.shared.alreadyHeldAssets ?? 0;
       }
       if (durableResponded || sharedResponded) {
         peersResponded.add(remotePeerId);
@@ -7180,11 +7069,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       deferredBackpressure += r.durable.deferredBackpressure ?? 0;
       let peerDenied = durableProgress.denied;
       if (r.shared) {
-        sharedMemorySynced += r.shared.insertedDataTriples;
-        diagnostics.sharedMemory = mergeFleetSharedMemoryDiagnostics(
-          diagnostics.sharedMemory,
-          r.shared,
-        );
         deferredBackpressure += r.shared.deferredBackpressure ?? 0;
         peerDenied = peerDenied || Boolean(sharedProgress?.denied);
       }
@@ -7196,20 +7080,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       shared: SharedMemorySyncResult,
     ): void => {
       const progress = classifyDurableProgress(shared);
-      if (progress.completedWithoutFailure) {
-        cleanSharedMemoryPeerIds.add(remotePeerId);
-      }
-      passTracker.recordPeerRound(
-        remotePeerId,
-        shared.swmCoverage,
-        progress.completedWithoutFailure,
-      );
-
-      sharedMemorySynced += shared.insertedDataTriples;
-      diagnostics.sharedMemory = mergeFleetSharedMemoryDiagnostics(
-        diagnostics.sharedMemory,
-        shared,
-      );
+      sharedRounds.fold(remotePeerId, shared);
       deferredBackpressure += shared.deferredBackpressure ?? 0;
 
       const responded = !progress.transportFailed
@@ -7234,12 +7105,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       }
       if (progress.denied) accessDeniedPeers.add(remotePeerId);
 
-      if (shared.insertedDataTriples > 0 && progress.completedWithoutFailure) {
-        cleanSharedMemoryDataSynced += shared.insertedDataTriples;
-      }
-      if (progress.completedWithoutFailure && sharedMemoryRoundFoundNothingMissing(shared)) {
-        cleanSharedMemoryHeldAssets += shared.alreadyHeldAssets ?? 0;
-      }
     };
 
     if (includeSharedMemory) {
@@ -7248,7 +7113,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         units: [{
           key: contextGraphId,
           tracker: passTracker,
-          planeProven: () => cleanSharedMemoryDataSynced > 0,
+          planeProven: () => sharedRounds.planeProvenByData,
         }],
         config: passConfig,
         nowMs: catchupPassNowMs,
@@ -7299,6 +7164,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     diagnostics.noProtocolPeers = noProtocolPeers;
     peersTried = attemptedPeers.size;
 
+    const sharedMemorySynced = sharedRounds.diagnostics.insertedDataTriples;
     this.log.info(
       ctx,
       `Catch-up sync for "${contextGraphId}": peers=${peersTried}/${syncCapablePeers} data=${dataSynced} sharedMemory=${sharedMemorySynced} denied=${accessDeniedPeers.size} deferred=${deferredBackpressure}`,
@@ -7317,7 +7183,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // the node received those writes earlier and holds what that peer holds.
     const durableCompletedCleanly =
       cleanDurableDataSynced > 0 || cleanDurablePrivateOnlyCompletions > 0 || cleanDurableHeldAssets > 0;
-    const sharedMemoryCompletedCleanly = cleanSharedMemoryDataSynced > 0 || cleanSharedMemoryHeldAssets > 0;
+    const sharedMemoryCompletedCleanly = sharedRounds.cleanDataSynced > 0 || sharedRounds.cleanHeldAssets > 0;
     if (durableCompletedCleanly || sharedMemoryCompletedCleanly) {
       this.markContextGraphSubscriptionState(contextGraphId, {
         // `synced` is the overall graph-readiness bit. A clean SWM-only
@@ -7329,8 +7195,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       this.eventBus.emit(DKGEvent.PROJECT_SYNCED, {
         contextGraphId,
         dataSynced: cleanDurableDataSynced,
-        sharedMemorySynced: cleanSharedMemoryDataSynced,
-        sharedMemoryHeldAssets: cleanSharedMemoryHeldAssets,
+        sharedMemorySynced: sharedRounds.cleanDataSynced,
+        sharedMemoryHeldAssets: sharedRounds.cleanHeldAssets,
         durableHeldAssets: cleanDurableHeldAssets,
         verifiedPrivateOnlyResponses: cleanDurablePrivateOnlyCompletions,
       });

@@ -3,6 +3,7 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     include: [
+      'test/catalog-commitment.test.ts',
       'test/publish-confirmation-bound.test.ts',
       'test/publish-confirmation-reorg.test.ts',
       'test/pending-publish-expiry.test.ts',
@@ -190,6 +191,7 @@ export default defineConfig({
       'test/workspace-snapshot-write-scope.test.ts',
       'test/published-snapshot-cleanup.test.ts',
       'test/workspace-snapshot-validation.test.ts',
+      'test/workspace-snapshot-content.test.ts',
       'test/workspace-head-cardinality.test.ts',
       'test/knowledge-asset-swm-staging.test.ts',
       'test/durable-root-atomic-companion.test.ts',

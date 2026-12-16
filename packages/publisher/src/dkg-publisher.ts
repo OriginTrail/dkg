@@ -7,7 +7,7 @@ import { createPromoteOwnershipReader, type PromoteOwnershipReader } from './asy
 import { assertionLifecycleWriteLockKey, writeLocksForStore } from './store-write-locks.js';
 import { assertNoUnfinishedBoundShare, unfinishedBoundShareError } from './bound-share-mutation-guard.js';
 import type { BoundPromoteRequest } from './async-promote-queue-types.js';
-import { readAssertionPromoteEvidence, parsePromoteLifecycleLiteral } from './assertion-promote-evidence.js';
+import { readAssertionPromoteEvidence, promoteClaimRefusal } from './assertion-promote-evidence.js';
 import { verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
 import { snapshotPublisherPromoteOptions, type PublisherAssertionPromoteOptions, type AssertionPromoteResult } from './assertion-promote-types.js';
 export type { PublisherAssertionPromoteOptions } from './assertion-promote-types.js';
@@ -64,7 +64,8 @@ import {
   splitTrustedGeneratedCatalogRootMap,
   trustedCatalogTripleKeySet,
 } from './catalog-trust.js';
-import { partitionCatalogQuads, catalogCommittedLeaves, computeCatalogRoot, contextGraphCatalogUri, contextGraphOnChainIdBindingQuery, isAgentRegistryContextGraph } from '@origintrail-official/dkg-core';
+import { buildCatalogCommitment } from './catalog-commitment.js';
+import { partitionCatalogQuads, contextGraphCatalogUri, contextGraphOnChainIdBindingQuery, isAgentRegistryContextGraph } from '@origintrail-official/dkg-core';
 import { RESERVED_SUBJECT_PREFIXES, isReservedSubject } from './reserved-subjects.js';
 import { skolemize } from './skolemize.js';
 import {
@@ -1221,6 +1222,17 @@ export class DKGPublisher implements Publisher {
       if (stripOptionalLiteral(row['gate'])?.trim()) hasGate = true;
     }
     return hasPrivatePolicy || hasGate;
+  }
+
+  /** Replace only these subjects in the canonical public graph, after the
+   * caller has established that its publish or update actually persisted. */
+  private async replaceCatalogEntry(contextGraphId: string, quads: readonly Quad[]): Promise<void> {
+    if (!quads.length) return;
+    const graph = contextGraphCatalogUri(contextGraphId);
+    for (const subject of new Set(quads.map(q => q.subject))) {
+      await this.deleteStoreByPatternWithoutCount({ graph, subject });
+    }
+    await this.store.insert(quads.map(q => ({ ...q, graph })));
   }
 
   private async assertTrustedCatalogTriplesAllowed(params: {
@@ -2905,17 +2917,8 @@ export class DKGPublisher implements Publisher {
     // rebuild reproduces the identical leaf hashes (`hashTripleV10` excludes the
     // graph by design). undefined for public CGs and any curated CG with no
     // catalog entry (then catalog fields stay zero on chain).
-    const committedCatalogLeaves = catalogCommittedLeaves(catalogQuads);
-    const catalogCommitment = committedCatalogLeaves.length > 0
-      ? computeCatalogRoot(committedCatalogLeaves)
-      : undefined;
-    const catalogNquadsStr = committedCatalogLeaves
-      .map(
-        (t) =>
-          `<${t.subject}> <${t.predicate}> ${t.object.startsWith('"') ? t.object : `<${t.object}>`} .`,
-      )
-      .join('\n');
-    const catalogByteSize = BigInt(new TextEncoder().encode(catalogNquadsStr).length);
+    const { commitment: catalogCommitment, nquads: catalogNquadsStr, byteSize: catalogByteSize } =
+      buildCatalogCommitment(catalogQuads);
     // Persist the catalog entry plaintext into the public `_catalog` graph so it
     // survives the post-publish SWM clear and is queryable/servable (the data
     // stays encrypted-only). Bounded named graph ⇒ the §7 facet open-serve can
@@ -2929,20 +2932,7 @@ export class DKGPublisher implements Publisher {
     // result: each intentional-local branch (via `finalizeIntentionalLocalPublish`)
     // and the confirmed chain-success branch. The chain-failure catch path never
     // calls it, so a failed publish leaves the `_catalog` graph untouched.
-    const persistCatalogEntry = async (): Promise<void> => {
-      if (catalogQuads.length === 0) return;
-      // Canonical location (shared with projection + open-serve): graph =
-      // contextGraphCatalogUri(contextGraphId) (`<source-cg>/_catalog`), subject =
-      // the context-graph DID. B4: CLEAR/REPLACE — purge any prior catalog
-      // entry for these subjects in this graph before inserting the refreshed
-      // one, so repeated publishes don't accumulate stale catalog triples.
-      const catalogGraph = contextGraphCatalogUri(contextGraphId);
-      const catalogSubjects = new Set(catalogQuads.map((q) => q.subject));
-      for (const subject of catalogSubjects) {
-        await this.deleteStoreByPatternWithoutCount({ graph: catalogGraph, subject });
-      }
-      await this.store.insert(catalogQuads.map((q) => ({ ...q, graph: catalogGraph })));
-    };
+    const persistCatalogEntry = () => this.replaceCatalogEntry(contextGraphId, catalogQuads);
 
     const merkleRootHex = ethers.hexlify(kcMerkleRoot);
     let publishOperationId = '';
@@ -5060,20 +5050,8 @@ export class DKGPublisher implements Publisher {
     // serialized bytes and the on-chain root so byteSize and the commitment
     // cannot desync across pricing, ACK digest, and chain tx. undefined for
     // public updates and any curated update with no catalog entry.
-    const committedUpdateCatalogLeaves = catalogCommittedLeaves(updateCatalogQuads);
-    const updateCatalogCommitment = committedUpdateCatalogLeaves.length > 0
-      ? computeCatalogRoot(committedUpdateCatalogLeaves)
-      : undefined;
-    // Plain N-Triples (no graph term — byte-identical to publish 2059-2064) so
-    // the core's `parseSimpleNQuads` → `catalogCommittedLeaves` → `computeCatalogRoot`
-    // rebuild reproduces the identical leaf hashes (`hashTripleV10` excludes graph).
-    const updateCatalogNquadsStr = committedUpdateCatalogLeaves
-      .map(
-        (t) =>
-          `<${t.subject}> <${t.predicate}> ${t.object.startsWith('"') ? t.object : `<${t.object}>`} .`,
-      )
-      .join('\n');
-    const updateCatalogByteSize = BigInt(new TextEncoder().encode(updateCatalogNquadsStr).length);
+    const { commitment: updateCatalogCommitment, nquads: updateCatalogNquadsStr, byteSize: updateCatalogByteSize } =
+      buildCatalogCommitment(updateCatalogQuads);
     // A curated update is identified by a wired `encryptInlinePayload` hook
     // (DKGAgent resolves this from accessPolicy === curated — wired in the
     // agent half) AND a non-zero catalog commitment (mirror 2125/2131). When
@@ -5148,13 +5126,7 @@ export class DKGPublisher implements Publisher {
     // memory never landed. Stricter than publish: also gated on `useCuratedUpdate`
     // because in `update()` ANY `_catalog` write is new behaviour.
     const persistUpdateCatalogEntry = async (): Promise<void> => {
-      if (!useCuratedUpdate || updateCatalogQuads.length === 0) return;
-      const catalogGraph = contextGraphCatalogUri(contextGraphId);
-      const catalogSubjects = new Set(updateCatalogQuads.map((q) => q.subject));
-      for (const subject of catalogSubjects) {
-        await this.deleteStoreByPatternWithoutCount({ graph: catalogGraph, subject });
-      }
-      await this.store.insert(updateCatalogQuads.map((q) => ({ ...q, graph: catalogGraph })));
+      if (useCuratedUpdate) await this.replaceCatalogEntry(contextGraphId, updateCatalogQuads);
     };
 
     if (!options.precomputedUpdateAttestation) {
@@ -8531,23 +8503,12 @@ export class DKGPublisher implements Publisher {
           } } LIMIT 2`,
         ),
       ]);
-      const claimedId = claimedIdsResult.type === 'bindings'
-        && claimedIdsResult.bindings.length === 1
-        ? parsePromoteLifecycleLiteral(claimedIdsResult.bindings[0]?.['id'], lifecycleSubject, 'KA_SHARE_OPERATION_ID_CORRUPT')
-        : undefined;
-      const claimedIntent = claimedIntentsResult.type === 'bindings'
-        && claimedIntentsResult.bindings.length === 1
-        ? parsePromoteLifecycleLiteral(
-            claimedIntentsResult.bindings[0]?.['intent'], lifecycleSubject,
-            'KA_PROMOTE_OPERATION_INTENT_CORRUPT',
-          )
-        : undefined;
-      if (claimedId !== operationId || claimedIntent !== serializedOperationIntent) {
-        await this.store.delete([operationIdQuad, operationIntentQuad]);
-        throw Object.assign(
-          new Error(`A different promote operation already claimed assertion "${name}"`),
-          { code: 'KA_SHARE_OPERATION_ID_CONFLICT' },
-        );
+      const refusal = promoteClaimRefusal(claimedIdsResult, claimedIntentsResult, operationId, serializedOperationIntent);
+      if (refusal) {
+        // Record the bounded comparison even if withdrawing the local claim fails.
+        this.log.warn(createOperationContext('share'), refusal.error.message);
+        if (refusal.withdraw) await this.store.delete([operationIdQuad, operationIntentQuad]);
+        throw refusal.error;
       }
     }
 
