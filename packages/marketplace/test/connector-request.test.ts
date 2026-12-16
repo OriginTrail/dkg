@@ -305,6 +305,20 @@ describe('a seller using Responses', () => {
     }
   });
 
+  it('never replays encrypted reasoning from an answer rejected by the shared meter', async () => {
+    const connector = connectorOf(backend);
+    const reasoning = { type: 'reasoning', encrypted_content: 'unmetered' };
+    stubFetch(200, { status: 'completed', output: [reasoning, output], usage: { input_tokens: 4 } });
+    await expect(connector.complete({ ...CALL, tools: [tool], maxTokens: 256 }, 's')).rejects.toThrow('without token counts');
+    const seen = stubFetch(200, { status: 'completed', output: [output], usage });
+    await connector.complete({ maxTokens: 1024, messages: [...CALL.messages,
+      { role: 'assistant', content: null, tool_calls: [{ type: 'function', id: 'call_1', function: fn }] },
+      { role: 'tool', tool_call_id: 'call_1', content: '42' },
+    ] }, 's');
+    expect(seen[0]!.body.input).toContainEqual({ type: 'function_call', call_id: 'call_1', ...fn });
+    expect(seen[0]!.body.input).not.toContainEqual(reasoning);
+  });
+
   it('rejects a broken meter, failed response and incomplete call in a supposedly complete answer', async () => {
     for (const bad of [
       { status: 'completed', output: [output], usage: { input_tokens: 1 } },

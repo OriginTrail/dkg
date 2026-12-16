@@ -1,28 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * A seller's backend for a service (OT-RFC-27): an OpenAI-compatible chat
- * completions endpoint, of one of two kinds:
- *   - `openai`, an upstream API. Its key is read, at each call, from the
- *     environment variable the settings name, and is never stored;
- *   - `llamacpp`, local weights behind llama.cpp's server, on loopback only.
- * It returns the text, or the tools the model called, and what the backend
- * counted: input and output tokens. A call with tools sends them, with
- * `tool_choice` and `parallel_tool_calls`; a call without sends what 10.1.0 sent.
- *
- * How the output limit and the temperature are sent is the backend's, per
- * service (`maxTokensField`, `temperature`). OpenAI's own API
- * (api.openai.com) gets `max_completion_tokens` and no temperature, which its
- * reasoning models (GPT-5 and on) need, as they refuse `max_tokens` and any
- * temperature but the default; every other backend `max_tokens` and a
- * temperature of 0, as in 10.1.0. A call with tools also sends the
- * `reasoning_effort` its service names (`reasoningEffortWithTools`), and none
- * by default: some OpenAI reasoning models take function tools on chat
- * completions only with `none`. A backend that refuses a call has its own
- * words for why in the error and the seller's log, cut short, the key never,
- * and the error carries the HTTP status it answered (`UpstreamError.status`).
+ * One seller connector per service. OpenAI services default to Chat
+ * Completions and may select Responses. Local llama.cpp services use
+ * Chat Completions on loopback. The selected adapter translates requests
+ * and answers. Both share the same HTTP, credential, validation, error
+ * reporting and metering rules.
  */
-import { RESPONSES_MIN_OUTPUT, ResponseContinuations, requestsEncryptedReasoning, responsesRequest, responsesChoice } from './responses.js';
+import type { CompletionApi } from './completion-api.js';
+import { responsesApi } from './responses.js';
 import { readFile } from 'node:fs/promises';
 import { WireError, answerFromWire, type Answer, type FinishReason, type InferenceBody } from './wire.js';
 
@@ -98,6 +84,37 @@ export function requestShapeOf(settings: Pick<ConnectorSettings, 'baseUrl' | 'ma
   return {
     maxTokensField: settings.maxTokensField ?? (openai ? 'max_completion_tokens' : 'max_tokens'),
     temperature: settings.temperature !== undefined ? settings.temperature : (openai ? null : 0),
+  };
+}
+
+function chatCompletionsApi(settings: ConnectorSettings): CompletionApi {
+  const shape = requestShapeOf(settings);
+  return {
+    path: 'chat/completions',
+    request({ messages, maxTokens, tools, tool_choice, parallel_tool_calls }) {
+      return {
+        model: settings.model, messages, [shape.maxTokensField]: maxTokens,
+        ...(shape.temperature !== null ? { temperature: shape.temperature } : {}),
+        stream: false,
+        ...(tools ? {
+          tools,
+          ...(tool_choice !== undefined ? { tool_choice } : {}),
+          ...(parallel_tool_calls !== undefined ? { parallel_tool_calls } : {}),
+          ...(settings.reasoningEffortWithTools !== undefined ? { reasoning_effort: settings.reasoningEffortWithTools } : {}),
+        } : {}),
+      };
+    },
+    decode(raw) {
+      const out = raw as {
+        choices?: Array<{ message?: unknown; finish_reason?: unknown }>;
+        usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
+      } | null;
+      const choice = out?.choices?.[0];
+      return {
+        message: choice?.message, finishReason: choice?.finish_reason,
+        promptTokens: out?.usage?.prompt_tokens, completionTokens: out?.usage?.completion_tokens,
+      };
+    },
   };
 }
 
@@ -227,10 +244,8 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
   if (settings.kind === 'llamacpp' && !LOOPBACK.has(base.hostname)) {
     throw new Error(`a llama.cpp backend is served on loopback only, not ${base.hostname}`);
   }
-  const responses = settings.api === 'responses' ? new ResponseContinuations() : undefined;
-  if (responses && settings.kind !== 'openai') throw new Error('Responses requires an OpenAI backend');
-  const endpoint = `${withoutTrailingSlashes(settings.baseUrl)}/${responses ? 'responses' : 'chat/completions'}`;
-  const shape = requestShapeOf(settings);
+  const api = settings.api === 'responses' ? responsesApi(settings) : chatCompletionsApi(settings);
+  const endpoint = `${withoutTrailingSlashes(settings.baseUrl)}/${api.path}`;
   const credentials = credentialsOf(settings.baseUrl, base);
   const address = addressOf(settings.baseUrl, base);
   /**
@@ -258,7 +273,7 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
   return {
     kind: settings.kind,
     host: base.host,
-    ...(responses ? { minOutputTokens: RESPONSES_MIN_OUTPUT } : {}),
+    ...(api.minOutputTokens ? { minOutputTokens: api.minOutputTokens } : {}),
     async probe() {
       const key = await keyOf();
       let res: Response;
@@ -278,9 +293,8 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
     },
     async complete(input, continuationScope) {
       const call = { ...input, continuationScope };
-      const { messages, maxTokens, tools, tool_choice, parallel_tool_calls } = call;
-      if (responses && maxTokens < RESPONSES_MIN_OUTPUT) {
-        throw new UpstreamError(`Responses requires an allowance of at least ${RESPONSES_MIN_OUTPUT} output tokens`, 400);
+      if (api.minOutputTokens && call.maxTokens < api.minOutputTokens) {
+        throw new UpstreamError(`The backend requires an allowance of at least ${api.minOutputTokens} output tokens`, 400);
       }
       const key = await keyOf();
       let res: Response;
@@ -288,17 +302,7 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
         res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
-          body: JSON.stringify(responses ? responsesRequest(settings, call, responses) : {
-            model: settings.model, messages, [shape.maxTokensField]: maxTokens,
-            ...(shape.temperature !== null ? { temperature: shape.temperature } : {}),
-            stream: false,
-            ...(tools ? {
-              tools,
-              ...(tool_choice !== undefined ? { tool_choice } : {}),
-              ...(parallel_tool_calls !== undefined ? { parallel_tool_calls } : {}),
-              ...(settings.reasoningEffortWithTools !== undefined ? { reasoning_effort: settings.reasoningEffortWithTools } : {}),
-            } : {}),
-          }),
+          body: JSON.stringify(api.request(call)),
           signal: AbortSignal.timeout(settings.timeoutMs ?? 60_000),
         });
       } catch (err) {
@@ -309,27 +313,23 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
         throw new UpstreamError(`the backend answered ${res.status}${said ? `: ${said}` : ''}`, res.status);
       }
       const raw: unknown = await res.json().catch(() => null);
-      if (responses && raw && typeof raw === 'object' && 'status' in raw && raw.status === 'failed') {
+      const decoded = api.decode(raw, call);
+      if (decoded?.failed) {
         const reason = backendMessageOf(raw, key, credentials);
         throw new UpstreamError(reason ? `the backend failed: ${reason}` : 'the backend failed');
       }
-      const out = responses ? responsesChoice(raw) : raw as {
-        choices?: Array<{ message?: { content?: unknown; tool_calls?: unknown }; finish_reason?: unknown }>;
-        usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
-      } | null;
-      const choice = out?.choices?.[0];
       // The answer's text and tool calls as the wire decodes a served result's: one policy for both.
       let answer: Answer;
       try {
-        answer = answerFromWire(choice?.message, 'the answer');
+        answer = answerFromWire(decoded?.message, 'the answer');
       } catch (err) {
         throw new UpstreamError(`the backend answered without text or tool calls: ${err instanceof WireError ? err.message : String(err)}`);
       }
-      const promptTokens = out?.usage?.prompt_tokens;
-      const completionTokens = out?.usage?.completion_tokens;
+      const promptTokens = decoded?.promptTokens;
+      const completionTokens = decoded?.completionTokens;
       if (!isCount(promptTokens) || !isCount(completionTokens)) throw new UpstreamError('the backend answered without token counts');
-      if (responses && requestsEncryptedReasoning(settings, call)) responses.save(call, answer, raw, completionTokens);
-      const finishReason = choice?.finish_reason === 'length' || choice?.finish_reason === 'content_filter' ? choice.finish_reason : undefined;
+      decoded?.accepted?.(answer, completionTokens);
+      const finishReason = decoded?.finishReason === 'length' || decoded?.finishReason === 'content_filter' ? decoded.finishReason : undefined;
       return { ...answer, ...(finishReason ? { finishReason } : {}), promptTokens, completionTokens };
     },
   };

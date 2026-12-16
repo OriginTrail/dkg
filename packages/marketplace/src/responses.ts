@@ -2,8 +2,9 @@
 import { createHash } from 'node:crypto';
 import type { Answer, ChatMessage } from './wire.js';
 import type { CompletionCall, ConnectorSettings } from './connector.js';
+import type { CompletionApi, ScopedCall } from './completion-api.js';
 
-export const RESPONSES_MIN_OUTPUT = 16;
+const RESPONSES_MIN_OUTPUT = 16;
 
 // Store only opaque, encrypted continuations, scoped to one seller connector,
 // subscription and exact visible message prefix. No provider state crosses the
@@ -16,8 +17,6 @@ function visible(m: ChatMessage) {
   if (m.role === 'assistant') return [m.role, m.content, m.tool_calls?.map(c => [c.id, c.function.name, c.function.arguments])];
   return [m.role, m.content];
 }
-
-type ScopedCall = CompletionCall & { continuationScope?: string };
 
 function prefixOf(call: ScopedCall) {
   return createHash('sha256').update(JSON.stringify([call.continuationScope]));
@@ -57,7 +56,7 @@ export class ResponseContinuations {
   }
 }
 
-export function requestsEncryptedReasoning(settings: ConnectorSettings, call: CompletionCall): boolean {
+function requestsEncryptedReasoning(settings: ConnectorSettings, call: CompletionCall): boolean {
   const effort = settings.reasoningEffortWithTools;
   return !!call.tools?.length && !!effort && effort !== 'none';
 }
@@ -114,8 +113,10 @@ function record(value: unknown): value is Record<string, unknown> {
 
 // Adapt to the connector's existing answer and metering validators. Invalid
 // or truncated tool calls must never be handed to the buyer for execution.
-export function responsesChoice(raw: unknown) {
-  if (!record(raw) || !Array.isArray(raw.output)) return null;
+function responsesChoice(raw: unknown) {
+  if (!record(raw)) return null;
+  if (raw.status === 'failed') return { failed: true } as const;
+  if (!Array.isArray(raw.output)) return null;
   const reason = record(raw.incomplete_details) ? raw.incomplete_details.reason : undefined;
   const partial = raw.status === 'incomplete';
   if (partial ? reason !== 'max_output_tokens' && reason !== 'content_filter' : raw.status !== 'completed') return null;
@@ -142,8 +143,26 @@ export function responsesChoice(raw: unknown) {
     }
   }
   const message = { content: text.length || partial ? text.join('') : null, tool_calls: calls.length ? calls : undefined };
-  const finish_reason = partial ? (reason === 'content_filter' ? 'content_filter' : 'length') : undefined;
+  const finishReason = partial ? (reason === 'content_filter' ? 'content_filter' : 'length') : undefined;
   // output_tokens already includes the reasoning_tokens breakdown.
-  const usage = record(raw.usage) ? { prompt_tokens: raw.usage.input_tokens, completion_tokens: raw.usage.output_tokens } : undefined;
-  return { choices: [{ message, finish_reason }], usage };
+  const usage = record(raw.usage) ? raw.usage : undefined;
+  return { message, finishReason, promptTokens: usage?.input_tokens, completionTokens: usage?.output_tokens };
+}
+
+export function responsesApi(settings: ConnectorSettings): CompletionApi {
+  if (settings.kind !== 'openai') throw new Error('Responses requires an OpenAI backend');
+  const continuations = new ResponseContinuations();
+  return {
+    path: 'responses',
+    minOutputTokens: RESPONSES_MIN_OUTPUT,
+    request: call => responsesRequest(settings, call, continuations),
+    decode(raw, call) {
+      const decoded = responsesChoice(raw);
+      if (!decoded || 'failed' in decoded || !requestsEncryptedReasoning(settings, call)) return decoded;
+      return {
+        ...decoded,
+        accepted: (answer, outputTokens) => continuations.save(call, answer, raw, outputTokens),
+      };
+    },
+  };
 }
