@@ -4,7 +4,9 @@
 // a testnet catch-up met it when a peer's stream for one graph hung 82 s
 // before it reset. A transfer that runs beside the busy peer owner keeps its
 // prefix for the next run of its graphs, until it expires or the coordinator
-// closes.
+// closes. While a peer's transfers keep a continuation of a graph, a prefix
+// or a completed manifest naming snapshots this node does not hold yet, a
+// catch-up counts that peer as having delivered rows of the graph.
 import { describe, expect, it, vi } from 'vitest';
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import { createSelectedSwmMetaFetcher } from '../src/sync/selected-swm-meta-fetcher.js';
@@ -128,6 +130,34 @@ function filteredPagesFetcherFactory(now: () => number) {
         timedOut: true,
       };
     },
+  }));
+}
+
+/**
+ * A peer whose metadata of each graph is one completed page: the graph's
+ * manifest, whose named snapshots the test marks as held through the walk.
+ */
+function completedManifestFetcherFactory(now: () => number) {
+  return vi.fn(() => createSelectedSwmMetaFetcher({
+    remotePeerId: PEER,
+    requesterScope: 'selected-swm-meta:retained:graphs-manifest',
+    retentionBudget: createSelectedSwmMetaRetentionBudget({
+      maxRows: 100,
+      maxBytesEstimate: 1024 * 1024,
+      maxPrefixRows: 100,
+      maxPrefixBytesEstimate: 1024 * 1024,
+    }),
+    deleteCheckpoint: () => {},
+    now,
+    fetchPage: async (request) => ({
+      quads: [{ subject: `urn:${request.contextGraphId}:manifest`, predicate: 'urn:p', object: '"o"', graph: 'urn:meta' }],
+      bytesReceived: 1,
+      resumedFromOffset: 0,
+      nextOffset: 1,
+      checkpointKey: `${request.contextGraphId}:checkpoint`,
+      completed: true,
+      timedOut: false,
+    }),
   }));
 }
 
@@ -399,6 +429,54 @@ describe('what the transfers of a peer keep, as a catch-up asks about it', () =>
       // Once the prefix expires, the peer is quiet.
       nowMs += DURABLE_DATA_SYNC_SESSION_TTL_MS + 1;
       expect(deliveries.deliveredSince(PEER, 'cg-a', nowMs - SHARED_MEMORY_DELIVERY_LOOKBACK_MS)).toBe(false);
+    } finally {
+      await coordinator.close();
+    }
+  });
+
+  it('counts the peer while a completed manifest of the graph names a snapshot this node does not hold yet, until it does or the walk expires', async () => {
+    let nowMs = Date.now();
+    const now = () => nowMs;
+    const deliveries = new SharedMemoryPeerDeliveries({ now });
+    const coordinator = new SelectedSwmMetaTransferCoordinator({ now, deliveries });
+    const createFetcher = completedManifestFetcherFactory(now);
+    const manifest = [
+      { ref: 'ref-a', digest: 'digest-a', count: 1 },
+      { ref: 'ref-b', digest: 'digest-b', count: 1 },
+    ];
+    /** A run reads the graph's manifest, or replays the one kept, and this node then holds the snapshots named. */
+    const walkGraph = (contextGraphId: string, held: readonly string[]) => coordinator.run(
+      PEER,
+      createFetcher,
+      async (fetcher) => {
+        await fetcher.strategy.fetch(metadataRequest(contextGraphId, nowMs + 1_000));
+        const walk = fetcher.strategy.snapshotWalk!(contextGraphId, manifest);
+        for (const ref of held) walk.markResolved(ref);
+      },
+      [contextGraphId],
+    );
+    const since = () => nowMs - SHARED_MEMORY_DELIVERY_LOOKBACK_MS;
+    try {
+      // Both graphs' manifests name ref-a and ref-b, and this node holds ref-a.
+      await walkGraph('cg-held', ['ref-a']);
+      await walkGraph('cg-expires', ['ref-a']);
+
+      // The registry holds no row of either graph: the walks alone count the peer.
+      expect(deliveries.deliveredSince(PEER, 'cg-held', since())).toBe(true);
+      expect(deliveries.deliveredSince(PEER, 'cg-expires', since())).toBe(true);
+      expect(deliveries.deliveredSince(PEER, 'cg-other', since())).toBe(false);
+      expect(deliveries.deliveredSince('peer-two', 'cg-held', since())).toBe(false);
+
+      // Once this node holds ref-b of one graph, that graph's walk is done and
+      // stops counting the peer; the other one still counts it.
+      await walkGraph('cg-held', ['ref-b']);
+      expect(deliveries.deliveredSince(PEER, 'cg-held', since())).toBe(false);
+      expect(deliveries.deliveredSince(PEER, 'cg-expires', since())).toBe(true);
+
+      // It counts the peer until it expires.
+      nowMs += DURABLE_DATA_SYNC_SESSION_TTL_MS + 1;
+      expect(deliveries.deliveredSince(PEER, 'cg-expires', since())).toBe(false);
+      expect(createFetcher).toHaveBeenCalledOnce();
     } finally {
       await coordinator.close();
     }
