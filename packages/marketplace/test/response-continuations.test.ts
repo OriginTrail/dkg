@@ -28,6 +28,19 @@ function fixture() {
 }
 
 describe('Responses tool continuation bounds', () => {
+  it('reserves serialized bytes when they exceed the reported token count', () => {
+    const cache = new ResponseContinuations();
+    const reasoning = { type: 'reasoning', encrypted_content: 'x'.repeat(2000) };
+    const output = [reasoning, call];
+    cache.save({ maxTokens: 256, messages: [user('q')] }, answer, { output }, 20);
+    const replay = (maxTokens: number) => responsesRequest(settings, { maxTokens, messages: [
+      user('q'), { role: 'assistant', ...answer }, { role: 'tool', tool_call_id: 'c1', content: 'value' },
+    ] }, cache);
+    const units = Buffer.byteLength(JSON.stringify(output)) + 16;
+    expect(replay(2048)).toMatchObject({ input: [user('q'), call, result], max_output_tokens: 2048 });
+    expect(replay(2 * units)).toMatchObject({ input: [user('q'), reasoning, call, result], max_output_tokens: units });
+  });
+
   it('reserves replay cumulatively and keeps the next visible function call and result', () => {
     const cache = new ResponseContinuations();
     const first = { type: 'reasoning', encrypted_content: 'first' };

@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import type { Answer, ChatMessage } from './wire.js';
 import type { CompletionCall, ConnectorSettings } from './connector.js';
 
+export const RESPONSES_MIN_OUTPUT = 16;
+
 // Store only opaque, encrypted continuations, scoped to one seller connector,
 // subscription and exact visible message prefix. No provider state crosses the
 // buyer wire. On eviction, restart or a different seller, replay visible history.
@@ -63,7 +65,7 @@ export function responsesRequest(settings: ConnectorSettings, call: ScopedCall, 
   // signed cap. Fund any replay from the remaining allowance before sending
   // the request. Keep at least half for the answer and respect the API floor.
   let reserved = 0;
-  const replayLimit = Math.min(Math.floor(call.maxTokens / 2), call.maxTokens - 16);
+  const replayLimit = Math.min(Math.floor(call.maxTokens / 2), call.maxTokens - RESPONSES_MIN_OUTPUT);
   const prefix = prefixOf(call);
   for (const m of call.messages) {
     prefix.update(JSON.stringify(visible(m)));

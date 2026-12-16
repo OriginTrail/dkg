@@ -458,3 +458,30 @@ it('limits reasoning replay to the signing subscription and its remaining unit a
   }
   expect(seen[3]!.max_output_tokens).toBe(128);
 });
+
+it('enforces the Responses minimum before dispatch even when a signed cap clips the requested output', async () => {
+  const first = connectorOf({ kind: 'openai', baseUrl: 'https://example.invalid/v1', model: 'test', api: 'responses' });
+  const seller = sellerWith({ first });
+  await seller.load();
+  await seller.tick();
+  const id = await fund();
+  const limits: number[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
+    limits.push(JSON.parse(String(init?.body)).max_output_tokens);
+    return Response.json({
+      status: 'completed', usage: { input_tokens: 12, output_tokens: 11 },
+      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] }],
+    });
+  });
+  const send = async (nonce: bigint, requested: number, allowed: number) => {
+    const maxUnits = unitsBound({ ...BODY, max_tokens: allowed });
+    const request = await requestFor(id, { nonce, maxUnits, maxValueWei: maxUnits * PRICE });
+    return codeOf(await seller.serve(wire(request, SESSION, { ...BODY, max_tokens: requested })));
+  };
+  expect(await send(0n, 15, 15)).toBe('BadRequest');
+  expect(await send(1n, 128, 15)).toBe('UnitsTooFew');
+  expect(limits).toEqual([]);
+  expect(await send(2n, 16, 16)).toBe('ok');
+  expect(await send(3n, 128, 16)).toBe('ok');
+  expect(limits).toEqual([16, 16]);
+});

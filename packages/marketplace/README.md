@@ -18,7 +18,9 @@ Choose an effort the model supports. A buyer still sends chat messages
 and receives the usual text, function calls and token counts. Each request
 includes its history and sets `store` to false. The seller sends the call's
 output limit as `max_output_tokens`, covering reasoning and visible output.
-Leave room for both in the limit and the subscription budget. The seller
+Leave room for both in the limit and the subscription budget. Responses
+needs at least 16 output tokens. A smaller request or a signed cap that
+leaves less room after input is refused before dispatch. The seller
 uses `usage.output_tokens` once, including its reasoning component.
 
 A seller keeps encrypted reasoning items for tool turns in memory, up to

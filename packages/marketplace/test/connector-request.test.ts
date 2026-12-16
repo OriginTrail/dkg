@@ -201,6 +201,15 @@ describe('a seller using Responses', () => {
   const output = { type: 'function_call', id: 'fc_1', call_id: 'call_1', ...fn };
   const usage = { input_tokens: 12, output_tokens: 80, output_tokens_details: { reasoning_tokens: 63 } };
 
+  it('rejects a sub-minimum allowance locally and preserves the boundary', async () => {
+    const seen = stubFetch(200, { status: 'completed', output: [output], usage: { input_tokens: 3, output_tokens: 16 } });
+    const model = connectorOf(backend);
+    await expect(model.complete({ ...CALL, maxTokens: 15 })).rejects.toThrow('at least 16');
+    expect(seen).toHaveLength(0);
+    await model.complete({ ...CALL, maxTokens: 16 });
+    expect(seen.map(request => request.body.max_output_tokens)).toEqual([16]);
+  });
+
   it('answers a tool round trip and charges reported output once including reasoning', async () => {
     const reasoning = { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'opaque' };
     const seen = stubFetch(200, { status: 'completed', output: [reasoning, output], usage });
@@ -248,7 +257,7 @@ describe('a seller using Responses', () => {
     const message = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: content }] };
     stubFetch(200, { status: 'incomplete', incomplete_details: { reason }, usage,
       output: [{ type: 'reasoning' }, ...(content ? [message] : [])] });
-    expect(await connectorOf(backend).complete(CALL)).toEqual({ content, finishReason, promptTokens: 12, completionTokens: 80 });
+    expect(await connectorOf(backend).complete({ ...CALL, maxTokens: 128 })).toEqual({ content, finishReason, promptTokens: 12, completionTokens: 80 });
   });
 
   it('rejects a broken meter, a failed response and an incomplete call', async () => {
@@ -259,7 +268,7 @@ describe('a seller using Responses', () => {
       { status: 'completed', output: [{ ...output, call_id: undefined }], usage },
     ]) {
       stubFetch(200, bad);
-      await expect(connectorOf(backend).complete(CALL)).rejects.toBeInstanceOf(UpstreamError);
+      await expect(connectorOf(backend).complete({ ...CALL, maxTokens: 128 })).rejects.toBeInstanceOf(UpstreamError);
     }
   });
 

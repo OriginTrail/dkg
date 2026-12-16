@@ -22,7 +22,7 @@
  * words for why in the error and the seller's log, cut short, the key never,
  * and the error carries the HTTP status it answered (`UpstreamError.status`).
  */
-import { ResponseContinuations, responsesRequest, responsesChoice } from './responses.js';
+import { RESPONSES_MIN_OUTPUT, ResponseContinuations, responsesRequest, responsesChoice } from './responses.js';
 import { readFile } from 'node:fs/promises';
 import { WireError, answerFromWire, type Answer, type FinishReason, type InferenceBody } from './wire.js';
 
@@ -44,6 +44,8 @@ export type Completion = Answer & {
 export type CompletionCall = Omit<InferenceBody, 'max_tokens'> & { maxTokens: number };
 
 export interface Connector {
+  /** Minimum output allowance needed before dispatch, including after a seller clips the signed cap. */
+  readonly minOutputTokens?: number;
   readonly kind: 'openai' | 'llamacpp';
   /** The backend's host and port, from its base URL: never its path, query or credentials. */
   readonly host?: string;
@@ -256,6 +258,7 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
   return {
     kind: settings.kind,
     host: base.host,
+    ...(responses ? { minOutputTokens: RESPONSES_MIN_OUTPUT } : {}),
     async probe() {
       const key = await keyOf();
       let res: Response;
@@ -276,6 +279,9 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
     async complete(input, continuationScope) {
       const call = { ...input, continuationScope };
       const { messages, maxTokens, tools, tool_choice, parallel_tool_calls } = call;
+      if (responses && maxTokens < RESPONSES_MIN_OUTPUT) {
+        throw new UpstreamError(`Responses requires an allowance of at least ${RESPONSES_MIN_OUTPUT} output tokens`, 400);
+      }
       const key = await keyOf();
       let res: Response;
       try {
