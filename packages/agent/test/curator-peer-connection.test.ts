@@ -83,22 +83,24 @@ describe('curator connection recovery request', () => {
   });
 });
 
-it('recovers one curator at a time and drops the remaining work on stop', async () => {
-  const agent = makeAgent();
+it('cancels the active reconnect on stop without starting the next curator', async () => {
   const stop = new AbortController();
-  const first = Promise.withResolvers<void>();
-  agent.peerResolver.connect.mockImplementationOnce(async () => {
-    await first.promise;
-    return { status: 'connected', resolvedAddresses: [] };
-  });
+  const connect = vi.fn((_peer: string, { signal }: { signal?: AbortSignal } = {}) =>
+    new Promise<never>((_, reject) => {
+      signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+    }));
   const routes = new Map([CURATOR_PEER_ID, OTHER_PEER_ID].map(id => [id, `/ip4/127.0.0.1/tcp/9090/p2p/${id}`]));
-  const done = reconnectRestoredCurators(agent, routes, stop.signal, CONTEXT);
-  expect(agent.peerResolver.connect).toHaveBeenCalledOnce();
-  stop.abort();
-  first.resolve();
-  await done;
-  expect(agent.peerResolver.connect).toHaveBeenCalledOnce();
-});
+  const done = reconnectRestoredCurators({ ...makeAgent(), peerResolver: { connect } }, routes, stop.signal, CONTEXT);
+  expect(connect).toHaveBeenCalledOnce();
+  const [peer, options] = connect.mock.calls[0]!;
+  expect(peer).toBe(CURATOR_PEER_ID);
+  expect(options?.signal?.aborted).toBe(false);
+  stop.abort(new Error('node stopped'));
+  expect(options?.signal?.aborted).toBe(true);
+  expect(options?.signal?.reason).toBe(stop.signal.reason);
+  await expect(done).resolves.toBeUndefined();
+  expect(connect).toHaveBeenCalledOnce();
+}, 2_000);
 
 it('starts the next curator with a fresh deadline after an offline curator times out', async () => {
   const agent = makeAgent();
