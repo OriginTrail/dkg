@@ -22,15 +22,16 @@ function prefixOf(call: ScopedCall) {
 }
 
 export class ResponseContinuations {
-  private entries = new Map<string, string>();
+  private entries = new Map<string, { value: string; units: number }>();
   private bytes = 0;
 
-  get(key: string): unknown[] | undefined {
+  get(key: string, room: number): { items: unknown[]; units: number } | undefined {
     const stored = this.entries.get(key);
-    return stored ? JSON.parse(stored) : undefined;
+    return stored && stored.units <= room
+      ? { items: JSON.parse(stored.value), units: stored.units } : undefined;
   }
 
-  save(call: ScopedCall, answer: Answer, raw: unknown): void {
+  save(call: ScopedCall, answer: Answer, raw: unknown, outputTokens: number): void {
     if (!answer.tool_calls || !record(raw) || !Array.isArray(raw.output)) return;
     if (!raw.output.some(item => record(item) && item.type === 'reasoning' && typeof item.encrypted_content === 'string')) return;
     const prefix = prefixOf(call);
@@ -40,12 +41,16 @@ export class ResponseContinuations {
     const bytes = Buffer.byteLength(value);
     if (bytes > MAX_BYTES) return;
     const remove = (id: string) => {
-      this.bytes -= Buffer.byteLength(this.entries.get(id)!);
+      this.bytes -= Buffer.byteLength(this.entries.get(id)!.value);
       this.entries.delete(id);
     };
     if (this.entries.has(key)) remove(key);
     while (this.entries.size >= MAX_CONTINUATIONS || this.bytes + bytes > MAX_BYTES) remove(this.entries.keys().next().value!);
-    this.entries.set(key, value);
+    // Bound both the serialized items and the reasoning they stand for.
+    // Count the whole previous output even though the visible part is
+    // already budgeted. Leave room for per-item template overhead too.
+    const units = Math.max(bytes, outputTokens) + raw.output.length * 8;
+    this.entries.set(key, { value, units });
     this.bytes += bytes;
   }
 }
@@ -54,13 +59,19 @@ export class ResponseContinuations {
 // linking function results to calls are call_id, never the provider item id.
 export function responsesRequest(settings: ConnectorSettings, call: ScopedCall, continuations: ResponseContinuations) {
   const input: unknown[] = [];
+  // Seller.run has already subtracted the visible input bound from the
+  // signed cap. Fund any replay from the remaining allowance before sending
+  // the request. Keep at least half for the answer and respect the API floor.
+  let reserved = 0;
+  const replayLimit = Math.min(Math.floor(call.maxTokens / 2), call.maxTokens - 16);
   const prefix = prefixOf(call);
   for (const m of call.messages) {
     prefix.update(JSON.stringify(visible(m)));
     if (m.role === 'assistant' && m.tool_calls) {
-      const items = continuations.get(prefix.copy().digest('hex'));
-      if (items) {
-        for (const item of items) input.push(item);
+      const replay = continuations.get(prefix.copy().digest('hex'), replayLimit - reserved);
+      if (replay) {
+        reserved += replay.units;
+        for (const item of replay.items) input.push(item);
         continue;
       }
     }
@@ -77,7 +88,7 @@ export function responsesRequest(settings: ConnectorSettings, call: ScopedCall, 
   }
   const choice = call.tool_choice;
   return {
-    model: settings.model, input, include: ['reasoning.encrypted_content'], store: false, stream: false, max_output_tokens: call.maxTokens,
+    model: settings.model, input, include: ['reasoning.encrypted_content'], store: false, stream: false, max_output_tokens: call.maxTokens - reserved,
     ...(typeof settings.temperature === 'number' ? { temperature: settings.temperature } : {}),
     ...(call.tools ? {
       // Chat function schemas are non-strict unless explicitly marked.

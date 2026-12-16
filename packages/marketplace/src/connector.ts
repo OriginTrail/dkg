@@ -318,7 +318,7 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
       const promptTokens = out?.usage?.prompt_tokens;
       const completionTokens = out?.usage?.completion_tokens;
       if (!isCount(promptTokens) || !isCount(completionTokens)) throw new UpstreamError('the backend answered without token counts');
-      responses?.save(call, answer, raw);
+      responses?.save(call, answer, raw, completionTokens);
       const finishReason = choice?.finish_reason === 'length' || choice?.finish_reason === 'content_filter' ? choice.finish_reason : undefined;
       return { ...answer, ...(finishReason ? { finishReason } : {}), promptTokens, completionTokens };
     },

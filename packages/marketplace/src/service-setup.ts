@@ -11,6 +11,7 @@
  *     selling. The node reads the block when it starts, so it serves the service, and publishes its offer, only once it
  *     restarts: until then the service is answered as waiting for that (`waitsForRestart`).
  */
+import { validateBackendOptions } from './backend-options.js';
 import { connectorOf, isSendableKey, type ConnectorSettings } from './connector.js';
 import type { MarketplaceConfig, SellerServiceConfig } from './config.js';
 import { serviceIdOf } from './offers.js';
@@ -84,12 +85,7 @@ export function parseServiceSetup(raw: unknown): ServiceSetup {
   if (typeof c.pricePerUnit !== 'string') throw new PlanError('setup.config.pricePerUnit must be a decimal string of wei per token');
   if (b.kind !== 'openai' && b.kind !== 'llamacpp') throw new PlanError('setup.config.backend.kind must be openai or llamacpp');
   if (typeof b.baseUrl !== 'string' || typeof b.model !== 'string') throw new PlanError('setup.config.backend must name its base URL and its model');
-  if (b.api !== undefined && b.api !== 'chat-completions' && (b.api !== 'responses' || b.kind !== 'openai')) {
-    throw new PlanError('setup.config.backend.api must be chat-completions or, for OpenAI, responses');
-  }
-  if (b.reasoningEffortWithTools !== undefined && (typeof b.reasoningEffortWithTools !== 'string' || !/^[a-z]{1,16}$/.test(b.reasoningEffortWithTools))) {
-    throw new PlanError('setup.config.backend.reasoningEffortWithTools must name a reasoning effort');
-  }
+  validateBackendOptions(b, 'setup.config.backend', PlanError);
   if (c.provenance !== undefined && c.provenance !== 'weights-pinned' && c.provenance !== 'upstream-claimed') {
     throw new PlanError('setup.config.provenance must be weights-pinned or upstream-claimed');
   }

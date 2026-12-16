@@ -23,5 +23,9 @@ uses `usage.output_tokens` once, including its reasoning component.
 
 A seller keeps encrypted reasoning items for tool turns in memory, up to
 128 entries or 4 MiB per connector. Replay requires the same subscription
-and message history. After a restart, eviction, or a change of seller, the
-buyer can continue with the visible conversation alone.
+and message history. Before dispatch, the seller reserves the larger of the
+stored items' byte length and prior output token count, plus template overhead,
+from the remaining output allowance. At least half remains for a new answer.
+If an item cannot fit, or after a restart, eviction or change of seller,
+the buyer can continue with the visible conversation alone. Only reported
+usage is charged.

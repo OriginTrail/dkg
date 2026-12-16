@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+import { describe, expect, it } from 'vitest';
+import { ResponseContinuations, responsesRequest } from '../src/responses.js';
+import type { Answer } from '../src/wire.js';
+
+const settings = { kind: 'openai', model: 'test', baseUrl: 'https://example.invalid', api: 'responses' } as const;
+const fn = { name: 'lookup', arguments: '{}' };
+const call = { type: 'function_call', call_id: 'c1', ...fn };
+const result = { type: 'function_call_output', call_id: 'c1', output: 'value' };
+const answer: Answer = { content: null, tool_calls: [{ type: 'function', id: 'c1', function: fn }] };
+const user = (content: string) => ({ role: 'user' as const, content });
+
+function fixture() {
+  const cache = new ResponseContinuations();
+  const save = (id: string, bytes = 20) => {
+    const output = [{ type: 'reasoning', encrypted_content: 'x'.repeat(bytes) }, call];
+    cache.save({ messages: [user(id)], maxTokens: 512 }, answer, { output }, 120);
+  };
+  function check(id: string, replay: boolean) {
+    // A large synthetic allowance isolates eviction from the replay budget.
+    const { input } = responsesRequest(settings, { maxTokens: 16_000_000, messages: [
+      user(id), { role: 'assistant', ...answer }, { role: 'tool', tool_call_id: 'c1', content: 'value' },
+    ] }, cache);
+    expect(input.some(item => (item as { type?: string }).type === 'reasoning')).toBe(replay);
+    expect(input.slice(-2)).toEqual([call, result]);
+  }
+  return { save, check };
+}
+
+describe('Responses tool continuation bounds', () => {
+  it('evicts only the oldest entry after 128 unique histories', () => {
+    const { save, check } = fixture();
+    for (let i = 0; i < 128; i++) save(String(i));
+    check('0', true);
+    save('128');
+    check('0', false);
+    check('1', true);
+    check('128', true);
+  });
+
+  it('evicts by aggregate bytes and skips an oversized entry without flushing its peers', () => {
+    const { save, check } = fixture();
+    save('a', 2_200_000);
+    save('b', 2_200_000);
+    check('a', false);
+    check('b', true);
+    save('c', 4 * 1024 * 1024);
+    check('c', false);
+    check('b', true);
+  });
+
+  it('releases the bytes of a replaced entry and accounts for its new size', () => {
+    const { save, check } = fixture();
+    save('a', 3_000_000);
+    save('a', 1_000_000);
+    save('b', 3_000_000);
+    check('a', true);
+    check('b', true);
+    save('c', 400_000);
+    check('a', false);
+    check('b', true);
+    check('c', true);
+  });
+});

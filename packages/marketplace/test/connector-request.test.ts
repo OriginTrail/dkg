@@ -222,7 +222,7 @@ describe('a seller using Responses', () => {
     const next = stubFetch(200, { status: 'completed', usage, output: [
       { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'the ' }, { type: 'output_text', text: 'answer' }] },
     ] });
-    const answer = await connector.complete({ maxTokens: 128, messages: [
+    const answer = await connector.complete({ maxTokens: 1024, messages: [
       ...CALL.messages, { role: 'assistant', ...result }, { role: 'tool', tool_call_id: 'call_1', content: '42' },
     ] }, 'buyer-a');
     expect(next[0]!.body.input).toEqual([
@@ -232,7 +232,7 @@ describe('a seller using Responses', () => {
     expect(next[0]!.body).not.toHaveProperty('reasoning');
     expect(answer).toEqual({ content: 'the answer', promptTokens: 12, completionTokens: 80 });
     for (const [scope, content] of [['buyer-b', 'q'], ['buyer-a', 'different']]) {
-      await connector.complete({ maxTokens: 128, messages: [
+      await connector.complete({ maxTokens: 1024, messages: [
         { role: 'user', content }, { role: 'assistant', ...result }, { role: 'tool', tool_call_id: 'call_1', content: '42' },
       ] }, scope);
       expect(JSON.stringify(next.at(-1)!.body)).not.toContain('opaque');
@@ -260,6 +260,19 @@ describe('a seller using Responses', () => {
     ]) {
       stubFetch(200, bad);
       await expect(connectorOf(backend).complete(CALL)).rejects.toBeInstanceOf(UpstreamError);
+    }
+  });
+
+  it('rejects invalid backend options in both setup and startup', async () => {
+    const { parseServiceSetup } = await import('../src/service-setup.js');
+    const { PlanError } = await import('../src/plan.js');
+    for (const invalid of [{ api: 'other' }, { reasoningEffortWithTools: 'invalid effort' }]) {
+      const config = { ...service, backend: { ...backend, ...invalid } as never };
+      const field = 'backend.' + Object.keys(invalid)[0];
+      const parse = () => parseServiceSetup({ kind: 'model', config });
+      expect(parse).toThrow(PlanError);
+      expect(parse).toThrow('setup.config.' + field);
+      expect(() => resolveSellerConfig({ seller: { enabled: true, services: [config] } })).toThrow(field);
     }
   });
 
