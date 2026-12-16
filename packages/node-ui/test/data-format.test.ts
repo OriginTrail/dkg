@@ -1,4 +1,4 @@
-// One format per kind of value (see DESIGN.md · Data display).
+// One format per kind of value (see DESIGN.md, Data display).
 import { describe, expect, it, vi } from 'vitest';
 import { bpsToPercent, formatBps, formatDateTime, formatNumber, truncateAddress } from '../src/ui/lib/format.js';
 import { classText, jsxElements, parseTsx, tagName, uiJsxElements } from './helpers/jsx.js';

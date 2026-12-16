@@ -22,3 +22,11 @@ export async function resolveWorkingMemoryAgentAddress(client: DkgClient): Promi
   }
   return resolved;
 }
+
+/** An explicit owner must survive normalization; only omission permits the daemon default. */
+export function normalizeRequestedAgentAddress(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const normalized = unwrapAgentAddress(value.trim()).trim();
+  if (!normalized) throw new Error('agentAddress must be non-empty');
+  return normalized;
+}

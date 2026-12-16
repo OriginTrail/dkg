@@ -1,3 +1,5 @@
+import { CG_NOT_REGISTERED_CODE, PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
+import { admitKnowledgeAssetVmPublish, type KnowledgeAssetVmAdmissionOptions } from '../../knowledge-asset-vm-admission.js';
 import { admitShareWhileConnected } from '../share-admission-lifetime.js';
 import { handleKnowledgeAssetPullFrom } from './knowledge-asset-pull-from.js';
 import { handleShareJobCollection } from './share-job-collection.js';
@@ -473,10 +475,11 @@ function resolveInlineVmPublishOptions(
   return resolveFinalizedPublishOptions(ctx, source);
 }
 
-function resolveStandaloneVmPublishOptions(
+function resolveStandaloneVmPublishRequest(
   ctx: RequestContext,
   source: Record<string, unknown>,
-): NormalizedFinalizedPublishOptions | null {
+  callerAgentAddress?: string,
+): { options: NormalizedFinalizedPublishOptions; author: { callerAgentAddress?: string; selectedAuthorAgentAddress?: string } } | null {
   if (!validateFinalizedAssertionPublishShape(source, ctx.res)) return null;
   const raw = source.options;
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -493,7 +496,12 @@ function resolveStandaloneVmPublishOptions(
       return null;
     }
   }
-  return resolveFinalizedPublishOptions(ctx, raw);
+  const options = resolveFinalizedPublishOptions(ctx, raw);
+  if (options === null) return null;
+  const selected = resolveSelectedAuthorAgentAddress(ctx, source);
+  if (!selected.ok) return null;
+  return { options, author: { ...publishCallerHintLane(callerAgentAddress),
+    ...(selected.value === undefined ? {} : { selectedAuthorAgentAddress: selected.value }) } };
 }
 
 const SELECTED_AUTHOR_FIELD = "selectedAuthorAgentAddress";
@@ -890,7 +898,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         emitMemoryGraphChanged?.({ contextGraphId: resolvedContextGraphId, layers: ["wm"], subGraphName, operation: "assertion_finalized", source: "api" });
       }
 
-      const errors: Array<{ phase: string; error: string }> = [];
+      const errors: Array<{ phase: string; error: string; code?: string; retryable?: boolean }> = [];
       const respondWithPartialStoreFailure = (
         error: unknown,
         phase: 'swm-share' | 'vm-publish',
@@ -944,7 +952,9 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             return jsonResponse(res, failure.status, partialDurableShareFailure(result, failure.body, name), undefined, failure.headers);
           }
           Object.assign(result, decision.recovery);
-          errors.push({ phase: "swm-share", error: decision.message });
+          const { code, retryable } = decision.response.body;
+          errors.push({ phase: "swm-share", error: decision.message,
+            ...(typeof code === 'string' ? { code } : {}), ...(typeof retryable === 'boolean' ? { retryable } : {}) });
         }
       }
       if (alsoPublishVm === true || (typeof alsoPublishVm === "object" && alsoPublishVm !== null)) {
@@ -1359,7 +1369,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
     // failures can carry "Invalid"/"Unsafe" text and must NOT be down-classified
     // to 400 (parity with the legacy publish path).
     if (layer === "vm" && verb === "publish-async") {
-      let intent: Awaited<ReturnType<RequestContext['agent']['resolveFinalizedAssertionVmPublishIntent']>>;
+      let admissionOptions: KnowledgeAssetVmAdmissionOptions;
       try {
         const publisherAvailability = ctx.publisherState.availability;
         if (!publisherAvailability.available) {
@@ -1371,41 +1381,23 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             operatorActionRequired: publisherAvailability.operatorActionRequired,
           });
         }
-        const opts = resolveStandaloneVmPublishOptions(ctx, parsed);
-        if (opts === null) return;
-        const asyncSelectedAuthor = resolveSelectedAuthorAgentAddress(ctx, parsed);
-        if (!asyncSelectedAuthor.ok) return;
-        const publishOptions = opts;
-        intent = await admissionStep(res, 'intent_resolution', () => agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name, {
+        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress);
+        if (request === null) return;
+        admissionOptions = {
+          ...request.options,
           ...(subGraphName ? { subGraphName } : {}),
-          ...publishCallerHintLane(writePreflightCallerAgentAddress),
-          ...(asyncSelectedAuthor.value !== undefined
-            ? { selectedAuthorAgentAddress: asyncSelectedAuthor.value }
-            : {}),
-          ...(publishOptions.publishEpochs !== undefined ? { publishEpochs: publishOptions.publishEpochs } : {}),
-          ...(publishOptions.pricingPolicy !== undefined ? { pricingPolicy: publishOptions.pricingPolicy } : {}),
-          ...(publishOptions.clearSharedMemoryAfter !== undefined
-            ? { clearSharedMemoryAfter: publishOptions.clearSharedMemoryAfter }
-            : {}),
-          ...(publishOptions.publisherNodeIdentityIdOverride !== undefined
-            ? { publisherNodeIdentityIdOverride: publishOptions.publisherNodeIdentityIdOverride }
-            : {}),
-        }));
-        await admissionStep(res, 'snapshot_preflight', () => agent.preflightKnowledgeAssetVmPublishSnapshot(intent));
+          ...request.author,
+        };
       } catch (err) {
         return respondAsyncVmPublishError(res, err, 'pre-enqueue');
       }
       try {
-        // 🔴 3824484639 — record WHO admitted this job, for authorization only. `requestAgentAddress`
-        // is always resolvable (a node-level token maps to the default owner agent), unlike the
-        // author-resolution hint, which is deliberately absent for node tokens — authorizing on
-        // that left every node-token job unable to use the force-clear the daemon advertises to it.
-        // Kept separate from `callerAgentAddress` so author selection is untouched.
-        // Admission travels BESIDE the request (🟡 3824743779), never inside it: the operation
-        // payload that execution and recovery act on carries no authorization principal.
-        const jobId = await admissionStep(res, 'enqueue', () => publisherControl.enqueueKnowledgeAssetVmPublish(intent, {
+        const admission = await admitKnowledgeAssetVmPublish(agent, publisherControl, {
+          contextGraphId, name, options: admissionOptions,
           admittedByAgentAddress: requestAgentAddress,
-        }));
+        }, (phase, run) => admissionStep(res, phase, run));
+        if (admission.kind === 'failed') return respondAsyncVmPublishError(res, admission.error, admission.phase);
+        const { intent, jobId } = admission;
         return jsonResponse(res, 202, {
           jobId,
           status: "accepted",
@@ -1438,8 +1430,9 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       try {
         // Validate the request shape + normalize options BEFORE the publish (PR
         // #971): this is a standalone request, so a 400 here mutates nothing.
-        const opts = resolveStandaloneVmPublishOptions(ctx, parsed);
-        if (opts === null) return;
+        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress);
+        if (request === null) return;
+        const opts = request.options;
         // #1116: registration moved from seal-time to publish-time, but it must
         // run AFTER the local preconditions, not before — otherwise a doomed
         // publish (not finalized / nothing in SWM) would burn registration gas
@@ -1451,27 +1444,16 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // transparently register and retry (idempotent). All other errors
         // propagate to the precondition/500 mapping below unchanged.
         let pub: FinalizedPublishResult;
-        const selectedAuthor = resolveSelectedAuthorAgentAddress(ctx, parsed);
-        if (!selectedAuthor.ok) return;
-        // GH#1786 — the selector MUST live in this shared lane object, not at a call
-        // site: it is spread into BOTH the first publish and the CG-registration
-        // retry below, and the retry re-runs author resolution from scratch. A
-        // per-call-site key would be dropped on the retry and publish the wrong
-        // author with HTTP 200 and real spend (the unregistered-CG first publish is
-        // exactly the curator's first publish of a member KA).
-        const publishStorageLane = {
-          ...publishCallerHintLane(writePreflightCallerAgentAddress),
-          ...(selectedAuthor.value !== undefined ? { selectedAuthorAgentAddress: selectedAuthor.value } : {}),
-        };
+        const publishStorageLane = request.author;
         try {
           pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, { subGraphName, ...opts, ...publishStorageLane });
         } catch (firstErr: any) {
           if (respondRetryablePublishAuthorityError(res, firstErr, { contextGraphId, name, subGraphName })) return;
           // #1116 (review B): code-first, message fallback. The publisher now
-          // stamps `code: 'CG_NOT_REGISTERED'` on this throw; match on it and
+          // stamps `code: CG_NOT_REGISTERED_CODE` on this throw; match on it and
           // keep the message regex for back-compat (older publisher builds /
           // re-wrapped errors that lost the code).
-          if (firstErr?.code !== "CG_NOT_REGISTERED" && !/not registered on-chain/i.test(firstErr?.message ?? String(firstErr))) throw firstErr;
+          if (firstErr?.code !== CG_NOT_REGISTERED_CODE && !/not registered on-chain/i.test(firstErr?.message ?? String(firstErr))) throw firstErr;
           try {
             await agent.ensureRegisteredForPublish(contextGraphId, { callerAgentAddress: requestAgentAddress });
           } catch (regErr: any) {
@@ -1541,8 +1523,8 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         if (e?.code === "PUBLISH_INTENT_STALE") {
           return jsonResponse(res, 409, { code: "PUBLISH_INTENT_STALE", error: msg });
         }
-        if (e?.code === "PUBLISH_NOT_FULL_SHARE" || /is not finalized/.test(msg) || /No quads in shared memory/.test(msg) || /has no private payload/.test(msg)) {
-          return jsonResponse(res, 409, { code: e?.code === "PUBLISH_NOT_FULL_SHARE" ? "PUBLISH_NOT_FULL_SHARE" : "VM_PUBLISH_PRECONDITION", error: msg });
+        if (e?.code === PUBLISH_NOT_FULL_SHARE_CODE || /is not finalized/.test(msg) || /No quads in shared memory/.test(msg) || /has no private payload/.test(msg)) {
+          return jsonResponse(res, 409, { code: e?.code === PUBLISH_NOT_FULL_SHARE_CODE ? PUBLISH_NOT_FULL_SHARE_CODE : "VM_PUBLISH_PRECONDITION", error: msg });
         }
         // GH#1778 — several authors share this KA name; the caller must
         // disambiguate. Surface the candidate authors so the UI/CLI can pick.

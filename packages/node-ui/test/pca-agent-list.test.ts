@@ -45,7 +45,7 @@ describe('PcaAgentList (B3)', () => {
     const { container, unmount } = await render(React.createElement(PcaAgentList, { ...baseProps }));
     expect(container.querySelectorAll('[data-testid="pca-agent-row"]').length).toBe(2);
     // The node-owned wallet is badged; the external approved wallet is plain "approved".
-    expect(container.textContent).toContain('approved · this node');
+    expect(container.textContent).toContain('approved, this node');
     // The external row carries the full address in its accessible name (never glyph-only).
     const groups = Array.from(container.querySelectorAll('[role="group"]')).map((g) => g.getAttribute('aria-label'));
     expect(groups.some((l) => l?.includes(EXTERNAL))).toBe(true);

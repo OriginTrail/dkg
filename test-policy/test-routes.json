@@ -271,6 +271,18 @@
     "command": "pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.native-bootstrap.config.ts"
   },
   {
+    "pattern": "packages/cli/test-live/blazegraph-docker-out-of-memory.test.ts",
+    "lane": "tornado-blazegraph",
+    "reason": "A container the CLI provisions from the blazegraph-image.json image ends when its JVM runs out of heap, and Docker's restart policy brings it back with its journal (#2974), on real Docker in the required Blazegraph CI lane",
+    "cadence": "required",
+    "command": "pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.blazegraph-docker.config.ts",
+    "prerequisites": [
+      "built runtime packages",
+      "Docker with the blazegraph-image.json image",
+      "free loopback ports 19990-19999"
+    ]
+  },
+  {
     "pattern": "packages/agent/test-live/**/*.blazegraph.test.ts",
     "lane": "tornado-blazegraph",
     "reason": "Live Blazegraph regressions required in the existing Tornado Blazegraph CI lane",

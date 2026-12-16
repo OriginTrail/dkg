@@ -18,7 +18,7 @@ const text = (c: HTMLElement, id: string) => byTestId(c, id)?.textContent ?? '';
 describe('marketplace Operate: what selling needs', () => {
   afterEach(async () => { await unmountAll(); useSubpages.setState({ operate: 'services' }); });
 
-  it('lists what a Core node that does not sell yet still needs, each with its state and action', async () => {
+  it('lists what a Core Node that does not sell yet still needs, each with its state and action', async () => {
     useNode('starting');
     const c = await render(operate());
     await waitForText(c, 'Start selling');
@@ -38,10 +38,10 @@ describe('marketplace Operate: what selling needs', () => {
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
-  it('tells an Edge node that it can buy but not sell', async () => {
+  it('tells an Edge Node that it can buy but not sell', async () => {
     useNode('edge');
     const c = await render(operate());
-    await waitForText(c, 'This node runs as Edge: it can buy, but not sell.');
+    await waitForText(c, 'This is an Edge Node: it can buy, but not sell.');
     expect(byTestId(c, 'mkt-operate')?.getAttribute('data-state')).toBe('edge');
     expect(byTestId(c, 'mkt-start-add')).toBeNull();
   });
@@ -61,7 +61,7 @@ describe('marketplace Operate: what selling needs', () => {
       ? Promise.resolve(new Response(JSON.stringify({ error: 'Not found' }), { status: 404 }))
       : node(input, init)));
     const c = await render(operate());
-    await waitForText(c, 'This node does not report what selling needs, its services, earnings, landing or wallets yet: that needs a newer node.');
+    await waitForText(c, 'This node does not report what selling needs, its services, earnings, settlement or wallets yet: that needs a newer node.');
     expect(byTestId(c, 'mkt-operate')?.getAttribute('data-state')).toBe('older-node');
     expect(c.textContent).not.toContain('isn\'t available on this node');
   });
@@ -84,7 +84,7 @@ describe('marketplace Operate › Services', () => {
     const row = (id: string) => byTestId(c, `mkt-svc-${id}`);
     expect(row(FIXTURE_IDS.qwen14b)?.getAttribute('data-state')).toBe('listed');
     expect(row(FIXTURE_IDS.qwen14b)?.textContent).toContain('Listed until epoch 666');
-    expect(text(c, `mkt-svc-price-${FIXTURE_IDS.qwen14b}`)).toBe('0.6 µTRAC/tok · cheapest of 2 sellers · 268 calls from 3 buyers this epoch');
+    expect(text(c, `mkt-svc-price-${FIXTURE_IDS.qwen14b}`)).toBe('0.6 µTRAC/tok, cheapest of 2 sellers, 268 calls from 3 buyers this epoch');
     expect(row(FIXTURE_IDS.qwen7b)?.getAttribute('data-state')).toBe('not-listed');
     expect(row(FIXTURE_IDS.qwen7b)?.textContent).toContain('No operational wallet holds the TRAC to publish this offer. The node tries again at');
     expect(text(c, `mkt-svc-price-${FIXTURE_IDS.qwen7b}`)).toContain('0.3 µTRAC/tok → 0.32 µTRAC/tok from epoch 665');
@@ -93,9 +93,9 @@ describe('marketplace Operate › Services', () => {
     expect(row(FIXTURE_IDS.mistral24b)?.textContent).toContain('Backend down');
     // Knowledge: a saved query and a program, priced per call.
     expect(row(FIXTURE_IDS.savedQuery)?.textContent).toContain('Saved query');
-    expect(text(c, `mkt-svc-price-${FIXTURE_IDS.savedQuery}`)).toBe('0.02 TRAC/call · the only seller · 41 calls from 2 buyers this epoch');
+    expect(text(c, `mkt-svc-price-${FIXTURE_IDS.savedQuery}`)).toBe('0.02 TRAC/call, the only seller, 41 calls from 2 buyers this epoch');
     expect(row(FIXTURE_IDS.program)?.textContent).toContain('Program');
-    expect(text(c, `mkt-svc-price-${FIXTURE_IDS.program}`)).toBe('0.05 TRAC/call · cheapest of 2 sellers · 12 calls from 1 buyer this epoch');
+    expect(text(c, `mkt-svc-price-${FIXTURE_IDS.program}`)).toBe('0.05 TRAC/call, cheapest of 2 sellers, 12 calls from 1 buyer this epoch');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
@@ -217,9 +217,9 @@ describe('marketplace Operate › Services', () => {
     expect(byTestId(c, `mkt-svc-${FIXTURE_IDS.qwen14b}`)?.getAttribute('data-state')).toBe('paused');
 
     await click(byTestId(c, `mkt-svc-withdraw-${FIXTURE_IDS.mistral24b}`));
-    expect(text(c, `mkt-svc-withdraw-${FIXTURE_IDS.mistral24b}-confirm`)).toContain('Withdrawing publishes the withdrawal of mistral-small-24b-instruct\'s offer once');
+    expect(text(c, `mkt-svc-withdraw-${FIXTURE_IDS.mistral24b}-confirm`)).toContain('Withdrawing mistral-small-24b-instruct takes its offer off the marketplace');
     await click(byTestId(c, `mkt-svc-withdraw-${FIXTURE_IDS.mistral24b}-yes`));
-    await waitForText(c, 'mistral-small-24b-instruct is withdrawn');
+    await waitForText(c, 'You withdrew mistral-small-24b-instruct');
     expect(byTestId(c, `mkt-svc-${FIXTURE_IDS.mistral24b}`)?.getAttribute('data-state')).toBe('withdrawn');
     expect(node.writes.map((w) => `${w.method} ${w.path}`)).toEqual([
       `POST /api/marketplace/seller/offerings/${FIXTURE_IDS.qwen14b}/pause`,

@@ -148,7 +148,7 @@ describe('marketplace plan composition and funding', () => {
     await flush(300);
     await waitForText(c, 'Costs 1.8 TRAC from account 7 for epoch 664: 2 TRAC of service, 10% off');
     await click(byTestId(c, 'mkt-compose-continue'));
-    expect(byTestId(c, 'mkt-confirm-gate')?.textContent).toContain('2 TRAC of service · costs 1.8 TRAC ~$0.50');
+    expect(byTestId(c, 'mkt-confirm-gate')?.textContent).toContain('2 TRAC of service for 1.8 TRAC ~$0.50');
     await click(byTestId(c, 'mkt-gate-confirm'));
     await waitForText(c, 'Epoch 664 is funded with 2 TRAC');
     expect(byTestId(c, 'mkt-progress-steps')?.getAttribute('data-step')).toBe('3');
@@ -300,7 +300,7 @@ describe('marketplace plan composition and funding', () => {
     await waitForText(c, 'Costs 45 TRAC from account 7 for epoch 664: 50 TRAC of service, 10% off');
     expect(fundings(node.writes)).toEqual([]);
     await click(continueBtn());
-    expect(byTestId(c, 'mkt-gate-total')?.textContent).toContain('50 TRAC of service · costs 45 TRAC');
+    expect(byTestId(c, 'mkt-gate-total')?.textContent).toContain('50 TRAC of service for 45 TRAC');
     expect(byTestId(c, 'mkt-gate-lines')?.textContent).toContain('50 TRAC');
     await click(byTestId(c, 'mkt-gate-confirm'));
     await waitForText(c, 'Epoch 664 is funded with 50 TRAC');
@@ -332,7 +332,7 @@ describe('marketplace plan composition and funding', () => {
     await waitForText(c, 'Costs 0.9 TRAC from account 7 for epoch 664');
     await click(byTestId(c, 'mkt-compose-continue'));
     expect(byTestId(c, 'mkt-gate-source')?.textContent).toContain('account 7');
-    expect(byTestId(c, 'mkt-gate-total')?.textContent).toContain('costs 0.9 TRAC');
+    expect(byTestId(c, 'mkt-gate-total')?.textContent).toContain('for 0.9 TRAC');
     await click(byTestId(c, 'mkt-gate-confirm'));
     await waitForText(c, 'Epoch 664 is funded with 1 TRAC');
     expect(fundings(node.writes).map((w) => (w.body as { source: unknown }).source)).toEqual([{ kind: 'account', accountId: '7' }]);
@@ -356,7 +356,7 @@ describe('marketplace plan composition and funding', () => {
     await flush(50);
     expect(byTestId(c, 'mkt-preview')?.textContent).toContain('Costs 2 TRAC');
     await click(byTestId(c, 'mkt-compose-continue'));
-    expect(byTestId(c, 'mkt-gate-total')?.textContent).toContain('2 TRAC of service · costs 2 TRAC');
+    expect(byTestId(c, 'mkt-gate-total')?.textContent).toContain('2 TRAC of service for 2 TRAC');
     await click(byTestId(c, 'mkt-gate-confirm'));
     await waitForText(c, 'Epoch 664 is funded with 2 TRAC');
     expect(fundings(node.writes).map((w) => (w.body as { services: Array<{ value: string }> }).services[0].value)).toEqual(['2000000000000000000']);
