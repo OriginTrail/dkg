@@ -186,6 +186,13 @@ it('reads the signing domain from QueryInferenceStorage at each requested block'
   const after = ethers.getAddress(ethers.toBeHex(3, 20));
   const hub = new ethers.Contract(hubAddress, loadAbi('Hub'));
   const runner = {
+    getLogs: async (filter: ethers.Filter) => {
+      expect(filter).toMatchObject({ address: hubAddress, fromBlock: 100, toBlock: 100 });
+      const rotation = (name: string, address: string) => hub.interface.encodeEventLog('ContractChanged', [name, address]);
+      const event = rotation('QueryInferenceStorage', before);
+      expect(filter.topics?.[0]).toContain(event.topics[0]);
+      return [rotation('Other', after), event];
+    },
     call: async (tx: ethers.TransactionRequest) => {
       expect(tx.to).toBe(hubAddress);
       expect(hub.interface.decodeFunctionData('getContractAddress', tx.data!)[0]).toBe('QueryInferenceStorage');
@@ -201,4 +208,5 @@ it('reads the signing domain from QueryInferenceStorage at each requested block'
   });
   expect(await adapter.marketplaceDomainAt!(99)).toEqual(requestDomain(31337n, before));
   expect(await adapter.marketplaceDomainAt!(100)).toEqual(requestDomain(31337n, after));
+  expect(await adapter.marketplaceDomainChanges!(100)).toEqual([requestDomain(31337n, before)]);
 });

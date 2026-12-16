@@ -24,6 +24,7 @@
 
 import { ethers, type Contract, type JsonRpcProvider } from 'ethers';
 import type { TxResult } from './chain-adapter.js';
+import { storageDomainChanges } from './marketplace-domain-history.js';
 import { loadAbi } from './evm-adapter-abi.js';
 import { enrichEvmError } from './evm-adapter-errors.js';
 import { EVMChainAdapterBase, type ScanProvider } from './evm-adapter-base.js';
@@ -145,16 +146,19 @@ function requireToken(token: Contract | undefined): Contract {
 }
 
 export class MarketplaceMethods extends EVMChainAdapterBase {
-  /** The marketplace: the adapter itself, whose mixins implement all of it (evm-adapter.ts). */
-  marketplaceChain(this: EVMChainAdapter): MarketplaceChainAdapter {
-    return this;
-  }
+  marketplaceChain(this: EVMChainAdapter): MarketplaceChainAdapter { return this; }
 
   async marketplaceDomainAt(block: number) {
     await this.init();
     const address = await this.readTipProvider('historical marketplace domain', async provider =>
       this.contracts.hub.connect(provider).getFunction('getContractAddress').staticCall('QueryInferenceStorage', { blockTag: block }));
     return requestDomain(await this.getEvmChainId(), address);
+  }
+
+  async marketplaceDomainChanges(block: number) {
+    await this.init();
+    const id = await this.getEvmChainId();
+    return this.readTipProvider('marketplace rotations', p => storageDomainChanges(p, this.hubAddress, block, id));
   }
 
   async getMarketplaceContracts(): Promise<MarketplaceContracts> {

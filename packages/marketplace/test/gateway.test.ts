@@ -650,7 +650,8 @@ describe('landing, reconciliation and pruning', () => {
     expect(await seller.lander.tick()).toMatchObject({ sent: [expect.anything()] });
   }
 
-  it.each([true, false])('upgrades legacy digests before or after a domain change (early=%s)', async early => {
+  it.each(['early', 'end', 'opening', 'intermediate'])('upgrades legacy digests at the %s binding', async binding => {
+    const early = binding === 'early';
     await setUp();
     const { epoch } = await chain.getEpochTimes();
     const original = (await chain.getMarketplaceContracts()).requestDomain;
@@ -679,11 +680,19 @@ describe('landing, reconciliation and pruning', () => {
     const upgraded = await restart();
     if (!early) {
       await expect(upgraded.reconciliation(epoch)).rejects.toThrow('historical signing domain');
-      chain.marketplaceDomainAt = vi.fn(async () => original);
+      const landed = await chain.listReceiptsLanded(subscriptionIdOf(NODE.address, epoch));
+      const block = landed.groups[0]!.blockNumber;
+      const current = (await chain.getMarketplaceContracts()).requestDomain;
+      const originalHeight = binding === 'opening' ? block - 1 : block;
+      chain.marketplaceDomainAt = vi.fn(async height =>
+        binding !== 'intermediate' && height === originalHeight ? original : current);
+      chain.marketplaceDomainChanges = vi.fn(async height =>
+        binding === 'intermediate' && height === block ? [current, original] : []);
     }
     expect((await upgraded.reconciliation(epoch)).rows[0]!.landed.matched).toBe(1);
     expect(await readFile(file, 'utf8')).toContain('receiptDigest');
     delete chain.marketplaceDomainAt;
+    delete chain.marketplaceDomainChanges;
     const restarted = await restart();
     mock.__advanceEpoch();
     mock.__advanceEpoch();
