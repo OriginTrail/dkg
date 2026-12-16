@@ -1,5 +1,5 @@
 /** Agent-owned admission and scheduling for chain-driven VM reconciliation. */
-import { DeferredVmSweeps } from './internal/vm-reconcile-deferred-sweeps.js';
+import { DeferredVmSweeps, type SweepSlice } from './internal/vm-reconcile-deferred-sweeps.js';
 import { VmReconcilePauses } from './internal/vm-reconcile-pauses.js';
 
 import {
@@ -17,7 +17,7 @@ import {
   ContextGraphNameAbsentError,
   VmReconcileQueueClosedError,
   VmReconcileQueueFullError,
-  type VmReconcileSource,
+  type VmReconcileSource, type ContextGraphReconcileResult,
 } from './vm-reconcile-service.js';
 
 /**
@@ -567,7 +567,7 @@ export class VmReconcileSchedulingRuntime<T> {
   private readonly sweepAdmission: VmReconcileSweepAdmission<T>;
   private readonly localAdmissionWait: VmReconcileLocalAdmissionWait;
   private readonly localRpcRefusals: VmReconcileLocalRpcRefusalWindow;
-  readonly deferredSweeps = new DeferredVmSweeps();
+  private readonly deferredSweeps = new DeferredVmSweeps();
   private readonly absentTargets: VmReconcileAbsentTargetBackoff;
 
   constructor(
@@ -723,6 +723,11 @@ export class VmReconcileSchedulingRuntime<T> {
     return this.dispatcher.snapshot();
   }
   waitForIdle(key?: string): Promise<void> { return this.dispatcher.waitForIdle(key); }
+
+  /** Report completed subscription work without exposing timer eligibility to the host. */
+  recordSweepOutcome(pass: ContextGraphReconcileResult, slice: SweepSlice, metRpcRefusal: boolean): void {
+    this.deferredSweeps.observe(pass, slice, metRpcRefusal);
+  }
 
   scheduleSweep(
     boundKeys: readonly string[],

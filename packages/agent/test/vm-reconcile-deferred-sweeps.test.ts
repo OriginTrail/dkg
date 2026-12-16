@@ -44,7 +44,7 @@ describe('timer sweeps of bound graphs with no progress', () => {
     const runtime: VmReconcileSchedulingRuntime<void> = new VmReconcileSchedulingRuntime<void>(
       async (contextGraphId, source) => {
         calls.push(source + ':' + contextGraphId);
-        if (contextGraphId !== 'hot') runtime.deferredSweeps.observe({ ...stalled, contextGraphId, source }, slice, false);
+        if (contextGraphId !== 'hot') runtime.recordSweepOutcome({ ...stalled, contextGraphId, source }, slice, false);
       }, () => {}, { concurrency: 1, periodicBoundBatchSize: 32, maxPending: 40 },
     );
     try {
@@ -61,7 +61,13 @@ describe('timer sweeps of bound graphs with no progress', () => {
       expect(calls).toEqual(['periodic:hot', 'live:cold-4', 'manual:cold-8']);
       runtime.releaseLiveHold('cold-7');
       calls.length = 0;
-      expect(runtime.deferredSweeps.due(cold).slice().sort()).toEqual(['cold-4', 'cold-7', 'cold-8']);
+      // A one-worker timer admits at most two new tasks per turn.
+      runtime.scheduleSweep(['cold-4', 'cold-8', 'cold-9'], [], () => true);
+      await runtime.waitForIdle();
+      expect(calls).toEqual(['periodic:cold-4', 'periodic:cold-8']);
+      runtime.scheduleSweep(['cold-7', 'cold-9'], [], () => true);
+      await runtime.waitForIdle();
+      expect(calls).toEqual(['periodic:cold-4', 'periodic:cold-8', 'periodic:cold-7']);
       await runtime.completeSweep(['cold-9'], [], () => true);
       expect(calls).toContain('periodic:cold-9');
     } finally { await runtime.close(); }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { ContextGraphReconcileResult } from '../vm-reconcile-service.js';
 
-type Slice = {
+export type SweepSlice = {
   processed: number;
   localAdmissionDeferred?: boolean;
   shouldContinueImmediately: boolean;
@@ -24,7 +24,7 @@ export class DeferredVmSweeps {
   private readonly stalls = new Map<string, Stall>();
   constructor(private readonly now = () => performance.now()) {}
 
-  observe(pass: ContextGraphReconcileResult, slice: Slice, refused: boolean): void {
+  observe(pass: ContextGraphReconcileResult, slice: SweepSlice, refused: boolean): void {
     const key = pass.contextGraphId;
     const previous = this.stalls.get(key);
     this.clear(key);
