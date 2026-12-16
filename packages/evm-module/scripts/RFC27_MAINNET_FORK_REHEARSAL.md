@@ -72,8 +72,11 @@ env -i PATH="$PATH" HOME="$HOME" EXPECT_VERSIONS="$EXPECT_VERSIONS" scripts/rfc2
 
 # 6. optional, and only after the hub phase in place of step 4: the pause
 #    switch, then one marketplace cycle. Best effort on a mainnet fork; a
-#    failure here needs reading before it counts against the contracts.
-# env -i PATH="$PATH" HOME="$HOME" $PHASES PHASE=switch $RUN
+#    failure here needs reading before it counts against the contracts. Both
+#    take SELLERS (without it, Base Sepolia's nodes 3 and 1). The cycle's
+#    withdrawal takes the first seller's smallest position; if its lock has not
+#    ended, StakingV10 refuses it with LockStillActive, as it should.
+# env -i PATH="$PATH" HOME="$HOME" $PHASES SELLERS=$SELLERS PHASE=switch $RUN
 # env -i PATH="$PATH" HOME="$HOME" $PHASES SELLERS=$SELLERS PHASE=cycle $RUN
 
 # 7. stop this anvil, by its PID
@@ -105,6 +108,7 @@ Before the real deploy, run steps 1 to 5 again at a fresh block.
 - **Check 5: nodes of the previous release work against the new contracts without an update.** Their views answer
   the same values.
 - **Check 6:** the marketplace is open now, and not paused.
-- **Check 7:** the old contracts are out of the Hub, and the versions are the intended ones.
+- **Check 7:** the old contracts are out of the Hub. The contracts the marketplace runs on are all in the Hub and
+  answer `version()`, at the intended versions.
 - **Step 6:** the pause switch, and a full buy, serve, settle and claim cycle on mainnet state. Best effort. Each claim
   is checked against what StakingV10 pays, a lock's multiplier included until the lock expires.

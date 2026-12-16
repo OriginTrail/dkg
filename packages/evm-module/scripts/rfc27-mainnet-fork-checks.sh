@@ -19,7 +19,12 @@
 #      ServiceSpendingStorage.effectiveBaseServiceCap().
 #   6. The activation epoch is the current epoch, and the pool isn't paused.
 #   7. The replaced PublishingConviction, StakingV10 and StakingKPI left the
-#      Hub. Versions are printed, and compared where EXPECT_VERSIONS names them.
+#      Hub. Every contract in VERSIONED, and every one EXPECT_VERSIONS names, is
+#      in the Hub and answers version(); EXPECT_VERSIONS compares the version too.
+#
+# A read that fails is a failed check, never a match: an empty answer fails
+# every comparison, and the run stops when the Hub, ParametersStorage, Chronos
+# or the current epoch cannot be read.
 #
 # Usage, from packages/evm-module:
 #   scripts/rfc27-mainnet-fork-checks.sh base_mainnet | tee cache/rfc27-mainnet-fork/base_mainnet-checks.txt
@@ -32,6 +37,7 @@
 #     used);
 #   - the contracts that cache ParametersStorage (READERS; EXTRA_READERS adds
 #     more, held to the same rule);
+#   - the contracts check 7 requires (VERSIONED);
 #   - EXPECT_VERSIONS, e.g. "PublishingConviction=10.5.0,ServiceSubscriptions=1.6.0".
 # =============================================================================
 set -uo pipefail
@@ -62,6 +68,10 @@ QueryInferenceSettlement RandomSampling ServiceSubscriptions ServiceSubscription
 StakingV10Ledger"
 # More contracts to check the same way (space-separated), held to the same rule.
 EXTRA_READERS=${EXTRA_READERS:-}
+# The contracts check 7 requires in the Hub, each answering version(). EXPECT_VERSIONS adds the ones it names.
+VERSIONED="ParametersStorage PublishingConviction StakingV10 StakingKPI ServiceSubscriptions ServiceSubscriptionsWallet
+ServiceSubscriptionsStorage QueryInferenceSettlement QueryInferenceStorage ServiceSpendingStorage StakingV10Ledger
+ConvictionWithdrawalStorage"
 # ParametersStorage 10.0.4's 17 fields, which a new version must carry over unchanged.
 LEGACY_UINTS="minimumStake maximumStake stakeWithdrawalDelay nodeAskUpdateDelay operatorFeeUpdateDelay
 opWalletsLimitOnProfileCreation shardingTableSizeLimit minimumRequiredSignatures askUpperBoundFactor askLowerBoundFactor
@@ -74,11 +84,20 @@ PASS=0; FAIL=0
 ok() { echo "✓ $*"; PASS=$((PASS + 1)); }
 bad() { echo "✗ $*"; FAIL=$((FAIL + 1)); }
 lc() { printf '%s' "$1" | tr 'A-F' 'a-f'; }
-eq() { if [ "$(lc "$2")" = "$(lc "$3")" ]; then ok "$1: $2"; else bad "$1: $2, want $3"; fi; }
+eq() { # label answer want; an empty answer is a read that failed, never a match
+  if [ -z "$2" ]; then bad "$1: no answer"
+  elif [ "$(lc "$2")" = "$(lc "$3")" ]; then ok "$1: $2"
+  else bad "$1: $2, want $3"; fi
+}
+need() { # label value: a read every later check depends on; stop if it failed
+  if [ -z "$2" ] || [ "$2" = "$ZERO" ]; then
+    bad "$1: could not be read"; echo; echo "== summary: $PASS passed, $FAIL failed"; exit 1
+  fi
+}
 u() { cast call "$1" "$2()(uint256)" -r "$R" 2>/dev/null | awk '{print $1}'; } # a uint getter; empty if absent
 addr() { cast call "$1" "$2()(address)" -r "$R" 2>/dev/null; }
 hubAddr() { cast call "$HUB" 'getContractAddress(string)(address)' "$1" -r "$R" 2>/dev/null; }
-tracked() { node -p "require('./deployments/${NET}_contracts.json').contracts['$1'].evmAddress"; }
+tracked() { node -p "require('./deployments/${NET}_contracts.json').contracts['$1']?.evmAddress ?? ''" 2>/dev/null; }
 first_uint() { # addr candidates... -> "getter value" of the first getter that answers
   local a=$1 g v; shift
   for g in "$@"; do v=$(u "$a" "$g"); if [ -n "$v" ]; then echo "$g $v"; return 0; fi; done
@@ -98,11 +117,11 @@ CHAIN=$(cast chain-id -r "$R")
 cast rpc anvil_nodeInfo -r "$R" | grep -q '"forkBlockNumber"' || { echo "refusing: the anvil on $R is not a fork" >&2; exit 2; }
 echo "local anvil fork of $NET (chain $CHAIN), block $(cast block-number -r "$R")"
 
-HUB=$(tracked Hub)
-PS=$(hubAddr ParametersStorage)
-PS_OLD=$(tracked ParametersStorage)
-CHRONOS=$(hubAddr Chronos)
-E=$(cast call "$CHRONOS" 'getCurrentEpoch()(uint256)' -r "$R" | awk '{print $1}')
+HUB=$(tracked Hub); need "Hub in deployments/${NET}_contracts.json" "$HUB"
+PS=$(hubAddr ParametersStorage); need "the Hub's ParametersStorage" "$PS"
+PS_OLD=$(tracked ParametersStorage); need "ParametersStorage in deployments/${NET}_contracts.json" "$PS_OLD"
+CHRONOS=$(hubAddr Chronos); need "the Hub's Chronos" "$CHRONOS"
+E=$(cast call "$CHRONOS" 'getCurrentEpoch()(uint256)' -r "$R" 2>/dev/null | awk '{print $1}'); need "Chronos.getCurrentEpoch()" "$E"
 echo "Hub $HUB; ParametersStorage $PS (before the deploy $PS_OLD); current epoch $E"
 
 echo; echo "== 1. ParametersStorage replaced, every old value carried over"
@@ -156,12 +175,21 @@ echo; echo "== 7. replaced contracts and versions"
 for n in PublishingConviction StakingV10 StakingKPI; do
   eq "the old $n left the Hub's contract set" "$(cast call "$HUB" 'isContract(address)(bool)' "$(tracked "$n")" -r "$R")" false
 done
-for n in ParametersStorage PublishingConviction StakingV10 StakingKPI ServiceSubscriptions ServiceSubscriptionsWallet \
-  ServiceSubscriptionsStorage QueryInferenceSettlement QueryInferenceStorage ServiceSpendingStorage StakingV10Ledger \
-  ConvictionWithdrawalStorage; do
-  a=$(hubAddr "$n"); v=$(cast call "$a" 'version()(string)' -r "$R" 2>/dev/null | tr -d '"')
-  want=$(printf '%s' "${EXPECT_VERSIONS:-}" | tr ',' '\n' | sed -n "s/^$n=//p")
-  if [ -n "$want" ]; then eq "$n version" "$v" "$want"; else echo "  $n $a version $v"; fi
+EXPECTED=$(printf '%s' "${EXPECT_VERSIONS:-}" | tr ', ' '\n\n' | sed '/^$/d')
+for x in $EXPECTED; do
+  case "$x" in
+    =* | *= | *=*=*) bad "EXPECT_VERSIONS: '$x' is not Name=version" ;;
+    *=*) case " $(echo $VERSIONED) " in *" ${x%%=*} "*) ;; *) VERSIONED="$VERSIONED ${x%%=*}" ;; esac ;;
+    *) bad "EXPECT_VERSIONS: '$x' is not Name=version" ;;
+  esac
+done
+for n in $VERSIONED; do
+  a=$(hubAddr "$n")
+  if [ -z "$a" ] || [ "$a" = "$ZERO" ]; then bad "$n: the Hub names no such contract"; continue; fi
+  v=$(cast call "$a" 'version()(string)' -r "$R" 2>/dev/null | tr -d '"')
+  if [ -z "$v" ]; then bad "$n ($a): version() does not answer"; continue; fi
+  want=$(printf '%s\n' $EXPECTED | sed -n "s/^$n=//p" | head -1)
+  if [ -n "$want" ]; then eq "$n version" "$v" "$want"; else ok "$n $a: version $v"; fi
 done
 
 echo; echo "== summary: $PASS passed, $FAIL failed"
