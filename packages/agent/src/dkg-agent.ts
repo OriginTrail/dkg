@@ -376,6 +376,7 @@ import {
 } from './dkg-agent-constants.js';
 import { raceWithBootTimeout, isTransientBootChainError } from './dkg-agent-boot.js';
 import * as diagnostics from './dkg-agent-diagnostics.js';
+import { syncPeerGraphHoldsFor } from './sync/requester/peer-graph-holds.js';
 import {
   ContextGraphNotFoundError,
   InvalidContentError,
@@ -1871,7 +1872,7 @@ export class DKGAgent extends DKGAgentBase {
     return diagnostics.getSwmHandlerStats(this.sharedMemoryHandler);
   }
 
-  async getPeerDiagnostics(peerId: string): Promise<PeerDiagnostics> {
+  async getPeerDiagnostics(peerId: string, options?: { includeSyncGraphHolds?: boolean }): Promise<PeerDiagnostics> {
     const peerSync = this.peerSyncSession.diagnosticsState();
     return diagnostics.getPeerDiagnostics(
       {
@@ -1879,6 +1880,7 @@ export class DKGAgent extends DKGAgentBase {
         messenger: this.messenger,
         peerHealth: this.peerHealth,
         lastSuccessfulSyncAt: peerSync.lastSuccessfulSyncAt,
+        graphHolds: options?.includeSyncGraphHolds ? () => syncPeerGraphHoldsFor(this).snapshot() : undefined,
         syncReconcilerBackoff: peerSync.syncReconcilerBackoff,
       },
       peerId,

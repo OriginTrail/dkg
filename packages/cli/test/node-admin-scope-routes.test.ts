@@ -81,6 +81,20 @@ afterEach(() => {
 });
 
 describe('node-wide status routes require node-admin scope', () => {
+  it('requests and discloses peer graph holds only to operators', async () => {
+    const syncGraphHolds = { total: 1, entries: [{ contextGraphId: 'private-graph' }] };
+    const getPeerDiagnostics = vi.fn(async () => ({ connections: [], syncGraphHolds }));
+    const route = '/api/peer-info?peerId=peer';
+    const agent = { getPeerDiagnostics };
+    const limited = await callRoute(handleAgentChatRoutes, 'GET', route, AGENT, { agent });
+    expect(limited.status).toBe(200);
+    expect(limited.body).not.toHaveProperty('syncGraphHolds');
+    expect(getPeerDiagnostics).toHaveBeenLastCalledWith('peer', { includeSyncGraphHolds: false });
+    const full = await callRoute(handleAgentChatRoutes, 'GET', route, OPERATOR, { agent });
+    expect(full.body.syncGraphHolds).toEqual(syncGraphHolds);
+    expect(getPeerDiagnostics).toHaveBeenLastCalledWith('peer', { includeSyncGraphHolds: true });
+  });
+
   it('POST /api/shutdown: agent token → 403 and the node keeps running', async () => {
     const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
     vi.useFakeTimers();
