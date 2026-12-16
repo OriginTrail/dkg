@@ -125,8 +125,11 @@ export class AsyncLiftRunner {
       }
       this.lastRecoveryAt = Date.now();
       if (!this.config.hasIncludedRecoveryResolver) {
-        const includedJobs = await this.config.publisher.list({ status: 'included' });
-        if (includedJobs.length > 0) {
+        const { publisher } = this.config;
+        const included = publisher.hasIncludedJobs
+          ? await publisher.hasIncludedJobs()
+          : (await publisher.list({ status: 'included' })).length > 0;
+        if (included) {
           throw new Error('AsyncLiftRunner requires included-job recovery support when included jobs remain after startup recovery');
         }
       }

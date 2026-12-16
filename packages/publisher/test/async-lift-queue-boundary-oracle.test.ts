@@ -53,7 +53,9 @@ const PAGE_SOURCES = ['publisher.asyncLift.listPage', 'publisher.asyncLift.stats
  * (`async-lift-retention-control-oracle.test.ts`).
  */
 const RETENTION_ONLY_SOURCES = ['scan', 'siblings', 'verify', 'walletLocks'].map((name) => `publisher.asyncLift.retention.${name}`);
-const PAGE_ONLY_SOURCES = ['publisher.asyncLift.listPage', ...RETENTION_ONLY_SOURCES];
+// The startup probe runs in the worker wake scenario below.
+const STARTUP_PROBE = 'publisher.asyncLift.hasIncludedJobs';
+const PAGE_ONLY_SOURCES = [STARTUP_PROBE, 'publisher.asyncLift.listPage', ...RETENTION_ONLY_SOURCES];
 
 const synthetic = (over: Partial<RecordedStoreCall>): RecordedStoreCall => ({
   index: 0,
@@ -103,6 +105,7 @@ describe('publisher queue boundary oracle: the oracle itself', () => {
     expect(PUBLISHER_ROW_SOURCES.get('publisher.asyncLift.reconciliationInventory')?.lane).toBe('normal');
     expect(PUBLISHER_ROW_SOURCES.get('publisher.asyncLift.ensureVmPublishIntentIndex')?.lane).toBe('normal');
     expect(PUBLISHER_ROW_SOURCES.get('publisher.asyncLift.listPage')?.lane).toBe('normal');
+    expect(PUBLISHER_ROW_SOURCES.get(STARTUP_PROBE)?.lane).toBe('normal');
     expect(PUBLISHER_ROW_SOURCES.get('publisher.asyncLift.stats')?.lane).toBe('normal');
     expect(PUBLISHER_ROW_SOURCES.get('publisher.queueUsage.lift')?.lane).toBe('background');
     expect(PUBLISHER_ROW_SOURCES.get('publisher.queueUsage.liftJournal')?.lane).toBe('background');
@@ -284,6 +287,7 @@ describe('publisher queue boundary oracle: claim -> processClaim', () => {
     const background = await runPublisherWakeScenario(stack, 'background');
     for (const run of [bare, background]) {
       expect(auditPublisherCalls(run.calls, { pathOn: true }).violations).toEqual([]);
+      expect(run.calls.filter(call => call.source === STARTUP_PROBE)).toHaveLength(1);
       expect(run.handlerObservations.map((seen) => seen.phase)).toEqual([
         'test.worker.preflight', 'test.worker.preflight', 'test.worker.execute',
       ]);
