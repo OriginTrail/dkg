@@ -92,6 +92,7 @@ describe('publisher queue lane trace with the control path off (AC2)', () => {
     expect(LABEL_TO_BASE).toStrictEqual({
       'publisher.asyncLift.retryList': 'publisher.asyncLift.list',
       'publisher.asyncLift.stats': 'publisher.asyncLift.list',
+      'publisher.asyncLift.hasIncludedJobs': 'publisher.asyncLift.list',
       'publisher.workspaceSnapshot.read': undefined,
       'publisher.graphMetadata.read': undefined,
     });
