@@ -1807,6 +1807,51 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(await readShareOperationId()).toBeTruthy();
   });
 
+  it.each([
+    ['missing', []],
+    ['unbound', [{}]],
+    ['different', [{ id: '"private-other-operation"' }]],
+    ['multiple', [{ id: '"private-other-operation"' }, { id: '"second"' }]],
+    ['malformed', [{ id: 'private-bad-literal' }]],
+  ] as const)('reports a bounded %s claim readback before any external effect', async (state, rows) => {
+    await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
+    await publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, TRIPLES);
+    const finalized = await finalizeAssertion();
+    const query = store.query.bind(store);
+    const confirm = vi.fn(async () => ({ applied: true }));
+    let reads = 0;
+    store.query = async (sparql, options) => {
+      if (sparql.includes('SELECT ?id WHERE') && sparql.includes(SHARE_OPERATION_ID_PREDICATE)) {
+        reads++;
+        return { type: 'bindings', bindings: rows.map(row => ({ ...row })) };
+      }
+      return query(sparql, options);
+    };
+    try {
+      const error = await publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, {
+        publisherPeerId: PEER, confirmBeforeCommit: confirm,
+      }).then(() => undefined, cause => cause);
+      expect(error).toMatchObject({
+        code: state === 'malformed' ? 'KA_SHARE_OPERATION_ID_CORRUPT' : 'KA_SHARE_OPERATION_ID_CONFLICT',
+        readback: {
+          outcome: state === 'malformed' ? 'corrupt' :
+            state === 'missing' || state === 'unbound' ? 'inconclusive' : 'conflicting',
+          id: state, intent: 'match',
+        },
+      });
+      expect(error.message).not.toContain('private-');
+      expect(error.message).not.toContain(ASSERTION_NAME);
+    } finally {
+      store.query = query;
+    }
+    expect(reads).toBe(1);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(Boolean(await readShareOperationId())).toBe(state === 'malformed');
+    expect(await hasPromoteOperationIntent()).toBe(state === 'malformed');
+    expect(await store.query(`ASK { GRAPH <${finalized.sharedGraphUri}> { ?s ?p ?o } }`))
+      .toEqual({ type: 'boolean', value: false });
+  });
+
   it('allows at most one cross-instance promote claim to reach confirmation', async () => {
     await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
     await publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, TRIPLES);
