@@ -1,4 +1,5 @@
 /** Agent-owned admission and scheduling for chain-driven VM reconciliation. */
+import { DeferredVmSweeps } from './internal/vm-reconcile-deferred-sweeps.js';
 import { VmReconcilePauses } from './internal/vm-reconcile-pauses.js';
 
 import {
@@ -566,6 +567,7 @@ export class VmReconcileSchedulingRuntime<T> {
   private readonly sweepAdmission: VmReconcileSweepAdmission<T>;
   private readonly localAdmissionWait: VmReconcileLocalAdmissionWait;
   private readonly localRpcRefusals: VmReconcileLocalRpcRefusalWindow;
+  readonly deferredSweeps = new DeferredVmSweeps();
   private readonly absentTargets: VmReconcileAbsentTargetBackoff;
 
   constructor(
@@ -576,6 +578,7 @@ export class VmReconcileSchedulingRuntime<T> {
     let sweepAdmission!: VmReconcileSweepAdmission<T>;
     this.dispatcher = new VmReconcileRuntimeDispatcher(
       async (key, source) => {
+        if (source !== 'periodic') this.deferredSweeps.clear(key);
         const pass = this.localAdmissionWait.passStarted(key);
         let succeeded = false;
         try {
@@ -584,6 +587,7 @@ export class VmReconcileSchedulingRuntime<T> {
           this.absentTargets.clear(key);
           return result;
         } catch (error) {
+          this.deferredSweeps.clear(key);
           if (error instanceof ContextGraphNameAbsentError) this.absentTargets.noteAbsent(key);
           throw error;
         } finally {
@@ -702,6 +706,7 @@ export class VmReconcileSchedulingRuntime<T> {
   /** Fresh evidence for the graph, such as a new binding: no earlier failure holds it back. */
   releaseLiveHold(key: string): void {
     this.absentTargets.clear(key);
+    this.deferredSweeps.clear(key);
     this.dispatcher.releaseLiveHold(key);
   }
   triggerPeriodic(key: string): void { this.dispatcher.triggerPeriodic(key); }
@@ -725,7 +730,7 @@ export class VmReconcileSchedulingRuntime<T> {
     isCurrent: () => boolean,
   ): void {
     this.planner.admit(
-      boundKeys,
+      this.deferredSweeps.due(boundKeys),
       this.absentTargets.due(unboundKeys),
       {
         tryAdmit: key => isCurrent() ? this.sweepAdmission.tryAdmit(key) : undefined,

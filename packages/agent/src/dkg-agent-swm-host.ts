@@ -4471,6 +4471,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         isCurrent: isTargetCurrent,
         canAdmit: () => this.vmRecoverySyncAdmissionAvailable(localCgId),
       };
+      const refusedRead = refusedReads.askAgainFor({ visited: result.processed, outstanding: result.pending });
       if (isTargetCurrent() && result.localAdmissionDeferred) {
         this.vmReconcileScheduling?.retryLocalAdmission(localCgId, localAdmissionWait);
       } else if (isLifecycleCurrent() && result.shouldContinueImmediately) {
@@ -4485,10 +4486,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         if (!yielded) this.vmReconcileScheduling?.triggerLive(localCgId);
       } else if (
         isTargetCurrent()
-        && !askAgainAfterLocalRpcRefusal(
-          refusedReads.askAgainFor({ visited: result.processed, outstanding: result.pending }),
-          isTargetCurrent,
-        )
+        && !askAgainAfterLocalRpcRefusal(refusedRead, isTargetCurrent)
       ) {
         // RS heal is bounded, best-effort maintenance. Run it only after the
         // useful VM slice completed and only when that slice has no urgent
@@ -4515,6 +4513,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
           }
         }
         if (!isTargetCurrent()) throw new VmReconcileQueueClosedError();
+      }
+      if (isTargetCurrent() && target.kind === 'subscription') {
+        this.vmReconcileScheduling?.deferredSweeps.observe(response, result, refusedRead !== undefined);
       }
       noteVmReconcilePassEnd(this, localCgId, performance.now());
       return response;
