@@ -4738,6 +4738,39 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
     expect(caught.cause).toBeDefined(); // original error preserved
   });
 
+  it('keeps the mined publish and PCA amounts if the diagnostic block lookup fails', async () => {
+    const { getPcaLogicInterface } = await import('../src/evm-adapter-errors.js');
+    const { a } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    const kas = new ethers.Interface(['event KnowledgeAssetCreated(uint256 id, address author)']);
+    const created = kas.encodeEventLog('KnowledgeAssetCreated', [55n, ethers.ZeroAddress]);
+    const covered = getPcaLogicInterface().encodeEventLog('CostCovered', [7n, 42n, 1000n, 700n, 500n, 200n]);
+    const hash = `0x${'ab'.repeat(32)}`;
+    (a as any).contracts.knowledgeAssetStorage = { target: PARITY_KA_ADDRESS, interface: kas };
+    const dispatch = recorder(async () => ({
+      hash, blockNumber: 123, blockHash: `0x${'cd'.repeat(32)}`, index: 0,
+      logs: [{ address: PARITY_KA_ADDRESS, ...created }, { address: ethers.ZeroAddress, ...covered }],
+    }));
+    (a as any).dispatchSerializedV10Write = dispatch;
+    (a as any).getFinalizedBlockTimestamp = recorder(async () => 1_700);
+    const getBlock = recorder(async (_height: number) => { throw new Error('historical header unavailable'); });
+    const readTip = (a as any).readTipProvider.bind(a);
+    (a as any).readTipProvider = (label: string, read: (rpc: unknown) => unknown, opts: unknown) =>
+      label === 'publish.attribution' ? read({ getBlock }) : readTip(label, read, opts);
+    const result = await a.createKnowledgeAssets(makeV10PublishParams());
+    expect(getBlock.calls).toEqual([[123]]);
+    expect(dispatch.calls).toHaveLength(1);
+    expect(result).toMatchObject({
+      kaId: 55n, txHash: hash, blockNumber: 123, blockTimestamp: 1_700,
+      convictionCostCovered: {
+        accountId: 7n, epoch: 42, baseCost: 1000n, discountedCost: 700n, drawnFromEpoch: 500n, drawnFromTopUp: 200n,
+      },
+      publishAttribution: {
+        pcaAccountId: '7', signerNodeIdentityId: null, allocationStatus: 'unknown',
+        allocationNode: null, pcaPrimaryNode: null, publisherDiffersFromPrimary: null,
+      },
+    });
+  });
+
   it('names the publish receipt block timestamp read by the receipt block hash', async () => {
     // The parser must pass the canonical receipt block hash through to the
     // timestamp reader; the separate redundant-head-read suite pins cache reuse.
