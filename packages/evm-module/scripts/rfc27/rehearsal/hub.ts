@@ -187,8 +187,8 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
   const E = await c.chronos.getCurrentEpoch();
   const qis = pool.qis;
   // The testnet runbook activates at the next epoch. With ACTIVATION=current,
-  // the rehearsal activates at the current one, as tonight's mainnet launch
-  // does: the marketplace opens at once.
+  // the rehearsal activates at the current one, as a mainnet launch does: the
+  // marketplace opens at once.
   const activateNow = process.env.ACTIVATION === 'current';
   const activation = activateNow ? E : E + 1n;
   const activateCall = forward(await qis.getAddress(), qis.interface.encodeFunctionData('setActivationEpoch', [activation]));

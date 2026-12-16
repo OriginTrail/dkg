@@ -25,11 +25,13 @@
 #   scripts/rfc27-mainnet-fork-checks.sh base_mainnet | tee cache/rfc27-mainnet-fork/base_mainnet-checks.txt
 # Exits 1 on any failed check.
 #
-# ADJUST once the contracts branch fixes them (see the block below):
-#   - the getter names of the new ParametersStorage fields (PS_*_GETTERS take
-#     space-separated candidates; the first that answers is used);
+# Settings (the block below):
+#   - the values deployments/parameters.json "mainnet" sets for the marketplace;
+#   - the getter names of those ParametersStorage fields (PS_*_GETTERS override
+#     them, and may name space-separated candidates; the first that answers is
+#     used);
 #   - the contracts that cache ParametersStorage (READERS, EXTRA_READERS);
-#   - EXPECT_VERSIONS, e.g. "PublishingConviction=10.5.0,ServiceSubscriptions=1.5.0".
+#   - EXPECT_VERSIONS, e.g. "PublishingConviction=10.5.0,ServiceSubscriptions=1.6.0".
 # =============================================================================
 set -uo pipefail
 
@@ -41,20 +43,20 @@ case "$NET" in
   *) echo "refusing: $NET is not base_mainnet or gnosis_mainnet" >&2; exit 2 ;;
 esac
 
-# ---- ADJUST: the approved values (Brana, 15 Dec) and the getter names -------
+# ---- settings: the marketplace values parameters.json sets, and their getters
 WANT_LAMBDA=5000; WANT_ITEMS=256; WANT_GROUPS=32; WANT_BUDGETS=16; WANT_CAP=0; WANT_LEAD=1
-LAMBDA_GETTERS=${PS_LAMBDA_GETTERS:-"lambdaBps queryInferenceLambdaBps marketplaceLambdaBps"}
-ITEMS_GETTERS=${PS_ITEMS_GETTERS:-"maxItemsPerBatch queryInferenceMaxItemsPerBatch"}
-GROUPS_GETTERS=${PS_GROUPS_GETTERS:-"maxGroupsPerBatch queryInferenceMaxGroupsPerBatch"}
+LAMBDA_GETTERS=${PS_LAMBDA_GETTERS:-"lambdaBps"}
+ITEMS_GETTERS=${PS_ITEMS_GETTERS:-"maxItemsPerBatch"}
+GROUPS_GETTERS=${PS_GROUPS_GETTERS:-"maxGroupsPerBatch"}
 BUDGETS_GETTERS=${PS_BUDGETS_GETTERS:-"maxBudgetsPerSubscription"}
 CAP_GETTERS=${PS_CAP_GETTERS:-"baseServiceCapPerWindow"}
-LEAD_GETTERS=${PS_LEAD_GETTERS:-"subscriptionLeadEpochs maxSubscriptionLeadEpochs subscriptionEpochsAhead"}
+LEAD_GETTERS=${PS_LEAD_GETTERS:-"subscriptionLeadEpochs"}
 # The contracts that cache ParametersStorage's address at initialize() and
 # expose it as parametersStorage(), at 10.2.1. ShardingTable and
 # ContextGraphWaiverStorage look it up through the Hub on every call instead.
 READERS="Ask AskStorage ContextGraphs DKGStakingConvictionNFT KnowledgeAssetsLifecycle Profile PublishingConviction
 QueryInferenceSettlement RandomSampling ServiceSubscriptions StakingKPI StakingV10 StakingV10Ledger"
-# Readers the contracts branch may add. Each is checked when it exposes parametersStorage(), else warned.
+# Contracts that may cache it as well. Each is checked where it exposes parametersStorage(), and noted where not.
 EXTRA_READERS=${EXTRA_READERS:-"ServiceSubscriptionsWallet QueryInferenceStorage ServiceSubscriptionsStorage ServiceSpendingStorage"}
 # ParametersStorage 10.0.4's 17 fields, which a new version must carry over unchanged.
 LEGACY_UINTS="minimumStake maximumStake stakeWithdrawalDelay nodeAskUpdateDelay operatorFeeUpdateDelay
