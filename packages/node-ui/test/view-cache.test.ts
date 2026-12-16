@@ -2,6 +2,7 @@
 import React, { act } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createRoot } from 'react-dom/client';
+import { fetchPerTypeStats } from '../src/ui/api.js';
 import { useViewFetch } from '../src/ui/hooks.js';
 import { ViewRequest, viewSession } from '../src/ui/lib/view-cache.js';
 
@@ -102,10 +103,10 @@ it.each([401, 403])('removes visible and saved answers after a %i', async status
 
 it('loads expanded failures when the selected phase returns in a different period', async () => {
   const api = await import('../src/ui/api.js');
-  const { HealthTab } = await import('../src/ui/pages/Operations.js');
   const hotspots = { hotspots: [{ operation_name: 'sync', phase: 'read', error_count: 1 }] };
   vi.spyOn(api, 'fetchErrorHotspots').mockResolvedValue(hotspots as never);
   const failures = vi.spyOn(api, 'fetchFailedOperations').mockResolvedValue({ operations: [] } as never);
+  const { HealthTab } = await import('../src/ui/pages/Operations.js');
   window.__DKG_TOKEN__ = 'operator';
   const container = document.createElement('div');
   const root = createRoot(container);
@@ -120,4 +121,18 @@ it('loads expanded failures when the selected phase returns in a different perio
     });
     expect(failures).toHaveBeenLastCalledWith(expect.objectContaining({ phase: 'read', operationName: 'sync', periodMs: 3_600_000 }));
   } finally { act(() => root.unmount()); }
+});
+
+it('keeps the automatic bucket out of the statistics request and separates a fixed bucket', async () => {
+  const send = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ buckets: [], types: [], series: {} }));
+  const request = new ViewRequest(fetchPerTypeStats);
+  const auto = request.bind([60_000, undefined]);
+  const fixed = request.bind([60_000, 1_000]);
+  expect(auto.key).not.toBe(fixed.key);
+  await auto.load();
+  await fixed.load();
+  expect(send.mock.calls.map(([url]) => String(url))).toEqual([
+    '/api/per-type-stats?periodMs=60000',
+    '/api/per-type-stats?periodMs=60000&bucketMs=1000',
+  ]);
 });

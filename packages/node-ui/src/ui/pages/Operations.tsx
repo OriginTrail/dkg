@@ -168,18 +168,18 @@ function PeriodSelect({ value, onChange }: { value: string; onChange: (v: string
   );
 }
 
-const readReplicationSummary = new ViewRequest((period: number) => fetchReplicationSummary(period));
-const readReplicationPerCg = new ViewRequest((period: number) => fetchReplicationPerCg(period));
-const readReplicationCursors = new ViewRequest(() => fetchReplicationCursors());
+const readReplicationSummary = new ViewRequest(fetchReplicationSummary);
+const readReplicationPerCg = new ViewRequest(fetchReplicationPerCg);
+const readReplicationCursors = new ViewRequest(fetchReplicationCursors);
 const readTimeline = new ViewRequest((periodMs: number, cg: string | null) =>
   fetchReplicationTimeline({ periodMs, bucketMs: Math.max(60_000, Math.floor(periodMs / 48)), cg: cg ?? undefined }));
 const readEvents = new ViewRequest((cg: string | null) => cg ? fetchReplicationEvents(cg, 100) : Promise.resolve(null));
-const readErrorHotspots = new ViewRequest((period: number) => fetchErrorHotspots(period));
+const readErrorHotspots = new ViewRequest(fetchErrorHotspots);
 const readFailures = new ViewRequest((operationName: string | undefined, phase: string | undefined, periodMs: number, search: string) =>
   operationName === undefined || phase === undefined ? Promise.resolve(null)
     : fetchFailedOperations({ phase, operationName, periodMs, q: search || undefined }));
-const readSuccessRates = new ViewRequest((period: number) => fetchSuccessRates(period));
-const readPerTypeStats = new ViewRequest((period: number, bucket: number) => fetchPerTypeStats(period, bucket));
+const readSuccessRates = new ViewRequest(fetchSuccessRates);
+const readPerTypeStats = new ViewRequest(fetchPerTypeStats);
 const readHardware = new ViewRequest((period: number) => fetchMetricsHistory(Date.now() - period, Date.now(), 200));
 const readOperations = new ViewRequest((nameFilter: string, statusFilter: string, opIdFilter: string, page: number) => {
   const params: Record<string, string> = { limit: String(PAGE_SIZE), offset: String(page * PAGE_SIZE) };
@@ -392,7 +392,7 @@ export function HealthTab() {
   const { data, refreshing: dataRefreshing } = useViewFetch(readErrorHotspots, [periodMs], 15_000);
   const hotspots = data?.hotspots ?? [];
 
-  const expandedHotspot = expandedPhase ? hotspots.find((_: any) => `${_.operation_name}-${_.phase}` === expandedPhase) : null;
+  const expandedHotspot = expandedPhase ? hotspots.find(row => `${row.operation_name}-${row.phase}` === expandedPhase) : null;
   const { data: failedData, refreshing: failedDataRefreshing } = useViewFetch(
     readFailures, [expandedHotspot?.operation_name, expandedHotspot?.phase, periodMs, search],
     10_000, { enabled: !!expandedHotspot });

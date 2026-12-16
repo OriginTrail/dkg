@@ -30,8 +30,8 @@ function ConnectionBadge({ agent: a }: { agent: any }) {
   return <Badge tone="danger" size="sm">Disconnected</Badge>;
 }
 
-const connectionsRequest = new ViewRequest(() => fetchConnections());
-const agentsRequest = new ViewRequest(() => fetchAgents());
+const connectionsRequest = new ViewRequest(fetchConnections);
+const agentsRequest = new ViewRequest(fetchAgents);
 
 export function NetworkConnections() {
   const { data: connData, refreshing: connRefreshing } = useViewFetch(connectionsRequest, [], 10_000);
