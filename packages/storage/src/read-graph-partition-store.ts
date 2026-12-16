@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { storeDefaultGraphIsGraphUnion, storeRestrictsQueryDataset } from './sparql-engine-capability.js';
 import { dispatchSubjectProjection, PreparedSubjectProjection } from './subject-projection.js';
 import { isSparqlUpdateOperation, parseReadGraphIri } from '@origintrail-official/dkg-core';
 import { decodeNTriplesIriEscapesPreservingLegacy } from '@origintrail-official/dkg-rdf-utils';
@@ -280,6 +281,26 @@ export function noteStoreMayHoldReadGraphPartitions(store: TripleStore): void {
 
 export function storeMayHoldReadGraphPartitions(store: TripleStore): boolean {
   return backendMayHoldReadGraphPartitions(store) || readGraphRuntimeOf(store)?.mayHoldPartitions === true;
+}
+
+export type UnscopedDatasetPolicy =
+  | { kind: 'ordinary' }
+  | { kind: 'withheld'; roots: readonly string[] }
+  | { kind: 'visible'; roots: readonly string[] }
+  | { kind: 'rewrite'; defaultGraphIsGraphUnion: boolean };
+
+/**
+ * Resolve on every read. A store can start holding partitions after the
+ * engine was created. Explicit caller exclusions always require a restricted
+ * dataset, even on backends that will have to refuse that request.
+ */
+export function unscopedDatasetPolicy(
+  store: TripleStore, withheld: readonly string[] = [],
+): UnscopedDatasetPolicy {
+  if (withheld.length) return { kind: 'withheld', roots: withheld };
+  if (!storeMayHoldReadGraphPartitions(store)) return { kind: 'ordinary' };
+  if (storeRestrictsQueryDataset(store)) return { kind: 'visible', roots: [] };
+  return { kind: 'rewrite', defaultGraphIsGraphUnion: storeDefaultGraphIsGraphUnion(store) };
 }
 
 /**

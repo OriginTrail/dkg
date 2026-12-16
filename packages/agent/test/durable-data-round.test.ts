@@ -165,6 +165,18 @@ describe('full-graph durable data round boundary', () => {
     expect(page(rowsOf(1, 1))).toBe(true);
   });
 
+  it('keeps the raw checkpoint exact without copying a whole phase of offsets', () => {
+    const rows = [...rowsOf(0, 2), ...rowsOf(1, 1)];
+    const plan = (end: number, offsets?: number[]) =>
+      planBoundedGraphScopedDurableBatch(rows, manifestOfSizes([2, 2]), 0, end, false, 7, offsets);
+    expect(plan(10)).toMatchObject({ safeNextOffset: 2, safeRawNextOffset: 9 });
+    expect(plan(14, [8, 10, 13])).toMatchObject({ safeNextOffset: 2, safeRawNextOffset: 11 });
+    expect(plan(14)).toBeNull();
+    const sparse = [8, 10, 13];
+    delete sparse[1];
+    for (const invalid of [sparse, [8, 8, 13], [8, 10, 14], [6, 10, 13]]) expect(plan(14, invalid)).toBeNull();
+  });
+
   it('counts the rows a round retains, not the raw responder offset, when rows are filtered', () => {
     const onHardLimit = vi.fn();
     const page = roundOf(createDurableDataRoundBoundary({

@@ -505,6 +505,14 @@ export interface PeerConnectionSnapshot {
  * is broken; it must not itself break.
  */
 export interface PeerDiagnostics {
+  /** Active whole-graph refusals for this peer. Opt-in operator data. */
+  syncGraphHolds?: {
+    total: number;
+    entries: readonly {
+      contextGraphId: string; scope: string; reason: 'store-deadline' | 'too-large';
+      refusals: number; heldUntil: number;
+    }[];
+  };
   peerId: string;
   /** `true` when at least one open connection to this peer exists. */
   connected: boolean;

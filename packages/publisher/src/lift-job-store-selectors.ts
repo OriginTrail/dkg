@@ -79,6 +79,16 @@ export class LiftJobStoreSelectors {
     return new Set(expectBindings(await this.store.query(query, options)).flatMap(row => row['key'] === undefined ? [] : [row['key']]));
   }
 
+  /** Startup needs one status witness, never the job bodies. The normal
+   * read lane and the full reconciliation inventory are independent. */
+  async hasIncludedJobs(): Promise<boolean> {
+    const result = await this.store.query(
+      `SELECT ?job WHERE { GRAPH <${this.graphUri}> { ?job <${CONTROL_STATUS}> ${literal('included')} } } LIMIT 1`,
+      { source: 'publisher.asyncLift.hasIncludedJobs' },
+    );
+    return expectBindings(result).length > 0;
+  }
+
   async list(
     filter: { status?: LiftJobState; contextGraphId?: string } = {},
     options: QueryOptions = { source: 'publisher.asyncLift.list' },

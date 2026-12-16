@@ -894,6 +894,11 @@ export class TripleStoreAsyncLiftPublisher
     return missing.length;
   }
 
+  async hasIncludedJobs(): Promise<boolean> {
+    await this.ensureGraph();
+    return this.jobSelectors.hasIncludedJobs();
+  }
+
   async list(filter: { status?: LiftJobState; contextGraphId?: string } = {}): Promise<PersistedLiftJob[]> {
     await this.ensureGraph();
     return this.jobSelectors.list(filter);

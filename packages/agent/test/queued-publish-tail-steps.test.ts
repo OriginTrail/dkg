@@ -1,3 +1,4 @@
+import { QueuedVmPublishMethods } from '../src/vm-publish-queued.js';
 /**
  * GH#3081 — the queued executor reports each step of its work after the confirmation as it ends,
  * in the order it runs them, so the queue's timing line can say where the executor's tail went.
@@ -9,7 +10,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { GRAPH_KA_CONTENT_SCOPE_VERSION, contextGraphAssertionUri, assertionLifecycleUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
+import { GRAPH_KA_CONTENT_SCOPE_VERSION, contextGraphAssertionUri } from '@origintrail-official/dkg-core';
 import {
   computeFlatKCRootV10,
   type KnowledgeAssetVmPublishRequest,
@@ -157,7 +158,7 @@ function harness(options: {
   } as unknown as PublishOptions;
   const onPostConfirmationStep = options.observer ?? ((step: LiftJobTailStep) => { calls.push(`ended:${step}`); });
   const execute = (queued: KnowledgeAssetVmPublishRequest = request()) => (
-    PublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, publishOptions, { onPostConfirmationStep })
+    QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, publishOptions, { onPostConfirmationStep })
   );
   return { calls, passedOn, execute, host };
 }
@@ -193,10 +194,8 @@ describe('the steps a queued executor reports after the confirmation', () => {
     const marker = vi.spyOn(host.publisher, 'clearSwmShareComplete');
     const lifecycle = vi.spyOn(host as any, '_stampQueuedKnowledgeAssetVmPublishedLifecycle');
     const pointer = vi.spyOn(host as any, '_stampPointer');
-    const insert = vi.spyOn(host.store, 'insert').mockImplementation(async (quads) => { writtenQuads.push(...quads); });
+    vi.spyOn(host.store, 'insert').mockImplementation(async (quads) => { writtenQuads.push(...quads); });
     const catalog = vi.spyOn(host as any, 'observeRfc64ConfirmedVmV1');
-    const metaGraph = contextGraphMetaUri(queued.contextGraphId);
-    const lifecycleUri = assertionLifecycleUri(queued.contextGraphId, effectiveAuthor, queued.name, queued.subGraphName);
     expect((await execute(queued)).localFinalizationComplete).toBe(true);
     expect(clear).toHaveBeenCalledWith(queued.contextGraphId, {
       kind: 'named-lifecycle', identity: { agentAddress: AUTHOR, kaNumber: KA_NUMBER },
@@ -211,7 +210,7 @@ describe('the steps a queued executor reports after the confirmation', () => {
     const laterAuthor = `0x${'33'.repeat(20)}`;
     expect(writtenQuads.some(quad => quad.subject.includes(laterAuthor))).toBe(false);
     expect(lifecycleWrites.some(input => input.agentAddress === laterAuthor)).toBe(false);
-    expect(lifecycle).toHaveBeenCalledWith(expect.objectContaining({ ...queued, agentAddress: effectiveAuthor }), UAL, PACKED_KA_ID);
+    expect(lifecycle).toHaveBeenCalledWith(expect.objectContaining({ ...queued, agentAddress: effectiveAuthor }), UAL, { packedKaId: PACKED_KA_ID, priorAssertion: queued.vmCurrentAssertion });
     expect(queued).toEqual(originalRequest);
     expect(catalog).toHaveBeenCalledWith(expect.objectContaining({
       contextGraphId: queued.contextGraphId, subGraphName: 'documents', assertionCoordinate: queued.name,
@@ -219,11 +218,8 @@ describe('the steps a queued executor reports after the confirmation', () => {
     }));
     if (kind === 'update') {
       expect(calls).toContain('update()');
-      expect(pointer).toHaveBeenCalledWith(lifecycleUri, expect.any(String), ROOT.slice(2), metaGraph);
-      expect(insert).toHaveBeenCalledWith(expect.arrayContaining([{
-        subject: lifecycleUri, predicate: 'http://www.w3.org/ns/prov#wasRevisionOf',
-        object: `${lifecycleUri}#assertion-${prior}`, graph: metaGraph,
-      }]));
+      expect(pointer).not.toHaveBeenCalled();
+      expect(lifecycleWrites[0]).toMatchObject({ priorAssertion: queued.vmCurrentAssertion });
     } else {
       expect(calls).toContain('publish()');
       expect(pointer).not.toHaveBeenCalled();
@@ -277,7 +273,6 @@ describe('the steps a queued executor reports after the confirmation', () => {
       'writeReceipt()', 'ended:receiptWrite',
       'clearPublishedGraph()', 'ended:publishedGraphClear',
       'retireLegacySwm()', 'ended:legacySwmRetire',
-      'stampVmPointer()', 'stampWmPointer()', 'stampProvenance()',
       'stampLifecycle()', 'ended:lifecycleStamp',
       'readGraphId()', 'ended:graphIdRead',
       'gossip()', 'ended:finalizationGossip',
@@ -307,35 +302,6 @@ describe('the steps a queued executor reports after the confirmation', () => {
       expect(result.localFinalizationComplete).toBeUndefined();
       expect(calls).toContain('ended:shareMarkerClear');
       expect(calls.slice(-2)).toEqual(['catalogObserver()', 'ended:catalogObserver']);
-    },
-  );
-
-  it.each(['stampVmPointer()', 'stampWmPointer()', 'stampProvenance()'])(
-    'keeps an update confirmed but uncertified after %s fails, and continues the remaining tail', async (failStep) => {
-      const { calls, execute } = harness({ failStep, publish: async () => ({
-        ...publishResult(), localFinalizationComplete: true,
-      }) });
-      const result = await execute(request({
-        vmCurrentAssertion: `0x${'cd'.repeat(32)}`,
-        assertionVersion: '2',
-        clearSharedMemoryAfter: true,
-      }));
-      expect(result.status).toBe('confirmed');
-      expect(result.localFinalizationComplete).toBeUndefined();
-      const provenanceSteps = ['stampVmPointer()', 'stampWmPointer()', 'stampProvenance()'];
-      expect(calls).toEqual([
-        'update()', 'ended:publish',
-        'writeReceipt()', 'ended:receiptWrite',
-        'clearPublishedGraph()', 'ended:publishedGraphClear',
-        'retireLegacySwm()', 'ended:legacySwmRetire',
-        'clearRemainingSharedMemory()', 'ended:remainingSwmClear',
-        ...provenanceSteps.slice(0, provenanceSteps.indexOf(failStep) + 1),
-        'stampLifecycle()', 'ended:lifecycleStamp',
-        'readGraphId()', 'ended:graphIdRead',
-        'gossip()', 'ended:finalizationGossip',
-        'clearShareMarker()', 'ended:shareMarkerClear',
-        'catalogObserver()', 'ended:catalogObserver',
-      ]);
     },
   );
 
@@ -464,7 +430,7 @@ describe('the steps a queued executor reports after the confirmation', () => {
     expect(throwing.calls).toEqual(tail);
 
     const silent = harness();
-    const withoutObserver = PublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(
+    const withoutObserver = QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(
       silent.host, request(), { contextGraphId: 'tail-steps', quads: QUADS, v10ACKProvider: async () => [] } as unknown as PublishOptions,
     );
     await expect(withoutObserver).resolves.toEqual(expected);

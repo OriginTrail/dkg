@@ -855,6 +855,7 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
       vmPromotion: typeof agent.getVmPromotionStatus === 'function'
         ? agent.getVmPromotionStatus()
         : undefined,
+      vmRefreshPressure: canAdministerNode(nodeAuth()) ? agent.getVmRefreshPressure?.() : undefined,
       connectedPeers: uniquePeers.size,
       connections: {
         total: allConns.length,
