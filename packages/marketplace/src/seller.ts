@@ -663,8 +663,11 @@ export class Seller {
     // Publish the read before invoking the adapter, including a synchronous throw.
     const read: Promise<Subscription | null | 'busy'> = Promise.resolve().then(async () => {
       try {
-        const subscription = await this.deps.chain.getSubscription(subscriptionId);
+        const loaded = await this.deps.chain.getSubscription(subscriptionId);
         if (this.subscriptionReads.get(id) !== read) return 'busy';
+        // The snapshot owns this generation of budget reads and pending calls.
+        // An adapter can return the same object again after a batch reverts.
+        const subscription = loaded && { ...loaded };
         this.subscriptions.delete(id);
         this.subscriptions.set(id, { subscription, missingUntil: Date.now() + SUBSCRIPTION_MISSING_MS });
         while (this.subscriptions.size > SUBSCRIPTIONS_KEPT) {
