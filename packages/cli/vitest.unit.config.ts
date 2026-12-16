@@ -85,6 +85,8 @@ export default defineConfig({
           'test/lan-addresses.test.ts',
           'test/reconcile-503-mapping.test.ts',
           'test/sealed-create-retry-route.test.ts',
+          // Mock-chain live daemon running scripts/lib/manifest.mjs; no Hardhat.
+          'test/import-manifest-live.test.ts',
           'test/config.test.ts',
           'test/semantic-runtime.test.ts',
           'test/semantic-runtime-inbox.test.ts',
@@ -149,6 +151,7 @@ export default defineConfig({
           // Guarded per-view fan-out on the same route (pure handler).
           'test/memory-search-guarded-query-path.test.ts',
           'test/memory-turn-route.test.ts',
+          'test/memory-turn-lifecycle.test.ts',
           'test/chat-turn-persistence-session-recovery.test.ts',
           'test/trust-endpoint-validation.test.ts',
           'test/daemon/plugin-loader.test.ts',
@@ -189,6 +192,7 @@ export default defineConfig({
           'test/approved-member-empty-graph-first-write.test.ts',
           'test/context-graph-empty-vm-readiness.test.ts',
           'test/context-graph-empty-vm-repeat.test.ts',
+      'test/context-graph-settlement-coordinator.test.ts',
           'test/context-graph-subscribe-empty-vm.test.ts',
           // A public graph its subscribe job left unproven gets the job again
           // (#3207). The real catch-up worker behind a fake thread; no hardhat.
@@ -330,6 +334,12 @@ export default defineConfig({
           'test/async-promote-bookkeeping-recovery.test.ts',
           'test/async-promote-queue-e2e.test.ts',
           'test/knowledge-assets-1116-share-errors.test.ts',
+      'test/knowledge-assets-author-errors.test.ts',
+      'test/knowledge-assets-publish-errors-1.test.ts',
+      'test/knowledge-assets-publish-errors-2.test.ts',
+      'test/knowledge-assets-author-selection.test.ts',
+      'test/knowledge-assets-registration.test.ts',
+      'test/knowledge-assets-stale-update.test.ts',
           'test/knowledge-asset-pull-recovery.test.ts',
           'test/knowledge-assets-sub-graph-refusal.test.ts',
           'test/import-artifact-routes.test.ts',
@@ -484,8 +494,10 @@ export default defineConfig({
           'test/knowledge-asset-cli-smoke-validation.test.ts',
           'test/knowledge-asset-cli-smoke-mapping.test.ts',
           'test/knowledge-asset-cli-smoke-lifecycle.test.ts',
+          'test/devnet-publish-helpers-smoke.test.ts',
           'test/knowledge-asset-share-catalog-handoff.test.ts',
           'test/async-job-failure-cli.test.ts',
+          'test/okf-lifecycle-importer.test.ts',
           'test/okf-subcommands.test.ts',
           'test/okf-private-lifecycle.test.ts',
           'test/okf-subgraph-roundtrip.test.ts',

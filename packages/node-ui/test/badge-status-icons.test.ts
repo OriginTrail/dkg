@@ -1,5 +1,5 @@
 /**
- * Status badges draw one icon, and Badge is what draws it (DESIGN.md · Labels).
+ * Status badges draw one icon, and Badge is what draws it (DESIGN.md, Labels).
  * A chip with its own glyph passes `icon`; the default never stacks on top.
  */
 import React from 'react';

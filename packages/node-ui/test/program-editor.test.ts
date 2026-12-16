@@ -453,8 +453,8 @@ describe('TypeScript Program editor', () => {
       failure: { location: 'Program execution', message: 'Child was revoked' },
     } }); });
     await click('Run Program');
-    expect(container.textContent).toContain('failed · 42 ms');
-    expect(container.textContent).toContain('succeeded · 12 ms');
+    expect(container.textContent).toContain('failed in 42 ms');
+    expect(container.textContent).toContain('succeeded in 12 ms');
     expect(container.textContent).toContain('Failure at program call #2: Child was revoked');
     expect(button('Retry same invocation')).toBeDefined();
     expect(programs.invoke).toHaveBeenCalledTimes(1);

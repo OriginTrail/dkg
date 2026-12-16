@@ -130,7 +130,7 @@ describe('V10 CSS layout selectors', () => {
 });
 
 describe('V10 fonts and type scale', () => {
-  it('uses Instrument Sans for the interface and JetBrains Mono for identifiers (DESIGN.md · Type)', () => {
+  it('uses Instrument Sans for the interface and JetBrains Mono for identifiers (DESIGN.md, Type)', () => {
     const css = readFile('styles.css');
     expect(css).toContain("--font-sans: 'Instrument Sans'");
     expect(css).toContain("--font-mono: 'JetBrains Mono'");

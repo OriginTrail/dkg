@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GraphScenario } from '../member-sharing/graph-scenario.mjs';
-import { createGraphs } from '../member-sharing/graphs.mjs';
+import { createGraphs, SettledSubscribeRefusal } from '../member-sharing/graphs.mjs';
 
 const owner = { number: 7, role: 'owner', label: 'node7 (owner)' };
 const member1 = { number: 8, role: 'member1', label: 'node8 (member1)' };
@@ -150,3 +150,39 @@ test('a graph records as facts whether it is registered on chain and whether it 
   // Whether a known gap applies to a registered private graph is the known gaps' decision, not this record's.
   assert.deepEqual(await facts('private', { accessPolicy: 1, publishPolicy: 0, register: true }), { private: true, registered: true });
 });
+
+
+for (const [policy, subscribePath] of [['public', '/api/context-graph/subscribe'], ['private', '/api/subscribe']]) {
+  test(`the ${policy} subscribe adapter distinguishes HTTP refusals from missing responses`, async () => {
+    const node = { ...member2, agentAddress: '0xmember' };
+    const graph = { key: policy, id: 'test/graph', private: policy === 'private' };
+    const encoded = encodeURIComponent(graph.id);
+    const requests = [];
+    let subscribeStatus = 200;
+    const devnet = {
+      async api(_node, method, path) {
+        requests.push(`${method} ${path}`);
+        if (path === `/api/context-graph/${encoded}/sign-join`) return { status: 200, text: '', json: { ok: true, delegation: {} } };
+        if (path === `/api/context-graph/${encoded}/request-join`) return { status: 200, text: '', json: { status: 'approved', delivered: 1 } };
+        if (path === `/api/context-graph/${encoded}/participants`) return { status: 200, text: '', json: { allowedAgents: [node.agentAddress] } };
+        assert.equal(path, subscribePath);
+        return { status: subscribeStatus, text: subscribeStatus === 0 ? 'transport timed out' : '' };
+      },
+    };
+    const graphs = createGraphs(devnet, { owner: { ...owner, peerId: 'curator' }, agentToken: () => 'agent-test-token' }, {
+      stamp: 'S', sub: 's', say: () => {},
+    });
+
+    assert.equal(typeof await graphs.subscribe(node, graph), 'number');
+    subscribeStatus = 503;
+    await assert.rejects(() => graphs.subscribe(node, graph), SettledSubscribeRefusal);
+    subscribeStatus = 0;
+    await assert.rejects(() => graphs.subscribe(node, graph), error => {
+      assert.ok(error instanceof Error);
+      assert.ok(!(error instanceof SettledSubscribeRefusal));
+      assert.match(error.message, /transport timed out/);
+      return true;
+    });
+    assert.equal(requests.filter(request => request === `POST ${subscribePath}`).length, 3);
+  });
+}

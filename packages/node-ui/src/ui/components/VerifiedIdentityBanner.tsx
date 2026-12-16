@@ -116,7 +116,7 @@ export const VerifiedIdentityBanner: React.FC<VerifiedIdentityBannerProps> = ({
             aria-label="Copy transaction hash" title="Copy transaction hash"
           ><Copy size={12} /></button>
           {receipt.blockNumber && (
-            <span className="v10-vm-identity-opid mono">· block {receipt.blockNumber}</span>
+            <span className="v10-vm-identity-opid mono">in block {receipt.blockNumber}</span>
           )}
         </div>
       )}
@@ -172,7 +172,7 @@ export const VerifiedIdentityBanner: React.FC<VerifiedIdentityBannerProps> = ({
           </span>
           {identity.opId && (
             <span className="v10-vm-identity-opid mono" title={`Anchor op: ${identity.opId}`}>
-              · anchor {identity.opId.slice(0, 10)}
+              (anchor {identity.opId.slice(0, 10)})
             </span>
           )}
         </div>
