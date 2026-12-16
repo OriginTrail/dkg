@@ -4055,21 +4055,26 @@ describe('DkgChannelPlugin', () => {
     expect(store.mock.calls.map(args => args[0])).toEqual(['openclaw:dkg-ui', 'openclaw:dkg-ui:owner']);
   });
 
-  it('passes distinct owner transcripts and sender IDs to legacy dispatch', async () => {
-    const sessions = new Map<string, string>();
-    const routeInboundMessage = vi.fn(async (message: any) => {
-      expect(message.senderId).toBe(message.sessionKey);
-      expect(message.SessionKey).toBe(message.sessionKey);
-      expect(sessions.has(message.sessionKey)).toBe(false);
-      const owner = plugin.getSessionAgentAddress(message.sessionKey)!;
-      sessions.set(message.sessionKey, owner);
-      return { text: 'ok', sessionKey: message.sessionKey };
-    });
-    vi.spyOn(client, 'storeChatTurn').mockResolvedValue(undefined);
+  it.each(['/inbound', '/inbound/stream'])('rejects scoped %s before a legacy runtime can select its shared transcript', async endpoint => {
+    const routeInboundMessage = vi.fn(async () => ({ text: 'shared', sessionKey: 'agent:main:main' }));
+    const store = vi.spyOn(client, 'storeChatTurn').mockResolvedValue(undefined);
     plugin.register(makeApi({ routeInboundMessage }));
-    const owners = ['0x00000000000000000000000000000000000000aa', '0x00000000000000000000000000000000000000bb'];
-    for (const agentAddress of owners) await plugin.processInbound('hello', 'shared', 'owner', { agentAddress });
-    expect([...sessions.values()]).toEqual(owners);
+    const port = await waitForBridgePort(plugin);
+    const agentAddress = '0x' + 'bb'.repeat(20);
+    const send = (address: string) => fetch(`http://127.0.0.1:${port}${endpoint}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-dkg-bridge-token': 'test-token' },
+      body: JSON.stringify({ text: 'private', correlationId: 'turn-b', agentAddress: address }),
+    });
+    const response = await send(agentAddress);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'SCOPED_CHAT_REQUIRES_RUNTIME' });
+    const malformed = await send('bad-address');
+    expect(malformed.status).toBe(400);
+    await malformed.text();
+    await expect(plugin.processInbound('private', 'direct', 'owner', { agentAddress })).rejects.toThrow(/runtime.channel/);
+    expect(routeInboundMessage).not.toHaveBeenCalled();
+    expect(store).not.toHaveBeenCalled();
   });
 
   it('rejects scoped gateway input without dispatching it', async () => {

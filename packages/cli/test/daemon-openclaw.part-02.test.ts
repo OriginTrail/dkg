@@ -155,6 +155,21 @@ describe('OpenClaw channel routing helpers', () => {
     }
   });
 
+  it.each(['send', 'stream'])('preserves the local bridge runtime requirement on scoped %s', async method => {
+    const { ctx, res } = makeOpenClawRouteContext({ text: 'private', correlationId: 'one' }, `/api/openclaw-channel/${method}`);
+    ctx.authentication = requestAuthentication({ kind: 'agent', agentAddress: ctx.requestAgentAddress });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async url =>
+      String(url).endsWith('/health') ? Response.json({ ok: true, channel: 'dkg-ui' })
+        : Response.json({ code: 'SCOPED_CHAT_REQUIRES_RUNTIME' }, { status: 409 }));
+    try {
+      await handleOpenclawRoutes(ctx);
+      expect(res.statusCode).toBe(409);
+      expect(JSON.parse(res.body).code).toBe('SCOPED_CHAT_REQUIRES_RUNTIME');
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   it('forwards verified attachment refs and import context through channel send', async () => {
     const attachmentRef = {
       assertionUri: 'did:dkg:context-graph:cg1/assertion/chat-doc',

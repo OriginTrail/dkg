@@ -761,6 +761,10 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
         });
         if (!forwardRes.ok) {
           const details = await forwardRes.text().catch(() => "");
+          if (owner && forwardRes.status === 409 && parseOpenClawUpstreamDetails(details)?.code === "SCOPED_CHAT_REQUIRES_RUNTIME") {
+            return jsonResponse(res, 409, { code: "SCOPED_CHAT_REQUIRES_RUNTIME",
+              error: "Agent-scoped chat requires OpenClaw runtime.channel with session routing" });
+          }
           if (forwardRes.status === 504) {
             if (isOpenClawAgentTimeoutDetails(details)) {
               return jsonResponse(res, 504, buildOpenClawAgentTimeoutBody(corrId, openClawStructuredTimeoutDetails(details)));
@@ -905,6 +909,10 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
 
         if (!transportRes.ok) {
           const details = await transportRes.text().catch(() => "");
+          if (owner && transportRes.status === 409 && parseOpenClawUpstreamDetails(details)?.code === "SCOPED_CHAT_REQUIRES_RUNTIME") {
+            return jsonResponse(res, 409, { code: "SCOPED_CHAT_REQUIRES_RUNTIME",
+              error: "Agent-scoped chat requires OpenClaw runtime.channel with session routing" });
+          }
           if (transportRes.status === 504) {
             if (isOpenClawAgentTimeoutDetails(details)) {
               return jsonResponse(res, 504, buildOpenClawAgentTimeoutBody(corrId, openClawStructuredTimeoutDetails(details)));

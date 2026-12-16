@@ -369,9 +369,10 @@ interface DkgDispatchContext {
   correlationId?: string;
 }
 
-function bridgeAgent(value: unknown): string | undefined {
-  return typeof value === 'string' && /^0x[0-9a-f]{40}$/i.test(value) ? value : undefined;
-}
+const scopedRuntimeError = {
+  code: 'SCOPED_CHAT_REQUIRES_RUNTIME',
+  error: 'Agent-scoped chat requires OpenClaw runtime.channel with session routing',
+};
 
 function normalizeChatContextEntry(raw: unknown): ChatContextEntry | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -548,7 +549,10 @@ export class DkgChannelPlugin {
   /** Only the daemon-authenticated bridge supplies an address. Never take it from a user chat identity. */
   getSessionAgentAddress(sessionKey: string | undefined): string | undefined {
     const store = this.dispatchContext.getStore();
-    if (sessionKey && store?.sessionKey && sessionKey !== store.sessionKey) return undefined;
+    if (store?.agentAddress && sessionKey && store.sessionKey && sessionKey !== store.sessionKey) {
+      // Returning undefined would let the memory resolver substitute the default agent.
+      throw new Error('Session mismatch during agent-scoped memory recall');
+    }
     return store?.agentAddress;
   }
 
@@ -1396,20 +1400,15 @@ export class DkgChannelPlugin {
       api.logger.warn?.(`[dkg-channel] No runtime.channel (${!!runtime?.channel}) or cfg (${!!cfg}) — falling back`);
     }
 
+    // The legacy router picks its session after recall has started and may share one transcript.
+    if (opts?.agentAddress) throw new Error(scopedRuntimeError.error);
     if (typeof api.routeInboundMessage === 'function') {
       api.logger.info?.(`[dkg-channel] Dispatching via api.routeInboundMessage for: ${correlationId}`);
-      // Carry the same owner through legacy slot recall and routing.
-      // Unscoped sessions still use the key returned by the runtime.
-      const senderId = conversationPeer(identity, opts?.agentAddress);
-      const sessionKey = opts?.agentAddress ? senderId : undefined;
-      const dispatchContext: DkgDispatchContext = {
-        uiContextGraphId, agentAddress: opts?.agentAddress, sessionKey,
-        correlationId,
-      };
+      const dispatchContext: DkgDispatchContext = { uiContextGraphId, correlationId };
       const reply = await this.runWithDispatchContext(dispatchContext, () =>
         api.routeInboundMessage!({
           channelName: CHANNEL_NAME,
-          senderId, ...(sessionKey ? { sessionKey, SessionKey: sessionKey } : {}),
+          senderId: conversationPeer(identity),
           senderIsOwner: true,
           text: buildAgentBody(text, { attachmentRefs: contextAttachmentRefs, contextEntries: sanitizedContextEntries }),
           correlationId,
@@ -1419,7 +1418,7 @@ export class DkgChannelPlugin {
       const replyOpenClawSessionKey = reply.SessionKey;
       const returnedSessionKey =
         (typeof replySessionKey === 'string' ? replySessionKey.trim() : '')
-        || (typeof replyOpenClawSessionKey === 'string' ? replyOpenClawSessionKey.trim() : '') || sessionKey;
+        || (typeof replyOpenClawSessionKey === 'string' ? replyOpenClawSessionKey.trim() : '');
       const normalizedReply = returnedSessionKey
         ? { ...reply, sessionKey: returnedSessionKey }
         : reply;
@@ -1433,7 +1432,7 @@ export class DkgChannelPlugin {
         sessionKey: returnedSessionKey || undefined,
         markerUser: markerUserMessage,
         markerUserAliases: buildMarkerUserAliases(markerUserMessage, text),
-        agentAddress: opts?.agentAddress, ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
+        ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
       }, true);
       return normalizedReply;
     }
@@ -2319,6 +2318,16 @@ export class DkgChannelPlugin {
     res.end(JSON.stringify({ error: 'Not found' }));
   }
 
+  /** Reject unsupported owners before sending either a reply or SSE headers. */
+  private bridgeAgent(value: unknown, res: ServerResponse): string | undefined | null {
+    if (value === undefined) return undefined;
+    const valid = typeof value === 'string' && /^0x[0-9a-f]{40}$/i.test(value);
+    if (valid && this.runtime?.channel && this.cfg) return value;
+    res.writeHead(valid ? 409 : 400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(valid ? scopedRuntimeError : { error: 'Invalid agent address' }));
+    return null;
+  }
+
   private async handleInboundHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!this.authorizeBridgeRequest(req, res)) return;
     if (this.inFlight >= this.maxInFlight) {
@@ -2374,8 +2383,10 @@ export class DkgChannelPlugin {
           res.end(JSON.stringify({ error: 'Missing "text" or "correlationId"' }));
           return;
         }
+        const agentAddress = this.bridgeAgent(parsed.agentAddress, res);
+        if (agentAddress === null) return;
         this.api?.logger.info?.(formatInboundTurnDiagnostic(correlationId, uiContextGraphId, contextEntries));
-        const reply = await this.processInbound(text, correlationId, identity ?? 'owner', { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage, agentAddress: bridgeAgent(parsed.agentAddress) });
+        const reply = await this.processInbound(text, correlationId, identity ?? 'owner', { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage, agentAddress });
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(reply));
@@ -2448,6 +2459,8 @@ export class DkgChannelPlugin {
         res.end(JSON.stringify({ error: 'Missing "text" or "correlationId"' }));
         return;
       }
+      const agentAddress = this.bridgeAgent(parsed.agentAddress, res);
+      if (agentAddress === null) return;
       this.api?.logger.info?.(formatInboundTurnDiagnostic(correlationId, uiContextGraphId, contextEntries));
 
       // Write SSE headers
@@ -2462,7 +2475,7 @@ export class DkgChannelPlugin {
       res.on('error', () => { clientDisconnected = true; });
 
       try {
-        for await (const event of this.processInboundStream(text, correlationId, identity ?? 'owner', { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage, agentAddress: bridgeAgent(parsed.agentAddress) })) {
+        for await (const event of this.processInboundStream(text, correlationId, identity ?? 'owner', { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage, agentAddress })) {
           if (clientDisconnected) break;
           const ok = res.write(`data: ${JSON.stringify(event)}\n\n`);
           if (!ok) await new Promise<void>((r) => res.once('drain', r));

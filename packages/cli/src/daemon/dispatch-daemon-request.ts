@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
-import { handleNodeUIRequest } from '@origintrail-official/dkg-node-ui';
+import {
+  handleNodeUIRequest,
+  type LlmSettingsCallbacks,
+  type MetricsCollector,
+  type RelayStatsProvider,
+  type TelemetrySettingsCallbacks,
+} from '@origintrail-official/dkg-node-ui';
 import { canAdministerNode } from '../auth.js';
 import { handleRequest, type HandleRequestInput } from './handle-request.js';
 import { requestChatMemory } from './memory-tool-context.js';
 
-type UiArgs = Parameters<typeof handleNodeUIRequest>;
 interface DashboardOptions {
   url: URL;
   staticDir: string;
-  metricsCollector?: UiArgs[6];
+  metricsCollector?: MetricsCollector;
   uiToken?: string;
-  llmSettings?: UiArgs[9];
-  telemetrySettings?: UiArgs[10];
+  llmSettings?: LlmSettingsCallbacks;
+  telemetrySettings?: TelemetrySettingsCallbacks;
   corsOrigin?: string | null;
-  relayStatsProvider?: UiArgs[12];
+  relayStatsProvider?: RelayStatsProvider;
   markMetricsConsumer?: () => void;
 }
 

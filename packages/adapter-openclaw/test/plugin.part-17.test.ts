@@ -360,8 +360,8 @@ describe("DkgNodePlugin", () => {
       });
       expect(insideScope?.projectContextGraphId).toBe('research-x');
       expect(insideScope?.agentAddress).toBe(dispatchStore.agentAddress);
-      expect(channelPlugin.dispatchContext.run(dispatchStore, () =>
-        channelPlugin.getSessionAgentAddress('other-session'))).toBeUndefined();
+      expect(() => channelPlugin.dispatchContext.run(dispatchStore, () =>
+        (plugin as any).memorySessionResolver.getSession('agent:main:main'))).toThrow(/session mismatch/i);
       expect(channelPlugin.getSessionAgentAddress('session-xyz')).toBeUndefined();
 
       // Outside the scope: resolver returns a session with NO project CG.

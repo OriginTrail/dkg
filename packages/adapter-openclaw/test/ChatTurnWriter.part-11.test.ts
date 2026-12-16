@@ -343,7 +343,17 @@ describe("ChatTurnWriter", () => {
     });
 
 
-    it.each([undefined, "0x" + "bc".repeat(20)])("T84 — a later exact marker preserves the earlier identical pair for %s", async agentAddress => {
+    it.each([
+      { scope: "legacy" },
+      { scope: "one agent", agentAddress: "0x" + "bc".repeat(20) },
+      { scope: "two agents", agentAddress: "0x" + "bc".repeat(20), earlierOwner: "0x" + "aa".repeat(20) },
+    ])("T84 — a later exact marker preserves the earlier identical pair ($scope)", async ({ agentAddress, earlierOwner }) => {
+      if (earlierOwner) {
+        await writer.markExternalTurnPersistedDurable({
+          agentAddress: earlierOwner, sessionKey: "agent:main:main",
+          turnId: "unrelated", user: "same question", assistant: "same answer",
+        });
+      }
       await writer.markExternalTurnPersistedDurable({
         agentAddress,
         sessionKey: "agent:main:main",
@@ -398,6 +408,11 @@ describe("ChatTurnWriter", () => {
       expect(mockClient.storeChatTurn.mock.calls[0][3]).toEqual({ turnId: expectedFirstPairTurnId });
       expect(mockClient.storeChatTurn.mock.calls[0][3]).not.toEqual({ turnId: skippedSecondPairTurnId });
       restarted.flushSync();
+      if (earlierOwner) {
+        const disk = JSON.parse(fs.readFileSync(path.join(stateDir, "dkg-adapter", "chat-turn-watermarks.json"), "utf-8"));
+        const key = `agent:${earlierOwner}:openclaw:transcript:agent%3Amain%3Amain`;
+        expect(disk[key].m.__external_ordered_turns__).toBe(1);
+      }
     });
 
 
