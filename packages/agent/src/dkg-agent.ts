@@ -376,6 +376,7 @@ import {
 } from './dkg-agent-constants.js';
 import { raceWithBootTimeout, isTransientBootChainError } from './dkg-agent-boot.js';
 import * as diagnostics from './dkg-agent-diagnostics.js';
+import { syncPeerGraphHoldsFor } from './sync/requester/peer-graph-holds.js';
 import {
   ContextGraphNotFoundError,
   InvalidContentError,
@@ -1871,9 +1872,9 @@ export class DKGAgent extends DKGAgentBase {
     return diagnostics.getSwmHandlerStats(this.sharedMemoryHandler);
   }
 
-  async getPeerDiagnostics(peerId: string): Promise<PeerDiagnostics> {
+  async getPeerDiagnostics(peerId: string, options?: { includeSyncGraphHolds?: boolean }): Promise<PeerDiagnostics> {
     const peerSync = this.peerSyncSession.diagnosticsState();
-    return diagnostics.getPeerDiagnostics(
+    const result = await diagnostics.getPeerDiagnostics(
       {
         node: this.node,
         messenger: this.messenger,
@@ -1883,6 +1884,15 @@ export class DKGAgent extends DKGAgentBase {
       },
       peerId,
     );
+    if (!options?.includeSyncGraphHolds) return result;
+    // A per-graph hold can be active while this peer is healthy elsewhere.
+    // Surface the next releases first, without exposing mutable queue records.
+    const holds = syncPeerGraphHoldsFor(this).snapshot()
+      .filter(hold => hold.peerId === result.peerId)
+      .sort((a, b) => a.heldUntil - b.heldUntil);
+    const entries = holds.slice(0, 64).map(({ contextGraphId, scope, reason, refusals, heldUntil }) =>
+      ({ contextGraphId, scope, reason, refusals, heldUntil }));
+    return { ...result, syncGraphHolds: { total: holds.length, entries } };
   }
 
   /**
