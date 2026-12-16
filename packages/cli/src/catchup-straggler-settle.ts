@@ -9,6 +9,7 @@
 
 import {
   SHARED_MEMORY_DELIVERY_LOOKBACK_MS,
+  mapWithConcurrency,
   mergeFleetSharedMemoryDiagnostics,
   sharedMemoryPeerDeliveriesFor,
   type SharedMemorySyncResult,
@@ -63,12 +64,18 @@ export interface SettledWave<Round> {
 }
 
 /**
- * Run one wave with at most `concurrency` peers in flight, like
+ * Run one wave with at most `concurrency` peers in flight, through
  * `mapWithConcurrency`, and settle it early as described above. Nothing is
  * cancelled: a peer left running finishes in the agent, its answer unused.
  * The grace starts when every peer of the wave has been asked and the
  * finished ones prove the graph. A failing `run` rejects the wave, unless it
  * has settled.
+ *
+ * Dispatch only reports progress. Whether the wave settles is decided by one
+ * observation at a time, in the order they were asked for: one each time a
+ * round finishes, one when the last peer is asked, and one when the grace
+ * ends. Early settlement needs every peer asked, so nothing is left to
+ * dispatch once it settles.
  */
 export function runWaveSettlingOnProof<Round>(
   wave: SettleOnProofWave<Round>,
@@ -76,12 +83,10 @@ export function runWaveSettlingOnProof<Round>(
   const { peers } = wave;
   const results: Round[] = [];
   const finished = new Set<number>();
-  let next = 0;
+  let asked = 0;
   let settled = false;
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
   let graceElapsed = false;
-  let asking = false;
-  let askAgain = false;
 
   return new Promise((resolve, reject) => {
     const finishedRounds = (): Round[] => peers
@@ -89,88 +94,70 @@ export function runWaveSettlingOnProof<Round>(
       .filter((index) => finished.has(index))
       .map((index) => results[index]!);
     const running = (): string[] => peers.filter((_, index) => !finished.has(index));
-    const settle = (leftRunning: string[]): void => {
-      if (settled) return;
+    const end = (): boolean => {
+      if (settled) return false;
       settled = true;
       if (graceTimer !== undefined) clearTimeout(graceTimer);
+      return true;
+    };
+    const settle = (leftRunning: string[]): void => {
+      if (!end()) return;
       wave.leave(leftRunning);
       resolve({ rounds: finishedRounds(), leftRunning });
     };
     const fail = (error: unknown): void => {
-      if (settled) return;
-      settled = true;
-      if (graceTimer !== undefined) clearTimeout(graceTimer);
-      reject(error);
+      if (end()) reject(error);
     };
 
-    const consider = async (): Promise<void> => {
-      if (settled) return;
-      if (finished.size === peers.length) {
-        settle([]);
-        return;
-      }
-      if (asking) {
-        askAgain = true;
-        return;
-      }
+    const observeOnce = async (): Promise<void> => {
       // A peer not yet asked could hold anything; the graph is not proven
-      // without it.
-      if (next < peers.length || !wave.provenWith(finishedRounds())) return;
+      // without it. A wave whose every peer finished settles below.
+      if (settled || asked < peers.length || finished.size === peers.length) return;
+      if (!wave.provenWith(finishedRounds())) return;
       if (!graceElapsed) {
         graceTimer ??= setTimeout(() => {
           graceElapsed = true;
-          consider().catch(fail);
+          observe();
         }, wave.graceMs);
         return;
       }
       const stragglers = running();
       if (!stragglers.every((peerId) => wave.mayLeave(peerId))) return;
-      asking = true;
       let delivered: readonly string[];
       try {
         delivered = await wave.delivered(stragglers);
       } catch {
         // Without the agent's word, any of them may hold rows: keep waiting.
         delivered = stragglers;
-      } finally {
-        asking = false;
       }
-      if (askAgain) {
-        askAgain = false;
-        await consider();
-        return;
-      }
-      if (settled || delivered.some((peerId) => stragglers.includes(peerId))) return;
+      // A round that finished meanwhile asked for an observation of its own,
+      // which runs next and sees it.
+      if (settled || finished.size + stragglers.length !== peers.length) return;
+      if (delivered.some((peerId) => stragglers.includes(peerId))) return;
       settle(stragglers);
     };
-
-    const worker = async (): Promise<void> => {
-      for (;;) {
-        if (settled) return;
-        const index = next++;
-        if (index >= peers.length) return;
-        const round = wave.run(peers[index]!);
-        // Once the last peer is asked, the finished ones may already prove the
-        // graph; a wave whose last peers never finish would not ask otherwise.
-        if (next === peers.length) consider().catch(fail);
-        results[index] = await round;
-        finished.add(index);
-        consider().catch(fail);
-      }
+    let observing: Promise<void> = Promise.resolve();
+    const observe = (): void => {
+      observing = observing.then(observeOnce).catch(fail);
     };
 
-    if (peers.length === 0) {
-      settle([]);
-      return;
-    }
-    const width = Math.max(1, Math.min(wave.concurrency, peers.length));
-    for (let i = 0; i < width; i += 1) worker().catch(fail);
+    mapWithConcurrency(peers, wave.concurrency, async (peerId, index) => {
+      asked += 1;
+      const round = wave.run(peerId);
+      // Once the last peer is asked, the finished ones may already prove the
+      // graph; a wave whose last peers never finish would not ask otherwise.
+      if (asked === peers.length) observe();
+      results[index] = await round;
+      finished.add(index);
+      observe();
+    }).then(() => settle([]), fail);
   });
 }
 
-/** One finished round's shared memory, as the walk reduces it. */
+/** One finished round's shared memory, normalized once, as the walk tallies it. */
 export interface SharedMemoryRoundProof {
   readonly evidence: CatchupPlaneCompletionEvidence;
+  /** Its coverage attributed to whether a plane authority produced it. */
   readonly payload: SharedMemorySyncResult;
   /** A plane authority produced the round and completed it cleanly. */
   readonly authorityAnswered: boolean;
