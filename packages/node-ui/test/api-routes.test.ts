@@ -604,6 +604,28 @@ describe('serveStatic token injection', () => {
     ] as any;
   }
 
+  it.each(['js', 'css'])('negotiates gzip for %s without changing the decoded content', async ext => {
+    setup();
+    harness.setArgs(shellArgs('secret-shell-token'));
+    const text = '/* hello */'.repeat(512);
+    writeFileSync(join(staticDir, `app.${ext}`), text);
+    const asset = (accept: string) => fetch(`${baseUrl}/ui/app.${ext}`, { headers: { 'Accept-Encoding': accept } });
+    const zipped = await asset('br, GZip;q=0.8');
+    expect(zipped.headers.get('content-encoding')).toBe('gzip');
+    expect(zipped.headers.get('vary')).toContain('Accept-Encoding');
+    expect(zipped.headers.has('content-length')).toBe(false);
+    expect(await zipped.text()).toBe(text);
+    for (const encoding of ['identity', 'gzip;q=0, *;q=1', 'gzip;q=0.2, identity;q=1']) {
+      const plain = await asset(encoding);
+      expect(plain.headers.has('content-encoding')).toBe(false);
+      expect(plain.headers.get('vary')).toContain('Accept-Encoding');
+      expect(await plain.text()).toBe(text);
+    }
+    const shell = await fetch(`${baseUrl}/ui`, { headers: { 'Accept-Encoding': 'gzip' } });
+    expect(shell.headers.has('content-encoding')).toBe(false);
+    expect(await shell.text()).toContain('secret-shell-token');
+  });
+
   it('embeds the token the caller passes', async () => {
     setup();
     harness.setArgs(shellArgs('shell-token-1'));

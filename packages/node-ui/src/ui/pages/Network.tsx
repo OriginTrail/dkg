@@ -1,6 +1,7 @@
 import React from 'react';
 import { useFetch, shortId, formatDuration } from '../hooks.js';
 import { fetchConnections, fetchAgents } from '../api.js';
+import { Loading } from '../components/ds/Loading.js';
 import { Badge } from '../components/ds/Badge.js';
 import { humanizeStatus } from '../lib/formatLabels.js';
 import { formatNodeRole } from '../lib/format.js';
@@ -29,14 +30,15 @@ function ConnectionBadge({ agent: a }: { agent: any }) {
 }
 
 export function NetworkConnections() {
-  const { data: connData } = useFetch(fetchConnections, [], 10_000);
-  const { data: agentData } = useFetch(fetchAgents, [], 15_000);
+  const { data: connData, refreshing: connRefreshing } = useFetch(fetchConnections, [], 10_000, { view: 'network.conn' });
+  const { data: agentData, refreshing: agentRefreshing } = useFetch(fetchAgents, [], 15_000, { view: 'network.agent' });
 
   const connections = connData?.connections ?? [];
   const agents = agentData?.agents ?? [];
 
   return (
     <div className="network-tab">
+      {(connRefreshing || agentRefreshing) && <Loading label="Refreshing network data…" />}
       <div className="stats-grid">
         <StatTile label="Total connections" value={connData?.total ?? '—'} />
         <StatTile label="Direct" value={connData?.direct ?? '—'} />
