@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isDeepStrictEqual } from 'node:util';
 import type { SchedulerPressureCapacity } from '@origintrail-official/dkg-core';
+import { controlPlaneReserve } from './control-plane-reserve.js';
+import { sharedMemoryReserve } from './shared-memory-reserve.js';
 import { type SyncReserve, withSyncReserveCapacity } from './sync-reserve.js';
 
-export type SyncAdmissionPartitions = Readonly<{
+type SyncAdmissionPartitions = Readonly<{
   fast: Readonly<{ maxInflight: number; queueLimit: number; queueTimeoutMs: number }>;
   slow: Readonly<{
     maxInflight: number;
@@ -14,7 +16,7 @@ export type SyncAdmissionPartitions = Readonly<{
   }>;
 }>;
 
-export type SyncPolicyLimits = (
+export type SyncPolicyLimits = Readonly<
   | {
     mode: 'shared';
     limit: number;
@@ -28,13 +30,80 @@ export type SyncPolicyLimits = (
     partitions: SyncAdmissionPartitions;
   }
   | { mode: 'shared' | 'partitioned'; limit: undefined; queueLimit: undefined; partitions?: never }
-);
+>;
 
 /** Everything the process-wide owner compares, holds and reports. */
 type SyncCapacity = Readonly<{
-  limits: Readonly<SyncPolicyLimits>;
+  limits: SyncPolicyLimits;
   reserves: readonly SyncReserve[];
 }>;
+
+function validCount(n: unknown): n is number {
+  return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+}
+
+/** Copy only numeric fields, including nested partitions. Ignore caller-local metadata. */
+function snapshotLimits(input: SyncPolicyLimits): SyncPolicyLimits {
+  const { mode, limit, queueLimit, partitions } = input;
+  if (mode !== 'shared' && mode !== 'partitioned') throw new TypeError('Invalid sync policy mode');
+  if (limit === undefined && queueLimit === undefined && partitions === undefined) {
+    return Object.freeze({ mode, limit, queueLimit });
+  }
+  if (!validCount(limit) || !limit || !validCount(queueLimit) || (mode === 'shared' && partitions !== undefined)) {
+    throw new TypeError('Invalid sync policy limits');
+  }
+  if (mode === 'shared') return Object.freeze({ mode, limit, queueLimit });
+  if (!partitions?.fast || !partitions.slow) throw new TypeError('Invalid sync policy partitions');
+  const fast = Object.freeze({
+    maxInflight: partitions.fast.maxInflight,
+    queueLimit: partitions.fast.queueLimit,
+    queueTimeoutMs: partitions.fast.queueTimeoutMs,
+  });
+  const slow = Object.freeze({
+    maxInflight: partitions.slow.maxInflight,
+    foregroundReserved: partitions.slow.foregroundReserved,
+    foregroundQueueLimit: partitions.slow.foregroundQueueLimit,
+    backgroundMaxInflight: partitions.slow.backgroundMaxInflight,
+    backgroundQueueLimit: partitions.slow.backgroundQueueLimit,
+  });
+  if (!Object.values(fast).every(validCount) || !Object.values(slow).every(validCount)) {
+    throw new TypeError('Invalid sync policy partitions');
+  }
+  validatePartitionLimits(limit, fast, slow);
+  return Object.freeze({ mode, limit, queueLimit, partitions: Object.freeze({ fast, slow }) });
+}
+
+function validatePartitionLimits(
+  limit: number,
+  fast: SyncAdmissionPartitions['fast'],
+  slow: SyncAdmissionPartitions['slow'],
+): void {
+  if (fast.maxInflight + slow.maxInflight > limit) {
+    throw new TypeError(
+      'Invalid syncAdmission: fast.maxInflight + slow.maxInflight must not exceed globalMaxInflight',
+    );
+  }
+  if (slow.foregroundReserved > slow.maxInflight) {
+    throw new TypeError(
+      'Invalid syncAdmission.slow.foregroundReserved: must not exceed slow.maxInflight',
+    );
+  }
+  if (slow.backgroundMaxInflight > slow.maxInflight - slow.foregroundReserved) {
+    throw new TypeError(
+      'Invalid syncAdmission.slow.backgroundMaxInflight: must leave foregroundReserved slow slots',
+    );
+  }
+  if (slow.foregroundQueueLimit > 0 && slow.maxInflight === 0) {
+    throw new TypeError(
+      'Invalid syncAdmission.slow.foregroundQueueLimit: retained foreground work requires slow.maxInflight > 0',
+    );
+  }
+  if (slow.backgroundQueueLimit > 0 && slow.backgroundMaxInflight === 0) {
+    throw new TypeError(
+      'Invalid syncAdmission.slow.backgroundQueueLimit: retained background work requires backgroundMaxInflight > 0',
+    );
+  }
+}
 
 export class SyncGlobalBackpressurePolicy {
   readonly #capacity: SyncCapacity;
@@ -47,11 +116,20 @@ export class SyncGlobalBackpressurePolicy {
   readonly queueLimit: number | undefined;
   readonly partitions?: SyncAdmissionPartitions;
 
-  constructor(limits: SyncPolicyLimits, reserves: SyncReserve[], selected: ReadonlySet<string>) {
-    this.#capacity = Object.freeze({
-      limits: Object.freeze(limits),
-      reserves: Object.freeze(reserves.filter(r => r.maxInflight > 0)),
-    });
+  static create(input: SyncPolicyLimits, selected: ReadonlySet<string> = new Set()): SyncGlobalBackpressurePolicy {
+    return new SyncGlobalBackpressurePolicy(input, selected);
+  }
+
+  private constructor(input: SyncPolicyLimits, selected: ReadonlySet<string>) {
+    const limits = snapshotLimits(input);
+    // Reserve factories create fresh frozen records, including the queue.
+    // Neither the transport nor the caller supplies those records.
+    const reserves: SyncReserve[] = [];
+    if (limits.limit !== undefined) {
+      reserves.push(sharedMemoryReserve());
+      if (limits.mode === 'shared') reserves.push(controlPlaneReserve());
+    }
+    this.#capacity = Object.freeze({ limits, reserves: Object.freeze(reserves.filter(r => r.maxInflight > 0)) });
     this.#selected = new Set(selected);
     this.mode = limits.mode;
     this.limit = limits.limit;

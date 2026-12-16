@@ -6,6 +6,7 @@ import {
   bindSyncScheduler, releaseSyncScheduler, importSyncPolicyLimits, getSyncBackpressureSnapshot,
   resolveSyncGlobalBackpressure, syncAdmissionWouldBeRefused, withGlobalSyncBackpressure,
 } from '../src/sync/backpressure.js';
+import { SyncGlobalBackpressurePolicy } from '../src/sync/sync-policy-owner.js';
 import { tick } from './_helpers/priority-admission.js';
 
 const policy = (limit: number) => resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: limit });
@@ -73,6 +74,27 @@ describe('process sync admission policy', () => {
     expect(() => importSyncPolicyLimits({ ...split, limit: 1 })).toThrow(/globalMaxInflight/);
     delete split.partitions.fast.queueTimeoutMs;
     expect(() => importSyncPolicyLimits(split)).toThrow(/partitions/);
+  });
+
+  it('owns a frozen snapshot of limits, reserves and caller selections from creation', () => {
+    const limits = JSON.parse(JSON.stringify(resolveSyncGlobalBackpressure({ syncAdmission: {} })));
+    const selected = new Set(['cg']);
+    const original = structuredClone(limits);
+    const caller = SyncGlobalBackpressurePolicy.create(limits, selected);
+    const { capacity } = caller;
+    selected.clear();
+    limits.limit = 1;
+    limits.partitions.fast.maxInflight = 0;
+    limits.partitions.slow.backgroundQueueLimit = 7;
+    expect(caller.selects('cg')).toBe(true);
+    expect(caller.toJSON()).toEqual(original);
+    expect(capacity.limits).toEqual(original);
+    const partitions = capacity.limits.partitions!;
+    const reserve = capacity.reserves.find(r => r.queue)!;
+    expect(reserve.queue).toBeDefined();
+    for (const value of [caller, capacity, capacity.limits, partitions, partitions.fast, partitions.slow,
+      capacity.reserves, reserve, reserve.queue]) expect(Object.isFrozen(value)).toBe(true);
+    expect(() => SyncGlobalBackpressurePolicy.create(limits, selected)).toThrow(/globalMaxInflight|slow slots/);
   });
 
   it('keeps local selections private and freezes reserves at the explicit import boundary', async () => {
