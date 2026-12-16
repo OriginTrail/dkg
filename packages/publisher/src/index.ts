@@ -1,4 +1,5 @@
 export { journalEntriesContextGraphId } from './async-lift-control-plane.js';
+export { validateSealedKnowledgeAssetPayload } from './assertion-seal-recovery.js';
 export { parseExactPullSource } from './assertion-draft-recovery.js';
 export type { ExactPullSource, AssertionPullFromOptions, AssertionPullFromResult, AssertionDraftEvidence } from './assertion-draft-recovery.js';
 export {

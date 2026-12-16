@@ -92,6 +92,34 @@ export async function validateGraphScopedPayloadAgainstSeal(
   privateMerkleRoot: Uint8Array | undefined;
 }> {
   assertNoKnowledgeAssetPayloadNamedGraphs(publicQuads, privateQuads);
+  return validateSealedKnowledgeAssetPayload(seal, publicQuads, privateQuads, {
+    countMismatch: (part, publicCount, privateCount) => part === 'public'
+      ? new Error(`Graph-scoped assertion triple-count mismatch: seal=${seal.publicTripleCount}, ${sourceLabel}=${publicCount}`)
+      : new Error(`Graph-scoped assertion private triple-count mismatch: seal=${seal.privateTripleCount}, private-store=${privateCount}`),
+    privateRootMismatch: root => new Error(
+      `Graph-scoped assertion private Merkle mismatch: seal=${seal.privateMerkleRoot
+        ? ethers.hexlify(seal.privateMerkleRoot)
+        : '(none)'}, private-store=${root ? ethers.hexlify(root) : '(none)'}`,
+    ),
+    rootMismatch: root => new Error(
+      `Graph-scoped assertion Merkle mismatch: seal=${ethers.hexlify(seal.merkleRoot)}, `
+      + `${sourceLabel}=${ethers.hexlify(root)}`,
+    ),
+  });
+}
+
+/** The caller owns source graph policy and diagnostics. All paths verify the same canonical parts, in order. */
+export async function validateSealedKnowledgeAssetPayload(
+  seal: AssertionSeal,
+  publicQuads: readonly Quad[],
+  privateQuads: readonly Quad[],
+  errors: {
+    emptyPayload?(): Error;
+    countMismatch(part: 'public' | 'private', publicCount: number, privateCount: number): Error;
+    privateRootMismatch(root: Uint8Array | undefined): Error;
+    rootMismatch(root: Uint8Array): Error;
+  },
+) {
   const normalizedParts = await skolemizeKnowledgeAssetParts(
     [...publicQuads],
     [...privateQuads],
@@ -99,17 +127,16 @@ export async function validateGraphScopedPayloadAgainstSeal(
   );
   const normalizedPublicQuads = normalizedParts.publicQuads;
   const normalizedPrivateQuads = normalizedParts.privateQuads;
-  if (normalizedPublicQuads.length !== seal.publicTripleCount) {
-    throw new Error(
-      `Graph-scoped assertion triple-count mismatch: seal=${seal.publicTripleCount}, `
-      + `${sourceLabel}=${normalizedPublicQuads.length}`,
-    );
+  const publicCount = normalizedPublicQuads.length;
+  const privateCount = normalizedPrivateQuads.length;
+  if (errors.emptyPayload && publicCount === 0 && privateCount === 0) {
+    throw errors.emptyPayload();
   }
-  if (normalizedPrivateQuads.length !== seal.privateTripleCount) {
-    throw new Error(
-      `Graph-scoped assertion private triple-count mismatch: seal=${seal.privateTripleCount}, `
-      + `private-store=${normalizedPrivateQuads.length}`,
-    );
+  if (publicCount !== seal.publicTripleCount) {
+    throw errors.countMismatch('public', publicCount, privateCount);
+  }
+  if (privateCount !== seal.privateTripleCount) {
+    throw errors.countMismatch('private', publicCount, privateCount);
   }
   const privateMerkleRoot = computePrivateRoot(normalizedPrivateQuads);
   const privateRootMatches = seal.privateMerkleRoot === undefined
@@ -117,15 +144,7 @@ export async function validateGraphScopedPayloadAgainstSeal(
     : privateMerkleRoot !== undefined
       && seal.privateMerkleRoot.length === privateMerkleRoot.length
       && seal.privateMerkleRoot.every((byte, index) => byte === privateMerkleRoot[index]);
-  if (!privateRootMatches) {
-    throw new Error(
-      `Graph-scoped assertion private Merkle mismatch: seal=${seal.privateMerkleRoot
-        ? ethers.hexlify(seal.privateMerkleRoot)
-        : '(none)'}, private-store=${privateMerkleRoot
-        ? ethers.hexlify(privateMerkleRoot)
-        : '(none)'}`,
-    );
-  }
+  if (!privateRootMatches) throw errors.privateRootMismatch(privateMerkleRoot);
   const merkleRoot = computeFlatKCRoot(
     normalizedPublicQuads,
     privateMerkleRoot ? [privateMerkleRoot] : [],
@@ -134,10 +153,7 @@ export async function validateGraphScopedPayloadAgainstSeal(
     merkleRoot.length !== seal.merkleRoot.length
     || !merkleRoot.every((byte, index) => byte === seal.merkleRoot[index])
   ) {
-    throw new Error(
-      `Graph-scoped assertion Merkle mismatch: seal=${ethers.hexlify(seal.merkleRoot)}, `
-      + `${sourceLabel}=${ethers.hexlify(merkleRoot)}`,
-    );
+    throw errors.rootMismatch(merkleRoot);
   }
   return { normalizedPublicQuads, normalizedPrivateQuads, privateMerkleRoot };
 }

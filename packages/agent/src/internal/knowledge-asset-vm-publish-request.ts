@@ -1,3 +1,4 @@
+import type { LiftJobTailStepObserver } from '@origintrail-official/dkg-publisher';
 // SPDX-License-Identifier: Apache-2.0
 
 import { createHash } from 'node:crypto';
@@ -146,3 +147,23 @@ export function createKnowledgeAssetVmPublishIntentKey(
   };
   return `sha256:${createHash('sha256').update(JSON.stringify(canonicalIntent)).digest('hex')}`;
 }
+
+export type FinalizedAssertionVmPublishIntentOptions = PublishAuthorSelection & {
+  subGraphName?: string;
+  publishEpochs?: number;
+  pricingPolicy?: PublishOptions['pricingPolicy'];
+  clearSharedMemoryAfter?: boolean;
+  accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
+  allowedPeers?: readonly string[];
+  entityProofs?: boolean;
+  publisherNodeIdentityIdOverride?: bigint | `${bigint}`;
+  publisherOverride?: DKGPublisher;
+};
+
+export interface QueuedKnowledgeAssetVmPublishExecutionOptions {
+      operationCtx?: OperationContext;
+      onPhase?: PhaseCallback;
+      publisherOverride?: DKGPublisher;
+      /** GH#3081 — observation only: where the queue hears of each step that ends after the confirmation. */
+      onPostConfirmationStep?: LiftJobTailStepObserver;
+    }
