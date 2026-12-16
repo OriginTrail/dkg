@@ -21,6 +21,7 @@ import {
   RpcRequestGovernor,
   ChainRpcTransportError,
   EVMChainAdapter,
+  MockChainAdapter,
   rpcUsageWindowTotal,
   snapshotProcessRpcUsage,
 } from '@origintrail-official/dkg-chain';
@@ -94,6 +95,27 @@ describe('publisher runtime drainRpcUsage — REAL runtime, real adapters, loopb
     runtime = null; agent = null; store = null; loopback = null; dataDir = null;
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  it('probes the two real execution publishers and accepts an author held only by the second', async () => {
+    dataDir = await mkdtemp(join(tmpdir(), 'pub-update-author-'));
+    await writeFile(join(dataDir, 'publisher-wallets.json'), JSON.stringify({ wallets: WALLETS }));
+    store = await createTripleStore({ backend: 'oxigraph' });
+    runtime = await createPublisherRuntimeFromAgent({
+      dataDir, store, keypair: await generateEd25519Keypair(), chainBase: undefined,
+    });
+    const node = await DKGAgent.create({
+      name: 'update-author-probe', listenHost: '127.0.0.1', listenPort: 0, chainAdapter: new MockChainAdapter(),
+    });
+    agent = node;
+    const check = runtime.checkVmUpdateAuthor;
+    const resolve = (author: string) => check(async publisher => {
+      await node._resolveUpdateAttestationSigner(author, publisher);
+    });
+    await expect(resolve(WALLETS[1]!.address)).resolves.toBeUndefined();
+    await expect(resolve(HUB)).rejects.toMatchObject({ code: 'PUBLISH_AUTHOR_NOT_CUSTODIAL' });
+    const custodial = await node.registerAgent('custodial-author');
+    await expect(resolve(custodial.agentAddress)).resolves.toBeUndefined();
   });
 
   it('constructs multiple serial wallets whose healthy reads take more than a minute altogether', async () => {

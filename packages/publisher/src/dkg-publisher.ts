@@ -7,7 +7,7 @@ import { createPromoteOwnershipReader, type PromoteOwnershipReader } from './asy
 import { assertionLifecycleWriteLockKey, writeLocksForStore } from './store-write-locks.js';
 import { assertNoUnfinishedBoundShare, unfinishedBoundShareError } from './bound-share-mutation-guard.js';
 import type { BoundPromoteRequest } from './async-promote-queue-types.js';
-import { readAssertionPromoteEvidence, parsePromoteLifecycleLiteral } from './assertion-promote-evidence.js';
+import { readAssertionPromoteEvidence, promoteClaimRefusal } from './assertion-promote-evidence.js';
 import { verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
 import { snapshotPublisherPromoteOptions, type PublisherAssertionPromoteOptions, type AssertionPromoteResult } from './assertion-promote-types.js';
 export type { PublisherAssertionPromoteOptions } from './assertion-promote-types.js';
@@ -8531,23 +8531,12 @@ export class DKGPublisher implements Publisher {
           } } LIMIT 2`,
         ),
       ]);
-      const claimedId = claimedIdsResult.type === 'bindings'
-        && claimedIdsResult.bindings.length === 1
-        ? parsePromoteLifecycleLiteral(claimedIdsResult.bindings[0]?.['id'], lifecycleSubject, 'KA_SHARE_OPERATION_ID_CORRUPT')
-        : undefined;
-      const claimedIntent = claimedIntentsResult.type === 'bindings'
-        && claimedIntentsResult.bindings.length === 1
-        ? parsePromoteLifecycleLiteral(
-            claimedIntentsResult.bindings[0]?.['intent'], lifecycleSubject,
-            'KA_PROMOTE_OPERATION_INTENT_CORRUPT',
-          )
-        : undefined;
-      if (claimedId !== operationId || claimedIntent !== serializedOperationIntent) {
-        await this.store.delete([operationIdQuad, operationIntentQuad]);
-        throw Object.assign(
-          new Error(`A different promote operation already claimed assertion "${name}"`),
-          { code: 'KA_SHARE_OPERATION_ID_CONFLICT' },
-        );
+      const refusal = promoteClaimRefusal(claimedIdsResult, claimedIntentsResult, operationId, serializedOperationIntent);
+      if (refusal) {
+        // Record the bounded comparison even if withdrawing the local claim fails.
+        this.log.warn(createOperationContext('share'), refusal.error.message);
+        if (refusal.withdraw) await this.store.delete([operationIdQuad, operationIntentQuad]);
+        throw refusal.error;
       }
     }
 
