@@ -12,8 +12,9 @@ import { expectedParameterIn, requireParameter } from '../scripts/rfc27/paramete
 import { capturedFactorHolds, groupFault, grossOf, poolsFromMoney, receiptFault, stakeFactorFrom } from '../scripts/rfc27/reads';
 import { Report, Redactor } from '../scripts/rfc27/report';
 import { TX_GAS_CAP, TxOverGasCap, TxReverted, TxRunner, gasLimitFor } from '../scripts/rfc27/tx';
-import { MINIMUM_VERSIONS, atLeastVersion, serviceSpendingWorks, servicePairWorks } from '../scripts/rfc27/contracts';
+import { MINIMUM_VERSIONS, Stack, atLeastVersion, serviceSpendingWorks, servicePairWorks } from '../scripts/rfc27/contracts';
 import { Ctx, send, succeeds } from '../scripts/rfc27/rehearsal/context';
+import { heldSettings } from '../scripts/rfc27/rehearsal/hub';
 import { StoredAccount, bookedBy1020, checkClaims, checkSettleMany, checkSettledAccounts } from '../scripts/rfc27/rehearsal/existing';
 import { checkLateBooking } from '../scripts/rfc27/rehearsal/late-booking';
 import { claimAll } from '../scripts/rfc27/rehearsal/operations';
@@ -799,6 +800,43 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
       expect(await succeeds(ctx, FROM, TO, '0x')).to.equal(false);
       expect(lines).to.have.length(1);
       expect(lines[0]).to.contain('reverts: EmissionAlreadyScheduled(2)');
+    });
+  });
+
+  describe('the settings the hub phase reads after the Hub transaction', () => {
+    it('are those of the ParametersStorage the Hub holds then, not of the one the context resolved before the transaction replaced it', async () => {
+      const hub = await (await hre.ethers.getContractFactory('Hub')).deploy();
+      const Parameters = await hre.ethers.getContractFactory('ParametersStorage');
+      const old = await Parameters.deploy(await hub.getAddress(), 0);
+      await hub.setContractAddress('ParametersStorage', await old.getAddress());
+      const stack = await Stack.at(hre, await hub.getAddress());
+      // What createContext resolves before the Hub transaction (ctx.base.params).
+      const resolved = await stack.held('ParametersStorage');
+
+      // The Hub transaction of a deploy that redeployed ParametersStorage registers the new one, with other settings.
+      const redeployed = await Parameters.deploy(await hub.getAddress(), 0);
+      await redeployed.setMaxItemsPerBatch(128);
+      await redeployed.setMaxGroupsPerBatch(16);
+      await redeployed.setLambdaBps(4_000);
+      await redeployed.setMaxBudgetsPerSubscription(8);
+      await redeployed.setSubscriptionLeadEpochs(2);
+      await hub.setContractAddress('ParametersStorage', await redeployed.getAddress());
+
+      expect(await heldSettings(stack)).to.deep.equal({
+        maxItemsPerBatch: 128n,
+        maxGroupsPerBatch: 16n,
+        lambdaBps: 4_000n,
+        maxBudgetsPerSubscription: 8n,
+        subscriptionLeadEpochs: 2n,
+      });
+      // The one resolved before still answers its own settings, which the hub phase compared until it read the
+      // Hub's again: every check of the settings would have read the replaced storage.
+      expect(await resolved.getAddress()).to.equal(await old.getAddress());
+      expect([await resolved.maxItemsPerBatch(), await resolved.lambdaBps(), await resolved.subscriptionLeadEpochs()]).to.deep.equal([
+        256n,
+        5_000n,
+        1n,
+      ]);
     });
   });
 });

@@ -10,6 +10,7 @@ import { ethers } from 'ethers';
 
 import type { HubLib } from '../../../typechain/contracts/storage/Hub';
 import { MINIMUM_VERSIONS, atLeastVersion, errorMessage, serviceSpendingWorks, servicePairCheck } from '../contracts';
+import type { Stack } from '../contracts';
 import { field, rpc } from '../network';
 import { requireParameter } from '../parameters';
 import { toJson } from '../report';
@@ -27,6 +28,32 @@ function hubTransactionOf(logFile: string): { to: string; data: string } {
   if (!line) throw new Error(`${logFile} holds no "Hub owner transaction (JSON)" line`);
   const o = asObject(JSON.parse(line.slice(line.indexOf('{'))), `${logFile}: the Hub owner transaction`);
   return { to: asString(o.to, 'to'), data: asString(o.data, 'data') };
+}
+
+/** The marketplace settings `ParametersStorage` holds from 10.1.0 on. */
+export type MarketplaceSettings = {
+  maxItemsPerBatch: bigint;
+  maxGroupsPerBatch: bigint;
+  lambdaBps: bigint;
+  maxBudgetsPerSubscription: bigint;
+  subscriptionLeadEpochs: bigint;
+};
+
+/**
+ * The marketplace settings of the `ParametersStorage` the Hub holds now. The
+ * Hub transaction replaces `ParametersStorage` where the deploy redeployed it,
+ * so after that transaction the settings are read here: the one the context
+ * resolved before it (`ctx.base.params`) still holds the old values.
+ */
+export async function heldSettings(stack: Stack): Promise<MarketplaceSettings> {
+  const params = await stack.held('ParametersStorage');
+  return {
+    maxItemsPerBatch: await params.maxItemsPerBatch(),
+    maxGroupsPerBatch: await params.maxGroupsPerBatch(),
+    lambdaBps: await params.lambdaBps(),
+    maxBudgetsPerSubscription: await params.maxBudgetsPerSubscription(),
+    subscriptionLeadEpochs: await params.subscriptionLeadEpochs(),
+  };
 }
 
 /** The Hub's state diff of a transaction, slots written per contract, from anvil's prestate tracer. */
@@ -202,13 +229,8 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
   check('DKGStakingConvictionNFT re-read StakingV10', (await c.snft.stakingV10()) === (await pool.sv10.getAddress()));
   // The Hub transaction replaces ParametersStorage when the deploy redeployed
   // it, so read the one the Hub holds now, not the one `c` resolved before.
-  const paramsNow = await stack.held('ParametersStorage');
   const params = {
-    maxItemsPerBatch: await paramsNow.maxItemsPerBatch(),
-    maxGroupsPerBatch: await paramsNow.maxGroupsPerBatch(),
-    lambdaBps: await paramsNow.lambdaBps(),
-    maxBudgetsPerSubscription: await paramsNow.maxBudgetsPerSubscription(),
-    subscriptionLeadEpochs: await paramsNow.subscriptionLeadEpochs(),
+    ...(await heldSettings(stack)),
     activationEpoch: await qis.activationEpoch(),
     epochLength: await c.chronos.epochLength(),
   };
