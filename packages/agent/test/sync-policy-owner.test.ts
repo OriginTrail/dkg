@@ -23,9 +23,11 @@ describe('process sync admission policy', () => {
     ));
     try {
       await tick();
-      const before = pressure();
+      // 2 general + 1 control + 1 shared memory, 4 general + 16 reserved queue entries.
+      const expected = { inflightLimit: 4, queueLimit: 20 };
+      expect(pressure()).toMatchObject(expected);
       expect(getSyncBackpressureSnapshot(policy(10))).toMatchObject({ limit: 2, queued: 1, inflight: 2 });
-      expect(pressure()).toMatchObject({ inflightLimit: before?.inflightLimit, queueLimit: before?.queueLimit });
+      expect(pressure()).toMatchObject(expected);
       expect(() => syncAdmissionWouldBeRefused(ten)).toThrow(/Incompatible/);
       await expect(withGlobalSyncBackpressure({ policy: ten, ctx, label: 'other' }, async () => 9))
         .rejects.toThrow(/Incompatible/);
@@ -46,6 +48,45 @@ describe('process sync admission policy', () => {
       expect(syncAdmissionWouldBeRefused({ ...original })).toBe(false);
       expect(() => syncAdmissionWouldBeRefused(copy)).toThrow(/Incompatible/);
     });
+  });
+
+  it('isolates partition limits in a transported copy', async () => {
+    const original = resolveSyncGlobalBackpressure({ syncAdmission: { fast: { queueTimeoutMs: 40 } } });
+    const copy = JSON.parse(JSON.stringify(original));
+    await withGlobalSyncBackpressure({ policy: copy, ctx, label: 'copy' }, async () => {
+      copy.partitions.fast.queueTimeoutMs++;
+      expect(syncAdmissionWouldBeRefused(original, { lane: 'changelog', source: 'reconcile' })).toBe(false);
+      expect(() => syncAdmissionWouldBeRefused(copy)).toThrow(/Incompatible/);
+    });
+  });
+
+  it('keeps the last registration’s policy until active and waiting calls have both drained', async () => {
+    const agent = {}, two = policy(2), ten = policy(10);
+    const gates = [0, 1, 2].map(() => Promise.withResolvers<void>());
+    bindSyncScheduler(agent, two);
+    const calls = gates.map((gate, id) => withGlobalSyncBackpressure(
+      { policy: two, ctx, label: 'durable:' + id }, () => gate.promise,
+    ));
+    try {
+      await tick();
+      expect(getSyncBackpressureSnapshot()).toMatchObject({ inflight: 2, queued: 1 });
+      releaseSyncScheduler(agent);
+      expect(() => bindSyncScheduler(agent, ten)).toThrow(/Incompatible/);
+      gates[0].resolve();
+      gates[1].resolve();
+      await Promise.all(calls.slice(0, 2));
+      await tick();
+      expect(getSyncBackpressureSnapshot()).toMatchObject({ inflight: 1, queued: 0 });
+      expect(() => bindSyncScheduler(agent, ten)).toThrow(/Incompatible/);
+      gates[2].resolve();
+      await calls[2];
+      bindSyncScheduler(agent, ten);
+      expect(getSyncBackpressureSnapshot().limit).toBe(10);
+    } finally {
+      for (const gate of gates) gate.resolve();
+      releaseSyncScheduler(agent);
+      await Promise.all(calls);
+    }
   });
 
   it('shares compatible settings across registrations and refuses different lane limits', () => {
