@@ -15,6 +15,7 @@ import {
   OXIGRAPH_STORE_READ_ONLY_CODE,
   OxigraphStoreReadOnlyError,
   createTripleStore,
+  defaultEmbeddedStoreConfig,
   type Quad,
   type TripleStore,
 } from '../src/index.js';
@@ -153,8 +154,10 @@ describe('readOnly through createTripleStore', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it.each(['oxigraph-persistent', 'oxigraph-worker'])('%s: reads the file, refuses writes, and leaves what the owner wrote since in place', async (backend) => {
-    const reader = await open({ backend, options: { path, readOnly: true } });
+  it.each(['oxigraph-persistent', 'oxigraph-worker', 'default-embedded'])('%s: reads the file, refuses writes, and leaves what the owner wrote since in place', async (backend) => {
+    const reader = await open(backend === 'default-embedded'
+      ? defaultEmbeddedStoreConfig(dir, { readOnly: true })
+      : { backend, options: { path, readOnly: true } });
     expect(await names(reader)).toEqual(['"a"', '"b"']);
     // The worker keeps the refusal's name and code across the thread boundary.
     await expect(reader.insert([job('c')])).rejects.toMatchObject({ name: 'OxigraphStoreReadOnlyError', code: OXIGRAPH_STORE_READ_ONLY_CODE });
@@ -173,7 +176,7 @@ describe('readOnly through createTripleStore', () => {
   });
 
   it('a store opened without readOnly still writes its file (the option is off by default)', async () => {
-    const writer = await open({ backend: 'oxigraph-worker', options: { path } });
+    const writer = await open(defaultEmbeddedStoreConfig(dir));
     await writer.insert([job('c')]);
     await writer.close();
     expect(await names(new OxigraphStore(path, { readOnly: true }))).toEqual(['"a"', '"b"', '"c"']);

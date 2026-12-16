@@ -159,5 +159,8 @@
     "type": "git",
     "url": "https://github.com/OriginTrail/dkg.git",
     "directory": "packages/cli"
+  },
+  "dkgCapabilities": {
+    "readGraphPartition": 1
   }
 }
