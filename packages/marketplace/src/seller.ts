@@ -527,11 +527,8 @@ export class Seller {
         const at = { requestDigest, signature: call.signature, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, from, startedAt, inTime };
         return this.calls.serve(callService!, definition, request, inputs!, at, this.domain!);
       }
-      const body = call.body as InferenceBody;
-      const minimum = model!.connector.minOutputTokens ?? 1;
-      if (body.max_tokens < minimum) return refusal('BadRequest', `this service needs at least ${minimum} output tokens`);
-      const room = unitCap - inputUnitsBound(body);
-      if (room < BigInt(minimum)) return refusal('UnitsTooFew');
+      const room = unitCap - inputUnitsBound(call.body as InferenceBody);
+      if (room <= 0n) return refusal('UnitsTooFew');
       return this.run(model!, request, call as { signature: string; body: InferenceBody }, { requestDigest, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, unitCap, room, from });
     });
   }
@@ -547,6 +544,9 @@ export class Seller {
     at: { requestDigest: string; budgetIndex: number; buyer: string; epoch: number; unitCap: bigint; room: bigint; from: string },
   ): Promise<ServeResponse> {
     const { requestDigest, unitCap } = at;
+    const minimum = service.connector.minOutputTokens ?? 1;
+    if (call.body.max_tokens < minimum) return refusal('BadRequest', `this service needs at least ${minimum} output tokens`);
+    if (at.room < BigInt(minimum)) return refusal('UnitsTooFew');
     let completion;
     try {
       const { max_tokens: maxTokens, ...body } = call.body;
