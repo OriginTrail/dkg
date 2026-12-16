@@ -77,6 +77,15 @@ interface SharedMemorySyncDiagnosticsShape {
    * head no reader resolves. The asset is missing here, never held.
    */
   readonly supersededUnprovenAssets?: number;
+  /**
+   * Phases the peer began to answer (it delivered a page, or resumed past its
+   * start) that then broke off in transport or ran out of time. Each is also a
+   * failed or timed-out phase. Rows the peer delivered on the way are counted
+   * elsewhere, or never verified; a catch-up asks what the peer delivered
+   * before it lets such a phase stand aside from an empty verdict. Absent when
+   * there was none.
+   */
+  readonly interruptedAnswerPhases?: number;
 }
 
 type Mutable<T> = { -readonly [Key in keyof T]: T[Key] };
@@ -237,6 +246,33 @@ function legacyPhaseFailureFields(
   };
 }
 
+/**
+ * Count a phase the peer began to answer that then broke off or ran out of
+ * time: a transport failure of a peer that answered (see
+ * {@link recordSharedMemoryPhaseFailure}), or, given its page fetch, a fetch
+ * that timed out after it had received bytes. A fetch that never reached the
+ * peer received none.
+ */
+export function recordInterruptedAnswerPhase(
+  result: SharedMemorySyncDiagnostics,
+  fetch?: { readonly timedOut: boolean; readonly bytesReceived: number },
+  count = 1,
+): void {
+  if (fetch !== undefined && !(fetch.timedOut && fetch.bytesReceived > 0)) return;
+  result.interruptedAnswerPhases = (result.interruptedAnswerPhases ?? 0) + count;
+}
+
+/** A metadata phase that yielded before it completed; its fetcher keeps the prefix. */
+export function recordMetadataContinuationYield(
+  result: SharedMemorySyncAggregate,
+  fetch: { readonly timedOut: boolean; readonly bytesReceived: number },
+): void {
+  result.bytesReceived += fetch.bytesReceived;
+  result.replayPhaseBytesReceived += fetch.bytesReceived;
+  result.metadataContinuationYields += 1;
+  recordInterruptedAnswerPhase(result, fetch);
+}
+
 /** Record one typed cause and refresh the legacy compatibility counters. */
 export function recordSharedMemoryPhaseFailure(
   result: SharedMemorySyncResult,
@@ -255,6 +291,8 @@ export function recordSharedMemoryPhaseFailure(
   result[PHASE_FAILURE_ATTRIBUTION] = next;
   Object.assign(result, legacyPhaseFailureFields(next));
   if (cause === 'local-budget') result.localYield = true;
+  // A transport cause is a peer that answered: one never reached is `failedPeers`.
+  if (cause === 'transport') recordInterruptedAnswerPhase(result, undefined, count);
 }
 
 /**
@@ -341,6 +379,9 @@ function mergeSharedMemoryDiagnostics(
     alreadyHeldAssets: sum('alreadyHeldAssets'),
     catalogDeferredAssets: sum('catalogDeferredAssets'),
     supersededUnprovenAssets: sum('supersededUnprovenAssets'),
+    ...(sum('interruptedAnswerPhases') > 0
+      ? { interruptedAnswerPhases: sum('interruptedAnswerPhases') }
+      : {}),
     ...(swmCoverage === undefined ? {} : { swmCoverage }),
     ...(b.continuationStopReason === undefined && a.continuationStopReason === undefined
       ? {}

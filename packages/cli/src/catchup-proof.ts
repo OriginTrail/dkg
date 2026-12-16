@@ -21,6 +21,11 @@ export interface CatchupPhaseProgress extends DurableProgressSummary {
   catalogDeferredAssets?: number;
   supersededUnprovenAssets?: number;
   swmCoverage?: SwmSnapshotCoverage;
+  /** Shared memory only: rows of the round, and phases that broke off part-way. */
+  fetchedMetaTriples?: number;
+  droppedDataTriples?: number;
+  localYield?: true;
+  interruptedAnswerPhases?: number;
 }
 
 export function catchupPlaneCompletedWithoutFailure(
@@ -76,9 +81,23 @@ export interface CatchupPlaneCompletionEvidence {
    * silent until the transport gave up, it is already `failedPeers`, and
    * folding it in would pin legitimately empty graphs in a retry loop on a
    * lossy network. A peer that delivered a page and then failed answered, so it
-   * is counted here.
+   * is counted here, unless it delivered no row at all: see
+   * `brokeOffWithoutRowsPeers`.
    */
   incompleteResponders?: number;
+  /**
+   * Shared memory only: peers that began to answer, delivered no row of the
+   * graph, and then broke off in transport or ran out of time. Such a peer has
+   * shown nothing this node lacks, so it stands aside from an empty verdict
+   * the way a peer that failed before its first page does, and its broken
+   * phases with it (`brokeOffWithoutRowsFailedPhases`, `...TimedOutPhases`).
+   * Whether it delivered rows is the agent's record of the pages it accepted
+   * from that peer during the job (`sharedMemoryPeerDeliveriesFor`); one that
+   * delivered any is an incomplete responder.
+   */
+  brokeOffWithoutRowsPeers?: number;
+  brokeOffWithoutRowsFailedPhases?: number;
+  brokeOffWithoutRowsTimedOutPhases?: number;
 }
 
 /** The aggregate per-plane counters a whole-round verdict is allowed to consult. */
@@ -147,6 +166,12 @@ export function catchupPeerPlaneEvidence(
      */
     completedWithoutFailure?: boolean;
     fromAuthority?: boolean;
+    /**
+     * Shared memory: the agent accepted no row of the graph from this peer
+     * during the job. Asked only of a round that broke off part-way
+     * ({@link catchupRoundBrokeOffAnswer}); absent means rows may have arrived.
+     */
+    deliveredNoRows?: boolean;
   },
 ): CatchupPlaneCompletionEvidence {
   const none = {
@@ -164,7 +189,20 @@ export function catchupPeerPlaneEvidence(
     // treating it as unresolved evidence would stop a genuinely empty graph from
     // ever settling on a lossy network.
     const answeredButUnresolved = (plane.failedPeers ?? 0) === 0;
-    return answeredButUnresolved ? { ...none, incompleteResponders: 1 } : none;
+    if (!answeredButUnresolved) return none;
+    // It began to answer and broke off, having delivered no row: nothing it
+    // told us is missing here. It stands aside with its broken phases.
+    if (options.plane === 'shared-memory'
+      && options.deliveredNoRows === true
+      && catchupRoundBrokeOffAnswer(plane)) {
+      return {
+        ...none,
+        brokeOffWithoutRowsPeers: 1,
+        brokeOffWithoutRowsFailedPhases: plane.failedPhases ?? 0,
+        brokeOffWithoutRowsTimedOutPhases: plane.timedOutPhases ?? 0,
+      };
+    }
+    return { ...none, incompleteResponders: 1 };
   }
   // "The host says there is nothing here." Only the curator can say it: a
   // response is content-free either by being wire-empty or by carrying nothing
@@ -233,6 +271,40 @@ export function addCatchupPlaneEvidence(
   if (peer.incompleteResponders) {
     total.incompleteResponders = (total.incompleteResponders ?? 0) + peer.incompleteResponders;
   }
+  if (peer.brokeOffWithoutRowsPeers) {
+    total.brokeOffWithoutRowsPeers = (total.brokeOffWithoutRowsPeers ?? 0) + peer.brokeOffWithoutRowsPeers;
+    total.brokeOffWithoutRowsFailedPhases = (total.brokeOffWithoutRowsFailedPhases ?? 0)
+      + (peer.brokeOffWithoutRowsFailedPhases ?? 0);
+    total.brokeOffWithoutRowsTimedOutPhases = (total.brokeOffWithoutRowsTimedOutPhases ?? 0)
+      + (peer.brokeOffWithoutRowsTimedOutPhases ?? 0);
+  }
+}
+
+/**
+ * Did this shared-memory round begin to answer and then only break off? Every
+ * failed or timed-out phase of it is one the peer began to answer
+ * (`interruptedAnswerPhases`), it was not refused, deferred or cut short here,
+ * and it verified, stored or dropped nothing. Whether it delivered rows that
+ * were never verified is not visible here; the walk asks the agent before it
+ * lets such a round stand aside ({@link catchupPeerPlaneEvidence}).
+ */
+export function catchupRoundBrokeOffAnswer(plane: CatchupPhaseProgress): boolean {
+  const interrupted = plane.interruptedAnswerPhases ?? 0;
+  return interrupted > 0
+    && (plane.failedPeers ?? 0) === 0
+    && (plane.deniedPhases ?? 0) === 0
+    && (plane.deferredBackpressure ?? 0) === 0
+    && plane.localYield !== true
+    && (plane.failedPhases ?? 0) + (plane.timedOutPhases ?? 0) === interrupted
+    && (plane.fetchedMetaTriples ?? 0) === 0
+    && (plane.fetchedDataTriples ?? 0) === 0
+    && (plane.insertedMetaTriples ?? 0) === 0
+    && (plane.insertedDataTriples ?? 0) === 0
+    && (plane.droppedDataTriples ?? 0) === 0
+    && (plane.alreadyHeldAssets ?? 0) === 0
+    && (plane.catalogDeferredAssets ?? 0) === 0
+    && (plane.supersededUnprovenAssets ?? 0) === 0
+    && (plane.swmCoverage?.snapshotsTotal ?? 0) === 0;
 }
 
 /**
@@ -349,8 +421,12 @@ export function catchupPlaneProvenByAuthorityHostedEmpty(
  * — did not begin to answer. Unreachable, or reached and silent until the
  * transport gave up, it told us nothing about the graph, so it counts as a
  * transport failure (`failedPeers`), the same as a peer we never reached, and
- * stands aside from the verdict. A peer that delivered any page and then failed
- * is a failed phase or an incomplete responder, and voids it.
+ * stands aside from the verdict. A peer that delivered rows and then failed is
+ * a failed phase or an incomplete responder, and voids it. One whose pages
+ * carried no row of the graph before it broke off stands aside like the first,
+ * with its broken phases (`brokeOffWithoutRowsPeers`): it showed us nothing
+ * this node lacks. So does a peer the walk left running once the peers that
+ * finished had proven the plane (`catchup-straggler-settle.ts`).
  *
  * `metaOnlyResponses` also kills it. A non-curator that returned `_meta` and no
  * data is the ambiguous case this rule cannot resolve — the requester itself
@@ -383,7 +459,7 @@ export function catchupPlaneProvenByAuthorityHostedEmpty(
  *   build was when it opened every shared-memory fetch and reset it before the
  *   first page. An unreachable or silent STRANGER is evidence of nothing; an
  *   unreachable CURATOR is, and has its own signal above. A peer that DID
- *   deliver a page and then failed shows up in `failedPhases` /
+ *   deliver rows and then failed shows up in `failedPhases` /
  *   `timedOutPhases` / `deniedPhases` / `deferredBackpressure` or as an
  *   incomplete responder, all of which do void the verdict.
  * - `fetchedMetaTriples`. A raw triple count, not a per-peer verdict: a delta
@@ -431,8 +507,10 @@ export function catchupPlaneProvenByUnanimousEmpty(
   // The one peer whose silence is decisive. See the note above for why this is
   // scoped to the curator rather than to `failedPeers`.
   if (diagnostics?.authorityUnanswered) return false;
-  return (diagnostics?.failedPhases ?? 0) === 0
-    && (diagnostics?.timedOutPhases ?? 0) === 0
+  // Phases of peers that broke off without delivering a row stand aside with
+  // those peers; every other failed or timed-out phase voids the verdict.
+  return (diagnostics?.failedPhases ?? 0) - (completion?.brokeOffWithoutRowsFailedPhases ?? 0) === 0
+    && (diagnostics?.timedOutPhases ?? 0) - (completion?.brokeOffWithoutRowsTimedOutPhases ?? 0) === 0
     && (diagnostics?.deniedPhases ?? 0) === 0
     && (diagnostics?.deferredBackpressure ?? 0) === 0;
 }
@@ -482,8 +560,10 @@ export function catchupUnanimousEmptyPersistable(
  *
  * The peer walk stops early only on {@link catchupPlaneProvenByData} or the
  * curator's own round, so whenever this falls through to the unanimous-empty
- * branch the full peer set really was walked and the "nobody saw anything"
- * denominator is meaningful.
+ * branch the full peer set really was asked and the "nobody saw anything"
+ * denominator is meaningful. Peers still answering once the others proved the
+ * plane are left running only after a short grace, and only while they have
+ * delivered no row (`catchup-straggler-settle.ts`).
  */
 export function catchupPlaneReady(
   completion: CatchupPlaneCompletionEvidence | undefined,

@@ -1,0 +1,227 @@
+// What a catch-up asks the agent about a peer still answering, or one whose
+// answer broke off part-way: did it deliver any row of the graph? The agent
+// notes the rows it accepts page by page, and a phase the peer began to answer
+// that then broke off is counted apart from one it never answered.
+import { describe, expect, it } from 'vitest';
+import type { OperationContext } from '@origintrail-official/dkg-core';
+import type { Quad } from '@origintrail-official/dkg-storage';
+import {
+  SHARED_MEMORY_DELIVERY_LOOKBACK_MS,
+  SHARED_MEMORY_DELIVERY_MAX_ENTRIES,
+  SHARED_MEMORY_DELIVERY_RETENTION_MS,
+  SharedMemoryPeerDeliveries,
+  sharedMemoryPeerDeliveriesFor,
+} from '../src/sync/shared-memory-peer-deliveries.js';
+import { fetchSyncPages } from '../src/sync/requester/page-fetch.js';
+import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
+import {
+  emptySharedMemorySyncResult,
+  mergeFleetSharedMemoryDiagnostics,
+  mergeSamePeerSharedMemoryDiagnostics,
+  recordInterruptedAnswerPhase,
+  recordMetadataContinuationYield,
+  recordSharedMemoryPhaseFailure,
+} from '../src/sync/shared-memory-diagnostics.js';
+
+const CG = 'cg-deliveries';
+
+function clock(startMs = 1_000_000) {
+  let nowMs = startMs;
+  return {
+    now: () => nowMs,
+    advance: (ms: number) => { nowMs += ms; },
+    at: () => nowMs,
+  };
+}
+
+describe('the rows each peer delivered of a graph', () => {
+  it('answers whether the peer delivered a row of the graph at or after a time', () => {
+    const time = clock();
+    const deliveries = new SharedMemoryPeerDeliveries({ now: time.now });
+    const before = time.at();
+    time.advance(1_000);
+    deliveries.record('peer-a', CG, 3);
+    const deliveredAt = time.at();
+    time.advance(1_000);
+
+    expect(deliveries.deliveredSince('peer-a', CG, before)).toBe(true);
+    expect(deliveries.deliveredSince('peer-a', CG, deliveredAt)).toBe(true);
+    expect(deliveries.deliveredSince('peer-a', CG, deliveredAt + 1)).toBe(false);
+    expect(deliveries.deliveredSince('peer-a', 'cg-other', before)).toBe(false);
+    expect(deliveries.deliveredSince('peer-b', CG, before)).toBe(false);
+  });
+
+  it('notes only pages that carried rows', () => {
+    const deliveries = new SharedMemoryPeerDeliveries({ now: clock().now });
+
+    deliveries.record('peer-a', CG, 0);
+    deliveries.record('peer-a', CG, -1);
+    deliveries.record('peer-a', CG, Number.NaN);
+
+    expect(deliveries.deliveredSince('peer-a', CG, 0)).toBe(false);
+  });
+
+  it('keeps peers and graphs apart, whatever their ids hold', () => {
+    const deliveries = new SharedMemoryPeerDeliveries({ now: clock().now });
+
+    deliveries.record('peer-a', 'b/cg', 1);
+
+    expect(deliveries.deliveredSince('peer-a/b', 'cg', 0)).toBe(false);
+    expect(deliveries.deliveredSince('peer-a', 'b/cg', 0)).toBe(true);
+  });
+
+  it('forgets a delivery past its retention, and answers for what it forgot as delivered', () => {
+    const time = clock();
+    const deliveries = new SharedMemoryPeerDeliveries({ now: time.now });
+    deliveries.record('peer-a', CG, 1);
+    const deliveredAt = time.at();
+    time.advance(SHARED_MEMORY_DELIVERY_RETENTION_MS + 1);
+
+    // A question about a window after it: the peer is quiet.
+    expect(deliveries.deliveredSince('peer-a', CG, deliveredAt + 1)).toBe(false);
+    // A question about a window that held it: forgetting never makes a peer quiet.
+    expect(deliveries.deliveredSince('peer-a', CG, deliveredAt)).toBe(true);
+    expect(deliveries.deliveredSince('peer-b', CG, deliveredAt)).toBe(true);
+  });
+
+  it('keeps a bounded number of peers and graphs, forgetting the oldest first', () => {
+    const time = clock();
+    const deliveries = new SharedMemoryPeerDeliveries({ now: time.now });
+    deliveries.record('peer-oldest', CG, 1);
+    const oldestAt = time.at();
+    time.advance(1);
+    deliveries.record('peer-refreshed', CG, 1);
+    time.advance(1);
+    for (let index = 0; index < SHARED_MEMORY_DELIVERY_MAX_ENTRIES - 2; index += 1) {
+      deliveries.record(`peer-${index}`, CG, 1);
+    }
+    // Delivering again keeps a peer among the newest.
+    deliveries.record('peer-refreshed', CG, 1);
+    time.advance(1);
+    const afterAll = time.at();
+
+    deliveries.record('peer-newest', CG, 1);
+
+    expect(deliveries.deliveredSince('peer-refreshed', CG, afterAll - 1)).toBe(true);
+    expect(deliveries.deliveredSince('peer-newest', CG, afterAll)).toBe(true);
+    // The oldest was forgotten; a window that held it answers as delivered for any peer.
+    expect(deliveries.deliveredSince('peer-oldest', CG, oldestAt)).toBe(true);
+    expect(deliveries.deliveredSince('peer-never', CG, oldestAt)).toBe(true);
+    expect(deliveries.deliveredSince('peer-never', CG, oldestAt + 1)).toBe(false);
+  });
+
+  it('keeps one registry per agent', () => {
+    const agent = {};
+    const other = {};
+
+    sharedMemoryPeerDeliveriesFor(agent).record('peer-a', CG, 2);
+
+    expect(sharedMemoryPeerDeliveriesFor(agent)).toBe(sharedMemoryPeerDeliveriesFor(agent));
+    expect(sharedMemoryPeerDeliveriesFor(agent).deliveredSince('peer-a', CG, 0)).toBe(true);
+    expect(sharedMemoryPeerDeliveriesFor(other).deliveredSince('peer-a', CG, 0)).toBe(false);
+  });
+
+  it('looks back past the ten minutes a retained metadata prefix is kept', () => {
+    expect(SHARED_MEMORY_DELIVERY_LOOKBACK_MS).toBeGreaterThan(10 * 60_000);
+    expect(SHARED_MEMORY_DELIVERY_RETENTION_MS).toBeGreaterThan(SHARED_MEMORY_DELIVERY_LOOKBACK_MS);
+  });
+});
+
+describe('a page fetch tells the rows it accepts', () => {
+  const quad = (index: number): Quad => ({
+    subject: `urn:s:${index}`, predicate: 'urn:p', object: '"o"', graph: 'urn:g',
+  });
+  /** Each page as the responder sends it, and what the requester keeps of it. */
+  const PAGES: Record<string, { quads: Quad[]; totalQuads: number }> = {
+    'page-1': { quads: [quad(1), quad(2)], totalQuads: 3 },
+    // Every row of this page was filtered out.
+    'page-2': { quads: [], totalQuads: 3 },
+    // The last page names no rows yet carries an accepted one.
+    'page-3': { quads: [quad(3)], totalQuads: 0 },
+  };
+
+  it('tells each page\'s accepted rows, and not the rows it filtered out', async () => {
+    const told: number[] = [];
+    let sent = 0;
+
+    const result = await fetchSyncPages({
+      ctx: { operationId: 'page-fetch-rows', operationName: 'sync' } as OperationContext,
+      remotePeerId: 'peer-a',
+      contextGraphId: CG,
+      includeSharedMemory: true,
+      phase: 'meta',
+      graphUri: 'urn:g',
+      deadline: Date.now() + 60_000,
+      syncPageTimeoutMs: 5_000,
+      syncRouterAttempts: 1,
+      syncPageRetryAttempts: 1,
+      syncPageSize: 3,
+      syncDeniedResponse: '#DENIED',
+      debugSyncProgress: false,
+      protocolSync: '/dkg/test/sync',
+      checkpointStore: new MemorySyncCheckpointStore(),
+      buildSyncRequest: async () => new TextEncoder().encode('request'),
+      send: async () => {
+        sent += 1;
+        return new TextEncoder().encode(`page-${sent}`);
+      },
+      parseAndFilter: async (text: string) => PAGES[text] ?? { quads: [], totalQuads: 0 },
+      onRowsAccepted: (rows: number) => { told.push(rows); },
+      logWarn: () => {},
+      logInfo: () => {},
+      logDebug: () => {},
+    });
+
+    expect(sent).toBe(3);
+    expect(told).toEqual([2, 1]);
+    expect(result.quads).toHaveLength(3);
+  });
+});
+
+describe('a phase the peer began to answer and that broke off', () => {
+  it('is counted for a transport failure, and not for a failure of this node', () => {
+    const transport = emptySharedMemorySyncResult();
+    recordSharedMemoryPhaseFailure(transport, 'transport');
+    recordSharedMemoryPhaseFailure(transport, 'transport', 2);
+    expect(transport).toMatchObject({ failedPhases: 3, interruptedAnswerPhases: 3 });
+
+    const materialization = emptySharedMemorySyncResult();
+    recordSharedMemoryPhaseFailure(materialization, 'materialization');
+    expect(materialization.failedPhases).toBe(1);
+    expect(materialization.interruptedAnswerPhases).toBeUndefined();
+  });
+
+  it('is counted for a metadata phase that yielded on time out after bytes came, and not before', () => {
+    const answered = emptySharedMemorySyncResult();
+    recordMetadataContinuationYield(answered, { timedOut: true, bytesReceived: 2_048 });
+    expect(answered).toMatchObject({
+      bytesReceived: 2_048,
+      replayPhaseBytesReceived: 2_048,
+      metadataContinuationYields: 1,
+      interruptedAnswerPhases: 1,
+    });
+
+    // A round that yielded its turn before it asked the peer received nothing.
+    const neverAsked = emptySharedMemorySyncResult();
+    recordMetadataContinuationYield(neverAsked, { timedOut: true, bytesReceived: 0 });
+    expect(neverAsked).toMatchObject({ bytesReceived: 0, metadataContinuationYields: 1 });
+    expect(neverAsked.interruptedAnswerPhases).toBeUndefined();
+
+    const notTimedOut = emptySharedMemorySyncResult();
+    recordInterruptedAnswerPhase(notTimedOut, { timedOut: false, bytesReceived: 512 });
+    expect(notTimedOut.interruptedAnswerPhases).toBeUndefined();
+  });
+
+  it('is summed when results merge, and absent when there was none', () => {
+    const one = emptySharedMemorySyncResult();
+    recordInterruptedAnswerPhase(one);
+    const two = emptySharedMemorySyncResult();
+    recordInterruptedAnswerPhase(two, undefined, 2);
+    const none = emptySharedMemorySyncResult();
+
+    expect(mergeSamePeerSharedMemoryDiagnostics(one, two).interruptedAnswerPhases).toBe(3);
+    expect(mergeFleetSharedMemoryDiagnostics(one, none).interruptedAnswerPhases).toBe(1);
+    expect(mergeFleetSharedMemoryDiagnostics(none, emptySharedMemorySyncResult()))
+      .not.toHaveProperty('interruptedAnswerPhases');
+  });
+});

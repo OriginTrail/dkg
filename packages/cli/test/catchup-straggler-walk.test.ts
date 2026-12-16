@@ -1,0 +1,431 @@
+// A newly subscribed public graph that holds nothing, walked while one peer is
+// slow, as a testnet job met it: a relay-only peer delivered one page and then
+// hung until its round's two-minute bound, or reset its stream after a delay,
+// while every other peer answered empty within seconds. The walk settles on
+// what the peers that finished prove, a short grace after they proved it, and
+// leaves a straggler that delivered no row of the graph to finish in the
+// background (`catchup-straggler-settle.ts`). A straggler that did deliver rows
+// may hold data this node lacks: the walk waits for it, and its broken-off
+// answer still voids the empty proof.
+//
+// First: it mocks `node:worker_threads` for the bridge + worker round trip,
+// before `catchup-runner.ts` is loaded below.
+import { runCatchupThroughBridge } from './helpers/catchup-runner-worker-test-harness.js';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  emptySharedMemorySyncResult,
+  sharedMemoryPeerDeliveriesFor,
+  type DKGAgent,
+} from '@origintrail-official/dkg-agent';
+import { createIncompleteDurableSyncResult } from '@origintrail-official/dkg-agent/dist/sync/durable-progress.js';
+import { recordSharedMemoryPhaseFailure } from '@origintrail-official/dkg-agent/dist/sync/shared-memory-diagnostics.js';
+import type { CatchupJobResult } from '../src/catchup-runner.js';
+import { classifyContextGraphCatchupReadiness } from '../src/context-graph-readiness.js';
+import { PUBLIC_UNREGISTERED } from './_helpers/readiness-member-edge.js';
+
+const CG = 'cg-straggler-walk';
+/** Eight sync-capable peers; the walk asks four at a time. */
+const WALK = Array.from({ length: 8 }, (_, index) => `peer-${index}`);
+/** Asked in the first four, as the testnet straggler was. */
+const STRAGGLER = WALK[1]!;
+/** How long each other peer takes to answer empty. */
+const ANSWER_MS = 2_000;
+/** The default grace, `DEFAULT_CATCHUP_STRAGGLER_GRACE_MS`. */
+const GRACE_MS = 10_000;
+/** The bound of one peer's round, `SYNC_TOTAL_TIMEOUT_MS`. */
+const ROUND_BOUND_MS = 120_000;
+/** How long the testnet straggler's stream held before it reset. */
+const RESET_AFTER_MS = 82_000;
+/** Rows of the graph a straggler's page carried, when it carried any. */
+const PAGE_ROWS = 12;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+
+/** The others' answer: both phases complete, on a manifest that names nothing. */
+function answeredEmpty(peerId: string) {
+  return {
+    kind: 'selected-shared-memory',
+    shared: {
+      ...emptySharedMemorySyncResult(),
+      emptyResponses: 1,
+      completedPhases: 2,
+      swmCoverage: {
+        contextGraphId: CG,
+        peerIdSuffix: peerId.slice(-8),
+        snapshotsResolved: 0,
+        snapshotsTotal: 0,
+        manifestComplete: true,
+        descriptorsAuthoritative: true,
+        missingCount: 0,
+        missingSample: [],
+        materializationFailures: 0,
+      },
+    },
+    scopeComplete: false,
+  };
+}
+
+/**
+ * What the agent returns for a round whose metadata ran out of time after the
+ * peer delivered a page: bytes came, and the phase it began to answer broke off.
+ */
+function timedOutAfterPage() {
+  return {
+    kind: 'selected-shared-memory',
+    shared: {
+      ...emptySharedMemorySyncResult(),
+      bytesReceived: 2_048,
+      replayPhaseBytesReceived: 2_048,
+      timedOutPhases: 1,
+      metadataContinuationYields: 1,
+      interruptedAnswerPhases: 1,
+    },
+    scopeComplete: false,
+  };
+}
+
+/** The stream reset before the peer's first page: a peer that never answered. */
+function resetBeforeFirstPage() {
+  return {
+    kind: 'selected-shared-memory',
+    shared: { ...emptySharedMemorySyncResult(1), backoffWorthyFailures: 1 },
+    scopeComplete: false,
+  };
+}
+
+/** The stream reset after the peer delivered a page: a failed phase of a peer that answered. */
+function resetAfterPage() {
+  const shared = emptySharedMemorySyncResult();
+  recordSharedMemoryPhaseFailure(shared, 'transport');
+  shared.backoffWorthyFailures = 1;
+  return { kind: 'selected-shared-memory', shared, scopeComplete: false };
+}
+
+/** The straggler's round; `attempt` counts its rounds in the job, from 1. */
+type Straggler = (attempt: number, agent: object) => Promise<unknown>;
+
+/**
+ * `legacyDurableLane`: the node still runs the legacy durable lane for the
+ * graph (its catalog kill switch, or legacy or shadow mode). The job then asks
+ * one peer, the first, for the graph's durable plane, before its shared memory.
+ * `stragglerPeer` is the peer that straggles.
+ */
+function walkNode(straggler: Straggler, { legacyDurableLane = false, stragglerPeer = STRAGGLER } = {}) {
+  const asked: string[] = [];
+  let everyPeerAskedAtMs: number | undefined;
+  let othersAnswered = 0;
+  let othersDoneAtMs: number | undefined;
+  const stragglerAskedAtMs: number[] = [];
+  const stragglerEndedAtMs: number[] = [];
+  let durableCalls = 0;
+  const agent: Record<string, unknown> = {
+    isPrivateContextGraph: async () => false,
+    // No curator and no complete provider: no peer speaks for the graph.
+    resolveSyncPeerWithProvenance: async () => ({ peerId: undefined, provenance: 'bootstrap-hint' }),
+    resolveRfc64CompleteSwmProviderPeerIdsV1: () => [],
+    resolveRfc64SwmRecoveryRuntimeAuthorityV1: (contextGraphId: string) => ({
+      kind: 'rfc64-swm-recovery-runtime-authority-v1',
+      contextGraphId,
+      lane: 'selected-public',
+      active: true,
+    }),
+    resolveRfc64CatalogReceiverAuthorityV1: (contextGraphId: string) => ({
+      contextGraphId,
+      legacySyncAllowed: legacyDurableLane,
+    }),
+    ensurePeerConnected: async () => {},
+    primeCatchupConnections: async () => {},
+    listAdmittedConnectedPeers: async () => WALK.map((peerId) => ({ toString: () => peerId })),
+    selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
+    waitForSyncProtocol: async () => true,
+    syncDurableRecoveryContextGraph: async () => {
+      durableCalls += 1;
+      return { result: createIncompleteDurableSyncResult() };
+    },
+    syncSelectedSharedMemoryFromPeerDetailed: async (peerId: string) => {
+      asked.push(peerId);
+      if (everyPeerAskedAtMs === undefined && new Set(asked).size === WALK.length) everyPeerAskedAtMs = Date.now();
+      if (peerId === stragglerPeer) {
+        stragglerAskedAtMs.push(Date.now());
+        try {
+          return await straggler(stragglerAskedAtMs.length, agent);
+        } finally {
+          stragglerEndedAtMs.push(Date.now());
+        }
+      }
+      await sleep(ANSWER_MS);
+      othersAnswered += 1;
+      if (othersAnswered === WALK.length - 1) othersDoneAtMs = Date.now();
+      return answeredEmpty(peerId);
+    },
+    syncSharedMemoryFromPeerDetailed: async () => {
+      throw new Error('the graph has no ordinary shared-memory lane');
+    },
+    refreshMetaSyncedFlags: async () => {},
+    log: { info: () => {}, debug: () => {}, warn: () => {} },
+  };
+  return {
+    agent: agent as unknown as DKGAgent,
+    asked,
+    /** When the walk had asked every peer, on the test clock. */
+    everyPeerAskedAtMs: () => everyPeerAskedAtMs,
+    /** When the last peer other than the straggler answered, on the test clock. */
+    othersDoneAtMs: () => othersDoneAtMs,
+    /** When each of the straggler's rounds began and ended, on the test clock. */
+    stragglerAskedAtMs,
+    stragglerEndedAtMs,
+    durableCalls: () => durableCalls,
+  };
+}
+
+/**
+ * Runs the job on fake time, a second at a time, from the moment the walk
+ * asked its first peer: the bridge loads its modules on real time.
+ */
+async function runJob(node: ReturnType<typeof walkNode>): Promise<{
+  readonly result: CatchupJobResult;
+  readonly endedAtMs: number;
+}> {
+  let ended = false;
+  const job = runCatchupThroughBridge(node.agent, { contextGraphId: CG, includeSharedMemory: true });
+  job.then(() => { ended = true; }, () => { ended = true; });
+  for (let turn = 0; node.asked.length === 0 && !ended; turn += 1) {
+    if (turn > 100_000) throw new Error('the walk never asked a peer');
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+  }
+  const startedAt = Date.now();
+  while (!ended) {
+    if (Date.now() - startedAt > 600_000) throw new Error('the job did not end within ten minutes');
+    await vi.advanceTimersByTimeAsync(1_000);
+  }
+  return { result: await job, endedAtMs: Date.now() };
+}
+
+/**
+ * How long the job ran after the walk had asked every peer. By then the six
+ * peers that had answered proved the graph empty, so the grace starts there;
+ * the seventh answers within it.
+ */
+function settledAfterProofMs(node: ReturnType<typeof walkNode>, endedAtMs: number): number {
+  const everyPeerAskedAtMs = node.everyPeerAskedAtMs();
+  const othersDoneAtMs = node.othersDoneAtMs();
+  if (everyPeerAskedAtMs === undefined || othersDoneAtMs === undefined) {
+    throw new Error('the walk never had every other peer answer');
+  }
+  expect(othersDoneAtMs).toBeLessThan(everyPeerAskedAtMs + GRACE_MS);
+  return endedAtMs - everyPeerAskedAtMs;
+}
+
+/** An unregistered public graph whose policy this node holds, as the subscribe route reads it. */
+const classify = (result: CatchupJobResult) => classifyContextGraphCatchupReadiness({
+  inspection: {
+    kind: 'current',
+    metadata: { kind: 'confirmed', accessPolicy: 'public' },
+    authority: PUBLIC_UNREGISTERED,
+  },
+  result,
+  includeSharedMemory: true,
+  readinessBeforeCatchup: { version: 0, durableVerified: false, sharedMemoryVerified: false, updatedAt: 0 },
+});
+
+const SYNCED = {
+  jobStatus: 'done',
+  statePatch: { synced: true, sharedMemorySynced: true },
+  readinessPatch: { durableVerified: false, sharedMemoryVerified: true },
+};
+
+const UNSYNCED = {
+  jobStatus: 'unreachable',
+  statePatch: { synced: false, sharedMemorySynced: false },
+  readinessPatch: { durableVerified: false, sharedMemoryVerified: false },
+};
+
+describe('a catch-up walk past a straggler, on a public graph that holds nothing', () => {
+  const previousGrace = process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS;
+
+  beforeAll(async () => {
+    // Load the bridge and the worker on real time, before the clock is faked.
+    await import('../src/catchup-runner-worker-impl.js');
+    await import('../src/catchup-runner.js');
+  });
+
+  beforeEach(() => {
+    delete process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    if (previousGrace === undefined) delete process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS;
+    else process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS = previousGrace;
+  });
+
+  it('settles synced a grace after the others proved the graph, past a peer that delivered a page and hung', async () => {
+    const node = walkNode(async () => {
+      await sleep(ROUND_BOUND_MS);
+      return timedOutAfterPage();
+    });
+
+    const { result, endedAtMs } = await runJob(node);
+
+    expect(settledAfterProofMs(node, endedAtMs)).toBeGreaterThanOrEqual(GRACE_MS);
+    expect(settledAfterProofMs(node, endedAtMs)).toBeLessThan(GRACE_MS + 2_000);
+    expect(node.stragglerEndedAtMs).toEqual([]);
+    expect(node.durableCalls()).toBe(0);
+    expect(result).toMatchObject({ peersTried: WALK.length, peersSucceeded: WALK.length - 1 });
+    expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({ emptyPeers: WALK.length - 1 });
+    expect(result.cleanPlaneCompletions?.sharedMemory.incompleteResponders).toBeUndefined();
+    expect(classify(result)).toMatchObject(SYNCED);
+
+    // The straggler's round ends in the background, its answer unused.
+    await vi.advanceTimersByTimeAsync(ROUND_BOUND_MS);
+    expect(node.stragglerEndedAtMs).toHaveLength(1);
+    expect(node.asked.filter((peerId) => peerId === STRAGGLER)).toHaveLength(1);
+  });
+
+  it.each([
+    ['before its first page', resetBeforeFirstPage],
+    ['after a page that carried no row', resetAfterPage],
+  ])('settles synced a grace after the others proved the graph, past a peer whose stream resets after a delay %s', async (_label, reset) => {
+    const node = walkNode(async () => {
+      await sleep(RESET_AFTER_MS);
+      return reset();
+    });
+
+    const { result, endedAtMs } = await runJob(node);
+
+    expect(settledAfterProofMs(node, endedAtMs)).toBeGreaterThanOrEqual(GRACE_MS);
+    expect(settledAfterProofMs(node, endedAtMs)).toBeLessThan(GRACE_MS + 2_000);
+    expect(node.stragglerEndedAtMs).toEqual([]);
+    expect(classify(result)).toMatchObject(SYNCED);
+  });
+
+  it('gives a peer whose answer broke off with no row one short retry, and settles on the empty proof', async () => {
+    const node = walkNode(async (attempt) => {
+      await sleep(attempt === 1 ? 3_000 : 1_000);
+      return attempt === 1 ? resetAfterPage() : answeredEmpty(STRAGGLER);
+    });
+
+    const { result } = await runJob(node);
+
+    expect(node.asked.filter((peerId) => peerId === STRAGGLER)).toHaveLength(2);
+    expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({
+      emptyPeers: WALK.length,
+      brokeOffWithoutRowsPeers: 1,
+    });
+    expect(result.cleanPlaneCompletions?.sharedMemory.incompleteResponders).toBeUndefined();
+    expect(classify(result)).toMatchObject(SYNCED);
+  });
+
+  it('bounds that retry by the grace when the peer hangs again', async () => {
+    const node = walkNode(async (attempt) => {
+      await sleep(attempt === 1 ? 3_000 : ROUND_BOUND_MS);
+      return attempt === 1 ? resetAfterPage() : timedOutAfterPage();
+    });
+
+    const { result, endedAtMs } = await runJob(node);
+
+    expect(node.stragglerAskedAtMs).toHaveLength(2);
+    expect(endedAtMs - node.stragglerAskedAtMs[1]!).toBeGreaterThanOrEqual(GRACE_MS);
+    expect(endedAtMs - node.stragglerAskedAtMs[1]!).toBeLessThan(GRACE_MS + 2_000);
+    expect(node.stragglerEndedAtMs).toHaveLength(1);
+    expect(classify(result)).toMatchObject(SYNCED);
+  });
+
+  it('waits for the peer whose durable answer it holds, on a node that still runs the legacy durable lane, and still bounds its retry by the grace', async () => {
+    // Leaving that peer while its shared memory still answers would drop the
+    // durable answer the walk already holds, so pass 1 waits for it. The retry
+    // asks no durable plane, and pass 1 counted that answer: it leaves the peer.
+    const node = walkNode(async (attempt) => {
+      await sleep(attempt === 1 ? RESET_AFTER_MS : ROUND_BOUND_MS);
+      return attempt === 1 ? resetAfterPage() : timedOutAfterPage();
+    }, { legacyDurableLane: true, stragglerPeer: WALK[0] });
+
+    const { result, endedAtMs } = await runJob(node);
+
+    expect(node.durableCalls()).toBe(1);
+    expect(node.stragglerAskedAtMs).toHaveLength(2);
+    expect(node.stragglerEndedAtMs[0]! - node.stragglerAskedAtMs[0]!).toBe(RESET_AFTER_MS);
+    expect(node.stragglerAskedAtMs[1]!).toBeGreaterThanOrEqual(node.stragglerEndedAtMs[0]!);
+    expect(endedAtMs - node.stragglerAskedAtMs[1]!).toBeGreaterThanOrEqual(GRACE_MS);
+    expect(endedAtMs - node.stragglerAskedAtMs[1]!).toBeLessThan(GRACE_MS + 2_000);
+    expect(node.stragglerEndedAtMs).toHaveLength(1);
+    expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({
+      emptyPeers: WALK.length - 1, brokeOffWithoutRowsPeers: 1,
+    });
+    expect(classify(result)).toMatchObject(SYNCED);
+
+    await vi.advanceTimersByTimeAsync(ROUND_BOUND_MS);
+    expect(node.stragglerEndedAtMs).toHaveLength(2);
+  });
+
+  it('keeps the graph unproven when the retry delivers rows and breaks off again', async () => {
+    const node = walkNode(async (attempt, agent) => {
+      if (attempt === 1) {
+        await sleep(3_000);
+        return resetAfterPage();
+      }
+      await sleep(1_000);
+      sharedMemoryPeerDeliveriesFor(agent).record(STRAGGLER, CG, PAGE_ROWS);
+      await sleep(1_000);
+      return resetAfterPage();
+    });
+
+    const { result } = await runJob(node);
+
+    expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({ incompleteResponders: 1 });
+    expect(classify(result)).toMatchObject(UNSYNCED);
+  });
+
+  it('waits for a peer whose partial page carried rows, and keeps the graph unproven when it breaks off', async () => {
+    const node = walkNode(async (_attempt, agent) => {
+      await sleep(1_000);
+      // The page's rows of the graph: data this node may lack.
+      sharedMemoryPeerDeliveriesFor(agent).record(STRAGGLER, CG, PAGE_ROWS);
+      await sleep(ROUND_BOUND_MS - 1_000);
+      return timedOutAfterPage();
+    });
+
+    const { result, endedAtMs } = await runJob(node);
+
+    // The job waited out the straggler's whole round.
+    expect(node.stragglerEndedAtMs).toHaveLength(1);
+    expect(endedAtMs).toBeGreaterThanOrEqual(node.stragglerEndedAtMs[0]!);
+    expect(node.stragglerEndedAtMs[0]! - node.stragglerAskedAtMs[0]!).toBe(ROUND_BOUND_MS);
+    expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({
+      emptyPeers: WALK.length - 1,
+      incompleteResponders: 1,
+    });
+    expect(classify(result)).toMatchObject(UNSYNCED);
+  });
+
+  it('waits the same way for a peer that delivered rows in a round a few minutes before this job', async () => {
+    // Its unverified prefix may still be kept, so its rows may be missing here.
+    const node = walkNode(async () => {
+      await sleep(ROUND_BOUND_MS);
+      return timedOutAfterPage();
+    });
+    sharedMemoryPeerDeliveriesFor(node.agent).record(STRAGGLER, CG, PAGE_ROWS);
+    vi.setSystemTime(Date.now() + 5 * 60_000);
+
+    const { result } = await runJob(node);
+
+    expect(node.stragglerEndedAtMs).toHaveLength(1);
+    expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({ incompleteResponders: 1 });
+    expect(classify(result)).toMatchObject(UNSYNCED);
+  });
+
+  it('waits for every peer, as before, with DKG_CATCHUP_STRAGGLER_GRACE_MS=off', async () => {
+    process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS = 'off';
+    const node = walkNode(async () => {
+      await sleep(ROUND_BOUND_MS);
+      return timedOutAfterPage();
+    });
+
+    const { result } = await runJob(node);
+
+    expect(node.stragglerEndedAtMs).toHaveLength(1);
+    expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({ incompleteResponders: 1 });
+    expect(classify(result)).toMatchObject(UNSYNCED);
+  });
+});

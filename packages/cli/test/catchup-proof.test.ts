@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  addCatchupPlaneEvidence,
   catchupPeerPlaneEvidence,
   catchupPlaneProvenByAuthorityHostedEmpty,
   catchupPlaneProvenByData,
   catchupPlaneProvenByUnanimousEmpty,
   catchupPlaneReady,
+  catchupRoundBrokeOffAnswer,
   catchupUnanimousEmptyPersistable,
 } from '../src/catchup-proof.js';
 
@@ -437,5 +439,126 @@ describe('catch-up plane proof predicates', () => {
       expect(catchupPlaneReady({ ...fifteenEmptyPeers, verifiedDataPeers: 1 }, withData, { isPrivate: false }))
         .toBe(true);
     });
+  });
+});
+
+// The same testnet graph, a later build of that peer: it delivered a page and
+// then hung until its round's bound, or its stream reset, and nothing it
+// delivered was a row of the graph.
+describe('a shared-memory peer that began to answer, delivered no row, and broke off', () => {
+  const noEvidence = { verifiedDataPeers: 0, verifiedPrivateOnlyPeers: 0, emptyPeers: 0 };
+  const sevenEmptyPeers = { ...noEvidence, emptyPeers: 7 };
+  const cleanEmptyRound = {
+    fetchedMetaTriples: 0,
+    fetchedDataTriples: 0,
+    emptyResponses: 7,
+    failedPeers: 0,
+    failedPhases: 0,
+    timedOutPhases: 0,
+    deniedPhases: 0,
+    deferredBackpressure: 0,
+  };
+  /** What the agent reports for each way it broke off. */
+  const transportAfterPage = { failedPhases: 1, interruptedAnswerPhases: 1, backoffWorthyFailures: 1 };
+  const timedOutAfterPage = {
+    timedOutPhases: 1, interruptedAnswerPhases: 1, bytesReceived: 2_048, metadataContinuationYields: 1,
+  };
+
+  it.each([
+    ['its transport failed after a page', transportAfterPage],
+    ['its metadata ran out of time after a page', timedOutAfterPage],
+  ])('is a round that only broke off when %s', (_label, round) => {
+    expect(catchupRoundBrokeOffAnswer(round)).toBe(true);
+  });
+
+  it.each([
+    ['nobody counted the phase as begun', { timedOutPhases: 1, bytesReceived: 2_048 }],
+    ['another phase failed too', { ...transportAfterPage, failedPhases: 2 }],
+    ['the peer was never reached', { ...transportAfterPage, failedPeers: 1 }],
+    ['the peer refused a phase', { ...transportAfterPage, deniedPhases: 1 }],
+    ['this node deferred a phase', { ...transportAfterPage, deferredBackpressure: 1 }],
+    ['this node yielded its own budget', { ...transportAfterPage, localYield: true as const }],
+    ['it fetched metadata', { ...transportAfterPage, fetchedMetaTriples: 3 }],
+    ['it fetched data', { ...transportAfterPage, fetchedDataTriples: 3 }],
+    ['it stored metadata', { ...transportAfterPage, insertedMetaTriples: 3 }],
+    ['it stored data', { ...transportAfterPage, insertedDataTriples: 3 }],
+    ['it dropped data', { ...transportAfterPage, droppedDataTriples: 3 }],
+    ['it named assets held here', { ...transportAfterPage, alreadyHeldAssets: 1 }],
+    ['it named assets the catalog deferred', { ...transportAfterPage, catalogDeferredAssets: 1 }],
+    ['it named superseded assets', { ...transportAfterPage, supersededUnprovenAssets: 1 }],
+    ['its manifest named snapshots', {
+      ...transportAfterPage,
+      swmCoverage: {
+        contextGraphId: 'cg', peerIdSuffix: 'peer', snapshotsResolved: 0, snapshotsTotal: 2,
+        manifestComplete: true, descriptorsAuthoritative: true, missingCount: 2, missingSample: [],
+        materializationFailures: 0,
+      },
+    }],
+  ])('is not one when %s', (_label, round) => {
+    expect(catchupRoundBrokeOffAnswer(round)).toBe(false);
+  });
+
+  it('stands aside with its broken phases when the agent accepted no row from it', () => {
+    expect(catchupPeerPlaneEvidence(transportAfterPage, {
+      plane: 'shared-memory', completedWithoutFailure: false, deliveredNoRows: true,
+    })).toEqual({
+      verifiedDataPeers: 0,
+      verifiedPrivateOnlyPeers: 0,
+      emptyPeers: 0,
+      authorityEmptyPeers: 0,
+      brokeOffWithoutRowsPeers: 1,
+      brokeOffWithoutRowsFailedPhases: 1,
+      brokeOffWithoutRowsTimedOutPhases: 0,
+    });
+    expect(catchupPeerPlaneEvidence(timedOutAfterPage, {
+      plane: 'shared-memory', completedWithoutFailure: false, deliveredNoRows: true,
+    })).toMatchObject({ brokeOffWithoutRowsFailedPhases: 0, brokeOffWithoutRowsTimedOutPhases: 1 });
+  });
+
+  it.each([
+    ['the agent accepted rows from it', { plane: 'shared-memory' as const, deliveredNoRows: false }],
+    ['nobody asked the agent', { plane: 'shared-memory' as const }],
+    ['the plane is durable', { plane: 'durable' as const, deliveredNoRows: true }],
+  ])('is an incomplete responder when %s', (_label, options) => {
+    const evidence = catchupPeerPlaneEvidence(transportAfterPage, { ...options, completedWithoutFailure: false });
+    expect(evidence.incompleteResponders).toBe(1);
+    expect(evidence.brokeOffWithoutRowsPeers).toBeUndefined();
+  });
+
+  it('is an incomplete responder when it failed some other way, rows or not', () => {
+    const materialization = { failedPhases: 1 };
+    expect(catchupPeerPlaneEvidence(materialization, {
+      plane: 'shared-memory', completedWithoutFailure: false, deliveredNoRows: true,
+    }).incompleteResponders).toBe(1);
+  });
+
+  it('adds up across peers', () => {
+    const total = { ...sevenEmptyPeers };
+    addCatchupPlaneEvidence(total, {
+      ...noEvidence, brokeOffWithoutRowsPeers: 1, brokeOffWithoutRowsFailedPhases: 1, brokeOffWithoutRowsTimedOutPhases: 0,
+    });
+    addCatchupPlaneEvidence(total, {
+      ...noEvidence, brokeOffWithoutRowsPeers: 1, brokeOffWithoutRowsFailedPhases: 0, brokeOffWithoutRowsTimedOutPhases: 1,
+    });
+    expect(total).toMatchObject({
+      emptyPeers: 7, brokeOffWithoutRowsPeers: 2, brokeOffWithoutRowsFailedPhases: 1, brokeOffWithoutRowsTimedOutPhases: 1,
+    });
+  });
+
+  it('leaves the others\' empty verdict proven, while any other broken phase still voids it', () => {
+    const standsAside = {
+      ...sevenEmptyPeers,
+      brokeOffWithoutRowsPeers: 2,
+      brokeOffWithoutRowsFailedPhases: 1,
+      brokeOffWithoutRowsTimedOutPhases: 1,
+    };
+    const round = { ...cleanEmptyRound, failedPhases: 1, timedOutPhases: 1 };
+
+    expect(catchupPlaneProvenByUnanimousEmpty(standsAside, round, { isPrivate: false })).toBe(true);
+    expect(catchupPlaneReady(standsAside, round, { isPrivate: false })).toBe(true);
+    expect(catchupPlaneReady(standsAside, { ...round, failedPhases: 2 }, { isPrivate: false })).toBe(false);
+    expect(catchupPlaneReady(standsAside, { ...round, timedOutPhases: 2 }, { isPrivate: false })).toBe(false);
+    expect(catchupPlaneReady({ ...standsAside, incompleteResponders: 1 }, round, { isPrivate: false })).toBe(false);
+    expect(catchupPlaneReady(standsAside, round, { isPrivate: true })).toBe(false);
   });
 });

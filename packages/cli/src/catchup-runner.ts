@@ -25,6 +25,7 @@ const DURABLE_CATCHUP_SETTLEMENT_GRACE_MS = 30_000;
 
 import type { CatchupPhaseProgress, CatchupPlaneCompletionEvidence } from './catchup-proof.js';
 import { catalogOwnsDurablePlane, legacyDurableSyncAllowed, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
+import { catchupPeersThatDeliveredRows } from './catchup-straggler-settle.js';
 import {
   SelectedLaneActivationWait,
   SelectedLaneCoverage,
@@ -1021,6 +1022,8 @@ class WorkerCatchupRunner implements CatchupRunner {
       case 'catalogOwnsDurablePlane':
         // Asked once, after a walk whose durable requests were all refused.
         return catalogOwnsDurablePlane(agent, (args as [string])[0]);
+      case 'sharedMemoryPeersDelivered':
+        return catchupPeersThatDeliveredRows(agent, ...(args as [string, string[], number]));
       default:
         throw new Error(`Unknown catch-up worker invoke method: ${method}`);
     }

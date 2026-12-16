@@ -509,6 +509,8 @@ interface FetchSyncPagesParams {
   maxAcceptedHeapBytesEstimate?: number;
   /** Soft, progress-only page boundary; never interrupts an in-flight request. */
   shouldStopAfterPage?: (progress: SyncPageProgress) => boolean;
+  /** Told the rows of each page as it is accepted; it cannot stop the fetch. */
+  onRowsAccepted?: (rows: number) => void;
   /** Optional bounded agent-local profiles keyed inside the requester. */
   pageSizeProfileCache?: SyncPageSizeProfileCache;
   parseAndFilter: (nquadsText: string, graphUri: string, contextGraphId: string) => Promise<{ quads: Quad[]; totalQuads: number }>;
@@ -646,6 +648,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     maxAcceptedQuads,
     maxAcceptedHeapBytesEstimate,
     shouldStopAfterPage,
+    onRowsAccepted,
     pageSizeProfileCache,
     parseAndFilter,
     send,
@@ -1050,12 +1053,16 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       }
 
       if (parsed.totalQuads === 0) {
-        if (parsed.quads.length > 0) appendInPlace(allQuads, parsed.quads);
+        if (parsed.quads.length > 0) {
+          appendInPlace(allQuads, parsed.quads);
+          onRowsAccepted?.(parsed.quads.length);
+        }
         break;
       }
 
       appendInPlace(allQuads, parsed.quads);
       offset += parsed.totalQuads;
+      if (parsed.quads.length > 0) onRowsAccepted?.(parsed.quads.length);
       // Keep the size that actually crossed the path. The requester policy
       // probes upward only after sustained success, at most doubling each time.
       adaptivePageSizer.onPageSuccess();
