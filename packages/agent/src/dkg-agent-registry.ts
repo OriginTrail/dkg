@@ -1030,12 +1030,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
    * Called on boot when no agents have been previously registered.
    */
   public async autoRegisterDefaultAgent(this: DKGAgent): Promise<void> {
-    let opKey = this.config.chainConfig?.operationalKeys?.[0];
-    if (!opKey && typeof (this.chain as any).getOperationalPrivateKey === 'function') {
-      try {
-        opKey = (this.chain as any).getOperationalPrivateKey();
-      } catch { /* adapter without key — skip */ }
-    }
+    const opKey = this.operationalAgentKey();
     if (!opKey) return;
 
     const path = this.keystorePath();
@@ -1065,10 +1060,12 @@ export class AgentRegistryMethods extends DKGAgentBase {
    * Settle the node's default agent once at start, after `loadAgentsFromStore` restored the persisted one,
    * and persist it when it changes: with an external signer, the account `externalSignerDefaultAgent` picks; with authors
    * held on the node, the agent key `nodeHeldDefaultAgentOr` picks; otherwise (or with no such key) the persisted default, else the first agent, else one from the operational key.
+   * Without an external signer, a default agent the store lost while the keystore kept it is restored first.
    */
   async reconcileDefaultAgent(this: DKGAgent): Promise<void> {
     const authors = signsThroughExternalSigner(this.chain) ? this.config?.authorSigners : undefined;
     if (this.localAgents.size === 0 && authors === undefined) return this.autoRegisterDefaultAgent();
+    if (authors === undefined && await this.savedDefaultAgentMissing()) await this.autoRegisterDefaultAgent();
     const previous = this.defaultAgentAddress;
     const kept = previous ?? this.localAgents.values().next().value?.agentAddress;
     const target = authors === undefined ? (this.config?.nodeHeldAuthor === true ? this.nodeHeldDefaultAgentOr(kept) : kept) : await externalSignerDefaultAgent(this, authors, kept, this.config.name ?? 'owner', this.config.framework);
@@ -1076,6 +1073,30 @@ export class AgentRegistryMethods extends DKGAgentBase {
     this.defaultAgentAddress = target;
     await this.markDefaultAgent(target).catch(() => {});
     this.log.info(createOperationContext('system'), `Default agent is now ${target}${previous === undefined ? '' : ` (was ${previous})`}`);
+  }
+
+  /** The first operational wallet's private key, which the default agent is made from, if the node holds one. */
+  private operationalAgentKey(this: DKGAgent): string | undefined {
+    const configured = this.config.chainConfig?.operationalKeys?.[0];
+    if (configured || typeof (this.chain as any).getOperationalPrivateKey !== 'function') return configured;
+    try {
+      return (this.chain as any).getOperationalPrivateKey();
+    } catch {
+      return undefined; // an adapter without a key
+    }
+  }
+
+  /**
+   * Whether the store lists agents but neither a default one nor the first operational wallet's, while the keystore
+   * holds that wallet's saved credentials. A store reset leaves this when a registration that was still pending is
+   * replayed into the empty store: the default agent's registration is never kept as pending, so nothing replays it.
+   */
+  private async savedDefaultAgentMissing(this: DKGAgent): Promise<boolean> {
+    const opKey = this.defaultAgentAddress === undefined ? this.operationalAgentKey() : undefined;
+    if (!opKey) return false;
+    const operational = agentKeyWallet(opKey).address.toLowerCase();
+    if ([...this.localAgents.keys()].some(address => address.toLowerCase() === operational)) return false;
+    return Object.hasOwn(await this.loadKeystore(), operational);
   }
 
   // ---------------------------------------------------------------------------

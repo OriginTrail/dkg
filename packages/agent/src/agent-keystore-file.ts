@@ -92,15 +92,20 @@ export class AgentKeystoreReadError extends Error {
   }
 }
 
+const UNSECURED = {
+  owner: 'it must be a regular file owned by the user the node runs as. Give that user ownership of the file, then start the node again.',
+  mode: 'the file system did not keep mode 0600. Move the data directory to a file system that keeps POSIX modes, then start the node again.',
+};
+
 /** Backup tools may restore a valid keystore with overly permissive POSIX modes. */
 export async function secureAgentKeystore(path: string): Promise<void> {
   if (process.platform === 'win32') return;
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const info = await file.stat();
-    if (!info.isFile() || info.uid !== process.getuid?.()) throw new Error('Expected a regular keystore owned by this user');
+    if (!info.isFile() || info.uid !== process.getuid?.()) throw new Error(`Cannot secure agent keystore ${path}: ${UNSECURED.owner}`);
     if ((info.mode & 0o777) !== 0o600) await file.chmod(0o600);
-    if (((await file.stat()).mode & 0o777) !== 0o600) throw new Error('Cannot secure agent keystore permissions');
+    if (((await file.stat()).mode & 0o777) !== 0o600) throw new Error(`Cannot secure agent keystore ${path}: ${UNSECURED.mode}`);
   } finally {
     await file.close();
   }

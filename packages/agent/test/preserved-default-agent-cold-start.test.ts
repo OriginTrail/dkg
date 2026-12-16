@@ -13,6 +13,8 @@ import {
 
 /** A keystore save fails at the rename onto a path set here: its temp file was written and synced. */
 const failingChmods = vi.hoisted(() => new Set<string>());
+/** A chmod on a path set here succeeds without changing the mode, as on file systems without POSIX modes. */
+const ignoredChmods = vi.hoisted(() => new Set<string>());
 const failingSyncs = vi.hoisted(() => new Set<string>());
 const failingReplaces = vi.hoisted(() => new Map<string, Error>());
 vi.mock('node:fs/promises', async importOriginal => {
@@ -24,6 +26,7 @@ vi.mock('node:fs/promises', async importOriginal => {
       if (failingChmods.has(String(args[0]))) {
         handle.chmod = async () => { throw Object.assign(new Error('permission repair denied'), { code: 'EACCES' }); };
       }
+      if (ignoredChmods.has(String(args[0]))) handle.chmod = async () => {};
       if (failingSyncs.delete(String(args[0]))) {
         handle.sync = async () => { throw Object.assign(new Error('directory sync failed'), { code: 'EIO' }); };
       }
@@ -47,6 +50,7 @@ const agents: DKGAgent[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
   failingChmods.clear();
+  ignoredChmods.clear();
   failingSyncs.clear();
   failingReplaces.clear();
   await Promise.all(agents.splice(0).map(agent => agent.store.close()));
@@ -643,8 +647,87 @@ describe('cold default-agent registration with an existing keystore', () => {
     expect(replay).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { stopped: false },
+    { stopped: true },
+  ])('restores the saved default agent after a store reset replays a pending registration (stop between $stopped)', async ({ stopped }) => {
+    const before = await mkdtemp(join(tmpdir(), 'dkg-default-before-reset-')); dirs.push(before);
+    const operational = ethers.Wallet.createRandom().privateKey;
+    const agent = await coldAgent(operational, before);
+    await agent.autoRegisterDefaultAgent();
+    vi.spyOn(agent.store, 'insert').mockRejectedValueOnce(new Error('RDF offline'));
+    await expect(agent.registerAgent('writer', { framework: 'example' })).rejects.toThrow('RDF offline');
+    const owner = (agent as any).localAgents.get(agent.getDefaultAgentAddress());
+    const writer = agent.listLocalAgents().find(record => record.name === 'writer')!;
+    await agent.store.close();
+    agents.splice(agents.indexOf(agent), 1);
+
+    // The store is reset: the data directory keeps only the keystore.
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-default-after-reset-')); dirs.push(dir);
+    const path = agentKeystorePath(dir);
+    await writeFile(path, await readFile(agentKeystorePath(before)), { mode: 0o600 });
+    const saved = JSON.parse(await readFile(path, 'utf8'));
+    expect(saved[writer.agentAddress.toLowerCase()].pendingRegistration).toMatchObject({ name: 'writer' });
+
+    if (stopped) {
+      // The node stops after the replay and before the default agent is restored.
+      const interrupted = await coldAgent(operational, dir);
+      vi.spyOn(interrupted, 'autoRegisterDefaultAgent').mockRejectedValueOnce(new Error('stopped'));
+      await interrupted.loadAgentsFromStore();
+      await expect(interrupted.reconcileDefaultAgent()).rejects.toThrow('stopped');
+      expect(interrupted.getDefaultAgentAddress()).toBeUndefined();
+      await interrupted.store.close();
+      agents.splice(agents.indexOf(interrupted), 1);
+    }
+
+    const restarted = await coldAgent(operational, dir);
+    await restarted.loadAgentsFromStore();
+    await restarted.reconcileDefaultAgent();
+    expect(restarted.getDefaultAgentAddress()).toBe(owner.agentAddress);
+    expect(restarted.resolveAgentByToken(owner.authToken)).toBe(owner.agentAddress);
+    expect(restarted.resolveAgentByToken(writer.authToken)).toBe(writer.agentAddress);
+    const restored = (restarted as any).localAgents.get(owner.agentAddress);
+    expect(restored.workspaceEncryptionKeys).toEqual(owner.workspaceEncryptionKeys);
+    const after = JSON.parse(await readFile(path, 'utf8'));
+    expect(after[owner.agentAddress.toLowerCase()]).toEqual(saved[owner.agentAddress.toLowerCase()]);
+    expect(after[writer.agentAddress.toLowerCase()].pendingRegistration).toBeUndefined();
+    await restarted.store.close();
+    agents.splice(agents.indexOf(restarted), 1);
+
+    // The store now lists both agents and marks the restored one as the default.
+    const again = await coldAgent(operational, dir);
+    const recover = vi.spyOn(again, 'autoRegisterDefaultAgent');
+    await again.loadAgentsFromStore();
+    await again.reconcileDefaultAgent();
+    expect(recover).not.toHaveBeenCalled();
+    expect(again.getDefaultAgentAddress()).toBe(owner.agentAddress);
+    expect(again.listLocalAgents().map(record => record.name).sort()).toEqual(['preserved-owner', 'writer']);
+  });
+
+  it('leaves the default agent alone when the keystore has no entry for the operational wallet', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-default-other-wallet-')); dirs.push(dir);
+    const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
+    await agent.autoRegisterDefaultAgent();
+    const owner = agent.getDefaultAgentAddress();
+    await agent.store.close();
+    agents.splice(agents.indexOf(agent), 1);
+
+    // Same store and keystore, but a different first operational wallet: nothing to restore for it.
+    const restarted = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
+    await restarted.store.delete([{
+      subject: `did:dkg:agent:${owner}`, predicate: 'https://dkg.network/ontology#isDefaultAgent',
+      object: '"true"', graph: DKGAgent.AGENT_SYSTEM_GRAPH,
+    }]);
+    const recover = vi.spyOn(restarted, 'autoRegisterDefaultAgent');
+    await restarted.loadAgentsFromStore();
+    expect(restarted.getDefaultAgentAddress()).toBeUndefined();
+    await restarted.reconcileDefaultAgent();
+    expect(recover).not.toHaveBeenCalled();
+    expect(restarted.getDefaultAgentAddress()).toBe(owner);
+  });
+
   // Windows does not use POSIX mode bits or O_NOFOLLOW.
-  const restoreCases = process.platform === 'win32' ? ['restore'] : ['restore', 'chmod denied', 'symlink'];
+  const restoreCases = process.platform === 'win32' ? ['restore'] : ['restore', 'chmod denied', 'chmod ignored', 'symlink'];
   it.each(restoreCases)('guards restored credential permissions on startup (%s)', async scenario => {
     const dir = await mkdtemp(join(tmpdir(), 'dkg-registration-permissions-')); dirs.push(dir);
     const wallet = ethers.Wallet.createRandom();
@@ -655,6 +738,7 @@ describe('cold default-agent registration with an existing keystore', () => {
     if (process.platform !== 'win32') await chmod(path, 0o644);
     await agent.store.close(); agents.splice(agents.indexOf(agent), 1);
     if (scenario === 'chmod denied') failingChmods.add(path);
+    if (scenario === 'chmod ignored') ignoredChmods.add(path);
     if (scenario === 'symlink') {
       await rename(path, path + '.backup');
       await symlink(path + '.backup', path);
@@ -662,9 +746,11 @@ describe('cold default-agent registration with an existing keystore', () => {
     const restarted = await coldAgent(wallet.privateKey, dir);
     if (scenario !== 'restore') {
       const insert = vi.spyOn(restarted.store, 'insert');
-      const code = scenario === 'chmod denied' ? 'EACCES' : 'ELOOP';
-      await expect(restarted.loadAgentsFromStore()).rejects.toMatchObject({ code });
-      await expect(restarted.autoRegisterDefaultAgent()).rejects.toMatchObject({ code });
+      const refusal = scenario === 'chmod ignored'
+        ? { message: expect.stringContaining(`Cannot secure agent keystore ${path}: the file system did not keep mode 0600`) }
+        : { code: scenario === 'chmod denied' ? 'EACCES' : 'ELOOP' };
+      await expect(restarted.loadAgentsFromStore()).rejects.toMatchObject(refusal);
+      await expect(restarted.autoRegisterDefaultAgent()).rejects.toMatchObject(refusal);
       expect(insert).not.toHaveBeenCalled();
       expect(restarted.listLocalAgents()).toEqual([]);
       expect(restarted.resolveAgentByToken(agent.listLocalAgents()[0].authToken)).toBeUndefined();
