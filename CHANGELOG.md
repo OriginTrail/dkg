@@ -4,6 +4,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Added
+
+- Marketplace sellers can set `backend.api` to `responses` for an OpenAI
+  service and choose `reasoningEffortWithTools` for tool calls. Buyers
+  keep the same API. Reported output usage includes reasoning tokens.
+  Existing services continue to use Chat Completions. (#4248)
+
 ### Changed
 
 - The node UI shows its Marketplace section to every user. Opening the UI

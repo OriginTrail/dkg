@@ -274,11 +274,42 @@ describe('a seller using Responses', () => {
     expect(await connectorOf(backend).complete({ ...CALL, maxTokens: 128 })).toEqual({ content, finishReason, promptTokens: 12, completionTokens: 80 });
   });
 
-  it('rejects a broken meter, a failed response and an incomplete call', async () => {
+  it('omits incomplete function arguments while preserving usage and the stop reason', async () => {
+    stubFetch(200, { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+      output: [{ ...output, status: 'incomplete', arguments: '{' }], usage });
+    expect(await connectorOf(backend).complete({ ...CALL, tools: [tool], maxTokens: 128 })).toEqual({
+      content: '', finishReason: 'length', promptTokens: 12, completionTokens: 80,
+    });
+  });
+
+  it('keeps the sanitized reason for a failed Responses answer with HTTP 200', async () => {
+    stubFetch(200, { status: 'failed', error: { message: `unavailable\nkey ${TEST_KEY}` } });
+    await expect(connectorOf(backend, { apiKey: TEST_KEY }).complete({ ...CALL, maxTokens: 128 }))
+      .rejects.toMatchObject({ name: 'UpstreamError', message: 'the backend failed: unavailable key [redacted]' });
+  });
+
+  it('requests encrypted reasoning only for tool calls with a configured reasoning effort', async () => {
+    const reason = { type: 'reasoning', encrypted_content: 'unexpected' };
+    const requests = stubFetch(200, { status: 'completed', output: [reason, output], usage });
+    await connectorOf(backend).complete({ ...CALL, maxTokens: 256 });
+    for (const effort of [undefined, 'none']) {
+      const connector = connectorOf({ ...backend, reasoningEffortWithTools: effort });
+      const answer = await connector.complete({ ...CALL, maxTokens: 256, tools: [tool] });
+      await connector.complete({ messages: [...CALL.messages, { role: 'assistant', ...answer },
+        { role: 'tool', tool_call_id: 'call_1', content: '42' }], maxTokens: 1024 });
+    }
+    expect(requests).toHaveLength(5);
+    for (const { body } of requests) {
+      expect(body).not.toHaveProperty('include');
+      expect(body.input).not.toContainEqual(reason);
+    }
+  });
+
+  it('rejects a broken meter, failed response and incomplete call in a supposedly complete answer', async () => {
     for (const bad of [
       { status: 'completed', output: [output], usage: { input_tokens: 1 } },
       { status: 'failed', output: [output], usage },
-      { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [output], usage },
+      { status: 'completed', output: [{ ...output, status: 'incomplete' }], usage },
       { status: 'completed', output: [{ ...output, call_id: undefined }], usage },
     ]) {
       stubFetch(200, bad);

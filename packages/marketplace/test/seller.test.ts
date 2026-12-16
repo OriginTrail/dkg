@@ -413,7 +413,7 @@ describe('a call', () => {
 });
 
 it('limits reasoning replay to the signing subscription and its remaining unit allowance', async () => {
-  const first = connectorOf({ kind: 'openai', baseUrl: 'https://example.invalid/v1', model: 'test', api: 'responses' });
+  const first = connectorOf({ kind: 'openai', baseUrl: 'https://example.invalid/v1', model: 'test', api: 'responses', reasoningEffortWithTools: 'medium' });
   const seller = sellerWith({ first });
   await seller.load();
   await seller.tick();

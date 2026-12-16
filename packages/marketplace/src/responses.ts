@@ -57,6 +57,11 @@ export class ResponseContinuations {
   }
 }
 
+export function requestsEncryptedReasoning(settings: ConnectorSettings, call: CompletionCall): boolean {
+  const effort = settings.reasoningEffortWithTools;
+  return !!call.tools?.length && !!effort && effort !== 'none';
+}
+
 // Reconstruct a stateless turn from the buyer's chat history. The identifiers
 // linking function results to calls are call_id, never the provider item id.
 export function responsesRequest(settings: ConnectorSettings, call: ScopedCall, continuations: ResponseContinuations) {
@@ -90,7 +95,8 @@ export function responsesRequest(settings: ConnectorSettings, call: ScopedCall, 
   }
   const choice = call.tool_choice;
   return {
-    model: settings.model, input, include: ['reasoning.encrypted_content'], store: false, stream: false, max_output_tokens: call.maxTokens - reserved,
+    model: settings.model, input, store: false, stream: false, max_output_tokens: call.maxTokens - reserved,
+    ...(requestsEncryptedReasoning(settings, call) ? { include: ['reasoning.encrypted_content'] } : {}),
     ...(typeof settings.temperature === 'number' ? { temperature: settings.temperature } : {}),
     ...(call.tools ? {
       // Chat function schemas are non-strict unless explicitly marked.
@@ -119,7 +125,10 @@ export function responsesChoice(raw: unknown) {
     if (!record(item)) return null;
     if (item.type === 'reasoning') continue;
     if (item.type === 'function_call') {
-      if (partial || (item.status !== undefined && item.status !== 'completed')) return null;
+      // Like Chat Completions, a stopped answer serves text alone. Even a
+      // complete first call may be part of a truncated batch of calls.
+      if (partial) continue;
+      if (item.status !== undefined && item.status !== 'completed') return null;
       calls.push({ type: 'function', id: item.call_id, function: { name: item.name, arguments: item.arguments } });
     } else if (item.type === 'message' && item.role === 'assistant' && Array.isArray(item.content)) {
       for (const part of item.content) {

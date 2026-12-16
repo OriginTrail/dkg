@@ -22,7 +22,7 @@
  * words for why in the error and the seller's log, cut short, the key never,
  * and the error carries the HTTP status it answered (`UpstreamError.status`).
  */
-import { RESPONSES_MIN_OUTPUT, ResponseContinuations, responsesRequest, responsesChoice } from './responses.js';
+import { RESPONSES_MIN_OUTPUT, ResponseContinuations, requestsEncryptedReasoning, responsesRequest, responsesChoice } from './responses.js';
 import { readFile } from 'node:fs/promises';
 import { WireError, answerFromWire, type Answer, type FinishReason, type InferenceBody } from './wire.js';
 
@@ -309,6 +309,10 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
         throw new UpstreamError(`the backend answered ${res.status}${said ? `: ${said}` : ''}`, res.status);
       }
       const raw: unknown = await res.json().catch(() => null);
+      if (responses && raw && typeof raw === 'object' && 'status' in raw && raw.status === 'failed') {
+        const reason = backendMessageOf(raw, key, credentials);
+        throw new UpstreamError(reason ? `the backend failed: ${reason}` : 'the backend failed');
+      }
       const out = responses ? responsesChoice(raw) : raw as {
         choices?: Array<{ message?: { content?: unknown; tool_calls?: unknown }; finish_reason?: unknown }>;
         usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
@@ -324,7 +328,7 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
       const promptTokens = out?.usage?.prompt_tokens;
       const completionTokens = out?.usage?.completion_tokens;
       if (!isCount(promptTokens) || !isCount(completionTokens)) throw new UpstreamError('the backend answered without token counts');
-      responses?.save(call, answer, raw, completionTokens);
+      if (responses && requestsEncryptedReasoning(settings, call)) responses.save(call, answer, raw, completionTokens);
       const finishReason = choice?.finish_reason === 'length' || choice?.finish_reason === 'content_filter' ? choice.finish_reason : undefined;
       return { ...answer, ...(finishReason ? { finishReason } : {}), promptTokens, completionTokens };
     },
