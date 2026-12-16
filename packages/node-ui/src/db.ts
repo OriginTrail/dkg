@@ -270,11 +270,11 @@ export class DashboardDB {
     // that once took a heavy write burst (e.g. the pre-rc.14 sync-page
     // idempotency firehose) keeps a multi-GB -wal on disk forever. With
     // journal_size_limit set, checkpoints truncate the file back to this
-    // cap. Per-connection setting (not persisted), so it is re-applied on
-    // every open. 64 MiB leaves headroom above the ~4 MiB default
+    // cap. Re-apply this per-connection setting on every open. 64 MiB leaves headroom above the ~4 MiB default
     // autocheckpoint while bounding the worst case.
     this.db.pragma('journal_size_limit = 67108864');
     this.migrate();
+    NodeUiDbMaintenance.ensureExpiryIndexes(this.db);
     this.loadRetentionSetting();
     this.maintenance.pruneAtOpen();
   }
