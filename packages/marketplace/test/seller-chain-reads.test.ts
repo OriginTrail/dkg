@@ -222,3 +222,64 @@ describe('the buyer\'s calls', () => {
     expect(calls).toBe(0);
   });
 });
+
+describe('seller read ownership', () => {
+  it('reads the session key and budgets again after settlement rejects a stale signature', async () => {
+    // A latest-block read saw the old funding. The mock chain settles under the replacement key.
+    const current = (await chain.getSubscription(subscriptionId))!;
+    const reads = chainReads();
+    reads.subscription.mockResolvedValueOnce({ ...current, sessionKey: OTHER_KEY.address });
+    expect(codeOf(await seller.serve(wire(requestFor(), OTHER_KEY), BUYER_PEER))).toBe('ok');
+    clock += seller.landing.completedMarginSeconds + 1;
+    expect(await seller.landNow()).toMatchObject({ refused: 1 });
+    expect(codeOf(await seller.serve(wire(requestFor({ nonce: 1n }), OTHER_KEY), BUYER_PEER))).toBe('BadSignature');
+    expect(codeOf(await seller.serve(wire(requestFor({ nonce: 2n })), BUYER_PEER))).toBe('ok');
+    expect(reads.subscription).toHaveBeenCalledTimes(2);
+    expect(reads.budgets).toHaveBeenCalledTimes(2);
+    expect(calls).toBe(2);
+  });
+
+  it('stops a call blocked on its balance when settlement invalidates the session', async () => {
+    const current = (await chain.getSubscription(subscriptionId))!;
+    const reads = chainReads();
+    reads.subscription.mockResolvedValueOnce({ ...current, sessionKey: OTHER_KEY.address });
+    expect(codeOf(await seller.serve(wire(requestFor(), OTHER_KEY), BUYER_PEER))).toBe('ok');
+    clock += seller.landing.completedMarginSeconds + 1;
+    const paused = Promise.withResolvers<void>();
+    const balance = Promise.withResolvers<bigint>();
+    reads.budgetLeft.mockImplementationOnce(async () => { paused.resolve(); return balance.promise; });
+    const waiting = seller.serve(wire(requestFor({ nonce: 1n }), OTHER_KEY), BUYER_PEER);
+    await paused.promise;
+    try {
+      expect(await seller.landNow()).toMatchObject({ refused: 1 });
+    } finally { balance.resolve(1_000_000n); }
+    expect(codeOf(await waiting)).toBe('Unavailable');
+    expect(calls).toBe(1);
+  });
+
+  it('bounds eight overlapping reads across peers, shares a slot by id and recovers after refusal', async () => {
+    const gate = Promise.withResolvers<void>();
+    const reads = chainReads();
+    reads.subscription.mockImplementation(async () => { await gate.promise; return null; });
+    const ask = (id: number, peer: string) => seller.serve(wire(requestFor({
+      subscriptionId: ethers.zeroPadValue(ethers.toBeHex(id), 32),
+    })), peer).then(codeOf);
+    const pending = Array.from({ length: 8 }, (_, i) => ask(i + 1, 'peer-' + i));
+    const shared = ask(1, 'another');
+    try {
+      expect(await ask(9, 'ninth')).toBe('Unavailable');
+      expect(reads.subscription).toHaveBeenCalledTimes(8);
+    } finally { gate.resolve(); }
+    expect(await Promise.all([...pending, shared])).toEqual(Array(9).fill('SubscriptionNotFound'));
+    expect(await ask(9, 'ninth')).toBe('SubscriptionNotFound');
+    expect(reads.subscription).toHaveBeenCalledTimes(9);
+  });
+
+  it('releases a failed read for a later request even when the adapter throws synchronously', async () => {
+    const reads = chainReads();
+    reads.subscription.mockImplementationOnce(() => { throw new Error('read failed'); });
+    expect(codeOf(await seller.serve(wire(requestFor()), BUYER_PEER))).toBe('Unavailable');
+    expect(codeOf(await seller.serve(wire(requestFor()), BUYER_PEER))).toBe('ok');
+    expect(reads.subscription).toHaveBeenCalledTimes(2);
+  });
+});

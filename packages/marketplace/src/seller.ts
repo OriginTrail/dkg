@@ -22,10 +22,10 @@
  *   subscription's, a call reads nothing from chain but that subscription:
  *   the chain's time is the last tick's, moved on by this host's clock, and
  *   the request's signer is recovered before the subscription is read. A
- *   subscription once read is kept for its epoch, and an id with none is kept
+ *   subscription is kept until settlement disagrees or the epoch ends. A missing id is kept
  *   as missing for a while; a peer may start only so many reads of
  *   subscriptions not kept, and only so many run at once. A subscription's
- *   budgets are read once its signature checks, and again only when they fund
+ *   budgets are read once its signature checks, and again on invalidation or when they fund
  *   no budget for the call's service. The call is then cut to the units the
  *   request allows, and
  *   its receipt signed by an operational wallet. A call with tools is taken
@@ -218,11 +218,11 @@ export class Seller {
   private readonly failed = new Map<string, ServeRefusal>();
   /**
    * subscription id => the subscription as read, `null` when there was none: a found one until its epoch has
-   * passed, as nothing a call is checked against changes in it, and a missing one until `missingUntil`.
+   * passed or landing invalidates it, and a missing one until `missingUntil`.
    */
   private readonly subscriptions = new Map<string, { subscription: Subscription | null; missingUntil: number }>();
   /** subscription id => its read in flight: calls that name it meanwhile wait for that read. */
-  private readonly subscriptionReads = new Map<string, Promise<Subscription | null>>();
+  private readonly subscriptionReads = new Map<string, Promise<Subscription | null | 'busy'>>();
   /** subscription id => its budgets as last read. A top-up only adds to them or appends new ones. */
   private readonly budgets = new Map<string, ServiceBudget[]>();
   /** peer => the reads of subscriptions not kept it may still start, and when that was counted. */
@@ -247,7 +247,15 @@ export class Seller {
     ]));
     this.landing = deps.landing ?? DEFAULT_LANDING;
     this.ledger = new SellerLedger(deps.dir, deps.log);
-    this.lander = new Lander({ chain: deps.chain, ledger: this.ledger, settings: this.landing, ...(deps.log ? { log: deps.log } : {}) });
+    this.lander = new Lander({
+      chain: deps.chain, ledger: this.ledger, settings: this.landing, ...(deps.log ? { log: deps.log } : {}),
+      invalidateSubscription: subscriptionId => {
+        const id = subscriptionId.toLowerCase();
+        this.subscriptions.delete(id);
+        this.subscriptionReads.delete(id);
+        this.budgets.delete(id);
+      },
+    });
     this.calls = new CallServices({
       chain: deps.chain, ledger: this.ledger, signer: deps.signer, services: deps.calls ?? [],
       failedOnce: (digest, refused) => this.failedOnce(digest, refused), ...(deps.log ? { log: deps.log } : {}),
@@ -487,7 +495,7 @@ export class Seller {
     if (subscription.epoch !== times.epoch) return refusal('NotCurrentEpoch');
     if (signer !== ethers.getAddress(subscription.sessionKey)) return refusal('BadSignature');
     if (request.issuedAt < subscription.startsAt) return refusal('NotYetValid');
-    const budgets = await this.budgetsOf(request.subscriptionId, request.serviceId);
+    const budgets = await this.budgetsOf(request.subscriptionId, request.serviceId, subscription);
     const budgetIndex = budgets.findIndex((b) => b.serviceId.toLowerCase() === request.serviceId && (!definition || b.serviceClass === SERVICE_CLASS_QUERY));
     if (budgetIndex < 0) return refusal('ServiceNotFunded', definition ? 'no query-class budget of the subscription funds this call service' : undefined);
     if (request.pricePerUnit > budgets[budgetIndex]!.maxPricePerUnit) return refusal('PriceOverCap');
@@ -504,6 +512,8 @@ export class Seller {
       // 6. A nonce new to the ledger. 7. Budget left, less this seller's receipts not landed, covers the call.
       if (this.ledger.nonceUsed(request.subscriptionId, request.nonce.toString())) return refusal('NonceUsed');
       const left = await chain.budgetLeft(request.subscriptionId, budgetIndex);
+      // A call may have waited for its turn across a landing disagreement.
+      if (this.subscriptions.get(request.subscriptionId.toLowerCase())?.subscription !== subscription) return refusal('Unavailable');
       if (left - this.ledger.unlanded(request.subscriptionId, budgetIndex) < request.maxValueWei) return refusal('BudgetExhausted');
       // 4 again, by the time the calls before it took, on this host's clock.
       const inTime = () => !this.expiresTooSoon(service, request, times.now + Math.ceil((Date.now() - readAt) / 1_000));
@@ -649,10 +659,12 @@ export class Seller {
     const reading = this.subscriptionReads.get(id);
     if (reading) return reading;
     if (!this.startNewRead(from, now)) return 'busy';
-    const read = (async () => {
-      this.newReadsRunning++;
+    this.newReadsRunning++;
+    // Publish the read before invoking the adapter, including a synchronous throw.
+    const read: Promise<Subscription | null | 'busy'> = Promise.resolve().then(async () => {
       try {
         const subscription = await this.deps.chain.getSubscription(subscriptionId);
+        if (this.subscriptionReads.get(id) !== read) return 'busy';
         this.subscriptions.delete(id);
         this.subscriptions.set(id, { subscription, missingUntil: Date.now() + SUBSCRIPTION_MISSING_MS });
         while (this.subscriptions.size > SUBSCRIPTIONS_KEPT) {
@@ -663,9 +675,9 @@ export class Seller {
         return subscription;
       } finally {
         this.newReadsRunning--;
-        this.subscriptionReads.delete(id);
+        if (this.subscriptionReads.get(id) === read) this.subscriptionReads.delete(id);
       }
-    })();
+    });
     this.subscriptionReads.set(id, read);
     return read;
   }
@@ -682,12 +694,12 @@ export class Seller {
   }
 
   /** A subscription's budgets, once a call its session key signed names it: as kept, unless they fund no `serviceId`. */
-  private async budgetsOf(subscriptionId: string, serviceId: string): Promise<ServiceBudget[]> {
+  private async budgetsOf(subscriptionId: string, serviceId: string, subscription: Subscription): Promise<ServiceBudget[]> {
     const id = subscriptionId.toLowerCase();
     const kept = this.budgets.get(id);
     if (kept?.some((b) => b.serviceId.toLowerCase() === serviceId)) return kept;
     const budgets = await this.deps.chain.getBudgets(subscriptionId);
-    if (this.subscriptions.has(id)) this.budgets.set(id, budgets);
+    if (this.subscriptions.get(id)?.subscription === subscription) this.budgets.set(id, budgets);
     return budgets;
   }
 
