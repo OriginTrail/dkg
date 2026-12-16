@@ -308,7 +308,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
         (row) => Object.fromEntries(Array.from(row, ([key, term]) => [key, termToString(term)])),
         options?.maxResponseBytes,
       );
-      if (options?.maxResponseBytes !== undefined) releaseSelectTerms(rows);
+      releaseSelectTerms(rows);
       return normalized;
     }
 

@@ -1,5 +1,6 @@
 import { mapBoundedSelectResult, mapBoundedConstructResult } from '../src/adapters/bounded-query-result.js';
 import { describe, expect, it, vi } from 'vitest';
+import oxigraph from 'oxigraph';
 
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
 import {
@@ -46,7 +47,7 @@ describe('OxigraphStore query result contract', () => {
     };
     const plain = { termType: 'NamedNode', value: 'urn:plain' };
     const query = vi.spyOn(native, 'query').mockReturnValue([
-      new Map([['a', shared], ['b', plain]]), new Map([['a', shared]]),
+      new Map<string, typeof plain>([['a', shared], ['b', plain]]), new Map([['a', shared]]),
     ]);
     try {
       await expect(store.query('SELECT * WHERE {}', { maxResponseBytes: 1024 })).resolves.toEqual({
@@ -59,14 +60,33 @@ describe('OxigraphStore query result contract', () => {
     }
   });
 
-  it('bounds cleanup work and leaves oversized or unbounded reads on the GC path', async () => {
+  it('disposes real Oxigraph SELECT wrappers with and without a byte limit', async () => {
+    const store = new OxigraphStore();
+    const iri = vi.spyOn(oxigraph.NamedNode.prototype as oxigraph.NamedNode & Disposable, Symbol.dispose);
+    const literal = vi.spyOn(oxigraph.Literal.prototype as oxigraph.Literal & Disposable, Symbol.dispose);
+    try {
+      const sparql = 'SELECT (<urn:iri> AS ?iri) ("hello"@en AS ?label) WHERE {}';
+      const expected = { type: 'bindings', bindings: [{ iri: 'urn:iri', label: '"hello"@en' }] };
+      await expect(store.query(sparql, { maxResponseBytes: 1024 })).resolves.toEqual(expected);
+      expect(iri).toHaveBeenCalledTimes(1);
+      expect(literal).toHaveBeenCalledTimes(1);
+      await expect(store.query(sparql)).resolves.toEqual(expected);
+      expect(iri).toHaveBeenCalledTimes(2);
+      expect(literal).toHaveBeenCalledTimes(2);
+    } finally {
+      literal.mockRestore();
+      iri.mockRestore();
+      await store.close();
+    }
+  });
+
+  it('bounds cleanup work and preserves the early response limit rejection', async () => {
     const store = new OxigraphStore();
     const native = (store as unknown as { store: { query(sparql: string): unknown } }).store;
     const dispose = vi.fn();
     const row = new Map([['v', { termType: 'NamedNode', value: 'urn:test', [Symbol.dispose]: dispose }]]);
     const query = vi.spyOn(native, 'query').mockReturnValue([row]);
     try {
-      await store.query('SELECT * WHERE {}');
       await expect(store.query('SELECT * WHERE {}', { maxResponseBytes: 1 }))
         .rejects.toBeInstanceOf(StoreResponseTooLargeError);
       query.mockReturnValue([...Array(8192).fill(new Map()), row]);
