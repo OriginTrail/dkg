@@ -29,6 +29,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import {
+  activeRpcRequestAbortSignal,
   MockChainAdapter,
   normalizeKnowledgeAssetUpdateIdentity,
   type KnowledgeAssetUpdateIdentity,
@@ -1559,9 +1560,11 @@ describe('VM refresh worker (#2858)', () => {
     const { internals, kas, chain, updateOnChain, fetches, view } = await bootMember();
     const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    let ambient: AbortSignal | undefined;
     let active: AbortSignal | undefined;
     const stuck = (_id: bigint, options?: { signal?: AbortSignal }) => {
       active = options?.signal;
+      ambient = activeRpcRequestAbortSignal();
       return never();
     };
     if (step === 'latest root') vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(stuck);
@@ -1572,6 +1575,8 @@ describe('VM refresh worker (#2858)', () => {
     const warn = vi.spyOn(internals.log, 'warn');
     await internals.startVmRefreshWorker(CG, CG, () => true);
     expect(active?.aborted).toBe(true);
+    expect(ambient).toBe(active);
+    expect(ambient?.aborted).toBe(true);
     expect(logLines(warn)).toContainEqual(expect.stringContaining(`${step} timed out after 100ms`));
     expect(internals.vmRefreshQueue.snapshot()).toMatchObject([{ failures: 1, nextAttemptAt: Date.now() + 60_000 }]);
     expect(fetches.calls).toHaveLength(0);
