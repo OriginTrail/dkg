@@ -27,7 +27,7 @@
  */
 
 import { contextGraphMetaGraphUri, type OperationContext } from '@origintrail-official/dkg-core';
-import { throwIfOperationAborted, untilOperationAborted } from '../../bounded-operation.js';
+import { fetchDurableMeta } from './durable-meta-transport.js';
 import { hasSyncAdmissionSource } from '../attempt-telemetry.js';
 import type { SyncPhase } from '../auth/request-build.js';
 import { getSyncCheckpointKey, type SyncCheckpointStore } from '../checkpoint/state.js';
@@ -62,39 +62,6 @@ export interface FreshMetaFetchOptions {
   readonly signal?: AbortSignal;
 }
 
-/** Per agent: the last fetch's turn for each `<peer>\0<graph>`; it settles when that fetch does. */
-const freshMetaFetchTurns = new WeakMap<object, Map<string, Promise<void>>>();
-
-/**
- * `fetch` after every earlier one of `key`. Without an earlier one it starts in
- * the caller's turn of the event loop, as a fetch did before turns existed:
- * the curator refresh's single-flight is observed in that turn, and
- * `withKeyedLocks` always starts its work a microtask later. A caller whose
- * `signal` aborts is answered at once; a fetch still waiting for its turn
- * then never starts, and the one after it still waits for the one before it.
- */
-function inTurn<T>(
-  turns: Map<string, Promise<void>>,
-  key: string,
-  signal: AbortSignal | undefined,
-  fetch: () => Promise<T>,
-): Promise<T> {
-  const previous = turns.get(key);
-  let release!: () => void;
-  const turn = new Promise<void>((resolve) => { release = resolve; });
-  turns.set(key, turn);
-  const run = async (): Promise<T> => {
-    try {
-      throwIfOperationAborted(signal);
-      return await fetch();
-    } finally {
-      release();
-      if (turns.get(key) === turn) turns.delete(key);
-    }
-  };
-  return untilOperationAborted(previous === undefined ? run() : previous.then(run), signal);
-}
-
 /**
  * Fetch `peerId`'s complete durable `_meta` of `contextGraphId` in a fresh
  * session. Throws as soon as the caller's signal aborts, including while the
@@ -107,13 +74,9 @@ export function fetchFreshContextGraphMeta(
   contextGraphId: string,
   options: FreshMetaFetchOptions,
 ): Promise<SyncPageResult> {
-  let turns = freshMetaFetchTurns.get(agent);
-  if (turns === undefined) {
-    turns = new Map();
-    freshMetaFetchTurns.set(agent, turns);
-  }
-  const peerTurns = turns;
-  const runFetch = () => inTurn(peerTurns, `${peerId}\0${contextGraphId}`, options.signal, () => {
+  const runFetch = () => fetchDurableMeta(agent, peerId, contextGraphId, {
+    kind: 'fresh', signal: options.signal,
+  }, lifetime => {
     agent.syncCheckpoints.delete(getSyncCheckpointKey(peerId, contextGraphId, false, 'meta'));
     return agent.fetchSyncPages(
       ctx,
@@ -123,7 +86,7 @@ export function fetchFreshContextGraphMeta(
       'meta',
       contextGraphMetaGraphUri(contextGraphId),
       options.deadline(),
-      { signal: options.signal, forceFreshSession: true },
+      { signal: options.signal, forceFreshSession: true, lifetime },
     );
   });
   // W1 §5.5 — TRIGGER attribution with a base case.
