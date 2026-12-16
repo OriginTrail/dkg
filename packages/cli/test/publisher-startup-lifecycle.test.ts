@@ -66,6 +66,7 @@ describe('publisher startup ownership and cancellation', () => {
     const destroy = vi.spyOn(EVMChainAdapter.prototype, 'destroy');
     const start = vi.spyOn(AsyncLiftRunner.prototype, 'start');
     const stop = vi.spyOn(AsyncLiftRunner.prototype, 'stop');
+    const beginShutdown = vi.spyOn(AsyncLiftRunner.prototype, 'beginShutdown');
     const processNext = vi.spyOn(TripleStoreAsyncLiftPublisher.prototype, 'processNext')
       .mockResolvedValue(null);
     const closeStore = vi.spyOn(store, 'close');
@@ -90,7 +91,7 @@ describe('publisher startup ownership and cancellation', () => {
       log: vi.fn(),
     };
     return {
-      store, identity, destroy, start, stop, processNext, closeStore, controller,
+      store, identity, destroy, start, stop, beginShutdown, processNext, closeStore, controller,
       begin() {
         const startup = startPublisherRuntimeIfEnabled(args);
         startups.push(startup);
@@ -126,14 +127,15 @@ describe('publisher startup ownership and cancellation', () => {
     const reason = new Error('shutdown while startup recovery owns the store');
     f.controller.abort(reason);
     // No timer/microtask advance: stop must latch in the abort dispatch itself.
-    expect(f.stop).toHaveBeenCalledTimes(1);
-    expect(f.stop.mock.contexts[0]).toBe(f.start.mock.contexts[0]);
+    expect(f.beginShutdown).toHaveBeenCalledTimes(1);
+    expect(f.beginShutdown.mock.contexts[0]).toBe(f.start.mock.contexts[0]);
+    expect(f.stop).not.toHaveBeenCalled();
     expect(f.destroy).not.toHaveBeenCalled();
 
     release.resolve();
     await expect(startup.then(() => undefined)).rejects.toBe(reason);
     expect(f.start).toHaveBeenCalledTimes(1);
-    expect(f.stop).toHaveBeenCalledTimes(2);
+    expect(f.stop).toHaveBeenCalledTimes(1);
     expect(f.processNext).not.toHaveBeenCalled();
     expect(f.destroy.mock.contexts).toEqual(f.identity.mock.contexts);
     await expectBorrowedStoreOpen(f);

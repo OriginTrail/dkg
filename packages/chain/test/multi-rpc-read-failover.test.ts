@@ -276,7 +276,7 @@ describe('multi-RPC read failover (real loopback providers)', () => {
       // ever reached.
       const client = new RpcFailoverClient(
         () => (a as unknown as { providers: JsonRpcProvider[] }).providers.map(
-          (provider, i) => ({ provider, rpcUrl: a.getRpcUrls()[i] }),
+          (provider, i) => ({ providerForRequest: async () => provider, rpcUrl: a.getRpcUrls()[i] }),
         ),
         () => a.chainId,
       );

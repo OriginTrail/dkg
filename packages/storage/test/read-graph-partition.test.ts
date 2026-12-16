@@ -6,6 +6,9 @@ import { contextGraphStorageOwnerCandidates, READ_GRAPH_SEGMENT, readGraphIri, r
 import {
   ATOMIC_GRAPH_REPLACE_STAGING_PREFIX,
   BlazegraphStore,
+  ChangelogStore,
+  PreparedSubjectProjection,
+  tryReplaceSubjectProjection,
   GraphSetIndexStore,
   OxigraphStore,
   OxigraphWorkerStore,
@@ -387,6 +390,39 @@ describe('the read-graph partition guard', () => {
     // The adapter lists in its own order, which depends on what was inserted.
     expect((await readGraphPartitionMaintenanceStore(planted).listGraphs()).sort())
       .toEqual((await readGraphPartitionMaintenanceStore(plain).listGraphs()).sort());
+  });
+
+  it.each([false, true])('accepts partition references as data on a factory store with changelog=%s', async changelog => {
+    const store = await createTripleStore({ backend: 'oxigraph', changelog });
+    opened.push(store);
+    const raw = readGraphPartitionMaintenanceStore(store);
+    const root = 'urn:curator';
+    const reference = quad(META, root, STATE);
+    const prepared = new PreparedSubjectProjection({ graph: META, root, keepPredicates: [] }, [reference]);
+    expect(await tryReplaceSubjectProjection(store, prepared)).toBe(true);
+    expect(await raw.query(`ASK { GRAPH <${META}> { <${root}> <urn:p> <${STATE}> } }`))
+      .toEqual({ type: 'boolean', value: true });
+
+    const dispatch = vi.spyOn(raw, 'update');
+    const target = new PreparedSubjectProjection({ graph: STATE, root, keepPredicates: [] }, [quad(STATE, root)]);
+    await expect(tryReplaceSubjectProjection(store, target)).rejects.toBeInstanceOf(ReadGraphPartitionWriteError);
+    // Arbitrary SPARQL still gets the conservative text check, even with an accurate graph hint.
+    await expect(store.update!(PreparedSubjectProjection.read(prepared).statement, {
+      writtenGraphs: [META], touchedGraphs: [META],
+    })).rejects.toBeInstanceOf(ReadGraphPartitionWriteError);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('refuses a prepared projection targeting a partition before the inner mutation', async () => {
+    const raw = new OxigraphStore();
+    opened.push(raw);
+    const log = new ChangelogStore(raw);
+    const commit = vi.spyOn(log, 'replaceSubjectProjection');
+    const guarded = new ReadGraphPartitionStore(log);
+    const projection = new PreparedSubjectProjection({ graph: STATE, root: 'urn:s', keepPredicates: [] }, []);
+    await expect(guarded.replaceSubjectProjection!(projection)).rejects.toBeInstanceOf(ReadGraphPartitionWriteError);
+    expect(commit).not.toHaveBeenCalled();
+    expect(await log.headSeq()).toBe(0);
   });
 
   it('exposes each optional capability exactly when the store below has it', () => {

@@ -67,7 +67,6 @@ function makePolicyAdapter(views: { primary: EndpointViews; backup: EndpointView
   const a: any = new EVMChainAdapter(minimalConfig());
   a.initialized = true;
   a.init = async () => { a.initialized = true; };
-  a.ensureConfiguredStaticChainIdValidated = async () => {};
 
   const p0 = {}; const p1 = {};
   a.providers = [p0, p1];
