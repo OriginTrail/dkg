@@ -92,6 +92,11 @@ interface SelectedSwmMetaFetcherLifecycle {
    * useful incomplete prefix that remains eligible for a later invocation.
    */
   settleOuterInvocation(): SelectedSwmMetaRetentionState;
+  /**
+   * Whether the graph's continuation is kept: a metadata prefix holding rows,
+   * or a complete manifest whose snapshot walk is incomplete.
+   */
+  retains(contextGraphId: string): boolean;
   cleanup(): void;
 }
 
@@ -185,6 +190,11 @@ export class SelectedSwmMetaTransferOwner {
 
   isIdle(): boolean {
     return this.#pendingRuns === 0 && !this.#fetcher;
+  }
+
+  /** Whether this owner keeps a continuation of the graph. */
+  retains(contextGraphId: string): boolean {
+    return this.#fetcher !== undefined && this.#lifecycle(this.#fetcher).retains(contextGraphId);
   }
 
   async close(): Promise<void> {
@@ -719,6 +729,12 @@ export function createSelectedSwmMetaFetcher(options: {
         }
       }
       return retentionState();
+    },
+    retains(contextGraphId) {
+      const state = states.get(contextGraphId);
+      if (!state || !hasRetainedContinuation(state)) return false;
+      const expiryAtMs = retainedContinuationExpiry(state);
+      return activeContextGraphs.has(contextGraphId) || expiryAtMs === undefined || expiryAtMs > now();
     },
     cleanup() {
       for (const [contextGraphId, state] of states) release(contextGraphId, state);

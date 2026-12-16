@@ -4,6 +4,7 @@ import {
   SelectedSwmMetaTransferOwner,
   type SelectedSwmMetaFetcher,
 } from './selected-swm-meta-fetcher.js';
+import type { SharedMemoryPeerDeliveries } from './shared-memory-peer-deliveries.js';
 
 /** One run of a peer that has not settled yet. */
 interface PendingTransfer {
@@ -28,6 +29,13 @@ interface PendingTransfer {
  * the prefix expired) or the coordinator closes, so the next run of those
  * graphs resumes where this one stopped. A run that names no graphs waits for
  * every earlier run of its peer, and every later one waits for it.
+ *
+ * Given the agent's delivery registry, it counts a peer whose continuation of a
+ * graph it keeps as one that delivered rows of it. A kept prefix holds rows not
+ * verified yet, and a kept walk names snapshots not held yet. No fixed window
+ * bounds either: a prefix's expiry moves on with every page that moves its
+ * cursor, even one whose rows were all filtered out, and a walk's with every
+ * round that resumes it.
  */
 export class SelectedSwmMetaTransferCoordinator {
   readonly #owners = new Map<string, SelectedSwmMetaTransferOwner>();
@@ -41,8 +49,26 @@ export class SelectedSwmMetaTransferCoordinator {
 
   #closed = false;
 
-  constructor(options: { readonly now?: () => number } = {}) {
+  readonly #stopCounting: (() => void) | undefined;
+
+  constructor(options: {
+    readonly now?: () => number;
+    readonly deliveries?: SharedMemoryPeerDeliveries;
+  } = {}) {
     this.#now = options.now ?? (() => Date.now());
+    this.#stopCounting = options.deliveries?.countRetained(
+      (remotePeerId, contextGraphId) => this.retains(remotePeerId, contextGraphId),
+    );
+  }
+
+  /** Whether an owner of the peer keeps a continuation of the graph. */
+  retains(remotePeerId: string, contextGraphId: string): boolean {
+    if (this.#owners.get(remotePeerId)?.retains(contextGraphId)) return true;
+    const sidePrefix = `${remotePeerId}\u0000`;
+    for (const [key, owner] of this.#sideOwners) {
+      if (key.startsWith(sidePrefix) && owner.retains(contextGraphId)) return true;
+    }
+    return false;
   }
 
   run<T>(
@@ -87,6 +113,7 @@ export class SelectedSwmMetaTransferCoordinator {
 
   async close(): Promise<void> {
     this.#closed = true;
+    this.#stopCounting?.();
     const owners = [...this.#owners.values(), ...this.#sideOwners.values()];
     await Promise.all(owners.map((owner) => owner.close()));
     this.#owners.clear();

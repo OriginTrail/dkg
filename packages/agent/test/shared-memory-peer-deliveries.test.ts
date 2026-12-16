@@ -70,6 +70,25 @@ describe('the rows each peer delivered of a graph', () => {
     expect(deliveries.deliveredSince('peer-a', 'b/cg', 0)).toBe(true);
   });
 
+  it('counts a peer whose continuation of the graph is kept, however old its rows, until told to stop', () => {
+    const time = clock();
+    const deliveries = new SharedMemoryPeerDeliveries({ now: time.now });
+    deliveries.record('peer-a', CG, 1);
+    time.advance(2 * SHARED_MEMORY_DELIVERY_LOOKBACK_MS);
+    const since = time.at() - SHARED_MEMORY_DELIVERY_LOOKBACK_MS;
+    expect(deliveries.deliveredSince('peer-a', CG, since)).toBe(false);
+
+    const stopCounting = deliveries.countRetained(
+      (peerId, contextGraphId) => peerId === 'peer-a' && contextGraphId === CG,
+    );
+
+    expect(deliveries.deliveredSince('peer-a', CG, since)).toBe(true);
+    expect(deliveries.deliveredSince('peer-a', 'cg-other', since)).toBe(false);
+    expect(deliveries.deliveredSince('peer-b', CG, since)).toBe(false);
+    stopCounting();
+    expect(deliveries.deliveredSince('peer-a', CG, since)).toBe(false);
+  });
+
   it('forgets a delivery past its retention, and answers for what it forgot as delivered', () => {
     const time = clock();
     const deliveries = new SharedMemoryPeerDeliveries({ now: time.now });

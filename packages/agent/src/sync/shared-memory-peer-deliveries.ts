@@ -10,13 +10,15 @@
  *
  * Only times are kept, never rows. An entry this registry had to forget answers
  * every later question about its window as "delivered", so forgetting never
- * makes a peer look quiet.
+ * makes a peer look quiet. Nor does age: while this node keeps a peer's
+ * continuation of the graph (`countRetained`), the peer counts as delivered
+ * however long ago its rows came.
  */
 
 /**
- * How far before a job a catch-up looks. Rows a peer delivered that long ago
- * may still wait, never verified, in a selected transfer's retained metadata
- * prefix, which is kept 10 minutes past its last progress.
+ * How far before a job a catch-up looks for rows a peer delivered: a round a
+ * few minutes before it may have left them unverified. Rows still kept in a
+ * selected transfer's continuation count however old they are.
  */
 export const SHARED_MEMORY_DELIVERY_LOOKBACK_MS = 15 * 60_000;
 /** Longer than the lookback and a catch-up job together. */
@@ -30,6 +32,8 @@ export class SharedMemoryPeerDeliveries {
   readonly #now: () => number;
   /** The newest delivery time this registry forgot. */
   #forgottenThroughMs = Number.NEGATIVE_INFINITY;
+  /** Whether this node still keeps a continuation from the peer for the graph. */
+  readonly #retainers = new Set<(peerId: string, contextGraphId: string) => boolean>();
 
   constructor(options: { readonly now?: () => number } = {}) {
     this.#now = options.now ?? (() => Date.now());
@@ -45,12 +49,26 @@ export class SharedMemoryPeerDeliveries {
     this.#prune(nowMs);
   }
 
-  /** Whether the peer delivered any row of the graph at or after `sinceMs`. */
+  /**
+   * Also count a peer while `retains` says this node keeps its continuation of
+   * the graph: rows it delivered, never verified, or snapshots its manifest
+   * names that are not held yet. Returns the call that stops counting it.
+   */
+  countRetained(retains: (peerId: string, contextGraphId: string) => boolean): () => void {
+    this.#retainers.add(retains);
+    return () => { this.#retainers.delete(retains); };
+  }
+
+  /**
+   * Whether the peer delivered any row of the graph at or after `sinceMs`, or
+   * this node still keeps its continuation of the graph.
+   */
   deliveredSince(peerId: string, contextGraphId: string, sinceMs: number): boolean {
     this.#prune(this.#now());
     const lastRowsAtMs = this.#lastRowsAtMs.get(deliveryKey(peerId, contextGraphId));
     return (lastRowsAtMs !== undefined && lastRowsAtMs >= sinceMs)
-      || this.#forgottenThroughMs >= sinceMs;
+      || this.#forgottenThroughMs >= sinceMs
+      || [...this.#retainers].some((retains) => retains(peerId, contextGraphId));
   }
 
   #prune(nowMs: number): void {

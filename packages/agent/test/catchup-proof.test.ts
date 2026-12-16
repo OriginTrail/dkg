@@ -616,6 +616,9 @@ describe('a shared-memory peer that began to answer, delivered no row, and broke
     expect(catchupPlaneReady(standsAside, round, { isPrivate: false })).toBe(true);
     expect(catchupPlaneReady(standsAside, { ...round, failedPhases: 2 }, { isPrivate: false })).toBe(false);
     expect(catchupPlaneReady(standsAside, { ...round, timedOutPhases: 2 }, { isPrivate: false })).toBe(false);
+    // Counts that disagree the other way leave it unproven too.
+    expect(catchupPlaneReady(standsAside, { ...round, failedPhases: 0 }, { isPrivate: false })).toBe(false);
+    expect(catchupPlaneReady(standsAside, { ...round, timedOutPhases: 0 }, { isPrivate: false })).toBe(false);
     expect(catchupPlaneReady({ ...standsAside, incompleteResponders: 1 }, round, { isPrivate: false })).toBe(false);
     expect(catchupPlaneReady(standsAside, round, { isPrivate: true })).toBe(false);
   });

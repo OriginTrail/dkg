@@ -10,6 +10,13 @@ import type { OperationContext } from '@origintrail-official/dkg-core';
 import { createSelectedSwmMetaFetcher } from '../src/sync/selected-swm-meta-fetcher.js';
 import { SelectedSwmMetaTransferCoordinator } from '../src/sync/selected-swm-meta-transfer-coordinator.js';
 import { createSelectedSwmMetaRetentionBudget } from '../src/sync/selected-swm-meta-budget.js';
+import {
+  SHARED_MEMORY_DELIVERY_LOOKBACK_MS,
+  SharedMemoryPeerDeliveries,
+  sharedMemoryPeerDeliveriesFor,
+} from '../src/sync/shared-memory-peer-deliveries.js';
+import { DKGAgentBase } from '../src/dkg-agent-base.js';
+import { DURABLE_DATA_SYNC_SESSION_TTL_MS } from '../src/sync/durable-session.js';
 import { UNRESTRICTED_SYNC_WORK } from '../src/sync/work-admission.js';
 
 const PEER = 'peer-one';
@@ -86,6 +93,42 @@ function metadataRequest(contextGraphId: string, deadline = Date.now() + 1_000) 
     deadline,
     workAdmission: UNRESTRICTED_SYNC_WORK,
   };
+}
+
+/**
+ * A peer whose first page of a graph carries one row of it and whose later
+ * pages carry only rows of other graphs, which the requester filters out:
+ * the cursor moves on and the prefix keeps that one row.
+ */
+function filteredPagesFetcherFactory(now: () => number) {
+  const pages = new Map<string, number>();
+  return vi.fn(() => createSelectedSwmMetaFetcher({
+    remotePeerId: PEER,
+    requesterScope: 'selected-swm-meta:retained:graphs-filtered',
+    retentionBudget: createSelectedSwmMetaRetentionBudget({
+      maxRows: 100,
+      maxBytesEstimate: 1024 * 1024,
+      maxPrefixRows: 100,
+      maxPrefixBytesEstimate: 1024 * 1024,
+    }),
+    deleteCheckpoint: () => {},
+    now,
+    fetchPage: async (request) => {
+      const page = (pages.get(request.contextGraphId) ?? 0) + 1;
+      pages.set(request.contextGraphId, page);
+      return {
+        quads: page === 1
+          ? [{ subject: `urn:${request.contextGraphId}:1`, predicate: 'urn:p', object: '"o"', graph: 'urn:meta' }]
+          : [],
+        bytesReceived: 1,
+        resumedFromOffset: page - 1,
+        nextOffset: page,
+        checkpointKey: `${request.contextGraphId}:checkpoint`,
+        completed: false,
+        timedOut: true,
+      };
+    },
+  }));
 }
 
 /** A transfer the test holds open until it releases it. */
@@ -323,5 +366,96 @@ describe('selected SWM metadata transfers of one peer across Context Graphs', ()
     await expect(waiting).rejects.toMatchObject({ name: 'AbortError' });
     await expect(coordinator.run(PEER, createFetcher, async () => 'late', ['cg-c']))
       .rejects.toMatchObject({ name: 'AbortError' });
+  });
+});
+
+describe('what the transfers of a peer keep, as a catch-up asks about it', () => {
+  it('counts the peer as having delivered rows of a graph while its prefix is kept, past the lookback', async () => {
+    let nowMs = Date.now();
+    const now = () => nowMs;
+    const deliveries = new SharedMemoryPeerDeliveries({ now });
+    const coordinator = new SelectedSwmMetaTransferCoordinator({ now, deliveries });
+    const createFetcher = filteredPagesFetcherFactory(now);
+    const fetchA = () => coordinator.run(
+      PEER, createFetcher, (fetcher) => fetcher.strategy.fetch(metadataRequest('cg-a', nowMs + 1_000)), ['cg-a'],
+    );
+    try {
+      // Minute 0 brings the graph's one row; minutes 8 and 16 bring only rows
+      // of other graphs, and each keeps the prefix 10 minutes more.
+      await fetchA();
+      nowMs += 8 * 60_000;
+      await fetchA();
+      nowMs += 8 * 60_000;
+      const last = await fetchA();
+      expect(last.result).toMatchObject({ resumedFromOffset: 2, nextOffset: 3 });
+      expect(last.result.quads).toHaveLength(1);
+      const jobStartedAtMs = nowMs;
+
+      // The row came 16 minutes before the job, before its lookback.
+      expect(deliveries.deliveredSince(PEER, 'cg-a', jobStartedAtMs - SHARED_MEMORY_DELIVERY_LOOKBACK_MS)).toBe(true);
+      expect(deliveries.deliveredSince(PEER, 'cg-b', jobStartedAtMs - SHARED_MEMORY_DELIVERY_LOOKBACK_MS)).toBe(false);
+      expect(deliveries.deliveredSince('peer-two', 'cg-a', jobStartedAtMs - SHARED_MEMORY_DELIVERY_LOOKBACK_MS)).toBe(false);
+
+      // Once the prefix expires, the peer is quiet.
+      nowMs += DURABLE_DATA_SYNC_SESSION_TTL_MS + 1;
+      expect(deliveries.deliveredSince(PEER, 'cg-a', nowMs - SHARED_MEMORY_DELIVERY_LOOKBACK_MS)).toBe(false);
+    } finally {
+      await coordinator.close();
+    }
+  });
+
+  it('does not count a peer for a graph it keeps nothing of, nor for any graph once it closes', async () => {
+    const deliveries = new SharedMemoryPeerDeliveries();
+    const coordinator = new SelectedSwmMetaTransferCoordinator({ deliveries });
+    const createFetcher = resumingFetcherFactory();
+    await coordinator.run(PEER, createFetcher, (fetcher) => fetcher.strategy.fetch(metadataRequest('cg-a')), ['cg-a']);
+
+    expect(deliveries.deliveredSince(PEER, 'cg-a', Date.now())).toBe(true);
+    expect(deliveries.deliveredSince(PEER, 'cg-empty', Date.now())).toBe(false);
+    await coordinator.close();
+    expect(deliveries.deliveredSince(PEER, 'cg-a', Date.now())).toBe(false);
+  });
+
+  it('counts what the peer owner keeps and what a transfer beside it keeps, each for its own graph', async () => {
+    const deliveries = new SharedMemoryPeerDeliveries();
+    const coordinator = new SelectedSwmMetaTransferCoordinator({ deliveries });
+    const createFetcher = resumingFetcherFactory();
+    const busy = heldTransfer();
+    try {
+      // cg-a keeps a prefix on the peer owner. cg-b then holds that owner, and
+      // cg-c runs beside it and keeps a prefix there.
+      await coordinator.run(PEER, createFetcher, (fetcher) => fetcher.strategy.fetch(metadataRequest('cg-a')), ['cg-a']);
+      const busyRun = coordinator.run(PEER, createFetcher, busy.operation, ['cg-b']);
+      await settle();
+      await coordinator.run(PEER, createFetcher, (fetcher) => fetcher.strategy.fetch(metadataRequest('cg-c')), ['cg-c']);
+      expect(createFetcher).toHaveBeenCalledTimes(2);
+
+      expect(deliveries.deliveredSince(PEER, 'cg-a', Date.now())).toBe(true);
+      expect(deliveries.deliveredSince(PEER, 'cg-c', Date.now())).toBe(true);
+      // cg-b's transfer has kept nothing, and no other peer counts.
+      expect(deliveries.deliveredSince(PEER, 'cg-b', Date.now())).toBe(false);
+      expect(deliveries.deliveredSince('peer-two', 'cg-c', Date.now())).toBe(false);
+      busy.release();
+      await busyRun;
+    } finally {
+      busy.release();
+      await coordinator.close();
+    }
+  });
+
+  it('counts what an agent\'s own transfers keep in that agent\'s registry, until they close', async () => {
+    const agent = Object.create(DKGAgentBase.prototype) as {
+      getSelectedSwmMetaTransfers(): SelectedSwmMetaTransferCoordinator;
+      closeSelectedSwmMetaTransfers(): Promise<void>;
+    };
+    const deliveries = sharedMemoryPeerDeliveriesFor(agent);
+    await agent.getSelectedSwmMetaTransfers().run(
+      PEER, resumingFetcherFactory(), (fetcher) => fetcher.strategy.fetch(metadataRequest('cg-a')), ['cg-a'],
+    );
+
+    expect(deliveries.deliveredSince(PEER, 'cg-a', Date.now())).toBe(true);
+    expect(sharedMemoryPeerDeliveriesFor({}).deliveredSince(PEER, 'cg-a', Date.now())).toBe(false);
+    await agent.closeSelectedSwmMetaTransfers();
+    expect(deliveries.deliveredSince(PEER, 'cg-a', Date.now())).toBe(false);
   });
 });
