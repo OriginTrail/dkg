@@ -293,19 +293,6 @@ export function readGraphMemberStreamQuery(graph: string): string {
 }
 
 /**
- * Of one member graph, its size as `?size` and how many of its triples the
- * read graph holds as `?held`, in one read: a copy of the graph in windows is
- * complete when they are equal. It counts a join, which a store streams; an
- * anti-join that found the triples missing would hold the whole graph.
- */
-export function readGraphMemberHeldQuery(readGraph: string, graph: string): string {
-  const source = checkedGraph(graph);
-  const target = checkedReadGraph(readGraph);
-  return `SELECT ?size ?held WHERE {\n  { SELECT (COUNT(*) AS ?size) WHERE { GRAPH <${source}> { ?s ?p ?o } } }\n`
-    + `  { SELECT (COUNT(*) AS ?held) WHERE { GRAPH <${source}> { ?s ?p ?o } GRAPH <${target}> { ?s ?p ?o } } }\n}`;
-}
-
-/**
  * Triples of one member graph named by keys, for a copy in windows
  * ({@link readGraphCopyKeyed}). A key that names a subject, or a subject and a
  * predicate, names every triple of it; the others name single triples, or the
@@ -492,7 +479,8 @@ export function readGraphUnheldSubjectAsk(target: ReadGraphTarget, subject: stri
  * as `?size`, and as `?n` how many of its triples R holds. R lacks a triple of
  * the graph when `?n` is less than `?size`. Blazegraph streams the join and its
  * count, where it would hold the whole graph in memory for the anti-join of
- * {@link readGraphMissingTripleAsk}.
+ * {@link readGraphMissingTripleAsk}. A copy of a member graph from one streamed
+ * read ends with this count too (`./member-window-copy.ts`).
  */
 export function readGraphHeldTripleCount(readGraph: string, graph: string): string {
   const target = checkedReadGraph(readGraph);

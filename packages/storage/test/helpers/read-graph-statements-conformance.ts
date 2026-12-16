@@ -47,7 +47,6 @@ import {
   readGraphHeldTripleCount,
   readGraphInsertQuads,
   readGraphKeyedTriplesWithin,
-  readGraphMemberHeldQuery,
   readGraphMemberPageQuery,
   readGraphMemberSizeQuery,
   readGraphMemberStreamQuery,
@@ -501,8 +500,8 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
       if (backend === 'oxigraph') expect(together((triple) => triple.split(' ')[0]!)).toBe(false);
       // What the read graph holds of the graph, counted by a join: nothing yet.
       const held = async () => {
-        const [row] = await select(readGraphMemberHeldQuery(R, g));
-        return [Number(/\d+/.exec(row!.size!)![0]), Number(/\d+/.exec(row!.held!)![0])];
+        const [row] = await select(readGraphHeldTripleCount(R, g));
+        return [Number(/\d+/.exec(row!.size!)![0]), Number(/\d+/.exec(row!.n!)![0])];
       };
       expect(await held()).toEqual([50, 0]);
 

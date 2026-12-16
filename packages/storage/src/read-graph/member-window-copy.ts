@@ -34,9 +34,9 @@ import { ReadGraphJobError } from './lifecycle.js';
 import { copyKeyCount, copyKeyParts, planMemberWindow, spreadKeysNotDone, type MemberTriple } from './member-windows.js';
 import {
   readGraphCopyKeyed,
+  readGraphHeldTripleCount,
   readGraphKeyedTriplesHeld,
   readGraphKeyedTriplesWithin,
-  readGraphMemberHeldQuery,
   readGraphMemberPageQuery,
   readGraphMemberStreamQuery,
   type ReadGraphCopyKeys,
@@ -300,7 +300,7 @@ export class MemberStreamCopy extends WindowKeysCopy {
       if (next !== undefined) return false;
       this.windows = undefined;
       this.breaks = 0;
-      const { size, held } = heldOf(await store.query(readGraphMemberHeldQuery(readGraph, this.graph), options));
+      const { size, held } = heldOf(await store.query(readGraphHeldTripleCount(readGraph, this.graph), options));
       if (held >= size) return true;
       if (this.starts >= WINDOWED_STARTS) {
         throw new ReadGraphJobError(`A copy of ${this.graph}, a member of ${readGraph}, left ${size - held} of its ${size} triples out of the read graph, in each of ${this.starts} starts`);
@@ -407,9 +407,9 @@ export function countOf(result: QueryResult): number {
   return countIn(result, 'n');
 }
 
-/** A member graph's size and the triples of it the read graph holds ({@link readGraphMemberHeldQuery}). */
+/** A member graph's size and the triples of it the read graph holds ({@link readGraphHeldTripleCount}). */
 function heldOf(result: QueryResult): { readonly size: number; readonly held: number } {
-  return { size: countIn(result, 'size'), held: countIn(result, 'held') };
+  return { size: countIn(result, 'size'), held: countIn(result, 'n') };
 }
 
 function countIn(result: QueryResult, variable: string): number {
