@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   SHARED_MEMORY_DELIVERY_LOOKBACK_MS,
-  emptySharedMemorySyncResult,
   sharedMemoryPeerDeliveriesFor,
 } from '@origintrail-official/dkg-agent';
 import {
@@ -9,9 +8,7 @@ import {
   catchupPeersThatDeliveredRows,
   resolveCatchupStragglerGraceMs,
   runWaveSettlingOnProof,
-  sharedMemoryProvenWith,
   type SettleOnProofWave,
-  type SharedMemoryRoundProof,
 } from '../src/catchup-straggler-settle.js';
 
 describe('the straggler grace setting', () => {
@@ -248,79 +245,6 @@ describe('a wave that settles on proof', () => {
 
     expect(await wave.settled).toEqual({ rounds: [], leftRunning: [] });
     expect(wave.left).toEqual([[]]);
-  });
-});
-
-const FLEET_ZERO = {
-  snapshotPlaneIncomplete: 0,
-  fetchedMetaTriples: 0,
-  fetchedDataTriples: 0,
-  insertedMetaTriples: 0,
-  insertedDataTriples: 0,
-  bytesReceived: 0,
-  resumedPhases: 0,
-  timedOutPhases: 0,
-  completedPhases: 0,
-  checkpointAdvances: 0,
-  emptyResponses: 0,
-  droppedDataTriples: 0,
-  failedPeers: 0,
-  failedPhases: 0,
-  deferredBackpressure: 0,
-  deniedPhases: 0,
-  continuationPasses: 0,
-  replayPhaseBytesReceived: 0,
-  snapshotPhaseBytesReceived: 0,
-};
-
-const nothingYet = (hasAuthority = false) => ({
-  evidence: { verifiedDataPeers: 0, emptyPeers: 0, authorityEmptyPeers: 0 },
-  diagnostics: { ...FLEET_ZERO },
-  authorityAnswered: false,
-  hasAuthority,
-});
-
-function emptyRound(authorityAnswered = false): SharedMemoryRoundProof {
-  return {
-    evidence: { verifiedDataPeers: 0, emptyPeers: 1 },
-    payload: { ...emptySharedMemorySyncResult(), emptyResponses: 1, completedPhases: 2 },
-    authorityAnswered,
-  };
-}
-
-describe('whether the finished rounds prove a public graph\'s shared memory', () => {
-  it('proves it once the finished peers answered clean and empty', () => {
-    expect(sharedMemoryProvenWith(nothingYet(), [emptyRound(), null, emptyRound()])).toBe(true);
-  });
-
-  it('does not prove it with no round', () => {
-    expect(sharedMemoryProvenWith(nothingYet(), [])).toBe(false);
-    expect(sharedMemoryProvenWith(nothingYet(), [null])).toBe(false);
-  });
-
-  it('does not prove it past a peer whose answer is incomplete', () => {
-    const incomplete: SharedMemoryRoundProof = {
-      evidence: { verifiedDataPeers: 0, emptyPeers: 0, incompleteResponders: 1 },
-      payload: { ...emptySharedMemorySyncResult(), timedOutPhases: 1 },
-      authorityAnswered: false,
-    };
-
-    expect(sharedMemoryProvenWith(nothingYet(), [emptyRound(), incomplete])).toBe(false);
-  });
-
-  it('does not prove an empty graph while its plane authority has not answered', () => {
-    expect(sharedMemoryProvenWith(nothingYet(true), [emptyRound(), emptyRound()])).toBe(false);
-    expect(sharedMemoryProvenWith(nothingYet(true), [emptyRound(), emptyRound(true)])).toBe(true);
-    expect(sharedMemoryProvenWith({ ...nothingYet(true), authorityAnswered: true }, [emptyRound()])).toBe(true);
-  });
-
-  it('does not change what the walk holds', () => {
-    const before = nothingYet();
-
-    sharedMemoryProvenWith(before, [emptyRound(), emptyRound()]);
-
-    expect(before.evidence).toEqual({ verifiedDataPeers: 0, emptyPeers: 0, authorityEmptyPeers: 0 });
-    expect(before.diagnostics).toEqual(FLEET_ZERO);
   });
 });
 

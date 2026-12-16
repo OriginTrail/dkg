@@ -10,15 +10,8 @@
 import {
   SHARED_MEMORY_DELIVERY_LOOKBACK_MS,
   mapWithConcurrency,
-  mergeFleetSharedMemoryDiagnostics,
   sharedMemoryPeerDeliveriesFor,
-  type SharedMemorySyncResult,
 } from '@origintrail-official/dkg-agent';
-import {
-  addCatchupPlaneEvidence,
-  catchupPlaneReady,
-  type CatchupPlaneCompletionEvidence,
-} from './catchup-proof.js';
 
 /** How long the peers still answering get once the others proved the graph. */
 export const DEFAULT_CATCHUP_STRAGGLER_GRACE_MS = 10_000;
@@ -152,45 +145,6 @@ export function runWaveSettlingOnProof<Round>(
       observe();
     }).then(() => settle([]), fail);
   });
-}
-
-/** One finished round's shared memory, normalized once, as the walk tallies it. */
-export interface SharedMemoryRoundProof {
-  readonly evidence: CatchupPlaneCompletionEvidence;
-  /** Its coverage attributed to whether a plane authority produced it. */
-  readonly payload: SharedMemorySyncResult;
-  /** A plane authority produced the round and completed it cleanly. */
-  readonly authorityAnswered: boolean;
-}
-
-/**
- * Whether what the walk holds of the shared-memory plane, together with these
- * finished rounds, proves it by the readiness classifier's own rule
- * (`catchupPlaneReady`). A plane authority not yet heard voids an empty
- * verdict, as it does at the end of the walk.
- */
-export function sharedMemoryProvenWith(
-  before: {
-    readonly evidence: CatchupPlaneCompletionEvidence;
-    readonly diagnostics: Parameters<typeof mergeFleetSharedMemoryDiagnostics>[0];
-    readonly authorityAnswered: boolean;
-    readonly hasAuthority: boolean;
-  },
-  finished: readonly (SharedMemoryRoundProof | null)[],
-): boolean {
-  const evidence = { ...before.evidence };
-  let diagnostics = before.diagnostics;
-  let authorityAnswered = before.authorityAnswered;
-  for (const round of finished) {
-    if (!round) continue;
-    addCatchupPlaneEvidence(evidence, round.evidence);
-    diagnostics = mergeFleetSharedMemoryDiagnostics(diagnostics, round.payload);
-    authorityAnswered ||= round.authorityAnswered;
-  }
-  return catchupPlaneReady(evidence, {
-    ...diagnostics,
-    ...(before.hasAuthority ? { authorityUnanswered: !authorityAnswered } : {}),
-  }, { isPrivate: false });
 }
 
 /**

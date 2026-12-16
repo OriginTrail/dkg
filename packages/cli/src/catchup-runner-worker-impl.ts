@@ -15,6 +15,7 @@ import {
   type CatchupPlaneContext,
   type DurableSyncResult,
   type SharedMemorySyncResult,
+  type SwmCatchupRound,
   type SwmSnapshotCoverage,
 } from '@origintrail-official/dkg-agent';
 import {
@@ -31,7 +32,7 @@ import {
   type CatchupPlaneCompletionEvidence,
 } from './catchup-proof.js';
 import {
-  resolveCatchupStragglerGraceMs, runWaveSettlingOnProof, sharedMemoryProvenWith, type SharedMemoryRoundProof,
+  resolveCatchupStragglerGraceMs, runWaveSettlingOnProof,
 } from './catchup-straggler-settle.js';
 import {
   catchupPeerResponded,
@@ -511,29 +512,27 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
   };
 
   /**
-   * One round's shared memory, normalized once: `accumulate` tallies exactly
-   * this, and the walk's early proof check folds exactly this.
+   * One round's shared memory as the plane's accumulator takes it: `accumulate`
+   * folds exactly this, and the walk's early proof check asks the same
+   * accumulator about exactly this (`SwmCatchupRounds.provenWith`).
    */
-  const sharedMemoryProof = (round: PeerRound): SharedMemoryRoundProof | null => {
+  const sharedMemoryRound = (round: PeerRound): SwmCatchupRound | null => {
     if (!round.shared) return null;
     // Preparation may have named this peer a complete provider before the
     // kill switch revoked its selected lane. The typed fallback still carries
     // useful ordinary progress, but it no longer speaks for the whole graph.
     const fromAuthority = round.fromSharedMemoryAuthority && !round.shared.legacyFallback;
-    const completedWithoutFailure = round.shared.progress.completedWithoutFailure;
-    // Shared memory carries no verified-private-only signal, so the shared
-    // evidence only ever has data/empty set — the same reducer still applies.
-    const evidence = catchupPeerPlaneEvidence(round.shared.payload, {
-      completedWithoutFailure, fromAuthority, plane: 'shared-memory', deliveredNoRows: round.deliveredNoRows,
-    });
-    if (round.shared.selectedScopeProven) evidence.selectedScopeCompletePeers = 1;
     const { payload } = round.shared;
     return {
-      evidence,
       // Its coverage says whether a plane authority produced it: an authority's
       // record wins the merge.
-      payload: payload.swmCoverage ? { ...payload, swmCoverage: { ...payload.swmCoverage, fromAuthority } } : payload,
-      authorityAnswered: fromAuthority && completedWithoutFailure,
+      shared: payload.swmCoverage ? { ...payload, swmCoverage: { ...payload.swmCoverage, fromAuthority } } : payload,
+      options: {
+        completedWithoutFailure: round.shared.progress.completedWithoutFailure,
+        fromAuthority,
+        selectedScopeProven: round.shared.selectedScopeProven,
+        deliveredNoRows: round.deliveredNoRows,
+      },
     };
   };
 
@@ -586,13 +585,8 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     }
 
     if (shared) {
-      const sharedProof = sharedMemoryProof(round)!;
-      const sharedEvidence = sharedRounds.fold(peerId, sharedProof.payload, {
-        completedWithoutFailure: sharedCompletedWithoutFailure,
-        fromAuthority: sharedFromAuthority,
-        selectedScopeProven: sharedResult?.selectedScopeProven,
-        deliveredNoRows: round.deliveredNoRows,
-      });
+      const sharedRound = sharedMemoryRound(round)!;
+      const sharedEvidence = sharedRounds.fold(peerId, sharedRound.shared, sharedRound.options);
       // The DIAGNOSTIC above counts every deferral, including continuation
       // ones — that is the honest observability number. The JOB-LEVEL scalar
       // below must not, and the reason is a behaviour change rather than a
@@ -756,12 +750,12 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
         run: (peerId) => syncWavePeer(peerId, pass),
         graceMs: stragglerGraceMs,
         // The retry is bounded by the grace whatever pass 1 proved.
-        provenWith: (finished) => pass.mode === 'retry' || sharedMemoryProvenWith({
-          evidence: cleanPlaneCompletions.sharedMemory,
-          diagnostics: diagnostics.sharedMemory,
-          authorityAnswered: authorityAnswered.sharedMemory,
-          hasAuthority: prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0,
-        }, finished.map(sharedMemoryProof)),
+        provenWith: (finished) => pass.mode === 'retry' || sharedRounds.provenWith(
+          finished.flatMap((round) => sharedMemoryRound(round) ?? []),
+          prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0
+            ? { answered: authorityAnswered.sharedMemory }
+            : undefined,
+        ),
         delivered: peersThatDelivered,
         // The retry asks no durable plane, and every durable answer before it
         // was counted with its round.
