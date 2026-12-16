@@ -141,11 +141,11 @@ export class ServiceBackend {
    * A buyer's call, as the connector answers it. A call with tools refused as made while nothing is known of the
    * backend's tools waits for their check, within its time limit, and then fails with its own error.
    */
-  async complete(call: CompletionCall): Promise<Completion> {
+  async complete(call: CompletionCall, continuationScope?: string): Promise<Completion> {
     const sentAt = Date.now();
     let completion: Completion;
     try {
-      completion = await this.connector.complete(call);
+      completion = await this.connector.complete(call, continuationScope);
     } catch (err) {
       this.failed(err);
       if (call.tools && refusedAsMade(err) && this.tools === undefined) {
