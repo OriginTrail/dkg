@@ -81,6 +81,7 @@ import {
   refusesPrivateContextGraphByOnChainId,
   KaNumberAllocator,
   planAuthorityIndexBootstrap,
+  publisherAdmissionOptions,
   resolveAuthorityIndexConfig,
   resolveSyncAgentsMeta,
   type ContextGraphOnChainIdResolution,
@@ -1824,6 +1825,7 @@ async function runDaemonInnerWithStartupOwnership(
     graphCatalog,
   });
 
+  const publisherAdmission = publisherAdmissionOptions(config.publisher);
   const agentConfig: DKGAgentConfig = {
     ...buildCoreChainCacheConfig({ enabled: config.DKG_Core_chain_cache, role,
       networkName: selectedNetworkConfig, networkId, chain: chainBase, admission: rpcRequestGovernor }),
@@ -1906,8 +1908,7 @@ async function runDaemonInnerWithStartupOwnership(
     syncContextGraphPriorities: config.syncContextGraphPriorities,
     storageAckHandlerDeadlineMs: config.storageAckHandlerDeadlineMs,
     swmAwaitCuratorAck: config.swmAwaitCuratorAck,
-    // Forward the operator retry budget to publishAsync producers (#1836).
-    publisherMaxRetries: config.publisher?.maxRetries,
+    publisherAdmission,
     syncAgentsMeta: resolveSyncAgentsMeta(config.syncAgentsMeta, process.env.DKG_SYNC_AGENTS_META),
     // The agent's write-preflight policy: how long sharing stays off after a policy write of unknown outcome (0 = strict).
     writePreflightUnresolvedWriteWindowMs: writePreflightCoalescing.unresolvedWriteWindowMs,
@@ -2145,10 +2146,7 @@ async function runDaemonInnerWithStartupOwnership(
 
   const publisherControl = createPublisherControlFromStore(agent.store, {
     publicSnapshotStore,
-    // #1836 — the daemon admission instance MUST carry the operator's retry
-    // budget; without it every API-admitted VM-publish job was stamped with the
-    // built-in default (10) even when publisher.maxRetries was configured (incl. 0).
-    maxRetries: config.publisher?.maxRetries,
+    ...publisherAdmission,
     // GH#2270 — the retry knobs must reach this instance too: it derives the `retryState`
     // the job-detail routes serve. A DORMANT publisher block is deliberately not resolved
     // (a typo there must not stop a node that publishes nothing — the boot gate above skips

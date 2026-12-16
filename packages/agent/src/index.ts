@@ -1,3 +1,4 @@
+export { publisherAdmissionOptions, type PublisherAdmissionOptions } from './publisher-admission.js';
 export { parseFinalizeGuard, type FinalizeGuard } from './finalize-guard.js';
 export type { ContextGraphPartitionRead, ContextGraphNamedGraphStats } from '@origintrail-official/dkg-query';
 export type { ContextGraphPartitionInventoryOptions } from './internal/context-graph-partition-query.js';
