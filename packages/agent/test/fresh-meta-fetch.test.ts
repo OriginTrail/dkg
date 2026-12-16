@@ -123,6 +123,44 @@ describe('fetchFreshContextGraphMeta', () => {
     }
   });
 
+  it.each(['fresh', 'ordinary'])('drains a cancelled active %s turn before a successor enters', async mode => {
+    const { agent } = fetchAgent();
+    const controller = new AbortController();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const active = vi.fn(async () => {
+      await gate;
+      return {} as never;
+    });
+    const transport = graphPageTransport({ owner: agent, transport: { fetchPages: active, stream: vi.fn() } },
+      { forceFreshSession: false });
+    if (mode === 'fresh') agent.fetchSyncPages.mockImplementationOnce(active);
+    const deadline = () => Date.now() + 10_000;
+    const first = mode === 'fresh'
+      ? fetchFreshContextGraphMeta(agent, ctx, PEER, GRAPH, { signal: controller.signal, deadline })
+      : transport.fetchSyncPages({
+        ctx, remotePeerId: PEER, contextGraphId: GRAPH, phase: 'meta', graphUri: 'urn:g',
+        fetchContext: { deadline: deadline(), signal: controller.signal },
+      });
+    expect(active).toHaveBeenCalledOnce();
+    const successor = vi.fn(deadline);
+    const second = fetchFreshContextGraphMeta(agent, ctx, PEER, GRAPH, { deadline: successor });
+    const settled = vi.fn();
+    const completion = first.then(() => settled('drained'), error => settled(error.name));
+    try {
+      controller.abort();
+      await new Promise(resolve => setImmediate(resolve));
+      if (mode === 'fresh') expect(settled).toHaveBeenCalledWith('AbortError');
+      else expect(settled).not.toHaveBeenCalled();
+      expect(successor).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await Promise.all([completion, second]);
+    }
+    expect(settled).toHaveBeenCalledWith(mode === 'fresh' ? 'AbortError' : 'drained');
+    expect(successor).toHaveBeenCalledOnce();
+  });
+
   it('runs one fetch from a peer for a graph at a time, and others side by side', async () => {
     const { agent, most } = fetchAgent({ holdMs: 20 });
     const fetch = (peerId: string, contextGraphId: string) =>

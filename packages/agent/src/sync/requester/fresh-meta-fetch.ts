@@ -114,9 +114,7 @@ export function inDurableMetaTurn<T>(
       release();
     }
   };
-  // Fresh callers can leave immediately. A recovery owner drains its
-  // active transport on cancellation, as it did before queueing.
-  return deadline === undefined ? untilOperationAborted(run(), signal) : run();
+  return run();
 }
 
 /**
@@ -131,7 +129,7 @@ export function fetchFreshContextGraphMeta(
   contextGraphId: string,
   options: FreshMetaFetchOptions,
 ): Promise<SyncPageResult> {
-  const runFetch = () => inDurableMetaTurn(agent, peerId, contextGraphId, { signal: options.signal }, () => {
+  const fetchInTurn = () => inDurableMetaTurn(agent, peerId, contextGraphId, { signal: options.signal }, () => {
     agent.syncCheckpoints.delete(getSyncCheckpointKey(peerId, contextGraphId, false, 'meta'));
     return agent.fetchSyncPages(
       ctx,
@@ -144,6 +142,9 @@ export function fetchFreshContextGraphMeta(
       { signal: options.signal, forceFreshSession: true },
     );
   });
+  // Cancellation releases the fresh caller's admission immediately.
+  // The shared turn still owns the underlying fetch until it settles.
+  const runFetch = () => untilOperationAborted(fetchInTurn(), options.signal);
   // W1 §5.5 — TRIGGER attribution with a base case.
   //
   // Every fresh `_meta` fetch funnels here, so one guard covers all four
