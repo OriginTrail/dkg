@@ -104,6 +104,7 @@ import {
   quoteRequestFromWire,
   receiptToWire,
   refusal,
+  requestFromWire,
   requestToWire,
   resultCommitmentOf,
   serveEnvelopeFromWire,
@@ -465,7 +466,7 @@ export class Seller {
     // while the backend is running, including before the receipt is signed.
     const domain = this.domain;
     const requestDigest = hashServiceRequest(domain, request);
-    const repeat = this.repeatOf(requestDigest, call.signature, from, call.body, startedAt);
+    const repeat = this.repeatOf(domain, request, requestDigest, call.signature, from, call.body, startedAt);
     if (repeat) return repeat;
 
     const chain = this.deps.chain;
@@ -523,7 +524,7 @@ export class Seller {
     // One call at a time per subscription: its nonces are one set, whatever the budget.
     return this.lock.run(request.subscriptionId, async () => {
       // A repeat that came while the call it repeats was served gets its answer too.
-      const repeated = this.repeatOf(requestDigest, call.signature, from, call.body, startedAt);
+      const repeated = this.repeatOf(domain, request, requestDigest, call.signature, from, call.body, startedAt);
       if (repeated) return repeated;
       // 6. A nonce new to the ledger. 7. Budget left, less this seller's receipts not landed, covers the call.
       if (this.ledger.nonceUsed(request.subscriptionId, request.nonce.toString())) return refusal('NonceUsed');
@@ -617,8 +618,20 @@ export class Seller {
    * signature are public once its receipt lands; the stored refusal of one whose backend ran but gave nothing to
    * sign. `undefined` for a call new to the seller.
    */
-  private repeatOf(requestDigest: string, signature: string, from: string, body: unknown, startedAt: number): SellerResponse | Promise<SellerResponse> | undefined {
-    const served = this.ledger.served(requestDigest);
+  private repeatOf(
+    domain: MarketplaceDomain, request: ServiceRequest, requestDigest: string,
+    signature: string, from: string, body: unknown, startedAt: number,
+  ): SellerResponse | Promise<SellerResponse> | undefined {
+    let served = this.ledger.served(requestDigest);
+    if (!served) {
+      // Rotation changes the digest of a byte-for-byte retry. Compare the
+      // complete signed fields under ONE domain, then require the original
+      // signature and peer. Never validate a new call against an old domain.
+      const prior = this.ledger.servedByNonce(request.subscriptionId, request.nonce.toString());
+      if (prior?.signature === signature && hashServiceRequest(domain, requestFromWire(prior.request)) === requestDigest) {
+        served = prior;
+      }
+    }
     if (served) {
       if (served.signature !== signature) return refusal('BadSignature');
       if (served.peerId !== from) return refusal('NonceUsed');

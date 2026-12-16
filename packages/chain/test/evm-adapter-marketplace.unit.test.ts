@@ -221,3 +221,43 @@ it('lazily probes end, opening and intermediate storage bindings once per landin
   expect(reads).toEqual([100, 99, 98]);
   expect(events).toEqual([100, 99]);
 });
+
+it('recovers from rotation logs without archive state and retains each cause on exhaustion', async () => {
+  const hubAddress = ethers.getAddress(ethers.toBeHex(1, 20));
+  const storage = ethers.getAddress(ethers.toBeHex(5, 20));
+  const hub = new ethers.Contract(hubAddress, loadAbi('Hub'));
+  const event = hub.interface.encodeEventLog('ContractChanged', ['QueryInferenceStorage', storage]);
+  const offline = new Error('archive unavailable');
+  const failedLog = new Error('invalid log response');
+  const reads: number[] = [];
+  const runner = {
+    call: async (tx: ethers.TransactionRequest) => { reads.push(Number(tx.blockTag)); throw offline; },
+    getLogs: async (filter: ethers.Filter) => {
+      if (filter.fromBlock === 101) throw failedLog;
+      return [event];
+    },
+  };
+  const adapter = new EVMChainAdapter({
+    rpcUrl: 'http://127.0.0.1:1', hubAddress, privateKey: '0x' + '11'.repeat(32), chainId: 'evm:31337', allowNoAdminSigner: true, staticNetwork: false,
+  });
+  Object.assign(adapter, {
+    init: async () => undefined, contracts: { hub }, getEvmChainId: async () => 31337n,
+    readTipProvider: (_label: string, read: (provider: typeof runner) => unknown) => read(runner),
+  });
+  const found = [];
+  for await (const candidate of adapter.marketplaceDomainHistory!([100, 101])) {
+    found.push(candidate);
+    break;
+  }
+  expect(reads).toEqual([100, 99]);
+  expect(found).toEqual([requestDomain(31337n, storage)]);
+  const history = adapter.marketplaceDomainHistory!([101])[Symbol.asyncIterator]();
+  await expect(history.next()).rejects.toMatchObject({
+    name: 'AggregateError',
+    errors: [
+      { message: 'Hub storage binding at block 101', cause: offline },
+      { message: 'Hub storage binding at block 100', cause: offline },
+      { message: 'Hub rotation logs at block 101', cause: failedLog },
+    ],
+  });
+});

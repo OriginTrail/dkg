@@ -29,7 +29,15 @@ export async function* storageDomainHistory(
 ) {
   const heights = new Set<number>();
   const seen = new Set<string>();
-  function* fresh(addresses: string[]) {
+  const failures: Error[] = [];
+  async function* probe(kind: string, height: number, lookup: (rpc: JsonRpcProvider) => Promise<string[]>) {
+    let addresses: string[];
+    try {
+      addresses = await read(lookup);
+    } catch (cause) {
+      failures.push(new Error(`${kind} at block ${height}`, { cause }));
+      return;
+    }
     for (const address of addresses) {
       const domain = requestDomain(chainId, address);
       if (seen.has(domain.verifyingContract)) continue;
@@ -41,11 +49,15 @@ export async function* storageDomainHistory(
     for (const height of [block, block - 1]) {
       if (height < 0 || heights.has(height)) continue;
       heights.add(height);
-      yield* fresh(await read(async provider => {
+      yield* probe('Hub storage binding', height, async provider => {
         const registry = new Contract(hub, loadAbi('Hub'), provider);
         return [await registry.getFunction('getContractAddress').staticCall('QueryInferenceStorage', { blockTag: height })];
-      }).catch(() => []));
+      });
     }
-    yield* fresh(await read(provider => storageDomainChanges(provider, hub, block)).catch(() => []));
+    yield* probe('Hub rotation logs', block, provider => storageDomainChanges(provider, hub, block));
   }
+  // The reader stops early as soon as every original digest is verified.
+  // Exhaustion with a failed probe is different from a complete, empty history.
+  if (failures.length) throw new AggregateError(failures,
+    `Incomplete historical signing domain search: ${failures.map(f => f.message).join(', ')}`);
 }

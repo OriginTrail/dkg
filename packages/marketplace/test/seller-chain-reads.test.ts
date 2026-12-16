@@ -203,6 +203,31 @@ describe('quotes', () => {
 });
 
 describe('the buyer\'s calls', () => {
+  it('replays only the exact original signed request to its peer after rotation and restart', async () => {
+    const envelope = wire(requestFor());
+    const stale = wire(requestFor({ nonce: 1n }));
+    const answer = await seller.serve(envelope, BUYER_PEER);
+    expect(codeOf(answer)).toBe('ok');
+    const old = await chain.getMarketplaceContracts();
+    domain = { ...domain, verifyingContract: ethers.Wallet.createRandom().address };
+    vi.spyOn(chain, 'getMarketplaceContracts').mockResolvedValue({
+      ...old, requestDomain: domain, queryInferenceStorage: domain.verifyingContract,
+    });
+    await seller.tick();
+    for (const restart of [false, true]) {
+      if (restart) await startSeller();
+      expect(await seller.serve(envelope, BUYER_PEER)).toEqual(answer);
+      expect(codeOf(await seller.serve(envelope, STRANGER_PEER))).toBe('NonceUsed');
+      const altered = { ...envelope, request: { ...envelope.request, expiry: envelope.request.expiry + 1 } };
+      expect(codeOf(await seller.serve(altered, BUYER_PEER))).toBe('BadSignature');
+      expect(codeOf(await seller.serve({ ...envelope, signature: stale.signature }, BUYER_PEER))).toBe('BadSignature');
+      expect(codeOf(await seller.serve(stale, BUYER_PEER))).toBe('BadSignature');
+      expect(calls).toBe(1);
+    }
+    expect(codeOf(await seller.serve(wire(requestFor({ nonce: 1n })), BUYER_PEER))).toBe('ok');
+    expect(calls).toBe(2);
+  });
+
   it('drops the cached session key when the request domain changes', async () => {
     expect(codeOf(await seller.serve(wire(requestFor()), BUYER_PEER))).toBe('ok');
     const key = new ethers.Wallet(ethers.hexlify(ethers.randomBytes(32)));
