@@ -245,7 +245,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
   /**
    * A run on `network` that reuses the recorded contracts of `reused`, at those
    * versions, and deploys the rest from this checkout's builds, read from the
-   * real build info: PublishingConviction 10.5.0, ServiceSubscriptions 1.5.0,
+   * real build info: PublishingConviction 10.5.0, ServiceSubscriptions 1.6.0,
    * StakingV10 and StakingKPI 10.2.0, ServiceSpendingStorage 1.1.0 and
    * ParametersStorage 10.1.0.
    * The Hub names each reused contract at its recorded address, and nothing
@@ -351,9 +351,9 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     return { hre, read, hubReads, scanned };
   };
 
-  it("reads this checkout's builds from the build info: PublishingConviction 10.5.0, ServiceSubscriptions 1.5.0, StakingV10 and StakingKPI 10.2.0", async () => {
+  it("reads this checkout's builds from the build info: PublishingConviction 10.5.0, ServiceSubscriptions 1.6.0, StakingV10 and StakingKPI 10.2.0", async () => {
     expect(await checkoutVersion(hardhat, 'PublishingConviction')).to.equal('10.5.0');
-    expect(await checkoutVersion(hardhat, 'ServiceSubscriptions')).to.equal('1.5.0');
+    expect(await checkoutVersion(hardhat, 'ServiceSubscriptions')).to.equal('1.6.0');
     expect(await checkoutVersion(hardhat, 'StakingV10')).to.equal('10.2.0');
     expect(await checkoutVersion(hardhat, 'StakingKPI')).to.equal('10.2.0');
     expect(await checkoutVersion(hardhat, 'ServiceSpendingStorage')).to.equal('1.1.0');
@@ -370,7 +370,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       'QueryInferenceStorage 1.1.0',
       'QueryInferenceSettlement 1.1.0',
       'ServiceSubscriptionsStorage 1.3.0',
-      'ServiceSubscriptions 1.5.0',
+      'ServiceSubscriptions 1.6.0',
       'ServiceSubscriptionsWallet 1.1.0',
       'ServiceSpendingStorage 1.1.0',
     ]) {
@@ -995,10 +995,10 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
 
   it('refuses a run that would leave ServiceSubscriptions 1.3.0 or later beside PublishingConviction 10.2.0 or 10.0.8, and names the redeploy flag', async () => {
     for (const version of ['10.2.0', '10.2.5', '10.0.8', '10.0.7']) {
-      // ServiceSubscriptions 1.5.0 from this checkout, beside a reused PublishingConviction.
+      // ServiceSubscriptions 1.6.0 from this checkout, beside a reused PublishingConviction.
       const error = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: version }).hre as never));
-      expect(error?.message, version).to.contain('ServiceSubscriptions 1.5.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
-      expect(error?.message).to.contain(`ServiceSubscriptions 1.5.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
+      expect(error?.message, version).to.contain('ServiceSubscriptions 1.6.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
+      expect(error?.message).to.contain(`ServiceSubscriptions 1.6.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
       expect(error?.message).to.match(/every funding of its services would revert/);
       expect(error?.message).to.contain('contracts.PublishingConviction.deployed to false in deployments/base_sepolia_v10_contracts.json');
       expect(error?.message).to.match(/same Hub transaction/);
@@ -1019,8 +1019,8 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
   it('refuses a run that would leave ServiceSubscriptions 1.4.0 or later beside PublishingConviction 10.3.x, whose budget view would revert, and names the redeploy flag', async () => {
     for (const version of ['10.3.0', '10.3.4']) {
       const error = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: version }).hre as never));
-      expect(error?.message, version).to.contain('ServiceSubscriptions 1.5.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
-      expect(error?.message).to.contain(`ServiceSubscriptions 1.5.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
+      expect(error?.message, version).to.contain('ServiceSubscriptions 1.6.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
+      expect(error?.message).to.contain(`ServiceSubscriptions 1.6.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
       expect(error?.message).to.contain(
         'Its currentWindowAllowance would read serviceBaseRemaining, which that build lacks, so it would revert for every account.',
       );
@@ -1041,8 +1041,8 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
   it('refuses a run that would leave ServiceSubscriptions 1.5.0 or later beside PublishingConviction 10.4.x, which refuses every account funding while a treasury is set, and names the redeploy flag', async () => {
     for (const version of ['10.4.0', '10.4.2']) {
       const error = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: version }).hre as never));
-      expect(error?.message, version).to.contain('ServiceSubscriptions 1.5.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
-      expect(error?.message).to.contain(`ServiceSubscriptions 1.5.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
+      expect(error?.message, version).to.contain('ServiceSubscriptions 1.6.0 needs PublishingConviction 10.5.0 or later on base_sepolia_v10');
+      expect(error?.message).to.contain(`ServiceSubscriptions 1.6.0 (this checkout's build) beside PublishingConviction ${version} (the deployed ${PUBLISHING_CONVICTION})`);
       expect(error?.message).to.contain(
         'While a treasury is set every account funding would revert.',
       );
@@ -1566,7 +1566,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       expect(stale?.message).to.contain(`deployments/${network}_contracts.json records StakingKPI as deployed at ${STAKING_KPI}`);
 
       const pair = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: '10.2.0' }, at).hre as never));
-      expect(pair?.message).to.contain(`ServiceSubscriptions 1.5.0 needs PublishingConviction 10.5.0 or later on ${network}`);
+      expect(pair?.message).to.contain(`ServiceSubscriptions 1.6.0 needs PublishingConviction 10.5.0 or later on ${network}`);
       expect(pair?.message).to.contain(`contracts.PublishingConviction.deployed to false in deployments/${network}_contracts.json`);
 
       const publishing = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: '10.1.0' }, at).hre as never));
@@ -1778,16 +1778,16 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       staking: { version: '10.0.4', deployed: false },
     },
     {
-      // This checkout's ServiceSubscriptions 1.5.0 beside a kept 10.2.0, or a kept 10.3.0.
-      over: 'PublishingConviction 10.2.0 beside ServiceSubscriptions 1.5.0',
-      refused: /ServiceSubscriptions 1\.5\.0 needs PublishingConviction 10\.5\.0 or later/,
+      // This checkout's ServiceSubscriptions 1.6.0 beside a kept 10.2.0, or a kept 10.3.0.
+      over: 'PublishingConviction 10.2.0 beside ServiceSubscriptions 1.6.0',
+      refused: /ServiceSubscriptions 1\.6\.0 needs PublishingConviction 10\.5\.0 or later/,
       flag: 'PublishingConviction',
       publishing: { version: '10.2.0', deployed: true },
       staking: { version: '10.0.4', deployed: false },
     },
     {
-      over: 'PublishingConviction 10.3.0 beside ServiceSubscriptions 1.5.0',
-      refused: /ServiceSubscriptions 1\.5\.0 needs PublishingConviction 10\.5\.0 or later/,
+      over: 'PublishingConviction 10.3.0 beside ServiceSubscriptions 1.6.0',
+      refused: /ServiceSubscriptions 1\.6\.0 needs PublishingConviction 10\.5\.0 or later/,
       flag: 'PublishingConviction',
       publishing: { version: '10.3.0', deployed: true },
       staking: { version: '10.0.4', deployed: false },
