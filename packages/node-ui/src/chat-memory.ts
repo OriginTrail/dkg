@@ -325,12 +325,13 @@ export class ChatMemoryManager {
     return this.agentContextGraph;
   }
 
-  /**
-   * The chat-turns assertion this manager writes to. Exposed so a caller
-   * wiring a storage-upgrade policy can assert it covers the assertion the
-   * manager ACTUALLY uses, rather than comparing its own configuration to
-   * itself (#2149).
-   */
+  /** Independent session and initialization state for the selected WM namespace. */
+  forAgent(agentAddress: string): ChatMemoryManager {
+    if (this.agentAddress?.toLowerCase() === agentAddress.toLowerCase()) return this;
+    return new ChatMemoryManager(this.tools, this.llmConfig, {
+      agentAddress, contextGraphId: this.agentContextGraph, assertionName: this.chatTurnsAssertion,
+    });
+  }
   get assertionName(): string {
     return this.chatTurnsAssertion;
   }
@@ -362,12 +363,7 @@ export class ChatMemoryManager {
     return { agentAddress: this.agentAddress };
   }
 
-  /**
-   * The ONE route every chat-turn mutation takes. Target graph, assertion
-   * name, and the resolved-agent mutation options are owned here, so a new
-   * write path cannot silently land in a different graph or skip the
-   * agentAddress that reads resolve under (#277, #2149).
-   */
+  /** All mutations target the same assertion and agent address as reads (#277, #2149). */
   private async writeChatTurns(
     quads: Array<{ subject: string; predicate: string; object: string; graph: string }>,
   ): Promise<void> {

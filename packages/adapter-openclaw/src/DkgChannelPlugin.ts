@@ -304,6 +304,7 @@ interface PendingRequest {
 }
 
 interface PersistTurnOptions {
+  agentAddress?: string;
   persistenceState?: 'stored' | 'failed' | 'pending';
   failureReason?: string | null;
   attachmentRefs?: OpenClawAttachmentRef[];
@@ -1373,7 +1374,10 @@ export class DkgChannelPlugin {
     if (runtime?.channel && cfg) {
       api.logger.info?.(`[dkg-channel] Dispatching for: ${correlationId}`);
       try {
-        const reply = await this.dispatchViaPluginSdk(text, correlationId, identity, contextAttachmentRefs, sanitizedContextEntries, uiContextGraphId, opts?.agentAddress);
+        const reply = await this.dispatchViaPluginSdk(text, correlationId, identity, {
+          attachmentRefs: contextAttachmentRefs, contextEntries: sanitizedContextEntries,
+          uiContextGraphId, agentAddress: opts?.agentAddress,
+        });
         const sessionKey = typeof reply.sessionKey === 'string' ? reply.sessionKey : undefined;
         // Fire-and-forget: persist turn to DKG graph for Agent Hub visualization
         this.queueTurnPersistence(text, reply.text, correlationId, identity, {
@@ -1381,7 +1385,7 @@ export class DkgChannelPlugin {
           sessionKey,
           markerUser: markerUserMessage,
           markerUserAliases: reply.markerUserAliases,
-          ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
+          agentAddress: opts?.agentAddress, ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
         }, true);
         const publicReply = { ...reply };
         delete publicReply.markerUserAliases;
@@ -1437,7 +1441,7 @@ export class DkgChannelPlugin {
         sessionKey: returnedSessionKey || undefined,
         markerUser: markerUserMessage,
         markerUserAliases: buildMarkerUserAliases(markerUserMessage, text),
-        ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
+        agentAddress: opts?.agentAddress, ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
       }, true);
       return normalizedReply;
     }
@@ -1456,10 +1460,7 @@ export class DkgChannelPlugin {
     text: string,
     correlationId: string,
     identity: string,
-    attachmentRefs?: OpenClawAttachmentRef[],
-    contextEntries?: ChatContextEntry[],
-    uiContextGraphId?: string,
-    agentAddress?: string,
+    { attachmentRefs, contextEntries, uiContextGraphId, agentAddress }: Omit<InboundChatOptions, 'persistUserMessage'>,
   ): Promise<ChannelOutboundReplyWithMarkerAliases> {
     const log = this.api!.logger;
     const runtime = this.runtime;
@@ -1884,7 +1885,7 @@ export class DkgChannelPlugin {
           sessionKey: route.sessionKey,
           markerUser: agentBody,
           markerUserAliases: buildMarkerUserAliases(formattedBody, agentBody, commandBody, text),
-          ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
+          agentAddress: opts?.agentAddress, ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
         }, true);
       } else if (resolvedTerminalState === 'failed') {
         this.queueTurnPersistence(
@@ -1899,7 +1900,7 @@ export class DkgChannelPlugin {
             sessionKey: route.sessionKey,
             markerUser: agentBody,
             markerUserAliases: buildMarkerUserAliases(formattedBody, agentBody, commandBody, text),
-            ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
+            agentAddress: opts?.agentAddress, ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
           },
           true,
         );
@@ -1916,7 +1917,7 @@ export class DkgChannelPlugin {
             sessionKey: route.sessionKey,
             markerUser: agentBody,
             markerUserAliases: buildMarkerUserAliases(formattedBody, agentBody, commandBody, text),
-            ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
+            agentAddress: opts?.agentAddress, ...(contextOnlyPersistUserMessage ? { persistUserMessage: contextOnlyPersistUserMessage } : {}),
           },
           true,
         );
@@ -2119,6 +2120,7 @@ export class DkgChannelPlugin {
       assistantReply,
       {
         turnId: correlationId,
+        ...(opts?.agentAddress ? { agentAddress: opts.agentAddress } : {}),
         ...(opts?.attachmentRefs?.length ? { attachmentRefs: opts.attachmentRefs.map((ref) => ({ ...ref })) } : {}),
         ...(opts?.persistenceState ? { persistenceState: opts.persistenceState } : {}),
         ...(opts?.failureReason != null ? { failureReason: opts.failureReason } : {}),

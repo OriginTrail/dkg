@@ -238,6 +238,7 @@ import {
 import { isValidRef, parseTagName } from '../../auto-update-ref.js';
 import {
   normalizeOpenClawPersistTurnPayload,
+  openClawTurnWriter,
   persistOpenClawTurn,
 } from './openclaw-persist-turn.js';
 import {
@@ -441,7 +442,6 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
     opWallets,
     network,
     tracker,
-    memoryManager,
     bridgeAuthToken,
     nodeVersion,
     nodeCommit,
@@ -1013,7 +1013,9 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
       return jsonResponse(res, 400, { error: 'Invalid "attachmentRefs"' });
     }
 
-    const result = await persistOpenClawTurn(memoryManager, payload, verifiedAttachmentRefs);
+    const target = openClawTurnWriter(ctx, parsed);
+    if (!target.writer) return jsonResponse(res, target.status, { error: target.error });
+    const result = await persistOpenClawTurn(target.writer, payload, verifiedAttachmentRefs);
     return jsonResponse(res, result.statusCode, result.body);
   }
 

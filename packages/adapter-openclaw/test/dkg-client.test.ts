@@ -672,7 +672,7 @@ describe('DkgDaemonClient', () => {
       new Response(JSON.stringify({}), { status: 200 }),
     );
 
-    await client.storeChatTurn('session-1', 'Hello', 'Hi there', { turnId: 'turn-1' });
+    await client.storeChatTurn('session-1', 'Hello', 'Hi there', { turnId: 'turn-1', agentAddress: '0x0000000000000000000000000000000000000002' });
 
     const [url, opts] = fetchCalls[0];
     expect(url).toBe('http://localhost:9200/api/openclaw-channel/persist-turn');
@@ -682,6 +682,7 @@ describe('DkgDaemonClient', () => {
     expect(body.userMessage).toBe('Hello');
     expect(body.assistantReply).toBe('Hi there');
     expect(body.turnId).toBe('turn-1');
+    expect(body.agentAddress).toBe('0x0000000000000000000000000000000000000002');
   });
 
   // ---------------------------------------------------------------------------

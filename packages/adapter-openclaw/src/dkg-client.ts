@@ -896,6 +896,7 @@ export class DkgDaemonClient {
     userMessage: string,
     assistantReply: string,
     opts?: {
+      agentAddress?: string;
       turnId?: string;
       toolCalls?: Array<{ name: string; args: Record<string, unknown>; result: unknown }>;
       attachmentRefs?: OpenClawAttachmentRef[];
@@ -907,6 +908,7 @@ export class DkgDaemonClient {
       sessionId,
       userMessage,
       assistantReply,
+      agentAddress: opts?.agentAddress,
       turnId: opts?.turnId,
       toolCalls: opts?.toolCalls,
       attachmentRefs: opts?.attachmentRefs,

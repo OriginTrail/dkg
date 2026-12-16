@@ -87,6 +87,18 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
     expect(await memoryManager.getChatTurnPersistenceState(sessionId, turnId)).toBe('stored');
   });
 
+  it('persists an operator-forwarded turn only in the selected working memory', async () => {
+    const session = newSessionId();
+    const id = newTurnId();
+    const other = '0x0000000000000000000000000000000000000002';
+    const body = turn(session, id, { agentAddress: other });
+    expect((await persistTurn(body)).status).toBe(200);
+    expect((await persistTurn(body)).body).toMatchObject({ duplicate: true });
+    expect(await memoryManager.getSession(session)).toBeNull();
+    const recalled = await memoryManager.forAgent(other).getSession(session);
+    expect(recalled?.messages.map(message => message.text)).toEqual([USER_TEXT, ASSISTANT_TEXT]);
+  });
+
   it('suppresses sequential resends of the same (sessionId, turnId)', async () => {
     const sessionId = newSessionId();
     const turnId = newTurnId();

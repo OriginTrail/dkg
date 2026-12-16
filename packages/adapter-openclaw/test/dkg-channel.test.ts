@@ -4039,6 +4039,29 @@ describe('DkgChannelPlugin', () => {
     };
   }
 
+  it.each(['/inbound', '/inbound/stream'])('keeps recall and persistence scoped together via %s', async endpoint => {
+    const agentAddress = '0x0000000000000000000000000000000000000002';
+    const capture: { address?: string } = {};
+    const api = makeApi() as any;
+    api.runtime = makeDispatchObservingRuntime(plugin, 'session-b', 'session-b', capture);
+    api.cfg = { session: { dmScope: 'main' }, agents: {} };
+    const persist = vi.spyOn(client, 'storeChatTurn').mockResolvedValue(undefined);
+    plugin.register(api);
+    const port = await waitForBridgePort(plugin);
+    const response = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-dkg-bridge-token': 'test-token' },
+      body: JSON.stringify({ text: 'Hello', correlationId: 'agent-b-turn', agentAddress }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('ok');
+    expect(capture.address).toBe(agentAddress);
+    await vi.waitFor(() => expect(persist).toHaveBeenCalledWith(
+      expect.any(String), 'Hello', 'ok', expect.objectContaining({ agentAddress, turnId: 'agent-b-turn' }),
+    ));
+    expect(plugin.getSessionAgentAddress('session-b')).toBeUndefined();
+  });
+
   it('processInbound stamps the UI-selected context graph onto an ALS-scoped dispatch store that slot-backed recall can observe (Codex B6)', async () => {
     const capture: { inScope?: string | undefined; address?: string } = {};
     const api = makeApi() as any;

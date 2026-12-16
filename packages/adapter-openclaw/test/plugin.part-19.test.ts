@@ -245,6 +245,28 @@ describe("DkgNodePlugin", () => {
       }
     });
 
+    it('replaces the channel client on token rotation with memory disabled', async () => {
+      const dkgHome = fs.mkdtempSync(path.join(require('os').tmpdir(), 'dkg-refresh-'));
+      const file = path.join(dkgHome, 'auth.token');
+      fs.writeFileSync(file, 'first-token');
+      const plugin = new DkgNodePlugin({
+        daemonUrl: 'http://127.0.0.1:9200', dkgHome, memory: { enabled: false }, channel: { enabled: true, port: 0 },
+      });
+      try {
+        plugin.register(makeMockApi());
+        const state = plugin as any;
+        expect(state.client.apiToken).toBe('first-token');
+        expect(state.memoryResolverApi).toBeNull();
+        fs.writeFileSync(file, 'second-token');
+        await plugin.refreshAgentIdentity();
+        expect(state.client.apiToken).toBe('second-token');
+        expect(state.channelPlugin.client).toBe(state.client);
+      } finally {
+        await plugin.stop();
+        fs.rmSync(dkgHome, { recursive: true, force: true });
+      }
+    });
+
     it('honors config.dkgHome for node-level auth.token without using agent-keystore identity auth', async () => {
       const customHome = path.join(require('os').tmpdir(), `dkg-custom-home-${Date.now()}-${Math.random().toString(36).slice(2)}`);
       fs.mkdirSync(customHome, { recursive: true });

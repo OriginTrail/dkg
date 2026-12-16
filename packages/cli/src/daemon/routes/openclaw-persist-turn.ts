@@ -13,6 +13,8 @@
 // transition instead of a second exchange, and concurrent POSTs for one key are
 // serialized.
 
+import { isExplicitNodeOperator } from '../../auth.js';
+import { actorFromRequestContext, type RequestContext } from './context.js';
 import { randomUUID } from 'node:crypto';
 import {
   persistDurableChatTurn,
@@ -112,4 +114,25 @@ export async function persistOpenClawTurn(
   } catch (err) {
     return { statusCode: 500, body: { error: (err as Error).message } };
   }
+}
+
+
+// The bridge persists using its node token after the user's request has ended.
+// Only an authenticated operator session may select a different agent. Direct
+// agent calls, including those without an explicit address, stay with that agent.
+export function openClawTurnWriter(ctx: RequestContext, raw: unknown) {
+  const selected = (raw as { agentAddress?: unknown }).agentAddress;
+  const actor = ctx.actor ?? (ctx.authentication ? actorFromRequestContext(ctx) : undefined);
+  const own = actor?.authenticatedAgentAddress;
+  const address = selected === undefined ? own : selected;
+  if (address === undefined) return { writer: ctx.memoryManager };
+  if (typeof address !== 'string' || !/^0x[0-9a-f]{40}$/i.test(address)) {
+    return { status: 400, error: 'Invalid agent address' };
+  }
+  const auth = actor?.authentication;
+  const self = actor?.effectiveAgentAddress?.toLowerCase() === address.toLowerCase();
+  if (!self && !(auth?.acceptedToken && isExplicitNodeOperator(auth))) {
+    return { status: 403, error: 'Cannot persist a chat turn for this agent' };
+  }
+  return { writer: ctx.memoryManager.forAgent(address) };
 }

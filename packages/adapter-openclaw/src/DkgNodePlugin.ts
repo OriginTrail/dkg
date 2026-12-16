@@ -471,9 +471,9 @@ export class DkgNodePlugin {
 
   /** Reload a rotated daemon token and invalidate identities bound to the previous client. */
   async refreshAgentIdentity(): Promise<void> {
-    if (!this.initialized || !this.memoryResolverApi) return;
+    if (!this.initialized) return;
     this.refreshDaemonClientForConfigUpdate(this.config, true);
-    await this.refreshMemoryResolverState(this.memoryResolverApi);
+    if (this.memoryResolverApi) await this.refreshMemoryResolverState(this.memoryResolverApi);
   }
 
   private refreshDaemonClientForConfigUpdate(previousConfig: DkgOpenClawConfig, force = false): void {
