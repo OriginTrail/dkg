@@ -1,4 +1,4 @@
-import { SyncAdmissionContext, SyncPolicyOwner } from './sync-policy-owner.js';
+import { SyncGlobalBackpressurePolicy, SyncPolicyOwner, type SyncAdmissionPartitions, type SyncPolicyLimits } from './sync-policy-owner.js';
 import { performance } from 'node:perf_hooks';
 import {
   getMetrics,
@@ -42,38 +42,11 @@ export interface SyncGlobalBackpressureConfig {
   syncAdmission?: SyncAdmissionConfig;
 }
 
-type SyncAdmissionPartitions = Readonly<{
-  fast: Readonly<{ maxInflight: number; queueLimit: number; queueTimeoutMs: number }>;
-  slow: Readonly<{
-    maxInflight: number;
-    foregroundReserved: number;
-    foregroundQueueLimit: number;
-    backgroundMaxInflight: number;
-    backgroundQueueLimit: number;
-  }>;
-}>;
-
-export type SyncPolicyLimits = (
-  | {
-    mode: 'shared';
-    limit: number;
-    queueLimit: number;
-    partitions?: never;
-  }
-  | {
-    mode: 'partitioned';
-    limit: number;
-    queueLimit: number;
-    partitions: SyncAdmissionPartitions;
-  }
-  | { mode: 'shared' | 'partitioned'; limit: undefined; queueLimit: undefined; partitions?: never }
-);
-export type SyncGlobalBackpressurePolicy = Readonly<SyncPolicyLimits> & SyncAdmissionContext;
-
+export type { SyncGlobalBackpressurePolicy, SyncPolicyLimits } from './sync-policy-owner.js';
 export type SyncAdmissionClass = 'fast' | 'slow_foreground' | 'slow_background';
 
 interface GlobalQueuePayload {
-  policy: SyncGlobalBackpressurePolicy & { limit: number; queueLimit: number };
+  policy: SyncPolicyLimits & { limit: number; queueLimit: number };
   admissionClass: SyncAdmissionClass;
   limit: number;
   automaticBackgroundLimit: number;
@@ -141,8 +114,8 @@ function syncAdmissionOperation(payload: GlobalQueuePayload): string {
 }
 
 function isPartitionedPolicy(
-  policy: SyncGlobalBackpressurePolicy,
-): policy is SyncGlobalBackpressurePolicy & {
+  policy: SyncPolicyLimits,
+): policy is SyncPolicyLimits & {
   limit: number;
   queueLimit: number;
   partitions: NonNullable<GlobalQueuePayload['policy']['partitions']>;
@@ -212,7 +185,7 @@ class SyncCapacityTracker {
   canRun(
     claim: SyncCapacityClaim,
     admissionClass: SyncAdmissionClass,
-    policy: SyncGlobalBackpressurePolicy & { limit: number; queueLimit: number },
+    policy: SyncPolicyLimits & { limit: number; queueLimit: number },
     automaticBackgroundLimit: number,
   ): boolean {
     if (this.inflight >= policy.limit) return false;
@@ -378,11 +351,7 @@ function makePolicy(input: SyncPolicyLimits, selected: ReadonlySet<string> = new
   const { mode, limit, queueLimit, partitions } = input;
   const reserves = limit === undefined ? [] : [sharedMemoryReserve()];
   if (limit !== undefined && mode === 'shared') reserves.push(controlPlaneReserve());
-  const freeze = (limits: SyncPolicyLimits): SyncGlobalBackpressurePolicy => {
-    const policy = Object.assign(new SyncAdmissionContext(selected, reserves), limits);
-    Object.freeze(policy);
-    return policy;
-  };
+  const freeze = (limits: SyncPolicyLimits) => new SyncGlobalBackpressurePolicy(limits, reserves, selected);
   if (limit === undefined) return freeze({ mode, limit, queueLimit });
   if (mode === 'shared') return freeze({ mode, limit, queueLimit });
   const fast = Object.freeze({ ...partitions.fast });
@@ -464,15 +433,14 @@ interface SyncAdmissionRequest extends SyncAdmissionOptions {
  * probe both read it from here, so the two cannot describe one request
  * differently.
  */
-function syncAdmissionTerms(
-  policy: SyncGlobalBackpressurePolicy & { limit: number; queueLimit: number },
-  options: SyncAdmissionRequest,
-) {
+function syncAdmissionTerms(caller: SyncGlobalBackpressurePolicy, options: SyncAdmissionRequest) {
+  const { limits: policy, reserves } = caller.capacity;
+  if (policy.limit === undefined) throw new Error('disabled sync backpressure policy cannot acquire');
   const { limit, queueLimit } = policy;
   const lane = options.lane ?? 'durable';
   const normalizedSource = normalizeSyncAdmissionSource(options.source);
   const selectedRecoveryScope = options.contextGraphId !== undefined
-    && policy.selects(options.contextGraphId);
+    && caller.selects(options.contextGraphId);
   const capacityClaim = capacityTracker.classify({
     contextGraphId: options.contextGraphId,
     source: normalizedSource,
@@ -506,8 +474,8 @@ function syncAdmissionTerms(
   // slot. A pull that cannot start waits in its reserve's bounded queue and is
   // deferred after that queue's timeout; a reserve without a queue of its own
   // leaves its work to wait where it would wait without one.
-  const reserve = sharedMemoryReserveFor(policy.reserves, lane, admissionClass === 'fast')
-    ?? controlPlaneReserveFor(policy.reserves, normalizedSource);
+  const reserve = sharedMemoryReserveFor(reserves, lane, admissionClass === 'fast')
+    ?? controlPlaneReserveFor(reserves, normalizedSource);
   const ownQueue = reserve?.queue && { pool: reserve.pool, ...reserve.queue };
   return {
     queueTimeoutMs: ownQueue?.timeoutMs ?? queueTimeoutMs,
@@ -516,7 +484,7 @@ function syncAdmissionTerms(
         policy,
         admissionClass,
         limit,
-        automaticBackgroundLimit: policy.backgroundLimit(limit),
+        automaticBackgroundLimit: caller.backgroundLimit(limit),
         reserve,
         reservedOnly: reserve !== undefined && options.reservedSlotOnly === true,
         label: options.label,
@@ -544,8 +512,7 @@ function acquire(
   policy: SyncGlobalBackpressurePolicy,
   options: SyncAdmissionRequest & { signal?: AbortSignal },
 ): PriorityAdmission<GlobalQueuePayload> {
-  if (policy.limit === undefined) throw new Error('disabled sync backpressure policy cannot acquire');
-  const { limit, queueLimit } = policy;
+  const { limit, queueLimit } = policy.capacity.limits;
   const terms = syncAdmissionTerms(policy, options);
   const queuedBefore = queue.length;
   const { reserve } = terms.queued.payload;
@@ -757,7 +724,7 @@ function validatePartitionLimits(
 export function getSyncBackpressureSnapshot(
   policy?: SyncGlobalBackpressurePolicy,
 ): SyncBackpressureSnapshot {
-  policy = owner.current ?? policy ?? owner.previewed;
+  const limits = owner.current?.limits ?? policy?.capacity.limits ?? owner.previewed;
   const queuedByPriorityClass: Record<SyncPriorityClass, number> = {
     elevated: 0,
     default: 0,
@@ -767,8 +734,8 @@ export function getSyncBackpressureSnapshot(
   return {
     inflight: capacityTracker.inflightCount,
     queued: queue.length,
-    limit: policy?.limit ?? null,
-    queueLimit: policy?.queueLimit ?? null,
+    limit: limits?.limit ?? null,
+    queueLimit: limits?.queueLimit ?? null,
     queuedByPriorityClass,
     oldestQueuedAgeMs: queue.oldestAgeMs(),
   };
@@ -788,7 +755,7 @@ export function syncAdmissionWouldBeRefused(
   options: SyncAdmissionOptions = {},
 ): boolean {
   owner.check(policy);
-  if (policy.limit === undefined) return false;
+  if (policy.capacity.limits.limit === undefined) return false;
   return queue.wouldRefuse(syncAdmissionTerms(policy, { ...options, label: 'probe' }).queued);
 }
 
@@ -813,7 +780,7 @@ export async function withGlobalSyncBackpressure<T>(
   }
 
   async function runWithAdmission(): Promise<T> {
-    const { limit, queueLimit } = policy;
+    const { limit, queueLimit } = policy.capacity.limits;
     if (limit === undefined) {
       if (options.signal?.aborted) {
         throw options.signal.reason instanceof Error

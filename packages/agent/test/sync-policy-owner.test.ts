@@ -45,7 +45,7 @@ describe('process sync admission policy', () => {
     await withGlobalSyncBackpressure({ policy: importSyncPolicyLimits(copy), ctx, label: 'copy' }, async () => {
       copy.limit = 10;
       expect(getSyncBackpressureSnapshot().limit).toBe(2);
-      expect(syncAdmissionWouldBeRefused(importSyncPolicyLimits({ ...original }))).toBe(false);
+      expect(syncAdmissionWouldBeRefused(importSyncPolicyLimits(original.toJSON()))).toBe(false);
       expect(() => syncAdmissionWouldBeRefused(importSyncPolicyLimits(copy))).toThrow(/Incompatible/);
     });
   });
@@ -65,7 +65,7 @@ describe('process sync admission policy', () => {
       const restored = importSyncPolicyLimits(JSON.parse(JSON.stringify(disabled)));
       expect(restored.mode).toBe(disabled.mode);
       expect(restored.limit).toBeUndefined();
-      expect(restored.reserves).toEqual([]);
+      expect(restored.capacity.reserves).toEqual([]);
     }
     const shared = JSON.parse(JSON.stringify(policy(2)));
     expect(() => importSyncPolicyLimits({ ...shared, queueLimit: -1 })).toThrow(/limits/);
@@ -96,6 +96,50 @@ describe('process sync admission policy', () => {
     } finally {
       vi.unstubAllEnvs();
       releaseSyncScheduler(agent);
+    }
+  });
+
+  it.each([false, true])('applies each caller’s graph reservation with selected caller bound first = %s', async selectedFirst => {
+    const plain = policy(2);
+    const selected = resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 2, selectedRecoveryContextGraphIds: ['cg'] });
+    const agents = selectedFirst ? [selected, plain] : [plain, selected];
+    const hold = Promise.withResolvers<void>();
+    const calls: Promise<void>[] = [];
+    const started: string[] = [];
+    const run = (caller: typeof plain, id: string) => {
+      calls.push(withGlobalSyncBackpressure({
+        policy: caller, ctx, label: 'durable:' + id, lane: 'durable', source: 'vm-recovery', contextGraphId: id,
+      }, async () => { started.push(id); await hold.promise; }));
+    };
+    try {
+      for (const caller of agents) bindSyncScheduler(caller, caller);
+      run(selected, 'other-1');
+      await tick();
+      run(selected, 'other-2');
+      await tick();
+      expect(started).toEqual(['other-1']);
+      run(selected, 'cg');
+      await tick();
+      expect(started).toEqual(['other-1', 'cg']);
+      hold.resolve();
+      await Promise.all(calls);
+      expect(started).toEqual(['other-1', 'cg', 'other-2']);
+
+      // The same two ordinary graphs have both slots when the caller has no selections.
+      const gate = Promise.withResolvers<void>();
+      try {
+        for (const id of ['a', 'b']) {
+          calls.push(withGlobalSyncBackpressure({
+            policy: plain, ctx, label: 'durable:' + id, lane: 'durable', source: 'vm-recovery', contextGraphId: id,
+          }, async () => { started.push(id); await gate.promise; }));
+        }
+        await tick();
+        expect(started.slice(3)).toEqual(['a', 'b']);
+      } finally { gate.resolve(); }
+    } finally {
+      hold.resolve();
+      await Promise.all(calls);
+      for (const caller of agents) releaseSyncScheduler(caller);
     }
   });
 
