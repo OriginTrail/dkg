@@ -99,3 +99,35 @@ it('recovers one curator at a time and drops the remaining work on stop', async 
   await done;
   expect(agent.peerResolver.connect).toHaveBeenCalledOnce();
 });
+
+it('starts the next curator with a fresh deadline after an offline curator times out', async () => {
+  const agent = makeAgent();
+  const node = new AbortController();
+  const first = new AbortController(), second = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, 'timeout')
+    .mockReturnValueOnce(first.signal).mockReturnValueOnce(second.signal);
+  const connected: string[] = [];
+  const connect = vi.fn(async (peer: string, { signal }: { signal?: AbortSignal } = {}) => {
+    if (peer === CURATOR_PEER_ID) {
+      await new Promise<void>((_, reject) => {
+        signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+      });
+    }
+    signal!.throwIfAborted();
+    connected.push(peer);
+    return { status: 'connected' as const, resolvedAddresses: [] };
+  });
+  try {
+    const routes = new Map([CURATOR_PEER_ID, OTHER_PEER_ID].map(id => [id, `/ip4/127.0.0.1/tcp/9090/p2p/${id}`]));
+    const done = reconnectRestoredCurators({ ...agent, peerResolver: { connect } }, routes, node.signal, CONTEXT);
+    expect(timeout).toHaveBeenCalledWith(25_000);
+    expect(connect).toHaveBeenCalledOnce();
+    first.abort(new DOMException('Deadline reached', 'TimeoutError'));
+    await done;
+    expect(timeout).toHaveBeenCalledTimes(2);
+    expect(connected).toEqual([OTHER_PEER_ID]);
+    expect(node.signal.aborted).toBe(false);
+  } finally {
+    timeout.mockRestore();
+  }
+});
