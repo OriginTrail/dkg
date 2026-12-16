@@ -744,6 +744,8 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
             text,
             correlationId: corrId,
             identity,
+            // Only the authenticated daemon actor can select the turn's working-memory namespace.
+            ...(target.name === "bridge" && requestAgentAddress ? { agentAddress: requestAgentAddress } : {}),
             ...(persistUserMessage ? { persistUserMessage } : {}),
             ...(attachmentRefs ? { attachmentRefs } : {}),
             ...(verifiedContextEntries.length > 0
@@ -880,6 +882,8 @@ export async function handleOpenclawRoutes(ctx: RequestContext): Promise<void> {
             text,
             correlationId: corrId,
             identity,
+            // Only the authenticated daemon actor can select the turn's working-memory namespace.
+            ...(target.name === "bridge" && requestAgentAddress ? { agentAddress: requestAgentAddress } : {}),
             ...(persistUserMessage ? { persistUserMessage } : {}),
             ...(attachmentRefs ? { attachmentRefs } : {}),
             ...(verifiedContextEntries.length > 0

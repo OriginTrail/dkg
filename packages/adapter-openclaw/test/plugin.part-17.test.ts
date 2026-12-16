@@ -351,6 +351,7 @@ describe("DkgNodePlugin", () => {
       // during a live dispatch. Codex Bug B6.
       const dispatchStore = {
         uiContextGraphId: 'research-x',
+        agentAddress: '0x0000000000000000000000000000000000000002',
         sessionKey: 'session-xyz',
         correlationId: 'corr-test',
       };
@@ -358,6 +359,10 @@ describe("DkgNodePlugin", () => {
         return (plugin as any).memorySessionResolver.getSession('session-xyz');
       });
       expect(insideScope?.projectContextGraphId).toBe('research-x');
+      expect(insideScope?.agentAddress).toBe(dispatchStore.agentAddress);
+      expect(channelPlugin.dispatchContext.run(dispatchStore, () =>
+        channelPlugin.getSessionAgentAddress('other-session'))).toBeUndefined();
+      expect(channelPlugin.getSessionAgentAddress('session-xyz')).toBeUndefined();
 
       // Outside the scope: resolver returns a session with NO project CG.
       const outsideScope = (plugin as any).memorySessionResolver.getSession('session-xyz');

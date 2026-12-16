@@ -377,6 +377,7 @@ describe('OpenClaw channel routing helpers', () => {
     }) as typeof fetch;
     try {
       const { ctx, res } = makeOpenClawRouteContext({
+        agentAddress: '0x0000000000000000000000000000000000009999',
         correlationId: 'corr-stream-context',
         contextEntries,
         contextGraphId: 'cg1',
@@ -393,6 +394,7 @@ describe('OpenClaw channel routing helpers', () => {
         correlationId: 'corr-stream-context',
         identity: 'owner',
         contextEntries,
+        agentAddress: '0x0000000000000000000000000000000000000001',
         uiContextGraphId: 'cg1',
       });
     } finally {

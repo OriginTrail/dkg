@@ -104,6 +104,8 @@ function isDispatcherTimeout(err: unknown): boolean {
 }
 
 export interface DkgClientOptions {
+  /** Default working-memory namespace. The daemon still authorizes every read with the token. */
+  agentAddress?: string;
   /** Base URL of the DKG daemon (default: "http://127.0.0.1:9200"). */
   baseUrl?: string;
   /** Bearer token for daemon API auth. If omitted, tries `<dkgHome>/auth.token`. */
@@ -446,8 +448,10 @@ export class DkgDaemonClient {
   private readonly timeoutMs: number;
   private readonly longMutationTimeoutMs: number;
   private readonly apiToken: string | undefined;
+  readonly agentAddress?: string;
 
   constructor(opts?: DkgClientOptions) {
+    this.agentAddress = opts?.agentAddress?.trim() || undefined;
     this.baseUrl = stripTrailingSlashes(opts?.baseUrl ?? 'http://127.0.0.1:9200');
     this.timeoutMs = opts?.timeoutMs ?? DAEMON_DEFAULT_TIMEOUT_MS;
     // A generous default timeout never shortens the long routes.
@@ -536,7 +540,7 @@ export class DkgDaemonClient {
       includeSharedMemory: opts?.includeSharedMemory,
       view: opts?.view,
       semantics: opts?.semantics,
-      agentAddress: opts?.agentAddress,
+      agentAddress: opts?.agentAddress ?? (opts?.view === 'working-memory' ? this.agentAddress : undefined),
       assertionName: opts?.assertionName,
       subGraphName: opts?.subGraphName,
       verifiedGraph: opts?.verifiedGraph,

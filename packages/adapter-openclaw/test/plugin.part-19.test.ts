@@ -269,7 +269,7 @@ describe("DkgNodePlugin", () => {
         }
         if (url.includes('/api/agent/identity')) {
           identityRequests.push(init ?? {});
-          return new Response(JSON.stringify(identityResult(ETH_PRIMARY).identity), {
+          return new Response(JSON.stringify(identityResult(identityRequests.length === 1 ? ETH_PRIMARY : ETH_SECONDARY_LC).identity), {
             status: 200,
             headers: { 'content-type': 'application/json' },
           });
@@ -300,6 +300,14 @@ describe("DkgNodePlugin", () => {
         expect(identityRequests.length).toBeGreaterThanOrEqual(1);
         const auth = new Headers(identityRequests.at(-1)?.headers as HeadersInit).get('authorization');
         expect(auth).toBe('Bearer CUSTOM-NODE-TOKEN');
+        expect(identityRequests).toHaveLength(1);
+        fs.writeFileSync(path.join(customHome, 'auth.token'), 'ROTATED-TEST-TOKEN');
+        await plugin.refreshAgentIdentity();
+        expect(identityRequests).toHaveLength(2);
+        expect(new Headers(identityRequests.at(-1)?.headers).get('authorization')).toBe('Bearer ROTATED-TEST-TOKEN');
+        const resolver = (plugin as any).memorySessionResolver;
+        expect(resolver.getDefaultAgentAddress()).toBe(ETH_SECONDARY_LC);
+        expect(resolver.getSession('new')?.agentAddress).toBe(ETH_SECONDARY_LC);
       } finally {
         await plugin.stop();
         globalThis.fetch = originalFetch;

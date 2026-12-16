@@ -202,6 +202,20 @@ describe('DkgDaemonClient', () => {
     });
   });
 
+  it('applies a default or explicit WM namespace without changing the bearer or shared reads', async () => {
+    const scoped = new DkgDaemonClient({ apiToken: 'test-client', agentAddress: 'default-agent' });
+    for (const addr of [undefined, 'second-agent']) {
+      fetchResponses.push(new Response('{}'));
+      await scoped.query('ASK {}', { contextGraphId: 'agent-context', view: 'working-memory', agentAddress: addr });
+      const init = fetchCalls.at(-1)![1]!;
+      expect(init.headers).toMatchObject({ Authorization: 'Bearer test-client' });
+      expect(JSON.parse(String(init.body)).agentAddress).toBe(addr ?? 'default-agent');
+    }
+    fetchResponses.push(new Response('{}'));
+    await scoped.query('ASK {}');
+    expect(JSON.parse(String(fetchCalls.at(-1)![1]!.body))).not.toHaveProperty('agentAddress');
+  });
+
   it('query should forward view + agentAddress + assertionName for WM reads', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({}), { status: 200 }),

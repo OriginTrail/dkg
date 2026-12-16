@@ -4011,7 +4011,7 @@ describe('DkgChannelPlugin', () => {
     plugin: DkgChannelPlugin,
     sessionKey: string,
     observedSessionKey: string,
-    capture: { inScope?: string | undefined },
+    capture: { inScope?: string | undefined; address?: string },
   ) {
     return {
       channel: {
@@ -4030,6 +4030,7 @@ describe('DkgChannelPlugin', () => {
             // Simulate a memory-slot tool call happening during dispatch.
             // Captured value lives in the outer closure so the test can
             // assert on it after processInbound resolves.
+            capture.address = plugin.getSessionAgentAddress(observedSessionKey);
             capture.inScope = plugin.getSessionProjectContextGraphId(observedSessionKey);
             await params.dispatcherOptions.deliver({ text: 'ok' });
           },
@@ -4039,7 +4040,7 @@ describe('DkgChannelPlugin', () => {
   }
 
   it('processInbound stamps the UI-selected context graph onto an ALS-scoped dispatch store that slot-backed recall can observe (Codex B6)', async () => {
-    const capture: { inScope?: string | undefined } = {};
+    const capture: { inScope?: string | undefined; address?: string } = {};
     const api = makeApi() as any;
     api.runtime = makeDispatchObservingRuntime(plugin, 'session-ui', 'session-ui', capture);
     api.cfg = { session: { dmScope: 'main' }, agents: {} };
@@ -4050,17 +4051,20 @@ describe('DkgChannelPlugin', () => {
     expect(plugin.getSessionProjectContextGraphId('session-ui')).toBeUndefined();
 
     await plugin.processInbound('Hello', 'corr-stamp', 'owner', {
+      agentAddress: '0x0000000000000000000000000000000000000002',
       uiContextGraphId: 'research-x',
     });
 
     // While the dispatch was running the in-scope value was observable.
     expect(capture.inScope).toBe('research-x');
+    expect(capture.address).toBe('0x0000000000000000000000000000000000000002');
+    expect(plugin.getSessionAgentAddress('session-ui')).toBeUndefined();
     // After the dispatch resolves the ALS has been torn down — no leak.
     expect(plugin.getSessionProjectContextGraphId('session-ui')).toBeUndefined();
   });
 
   it('processInbound yields no project CG in the dispatch scope when the turn carries no uiContextGraphId', async () => {
-    const capture: { inScope?: string | undefined } = {};
+    const capture: { inScope?: string | undefined; address?: string } = {};
     const api = makeApi() as any;
     api.runtime = makeDispatchObservingRuntime(plugin, 'session-no-ui', 'session-no-ui', capture);
     api.cfg = { session: { dmScope: 'main' }, agents: {} };

@@ -179,6 +179,7 @@ describe('OpenClaw channel routing helpers', () => {
     try {
       const { ctx, res } = makeOpenClawRouteContext({
         text: '',
+        agentAddress: '0x0000000000000000000000000000000000009999',
         correlationId: 'corr-attach',
         attachmentRefs: [attachmentRef],
         attachmentImportResults: [attachmentImportResult],
@@ -214,6 +215,7 @@ describe('OpenClaw channel routing helpers', () => {
         correlationId: 'corr-attach',
         identity: 'owner',
         attachmentRefs: [attachmentRef],
+        agentAddress: '0x0000000000000000000000000000000000000001',
         uiContextGraphId: 'cg1',
       });
       expect(forwardedBodies[0].contextEntries[0]).toEqual(contextEntries[0]);

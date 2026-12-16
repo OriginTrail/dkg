@@ -328,6 +328,7 @@ type ChannelOutboundReplyWithMarkerAliases = ChannelOutboundReply & {
 };
 
 interface InboundChatOptions {
+  agentAddress?: string;
   attachmentRefs?: OpenClawAttachmentRef[];
   contextEntries?: ChatContextEntry[];
   /**
@@ -360,12 +361,17 @@ interface InboundChatOptions {
  * wrong.
  */
 interface DkgDispatchContext {
+  agentAddress?: string;
   /** UI-selected project context graph stamped on the turn envelope. */
   uiContextGraphId?: string;
   /** The OpenClaw-resolved sessionKey this dispatch is running on. */
   sessionKey?: string;
   /** Turn correlation id, for diagnostics. */
   correlationId?: string;
+}
+
+function bridgeAgent(value: unknown): string | undefined {
+  return typeof value === 'string' && /^0x[0-9a-f]{40}$/i.test(value) ? value : undefined;
 }
 
 function normalizeChatContextEntry(raw: unknown): ChatContextEntry | null {
@@ -540,27 +546,14 @@ export class DkgChannelPlugin {
     this.chatTurnWriter = writer;
   }
 
-  /**
-   * Read the UI-selected project context graph for the currently-running
-   * dispatch. Used by `DkgMemorySessionResolver` inside `DkgNodePlugin`
-   * to scope slot-backed memory recall to the user's current project.
-   *
-   * Implementation: reads from AsyncLocalStorage, so the value is only
-   * visible to code running inside the dispatch's async call tree. The
-   * `sessionKey` argument is used as a sanity check — if the dispatch
-   * stamped a different sessionKey than the caller is asking about, we
-   * return `undefined` rather than a mismatched CG. Tool calls made
-   * during the dispatch all share the same sessionKey, so the check
-   * costs nothing in practice.
-   *
-   * Returns `undefined` when:
-   * - the caller is not inside an active dispatch (no ALS store),
-   * - the dispatch carried no `uiContextGraphId` (non-UI turn, or user
-   *   deselected the project),
-   * - the caller's `sessionKey` does not match the dispatch's
-   *   `sessionKey` (defensive: indicates a misuse where the resolver
-   *   is being called from outside the owning dispatch's call tree).
-   */
+  /** Only the daemon-authenticated bridge supplies an address. Never take it from a user chat identity. */
+  getSessionAgentAddress(sessionKey: string | undefined): string | undefined {
+    const store = this.dispatchContext.getStore();
+    if (sessionKey && store?.sessionKey && sessionKey !== store.sessionKey) return undefined;
+    return store?.agentAddress;
+  }
+
+  /** Read the project only in the matching async dispatch. */
   getSessionProjectContextGraphId(sessionKey: string | undefined): string | undefined {
     const store = this.dispatchContext.getStore();
     if (!store) return undefined;
@@ -1380,7 +1373,7 @@ export class DkgChannelPlugin {
     if (runtime?.channel && cfg) {
       api.logger.info?.(`[dkg-channel] Dispatching for: ${correlationId}`);
       try {
-        const reply = await this.dispatchViaPluginSdk(text, correlationId, identity, contextAttachmentRefs, sanitizedContextEntries, uiContextGraphId);
+        const reply = await this.dispatchViaPluginSdk(text, correlationId, identity, contextAttachmentRefs, sanitizedContextEntries, uiContextGraphId, opts?.agentAddress);
         const sessionKey = typeof reply.sessionKey === 'string' ? reply.sessionKey : undefined;
         // Fire-and-forget: persist turn to DKG graph for Agent Hub visualization
         this.queueTurnPersistence(text, reply.text, correlationId, identity, {
@@ -1414,7 +1407,7 @@ export class DkgChannelPlugin {
       // state from the real route. Marker persistence uses only the key
       // returned by routeInboundMessage.
       const dispatchContext: DkgDispatchContext = {
-        uiContextGraphId,
+        uiContextGraphId, agentAddress: opts?.agentAddress,
         correlationId,
       };
       const reply = await this.runWithDispatchContext(dispatchContext, () =>
@@ -1466,6 +1459,7 @@ export class DkgChannelPlugin {
     attachmentRefs?: OpenClawAttachmentRef[],
     contextEntries?: ChatContextEntry[],
     uiContextGraphId?: string,
+    agentAddress?: string,
   ): Promise<ChannelOutboundReplyWithMarkerAliases> {
     const log = this.api!.logger;
     const runtime = this.runtime;
@@ -1558,7 +1552,7 @@ export class DkgChannelPlugin {
     // sessionKey each get their own isolated store; one cannot clobber
     // another. Codex Bug B6.
     const dispatchContext: DkgDispatchContext = {
-      uiContextGraphId,
+      uiContextGraphId, agentAddress,
       sessionKey: route?.sessionKey,
       correlationId,
     };
@@ -1733,7 +1727,7 @@ export class DkgChannelPlugin {
       throw new Error('Invalid context entries');
     }
     if (!runtime?.channel || !cfg) {
-      const reply = await this.processInbound(text, correlationId, identity, { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage });
+      const reply = await this.processInbound(text, correlationId, identity, { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage, agentAddress: opts?.agentAddress });
       yield { type: 'final', text: reply.text, correlationId: reply.correlationId ?? correlationId };
       return;
     }
@@ -1755,7 +1749,7 @@ export class DkgChannelPlugin {
     // ALS-scoped dispatch context for this streaming turn — see the
     // matching comment in dispatchViaPluginSdk. Codex Bug B6.
     const dispatchContext: DkgDispatchContext = {
-      uiContextGraphId,
+      uiContextGraphId, agentAddress: opts?.agentAddress,
       sessionKey: route?.sessionKey,
       correlationId,
     };
@@ -2354,7 +2348,7 @@ export class DkgChannelPlugin {
     const start = Date.now();
     this.inFlight++;
     try {
-      let parsed: { text?: unknown; correlationId?: string; identity?: string; persistUserMessage?: unknown; attachmentRefs?: unknown; contextEntries?: unknown; uiContextGraphId?: unknown };
+      let parsed: { text?: unknown; correlationId?: string; identity?: string; persistUserMessage?: unknown; attachmentRefs?: unknown; contextEntries?: unknown; uiContextGraphId?: unknown; agentAddress?: unknown };
       try {
         const body = await readBody(req);
         parsed = JSON.parse(body);
@@ -2399,7 +2393,7 @@ export class DkgChannelPlugin {
           return;
         }
         this.api?.logger.info?.(formatInboundTurnDiagnostic(correlationId, uiContextGraphId, contextEntries));
-        const reply = await this.processInbound(text, correlationId, identity ?? 'owner', { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage });
+        const reply = await this.processInbound(text, correlationId, identity ?? 'owner', { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage, agentAddress: bridgeAgent(parsed.agentAddress) });
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(reply));
@@ -2429,7 +2423,7 @@ export class DkgChannelPlugin {
     const start = Date.now();
     this.inFlight++;
     try {
-      let parsed: { text?: unknown; correlationId?: string; identity?: string; persistUserMessage?: unknown; attachmentRefs?: unknown; contextEntries?: unknown; uiContextGraphId?: unknown };
+      let parsed: { text?: unknown; correlationId?: string; identity?: string; persistUserMessage?: unknown; attachmentRefs?: unknown; contextEntries?: unknown; uiContextGraphId?: unknown; agentAddress?: unknown };
       try {
         const body = await readBody(req);
         parsed = JSON.parse(body);
@@ -2486,7 +2480,7 @@ export class DkgChannelPlugin {
       res.on('error', () => { clientDisconnected = true; });
 
       try {
-        for await (const event of this.processInboundStream(text, correlationId, identity ?? 'owner', { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage })) {
+        for await (const event of this.processInboundStream(text, correlationId, identity ?? 'owner', { attachmentRefs, contextEntries, uiContextGraphId, persistUserMessage, agentAddress: bridgeAgent(parsed.agentAddress) })) {
           if (clientDisconnected) break;
           const ok = res.write(`data: ${JSON.stringify(event)}\n\n`);
           if (!ok) await new Promise<void>((r) => res.once('drain', r));
