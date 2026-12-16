@@ -407,3 +407,35 @@ describe('a key the ledger does not hold', () => {
     expect(await ledgerLines()).toEqual([{ type: 'final', epoch: 1, rows: [] }]);
   });
 });
+
+it('migrates only absent digests, preserving charges, unrelated records and the next nonce on disk', async () => {
+  const ledger = new BuyerLedger(dir);
+  await ledger.load();
+  await ledger.makeKey(KEY);
+  const sub = SUB(1);
+  const legacy = keptOf(1, sub, 0, 7n);
+  const current = { ...keptOf(1, sub, 1, 12n), receiptDigest: SUB(80) };
+  for (const [i, call] of [legacy, current].entries()) {
+    expect(await ledger.takeNonce(1, sub, 1n)).toBe(BigInt(i));
+    await ledger.recordSent(callOf(1, sub, i));
+    await ledger.recordAccepted(call, 10 + i);
+  }
+  expect(await ledger.takeNonce(1, sub, 1n)).toBe(2n);
+  await ledger.recordSent(callOf(1, sub, 2));
+  const before = await ledgerLines();
+  const keys = await ledger.keyList();
+  expect(keys[0]).toMatchObject({ spent: '19', lastUsedAt: 11 });
+  await ledger.saveReceiptDigests(new Map([[legacy.callId, SUB(90)], [current.callId, SUB(91)]]));
+  expect(await ledgerLines()).toEqual(before.map(entry => entry.callId === legacy.callId && entry.state === 'held'
+    ? { ...entry, receiptDigest: SUB(90) } : entry));
+  const opened = new BuyerLedger(dir);
+  await opened.load();
+  expect(await opened.keyList()).toEqual(keys);
+  expect(opened.spentIn(KEY.keyId, 1)).toBe(19n);
+  expect(opened.callsOf(1)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ callId: legacy.callId, receiptDigest: SUB(90) }),
+    expect.objectContaining({ callId: current.callId, receiptDigest: SUB(80) }),
+    expect.objectContaining({ state: 'open', request: expect.objectContaining({ nonce: '2' }) }),
+  ]));
+  expect(await opened.takeNonce(1, sub, 1n)).toBe(3n);
+});

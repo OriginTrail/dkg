@@ -229,6 +229,31 @@ describe('the gate, quotes and offers', () => {
     await expect(repriced.quote({ services: ['0x01'] })).rejects.toThrow(/32 bytes/);
   });
 
+  it('re-signs every unchanged offer once when the contract changes during operation', async () => {
+    const log = vi.fn();
+    const seller = new Seller({
+      chain, dir, offers, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
+      services: [serviceOf(MODEL_A), serviceOf(MODEL_B)], log,
+    });
+    await seller.load();
+    await settle(seller);
+    expect(codeOf(await seller.serve(wire(await requestFor(await fund()))))).toBe('ok');
+    const old = await chain.getMarketplaceContracts();
+    const verifyingContract = ethers.Wallet.createRandom().address;
+    const replacement = { ...domain, verifyingContract };
+    vi.spyOn(chain, 'getMarketplaceContracts').mockResolvedValue({
+      ...old, requestDomain: replacement, queryInferenceStorage: verifyingContract,
+    });
+    await settle(seller);
+    await settle(seller);
+    expect(published).toHaveLength(4);
+    for (const { quads } of published.slice(2)) {
+      expect(serviceOfferSignerOf(replacement, offerIn(quads))).toBe(SELLER.address);
+      expect(serviceOfferSignerOf(domain, offerIn(quads))).not.toBe(SELLER.address);
+    }
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('1 outstanding receipts worth 200 wei'));
+  });
+
   it('publishes each offer once when two ticks run at once', async () => {
     const seller = sellerWith({ offers: true });
     await seller.load();
@@ -317,6 +342,37 @@ describe('a call', () => {
     expect(backend.calls).toBe(1);
     // The same nonce in another request is refused, after the restart too.
     expect(codeOf(await restarted.serve(wire({ ...request, maxUnits: 999n })))).toBe('NonceUsed');
+  });
+
+  it('finishes an in-flight call under its original domain during a replacement tick', async () => {
+    const request = await requestFor(await fund());
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const complete = connector.complete.bind(connector);
+    const backendCall = vi.spyOn(connector, 'complete').mockImplementationOnce(async (input) => {
+      await held;
+      return complete(input);
+    });
+    const serving = seller.serve(wire(request));
+    const old = await chain.getMarketplaceContracts();
+    const verifyingContract = ethers.Wallet.createRandom().address;
+    const replacement = { ...domain, verifyingContract };
+    try {
+      await vi.waitFor(() => expect(backendCall).toHaveBeenCalledTimes(1));
+      vi.spyOn(chain, 'getMarketplaceContracts').mockResolvedValue({
+        ...old, requestDomain: replacement, queryInferenceStorage: verifyingContract,
+      });
+      await seller.tick();
+    } finally {
+      release();
+      backendCall.mockRestore();
+    }
+    const answer = await serving as ServeAnswer;
+    expect(answer.ok).toBe(true);
+    const receipt = receiptFromWire(answer.receipt);
+    expect(receipt.requestDigest).toBe(hashServiceRequest(domain, request));
+    expect(receiptSignerOf(domain, receipt, answer.receiptSignature)).toBe(SELLER.address);
+    expect(receiptSignerOf(replacement, receipt, answer.receiptSignature)).not.toBe(SELLER.address);
   });
 
   it.each([40, 60])('serves a request that lasts %i days, its receipt completed before it expires', async (days) => {

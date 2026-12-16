@@ -386,6 +386,23 @@ export class BuyerLedger {
     for (const key of this.nonces.keys()) if (key.startsWith(subscriptionId)) this.nonces.delete(key);
   }
 
+  /** Migrate receipts in place, preserving charge records, nonces and journal order. */
+  async saveReceiptDigests(digests: ReadonlyMap<string, string>): Promise<void> {
+    if (!digests.size) return;
+    await this.lock.run('journal', async () => {
+      const entries = await this.journal.read();
+      for (const e of entries) {
+        if (e.type === 'call' && isKept(e)) e.receiptDigest ??= digests.get(e.callId);
+      }
+      await this.journal.replace(entries);
+      for (const epoch of this.epochs) {
+        for (const call of this.calls.callsOf(epoch)) {
+          if (isKept(call)) call.receiptDigest ??= digests.get(call.callId);
+        }
+      }
+    });
+  }
+
   // --------------------------------------------------------- the journal
 
   /** A key made or revoked: on disk, then applied. */
