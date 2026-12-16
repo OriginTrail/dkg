@@ -65,7 +65,13 @@ export async function createContext(hre: HardhatRuntimeEnvironment, report: Repo
     throw new Error(`refusing to run: RFC27_NETWORK names ${RFC27_NETWORK}, whose deployments this run would read, but hardhat runs on ${hre.network.name}`);
   }
   const stack = await Stack.at(hre, HUB);
-  return { hre, net, report, stack, base: await stack.base(), fork: new Fork(hre, net, report), tx: new TxRunner(hre, report), txs: [] };
+  const fork = new Fork(hre, net, report);
+  // anvil's development accounts sign the rehearsal's transactions and consents: any EIP-7702 delegation set on them
+  // on the forked chain is cleared first, so each signs as a plain account of its key.
+  const signers = await Promise.all((await hre.ethers.getSigners()).map((s) => s.getAddress()));
+  const cleared = await fork.clearDelegations(signers);
+  if (cleared.length > 0) report.say(`cleared the EIP-7702 delegation code of ${cleared.join(', ')} on the fork`);
+  return { hre, net, report, stack, base: await stack.base(), fork, tx: new TxRunner(hre, report), txs: [] };
 }
 
 /** The OT-RFC-27 contracts too, as the Hub holds them now. */
