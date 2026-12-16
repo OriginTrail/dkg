@@ -65,6 +65,7 @@ import { ethers } from 'ethers';
 import {
   SERVICE_CLASS_INFERENCE,
   hashServiceRequest,
+  hashQueryInferenceReceipt,
   signServiceRequest,
   subscriptionIdOf,
   type EpochTimes,
@@ -620,7 +621,10 @@ export class Gateway {
     }
     const receipt = checked.receipt!;
     // Kept as decoded, its key charged the receipt's value in the same record; the ledger gives back the call's reservation.
-    await this.ledger.recordAccepted({ ...kept, receipt: receiptToWire(receipt), receiptSignature: answer.receiptSignature, state: 'held' }, c.times.now);
+    await this.ledger.recordAccepted({
+      ...kept, receipt: receiptToWire(receipt), receiptSignature: answer.receiptSignature,
+      receiptDigest: hashQueryInferenceReceipt(domain, receipt), state: 'held',
+    }, c.times.now);
     const left = c.budget.value - used - this.ledger.heldValue(c.budgetKey);
     const served: ServedForCaller = {
       callId: kept.callId, receipt, seller: route.seller, budgetLeft: left > 0n ? left : 0n, ...(answer.usage ? { usage: answer.usage } : {}),

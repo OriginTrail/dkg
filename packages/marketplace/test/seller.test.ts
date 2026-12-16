@@ -315,6 +315,37 @@ describe('a call', () => {
     expect(codeOf(await restarted.serve(wire({ ...request, maxUnits: 999n })))).toBe('NonceUsed');
   });
 
+  it('finishes an in-flight call under its original domain during a replacement tick', async () => {
+    const request = await requestFor(await fund());
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const complete = connector.complete.bind(connector);
+    const backendCall = vi.spyOn(connector, 'complete').mockImplementationOnce(async (input) => {
+      await held;
+      return complete(input);
+    });
+    const serving = seller.serve(wire(request));
+    const old = await chain.getMarketplaceContracts();
+    const verifyingContract = ethers.Wallet.createRandom().address;
+    const replacement = { ...domain, verifyingContract };
+    try {
+      await vi.waitFor(() => expect(backendCall).toHaveBeenCalledTimes(1));
+      vi.spyOn(chain, 'getMarketplaceContracts').mockResolvedValue({
+        ...old, requestDomain: replacement, queryInferenceStorage: verifyingContract,
+      });
+      await seller.tick();
+    } finally {
+      release();
+      backendCall.mockRestore();
+    }
+    const answer = await serving as ServeAnswer;
+    expect(answer.ok).toBe(true);
+    const receipt = receiptFromWire(answer.receipt);
+    expect(receipt.requestDigest).toBe(hashServiceRequest(domain, request));
+    expect(receiptSignerOf(domain, receipt, answer.receiptSignature)).toBe(SELLER.address);
+    expect(receiptSignerOf(replacement, receipt, answer.receiptSignature)).not.toBe(SELLER.address);
+  });
+
   it.each([40, 60])('serves a request that lasts %i days, its receipt completed before it expires', async (days) => {
     // No timer runs to a request's expiry: one past the longest a timer can wait (about 24.8 days) fires after 1 ms.
     // So the backend answers only after 50 ms, and a call cut short by such a timer would have failed by then.

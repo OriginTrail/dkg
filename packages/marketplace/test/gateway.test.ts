@@ -650,6 +650,34 @@ describe('landing, reconciliation and pruning', () => {
     expect(await seller.lander.tick()).toMatchObject({ sent: [expect.anything()] });
   }
 
+  it('matches both signing domains after a restart and finalization', async () => {
+    await setUp();
+    const { epoch } = await chain.getEpochTimes();
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    expect((await gateway.reconciliation()).rows[0]!.landed.matched).toBe(1);
+    vi.mocked(chain.getEpochTimes).mockRestore();
+    // The mock contract derives both its verification and request domains from chainId.
+    vi.spyOn(mock, 'getEvmChainId').mockResolvedValue((await mock.getEvmChainId()) + 1n);
+    await seller.tick();
+    const { requestDomain: current } = await chain.getMarketplaceContracts();
+    const { signature: _old, ...terms } = offers[0]!;
+    offers = [await signServiceOffer(chain, NODE.address, current, { ...terms, signedAt: 2 })];
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    const restarted = new Gateway({ ...gatewayDeps, keys: new AccessKeys(join(dir, 'buyer')) });
+    await restarted.load();
+    expect((await restarted.reconciliation(epoch)).rows[0]!.landed).toMatchObject({ count: 2, matched: 2 });
+    mock.__advanceEpoch();
+    mock.__advanceEpoch();
+    await restarted.tick();
+    expect(await restarted.reconciliation(epoch)).toMatchObject({
+      final: true, rows: [{ landed: { count: 2, matched: 2 } }],
+    });
+  });
+
   it('takes the receipts that landed out of the held value at its tick, and matches them to what landed', async () => {
     // 1,000 wei: the soft ceiling is 950, and a call costs 120 and may cost 620.
     await setUp(1_000n);

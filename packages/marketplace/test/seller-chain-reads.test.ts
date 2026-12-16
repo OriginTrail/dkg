@@ -203,6 +203,21 @@ describe('quotes', () => {
 });
 
 describe('the buyer\'s calls', () => {
+  it('drops the cached session key when the request domain changes', async () => {
+    expect(codeOf(await seller.serve(wire(requestFor()), BUYER_PEER))).toBe('ok');
+    const key = new ethers.Wallet(ethers.hexlify(ethers.randomBytes(32)));
+    const sub = await chain.getSubscription(subscriptionId);
+    const old = await chain.getMarketplaceContracts();
+    domain = { ...domain, verifyingContract: ethers.Wallet.createRandom().address };
+    vi.spyOn(chain, 'getMarketplaceContracts').mockResolvedValue({
+      ...old, requestDomain: domain, queryInferenceStorage: domain.verifyingContract,
+    });
+    vi.spyOn(chain, 'getSubscription').mockResolvedValue({ ...sub!, sessionKey: key.address });
+    await seller.tick();
+    expect(codeOf(await seller.serve(wire(requestFor({ nonce: 1n })), BUYER_PEER))).toBe('BadSignature');
+    expect(codeOf(await seller.serve(wire(requestFor({ nonce: 2n }), key), BUYER_PEER))).toBe('ok');
+  });
+
   it('read its subscription and budgets once', async () => {
     const reads = chainReads();
     for (let nonce = 0n; nonce < 3n; nonce++) {
