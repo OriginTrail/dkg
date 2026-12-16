@@ -1,5 +1,16 @@
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 
+import {
+  KEEPS_SPENDS,
+  blocksRead,
+  deployResets,
+  hubResets,
+  readSpendHistory,
+  replacementAdvice,
+  requireStateResets,
+  spendHistoryStart,
+  spendsIn,
+} from './marketplace-storage-resets';
 import type { ServicePairReason } from './marketplace-versions';
 import {
   SERVICE_PAIR_BASE,
@@ -7,6 +18,9 @@ import {
   SERVICE_SPENDING_RECORDED_FROM,
   servicePairGaps,
 } from './marketplace-versions';
+import { hubNames, recordedHub } from './recorded-hub';
+
+export { MARKETPLACE_STORAGE_STATE, STATE_RESET_VARIABLE } from './marketplace-storage-resets';
 
 // Shared by the deploy steps of Conviction Account service spending
 // (OT-RFC-27): 000 refuses a run that would keep a PublishingConviction or a
@@ -22,8 +36,9 @@ import {
 // 10.1.0 on a storage older than the one that reads its settings from it
 // (`MARKETPLACE_SETTINGS_STORAGES`), or start the state of a marketplace
 // storage the Hub names over where that is not allowed
-// (`MARKETPLACE_STORAGE_STATE`, `STATE_RESET_VARIABLE`), which 998 checks again
-// right before the Hub transaction (`requireStateResetsBeforeHub`); 052d
+// (`marketplace-storage-resets.ts`: `MARKETPLACE_STORAGE_STATE`,
+// `STATE_RESET_VARIABLE`), which 998 checks again right before the Hub
+// transaction (`requireStateResetsBeforeHub`); 052d
 // (ServiceSubscriptions) reads the PublishingConviction build a run leaves, and
 // 052e (QueryInferenceStorage) the StakingKPI build a run keeps.
 // `skipsServiceSpending` says where 000, 052c to 052g, 998's check and 998b do
@@ -89,67 +104,6 @@ export const MARKETPLACE_SETTINGS_STORAGES: Readonly<Record<string, [number, num
   ServiceSubscriptionsStorage: [1, 3, 0],
   ServiceSpendingStorage: [1, 1, 0],
 };
-
-/**
- * The marketplace storages whose state no deploy carries over, each with what a
- * run that registers a new one in place of the one the Hub names discards: a
- * new one starts empty, at its own address, and keeping that state takes a
- * migration, which no deploy step runs. Such a run is refused on a mainnet
- * network, and elsewhere unless `STATE_RESET_VARIABLE` names the network
- * (`requireServiceSpendingBuilds`, `requireStateResetsBeforeHub`).
- */
-export const MARKETPLACE_STORAGE_STATE: Readonly<Record<string, string>> = {
-  QueryInferenceStorage:
-    'the money of the query/inference pool that no claim has paid yet, which stays in the vault unpaid while every ' +
-    'node-epoch not split yet is split without its share of the pool, the receipt counts, and the requests signed ' +
-    'for its address, which do not verify against another',
-  ServiceSubscriptionsStorage:
-    "every account's opt-in, every grant and every subscription with its budgets, so buyers lose the " +
-    'subscriptions they paid for',
-  ServiceSpendingStorage:
-    'the base spends of accounts scheduled in full, so a run starts it over only while it holds none and its ' +
-    'effective cap is 0',
-};
-
-/**
- * The variable that lets a run on a network that is not a mainnet one start the
- * state of the marketplace storages the Hub names over: it must hold the
- * network's Hardhat name (`DKG_MARKETPLACE_STATE_RESET=base_sepolia_v10`). Set
- * to another name, or on a mainnet network, it allows nothing.
- */
-export const STATE_RESET_VARIABLE = 'DKG_MARKETPLACE_STATE_RESET';
-
-/** `items` as a list in a sentence: `a`, `a and b`, `a, b and c`. */
-function listed(items: string[]): string {
-  return items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
-}
-
-/** What the storages of `names` hold that a new one in their place would not, for a message. */
-function stateOf(names: string[]): string {
-  return names.map((name) => `${name}: ${MARKETPLACE_STORAGE_STATE[name]}`).join('; ');
-}
-
-/**
- * What a refusal to keep the storages of `names` says to do instead. On a
- * mainnet network only a migration that keeps their state replaces them, so
- * `mainnetEnd` follows. Elsewhere a run may also start their state over, with
- * each recorded to redeploy (`deployed: false`) and `STATE_RESET_VARIABLE`
- * naming the network, which discards what `MARKETPLACE_STORAGE_STATE` lists.
- */
-function replacementAdvice(hre: HardhatRuntimeEnvironment, names: string[], mainnetEnd: string): string {
-  const many = names.length > 1;
-  const migration =
-    `Replacing ${many ? 'them' : 'it'} takes a migration that keeps ${many ? 'their' : 'its'} state, which this ` +
-    'deploy does not do';
-  if (hre.network.config.environment === 'mainnet') return `${migration}, so ${mainnetEnd}`;
-  return (
-    `${migration}. On a network that is not a mainnet one a run may start ${many ? 'their' : 'its'} state over ` +
-    `instead, with ${listed(names.map((name) => `contracts.${name}.deployed`))} set to false in ` +
-    `deployments/${hre.network.name}_contracts.json and ${STATE_RESET_VARIABLE}=${hre.network.name}: it registers ` +
-    `${many ? 'new, empty ones' : 'a new, empty one'} in ${many ? 'their' : 'its'} place, which discards what ` +
-    `${many ? 'each holds' : 'it holds'} (${stateOf(names)}).`
-  );
-}
 
 /** Whether a `major.minor.patch` version is at least `minimum`. */
 export function versionAtLeast(version: string, minimum: [number, number, number]): boolean {
@@ -262,28 +216,6 @@ async function requireRegistered(hre: HardhatRuntimeEnvironment, name: string, a
       'not registered. Send the Hub transaction the run that deployed it printed, or set ' +
       `contracts.${name}.deployed to false, so this run redeploys it, and run the deploy again.`,
   );
-}
-
-/**
- * The Hub the deployments file records as deployed (any value Helpers.isDeployed
- * takes for deployed), or undefined on a network that has none yet: there step
- * 001 deploys the first, after this check, and until then no Hub names anything.
- */
-function recordedHub(hre: HardhatRuntimeEnvironment): string | undefined {
-  const hub = hre.helpers.contractDeployments.contracts['Hub'] as { evmAddress?: string; deployed?: boolean } | undefined;
-  return hub?.deployed && hub.evmAddress !== undefined ? hub.evmAddress : undefined;
-}
-
-/**
- * The address the Hub names `name` at now, or undefined where it names none, or
- * where the file records no deployed Hub (`recordedHub`), which reads nothing. A
- * failed read of the Hub is thrown as it is, not taken for a missing name.
- */
-async function hubNames(hre: HardhatRuntimeEnvironment, name: string): Promise<string | undefined> {
-  const hubAddress = recordedHub(hre);
-  if (hubAddress === undefined) return undefined;
-  const hub = await hre.ethers.getContractAt('Hub', hubAddress);
-  return (await hub['isContract(string)'](name)) ? await hub.getContractAddress(name) : undefined;
 }
 
 /**
@@ -487,17 +419,14 @@ export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironmen
     versionAtLeast(params.version, [10, 1, 0]) &&
     !versionAtLeast(spending.version, spendingFrom)
   ) {
-    const record = hre.helpers.contractDeployments.contracts['ServiceSpendingStorage'] as
-      | { deploymentBlock?: unknown }
-      | undefined;
-    const held = await recordedSpendEpochs(hre, spending.address, record?.deploymentBlock);
+    const held = await readSpendHistory(hre, spending.address, spendHistoryStart(hre));
     throw new Error(
       `This run would keep ServiceSpendingStorage ${spending.version} at ${spending.address} beside ` +
         `ParametersStorage ${params.version} (${params.address ? `the deployed ${params.address}` : "this checkout's build"}) ` +
         `on ${hre.network.name}. Before ${spendingFrom.join('.')} it keeps its own base-service cap per window, ` +
         "which it enforces, so ParametersStorage's cap, the one the deploy sets, would not apply on this network. " +
-        (held.epochs.length === 0
-          ? `It holds no base spends (read from epoch ${held.from} to ${held.to}). ` +
+        (held.spends === 0
+          ? `It holds no base spends (${blocksRead(held)}). ` +
             replacementAdvice(
               hre,
               ['ServiceSpendingStorage'],
@@ -701,79 +630,6 @@ async function requireServiceSpendingReaders(
   return storage;
 }
 
-/** Why a `ServiceSpendingStorage` that holds base spends is kept. */
-const KEEPS_SPENDS =
-  'A ServiceSpendingStorage is never replaced while it holds base spends: a new one starts empty, so every epoch ' +
-  'those spends came from would pay them twice, from the publishing pool and from the query/inference pool.';
-
-/**
- * The epochs for which the `ServiceSpendingStorage` at `address` holds base
- * spends (`epochServiceSpend`), read now, from the epoch its deployment block
- * falls in (`deploymentBlock`; from the first epoch where that is not known)
- * to the last one a spend recorded so far can reach. A spend is recorded
- * against the current billing window of a live account, from the epoch that
- * window closes in, the current one or the next, over the account's
- * `lockDurationEpochs` + 1 epochs, with one full share in each between the
- * first and the last (`PublishingMathLib.prorateActiveSink`). So a spend of at
- * least `lockDurationEpochs` wei holds a share two epochs after the current
- * one at the latest, and only a smaller one lands in its last epoch alone: the
- * reads end at the current epoch plus one plus the lock the `ParametersStorage`
- * the Hub names sets now, which misses no spend but such dust of an account
- * locked for longer. A spend recorded after these reads, before the run's Hub
- * transaction, is not seen: a run that starts the storage over holds its
- * effective cap at 0 first (`requireSpendingBarrier`). From `since` instead,
- * where given: a spend recorded after a read whose current epoch was `since`
- * lands in that epoch or a later one. Returns the current epoch as well.
- */
-async function recordedSpendEpochs(
-  hre: HardhatRuntimeEnvironment,
-  address: string,
-  deploymentBlock: unknown,
-  since?: number,
-): Promise<{ from: number; to: number; current: number; epochs: number[] }> {
-  const chronosAddress = await hubNames(hre, 'Chronos');
-  const parametersAddress = await hubNames(hre, 'ParametersStorage');
-  if (chronosAddress === undefined || parametersAddress === undefined) {
-    throw new Error(
-      `The Hub ${recordedHub(hre)} on ${hre.network.name} names no ` +
-        `${chronosAddress === undefined ? 'Chronos' : 'ParametersStorage'}, so this run cannot read for which ` +
-        `epochs ServiceSpendingStorage ${address} holds base spends, which a new one would lose. Have the Hub ` +
-        'owner register it, and run the deploy again.',
-    );
-  }
-  const chronos = await hre.ethers.getContractAt('Chronos', chronosAddress);
-  const block =
-    since === undefined &&
-    typeof deploymentBlock === 'number' &&
-    Number.isInteger(deploymentBlock) &&
-    deploymentBlock >= 0
-      ? await hre.ethers.provider.getBlock(deploymentBlock)
-      : null;
-  const from = since ?? (block ? Number(await chronos.epochAtTimestamp(block.timestamp)) : 1);
-  const current = Number(await chronos.getCurrentEpoch());
-  const parameters = await hre.ethers.getContractAt('ParametersStorage', parametersAddress);
-  const to = current + 1 + Math.max(Number(await parameters.publishingConvictionEpochs()), 1);
-  const storage = await hre.ethers.getContractAt('ServiceSpendingStorage', address);
-  const epochs: number[] = [];
-  // A few reads at a time, within a provider's rate limit.
-  for (let first = from; first <= to; first += 20) {
-    const batch = Array.from({ length: Math.min(20, to - first + 1) }, (_, i) => first + i);
-    const spends = await Promise.all(batch.map((epoch) => storage.epochServiceSpend(epoch)));
-    batch.forEach((epoch, i) => {
-      if (BigInt(spends[i]) > 0n) epochs.push(epoch);
-    });
-  }
-  return { from, to, current, epochs };
-}
-
-/** The epochs `recordedSpendEpochs` found base spends for, for a message. */
-function spendsIn(held: { epochs: number[] }): string {
-  const { epochs } = held;
-  return epochs.length === 1
-    ? `epoch ${epochs[0]}`
-    : `${epochs.length} epochs, from ${epochs[0]} to ${epochs[epochs.length - 1]}`;
-}
-
 /**
  * The `ServiceSpendingStorage` the Hub names, with its version where this run
  * keeps it, checked against the deployments file; or undefined where the Hub
@@ -787,7 +643,7 @@ function spendsIn(held: { epochs: number[] }): string {
  *     one, that starts its state over, which the last check of the run allows
  *     or refuses (`requireStateResets`); it is returned as `replaced`. Where
  *     the Hub names none, it is refused while it holds base spends
- *     (`recordedSpendEpochs`). One to keep that the Hub names no more, or not
+ *     (`readSpendHistory`). One to keep that the Hub names no more, or not
  *     yet, is registered again by the Hub owner, or by the Hub transaction of
  *     the run that deployed it;
  *   - an entry with `deployed: true` and no address, or the zero address, is
@@ -813,7 +669,7 @@ async function requireServiceSpendingStorage(
   const hubAddress = recordedHub(hre);
   const never = KEEPS_SPENDS;
   const record = hre.helpers.contractDeployments.contracts[name] as
-    | { evmAddress?: string; deployed?: boolean; deploymentBlock?: unknown }
+    | { evmAddress?: string; deployed?: boolean }
     | undefined;
   // No address, or the zero address: the entry records no storage.
   const noAddress = record?.evmAddress === undefined || /^0x0{40}$/i.test(record.evmAddress);
@@ -845,8 +701,8 @@ async function requireServiceSpendingStorage(
     if (!record?.deployed && !namesAnother) {
       if (hubAddress === undefined) return undefined;
       if (named !== undefined) return { address: named, replaced: true };
-      const held = await recordedSpendEpochs(hre, recorded, record?.deploymentBlock);
-      if (held.epochs.length === 0) return undefined;
+      const held = await readSpendHistory(hre, recorded, spendHistoryStart(hre));
+      if (held.spends === 0) return undefined;
       throw new Error(
         `${file} records ${name} at ${recorded} with deployed false, so this run would deploy a new one in its ` +
           `place, but it holds base spends, in ${spendsIn(held)}. ${never} Moving them to a new one needs a ` +
@@ -909,213 +765,14 @@ async function requireServiceSpendingStorage(
 }
 
 /**
- * Per run, by the `hre.helpers` its steps share: for each
- * `ServiceSpendingStorage` the run starts over, by address, the epoch that was
- * current when step 000 read it for base spends. A spend recorded since lands
- * in that epoch or a later one, so 998 reads from there.
- */
-const spendReadsOfRun = new WeakMap<object, Map<string, number>>();
-
-/** A marketplace storage the Hub names at `named`, which a run would start over. */
-type StorageReset = { name: string; named: string };
-
-/**
- * The marketplace storages a run's deployments would start over, read at step
- * 000: a `QueryInferenceStorage` or `ServiceSubscriptionsStorage` the run
- * deploys (not `deployed: true`) while the Hub names one, at any address, and
- * the `ServiceSpendingStorage` recorded to redeploy at the address the Hub
- * names (`spendingReplaced`, from `requireServiceSpendingStorage`, which
- * refuses every other way to replace that one). A reused
- * `QueryInferenceStorage` or `ServiceSubscriptionsStorage` the Hub does not
- * name while it names another is refused: a run that deployed it stopped
- * before its Hub transaction, and this one would neither register it nor keep
- * the one the Hub names on record.
- */
-async function deployResets(hre: HardhatRuntimeEnvironment, spendingReplaced?: string): Promise<StorageReset[]> {
-  const file = `deployments/${hre.network.name}_contracts.json`;
-  const resets: StorageReset[] = [];
-  for (const name of ['QueryInferenceStorage', 'ServiceSubscriptionsStorage']) {
-    const named = await hubNames(hre, name);
-    if (named === undefined) continue;
-    if (!hre.helpers.isDeployed(name)) {
-      resets.push({ name, named });
-      continue;
-    }
-    const recorded = (hre.helpers.contractDeployments.contracts[name] as { evmAddress?: string }).evmAddress;
-    if (recorded !== undefined && recorded.toLowerCase() === named.toLowerCase()) continue;
-    throw new Error(
-      `${file} records ${name} as deployed ${recorded === undefined ? 'with no address' : `at ${recorded}`}, but the ` +
-        `Hub ${recordedHub(hre)} names ${named}: it is recorded and not registered, so this run would neither ` +
-        'register it nor keep the one the Hub names on record. ' +
-        (hre.network.config.environment === 'mainnet'
-          ? ''
-          : 'If the run that deployed it printed a Hub transaction that is not sent yet, sending it registers it ' +
-            "in place of the one the Hub names, which starts that one's state over. ") +
-        `To keep the one the Hub names, record it (contracts.${name}, at ${named}, deployed true), and run the ` +
-        'deploy again.',
-    );
-  }
-  if (spendingReplaced !== undefined) resets.push({ name: 'ServiceSpendingStorage', named: spendingReplaced });
-  return resets;
-}
-
-/**
- * The marketplace storages the Hub transaction of a run would start over, read
- * at step 998: each of `MARKETPLACE_STORAGE_STATE` the transaction registers
- * (`newContracts`) while the Hub names another.
- */
-async function hubResets(hre: HardhatRuntimeEnvironment): Promise<StorageReset[]> {
-  const resets: StorageReset[] = [];
-  for (const name of Object.keys(MARKETPLACE_STORAGE_STATE)) {
-    const registered = hre.helpers.newContracts.find((c) => c.name === name);
-    if (registered === undefined) continue;
-    const named = await hubNames(hre, name);
-    if (named !== undefined && named.toLowerCase() !== String(registered.addr).toLowerCase()) {
-      resets.push({ name, named });
-    }
-  }
-  return resets;
-}
-
-/**
- * Refuse a run that would start the state of a marketplace storage the Hub
- * names over (`resets`) where that is not allowed: on a mainnet network, where
- * keeping that state takes a migration, which no deploy step runs; elsewhere
- * unless `STATE_RESET_VARIABLE` names the network; and, for a
- * `ServiceSpendingStorage`, unless it holds no base spends behind the write
- * barrier of an effective cap of 0 (`requireSpendingBarrier`). Step 000
- * (`stage` deploy) runs it last; step 998 (`stage` hub) right before it prints
- * or sends the Hub transaction, so the barrier is checked over the whole run.
- * What it allows, it logs.
- */
-async function requireStateResets(
-  hre: HardhatRuntimeEnvironment,
-  resets: StorageReset[],
-  stage: 'deploy' | 'hub',
-): Promise<void> {
-  if (resets.length === 0) return;
-  const network = hre.network.name;
-  const file = `deployments/${network}_contracts.json`;
-  const many = resets.length > 1;
-  const opening =
-    `${stage === 'deploy' ? 'This run' : "This run's Hub transaction"} would register ` +
-    `${many ? 'new, empty storages' : 'a new, empty storage'} in place of ` +
-    listed(resets.map((r) => `the ${r.name} at ${r.named}`)) +
-    ` the Hub names on ${network}, which starts ${many ? 'their' : 'its'} state over and discards what ` +
-    `${many ? 'each holds' : 'it holds'} (${stateOf(resets.map((r) => r.name))}). `;
-  const keep = `record ${many ? 'each' : 'it'} in ${file} at the address the Hub names, deployed true`;
-  // At 998 the run has deployed its contracts and recorded them, and a refusal registers none of them.
-  const after =
-    stage === 'deploy'
-      ? ''
-      : 'So step 998 neither prints nor sends the Hub transaction: nothing this run deployed is registered, and ' +
-        `${file} records all of it as deployed, which a later run would reuse and never register. There, set ` +
-        listed(hre.helpers.newContracts.map((c) => `contracts.${c.name}.deployed`)) +
-        ' to false, so the next run deploys each again, and record ' +
-        listed(resets.map((r) => `contracts.${r.name} at ${r.named}`)) +
-        `, the address the Hub names, where deployed true keeps ${many ? 'each' : 'it'}. Then run the deploy again.`;
-  if (hre.network.config.environment === 'mainnet') {
-    throw new Error(
-      opening +
-        'On a mainnet network the deploy never does that: keeping that state takes a migration, which this deploy ' +
-        'does not do. ' +
-        (stage === 'deploy' ? `To keep ${many ? 'them' : 'it'}, ${keep}, and run the deploy again.` : after),
-    );
-  }
-  const spending = resets.find((r) => r.name === 'ServiceSpendingStorage');
-  if (spending !== undefined) await requireSpendingBarrier(hre, spending.named, stage, opening, after);
-  const value = process.env[STATE_RESET_VARIABLE];
-  if (value !== network) {
-    throw new Error(
-      opening +
-        'A migration that keeps that state is the alternative, which this deploy does not do. On a network that ' +
-        `is not a mainnet one a run may start it over only where ${STATE_RESET_VARIABLE} names the network, and ` +
-        `${value === undefined || value === '' ? 'it is not set' : `it names ${value}`}. ` +
-        (stage === 'deploy'
-          ? `To start it over, run the deploy again with ${STATE_RESET_VARIABLE}=${network}; to keep ` +
-            `${many ? 'them' : 'it'}, ${keep}, and run the deploy again.`
-          : after),
-    );
-  }
-  console.log(
-    `[${STATE_RESET_VARIABLE}] ${opening}${STATE_RESET_VARIABLE} names ${network}, so the ` +
-      `${stage === 'deploy' ? 'run' : 'Hub transaction'} goes on.` +
-      (spending !== undefined ? " Keep the ServiceSpendingStorage's cap at 0 until the Hub transaction is mined." : ''),
-  );
-}
-
-/**
- * The write barrier on a `ServiceSpendingStorage` a run starts over, at
- * `address`: it must hold no base spends, and its effective cap must be 0, so
- * no account records one in it before the Hub transaction registers the new
- * one. The cap is read first, then the spends: at step 000 from the epoch it
- * was deployed in, and at 998 from the epoch that was current when 000 read
- * them, where a spend recorded since would land (`spendReadsOfRun`). So a
- * spend recorded before 998's read is found, a cap above 0 is found at either
- * read, and after 998 the cap must stay 0 until the transaction is mined,
- * which the run logs.
- */
-async function requireSpendingBarrier(
-  hre: HardhatRuntimeEnvironment,
-  address: string,
-  stage: 'deploy' | 'hub',
-  opening: string,
-  after: string,
-): Promise<void> {
-  const key = address.toLowerCase();
-  const storage = await hre.ethers.getContractAt('ServiceSpendingStorage', address);
-  const cap = BigInt(await storage.effectiveBaseServiceCap());
-  const since = stage === 'hub' ? spendReadsOfRun.get(hre.helpers)?.get(key) : undefined;
-  if (stage === 'hub' && since === undefined) {
-    throw new Error(
-      opening +
-        'Step 000 of this run did not read the ServiceSpendingStorage for base spends, so this run cannot tell ' +
-        'whether any were recorded since. ' +
-        after,
-    );
-  }
-  const record = hre.helpers.contractDeployments.contracts['ServiceSpendingStorage'] as
-    | { deploymentBlock?: unknown }
-    | undefined;
-  const held = await recordedSpendEpochs(hre, address, record?.deploymentBlock, since);
-  if (held.epochs.length > 0) {
-    throw new Error(
-      opening +
-        `The ServiceSpendingStorage holds base spends, in ${spendsIn(held)}` +
-        `${stage === 'hub' ? ', recorded since step 000 of this run read it' : ''}. ${KEEPS_SPENDS} Moving them to ` +
-        `a new one needs a migration that keeps them, which this deploy does not do, whatever ` +
-        `${STATE_RESET_VARIABLE} says. ` +
-        (stage === 'deploy'
-          ? 'Set contracts.ServiceSpendingStorage.deployed back to true, so this run reuses it, and run the deploy ' +
-            'again.'
-          : after),
-    );
-  }
-  if (cap !== 0n) {
-    throw new Error(
-      opening +
-        `The ServiceSpendingStorage's effective cap per window (effectiveBaseServiceCap) is ${cap}, so an account ` +
-        'could record a base spend in it before the Hub transaction is mined, which the new one would not hold. ' +
-        'Have the Hub owner set the cap per window to 0 (on the storage itself before 1.1.0, in ParametersStorage ' +
-        'from 1.1.0) and keep it there until the Hub transaction is mined. ' +
-        (stage === 'deploy' ? 'Then run the deploy again.' : after),
-    );
-  }
-  if (stage === 'deploy') {
-    const reads = spendReadsOfRun.get(hre.helpers) ?? new Map<string, number>();
-    reads.set(key, held.current);
-    spendReadsOfRun.set(hre.helpers, reads);
-  }
-}
-
-/**
  * Step 998's check, right before it prints or sends the Hub transaction: the
  * transaction starts the state of a marketplace storage the Hub names over
  * (`hubResets`) only where that is allowed, with the write barrier of a
- * `ServiceSpendingStorage` still holding (`requireStateResets`). A refusal
- * leaves the transaction neither printed nor sent. It reads nothing where 000
- * reads nothing: on a mainnet network that `skipsServiceSpending` names, and on
- * a development network.
+ * `ServiceSpendingStorage` still holding and no base spend recorded since step
+ * 000 read its spend history (`requireStateResets`). A refusal leaves the
+ * transaction neither printed nor sent. It reads nothing where 000 reads
+ * nothing: on a mainnet network that `skipsServiceSpending` names, and on a
+ * development network.
  */
 export async function requireStateResetsBeforeHub(hre: HardhatRuntimeEnvironment): Promise<void> {
   if (skipsServiceSpending(hre) || hre.network.config.environment === 'development') return;

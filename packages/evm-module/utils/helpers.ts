@@ -129,6 +129,11 @@ export class Helpers {
   setParametersEncodedData: HubLib.ForwardCallInputArgsStruct[];
   newHashFunctions: Array<string>;
   newScoreFunctions: Array<string>;
+  // Per run: for each ServiceSpendingStorage that step 000 lets the run start
+  // over, by its address in lower case, the last block of its spend history
+  // that 000 read. Step 998 reads that history on from the next block, where a
+  // spend recorded since would be (marketplace-storage-resets.ts).
+  spendCheckpoints: Map<string, number>;
   // Explicit nonce tracker for live networks where two tx managers (hardhat-deploy
   // + ethers) would otherwise conflict by tracking nonces independently.
   private _nonce: number | undefined = undefined;
@@ -169,6 +174,7 @@ export class Helpers {
     this.setParametersEncodedData = [];
     this.newHashFunctions = [];
     this.newScoreFunctions = [];
+    this.spendCheckpoints = new Map();
   }
 
   public async deploy({
