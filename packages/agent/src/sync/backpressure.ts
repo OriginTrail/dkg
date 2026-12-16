@@ -1,8 +1,8 @@
+import { SyncPolicyOwner } from './sync-policy-owner.js';
 import { performance } from 'node:perf_hooks';
 import {
   getMetrics,
   type OperationContext,
-  type SchedulerPressureCapacity,
 } from '@origintrail-official/dkg-core';
 import {
   normalizeSyncAdmissionSource,
@@ -20,7 +20,6 @@ import { controlPlaneReserve, controlPlaneReserveFor } from './control-plane-res
 import {
   ReservedSyncSlots,
   recordSyncReserves,
-  withSyncReserveCapacity,
   type SyncReserve,
 } from './sync-reserve.js';
 import { nonNegativeInteger, parseIntegerEnv } from './sync-switches.js';
@@ -317,8 +316,6 @@ class SyncCapacityTracker {
 }
 
 const capacityTracker = new SyncCapacityTracker();
-let lastLimit: number | null = null;
-let lastQueueLimit: number | null = null;
 
 const reservedSlots = new ReservedSyncSlots();
 // A pull admitted with `reservedSlotOnly` never takes a general slot, free or not.
@@ -345,7 +342,6 @@ const queue = new PriorityAdmissionQueue<GlobalQueuePayload>({
       ? () => reservedSlots.give(reserve)
       : capacityTracker.start(capacityClaim, admissionClass);
     try {
-      lastLimit = entry.payload.limit;
       getMetrics().syncGlobalInflight.record(capacityTracker.inflightCount);
       return () => {
         releaseCapacity();
@@ -374,56 +370,31 @@ const queue = new PriorityAdmissionQueue<GlobalQueuePayload>({
   },
 });
 
-function syncGlobalPressureCapacity(
-  policy: SyncGlobalBackpressurePolicy,
-): SchedulerPressureCapacity {
-  if (policy.limit === undefined) {
-    if (policy.mode === 'shared') {
-      return { capacityModel: 'shared', queueLimit: 0, inflightLimit: 0 };
-    }
-    return {
-      capacityModel: 'partitioned',
-      queueLimit: 0,
-      inflightLimit: 0,
-      lanes: {
-        fast: { queueLimit: 0, inflightLimit: 0 },
-        slow: { queueLimit: 0, inflightLimit: 0 },
-      },
-    };
-  }
-  if (!isPartitionedPolicy(policy)) {
-    return {
-      capacityModel: 'shared',
-      queueLimit: policy.queueLimit,
-      inflightLimit: policy.limit,
-    };
-  }
-  return {
-    capacityModel: 'partitioned',
-    queueLimit: policy.queueLimit,
-    inflightLimit: policy.limit,
-    lanes: {
-      fast: {
-        queueLimit: policy.partitions.fast.queueLimit,
-        inflightLimit: policy.partitions.fast.maxInflight,
-      },
-      slow: {
-        queueLimit: policy.partitions.slow.foregroundQueueLimit
-          + policy.partitions.slow.backgroundQueueLimit,
-        inflightLimit: policy.partitions.slow.maxInflight,
-      },
-    },
-  };
-}
+const owner = new SyncPolicyOwner(capacity => queue.configureObservabilityCapacity(capacity));
+export const bindSyncScheduler = (agent: object, policy: SyncGlobalBackpressurePolicy) => owner.bind(agent, stablePolicy(policy));
+export const releaseSyncScheduler = (agent: object) => owner.unbind(agent);
 
-function configureResolvedSyncGlobalPolicy(
-  policy: SyncGlobalBackpressurePolicy,
-): SyncGlobalBackpressurePolicy {
-  queue.configureObservabilityCapacity(withSyncReserveCapacity(syncGlobalPressureCapacity(policy), policy));
-  return policy;
-}
 const automaticBackgroundLimits = new WeakMap<object, number>();
 const selectedRecoveryScopeIds = new WeakMap<object, ReadonlySet<string>>();
+
+// A copied policy carries its numeric fields but loses the private WeakMap
+// entries. Pin the supplied numbers before a caller can mutate a queued claim.
+// A copy cannot convey selected graph identities or mint new reserve capacity.
+function stablePolicy(input: SyncGlobalBackpressurePolicy): SyncGlobalBackpressurePolicy {
+  if (selectedRecoveryScopeIds.has(input)) return input;
+  const { mode, limit, queueLimit, partitions } = input;
+  const snapshot = Object.freeze({
+    mode, limit, queueLimit,
+    ...(partitions && { partitions: Object.freeze({
+      fast: Object.freeze({ ...partitions.fast }),
+      slow: Object.freeze({ ...partitions.slow }),
+    }) }),
+  }) as SyncGlobalBackpressurePolicy;
+  if (limit !== undefined) {
+    recordSyncReserves(snapshot, sharedMemoryReserve(), ...(mode === 'shared' ? [controlPlaneReserve()] : []));
+  }
+  return snapshot;
+}
 
 export type SyncBackpressureBusyReason = 'queue_full' | 'queue_timeout' | 'displaced';
 
@@ -561,8 +532,6 @@ function acquire(
   if (policy.limit === undefined) throw new Error('disabled sync backpressure policy cannot acquire');
   const { limit, queueLimit } = policy;
   const terms = syncAdmissionTerms(policy, options);
-  lastLimit = limit;
-  lastQueueLimit = queueLimit;
   const queuedBefore = queue.length;
   const { reserve } = terms.queued.payload;
   return queue.acquire({
@@ -609,7 +578,7 @@ export function resolveSyncGlobalBackpressure(
     ) ?? [],
   );
   if (config.syncAdmission !== undefined && config.syncAdmission.mode !== 'shared') {
-    return configureResolvedSyncGlobalPolicy(
+    return owner.preview(
       resolvePartitionedSyncGlobalBackpressure(config, selectedRecoveryIds),
     );
   }
@@ -619,7 +588,7 @@ export function resolveSyncGlobalBackpressure(
     ?? nonNegativeInteger(config.syncGlobalLimit)
     ?? DEFAULT_SYNC_GLOBAL_MAX_INFLIGHT;
   if (limit === 0) {
-    return configureResolvedSyncGlobalPolicy(Object.freeze({
+    return owner.preview(Object.freeze({
       mode: 'shared',
       limit: undefined,
       queueLimit: undefined,
@@ -643,7 +612,7 @@ export function resolveSyncGlobalBackpressure(
   automaticBackgroundLimits.set(policy, selectedRecoveryIds.size > 0 && limit > 1 ? limit - 1 : limit);
   selectedRecoveryScopeIds.set(policy, selectedRecoveryIds);
   recordSyncReserves(policy, sharedMemoryReserve(), controlPlaneReserve());
-  return configureResolvedSyncGlobalPolicy(policy);
+  return owner.preview(policy);
 }
 
 function validateSyncAdmissionConfig(config: SyncAdmissionConfig | undefined): void {
@@ -799,6 +768,7 @@ function resolvePartitionedSyncGlobalBackpressure(
 export function getSyncBackpressureSnapshot(
   policy?: SyncGlobalBackpressurePolicy,
 ): SyncBackpressureSnapshot {
+  policy = owner.current ?? policy ?? owner.previewed;
   const queuedByPriorityClass: Record<SyncPriorityClass, number> = {
     elevated: 0,
     default: 0,
@@ -808,8 +778,8 @@ export function getSyncBackpressureSnapshot(
   return {
     inflight: capacityTracker.inflightCount,
     queued: queue.length,
-    limit: policy ? policy.limit ?? null : lastLimit,
-    queueLimit: policy ? policy.queueLimit ?? null : lastQueueLimit,
+    limit: policy?.limit ?? null,
+    queueLimit: policy?.queueLimit ?? null,
     queuedByPriorityClass,
     oldestQueuedAgeMs: queue.oldestAgeMs(),
   };
@@ -828,6 +798,8 @@ export function syncAdmissionWouldBeRefused(
   policy: SyncGlobalBackpressurePolicy,
   options: SyncAdmissionOptions = {},
 ): boolean {
+  policy = stablePolicy(policy);
+  owner.check(policy);
   if (policy.limit === undefined) return false;
   return queue.wouldRefuse(syncAdmissionTerms(policy, { ...options, label: 'probe' }).queued);
 }
@@ -844,57 +816,65 @@ export async function withGlobalSyncBackpressure<T>(
   },
   work: () => Promise<T>,
 ): Promise<T> {
-  const { limit, queueLimit } = options.policy;
-  if (limit === undefined) {
-    lastLimit = null;
-    lastQueueLimit = null;
-    if (options.signal?.aborted) {
-      throw options.signal.reason instanceof Error
-        ? options.signal.reason
-        : new Error(String(options.signal.reason ?? 'Sync admission aborted'));
-    }
-    return work();
-  }
-  let admission: PriorityAdmission<GlobalQueuePayload>;
+  const policy = stablePolicy(options.policy);
+  const releasePolicy = owner.retain(policy);
   try {
-    admission = acquire(options.policy, options);
-  } catch (error) {
-    if (error instanceof SyncBackpressureBusyError) {
-      if (options.reportRefusal) error.reported = options.reportRefusal(options.ctx, error);
-      else if (options.logInfo) {
-        options.logInfo(options.ctx, error.message);
-        error.reported = 'logged';
-      }
-    }
-    throw error;
+    return await runWithAdmission();
+  } finally {
+    releasePolicy();
   }
 
-  const { reserve } = admission.entry.payload;
-  if (admission.status === 'queued') {
-    options.logInfo?.(
-      options.ctx,
-      `Sync backpressure queued ${options.label}`
-        + `${admission.entry.payload.reservedOnly ? ` for a reserved ${reserve?.pool} slot` : ''} `
-        + `(global inflight=${capacityTracker.inflightCount}/${limit}, queued=${admission.queuedBefore}/${queueLimit}`
-        + `${reservedSlotState(reserve)})`,
-    );
-  }
-  const release = await admission.release;
-  try {
-    options.logInfo?.(
-      options.ctx,
-      `Sync backpressure running ${options.label}`
-        + `${admission.entry.payload.reserved ? ` in a reserved ${reserve?.pool} slot` : ''} `
-        + `(global inflight=${capacityTracker.inflightCount}/${limit}, queued=${queue.length}/${queueLimit}`
-        + `${reservedSlotState(reserve)})`,
-    );
-    return await traceSyncAdmission(options.label, work, {
-      slot: admission.entry.payload.reserved ? reserve?.pool : 'general',
-      limit,
-      queueLimit,
-      partitioned: options.policy.partitions !== undefined,
-    });
-  } finally {
-    release();
+  async function runWithAdmission(): Promise<T> {
+    const { limit, queueLimit } = policy;
+    if (limit === undefined) {
+      if (options.signal?.aborted) {
+        throw options.signal.reason instanceof Error
+          ? options.signal.reason
+          : new Error(String(options.signal.reason ?? 'Sync admission aborted'));
+      }
+      return work();
+    }
+    let admission: PriorityAdmission<GlobalQueuePayload>;
+    try {
+      admission = acquire(policy, options);
+    } catch (error) {
+      if (error instanceof SyncBackpressureBusyError) {
+        if (options.reportRefusal) error.reported = options.reportRefusal(options.ctx, error);
+        else if (options.logInfo) {
+          options.logInfo(options.ctx, error.message);
+          error.reported = 'logged';
+        }
+      }
+      throw error;
+    }
+
+    const { reserve } = admission.entry.payload;
+    if (admission.status === 'queued') {
+      options.logInfo?.(
+        options.ctx,
+        `Sync backpressure queued ${options.label}`
+          + `${admission.entry.payload.reservedOnly ? ` for a reserved ${reserve?.pool} slot` : ''} `
+          + `(global inflight=${capacityTracker.inflightCount}/${limit}, queued=${admission.queuedBefore}/${queueLimit}`
+          + `${reservedSlotState(reserve)})`,
+      );
+    }
+    const release = await admission.release;
+    try {
+      options.logInfo?.(
+        options.ctx,
+        `Sync backpressure running ${options.label}`
+          + `${admission.entry.payload.reserved ? ` in a reserved ${reserve?.pool} slot` : ''} `
+          + `(global inflight=${capacityTracker.inflightCount}/${limit}, queued=${queue.length}/${queueLimit}`
+          + `${reservedSlotState(reserve)})`,
+      );
+      return await traceSyncAdmission(options.label, work, {
+        slot: admission.entry.payload.reserved ? reserve?.pool : 'general',
+        limit,
+        queueLimit,
+        partitioned: policy.partitions !== undefined,
+      });
+    } finally {
+      release();
+    }
   }
 }

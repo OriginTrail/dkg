@@ -374,11 +374,16 @@ describe('sync backpressure', () => {
     const second = withGlobalSyncBackpressure({ policy, ctx, label: 'second' }, async () => undefined);
     await tick();
     expect(syncAdmissionWouldBeRefused(policy)).toBe(true);
-    expect(syncAdmissionWouldBeRefused(
-      resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 0 }),
-    )).toBe(false);
-    releaseFirst();
-    await Promise.all([first, second]);
+    // A disabled caller cannot bypass an active process limit. Once drained,
+    // admission may be disabled and the probe again reports no refusal.
+    const disabled = resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 0 });
+    try {
+      expect(() => syncAdmissionWouldBeRefused(disabled)).toThrow(/Incompatible/);
+    } finally {
+      releaseFirst();
+      await Promise.all([first, second]);
+    }
+    expect(syncAdmissionWouldBeRefused(disabled)).toBe(false);
     expect(syncAdmissionWouldBeRefused(policy)).toBe(false);
   });
 

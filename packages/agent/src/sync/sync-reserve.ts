@@ -30,6 +30,10 @@ export function recordSyncReserves(policy: object, ...policyReserves: SyncReserv
   reserves.set(policy, Object.freeze(policyReserves.filter((reserve) => reserve.maxInflight > 0)));
 }
 
+export function syncReserves(policy: object): readonly SyncReserve[] {
+  return reserves.get(policy) ?? [];
+}
+
 /** The reserve of `pool` that a policy holds, unless it is off. */
 export function syncReserveOf(policy: object, pool: string): SyncReserve | undefined {
   return reserves.get(policy)?.find((reserve) => reserve.pool === pool);
