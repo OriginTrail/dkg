@@ -39,8 +39,10 @@ import {
   readGraphDeltaDelete,
   readGraphDeltaDeleteBySubjectPrefix,
   readGraphDeltaDeleteMatching,
+  readGraphEarlierHeldCount,
   readGraphFencedDrop,
   readGraphFirstHolderCountQuery,
+  readGraphHeldTripleCount,
   readGraphInsertQuads,
   readGraphMissingTripleAsk,
   readGraphRepairLeave,
@@ -48,6 +50,7 @@ import {
   readGraphRetraction,
   readGraphSizeQuery,
   readGraphUnheldSubjectAsk,
+  readGraphUnheldSubjectHead,
   renderGraphNameTest,
   type ReadGraphTarget,
 } from '../../src/read-graph/statements.js';
@@ -586,6 +589,74 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
       expect(await distinct()).toBe(3);
       expect(await ask(readGraphUnheldSubjectAsk(target, 'urn:a', render))).toBe(true);
       expect(await ask(readGraphUnheldSubjectAsk(target, 'urn:x'))).toBe(false);
+    });
+
+    it('answers by counting what the anti-joins of the check answer, and probes a subject on a head of any size', async () => {
+      const cg = freshContextGraph();
+      const root = `did:dkg:context-graph:${cg}`;
+      const [g1, g2, g3, empty] = [1, 2, 3, 4].map((n) => `${root}/_verifiable_memory/${AGENT}/${n}`) as [string, string, string, string];
+      const key: ReadGraphKey = { scope: readScope(cg), layer: MemoryLayer.VerifiableMemory };
+      const R = readGraphIri(key);
+      const target: ReadGraphTarget = { readGraph: R, membership: readGraphMembership(key, { contextGraphId: cg, subGraphNames: [], childContextGraphRoots: [] }, identity) };
+      const rows = (n: number) => Array.from({ length: n }, (_, i) => `<urn:a> <urn:b> "${i}"`).join(' . ');
+      // g1 holds 6 triples; g2 holds 4, of which g1 holds 3; g3 holds 4, of which both g1 and g2 hold 2 and g2 one more: R holds 8.
+      await update(`INSERT DATA {
+        GRAPH <${g1}> { ${rows(5)} . <urn:c> <urn:b> <urn:one> }
+        GRAPH <${g2}> { ${rows(3)} . <urn:x> <urn:b> <urn:two> }
+        GRAPH <${g3}> { ${rows(2)} . <urn:x> <urn:b> <urn:two> . <urn:y> <urn:b> <urn:three> }
+      } ;\n${readGraphCopy(R, g1)} ;\n${readGraphCopy(R, g2)} ;\n${readGraphCopy(R, g3)}`);
+      const engine = backend === 'blazegraph' ? 'blazegraph' : 'standard';
+      const numberOf = (value: string | undefined) => Number(/^"?(\d+)/.exec(value!)![1]);
+      /** The one row's `?size` and `?n`. */
+      const sizeAndCount = async (query: string) => {
+        const [row, ...more] = await select(query);
+        expect(more).toEqual([]);
+        return [numberOf(row!.size), numberOf(row!.n)];
+      };
+      const head = (limit: number) => ({ engine, limit } as const);
+      const firstHeld = async () => {
+        let sum = 0;
+        for (const graph of [g1, g2, g3, empty]) {
+          const [size, earlier] = await sizeAndCount(readGraphEarlierHeldCount(target, graph, engine));
+          expect(size! - earlier!, graph).toBe(await count(readGraphFirstHolderCountQuery(target, graph)));
+          sum += size! - earlier!;
+        }
+        return sum;
+      };
+
+      expect(await sizeAndCount(readGraphHeldTripleCount(R, g1))).toEqual([6, 6]);
+      expect(await sizeAndCount(readGraphHeldTripleCount(R, g3))).toEqual([4, 4]);
+      // A triple that two earlier members hold counts once.
+      expect(await sizeAndCount(readGraphEarlierHeldCount(target, g1, engine))).toEqual([6, 0]);
+      expect(await sizeAndCount(readGraphEarlierHeldCount(target, g2, engine))).toEqual([4, 3]);
+      expect(await sizeAndCount(readGraphEarlierHeldCount(target, g3, engine))).toEqual([4, 3]);
+      expect(await firstHeld()).toBe(8);
+      expect(await count(readGraphSizeQuery(R))).toBe(8);
+      // A head reads at most its size, and counts all of R's triples of the subject beside it.
+      for (const size of [1, 2, 4, 100]) expect(await sizeAndCount(readGraphUnheldSubjectHead(target, 'urn:a', head(size))), `head of ${size}`).toEqual([5, 0]);
+      // An empty graph, and a subject R does not hold, count nothing.
+      expect(await sizeAndCount(readGraphHeldTripleCount(R, empty))).toEqual([0, 0]);
+      expect(await sizeAndCount(readGraphEarlierHeldCount(target, empty, engine))).toEqual([0, 0]);
+      expect(await sizeAndCount(readGraphUnheldSubjectHead(target, 'urn:nobody', head(2)))).toEqual([0, 0]);
+
+      // R lacking any one triple of g1: the join counts one fewer, as the anti-join finds it.
+      for (const triple of await triples(g1)) {
+        const [s, p, o] = triple.split(' ');
+        const term = o!.startsWith('"') ? o! : `<${o}>`;
+        await update(`DELETE DATA { GRAPH <${R}> { <${s}> <${p}> ${term} } }`);
+        expect(await sizeAndCount(readGraphHeldTripleCount(R, g1)), triple).toEqual([6, 5]);
+        expect(await ask(readGraphMissingTripleAsk(R, g1))).toBe(true);
+        await update(`INSERT DATA { GRAPH <${R}> { <${s}> <${p}> ${term} } }`);
+      }
+
+      // A triple only R holds: a head that reads all of its subject's triples counts it, and a smaller one may.
+      await update(`INSERT DATA { GRAPH <${R}> { <urn:a> <urn:b> "ghost" } }`);
+      for (const size of [6, 100]) expect(await sizeAndCount(readGraphUnheldSubjectHead(target, 'urn:a', head(size))), `head of ${size}`).toEqual([6, 1]);
+      for (const size of [1, 2, 4]) expect([[6, 0], [6, 1]], `head of ${size}`).toContainEqual(await sizeAndCount(readGraphUnheldSubjectHead(target, 'urn:a', head(size))));
+      expect(await ask(readGraphUnheldSubjectAsk(target, 'urn:a'))).toBe(true);
+      expect(await sizeAndCount(readGraphUnheldSubjectHead(target, 'urn:x', head(1)))).toEqual([1, 0]);
+      expect(await firstHeld()).toBe(8);
+      expect(await count(readGraphSizeQuery(R))).toBe(9);
     });
 
     it('carries blank nodes through the reference procedure', async () => {
