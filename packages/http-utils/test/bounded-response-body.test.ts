@@ -66,27 +66,18 @@ describe('bounded response body collection', () => {
     expect(result.buffer.byteLength).toBe(256);
   });
 
-  it('bounds intermediate allocations for thousands of one-byte views of a large buffer', async () => {
+  // Measure allocation of *new backing stores*. A subarray of the
+  // source is free, whereas slice() chooses its constructor through the
+  // receiver's species and must be charged even on a pre-existing view.
+  async function measureFragments(collect: typeof readResponseBodyBytesBounded) {
     const size = 8_192;
     const scratch = new Uint8Array(1024 * 1024);
-    const parts = Array.from({ length: size }, (_, i) => scratch.subarray(i, i + 1));
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        for (const part of parts) controller.enqueue(part);
-        controller.close();
-      },
-    });
-    const response = new Response(stream);
-    // Count backing allocations in this isolated read, including its result.
-    // Exclude transport construction and subarray views. Fail early if a
-    // regression starts copying the entire 1 MiB transport buffer.
-    const Original = Uint8Array;
     const buffers = new Set<ArrayBufferLike>();
     let bytes = 0;
-    const measured = new Proxy(Original, {
+    const measured = new Proxy(Uint8Array, {
       construct(target, args) {
         const view = Reflect.construct(target, args) as Uint8Array;
-        if (!buffers.has(view.buffer)) {
+        if (view.buffer !== scratch.buffer && !buffers.has(view.buffer)) {
           buffers.add(view.buffer);
           bytes += view.buffer.byteLength;
           if (bytes > 256 * 1024 || buffers.size > 64) throw new Error('fragment allocation budget exceeded');
@@ -94,16 +85,46 @@ describe('bounded response body collection', () => {
         return view;
       },
     });
+    const constructor = { [Symbol.species]: measured };
+    const response = new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < size; i++) {
+          const part = scratch.subarray(i, i + 1);
+          Object.defineProperty(part, 'constructor', { value: constructor });
+          controller.enqueue(part);
+        }
+        controller.close();
+      },
+    }));
     try {
       vi.stubGlobal('Uint8Array', measured);
-      const result = await readResponseBodyBytesBounded(response, size);
+      const result = await collect(response, size);
       expect(result.length).toBe(size);
       expect(buffers.has(result.buffer)).toBe(true);
     } finally {
       vi.unstubAllGlobals();
     }
-    expect(bytes).toBeLessThanOrEqual(256 * 1024);
-    expect(buffers.size).toBeLessThanOrEqual(64);
+    return { bytes, allocations: buffers.size };
+  }
+
+  it('bounds intermediate allocations for thousands of one-byte views of a large buffer', async () => {
+    const cost = await measureFragments(readResponseBodyBytesBounded);
+    expect(cost.bytes).toBeLessThanOrEqual(256 * 1024);
+    expect(cost.allocations).toBeLessThanOrEqual(64);
+  });
+
+  it('detects a collector retaining a separate slice of every fragment', async () => {
+    await expect(measureFragments(async (response, limit) => {
+      const parts: Uint8Array[] = [];
+      const size = await consumeResponseBodyChunks(response, limit, chunk => { parts.push(chunk.slice()); });
+      const body = new Uint8Array(size);
+      let offset = 0;
+      for (const part of parts) {
+        body.set(part, offset);
+        offset += part.length;
+      }
+      return body;
+    })).rejects.toThrow('fragment allocation budget exceeded');
   });
 
   it('preserves split UTF-8 and empty chunks across multiple blocks with a short tail', async () => {
