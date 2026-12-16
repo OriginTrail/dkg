@@ -19,7 +19,7 @@ import { storeOptions } from './query-store-options.js';
 import {
   asGraphWriteRevisionSource, asQueryReadAdmissionCapability,
   isQueryDatasetUnrestrictedError, isSparqlHttpResponseError, preparedSparqlNamesReadGraphPartition, sparqlEngineOf,
-  StoreResponseTooLargeError, storeDefaultGraphIsGraphUnion, storeMayHoldReadGraphPartitions, storeRestrictsQueryDataset,
+  StoreResponseTooLargeError, unscopedDatasetPolicy,
 } from '@origintrail-official/dkg-storage';
 import type {
   SparqlEngineFamily,
@@ -220,24 +220,18 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       case 'scoped': return this.queryScoped(initialGraphScope, options, plan, this.requireReadDatasets(reads));
       case 'view': return this.queryView(initialGraphScope, plan.options, this.requireReadDatasets(reads), reads.catalog);
       case 'unscoped': {
-        // The store answers over its dataset without the withheld graphs. While
-        // it may hold read-graph partitions, every unscoped query runs over its
-        // visible dataset where the store can restrict it. Any other store gets
-        // a query that leaves the partitions out by itself, or none.
-        const withheld = options?.withheldGraphRoots ?? [];
-        if (withheld.length) assertWithheldGraphQuery(initialGraphScope);
-        const hidesReadGraphs = withheld.length === 0 && storeMayHoldReadGraphPartitions(this.store);
-        if (hidesReadGraphs && !storeRestrictsQueryDataset(this.store)) {
-          return this.execWithExclusions(hideReadGraphPartitions(initialGraphScope,
-            { defaultGraphIsGraphUnion: storeDefaultGraphIsGraphUnion(this.store) }), reads, options?.excludeGraphPrefixes);
+        const policy = unscopedDatasetPolicy(this.store, options?.withheldGraphRoots);
+        if (policy.kind === 'withheld') assertWithheldGraphQuery(initialGraphScope);
+        if (policy.kind === 'rewrite') {
+          const scope = hideReadGraphPartitions(initialGraphScope, policy);
+          return this.execWithExclusions(scope, reads, options?.excludeGraphPrefixes);
         }
         const scopeRequired = () => new ScopedQueryViolationError(
           'this store cannot answer that query without a context graph now; give the query a context graph');
-        if (hidesReadGraphs && initialGraphScope.hasDatasetClause) throw scopeRequired();
-        return this.execWithExclusions(initialGraphScope, withheld.length > 0 || hidesReadGraphs
-          ? reads.withWithheldGraphRoots(withheld) : reads,
-        options?.excludeGraphPrefixes).catch((error: unknown) => {
-          if (hidesReadGraphs && isQueryDatasetUnrestrictedError(error)) throw scopeRequired();
+        if (policy.kind === 'visible' && initialGraphScope.hasDatasetClause) throw scopeRequired();
+        const lane = policy.kind === 'ordinary' ? reads : reads.withWithheldGraphRoots(policy.roots);
+        return this.execWithExclusions(initialGraphScope, lane, options?.excludeGraphPrefixes).catch((error: unknown) => {
+          if (policy.kind === 'visible' && isQueryDatasetUnrestrictedError(error)) throw scopeRequired();
           throw error;
         });
       }
