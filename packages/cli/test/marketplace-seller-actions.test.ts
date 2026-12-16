@@ -33,6 +33,8 @@ const agentToken = requestAuthentication({ kind: 'agent', agentAddress: AGENT })
 let dir: string;
 let chain: MarketplaceChainAdapter;
 let seller: Seller | undefined;
+/** Every seller a test made: each is stopped before its folder is removed, so none of its writes lands during the removal. */
+const made: Seller[] = [];
 let answers: boolean;
 /** Whether the backend refuses a call, in words that quote what the call carried, as some backends do. */
 let refuses: boolean;
@@ -77,10 +79,12 @@ beforeEach(async () => {
       },
     }],
   });
+  made.push(seller);
   await seller.load();
   await seller.tick();
 });
 afterEach(async () => {
+  await Promise.all(made.splice(0).map((each) => each.stop()));
   vi.restoreAllMocks();
   await rm(dir, { recursive: true, force: true });
 });
@@ -146,6 +150,7 @@ describe("the seller's actions on an offering", () => {
       chain, dir, signer: SIGNER.address, peerId: 'node-peer', stopServingSeconds: 180, tickSeconds: 300,
       services: [{ model: MODEL, serviceId: A, pricePerUnit: 10n, capacity: null, provenance: 'weights-pinned', connector: { kind: 'llamacpp', complete: async () => ({ content: 'x', promptTokens: 1, completionTokens: 1 }) } }],
     });
+    made.push(seller);
     await seller.load();
     expect(await api('POST', `/api/marketplace/seller/offerings/${A}/pause`)).toMatchObject({ status: 409, body: { code: 'NotPublishing', args: [A] } });
   });
