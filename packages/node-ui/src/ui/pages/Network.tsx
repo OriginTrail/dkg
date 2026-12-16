@@ -1,3 +1,4 @@
+import { ViewRequest } from '../lib/view-cache.js';
 import React from 'react';
 import { useViewFetch, shortId, formatDuration } from '../hooks.js';
 import { fetchConnections, fetchAgents } from '../api.js';
@@ -29,9 +30,12 @@ function ConnectionBadge({ agent: a }: { agent: any }) {
   return <Badge tone="danger" size="sm">Disconnected</Badge>;
 }
 
+const connectionsRequest = new ViewRequest(() => fetchConnections());
+const agentsRequest = new ViewRequest(() => fetchAgents());
+
 export function NetworkConnections() {
-  const { data: connData, refreshing: connRefreshing } = useViewFetch(fetchConnections, [], 10_000, { view: 'network.conn' });
-  const { data: agentData, refreshing: agentRefreshing } = useViewFetch(fetchAgents, [], 15_000, { view: 'network.agent' });
+  const { data: connData, refreshing: connRefreshing } = useViewFetch(connectionsRequest, [], 10_000);
+  const { data: agentData, refreshing: agentRefreshing } = useViewFetch(agentsRequest, [], 15_000);
 
   const connections = connData?.connections ?? [];
   const agents = agentData?.agents ?? [];

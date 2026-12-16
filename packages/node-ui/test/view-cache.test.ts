@@ -3,7 +3,7 @@ import React, { act } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createRoot } from 'react-dom/client';
 import { useViewFetch } from '../src/ui/hooks.js';
-import { cachedView, keepView, viewKey, viewSession } from '../src/ui/lib/view-cache.js';
+import { ViewRequest, viewSession } from '../src/ui/lib/view-cache.js';
 
 afterEach(() => {
   delete window.__DKG_TOKEN__;
@@ -17,8 +17,9 @@ it('shows the prior answer while refreshing, isolated by account, arguments and 
   const root = createRoot(container);
   const pending: Array<(value: string) => void> = [];
   const fetcher = () => new Promise<string>(resolve => pending.push(resolve));
+  const rows = new ViewRequest((_page: number) => fetcher());
   function Host({ account, page }: { account: string; page: number }) {
-    const { data, refreshing } = useViewFetch(fetcher, [page], 0, { scope: account, view: 'rows' });
+    const { data, refreshing } = useViewFetch(rows, [page], 0, { scope: account });
     return React.createElement('span', null, data ?? '-', refreshing ? ' refreshing' : '');
   }
   const show = (account: string, page = 1) => act(() => { root.render(React.createElement(Host, { account, page })); });
@@ -55,16 +56,19 @@ it('bounds the cache, drops expired responses and ignores late completions after
   expect(viewSession()).toBeUndefined();
   window.__DKG_TOKEN__ = 'old';
   const session = viewSession()!;
-  expect(viewKey('rows', [null])).not.toBe(viewKey('rows', [undefined]));
-  for (let i = 0; i < 40; i++) keepView(session, String(i), i);
-  expect(cachedView(session, '8')).toBe(8);
-  expect(cachedView(session, '0')).toBeNull();
-  expect(cachedView(session, '39')).toBe(39);
+  const rows = new ViewRequest(async (page: number) => page);
+  const other = new ViewRequest(async (page: number) => String(page));
+  expect(rows.bind([1], null).key).not.toBe(rows.bind([1], undefined).key);
+  for (let i = 0; i < 40; i++) rows.bind([i]).keep(session, i);
+  expect(rows.bind([8]).cached(session)).toBe(8);
+  expect(rows.bind([0]).cached(session)).toBeNull();
+  expect(rows.bind([39]).cached(session)).toBe(39);
+  expect(other.bind([39]).cached(session)).toBeNull();
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_001);
-  expect(cachedView(session, '39')).toBeNull();
+  expect(rows.bind([39]).cached(session)).toBeNull();
   window.__DKG_TOKEN__ = 'new';
-  keepView(session, 'late', 'old value');
-  expect(cachedView(viewSession(), 'late')).toBeNull();
+  rows.bind([1]).keep(session, 1);
+  expect(rows.bind([1]).cached(viewSession())).toBeNull();
 });
 
 it.each([401, 403])('removes visible and saved answers after a %i', async status => {
@@ -74,9 +78,10 @@ it.each([401, 403])('removes visible and saved answers after a %i', async status
   const root = createRoot(container);
   let reject!: (e: unknown) => void;
   const fetcher = vi.fn(() => new Promise<string>((_, fail) => { reject = fail; })).mockResolvedValueOnce('private');
+  const restricted = new ViewRequest(fetcher);
   let refresh!: () => void;
   function Host() {
-    const result = useViewFetch(fetcher, [], 0, { view: 'restricted' });
+    const result = useViewFetch(restricted, [], 0);
     refresh = result.refresh;
     return React.createElement('span', null, result.data ?? '-');
   }

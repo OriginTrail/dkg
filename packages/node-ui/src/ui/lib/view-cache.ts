@@ -20,15 +20,26 @@ export function viewSession() {
 
 export type ViewParam = string | number | boolean | null | undefined;
 
-export function viewKey(name: string, params: readonly ViewParam[]): string {
-  return JSON.stringify([name, ...params.map(p => [typeof p, typeof p === 'number' ? String(p) : p])]);
+type Session = ReturnType<typeof viewSession>;
+let sequence = 0;
+
+// A descriptor owns the loader, the argument types and an unforgeable
+// per-instance namespace. Create it once at module scope.
+export class ViewRequest<Args extends ViewParam[], T> {
+  private readonly id = ++sequence;
+  constructor(private readonly fetcher: (...args: Args) => Promise<T>) {}
+
+  bind(params: Args, scope?: ViewParam) {
+    const key = JSON.stringify([this.id, ...[scope, ...params].map(p => [typeof p, typeof p === 'number' ? String(p) : p])]);
+    return {
+      key,
+      load: () => this.fetcher(...params),
+      cached: (session: Session): T | null => (session?.get(key, 60_000) as T | undefined) ?? null,
+      keep: (session: Session, value: T) => {
+        if (session && value != null && session === viewSession()) session.set(key, value);
+      },
+    };
+  }
 }
 
-export function cachedView<T>(session: ReturnType<typeof viewSession>, key: string | undefined) {
-  return session && key ? (session.get(key, 60_000) as T | undefined) ?? null : null;
-}
-
-export function keepView(session: ReturnType<typeof viewSession>, key: string | undefined, value: unknown) {
-  if (!session || !key || value == null || session !== viewSession()) return;
-  session.set(key, value);
-}
+export type ViewRead<T> = ReturnType<ViewRequest<[], T>['bind']>;

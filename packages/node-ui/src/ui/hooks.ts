@@ -1,4 +1,4 @@
-import { cachedView, keepView, viewKey, viewSession, type ViewParam } from './lib/view-cache.js';
+import { viewSession, type ViewParam, type ViewRead, type ViewRequest } from './lib/view-cache.js';
 import { useMemo, useState, useEffect, useCallback, useRef } from 'react';
 import { apiTokenSurvivesReload, currentApiToken } from './lib/apiToken.js';
 import { truncateAddress } from './lib/format.js';
@@ -33,23 +33,23 @@ export function useFetch<T>(
 }
 
 /** Every primitive request parameter doubles as a cache discriminator and a React dependency. */
-export function useViewFetch<T>(
-  fetcher: () => Promise<T>, params: ViewParam[], intervalMs: number,
-  options: { view: string; scope?: ViewParam; enabled?: boolean },
+export function useViewFetch<A extends ViewParam[], T>(
+  request: ViewRequest<A, T>, params: NoInfer<A>, intervalMs: number,
+  options: { scope?: ViewParam; enabled?: boolean } = {},
 ) {
-  const key = viewKey(options.view, [options.scope, ...params]);
-  return useRead(fetcher, params, intervalMs, { enabled: options.enabled, view: key });
+  const view = request.bind(params, options.scope);
+  return useRead(view.load, params, intervalMs, { enabled: options.enabled, view });
 }
 
 function useRead<T>(
   fetcher: () => Promise<T>,
   deps: unknown[] = [],
   intervalMs = 0,
-  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; view?: string } = {},
+  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; view?: ViewRead<T> } = {},
 ): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; refresh: () => void } {
   const { enabled = true, view } = options;
   const session = view ? viewSession() : undefined;
-  const key = view;
+  const key = view?.key;
   const identity = useMemo(() => ({ session, key, scope: options.scope }), [session, key, options.scope]);
   const scope = view ? identity : options.scope;
   const retention = view ? 'scope' : options.retention ?? 'keep';
@@ -71,7 +71,7 @@ function useRead<T>(
     try {
       const result = await fetcher();
       if (mountedRef.current && generation === generationRef.current) {
-        keepView(session, key, result);
+        view?.keep(session, result);
         setData({ scope, value: result });
         setError(null);
       }
@@ -145,7 +145,7 @@ function useRead<T>(
   // selection's data or error, including the render before effects run.
   const pending = enabled && (loading || (retention === 'scope' && startedScope.current !== scope));
   const own = retention !== 'scope' || data?.scope === scope;
-  const cached = !own && pending ? cachedView<T>(session, key) : null;
+  const cached = !own && pending && view ? view.cached(session) : null;
   return {
     data: own ? data?.value ?? null : cached,
     loading: pending && cached === null,
