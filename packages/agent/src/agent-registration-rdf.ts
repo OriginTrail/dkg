@@ -29,6 +29,29 @@ export function agentRegistrationQuads(record: AgentKeyRecord, graph: string): Q
   if (record.publicKey) {
     quads.push({ subject: agentUri, predicate: `${DKG}publicKey`, object: `"${record.publicKey}"`, graph });
   }
+  quads.push(...encryptionKeyQuads(record, graph));
+  if (record.framework !== undefined) {
+    quads.push({ subject: agentUri, predicate: 'https://dkg.origintrail.io/skill#framework', object: metadataLiteral('framework', record.framework), graph });
+  }
+
+  return checkedQuads(quads, 'agent registration');
+}
+
+/** The RDF that advertises an agent's workspace encryption keys and their signed revocations. */
+export function agentEncryptionKeyQuads(record: AgentKeyRecord, graph: string): Quad[] {
+  return checkedQuads(encryptionKeyQuads(record, graph), 'agent encryption keys');
+}
+
+function checkedQuads(quads: Quad[], label: string): Quad[] {
+  assertQuadLiteralsMutf8Safe(quads, { label });
+  for (const quad of quads) formatSparqlTerm(quad.object, { position: 'object' });
+  return quads;
+}
+
+function encryptionKeyQuads(record: AgentKeyRecord, graph: string): Quad[] {
+  const agentUri = `did:dkg:agent:${record.agentAddress}`;
+  const DKG = 'https://dkg.network/ontology#';
+  const quads: Quad[] = [];
   // Emit one (publicEncryptionKey, algorithm, proof) tuple per registered key
   // — the resolver collects every authenticated key into the recipient set, so
   // multi-key agents need all entries present in RDF. For revoked keys we
@@ -50,11 +73,5 @@ export function agentRegistrationQuads(record: AgentKeyRecord, graph: string): Q
       );
     }
   }
-  if (record.framework !== undefined) {
-    quads.push({ subject: agentUri, predicate: 'https://dkg.origintrail.io/skill#framework', object: metadataLiteral('framework', record.framework), graph });
-  }
-
-  assertQuadLiteralsMutf8Safe(quads, { label: 'agent registration' });
-  for (const quad of quads) formatSparqlTerm(quad.object, { position: 'object' });
   return quads;
 }

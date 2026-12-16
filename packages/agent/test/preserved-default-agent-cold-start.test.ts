@@ -814,8 +814,39 @@ describe('cold default-agent registration with an existing keystore', () => {
       await restarted.reconcileDefaultAgent();
       expect((restarted as any).localAgents.get(wallet.address).workspaceEncryptionKeys).toEqual(after);
       expect(await load()).toEqual(after);
+      // RDF advertises what the keystore kept: the replacement key with its proof, and the old key's signed revocation.
+      const advertised = (await restarted.loadEncryptionKeyTriplesByAgent()).get(wallet.address.toLowerCase()) ?? [];
+      const summary = (keys: any[]) => keys.map(key => [key.encryptionKeyId, key.encryptionKeyProof, key.revocationProof ?? null]).sort();
+      expect(summary(advertised)).toEqual(summary(after));
     },
   );
+
+  it('advertises a rotation the keystore kept but RDF missed at the next start', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-rotation-rdf-repair-')); dirs.push(dir);
+    const operational = ethers.Wallet.createRandom().privateKey;
+    const agent = await coldAgent(operational, dir);
+    await agent.autoRegisterDefaultAgent();
+    const writer = await agent.registerAgent('writer');
+    const [original] = (agent as any).localAgents.get(writer.agentAddress).workspaceEncryptionKeys;
+    vi.spyOn(agent.store, 'insert').mockRejectedValueOnce(new Error('RDF offline'));
+    await expect(agent.rotateWorkspaceEncryptionKey(writer.agentAddress, { retireOld: true })).rejects.toThrow('RDF offline');
+    const advertisedKeys = async (node: DKGAgent) => ((await node.loadEncryptionKeyTriplesByAgent()).get(writer.agentAddress.toLowerCase()) ?? [])
+      .map(key => `${key.encryptionKeyId}${key.revokedAt ? ' revoked' : ''}`).sort();
+    expect(await advertisedKeys(agent)).toEqual([original.encryptionKeyId]);
+    const saved = JSON.parse(await readFile(agentKeystorePath(dir), 'utf8'))[writer.agentAddress.toLowerCase()].workspaceEncryptionKeys;
+    const replacement = saved.find((key: any) => key.encryptionKeyId !== original.encryptionKeyId);
+    await agent.store.close();
+    agents.splice(agents.indexOf(agent), 1);
+
+    const restarted = await coldAgent(operational, dir);
+    await restarted.loadAgentsFromStore();
+    await restarted.reconcileDefaultAgent();
+    expect(await advertisedKeys(restarted)).toEqual([`${original.encryptionKeyId} revoked`, replacement.encryptionKeyId].sort());
+    // RDF is now in step, so the next load writes nothing.
+    const insert = vi.spyOn(restarted.store, 'insert');
+    await restarted.loadAgentsFromStore();
+    expect(insert).not.toHaveBeenCalled();
+  });
 
   it('starts from the saved keystore after a save failed between its temp write and the rename', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dkg-interrupted-save-')); dirs.push(dir);

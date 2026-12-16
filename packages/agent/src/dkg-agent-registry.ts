@@ -14,7 +14,7 @@ import { secureAgentKeystore } from './agent-keystore-file.js';
 import { agentFromPreservedKeystore, pendingAgentRegistrations, preservedKeystoreWalletMismatch } from './preserved-agent-keystore.js';
 import { EncryptionKeyEnrollments } from './encryption-key-enrollment.js';
 import { PROTOCOL_MESSAGE, SYSTEM_CONTEXT_GRAPHS, createOperationContext, WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519, computeWorkspaceAgentEncryptionKeyProofPayload, computeWorkspaceAgentEncryptionKeyRevocationPayload, decodeWorkspaceEncryptionKey, workspaceAgentEncryptionKeyId, type OperationContext, type ProtocolOutboxMetadata, type ProtocolOutboxEntry } from '@origintrail-official/dkg-core';
-import { agentRegistrationQuads } from './agent-registration-rdf.js';
+import { agentEncryptionKeyQuads, agentRegistrationQuads } from './agent-registration-rdf.js';
 import { stripMetadataLiteral } from './sync/metadata-literal.js';
 import { PcaUnavailableError, operationalSigningOf, type TxResult, type V10PublishingConvictionAccountInfo, type NodePublishingConvictionAccount, type PcaAccountRelation, type ShardingTableNode, type PcaContracts, type PcaRpcMethod, type BrowserWalletRpcMethod, type IdentityWalletContracts } from '@origintrail-official/dkg-chain';
 import { type PublishResult } from '@origintrail-official/dkg-publisher';
@@ -861,6 +861,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
     `;
     let markedDefaultAddr: string | undefined;
     const needsMigration: AgentKeyRecord[] = [];
+    const keysMissingFromRdf: AgentKeyRecord[] = [];
     try {
       const result = await this.store.query(sparql, { source: 'agent.agentKeyMigration' });
       if (result.type !== 'bindings') return;
@@ -985,6 +986,12 @@ export class AgentRegistryMethods extends DKGAgentBase {
           );
         }
 
+        // A rotation or revocation the keystore kept can miss RDF when the RDF write failed or the node stopped first.
+        const rdfMissesKeys = (ksEntry?.workspaceEncryptionKeys ?? []).some((key) => {
+          const advertised = rdfKeysForAgent.find((entry) => entry.encryptionKeyId === key.encryptionKeyId);
+          return !advertised || (Boolean(key.revokedAt && key.revocationProof) && !advertised.revokedAt);
+        });
+
         refreshDefaultEncryptionKeyView(record);
         const generatedEncryptionKey = ensureWorkspaceEncryptionKey(record);
 
@@ -1002,6 +1009,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
         const needsKeys = generatedEncryptionKey ||
           (!ksEntry?.workspaceEncryptionKeys?.length && record.workspaceEncryptionKeys.length > 0);
         if (needsToken || needsKeys) needsMigration.push(record);
+        else if (rdfMissesKeys) keysMissingFromRdf.push(record);
       }
       if (markedDefaultAddr) {
         this.defaultAgentAddress = markedDefaultAddr;
@@ -1015,6 +1023,11 @@ export class AgentRegistryMethods extends DKGAgentBase {
         if (!await trySaveAgentRecord(this.keystorePath(), rec)) continue;
         await this.persistAgentToStore(rec);
         await this.migrateTokenToHash(rec);
+      }
+      // Advertise what the keystore committed, so recipients resolve the same keys and revocations as this node.
+      for (const rec of keysMissingFromRdf) {
+        await this.store.insert(agentEncryptionKeyQuads(rec, DKGAgentBase.AGENT_SYSTEM_GRAPH));
+        this.log.info(createOperationContext('system'), `Wrote the saved encryption keys of agent ${rec.agentAddress} to RDF`);
       }
     } catch {
       // Graph may not exist yet on first boot
