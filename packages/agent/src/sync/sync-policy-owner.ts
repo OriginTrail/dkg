@@ -2,7 +2,28 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { SchedulerPressureCapacity } from '@origintrail-official/dkg-core';
 import type { SyncGlobalBackpressurePolicy } from './backpressure.js';
-import { syncReserves, withSyncReserveCapacity } from './sync-reserve.js';
+import { type SyncReserve, withSyncReserveCapacity } from './sync-reserve.js';
+
+/**
+ * Only limits travel as data. Local configuration captures the reserves once
+ * and the caller's graph selection stays private to its admissions. A spread
+ * or JSON copy has neither the methods nor the private state of this class.
+ */
+export class SyncAdmissionContext {
+  readonly #selected: ReadonlySet<string>;
+  readonly #reserves: readonly SyncReserve[];
+
+  constructor(selected: ReadonlySet<string>, reserves: SyncReserve[]) {
+    this.#selected = new Set(selected);
+    this.#reserves = Object.freeze(reserves.filter(r => r.maxInflight > 0));
+  }
+
+  get reserves(): readonly SyncReserve[] { return this.#reserves; }
+  selects(id: string): boolean { return this.#selected.has(id); }
+  backgroundLimit(limit: number): number {
+    return this.#selected.size && limit > 1 ? limit - 1 : limit;
+  }
+}
 
 function syncGlobalPressureCapacity(
   policy: SyncGlobalBackpressurePolicy,
@@ -65,16 +86,19 @@ export class SyncPolicyOwner {
   // Before first use, configuration previews are useful to the startup diagnostics.
   preview(policy: SyncGlobalBackpressurePolicy): SyncGlobalBackpressurePolicy {
     if (!this.policy) {
-      this.publish(withSyncReserveCapacity(syncGlobalPressureCapacity(policy), policy));
+      this.publish(withSyncReserveCapacity(syncGlobalPressureCapacity(policy), policy.reserves));
       this.last = policy;
     }
     return policy;
   }
 
   check(policy: SyncGlobalBackpressurePolicy): void {
+    if (!(policy instanceof SyncAdmissionContext)) {
+      throw new TypeError('Import transported sync limits with importSyncPolicyLimits before admission');
+    }
     if (this.policy && this.policy !== policy &&
         (!isDeepStrictEqual(this.policy, policy) ||
-         !isDeepStrictEqual(syncReserves(this.policy), syncReserves(policy)))) {
+         !isDeepStrictEqual(this.policy.reserves, policy.reserves))) {
       throw new TypeError('Incompatible process-wide sync admission policy. Use identical limits or stop and drain the other agents first.');
     }
   }

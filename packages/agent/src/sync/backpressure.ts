@@ -1,4 +1,4 @@
-import { SyncPolicyOwner } from './sync-policy-owner.js';
+import { SyncAdmissionContext, SyncPolicyOwner } from './sync-policy-owner.js';
 import { performance } from 'node:perf_hooks';
 import {
   getMetrics,
@@ -19,7 +19,6 @@ import { sharedMemoryReserve, sharedMemoryReserveFor } from './shared-memory-res
 import { controlPlaneReserve, controlPlaneReserveFor } from './control-plane-reserve.js';
 import {
   ReservedSyncSlots,
-  recordSyncReserves,
   type SyncReserve,
 } from './sync-reserve.js';
 import { nonNegativeInteger, parseIntegerEnv } from './sync-switches.js';
@@ -43,8 +42,6 @@ export interface SyncGlobalBackpressureConfig {
   syncAdmission?: SyncAdmissionConfig;
 }
 
-declare const syncGlobalBackpressurePolicyBrand: unique symbol;
-
 type SyncAdmissionPartitions = Readonly<{
   fast: Readonly<{ maxInflight: number; queueLimit: number; queueTimeoutMs: number }>;
   slow: Readonly<{
@@ -56,7 +53,7 @@ type SyncAdmissionPartitions = Readonly<{
   }>;
 }>;
 
-type PolicyLimits = (
+export type SyncPolicyLimits = (
   | {
     mode: 'shared';
     limit: number;
@@ -71,7 +68,7 @@ type PolicyLimits = (
   }
   | { mode: 'shared' | 'partitioned'; limit: undefined; queueLimit: undefined; partitions?: never }
 );
-export type SyncGlobalBackpressurePolicy = Readonly<PolicyLimits & { [syncGlobalBackpressurePolicyBrand]: true }>;
+export type SyncGlobalBackpressurePolicy = Readonly<SyncPolicyLimits> & SyncAdmissionContext;
 
 export type SyncAdmissionClass = 'fast' | 'slow_foreground' | 'slow_background';
 
@@ -372,35 +369,46 @@ const queue = new PriorityAdmissionQueue<GlobalQueuePayload>({
 });
 
 const owner = new SyncPolicyOwner(capacity => queue.configureObservabilityCapacity(capacity));
-export const bindSyncScheduler = (agent: object, policy: SyncGlobalBackpressurePolicy) => owner.bind(agent, stablePolicy(policy));
+export const bindSyncScheduler = (agent: object, policy: SyncGlobalBackpressurePolicy) => owner.bind(agent, policy);
 export const releaseSyncScheduler = (agent: object) => owner.unbind(agent);
 
-const policyMetadata = new WeakMap<object, { selected: ReadonlySet<string>; backgroundLimit?: number }>();
-
-// Only this factory brands a policy. A transported policy keeps its numbers,
-// but cannot carry private graph selections or allocate its own reserves.
-function makePolicy(input: PolicyLimits, selected: ReadonlySet<string> = new Set()): SyncGlobalBackpressurePolicy {
+// Only the numeric limits are enumerable. Bind, probe and admission all
+// consume the same resolved object without looking at the environment.
+function makePolicy(input: SyncPolicyLimits, selected: ReadonlySet<string> = new Set()): SyncGlobalBackpressurePolicy {
   const { mode, limit, queueLimit, partitions } = input;
-  const policy = Object.freeze({
-    mode, limit, queueLimit,
-    ...(partitions && { partitions: Object.freeze({
-      fast: Object.freeze({ ...partitions.fast }),
-      slow: Object.freeze({ ...partitions.slow }),
-    }) }),
-  }) as SyncGlobalBackpressurePolicy;
-  // Leave a slot for selected recovery even during automatic bootstrap fanout.
-  policyMetadata.set(policy, {
-    selected, backgroundLimit: selected.size && limit && limit > 1 ? limit - 1 : limit,
-  });
-  if (limit !== undefined) {
-    // Control-plane work has the fast partition in partitioned mode.
-    recordSyncReserves(policy, sharedMemoryReserve(), ...(mode === 'shared' ? [controlPlaneReserve()] : []));
-  }
-  return policy;
+  const reserves = limit === undefined ? [] : [sharedMemoryReserve()];
+  if (limit !== undefined && mode === 'shared') reserves.push(controlPlaneReserve());
+  const freeze = (limits: SyncPolicyLimits): SyncGlobalBackpressurePolicy => {
+    const policy = Object.assign(new SyncAdmissionContext(selected, reserves), limits);
+    Object.freeze(policy);
+    return policy;
+  };
+  if (limit === undefined) return freeze({ mode, limit, queueLimit });
+  if (mode === 'shared') return freeze({ mode, limit, queueLimit });
+  const fast = Object.freeze({ ...partitions.fast });
+  const slow = Object.freeze({ ...partitions.slow });
+  validatePartitionLimits(limit, fast, slow);
+  return freeze({ mode, limit, queueLimit, partitions: Object.freeze({ fast, slow }) });
 }
 
-function stablePolicy(input: SyncGlobalBackpressurePolicy): SyncGlobalBackpressurePolicy {
-  return policyMetadata.has(input) ? input : makePolicy(input);
+/** Explicitly import a numeric snapshot, with local reserves and no caller's graph selections. */
+export function importSyncPolicyLimits(input: SyncPolicyLimits): SyncGlobalBackpressurePolicy {
+  const { mode, limit, queueLimit, partitions } = input;
+  const valid = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+  if (mode !== 'shared' && mode !== 'partitioned') throw new TypeError('Invalid sync policy mode');
+  if (limit === undefined && queueLimit === undefined && partitions === undefined) {
+    return makePolicy({ mode, limit, queueLimit });
+  }
+  if (!valid(limit) || !limit || !valid(queueLimit) || (mode === 'shared' && partitions !== undefined)) {
+    throw new TypeError('Invalid sync policy limits');
+  }
+  if (mode === 'partitioned') {
+    const { fast, slow } = partitions ?? {};
+    if (![fast?.maxInflight, fast?.queueLimit, fast?.queueTimeoutMs, slow?.maxInflight,
+      slow?.foregroundReserved, slow?.foregroundQueueLimit, slow?.backgroundMaxInflight,
+      slow?.backgroundQueueLimit].every(valid)) throw new TypeError('Invalid sync policy partitions');
+  }
+  return makePolicy(input);
 }
 
 export type SyncBackpressureBusyReason = 'queue_full' | 'queue_timeout' | 'displaced';
@@ -464,7 +472,7 @@ function syncAdmissionTerms(
   const lane = options.lane ?? 'durable';
   const normalizedSource = normalizeSyncAdmissionSource(options.source);
   const selectedRecoveryScope = options.contextGraphId !== undefined
-    && (policyMetadata.get(policy)?.selected.has(options.contextGraphId) ?? false);
+    && policy.selects(options.contextGraphId);
   const capacityClaim = capacityTracker.classify({
     contextGraphId: options.contextGraphId,
     source: normalizedSource,
@@ -498,8 +506,8 @@ function syncAdmissionTerms(
   // slot. A pull that cannot start waits in its reserve's bounded queue and is
   // deferred after that queue's timeout; a reserve without a queue of its own
   // leaves its work to wait where it would wait without one.
-  const reserve = sharedMemoryReserveFor(policy, lane, admissionClass === 'fast')
-    ?? controlPlaneReserveFor(policy, normalizedSource);
+  const reserve = sharedMemoryReserveFor(policy.reserves, lane, admissionClass === 'fast')
+    ?? controlPlaneReserveFor(policy.reserves, normalizedSource);
   const ownQueue = reserve?.queue && { pool: reserve.pool, ...reserve.queue };
   return {
     queueTimeoutMs: ownQueue?.timeoutMs ?? queueTimeoutMs,
@@ -508,7 +516,7 @@ function syncAdmissionTerms(
         policy,
         admissionClass,
         limit,
-        automaticBackgroundLimit: policyMetadata.get(policy)?.backgroundLimit ?? limit,
+        automaticBackgroundLimit: policy.backgroundLimit(limit),
         reserve,
         reservedOnly: reserve !== undefined && options.reservedSlotOnly === true,
         label: options.label,
@@ -705,6 +713,20 @@ function resolvePartitionedSyncGlobalBackpressure(
     ),
   };
 
+  const partitionQueueLimit = fast.queueLimit
+    + slow.foregroundQueueLimit
+    + slow.backgroundQueueLimit;
+  const queueLimit = nonNegativeInteger(parseIntegerEnv('DKG_SYNC_GLOBAL_QUEUE_LIMIT'))
+    ?? nonNegativeInteger(globalConfig.syncGlobalQueueLimit)
+    ?? partitionQueueLimit;
+  return makePolicy({ mode: 'partitioned', limit, queueLimit, partitions: { fast, slow } }, selectedRecoveryIds);
+}
+
+function validatePartitionLimits(
+  limit: number,
+  fast: SyncAdmissionPartitions['fast'],
+  slow: SyncAdmissionPartitions['slow'],
+): void {
   if (fast.maxInflight + slow.maxInflight > limit) {
     throw new TypeError(
       'Invalid syncAdmission: fast.maxInflight + slow.maxInflight must not exceed globalMaxInflight',
@@ -730,14 +752,6 @@ function resolvePartitionedSyncGlobalBackpressure(
       'Invalid syncAdmission.slow.backgroundQueueLimit: retained background work requires backgroundMaxInflight > 0',
     );
   }
-
-  const partitionQueueLimit = fast.queueLimit
-    + slow.foregroundQueueLimit
-    + slow.backgroundQueueLimit;
-  const queueLimit = nonNegativeInteger(parseIntegerEnv('DKG_SYNC_GLOBAL_QUEUE_LIMIT'))
-    ?? nonNegativeInteger(globalConfig.syncGlobalQueueLimit)
-    ?? partitionQueueLimit;
-  return makePolicy({ mode: 'partitioned', limit, queueLimit, partitions: { fast, slow } }, selectedRecoveryIds);
 }
 
 export function getSyncBackpressureSnapshot(
@@ -773,7 +787,6 @@ export function syncAdmissionWouldBeRefused(
   policy: SyncGlobalBackpressurePolicy,
   options: SyncAdmissionOptions = {},
 ): boolean {
-  policy = stablePolicy(policy);
   owner.check(policy);
   if (policy.limit === undefined) return false;
   return queue.wouldRefuse(syncAdmissionTerms(policy, { ...options, label: 'probe' }).queued);
@@ -791,7 +804,7 @@ export async function withGlobalSyncBackpressure<T>(
   },
   work: () => Promise<T>,
 ): Promise<T> {
-  const policy = stablePolicy(options.policy);
+  const { policy } = options;
   const releasePolicy = owner.retain(policy);
   try {
     return await runWithAdmission();

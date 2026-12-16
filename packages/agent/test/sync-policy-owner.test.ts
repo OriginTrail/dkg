@@ -3,7 +3,7 @@ import { backpressureRegistry, createOperationContext } from '@origintrail-offic
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
 import {
-  bindSyncScheduler, releaseSyncScheduler, getSyncBackpressureSnapshot,
+  bindSyncScheduler, releaseSyncScheduler, importSyncPolicyLimits, getSyncBackpressureSnapshot,
   resolveSyncGlobalBackpressure, syncAdmissionWouldBeRefused, withGlobalSyncBackpressure,
 } from '../src/sync/backpressure.js';
 import { tick } from './_helpers/priority-admission.js';
@@ -42,22 +42,61 @@ describe('process sync admission policy', () => {
   it('takes a stable numeric snapshot for a transported policy and a compatible copy', async () => {
     const original = policy(2);
     const copy = JSON.parse(JSON.stringify(original));
-    await withGlobalSyncBackpressure({ policy: copy, ctx, label: 'copy' }, async () => {
+    await withGlobalSyncBackpressure({ policy: importSyncPolicyLimits(copy), ctx, label: 'copy' }, async () => {
       copy.limit = 10;
       expect(getSyncBackpressureSnapshot().limit).toBe(2);
-      expect(syncAdmissionWouldBeRefused({ ...original })).toBe(false);
-      expect(() => syncAdmissionWouldBeRefused(copy)).toThrow(/Incompatible/);
+      expect(syncAdmissionWouldBeRefused(importSyncPolicyLimits({ ...original }))).toBe(false);
+      expect(() => syncAdmissionWouldBeRefused(importSyncPolicyLimits(copy))).toThrow(/Incompatible/);
     });
   });
 
   it('isolates partition limits in a transported copy', async () => {
     const original = resolveSyncGlobalBackpressure({ syncAdmission: { fast: { queueTimeoutMs: 40 } } });
     const copy = JSON.parse(JSON.stringify(original));
-    await withGlobalSyncBackpressure({ policy: copy, ctx, label: 'copy' }, async () => {
+    await withGlobalSyncBackpressure({ policy: importSyncPolicyLimits(copy), ctx, label: 'copy' }, async () => {
       copy.partitions.fast.queueTimeoutMs++;
       expect(syncAdmissionWouldBeRefused(original, { lane: 'changelog', source: 'reconcile' })).toBe(false);
-      expect(() => syncAdmissionWouldBeRefused(copy)).toThrow(/Incompatible/);
+      expect(() => syncAdmissionWouldBeRefused(importSyncPolicyLimits(copy))).toThrow(/Incompatible/);
     });
+  });
+
+  it('imports disabled limits and rejects incomplete or inconsistent numeric snapshots', () => {
+    for (const disabled of [policy(0), resolveSyncGlobalBackpressure({ syncAdmission: { globalMaxInflight: 0 } })]) {
+      const restored = importSyncPolicyLimits(JSON.parse(JSON.stringify(disabled)));
+      expect(restored.mode).toBe(disabled.mode);
+      expect(restored.limit).toBeUndefined();
+      expect(restored.reserves).toEqual([]);
+    }
+    const shared = JSON.parse(JSON.stringify(policy(2)));
+    expect(() => importSyncPolicyLimits({ ...shared, queueLimit: -1 })).toThrow(/limits/);
+    const split = JSON.parse(JSON.stringify(resolveSyncGlobalBackpressure({ syncAdmission: {} })));
+    expect(() => importSyncPolicyLimits({ ...split, limit: 1 })).toThrow(/globalMaxInflight/);
+    delete split.partitions.fast.queueTimeoutMs;
+    expect(() => importSyncPolicyLimits(split)).toThrow(/partitions/);
+  });
+
+  it('keeps local selections private and freezes reserves at the explicit import boundary', async () => {
+    const local = resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 2, selectedRecoveryContextGraphIds: ['private'] });
+    const limits = JSON.parse(JSON.stringify(local));
+    expect(limits).toEqual({ mode: 'shared', limit: 2, queueLimit: 4 });
+    const imported = importSyncPolicyLimits(limits);
+    expect(local.selects('private')).toBe(true);
+    expect(imported.selects('private')).toBe(false);
+    expect(() => bindSyncScheduler({}, limits)).toThrow(/importSyncPolicyLimits/);
+    expect(() => syncAdmissionWouldBeRefused(limits)).toThrow(/importSyncPolicyLimits/);
+    await expect(withGlobalSyncBackpressure({ policy: limits, ctx, label: 'raw' }, async () => 1))
+      .rejects.toThrow(/importSyncPolicyLimits/);
+    const agent = {};
+    bindSyncScheduler(agent, imported);
+    try {
+      vi.stubEnv('DKG_SYNC_SHARED_MEMORY_RESERVED_INFLIGHT', '3');
+      expect(syncAdmissionWouldBeRefused(imported)).toBe(false);
+      expect(syncAdmissionWouldBeRefused(local)).toBe(false);
+      expect(() => syncAdmissionWouldBeRefused(importSyncPolicyLimits(limits))).toThrow(/Incompatible/);
+    } finally {
+      vi.unstubAllEnvs();
+      releaseSyncScheduler(agent);
+    }
   });
 
   it('keeps the last registration’s policy until active and waiting calls have both drained', async () => {
