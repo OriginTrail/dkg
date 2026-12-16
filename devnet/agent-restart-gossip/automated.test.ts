@@ -46,6 +46,7 @@ import {
   readNodeConfig,
   fetchStatus,
   postJson,
+  subscribeToGraph,
   queryNode,
   waitFor,
   type DevnetNode,
@@ -132,7 +133,7 @@ beforeAll(async () => {
 
 describe('A. a subscribed daemon edge keeps receiving SWM after a process restart (regression)', () => {
   it('receives a core share, is restarted, and receives the next one', async () => {
-    const subscribed = await postJson(edge, '/api/context-graph/subscribe', { contextGraphId: CG_ID });
+    const subscribed = await subscribeToGraph(edge, CG_ID);
     expect(subscribed.status, `subscribe node${EDGE}: ${JSON.stringify(subscribed.json)}`).toBeLessThan(300);
     await sleep(GOSSIP_GRACE_MS);
 

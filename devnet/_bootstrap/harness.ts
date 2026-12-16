@@ -31,7 +31,7 @@ import {
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { ethers } from 'ethers';
-import { askWithAuthorityRetry } from '../../scripts/lib/qa/authority-retry.mjs';
+import { AUTHORITY_CODE, askWithAuthorityRetry } from '../../scripts/lib/qa/authority-retry.mjs';
 import { selectBindings, type SparqlBindingCell } from './select-response.js';
 
 export const REPO_ROOT = resolve(import.meta.dirname, '../..');
@@ -639,6 +639,14 @@ export async function postJson(
 ): Promise<{ status: number; json: any }> {
   const { status, json } = await postAnswer(node, path, body);
   return { status, json };
+}
+
+/** Only a marked pre-admission 503 is safe to repeat while a new graph propagates. */
+export async function subscribeToGraph(node: DevnetNode, contextGraphId: string) {
+  return askWithAuthorityRetry(
+    () => postAnswer(node, '/api/context-graph/subscribe', { contextGraphId }),
+    { codes: [AUTHORITY_CODE] },
+  );
 }
 
 /** One POST, with the `Retry-After` of its answer. */
