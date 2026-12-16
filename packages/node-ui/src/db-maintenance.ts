@@ -104,6 +104,7 @@ export class NodeUiDbMaintenance {
   // A reclaim that started above the page floor runs until the freelist is
   // empty, also when the log-volume cleanup spreads it over several calls.
   private remainingVacuumCalls = 0;
+  private completedReclaims = 0;
   private logVolumeReclaimed = false;
 
   constructor(
@@ -191,7 +192,10 @@ export class NodeUiDbMaintenance {
     // While routine rows above the count cap are still live, the volume pruner
     // is about to free more pages; it returns them when it is done.
     if (!this.routineLogs.hasOverflow()) {
-      while (this.reclaimStep(atOpen, false) === 'more') yield;
+      // A log-volume slice can finish this pass between two yields. Stop
+      // here rather than starting another pass for newly freed pages.
+      const completed = this.completedReclaims;
+      while (completed === this.completedReclaims && this.reclaimStep(atOpen, false) === 'more') yield;
     }
     // A TRUNCATE checkpoint returns the WAL file itself to the OS. It runs even
     // when nothing was deleted: an idle node still wants its -wal reclaimed.
@@ -235,6 +239,7 @@ export class NodeUiDbMaintenance {
     if (this.isIncremental()) {
       const before = pragmaNumber(this.db, 'freelist_count');
       if (before === 0) {
+        if (this.remainingVacuumCalls > 0) this.completedReclaims++;
         this.remainingVacuumCalls = 0;
         return 'done';
       }
@@ -253,7 +258,9 @@ export class NodeUiDbMaintenance {
       const after = pragmaNumber(this.db, 'freelist_count');
       if (forLogVolume && after < before) this.logVolumeReclaimed = true;
       // Yield after each successful write, including the last, before truncating the WAL.
-      return this.remainingVacuumCalls > 0 ? 'more' : 'done';
+      if (this.remainingVacuumCalls > 0) return 'more';
+      this.completedReclaims++;
+      return 'done';
     }
     const free = pragmaNumber(this.db, 'freelist_count');
     if (!atOpen || !shouldVacuumNodeUiDb(free, pragmaNumber(this.db, 'page_count'), false)) {

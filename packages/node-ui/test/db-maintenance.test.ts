@@ -124,6 +124,31 @@ describe('NodeUiDbMaintenance steps', () => {
     expect(maintenance.logVolumeStep().status).toBe('done');
   });
 
+  it('does not extend the shared reclaim budget when a writer frees more pages each slice', () => {
+    const db = dashboard.db;
+    db.exec(`CREATE TABLE writer (id INTEGER PRIMARY KEY, payload BLOB);
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4000)
+      INSERT INTO writer SELECT i, zeroblob(3500) FROM n;
+      DELETE FROM writer WHERE id <= 1300;`);
+    const pages = () => Number(db.pragma('freelist_count', { simple: true }));
+    const maintenance = new NodeUiDbMaintenance(db, noRoutineOverflow, () => 365, { vacuumPages: 500, sliceMs: 0 });
+    const steps = maintenance.pruneSteps(false);
+    for (const _rule of NODE_UI_DB_EXPIRY_RULES) expect(steps.next().done).toBe(false);
+    expect(Math.ceil(pages() / 500) + 1).toBe(4);
+    const freeMore = db.prepare('DELETE FROM writer WHERE id <= ?');
+    for (let call = 1; call <= 4; call++) {
+      const before = pages();
+      if (call % 2 === 1) expect(steps.next().done).toBe(false);
+      else expect(maintenance.logVolumeStep().status).toBe(call === 4 ? 'done-compacted' : 'more');
+      expect(before - pages()).toBe(500);
+      if (call < 4) freeMore.run(1300 + 600 * call);
+    }
+    expect(pages()).toBeGreaterThan(1000);
+    const afterBudget = pages();
+    expect(steps.next().done).toBe(true);
+    expect(pages()).toBe(afterBudget);
+  });
+
   it('deletes every table in one statement at open, when nothing else waits on the event loop', () => {
     const log = dashboard.db.prepare(
       `INSERT INTO logs (ts, level, module, message) VALUES (?, 'warn', 'test', 'old')`,
