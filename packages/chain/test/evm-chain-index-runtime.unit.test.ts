@@ -190,7 +190,7 @@ function harness(options?: {
   };
   const client = options?.failoverClient === true
     ? new RpcFailoverClient(
-      () => [{ provider: provider as never, rpcUrl: 'https://rpc-0.example' }],
+      () => [{ providerForRequest: async () => provider as never, rpcUrl: 'https://rpc-0.example' }],
       () => 'evm:31337',
     )
     : undefined;

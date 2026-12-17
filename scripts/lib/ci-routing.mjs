@@ -322,6 +322,8 @@ const BLAZEGRAPH_ARM64_PATTERNS = [
 // scripts/lib/__tests__/ci-delta-routing.test.mjs derives that set from the
 // suite's imports and fails when a file it loads is missing here.
 const IDENTITY_WALLET_EVM_PATTERNS = [
+  // Saving CLI config preserves file defaults through the managed Program catalog.
+  /^packages\/cli\/src\/semantic-runtime-(?:configuration|n8n-contract|program-bindings|program-page|query-pins|sparql-adapter)\.ts$/,
   /^packages\/node-ui\/src\/rdf-literal\.ts$/,
   /^packages\/node-ui\/src\/ui\/web3\//,
   /^packages\/node-ui\/src\/ui\/pages\/identity-wallets\//,
@@ -330,7 +332,7 @@ const IDENTITY_WALLET_EVM_PATTERNS = [
   /^packages\/node-ui\/integration\/identity-wallet-actions-v10\.test\.ts$/,
   // The daemon route the suite drives and the CLI modules it loads.
   /^packages\/cli\/src\/daemon\/routes\/(?:identity-wallets|restricted-browser-wallet-rpc|marketplace-gateway-paths)\.ts$/,
-  /^packages\/cli\/src\/(?:daemon\/http-utils|daemon\/async-admission-trace|daemon\/async-admission-trace-diagnostics|daemon\/share-connection-timing|daemon\/share-gc-timing|daemon\/reconcile-unavailable|daemon\/write-context-graph-preflight|daemon\/write-preflight-coalescing|daemon\/write-preflight-diagnostics|daemon\/write-preflight-attribution|daemon\/read-authority-diagnostics|daemon\/warning-gate|daemon\/store-internal-limit|daemon\/context-graph-write-readiness|daemon\/context-graph-catchup-progress|context-graph-identifiers|auth|signed-http-response-guard|agent-http-(?:auth|signing)|boolean-env-override|config|config-file-source|config-saves|daemon\/public-checkpoint-config|entity-search\/types|graph-catalog-config|oxigraph-memory-limits|read-graphs-config|retention-config|runtime-assets)\.ts$/,
+  /^packages\/cli\/src\/(?:daemon\/http-utils|daemon\/knowledge-asset-path|daemon\/async-admission-trace|daemon\/async-admission-trace-diagnostics|daemon\/share-connection-timing|daemon\/share-gc-timing|daemon\/reconcile-unavailable|daemon\/write-context-graph-preflight|daemon\/write-preflight-coalescing|daemon\/write-preflight-diagnostics|daemon\/write-preflight-attribution|daemon\/read-authority-diagnostics|daemon\/warning-gate|daemon\/store-internal-limit|daemon\/context-graph-write-readiness|daemon\/context-graph-catchup-progress|context-graph-identifiers|auth|signed-http-response-guard|agent-http-(?:auth|signing)|boolean-env-override|config|config-file-source|config-saves|daemon\/public-checkpoint-config|entity-search\/types|graph-catalog-config|oxigraph-memory-limits|read-graphs-config|retention-config|runtime-assets)\.ts$/,
 ];
 
 // File-level triggers: lanes or EVM scopes that specific paths select on top

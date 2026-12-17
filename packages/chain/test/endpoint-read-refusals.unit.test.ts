@@ -492,16 +492,19 @@ describe('RpcFailoverClient with an endpoint that refuses receipt lookups', () =
     const primary = {};
     const backup = {};
     const validateEndpoint = vi.fn(async (_endpoint: RpcEndpoint) => undefined);
+    const endpoints: RpcEndpoint[] = [primary, backup].map((provider, i) => ({
+      rpcUrl: [PRIMARY, REFUSER][i],
+      async providerForRequest() {
+        if (withValidation) await validateEndpoint(this);
+        return provider as Awaited<ReturnType<RpcEndpoint['providerForRequest']>>;
+      },
+    }));
     const client = new RpcFailoverClient(
-      () => [
-        { rpcUrl: PRIMARY, provider: primary as RpcEndpoint['provider'] },
-        { rpcUrl: REFUSER, provider: backup as RpcEndpoint['provider'] },
-      ],
+      () => endpoints,
       () => 'evm:31337',
       {
         prepareForSigning: NEVER_PREPARE,
         stickiness: { enabled: true, ttlMs: 30_000, now: () => clock },
-        ...(withValidation ? { validateEndpoint } : {}),
       },
     );
     await expect(client.read('warm backup', async provider => {
@@ -510,7 +513,7 @@ describe('RpcFailoverClient with an endpoint that refuses receipt lookups', () =
     })).resolves.toBe('backup');
     validateEndpoint.mockClear();
     clock = 35_000;
-    const transport = vi.fn(async (provider: RpcEndpoint['provider']) => provider === primary ? 'primary' : 'backup');
+    const transport = vi.fn(async (provider: Awaited<ReturnType<RpcEndpoint['providerForRequest']>>) => provider === primary ? 'primary' : 'backup');
     // Budget preparation sees one remaining millisecond; the checked stage sees
     // expiry. The stickiness clock remains due throughout this wall-clock seam.
     const wallClock = vi.spyOn(Date, 'now').mockReturnValueOnce(35_000).mockReturnValue(35_001);

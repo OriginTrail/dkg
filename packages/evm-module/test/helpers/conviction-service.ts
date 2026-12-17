@@ -45,13 +45,19 @@ export const ACCOUNT_STACK_TAGS = [
   'StakingV10',
 ];
 
-/** Deploy `name`, register it in the Hub's contract set and run `initialize()` through `Hub.forwardCall`. */
+/**
+ * Deploy `name`, register it in the Hub's contract set and run `initialize()`
+ * through `Hub.forwardCall` where it has one (QueryInferenceStorage and
+ * ServiceSubscriptionsStorage have none: their settings live in ParametersStorage).
+ */
 async function registerOne<T>(hub: Hub, name: string): Promise<T> {
   const contract = await (await hre.ethers.getContractFactory(name)).deploy(await hub.getAddress());
   await contract.waitForDeployment();
   const address = await contract.getAddress();
   await hub.setContractAddress(name, address);
-  await hub.forwardCall(address, contract.interface.encodeFunctionData('initialize'));
+  if (contract.interface.getFunction('initialize') !== null) {
+    await hub.forwardCall(address, contract.interface.encodeFunctionData('initialize'));
+  }
   return contract as unknown as T;
 }
 
@@ -62,7 +68,8 @@ async function registerOne<T>(hub: Hub, name: string): Promise<T> {
  * QueryInferenceSettlement, which needs the identity, profile, sharding-table,
  * random-sampling, staking and parameters storages there) and register each in
  * the Hub's contract set, as the development deploy does: the Hub
- * registration, then `initialize()` through `Hub.forwardCall`. The storages
+ * registration, then `initialize()` through `Hub.forwardCall` where there is
+ * one. The storages
  * come first, because the logic contracts wire them at initialization.
  *
  * As the development deploy does, it also sets the activation epoch to the

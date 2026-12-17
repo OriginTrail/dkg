@@ -62,7 +62,7 @@ describe('NodeUiDbMaintenance steps', () => {
     expect(remaining.slice(0, 3)).toEqual([150, 50, 0]);
   });
 
-  it('reads a table without an index on its expiry column scanRows rows at a time, deleting batchRows at most', () => {
+  it('expires interleaved phases in bounded indexed batches', () => {
     const insert = dashboard.db.prepare(
       `INSERT INTO operation_phases (operation_id, phase, started_at) VALUES ('op', 'p', ?)`,
     );
@@ -71,16 +71,82 @@ describe('NodeUiDbMaintenance steps', () => {
     })();
     const steps = new NodeUiDbMaintenance(dashboard.db, noRoutineOverflow, () => 1, {
       batchRows: 30,
-      scanRows: 100,
     }).pruneSteps(false);
 
     const remaining: number[] = [1_000];
     while (!steps.next().done) remaining.push(count(`SELECT COUNT(*) AS n FROM operation_phases`));
 
     const deletedPerStep = remaining.slice(1).map((n, i) => remaining[i] - n).filter((n) => n > 0);
-    // Ten windows of 100 rows, each with 50 expired: a batch of 30, then the last 20.
-    expect(deletedPerStep).toEqual(Array.from({ length: 10 }, () => [30, 20]).flat());
+    expect(deletedPerStep).toEqual([...Array(16).fill(30), 20]);
     expect(count(`SELECT COUNT(*) AS n FROM operation_phases WHERE started_at < ${Date.now() - DAY}`)).toBe(0);
+  });
+
+  it('installs both expiry indexes on reopen and retains recent and unfinished jobs', () => {
+    dashboard.db.exec('DROP INDEX idx_phases_started_at; DROP INDEX idx_chat_persist_status_updated');
+    dashboard.close();
+    dashboard = new DashboardDB({ dataDir: dir, retentionDays: 365 });
+    const db = dashboard.db;
+    for (const [table, index] of [
+      ['operation_phases', 'idx_phases_started_at'],
+      ['chat_persistence_jobs', 'idx_chat_persist_status_updated'],
+    ]) {
+      const rule = NODE_UI_DB_EXPIRY_RULES.find(r => r.table === table)!;
+      const plan = db.prepare(`EXPLAIN QUERY PLAN DELETE FROM ${table} WHERE rowid IN
+        (SELECT rowid FROM ${table} WHERE ${rule.where} LIMIT @limit)`).all({ cutoff: Date.now(), limit: 10 });
+      expect(JSON.stringify(plan)).toContain(index);
+    }
+    const add = db.prepare(`INSERT INTO chat_persistence_jobs
+      (turn_id,session_id,user_message,assistant_reply,status,next_attempt_at,queued_at,updated_at)
+      VALUES (?, 'session', 'q', 'a', ?, 0, 0, ?)`);
+    for (const status of ['stored', 'failed', 'pending']) {
+      add.run(status + '-old', status, Date.now() - 2 * DAY);
+      add.run(status + '-new', status, Date.now());
+    }
+    const maintenance = new NodeUiDbMaintenance(db, noRoutineOverflow, () => 1, { batchRows: 1 });
+    for (const _step of maintenance.pruneSteps(false)) { /* drain */ }
+    expect(db.prepare('SELECT turn_id FROM chat_persistence_jobs ORDER BY turn_id').pluck().all())
+      .toEqual(['failed-new', 'pending-new', 'pending-old', 'stored-new']);
+  });
+
+  it('continues a single reclaim below the threshold across time and volume slices', () => {
+    const db = dashboard.db;
+    db.exec('CREATE TABLE scratch (b BLOB)');
+    db.exec('WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1300) '
+      + 'INSERT INTO scratch SELECT zeroblob(3500) FROM n; DROP TABLE scratch');
+    const maintenance = new NodeUiDbMaintenance(db, noRoutineOverflow, () => 1, { vacuumPages: 500, sliceMs: 0 });
+    const pages = () => Number(db.pragma('freelist_count', { simple: true }));
+    expect(pages()).toBeGreaterThan(1000);
+    expect(maintenance.logVolumeStep().status).toBe('more');
+    expect(pages()).toBeLessThan(1000);
+    for (const _step of maintenance.pruneSteps(false)) { /* drain */ }
+    expect(pages()).toBe(0);
+    expect(maintenance.logVolumeStep().status).toBe('done-compacted');
+    expect(maintenance.logVolumeStep().status).toBe('done');
+  });
+
+  it('does not extend the shared reclaim budget when a writer frees more pages each slice', () => {
+    const db = dashboard.db;
+    db.exec(`CREATE TABLE writer (id INTEGER PRIMARY KEY, payload BLOB);
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4000)
+      INSERT INTO writer SELECT i, zeroblob(3500) FROM n;
+      DELETE FROM writer WHERE id <= 1300;`);
+    const pages = () => Number(db.pragma('freelist_count', { simple: true }));
+    const maintenance = new NodeUiDbMaintenance(db, noRoutineOverflow, () => 365, { vacuumPages: 500, sliceMs: 0 });
+    const steps = maintenance.pruneSteps(false);
+    for (const _rule of NODE_UI_DB_EXPIRY_RULES) expect(steps.next().done).toBe(false);
+    expect(Math.ceil(pages() / 500) + 1).toBe(4);
+    const freeMore = db.prepare('DELETE FROM writer WHERE id <= ?');
+    for (let call = 1; call <= 4; call++) {
+      const before = pages();
+      if (call % 2 === 1) expect(steps.next().done).toBe(false);
+      else expect(maintenance.logVolumeStep().status).toBe(call === 4 ? 'done-compacted' : 'more');
+      expect(before - pages()).toBe(500);
+      if (call < 4) freeMore.run(1300 + 600 * call);
+    }
+    expect(pages()).toBeGreaterThan(1000);
+    const afterBudget = pages();
+    expect(steps.next().done).toBe(true);
+    expect(pages()).toBe(afterBudget);
   });
 
   it('deletes every table in one statement at open, when nothing else waits on the event loop', () => {
@@ -98,7 +164,6 @@ describe('NodeUiDbMaintenance steps', () => {
     })();
     const steps = new NodeUiDbMaintenance(dashboard.db, noRoutineOverflow, () => 1, {
       batchRows: 100,
-      scanRows: 100,
     }).pruneSteps(true);
 
     expect(steps.next().done).toBe(true);

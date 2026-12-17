@@ -2,8 +2,8 @@
 //
 // Adding a service the seller sells (OT-RFC-27), under /api/marketplace: one
 // test call to a model's backend (POST /seller/offerings/test), and the model
-// saved to the node config (POST /seller/offerings), listed from an epoch
-// after the running one. A model alone, for now. Both take the node-admin
+// saved to the node config (POST /seller/offerings), listed from the
+// running epoch or later. A model alone, for now. Both take the node-admin
 // token and answer while selling is off, since the first service starts
 // selling; adding needs a chain with the marketplace contracts, as selling
 // does. The node reads its config when it starts, so it serves a saved

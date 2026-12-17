@@ -3,6 +3,7 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     include: [
+      'test/catalog-commitment.test.ts',
       'test/publish-confirmation-bound.test.ts',
       'test/publish-confirmation-reorg.test.ts',
       'test/pending-publish-expiry.test.ts',
@@ -24,7 +25,9 @@ export default defineConfig({
       'test/ack-peer-selection.test.ts',
       'test/trust-metadata.test.ts',
       'test/dkg-publisher-compat.test.ts',
+      'test/published-root-cleanup.test.ts',
       'test/shared-memory-publish-boundary.test.ts',
+      'test/ordinary-swm-observation.test.ts',
       'test/swm-public-gated-plaintext-accept.test.ts',
       'test/storage-ack-roster-and-verify-mofn-extra.test.ts',
       'test/verification-metadata.test.ts',
@@ -149,6 +152,7 @@ export default defineConfig({
       'test/multi-root-token-rows.test.ts',
       'test/access-verification.test.ts',
       'test/promote-step-tag.test.ts',
+      'test/assertion-scoped-storage.test.ts',
       'test/promote-replay-safety.test.ts',
       'test/promote-post-commit-recovery.test.ts',
       'test/completed-vm-supersession.test.ts',
@@ -188,6 +192,7 @@ export default defineConfig({
       'test/workspace-snapshot-write-scope.test.ts',
       'test/published-snapshot-cleanup.test.ts',
       'test/workspace-snapshot-validation.test.ts',
+      'test/workspace-snapshot-content.test.ts',
       'test/workspace-head-cardinality.test.ts',
       'test/knowledge-asset-swm-staging.test.ts',
       'test/durable-root-atomic-companion.test.ts',

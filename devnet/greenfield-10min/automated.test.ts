@@ -461,18 +461,20 @@ describe('Devnet greenfield 10min — publish, update, stake, random sampling', 
       );
     }
     const author = new Wallet(authorWallet.privateKey, s.provider);
+    // The update takes its placement from contextGraphId. Sign and submit
+    // the same default-graph RDF payload, as required for graph-scoped KAs.
     const updateQuads = [
       {
         subject: entityUri,
         predicate: 'https://schema.org/name',
         object: '"v2-updated"',
-        graph: `did:dkg:context-graph:${CONTEXT_GRAPH}`,
+        graph: '',
       },
       {
         subject: entityUri,
         predicate: 'https://schema.org/version',
         object: '"2"',
-        graph: `did:dkg:context-graph:${CONTEXT_GRAPH}`,
+        graph: '',
       },
     ];
 

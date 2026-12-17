@@ -251,6 +251,37 @@ describe('NetworkAdmissionCoordinator', () => {
     expect(log.warn).toHaveBeenCalledTimes(1);
   });
 
+  it('samples repeated failed probes independently of admission backoff and reason', async () => {
+    let now = 1_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const log = { info: vi.fn(), warn: vi.fn() };
+      const sendIdentityProbe = vi.fn(async (): Promise<Uint8Array> => { throw new Error('stream timeout'); });
+      const { coordinator } = buildCoordinator({
+        identity, sendIdentityProbe, log, now: () => now,
+        probeBackoff: { transientBaseMs: 100, transientMaxMs: 100, unreadableResponseMs: 250 },
+      });
+      const probe = () => expect(coordinator.ensureAdmitted(REMOTE_PEER_ID, createOperationContext('connect')))
+        .rejects.toBeInstanceOf(NetworkAdmissionProbeError);
+      await probe();
+      now += 500;
+      await probe();
+      expect(log.warn).toHaveBeenCalledTimes(1);
+      now += 500;
+      sendIdentityProbe.mockResolvedValueOnce(new TextEncoder().encode('NOT_JSON'));
+      await probe();
+      expect(log.warn.mock.calls[1][1]).toContain('unreadable response');
+      now += 60_000;
+      await probe();
+      expect(sendIdentityProbe).toHaveBeenCalledTimes(4);
+      expect(log.warn).toHaveBeenCalledTimes(3);
+      expect(log.warn.mock.calls[2][1]).toContain('suppressed=1');
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+
   it('keeps active retryable probe backoff on the retryable error path', async () => {
     let now = 1_000;
     const sendIdentityProbe = vi.fn(async () => {

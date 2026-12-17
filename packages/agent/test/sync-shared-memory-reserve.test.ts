@@ -176,30 +176,37 @@ describe('reserved shared-memory slot (#3251)', () => {
       { source: 'on-connect', priorityOverride: 2_000, selectedSwmPriority: true },
     );
 
-    let releaseTransfer!: () => void;
-    const transfer = admit(
-      'urn:cg:other-verified',
-      'durable',
-      'durable:urn:cg:other-verified:peer',
-      () => new Promise<void>((resolve) => { releaseTransfer = resolve; }),
-      { source: 'vm-recovery' },
-    );
-    await tick();
-
-    try {
-      process.env[RESERVE_ENV] = '0';
-      await expect(selectedPull('shared-memory:urn:cg:public-unregistered:peer-1'))
-        .rejects.toMatchObject({
-          message: 'Sync backpressure rejected shared-memory:urn:cg:public-unregistered:peer-1 '
-            + '(global inflight=1/1, queued=0/0)',
-        });
-
-      delete process.env[RESERVE_ENV];
-      await expect(selectedPull('shared-memory:urn:cg:public-unregistered:peer-2'))
-        .resolves.toBe('pulled');
-    } finally {
-      releaseTransfer();
-      await transfer;
+    // Change the numeric configuration only after draining each session.
+    for (const enabled of [false, true]) {
+      if (enabled) delete process.env[RESERVE_ENV];
+      else process.env[RESERVE_ENV] = '0';
+      let releaseTransfer!: () => void;
+      const transfer = admit(
+        'urn:cg:other-verified',
+        'durable',
+        'durable:urn:cg:other-verified:peer',
+        () => new Promise<void>((resolve) => { releaseTransfer = resolve; }),
+        { source: 'vm-recovery' },
+      );
+      await tick();
+      try {
+        if (enabled) {
+          await expect(selectedPull('shared-memory:urn:cg:public-unregistered:peer-2'))
+            .resolves.toBe('pulled');
+        } else {
+          await expect(selectedPull('shared-memory:urn:cg:public-unregistered:peer-1'))
+            .rejects.toMatchObject({
+              message: 'Sync backpressure rejected shared-memory:urn:cg:public-unregistered:peer-1 '
+                + '(global inflight=1/1, queued=0/0)',
+            });
+          delete process.env[RESERVE_ENV];
+          await expect(selectedPull('shared-memory:urn:cg:public-unregistered:mixed'))
+            .rejects.toThrow(/Incompatible/);
+        }
+      } finally {
+        releaseTransfer();
+        await transfer;
+      }
     }
   });
 

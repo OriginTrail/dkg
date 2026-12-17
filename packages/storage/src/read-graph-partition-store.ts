@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+import { storeDefaultGraphIsGraphUnion, storeRestrictsQueryDataset } from './sparql-engine-capability.js';
+import { dispatchSubjectProjection, PreparedSubjectProjection } from './subject-projection.js';
 import { isSparqlUpdateOperation, parseReadGraphIri } from '@origintrail-official/dkg-core';
 import { decodeNTriplesIriEscapesPreservingLegacy } from '@origintrail-official/dkg-rdf-utils';
 import { REGISTERED_NAMED_GRAPH_ENUMERATION_QUERY } from './adapters/graph-enumeration-query.js';
@@ -113,6 +115,7 @@ export class ReadGraphPartitionStore implements TripleStoreDecorator {
   readonly replaceSubject?: TripleStore['replaceSubject'];
   readonly replaceSubjectAndInsert?: TripleStore['replaceSubjectAndInsert'];
   readonly rfc64AuthorCommitCasV1?: TripleStore['rfc64AuthorCommitCasV1'];
+  readonly replaceSubjectProjection?: TripleStore['replaceSubjectProjection'];
   readonly update?: TripleStore['update'];
   readonly readGraphInventory?: TripleStore['readGraphInventory'];
   readonly listGraphsByPrefix?: TripleStore['listGraphsByPrefix'];
@@ -166,6 +169,14 @@ export class ReadGraphPartitionStore implements TripleStoreDecorator {
       refuseQuads(described?.quads ?? [], 'rfc64AuthorCommitCasV1');
       return inner.rfc64AuthorCommitCasV1!(input, options);
     };
+    if (inner.replaceSubjectProjection || inner.update) {
+      this.replaceSubjectProjection = async (projection, options) => {
+        // A prepared replacement only writes its validated graph. Payload IRIs
+        // can name a partition without becoming write destinations.
+        refuseGraph(PreparedSubjectProjection.read(projection).graph, 'update');
+        return dispatchSubjectProjection(inner, projection, options);
+      };
+    }
     if (inner.update) this.update = async (sparql, options) => {
       for (const graph of options?.touchedGraphs ?? []) refuseGraph(graph, 'update');
       refuseSparql(inner, sparql, 'update');
@@ -270,6 +281,26 @@ export function noteStoreMayHoldReadGraphPartitions(store: TripleStore): void {
 
 export function storeMayHoldReadGraphPartitions(store: TripleStore): boolean {
   return backendMayHoldReadGraphPartitions(store) || readGraphRuntimeOf(store)?.mayHoldPartitions === true;
+}
+
+export type UnscopedDatasetPolicy =
+  | { kind: 'ordinary' }
+  | { kind: 'withheld'; roots: readonly string[] }
+  | { kind: 'visible'; roots: readonly string[] }
+  | { kind: 'rewrite'; defaultGraphIsGraphUnion: boolean };
+
+/**
+ * Resolve on every read. A store can start holding partitions after the
+ * engine was created. Explicit caller exclusions always require a restricted
+ * dataset, even on backends that will have to refuse that request.
+ */
+export function unscopedDatasetPolicy(
+  store: TripleStore, withheld: readonly string[] = [],
+): UnscopedDatasetPolicy {
+  if (withheld.length) return { kind: 'withheld', roots: withheld };
+  if (!storeMayHoldReadGraphPartitions(store)) return { kind: 'ordinary' };
+  if (storeRestrictsQueryDataset(store)) return { kind: 'visible', roots: [] };
+  return { kind: 'rewrite', defaultGraphIsGraphUnion: storeDefaultGraphIsGraphUnion(store) };
 }
 
 /**

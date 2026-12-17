@@ -26,6 +26,7 @@ Use the running node's version and discovered capabilities. A supported baseline
 | [External signer](../use-dkg/external-signer.md) | source only | Not a released baseline | Merged after the validated 10.0.23 release ([PR #3177](https://github.com/OriginTrail/dkg/pull/3177)); runtime verification and a released minimum remain unclaimed | DKG maintainers | 2026-10-14 |
 | [Neuro-symbolic reasoning, GNNs, and marketplace direction](../how-dkg-works/roadmap-and-convergence.md) | proposal | Not a released baseline | Public architecture and RFC reviewed; integrated reasoning/GNN services not claimed as released | DKG maintainers | 2026-10-14 |
 | [Single-job queue cleanup CLI](../use-dkg/async-publisher-wallets.md) | source only | testnet-canary | CLI subprocess and authenticated loopback HTTP regression coverage; daemon refusal and offline-write boundaries covered | DKG maintainers | 2026-11-05 |
+| [Ordinary SWM inventory observation recovery](../use-dkg/knowledge-asset-lifecycle.md) | source only | unreleased | Persistent real-agent restart tests cover observation loss, transient backoff and inventory commit before acknowledgement; no live-network campaign claimed | DKG maintainers | 2026-12-01 |
 | [Shared-memory restart readiness](../use-dkg/publish-and-query.md) | source only | Not a released baseline | Regression tests cover pending authority, local-caller grants, policy denials and query retry; installed-node restart smoke pending | DKG maintainers | 2026-12-01 |
 <!-- END GENERATED: capabilities -->
 

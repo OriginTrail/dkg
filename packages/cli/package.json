@@ -1,6 +1,6 @@
 {
   "name": "@origintrail-official/dkg",
-  "version": "10.2.0",
+  "version": "10.2.1",
   "description": "Shared memory for AI agents. Runs an OriginTrail DKG node: a local knowledge graph your agents can write to, share with other agents and verify on-chain when it matters. Includes the dkg CLI and an MCP server for Claude Code, Cursor, Codex and other MCP clients.",
   "type": "module",
   "dkgBuildIdentity": "compiler",
@@ -159,5 +159,8 @@
     "type": "git",
     "url": "https://github.com/OriginTrail/dkg.git",
     "directory": "packages/cli"
+  },
+  "dkgCapabilities": {
+    "readGraphPartition": 1
   }
 }

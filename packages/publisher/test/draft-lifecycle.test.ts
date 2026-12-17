@@ -1807,6 +1807,59 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(await readShareOperationId()).toBeTruthy();
   });
 
+  it.each([
+    ['missing',   'match',     'inconclusive'],
+    ['unbound',   'match',     'inconclusive'],
+    ['different', 'match',     'conflicting'],
+    ['multiple',  'match',     'conflicting'],
+    ['malformed', 'match',     'corrupt'],
+    ['match',     'missing',   'inconclusive'],
+    ['match',     'different', 'conflicting'],
+    ['match',     'malformed', 'corrupt'],
+    ['different', 'malformed', 'corrupt'],
+  ] as const)('reports claim id=%s and intent=%s before any external effect', async (id, intent, outcome) => {
+    await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
+    await publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, TRIPLES);
+    const finalized = await finalizeAssertion();
+    const query = store.query.bind(store);
+    const confirm = vi.fn(async () => ({ applied: true }));
+    const reads: string[] = [];
+    store.query = async (sparql, options) => {
+      const column = sparql.includes('SELECT ?id WHERE') && sparql.includes(SHARE_OPERATION_ID_PREDICATE) ? 'id'
+        : sparql.includes('SELECT ?intent WHERE') && sparql.includes(PROMOTE_OPERATION_INTENT_PREDICATE) ? 'intent'
+        : undefined;
+      if (!column) return query(sparql, options);
+      reads.push(column);
+      const state = column === 'id' ? id : intent;
+      if (state === 'match') return query(sparql, options);
+      const other = { [column]: '"private-other-value"' };
+      const bindings = state === 'missing' ? [] : state === 'unbound' ? [{}]
+        : state === 'multiple' ? [other, { [column]: '"second"' }]
+        : state === 'malformed' ? [{ [column]: 'private-bad-literal' }] : [other];
+      return { type: 'bindings', bindings };
+    };
+    try {
+      const error = await publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, {
+        publisherPeerId: PEER, confirmBeforeCommit: confirm,
+      }).then(() => undefined, cause => cause);
+      expect(error).toMatchObject({
+        code: id === 'malformed' ? 'KA_SHARE_OPERATION_ID_CORRUPT'
+          : intent === 'malformed' ? 'KA_PROMOTE_OPERATION_INTENT_CORRUPT' : 'KA_SHARE_OPERATION_ID_CONFLICT',
+        readback: { outcome, id, intent },
+      });
+      expect(error.message).not.toContain('private-');
+      expect(error.message).not.toContain(ASSERTION_NAME);
+    } finally {
+      store.query = query;
+    }
+    expect(reads.sort()).toEqual(['id', 'intent']);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(Boolean(await readShareOperationId())).toBe(outcome === 'corrupt');
+    expect(await hasPromoteOperationIntent()).toBe(outcome === 'corrupt');
+    expect(await store.query(`ASK { GRAPH <${finalized.sharedGraphUri}> { ?s ?p ?o } }`))
+      .toEqual({ type: 'boolean', value: false });
+  });
+
   it('allows at most one cross-instance promote claim to reach confirmation', async () => {
     await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
     await publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, TRIPLES);
