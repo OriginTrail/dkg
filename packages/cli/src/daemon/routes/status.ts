@@ -687,17 +687,13 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
       config.blockExplorerUrl ?? deriveBlockExplorerUrl(chainConf?.chainId);
     const identityId = agent.publisher.getIdentityId();
     const localAgentIntegrations = listLocalAgentIntegrations(config);
-    // Relay capability + capacity snapshot, keyed on the resolved relay setting (startup
-    // already warned about a bad value). Shape built by `buildRelayStatusBlock`, the same
-    // whether or not this node serves, so consumers parse one schema. Common alerts:
-    //   relay.isCore && reservationsHeld === reservationCapacity
-    //     → Core at saturation, grow the fleet
-    //   relay.isCore && relay.natStatus === 'private'
-    //     → Core boots but the network can't reach it
+    // Keep relay.isCore consistent with nodeRole. Either role can override the
+    // relay default, so only the stats depend on the resolved setting. Startup
+    // already warned about any invalid value.
     const servesRelay = resolveRelayServer(config, () => {});
     const relayStats = servesRelay ? agent.node.getRelayStats() : null;
     const relayBlock = buildRelayStatusBlock({
-      isCore: servesRelay,
+      isCore: config.nodeRole === 'core',
       relayStats,
       natStatus: daemonState.natStatus,
       advertisedAddresses: agent.multiaddrs,
