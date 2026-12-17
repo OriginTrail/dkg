@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { indexRepository } from '../src/indexer.js';
@@ -27,8 +27,8 @@ describe('indexRepository', () => {
   });
 
   it.each([
-    { manifest: { private: true }, workspace: undefined, expected: 'root' },
-    { manifest: { private: true }, workspace: 'packages:\n', expected: 'root' },
+    { manifest: { private: true }, workspace: undefined, expected: './' },
+    { manifest: { private: true }, workspace: 'packages:\n', expected: './' },
     { manifest: { name: 'single' }, workspace: 'onlyBuiltDependencies:\n  - esbuild\n', expected: 'single' },
   ])('indexes an unnamed or settings-only project as $expected', async ({ manifest, workspace, expected }) => {
     await rm(join(repoRoot, 'packages'), { recursive: true });
@@ -85,6 +85,39 @@ describe('indexRepository', () => {
       ['file:packages/app/src/tool.py', 'pkg:@acme/app'],
       ['file:packages/app/contracts/Test.sol', 'pkg:@acme/app'],
     ]);
+  });
+
+  it('keeps module scopes inside the selected package and separates an unnamed root from root', async () => {
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['.', 'packages/app', 'packages/*']");
+    await write(join(repoRoot, 'package.json'), JSON.stringify({
+      private: true, dependencies: { root: '^1', linked: 'workspace:*', external: '^2' },
+    }));
+    await write(join(repoRoot, 'src/package.json'), '{"type":"module"}');
+    await write(join(repoRoot, 'src/entry.js'), 'export const value = true');
+    await write(join(repoRoot, 'packages/app/package.json'), '{"name":"root"}');
+    await write(join(repoRoot, 'packages/app/src/package.json'), '{"type":"commonjs"}');
+    await write(join(repoRoot, 'packages/app/src/separate/package.json'), '{"private":true}');
+    await write(join(repoRoot, 'packages/app/src/separate/no.ts'), 'export const hidden = true');
+    const { quads, packageCount } = await indexRepository(repoRoot);
+    expect(packageCount).toBe(2);
+    const edges = (subject: string, suffix: string) => quads
+      .filter(q => q.subject === subject && q.predicate.endsWith('#' + suffix)).map(q => q.object);
+    expect(edges('file:src/entry.js', 'containedIn')).toEqual(['pkg:./']);
+    expect(edges('file:packages/app/src/main.ts', 'containedIn')).toEqual(['pkg:root']);
+    expect(edges('file:packages/app/src/separate/no.ts', 'containedIn')).toEqual([]);
+    expect(edges('pkg:./', 'dependsOn')).toEqual(['pkg:root', 'pkg:linked']);
+    expect(edges('pkg:root', 'dependsOn')).toEqual([]);
+  });
+
+  it.each(['outside', 'outside/*'])('checks the real path of selector %s', async selector => {
+    const sibling = await mkdtemp(join(dirname(repoRoot), 'dkg-link-'));
+    try {
+      await write(join(sibling, 'package.json'), '{"name":"outside"}');
+      await write(join(sibling, 'nested/package.json'), '{"name":"nested"}');
+      await symlink(sibling, join(repoRoot, 'outside'), 'junction');
+      await write(join(repoRoot, 'pnpm-workspace.yaml'), 'packages: [' + selector + ']');
+      await expect(indexRepository(repoRoot)).rejects.toThrow('package selectors');
+    } finally { await rm(sibling, { recursive: true, force: true }); }
   });
 
   it('rejects a selector pointing to a real package outside the repository', async () => {

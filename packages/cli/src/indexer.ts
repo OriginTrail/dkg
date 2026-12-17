@@ -43,6 +43,8 @@ export function moduleUri(repoRoot: string, filePath: string): string {
 }
 
 export function packageUri(name: string): string {
+  // A dot cannot occur in a sanitized manifest identity.
+  if (!name) return 'pkg:./';
   return `pkg:${name.replace(/[^a-zA-Z0-9@/_-]/g, '_')}`;
 }
 
@@ -69,10 +71,10 @@ function moduleBaseQuads(repoRoot: string, filePath: string, pkgName: string, li
 interface PkgInfo {
   name: string;
   path: string;
-  deps: string[];
+  deps: [string, unknown][];
 }
 
-async function indexPackages(repoRoot: string): Promise<{ packages: PkgInfo[]; quads: Quad[] }> {
+async function indexPackages(repoRoot: string) {
   const quads: Quad[] = [];
   const packages: PkgInfo[] = [];
 
@@ -104,31 +106,43 @@ async function indexPackages(repoRoot: string): Promise<{ packages: PkgInfo[]; q
     return actual;
   }
 
-  // Collect all workspace package names for dep resolution
   const workspacePkgNames = new Set<string>();
+  const snapshots = new Map<string, Record<string, unknown> | null>();
+  async function readManifest(path: string) {
+    if (!snapshots.has(path)) {
+      let value: Record<string, unknown> | null = null;
+      try {
+        const parsed = JSON.parse(await readFile(path, 'utf-8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) value = parsed;
+      } catch { /* malformed manifests are not indexable */ }
+      snapshots.set(path, value);
+    }
+    return snapshots.get(path);
+  }
+
+  async function boundary(dir: string) {
+    const path = join(dir, 'package.json');
+    if (!existsSync(path)) return false;
+    const pkg = await readManifest(await checkedPath(path));
+    // A type-only manifest controls Node's loader, not module ownership.
+    return !pkg || !isModuleScope(pkg);
+  }
 
   async function addPackage(pkgDir: string) {
-    const pkgJson = join(pkgDir, 'package.json');
-    if (!existsSync(pkgJson)) return;
-    const manifest = await checkedPath(pkgJson);
+    const path = join(pkgDir, 'package.json');
+    if (!existsSync(path)) return;
+    await checkedPath(pkgDir);
+    const manifest = await checkedPath(path);
     if (visited.has(manifest)) return;
     visited.add(manifest);
-    try {
-      const pkg = JSON.parse(await readFile(pkgJson, 'utf-8'));
-      // An unnamed private project still owns its modules. The identifier
-      // stays stable across checkout paths and is only used for the root.
-      const name = (typeof pkg?.name === 'string' && pkg.name.trim()) || (!relative(repoRoot, pkgDir) ? 'root' : '');
-      if (!name) return;
-      workspacePkgNames.add(name);
-
-      const pkgPath = relative(repoRoot, pkgDir) || '.';
-      const allDeps = { ...pkg.dependencies, ...pkg.devDependencies };
-      const deps = Object.entries(allDeps ?? {})
-        .filter(([, v]) => typeof v === 'string' && (v as string).startsWith('workspace:'))
-        .map(([k]) => k);
-
-      packages.push({ name, path: pkgPath, deps });
-    } catch { /* skip malformed package.json */ }
+    const pkg = await readManifest(manifest);
+    if (!pkg) return;
+    const pkgPath = relative(repoRoot, pkgDir) || '.';
+    const name = typeof pkg.name === 'string' ? pkg.name.trim() : '';
+    if (!name && pkgPath !== '.') return;
+    if (name) workspacePkgNames.add(name);
+    const deps = Object.entries({ ...Object(pkg.dependencies), ...Object(pkg.devDependencies) });
+    packages.push({ name, path: pkgPath, deps });
   }
 
   for (const pattern of patterns) {
@@ -146,34 +160,20 @@ async function indexPackages(repoRoot: string): Promise<{ packages: PkgInfo[]; q
     }
   }
 
-  // Second pass: also include deps that match any workspace package name
-  for (const pkg of packages) {
-    const pkgJson = join(repoRoot, pkg.path, 'package.json');
-    try {
-      const raw = JSON.parse(await readFile(pkgJson, 'utf-8'));
-      const allDeps = { ...raw.dependencies, ...raw.devDependencies };
-      for (const [depName, depVersion] of Object.entries(allDeps ?? {})) {
-        if (workspacePkgNames.has(depName) && !pkg.deps.includes(depName)) {
-          pkg.deps.push(depName);
-        }
-      }
-    } catch { /* already loaded */ }
-  }
-
   const graph = 'did:dkg:context-graph:dev-coordination';
   for (const pkg of packages) {
     const subj = uri(packageUri(pkg.name));
     quads.push({ subject: subj, predicate: uri(RDF_TYPE), object: uri(`${DEVGRAPH}Package`), graph });
-    quads.push({ subject: subj, predicate: uri(`${DEVGRAPH}name`), object: literal(pkg.name), graph });
+    quads.push({ subject: subj, predicate: uri(`${DEVGRAPH}name`), object: literal(pkg.name || 'root'), graph });
     quads.push({ subject: subj, predicate: uri(`${DEVGRAPH}path`), object: literal(pkg.path), graph });
 
-    for (const dep of pkg.deps) {
-      const depName = dep.startsWith('workspace:') ? dep : dep;
+    for (const [depName, spec] of pkg.deps) {
+      if (!workspacePkgNames.has(depName) && !(typeof spec === 'string' && spec.startsWith('workspace:'))) continue;
       quads.push({ subject: subj, predicate: uri(`${DEVGRAPH}dependsOn`), object: uri(packageUri(depName)), graph });
     }
   }
 
-  return { packages, quads };
+  return { packages, quads, boundary };
 }
 
 // ---------------------------------------------------------------------------
@@ -578,10 +578,16 @@ async function indexSolidityFile(repoRoot: string, filePath: string, pkgName: st
 // Directory walker
 // ---------------------------------------------------------------------------
 
-async function* walkFiles(dir: string, extensions: Set<string>, packageDir?: string): AsyncGenerator<string> {
+function isModuleScope(pkg: Record<string, unknown>) {
+  return Object.keys(pkg).length === 1 && (pkg.type === 'module' || pkg.type === 'commonjs');
+}
+
+async function* walkFiles(
+  dir: string, extensions: Set<string>, boundary?: (dir: string) => Promise<boolean>,
+): AsyncGenerator<string> {
   // Only declared packages own code. Never absorb a nested package's files
   // into its parent even if it was omitted from the workspace selectors.
-  if (packageDir && dir !== packageDir && existsSync(join(dir, 'package.json'))) return;
+  if (await boundary?.(dir)) return;
   const skipDirs = new Set(['node_modules', 'dist', '.git', 'artifacts', 'cache', 'typechain-types', 'deployments']);
 
   let entries;
@@ -597,7 +603,7 @@ async function* walkFiles(dir: string, extensions: Set<string>, packageDir?: str
 
     if (entry.isDirectory()) {
       if (skipDirs.has(entry.name)) continue;
-      yield* walkFiles(full, extensions, packageDir);
+      yield* walkFiles(full, extensions, boundary);
     } else if (entry.isFile() && extensions.has(extname(entry.name))) {
       yield full;
     }
@@ -688,60 +694,55 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   const solidityAst = options.solidityAst ?? false;
 
   // Index packages
-  const { packages, quads: pkgQuads } = await indexPackages(repoRoot);
+  const { packages, quads: pkgQuads, boundary } = await indexPackages(repoRoot);
   allQuads.push(...pkgQuads);
 
-  // Track which (pkg, file) pairs were handled by the AST pass so we can
-  // skip them in the regex pass and avoid emitting conflicting URIs.
-  const astHandled = new Set<string>();
+  for (const pkg of packages) {
+    const pkgDir = join(repoRoot, pkg.path);
+    const roots = new Map<string, Map<string, LanguageExtractor>>();
+    for (const extractor of CODE_EXTRACTORS) {
+      for (const root of pkg.path === '.' ? ['.'] : extractor.roots) {
+        const byExtension = roots.get(root) ?? new Map<string, LanguageExtractor>();
+        for (const ext of extractor.extensions) byExtension.set(ext, extractor);
+        roots.set(root, byExtension);
+      }
+    }
+    const files = new Map(CODE_EXTRACTORS.map(extractor => [extractor.id, new Set<string>()]));
+    const nested = (dir: string) => dir === pkgDir ? Promise.resolve(false) : boundary(dir);
+    for (const [root, dispatch] of roots) {
+      for await (const file of walkFiles(join(pkgDir, root), new Set(dispatch.keys()), nested)) {
+        if (!file.endsWith('.d.ts')) files.get(dispatch.get(extname(file))!.id)!.add(file);
+      }
+    }
 
-  // Solidity AST pass first (so its richer quads are authoritative).
-  if (solidityAst) {
-    const { indexSolidityBuildInfo } = await import('./indexer-solidity-ast.js');
-    for (const pkg of packages) {
-      const pkgDir = join(repoRoot, pkg.path);
-      const buildInfoDir = join(pkgDir, 'artifacts', 'build-info');
-      if (!existsSync(buildInfoDir)) continue;
+    // Hardhat build-info can include other packages and can omit fresh
+    // files. Admit only owned candidates and consume only emitted sources.
+    if (solidityAst && existsSync(join(pkgDir, 'artifacts', 'build-info'))) {
       try {
-        const astResult = await indexSolidityBuildInfo(repoRoot, pkgDir, pkg.name);
-        allQuads.push(...astResult.quads);
-        moduleCount += astResult.sourceCount;
-        functionCount += astResult.functionCount;
-        contractCount += astResult.contractCount;
-        // Mark every .sol file under this package as AST-handled.
-        const contractsDir = join(pkgDir, 'contracts');
-        if (existsSync(contractsDir)) {
-          for await (const f of walkFiles(contractsDir, new Set(['.sol']), pkgDir)) {
-            astHandled.add(f);
-          }
-        }
+        const { indexSolidityBuildInfo } = await import('./indexer-solidity-ast.js');
+        const owned = files.get('solidity')!;
+        const result = await indexSolidityBuildInfo(repoRoot, pkgDir, pkg.name, owned);
+        allQuads.push(...result.quads);
+        moduleCount += result.sourceCount;
+        functionCount += result.functionCount;
+        contractCount += result.contractCount;
+        for (const file of result.handledFiles) owned.delete(file);
       } catch (err) {
         process.stderr.write(`Warning [solidity-ast]: could not index ${pkg.name}: ${err}\n`);
       }
     }
-  }
-
-  for (const extractor of CODE_EXTRACTORS) {
-    for (const pkg of packages) {
-      const pkgDir = join(repoRoot, pkg.path);
-      // Treat the implicit root and an explicit "." identically.
-      for (const relRoot of pkg.path === '.' ? ['.'] : extractor.roots) {
-        const rootDir = join(pkgDir, relRoot);
-        if (!existsSync(rootDir)) continue;
-
-        for await (const file of walkFiles(rootDir, extractor.extensions, pkgDir)) {
-          if (file.endsWith('.d.ts')) continue;
-          if (extractor.id === 'solidity' && astHandled.has(file)) continue;
-          try {
-            const quads = await extractor.indexFile(repoRoot, file, pkg.name);
-            allQuads.push(...quads);
-            moduleCount++;
-            functionCount += quads.filter(q => q.object === uri(`${DEVGRAPH}Function`)).length;
-            classCount += quads.filter(q => q.object === uri(`${DEVGRAPH}Class`)).length;
-            contractCount += quads.filter(q => q.object === uri(`${DEVGRAPH}Contract`)).length;
-          } catch (err) {
-            process.stderr.write(`Warning [${extractor.id}]: could not index ${relative(repoRoot, file)}: ${err}\n`);
-          }
+    // Keep the established language order regardless of directory entry order.
+    for (const extractor of CODE_EXTRACTORS) {
+      for (const file of files.get(extractor.id)!) {
+        try {
+          const quads = await extractor.indexFile(repoRoot, file, pkg.name);
+          allQuads.push(...quads);
+          moduleCount++;
+          functionCount += quads.filter(q => q.object === uri(`${DEVGRAPH}Function`)).length;
+          classCount += quads.filter(q => q.object === uri(`${DEVGRAPH}Class`)).length;
+          contractCount += quads.filter(q => q.object === uri(`${DEVGRAPH}Contract`)).length;
+        } catch (err) {
+          process.stderr.write(`Warning [${extractor.id}]: could not index ${relative(repoRoot, file)}: ${err}\n`);
         }
       }
     }

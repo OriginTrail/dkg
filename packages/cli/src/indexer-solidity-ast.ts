@@ -157,7 +157,8 @@ function predUri(p: string): string { return `${DEVGRAPH_NS}${p}`; }
 function filePathFromAbsolute(ctx: IndexContext, absolutePath: string): string | null {
   // Hardhat's `absolutePath` is relative to the Hardhat root (= pkgDir).
   // Skip anything outside `contracts/` — that's dependency code (OZ, solady…).
-  if (!absolutePath.startsWith('contracts/')) return null;
+  if (!absolutePath.startsWith('contracts/') || absolutePath.split('/').some(part => part === '..' || part === '.')
+    || absolutePath.includes('\\')) return null;
   const full = join(ctx.pkgDir, absolutePath);
   return relative(ctx.repoRoot, full).replace(/\\/g, '/');
 }
@@ -446,11 +447,12 @@ export interface SolidityAstIndexResult {
   modifierCount: number;
   stateVariableCount: number;
   sourceCount: number;
+  handledFiles: string[];
   skippedDependencyCount: number;
 }
 
 export async function indexSolidityBuildInfo(
-  repoRoot: string, pkgDir: string, pkgName: string,
+  repoRoot: string, pkgDir: string, pkgName: string, ownedFiles?: ReadonlySet<string>,
 ): Promise<SolidityAstIndexResult> {
   const ctx: IndexContext = {
     repoRoot, pkgDir, pkgName,
@@ -461,7 +463,7 @@ export async function indexSolidityBuildInfo(
     quads: ctx.quads,
     contractCount: 0, functionCount: 0, eventCount: 0,
     errorCount: 0, modifierCount: 0, stateVariableCount: 0,
-    sourceCount: 0, skippedDependencyCount: 0,
+    sourceCount: 0, skippedDependencyCount: 0, handledFiles: [],
   };
 
   const buildInfoDir = join(pkgDir, 'artifacts', 'build-info');
@@ -487,7 +489,10 @@ export async function indexSolidityBuildInfo(
       const ast = entry?.ast;
       if (!ast || ast.nodeType !== 'SourceUnit') continue;
       const repoRel = filePathFromAbsolute(ctx, ast.absolutePath);
-      if (!repoRel) { result.skippedDependencyCount++; continue; }
+      if (!repoRel || (ownedFiles && !ownedFiles.has(join(pkgDir, ast.absolutePath)))) {
+        result.skippedDependencyCount++;
+        continue;
+      }
       registerSymbols(ctx, ast, repoRel);
       processed.push({ src: ast, repoRel });
     }
@@ -499,6 +504,7 @@ export async function indexSolidityBuildInfo(
     if (seenSources.has(repoRel)) continue; // a source may appear in multiple build-infos
     seenSources.add(repoRel);
     emitSourceQuads(ctx, src, repoRel);
+    result.handledFiles.push(join(pkgDir, src.absolutePath));
     result.sourceCount++;
   }
 

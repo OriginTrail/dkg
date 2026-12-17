@@ -195,6 +195,38 @@ describe('indexSolidityBuildInfo', () => {
     expect(legacyEmit).toBeDefined();
   });
 
+  it.each([false, true])('keeps AST and fallback ownership disjoint with solidityAst=%s', async solidityAst => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-nested-ast-'));
+    try {
+      const child = 'contracts/nested';
+      const source = 'contracts/Token.sol';
+      const nested = child + '/' + source;
+      const unselected = 'contracts/ignore/contracts/Other.sol';
+      await write(join(root, 'package.json'), '{"name":"parent"}');
+      await write(join(root, 'pnpm-workspace.yaml'), "packages: ['.', 'contracts/nested']");
+      await write(join(root, child, 'package.json'), '{"name":"child"}');
+      await write(join(root, 'contracts/ignore/package.json'), '{"name":"ignore"}');
+      await write(join(root, source), 'contract Token {}');
+      await write(join(root, nested), 'contract Child {}');
+      await write(join(root, unselected), 'contract Other {}');
+      await write(join(root, 'contracts/Fresh.sol'), 'contract Fresh {}');
+      const info = buildInfoFixture();
+      const ast = info.output.sources[source].ast;
+      Object.assign(info.output.sources, ...[nested, unselected].map(absolutePath => ({
+        [absolutePath]: { ast: { ...ast, absolutePath } },
+      })));
+      await write(join(root, 'artifacts/build-info/fixture.json'), JSON.stringify(info));
+      const result = await indexRepository(root, { solidityAst });
+      expect(result.contractCount).toBe(3);
+      expect(result.moduleCount).toBe(3);
+      const owners = result.quads.filter(q => q.subject.startsWith('file:') && q.predicate === pred('containedIn'));
+      expect(owners.map(q => [q.subject, q.object]).sort()).toEqual([
+        ['file:contracts/Fresh.sol', 'pkg:parent'], ['file:' + source, 'pkg:parent'], ['file:' + nested, 'pkg:child'],
+      ]);
+      expect(result.quads.some(q => q.object === typeOf('StateVariable'))).toBe(solidityAst);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it('skips the regex Solidity pass when --solidityAst is set on indexRepository', async () => {
     // Full `indexRepository` with a pnpm workspace and a matching package so
     // that both passes would normally consider the same .sol file.
