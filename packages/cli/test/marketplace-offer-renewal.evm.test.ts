@@ -2,10 +2,10 @@
 import { createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
 import { expect, it, vi } from 'vitest';
 // Avoid loading a second copy of the agent via the daemon readiness timer.
-vi.mock('../../cli/src/daemon/context-graph-readiness-repeat.js', () => ({ CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS: [] }));
-import { createAgent } from './_helpers/memory-layers.js';
-import { publishOfferAsset } from '../../cli/src/daemon/marketplace-context-graph.js';
-import { serviceOfferQuads, serviceIdOf } from '../../marketplace/src/offers.js';
+vi.mock('../src/daemon/context-graph-readiness-repeat.js', () => ({ CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS: [] }));
+import { createAgent } from '../../agent/test/_helpers/memory-layers.js';
+import { publishOfferAsset } from '../src/daemon/marketplace-context-graph.js';
+import { serviceOfferQuads, serviceIdOf } from '@origintrail-official/dkg-marketplace';
 
 it('reopens the same named marketplace asset after successive confirmed updates', async () => {
   const agent = await createAgent('RenewOffers');
