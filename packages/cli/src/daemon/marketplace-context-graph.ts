@@ -22,7 +22,7 @@ async function stageOfferAsset(agent: DKGAgent, contextGraphId: string, name: st
   if (state === 'promoted' || state === 'published' || state === 'finalized') {
     await agent.assertion.pullFrom(contextGraphId, name, state === 'promoted' ? 'swm' : 'vm', {
       onConflict: 'replace',
-      ...(state === 'published' && previous ? { vmPublicCopy: previous } : {}),
+      ...(state !== 'promoted' && previous ? { vmPublicCopy: previous } : {}),
     });
   }
   if (state !== undefined && state !== 'discarded') await agent.assertion.discard(contextGraphId, name);

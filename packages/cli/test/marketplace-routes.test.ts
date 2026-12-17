@@ -608,11 +608,13 @@ describe('the Marketplace Context Graph at boot', () => {
     });
     expect(node.assertion.write).toHaveBeenLastCalledWith('graph', 'offer-a', quads);
     const previous = [{ ...quads[0]!, object: '"0"' }];
-    state = 'published';
-    await assets.publish('offer-a', quads, previous);
-    expect(node.assertion.pullFrom).toHaveBeenLastCalledWith('graph', 'offer-a', 'vm', {
-      onConflict: 'replace', vmPublicCopy: previous,
-    });
+    for (const layerState of ['published', 'finalized'] as const) {
+      state = layerState;
+      await assets.publish('offer-a', quads, previous);
+      expect(node.assertion.pullFrom).toHaveBeenLastCalledWith('graph', 'offer-a', 'vm', {
+        onConflict: 'replace', vmPublicCopy: previous,
+      });
+    }
     state = 'promoted';
     await assets.publish('offer-a', quads, previous);
     expect(node.assertion.pullFrom).toHaveBeenLastCalledWith('graph', 'offer-a', 'swm', { onConflict: 'replace' });

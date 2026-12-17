@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
+import { assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
 import { expect, it, vi } from 'vitest';
 // Avoid loading a second copy of the agent via the daemon readiness timer.
 vi.mock('../src/daemon/context-graph-readiness-repeat.js', () => ({ CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS: [] }));
@@ -24,10 +24,21 @@ it('reopens the same named marketplace asset after successive confirmed updates'
       validUntilEpoch: index === 3 ? 30 : 15, withdrawn: false, signedAt: index + 1,
       signature: '0x' + (15 + index).toString(16).padStart(2, '0').repeat(65),
     });
-    if (index === 2) {
+    if (index >= 2) {
       const history = await agent.assertion.history(cg, name);
       expect(history?.vmCurrentAssertion).toBeTruthy();
-      const scope = createGraphKnowledgeAssetScope(history!.reservedUal!, 2);
+      expect(history?.state).toBe('published');
+      if (index === 3) {
+        // Advance the local lifecycle without changing the confirmed VM pointer or seal.
+        const marker = {
+          subject: assertionLifecycleUri(cg, history!.agentAddress, name), graph: contextGraphMetaUri(cg),
+          predicate: 'http://dkg.io/ontology/state', object: '"published"',
+        };
+        await agent.store.delete([marker]);
+        await agent.store.insert([{ ...marker, object: '"finalized"' }]);
+        expect((await agent.assertion.history(cg, name))?.state).toBe('finalized');
+      }
+      const scope = createGraphKnowledgeAssetScope(history!.reservedUal!, index);
       const vm = knowledgeAssetLayerGraphUri(cg, MemoryLayer.VerifiableMemory, scope);
       // Simulate a local projection that has drifted since the last receipt.
       await agent.store.dropGraph(vm);
