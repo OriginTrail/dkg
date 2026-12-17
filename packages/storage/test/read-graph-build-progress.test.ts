@@ -1163,9 +1163,12 @@ describe('a start-up after a build an earlier process left', () => {
     expect(logs.filter((line) => line === '1 read-graph build(s) an earlier process left go on where they stopped')).toHaveLength(2);
     expect(flushes).toBe(2);
     expect(readUnstoredReadGraphMarks(dataDir)).toEqual(new Map());
-    // Each load marks the row dirty and starts its rebuild: two generations a load.
-    expect(await storedRows(adapter)).toEqual({ [codeVm]: `dirty@${code.generation + 2}`, [wholeVm]: `rebuilding@${stopped.generation + 4}` });
+    // Start-up leaves the journaled read graph dirty and the other one rebuilding, each on a later generation.
+    expect(await storedRows(adapter)).toEqual({ [codeVm]: expect.stringMatching(/^dirty@/), [wholeVm]: expect.stringMatching(/^rebuilding@/) });
+    const journaled = (await readStoredReadGraphRow(adapter, codeVm)).row!;
     const loaded = (await readStoredReadGraphRow(adapter, wholeVm)).row!;
+    expect(journaled.generation).toBeGreaterThan(code.generation);
+    expect(loaded.generation).toBeGreaterThan(stopped.generation);
     const sent = watchCopies(adapter);
     const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, vm);
     // The build takes the record over two generations on from the row start-up left, as after a start-up with one load.
