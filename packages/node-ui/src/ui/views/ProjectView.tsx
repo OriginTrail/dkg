@@ -17,6 +17,7 @@ import { useProjectProfile, ProjectProfileContext } from '../hooks/useProjectPro
 import { useAgents, AgentsContext } from '../hooks/useAgents.js';
 import { useCurrentAgent } from '../hooks/useCurrentAgent.js';
 import { useSwmAttributions } from '../hooks/useSwmAttributions.js';
+import { usePeerPromotions } from '../hooks/usePeerPromotions.js';
 import { useAssertionLifecycleEvents } from '../hooks/useAssertionLifecycleEvents.js';
 import { ActivityFeed } from '../components/ActivityFeed.js';
 import { MemoryReadStatus } from '../components/MemoryReadStatus.js';
@@ -370,11 +371,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
   // tooltip so it stops reporting "0 triples" on Root-only graphs (the daemon
   // per-named-subgraph sum excludes Root). See SubGraphBar.allTriplesTotal.
   const canonicalTripleTotal = useCanonicalTriples(rawMemory).total;
-  // SWM attribution drives the SWM graph's agent-tint legend (its
-  // sole remaining consumer). PR #694 review — the Overview no
-  // longer reads this stream (lifecycle source replaced it), so the
-  // gate is `'swm'`-only now (see `shouldFetchSwmAttribution`); the
-  // 5k-row SPARQL no longer fires on Overview renders.
+  // The Overview has a separate, bounded peer query.
   const swmAttributionNeeded = shouldFetchSwmAttribution({ activeLayer, activeSubGraph });
   const swmAttributionsResult = useSwmAttributions(swmAttributionNeeded ? contextGraphId : undefined);
 
@@ -391,33 +388,15 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
   const lifecycleEventsResult = useAssertionLifecycleEvents(
     overviewIsActive ? contextGraphId : undefined,
   );
-  // PR #694 review fix (Comment 6) — when the Overview is the
-  // active consumer, pass `[]` during the transition window (cold
-  // load, project switch, or post-leave-and-return) instead of
-  // `undefined`. The joiner contract is presence-keyed: `[]` opts
-  // INTO the lifecycle source (legacy `dcterms:created`-derived
-  // `'added'` rows are suppressed); `undefined` falls back to the
-  // legacy path. Passing `undefined` mid-transition let legacy
-  // rows render briefly before the fetch resolved, then flipped
-  // to lifecycle rows — exactly the shape-change Comment 4 was
-  // meant to prevent. Empty briefly is better than wrong-shape
-  // briefly. Off-Overview we still pass `undefined` so other
-  // callers (none today; future surfaces) get the legacy path.
+  // [] keeps entity-derived additions suppressed while local events load.
+  // Either source can answer independently, always for the selected graph.
+  const peerPromotions = usePeerPromotions(overviewIsActive ? contextGraphId : undefined);
+  const sameGraph = lifecycleEventsResult.resultContextGraphId === contextGraphId;
   const overviewLifecycleEvents = overviewIsActive
-    ? (lifecycleEventsResult.resultContextGraphId === contextGraphId
-        ? lifecycleEventsResult.events
-        : [])
+    ? [...(sameGraph ? lifecycleEventsResult.events : []), ...(peerPromotions.data ?? [])]
     : undefined;
-  // PR #694 Comment 8 — plumb the lifecycle error so the feed can
-  // distinguish "loaded with zero rows" from "the query failed".
-  // After the Comment 3 fix, `resultContextGraphId` advances in
-  // both success and catch paths, so consumers can't infer failure
-  // from the events array alone. Only surface the error to the
-  // Overview consumer; off-Overview the prop stays undefined so
-  // legacy callers don't grow an error pathway they don't use.
   const overviewLifecycleError = overviewIsActive
-    && lifecycleEventsResult.resultContextGraphId === contextGraphId
-    ? lifecycleEventsResult.error
+    ? (sameGraph ? lifecycleEventsResult.error : null) ?? peerPromotions.error
     : null;
 
   const refreshParticipants = useCallback(() => {
