@@ -1100,23 +1100,34 @@ describe('a start-up after a build an earlier process left', () => {
     await expectUnion(adapter, next.layer, next.store, fixture, vm);
   });
 
-  it('goes on at start on the Oxigraph server the daemon runs itself, though that server runs updates side by side', async () => {
-    // Each start of the daemon replaces that server, so a copy the earlier process sent has landed or ended before the
-    // next process reads the record.
+  /** A store like the Oxigraph server the daemon runs itself: it runs updates side by side, and each start replaces it. */
+  const daemonOwnedServer = () => {
     const adapter = new HookedStore();
     Object.defineProperty(adapter, 'readGraphCapabilities', {
       value: Object.freeze({ ...adapter.readGraphCapabilities, serialUpdates: false, settlesEarlierProcessUpdates: true }),
     });
-    const opened = await open(adapter);
-    const { fixture, dataDir, vm, order, wholeVm } = opened;
+    return adapter;
+  };
+
+  /** Stop the build on such a store at its fourth copy, which the store never received: the record counts the three before. */
+  async function stopBeforeFourthCopy(opened: Opened): Promise<ReadGraphStateRow> {
     let copies = 0;
-    adapter.onUpdate = (sparql) => {
+    opened.adapter.onUpdate = (sparql) => {
       if (copiedGraphs(sparql) !== undefined && (copies += 1) === 4) throw timeout('not_started');
     };
-    await expect(buildReadGraph({ ...opened.context, batching: { ...BATCHING, batchAttempts: 1 } }, vm)).rejects.toMatchObject({ outcome: 'not_started' });
-    adapter.onUpdate = undefined;
-    const stopped = (await readStoredReadGraphRow(adapter, wholeVm)).row!;
-    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject({ generation: stopped.generation, after: order[2] });
+    await expect(buildReadGraph({ ...opened.context, batching: { ...BATCHING, batchAttempts: 1 } }, opened.vm)).rejects.toMatchObject({ outcome: 'not_started' });
+    opened.adapter.onUpdate = undefined;
+    const stopped = (await readStoredReadGraphRow(opened.adapter, opened.wholeVm)).row!;
+    expect(await readStoredReadGraphBuildProgress(opened.adapter, opened.wholeVm)).toMatchObject({ generation: stopped.generation, after: opened.order[2] });
+    return stopped;
+  }
+
+  it('goes on at start on the Oxigraph server the daemon runs itself, though that server runs updates side by side', async () => {
+    // Each start of the daemon replaces that server, so a copy the earlier process sent has landed or ended before the
+    // next process reads the record.
+    const opened = await open(daemonOwnedServer());
+    const { adapter, fixture, dataDir, vm, order } = opened;
+    await stopBeforeFourthCopy(opened);
     const next = restart(adapter);
     const logs: string[] = [];
     await startReadGraphs(next.store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) });
@@ -1124,6 +1135,38 @@ describe('a start-up after a build an earlier process left', () => {
     const sent = watchCopies(adapter);
     const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, vm);
     expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' }, resumed: 3 });
+    expect(sent).toEqual(order.slice(3));
+    await expectUnion(adapter, next.layer, next.store, fixture, vm);
+  });
+
+  it('goes on at start on that server past a journal that names another read graph, and loads again when the server restarts', async () => {
+    // The journal names another read graph, so start-up flushes before the journal may go. The server restarts at that
+    // flush, as after a request past its client deadline, and keeps what it took. Start-up loads again, and the build
+    // goes on in each load; the journal goes once the second load's flush finds the server as it was.
+    const opened = await open(daemonOwnedServer());
+    const { adapter, fixture, dataDir, vm, order, wholeVm } = opened;
+    const codeVm = fixture.readGraphs.codeVm;
+    expect(await buildReadGraph(opened.context, fixture.keys[2]!)).toMatchObject({ outcome: 'done' });
+    const code = (await readStoredReadGraphRow(adapter, codeVm)).row!;
+    noteUnstoredReadGraphMark(opened.layer.runtime, codeVm, code.generation);
+    const stopped = await stopBeforeFourthCopy(opened);
+    const next = restart(adapter);
+    const flush = adapter.flush.bind(adapter);
+    let flushes = 0;
+    adapter.flush = async () => {
+      if ((flushes += 1) === 1) noteReadGraphStoreRestored(next.store);
+      return flush();
+    };
+    const logs: string[] = [];
+    await startReadGraphs(next.store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) });
+    expect(logs).toContain('The store went back to an earlier state while read graphs loaded; they load again');
+    expect(logs.filter((line) => line === '1 read-graph build(s) an earlier process left go on where they stopped')).toHaveLength(2);
+    expect(flushes).toBe(2);
+    expect(readUnstoredReadGraphMarks(dataDir)).toEqual(new Map());
+    expect(await storedRows(adapter)).toEqual({ [codeVm]: `dirty@${code.generation + 2}`, [wholeVm]: `rebuilding@${stopped.generation + 4}` });
+    const sent = watchCopies(adapter);
+    const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, vm);
+    expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready', generation: stopped.generation + 4 }, resumed: 3 });
     expect(sent).toEqual(order.slice(3));
     await expectUnion(adapter, next.layer, next.store, fixture, vm);
   });
