@@ -57,6 +57,7 @@ import { BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCE
 import { StoreOperationTimeoutError } from '../store-operation-timeout.js';
 import { openBlazegraphSelectStream } from './blazegraph-select-stream.js';
 import { blazegraphUpdateRequest, cancelBlazegraphUpdate } from './blazegraph-update-cancel.js';
+import { noteStoreRequestFailure } from '../store-request-failure.js';
 import { isReadOnlyStoreOperation, type StoreOperation, type StoreOperationOutcome } from '../store-operation-outcome.js';
 import {
   createRfc64HttpSharedProjectionRunnerV1,
@@ -841,13 +842,18 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     deadline.check();
     // A SPARQL update carries an ID, so that one given up on before its response can be cancelled (./blazegraph-update-cancel.ts).
     const update = contentType === SPARQL_UPDATE_CONTENT_TYPE ? blazegraphUpdateRequest(this.url) : undefined;
+    const sent = performance.now();
     let response: Response;
     try {
       response = await deadline.waitFor(fetch(update?.url ?? this.url, {
         method: 'POST', headers: { 'Content-Type': contentType }, body, signal: deadline.signal,
       }));
     } catch (error) {
-      if (update) await cancelBlazegraphUpdate(this.url, update.id);
+      if (update) {
+        // For the log of whoever gave up on it: how long it ran, its ID and how its cancel went (../store-request-failure.ts).
+        const ranMs = Math.round(performance.now() - sent);
+        noteStoreRequestFailure(error, { ranMs, queryId: update.id, cancel: await cancelBlazegraphUpdate(this.url, update.id) });
+      }
       throw error;
     }
     if (responsePolicy === 'bulk group') {

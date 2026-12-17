@@ -1988,7 +1988,10 @@ describe('the read-graph builder', () => {
     const builder = new ReadGraphBuilder({ store, wanted: () => [vm], batching: { pauseRatio: 0 }, now: () => now, warn: (line) => warnings.push(line) });
     builder.start();
     await builder.whenIdle();
-    expect(warnings).toEqual([`Read graph ${fixture.readGraphs.wholeVm} could not be built: store unavailable`]);
+    // The warning says where the build failed (`../src/read-graph/build-trace.ts`); the status keeps the message alone.
+    expect(warnings).toEqual([
+      `Read graph ${fixture.readGraphs.wholeVm} could not be built: store unavailable (step: copy of constant graphs; batch: 1 member graph(s), 2 triple(s) counted, send 1 of 4)`,
+    ]);
     expect(builder.status().retrying).toEqual([{ readGraph: fixture.readGraphs.wholeVm, attempts: 1, retryAt: now + 1_000, error: 'store unavailable' }]);
     builder.request();
     await builder.whenIdle();
