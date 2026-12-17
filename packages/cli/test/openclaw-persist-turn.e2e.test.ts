@@ -27,6 +27,10 @@
  * random turn id as well as its own session, so a failure in one cannot be
  * caused by another's turns.
  */
+import { Command } from 'commander';
+import { contextGraphWorkspaceGraphUri } from '@origintrail-official/dkg-core';
+import { registerKnowledgeCommands } from '../src/commands/knowledge.js';
+import type { QueryOptions } from '../src/query-options.js';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
@@ -72,35 +76,72 @@ it('selects the bearer’s own populated Working Memory and withholds the other 
   const id = randomUUID();
   expect((await persistTurn(turn(session, id))).status).toBe(200);
   const ownerSubject = scopedSubject(session, id);
-  const second = await fixture.registerQueryCaller('second-reader');
+  const owner = agent.listLocalAgents().find(a => a.agentAddress === agentAddress)!.authToken;
+  const { agentAddress: second, authToken: secondToken } = await agent.registerAgent('second-reader');
+  // Give both agents graph admission so the cross-reads exercise draft isolation.
+  await agent.inviteAgentToContextGraph(AGENT_CONTEXT_GRAPH, second, agentAddress);
   const otherSubject = 'urn:second:' + randomUUID();
   const options = { agentAddress: second };
   await agent.assertion.create(AGENT_CONTEXT_GRAPH, 'second-notes', options);
   await agent.assertion.write(AGENT_CONTEXT_GRAPH, 'second-notes', [
     { subject: otherSubject, predicate: 'urn:note', object: '"second"' },
   ], options);
-  async function read(token: string, subject: string, scope: Record<string, unknown>) {
+  const sharedSubject = 'urn:shared:' + randomUUID();
+  await agent.store.insert([{
+    graph: contextGraphWorkspaceGraphUri(AGENT_CONTEXT_GRAPH),
+    subject: sharedSubject, predicate: 'urn:note', object: '"shared"',
+  }]);
+  type ReadScope = Pick<QueryOptions, 'view' | 'agentAddress' | 'includeSharedMemory'> & { includeWorkspace?: boolean };
+  async function read(token: string, subject: string, scope: ReadScope): Promise<Array<{ p: string; o: string }>> {
     const sparql = `SELECT ?p ?o WHERE { <${subject}> ?p ?o }`;
     const res = await fetch(fixture.baseUrl + '/api/query', {
       method: 'POST', signal: AbortSignal.timeout(10_000),
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
       body: JSON.stringify({ contextGraphId: AGENT_CONTEXT_GRAPH, sparql, ...scope }),
     });
-    const body = await res.json();
+    const body = await res.json() as { result: { bindings: Array<{ p: string; o: string }> } };
     expect(res.status, JSON.stringify(body)).toBe(200);
     return body.result.bindings;
   }
   const view = 'working-memory';
-  const mine = await read('owner', ownerSubject, { view });
+  const mine = await read(owner, ownerSubject, { view });
   expect(mine.length).toBeGreaterThan(0);
-  expect(await read('owner', ownerSubject, { view, agentAddress })).toHaveLength(mine.length);
+  expect(await read(owner, ownerSubject, { view, agentAddress })).toHaveLength(mine.length);
   expect(await read('operator', ownerSubject, { view })).toHaveLength(mine.length);
-  expect(await read('second-reader', otherSubject, { view })).toHaveLength(1);
-  expect(await read('second-reader', otherSubject, { view, agentAddress: second })).toHaveLength(1);
-  expect(await read('second-reader', ownerSubject, { view })).toHaveLength(0);
-  expect(await read('second-reader', ownerSubject, { view, agentAddress })).toHaveLength(0);
-  expect(await read('owner', otherSubject, { view, agentAddress: second })).toHaveLength(0);
-  expect(await read('owner', ownerSubject, { includeWorkspace: true })).toHaveLength(0);
+  expect(await read(secondToken, otherSubject, { view })).toHaveLength(1);
+  expect(await read(secondToken, otherSubject, { view, agentAddress: second })).toHaveLength(1);
+  expect(await read(secondToken, ownerSubject, { view })).toHaveLength(0);
+  expect(await read(secondToken, ownerSubject, { view, agentAddress })).toHaveLength(0);
+  expect(await read(owner, otherSubject, { view, agentAddress: second })).toHaveLength(0);
+  expect(await read(owner, sharedSubject, {})).toHaveLength(0);
+  for (const scope of [{ includeWorkspace: true }, { includeSharedMemory: true }]) {
+    expect(await read(owner, sharedSubject, scope)).toEqual([{ p: 'urn:note', o: '"shared"' }]);
+    expect(await read(owner, ownerSubject, scope)).toHaveLength(0);
+  }
+  const rejected = await fetch(fixture.baseUrl + '/api/query', {
+    method: 'POST', headers: { Authorization: 'Bearer unregistered' },
+  });
+  expect(rejected.status).toBe(401);
+  await rejected.text();
+
+  // Use the real command, environment-based client connection and HTTP credential guard.
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const requests = vi.spyOn(globalThis, 'fetch');
+  try {
+    vi.stubEnv('DKG_API_PORT', new URL(fixture.baseUrl).port);
+    vi.stubEnv('DKG_AUTH_TOKEN', secondToken);
+    const program = new Command().exitOverride();
+    registerKnowledgeCommands(program);
+    const sparql = `SELECT ?o WHERE { <${otherSubject}> <urn:note> ?o }`;
+    await program.parseAsync(['query', AGENT_CONTEXT_GRAPH, '--working-memory', '-q', sparql], { from: 'user' });
+    const request = requests.mock.calls.find(([url]) => String(url).endsWith('/api/query'));
+    expect(JSON.parse(String(request?.[1]?.body))).toEqual({ contextGraphId: AGENT_CONTEXT_GRAPH, sparql, view });
+    expect(output).toHaveBeenCalledWith('second');
+  } finally {
+    requests.mockRestore();
+    output.mockRestore();
+    vi.unstubAllEnvs();
+  }
 }, 60_000);
 
 const newSessionId = () => `openclaw:e2e:${randomUUID()}`;

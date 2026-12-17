@@ -13,6 +13,7 @@
  * `listed`, `single`, `graphDelta`, `select`, `footprint`) are closures over the
  * running instance, valid between `start()` and `stop()`.
  */
+import { Wallet, ZeroAddress } from 'ethers';
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { expect } from 'vitest';
@@ -34,6 +35,8 @@ import { handlePrimeAgentRoutes } from '../../src/daemon/routes/prime-agent.js';
 import { lexicalTerm, readChatTurnFootprint, summarizeGraphDelta } from './chat-turn-footprint.js';
 import { scopedSubject } from './legacy-chat-turn.js';
 import { handleQueryRoutes } from '../../src/daemon/routes/query.js';
+import { authenticateHttpRequest } from '../../src/auth.js';
+import { createRequestActor } from '../../src/daemon/routes/context.js';
 import { requestAuthentication } from './request-authentication.js';
 
 export const PERSIST_TURN = '/api/openclaw-channel/persist-turn';
@@ -111,7 +114,6 @@ export function createPersistTurnFixture() {
   let agentAddress: string;
   let server: Server | undefined;
   let baseUrl: string;
-  const queryCallers = new Map<string, string>();
 
   /** Boot the agent, the chat-memory stack and the route server. A failed start stops the agent again. */
   async function start(): Promise<void> {
@@ -120,6 +122,8 @@ export function createPersistTurnFixture() {
       listenHost: '127.0.0.1',
       nodeRole: 'edge',
       chainAdapter: new MockChainAdapter(),
+      // Boot the default agent with a real in-memory credential, as on an operator node.
+      chainConfig: { rpcUrl: 'http://127.0.0.1:0', hubAddress: ZeroAddress, operationalKeys: [Wallet.createRandom().privateKey] },
       rfc64CatalogActivation: { enabled: false },
     });
     try {
@@ -133,18 +137,19 @@ export function createPersistTurnFixture() {
         agentAddress,
       }));
 
-      queryCallers.set('owner', agentAddress);
       const tracker = new OperationTracker(null);
       server = createServer(async (req, res) => {
         try {
           const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-          const token = req.headers.authorization?.replace(/^Bearer /, '') ?? '';
-          const caller = url.pathname === '/api/query' ? queryCallers.get(token) : undefined;
-          if (url.pathname === '/api/query' && !caller && token !== 'operator') {
-            res.writeHead(401);
-            res.end('{}');
-            return;
-          }
+          const authentication = url.pathname === '/api/query'
+            ? await authenticateHttpRequest({
+              req, res, authEnabled: true,
+              validTokens: new Set(['operator', ...agent.listLocalAgents().map(a => a.authToken)]),
+              resolveAgentByToken: token => agent.resolveAgentByToken(token),
+            })
+            : requestAuthentication({ kind: 'nodeOperator' });
+          if (!authentication.allowed) return;
+          const actor = createRequestActor(authentication, token => agent.resolveAgentAddress(token));
           const ctx = {
             req,
             res,
@@ -155,10 +160,9 @@ export function createPersistTurnFixture() {
             extractionStatus: new Map(),
             url,
             path: url.pathname,
-            requestAgentAddress: caller ?? agentAddress,
-            authentication: caller
-              ? requestAuthentication({ kind: 'agent', token, agentAddress: caller })
-              : requestAuthentication({ kind: 'nodeOperator' }),
+            requestAgentAddress: actor.effectiveAgentAddress,
+            actor,
+            authentication,
             tracker,
           } as any;
           if (ctx.path === '/api/sub-graph/list') {
@@ -277,11 +281,6 @@ export function createPersistTurnFixture() {
     footprint,
     /** The running instance's parts, for a suite that reads or writes the store itself. */
     get baseUrl() { return baseUrl; },
-    async registerQueryCaller(name: string) {
-      const { agentAddress: address } = await agent.registerAgent(name);
-      queryCallers.set(name, address);
-      return address;
-    },
     get agent() { return agent; },
     get memoryManager() { return memoryManager; },
     get agentAddress() { return agentAddress; },
