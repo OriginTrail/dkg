@@ -46,11 +46,12 @@ describe('SWM snapshot catch-up sync', () => {
       }),
     });
     await node.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH]);
+    expect(events).toEqual([expect.objectContaining({
+      contextGraphId: CONTEXT_GRAPH, layers: ['swm'], operation: 'shared_memory_sync', source: 'sync',
+    })]);
     insertedMetaTriples = 0;
     await node.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH]);
-    expect(events).toEqual([expect.objectContaining({
-      contextGraphId: CONTEXT_GRAPH, layers: ['swm'], operation: 'shared_memory_sync',
-    })]);
+    expect(events).toHaveLength(1);
   });
 
   it('syncs disk public snapshots before inserting publicSnapshotRef metadata', async () => {

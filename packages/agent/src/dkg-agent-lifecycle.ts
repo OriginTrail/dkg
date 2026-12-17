@@ -6198,12 +6198,24 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const runSync = async (
       selectedMetaFetcher?: SelectedSwmMetaFetcher,
     ): Promise<SharedMemorySyncExecution> => {
-      // Notify once per graph/round, inside the single flight. Metadata alone
-      // can introduce a new operation on an already held asset.
-      const notifyStored = (contextGraphId: string, result: SharedMemorySyncResult) => {
+      // Observe each admitted round, including continuations and metadata-only
+      // updates, once inside the single flight. A rejected admission never writes.
+      const runWithAdmission = async (
+        item: ContextGraphSyncWork<SharedMemorySyncResult>, run: () => Promise<SharedMemorySyncResult>,
+      ) => {
+        const selectedSwmPriority = selectedSwmEnabled && item.lane === 'shared_memory';
+        const result = await this.runContextGraphSyncWithBackpressure(
+          ctx, item.contextGraphId, item.lane, item.operationId, run,
+          {
+            priorityOverride: selectedSwmPriority ? options?.priority : undefined,
+            source: options?.source,
+            selectedSwmPriority,
+            reservedSlotOnly: options?.reservedSlotOnly,
+          },
+        );
         if (result.insertedMetaTriples > 0 || result.insertedDataTriples > 0) {
           this.eventBus?.emit(DKGEvent.MEMORY_GRAPH_CHANGED, {
-            contextGraphId, layers: ['swm'], operation: 'shared_memory_sync', source: 'sync',
+            contextGraphId: item.contextGraphId, layers: ['swm'], operation: 'shared_memory_sync', source: 'sync',
             counts: { triples: result.insertedDataTriples },
           });
         }
@@ -6229,7 +6241,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             };
           })()
           : { kind: 'ordinary' as const };
-        return notifyStored(contextGraphId, await recoveryExecutor.syncPublicTarget({
+        return recoveryExecutor.syncPublicTarget({
           ctx,
           remotePeerId,
           contextGraphId,
@@ -6240,7 +6252,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           stopOnBackoffWorthyFailure,
           mode,
           freshSnapshot: options?.freshSnapshot,
-        }));
+        });
       };
 
       const completedTargetKeys = new Set<string>();
@@ -6297,7 +6309,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                   result.backoffWorthyFailures = 1;
                 }
               }
-              return notifyStored(contextGraphId, result);
+              return result;
             } catch (error) {
               if (getSyncBackpressureBusyError(error)) throw error;
               this.log.warn(ctx, `Curator-recovery for private CG "${contextGraphId}" from ${remotePeerId} failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -6315,23 +6327,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         work,
         priorities: this.config.syncContextGraphPriorities,
         emptyResult: emptySharedMemorySyncResult,
-        runWithAdmission: (item, run) => {
-          const selectedPublicWork = selectedSwmEnabled
-            && item.lane === 'shared_memory';
-          return this.runContextGraphSyncWithBackpressure(
-            ctx,
-            item.contextGraphId,
-            item.lane,
-            item.operationId,
-            run,
-            {
-              priorityOverride: selectedPublicWork ? options?.priority : undefined,
-              source: options?.source,
-              selectedSwmPriority: selectedPublicWork,
-              reservedSlotOnly: options?.reservedSlotOnly,
-            },
-          );
-        },
+        runWithAdmission,
         merge: mergeSamePeerSharedMemoryDiagnostics,
         onResult: (item, result) => {
           if (
@@ -6404,19 +6400,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         passConfig: resolveSwmCatchupPassConfig(),
         nowMs: catchupPassNowMs,
         emptyResult: emptySharedMemorySyncResult,
-        runWithAdmission: (item, run) => this.runContextGraphSyncWithBackpressure(
-          ctx,
-          item.contextGraphId,
-          item.lane,
-          item.operationId,
-          run,
-          {
-            priorityOverride: options?.priority,
-            source: options?.source,
-            selectedSwmPriority: true,
-            reservedSlotOnly: options?.reservedSlotOnly,
-          },
-        ),
+        runWithAdmission,
         merge: mergeSamePeerSharedMemoryDiagnostics,
         markDeferred: (summary) => ({
           ...summary,
