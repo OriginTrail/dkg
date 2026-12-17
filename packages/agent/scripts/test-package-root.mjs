@@ -336,6 +336,7 @@ const blockedRfc64Modules = [
   'public-catalog-native-errors-v1.js',
   'projection-store-read-back-v1.js',
   'catalog-applied-head-coordinator-v1.js',
+  'catalog-promotion-activity.js',
   'catalog-native-scoped-read-capability-v1-internal.js',
   'catalog-native-scoped-read-provider-v1.js',
   'catalog-head-lineage-v1.js',
