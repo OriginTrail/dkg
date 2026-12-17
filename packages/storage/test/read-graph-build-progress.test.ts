@@ -972,7 +972,66 @@ describe('a start-up after a build an earlier process left', () => {
     }
   });
 
-  it('keeps its journal at start while the store cannot write the marks to disk, or went back to an earlier state as they went in', async () => {
+  it('loads again when the store goes back to an earlier state during start-up, and a build in that process starts over', async () => {
+    // The restore above. As the next process starts, its store restarts before it writes the start-up's mark to disk, and
+    // comes back as it was: the row in the middle of its build, with the record that overstates it.
+    const opened = await open();
+    const { adapter, fixture, dataDir, vm, order, wholeVm, store } = opened;
+    adapter.onUpdate = async (sparql) => {
+      if (!sparql.includes(READ_GRAPH_BUILD_PROGRESS_PREDICATE) || !/"v2 \d+ 2 /.test(sparql)) return;
+      adapter.onUpdate = undefined;
+      await adapter.update(`DELETE { GRAPH <${wholeVm}> { ?s ?p ?o } } WHERE { GRAPH <${order[1]}> { ?s ?p ?o } FILTER(?s != <urn:s:shared>) }`);
+      noteReadGraphStoreRestored(store);
+    };
+    expect(await buildReadGraph(opened.context, vm)).toMatchObject({ outcome: 'lost', row: { state: 'building' } });
+    const stopped = (await readStoredReadGraphRow(adapter, wholeVm)).row!;
+    const next = restart(adapter);
+    const flush = adapter.flush.bind(adapter);
+    let flushes = 0;
+    let restored: ReadGraphStateRow | undefined;
+    adapter.flush = async () => {
+      if ((flushes += 1) === 1) {
+        await adapter.update(readGraphStateCompareAndSet({ ...stopped, state: 'dirty', generation: stopped.generation + 1 }, stopped));
+        restored = (await readStoredReadGraphRow(adapter, wholeVm)).row;
+        noteReadGraphStoreRestored(next.store);
+      }
+      return flush();
+    };
+    const logs: string[] = [];
+    await startReadGraphs(next.store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) });
+    const [loaded, journal, flushedAtStart] = [next.layer.runtime.mirror.get(wholeVm), readUnstoredReadGraphMarks(dataDir), flushes];
+    const sent = watchCopies(adapter);
+    const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, vm);
+    expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(result.resumed).toBeUndefined();
+    expect(sent).toEqual(order);
+    await expectUnion(adapter, next.layer, next.store, fixture, vm);
+    // The restart took the start-up's mark away. The start-up loaded again, and its journal went once the store kept the
+    // second load's mark.
+    expect(restored).toEqual(stopped);
+    expect(loaded).toMatchObject({ state: 'dirty' });
+    expect(logs).toContain('The store went back to an earlier state while read graphs loaded; they load again');
+    expect(flushedAtStart).toBe(2);
+    expect(journal).toEqual(new Map());
+  });
+
+  it('fails a start-up with its journal kept, when the store goes back to an earlier state during each of its loads', async () => {
+    const opened = await open();
+    const { adapter, fixture, dataDir, wholeVm } = opened;
+    const stopped = await stopAt(opened, 4);
+    noteUnstoredReadGraphMark(opened.layer.runtime, wholeVm, stopped.generation);
+    const next = restart(adapter);
+    const flush = adapter.flush.bind(adapter);
+    adapter.flush = async () => {
+      noteReadGraphStoreRestored(next.store);
+      return flush();
+    };
+    await expect(startReadGraphs(next.store, { dataDir, maintains: ours(fixture) })).rejects.toThrow('during each of 3 loads');
+    expect(readUnstoredReadGraphMarks(dataDir).has(wholeVm)).toBe(true);
+    expect(next.layer.runtime.mirror.size).toBe(0);
+  });
+
+  it('keeps its journal at start while the store cannot write the marks to disk', async () => {
     const opened = await open();
     const { adapter, fixture, dataDir, wholeVm } = opened;
     const stopped = await stopAt(opened, 4);
@@ -982,17 +1041,8 @@ describe('a start-up after a build an earlier process left', () => {
     await startReadGraphs(restart(adapter).store, { dataDir, maintains: ours(fixture) });
     expect(await storedRows(adapter)).toEqual({ [wholeVm]: `dirty@${stopped.generation + 1}` });
     expect(readUnstoredReadGraphMarks(dataDir).has(wholeVm)).toBe(true);
-    adapter.flush = flush;
-    const restored = restart(adapter);
-    adapter.onUpdate = (sparql) => {
-      if (!sparql.includes('"dirty"')) return;
-      adapter.onUpdate = undefined;
-      noteReadGraphStoreRestored(restored.store);
-    };
-    await startReadGraphs(restored.store, { dataDir, maintains: ours(fixture) });
-    expect(adapter.onUpdate).toBeUndefined();
-    expect(readUnstoredReadGraphMarks(dataDir).has(wholeVm)).toBe(true);
     // A start-up whose marks the store keeps lets the journal go.
+    adapter.flush = flush;
     await startReadGraphs(restart(adapter).store, { dataDir, maintains: ours(fixture) });
     expect(readUnstoredReadGraphMarks(dataDir)).toEqual(new Map());
   });

@@ -31,6 +31,10 @@
  * It then reads the rows back, makes the backend's mirror hold exactly the
  * maintained ones, reads the registry of each context graph that has one, so
  * the layer maintains every write from the first, and records that registry.
+ * A store that went back to an earlier state as start-up ran may have lost the
+ * marks it stored, and a mirror that holds nothing yet has none the runtime
+ * could mark again: start-up then loads again, at most three times in all,
+ * and the journal stays until the store keeps the marks.
  * Without anything to
  * maintain it is the start-up of a release that does not maintain read graphs
  * (`markReadGraphsDirtyAtStart`), after a look for registry records that
@@ -81,6 +85,8 @@ import {
 
 /** Rows per start-up mark: on Blazegraph one operation costs about as much for one row as for a thousand. */
 const ROWS_PER_MARK = 1_000;
+/** Loads of a backend's mirror one start-up makes while the store keeps going back to an earlier state as it loads. */
+const LOAD_ATTEMPTS = 3;
 /** Operations per request when rows are replaced; one row's two operations are never split. */
 const OPERATIONS_PER_REQUEST = 256;
 
@@ -143,6 +149,7 @@ async function loadReadGraphs(
   target: TripleStore,
   versions: ReadGraphVersions,
   queryOptions: QueryOptions,
+  attempt = 1,
 ): Promise<ReadGraphStartResult> {
   const { mirror, registries } = layer.runtime;
   // Only the start-up that loads the mirror installs the recorded identity. A later one leaves the running rule to the
@@ -242,6 +249,15 @@ async function loadReadGraphs(
     clearUnstoredReadGraphMarks(options.dataDir);
   }
   const after = await stateRows(target, queryOptions);
+  // The store went back to an earlier state while this load ran: the rows may have lost the marks it stored, and the
+  // runtime took note of it while the mirror was empty. The load goes again, from the journal that restart left.
+  if (readGraphRecoveryGeneration(store, layer.runtime) !== recovery) {
+    if (attempt >= LOAD_ATTEMPTS) {
+      throw new Error(`Read graphs could not load: the store went back to an earlier state during each of ${attempt} loads`);
+    }
+    options.log?.('The store went back to an earlier state while read graphs loaded; they load again');
+    return loadReadGraphs(store, layer, options, maintains, target, versions, queryOptions, attempt + 1);
+  }
   for (const row of after.rows) if (maintained(row.readGraph)) mirror.set(row);
   // Before anything writes: the facts go in with the snapshot, so the layer predicts its first registry write from them.
   // Every row that does not follow this registry is dirty now, so it is the one to record.
