@@ -63,6 +63,15 @@ All notable changes to the DKG V10 node are documented here. The format is based
   sent again, and a build whose copy it may still apply starts over. So
   does a build the node marked out of date while the store refused the
   mark, after a restart too.
+- A read-graph build or removal on Blazegraph sizes its batches to take
+  up to about one second each instead of 200 ms. At 200 ms its copies
+  shrank to one member graph and its drops to 500 triples, and stayed
+  there: a batch grows only when it takes under a quarter of its target,
+  and one member graph's count and copy take Blazegraph longer than that.
+  In a local test with 1,500 member graphs, a build now copies about
+  570,000 triples a minute instead of 44,000 and empties about 138,000
+  instead of 79,000. A write to a member graph can wait for about one
+  batch while the job runs.
 
 ## [10.2.1] - 2026-12-14
 

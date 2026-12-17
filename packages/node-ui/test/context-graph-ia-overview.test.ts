@@ -113,7 +113,7 @@ describe('Context Graph IA and Overview', () => {
         const cg = { id: 'public-readable', name: 'Readable graph', callerInvolved: false, ...state };
         expect(belongsInMyProjectsSidebar(cg, null)).toBe(false);
         expect(belongsInPublicSidebar(cg, null)).toBe(true);
-        expect(classifyPublicEntry(cg)).toBe(state.subscribed || state.synced ? 'project' : 'catalogue');
+        expect(classifyPublicEntry(cg)).toBe(state.subscribed ? 'project' : 'catalogue');
       }
     } finally { await act(async () => root.unmount()); }
   });

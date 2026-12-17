@@ -7,7 +7,7 @@ export const MARKETPLACE_PAGES = {
   overview: { label: 'NS Marketplace', path: '/marketplace' },
   browse: { label: 'Browse', path: '/marketplace/browse' },
   plans: { label: 'Plans', path: '/marketplace/plans' },
-  access: { label: 'Access', path: '/marketplace/access' },
+  access: { label: 'API keys', path: '/marketplace/access' },
   operate: { label: 'Operate', path: '/marketplace/operate' },
 } as const;
 

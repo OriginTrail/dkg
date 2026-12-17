@@ -565,9 +565,9 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     return identityId > 0n ? SCALE18 : 0n;
   }
 
-  async profileExists(identityId: bigint): Promise<boolean> {
-    return identityId > 0n;
-  }
+  async profileExists(identityId: bigint): Promise<boolean> { return identityId > 0n; }
+
+  async getNodeName(identityId: bigint): Promise<string> { return identityId > 0n ? `Node ${identityId}` : ''; }
 
   async getNodeStake(identityId: bigint): Promise<bigint> {
     return identityId > 0n ? MOCK_NODE_STAKE : 0n;

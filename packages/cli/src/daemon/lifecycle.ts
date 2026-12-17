@@ -88,6 +88,7 @@ import {
   type DKGAgentConfig,
 } from '@origintrail-official/dkg-agent';
 import { configureStoreControlPath, isExternalBackend, logStoreControlPathGeometry } from '@origintrail-official/dkg-storage';
+import { daemonRelayEnabled, relayStatsForNode } from './relay-service.js';
 import { BackpressureMonitor, computeNetworkId, createOperationContext, createLogRedactor, DKGEvent, Logger, GET_VIEWS, TrustLevel, validateSubGraphName, validateAssertionName, validateContextGraphId, isSafeIri, assertSafeIri, sparqlIri, contextGraphSharedMemoryUri, contextGraphAssertionUri, contextGraphMetaUri, pickNetworkTunables, isKaPublishLifecycleDebugLoggingEnabled, setKaPublishLifecycleDebugLoggingEnabled, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import {
   DEFAULT_REQUIRED_ACKS,
@@ -1765,7 +1766,8 @@ async function runDaemonInnerWithStartupOwnership(
         ? `${chainBase.chainId}:hub=none`
         : 'none:hub=none';
 
-  if (role === 'core' && config.core?.allowDegradedRelay === false) {
+  const serveRelay = daemonRelayEnabled(role, config);
+  if (role === 'core' && serveRelay && config.core?.allowDegradedRelay === false) {
     const hostInterfaces = Object.values(osModule.networkInterfaces())
       .flat()
       .filter((i): i is NetworkInterfaceInfo => i !== undefined);
@@ -1852,6 +1854,7 @@ async function runDaemonInnerWithStartupOwnership(
     publicAddressesOnly,
     nodeRole: role,
     authorityIndex,
+    enableRelayServer: serveRelay,
     relayServerCapacity: config.relayServerCapacity,
     relayReservationCount: config.relayReservationCount,
     logging: config.logging,
@@ -2420,7 +2423,7 @@ async function runDaemonInnerWithStartupOwnership(
   // latter is the advertised self-address set and can include public
   // announce addrs or `/p2p-circuit` reservations.
   let natStatusWatcherStop: (() => void) | null = null;
-  if (role === 'core') {
+  if (role === 'core' && serveRelay) {
     const watcher = startNatStatusWatcher({
       node: agent.node.libp2p as unknown as {
         addEventListener(event: 'self:peer:update', h: () => void): void;
@@ -3562,21 +3565,7 @@ async function runDaemonInnerWithStartupOwnership(
         validTokens,
         resolveAgentByToken: (token) => agent.resolveAgentByToken(token),
       });
-      // Only inject the relay-stats provider when this node is actually
-      // running a relay server. Without this gate, edge nodes always
-      // hit the `relayStatsProvider != null` branch in `api.ts` and
-      // surface the "not yet ready" 404 path even though they're a
-      // perfectly healthy non-relay node — Codex review on PR #525
-      // (round 2) flagged this as a misleading 404. The "this node is
-      // not running a relay server" branch was unreachable in
-      // production until now.
-      //
-      // The daemon's DkgConfig doesn't expose `enableRelayServer`
-      // independently of `nodeRole` — DKGNode.start() defaults
-      // `enableRelayServer` to `nodeRole === 'core'`, and that's the
-      // only path the daemon uses. So role-based gating here matches
-      // the actual runtime behaviour.
-      const relayStatsProvider = role === 'core' ? () => agent.node.getRelayStats() : undefined;
+      const relayStatsProvider = relayStatsForNode(serveRelay, agent.node);
       // Metrics presence (#1066 Item 1): a served read of /api/metrics[/history]
       // marks a consumer, keeping the collector's store scans warm for Grafana /
       // health probes as well as the dashboard. Marking happens INSIDE the route

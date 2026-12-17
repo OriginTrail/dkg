@@ -4,6 +4,7 @@ import { runCatchupThroughBridge } from './helpers/catchup-runner-worker-test-ha
 import { describe, expect, it } from 'vitest';
 import {
   emptySharedMemorySyncResult,
+  sharedMemoryPeerDeliveriesFor,
   type ContextGraphReadinessMetadataV1,
   type DKGAgent,
 } from '@origintrail-official/dkg-agent';
@@ -1505,7 +1506,8 @@ describe('catch-up terminal status through the bridge and worker', () => {
       });
     });
 
-    it.each([
+    /** Ways a peer that began to answer broke off, as the agent reports each. */
+    const BROKE_OFF = [
       ['its transport failed after a delivered page', () => {
         const shared = emptySharedMemorySyncResult();
         recordSharedMemoryPhaseFailure(shared, 'transport');
@@ -1520,13 +1522,19 @@ describe('catch-up terminal status through the bridge and worker', () => {
           replayPhaseBytesReceived: 2_048,
           timedOutPhases: 1,
           metadataContinuationYields: 1,
+          interruptedAnswerPhases: 1,
         },
         scopeComplete: false,
       })],
-    ])('stays unsynced when that peer instead began to answer and %s', async (_label, brokeOff) => {
-      const { agent } = emptyGraphNode(async (peerId) => (
-        peerId === WALK[5] ? brokeOff() : answeredEmpty(peerId)
-      ));
+    ] as const;
+
+    it.each(BROKE_OFF)('stays unsynced when that peer instead began to answer, delivered rows of the graph, and %s', async (_label, brokeOff) => {
+      // The agent notes the rows it accepted from the peer: data this node may lack.
+      const { agent } = emptyGraphNode(async (peerId) => {
+        if (peerId !== WALK[5]) return answeredEmpty(peerId);
+        sharedMemoryPeerDeliveriesFor(agent).record(peerId, CG, 12);
+        return brokeOff();
+      });
 
       const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
 
@@ -1539,6 +1547,32 @@ describe('catch-up terminal status through the bridge and worker', () => {
         jobStatus: 'unreachable',
         statePatch: { synced: false, sharedMemorySynced: false },
         readinessPatch: { durableVerified: false, sharedMemoryVerified: false },
+      });
+    });
+
+    it.each(BROKE_OFF)('becomes synced after one short retry when that peer delivered no row of the graph and %s', async (_label, brokeOff) => {
+      let attempts = 0;
+      const { agent } = emptyGraphNode(async (peerId) => {
+        if (peerId !== WALK[5]) return answeredEmpty(peerId);
+        attempts += 1;
+        return brokeOff();
+      });
+
+      const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+
+      // It broke off the same way when asked again: it stands aside from the
+      // round, and what it began to answer no longer counts against the others.
+      expect(attempts).toBe(2);
+      expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({
+        emptyPeers: WALK.length - 1,
+        brokeOffWithoutRowsPeers: 2,
+      });
+      expect(result.cleanPlaneCompletions?.sharedMemory.incompleteResponders).toBeUndefined();
+      expect(result.diagnostics?.sharedMemory).toMatchObject({ failedPeers: 0, interruptedAnswerPhases: 2 });
+      expect(classifyUnregistered(result)).toMatchObject({
+        jobStatus: 'done',
+        statePatch: { synced: true, sharedMemorySynced: true },
+        readinessPatch: { durableVerified: false, sharedMemoryVerified: true },
       });
     });
   });
