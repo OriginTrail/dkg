@@ -133,6 +133,7 @@ describe('private share recipients with a missing member key (#2849)', () => {
       `Missing public encryption key for DKG agent ${ethers.getAddress(member.address)}`,
     );
     expect((error as Error).message).toContain('join through an invite');
+    expect((error as Error).message.match(/wallet address alone/g)).toHaveLength(1);
     expect(ensureAgentsInOnDemandPhonebook).toHaveBeenCalledTimes(1);
   });
 

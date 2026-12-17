@@ -1899,9 +1899,6 @@ export class ApiClient {
       }
     }
     if (typeof record.error === 'string' && record.error.length > 0) {
-      if (record.error.includes('Missing public encryption key for DKG agent')) {
-        return record.error + '. Check that the allowlist uses a DKG agent address. A wallet address alone cannot receive encrypted shares. Ask the agent to join or refresh its profile, then retry.';
-      }
       return record.error;
     }
     return fallback;

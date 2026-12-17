@@ -21,9 +21,9 @@ it('supports both agent flags and preserves repeat order and private policy', as
   expect(addAgent.mock.calls).toEqual([['a/b', 'third'], ['a/b', 'third']]);
 });
 
-it('preserves the missing recipient and explains how to recover', async () => {
-  const error = 'Missing public encryption key for DKG agent 0x1234';
+it('passes ordinary daemon errors through without rewriting matching text', async () => {
+  const error = 'Cannot index text containing Missing public encryption key for DKG agent';
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ error }, { status: 400 })));
   await expect(new ApiClient(9200, 'test').query('SELECT * WHERE {}', 'graph'))
-    .rejects.toThrow(/0x1234.*wallet address.*join or refresh/);
+    .rejects.toMatchObject({ message: error, httpStatus: 400, responseBody: { error } });
 });

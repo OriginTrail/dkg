@@ -154,6 +154,16 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
     if (method === 'POST' && lifecycle) {
       const body = await readJsonBody(req);
       record({ method, url, body });
+      if (lifecycle[1] === 'swm/share' && body.contextGraphId === 'missing-recipient') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: 'Missing public encryption key for DKG agent 0x1234567890123456789012345678901234567890'
+            + ': this node has neither a join request from the agent nor its profile.'
+            + ' Check that the allowlist uses DKG agent addresses. A wallet address alone cannot receive encrypted shares.'
+            + ' Have the member join through an invite, or retry once its profile has reached this node.',
+        }));
+        return;
+      }
       const isSharePartial = lifecycle[1] === 'swm/share' && body.contextGraphId === 'partial-share';
       const isPublishPartial = lifecycle[1] === 'vm/publish' && body.contextGraphId === 'partial-binding';
       if (lifecycle[1] === 'vm/publish' && body.contextGraphId === 'pending-obligation') {

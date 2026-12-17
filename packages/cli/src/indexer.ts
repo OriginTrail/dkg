@@ -12,8 +12,8 @@
  * and regex-based extraction for Solidity/Python.
  */
 
-import { readFile, readdir } from 'node:fs/promises';
-import { join, relative, extname, dirname } from 'node:path';
+import { readFile, readdir, realpath } from 'node:fs/promises';
+import { join, relative, extname, dirname, isAbsolute, win32, sep } from 'node:path';
 import { existsSync } from 'node:fs';
 import ts from 'typescript';
 import yaml from 'js-yaml';
@@ -72,7 +72,7 @@ interface PkgInfo {
   deps: string[];
 }
 
-async function indexPackages(repoRoot: string): Promise<{ packages: PkgInfo[]; quads: Quad[]; standalone: boolean }> {
+async function indexPackages(repoRoot: string): Promise<{ packages: PkgInfo[]; quads: Quad[] }> {
   const quads: Quad[] = [];
   const packages: PkgInfo[] = [];
 
@@ -85,14 +85,24 @@ async function indexPackages(repoRoot: string): Promise<{ packages: PkgInfo[]; q
   if (config != null && (typeof config !== 'object' || Array.isArray(config))) {
     throw new Error('Expected a mapping in pnpm-workspace.yaml');
   }
-  const selectors = config && Object.hasOwn(config, 'packages')
-    ? (config as { packages: unknown }).packages : undefined;
-  if (selectors !== undefined && (!Array.isArray(selectors)
-    || selectors.some(value => typeof value !== 'string' || !value.trim() || value.split(/[\\/]/).includes('..')))) {
+  const selectors = (config && Object.hasOwn(config, 'packages')
+    ? (config as { packages: unknown }).packages : undefined) ?? [];
+  if (!Array.isArray(selectors)
+    || selectors.some(value => typeof value !== 'string' || !value.trim()
+      || win32.isAbsolute(value) || value.split(/[\\/]/).includes('..'))) {
     throw new Error('Expected repository-relative package selectors in pnpm-workspace.yaml');
   }
-  const standalone = selectors === undefined || selectors.length === 0;
-  const patterns: string[] = standalone ? ['.'] : selectors;
+  const patterns: string[] = selectors.length ? selectors : ['.'];
+  const root = await realpath(repoRoot);
+  const visited = new Set<string>();
+  async function checkedPath(path: string) {
+    const actual = await realpath(path);
+    const rel = relative(root, actual);
+    if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
+      throw new Error('Expected repository-relative package selectors in pnpm-workspace.yaml');
+    }
+    return actual;
+  }
 
   // Collect all workspace package names for dep resolution
   const workspacePkgNames = new Set<string>();
@@ -100,11 +110,14 @@ async function indexPackages(repoRoot: string): Promise<{ packages: PkgInfo[]; q
   async function addPackage(pkgDir: string) {
     const pkgJson = join(pkgDir, 'package.json');
     if (!existsSync(pkgJson)) return;
+    const manifest = await checkedPath(pkgJson);
+    if (visited.has(manifest)) return;
+    visited.add(manifest);
     try {
       const pkg = JSON.parse(await readFile(pkgJson, 'utf-8'));
       // An unnamed private project still owns its modules. The identifier
-      // stays stable across checkout paths and is only used in single-package mode.
-      const name = (typeof pkg?.name === 'string' && pkg.name.trim()) || (standalone ? 'root' : '');
+      // stays stable across checkout paths and is only used for the root.
+      const name = (typeof pkg?.name === 'string' && pkg.name.trim()) || (!relative(repoRoot, pkgDir) ? 'root' : '');
       if (!name) return;
       workspacePkgNames.add(name);
 
@@ -122,6 +135,7 @@ async function indexPackages(repoRoot: string): Promise<{ packages: PkgInfo[]; q
     if (pattern.endsWith('/*')) {
       const baseDir = join(repoRoot, pattern.replace('/*', ''));
       if (!existsSync(baseDir)) continue;
+      await checkedPath(baseDir);
       const entries = await readdir(baseDir);
       for (const entry of entries) {
         await addPackage(join(baseDir, entry));
@@ -159,7 +173,7 @@ async function indexPackages(repoRoot: string): Promise<{ packages: PkgInfo[]; q
     }
   }
 
-  return { packages, quads, standalone };
+  return { packages, quads };
 }
 
 // ---------------------------------------------------------------------------
@@ -564,7 +578,10 @@ async function indexSolidityFile(repoRoot: string, filePath: string, pkgName: st
 // Directory walker
 // ---------------------------------------------------------------------------
 
-async function* walkFiles(dir: string, extensions: Set<string>): AsyncGenerator<string> {
+async function* walkFiles(dir: string, extensions: Set<string>, packageDir?: string): AsyncGenerator<string> {
+  // Only declared packages own code. Never absorb a nested package's files
+  // into its parent even if it was omitted from the workspace selectors.
+  if (packageDir && dir !== packageDir && existsSync(join(dir, 'package.json'))) return;
   const skipDirs = new Set(['node_modules', 'dist', '.git', 'artifacts', 'cache', 'typechain-types', 'deployments']);
 
   let entries;
@@ -580,7 +597,7 @@ async function* walkFiles(dir: string, extensions: Set<string>): AsyncGenerator<
 
     if (entry.isDirectory()) {
       if (skipDirs.has(entry.name)) continue;
-      yield* walkFiles(full, extensions);
+      yield* walkFiles(full, extensions, packageDir);
     } else if (entry.isFile() && extensions.has(extname(entry.name))) {
       yield full;
     }
@@ -671,24 +688,8 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   const solidityAst = options.solidityAst ?? false;
 
   // Index packages
-  const { packages, quads: pkgQuads, standalone } = await indexPackages(repoRoot);
+  const { packages, quads: pkgQuads } = await indexPackages(repoRoot);
   allQuads.push(...pkgQuads);
-
-  // Build a map of directory → package name
-  const dirToPkg = new Map<string, string>();
-  for (const pkg of packages) {
-    dirToPkg.set(join(repoRoot, pkg.path), pkg.name);
-  }
-
-  function findPackage(filePath: string): string {
-    let dir = dirname(filePath);
-    while (dir.length >= repoRoot.length) {
-      const pkgName = dirToPkg.get(dir);
-      if (pkgName) return pkgName;
-      dir = dirname(dir);
-    }
-    return 'unknown';
-  }
 
   // Track which (pkg, file) pairs were handled by the AST pass so we can
   // skip them in the regex pass and avoid emitting conflicting URIs.
@@ -710,7 +711,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
         // Mark every .sol file under this package as AST-handled.
         const contractsDir = join(pkgDir, 'contracts');
         if (existsSync(contractsDir)) {
-          for await (const f of walkFiles(contractsDir, new Set(['.sol']))) {
+          for await (const f of walkFiles(contractsDir, new Set(['.sol']), pkgDir)) {
             astHandled.add(f);
           }
         }
@@ -722,12 +723,13 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
 
   for (const extractor of CODE_EXTRACTORS) {
     for (const pkg of packages) {
-      // Single-package repositories can also have their entry point at the root.
-      for (const relRoot of standalone ? ['.'] : extractor.roots) {
-        const rootDir = join(repoRoot, pkg.path, relRoot);
+      const pkgDir = join(repoRoot, pkg.path);
+      // Treat the implicit root and an explicit "." identically.
+      for (const relRoot of pkg.path === '.' ? ['.'] : extractor.roots) {
+        const rootDir = join(pkgDir, relRoot);
         if (!existsSync(rootDir)) continue;
 
-        for await (const file of walkFiles(rootDir, extractor.extensions)) {
+        for await (const file of walkFiles(rootDir, extractor.extensions, pkgDir)) {
           if (file.endsWith('.d.ts')) continue;
           if (extractor.id === 'solidity' && astHandled.has(file)) continue;
           try {

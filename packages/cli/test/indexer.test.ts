@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { indexRepository } from '../src/indexer.js';
 
 async function write(path: string, content: string): Promise<void> {
@@ -28,6 +28,7 @@ describe('indexRepository', () => {
 
   it.each([
     { manifest: { private: true }, workspace: undefined, expected: 'root' },
+    { manifest: { private: true }, workspace: 'packages:\n', expected: 'root' },
     { manifest: { name: 'single' }, workspace: 'onlyBuiltDependencies:\n  - esbuild\n', expected: 'single' },
   ])('indexes an unnamed or settings-only project as $expected', async ({ manifest, workspace, expected }) => {
     await rm(join(repoRoot, 'packages'), { recursive: true });
@@ -41,6 +42,11 @@ describe('indexRepository', () => {
     expect(result.packageCount).toBe(1);
     expect(result.moduleCount).toBe(2);
     expect(result.quads.some(q => q.subject === 'pkg:' + expected)).toBe(true);
+    for (const file of ['index.ts', 'src/index.ts']) {
+      expect(result.quads).toContainEqual(expect.objectContaining({
+        subject: 'file:' + file, predicate: 'https://ontology.dkg.io/devgraph#containedIn', object: 'pkg:' + expected,
+      }));
+    }
   });
 
   it('honors inline package selectors and ignores unrelated YAML lists', async () => {
@@ -55,6 +61,39 @@ describe('indexRepository', () => {
   it('rejects malformed selectors without broadening the scan to the entire repository', async () => {
     await write(join(repoRoot, 'pnpm-workspace.yaml'), 'packages: packages/*\n');
     await expect(indexRepository(repoRoot)).rejects.toThrow('package selectors');
+  });
+
+  it('stops at nested manifests and indexes selected packages exactly once', async () => {
+    const config = join(repoRoot, 'pnpm-workspace.yaml');
+    await rm(config);
+    await write(join(repoRoot, 'package.json'), '{"name":"parent"}');
+    await write(join(repoRoot, 'entry.ts'), 'export function entry() {}');
+    await write(join(repoRoot, 'src/child/package.json'), '{"name":"other"}');
+    await write(join(repoRoot, 'src/child/src/ignore.ts'), 'throw 1');
+    const implicit = await indexRepository(repoRoot);
+    expect(implicit).toMatchObject({ packageCount: 1, moduleCount: 1 });
+    await write(config, "packages: ['.']");
+    expect(await indexRepository(repoRoot)).toEqual(implicit);
+    await write(config, "packages: ['.', 'packages/*', 'packages/app']");
+    const multi = await indexRepository(repoRoot, { solidityAst: true });
+    expect(multi).toMatchObject({ packageCount: 2, moduleCount: 5, contractCount: 1 });
+    expect(multi.quads.filter(q => q.predicate.endsWith('#containedIn') && q.subject.startsWith('file:'))
+      .map(q => [q.subject, q.object])).toEqual([
+      ['file:entry.ts', 'pkg:parent'],
+      ['file:packages/app/src/main.ts', 'pkg:@acme/app'],
+      ['file:packages/app/src/util.js', 'pkg:@acme/app'],
+      ['file:packages/app/src/tool.py', 'pkg:@acme/app'],
+      ['file:packages/app/contracts/Test.sol', 'pkg:@acme/app'],
+    ]);
+  });
+
+  it('rejects a selector pointing to a real package outside the repository', async () => {
+    const sibling = await mkdtemp(join(dirname(repoRoot), 'dkg-sibling-'));
+    try {
+      await write(join(sibling, 'package.json'), '{"name":"outside"}');
+      await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['../" + basename(sibling) + "']");
+      await expect(indexRepository(repoRoot)).rejects.toThrow('package selectors');
+    } finally { await rm(sibling, { recursive: true, force: true }); }
   });
 
   beforeEach(async () => {

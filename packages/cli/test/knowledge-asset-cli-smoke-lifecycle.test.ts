@@ -35,6 +35,17 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     expect(calls).toContainEqual({ method: 'GET', url: '/api/knowledge-assets/paper?contextGraphId=research' });
   });
 
+  it('prints the recipient and recovery instructions once on synchronous share failure', async () => {
+    calls = [];
+    const result = await runCli(['ka', 'share', 'paper', '-c', 'missing-recipient'], testInvocation(dkgHome, smokeApiPort))
+      .catch((failure: { code: number; stderr: string }) => failure);
+    expect(result).toMatchObject({ code: 1 });
+    expect(result.stderr).toContain('0x1234567890123456789012345678901234567890');
+    expect(result.stderr.match(/wallet address alone/g)).toHaveLength(1);
+    expect(result.stderr.match(/join through an invite/g)).toHaveLength(1);
+    expect(calls.some(c => c.method === 'POST' && c.url === '/api/knowledge-assets/paper/swm/share')).toBe(true);
+  });
+
   it('creates, writes, finalizes, shares, and publishes through lifecycle-native KA commands', async () => {
     calls = [];
     const invocation = testInvocation(dkgHome, smokeApiPort);
