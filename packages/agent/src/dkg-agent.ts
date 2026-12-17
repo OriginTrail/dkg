@@ -1488,7 +1488,7 @@ export class DKGAgent extends DKGAgentBase {
       networkPeerIsolation: config.networkPeerIsolation,
       enableMdns: !config.bootstrapPeers?.length && !config.relayPeers?.length,
       privateKey: keypair.secretKey,
-      nodeRole,
+      nodeRole, enableRelayServer: config.enableRelayServer,
       relayServerCapacity: config.relayServerCapacity,
       relayReservationCount: config.relayReservationCount,
       nodeVersion: config.nodeVersion,

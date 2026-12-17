@@ -202,3 +202,15 @@ export const MIN_OPEN_FILE_LIMIT = 4096;
 export function recommendOpenFileLimit(maxConnections: number): number {
   return Math.max(MIN_OPEN_FILE_LIMIT, maxConnections * FD_HEADROOM_MULTIPLIER);
 }
+
+/** Keep established deployments serving, but let operators override either role. */
+export function resolveRelayServer(config: {
+  nodeRole?: 'core' | 'edge';
+  enableRelayServer?: boolean;
+}): boolean {
+  if (config.enableRelayServer === undefined) return config.nodeRole === 'core';
+  if (typeof config.enableRelayServer !== 'boolean') {
+    throw new TypeError('enableRelayServer must be a boolean');
+  }
+  return config.enableRelayServer;
+}

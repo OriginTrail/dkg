@@ -1068,11 +1068,13 @@ describe('localAgentIntegrations config round-trip', () => {
       apiPort: 9200,
       listenPort: 0,
       nodeRole: 'core',
+      enableRelayServer: false,
       relayServerCapacity: 2048,
     });
 
     const loaded = await loadConfig();
     expect(loaded.nodeRole).toBe('core');
+    expect(loaded.enableRelayServer).toBe(false);
     expect(loaded.relayServerCapacity).toBe(2048);
   });
 
