@@ -17,6 +17,7 @@ vi.mock('../src/ui/api.js', () => ({
   fetchPca: () => {},
   fetchWalletsBalances: () => {},
   pcaAddAgent: () => {},
+  pcaSetPrimaryNode: () => {},
   pcaRemoveAgent: () => {},
   pcaTopUp: () => {},
   pcaSettle: () => {},

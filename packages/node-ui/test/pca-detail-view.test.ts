@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   listPcaAgents: vi.fn(),
   pcaTopUp: vi.fn(),
   pcaSettle: vi.fn(),
+  pcaSetPrimaryNode: vi.fn(),
   pcaRemoveAgent: vi.fn(),
   registerContextGraph: vi.fn(),
   listPcaContracts: vi.fn(),
@@ -279,6 +280,22 @@ describe('ConvictionDetailView §8A owner-gating', () => {
   // right args + the success feedback renders (the dropped-payload regression
   // class the gating/error-only tests couldn't catch).
   const OWNER_WB = { wallets: [W0], balances: [{ address: W0, eth: '1', trac: '5', symbol: 'TRAC' }], chainId: '84532', rpcUrl: null };
+
+  it('sends a primary node above Number.MAX_SAFE_INTEGER without rounding', async () => {
+    const node = '9007199254740993';
+    mocks.fetchWalletsBalances.mockResolvedValue(OWNER_WB);
+    mocks.pcaSetPrimaryNode.mockResolvedValue({ accountId: '7', primaryNode: node, txHash: '0xabc' });
+    const { container, unmount } = await render(React.createElement(ConvictionDetailView, { accountId: '7' }));
+    await waitForText(container, 'Funding');
+    const button = btn(container, '[data-testid="pca-primary-btn"]');
+    expect(button.disabled).toBe(true);
+    setInputValue(container.querySelector('input[aria-label="New primary node ID"]') as HTMLInputElement, node);
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    await act(async () => { button.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    expect(mocks.pcaSetPrimaryNode).toHaveBeenCalledWith('7', node);
+    await waitForText(container, 'Primary node changed');
+    await unmount();
+  });
 
   it('owner Top-up fires pcaTopUp(id, amount) and renders the success result (C6)', async () => {
     mocks.fetchWalletsBalances.mockResolvedValue(OWNER_WB);

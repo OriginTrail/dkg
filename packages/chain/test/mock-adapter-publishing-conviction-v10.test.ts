@@ -447,3 +447,14 @@ describe('MockChainAdapter — V10 conviction agent-cap parity', () => {
     expect(await mock.getConvictionAgentAccountId(agentAt(CAP + 1))).toBe(b);
   });
 });
+
+it('returns the changed node consistently through direct and extended reads', async () => {
+  const mock = new MockChainAdapter('mock:31337', SIGNER);
+  const { accountId } = await mock.createPublishingConvictionAccount(COMMITTED, 3n);
+  await expect(mock.setPublishingConvictionPrimaryNode(accountId, 0n)).rejects.toThrow('ZeroPrimaryNode');
+  await expect(mock.setPublishingConvictionPrimaryNode(accountId, 3n)).rejects.toThrow('PrimaryNodeUnchanged');
+  const node = (1n << 72n) - 1n;
+  await mock.setPublishingConvictionPrimaryNode(accountId, node);
+  expect(await mock.getConvictionPrimaryNode(accountId)).toBe(node);
+  expect((await mock.getPublishingConvictionAccountInfo(accountId, { extended: true }))?.primaryNode).toBe(node);
+});

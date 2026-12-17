@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   fetchWalletsBalances: vi.fn(),
   fetchPca: vi.fn(),
   pcaAddAgent: vi.fn(),
+  pcaSetPrimaryNode: vi.fn(),
   pcaRemoveAgent: vi.fn(),
   pcaAgentAccount: vi.fn(),
   walletOwnerActionSubmitter: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock('../src/ui/api.js', async (orig) => {
     fetchWalletsBalances: mocks.fetchWalletsBalances,
     fetchPca: mocks.fetchPca,
     pcaAddAgent: mocks.pcaAddAgent,
+    pcaSetPrimaryNode: mocks.pcaSetPrimaryNode,
     pcaRemoveAgent: mocks.pcaRemoveAgent,
     pcaAgentAccount: mocks.pcaAgentAccount,
   };

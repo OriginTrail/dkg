@@ -158,6 +158,24 @@ pcaCmd
   });
 
 pcaCmd
+  .command('set-primary-node <accountId> <identityId>')
+  .description('Direct future publishing rewards to a staked Core Node. The daemon wallet must own the PCA')
+  .action(async (accountId: string, identityId: string) => {
+    try {
+      if (!/^[1-9]\d*$/.test(accountId) || !/^[1-9]\d{0,21}$/.test(identityId) || BigInt(identityId) >= (1n << 72n)) {
+        throw new Error('Enter a positive PCA ID and a staked node identity ID in the uint72 range.');
+      }
+      const client = await ApiClient.connect();
+      const result = await client.setPcaPrimaryNode(accountId, identityId);
+      console.log(`PCA ${result.accountId} primary node changed to ${result.primaryNode}.`);
+      console.log(`Transaction ${result.txHash} in block ${result.blockNumber}`);
+    } catch (err) {
+      console.error(toErrorMessage(err));
+      process.exit(1);
+    }
+  });
+
+pcaCmd
   .command('register-agent <accountId> <agent>')
   .description('Register `agent` as a conviction agent on the PCA (owner-only on chain)')
   .action(async (accountId: string, agent: string) => {
@@ -261,6 +279,7 @@ pcaCmd
       const info = await client.getPcaInfo(accountId, opts.probeKey);
       console.log(`PCA ${info.accountId}:`);
       console.log(`  owner:            ${info.owner}`);
+      console.log(`  primaryNode:      ${info.primaryNode ?? "unavailable"}`);
       console.log(`  committedTRAC:    ${info.committedTRACTrac} TRAC (${info.committedTRAC} wei)`);
       console.log(`  topUpBuffer:      ${info.topUpBufferTrac} TRAC (${info.topUpBuffer} wei)`);
       console.log(`  baseEpochAllow.:  ${info.baseEpochAllowance} wei`);

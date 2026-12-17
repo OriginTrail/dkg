@@ -1,8 +1,8 @@
 import { describeWalletTxError } from '../web3/walletTxError.js';
 import type { WalletTxFlow } from './useWalletTxProgress.js';
 
-/** The two device-signed owner actions in the PCA detail view. */
-export type DetailDeviceAction = 'topup' | 'remove';
+/** The device-signed owner actions in the PCA detail view. */
+export type DetailDeviceAction = 'topup' | 'remove' | 'primary';
 
 /**
  * Device-confirm flow for the detail-view owner actions. Top-up is the
@@ -12,6 +12,7 @@ export type DetailDeviceAction = 'topup' | 'remove';
  * `useWalletTxProgress` defaults.
  */
 export function detailDeviceFlow(action: DetailDeviceAction): WalletTxFlow {
+  if (action === 'primary') return { requiresApproval: false, actionLabel: 'Sign primary node change' };
   return action === 'topup'
     ? { requiresApproval: true, actionLabel: 'Sign top-up' }
     : { requiresApproval: false, actionLabel: 'Sign remove wallet' };
