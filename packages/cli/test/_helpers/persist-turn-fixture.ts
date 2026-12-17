@@ -13,7 +13,6 @@
  * `listed`, `single`, `graphDelta`, `select`, `footprint`) are closures over the
  * running instance, valid between `start()` and `stop()`.
  */
-import { Wallet, ZeroAddress } from 'ethers';
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { expect } from 'vitest';
@@ -23,7 +22,6 @@ import {
   AGENT_CONTEXT_GRAPH,
   CHAT_TURNS_ASSERTION,
   handleNodeUIRequest,
-  OperationTracker,
   type ChatMemoryManager,
 } from '@origintrail-official/dkg-node-ui';
 import { buildChatMemoryStack, resolveMemoryAgentAddress } from '../../src/daemon.js';
@@ -34,9 +32,6 @@ import { handleOpenclawRoutes } from '../../src/daemon/routes/openclaw.js';
 import { handlePrimeAgentRoutes } from '../../src/daemon/routes/prime-agent.js';
 import { lexicalTerm, readChatTurnFootprint, summarizeGraphDelta } from './chat-turn-footprint.js';
 import { scopedSubject } from './legacy-chat-turn.js';
-import { handleQueryRoutes } from '../../src/daemon/routes/query.js';
-import { authenticateHttpRequest } from '../../src/auth.js';
-import { createRequestActor } from '../../src/daemon/routes/context.js';
 import { requestAuthentication } from './request-authentication.js';
 
 export const PERSIST_TURN = '/api/openclaw-channel/persist-turn';
@@ -122,8 +117,6 @@ export function createPersistTurnFixture() {
       listenHost: '127.0.0.1',
       nodeRole: 'edge',
       chainAdapter: new MockChainAdapter(),
-      // Boot the default agent with a real in-memory credential, as on an operator node.
-      chainConfig: { rpcUrl: 'http://127.0.0.1:0', hubAddress: ZeroAddress, operationalKeys: [Wallet.createRandom().privateKey] },
       rfc64CatalogActivation: { enabled: false },
     });
     try {
@@ -137,60 +130,39 @@ export function createPersistTurnFixture() {
         agentAddress,
       }));
 
-      const tracker = new OperationTracker(null);
       server = createServer(async (req, res) => {
-        try {
-          const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-          const authentication = url.pathname === '/api/query'
-            ? await authenticateHttpRequest({
-              req, res, authEnabled: true,
-              validTokens: new Set(['operator', ...agent.listLocalAgents().map(a => a.authToken)]),
-              resolveAgentByToken: token => agent.resolveAgentByToken(token),
-            })
-            : requestAuthentication({ kind: 'nodeOperator' });
-          if (!authentication.allowed) return;
-          const actor = createRequestActor(authentication, token => agent.resolveAgentAddress(token));
-          const ctx = {
-            req,
-            res,
-            agent,
-            config: { name: 'openclaw-persist-turn-e2e', apiPort: 0, listenPort: 0, nodeRole: 'edge' },
-            memoryManager,
-            bridgeAuthToken: 'bridge-token',
-            extractionStatus: new Map(),
-            url,
-            path: url.pathname,
-            requestAgentAddress: actor.effectiveAgentAddress,
-            actor,
-            authentication,
-            tracker,
-          } as any;
-          if (ctx.path === '/api/sub-graph/list') {
-            await handleContextGraphRoutes(ctx);
-            return;
-          }
-          if (url.pathname === '/api/query') {
-            await handleQueryRoutes(ctx);
-            return;
-          }
-          // The three local-agent channels, each with its own persist-turn route, all
-          // in front of the one real chat-memory stack.
-          for (const handle of [handleOpenclawRoutes, handleHermesRoutes, handlePrimeAgentRoutes]) {
-            await handle(ctx);
-            if (res.writableEnded) break;
-          }
-          // The dashboard's chat-history routes, the same handler the daemon runs, over
-          // the same real manager.
-          if (!res.writableEnded) {
-            await handleNodeUIRequest(req, res, url, {} as any, '.', undefined, undefined, undefined, memoryManager);
-          }
-          if (!res.writableEnded) {
-            res.statusCode = 404;
-            res.end('{}');
-          }
-        } catch (error) {
-          if (!res.headersSent) res.writeHead(500);
-          if (!res.writableEnded) res.end(JSON.stringify({ error: String(error) }));
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const ctx = {
+          req,
+          res,
+          agent,
+          config: { name: 'openclaw-persist-turn-e2e', apiPort: 0, listenPort: 0, nodeRole: 'edge' },
+          memoryManager,
+          bridgeAuthToken: 'bridge-token',
+          extractionStatus: new Map(),
+          url,
+          path: url.pathname,
+          requestAgentAddress: agentAddress,
+          authentication: requestAuthentication({ kind: 'nodeOperator' }),
+        } as any;
+        if (ctx.path === '/api/sub-graph/list') {
+          await handleContextGraphRoutes(ctx);
+          return;
+        }
+        // The three local-agent channels, each with its own persist-turn route, all
+        // in front of the one real chat-memory stack.
+        for (const handle of [handleOpenclawRoutes, handleHermesRoutes, handlePrimeAgentRoutes]) {
+          await handle(ctx);
+          if (res.writableEnded) break;
+        }
+        // The dashboard's chat-history routes, the same handler the daemon runs, over
+        // the same real manager.
+        if (!res.writableEnded) {
+          await handleNodeUIRequest(req, res, url, {} as any, '.', undefined, undefined, undefined, memoryManager);
+        }
+        if (!res.writableEnded) {
+          res.statusCode = 404;
+          res.end('{}');
         }
       });
       await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
@@ -280,7 +252,6 @@ export function createPersistTurnFixture() {
     select,
     footprint,
     /** The running instance's parts, for a suite that reads or writes the store itself. */
-    get baseUrl() { return baseUrl; },
     get agent() { return agent; },
     get memoryManager() { return memoryManager; },
     get agentAddress() { return agentAddress; },
