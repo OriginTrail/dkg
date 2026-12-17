@@ -156,25 +156,11 @@ export interface ImportResult {
 }
 
 /**
- * Chat-turn persistence target.
- *
- * V10 architectural note: writes go through Working Memory assertion routes
- * (`agent.assertion.create` + `agent.assertion.write`), not SWM via
- * `agent.share`. The `'chat-turns'` assertion inside the `'agent-context'`
- * context graph is the single canonical home for all chat-turn persistence
- * in the adapter; reads use `view: 'working-memory'` to hit the matching
- * per-agent WM assertion graph.
- *
- * Triple shapes (`schema:Message` / `schema:Conversation` / `dkg:ChatTurn` +
- * custom predicates) are preserved from the pre-v1 adapter for raw
- * persistence. `21_TRI_MODAL_MEMORY.md §3` defines a different target model
- * (markdown Knowledge Assets with YAML frontmatter and structural + semantic
- * extraction). v1 of the openclaw-dkg-primary-memory work intentionally
- * defers that migration; follow-up work tracks it.
+ * All chat-turn writes and reads share these per-agent Working Memory
+ * identifiers, including the daemon's legacy assertion migration (#2149).
+ * Preserve schema:Message, schema:Conversation and dkg:ChatTurn triples
+ * pending the markdown migration in 21_TRI_MODAL_MEMORY.md `3.
  */
-// Exported so the daemon's MemoryToolContext implementation can key
-// chat-specific ensure behavior (the legacy-WM migration for exactly this
-// assertion, #2149) off the same identifiers the manager writes with.
 export const AGENT_CONTEXT_GRAPH = 'agent-context';
 export const CHAT_TURNS_ASSERTION = 'chat-turns';
 const OPENCLAW_LOCAL_SESSION_ID = 'openclaw:dkg-ui';
@@ -303,7 +289,8 @@ Available patterns:
 Always include LIMIT (default 50). Use FILTER with regex or CONTAINS for text search.`;
 
 export class ChatMemoryManager {
-  private initialized = false;
+  private initialization?: Promise<void>;
+  private registry: { config: LlmConfig; byAgent: Map<string, ChatMemoryManager> };
   private knownSessions = new Set<string>();
   private readonly llmClient = new LlmClient();
   private readonly agentContextGraph: string;
@@ -313,10 +300,12 @@ export class ChatMemoryManager {
 
   constructor(
     private tools: MemoryToolContext,
-    private llmConfig: LlmConfig,
+    llmConfig: LlmConfig,
     options?: ChatMemoryManagerOptions,
   ) {
     this.agentAddress = options?.agentAddress;
+    this.registry = { config: llmConfig, byAgent: new Map() };
+    if (this.agentAddress) this.registry.byAgent.set(this.agentAddress.toLowerCase(), this);
     this.agentContextGraph = options?.contextGraphId ?? AGENT_CONTEXT_GRAPH;
     this.chatTurnsAssertion = options?.assertionName ?? CHAT_TURNS_ASSERTION;
   }
@@ -325,18 +314,30 @@ export class ChatMemoryManager {
     return this.agentContextGraph;
   }
 
-  /**
-   * The chat-turns assertion this manager writes to. Exposed so a caller
-   * wiring a storage-upgrade policy can assert it covers the assertion the
-   * manager ACTUALLY uses, rather than comparing its own configuration to
-   * itself (#2149).
-   */
+  /** Independent session and initialization state for the selected WM namespace. */
+  forAgent(agentAddress: string): ChatMemoryManager {
+    const key = agentAddress.toLowerCase();
+    let scoped = this.registry.byAgent.get(key);
+    if (!scoped) {
+      scoped = new ChatMemoryManager(this.tools, this.llmConfig, {
+        agentAddress: key, contextGraphId: this.agentContextGraph, assertionName: this.chatTurnsAssertion,
+      });
+      scoped.registry = this.registry;
+      this.registry.byAgent.set(key, scoped);
+    }
+    return scoped;
+  }
+
   get assertionName(): string {
     return this.chatTurnsAssertion;
   }
 
   updateConfig(llmConfig: LlmConfig): void {
-    this.llmConfig = llmConfig;
+    this.registry.config = llmConfig;
+  }
+
+  private get llmConfig(): LlmConfig {
+    return this.registry.config;
   }
 
   /**
@@ -362,12 +363,7 @@ export class ChatMemoryManager {
     return { agentAddress: this.agentAddress };
   }
 
-  /**
-   * The ONE route every chat-turn mutation takes. Target graph, assertion
-   * name, and the resolved-agent mutation options are owned here, so a new
-   * write path cannot silently land in a different graph or skip the
-   * agentAddress that reads resolve under (#277, #2149).
-   */
+  /** All mutations target the same assertion and agent address as reads (#277, #2149). */
   private async writeChatTurns(
     quads: Array<{ subject: string; predicate: string; object: string; graph: string }>,
   ): Promise<void> {
@@ -379,17 +375,16 @@ export class ChatMemoryManager {
     );
   }
 
-  /**
-   * Lazy creation of the chat-turn context graph + assertion. Runs on the
-   * first `storeChatExchange` / `ensureInitialized` call and is idempotent
-   * thereafter.
-   */
-  async ensureInitialized(): Promise<void> {
-    if (this.initialized) return;
+  /** A retry or concurrent history read must not re-create an initialized assertion. */
+  ensureInitialized(): Promise<void> {
+    return this.initialization ??= this.initialize().catch(error => {
+      this.initialization = undefined;
+      throw error;
+    });
+  }
 
-    // (1) Create the context graph. Uses the `#156` free-CG flow —
-    // `createContextGraph` defaults to unregistered, local-only, no chain
-    // cost. `private: true` prevents gossip subscription / broadcast.
+  private async initialize(): Promise<void> {
+    // (1) The context graph stays local and private.
     try {
       const contextGraphs = await this.tools.listContextGraphs();
       const exists = contextGraphs.some(
@@ -441,7 +436,6 @@ export class ChatMemoryManager {
       }
     } catch { /* best-effort */ }
 
-    this.initialized = true;
   }
 
   async storeChatExchange(

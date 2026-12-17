@@ -1,3 +1,4 @@
+import { requestAuthentication } from './_helpers/request-authentication.js';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -136,6 +137,39 @@ describe('OpenClaw channel routing helpers', () => {
 
 
 
+  it.each(['send', 'stream'])('rejects agent-scoped %s on gateway transport before sending data', async method => {
+    const { ctx, res } = makeOpenClawRouteContext({ text: 'private', correlationId: 'one' },
+      `/api/openclaw-channel/${method}`, { localAgentIntegrations: { openclaw: {
+        enabled: true, capabilities: { localChat: true },
+        transport: { kind: 'openclaw-channel', gatewayUrl: 'https://openclaw.example.com' },
+      } } });
+    ctx.authentication = requestAuthentication({ kind: 'agent', agentAddress: ctx.requestAgentAddress });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('no outbound request'));
+    try {
+      await handleOpenclawRoutes(ctx);
+      expect(res.statusCode).toBe(409);
+      expect(JSON.parse(res.body).code).toBe('SCOPED_CHAT_REQUIRES_BRIDGE');
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it.each(['send', 'stream'])('preserves the local bridge runtime requirement on scoped %s', async method => {
+    const { ctx, res } = makeOpenClawRouteContext({ text: 'private', correlationId: 'one' }, `/api/openclaw-channel/${method}`);
+    ctx.authentication = requestAuthentication({ kind: 'agent', agentAddress: ctx.requestAgentAddress });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async url =>
+      String(url).endsWith('/health') ? Response.json({ ok: true, channel: 'dkg-ui' })
+        : Response.json({ code: 'SCOPED_CHAT_REQUIRES_RUNTIME' }, { status: 409 }));
+    try {
+      await handleOpenclawRoutes(ctx);
+      expect(res.statusCode).toBe(409);
+      expect(JSON.parse(res.body).code).toBe('SCOPED_CHAT_REQUIRES_RUNTIME');
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   it('forwards verified attachment refs and import context through channel send', async () => {
     const attachmentRef = {
       assertionUri: 'did:dkg:context-graph:cg1/assertion/chat-doc',
@@ -179,12 +213,14 @@ describe('OpenClaw channel routing helpers', () => {
     try {
       const { ctx, res } = makeOpenClawRouteContext({
         text: '',
+        agentAddress: '0x0000000000000000000000000000000000009999',
         correlationId: 'corr-attach',
         attachmentRefs: [attachmentRef],
         attachmentImportResults: [attachmentImportResult],
         contextEntries,
         contextGraphId: 'cg1',
       });
+      ctx.authentication = requestAuthentication({ kind: 'agent', agentAddress: ctx.requestAgentAddress });
       ctx.extractionStatus.set(attachmentRef.assertionUri, {
         status: 'completed',
         fileHash: attachmentRef.fileHash,
@@ -214,6 +250,7 @@ describe('OpenClaw channel routing helpers', () => {
         correlationId: 'corr-attach',
         identity: 'owner',
         attachmentRefs: [attachmentRef],
+        agentAddress: '0x0000000000000000000000000000000000000001',
         uiContextGraphId: 'cg1',
       });
       expect(forwardedBodies[0].contextEntries[0]).toEqual(contextEntries[0]);

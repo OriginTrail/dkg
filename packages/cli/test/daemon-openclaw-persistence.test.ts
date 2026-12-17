@@ -24,6 +24,7 @@
 import { EventEmitter } from 'node:events';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { requestAuthentication } from './_helpers/request-authentication.js';
 import type { DkgConfig } from '../src/config.js';
 import { persistDurableChatTurn } from '../src/daemon/chat-turn-persistence.js';
 import {
@@ -97,6 +98,7 @@ async function postRaw(
   const res = makeJsonResponse();
   await handleOpenclawRoutes({
     req: makeRawRequest(rawBody),
+    authentication: requestAuthentication({ kind: 'nodeOperator' }),
     res,
     agent: { store: { query: vi.fn(async () => ({ bindings: [] })) } },
     config: config(),

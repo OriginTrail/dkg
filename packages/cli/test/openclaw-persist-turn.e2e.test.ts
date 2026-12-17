@@ -47,6 +47,7 @@ import {
   USER_TEXT,
   createPersistTurnFixture,
   turn,
+  type GraphDeltaResponse,
   type HistoryMessage,
   type PersistResponse,
 } from './_helpers/persist-turn-fixture.js';
@@ -85,6 +86,68 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
       ['agent', ASSISTANT_TEXT],
     ]);
     expect(await memoryManager.getChatTurnPersistenceState(sessionId, turnId)).toBe('stored');
+  });
+
+  it('isolates two agents on the same session in storage, history and graph deltas', async () => {
+    const session = newSessionId();
+    const owners = ['0x0000000000000000000000000000000000000002', '0x0000000000000000000000000000000000000003'];
+    const id = newTurnId();
+    for (const [i, address] of owners.entries()) {
+      const body = turn(session, id, { agentAddress: address, userMessage: `agent-${i}` });
+      expect(await persistTurn(body)).toEqual({ status: 200, body: { ok: true, turnId: id } });
+      expect((await persistTurn(body)).body.duplicate).toBe(true);
+    }
+    expect(await listed(session)).toBeUndefined();
+    for (const [i, address] of owners.entries()) {
+      // Query the assertion independently of the manager's namespace selection.
+      const rows = await agent.query(
+        `SELECT ?t WHERE { ?t <${RDF_TYPE_IRI}> <${DKG}ChatTurn> . ?t <${SCHEMA_ORG}isPartOf> <${CHAT}session:${session}> }`,
+        { contextGraphId: AGENT_CONTEXT_GRAPH, view: 'working-memory', agentAddress: address, assertionName: CHAT_TURNS_ASSERTION },
+      );
+      expect(rows.bindings?.map(row => row.t)).toEqual([scopedSubject(session, id)]);
+      const read = fixture.historyAs(address);
+      const base = '/api/memory/sessions';
+      const path = `${base}/${encodeURIComponent(session)}`;
+      const { sessions } = await read<{ sessions: { session: string; messages: HistoryMessage[] }[] }>(base);
+      expect(sessions.find(row => row.session === session)?.messages.map(m => m.text)).toEqual([`agent-${i}`, ASSISTANT_TEXT]);
+      const detail = await read<{ messages: HistoryMessage[] }>(`${path}?agentAddress=${owners[1 - i]}`);
+      expect(detail.messages.map(m => m.text)).toEqual([`agent-${i}`, ASSISTANT_TEXT]);
+      const delta = await read<GraphDeltaResponse>(`${path}/graph-delta?turnId=${id}`);
+      const texts = delta.triples.filter(t => t.predicate === `${SCHEMA_ORG}text`).map(t => t.object);
+      expect(texts).toContain(`agent-${i}`);
+      expect(texts).not.toContain(`agent-${1 - i}`);
+      expect(delta.watermark.turnCount).toBe(1);
+      expect(summarizeGraphDelta(delta).turns).toEqual([scopedSubject(session, id)]);
+    }
+  });
+
+  it.each(CHANNELS)('keeps authenticated $name writes, history and deltas in one namespace', async channel => {
+    const address = '0x0000000000000000000000000000000000000011';
+    const other = '0x0000000000000000000000000000000000000012';
+    const session = channel.newSession();
+    const stored = channel.storeSessionId(session);
+    const id = newTurnId();
+    const owners = [address, other];
+    for (const [i, owner] of owners.entries()) {
+      const body = turn(session, id, { userMessage: `sender-${i}` });
+      const saved = await fixture.persistTurn(body, channel.path, owner);
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      expect(saved.body.duplicate).toBeUndefined();
+      expect((await fixture.persistTurn(body, channel.path, owner)).body.duplicate).toBe(true);
+    }
+    for (const [i, owner] of owners.entries()) {
+      const read = fixture.historyAs(owner);
+      const path = `/api/memory/sessions/${encodeURIComponent(stored)}`;
+      const detail = await read<{ messages: HistoryMessage[] }>(path);
+      expect(detail.messages.map(m => m.text)).toEqual([`sender-${i}`, ASSISTANT_TEXT]);
+      const delta = await read<GraphDeltaResponse>(`${path}/graph-delta?turnId=${id}`);
+      const texts = delta.triples.filter(t => t.predicate === `${SCHEMA_ORG}text`).map(t => t.object);
+      expect(texts).toContain(`sender-${i}`);
+      expect(texts).not.toContain(`sender-${1 - i}`);
+      expect(delta.watermark.turnCount).toBe(1);
+      expect(summarizeGraphDelta(delta).turns).toEqual([scopedSubject(stored, id)]);
+    }
+    expect(await listed(stored)).toBeUndefined();
   });
 
   it('suppresses sequential resends of the same (sessionId, turnId)', async () => {
