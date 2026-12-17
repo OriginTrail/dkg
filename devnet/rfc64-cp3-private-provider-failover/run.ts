@@ -162,10 +162,10 @@ async function execute(): Promise<void> {
       finalizedMode,
     });
     const [authorReady, providerAReady, providerBReady, receiverReady] = await Promise.all([
-      author.waitFor('ready'),
-      providerA.waitFor('ready'),
-      providerB.waitFor('ready'),
-      receiver.waitFor('ready'),
+      author.waitForReady(),
+      providerA.waitForReady(),
+      providerB.waitForReady(),
+      receiver.waitForReady(),
     ]);
     const authorPeerId = requiredString(authorReady.peerId, 'author peer ID');
     const providerAPeerId = requiredString(providerAReady.peerId, 'provider A peer ID');

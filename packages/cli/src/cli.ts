@@ -57,9 +57,6 @@ if (gate2AdapterCommand) {
     '../../../devnet/rfc64-gate2-multi-asset-completeness/adapter-process.ts',
     import.meta.url,
   ).href);
-  // The adapter owns the process after import; avoid handing its protocol
-  // arguments to Commander when the normal entrypoint continues below.
-  process.argv.splice(2);
 }
 /* c8 ignore stop */
 
@@ -100,4 +97,5 @@ registerBlazegraphHeapCommand(program);
 
 registerIntegrationCommands(program);
 
-program.parse();
+// The Gate 2 adapter owns stdin. Parsing an empty CLI here prints help and exits mid-handshake.
+if (!gate2AdapterCommand) program.parse();

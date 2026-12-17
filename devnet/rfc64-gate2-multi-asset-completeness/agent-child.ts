@@ -5,7 +5,9 @@ import {
   type ProcessExitEvidence,
   type TrackedChildProcess,
 } from '../rfc64-persistence-lifecycle/process-lifecycle.js';
-import { GATE2_AGENT_EVENT_PREFIX } from './model.js';
+import { assertFinalizedReady, type FinalizedMode } from './finalized-mode.ts';
+import { assertRuntimeProcessIdentityV1 } from '../rfc64-runtime-process-evidence.mts';
+import { GATE2_AGENT_EVENT_PREFIX, GATE2_ADAPTER_PROTOCOL_VERSION, GATE2_REAL_DKG_AGENT_ADAPTER_ID } from './model.js';
 
 const DEFAULT_EVENT_TIMEOUT_MS = 45_000;
 const MAX_CAPTURE_BYTES = 256 * 1024;
@@ -35,7 +37,8 @@ export interface Gate2AgentChildOptions {
   readonly registry: ChildProcessRegistry;
   readonly role: 'author' | 'receiver';
   readonly spawn: Gate2AgentSpawnSpec;
-  readonly validateReady?: (event: Gate2AgentEvent) => void;
+  readonly runtimeManifestDigest: string;
+  readonly expectedKind: FinalizedMode['kind'];
 }
 
 interface PendingEvent {
@@ -93,8 +96,13 @@ export class Gate2AgentChild {
   }
 
   async waitFor(expectedEvent: string, requestId: string | null = null): Promise<Gate2AgentEvent> {
-    const event = await this.waitForEvent(expectedEvent, requestId);
-    if (event.event === 'ready') this.options.validateReady?.(event);
+    if (expectedEvent === 'ready') throw new Error('Use waitForReady() for the startup handshake');
+    return this.waitForEvent(expectedEvent, requestId);
+  }
+
+  async waitForReady(): Promise<Gate2AgentEvent> {
+    const event = await this.waitForEvent('ready', null);
+    assertGate2HarnessReadyV1(event, this.role, this.options.runtimeManifestDigest, this.options.expectedKind);
     return event;
   }
 
@@ -224,4 +232,33 @@ function appendBounded(previous: string, chunk: string): string {
   if (Buffer.byteLength(combined) <= MAX_CAPTURE_BYTES) return combined;
   const tail = Buffer.from(combined).subarray(-MAX_CAPTURE_BYTES).toString('utf8');
   return `[earlier output truncated]\n${tail}`;
+}
+
+export function assertGate2HarnessReadyV1(
+  event: Gate2AgentEvent,
+  expectedRole: Gate2AgentChildOptions['role'],
+  runtimeManifestDigest: string,
+  expectedKind: FinalizedMode['kind'],
+): void {
+  assertFinalizedReady(event, expectedKind);
+  exact(event.role, expectedRole, 'ready role');
+  exact(event.adapterId, GATE2_REAL_DKG_AGENT_ADAPTER_ID, 'ready adapter');
+  exact(event.protocolVersion, GATE2_ADAPTER_PROTOCOL_VERSION, 'ready protocol');
+  exact(event.agentClass, 'DKGAgent', 'ready agent class');
+  exact(event.catalogServiceStarted, true, 'ready catalog service');
+  exact(event.startupRepair, null, 'ready startup repair');
+  exact(event.runtimeBuildManifestDigest, runtimeManifestDigest, 'ready runtime manifest');
+  assertRuntimeProcessIdentityV1(event.processIdentity, 'ready process identity');
+  requiredString(event.peerId, 'ready peer ID');
+  const multiaddr = requiredString(event.multiaddr, 'ready multiaddr');
+  if (!multiaddr.includes('/tcp/')) throw new Error('ready multiaddr is not TCP');
+}
+
+function requiredString(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.length === 0) throw new TypeError(`${label} is missing`);
+  return value;
+}
+
+function exact(actual: unknown, expected: unknown, label: string): void {
+  if (actual !== expected) throw new Error(`${label} differs from expected`);
 }

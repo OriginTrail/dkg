@@ -134,8 +134,8 @@ async function execute(): Promise<void> {
       sourceCommit: headBefore,
     });
     const [authorReady, receiverReady] = await Promise.all([
-      author.waitFor('ready'),
-      receiver.waitFor('ready'),
+      author.waitForReady(),
+      receiver.waitForReady(),
     ]);
     requireCondition(authorReady.peerId !== receiverReady.peerId, 'peer identities are distinct');
     requireCondition(

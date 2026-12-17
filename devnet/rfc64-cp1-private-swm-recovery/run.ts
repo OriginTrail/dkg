@@ -115,8 +115,8 @@ async function execute(): Promise<void> {
       sourceCommit: head,
     });
     const [authorReady, receiverReady] = await Promise.all([
-      author.waitFor('ready'),
-      receiver.waitFor('ready'),
+      author.waitForReady(),
+      receiver.waitForReady(),
     ]);
     requireCapabilities(authorReady, 'author');
     requireCapabilities(receiverReady, 'receiver');

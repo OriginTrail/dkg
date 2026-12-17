@@ -138,8 +138,8 @@ async function execute(): Promise<void> {
       runtimeManifestDigest: launch.manifest.manifestDigest, sourceCommit: head,
     });
     const [authorReady, receiverReady] = await Promise.all([
-      author.waitFor('ready'),
-      receiver.waitFor('ready'),
+      author.waitForReady(),
+      receiver.waitForReady(),
     ]);
     requireCp1Capabilities(authorReady, 'author');
     requireCp1Capabilities(receiverReady, 'receiver');

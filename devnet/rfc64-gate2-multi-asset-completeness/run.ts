@@ -134,8 +134,8 @@ async function execute(): Promise<void> {
       runtimeManifestDigest: launchReceipt.manifest.manifestDigest, sourceCommit: headBefore,
     });
     const [authorReady, receiverReady] = await Promise.all([
-      author.waitFor('ready'),
-      receiver.waitFor('ready'),
+      author.waitForReady(),
+      receiver.waitForReady(),
     ]);
     requireCondition(authorReady.peerId !== receiverReady.peerId, 'peer identities are not distinct');
     await connectGate2HarnessAgentsV1(author, receiver, authorReady, receiverReady, 'initial');
@@ -482,7 +482,7 @@ async function execute(): Promise<void> {
       role: 'receiver', dataDir: receiverDataDir, registry: children, repoRoot: REPO_ROOT,
       runtimeManifestDigest: launchReceipt.manifest.manifestDigest, sourceCommit: headBefore,
     });
-    const restartedReady = await restartedReceiver.waitFor('ready');
+    const restartedReady = await restartedReceiver.waitForReady();
     exact(restartedReady.peerId, receiverReady.peerId, 'receiver peer ID after restart');
     await connectGate2HarnessAgentsV1(
       author,

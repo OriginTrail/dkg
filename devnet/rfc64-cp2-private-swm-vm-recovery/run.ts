@@ -151,8 +151,8 @@ async function execute(): Promise<void> {
       sourceCommit: head,
     });
     const [authorReady, receiverReady] = await Promise.all([
-      author.waitFor('ready'),
-      receiver.waitFor('ready'),
+      author.waitForReady(),
+      receiver.waitForReady(),
     ]);
     const authorPeerId = requiredString(authorReady.peerId, 'author peer ID');
     const receiverPeerId = requiredString(receiverReady.peerId, 'receiver peer ID');

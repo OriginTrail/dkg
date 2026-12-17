@@ -1,4 +1,4 @@
-import { finalizedReady } from './finalized-mode.ts';
+import { finalizedReady, parseFinalizedMode } from './finalized-mode.ts';
 import { mkdir, open, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
@@ -48,7 +48,6 @@ import {
 } from './model.js';
 import {
   RFC64_GATE2_DEPLOYMENT,
-  parseFinalizedMode,
   startFinalizedVmHarnessRuntimeV1,
   type FinalizedVmHarnessRuntimeV1,
 } from './finalized-vm-harness-runtime.ts';
@@ -146,8 +145,7 @@ async function ensureDeterministicAgentKey(): Promise<void> {
 async function boot(): Promise<void> {
   await ensureDeterministicAgentKey();
   const mode = parseFinalizedMode(finalizedVmConfigInput);
-  const finalizedVmConfig = mode.kind === 'vm' ? mode.config : null;
-  if (finalizedVmConfig !== null && role !== 'receiver') {
+  if (mode.kind === 'vm' && role !== 'receiver') {
     throw new Error('finalized VM harness runtime is receiver-only');
   }
   if (networkChainIdInput !== undefined) {
@@ -160,13 +158,13 @@ async function boot(): Promise<void> {
         'DKG_RFC64_GATE2_CATALOG_LOCAL_AGENT_ADDRESS',
       );
   if (
-    finalizedVmConfig !== null
+    mode.kind === 'vm'
     && networkChainIdInput !== RFC64_GATE2_DEPLOYMENT.networkId
   ) {
     throw new Error('finalized VM harness network chain id differs from its deployment');
   }
-  if (finalizedVmConfig !== null) {
-    finalizedVmRuntime = await startFinalizedVmHarnessRuntimeV1(finalizedVmConfig);
+  if (mode.kind === 'vm') {
+    finalizedVmRuntime = await startFinalizedVmHarnessRuntimeV1(mode);
   }
   const networkChainAdapter = finalizedVmRuntime?.chainAdapter
     ?? (networkChainIdInput === undefined ? undefined : new MockChainAdapter(networkChainIdInput));
@@ -199,10 +197,8 @@ async function boot(): Promise<void> {
         hubAddress: '0x3333333333333333333333333333333333333333',
         operationalKeys: [`0x${'12'.repeat(32)}`],
       },
-    }),
-    ...(finalizedVmConfig === null ? {} : {
       contextGraphSubscriptionStore: createHarnessSubscriptionStore(
-        finalizedVmConfig.contextGraphId,
+        finalizedVmRuntime.contextGraphId,
       ),
     }),
   });
@@ -212,7 +208,7 @@ async function boot(): Promise<void> {
   }
   agent = created;
   await created.start();
-  if (finalizedVmConfig !== null) {
+  if (finalizedVmRuntime !== undefined) {
     await created.awaitInitialChainPoll();
   }
   const tcp = created.multiaddrs.find((address) => address.includes('/tcp/'));
