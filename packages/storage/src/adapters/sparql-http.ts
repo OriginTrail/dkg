@@ -11,7 +11,6 @@ import { sparqlHttpReadGraphCapabilities, sparqlHttpWriteRequest, type ReadGraph
 /**
  * SparqlHttpStore — TripleStore adapter for any SPARQL 1.1 Protocol endpoint.
  *
- * Uses standard W3C SPARQL 1.1 Protocol "direct POST":
  * - Query: POST to queryEndpoint (Content-Type: application/sparql-query, raw body)
  * - Update: POST to updateEndpoint (Content-Type: application/sparql-update, raw body)
  *
@@ -227,6 +226,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   readonly writeRevisionCoverage = 'process-local' as const;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
   readonly queryCancellation = 'interruptible' as const;
+  get atomicSparqlModify(): true | undefined { return this.supportsConsistency('atomic-update') ? true : undefined; }
   get readGraphCapabilities() { return sparqlHttpReadGraphCapabilities(this.supportsConsistency('atomic-update'), this.managedOxigraph); }
   /**
    * RFC-64 stream capability installed only for a storage-created managed

@@ -48,5 +48,6 @@ export * from './statements.js';
 export * from './gateway.js';
 export * from './gateway-call-services.js';
 export * from './catalog.js';
+export { activityView, reconciliationView } from './seller-names.js';
 export * from './agent-purchases.js';
 export * from './agent-views.js';

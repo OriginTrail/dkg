@@ -174,22 +174,22 @@ describe('CreatePcaModal', () => {
     await waitForText(container, 'Commit amount (TRAC)'); // the form opens — no gate
     expect(container.querySelector('[data-testid="pca-create-tokens"]')).toBeTruthy();
     // Non-blocking explainer, without an inline get-added CTA inside the create flow.
-    expect(container.querySelector('[data-testid="pca-create-no-identity-note"]')?.textContent).toContain('This node is an Edge node, so pick a Core node below');
+    expect(container.querySelector('[data-testid="pca-create-no-identity-note"]')?.textContent).toContain('This node is an Edge Node, so pick a Core Node below');
     expect(container.querySelector('[data-testid="pca-create-no-identity-note"]')).toBeTruthy();
     expect(container.querySelector('[data-testid="pca-create-get-sponsored-link"]')).toBeNull();
     expect(onGetSponsored).not.toHaveBeenCalled();
     await unmount();
   });
 
-  it('a Core node with no on-chain identity: the note says it isn’t registered yet, not that it’s Edge', async () => {
+  it('a Core Node with no on-chain identity: the note says it isn’t registered yet, not that it’s Edge', async () => {
     useAgentsStore.getState().setNodeStatus({ nodeRole: 'core', hasIdentity: false });
     const { container, unmount } = await render(
       React.createElement(CreatePcaModal, { onClose: vi.fn(), onApproveOwnWallets: vi.fn(), onManage: vi.fn(), onGetSponsored: vi.fn() }),
     );
     await waitForText(container, 'Commit amount (TRAC)');
     const note = container.querySelector('[data-testid="pca-create-no-identity-note"]')!;
-    expect(note.textContent).toContain('an active Core node on the network, with TRAC staked on it');
-    expect(note.textContent).toContain('This node isn’t registered on the network yet, so pick a Core node below');
+    expect(note.textContent).toContain('an active Core Node on the network, with TRAC staked on it');
+    expect(note.textContent).toContain('This node isn’t registered on the network yet, so pick a Core Node below');
     expect(note.textContent).not.toContain('Edge');
     await unmount();
   });
@@ -406,7 +406,7 @@ describe('CreatePcaModal', () => {
     const { container, unmount } = await render(
       React.createElement(CreatePcaModal, createModalProps()),
     );
-    await waitForText(container, 'Couldn’t load the list of Core nodes');
+    await waitForText(container, 'Couldn’t load the list of Core Nodes');
     expect(container.querySelector('[data-testid="pca-primary-node-error"]')).toBeTruthy();
     // The create-time PrimaryNodeNotInShardingTable revert is the backstop; core still defaults
     // to its own id (#42) so the Review reflects it (Q1).

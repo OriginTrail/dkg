@@ -1,3 +1,4 @@
+import { createPublisherStartupLifecycle } from '../publisher-startup-lifecycle.js';
 import { migrateLegacyContextGraphReadiness } from '../context-graph-readiness-migration.js';
 import { getBoundListenMultiaddrs } from './bound-listen-addresses.js';
 import { PublicCheckpointStartup } from './public-checkpoint-startup.js';
@@ -87,6 +88,7 @@ import {
   type DKGAgentConfig,
 } from '@origintrail-official/dkg-agent';
 import { configureStoreControlPath, isExternalBackend, logStoreControlPathGeometry } from '@origintrail-official/dkg-storage';
+import { daemonRelayEnabled, relayStatsForNode } from './relay-service.js';
 import { BackpressureMonitor, computeNetworkId, createOperationContext, createLogRedactor, DKGEvent, Logger, GET_VIEWS, TrustLevel, validateSubGraphName, validateAssertionName, validateContextGraphId, isSafeIri, assertSafeIri, sparqlIri, contextGraphSharedMemoryUri, contextGraphAssertionUri, contextGraphMetaUri, pickNetworkTunables, isKaPublishLifecycleDebugLoggingEnabled, setKaPublishLifecycleDebugLoggingEnabled, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
 import {
   DEFAULT_REQUIRED_ACKS,
@@ -214,9 +216,8 @@ import { SqliteSnapshotPageIndexStore } from './snapshot-page-index-store.js';
 import { createProtocolStores } from './protocol-persistence.js';
 import { createContextGraphJoinPolicyStore } from './join-policy-store.js';
 
-import { createAdmissionRecoveryCapabilityProbe, createInitialPublisherState, createPublicSnapshotStore, createPublisherControlFromStore, startPublisherRuntimeWithOutcome, type PublisherState } from '../publisher-runner.js';
+import { createAdmissionRecoveryCapabilityProbe, createInitialPublisherState, createPublicSnapshotStore, createPublisherControlFromStore, startPublisherRuntimeWithOutcome } from '../publisher-runner.js';
 import { backfillVmPublishIntentIndexOnBoot } from './vm-publish-intent-backfill.js';
-import { runPublisherStartupWithRetry } from './publisher-startup-retry.js';
 import { createCatchupRunner, type CatchupJobResult, type CatchupRunner } from '../catchup-runner.js';
 import {
   reconcileConfiguredContextGraphMetadata,
@@ -225,13 +226,11 @@ import {
   type ContextGraphReadinessStore,
 } from '../context-graph-readiness.js';
 import { registerJoinMetadataEmptyVmSettlement } from '../context-graph-empty-vm-readiness.js';
+import { startBackgroundContextGraphCatchups } from './context-graph-background-catchups.js';
 import { recoverApprovedMemberReadinessAtStartup } from '../context-graph-empty-vm-startup.js';
-import { startActivationCatchups } from './context-graph-activation-catchup.js';
-import { cancelContextGraphReadinessRepeats } from './context-graph-readiness-repeat.js';
 import { endContextGraphWriteReadinessWaits } from './context-graph-write-readiness.js';
 import { daemonCpuProfiles } from './cpu-profile.js';
 import { daemonReadGraphRequests } from './routes/read-graphs.js';
-import { startContextGraphCatchupProgress } from './context-graph-catchup-progress-sources.js';
 import { observeShareConnections } from './share-connection-timing.js';
 import { beginAsyncAdmissionTrace } from './async-admission-trace.js';
 import { authenticateHttpRequest, canAdministerNode, loadTokens } from '../auth.js';
@@ -1767,7 +1766,8 @@ async function runDaemonInnerWithStartupOwnership(
         ? `${chainBase.chainId}:hub=none`
         : 'none:hub=none';
 
-  if (role === 'core' && config.core?.allowDegradedRelay === false) {
+  const serveRelay = daemonRelayEnabled(role, config);
+  if (role === 'core' && serveRelay && config.core?.allowDegradedRelay === false) {
     const hostInterfaces = Object.values(osModule.networkInterfaces())
       .flat()
       .filter((i): i is NetworkInterfaceInfo => i !== undefined);
@@ -1824,6 +1824,8 @@ async function runDaemonInnerWithStartupOwnership(
     graphCatalog,
   });
 
+  // Snapshot the admission budget before agent startup. Both paths stamp the same value.
+  const maxRetries: AsyncLiftPublisherConfig['maxRetries'] = config.publisher?.maxRetries;
   const agentConfig: DKGAgentConfig = {
     ...buildCoreChainCacheConfig({ enabled: config.DKG_Core_chain_cache, role,
       networkName: selectedNetworkConfig, networkId, chain: chainBase, admission: rpcRequestGovernor }),
@@ -1852,6 +1854,7 @@ async function runDaemonInnerWithStartupOwnership(
     publicAddressesOnly,
     nodeRole: role,
     authorityIndex,
+    enableRelayServer: serveRelay,
     relayServerCapacity: config.relayServerCapacity,
     relayReservationCount: config.relayReservationCount,
     logging: config.logging,
@@ -1906,8 +1909,7 @@ async function runDaemonInnerWithStartupOwnership(
     syncContextGraphPriorities: config.syncContextGraphPriorities,
     storageAckHandlerDeadlineMs: config.storageAckHandlerDeadlineMs,
     swmAwaitCuratorAck: config.swmAwaitCuratorAck,
-    // Forward the operator retry budget to publishAsync producers (#1836).
-    publisherMaxRetries: config.publisher?.maxRetries,
+    publisherMaxRetries: maxRetries,
     syncAgentsMeta: resolveSyncAgentsMeta(config.syncAgentsMeta, process.env.DKG_SYNC_AGENTS_META),
     // The agent's write-preflight policy: how long sharing stays off after a policy write of unknown outcome (0 = strict).
     writePreflightUnresolvedWriteWindowMs: writePreflightCoalescing.unresolvedWriteWindowMs,
@@ -2130,10 +2132,31 @@ async function runDaemonInnerWithStartupOwnership(
   agent.configurePromoteQueue(promoteQueuePolicy);
   const publicSnapshotStore = agent.publicSnapshotStore;
 
-  let publisherState: PublisherState = createInitialPublisherState(config);
-  const publisherStartupController = new AbortController();
-  let publisherStartupTimer: ReturnType<typeof setTimeout> | undefined;
-  let publisherStartup: Promise<void> | undefined;
+  const publisherLifecycle = createPublisherStartupLifecycle({
+    initialState: createInitialPublisherState(config),
+    log,
+    start: (startupSignal) => startPublisherRuntimeWithOutcome({
+      dataDir: dkgDir(),
+      config,
+      store: agent.store,
+      keypair: agent.wallet.keypair,
+      chainBase: publisherChainBase,
+      // Late-bound: Hub rotation/rebuild clears the owner binding before a
+      // replacement exists, and every wallet must observe that gap as a
+      // live-fallback signal rather than retain the retired generation.
+      chainEventLogBindingSource: () => agent.getChainEventLogBinding(),
+      ackTransportFactory: agent.createACKTransportFactory({
+        sendTimeoutMs: storageAckTiming.sendTimeoutMs,
+        log,
+      }),
+      publishEncryptionFactory: (publishOptions) => resolveDaemonPublishEncryption(agent, publishOptions),
+      knowledgeAssetVmPublishHandler: createKnowledgeAssetVmPublishHandler(agent),
+      storageAckCopyCleanup: agent.storageAckCopyCleanup,
+      publicSnapshotStore,
+      log,
+      startupSignal,
+    }),
+  });
   // Holds the running async-promote worker lifecycle (PR #3 of the
   // async-promote-queue series). Initialised in `startPostApiPublishing`
   // after the API is up so a recoverOnStartup hiccup never blocks boot;
@@ -2145,10 +2168,7 @@ async function runDaemonInnerWithStartupOwnership(
 
   const publisherControl = createPublisherControlFromStore(agent.store, {
     publicSnapshotStore,
-    // #1836 — the daemon admission instance MUST carry the operator's retry
-    // budget; without it every API-admitted VM-publish job was stamped with the
-    // built-in default (10) even when publisher.maxRetries was configured (incl. 0).
-    maxRetries: config.publisher?.maxRetries,
+    maxRetries,
     // GH#2270 — the retry knobs must reach this instance too: it derives the `retryState`
     // the job-detail routes serve. A DORMANT publisher block is deliberately not resolved
     // (a typo there must not stop a node that publishes nothing — the boot gate above skips
@@ -2159,10 +2179,10 @@ async function runDaemonInnerWithStartupOwnership(
       : { autoRetryEnabled: false },
     // GH#2270 follow-up (🔴 3822987482) — admission asks the LIVE runtime whether an automatic
     // exit exists for this job's wallet and operation, instead of inferring "no" from its own
-    // deliberately resolver-less wiring. `publisherState` is late-bound (the runtime starts after
+    // deliberately resolver-less wiring. `publisherLifecycle.state` is late-bound (the runtime starts after
     // this instance is built), which is why this is a closure and not a value — the same pattern
     // the RPC-usage drain above already uses.
-    chainProofCapableForWallet: createAdmissionRecoveryCapabilityProbe(() => publisherState),
+    chainProofCapableForWallet: createAdmissionRecoveryCapabilityProbe(() => publisherLifecycle.state),
   });
   // #1828 — one-time idempotent backfill of the durable-admission intent index
   // for VM-publish jobs admitted before it existed. Additive-only (RDF set
@@ -2403,7 +2423,7 @@ async function runDaemonInnerWithStartupOwnership(
   // latter is the advertised self-address set and can include public
   // announce addrs or `/p2p-circuit` reservations.
   let natStatusWatcherStop: (() => void) | null = null;
-  if (role === 'core') {
+  if (role === 'core' && serveRelay) {
     const watcher = startNatStatusWatcher({
       node: agent.node.libp2p as unknown as {
         addEventListener(event: 'self:peer:update', h: () => void): void;
@@ -2517,40 +2537,7 @@ async function runDaemonInnerWithStartupOwnership(
     // Queue retention (off by default) runs only here, in the daemon's admission instance, over each queue's own store object (the share queue's, and `publisherControl`'s).
     daemonRetention = startRetention({ runtime: 'daemon-admission', settings: retentionSettings, agent, publisher: publisherControl, log });
 
-    publisherStartupTimer = setTimeout(() => {
-      if (publisherStartupController.signal.aborted) return;
-      // A chain-unavailable failure is retried with capped backoff (state stays `publisher_starting`);
-      // shutdown's abort ends the retries, and a runtime that starts after it is stopped.
-      publisherStartup = runPublisherStartupWithRetry({
-        signal: publisherStartupController.signal,
-        log,
-        setState: (outcome) => { publisherState = outcome; },
-        start: () => startPublisherRuntimeWithOutcome({
-          dataDir: dkgDir(),
-          config,
-          store: agent.store,
-          keypair: agent.wallet.keypair,
-          chainBase: publisherChainBase,
-          // Late-bound: Hub rotation/rebuild clears the owner binding before a
-          // replacement exists, and every wallet must observe that gap as a
-          // live-fallback signal rather than retain the retired generation.
-          chainEventLogBindingSource: () => agent.getChainEventLogBinding(),
-          ackTransportFactory: agent.createACKTransportFactory({
-            sendTimeoutMs: storageAckTiming.sendTimeoutMs,
-            log,
-          }),
-          publishEncryptionFactory: (publishOptions) => resolveDaemonPublishEncryption(agent, publishOptions),
-          knowledgeAssetVmPublishHandler: createKnowledgeAssetVmPublishHandler(agent),
-          storageAckCopyCleanup: agent.storageAckCopyCleanup,
-          publicSnapshotStore,
-          log,
-          startupSignal: publisherStartupController.signal,
-        }),
-      }).catch((error) => {
-        log(`Publisher startup cleanup error: ${error instanceof Error ? error.message : String(error)}`);
-      });
-    }, 0);
-    publisherStartupTimer.unref?.();
+    publisherLifecycle.schedule();
   };
 
   log(`PeerId: ${agent.peerId}`);
@@ -2980,7 +2967,7 @@ async function runDaemonInnerWithStartupOwnership(
   // Wiring only (scheduling/format live in rpc-usage-log.ts, unit-tested).
   // The composite source merges EVERY drainable this process owns: the agent
   // (its chain adapter) plus the async-publisher runtime's per-wallet
-  // adapters — `publisherState` is late-bound, so read the live runtime at
+  // adapters — `publisherLifecycle.state` is late-bound, so read the live runtime at
   // each drain. chainId is the EFFECTIVE one (chainBase resolves field-level
   // inheritance; config.chain?.chainId alone is undefined for configs that
   // override only rpcUrl).
@@ -2988,7 +2975,7 @@ async function runDaemonInnerWithStartupOwnership(
   const rpcUsageTelemetry = startRpcUsageTelemetry({
     source: createDaemonRpcTelemetrySource([
       () => agent.drainRpcUsage(),
-      () => publisherState.runtime?.drainRpcUsage(),
+      () => publisherLifecycle.state.runtime?.drainRpcUsage(),
       () => daemonRpcRuntime?.drainRouteRpcUsage(),
     ], rpcRequestGovernor),
     emit: (line) => rpcUsageLogger.info(createOperationContext("system"), line),
@@ -3443,17 +3430,7 @@ async function runDaemonInnerWithStartupOwnership(
 
   let corsAllowed: CorsAllowlist = "*";
   daemonState.catchupRunner = createCatchupRunner(agent);
-  // A persisted subscription the agent restores unsynced (at start, or later
-  // when its authority recovers) gets the subscribe route's catch-up job.
-  const stopActivationCatchups = startActivationCatchups({ agent, store: dashDb, catchupTracker, log });
-  // A write that finds its graph unsynced waits while a catch-up job or a
-  // readiness repeat catches the graph up (context-graph-write-readiness.ts).
-  const stopCatchupProgress = startContextGraphCatchupProgress();
-  stopCatchupTriggers = () => {
-    stopActivationCatchups();
-    stopCatchupProgress();
-    cancelContextGraphReadinessRepeats();
-  };
+  stopCatchupTriggers = startBackgroundContextGraphCatchups({ agent, store: dashDb, catchupTracker, log });
 
   const server = createServer(async (req, res) => {
     try {
@@ -3588,21 +3565,7 @@ async function runDaemonInnerWithStartupOwnership(
         validTokens,
         resolveAgentByToken: (token) => agent.resolveAgentByToken(token),
       });
-      // Only inject the relay-stats provider when this node is actually
-      // running a relay server. Without this gate, edge nodes always
-      // hit the `relayStatsProvider != null` branch in `api.ts` and
-      // surface the "not yet ready" 404 path even though they're a
-      // perfectly healthy non-relay node — Codex review on PR #525
-      // (round 2) flagged this as a misleading 404. The "this node is
-      // not running a relay server" branch was unreachable in
-      // production until now.
-      //
-      // The daemon's DkgConfig doesn't expose `enableRelayServer`
-      // independently of `nodeRole` — DKGNode.start() defaults
-      // `enableRelayServer` to `nodeRole === 'core'`, and that's the
-      // only path the daemon uses. So role-based gating here matches
-      // the actual runtime behaviour.
-      const relayStatsProvider = role === 'core' ? () => agent.node.getRelayStats() : undefined;
+      const relayStatsProvider = relayStatsForNode(serveRelay, agent.node);
       // Metrics presence (#1066 Item 1): a served read of /api/metrics[/history]
       // marks a consumer, keeping the collector's store scans warm for Grafana /
       // health probes as well as the dashboard. Marking happens INSIDE the route
@@ -3618,7 +3581,7 @@ async function runDaemonInnerWithStartupOwnership(
         authentication,
         agent,
         publisherControl,
-        publisherState,
+        publisherState: publisherLifecycle.state,
         config,
         rfc64Catalog,
         rfc64CatalogActivationState,
@@ -3734,8 +3697,7 @@ async function runDaemonInnerWithStartupOwnership(
   async function shutdown(exitCode = 0) {
     if (shuttingDown) return;
     shuttingDown = true;
-    clearTimeout(publisherStartupTimer);
-    publisherStartupController.abort(new Error('Daemon is shutting down'));
+    publisherLifecycle.beginShutdown(new Error('Daemon is shutting down'));
     // Closes catch-up admission ahead of every await below, announces, and
     // performs the early `api.port` removal that tells the supervisor's
     // liveness watcher (PR #664) this is a graceful shutdown — so it reads the
@@ -3748,7 +3710,7 @@ async function runDaemonInnerWithStartupOwnership(
     // suspend inside `removeApiPort` and prove a subscribe crossing that
     // window is already refused — which is not observable from here.
     await beginGracefulShutdown({
-      state: daemonState, publisherControl: publisherState.runtime?.control,
+      state: daemonState, publisherControl: publisherLifecycle.state.runtime?.control,
       removeApiPort,
       log,
       beginAgentShutdown: () => agent.beginShutdown(),
@@ -3813,9 +3775,7 @@ async function runDaemonInnerWithStartupOwnership(
             drainCatchupJobs,
             flushTelemetry,
             stopPublisherRuntime: async () => {
-              await publisherStartup;
-              await publisherState.runtime
-                ?.stop()
+              await publisherLifecycle.stop()
                 .catch((err: any) =>
                   log(`Publisher runtime stop error: ${err?.message ?? String(err)}`),
                 );

@@ -96,6 +96,7 @@ export const READ_GRAPH_METHOD_MAINTENANCE = Object.freeze({
   readGraphInventory: 'read',
   listGraphsByPrefix: 'read',
   deleteBySubjectPrefix: 'delete-matching',
+  replaceSubjectProjection: 'declared',
   update: 'declared',
   countQuads: 'read',
   flush: 'read',
@@ -175,6 +176,37 @@ export interface ReadGraphAdapterCapabilities {
    * read graphs dirty and sends the delete without one.
    */
   readonly plansBlankNodeDeletes?: boolean;
+  /**
+   * How a build reads a member graph too large for one copy, to copy it in windows (`./member-window-copy.ts`):
+   * - `'offset'`: in pages by `OFFSET`, for an engine that reads an unchanged graph in one order on every request;
+   * - `'stream'`: in one read, streamed ({@link ReadGraphStreamingAdapter}), for an engine that keeps no position in
+   *   a graph. Blazegraph's `OFFSET` pages take other triples from one request to the next, and its positional read
+   *   (`bd:slice`) caches where a graph starts, which goes stale when a graph before it changes.
+   *
+   * Absent means the adapter knows of no such read, as for an endpoint behind the generic SPARQL adapter: a window
+   * read in an order of its own could leave triples out of every copy. A build then copies a member graph over the
+   * budget whole, in one operation, as it did before windows.
+   */
+  readonly memberPages?: 'offset' | 'stream';
+}
+
+/** One SELECT whose rows are read a batch at a time: the answer is read no further until the batch is taken. */
+export interface SelectRowStream {
+  /** Hand the rows to `consume` in batches of at most `batchSize`. Resolves with the number of rows. */
+  read(batchSize: number, consume: (rows: Array<Record<string, string>>) => Promise<void>): Promise<number>;
+  /** Stop reading, and ask the store to end the query. Nothing once the rows are all read. */
+  cancel(): Promise<void>;
+}
+
+/** An adapter that declares `memberPages: 'stream'`: it sends one SELECT and streams its rows. */
+export interface ReadGraphStreamingAdapter {
+  streamSelect(sparql: string, options?: QueryOptions): Promise<SelectRowStream>;
+}
+
+/** The streamed reads of a store object, or `undefined` when it has none. */
+export function streamingAdapterOf(store: unknown): ReadGraphStreamingAdapter | undefined {
+  return typeof store === 'object' && store !== null && typeof (store as Partial<ReadGraphStreamingAdapter>).streamSelect === 'function'
+    ? store as ReadGraphStreamingAdapter : undefined;
 }
 
 /** An adapter that declares its read-graph capabilities. */

@@ -226,8 +226,8 @@ export interface MarketplaceParts {
  * the boot: a buyer whose gateway fails stops with it, since nothing could
  * spend what it funds. Both use the network's Marketplace Context Graph unless
  * the node's config names its own. On a chain without the marketplace's
- * contracts (the mainnets, for now) both stay off, logged once: the buyer's
- * job would fail on every tick, and a seller could offer nothing.
+ * contracts both stay off, logged once: the buyer's job would fail on every
+ * tick, and a seller could offer nothing.
  */
 export async function startMarketplace(options: MarketplaceStartOptions): Promise<MarketplaceParts> {
   const { agent, wallets, dataDir, dashDb, log } = options;

@@ -680,7 +680,7 @@ describe('@integration Accounts scheduled by 10.0.8 and 10.1.0, under Publishing
     ).to.equal(expectedFee);
   });
 
-  it('reports version 10.4.0', async () => {
-    expect(await Logic.version()).to.equal('10.4.0');
+  it('reports version 10.5.0', async () => {
+    expect(await Logic.version()).to.equal('10.5.0');
   });
 });

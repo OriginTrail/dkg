@@ -6,6 +6,17 @@ import type { ReadGraphBackendRuntime } from './runtime.js';
 import { nextReadGraphState, readGraphStateCompareAndSet, readGraphStateMarkDirty, type ReadGraphStateRow } from './state.js';
 import { readStoredReadGraphRow } from './stored-state.js';
 
+/** Invalidate local rows under the target locks. Always send the corresponding
+ * stored marks, including for rows another process published after startup. */
+export function dirtyMarksUnderLock(runtime: ReadGraphBackendRuntime, graphs: readonly string[]) {
+  if (graphs.length) endReadGraphFences(runtime, graphs);
+  return graphs.map(readGraph => {
+    const row = runtime.mirror.get(readGraph);
+    if (row && row.state !== 'dirty') runtime.mirror.set(nextReadGraphState(row, { kind: 'mark-dirty' })!);
+    return { row, update: readGraphStateMarkDirty(readGraph) };
+  });
+}
+
 /** A dirty mirror row may be one mark ahead of a ready stored row. */
 export function noteUnstoredDirtyMark(runtime: ReadGraphBackendRuntime, row: ReadGraphStateRow): void {
   noteUnstoredReadGraphMark(runtime, row.readGraph, row.state === 'dirty' ? row.generation - 1 : row.generation);

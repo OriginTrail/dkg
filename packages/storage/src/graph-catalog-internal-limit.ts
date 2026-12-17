@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createOperationContext, getMetrics, Logger } from '@origintrail-official/dkg-core';
+import { createOperationContext, Logger, recordStoreInternalLimit, STORE_GRAPH_CATALOG_LIMIT_NAME } from '@origintrail-official/dkg-core';
 import { assertGraphCatalogWithinResponseLimit } from './graph-catalog-response-limit.js';
 import { isStoreResponseTooLargeError } from './http-response-limit.js';
 import type { QueryOptions } from './triple-store.js';
@@ -12,7 +12,8 @@ import type { QueryOptions } from './triple-store.js';
  * measurement. A caller's own byte limit bounds only what that caller receives:
  * its prefix slice, or the complete list when it asked for no prefix.
  */
-export const STORE_GRAPH_CATALOG_LIMIT_NAME = 'STORE_GRAPH_CATALOG_MAX_BYTES';
+// Keep storage's public exports compatible; core owns the shared metric vocabulary.
+export { STORE_GRAPH_CATALOG_LIMIT_NAME, QUERY_CATALOG_LIMIT_NAME, recordStoreInternalLimit } from '@origintrail-official/dkg-core';
 export const DEFAULT_STORE_GRAPH_CATALOG_MAX_BYTES = 256 * 1024 * 1024;
 /**
  * Overrides the ceiling, in bytes, over the store config's `graphCatalog.maxBytes`.
@@ -124,24 +125,6 @@ export function isStoreInternalLimitError(error: unknown): error is StoreInterna
     && isByteCount(candidate.limitBytes)
     && isByteCount(candidate.actualBytes)
     && typeof candidate.message === 'string';
-}
-
-/**
- * The query package's bound on the discovery, registry and authority reads it
- * makes for a request (`QUERY_CATALOG_MAX_RESPONSE_BYTES` there). Named here so
- * that the counter below labels it.
- */
-export const QUERY_CATALOG_LIMIT_NAME = 'QUERY_CATALOG_MAX_RESPONSE_BYTES';
-
-const KNOWN_LIMIT_NAMES: ReadonlySet<string> = new Set([STORE_GRAPH_CATALOG_LIMIT_NAME, QUERY_CATALOG_LIMIT_NAME]);
-
-/** Count one node-side limit hit. The label is a fixed set of limit names. */
-export function recordStoreInternalLimit(limitName: string): void {
-  try {
-    getMetrics().queryInternalLimitTotal.add(1, { limit: KNOWN_LIMIT_NAMES.has(limitName) ? limitName : 'other' });
-  } catch {
-    // Telemetry must never change a read's outcome.
-  }
 }
 
 /** How often a graph catalog warning repeats while its condition holds. */

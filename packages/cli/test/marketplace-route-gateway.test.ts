@@ -33,6 +33,8 @@ import { requestAuthentication } from './_helpers/request-authentication.js';
 const NODE = new ethers.Wallet(`0x${'22'.repeat(32)}`);
 const MODEL = 'urn:test:model:gateway-route';
 const CHAT = { model: MODEL, messages: [{ role: 'user', content: 'synthetic question' }], max_tokens: 20 };
+const tool = { type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: {} } } };
+const calls = ['a', 'b'].map(id => ({ type: 'function' as const, id, function: { name: 'lookup', arguments: '{}' } }));
 const PATH = '/api/marketplace/v1/chat/completions';
 
 let dir: string;
@@ -75,7 +77,10 @@ async function setUp(turns?: { waitingPerKey: number; calls: number }): Promise<
     chain, dir: join(dir, 'seller'), signer: NODE.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
     services: [{
       model: MODEL, serviceId: serviceIdOf(MODEL), pricePerUnit: 10n, capacity: null, provenance: 'upstream-claimed',
-      connector: { kind: 'openai', complete: async () => ({ content: 'synthetic answer', promptTokens: 7, completionTokens: 5 }) },
+      tools: true,
+      connector: { kind: 'openai', complete: async input => input.tools?.length
+        ? { content: null, tool_calls: calls, promptTokens: 7, completionTokens: 5 }
+        : { content: 'synthetic answer', promptTokens: 7, completionTokens: 5 } },
     }],
   });
   await seller.load();
@@ -109,6 +114,42 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
+describe('replaying a paid answer over SSE', () => {
+  it.each([false, true])('delivers exactly one paid result, tools=%s', async tools => {
+    await setUp();
+    const { res, done } = request({ ...CHAT, stream: true, ...(tools && { tools: [tool] }) });
+    await done;
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['Content-Type']).toMatch(/^text\/event-stream/);
+    const frames = res.body.split('\n\n');
+    expect(frames.slice(3)).toEqual(['data: [DONE]', '']);
+    const [answer, finish, last] = frames.slice(0, 3).map((frame: string) => {
+      expect(frame.startsWith('data: ')).toBe(true);
+      return JSON.parse(frame.slice(6));
+    });
+    for (const chunk of [answer, finish, last]) {
+      expect(chunk).toMatchObject({ id: last.marketplace.callId, created: answer.created, model: MODEL, object: 'chat.completion.chunk' });
+    }
+    const delta = tools
+      ? { role: 'assistant', content: null, tool_calls: calls.map((call, index) => ({ ...call, index })) }
+      : { role: 'assistant', content: 'synthetic answer' };
+    expect(answer.choices).toEqual([{ index: 0, delta, finish_reason: null }]);
+    expect(finish.choices).toEqual([{ index: 0, delta: {}, finish_reason: tools ? 'tool_calls' : 'stop' }]);
+    expect(last).toMatchObject({ choices: [], usage: { prompt_tokens: 7, completion_tokens: 5, total_tokens: 12 }, marketplace: { units: 12 } });
+    expect(sends).toBe(1);
+    expect((await keys.list())[0]!.spent).toBe('120');
+  });
+
+  it('refuses an invalid streamed call as JSON without sending it', async () => {
+    await setUp();
+    const { res, done } = request({ ...CHAT, stream: true, messages: [] });
+    await done;
+    expect(res).toMatchObject({ statusCode: 400, headers: { 'Content-Type': 'application/json' } });
+    expect(JSON.parse(res.body).error.code).toBe('bad_request');
+    expect(sends).toBe(0);
+  });
+});
+
 describe('the chat route while its budget is busy', () => {
   it('never sends a call whose client closed while it waited, and writes it no answer', async () => {
     await setUp();
@@ -130,13 +171,13 @@ describe('the chat route while its budget is busy', () => {
     expect((await keys.list())[0]!.spent).toBe('120');
   });
 
-  it('answers 429 with Retry-After at once when the budget has no room for one more', async () => {
+  it.each([true, false])('keeps Retry-After and a JSON 429 when busy, stream=%s', async stream => {
     await setUp({ waitingPerKey: 0, calls: 16 });
     let open!: () => void;
     gate = new Promise<void>((resolve) => { open = resolve; });
     const running = request(CHAT);
     await vi.waitFor(() => expect(sends).toBe(1));
-    const refused = request(CHAT);
+    const refused = request({ ...CHAT, stream });
     await refused.done;
     expect(refused.res).toMatchObject({ statusCode: 429, headers: expect.objectContaining({ 'Retry-After': '5' }) });
     expect(JSON.parse(refused.res.body)).toMatchObject({ error: { code: 'budget_busy', type: 'marketplace' } });

@@ -1,10 +1,9 @@
-import { createPromoteExecutionAuthority } from './promote-execution-authority.js';
+import { formatPromoteMessage } from '../promote-stage-diagnostics.js';
 import { executePromoteRequest } from './execute-promote-request.js';
 /**
  * Durable queue worker: claim, prepare immutable recovery, execute, persist outcome.
  * Shutdown leaves running leases for recovery; ambiguous legacy attempts stay parked.
  */
-
 import type {
   DKGAgent,
 } from '@origintrail-official/dkg-agent';
@@ -342,7 +341,7 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
   async function recordPromotionFailure(err: unknown, promoteStarted: boolean): Promise<PromoteJobRunResult<T>> {
     throwIfShutdownInterrupted();
     const classified = classifyPromoteError(err, { boundRecovery: job.request.recoveryBinding !== undefined });
-    const message = err instanceof Error ? err.message : String(err);
+    const message = formatPromoteMessage(err);
     logPromoteAttemptFailure({ job, err, message, classified, promoteStarted, log });
     // Persist the producer-owned diagnostic code (closed set) so the
     // post-commit recovery sweep can key on it without parsing prose.
@@ -378,7 +377,7 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
     let completedResult: T | undefined;
     if (args.prepareJob) {
       try {
-        const prepared = await args.prepareJob(job, createPromoteExecutionAuthority(queue, job.jobId, claimToken, now, throwIfShutdownInterrupted));
+        const prepared = await args.prepareJob(job, queue.createExecutionAuthority(job.jobId, claimToken, throwIfShutdownInterrupted));
         job = prepared.job;
         completedResult = prepared.completedResult;
         throwIfShutdownInterrupted();
@@ -408,7 +407,7 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
     let result: T;
     try {
       result = completedResult ?? await runPromote(job.request, job.request.recoveryBinding
-        ? createPromoteExecutionAuthority(queue, job.jobId, claimToken, now, throwIfShutdownInterrupted) : undefined);
+        ? queue.createExecutionAuthority(job.jobId, claimToken, throwIfShutdownInterrupted) : undefined);
     } catch (err: unknown) {
       return await recordPromotionFailure(err, true);
     }

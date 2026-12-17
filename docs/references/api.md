@@ -49,6 +49,8 @@ Named Knowledge Assets use the lifecycle route family below. The active publishi
 | Read WM quads | `GET /api/knowledge-assets/{name}/wm/quads` |
 | Read lifecycle descriptor | `GET /api/knowledge-assets/{name}` |
 
+Both VM publish routes preserve an explicit `options.publishEpochs`. Initial PCA funding requires the signing wallet to be registered with an active, funded account and the lifetime to **exactly equal** its `lockDurationEpochs`. A shorter or longer lifetime charges full TRAC to the signing wallet or fails if it cannot pay. Omit the field to allow automatic selection. See [PCA payment examples](../use-dkg/publishing-conviction.md#which-wallet-pays-for-an-initial-publish).
+
 Both VM publish routes accept `options.publisherNodeIdentityIdOverride`. Use a non-negative decimal string; `0` means explicit no-attribution. Omit the option to use the publisher wallet's resolved default identity, which may also be `0`. Optional node attribution for a separate publisher wallet can be configured through `/api/operational-wallets`.
 
 For exact request bodies, response shapes, and MCP tool names, use [Node Skill](node-skill.md).

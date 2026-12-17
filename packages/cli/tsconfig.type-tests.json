@@ -34,6 +34,11 @@
     "test/read-graphs-route.test.ts",
     "test/merged-member-revision-native.test.ts",
     "test/read-graphs-command.test.ts",
+    "test/blazegraph-heap-move.test.ts",
+    "test/blazegraph-heap-command.test.ts",
+    "test/blazegraph-container-settings.test.ts",
+    "test/_helpers/fake-blazegraph-docker.ts",
+    "test-live/blazegraph-docker-heap-move.test.ts",
     "test/fixtures/cpu-profile-real.fixture.ts"
   ]
 }

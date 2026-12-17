@@ -40,7 +40,10 @@ describe('AgentTitle', () => {
   it('keeps the avatar, framework and operator', () => {
     render({ uri: 'did:dkg:agent:research', name: 'Research Agent', kind: 'ai', color: '#888888', framework: 'claude-code', operatorName: 'Sample operator' });
     expect(container.querySelector('.v10-agent-chip-avatar')?.textContent).toContain('RA');
-    expect(container.querySelector('.v10-agent-chip-sub')?.textContent).toBe('claude-code·driven by Sample operator');
+    // The comma is beside the framework, so the framework's text stays its name.
+    expect(container.querySelector('.v10-agent-chip-fw')?.textContent).toBe('claude-code');
+    expect(container.querySelector('.v10-agent-chip-op')?.textContent).toBe('driven by Sample operator');
+    expect(container.querySelector('.v10-agent-chip-sub')?.textContent).toBe('claude-code,driven by Sample operator');
   });
 
   it('shortens the id of an agent with no name, and shows no empty line', () => {

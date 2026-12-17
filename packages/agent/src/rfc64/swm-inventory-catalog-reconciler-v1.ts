@@ -1,3 +1,4 @@
+import { mapWithConcurrencyAbortAndDrain } from '../map-with-concurrency.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -110,9 +111,10 @@ export async function prepareRfc64SwmInventoryCatalogTargetV1(
     ...inventoryScope,
     bucketCount: '1',
   }) as AuthorCatalogScopeV1;
-  const assets = await resolveCatalogAssetsWithDrainV1(
+  const assets = await mapWithConcurrencyAbortAndDrain(
     rows,
-    async (row, signal): Promise<Rfc64PublicCatalogSuccessorAssetInputV1> => {
+    resolveConcurrencyV1(input.resolveConcurrency),
+    async (row, _index, signal): Promise<Rfc64PublicCatalogSuccessorAssetInputV1> => {
       let resolved: Rfc64PublicCatalogSuccessorAssetInputV1;
       try {
         signal.throwIfAborted();
@@ -129,7 +131,6 @@ export async function prepareRfc64SwmInventoryCatalogTargetV1(
       assertAssetBindsInventoryRow(asset, row);
       return asset;
     },
-    resolveConcurrencyV1(input.resolveConcurrency),
     input.signal,
   );
 
@@ -139,47 +140,6 @@ export async function prepareRfc64SwmInventoryCatalogTargetV1(
     catalogScope,
     assets: Object.freeze(assets),
   });
-}
-
-/** Failed repairs retain ownership of admitted reads until physical retirement. */
-async function resolveCatalogAssetsWithDrainV1<T>(
-  rows: readonly SwmAuthorInventoryRowV1[],
-  resolve: (row: Readonly<SwmAuthorInventoryRowV1>, signal: AbortSignal) => Promise<T>,
-  concurrency: number,
-  externalSignal?: AbortSignal,
-): Promise<T[]> {
-  externalSignal?.throwIfAborted();
-  const controller = new AbortController();
-  const results: T[] = [];
-  let next = 0;
-  let failed = false;
-  let failure: unknown;
-  const stop = (error: unknown) => {
-    if (failed) return;
-    failed = true;
-    failure = error;
-    controller.abort(error);
-  };
-  const onAbort = () => stop(externalSignal!.reason);
-  externalSignal?.addEventListener('abort', onAbort, { once: true });
-  try {
-    await Promise.all(Array.from({
-      length: Math.min(rows.length, concurrency),
-    }, async () => {
-      while (!failed && next < rows.length) {
-        const index = next++;
-        try {
-          results[index] = await resolve(rows[index]!, controller.signal);
-        } catch (error) {
-          stop(error);
-        }
-      }
-    }));
-  } finally {
-    externalSignal?.removeEventListener('abort', onAbort);
-  }
-  if (failed) throw failure;
-  return results;
 }
 
 function checkCatalogCapacity(count: number): void {

@@ -81,6 +81,7 @@ export {
   WORKSPACE_X25519_KEY_BYTES,
   WORKSPACE_ENCRYPTION_NONCE_BYTES,
   generateWorkspaceRecipientEncryptionKey,
+  deriveWorkspaceEncryptionPublicKey,
   encryptWorkspacePayload,
   decryptWorkspacePayload,
   assertSupportedEncryptedWorkspaceEnvelope,

@@ -40,7 +40,7 @@ export function fixture(retryIntervalMs = 5_000, overrides: Partial<ConstructorP
     listLocalAuthorAddresses: () => [AUTHOR],
     acceptsPublicRootLane: () => available,
     readFinalizedPlacementAuthority: readAuthority,
-    readRepairRevision: readRevision,
+    readRepairObservation: () => { const revision = readRevision(); return revision === null ? { kind: 'inactive' } : { kind: 'active', revision }; },
     readPrivateFailure: () => null,
     writePrivateFailures: () => {},
     listFinalizedPrivateRepairs: listPrivateRepairs,

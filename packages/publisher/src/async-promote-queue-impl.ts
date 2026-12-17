@@ -1,3 +1,5 @@
+import { assertPromoteLeaseHeld, createPromoteExecutionAuthority } from './promote-execution-authority.js';
+import { createShareRetention, type ShareRetentionOptions } from './async-promote-retention.js';
 import { isSupportedPromoteFormat, hasPromoteCommitMarkerFormat, isPreCommitMarkerPromoteFormat, hasPromoteStorageLaneFormat } from './async-promote-format.js';
 import { retireFailedPromote, type PromoteRetirementApproval } from './promote-job-retirement.js';
 import type { PromoteLockOperation } from './promote-lock-timing.js';
@@ -110,6 +112,11 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   private readonly admissionTimeoutMs: number;
   private readonly listing: PromoteListingHost;
 
+  /** Bind the passive sweep to this queue's exact store, graph and admission lifetime. */
+  createRetention(options: ShareRetentionOptions) {
+    return createShareRetention({ ...options, store: this.store, graphUri: this.graphUri, admissions: this.admissions });
+  }
+
   /** Compose lifecycle ownership independently of constructing a polling queue. */
   static ownershipReader(store: TripleStore, config: Pick<AsyncPromoteQueueConfig, 'graphUri'> = {}) {
     return createPromoteOwnershipReader(store, config.graphUri);
@@ -195,11 +202,21 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     return this.withMutationLock('bindRecovery', async () => {
       await this.ensureGraph();
       const job = await this.requireJob(jobId);
-      this.assertLeaseHeld(job, claimToken);
+      assertPromoteLeaseHeld(job, claimToken, this.now);
       const bound = bindUnstartedPromoteJob(job, binding, this.now());
       try { await this.writeJob(bound); }
       catch (cause) { throw new PromoteAdmissionUncertainError(jobId, cause); }
       return bound;
+    });
+  }
+
+  createExecutionAuthority(jobId: string, claimToken: string, assertRunning: () => void) {
+    return createPromoteExecutionAuthority(jobId, async () => {
+      assertRunning();
+      const current = await this.getStatus(jobId);
+      assertRunning();
+      if (!current) throw new PromoteJobLeaseError(jobId, 'execution authority no longer held');
+      assertPromoteLeaseHeld(current, claimToken, this.now);
     });
   }
 
@@ -388,7 +405,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     await this.withMutationLock('heartbeat', async () => {
       await this.ensureGraph();
       const job = await this.requireJob(jobId);
-      this.assertLeaseHeld(job, claimToken);
+      assertPromoteLeaseHeld(job, claimToken, this.now);
       const now = this.now();
       const refreshed: PromoteJob = {
         ...job,
@@ -407,7 +424,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     await this.withMutationLock('recordCommitMarker', async () => {
       await this.ensureGraph();
       const job = await this.requireJob(jobId);
-      this.assertLeaseHeld(job, claimToken);
+      assertPromoteLeaseHeld(job, claimToken, this.now);
       const marker: PromoteCommitMarker = {
         promoteStarted: job.commitMarker?.promoteStarted ?? false,
         swmInserted: job.commitMarker?.swmInserted ?? false,
@@ -426,7 +443,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     await this.withMutationLock('succeed', async () => {
       await this.ensureGraph();
       const job = await this.requireJob(jobId);
-      this.assertLeaseHeld(job, claimToken);
+      assertPromoteLeaseHeld(job, claimToken, this.now);
       const succeeded = promoteSuccessTransition(job, snapshot, this.now());
       await this.writeJob(succeeded);
     });
@@ -437,7 +454,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     await this.withMutationLock('succeed', async () => {
       await this.ensureGraph();
       const job = await this.requireJob(jobId);
-      this.assertLeaseHeld(job, claimToken);
+      assertPromoteLeaseHeld(job, claimToken, this.now);
       if (!isBoundPromoteJob(job) || !job.commitMarker?.promoteStarted) {
         throw new Error('Atomic share completion requires a started, bound promote job');
       }
@@ -452,7 +469,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     return this.withMutationLock('fail', async () => {
       await this.ensureGraph();
       const job = await this.requireJob(jobId);
-      this.assertLeaseHeld(job, claimToken);
+      assertPromoteLeaseHeld(job, claimToken, this.now);
       const failure = promoteFailureTransition(job, error, this.now(), this.backoff);
       await this.writeJob(failure.job);
       return failure.transition;
@@ -744,21 +761,6 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       await this.deleteJob(jobId);
       return { outcome: 'cleared' };
     });
-  }
-
-  private assertLeaseHeld(job: PromoteJob, claimToken: string): void {
-    if (job.state !== 'running') {
-      throw new PromoteJobLeaseError(job.jobId, `job is in state '${job.state}', not 'running'`);
-    }
-    if (!job.lease) {
-      throw new PromoteJobLeaseError(job.jobId, 'no lease present');
-    }
-    if (job.lease.claimToken !== claimToken) {
-      throw new PromoteJobLeaseError(job.jobId, 'claim token does not match active lease');
-    }
-    if (job.lease.expiresAt <= this.now()) {
-      throw new PromoteJobLeaseError(job.jobId, 'lease expired');
-    }
   }
 
   private async assertNoActiveConflict(

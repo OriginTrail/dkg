@@ -59,6 +59,8 @@ describe('SparqlHttpStore write requests with read-graph operations', () => {
       expect(missingReadGraphMethods(store, readGraphCapabilitiesOf(store))).toEqual([]);
       expect([...store.readGraphCapabilities.methods].sort()).toEqual(plannedMethods);
       expect(store.readGraphCapabilities.serialUpdates).toBe(false);
+      // A generic endpoint's OFFSET pages need not keep their triples: a build copies a large member graph whole.
+      expect(store.readGraphCapabilities.memberPages).toBeUndefined();
     }
   });
 

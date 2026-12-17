@@ -1,3 +1,4 @@
+import { afterConfirmedGraphScopedVmPublishV1 } from '../../src/internal/confirmed-publish-tail.js';
 import type { ConfirmedCatalogTransactionEvidenceV1 } from '../../src/confirmed-catalog-obligation-error.js';
 /**
  * GH#3081 — one author whose confirmed private placements run through the real post-confirmation
@@ -250,20 +251,6 @@ interface StartPlacementAgentOptionsV1 {
   readonly beforeStart?: (agent: DKGAgent) => void | Promise<void>;
 }
 
-/** What the agent's completion tail takes; both completion paths build it from the queued request. */
-interface ConfirmedVmPublishTailInputV1 {
-  readonly status: PublishResult['status'];
-  readonly confirmedTransaction?: ConfirmedCatalogTransactionEvidenceV1;
-  readonly contextGraphId: string;
-  readonly subGraphName?: string;
-  readonly assertionCoordinate: string;
-  readonly shareOperationId?: string;
-  readonly seal: AssertionSeal;
-  readonly assertionUri: string;
-  readonly ctx: OperationContext;
-  readonly publicationLabel: 'publish' | 'queued publish';
-}
-
 /**
  * The protected and private members of the agent that the fixture instruments or calls, with the
  * signatures their owning classes declare. {@link internalsOf} is the one place the fixture steps
@@ -291,7 +278,6 @@ interface PlacementAgentInternalsV1 {
     }>,
     observer: CatalogPlacementWaiterObserverV1,
   ): Rfc64FinalizedPrivatePlacementRepairRequestV1;
-  afterConfirmedGraphScopedVmPublishV1(input: ConfirmedVmPublishTailInputV1): Promise<void>;
 }
 
 function internalsOf(agent: DKGAgent): PlacementAgentInternalsV1 {
@@ -535,7 +521,7 @@ export async function observeConfirmedV1(
 export async function confirmedSynchronousPublishTailV1(
   agent: DKGAgent, asset: PlacementAssetV1, confirmedTransaction?: ConfirmedCatalogTransactionEvidenceV1,
 ): Promise<void> {
-  await internalsOf(agent).afterConfirmedGraphScopedVmPublishV1({
+  await afterConfirmedGraphScopedVmPublishV1(agent, {
     status: 'confirmed',
     confirmedTransaction,
     contextGraphId: CONTEXT_GRAPH_ID,
@@ -710,7 +696,6 @@ export function createPublicationPathV1(
   config: Partial<AsyncLiftPublisherConfig> = {},
 ): PublicationPathV1 {
   const { agent, clock } = fixture;
-  const internals = internalsOf(agent);
   let ids = 0;
   const queued = new Map<string, { request: KnowledgeAssetVmPublishRequest; asset: PlacementAssetV1 }>();
   const byTxHash = (txHash: string) => {
@@ -756,7 +741,7 @@ export function createPublicationPathV1(
         // with the seal it rebuilds from the queued request.
         const seal = assertionSealFromQueuedKnowledgeAssetVmPublishRequest(request);
         try {
-          await internals.afterConfirmedGraphScopedVmPublishV1({
+          await afterConfirmedGraphScopedVmPublishV1(agent, {
             status: 'confirmed',
             contextGraphId: request.contextGraphId,
             subGraphName: request.subGraphName,

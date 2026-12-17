@@ -1,3 +1,4 @@
+import { ValidatedRpcEndpoint } from '../src/validated-rpc-endpoint.js';
 // SPDX-License-Identifier: Apache-2.0
 
 import { Contract, ethers, type JsonRpcProvider } from 'ethers';
@@ -87,7 +88,7 @@ describe('Context Graph name-hash historical ABI path', () => {
         providers: () => [provider],
         rpcUrls: () => ['http://history.test.invalid'],
         scanPageSize: () => 2,
-        ensureConfiguredStaticChainIdValidated: async () => 31337n,
+        endpointFor: (provider) => new ValidatedRpcEndpoint(provider, 'https://fixture.invalid'),
         rebindContract: () => ({
           getLatestContextGraphId: async (options?: { blockTag?: number }) => {
             providerHighWaterReads.push(options);
