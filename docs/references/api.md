@@ -120,6 +120,21 @@ A job whose stored payload cannot be decoded is skipped. A page that cannot be p
 
 The CLI wraps both lists: [`dkg ka share-jobs` and `dkg publisher jobs`](cli.md#listing-async-jobs) take `--page-size`, `--cursor` and `--all`. What each job state and response means for a client is in [Async Share and Publish Jobs](../build/async-jobs.md).
 
+## Restoring Agent Context sessions
+
+Chat turns live in a root working-memory assertion. They can exist even when `GET /api/sub-graph/list?contextGraphId=agent-context` returns an empty `subGraphs` array.
+
+On the configured chat graph, a node operator can follow the `rootMemory.sessions` link in the inventory response. It advertises a retrieval route even before the first chat. It reveals no session IDs, message counts or assertion contents.
+
+```json
+{"contextGraphId":"agent-context","subGraphs":[],"rootMemory":{"view":"working-memory","sessions":"/api/memory/sessions"}}
+```
+
+1. Call `GET /api/memory/sessions?limit=100` with operator credentials to list recent sessions. The default limit is 20 and the maximum is 100.
+2. URL-encode the `session` field as one path segment. Call `GET /api/memory/sessions/{encodedSessionId}` to read `messages`. A known session ID can be used directly even if it falls outside the recent list.
+
+Older nodes may omit `rootMemory`. Try the session endpoint directly on those versions. No migration, recursive graph scan or new subgraph is required.
+
 ## Listing context graphs
 
 `GET /api/context-graph/list` answers `{ "contextGraphs": [...] }` with the context graphs the node knows about that the caller may see. That answer is unchanged. On a node that has discovered many graphs on chain, most rows are graphs the node knows only by their on-chain name hash (`nameKnown: false`), and the `onChain` facts make up a large part of the answer. Three opt-in parameters narrow it:
