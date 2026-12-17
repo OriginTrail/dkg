@@ -76,12 +76,11 @@ async function indexPackages(repoRoot: string): Promise<{ packages: PkgInfo[]; q
   const packages: PkgInfo[] = [];
 
   const workspaceYaml = join(repoRoot, 'pnpm-workspace.yaml');
-  if (!existsSync(workspaceYaml)) return { packages, quads };
-
-  const raw = await readFile(workspaceYaml, 'utf-8');
+  const workspace = existsSync(workspaceYaml);
+  const raw = workspace ? await readFile(workspaceYaml, 'utf-8') : '';
 
   // Parse workspace patterns — handles both quoted ("packages/*") and bare (- .) entries
-  const patterns: string[] = [];
+  const patterns: string[] = workspace ? [] : ['.'];
   for (const match of raw.matchAll(/^\s*-\s+"?([^"\n]+?)"?\s*$/gm)) {
     patterns.push(match[1].trim());
   }
@@ -662,6 +661,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
 
   // Index packages
   const { packages, quads: pkgQuads } = await indexPackages(repoRoot);
+  const standalone = !existsSync(join(repoRoot, 'pnpm-workspace.yaml'));
   allQuads.push(...pkgQuads);
 
   // Build a map of directory → package name
@@ -712,7 +712,8 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
 
   for (const extractor of CODE_EXTRACTORS) {
     for (const pkg of packages) {
-      for (const relRoot of extractor.roots) {
+      // Single-package repositories can also have their entry point at the root.
+      for (const relRoot of standalone ? ['.'] : extractor.roots) {
         const rootDir = join(repoRoot, pkg.path, relRoot);
         if (!existsSync(rootDir)) continue;
 

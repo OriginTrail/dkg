@@ -12,6 +12,20 @@ async function write(path: string, content: string): Promise<void> {
 describe('indexRepository', () => {
   let repoRoot = '';
 
+  it('indexes a standalone package once, including root files and excluding dependencies', async () => {
+    await rm(join(repoRoot, 'pnpm-workspace.yaml'));
+    await rm(join(repoRoot, 'packages'), { recursive: true });
+    await write(join(repoRoot, 'package.json'), JSON.stringify({ name: 'single' }));
+    await write(join(repoRoot, 'index.js'), 'export function start() {}');
+    await write(join(repoRoot, 'src/lib.ts'), 'export function helper() {}');
+    await write(join(repoRoot, 'node_modules/other/index.js'), 'function ignored() {}');
+    const result = await indexRepository(repoRoot);
+    expect(result.packageCount).toBe(1);
+    expect(result.moduleCount).toBe(2);
+    expect(result.quads.some(q => q.subject.includes('single'))).toBe(true);
+    expect(JSON.stringify(result.quads)).not.toContain('node_modules');
+  });
+
   beforeEach(async () => {
     repoRoot = await mkdtemp(join(tmpdir(), 'dkg-indexer-test-'));
 
