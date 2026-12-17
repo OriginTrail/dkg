@@ -18,11 +18,11 @@ import type { PromoteListingHost } from './promote-job-page.js';
 import { sweepPostCommitFailures } from './promote-post-commit-sweep.js';
 import { isBoundPromoteJob, snapshotPromoteRequest, claimPromoteJob } from './bound-promote-job.js';
 import { DEFAULT_PROMOTE_RETRY_TUNING } from './promote-retry-policy.js';
-import { countLeaseRecovery, isAutomaticallyRecoverablePostCommitFailure, missingStorageLaneForAuthorOnlyJob, promoteFailureTransition, requiresManualInspection } from './async-promote-recovery-policy.js';
+import { isAutomaticallyRecoverablePostCommitFailure, missingStorageLaneForAuthorOnlyJob, promoteFailureTransition, requiresManualInspection } from './async-promote-recovery-policy.js';
 /** RDF queue: immutable bound replay or conservative legacy recovery; one owner per assertion. */
 
 import { controlStoreOptions, deleteByPatternWithoutCount, withoutDefaultStoreWorkPriority, withoutShareStoreHold, type TripleStore } from '@origintrail-official/dkg-storage';
-import { withoutAsyncAdmissionDiagnosticContext } from '@origintrail-official/dkg-core';
+import { asyncAdmissionUsage, withoutAsyncAdmissionDiagnosticContext } from '@origintrail-official/dkg-core';
 import { type TerminalJobClearOutcome } from './terminal-job-clear.js';
 import { isSafeJobId } from './job-id.js';
 import {
@@ -492,15 +492,17 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       { state: ['running'] },
       'publisher.asyncPromote.recoverExpired',
     );
-
     const summary: PromoteRecoverySummary = { reclaimed: 0, abandoned: 0 };
-
+    const record = (outcome: 'reclaimed' | 'abandoned'): void => {
+      summary[outcome]++;
+      asyncAdmissionUsage.recordShareLeaseOutcome(outcome);
+    };
     for (const job of running) {
       const expiresAt = job.lease?.expiresAt ?? 0;
       if (expiresAt > now) continue; // lease still valid; worker is fine
 
       if (await this.abandonIfMissingStorageLane(job, now)) {
-        countLeaseRecovery(summary, 'abandoned');
+        record('abandoned');
         continue;
       }
 
@@ -513,7 +515,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
           `recovery conflict: active promote job ${conflicting.job.jobId} already owns this assertion`,
           `Startup recovery found active promote job ${conflicting.job.jobId} for the same assertion`,
         );
-        countLeaseRecovery(summary, 'abandoned');
+        record('abandoned');
         continue;
       }
 
@@ -539,7 +541,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
           formatVersion: ASYNC_PROMOTE_QUEUE_FORMAT_VERSION,
         };
         await this.writeJob(reclaimedJob);
-        countLeaseRecovery(summary, 'reclaimed');
+        record('reclaimed');
         continue;
       }
 
@@ -566,7 +568,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
             ? 'Worker crashed after SWM insert; recovery aborted to prevent duplicate gossip'
             : 'Worker lease expired during promote; recovery aborted to prevent duplicate SWM/gossip'),
       );
-      countLeaseRecovery(summary, 'abandoned');
+      record('abandoned');
     }
 
     return summary;

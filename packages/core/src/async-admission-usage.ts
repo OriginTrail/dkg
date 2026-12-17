@@ -155,18 +155,25 @@ export class AsyncAdmissionUsage {
     });
   }
 
-  /** Counts what a share lease sweep reclaimed and abandoned, and returns the summary unchanged. */
+  /** Report each committed transition, even if a later job aborts the sweep. */
+  recordShareLeaseOutcome(outcome: 'reclaimed' | 'abandoned'): void {
+    this.addShareLeaseOutcome(outcome, 1);
+  }
+
+  /** Compatibility for callers reporting completed sweeps. */
   recordShareLeaseRecovery<T extends { reclaimed: number; abandoned: number }>(summary: T): T {
     safely(() => {
-      const reclaimed = count(summary?.reclaimed);
-      const abandoned = count(summary?.abandoned);
-      this.shareReclaimed += reclaimed;
-      this.shareAbandoned += abandoned;
-      const metrics = getMetrics();
-      if (reclaimed > 0) metrics.asyncQueueLeaseRecoveriesTotal.add(reclaimed, { queue: 'share', outcome: 'reclaimed' });
-      if (abandoned > 0) metrics.asyncQueueLeaseRecoveriesTotal.add(abandoned, { queue: 'share', outcome: 'abandoned' });
+      this.addShareLeaseOutcome('reclaimed', count(summary?.reclaimed));
+      this.addShareLeaseOutcome('abandoned', count(summary?.abandoned));
     });
     return summary;
+  }
+
+  private addShareLeaseOutcome(outcome: 'reclaimed' | 'abandoned', amount: number): void {
+    if (!amount || (outcome !== 'reclaimed' && outcome !== 'abandoned')) return;
+    if (outcome === 'reclaimed') this.shareReclaimed += amount;
+    else this.shareAbandoned += amount;
+    safely(() => { getMetrics().asyncQueueLeaseRecoveriesTotal.add(amount, { queue: 'share', outcome }); });
   }
 
   /** Times one share `claimNext`, whether it resolves or rejects, and passes the outcome through. */
