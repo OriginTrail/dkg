@@ -164,8 +164,8 @@ export function catchupPeerPlaneEvidence(
     fromAuthority?: boolean;
     /**
      * Shared memory: the agent accepted no row of the graph from this peer
-     * during the job. Asked only of a round that broke off part-way
-     * ({@link catchupRoundBrokeOffAnswer}); absent means rows may have arrived.
+     * during the job. False also covers rows received before a failed
+     * readmission. Absent means the driver has no delivery observation.
      */
     deliveredNoRows?: boolean;
   },
@@ -185,7 +185,11 @@ export function catchupPeerPlaneEvidence(
     // treating it as unresolved evidence would stop a genuinely empty graph from
     // ever settling on a lossy network.
     const answeredButUnresolved = (plane.failedPeers ?? 0) === 0;
-    if (!answeredButUnresolved) return none;
+    // A failed readmission describes only the last attempt. A previous
+    // attempt of this round may already have delivered unverified rows.
+    if (!answeredButUnresolved && !(options.plane === 'shared-memory' && options.deliveredNoRows === false)) {
+      return none;
+    }
     // It began to answer and broke off, having delivered no row: nothing it
     // told us is missing here. It stands aside with its broken phases.
     if (options.plane === 'shared-memory'

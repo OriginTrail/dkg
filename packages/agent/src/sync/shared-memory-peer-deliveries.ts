@@ -1,5 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+const requestScope = new AsyncLocalStorage<SharedMemoryRequestScope>();
+
+/**
+ * One caller's shared-memory transfer. A caller joining an existing single
+ * flight waits on its physical requests too. A caller queued behind a different
+ * flight must never inherit that flight's silence, even for the same graph.
+ */
+export class SharedMemoryRequestScope {
+  #transfer = Symbol();
+
+  run<T>(work: () => T): T {
+    return requestScope.run(this, work);
+  }
+
+  static join(transfer: SharedMemoryRequestScope): void {
+    const caller = requestScope.getStore();
+    if (caller) caller.#transfer = transfer.#transfer;
+  }
+
+  matches(transfer: SharedMemoryRequestScope | undefined): boolean {
+    return transfer !== undefined && this.#transfer === transfer.#transfer;
+  }
+}
+
 /**
  * When each peer last delivered rows of a graph's shared memory, as this node
  * accepted them page by page. A catch-up asks about a peer whose round is still
@@ -42,7 +68,7 @@ export class SharedMemoryPeerDeliveries {
   /** Whether this node still keeps a continuation from the peer for the graph. */
   readonly #retainers = new Set<(peerId: string, contextGraphId: string) => boolean>();
   /** When each request still unanswered was sent, by peer and graph. */
-  readonly #unanswered = new Map<string, Set<{ readonly sentAtMs: number }>>();
+  readonly #unanswered = new Map<string, Set<{ readonly sentAtMs: number; scope?: SharedMemoryRequestScope }>>();
 
   constructor(options: { readonly now?: () => number } = {}) {
     this.#now = options.now ?? (() => Date.now());
@@ -74,7 +100,7 @@ export class SharedMemoryPeerDeliveries {
    */
   asking(peerId: string, contextGraphId: string): () => void {
     const key = deliveryKey(peerId, contextGraphId);
-    const request = { sentAtMs: this.#now() };
+    const request = { sentAtMs: this.#now(), scope: requestScope.getStore() };
     let requests = this.#unanswered.get(key);
     if (!requests) {
       requests = new Set();
@@ -90,14 +116,17 @@ export class SharedMemoryPeerDeliveries {
 
   /**
    * How long the peer has left a request of the graph unanswered: since the
-   * oldest one this node still waits on. `undefined` while it waits on none.
+   * oldest one this node still waits on. With a scope, only requests of the
+   * transfer that caller started or joined count. Undefined while none are open.
    */
-  unansweredForMs(peerId: string, contextGraphId: string): number | undefined {
+  unansweredForMs(peerId: string, contextGraphId: string, scope?: SharedMemoryRequestScope): number | undefined {
     const requests = this.#unanswered.get(deliveryKey(peerId, contextGraphId));
     if (!requests) return undefined;
     let oldestMs = Number.POSITIVE_INFINITY;
-    for (const { sentAtMs } of requests) oldestMs = Math.min(oldestMs, sentAtMs);
-    return Math.max(0, this.#now() - oldestMs);
+    for (const request of requests) {
+      if (!scope || scope.matches(request.scope)) oldestMs = Math.min(oldestMs, request.sentAtMs);
+    }
+    return Number.isFinite(oldestMs) ? Math.max(0, this.#now() - oldestMs) : undefined;
   }
 
   /**

@@ -1136,6 +1136,7 @@ export class ProtocolRouter {
         parallelPaths,
         signal: multipathSignalWithStop,
         maxReadBytes,
+        onSubmitted: tellSubmitted,
       });
       if (multipathResult !== null) {
         const totalDurationMs = Date.now() - startedAt;
@@ -1146,10 +1147,7 @@ export class ProtocolRouter {
         }
         return multipathResult.response;
       }
-      // All multi-path candidates failed (or fewer than 2 existed) —
-      // fall through to the single-path retry loop. The single-path
-      // does resolver-prime + dialProtocol with the full 3x retry
-      // budget, so we get cold-peer recovery for free.
+      // Cold peers and exhausted races fall back to the normal dial and retry loop.
     }
 
     if (!this.peerResolver && !this.warnedMissingResolver) {
@@ -1711,6 +1709,7 @@ export async function raceMultiPath(args: {
   parallelPaths: number;
   signal: AbortSignal;
   maxReadBytes: number;
+  onSubmitted?: () => void;
 }): Promise<MultiPathResult | null> {
   const { protocolId, data, parallelPaths, signal, maxReadBytes } = args;
   if (signal.aborted) throw asAbortError(signal.reason);
@@ -1778,6 +1777,7 @@ export async function raceMultiPath(args: {
       throw new Error('multipath: stream returned in closed state');
     }
     stream.send(data);
+    args.onSubmitted?.();
     await stream.close({ signal: pathSignal });
     return await readAllWithSignal(stream, maxReadBytes, pathSignal);
   });

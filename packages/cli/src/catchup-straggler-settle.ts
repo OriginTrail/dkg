@@ -15,7 +15,7 @@
 // deferral, say) still counts.
 
 import {
-  SHARED_MEMORY_DELIVERY_LOOKBACK_MS,
+  SHARED_MEMORY_DELIVERY_LOOKBACK_MS, type SharedMemoryRequestScope,
   mapWithConcurrency,
   sharedMemoryPeerDeliveriesFor,
 } from '@origintrail-official/dkg-agent';
@@ -202,11 +202,14 @@ export function catchupPeersQuietForGrace(
   peerIds: readonly string[],
   jobStartedAtMs: number,
   graceMs: number,
+  scopes?: ReadonlyMap<string, SharedMemoryRequestScope>,
 ): string[] {
   const deliveries = sharedMemoryPeerDeliveriesFor(agent);
   const delivered = new Set(catchupPeersThatDeliveredRows(agent, contextGraphId, peerIds, jobStartedAtMs));
   return peerIds.filter((peerId) => {
-    const unansweredForMs = deliveries.unansweredForMs(peerId, contextGraphId);
+    const scope = scopes?.get(peerId);
+    if (scopes && !scope) return false;
+    const unansweredForMs = deliveries.unansweredForMs(peerId, contextGraphId, scope);
     return unansweredForMs !== undefined && unansweredForMs >= graceMs && !delivered.has(peerId);
   });
 }

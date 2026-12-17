@@ -2,7 +2,7 @@ import { Worker } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
-  authoritativeSyncPeerId,
+  authoritativeSyncPeerId, SharedMemoryRequestScope,
   classifyDurableProgress,
   normalizeDurableSyncResult,
   normalizeSyncAdmissionSource,
@@ -623,18 +623,15 @@ export interface CatchupRunner {
 }
 
 type PendingRun = {
+  contextGraphId: string;
+  scopes: Map<string, SharedMemoryRequestScope>;
   resolve: (value: CatchupJobResult) => void;
-  reject: (error: Error) => void;
-};
-
-type PendingInvoke = {
-  resolve: (value: unknown) => void;
   reject: (error: Error) => void;
 };
 
 type WorkerMessage =
   | { type: 'run-result'; runId: number; result?: CatchupJobResult; error?: string }
-  | { type: 'invoke'; invokeId: number; method: string; args: unknown[] };
+  | { type: 'invoke'; runId?: number; invokeId: number; method: string; args: unknown[] };
 
 export function createCatchupRunner(agent: DKGAgent): CatchupRunner {
   return new WorkerCatchupRunner(agent);
@@ -715,7 +712,7 @@ class WorkerCatchupRunner implements CatchupRunner {
     if (this.workerFailure) return Promise.reject(this.workerFailure);
     const runId = this.nextRunId++;
     const job = new Promise<CatchupJobResult>((resolve, reject) => {
-      this.pendingRuns.set(runId, { resolve, reject });
+      this.pendingRuns.set(runId, { resolve, reject, contextGraphId: request.contextGraphId, scopes: new Map() });
       this.worker.postMessage({
         type: 'run',
         runId,
@@ -740,7 +737,14 @@ class WorkerCatchupRunner implements CatchupRunner {
 
   private async handleInvoke(message: Extract<WorkerMessage, { type: 'invoke' }>): Promise<void> {
     try {
-      const result = await this.invokeAgent(message.method, message.args);
+      const { method, args, runId } = message;
+      const pending = runId === undefined ? undefined : this.pendingRuns.get(runId);
+      const invoke = () => this.invokeAgent(method, args, runId);
+      // One scope per admission. During a local retry delay the previous
+      // request has ended and cannot qualify the next call as quiet.
+      const scope = pending && method === 'syncSharedMemory' ? new SharedMemoryRequestScope() : undefined;
+      if (scope && pending) pending.scopes.set(args[0] as string, scope);
+      const result = await (scope ? scope.run(invoke) : invoke());
       this.worker.postMessage({ type: 'invoke-result', invokeId: message.invokeId, result });
     } catch (error) {
       this.worker.postMessage({
@@ -751,9 +755,23 @@ class WorkerCatchupRunner implements CatchupRunner {
     }
   }
 
-  private async invokeAgent(method: string, args: unknown[]): Promise<unknown> {
+  private async invokeAgent(method: string, args: unknown[], runId?: number): Promise<unknown> {
     const agent = this.agent as any;
+    const pending = runId === undefined ? undefined : this.pendingRuns.get(runId);
     switch (method) {
+      case 'settleCatchup': {
+        // The worker offers its final result after all asynchronous bookkeeping.
+        // Check and commit in this host turn. If rows arrived in transit, the
+        // worker still owns the rounds and can fold their actual outcomes.
+        if (!pending || runId === undefined) throw new Error('Catch-up run is no longer pending');
+        const [result, peers, started] = args as [CatchupJobResult, string[], number];
+        const delivered = catchupPeersThatDeliveredRows(agent, pending.contextGraphId, peers, started);
+        if (delivered.length === 0) {
+          this.pendingRuns.delete(runId);
+          pending.resolve(result);
+        }
+        return delivered;
+      }
       case 'prepareCatchup': {
         const [contextGraphId, includeSharedMemory = true] = args as [string, boolean?];
         if (includeSharedMemory) this.selectedLaneWait.begin(contextGraphId);
@@ -980,7 +998,8 @@ class WorkerCatchupRunner implements CatchupRunner {
       case 'sharedMemoryPeersDelivered':
         return catchupPeersThatDeliveredRows(agent, ...(args as [string, string[], number]));
       case 'sharedMemoryPeersQuiet':
-        return catchupPeersQuietForGrace(agent, ...(args as [string, string[], number, number]));
+        if (!pending) return [];
+        return catchupPeersQuietForGrace(agent, ...(args as [string, string[], number, number]), pending.scopes);
       default:
         throw new Error(`Unknown catch-up worker invoke method: ${method}`);
     }

@@ -17,7 +17,7 @@
 import { runCatchupThroughBridge } from './helpers/catchup-runner-worker-test-harness.js';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  emptySharedMemorySyncResult,
+  CATCHUP_MAX_CONCURRENT_PEER_SYNCS, emptySharedMemorySyncResult,
   sharedMemoryPeerDeliveriesFor,
   type DKGAgent,
 } from '@origintrail-official/dkg-agent';
@@ -144,9 +144,10 @@ type Straggler = (attempt: number, agent: object) => Promise<unknown>;
  * `other` scripts the rounds of one more peer, which otherwise answers empty.
  */
 function walkNode(straggler: Straggler, {
-  legacyDurableLane = false, stragglerPeer = STRAGGLER, asksItself = false, other,
+  legacyDurableLane = false, stragglerPeer = STRAGGLER, asksItself = false, other, roundForPeer,
 }: {
   legacyDurableLane?: boolean;
+  roundForPeer?: (peerId: string, attempt: number, agent: object) => Promise<unknown>;
   stragglerPeer?: string;
   asksItself?: boolean;
   other?: { readonly peer: string; readonly round: (attempt: number) => Promise<unknown> };
@@ -186,6 +187,7 @@ function walkNode(straggler: Straggler, {
     syncSelectedSharedMemoryFromPeerDetailed: async (peerId: string) => {
       asked.push(peerId);
       if (everyPeerAskedAtMs === undefined && new Set(asked).size === WALK.length) everyPeerAskedAtMs = Date.now();
+      if (roundForPeer) return roundForPeer(peerId, asked.filter((id) => id === peerId).length, agent);
       if (peerId === stragglerPeer) {
         stragglerAskedAtMs.push(Date.now());
         const answered = asksItself ? undefined : askStraggler(agent, stragglerPeer);
@@ -404,6 +406,98 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
 
     await vi.advanceTimersByTimeAsync(ROUND_BOUND_MS);
     expect(node.stragglerEndedAtMs).toHaveLength(2);
+  });
+
+  it('cannot borrow an unanswered background request while waiting for admission', async () => {
+    const node = walkNode(async (_attempt, agent) => {
+      await sleep(30_000);
+      const end = askStraggler(agent);
+      await sleep(1_000);
+      end();
+      sharedMemoryPeerDeliveriesFor(agent).record(STRAGGLER, CG, PAGE_ROWS);
+      return resetAfterPage();
+    }, { asksItself: true });
+    setTimeout(askStraggler(node.agent), 25_000);
+
+    const { result } = await runJob(node);
+    expect(node.stragglerEndedAtMs).toHaveLength(1);
+    expect(classify(result)).toMatchObject(UNSYNCED);
+  });
+
+  it('counts a peer that delivers rows during final metadata refresh', async () => {
+    let release!: () => void;
+    const refreshing = new Promise<void>((resolve) => { release = resolve; });
+    const node = walkNode(async (_attempt, agent) => {
+      await refreshing;
+      sharedMemoryPeerDeliveriesFor(agent).record(STRAGGLER, CG, PAGE_ROWS);
+      await sleep(2_000);
+      return resetAfterPage();
+    });
+    Object.assign(node.agent, { refreshMetaSyncedFlags: async () => {
+      release();
+      await sleep(1_000);
+    } });
+
+    const { result } = await runJob(node);
+    expect(node.stragglerEndedAtMs).toHaveLength(1);
+    expect(result.cleanPlaneCompletions?.sharedMemory.incompleteResponders).toBe(1);
+    expect(classify(result)).toMatchObject(UNSYNCED);
+  });
+
+  it.each(['reset', 'throw', 'lease refusal'])('keeps rows across a deferred retry followed by a %s', async (failure) => {
+    const node = walkNode(async (attempt, agent) => {
+      await sleep(1_000);
+      if (attempt === 1) return resetAfterPage();
+      if (attempt === 2) {
+        sharedMemoryPeerDeliveriesFor(agent).record(STRAGGLER, CG, PAGE_ROWS);
+        return { ...deferredLocally(), shared: { ...deferredLocally().shared, bytesReceived: 2_048 } };
+      }
+      if (failure === 'throw') throw new Error('transport failed');
+      if (failure === 'lease refusal') throw Object.assign(new Error('revoked'), {
+        code: 'RFC64_SWM_RECOVERY_TARGET_REVOKED',
+      });
+      return resetBeforeFirstPage();
+    });
+
+    const { result } = await runJob(node);
+    expect(node.stragglerAskedAtMs).toHaveLength(3);
+    expect(result.cleanPlaneCompletions?.sharedMemory.incompleteResponders).toBe(1);
+    expect(classify(result)).toMatchObject(UNSYNCED);
+  });
+
+  it.each([false, true])('bounds retry dispatch across waves, with a detached first round: %s', async (detached) => {
+    const cap = CATCHUP_MAX_CONCURRENT_PEER_SYNCS;
+    const retryPeers = new Set(WALK.slice(0, cap + 1));
+    let active = 0;
+    let peak = 0;
+    const retries: number[] = [];
+    const node = walkNode(async () => { throw new Error('unexpected fallback'); }, {
+      roundForPeer: async (peerId, attempt, agent) => {
+        const end = askStraggler(agent, peerId);
+        peak = Math.max(peak, ++active);
+        try {
+          if (attempt === 2) retries.push(Date.now());
+          if ((detached && peerId === WALK.at(-1)) || (!detached && attempt === 2)) {
+            await sleep(ROUND_BOUND_MS);
+            return resetBeforeFirstPage();
+          }
+          await sleep(ANSWER_MS);
+          return attempt === 1 && retryPeers.has(peerId) ? resetAfterPage() : answeredEmpty(peerId);
+        } finally {
+          active -= 1;
+          end();
+        }
+      },
+    });
+
+    const { result, endedAtMs } = await runJob(node);
+    expect(peak).toBeLessThanOrEqual(cap);
+    expect(retries).toHaveLength(detached ? retryPeers.size : cap);
+    expect(endedAtMs - retries[0]!).toBeLessThan(GRACE_MS + 2_000);
+    expect(new Set(node.asked).size).toBe(WALK.length);
+    expect(classify(result)).toMatchObject(SYNCED);
+    await vi.advanceTimersByTimeAsync(ROUND_BOUND_MS);
+    expect(active).toBe(0);
   });
 
   it('keeps the graph unproven when the retry delivers rows and breaks off again', async () => {

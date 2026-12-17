@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 export type { SyncPageFetchOptions } from './sync-page-fetch-options.js';
 import { eligibleDurableBoundarySource, type VerifiedDurableBoundary } from '../durable-recovery-boundary-seed.js';
 import {
@@ -825,13 +826,15 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   // on its own, from that write until its send settles, and nothing is told
   // while this node still admits, routes, dials or queues it, or after the send
   // settled.
-  const sendTellingEachAttempt: SingleUseSyncSender = onRequestSent
+  // A pooled write can run in the previous request's async context.
+  const submitted = onRequestSent && AsyncLocalStorage.bind(onRequestSent);
+  const sendTellingEachAttempt: SingleUseSyncSender = submitted
     ? async (peerId, protocolId, data, timeoutMs, messageId, signal) => {
       let attemptEnded: (() => void) | undefined;
       let settled = false;
       try {
         return await send(peerId, protocolId, data, timeoutMs, messageId, signal, {
-          onSubmitted: () => { if (!settled) attemptEnded ??= onRequestSent(); },
+          onSubmitted: () => { if (!settled) attemptEnded ??= submitted(); },
         });
       } finally {
         settled = true;

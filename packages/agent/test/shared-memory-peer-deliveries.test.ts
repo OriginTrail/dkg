@@ -5,13 +5,14 @@
 // writes it to a stream to the peer until it ends, and a phase the peer began
 // to answer that then broke off is counted apart from one it never answered.
 import { describe, expect, it } from 'vitest';
+import { runSyncSingleFlight } from '../src/sync-single-flight.js';
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import {
   SHARED_MEMORY_DELIVERY_LOOKBACK_MS,
   SHARED_MEMORY_DELIVERY_MAX_ENTRIES,
   SHARED_MEMORY_DELIVERY_RETENTION_MS,
-  SharedMemoryPeerDeliveries,
+  SharedMemoryPeerDeliveries, SharedMemoryRequestScope,
   sharedMemoryPeerDeliveriesFor,
 } from '../src/sync/shared-memory-peer-deliveries.js';
 import { fetchSyncPages } from '../src/sync/requester/page-fetch.js';
@@ -150,6 +151,35 @@ describe('the rows each peer delivered of a graph', () => {
 });
 
 describe('the requests of a graph a peer has left unanswered', () => {
+  it('shares an outstanding request only with callers that join its flight', async () => {
+    const agent = {};
+    const deliveries = new SharedMemoryPeerDeliveries({ now: () => 10 });
+    const owner = new SharedMemoryRequestScope();
+    const joined = new SharedMemoryRequestScope();
+    const queued = new SharedMemoryRequestScope();
+    let finish!: () => void;
+    const barrier = new Promise<void>((resolve) => { finish = resolve; });
+    const flight = (scope: SharedMemoryRequestScope, key: string, run: () => Promise<void>) =>
+      scope.run(() => runSyncSingleFlight(agent, key, run, { scope: 'shared-memory' }));
+    const first = flight(owner, 'A+B', async () => {
+      const end = deliveries.asking('peer', 'A');
+      await barrier;
+      end();
+    });
+    await Promise.resolve();
+    const second = flight(joined, 'A+B', async () => { throw new Error('expected a join'); });
+    const third = flight(queued, 'A', () => barrier);
+    try {
+      expect(deliveries.unansweredForMs('peer', 'A', owner)).toBe(0);
+      expect(deliveries.unansweredForMs('peer', 'A', joined)).toBe(0);
+      expect(deliveries.unansweredForMs('peer', 'A', queued)).toBeUndefined();
+    } finally {
+      finish();
+      await Promise.all([first, second, third]);
+    }
+    expect(deliveries.unansweredForMs('peer', 'A', joined)).toBeUndefined();
+  });
+
   it('tells how long, from the oldest request still open, and nothing once none is', () => {
     const time = clock();
     const deliveries = new SharedMemoryPeerDeliveries({ now: time.now });

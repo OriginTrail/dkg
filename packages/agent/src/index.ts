@@ -677,7 +677,7 @@ export {
 // When each peer last delivered a graph's shared-memory rows: the CLI catch-up
 // walk tells a silent straggler from one that may hold data this node lacks.
 export {
-  SHARED_MEMORY_DELIVERY_LOOKBACK_MS,
+  SHARED_MEMORY_DELIVERY_LOOKBACK_MS, SharedMemoryRequestScope,
   sharedMemoryPeerDeliveriesFor,
 } from './sync/shared-memory-peer-deliveries.js';
 // 2026-07-08 sync-storm mitigation (#1233) — resolve the opt-in `agents/_meta`

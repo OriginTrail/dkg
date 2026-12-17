@@ -44,13 +44,6 @@ import {
 } from './catchup-runner.js';
 import { CatchupDurableRequests } from './catchup-durable-lane.js';
 
-type InvokeResultMessage = {
-  type: 'invoke-result';
-  invokeId: number;
-  result?: unknown;
-  error?: string;
-};
-
 let nextInvokeId = 0;
 const pendingInvokes = new Map<number, {
   resolve: (value: any) => void;
@@ -60,7 +53,8 @@ const pendingInvokes = new Map<number, {
 parentPort!.on('message', async (message: any) => {
   if (message.type === 'run') {
     try {
-      const result = await runCatchup(message.request as CatchupRunRequest);
+      const result = await runCatchup(message.request as CatchupRunRequest, message.runId);
+      if (!result) return; // The host already settled the job atomically.
       parentPort!.postMessage({ type: 'run-result', runId: message.runId, result });
     } catch (error) {
       parentPort!.postMessage({
@@ -114,7 +108,7 @@ interface PeerRound {
   fromSharedMemoryAuthority: boolean;
   durable: CatchupDurableResult | null;
   shared: CatchupSharedMemoryPlane | null;
-  /** Asked of a round that broke off: the agent accepted no row of the graph from the peer. */
+  /** Covers all attempts, including any before a failed readmission. */
   deliveredNoRows?: boolean;
 }
 
@@ -149,7 +143,7 @@ type CatchupPass =
  * dependency.
  */
 async function logPassLine(message: string): Promise<void> {
-  await invoke<null>('logCatchupPass', message).catch(() => {});
+  await invokeHost<null>(undefined, 'logCatchupPass', message).catch(() => {});
 }
 
 /**
@@ -170,7 +164,8 @@ function emptyShared(): SharedMemorySyncResult {
   return emptySharedMemorySyncResult(1);
 }
 
-async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult> {
+async function runCatchup(request: CatchupRunRequest, runId: number): Promise<CatchupJobResult | void> {
+  const invoke = <T>(method: string, ...args: unknown[]) => invokeHost<T>(runId, method, ...args);
   let selectedLaneFoundInactive = false;
   const prepared = await invoke<{
     preferredPeerId?: string;
@@ -217,13 +212,14 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
   const jobStartedAtMs = Date.now();
   const stragglerGraceMs = request.includeSharedMemory && !prepared.isPrivateContextGraph
     ? resolveCatchupStragglerGraceMs(process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS) : undefined;
-  const leftRunning = new Set<string>();
+  // A detached peer keeps its slot until its outstanding call actually ends.
+  const detached = new Set<Promise<PeerRound>>();
   /** The round each peer left answering still runs, and the pass that asked it. */
   const leftRounds = new Map<string, { readonly round: Promise<PeerRound>; readonly pass: CatchupPass }>();
   const brokeOffPeers: string[] = [];
   const peersThatDelivered = (peerIds: readonly string[]): Promise<string[]> => invoke<string[]>(
     'sharedMemoryPeersDelivered', request.contextGraphId, peerIds, jobStartedAtMs,
-  ).catch(() => [...peerIds]);
+  ).then((ids) => Array.isArray(ids) ? ids : [...peerIds], () => [...peerIds]);
 
   const cleanPlaneCompletions: NonNullable<CatchupJobResult['cleanPlaneCompletions']> = {
     durable: {
@@ -396,7 +392,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     }
     peersTried.add(peerId);
     // A peer left answering in the background asks the host for nothing more.
-    const ask = <T>(method: string, ...args: unknown[]): Promise<T> => (leftRunning.has(peerId)
+    const ask = <T>(method: string, ...args: unknown[]): Promise<T> => (leftRounds.has(peerId)
       ? Promise.reject(new Error('left to finish in the background')) : invoke<T>(method, ...args));
     const syncDurable = (
       { priority, source }: CatchupPlaneContext,
@@ -409,6 +405,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
         source,
       )
         .catch(() => createFailedPeerDurableSyncResult()));
+    let deferredShared: CatchupSharedMemoryPlane | undefined;
     const syncSharedMemory = (
       { priority, source }: CatchupPlaneContext,
     ): Promise<CatchupSharedMemoryPlane | NotAttemptedPlane> => {
@@ -434,9 +431,13 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
         .then((result) => {
           if (isCatchupPlaneNotAttempted(result)) {
             if (result.selectedLaneFoundInactive === true) selectedLaneFoundInactive = true;
-            return result;
+            // A lane refusal ends admission retries. Preserve any earlier
+            // partial answer and its diagnostics for the proof accumulator.
+            return deferredShared ? { ...deferredShared, deferredBackpressure: undefined } : result;
           }
-          return normalizeCatchupSharedMemoryResult(result, policy);
+          const normalized = normalizeCatchupSharedMemoryResult(result, policy);
+          if (normalized.deferredBackpressure) deferredShared = normalized;
+          return normalized;
         })
         .catch(() => normalizeCatchupSharedMemoryResult(emptyShared(), policy));
     };
@@ -592,27 +593,8 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     if (shared) {
       const sharedRound = sharedMemoryRound(round)!;
       sharedEvidence = sharedRounds.fold(peerId, sharedRound.shared, sharedRound.options);
-      // The DIAGNOSTIC above counts every deferral, including continuation
-      // ones — that is the honest observability number. The JOB-LEVEL scalar
-      // below must not, and the reason is a behaviour change rather than a
-      // tidy-up.
-      //
-      // `deferredBackpressure > 0` makes the daemon route short-circuit BEFORE
-      // classification (`routes/context-graph.ts`), which is the only path to
-      // `classifyContextGraphCatchupReadiness`, the readiness write, the
-      // subscription state patch and `PROJECT_SYNCED`. Its premise — "an
-      // incomplete round has no readiness to inspect" — holds when the round
-      // was cut short. It is FALSE when pass 1 completed and only a
-      // best-effort EXTRA pass was refused capacity: nothing was lost, and the
-      // readiness pass 1 earned is real.
-      //
-      // Without this gate the continuation loop can demote an already
-      // successful job to `deferred` and discard its readiness, on exactly the
-      // workload #2050 targets — a large public graph under store pressure is
-      // precisely when admission defers. The pass budget's own rationale
-      // anticipates it ("sized so at least two extra passes fit even when a
-      // peer's plane is deferred"), so this is a designed-for state, not an
-      // edge case.
+      // Only first-pass deferrals make the route skip readiness classification.
+      // Later passes are best effort. Keep their deferrals in diagnostics.
       if (pass.mode === 'initial') {
         deferredBackpressure += shared.deferredBackpressure ?? 0;
       }
@@ -658,134 +640,107 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     return sharedEvidence;
   };
 
-  /** A peer's round; one that broke off is asked whether the peer delivered a row. */
+  // A failed readmission can mask an earlier response. Consult delivery
+  // evidence for that outcome as well as for mid-answer interruptions.
   const syncWavePeer = async (peerId: string, pass: CatchupPass): Promise<PeerRound> => {
     const round = await syncPeer(peerId, pass);
-    if (stragglerGraceMs !== undefined && !leftRunning.has(peerId) && round.shared
-      && !round.shared.progress.completedWithoutFailure && catchupRoundBrokeOffAnswer(round.shared.payload)) {
+    const shared = round.shared;
+    if (stragglerGraceMs !== undefined && !leftRounds.has(peerId) && shared
+      && !shared.progress.completedWithoutFailure
+      && (shared.payload.failedPeers > 0 || catchupRoundBrokeOffAnswer(shared.payload))) {
       round.deliveredNoRows = !(await peersThatDelivered([peerId])).includes(peerId);
     }
     return round;
   };
 
-  // Progressive peer walk (issue #2006). The peer list arrives ranked with
-  // RFC-64 SWM providers and the metadata curator first, then known cores and the rest, but
-  // that ordering used never to become *selection*: every sync-capable peer got
-  // a full durable+SWM pull, so a 14-peer testnet downloaded the same graph 5-6
-  // times (147,246 fetched triples for a 24,541-triple graph, ~278MB) and the
-  // node-wide sync-global queue (2 inflight / 4 queued) saturated against
-  // itself.
-  //
-  // Instead, walk escalating waves and stop as soon as each requested plane's
-  // authority has proven it with verified data. Distinct VM and SWM authorities
-  // share the opening wave and each runs only its own plane. With no authority,
-  // this degrades to the previous full bounded fan-out.
-  //
-  // The stop condition is also deliberately POSITIVE-only: an empty round proves
-  // nothing on its own (an unrelated peer and an empty host are byte-identical
-  // on the wire), so emptiness stays a whole-round verdict evaluated by
-  // `catchupPlaneProvenByUnanimousEmpty` after every peer has been walked.
-  //
-  // Tradeoff, stated deliberately: metadata authority alone still proves only
-  // the curator's hosted view. An RFC-64 `completeSwmProviders` entry is a
-  // stronger operator assertion scoped to one accepted public policy; omitting
-  // it retains the ordinary union walk and background convergence.
-  // DKG_CATCHUP_STOP_ON_PROOF=0 restores the previous full fan-out.
-  //
-  // The opening wave is spent on the reachable plane authorities, so it is only
-  // narrowed when at least one heads the ranked list. If none is sync-capable, the
-  // head of the ranked list has no special claim and serialising it would just
-  // add a round-trip to the front of every round, with no early stop to earn it
-  // back. In that case the walk opens at the full concurrency cap — the previous
-  // first-round latency.
-  // The `!== undefined` half is DEFENSIVE, not behavioural, and is called out
-  // as such so it does not read as a load-bearing clause a test should pin:
-  // with no resolvable curator and no sync-capable peers both sides are
-  // `undefined` and would compare equal, but `catchupWaveSizes(0, …)` is `[]`
-  // (pinned in `catchup-concurrency.test.ts`), so a zero-peer walk runs no
-  // waves and the opening width is unobservable. The comparison is what
-  // actually decides: narrow the opening wave only when the authority IS the
-  // peer that wave would contact.
+  // Authorities get the opening wave. With no authority, preserve the
+  // rolling bounded walk so a single slow peer cannot stall dispatch.
   const runWalk = async (
     walkPeers: readonly string[],
     pass: CatchupPass,
   ): Promise<void> => {
-  const isPlaneAuthority = (peerId: string): boolean => (
-    peerId === prepared.authoritativePeerId
-    || authoritativeSharedMemoryPeerIds.has(peerId)
-  );
-  let openingAuthorityCount = 0;
-  while (
-    openingAuthorityCount < walkPeers.length
-    && openingAuthorityCount < CATCHUP_MAX_CONCURRENT_PEER_SYNCS
-    && isPlaneAuthority(walkPeers[openingAuthorityCount]!)
-  ) openingAuthorityCount += 1;
-  // Waves exist ONLY so an authority can cut the walk short. With no authority
-  // resolvable nothing can ever break the loop, so splitting the peer set into
-  // waves cannot save a single fetch — it only adds a barrier between them,
-  // making the round SLOWER than the single bounded pass it replaced. Fall back
-  // to that pass rather than paying for a stop that cannot happen.
-  const canStopEarly = CATCHUP_STOP_ON_PROOF && (
-    prepared.authoritativePeerId !== undefined
-    || authoritativeSharedMemoryPeerIds.size > 0
-  );
-  const waveSizes = canStopEarly
-    ? catchupWaveSizes(
-      walkPeers.length,
-      CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
-      openingAuthorityCount > 0
-        ? openingAuthorityCount
-        : CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
-    )
-    : [walkPeers.length];
-  let cursor = 0;
-  for (const waveSize of waveSizes) {
-    const wave = walkPeers.slice(cursor, cursor + waveSize);
-    if (wave.length === 0) break;
-    cursor += wave.length;
-    // Never cancel a wave member mid-stream: an aborted resumed session is
-    // indistinguishable from a responder supersede. Let the wave finish, then
-    // stop before dispatching the next one.
-    const concurrency = Math.min(CATCHUP_MAX_CONCURRENT_PEER_SYNCS, wave.length);
-    // Pass 1 and the retry settle once the graph is proven and the peers still
-    // answering have delivered no row; a continuation pass only fetches more.
-    const rounds = stragglerGraceMs !== undefined && pass.mode !== 'continuation'
-      ? (await runWaveSettlingOnProof({
-        peers: wave,
-        concurrency,
-        run: (peerId) => syncWavePeer(peerId, pass),
-        graceMs: stragglerGraceMs,
-        // Whatever pass 1 proved, the retry is bounded: it stands aside once
-        // its request has gone a grace unanswered.
-        provenWith: (finished) => pass.mode === 'retry' || sharedRounds.provenWith(
-          finished.flatMap((round) => sharedMemoryRound(round) ?? []),
-          prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0
-            ? { answered: authorityAnswered.sharedMemory }
-            : undefined,
-        ),
-        quiet: (peerIds) => invoke<string[]>(
-          'sharedMemoryPeersQuiet', request.contextGraphId, peerIds, jobStartedAtMs, stragglerGraceMs,
-        ),
-        // The retry asks no durable plane, and every durable answer before it
-        // was counted with its round.
-        mayLeave: (peerId) => !isPlaneAuthority(peerId)
-          && (pass.mode === 'retry' || durableRequests.holdsNoDurableAnswer(peerId)),
-        leave: (peerIds, rounds) => {
-          for (const peerId of peerIds) leftRunning.add(peerId);
-          for (const [peerId, round] of rounds) leftRounds.set(peerId, { round, pass });
-          if (peerIds.length > 0) {
-            void logPassLine(`Catch-up for "${request.contextGraphId}": proven without ${peerIds.length} `
-              + `peer(s) still answering after ${stragglerGraceMs}ms; they finish in the background`);
-          }
-        },
-      })).rounds
-      : await mapWithConcurrency(wave, concurrency, (peerId) => syncWavePeer(peerId, pass));
-    // Pass 1 is the mandatory round; the retry and the continuation passes are
-    // extra. See the deferral gate inside `accumulate`.
-    for (const round of rounds) accumulate(round, pass);
-    settleAuthorityForWave();
-    if (CATCHUP_STOP_ON_PROOF && authorityProvedEverything()) break;
-  }
+    const isPlaneAuthority = (peerId: string): boolean => (
+      peerId === prepared.authoritativePeerId
+      || authoritativeSharedMemoryPeerIds.has(peerId)
+    );
+    let openingAuthorityCount = 0;
+    while (
+      openingAuthorityCount < walkPeers.length
+      && openingAuthorityCount < CATCHUP_MAX_CONCURRENT_PEER_SYNCS
+      && isPlaneAuthority(walkPeers[openingAuthorityCount]!)
+    ) openingAuthorityCount += 1;
+    const canStopEarly = CATCHUP_STOP_ON_PROOF && (
+      prepared.authoritativePeerId !== undefined
+      || authoritativeSharedMemoryPeerIds.size > 0
+    );
+    const waveSizes = canStopEarly
+      ? catchupWaveSizes(
+        walkPeers.length,
+        CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
+        openingAuthorityCount > 0
+          ? openingAuthorityCount
+          : CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
+      )
+      : [walkPeers.length];
+    let cursor = 0;
+    for (const waveSize of waveSizes) {
+      const end = cursor + waveSize;
+      while (cursor < end) {
+        // Keep mandatory coverage even if the last wave filled every slot.
+        // Optional passes can stop instead. Split retries into admitted batches
+        // so a queued retry cannot block the grace for the peers already asked.
+        while (detached.size >= CATCHUP_MAX_CONCURRENT_PEER_SYNCS) {
+          if (pass.mode !== 'initial') return;
+          await Promise.race(detached);
+        }
+        const available = CATCHUP_MAX_CONCURRENT_PEER_SYNCS - detached.size;
+        const wave = walkPeers.slice(cursor, pass.mode === 'retry' ? Math.min(end, cursor + available) : end);
+        cursor += wave.length;
+        const concurrency = Math.min(available, wave.length);
+        // Pass 1 and the retry settle once the graph is proven and the peers still
+        // answering have delivered no row; a continuation pass only fetches more.
+        const rounds = stragglerGraceMs !== undefined && pass.mode !== 'continuation'
+          ? (await runWaveSettlingOnProof({
+            peers: wave,
+            concurrency,
+            run: (peerId) => syncWavePeer(peerId, pass),
+            graceMs: stragglerGraceMs,
+            // Whatever pass 1 proved, the retry is bounded: it stands aside once
+            // its request has gone a grace unanswered.
+            provenWith: (finished) => pass.mode === 'retry' || sharedRounds.provenWith(
+              finished.flatMap((round) => sharedMemoryRound(round) ?? []),
+              prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0
+                ? { answered: authorityAnswered.sharedMemory }
+                : undefined,
+            ),
+            quiet: (peerIds) => invoke<string[]>(
+              'sharedMemoryPeersQuiet', request.contextGraphId, peerIds, jobStartedAtMs, stragglerGraceMs,
+            ),
+            // The retry asks no durable plane, and every durable answer before it
+            // was counted with its round.
+            mayLeave: (peerId) => !isPlaneAuthority(peerId)
+              && (pass.mode === 'retry' || durableRequests.holdsNoDurableAnswer(peerId)),
+            leave: (peerIds, rounds) => {
+              for (const [peerId, round] of rounds) {
+                leftRounds.set(peerId, { round, pass });
+                detached.add(round);
+                const release = () => detached.delete(round);
+                void round.then(release, release);
+              }
+              if (peerIds.length > 0) {
+                void logPassLine(`Catch-up for "${request.contextGraphId}": proven without ${peerIds.length} `
+                  + `peer(s) still answering after ${stragglerGraceMs}ms; they finish in the background`);
+              }
+            },
+          })).rounds
+          : await mapWithConcurrency(wave, concurrency, (peerId) => syncWavePeer(peerId, pass));
+        // Pass 1 is the mandatory round; the retry and the continuation passes are
+        // extra. See the deferral gate inside `accumulate`.
+        for (const round of rounds) accumulate(round, pass);
+        settleAuthorityForWave();
+        if (CATCHUP_STOP_ON_PROOF && authorityProvedEverything()) return;
+      }
+    }
   };
 
   // Pass 1 IS today's walk: same peers, both planes, no deadline. Everything the
@@ -863,21 +818,12 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     }
   }
 
-  // A peer left answering in the background had delivered no row of the graph
-  // when it was left. One that delivers rows before the job ends may hold rows
-  // this node lacks: the job waits for its round after all, as for a straggler
-  // that delivered rows, and counts it. Unless it finished cleanly it counts as
-  // an incomplete responder at least, even where a host call refused once the
-  // peer was left made the round read as one that never answered.
-  for (let left = [...leftRounds.keys()]; left.length > 0;) {
-    const delivered = await peersThatDelivered(left);
-    if (delivered.length === 0) break;
-    left = left.filter((peerId) => !delivered.includes(peerId));
-    await logPassLine(`Catch-up for "${request.contextGraphId}": waiting for ${delivered.length} peer(s) `
-      + 'left answering, which delivered rows of the graph since');
+  // Count a late answer once, even when a later admission was denied.
+  const foldDelivered = async (delivered: readonly string[]) => {
     for (const peerId of delivered) {
       const { round, pass } = leftRounds.get(peerId)!;
       const finished = await round.catch(() => undefined);
+      leftRounds.delete(peerId);
       const evidence = finished && accumulate(finished, pass);
       if (!finished?.shared?.progress.completedWithoutFailure && !evidence?.incompleteResponders) {
         addCatchupPlaneEvidence(cleanPlaneCompletions.sharedMemory, {
@@ -885,7 +831,8 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
         });
       }
     }
-  }
+  };
+  if (leftRounds.size) await foldDelivered(await peersThatDelivered([...leftRounds.keys()]));
 
   // A curator we resolved but never heard cleanly from makes the round
   // incomplete rather than empty. Recorded per plane, since a curator can answer
@@ -904,12 +851,11 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
   }
 
   diagnostics.noProtocolPeers = noProtocolPeers;
-  const sharedMemorySynced = sharedRounds.diagnostics.insertedDataTriples;
   if (deferredBackpressure === 0) {
-    await invoke('finalizeCatchup', request.contextGraphId, dataSynced, sharedMemorySynced);
+    await invoke('finalizeCatchup', request.contextGraphId, dataSynced, sharedRounds.diagnostics.insertedDataTriples);
   }
-
-  return {
+  const durableReport = await durableRequests.report(() => invoke('catalogOwnsDurablePlane', request.contextGraphId));
+  const snapshot = (): CatchupJobResult => ({
     ...(selectedLaneFoundInactive ? { selectedLaneFoundInactive: true as const } : {}),
     connectedPeers: prepared.connectedPeers,
     totalPeers: prepared.connectedPeers,
@@ -921,20 +867,29 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     peersNotAttempted: syncCapable.length - peersTried.size,
     deferredBackpressure,
     dataSynced,
-    sharedMemorySynced,
+    sharedMemorySynced: sharedRounds.diagnostics.insertedDataTriples,
     denied: deniedPeers.size > 0,
     deniedPeers: deniedPeers.size,
     cleanPlaneCompletions,
     diagnostics,
-    // Asked after the walk: the graph's RFC-64 authority can arrive while it runs.
-    ...await durableRequests.report(() => invoke('catalogOwnsDurablePlane', request.contextGraphId)),
-  };
+    ...durableReport,
+  });
+
+  // A worker-side check alone races the last message to the host. Offer the
+  // result and remaining peers together. Each rejection removes at least one
+  // peer, so even a burst of late pages cannot keep the handshake spinning.
+  while (leftRounds.size) {
+    const delivered = await invoke<string[]>('settleCatchup', snapshot(), [...leftRounds.keys()], jobStartedAtMs);
+    if (!delivered.length) return;
+    await foldDelivered(delivered);
+  }
+  return snapshot();
 }
 
-function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
+function invokeHost<T>(runId: number | undefined, method: string, ...args: unknown[]): Promise<T> {
   const invokeId = nextInvokeId++;
   return new Promise<T>((resolve, reject) => {
     pendingInvokes.set(invokeId, { resolve, reject });
-    parentPort!.postMessage({ type: 'invoke', invokeId, method, args });
+    parentPort!.postMessage({ type: 'invoke', runId, invokeId, method, args });
   });
 }
