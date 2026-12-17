@@ -749,7 +749,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
   protected async resolveLiveOnChainAccessPolicyState(this: DKGAgent,
     onChainId: string,
     opCtx?: OperationContext,
-    options: { signal?: AbortSignal; freshness?: 'live' | 'bounded' } = {},
+    options: { signal?: AbortSignal; freshness?: 'live' | 'bounded'; reportInactive?: boolean } = {},
   ): Promise<LiveOnChainAccessPolicyState> {
     const readLiveness = this.chain.isContextGraphActiveOnChain;
     const readAccessPolicy = this.chain.getContextGraphAccessPolicy;

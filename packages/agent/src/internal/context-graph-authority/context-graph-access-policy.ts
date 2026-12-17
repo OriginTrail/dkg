@@ -82,7 +82,7 @@ export async function resolveLiveOnChainAccessPolicyState(
   dependencies: LiveOnChainAccessPolicyDependencies,
   onChainId: string,
   opCtx?: OperationContext,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; reportInactive?: boolean } = {},
 ): Promise<LiveOnChainAccessPolicyState> {
   let numericId: bigint;
   try {
@@ -135,7 +135,8 @@ export async function resolveLiveOnChainAccessPolicyState(
     return { kind: 'unavailable', reason: 'chain-access-policy-timeout', detail };
   }
   if (live.value !== true) {
-    return { kind: 'unavailable', reason: 'chain-access-policy-unknown' };
+    return { kind: 'unavailable', reason: 'chain-access-policy-unknown',
+      ...(options.reportInactive && live.value === false ? { inactive: true } : {}) };
   }
 
   // Never trust the cache for a security downgrade. Numeric ids can be reused
@@ -199,7 +200,7 @@ async function resolveFromLiveAuthority(
   numericId: bigint,
   onChainId: string,
   opCtx: OperationContext | undefined,
-  options: { signal?: AbortSignal },
+  options: { signal?: AbortSignal; reportInactive?: boolean },
 ): Promise<LiveOnChainAccessPolicyState | 'unsupported'> {
   let read: BoundedPolicyRead<ContextGraphLiveAuthority | null>;
   try {
@@ -241,8 +242,10 @@ async function resolveFromLiveAuthority(
     return { kind: 'unavailable', reason: 'chain-access-policy-timeout', detail };
   }
   const authority = read.value;
-  if (authority === null) return { kind: 'unavailable', reason: 'chain-access-policy-unknown' };
-  if (authority.active !== true) return { kind: 'unavailable', reason: 'chain-access-policy-unknown' };
+  if (authority === null || authority.active !== true) {
+    return { kind: 'unavailable', reason: 'chain-access-policy-unknown',
+      ...(options.reportInactive && (authority === null || authority.active === false) ? { inactive: true } : {}) };
+  }
   const policy = authority.accessPolicy;
   if (policy === 0 || policy === 1) {
     dependencies.cacheAccessPolicy(onChainId, policy);

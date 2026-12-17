@@ -1109,9 +1109,10 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
        * decides whether a roster-mutating transaction is sent.
        */
       freshness?: 'live' | 'bounded';
+      requireCurrentRegistration?: boolean;
     } = {},
   ): Promise<RegisteredContextGraphAuthority> {
-    const registration = await this.resolveContextGraphRegistrationBinding(
+    let registration = await this.resolveContextGraphRegistrationBinding(
       contextGraphId,
       {
         signal: options.signal,
@@ -1127,6 +1128,29 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
         ...(options.freshness === undefined ? {} : { freshness: options.freshness }),
       },
     );
+    // A finalized absence alone cannot authorize a caller at the chain head.
+    // Reuse the canonical name commitment (including subscription aliases).
+    if (options.requireCurrentRegistration && registration.kind === 'unregistered') {
+      const lookup = this.chain.resolveContextGraphIdByNameHash;
+      if (!lookup) return { kind: 'unavailable', reason: 'chain-name-binding-unavailable' };
+      try {
+        const { expectedNameHash } = resolveFinalizedContextGraphNameBindingV1(this, contextGraphId);
+        const current = await runBoundedOperation(
+          signal => lookup.call(this.chain, expectedNameHash, { signal }), {
+            signal: options.signal, label: 'current Context Graph registration',
+            timeoutMs: options.registrationTimeoutMs ?? chainAuthorityReadBudgetsOf(this).requestTimeoutMs,
+          },
+        );
+        if (current !== null) {
+          if (typeof current !== 'bigint' || current <= 0n || current >= 1n << 256n) {
+            return { kind: 'unavailable', reason: 'chain-name-binding-unavailable' };
+          }
+          registration = { kind: 'registered', onChainId: current, provenance: 'name-hash' };
+        }
+      } catch {
+        return { kind: 'unavailable', reason: 'chain-name-binding-unavailable' };
+      }
+    }
     // Preserve source-qualified non-applicability alongside the legacy read
     // fallback; kind='unregistered' alone is deliberately not a VM exemption.
     if (registration.kind !== 'registered') return registration;
@@ -1173,6 +1197,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
           createOperationContext('system'),
           {
             signal: options.signal,
+            ...(options.requireCurrentRegistration ? { reportInactive: true } : {}),
             ...(options.freshness === undefined ? {} : { freshness: options.freshness }),
           },
         );

@@ -162,6 +162,7 @@ export class ContextGraphReadAuthorityUnavailableError extends Error {
 }
 
 export interface ContextGraphReadAuthorityInput {
+  includeReadEvidence?: boolean;
   signal?: AbortSignal;
   contextGraphId: string;
   callerAgentAddress?: string;
@@ -226,7 +227,12 @@ export async function resolveContextGraphReadAuthorityDecision(
 }
 
 /** Internal combined result; ordinary scoped-read decisions keep their shape. */
+export type ContextGraphReadEvidence =
+  | { authority: 'registered-chain'; accessPolicy: 'private' | 'public'; onChainId: bigint }
+  | { authority: Exclude<ContextGraphReadAuthoritySource, 'registered-chain'>; accessPolicy: 'private' | 'public'; onChainId: null };
+
 export interface ContextGraphReadAuthorityResolution {
+  evidence?: ContextGraphReadEvidence;
   decision: ContextGraphReadAuthorityDecision;
   registration?: 'unregistered';
 }
@@ -249,7 +255,10 @@ async function resolveActiveContextGraphReadAuthority(
   input: ContextGraphReadAuthorityInput,
 ): Promise<ContextGraphReadAuthorityResolution> {
   if (input.isSystemContextGraph) {
-    return { decision: allowedDecision({ source: 'system', reason: 'system-context-graph', metadataBootstrap: 'eligible', grantScope: 'public' }) };
+    return {
+      decision: allowedDecision({ source: 'system', reason: 'system-context-graph', metadataBootstrap: 'eligible', grantScope: 'public' }),
+      ...(input.includeReadEvidence ? { evidence: { authority: 'system', accessPolicy: 'public', onChainId: null } as const } : {}),
+    };
   }
 
   let registeredAuthority: RegisteredContextGraphAuthority;
@@ -264,9 +273,25 @@ async function resolveActiveContextGraphReadAuthority(
       ),
     };
   }
+  if (input.includeReadEvidence && registeredAuthority.kind === 'unavailable'
+    && 'inactive' in registeredAuthority && registeredAuthority.inactive) {
+    return { decision: deniedDecision({ source: 'registered-chain', reason: 'inactive-or-absent',
+      onChainId: registeredAuthority.onChainId }) };
+  }
   const authority = await resolveReadAuthorityFromRegistration(input, registeredAuthority);
+  let evidence: ContextGraphReadEvidence | undefined;
+  if (input.includeReadEvidence && authority.outcome === 'allowed') {
+    if (registeredAuthority.kind === 'public' || registeredAuthority.kind === 'private') {
+      evidence = { authority: 'registered-chain', accessPolicy: registeredAuthority.kind, onChainId: registeredAuthority.onChainId };
+    } else if (registeredAuthority.kind === 'unregistered' && authority.source !== 'registered-chain') {
+      // The only legacy public decision is the non-private branch below.
+      const accessPolicy = authority.source === 'rfc64-public' || authority.reason === 'local-public' ? 'public' : 'private';
+      evidence = { authority: authority.source, accessPolicy, onChainId: null };
+    }
+  }
   return {
     decision: authority,
+    ...(evidence ? { evidence } : {}),
     ...(authority.outcome === 'allowed'
       && registeredAuthority.kind === 'unregistered'
       && registeredAuthority.unregisteredEvidence !== undefined

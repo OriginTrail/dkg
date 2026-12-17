@@ -2,7 +2,7 @@
 import { isAddress } from 'ethers';
 import { startRequestAbortLifecycle } from '@origintrail-official/dkg-core';
 import {
-  observeCallerReadAccess, readObservationUnavailable,
+  checkCallerReadAccess, readObservationUnavailable,
 } from '@origintrail-official/dkg-agent/dist/context-graph-read-observation.js';
 import { jsonResponse, respondContextGraphReadAuthorityUnavailable, validateRequiredContextGraphId } from '../http-utils.js';
 import { createStoreQueryRequestLifecycle } from '../store-query-lifecycle.js';
@@ -24,19 +24,8 @@ export async function answerReadAccess(ctx: RequestContext, encoded: string) {
   const lifecycle = createStoreQueryRequestLifecycle(req, res, 'api.context_graph.read_access');
   const started = performance.now();
   const abort = startRequestAbortLifecycle(READ_ACCESS_BUDGET_MS, [lifecycle.signal]);
-  const observe = () => observeCallerReadAccess(agent, id, caller, abort.signal);
-  async function check() {
-    const first = await observe();
-    if (first.outcome !== 'ok') return first;
-    const last = await observe();
-    if (last.outcome === 'ok' && (first.accessPolicy !== last.accessPolicy ||
-        first.authority !== last.authority || first.onChainId !== last.onChainId)) {
-      return readObservationUnavailable();
-    }
-    return last;
-  }
   try {
-    const result = await check();
+    const result = await checkCallerReadAccess(agent, id, caller, abort.signal);
     if (lifecycle.signal.aborted) return;
     if (result.outcome === 'unavailable') return respondContextGraphReadAuthorityUnavailable(res, result);
     const elapsed = performance.now() - started;

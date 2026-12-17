@@ -4,6 +4,18 @@ import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
 import type { ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 import type { DKGAgent } from './dkg-agent.js';
 
+/** Keep exact subscriptions, creations and reserved partitions as local evidence.
+ * A strict registration check also requires declarations from the metadata projection. */
+async function heldLocally(
+  agent: DKGAgent, id: string, checkGraphs: boolean, registered: boolean, signal?: AbortSignal,
+): Promise<boolean> {
+  if (agent.keepsContextGraphLocally(id)) return true;
+  const declared = registered
+    ? (await agent.getCgMeta(id, { signal })).declared
+    : await agent.contextGraphExists(id, { signal });
+  return declared || (checkGraphs && await holdsContextGraphGraphs(agent.store, id, signal));
+}
+
 /** How a caller wants a refusal: the answer for no data, or an access error. */
 export interface UnheldContextGraphReadOptions {
   accessDenied?: 'empty' | 'error';
@@ -45,9 +57,7 @@ export async function denyUnheldContextGraphRead(
   if (
     (!checkHoldings && !unanswered)
     || !validateContextGraphId(contextGraphId).valid
-    || agent.keepsContextGraphLocally(contextGraphId)
-    || await agent.contextGraphExists(contextGraphId, { signal: options.signal })
-    || (checkHoldings && await holdsContextGraphGraphs(agent.store, contextGraphId, options.signal))
+    || await heldLocally(agent, contextGraphId, checkHoldings, checkHoldings && !fallback, options.signal)
   ) return decision;
   return { outcome: 'denied', grantScope: 'none', source: decision.source, reason: 'context-graph-not-held', metadataBootstrap: 'forbidden' };
 }

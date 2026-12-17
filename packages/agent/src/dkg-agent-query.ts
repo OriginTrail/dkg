@@ -775,18 +775,22 @@ export class QueryMethods extends DKGAgentBase {
     } = {},
   ): Promise<ContextGraphReadAuthorityDecision> {
     const { authorityReadMode = 'live-current', ...readOpts } = opts;
-    return withRpcUsageSite(
-      CG_AUTH_RPC_SITES.readAuthority,
-      () => QueryMethods.prototype.resolveContextGraphReadAuthorityWithRegistrationTimeout.call(
-        this,
-        contextGraphId,
-        readOpts,
-        {
-          registrationTimeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs,
-          authorityReadMode,
-        },
-      ),
-    );
+    return withRpcUsageSite(CG_AUTH_RPC_SITES.readAuthority, () => resolveContextGraphReadAuthorityDecision(
+      QueryMethods.prototype.createContextGraphReadAuthorityInput.call(this, contextGraphId, readOpts, {
+        registrationTimeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs, authorityReadMode,
+      }),
+    ));
+  }
+
+  /** The application precondition needs evidence, not only the scoped read decision. */
+  async resolveCallerReadEvidence(this: DKGAgent, id: string, callerAgentAddress: string, signal: AbortSignal) {
+    return withRpcUsageSite(CG_AUTH_RPC_SITES.readAuthority, () => resolveContextGraphReadAuthorityResolution(
+      QueryMethods.prototype.createContextGraphReadAuthorityInput.call(this, id, {
+        callerAgentAddress, signal, allowSubscriptionFallback: false, freshness: 'live', requireCurrentRegistration: true,
+      }, {
+        registrationTimeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs, authorityReadMode: 'live-current',
+      }),
+    ));
   }
 
   /** Subscription admission may populate a cold chain name-hash index. */
@@ -978,26 +982,6 @@ export class QueryMethods extends DKGAgentBase {
     }
   }
 
-  private async resolveContextGraphReadAuthorityWithRegistrationTimeout(this: DKGAgent,
-    contextGraphId: string,
-    opts: {
-      callerAgentAddress?: string;
-      allowSubscriptionFallback?: boolean;
-      signal?: AbortSignal;
-      freshness?: 'live' | 'bounded';
-    },
-    plan: ContextGraphReadAuthorityPlan,
-  ): Promise<ContextGraphReadAuthorityDecision> {
-    return resolveContextGraphReadAuthorityDecision(
-      QueryMethods.prototype.createContextGraphReadAuthorityInput.call(
-        this,
-        contextGraphId,
-        opts,
-        plan,
-      ),
-    );
-  }
-
   private createContextGraphReadAuthorityInput(this: DKGAgent,
     contextGraphId: string,
     opts: {
@@ -1005,6 +989,7 @@ export class QueryMethods extends DKGAgentBase {
       allowSubscriptionFallback?: boolean;
       signal?: AbortSignal;
       freshness?: 'live' | 'bounded';
+      requireCurrentRegistration?: boolean;
       durableSubscriptionBinding?: Readonly<DurableContextGraphSubscriptionBinding>;
     },
     plan: ContextGraphReadAuthorityPlan,
@@ -1017,6 +1002,7 @@ export class QueryMethods extends DKGAgentBase {
       contextGraphId,
       signal: opts.signal,
       callerAgentAddress: opts.callerAgentAddress,
+      includeReadEvidence: opts.requireCurrentRegistration,
       allowSubscriptionFallback: opts.allowSubscriptionFallback !== false,
       isSystemContextGraph: (Object.values(SYSTEM_CONTEXT_GRAPHS) as string[]).includes(contextGraphId),
       getPeerId: () => this.peerId,
@@ -1044,6 +1030,7 @@ export class QueryMethods extends DKGAgentBase {
             // bounded roster. A durable readiness commit is not self-correcting
             // and explicitly asks for live current-chain authority instead.
             freshness: opts.freshness ?? 'bounded',
+            ...(opts.requireCurrentRegistration ? { requireCurrentRegistration: true } : {}),
           },
         ),
       ),
