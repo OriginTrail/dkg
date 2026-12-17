@@ -4,13 +4,7 @@ Uses DKG V10 Working Memory assertions as the PRIMARY persistent store
 for all agent knowledge (facts, user profile, decisions, findings).
 SQLite conversation history is kept as a non-graph backup.
 
-When the daemon is unreachable, falls back to a local cache file
-($HERMES_HOME/dkg_cache.json) and queues writes for sync on reconnect.
-
-Config via $HERMES_HOME/dkg.json:
-  daemon_url     — DKG daemon URL (default: http://127.0.0.1:9200)
-  context_graph  — Context Graph name (default: agent-context)
-  agent_name     — Agent identity (default: from hermes config)
+Persistent memory is read from the daemon only. Offline writes fail visibly.
 """
 
 from __future__ import annotations
@@ -144,34 +138,6 @@ def _looks_already_exists(result: Any) -> bool:
         return False
     error = str(result.get("error") or result.get("message") or "").lower()
     return "already exists" in error or "already exist" in error
-
-
-def _cache_path(agent_name: str = "") -> Path:
-    from hermes_constants import get_hermes_home
-    suffix = f"_{agent_name}" if agent_name else ""
-    return get_hermes_home() / f"dkg_cache{suffix}.json"
-
-
-def _load_cache(agent_name: str = "") -> dict:
-    """Load offline cache scoped to agent."""
-    cp = _cache_path(agent_name)
-    if cp.exists():
-        try:
-            return json.loads(cp.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {"memory": [], "user": [], "queued_writes": []}
-
-
-def _save_cache(cache: dict, agent_name: str = "") -> None:
-    """Write offline cache atomically, scoped to agent."""
-    cp = _cache_path(agent_name)
-    tmp = cp.with_suffix(".tmp")
-    try:
-        tmp.write_text(json.dumps(cache, indent=2), encoding="utf-8")
-        tmp.replace(cp)
-    except Exception as e:
-        logger.warning(f"[dkg] Failed to save cache: {e}")
 
 
 def _stable_scope_hash(value: str) -> str:
@@ -1148,7 +1114,8 @@ class DKGMemoryProvider(MemoryProvider):
     def __init__(self):
         self._client = None
         self._config: dict = {}
-        self._cache: dict = {}
+        self._turn_sequences: Dict[str, int] = {}
+        self._turn_epoch = secrets.token_hex(12)
         self._context_graph: str = ""
         self._assertion_id: str = ""
         self._session_id: str = ""
@@ -1174,7 +1141,8 @@ class DKGMemoryProvider(MemoryProvider):
             or kwargs.get("agent_identity", "")
             or "hermes"
         )
-        self._cache = _load_cache(self._agent_name)
+        self._offline = False
+        self._assertion_id = ""
         self._context_graph = self._config.get("context_graph", "agent-context")
         memory_assertion = self._config.get("memory_assertion") or "memory"
 
@@ -1224,9 +1192,6 @@ class DKGMemoryProvider(MemoryProvider):
                 logger.info(f"[dkg] Assertion ready: existing {self._assertion_id}")
         elif result.get("success") is False:
             logger.warning(f"[dkg] Assertion creation failed: {result.get('error')} — using direct query")
-
-        # Flush any queued writes from previous offline session
-        self._flush_queued_writes()
 
         # Backlog import: if DKG assertion is empty and local MEMORY.md/USER.md
         # exist, import them so the agent doesn't start with blank memory.
@@ -1463,9 +1428,7 @@ class DKGMemoryProvider(MemoryProvider):
 
             if not lines:
                 needle = query.lower().strip()
-                for quad in _extract_quads(result):
-                    if _quad_predicate(quad) != "urn:hermes:content":
-                        continue
+                for quad in _active_memory_quads(result):
                     content = _quad_object(quad)
                     if needle and needle not in content.lower():
                         continue
@@ -1489,8 +1452,7 @@ class DKGMemoryProvider(MemoryProvider):
         turn_id = self._build_turn_id(effective_session_id, turn_sequence, user_content, assistant_content)
         idempotency_key = f"hermes:{turn_id}"
         if self._offline or not self._client:
-            # Queue for later sync
-            self._queue_turn(effective_session_id, turn_id, idempotency_key, user_content, assistant_content)
+            logger.warning("[dkg] Daemon offline. Turn was not saved.")
             return
 
         # Fire-and-forget in background thread
@@ -1506,10 +1468,9 @@ class DKGMemoryProvider(MemoryProvider):
                     idempotency_key=idempotency_key,
                 )
                 if _client_result_failed(result):
-                    self._queue_turn(effective_session_id, turn_id, idempotency_key, user_content, assistant_content)
-            except Exception as e:
-                logger.debug(f"[dkg] sync_turn failed: {e}")
-                self._queue_turn(effective_session_id, turn_id, idempotency_key, user_content, assistant_content)
+                    logger.warning("[dkg] Turn was not saved.")
+            except Exception:
+                logger.warning("[dkg] Turn delivery failed.")
 
         threading.Thread(target=_sync, daemon=True).start()
 
@@ -1519,22 +1480,18 @@ class DKGMemoryProvider(MemoryProvider):
         """Mirror built-in memory writes to DKG assertion."""
         # When user uses the built-in memory tool, mirror the write to DKG
         # so DKG stays as source of truth
-        self._handle_memory({
+        reply = self._handle_memory({
             "action": action,
             "target": target,
             "content": content,
             "old_text": content if action == "remove" else "",
         })
 
+        if not json.loads(reply).get("success"):
+            logger.warning("[dkg] Memory write was not confirmed.")
+
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
-        """Finalize session: flush state to DKG and update local cache."""
-        # Snapshot current facts to local cache for offline fallback
-        facts = self._recall_facts()
-        if facts:
-            with self._lock:
-                self._cache["memory"] = [f for f in facts if f.get("target") == "memory"]
-                self._cache["user"] = [f for f in facts if f.get("target") == "user"]
-                _save_cache(self._cache, self._agent_name)
+        """The daemon already owns persistent facts."""
 
     def shutdown(self) -> None:
         """Close HTTP client."""
@@ -1586,46 +1543,41 @@ class DKGMemoryProvider(MemoryProvider):
         if not content:
             return tool_error("Content is required.")
 
+        if self._offline or not self._client:
+            return tool_error("DKG daemon is offline — retry once reachable")
+        if not self._assertion_id:
+            return tool_error("DKG memory assertion is unavailable.")
+        if action not in ("add", "remove", "replace") or target not in ("memory", "user"):
+            return tool_error("Invalid memory action or target.")
         with self._lock:
-            entries = list(self._cache.get(target, []))
-
-            if action == "add":
-                entries.append({"target": target, "content": content})
-            elif action == "replace":
-                found = False
-                for i, e in enumerate(entries):
-                    if old_text and old_text in e.get("content", ""):
-                        entries[i] = {"target": target, "content": content}
-                        found = True
-                        break
-                if not found:
-                    entries.append({"target": target, "content": content})
-            elif action == "remove":
-                entries = [e for e in entries if content not in e.get("content", "")]
-
-            self._cache[target] = entries
-            _save_cache(self._cache, self._agent_name)
-
-        write_queued = False
-        if not self._write_memory_target_to_assertion(target):
-            write_queued = True
-            self._cache.setdefault("queued_writes", []).append({
-                "type": "memory",
-                "action": action,
-                "target": target,
-                "content": content,
-                "old_text": old_text,
-            })
-            _save_cache(self._cache, self._agent_name)
-
-        count = len(entries)
+            try:
+                facts = self._read_facts()
+                entries = [row for row in facts if row[1] == target]
+                # wm/write appends. Retire the precise old statements in the same
+                # request as a replacement, including legacy multi-value subjects.
+                edits = []
+                if action in ("remove", "replace"):
+                    needle = old_text or (content if action == "remove" else "")
+                    edits = [row for row in entries if needle and needle in row[2]]
+                    if action == "replace":
+                        edits = edits[:1]
+                quads = [{"subject": subject, "predicate": "urn:hermes:removed",
+                          "object": _quote_literal(raw)} for subject, _, _, raw in edits]
+                if action != "remove":
+                    subject = f"urn:hermes:{_uri_segment(self._agent_name, 'agent')}:{target}:{secrets.token_hex(16)}"
+                    quads.append({"subject": subject, "predicate": "urn:hermes:content",
+                                  "object": _quote_literal(f"[{target}]\n{content}")})
+                if quads:
+                    reply = self._client.write_assertion(self._assertion_id, self._context_graph, quads)
+                    if (not isinstance(reply, dict) or _client_result_failed(reply)
+                            or not (reply.get("written") == len(quads) or reply.get("success") is True)):
+                        return tool_error("DKG memory write was not confirmed. Check the daemon before retrying.")
+            except Exception:
+                return tool_error("DKG daemon is offline — retry once reachable")
         return json.dumps({
-            "success": True,
-            "action": action,
-            "target": target,
-            "entries": count,
-            "store": "dkg" if not self._offline and not write_queued else "local_cache",
-            "queued": write_queued,
+            "success": True, "action": action, "target": target,
+            "entries": len(entries) - len(edits) + int(action != "remove"),
+            "store": "dkg", "queued": False,
         })
 
     def _handle_query(self, args: Dict[str, Any]) -> str:
@@ -1699,12 +1651,12 @@ class DKGMemoryProvider(MemoryProvider):
         if len(query) < 2:
             return tool_error("query must be at least 2 characters.")
         limit = _coerce_limit(args.get("limit"), default=20, maximum=100)
-        if self._offline or not self._client:
-            return json.dumps(_cache_memory_search(query, self._cache, limit))
-
         keywords = [k for k in query.lower().split() if len(k) >= 2]
         if not keywords:
             return json.dumps({"query": query, "count": 0, "scope": None, "hits": []})
+
+        if self._offline or not self._client:
+            return tool_error("DKG daemon is offline — retry once reachable")
 
         sparql = _build_memory_search_sparql(keywords, limit)
         agent_address = self._client._resolve_agent_address()
@@ -1758,9 +1710,7 @@ class DKGMemoryProvider(MemoryProvider):
         if not hits and successful_queries == 0:
             if sub_graph_name is not None:
                 return tool_error("All memory query layers failed; project subgraph recall is unavailable.")
-            fallback = _cache_memory_search(query, self._cache, limit)
-            fallback["scope"] = project_context_graph if project_context_graph != "agent-context" else None
-            return json.dumps(fallback)
+            return tool_error("All DKG memory queries failed. Retry once the daemon is reachable.")
         if not hits:
             return json.dumps({
                 "query": query,
@@ -1808,9 +1758,6 @@ class DKGMemoryProvider(MemoryProvider):
             return json.dumps({
                 "status": "offline",
                 "daemon_url": self._config.get("daemon_url"),
-                "cached_memory_entries": len(self._cache.get("memory", [])),
-                "cached_user_entries": len(self._cache.get("user", [])),
-                "queued_writes": len(self._cache.get("queued_writes", [])),
             })
 
         status = self._client.status()
@@ -2539,8 +2486,11 @@ class DKGMemoryProvider(MemoryProvider):
             return
 
         # Check if assertion already has content (not first activation)
-        existing = self._recall_facts()
-        if existing:
+        try:
+            if not self._assertion_id or self._read_facts():
+                return
+        except Exception:
+            logger.warning("[dkg] Cannot confirm an empty memory assertion. Skipping import.")
             return
 
         # Look for existing memory files to import
@@ -2564,11 +2514,14 @@ class DKGMemoryProvider(MemoryProvider):
                 entries = [e.strip() for e in content.split("\n\xA7\n") if e.strip()]
 
                 for entry in entries:
-                    self._handle_memory({
+                    reply = self._handle_memory({
                         "action": "add",
                         "target": target,
                         "content": entry,
                     })
+                    if not json.loads(reply).get("success"):
+                        logger.warning("[dkg] Backlog import failed. Check daemon connectivity.")
+                        return
                     imported += 1
 
                 logger.info(f"[dkg] Backlog import: {len(entries)} entries from {filename}")
@@ -2578,96 +2531,29 @@ class DKGMemoryProvider(MemoryProvider):
         if imported > 0:
             logger.info(f"[dkg] Backlog import complete: {imported} entries imported from existing memory files")
 
-    # -- Internal: recall facts from DKG or cache ------------------------------
+    def _read_facts(self) -> List[Tuple[str, str, str, str]]:
+        result = self._client.query_assertion(self._assertion_id, self._context_graph)
+        if not isinstance(result, dict) or _client_result_failed(result):
+            raise RuntimeError("DKG memory read failed")
+        envelope = result if "quads" in result else result.get("result")
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("quads"), list):
+            raise RuntimeError("Incomplete DKG memory response")
+        facts = []
+        for quad in _active_memory_quads(result):
+            raw = _quad_object(quad)
+            target = "user" if raw.startswith("[user]") else "memory"
+            text = raw.removeprefix(f"[{target}]").strip()
+            facts.append((_quad_subject(quad), target, text, raw))
+        return facts
 
     def _recall_facts(self) -> List[Dict[str, Any]]:
-        """Get all persistent facts from DKG assertion or cache."""
-        if self._offline or not self._client:
-            return self._cache.get("memory", []) + self._cache.get("user", [])
-
-        if not self._assertion_id:
-            return self._cache.get("memory", []) + self._cache.get("user", [])
-
+        if self._offline or not self._client or not self._assertion_id:
+            return []
         try:
-            result = self._client.query_assertion(self._assertion_id, self._context_graph)
-            quads = [
-                quad for quad in _extract_quads(result)
-                if _quad_predicate(quad) == "urn:hermes:content"
-            ]
-            if quads:
-                facts = []
-                for quad in quads:
-                    content = _quad_object(quad)
-                    if content.startswith("[user]"):
-                        facts.append({"target": "user", "content": content[6:].strip()})
-                    elif content.startswith("[memory]"):
-                        facts.append({"target": "memory", "content": content[8:].strip()})
-                    else:
-                        facts.append({"target": "memory", "content": content})
-                return facts
-        except Exception as e:
-            logger.debug(f"[dkg] Recall from assertion failed: {e}")
-
-        return self._cache.get("memory", []) + self._cache.get("user", [])
-
-    def _flush_queued_writes(self) -> None:
-        """Flush any writes queued during offline period. Only removes items that succeeded."""
-        queued = list(self._cache.get("queued_writes", []))
-        if not queued or self._offline:
-            return
-
-        logger.info(f"[dkg] Flushing {len(queued)} queued writes from offline period")
-        failed: list = []
-        for item in queued:
-            try:
-                if item.get("type") == "turn":
-                    result = self._client.store_turn(
-                        item["session_id"],
-                        item.get("user", ""),
-                        item.get("assistant", ""),
-                        agent_name=self._agent_name,
-                        turn_id=item.get("turn_id", ""),
-                        idempotency_key=item.get("idempotency_key", ""),
-                    )
-                    if _client_result_failed(result):
-                        failed.append(item)
-                elif item.get("type") == "memory":
-                    target = item.get("target", "memory")
-                    if not self._write_memory_target_to_assertion(target):
-                        failed.append(item)
-            except Exception as e:
-                logger.debug(f"[dkg] Failed to flush queued write: {e}")
-                failed.append(item)
-
-        with self._lock:
-            self._cache["queued_writes"] = failed
-            _save_cache(self._cache, self._agent_name)
-
-    def _write_memory_target_to_assertion(self, target: str) -> bool:
-        if not (self._client and not self._offline and self._assertion_id):
-            return False
-
-        entries = list(self._cache.get(target, []))
-        quads = []
-        subject = f"urn:hermes:{_uri_segment(self._agent_name, 'agent')}:{_uri_segment(target, 'memory')}"
-        for e in entries:
-            quads.append({
-                "subject": subject,
-                "predicate": "urn:hermes:content",
-                "object": _quote_literal(f"[{e.get('target', target)}]\n{e['content']}"),
-            })
-        try:
-            result = self._client.write_assertion(
-                self._assertion_id,
-                self._context_graph,
-                quads,
-            )
-            if _client_result_failed(result):
-                raise RuntimeError(result.get("error", "DKG assertion write failed"))
-            return True
-        except Exception as e:
-            logger.debug(f"[dkg] Assertion write failed: {e}")
-            return False
+            return [{"target": target, "content": text} for _, target, text, _ in self._read_facts()]
+        except Exception:
+            logger.debug("[dkg] Recall from assertion failed")
+            return []
 
     def _direct_publish_allowed(self) -> bool:
         exposure = str(self._config.get("publish_tool", "direct")).lower()
@@ -2688,22 +2574,14 @@ class DKGMemoryProvider(MemoryProvider):
 
     def _next_turn_sequence(self, session_id: str) -> int:
         with self._lock:
-            raw_sequences = self._cache.setdefault("turn_sequences", {})
-            if not isinstance(raw_sequences, dict):
-                raw_sequences = {}
-                self._cache["turn_sequences"] = raw_sequences
-            try:
-                current = int(raw_sequences.get(session_id, 0))
-            except Exception:
-                current = 0
-            next_sequence = current + 1
-            raw_sequences[session_id] = next_sequence
+            next_sequence = self._turn_sequences.get(session_id, 0) + 1
+            self._turn_sequences[session_id] = next_sequence
             self._turn_count = max(self._turn_count, next_sequence)
-            _save_cache(self._cache, self._agent_name)
             return next_sequence
 
     def _build_turn_id(self, session_id: str, turn_sequence: int, user_content: str, assistant_content: str) -> str:
         digest = hashlib.sha256()
+        digest.update(self._turn_epoch.encode("ascii"))
         digest.update(session_id.encode("utf-8", errors="ignore"))
         digest.update(b"\0")
         digest.update(str(turn_sequence).encode("ascii"))
@@ -2712,28 +2590,6 @@ class DKGMemoryProvider(MemoryProvider):
         digest.update(b"\0")
         digest.update(assistant_content[:2000].encode("utf-8", errors="ignore"))
         return f"{session_id}:{turn_sequence}:{digest.hexdigest()[:16]}"
-
-    def _queue_turn(
-        self,
-        session_id: str,
-        turn_id: str,
-        idempotency_key: str,
-        user_content: str,
-        assistant_content: str,
-    ) -> None:
-        queued = {
-            "type": "turn",
-            "session_id": session_id,
-            "turn_id": turn_id,
-            "idempotency_key": idempotency_key,
-            "user": user_content[:2000],
-            "assistant": assistant_content[:2000],
-        }
-        with self._lock:
-            existing = self._cache.setdefault("queued_writes", [])
-            if not any(item.get("type") == "turn" and item.get("idempotency_key") == idempotency_key for item in existing):
-                existing.append(queued)
-            _save_cache(self._cache, self._agent_name)
 
 
 # ---------------------------------------------------------------------------
@@ -3262,6 +3118,8 @@ def _build_memory_search_sparql(keywords: List[str], limit: int) -> str:
     return (
         "SELECT ?uri ?pred ?text WHERE { "
         "?uri ?pred ?text . "
+        "FILTER(?pred != <urn:hermes:removed>) "
+        "FILTER NOT EXISTS { ?uri <urn:hermes:removed> ?text } "
         "FILTER(isLiteral(?text)) "
         "FILTER(STRLEN(STR(?text)) >= 2) "
         f"FILTER({filters}) "
@@ -3295,29 +3153,12 @@ def _memory_search_layer(context_graph_id: str, view: str) -> str:
     return f"{prefix}-{suffix}"
 
 
-def _cache_memory_search(query: str, cache: Dict[str, Any], limit: int) -> Dict[str, Any]:
-    keywords = [k for k in query.lower().split() if len(k) >= 2]
-    hits: List[Dict[str, Any]] = []
-    for target in ("memory", "user"):
-        entries = cache.get(target, [])
-        if not isinstance(entries, list):
-            continue
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            content = str(entry.get("content", ""))
-            score = _keyword_overlap(content, keywords)
-            if score <= 0:
-                continue
-            hits.append({
-                "snippet": content[:500],
-                "layer": "local-cache",
-                "source": target,
-                "score": round(score, 4),
-                "path": f"local-cache://{target}/{_stable_scope_hash(content)}",
-            })
-    ranked = sorted(hits, key=lambda h: float(h.get("score", 0)), reverse=True)[:limit]
-    return {"query": query, "count": len(ranked), "scope": None, "hits": ranked, "offline": True}
+def _active_memory_quads(result: Dict[str, Any]) -> List[Dict[str, Any]]:
+    quads = _extract_quads(result)
+    removed = {(_quad_subject(q), _quad_object(q)) for q in quads
+               if _quad_predicate(q) == "urn:hermes:removed"}
+    return [q for q in quads if _quad_predicate(q) == "urn:hermes:content"
+            and (_quad_subject(q), _quad_object(q)) not in removed]
 
 
 def _pick_shareable_multiaddr(addrs: List[str]) -> Optional[str]:

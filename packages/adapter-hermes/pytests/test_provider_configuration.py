@@ -45,18 +45,9 @@ def test_import_root_environment_aliases(plugin_module, hermes_host, monkeypatch
     assert plugin_module._load_config()["import_roots"] == ["/alias"]
 
 
-def test_bad_config_and_cache_recover_and_failed_save_is_logged(plugin_module, hermes_host, monkeypatch, caplog):
+def test_bad_config_and_unavailable_host(plugin_module, hermes_host, monkeypatch, caplog):
     (hermes_host / "dkg.json").write_text("{bad json")
     assert plugin_module._load_config()["context_graph"] == "agent-context"
-    (hermes_host / "dkg_cache.json").write_text("not JSON")
-    assert plugin_module._load_cache() == {"memory": [], "user": [], "queued_writes": []}
-    plugin_module._save_cache({"memory": ["test"]})
-    assert plugin_module._load_cache() == {"memory": ["test"]}
-    assert not (hermes_host / "dkg_cache.tmp").exists()
-    monkeypatch.setattr(Path, "replace", Mock(side_effect=PermissionError("read-only directory")))
-    plugin_module._save_cache({"memory": ["new"]})
-    assert "Failed to save cache" in caplog.text
-    assert json.loads((hermes_host / "dkg_cache.json").read_text()) == {"memory": ["test"]}
     monkeypatch.setattr(plugin_module, "_load_config", Mock(side_effect=RuntimeError("missing host")))
     assert plugin_module.DKGMemoryProvider().is_available() is False
     monkeypatch.setattr(plugin_module, "_load_config", lambda: {"daemon_url": ""})
@@ -68,7 +59,7 @@ def test_bad_config_and_cache_recover_and_failed_save_is_logged(plugin_module, h
     ("no", "direct", False), (True, "disabled", False), ("unknown", "request", False), ("unknown", "direct", True)])
 def test_publish_policy_changes_schemas_prompt_and_dispatch_together(provider_factory, allow, exposure, expected):
     provider = provider_factory({"allow_direct_publish": allow, "publish_tool": exposure})
-    provider._cache["memory"] = [{"target": "memory", "content": "remember"}]
+    provider_factory.get.return_value = {"quads": [{"predicate": "urn:hermes:content", "object": "[memory] remember"}]}
     schemas = {s["name"] for s in provider.get_tool_schemas()}
     assert ("dkg_knowledge_asset_publish" in schemas) == expected
     prompt = provider.system_prompt_block()
@@ -83,7 +74,7 @@ def test_publish_policy_changes_schemas_prompt_and_dispatch_together(provider_fa
     (False, False), ("false", False), ("no", False), ("0", False), ("unknown", False)])
 def test_admin_policy_hides_mutations_but_preserves_read_tools(provider_factory, allow, expected):
     provider = provider_factory({"allow_context_graph_admin_tools": allow})
-    provider._cache["user"] = [{"target": "user", "content": "profile"}]
+    provider_factory.get.return_value = {"quads": [{"predicate": "urn:hermes:content", "object": "[user] profile"}]}
     schemas = {s["name"] for s in provider.get_tool_schemas()}
     assert ("dkg_participant_add" in schemas) == expected
     assert {"dkg_participant_list", "dkg_join_request_list"} <= schemas

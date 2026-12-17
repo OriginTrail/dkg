@@ -427,3 +427,12 @@ Apache-2.0
 `dkg_query` supports a sub-graph together with any memory view. Use `sub_graph_name` in Hermes/OpenClaw or `subGraphName` in MCP. Exact assertion selectors require the working-memory view; exact verified-graph selectors target verifiable-memory; the legacy no-view selector remains supported. Omitting the WM owner keeps the daemon identity default, and explicit owners remain subject to daemon authorization.
 
 Memory search accepts the same sub-graph option only with a project distinct from `agent-context`. It scopes the three project layers while leaving the three agent-context layers unchanged. Names must be non-empty, non-reserved flat names. A failed scoped search never falls back to an unscoped cache.
+
+### Upgrading persistent memory
+
+Hermes now reads the configured Working Memory assertion directly. Offline
+writes fail and `hermes dkg sync` has been retired. Pending offline writes
+from prior versions are not replayed automatically. Verify DKG memory state
+after upgrade and recover any wanted entries manually before removing obsolete
+`dkg_cache*.json` files in Hermes home. A memory edit retires the old fact
+from Hermes recall. The append-only assertion retains historical triples.

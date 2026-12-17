@@ -72,49 +72,47 @@ def test_custom_graph_is_not_automatically_created(provider_factory):
     assert provider._assertion_id == ""
 
 
-def test_offline_memory_edits_survive_restart_and_flush(provider_factory):
-    provider_factory.health.return_value = False
-    provider = provider_factory(agent_identity="alice")
-    assert provider._offline
-    assert provider_factory.post.call_count == 0
-    assert call(provider, "dkg_memory", content="old fact")["queued"]
-    call(provider, "dkg_memory", content="another fact")
-    call(provider, "dkg_memory", action="replace", old_text="old", content="new fact")
-    call(provider, "dkg_memory", action="replace", old_text="absent", content="appended fact")
-    provider.on_memory_write("add", "user", "likes tea")
-    provider.on_memory_write("remove", "memory", "another")
-    before = json.loads((provider_factory.home / "dkg_cache_alice.json").read_text())
-    assert before["memory"] == [{"target": "memory", "content": "new fact"}, {"target": "memory", "content": "appended fact"}]
-    assert before["user"] == [{"target": "user", "content": "likes tea"}]
-    assert len(before["queued_writes"]) == 6
-    prompt = provider.system_prompt_block()
-    assert "new fact" in prompt and "likes tea" in prompt and "another fact" not in prompt
-    provider_factory.health.return_value = True
-    restored = provider_factory(agent_identity="alice")
-    assert restored._cache["queued_writes"] == []
-    assert restored._cache["memory"] == before["memory"]
-    writes = [c.args for c in provider_factory.post.call_args_list if c.args[0].endswith("/wm/write")]
-    assert len(writes) == 6
-    assert writes[0] == ("/api/knowledge-assets/memory/wm/write", {"contextGraphId": "agent-context", "quads": [
-        {"subject": "urn:hermes:alice:memory", "predicate": "urn:hermes:content", "object": '"[memory]\\nnew fact"'},
-        {"subject": "urn:hermes:alice:memory", "predicate": "urn:hermes:content", "object": '"[memory]\\nappended fact"'},
-    ]})
-    assert json.loads((provider_factory.home / "dkg_cache_alice.json").read_text())["queued_writes"] == []
+def test_offline_memory_never_reads_or_replays_legacy_data(provider_factory):
+    path = provider_factory.home / "dkg_cache_alice.json"
+    old = '{"memory":[{"content":"stale"}],"queued_writes":[{"type":"memory"}]}'
+    path.write_text(old)
+    provider = provider_factory({"agent_name": "alice"})
+    assert not hasattr(provider, "_cache")
+    provider_factory.post.reset_mock()
+    provider._offline = True
+    for action in ["add", "replace", "remove"]:
+        assert "offline" in call(provider, "dkg_memory", action=action, content="fact")["error"]
+    assert provider._recall_facts() == []
+    provider.sync_turn("user", "assistant")
+    provider.on_session_end([])
+    provider_factory.post.assert_not_called()
+    assert path.read_text() == old
+
+
+def test_live_edit_and_recall_round_trip(provider_factory):
+    provider = provider_factory()
+    rows = []
+    provider_factory.get.return_value = {"quads": rows}
+    def append(path, payload):
+        rows.extend(payload["quads"])
+        return {"written": len(payload["quads"])}
+    provider_factory.post.side_effect = append
+    for action, content in [("add", "tea"), ("replace", "coffee"), ("remove", "coffee"), ("add", "tea")]:
+        assert call(provider, "dkg_memory", action=action, content=content, old_text="tea" if action == "replace" else "")["success"]
+        assert provider._recall_facts() == ([] if action == "remove" else [{"target": "memory", "content": content}])
+    rows.clear()
+    assert provider._recall_facts() == []
 
 
 @pytest.mark.parametrize("response", [{"success": False, "error": "disk full"}, {"ok": False}, RuntimeError("broken connection")])
-def test_failed_memory_write_is_durable_and_retryable(provider_factory, response):
+def test_failed_memory_write_is_reported(provider_factory, response):
     provider = provider_factory()
+    provider_factory.get.return_value = {"quads": []}
     provider_factory.post.side_effect = response if isinstance(response, Exception) else None
     provider_factory.post.return_value = response
     result = call(provider, "dkg_memory", content='quote " and newline\n')
-    assert result == {"success": True, "action": "add", "target": "memory", "entries": 1, "store": "local_cache", "queued": True}
-    provider._flush_queued_writes()
-    assert len(provider._cache["queued_writes"]) == 1
-    provider_factory.post.side_effect = None
-    provider_factory.post.return_value = {"success": True}
-    provider._flush_queued_writes()
-    assert provider._cache["queued_writes"] == []
+    assert "error" in result
+    assert not hasattr(provider, "_cache")
 
 
 def test_online_memory_and_validation(provider_factory):
@@ -122,12 +120,13 @@ def test_online_memory_and_validation(provider_factory):
     provider_factory.post.reset_mock()
     assert "required" in call(provider, "dkg_memory")["error"]
     assert provider_factory.post.call_count == 0
+    provider_factory.get.return_value = {"quads": []}
     result = call(provider, "dkg_memory", content="saved")
     assert result["store"] == "dkg" and result["queued"] is False
     assert "Unknown DKG tool" in call(provider, "typo")["error"]
 
 
-def test_recall_decodes_wire_quads_and_snapshots_only_facts(provider_factory):
+def test_recall_decodes_wire_quads_without_fallback(provider_factory):
     provider = provider_factory()
     provider_factory.get.return_value = {"result": {"quads": [
         {"s": "urn:1", "p": {"value": "urn:hermes:content"}, "o": '"[user]\\nLikes tea"'},
@@ -135,15 +134,18 @@ def test_recall_decodes_wire_quads_and_snapshots_only_facts(provider_factory):
         {"subject": "urn:3", "predicate": "urn:hermes:content", "object": "legacy fact"},
         {"predicate": "urn:other", "object": "ignore"}, "invalid",
     ]}}
+    assert provider._recall_facts() == [
+        {"target": "user", "content": "Likes tea"},
+        {"target": "memory", "content": 'Remember "tea"'},
+        {"target": "memory", "content": "legacy fact"},
+    ]
     provider.on_session_end([])
-    assert provider._cache["user"] == [{"target": "user", "content": "Likes tea"}]
-    assert provider._cache["memory"] == [{"target": "memory", "content": 'Remember "tea"'}, {"target": "memory", "content": "legacy fact"}]
     for response in [{"quads": []}, RuntimeError("offline")]:
         provider_factory.get.side_effect = response if isinstance(response, Exception) else None
         provider_factory.get.return_value = response
-        assert "legacy fact" in provider.system_prompt_block()
+        assert "legacy fact" not in provider.system_prompt_block()
     provider._assertion_id = ""
-    assert "legacy fact" in provider.system_prompt_block()
+    assert "legacy fact" not in provider.system_prompt_block()
 
 
 def test_prefetch_reads_scoped_working_memory_bindings(provider_factory):
@@ -204,7 +206,7 @@ def test_prefetch_without_connectivity_avoids_transport(provider_factory, unavai
 
 
 @pytest.mark.parametrize("outcome", [{"success": True}, {"success": False}, RuntimeError("offline")])
-def test_background_turn_sync_preserves_identity_and_queues_only_failures(provider_factory, monkeypatch, outcome):
+def test_background_turn_sync_preserves_identity_without_replay(provider_factory, monkeypatch, outcome):
     provider = provider_factory({"agent_name": "alice"})
     # Keep real threads; join at their boundary to make queue assertions deterministic.
     real_thread = threading.Thread
@@ -225,45 +227,17 @@ def test_background_turn_sync_preserves_identity_and_queues_only_failures(provid
     assert payload["sessionId"] == provider._session_id
     assert payload["agentName"] == "alice"
     assert payload["idempotencyKey"] == "hermes:" + payload["turnId"]
-    assert len(provider._cache.get("queued_writes", [])) == (0 if outcome == {"success": True} else 1)
-    if provider._cache.get("queued_writes"):
-        provider_factory.post.side_effect = None
-        provider_factory.post.return_value = {"success": True}
-        provider._flush_queued_writes()
-        assert provider_factory.post.call_args.args[1] == payload
-        assert provider._cache["queued_writes"] == []
+    assert not hasattr(provider, "_cache")
 
 
-@pytest.mark.parametrize("sequences,expected_sequence", [([], 1), ({"hermes:dkg:test": "invalid"}, 1), ({"hermes:dkg:test": 7}, 8)])
-def test_offline_turn_sequence_recovers_bad_cache_and_deduplicates_retries(provider_factory, sequences, expected_sequence):
-    provider = provider_factory(initialize=False)
-    provider._cache = {"turn_sequences": sequences}
-    provider.sync_turn("user", "assistant", session_id="hermes:dkg:test")
-    item = provider._cache["queued_writes"][0]
-    assert provider._turn_count == expected_sequence
-    assert item["session_id"] == "hermes:dkg:test"
-    provider._queue_turn(item["session_id"], item["turn_id"], item["idempotency_key"], "user", "assistant")
-    assert len(provider._cache["queued_writes"]) == 1
-    provider.sync_turn("user", "assistant", session_id="hermes:dkg:test")
-    assert len(provider._cache["queued_writes"]) == 2
-    assert provider._cache["queued_writes"][1]["turn_id"] != item["turn_id"]
-
-
-def test_flush_retains_failed_turns_then_succeeds_without_duplicate_ids(provider_factory):
-    provider = provider_factory(initialize=False)
-    provider.sync_turn("one", "reply")
-    provider.sync_turn("two", "reply")
-    queued = list(provider._cache["queued_writes"])
-    provider._offline = True
-    provider._flush_queued_writes()
-    assert provider._cache["queued_writes"] == queued
-    provider._offline = False
-    provider._client = provider_factory()._client
-    provider_factory.post.side_effect = [RuntimeError("offline"), {"success": False}, {"success": True}, {"success": True}]
-    provider._flush_queued_writes()
-    assert provider._cache["queued_writes"] == queued
-    provider._flush_queued_writes()
-    assert provider._cache["queued_writes"] == []
+def test_turn_identity_distinguishes_repeated_text_across_restarts(provider_factory):
+    ids = set()
+    for _ in range(2):
+        provider = provider_factory()
+        for seq in (1, 2):
+            assert provider._next_turn_sequence("s") == seq
+            ids.add(provider._build_turn_id("s", seq, "same", "text"))
+    assert len(ids) == 4
 
 
 def test_first_activation_imports_delimited_files_and_preserves_existing_memory(provider_factory):
@@ -271,23 +245,27 @@ def test_first_activation_imports_delimited_files_and_preserves_existing_memory(
     memories.mkdir()
     (memories / "MEMORY.md").write_text(" first \n§\n \n§\n second ")
     (memories / "USER.md").write_text("profile")
+    provider_factory.get.return_value = {"quads": []}
     provider = provider_factory(hermes_home=str(provider_factory.home))
-    assert provider._cache["memory"] == [{"target": "memory", "content": "first"}, {"target": "memory", "content": "second"}]
-    assert provider._cache["user"] == [{"target": "user", "content": "profile"}]
+    writes = [c.args[1]["quads"][0] for c in provider_factory.post.call_args_list if "quads" in c.args[1]]
+    assert len(writes) == 3
+    assert all(value in row["object"] for row, value in zip(writes, ["first", "second", "profile"]))
+    provider_factory.post.reset_mock()
+    provider_factory.get.return_value = {"quads": writes}
     provider._backlog_import_if_needed(str(provider_factory.home))
-    assert len(provider._cache["memory"]) == 2
-    provider._offline = True
+    provider_factory.get.return_value = {"error": "offline"}
     provider._backlog_import_if_needed(str(provider_factory.home))
-    assert len(provider._cache["memory"]) == 2
+    provider_factory.post.assert_not_called()
 
 
 def test_backlog_ignores_empty_and_unreadable_files(provider_factory, caplog):
     memories = provider_factory.home / "memories"
     memories.mkdir()
     (memories / "MEMORY.md").write_text("   ")
+    provider_factory.get.return_value = {"quads": []}
     (memories / "USER.md").write_bytes(b"\xff")
     provider = provider_factory(hermes_home=str(provider_factory.home))
-    assert provider._cache == {"memory": [], "user": [], "queued_writes": []}
+    assert not hasattr(provider, "_cache")
     assert "Backlog import failed for USER.md" in caplog.text
     provider.on_session_end([])
     assert not (provider_factory.home / "dkg_cache_hermes.json").exists()
