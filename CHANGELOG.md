@@ -37,6 +37,25 @@ All notable changes to the DKG V10 node are documented here. The format is based
   back if a check fails. It does not change a container that keeps its
   journal inside itself (created before 10.0.13), and says how to back that
   journal up.
+- A read-graph build or rebuild that fails now goes on where it stopped.
+  It keeps the member graphs it had copied and copies only the rest,
+  instead of emptying the read graph and copying them all again. Until the
+  build is complete the read graph is not served, and it ends equal to its
+  member graphs, with the writes and removals made while the build was
+  stopped. The build records how far it got at most every 10 seconds. A
+  large member graph, copied in parts, counts once all of it is copied: a
+  build that stops inside one copies that graph again. A build that a
+  restart of the node interrupts goes on too, on Blazegraph and on the
+  embedded Oxigraph store, when the node starts again with the same data
+  directory. On the Oxigraph server that `dkg init` sets up, and on other
+  SPARQL-over-HTTP stores, it still starts over after a restart. A copy or
+  drop batch that times out at the store is sent again, with fewer graphs
+  or triples, and a part of a large member graph, or the count that ends
+  its copy, as it was, up to four times in all before the job fails. On a SPARQL endpoint that may still
+  apply a request after its deadline, only a batch it never received is
+  sent again, and a build whose copy it may still apply starts over. So
+  does a build the node marked out of date while the store refused the
+  mark, after a restart too.
 
 ## [10.2.1] - 2026-12-14
 

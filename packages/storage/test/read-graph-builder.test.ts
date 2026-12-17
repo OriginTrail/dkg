@@ -1377,11 +1377,14 @@ describe('read-graph start-up', () => {
     expect(await startReadGraphs(restarted, { dataDir, maintains: () => true })).toEqual({ marked: 1, maintained: 1 });
     expect((await storedRows(adapter))[wholeVm]).toBe(`dirty@${built.generation + 1}`);
     expect(readUnstoredReadGraphMarks(dataDir)).toEqual(new Map());
-    // A mark for a generation the row has left keeps nothing out.
-    expect(await buildReadGraph({ ...context, store: restarted }, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    // A mark for a generation the row has left marks it all the same: a build that went on from that generation's
+    // copies publishes them under a newer one.
+    const rebuilt = (await buildReadGraph({ ...context, store: restarted }, vm)).row!;
+    expect(rebuilt.state).toBe('ready');
     writeFileSync(readGraphMarkJournalPath(dataDir), `${built.generation} ${wholeVm}\n`);
     const third = guardReadGraphPartition(wrapReadGraphLayer(adapter, { backend: 'oxigraph' }));
-    expect(await startReadGraphs(third, { dataDir, maintains: () => true })).toEqual({ marked: 0, maintained: 1 });
+    expect(await startReadGraphs(third, { dataDir, maintains: () => true })).toEqual({ marked: 1, maintained: 1 });
+    expect((await storedRows(adapter))[wholeVm]).toBe(`dirty@${rebuilt.generation + 1}`);
   });
 
   it('keeps no ready row at start when a refused mark could not be written to the journal either', async () => {
