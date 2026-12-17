@@ -398,6 +398,17 @@ export interface StartManagedOxigraphOptions {
  * { config.store = m.storeConfig; ... }`). Throws if the binary can't be
  * fetched/verified or the server never becomes ready — boot should treat
  * that as fatal (a misconfigured store is not safe to run half-up).
+ *
+ * A start never adopts or reuses a server that is already running: it stops
+ * an earlier one the orphan reclaim recognises, fails while the store's LOCK
+ * may still be held, and takes as ready only the child it spawned. A store
+ * built from the config it returns declares `settlesEarlierProcessUpdates`
+ * (storage's `adapters/sparql-http-read-graphs.ts`), which depends on this:
+ * start-up lets a read-graph build an earlier process left go on, so no update
+ * that process sent may still be running. Pinned by "stops an orphan that
+ * still holds the store lock, then the new server starts on the same store"
+ * (`oxigraph-orphan-native.test.ts`) and "fails boot without spawning or
+ * recording when the store may still be held" (`oxigraph-orphan-lifecycle.test.ts`).
  */
 export async function startManagedOxigraph(
   opts: StartManagedOxigraphOptions,

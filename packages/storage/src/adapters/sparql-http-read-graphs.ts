@@ -25,10 +25,15 @@ export type { ReadGraphCapableAdapter } from '../read-graph/adapter-contract.js'
  *
  * The Oxigraph server the daemon runs itself (a store built with the managed
  * runtime's construction authority, never one a configuration names) also
- * declares `settlesEarlierProcessUpdates`. Each start of the daemon stops the
- * server an earlier process left running before it starts its own, and the
- * store's lock keeps a second server from opening it, so an update the earlier
- * process sent has committed or ended before this process's first request.
+ * declares `settlesEarlierProcessUpdates`. The store's LOCK lets one server at
+ * a time open it, and a daemon start never adopts or reuses a server that is
+ * already running (`startManagedOxigraph` in the CLI). A start stops an earlier
+ * server the orphan reclaim recognises; one the reclaim leaves running (an
+ * unrecorded holder whose parent is alive, or any holder while the owner record
+ * cannot be read) keeps the LOCK, and the new start fails on it. So the server
+ * this process sends to opened the store after the earlier one had stopped,
+ * and an update the earlier process sent has committed or ended before this
+ * process's first request.
  */
 const METHODS: readonly ReadGraphPlannedMethod[] = Object.freeze([
   'insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceAssetGroup',
