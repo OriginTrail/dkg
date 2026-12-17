@@ -343,6 +343,29 @@ describe('walletOwnerActionSubmitter action shapes', () => {
     expect(h.writeContract).not.toHaveBeenCalled();
   });
 
+  it('changes the primary node with one wallet signature and no allowance request', async () => {
+    const h = makeHarness();
+    const node = (1n << 72n) - 1n;
+    const result = await h.submitter.setPrimaryNode('7', node.toString());
+    expect(h.readContract).not.toHaveBeenCalled();
+    expect(h.writeContract).toHaveBeenCalledTimes(1);
+    expect(h.writeContract.mock.calls[0]![0]).toMatchObject({
+      account: OWNER, address: NFT, functionName: 'setPrimaryNode', args: [7n, node],
+    });
+    expect(result).toEqual({ accountId: '7', primaryNode: node.toString(), txHash: ACTION_HASH, blockNumber: 2 });
+    expect(h.progress).toEqual([
+      { step: 'action', state: 'active' },
+      { step: 'action', state: 'submitted', txHash: ACTION_HASH },
+      { step: 'action', state: 'confirmed', txHash: ACTION_HASH },
+    ]);
+  });
+
+  it('refuses a primary node outside uint72 before contacting the signing wallet', async () => {
+    const h = makeHarness();
+    await expect(h.submitter.setPrimaryNode('7', (1n << 72n).toString())).rejects.toThrow(/uint72/);
+    expect(h.writeContract).not.toHaveBeenCalled();
+  });
+
   it('registerAgent does not approve and returns the daemon-compatible shape', async () => {
     const h = makeHarness();
     const res = await h.submitter.registerAgent('7', OTHER);

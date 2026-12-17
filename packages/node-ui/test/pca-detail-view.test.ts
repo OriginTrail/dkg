@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   listDesignatableNodes: vi.fn(),
   walletOwnerActionSubmitter: vi.fn(),
   walletTopUp: vi.fn(),
+  walletPrimary: vi.fn(),
   walletDeregisterAgent: vi.fn(),
 }));
 
@@ -130,6 +131,7 @@ beforeEach(() => {
     registerAgent: vi.fn(),
     deregisterAgent: mocks.walletDeregisterAgent,
     topUp: mocks.walletTopUp,
+    setPrimaryNode: mocks.walletPrimary,
     settle: vi.fn(),
   });
 });
@@ -395,6 +397,37 @@ describe('ConvictionDetailView §8A owner-gating', () => {
     expect(usePcaStore.getState().topUpPending['7']).toBeUndefined();
     expect(container.textContent).not.toContain('Top-up confirmed on-chain.');
     await unmount();
+  });
+
+  it('resolves the wallet owner again and never falls back to the daemon on a refused primary change', async () => {
+    useWalletStore.setState({
+      provider: { request: vi.fn() } as any,
+      providerInfo: null,
+      address: CONNECTED_OWNER as `0x${string}`,
+      chainId: 84532,
+      expectedChainId: 84532,
+      bootstrap: CONTRACTS,
+    });
+    mocks.fetchWalletsBalances.mockResolvedValue(OWNER_WB);
+    mocks.fetchPca.mockResolvedValue(snap({ owner: CONNECTED_OWNER, primaryNode: '1' }));
+    mocks.walletPrimary.mockRejectedValue(new HttpError(409, 'PrimaryNodeChangeRateLimited', {
+      error: 'PrimaryNodeChangeRateLimited',
+    }));
+    const { container, unmount } = await render(React.createElement(ConvictionDetailView, { accountId: '7' }));
+    try {
+      await waitForText(container, 'It signs top-ups, wallet approvals');
+      setInputValue(container.querySelector('input[aria-label="New primary node ID"]') as HTMLInputElement, '42');
+      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      mocks.fetchPca.mockClear();
+      await act(async () => { btn(container, '[data-testid="pca-primary-btn"]').dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+      expect(mocks.fetchPca).toHaveBeenCalled();
+      expect(mocks.walletPrimary).toHaveBeenCalledExactlyOnceWith('7', '42');
+      expect(mocks.pcaSetPrimaryNode).not.toHaveBeenCalled();
+      await waitForText(container, 'primary node was changed too recently');
+      expect(container.textContent).not.toContain('Primary node changed to');
+    } finally {
+      await unmount();
+    }
   });
 
   it('wallet top-up action rejection after approval uses step-aware allowance copy', async () => {
