@@ -12,10 +12,10 @@
  * In order:
  *   1. The seller tests its backends and adds three services: A and B from the
  *      next epoch, B with a backend key, and C, whose backend it calls through
- *      OpenAI's Responses API, with no epoch, so from the running one; an epoch
- *      before the running one is refused. It restarts and offers C at once; in
- *      the next epoch all three offers reach the buyers' catalogs through the
- *      MCG.
+ *      OpenAI's Responses API, with no epoch, so from the running one. It
+ *      restarts and offers C at once; in the next epoch all three offers reach
+ *      the buyers' catalogs through the MCG, and a service listed from the
+ *      epoch that ended is refused.
  *   2. The wallet buyer funds the epoch and saves a standing plan; the account
  *      buyer is granted by the account owner's wallet and pays from the
  *      account's base. The chain and each buyer's records agree.
@@ -102,6 +102,8 @@ const MCG = `devnet-marketplace-${STAMP}`;
 const MODEL_A = `urn:devnet:marketplace-flows:${STAMP}:echo-a`;
 const MODEL_B = `urn:devnet:marketplace-flows:${STAMP}:echo-b`;
 const MODEL_C = `urn:devnet:marketplace-flows:${STAMP}:echo-tools`;
+/** Offered from an epoch that has ended, and refused. */
+const MODEL_PAST = `urn:devnet:marketplace-flows:${STAMP}:echo-past`;
 const SERVICE_A = ethers.id(MODEL_A).toLowerCase();
 const SERVICE_B = ethers.id(MODEL_B).toLowerCase();
 const SERVICE_C = ethers.id(MODEL_C).toLowerCase();
@@ -415,9 +417,6 @@ describe.sequential('the marketplace on devnet nodes', () => {
     expect(stub.answeredFor('echo-tools').map((c) => c.path), "C's backend is called through the Responses API").toEqual(['/v1/responses']);
 
     // An offer prices the epoch it is published in and the next: a service is listed from the running epoch on.
-    const past = await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_A, 'echo-a'), fromEpoch: E - 1 });
-    expect(past.status, `a service listed from the epoch before the running one: ${JSON.stringify(past.json)}`).toBe(400);
-    expect(String(past.json?.error)).toMatch(/running epoch/);
     const addedA = ok(await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_A, 'echo-a'), fromEpoch: E + 1 }), 'add A');
     expect(addedA).toMatchObject({ serviceId: SERVICE_A, waitsForRestart: true, restartNeeded: true, listing: null });
     const addedB = ok(await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_B, 'echo-b', { backendKey: BACKEND_KEY_B }), fromEpoch: E + 1 }), 'add B');
@@ -468,12 +467,16 @@ describe.sequential('the marketplace on devnet nodes', () => {
     }
   }, 2 * LISTING_TIMEOUT_MS + 480_000);
 
-  step('1c. in the next epoch the seller lists all three services, and both buyers see the offers', async () => {
+  step('1c. in the next epoch the seller lists all three services, and both buyers see the offers; a service from the epoch that ended is refused', async () => {
     await warpToEpoch(state, chain.chronos, E + 1);
     await waitFor('the seller lists A, B and C', LISTING_TIMEOUT_MS, 3_000, async () => {
       const view = await sellerView();
       return view.offerings.filter((o: any) => o.listing?.listed).length === 3 ? view : null;
     });
+    // Epoch E, before the running one, and at least 1 even on a fresh devnet: only the running epoch's rule refuses it.
+    const past = await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_PAST, 'echo-a'), fromEpoch: E });
+    expect(past.status, `a service listed from epoch ${E}, before the running one: ${JSON.stringify(past.json)}`).toBe(400);
+    expect(String(past.json?.error)).toContain(`the running epoch (${E + 1})`);
     for (const node of [buyer, accountBuyer]) {
       const catalog = await waitFor(`node${node.num} lists A, B and C`, LISTING_TIMEOUT_MS, 3_000, async () => {
         const c = await api(node, 'GET', `${M}/catalog`);
