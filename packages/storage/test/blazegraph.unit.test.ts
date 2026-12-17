@@ -10,6 +10,7 @@ import {
   getExternalStorePrioritySchedulerSnapshot,
   StorePriorityScheduler,
 } from '../src/store-priority-scheduler.js';
+import { storeRequestFailureOf } from '../src/store-request-failure.js';
 import { SparqlTermValidationError } from '@origintrail-official/dkg-core';
 import { observeInvalidSparqlTerms } from './helpers/invalid-sparql-term-observer.js';
 
@@ -864,6 +865,11 @@ describe('BlazegraphStore (mocked HTTP)', () => {
       expect(sentId()).toMatch(/^[0-9a-f-]{36}$/);
       expect(cancelled).toEqual([sentId()]);
       expect(fetchCalls[1]![1]?.method).toBe('POST');
+      // For the log of whoever gave up on it: how long it waited and ran, its ID, and the answer to its cancel.
+      expect(storeRequestFailureOf(outcome)).toEqual({
+        storeOperation: 'update', queuedMs: expect.any(Number), ranMs: expect.any(Number), queryId: sentId(),
+        cancel: { outcome: 'answered', status: 200, ms: expect.any(Number) },
+      });
     });
 
     it('is cancelled by its ID when the caller aborts it', async () => {
@@ -914,7 +920,9 @@ describe('BlazegraphStore (mocked HTTP)', () => {
       expect(await outcomeWithin(waiting, 50)).toBe('still-pending');
       expect(waitingSent()).toBe(false);
       answerCancel();
-      expect(await outcomeWithin(update, 1_000)).toMatchObject({ name: 'TimeoutError', operation: 'update', outcome: 'indeterminate' });
+      const failed = await outcomeWithin(update, 1_000);
+      expect(failed).toMatchObject({ name: 'TimeoutError', operation: 'update', outcome: 'indeterminate' });
+      expect(storeRequestFailureOf(failed)).toMatchObject({ queryId: sentId(), cancel: { outcome: 'failed', reason: 'connection refused' } });
       // Then it frees the slot, and the waiting update goes.
       expect(await outcomeWithin(waiting, 1_000)).toBe('resolved');
       expect(fetchCalls).toHaveLength(3);
@@ -944,7 +952,9 @@ describe('BlazegraphStore (mocked HTTP)', () => {
         expect(await outcomeWithin(waiting, 50)).toBe('still-pending');
         expect(waitingSent()).toBe(false);
         cancelDeadline.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
-        expect(await outcomeWithin(update, 1_000)).toMatchObject({ name: 'TimeoutError', operation: 'update', outcome: 'indeterminate' });
+        const failed = await outcomeWithin(update, 1_000);
+        expect(failed).toMatchObject({ name: 'TimeoutError', operation: 'update', outcome: 'indeterminate' });
+        expect(storeRequestFailureOf(failed)).toMatchObject({ queryId: sentId(), cancel: { outcome: 'unanswered', ms: expect.any(Number) } });
         expect(await outcomeWithin(waiting, 1_000)).toBe('resolved');
         expect(fetchCalls).toHaveLength(3);
       } finally {
@@ -955,8 +965,11 @@ describe('BlazegraphStore (mocked HTTP)', () => {
     it('is not cancelled once Blazegraph answered it, even with an error', async () => {
       setFetch(async () => new Response('MALFORMED QUERY', { status: 400 }));
       const s = new BlazegraphStore(baseUrl);
-      await expect(s.update('DELETE WHERE { ?s ?p ?o }')).rejects.toThrow(/Blazegraph update failed \(400\)/);
+      const failed = await s.update('DELETE WHERE { ?s ?p ?o }').catch((error: unknown) => error);
+      expect(failed).toMatchObject({ message: expect.stringMatching(/Blazegraph update failed \(400\)/) });
       expect(fetchCalls).toHaveLength(1);
+      // Its log has no ID and no cancel to name.
+      expect(storeRequestFailureOf(failed)).toEqual({ storeOperation: 'update', queuedMs: expect.any(Number), ranMs: expect.any(Number) });
     });
 
     it('sends N-Quads without an ID, and sends no cancel for them', async () => {

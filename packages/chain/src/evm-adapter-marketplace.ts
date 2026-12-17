@@ -733,6 +733,13 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     return BigInt(await this.readContract(rss, 'randomSamplingStorage.getNodeEpochScore', 'getNodeEpochScore', epoch, identityId));
   }
 
+  async getNodeName(identityId: bigint): Promise<string> {
+    if (identityId === 0n) return '';
+    await this.init();
+    const storage = await this.resolveContract('ProfileStorage');
+    return String(await this.readContract(storage, 'profileStorage.getName', 'getName', identityId));
+  }
+
   async profileExists(identityId: bigint): Promise<boolean> {
     await this.init();
     const profiles = await this.resolveContract('ProfileStorage');
