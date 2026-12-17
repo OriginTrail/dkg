@@ -7,8 +7,10 @@
 // request of it unanswered for the grace, to finish in the background
 // (`catchup-straggler-settle.ts`). A straggler that did deliver rows may hold
 // data this node lacks: the walk waits for it, and its broken-off answer still
-// voids the empty proof. So it waits for a straggler whose round waits on this
-// node, for local admission or before a retry: its peer was not asked.
+// voids the empty proof. So does a straggler left that delivers rows before the
+// job ends: the job waits for its round after all. So the walk waits for a
+// straggler whose round waits on this node, for local admission or before a
+// retry: its peer was not asked.
 //
 // First: it mocks `node:worker_threads` for the bridge + worker round trip,
 // before `catchup-runner.ts` is loaded below.
@@ -112,6 +114,18 @@ function deferredLocally() {
   };
 }
 
+/**
+ * A peer whose first answer breaks off with no row, and whose retry answers
+ * empty 15 s later: the job runs on well past the walk's grace.
+ */
+const RETRIED_LATE = {
+  peer: WALK[0]!,
+  round: async (attempt: number) => {
+    await sleep(attempt === 1 ? 3_000 : 15_000);
+    return attempt === 1 ? resetAfterPage() : answeredEmpty(WALK[0]!);
+  },
+};
+
 /** The agent sent the straggler a request of the graph, and waits on it until `answered`. */
 function askStraggler(agent: object, peerId = STRAGGLER): () => void {
   return sharedMemoryPeerDeliveriesFor(agent).asking(peerId, CG);
@@ -127,9 +141,15 @@ type Straggler = (attempt: number, agent: object) => Promise<unknown>;
  * `stragglerPeer` is the peer that straggles. Each of its rounds holds one
  * request of the graph open to it, as a peer that hangs or resets does, unless
  * `asksItself`: then the straggler's rounds send their own (`askStraggler`).
+ * `other` scripts the rounds of one more peer, which otherwise answers empty.
  */
 function walkNode(straggler: Straggler, {
-  legacyDurableLane = false, stragglerPeer = STRAGGLER, asksItself = false,
+  legacyDurableLane = false, stragglerPeer = STRAGGLER, asksItself = false, other,
+}: {
+  legacyDurableLane?: boolean;
+  stragglerPeer?: string;
+  asksItself?: boolean;
+  other?: { readonly peer: string; readonly round: (attempt: number) => Promise<unknown> };
 } = {}) {
   const asked: string[] = [];
   let everyPeerAskedAtMs: number | undefined;
@@ -138,6 +158,7 @@ function walkNode(straggler: Straggler, {
   const stragglerAskedAtMs: number[] = [];
   const stragglerEndedAtMs: number[] = [];
   let durableCalls = 0;
+  let otherRounds = 0;
   const agent: Record<string, unknown> = {
     isPrivateContextGraph: async () => false,
     // No curator and no complete provider: no peer speaks for the graph.
@@ -174,6 +195,10 @@ function walkNode(straggler: Straggler, {
           answered?.();
           stragglerEndedAtMs.push(Date.now());
         }
+      }
+      if (other && peerId === other.peer) {
+        otherRounds += 1;
+        return other.round(otherRounds);
       }
       await sleep(ANSWER_MS);
       othersAnswered += 1;
@@ -396,6 +421,74 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
     const { result } = await runJob(node);
 
     expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({ incompleteResponders: 1 });
+    expect(classify(result)).toMatchObject(UNSYNCED);
+  });
+
+  it('keeps the graph unproven when a peer it left delivers rows and breaks off before the job ends', async () => {
+    // The straggler delivered no row before the walk left it. It delivers some,
+    // and breaks off, while the job's retry of another peer is still out.
+    const node = walkNode(async (_attempt, agent) => {
+      await sleep(GRACE_MS + 8_000);
+      sharedMemoryPeerDeliveriesFor(agent).record(STRAGGLER, CG, PAGE_ROWS);
+      await sleep(1_000);
+      return resetAfterPage();
+    }, { other: RETRIED_LATE });
+
+    const { result, endedAtMs } = await runJob(node);
+
+    // The walk left it, and it delivered its rows before the job ended.
+    expect(node.asked.filter((peerId) => peerId === STRAGGLER)).toHaveLength(1);
+    expect(node.asked.filter((peerId) => peerId === WALK[0])).toHaveLength(2);
+    expect(node.stragglerEndedAtMs).toHaveLength(1);
+    expect(endedAtMs).toBeGreaterThan(node.stragglerEndedAtMs[0]!);
+    expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({
+      emptyPeers: WALK.length - 1,
+      brokeOffWithoutRowsPeers: 1,
+      incompleteResponders: 1,
+    });
+    expect(classify(result)).toMatchObject(UNSYNCED);
+  });
+
+  it('waits for the round of a peer it left once that peer delivers rows, and counts what the round fetched', async () => {
+    const node = walkNode(async (_attempt, agent) => {
+      await sleep(GRACE_MS + 8_000);
+      sharedMemoryPeerDeliveriesFor(agent).record(STRAGGLER, CG, PAGE_ROWS);
+      await sleep(ROUND_BOUND_MS - GRACE_MS - 8_000);
+      const round = timedOutAfterPage();
+      round.shared.fetchedDataTriples = PAGE_ROWS;
+      return round;
+    }, { other: RETRIED_LATE });
+
+    const { result, endedAtMs } = await runJob(node);
+
+    // Left a grace after the others proved the graph, and waited for after all.
+    expect(node.stragglerEndedAtMs).toHaveLength(1);
+    expect(node.stragglerEndedAtMs[0]! - node.stragglerAskedAtMs[0]!).toBe(ROUND_BOUND_MS);
+    expect(endedAtMs).toBeGreaterThanOrEqual(node.stragglerEndedAtMs[0]!);
+    expect(result.diagnostics?.sharedMemory.fetchedDataTriples).toBe(PAGE_ROWS);
+    expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({ incompleteResponders: 1 });
+    expect(classify(result)).toMatchObject(UNSYNCED);
+  });
+
+  it('keeps the graph unproven when a peer it left delivers rows and its round then ends in a host call refused since', async () => {
+    // Its only answer reports a local deferral after the rows: the retry asks
+    // the host again, which refuses a peer left, and the round ends reading as
+    // a peer that never answered.
+    const node = walkNode(async (attempt, agent) => {
+      await sleep(GRACE_MS + 8_000);
+      sharedMemoryPeerDeliveriesFor(agent).record(STRAGGLER, CG, PAGE_ROWS);
+      await sleep(1_000);
+      return { ...deferredLocally(), shared: { ...deferredLocally().shared, bytesReceived: 2_048 } };
+    }, { other: RETRIED_LATE });
+
+    const { result } = await runJob(node);
+
+    expect(node.asked.filter((peerId) => peerId === STRAGGLER)).toHaveLength(1);
+    expect(node.stragglerEndedAtMs).toHaveLength(1);
+    expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({
+      emptyPeers: WALK.length - 1,
+      incompleteResponders: 1,
+    });
     expect(classify(result)).toMatchObject(UNSYNCED);
   });
 

@@ -512,10 +512,10 @@ interface FetchSyncPagesParams {
   /** Told the rows of each page as it is accepted; it cannot stop the fetch. */
   onRowsAccepted?: (rows: number) => void;
   /**
-   * Told as each attempt of a page request is handed to the transport, once
-   * this node has built and admitted it; the call it returns is told when that
-   * attempt ends, answered or not. Building a request and the pause before a
-   * retry are this node's time, and are never told.
+   * Told as the transport writes each attempt of a page request to a stream
+   * to the peer; the call it returns is told when that attempt ends, answered
+   * or not. Building a request, admitting, routing, dialing or queueing it
+   * here, and the pause before a retry are this node's time, and are never told.
    */
   onRequestSent?: () => () => void;
   /** Optional bounded agent-local profiles keyed inside the requester. */
@@ -820,13 +820,23 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       ? rawResumedFromOffset : offset);
   };
 
-  // The transport calls this once per physical attempt, after the attempt's
-  // request is built and admitted: each attempt is told on its own, from then
-  // until its send settles, and nothing is told while no attempt is out.
+  // The transport calls this once per physical attempt, and tells it once it
+  // writes the attempt's request to a stream to the peer: each attempt is told
+  // on its own, from that write until its send settles, and nothing is told
+  // while this node still admits, routes, dials or queues it, or after the send
+  // settled.
   const sendTellingEachAttempt: SingleUseSyncSender = onRequestSent
-    ? async (...args) => {
-      const attemptEnded = onRequestSent();
-      try { return await send(...args); } finally { attemptEnded(); }
+    ? async (peerId, protocolId, data, timeoutMs, messageId, signal) => {
+      let attemptEnded: (() => void) | undefined;
+      let settled = false;
+      try {
+        return await send(peerId, protocolId, data, timeoutMs, messageId, signal, {
+          onSubmitted: () => { if (!settled) attemptEnded ??= onRequestSent(); },
+        });
+      } finally {
+        settled = true;
+        attemptEnded?.();
+      }
     }
     : send;
 

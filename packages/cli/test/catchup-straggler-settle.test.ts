@@ -100,6 +100,22 @@ describe('a wave that settles on proof', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('hands over the round a peer it leaves still runs, which ends as that peer answers', async () => {
+    let leftRounds: ReadonlyMap<string, Promise<string>> | undefined;
+    const wave = controlledWave(['a', 'b', 'c'], {
+      leave: (_peerIds, rounds) => { leftRounds = rounds; },
+    });
+
+    await wave.finish('c');
+    await wave.finish('a');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await wave.settled).toEqual({ rounds: ['round-a', 'round-c'], leftRunning: ['b'] });
+    expect([...leftRounds!.keys()]).toEqual(['b']);
+
+    await wave.finish('b');
+    await expect(leftRounds!.get('b')).resolves.toBe('round-b');
+  });
+
   it('settles a grace after the finished ones prove the graph, leaving a quiet straggler running', async () => {
     const wave = controlledWave(['a', 'b', 'c']);
 

@@ -10,8 +10,9 @@
 // quiet query names it if the page carried none. Without the lifecycle's
 // `onRowsAccepted` and `onRequestSent` wiring neither would, and the walk would
 // take that peer for one that delivered nothing, or never take it for one that
-// was asked. While the agent is still building that request, the peer has not
-// been asked, and the quiet query does not name it.
+// was asked. While the agent is still building that request, or the transport
+// is still putting it on a stream to the peer, the peer has not been asked, and
+// the quiet query does not name it.
 import { afterEach, describe, expect, it } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import {
@@ -50,9 +51,14 @@ afterEach(async () => {
 /**
  * An agent whose sync transport answers the first request with `firstPage`
  * and holds the second open until the test releases it. With `holdSecondBuild`
- * the agent also takes until the test says so to build that second request.
+ * the agent also takes until the test says so to build that second request,
+ * and with `holdSecondSubmit` the transport takes until the test says so to put
+ * it on a stream to the peer, as admission, a dial or stream negotiation can.
  */
-async function agentWithHeldSecondPage(firstPage: Uint8Array, options: { holdSecondBuild?: boolean } = {}) {
+async function agentWithHeldSecondPage(
+  firstPage: Uint8Array,
+  options: { holdSecondBuild?: boolean; holdSecondSubmit?: boolean } = {},
+) {
   const agent = await DKGAgent.create({
     name: 'CatchupDeliveryRecording',
     listenHost: '127.0.0.1',
@@ -62,11 +68,18 @@ async function agentWithHeldSecondPage(firstPage: Uint8Array, options: { holdSec
   agents.push(agent);
   const secondAsked = deferred<void>();
   const secondAnswer = deferred<Uint8Array>();
+  const secondOpening = deferred<void>();
+  const secondSubmitted = deferred<void>();
   let requests = 0;
   const internals = agent as unknown as Record<string, unknown>;
   internals.messenger = {
-    sendToPeer: async () => {
+    sendToPeer: async (_peerId: string, _protocolId: string, _data: Uint8Array, opts?: { onPayloadSubmitted?: () => void }) => {
       requests += 1;
+      if (requests === 2 && options.holdSecondSubmit) {
+        secondOpening.resolve();
+        await secondSubmitted.promise;
+      }
+      opts?.onPayloadSubmitted?.();
       if (requests === 1) return firstPage;
       secondAsked.resolve();
       return secondAnswer.promise;
@@ -91,6 +104,9 @@ async function agentWithHeldSecondPage(firstPage: Uint8Array, options: { holdSec
     secondBuilding: secondBuilding.promise,
     /** Lets the agent finish building the second request. */
     build: () => secondBuilt.resolve(),
+    secondOpening: secondOpening.promise,
+    /** Lets the transport put the second request on its stream. */
+    submit: () => secondSubmitted.resolve(),
     /** Answers the held request empty: the end of the peer's answer. */
     release: () => secondAnswer.resolve(new Uint8Array(0)),
     requests: () => requests,
@@ -181,6 +197,26 @@ describe('the catch-up delivery query, fed by the agent\'s own page fetch', () =
     expect(node.requests()).toBe(1);
 
     node.build();
+    await node.secondAsked;
+    expect(catchupPeersQuietForGrace(node.agent, CG, [STRAGGLER], jobStartedAtMs, 0)).toEqual([STRAGGLER]);
+
+    node.release();
+    expect((await fetch).quads).toHaveLength(0);
+  });
+
+  it('names no peer quiet while the transport is still putting its request on a stream to it', async () => {
+    const node = await agentWithHeldSecondPage(
+      metadataPage(contextGraphWorkspaceMetaGraphUri('cg-other'), 3), { holdSecondSubmit: true },
+    );
+    const jobStartedAtMs = Date.now();
+
+    const fetch = fetchSharedMemoryMetadata(node.agent);
+    await node.secondOpening;
+    // Even for no grace at all: until the request is on a stream, the peer does not have it.
+    expect(catchupPeersQuietForGrace(node.agent, CG, [STRAGGLER], jobStartedAtMs, 0)).toEqual([]);
+    expect(node.requests()).toBe(2);
+
+    node.submit();
     await node.secondAsked;
     expect(catchupPeersQuietForGrace(node.agent, CG, [STRAGGLER], jobStartedAtMs, 0)).toEqual([STRAGGLER]);
 

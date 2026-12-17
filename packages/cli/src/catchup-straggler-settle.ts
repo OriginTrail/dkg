@@ -6,7 +6,9 @@
 // of the graph, and whose peer has left a request of it unanswered for a whole
 // grace, are left to finish in the background, and the job settles on what the
 // others proved. A peer that delivered rows may hold data this node lacks, so
-// the wave keeps waiting for it, as it did before. So it does for a round that
+// the wave keeps waiting for it, as it did before; and a peer left that delivers
+// rows before the job ends is waited for after all, its round counted with the
+// others (`catchup-runner-worker-impl.ts`). So the wave waits for a round that
 // is waiting on this node rather than on its peer: for local admission, while
 // it builds a request, before a retry, or between its requests. Its peer was
 // not asked, so its silence proves nothing, and the round's own outcome (a
@@ -55,8 +57,8 @@ export interface SettleOnProofWave<Round> {
   readonly quiet: (peerIds: readonly string[]) => Promise<readonly string[]>;
   /** Whether this peer, still answering, may be left to finish without the job. */
   readonly mayLeave: (peerId: string) => boolean;
-  /** Told, as the wave settles, the peers it leaves answering. */
-  readonly leave: (peerIds: readonly string[]) => void;
+  /** Told, as the wave settles, the peers it leaves answering and the rounds they still run. */
+  readonly leave: (peerIds: readonly string[], rounds: ReadonlyMap<string, Promise<Round>>) => void;
   readonly graceMs: number;
 }
 
@@ -87,6 +89,7 @@ export function runWaveSettlingOnProof<Round>(
 ): Promise<SettledWave<Round>> {
   const { peers } = wave;
   const results: Round[] = [];
+  const runs: Array<Promise<Round>> = [];
   const finished = new Set<number>();
   let asked = 0;
   let settled = false;
@@ -108,7 +111,8 @@ export function runWaveSettlingOnProof<Round>(
     };
     const settle = (leftRunning: string[]): void => {
       if (!end()) return;
-      wave.leave(leftRunning);
+      wave.leave(leftRunning, new Map(peers.flatMap((peerId, index) => (
+        finished.has(index) ? [] : [[peerId, runs[index]!] as const]))));
       resolve({ rounds: finishedRounds(), leftRunning });
     };
     const fail = (error: unknown): void => {
@@ -159,6 +163,7 @@ export function runWaveSettlingOnProof<Round>(
     mapWithConcurrency(peers, wave.concurrency, async (peerId, index) => {
       asked += 1;
       const round = wave.run(peerId);
+      runs[index] = round;
       // Once the last peer is asked, the finished ones may already prove the
       // graph; a wave whose last peers never finish would not ask otherwise.
       if (asked === peers.length) observe();

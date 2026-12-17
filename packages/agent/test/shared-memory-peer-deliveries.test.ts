@@ -1,9 +1,9 @@
 // What a catch-up asks the agent about a peer still answering, or one whose
 // answer broke off part-way: did it deliver any row of the graph, and how long
 // has it left a request of the graph unanswered? The agent notes the rows it
-// accepts page by page and each attempt of a request, from when it is handed
-// to the transport until it ends, and a phase the peer began to answer that
-// then broke off is counted apart from one it never answered.
+// accepts page by page and each attempt of a request, from when the transport
+// writes it to a stream to the peer until it ends, and a phase the peer began
+// to answer that then broke off is counted apart from one it never answered.
 import { describe, expect, it } from 'vitest';
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
@@ -15,6 +15,7 @@ import {
   sharedMemoryPeerDeliveriesFor,
 } from '../src/sync/shared-memory-peer-deliveries.js';
 import { fetchSyncPages } from '../src/sync/requester/page-fetch.js';
+import type { SingleUseSyncSendHooks } from '../src/p2p/sync-transport.js';
 import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
 import {
   emptySharedMemorySyncResult,
@@ -241,6 +242,8 @@ describe('a page fetch tells the rows it accepts', () => {
       deliveries?: SharedMemoryPeerDeliveries;
       /** Runs as this node builds each request. */
       build?: () => void;
+      /** Runs as the transport admits, routes and queues each request, before it puts it on a stream. */
+      prepare?: (hooks?: SingleUseSyncSendHooks) => void;
       retryAttempts?: number;
       /** Runs before the pause ahead of each retry. */
       beforeRetry?: () => void;
@@ -268,7 +271,11 @@ describe('a page fetch tells the rows it accepts', () => {
         options.build?.();
         return new TextEncoder().encode('request');
       },
-      send: () => send(open),
+      send: async (_peerId, _protocolId, _data, _timeoutMs, _messageId, _signal, hooks) => {
+        options.prepare?.(hooks);
+        hooks?.onSubmitted?.();
+        return send(open);
+      },
       parseAndFilter: async (text: string) => PAGES[text] ?? { quads: [], totalQuads: 0 },
       onRequestSent: () => {
         told += 1;
@@ -338,6 +345,60 @@ describe('a page fetch tells the rows it accepts', () => {
     expect(whileBuilding).toEqual([undefined, undefined, undefined]);
     expect(whenSent).toEqual([0, 0, 0]);
     expect(unanswered()).toBeUndefined();
+  });
+
+  it('tells no request while the transport still admits, routes or queues it, however long that takes', async () => {
+    const time = clock();
+    const deliveries = new SharedMemoryPeerDeliveries({ now: time.now });
+    const unanswered = () => deliveries.unansweredForMs('peer-a', CG);
+    const whilePreparing: Array<number | undefined> = [];
+    const whenSubmitted: Array<number | undefined> = [];
+    let sent = 0;
+    const fetch = fetchTellingRequests(async () => {
+      whenSubmitted.push(unanswered());
+      time.advance(1_000);
+      sent += 1;
+      return new TextEncoder().encode(`page-${sent}`);
+    }, {
+      deliveries,
+      // Admission, a dial, or the wait behind another request to the same peer
+      // outlasts a straggler's grace.
+      prepare: () => {
+        time.advance(30_000);
+        whilePreparing.push(unanswered());
+      },
+    });
+
+    expect((await fetch.fetched).quads).toHaveLength(3);
+    expect(whilePreparing).toEqual([undefined, undefined, undefined]);
+    expect(whenSubmitted).toEqual([0, 0, 0]);
+    expect(unanswered()).toBeUndefined();
+  });
+
+  it('tells no request the transport failed before it put the request on a stream', async () => {
+    const fetch = fetchTellingRequests(async () => new Uint8Array(0), {
+      prepare: () => { throw new Error('dial failed'); },
+    });
+
+    await fetch.fetched.catch(() => undefined);
+    expect(fetch.told()).toBe(0);
+    expect(fetch.open()).toBe(0);
+  });
+
+  it('tells no request the transport writes only after the send gave up on it', async () => {
+    let lateHooks: SingleUseSyncSendHooks | undefined;
+    const fetch = fetchTellingRequests(async () => new Uint8Array(0), {
+      prepare: (hooks) => {
+        lateHooks = hooks;
+        throw new Error('timed out behind an earlier request');
+      },
+    });
+
+    await fetch.fetched.catch(() => undefined);
+    expect(lateHooks?.onSubmitted).toBeDefined();
+    lateHooks!.onSubmitted!();
+    expect(fetch.told()).toBe(0);
+    expect(fetch.open()).toBe(0);
   });
 
   it('tells each attempt on its own, and no request in the pause before a retry', async () => {

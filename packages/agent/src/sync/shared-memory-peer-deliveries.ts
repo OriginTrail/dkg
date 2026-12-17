@@ -15,10 +15,11 @@
  * however long ago its rows came.
  *
  * It also keeps the requests of a graph this node has sent a peer and is still
- * waiting on (`asking`), each attempt on its own from when it is handed to the
- * transport. A round with none is waiting on this node instead: for local
- * admission, while it builds a request, before a retry, or between its
- * requests. Its silence then says nothing about the peer.
+ * waiting on (`asking`), each attempt on its own from when the transport writes
+ * it to a stream to the peer. A round with none is waiting on this node
+ * instead: for local admission, while it builds a request, while the transport
+ * admits, dials or queues it, before a retry, or between its requests. Its
+ * silence then says nothing about the peer.
  */
 
 /**

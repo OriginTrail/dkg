@@ -218,6 +218,8 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
   const stragglerGraceMs = request.includeSharedMemory && !prepared.isPrivateContextGraph
     ? resolveCatchupStragglerGraceMs(process.env.DKG_CATCHUP_STRAGGLER_GRACE_MS) : undefined;
   const leftRunning = new Set<string>();
+  /** The round each peer left answering still runs, and the pass that asked it. */
+  const leftRounds = new Map<string, { readonly round: Promise<PeerRound>; readonly pass: CatchupPass }>();
   const brokeOffPeers: string[] = [];
   const peersThatDelivered = (peerIds: readonly string[]): Promise<string[]> => invoke<string[]>(
     'sharedMemoryPeersDelivered', request.contextGraphId, peerIds, jobStartedAtMs,
@@ -537,12 +539,14 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     };
   };
 
+  /** Count a round; returns what its shared memory adds to the plane's evidence. */
   const accumulate = (
     round: PeerRound,
     pass: CatchupPass,
-  ): void => {
+  ): CatchupPlaneCompletionEvidence | undefined => {
     const { peerId, durable, shared: sharedResult, fromDurableAuthority, fromSharedMemoryAuthority } = round;
     let peerDenied = false;
+    let sharedEvidence: CatchupPlaneCompletionEvidence | undefined;
     const shared = sharedResult?.payload ?? null;
     const sharedCompletedWithoutFailure = sharedResult?.progress.completedWithoutFailure ?? false;
     const sharedFromAuthority = fromSharedMemoryAuthority && !sharedResult?.legacyFallback;
@@ -587,7 +591,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
 
     if (shared) {
       const sharedRound = sharedMemoryRound(round)!;
-      const sharedEvidence = sharedRounds.fold(peerId, sharedRound.shared, sharedRound.options);
+      sharedEvidence = sharedRounds.fold(peerId, sharedRound.shared, sharedRound.options);
       // The DIAGNOSTIC above counts every deferral, including continuation
       // ones — that is the honest observability number. The JOB-LEVEL scalar
       // below must not, and the reason is a behaviour change rather than a
@@ -651,6 +655,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     )) {
       peersSucceeded.add(peerId);
     }
+    return sharedEvidence;
   };
 
   /** A peer's round; one that broke off is asked whether the peer delivered a row. */
@@ -765,8 +770,9 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
         // was counted with its round.
         mayLeave: (peerId) => !isPlaneAuthority(peerId)
           && (pass.mode === 'retry' || durableRequests.holdsNoDurableAnswer(peerId)),
-        leave: (peerIds) => {
+        leave: (peerIds, rounds) => {
           for (const peerId of peerIds) leftRunning.add(peerId);
+          for (const [peerId, round] of rounds) leftRounds.set(peerId, { round, pass });
           if (peerIds.length > 0) {
             void logPassLine(`Catch-up for "${request.contextGraphId}": proven without ${peerIds.length} `
               + `peer(s) still answering after ${stragglerGraceMs}ms; they finish in the background`);
@@ -854,6 +860,30 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     });
     if (execution.continuationPasses > 0) {
       diagnostics.sharedMemory.continuationPasses = execution.continuationPasses;
+    }
+  }
+
+  // A peer left answering in the background had delivered no row of the graph
+  // when it was left. One that delivers rows before the job ends may hold rows
+  // this node lacks: the job waits for its round after all, as for a straggler
+  // that delivered rows, and counts it. Unless it finished cleanly it counts as
+  // an incomplete responder at least, even where a host call refused once the
+  // peer was left made the round read as one that never answered.
+  for (let left = [...leftRounds.keys()]; left.length > 0;) {
+    const delivered = await peersThatDelivered(left);
+    if (delivered.length === 0) break;
+    left = left.filter((peerId) => !delivered.includes(peerId));
+    await logPassLine(`Catch-up for "${request.contextGraphId}": waiting for ${delivered.length} peer(s) `
+      + 'left answering, which delivered rows of the graph since');
+    for (const peerId of delivered) {
+      const { round, pass } = leftRounds.get(peerId)!;
+      const finished = await round.catch(() => undefined);
+      const evidence = finished && accumulate(finished, pass);
+      if (!finished?.shared?.progress.completedWithoutFailure && !evidence?.incompleteResponders) {
+        addCatchupPlaneEvidence(cleanPlaneCompletions.sharedMemory, {
+          verifiedDataPeers: 0, emptyPeers: 0, authorityEmptyPeers: 0, incompleteResponders: 1,
+        });
+      }
     }
   }
 
