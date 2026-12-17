@@ -275,15 +275,13 @@ export interface KaLifecycleOptions {
  * parsing, in ONE place. `runCli` abstracts how a suite spawns the CLI — each
  * suite keeps its own node/env/timeout mechanics — while this helper owns the
  * argument contract and the stdout contract (`Status:`, `KA ID:`, `Tx hash:`).
- * Throws on a non-zero exit of either step. Status/kaId ASSERTIONS stay with
- * callers: accepted statuses differ per scenario (e.g. tentative-tolerant
- * suites). `status` is returned lowercased; `kaId` is undefined when no
- * "KA ID:" line was printed.
+ * Negative scenarios can inspect the failing step, exit code and both output streams.
+ * A failed create never attempts publication.
  */
-export async function runKaPublishLifecycle(
+export async function runKaPublishAttempt(
   runCli: (args: string[]) => Promise<CliResult>,
   opts: KaLifecycleOptions,
-): Promise<PublishResult> {
+): Promise<CliResult & ({ step: 'create' } | { step: 'publish'; parsed: PublishResult })> {
   const created = await runCli([
     'ka', 'create', opts.kaName,
     '--context-graph-id', opts.contextGraphId,
@@ -291,22 +289,28 @@ export async function runKaPublishLifecycle(
     '--share',
     ...(opts.createArgs ?? []),
   ]);
-  if (created.code !== 0) {
-    throw new Error(
-      `ka create --share ${opts.kaName} failed (exit ${created.code})\nstdout: ${created.stdout}\nstderr: ${created.stderr}`,
-    );
-  }
+  if (created.code !== 0) return { ...created, step: 'create' };
   const published = await runCli([
     'ka', 'publish', opts.kaName,
     '--context-graph-id', opts.contextGraphId,
     ...(opts.publishArgs ?? []),
   ]);
-  if (published.code !== 0) {
+  return { ...published, step: 'publish', parsed: parsePublishResult(published.stdout) };
+}
+
+/** Existing callers require a successful CLI exit and choose their own allowed statuses. */
+export async function runKaPublishLifecycle(
+  runCli: (args: string[]) => Promise<CliResult>,
+  opts: KaLifecycleOptions,
+): Promise<PublishResult> {
+  const result = await runKaPublishAttempt(runCli, opts);
+  if (result.step === 'create' || result.code !== 0) {
+    const command = result.step === 'create' ? 'create --share' : 'publish';
     throw new Error(
-      `ka publish ${opts.kaName} failed (exit ${published.code})\nstdout: ${published.stdout}\nstderr: ${published.stderr}`,
+      `ka ${command} ${opts.kaName} failed (exit ${result.code})\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
     );
   }
-  return parsePublishResult(published.stdout);
+  return result.parsed;
 }
 
 export function parsePublishResult(stdout: string): PublishResult {

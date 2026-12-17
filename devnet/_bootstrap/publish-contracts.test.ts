@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
-import { contractInterface } from './contracts.js';
-import { expectPublishSuccess, parsePublishResult, runKaPublishLifecycle } from './harness.js';
+import { agentsClearedEvent, contractInterface } from './contracts.js';
+import { expectPublishSuccess, parsePublishResult, runKaPublishAttempt, runKaPublishLifecycle } from './harness.js';
 
 it('uses the shipped interfaces, including storage reverts forwarded by the logic contract', () => {
   for (const [name, method] of [
@@ -26,9 +26,31 @@ it('parses unsuccessful output without asserting and retains explicit positive g
   expect(expectPublishSuccess(good)).toMatchObject({ kaId: 12n, txHash: '0xabc', status: 'finalized' });
 });
 
-it('passes a non-success status through the lifecycle for negative scenarios', async () => {
-  const result = await runKaPublishLifecycle(async args => ({
-    code: 0, stdout: args[1] === 'publish' ? 'Status: declined' : '', stderr: '',
-  }), { kaName: 'asset', contextGraphId: 'cg', inputFile: 'fixture.nq' });
-  expect(result.status).toBe('declined');
+it('reads the owner, account and cleared count from the tracked transfer event', () => {
+  const iface = contractInterface('PublishingConviction');
+  const owner = '0x' + '11'.repeat(20);
+  const log = iface.encodeEventLog(iface.getEvent('AgentsCleared')!, [1n, owner, 2n]);
+  expect(agentsClearedEvent(iface, [log])).toEqual({ accountId: 1n, owner, count: 2n });
+  expect(agentsClearedEvent(iface, [])).toBeNull();
+});
+
+const opts = { kaName: 'asset', contextGraphId: 'cg', inputFile: 'fixture.nq' };
+it.each([0, 2])('preserves a declined publish with exit %i', async code => {
+  const failed = { code, stdout: 'Status: declined', stderr: 'publisher refused' };
+  const run = async (args: string[]) => args[1] === 'publish' ? failed : { code: 0, stdout: '', stderr: '' };
+  expect(await runKaPublishAttempt(run, opts)).toMatchObject({
+    ...failed, step: 'publish', parsed: { status: 'declined' },
+  });
+  if (code) await expect(runKaPublishLifecycle(run, opts)).rejects.toThrow('publisher refused');
+  else expect(() => expectPublishSuccess(parsePublishResult(failed.stdout))).toThrow();
+});
+
+it('stops on a failed create and preserves the diagnostic', async () => {
+  const failed = { code: 1, stdout: '', stderr: 'invalid input' };
+  const run = async (args: string[]) => {
+    expect(args[1]).toBe('create');
+    return failed;
+  };
+  expect(await runKaPublishAttempt(run, opts)).toEqual({ ...failed, step: 'create' });
+  await expect(runKaPublishLifecycle(run, opts)).rejects.toThrow('invalid input');
 });

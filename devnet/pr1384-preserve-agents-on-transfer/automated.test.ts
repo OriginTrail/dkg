@@ -29,7 +29,7 @@
  *         — lives on the LOGIC contract (the frozen wrapper hosts no batch
  *           entry point); gated by live `ownerOf(accountId) == msg.sender`,
  *           reverts NotAccountOwner(accountId, caller) otherwise.
- *       · emits AgentsCleared(accountId, caller, clearedCount).
+ *       · emits AgentsCleared(accountId, owner, cleared).
  *   - PublishingConvictionStorage.sol
  *       · addAgent push() → insertion order; agentToAccountId set.
  *       · clearAgents → zeroes agentToAccountId[a] for every a + delete()s the
@@ -47,7 +47,7 @@
  *
  * Preconditions: ./scripts/devnet.sh start 6
  */
-import { contractInterface } from '../_bootstrap/contracts.js';
+import { agentsClearedEvent, contractInterface } from '../_bootstrap/contracts.js';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { ethers } from 'ethers';
 import {
@@ -228,27 +228,10 @@ describe('PR #1384 — PCA agents preserved across NFT transfer + clearAgents', 
     ).wait();
 
     // AgentsCleared(accountId, B, 2) surfaced from the logic contract.
-    let cleared: { accountId: bigint; caller: string; count: bigint } | null = null;
-    for (const log of receipt!.logs) {
-      try {
-        const parsed = logic.interface.parseLog({
-          topics: log.topics as string[],
-          data: log.data,
-        });
-        if (parsed?.name === 'AgentsCleared') {
-          cleared = {
-            accountId: parsed.args.accountId as bigint,
-            caller: parsed.args.caller as string,
-            count: parsed.args.cleared as bigint,
-          };
-        }
-      } catch {
-        /* not a logic-contract event */
-      }
-    }
+    const cleared = agentsClearedEvent(logic.interface, receipt!.logs);
     expect(cleared).not.toBeNull();
     expect(cleared!.accountId).toBe(accountId);
-    expect(lc(cleared!.caller)).toBe(lc(B.address));
+    expect(lc(cleared!.owner)).toBe(lc(B.address));
     expect(cleared!.count).toBe(2n);
 
     // Enumeration getter is now empty…
