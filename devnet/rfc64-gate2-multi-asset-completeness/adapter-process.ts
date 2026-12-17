@@ -1,3 +1,4 @@
+import { parseFinalizedMode } from './finalized-mode.ts';
 import { mkdir, open, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
@@ -47,7 +48,6 @@ import {
 } from './model.js';
 import {
   RFC64_GATE2_DEPLOYMENT,
-  parseFinalizedVmHarnessConfigV1,
   startFinalizedVmHarnessRuntimeV1,
   type FinalizedVmHarnessRuntimeV1,
 } from './finalized-vm-harness-runtime.ts';
@@ -144,9 +144,8 @@ async function ensureDeterministicAgentKey(): Promise<void> {
 
 async function boot(): Promise<void> {
   await ensureDeterministicAgentKey();
-  const finalizedVmConfig = finalizedVmConfigInput === undefined
-    ? null
-    : parseFinalizedVmHarnessConfigV1(finalizedVmConfigInput);
+  const mode = parseFinalizedMode(finalizedVmConfigInput);
+  const finalizedVmConfig = mode.kind === 'vm' ? mode.config : null;
   if (finalizedVmConfig !== null && role !== 'receiver') {
     throw new Error('finalized VM harness runtime is receiver-only');
   }
@@ -229,7 +228,7 @@ async function boot(): Promise<void> {
     processId: process.pid,
     processIdentity,
     runtimeBuildManifestDigest,
-    finalizedVmRuntime: finalizedVmConfig !== null,
+    finalizedVmRuntime: mode.kind === 'vm',
     startupRepair: null,
   });
 }

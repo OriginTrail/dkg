@@ -12,7 +12,7 @@ import {
   FinalizedVmLoopbackMockChainAdapterV1,
   createFinalizedVmLoopbackRpcV1,
   type FinalizedVmLoopbackFixtureConfigV1,
-} from '../../packages/agent/test/support/rfc64-finalized-vm-loopback-fixture.js';
+} from '../../packages/agent/test-support/rfc64-finalized-vm-loopback-fixture.js';
 
 export const RFC64_GATE2_DEPLOYMENT = Object.freeze({
   networkId: 'otp:20430',

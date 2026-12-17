@@ -125,10 +125,12 @@ async function execute(): Promise<void> {
   let primaryFailure: unknown;
   try {
     const author = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'author', dataDir: authorDataDir, registry: children, repoRoot: REPO_ROOT,
       runtimeManifestDigest: launchReceipt.manifest.manifestDigest, sourceCommit: headBefore,
     });
     const receiver = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'receiver', dataDir: receiverDataDir, registry: children, repoRoot: REPO_ROOT,
       runtimeManifestDigest: launchReceipt.manifest.manifestDigest, sourceCommit: headBefore,
     });
@@ -479,6 +481,7 @@ async function execute(): Promise<void> {
 
     const receiverCrashBoundary = await receiver.killRestartBoundary('receiver-crash-v1');
     const restartedReceiver = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'receiver', dataDir: receiverDataDir, registry: children, repoRoot: REPO_ROOT,
       runtimeManifestDigest: launchReceipt.manifest.manifestDigest, sourceCommit: headBefore,
     });

@@ -96,6 +96,7 @@ async function execute(): Promise<void> {
   let operationFailed = true;
   try {
     const author = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'author',
       catalogLocalAgentAddress: OWNER,
       dataDir: dataDirs.author,
@@ -105,6 +106,7 @@ async function execute(): Promise<void> {
       sourceCommit: head,
     });
     const receiver = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'receiver',
       catalogLocalAgentAddress: RECEIVER,
       dataDir: dataDirs.receiver,

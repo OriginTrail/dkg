@@ -124,7 +124,7 @@ import {
   rfc64RolloutPolicyEnvelope as policyEnvelope,
 } from './_helpers/rfc64-rollout-agent-harness.js';
 import { createFinalizedVmLoopbackRpcV1 } from
-  './support/rfc64-finalized-vm-loopback-fixture.js';
+  '../test-support/rfc64-finalized-vm-loopback-fixture.js';
 
 const MEMBER = '0x2222222222222222222222222222222222222222' as EvmAddressV1;
 const NONMEMBER = '0x3333333333333333333333333333333333333333' as EvmAddressV1;

@@ -1,3 +1,4 @@
+import { finalizedEnvironment, type FinalizedMode } from './finalized-mode.ts';
 import { mkdtempSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -72,7 +73,7 @@ export function spawnGate2HarnessAgentV1(input: {
   readonly catalogLocalAgentAddress?: string;
   readonly dataDir: string;
   readonly eventTimeoutMs?: number;
-  readonly finalizedVmConfigJson?: string;
+  readonly finalizedMode: FinalizedMode;
   readonly masterKeyHex?: string;
   /** Harness-only provider delay used to prove mid-transfer failover. */
   readonly bundleServeDelayMs?: number;
@@ -149,9 +150,7 @@ export function spawnGate2HarnessAgentV1(input: {
         ...(input.networkChainId === undefined
           ? {}
           : { DKG_RFC64_GATE2_NETWORK_CHAIN_ID: input.networkChainId }),
-        ...(input.finalizedVmConfigJson === undefined
-          ? {}
-          : { DKG_RFC64_GATE2_FINALIZED_VM_CONFIG: input.finalizedVmConfigJson }),
+        ...finalizedEnvironment(input.finalizedMode),
         NODE_ENV: 'production',
       },
     },

@@ -129,10 +129,12 @@ async function execute(): Promise<void> {
   let operationFailed = true;
   try {
     const author = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'author', dataDir: authorDataDir, registry, repoRoot: REPO_ROOT,
       runtimeManifestDigest: launch.manifest.manifestDigest, sourceCommit: head,
     });
     const receiver = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'receiver', dataDir: receiverDataDir, registry, repoRoot: REPO_ROOT,
       runtimeManifestDigest: launch.manifest.manifestDigest, sourceCommit: head,
     });

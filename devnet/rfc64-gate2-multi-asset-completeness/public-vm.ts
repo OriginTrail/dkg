@@ -106,6 +106,7 @@ async function execute(): Promise<void> {
   let primaryFailure: unknown;
   try {
     const author = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'author',
       dataDir: dataDirs.author,
       networkChainId: NETWORK_ID,
@@ -114,19 +115,19 @@ async function execute(): Promise<void> {
       runtimeManifestDigest: launchReceipt.manifest.manifestDigest,
       sourceCommit: headBefore,
     });
-    const finalizedVmConfigJson = JSON.stringify({
-      assertionRoot: ASSERTION_ROOT,
-      assertionVersion: ASSERTION_VERSION,
-      authorAddress: AUTHOR_ADDRESS,
+    const finalizedMode = {
+      kind: 'vm',
+      accessPolicy: 0,
+      assets: [{ assertionRoot: ASSERTION_ROOT, assertionVersion: ASSERTION_VERSION,
+        authorAddress: AUTHOR_ADDRESS, kaId: KA_ID }],
       contextGraphId: CONTEXT_GRAPH_ID,
-      kaId: KA_ID,
       nameHash: ethers.keccak256(ethers.toUtf8Bytes(CONTEXT_GRAPH_ID)).toLowerCase(),
       onChainContextGraphId: ON_CHAIN_CONTEXT_GRAPH_ID,
-    });
+    } as const;
     const receiver = spawnGate2HarnessAgentV1({
       role: 'receiver',
       dataDir: dataDirs.receiver,
-      finalizedVmConfigJson,
+      finalizedMode,
       networkChainId: NETWORK_ID,
       registry: children,
       repoRoot: REPO_ROOT,

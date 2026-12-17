@@ -105,6 +105,7 @@ async function execute(): Promise<void> {
   let operationFailed = true;
   try {
     const author = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'author',
       allowBulkCatalogPredecessor: true,
       catalogLocalAgentAddress: AUTHOR,
@@ -125,7 +126,8 @@ async function execute(): Promise<void> {
         seal,
       });
     }));
-    const finalizedVmConfigJson = JSON.stringify({
+    const finalizedMode = {
+      kind: 'vm',
       accessPolicy: 1,
       assets: assets.map(({ seal }) => ({
         assertionRoot: seal.assertionMerkleRoot,
@@ -136,13 +138,13 @@ async function execute(): Promise<void> {
       contextGraphId: CONTEXT_GRAPH_ID,
       nameHash: ethers.keccak256(ethers.toUtf8Bytes(CONTEXT_GRAPH_ID)).toLowerCase(),
       onChainContextGraphId: ON_CHAIN_CONTEXT_GRAPH_ID,
-    });
+    } as const;
     const receiver = spawnGate2HarnessAgentV1({
       role: 'receiver',
       catalogLocalAgentAddress: RECEIVER,
       dataDir: dataDirs.receiver,
       eventTimeoutMs: PROCESS_EVENT_TIMEOUT_MS,
-      finalizedVmConfigJson,
+      finalizedMode,
       networkChainId: NETWORK_ID,
       registry,
       repoRoot: REPO_ROOT,
