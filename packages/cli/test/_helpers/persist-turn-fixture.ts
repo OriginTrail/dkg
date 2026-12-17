@@ -26,6 +26,7 @@ import {
 } from '@origintrail-official/dkg-node-ui';
 import { buildChatMemoryStack, resolveMemoryAgentAddress } from '../../src/daemon.js';
 import { primeAgentDkgSessionId } from '../../src/daemon/prime-agent.js';
+import { handleContextGraphRoutes } from '../../src/daemon/routes/context-graph.js';
 import { handleHermesRoutes } from '../../src/daemon/routes/hermes.js';
 import { handleOpenclawRoutes } from '../../src/daemon/routes/openclaw.js';
 import { handlePrimeAgentRoutes } from '../../src/daemon/routes/prime-agent.js';
@@ -145,6 +146,10 @@ export function createPersistTurnFixture() {
           requestAgentAddress: agentAddress,
           authentication: requestAuthentication({ kind: 'nodeOperator' }),
         } as any;
+        if (ctx.path === '/api/sub-graph/list') {
+          await handleContextGraphRoutes(ctx);
+          return;
+        }
         if (url.pathname === '/api/query') {
           ctx.authentication = requestAuthentication({ kind: 'agent', token: 'caller', agentAddress });
           ctx.tracker = { start() {}, startPhase() {}, completePhase() {}, complete() {}, fail() {}, cancel() {} };

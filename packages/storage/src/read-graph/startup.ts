@@ -21,11 +21,20 @@
  * whose agent owns other addresses (`installWorkingMemoryIdentity`). Without
  * a record it is marked dirty. The rows it does not
  * maintain take the rule of a release that does not maintain read graphs:
- * dirty, unless they already are.
+ * dirty, unless they already are. A build an earlier process left in the
+ * middle goes on from its record of progress (`./build-progress.ts`) only on
+ * a store that applies one update at a time, where no copy that process sent
+ * can land past the fences start-up moves: with a data directory the record
+ * names, whose journal names its read graph at no generation, start-up starts
+ * its rebuild after the mark and carries the record over.
  *
  * It then reads the rows back, makes the backend's mirror hold exactly the
  * maintained ones, reads the registry of each context graph that has one, so
  * the layer maintains every write from the first, and records that registry.
+ * A store that went back to an earlier state as start-up ran may have lost the
+ * marks it stored, and a mirror that holds nothing yet has none the runtime
+ * could mark again: start-up then loads again, at most three times in all,
+ * and the journal stays until the store keeps the marks.
  * Without anything to
  * maintain it is the start-up of a release that does not maintain read graphs
  * (`markReadGraphsDirtyAtStart`), after a look for registry records that
@@ -39,10 +48,13 @@ import { markReadGraphsDirtyAtStart } from '../read-graph-partition-startup.js';
 import { noteStoreMayHoldReadGraphPartitions, readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
 import { missingReadGraphMethods } from './adapter-contract.js';
-import { noteReadGraphPartitionsOfRuntime } from './data-directories.js';
-import { clearUnstoredReadGraphMarks, readGraphMarksAtStart, unstoredReadGraphMarksText, useReadGraphMarkJournal } from './mark-journal.js';
-import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
+import { noteReadGraphPartitionsOfRuntime, readGraphDataDirectoryId } from './data-directories.js';
+import {
+  clearUnstoredReadGraphMarks, readGraphMarkJournalIds, readGraphMarksAtStart, unstoredReadGraphMarksText, useReadGraphMarkJournal,
+} from './mark-journal.js';
+import { readGraphRecoveryGeneration } from './recovery.js';
 import type { ReadGraphBackendRuntime } from './runtime.js';
+import { resumeReadGraphBuildsAtStart } from './build-progress.js';
 import { readGraphLayerOf, type ReadGraphStore } from './read-graph-store.js';
 import { readStoredReadGraphRow } from './rebuild.js';
 import { keepsAnyReadGraph, readGraphModeOf } from './settings.js';
@@ -54,7 +66,7 @@ import {
   readGraphRegistryRecordsQuery,
   recordReadGraphRegistry,
 } from './registry-record.js';
-import type { ReadGraphRegistrySnapshot } from './membership.js';
+import { readGraphMembership, type ReadGraphRegistrySnapshot } from './membership.js';
 import { installRecordedWorkingMemoryIdentity, noteWorkingMemoryIdentityDirectory } from './working-memory-identity.js';
 import {
   CURRENT_READ_GRAPH_VERSIONS,
@@ -73,6 +85,8 @@ import {
 
 /** Rows per start-up mark: on Blazegraph one operation costs about as much for one row as for a thousand. */
 const ROWS_PER_MARK = 1_000;
+/** Loads of a backend's mirror one start-up makes while the store keeps going back to an earlier state as it loads. */
+const LOAD_ATTEMPTS = 3;
 /** Operations per request when rows are replaced; one row's two operations are never split. */
 const OPERATIONS_PER_REQUEST = 256;
 
@@ -117,7 +131,7 @@ export async function startReadGraphs(store: TripleStore, options: ReadGraphStar
   if (loaded !== undefined && await loaded) {
     if (options.dataDir !== undefined) useReadGraphMarkJournal(layer.runtime, options.dataDir);
     if (options.dataDir !== undefined) noteWorkingMemoryIdentityDirectory(layer.runtime, options.dataDir);
-    const marked = options.dataDir === undefined ? 0 : await markJournaledRows(target, layer.runtime, options.dataDir, queryOptions);
+    const marked = options.dataDir === undefined ? 0 : await markJournaledRows(store, target, layer.runtime, options.dataDir, queryOptions);
     return { marked, maintained: layer.runtime.mirror.size };
   }
   if (loaded !== undefined && LOADS.get(layer.runtime) !== loaded) return startReadGraphs(store, options);
@@ -135,13 +149,15 @@ async function loadReadGraphs(
   target: TripleStore,
   versions: ReadGraphVersions,
   queryOptions: QueryOptions,
+  attempt = 1,
 ): Promise<ReadGraphStartResult> {
   const { mirror, registries } = layer.runtime;
   // Only the start-up that loads the mirror installs the recorded identity. A later one leaves the running rule to the
   // store objects already using it, and its data directory records that identity from then on.
   const recorded = options.dataDir === undefined ? undefined : installRecordedWorkingMemoryIdentity(layer.runtime, options.dataDir);
-  // The backend's recovery generation now is the one later restarts are told by.
-  syncReadGraphRuntimeWithRecovery(store, layer.runtime);
+  // The backend's recovery generation now is the one later restarts are told by, and the one the marks this start-up
+  // stores have to outlast before the journal that named them goes.
+  const recovery = readGraphRecoveryGeneration(store, layer.runtime);
   for (const row of mirror.rows()) mirror.remove(row.readGraph);
 
   const found = await stateRows(target, queryOptions);
@@ -173,9 +189,10 @@ async function loadReadGraphs(
     return read;
   };
   // A maintained row that may stay ready, if its registry did not move. Without a data directory, no journal kept
-  // the dirty marks the store refused, so no ready row can be trusted across a start.
+  // the dirty marks the store refused, so no ready row can be trusted across a start. A mark at any generation counts:
+  // a build that went on from the copies of a marked generation publishes them under a newer one.
   const mayKeep = (row: ReadGraphStateRow) => options.dataDir !== undefined && maintained(row.readGraph) && keepsReady(row, versions, recorded !== undefined)
-    && journaled.get(row.readGraph)?.has(row.generation) !== true;
+    && !journaled.has(row.readGraph);
   for (const row of found.rows) if (mayKeep(row)) await readRegistry(parseReadGraphIri(row.readGraph)!.scope.contextGraphId);
   const followsRecord = (row: ReadGraphStateRow) => {
     const key = parseReadGraphIri(row.readGraph)!;
@@ -206,10 +223,41 @@ async function loadReadGraphs(
       await target.update(resets.slice(at, at + perRequest).join(';\n'), queryOptions);
     }
   }
+  // Only where the journal kept every mark the store refused and names none of the read graph, and in working memory
+  // only under a recorded identity. A store that runs updates side by side may still apply a copy the earlier process
+  // sent, from the snapshot it read, after the fences moved: there every build starts over.
+  const markedNow = new Set(marked);
+  const own = options.dataDir === undefined ? undefined : readGraphDataDirectoryId(options.dataDir);
+  const all = readGraphMarkJournalIds(layer.runtime);
+  const journals = own !== undefined && all.includes(own) && layer.adapterCapabilities?.serialUpdates === true ? { own, all } : undefined;
+  const resumable = journals === undefined ? [] : found.rows.filter((row) => markedNow.has(row.readGraph) && maintained(row.readGraph)
+    && !journaled.has(row.readGraph)
+    && (recorded !== undefined || parseReadGraphIri(row.readGraph)?.layer !== MemoryLayer.WorkingMemory));
+  try {
+    const resumed = journals === undefined ? 0 : await resumeReadGraphBuildsAtStart(target, resumable, versions, async (key) =>
+      readGraphMembership(key, (await readRegistry(key.scope.contextGraphId)).snapshot, layer.runtime.workingMemoryIdentity), queryOptions, journals);
+    if (resumed > 0) options.log?.(`${resumed} read-graph build(s) an earlier process left go on where they stopped`);
+  } catch (error) {
+    // Such a row stays dirty, or reads back as the request left it: its build starts over, as it would have.
+    options.signal?.throwIfAborted();
+    options.log?.(`Read-graph builds could not go on from their progress (${error instanceof Error ? error.message : String(error)}); they start over`);
+  }
 
-  // Every row the journal named is marked now, or moved on before.
-  if (options.dataDir !== undefined && journaled.size > 0) clearUnstoredReadGraphMarks(options.dataDir);
+  // Every read graph the journal named is dirty now: none stays ready or goes on from a record. The journal goes once
+  // the store keeps those marks.
+  if (options.dataDir !== undefined && journaled.size > 0 && await marksKept(store, target, layer.runtime, recovery, queryOptions)) {
+    clearUnstoredReadGraphMarks(options.dataDir);
+  }
   const after = await stateRows(target, queryOptions);
+  // The store went back to an earlier state while this load ran: the rows may have lost the marks it stored, and the
+  // runtime took note of it while the mirror was empty. The load goes again, from the journal that restart left.
+  if (readGraphRecoveryGeneration(store, layer.runtime) !== recovery) {
+    if (attempt >= LOAD_ATTEMPTS) {
+      throw new Error(`Read graphs could not load: the store went back to an earlier state during each of ${attempt} loads`);
+    }
+    options.log?.('The store went back to an earlier state while read graphs loaded; they load again');
+    return loadReadGraphs(store, layer, options, maintains, target, versions, queryOptions, attempt + 1);
+  }
   for (const row of after.rows) if (maintained(row.readGraph)) mirror.set(row);
   // Before anything writes: the facts go in with the snapshot, so the layer predicts its first registry write from them.
   // Every row that does not follow this registry is dirty now, so it is the one to record.
@@ -256,20 +304,29 @@ const LOADS = new WeakMap<ReadGraphBackendRuntime, Promise<boolean>>();
 
 /**
  * Apply a data directory's journal to a running mirror. Under each journaled
- * read graph's lock, a row stored ready at a journaled generation is marked
- * dirty, in the mirror and then in the store; one the store moved on from
- * needs nothing. A journal noted incomplete counts every read graph of the
- * mirror as journaled at its generation. The journal is removed once every
- * such mark is stored, and only if nothing was added to it meanwhile.
+ * read graph's lock, a row stored in any state but dirty is marked dirty, in
+ * the mirror and then in the store, at whatever generation the journal names
+ * it: a newer one does not show the contents were copied afresh, as a build
+ * that went on from its record carries an earlier generation's copies to it.
+ * A journal noted incomplete counts every read graph of the mirror. The
+ * journal is removed once every such mark is stored and the store keeps it
+ * ({@link marksKept}), and only if nothing was added to it meanwhile.
  */
-async function markJournaledRows(target: TripleStore, runtime: ReadGraphBackendRuntime, dataDir: string, options: QueryOptions): Promise<number> {
+async function markJournaledRows(
+  store: TripleStore,
+  target: TripleStore,
+  runtime: ReadGraphBackendRuntime,
+  dataDir: string,
+  options: QueryOptions,
+): Promise<number> {
+  const recovery = readGraphRecoveryGeneration(store, runtime);
   const journal = unstoredReadGraphMarksText(dataDir);
   let marked = 0;
   let unstored = false;
-  for (const [readGraph, generations] of readGraphMarksAtStart(dataDir, runtime.mirror.rows())) {
+  for (const readGraph of readGraphMarksAtStart(dataDir, runtime.mirror.rows()).keys()) {
     await runtime.locks.withLocks([readGraph], async () => {
       const stored = await readStoredReadGraphRow(target, readGraph, options);
-      if (stored.row?.state !== 'ready' || !generations.has(stored.row.generation)) return;
+      if (stored.row === undefined || stored.row.state === 'dirty') return;
       const row = runtime.mirror.get(readGraph);
       if (row && row.state !== 'dirty') runtime.mirror.set(nextReadGraphState(row, { kind: 'mark-dirty' })!);
       try {
@@ -280,8 +337,30 @@ async function markJournaledRows(target: TripleStore, runtime: ReadGraphBackendR
       }
     });
   }
-  if (journal !== undefined && !unstored) clearUnstoredReadGraphMarks(dataDir, journal);
+  if (journal !== undefined && !unstored && await marksKept(store, target, runtime, recovery, options)) clearUnstoredReadGraphMarks(dataDir, journal);
   return marked;
+}
+
+/**
+ * Whether the store keeps the marks a start-up stored, so that the journal
+ * which named them may go: it has them on disk, where it writes its snapshot
+ * later than an update returns (`flush()`), and it did not go back to an
+ * earlier state since `recovery`. Where not, the journal stays, and the next
+ * start-up marks those read graphs dirty again.
+ */
+async function marksKept(
+  store: TripleStore,
+  target: TripleStore,
+  runtime: ReadGraphBackendRuntime,
+  recovery: number,
+  options: QueryOptions,
+): Promise<boolean> {
+  try {
+    await target.flush?.(options);
+  } catch {
+    return false;
+  }
+  return readGraphRecoveryGeneration(store, runtime) === recovery;
 }
 
 async function registryRecords(store: TripleStore, options: QueryOptions) {

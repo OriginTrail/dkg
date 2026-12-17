@@ -1838,7 +1838,7 @@ describe('DKGPublisher: no random publisher wallet without explicit key', () => 
     });
   });
 
-  it('keeps explicit publishEpochs when the publisher is also a PCA agent', async () => {
+  it.each([5, 24, 25])('keeps explicit publishEpochs=%i for a PCA agent with a 24 epoch lock', async (epochs) => {
     const wallet = new ethers.Wallet(TEST_KEY);
     const chain = new EpochCapturingChain(wallet);
     chain.pcaLockDurationEpochs = 24;
@@ -1850,15 +1850,15 @@ describe('DKGPublisher: no random publisher wallet without explicit key', () => 
     const result = await publisher.publish({
       contextGraphId: '1',
       quads: epochTestQuads('pca-explicit-publish-epochs'),
-      publishEpochs: 5,
+      publishEpochs: epochs,
       v10ACKProvider: captureACKInputs(ack),
     });
 
     expect(result.status).toBe('confirmed');
-    expect(ack.epochs).toBe(5);
-    expect(ack.tokenAmount).toBe(5n);
-    expect(chain.capturedCreateParams?.epochs).toBe(5);
-    expect(chain.capturedCreateParams?.tokenAmount).toBe(5n);
+    expect(ack.epochs).toBe(epochs);
+    expect(ack.tokenAmount).toBe(BigInt(epochs));
+    expect(chain.capturedCreateParams?.epochs).toBe(epochs);
+    expect(chain.capturedCreateParams?.tokenAmount).toBe(BigInt(epochs));
   });
 
   it('does NOT coerce the lifetime when the signer is registered against an unfundable PCA (consent-free squat)', async () => {
