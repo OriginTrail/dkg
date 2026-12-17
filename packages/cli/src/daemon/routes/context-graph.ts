@@ -1,5 +1,6 @@
 import { handlePublicSnapshotJob } from './public-snapshot-job.js';
 import { handlePublicCheckpointJob } from './public-checkpoint-job.js';
+import { answerReadAccess } from './context-graph-read-access.js';
 import { requireContextGraphReadAuthority } from './context-graph-read-authority.js';
 import { parseContextGraphListQuery } from './context-graph-list-query.js';
 // daemon/routes/context-graph.ts
@@ -1157,10 +1158,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     }
   }
 
-  // GET /api/context-graph/{id}/authority — targeted owner/operator diagnostics.
-  // Monitoring needs the current policy before and after each write. Do not
-  // enumerate unrelated graphs or turn a metadata lookup failure into public
-  // access. The native getters retain their write-invalidated authority view.
+  const readAccess = path.match(/^\/api\/context-graph\/([^/]+)\/read-access$/);
+  if (req.method === 'GET' && readAccess) return answerReadAccess(ctx, readAccess[1]!);
   const authorityMatch = path.match(/^\/api\/context-graph\/([^/]+)\/authority$/);
   if (req.method === "GET" && authorityMatch) {
     const nodeAdmin = isNodeAdminCaller();
