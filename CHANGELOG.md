@@ -50,8 +50,8 @@ All notable changes to the DKG V10 node are documented here. The format is based
   directory. On the Oxigraph server that `dkg init` sets up, and on other
   SPARQL-over-HTTP stores, it still starts over after a restart. A copy or
   drop batch that times out at the store is sent again, with fewer graphs
-  or triples, and a part of a large member graph as it was, up to four
-  times in all before the job fails. On a SPARQL endpoint that may still
+  or triples, and a part of a large member graph, or the count that ends
+  its copy, as it was, up to four times in all before the job fails. On a SPARQL endpoint that may still
   apply a request after its deadline, only a batch it never received is
   sent again, and a build whose copy it may still apply starts over. So
   does a build the node marked out of date while the store refused the

@@ -261,7 +261,7 @@ export class MemberWindowCopy extends WindowKeysCopy {
  * with a join: an anti-join that looked for the triples missing would hold the
  * whole graph in the store's memory. Where the count falls short, the copy
  * starts over, and after {@link WINDOWED_STARTS} starts the job fails, naming
- * the graph.
+ * the graph. A count that fails goes again alone, with no other read.
  *
  * The store sends the rows only as fast as the copy takes them, and closes a
  * read that waits too long between two windows: Blazegraph after 30 s. The
@@ -274,6 +274,8 @@ export class MemberStreamCopy extends WindowKeysCopy {
   private windows: StreamWindows | undefined;
   /** A window taken from the read whose copy failed: the next advance copies it again before it takes another. */
   private failed: StreamWindow | undefined;
+  /** Whether the read reached its end and its count is due: the next advance only counts. */
+  private counting = false;
   private starts = 0;
   private breaks = 0;
 
@@ -283,7 +285,8 @@ export class MemberStreamCopy extends WindowKeysCopy {
 
   /** Under the lock: copy the next window, or again the one whose copy failed. Returns whether the graph is copied to its end. */
   async advance(): Promise<boolean> {
-    const { budget, options, readGraph, store } = this.context;
+    if (this.counting) return this.heldAtEnd();
+    const { budget, options, readGraph } = this.context;
     for (;;) {
       if (this.windows === undefined) {
         if (this.breaks === 0) {
@@ -319,13 +322,24 @@ export class MemberStreamCopy extends WindowKeysCopy {
       if (next !== undefined) return false;
       this.windows = undefined;
       this.breaks = 0;
-      const { size, held } = heldOf(await store.query(readGraphHeldTripleCount(readGraph, this.graph), options));
-      if (held >= size) return true;
-      if (this.starts >= WINDOWED_STARTS) {
-        throw new ReadGraphJobError(`A copy of ${this.graph}, a member of ${readGraph}, left ${size - held} of its ${size} triples out of the read graph, in each of ${this.starts} starts`);
-      }
-      return false;
+      this.counting = true;
+      return this.heldAtEnd();
     }
+  }
+
+  /**
+   * Count that the read graph holds every triple of the graph, once the read reached its end. The count stays due
+   * until it returns: a count that fails goes again alone, without another read of the graph.
+   */
+  private async heldAtEnd(): Promise<boolean> {
+    const { options, readGraph, store } = this.context;
+    const { size, held } = heldOf(await store.query(readGraphHeldTripleCount(readGraph, this.graph), options));
+    this.counting = false;
+    if (held >= size) return true;
+    if (this.starts >= WINDOWED_STARTS) {
+      throw new ReadGraphJobError(`A copy of ${this.graph}, a member of ${readGraph}, left ${size - held} of its ${size} triples out of the read graph, in each of ${this.starts} starts`);
+    }
+    return false;
   }
 
   /** Stop the read, where one is open: the copy ends before the graph's end. */

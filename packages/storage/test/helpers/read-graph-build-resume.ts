@@ -10,7 +10,7 @@ import { READ_GRAPH_BUILD_PROGRESS_PREDICATE, readStoredReadGraphBuildProgress }
 import { wrapReadGraphLayer } from '../../src/read-graph/read-graph-store.js';
 import { buildReadGraph, markReadGraphDirty, readStoredReadGraphRow, type ReadGraphJobContext } from '../../src/read-graph/rebuild.js';
 import { servingReadGraphGeneration } from '../../src/read-graph/state.js';
-import { readGraphMemberPageQuery, readGraphMemberStreamQuery } from '../../src/read-graph/statements.js';
+import { readGraphHeldTripleCount, readGraphMemberPageQuery, readGraphMemberStreamQuery } from '../../src/read-graph/statements.js';
 import { StoreOperationTimeoutError } from '../../src/store-operation-timeout.js';
 import type { TripleStoreConfig } from '../../src/triple-store-composition.js';
 import type { TripleStore } from '../../src/triple-store.js';
@@ -329,6 +329,36 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         } finally { await opened.close(); }
       }, 180_000);
     }
+
+    it('counts the end of a copy from one streamed read again alone when the count times out, and stops after its attempts', async () => {
+      // On the embedded store from one streamed read, as Blazegraph reads; on Blazegraph as its adapter reads.
+      const opened = await open(22, backend === 'oxigraph' ? 'streamed' : 'own');
+      const { fixture, adapter, context, extra, vm } = opened;
+      const read = watchRestarts(adapter, extra[2]!, 6);
+      const count = readGraphHeldTripleCount(fixture.readGraphs.wholeVm, extra[2]!);
+      const query = adapter.query.bind(adapter);
+      let counts = 0;
+      // Five counts time out at most: a copy that read the graph again after each would end with the sixth.
+      let timeouts = 5;
+      adapter.query = (sparql, options) => {
+        if (sparql !== count) return query(sparql, options);
+        counts += 1;
+        if (timeouts === 0) return query(sparql, options);
+        timeouts -= 1;
+        return Promise.reject(new StoreOperationTimeoutError({ backend, operation: 'query', outcome: 'indeterminate' }));
+      };
+      try {
+        const batching = { ...context.batching, triplesPerCopy: 6 };
+        await expect(buildReadGraph({ ...context, batching }, vm)).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+        // Three counts in all, as the batching allows, after one read of the graph.
+        expect(counts).toBe(3);
+        expect(read.restarts).toBe(0);
+        timeouts = 0;
+        expect(await buildReadGraph({ ...context, batching }, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        expect(counts).toBe(4);
+        await expectEqualToMembers(opened, vm, fixture.registry, 'after the count went through');
+      } finally { await opened.close(); }
+    }, 180_000);
 
     it('sends the whole copy of a graph past the budget again, where the adapter reads no windows, when the store timed out on it', async () => {
       const opened = await open(22, 'generic');
