@@ -23,6 +23,8 @@ import type { Messenger } from './messenger.js';
  * Per-attempt sync sender. Production instances must be created with
  * {@link createSingleUseSyncSender} so the router never reuses authenticated
  * envelope bytes before this transport can rebuild them for an outer retry.
+ * `hooks.onSubmitted` is told as the request is written to a stream to the
+ * peer, past admission, the dial and any wait behind an earlier request to it.
  */
 export type SingleUseSyncSender = (
   peerId: string,
@@ -31,7 +33,12 @@ export type SingleUseSyncSender = (
   timeoutMs: number,
   messageId: string,
   signal?: AbortSignal,
+  hooks?: SingleUseSyncSendHooks,
 ) => Promise<Uint8Array>;
+
+export interface SingleUseSyncSendHooks {
+  readonly onSubmitted?: () => void;
+}
 
 /**
  * Own the sync payload-reuse invariant at the sync transport boundary.
@@ -41,11 +48,12 @@ export type SingleUseSyncSender = (
 export function createSingleUseSyncSender(
   messenger: Pick<Messenger, 'sendToPeer'>,
 ): SingleUseSyncSender {
-  return (peerId, protocolId, data, timeoutMs, _messageId, signal) =>
+  return (peerId, protocolId, data, timeoutMs, _messageId, signal, hooks) =>
     messenger.sendToPeer(peerId, protocolId, data, {
       timeoutMs,
       payloadReuse: 'single-use',
       signal,
+      ...(hooks?.onSubmitted ? { onPayloadSubmitted: hooks.onSubmitted } : {}),
     });
 }
 

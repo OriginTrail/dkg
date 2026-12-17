@@ -178,6 +178,7 @@ import {
 import {
   describeSyncPeerGraphHold, observeSyncPageFetch, syncPeerGraphHoldScope, syncPeerGraphHoldsFor, SyncPeerGraphHeldError,
 } from './sync/requester/peer-graph-holds.js';
+import { sharedMemoryPeerDeliveriesFor } from './sync/shared-memory-peer-deliveries.js';
 import {
   composeSyncWorkAdmission,
   createSyncFetchSharingIdentity,
@@ -5754,6 +5755,14 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       manifestDigest,
       manifestPrefixDigestAtOffset, durableResumeBoundary,
       shouldStopAfterPage,
+      // A catch-up asks whether a peer delivered rows of the graph it walks,
+      // and how long the peer has left a request of it unanswered.
+      onRowsAccepted: includeSharedMemory
+        ? (rows) => sharedMemoryPeerDeliveriesFor(this).record(remotePeerId, contextGraphId, rows)
+        : undefined,
+      onRequestSent: includeSharedMemory
+        ? () => sharedMemoryPeerDeliveriesFor(this).asking(remotePeerId, contextGraphId)
+        : undefined,
       workAdmission: effectiveWorkAdmission,
       buildSyncRequest: this.buildSyncRequest.bind(this),
       parseAndFilter: (nquadsText, targetGraphUri, targetContextGraphId) => {
@@ -6481,6 +6490,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           remotePeerId,
           createSelectedMetaFetcher,
           (selectedMetaFetcher) => runSync(selectedMetaFetcher),
+          contextGraphIds,
         )
         : runSync()
     ), {

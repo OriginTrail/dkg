@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   ProtocolRouter,
   isProtocolUnsupportedError,
@@ -1483,5 +1483,51 @@ describe('ProtocolRouter pooled inbound handler', () => {
     inboundStream.endRemote();
     await inboundRun;
     await router.closePooling();
+  });
+});
+
+describe('ProtocolRouter pooled overlay tells the payload submitted', () => {
+  it('as the pool writes its frame: not while the pool dials, nor behind an earlier request to the peer', async () => {
+    let finishDial!: () => void;
+    const dialHeld = new Promise<void>((resolve) => { finishDial = resolve; });
+    const fixture = makeRouterFixture({
+      onDial: async () => {
+        await dialHeld;
+        return new FakeStream();
+      },
+    });
+    fixture.router.enablePooling('/dkg/10.0.1/message', {
+      keepaliveIntervalMs: 0,
+      idleTimeoutMs: 0,
+      peerIdFromString: (s) => ({ toString: () => s }) as unknown,
+    });
+    const told: string[] = [];
+    const send = (name: string) => fixture.router.send(PEER_NEW, '/dkg/10.0.1/message', new TextEncoder().encode(name), {
+      onPayloadSubmitted: () => {
+        told.push(name);
+        throw new Error('a failing hook');
+      },
+    });
+
+    const first = send('a');
+    const second = send('b');
+    await vi.waitFor(() => expect(fixture.dialedProtocols).toHaveLength(1));
+    await flush();
+    expect(told).toEqual([]);
+
+    finishDial();
+    await vi.waitFor(() => expect(told).toEqual(['a']));
+    await flush();
+    expect(told).toEqual(['a']);
+    const stream = fixture.streamsByCall[0]!;
+    stream.feed(encodeFrame(FrameType.RESPONSE, new TextEncoder().encode('A')));
+    expect(new TextDecoder().decode(await first)).toBe('A');
+
+    await vi.waitFor(() => expect(told).toEqual(['a', 'b']));
+    stream.feed(encodeFrame(FrameType.RESPONSE, new TextEncoder().encode('B')));
+    expect(new TextDecoder().decode(await second)).toBe('B');
+    expect(fixture.dialedProtocols).toHaveLength(1);
+
+    await fixture.router.closePooling();
   });
 });

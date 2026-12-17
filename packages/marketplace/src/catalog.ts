@@ -17,6 +17,7 @@ import { MarketplaceRefusal } from './buyer.js';
 import type { Gateway } from './gateway.js';
 import type { Offer } from './offers.js';
 import { gateView } from './operate.js';
+import { sellerName } from './seller-names.js';
 import { amount } from './views.js';
 
 /** How many epochs a storefront shows: the current one and those before it. */
@@ -54,12 +55,13 @@ async function offersNow(gateway: Gateway): Promise<Offers> {
   return { epoch, current: [...current.values()], next };
 }
 
-function offerView(gateway: Gateway, offers: Offers, o: Offer) {
+async function offerView(gateway: Gateway, offers: Offers, o: Offer) {
   const quote = gateway.router.lastQuote(o.seller, o.serviceId);
   const next = offers.next.get(offerKey(o));
   return {
     serviceId: o.serviceId,
     seller: Number(o.seller),
+    sellerName: await sellerName(gateway.chain, o.seller),
     epoch: o.epoch,
     unit: o.unit,
     ...amount('pricePerUnit', o.pricePerUnit),
@@ -84,17 +86,21 @@ async function coveredNow(gateway: Gateway, epoch: number): Promise<Map<string, 
   return covered;
 }
 
-/** One service's card: its offers, cheapest first, their price range, and what the subscription has left for it. */
-function serviceView(gateway: Gateway, offers: Offers, serviceId: string, covered: Map<string, bigint>) {
-  const own = offers.current
+function serviceOffers(offers: Offers, serviceId: string) {
+  return offers.current
     .filter((o) => o.serviceId === serviceId)
     .sort((a, b) => (a.pricePerUnit < b.pricePerUnit ? -1 : a.pricePerUnit > b.pricePerUnit ? 1 : Number(a.seller - b.seller)));
+}
+
+/** One service's card: its offers, cheapest first, their price range, and what the subscription has left for it. */
+async function serviceView(gateway: Gateway, offers: Offers, serviceId: string, covered: Map<string, bigint>) {
+  const own = serviceOffers(offers, serviceId);
   const left = covered.get(serviceId);
   return {
     serviceId,
     serviceClass: own[0]!.serviceClass === SERVICE_CLASS_QUERY ? 'query' : 'inference',
     label: own[0]!.model,
-    offers: own.map((o) => offerView(gateway, offers, o)),
+    offers: await Promise.all(own.map((o) => offerView(gateway, offers, o))),
     ...amount('priceMin', own[0]!.pricePerUnit),
     ...amount('priceMax', own[own.length - 1]!.pricePerUnit),
     ...(left !== undefined ? { covered: amount('left', left) } : {}),
@@ -106,7 +112,7 @@ export async function catalogView(gateway: Gateway) {
   const offers = await offersNow(gateway);
   const covered = await coveredNow(gateway, offers.epoch);
   const ids = [...new Set(offers.current.map((o) => o.serviceId))].sort();
-  return { epoch: offers.epoch, fx: gateway.fx, services: ids.map((id) => serviceView(gateway, offers, id, covered)) };
+  return { epoch: offers.epoch, fx: gateway.fx, services: await Promise.all(ids.map((id) => serviceView(gateway, offers, id, covered))) };
 }
 
 /** One service (`GET /services/{serviceId}`): its card, the reference rate, and each seller's storefront. */
@@ -114,8 +120,8 @@ export async function serviceDetailView(gateway: Gateway, serviceId: string) {
   const offers = await offersNow(gateway);
   const id = serviceId.toLowerCase();
   if (!offers.current.some((o) => o.serviceId === id)) throw new MarketplaceRefusal('ServiceNotFound', [serviceId]);
-  const service = serviceView(gateway, offers, id, await coveredNow(gateway, offers.epoch));
-  const sellers = [...new Set(service.offers.map((o) => BigInt(o.seller)))];
+  const service = await serviceView(gateway, offers, id, await coveredNow(gateway, offers.epoch));
+  const sellers = [...new Set(serviceOffers(offers, id).map((o) => o.seller))];
   return { ...service, fx: gateway.fx, sellers: await Promise.all(sellers.map((s) => storefront(gateway, offers, s))) };
 }
 
@@ -144,10 +150,11 @@ async function storefront(gateway: Gateway, offers: Offers, identityId: bigint) 
   const quotes = own.map((o) => gateway.router.lastQuote(identityId, o.serviceId)).filter((q) => q !== undefined);
   return {
     identityId: Number(identityId),
+    name: await sellerName(chain, identityId),
     gate,
     stakeFactor18: stakeFactor18.toString(),
     available: quotes.length === 0 ? null : quotes.some((q) => q.available),
-    offers: own.map((o) => offerView(gateway, offers, o)),
+    offers: await Promise.all(own.map((o) => offerView(gateway, offers, o))),
     recent,
   };
 }
