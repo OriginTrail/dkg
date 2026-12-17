@@ -151,9 +151,12 @@ export function createPersistTurnFixture() {
           if (res.writableEnded) break;
         }
         // The dashboard's chat-history routes, the same handler the daemon runs, over
-        // the same real manager.
+        // the same real manager, for the node operator (`authentication` above).
         if (!res.writableEnded) {
-          await handleNodeUIRequest(req, res, url, {} as any, '.', undefined, undefined, undefined, memoryManager);
+          await handleNodeUIRequest(
+            req, res, url, {} as any, '.', undefined, undefined, undefined, memoryManager,
+            undefined, undefined, undefined, undefined, undefined, true,
+          );
         }
         if (!res.writableEnded) {
           res.statusCode = 404;

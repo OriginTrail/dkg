@@ -26,6 +26,14 @@ function nodeAdminArgs(db: unknown, staticDir = '.') {
   ] as any;
 }
 
+/** Handler tail with a chat memory manager, for a caller that holds node-level admin scope. */
+function memoryAdminArgs(memoryManager: unknown) {
+  return [
+    {}, '.', undefined, undefined, undefined, memoryManager, undefined,
+    undefined, undefined, undefined, undefined, true,
+  ] as any;
+}
+
 /** Stable test double that records calls; not a vi.fn so we can read from it directly. */
 function recorder<T>(impl: (...args: any[]) => T | Promise<T>) {
   const calls: any[][] = [];
@@ -52,10 +60,7 @@ describe('handleNodeUIRequest Stage 5 memory/publication routes', () => {
       },
       triples: [{ subject: 's', predicate: 'p', object: 'o' }],
     }));
-    harness.setArgs([
-      {} as any, '.', undefined, undefined, undefined,
-      { getSessionGraphDelta: delta.fn } as any, undefined,
-    ] as any);
+    harness.setArgs(memoryAdminArgs({ getSessionGraphDelta: delta.fn }));
 
     const res = await fetch(
       `${baseUrl}/api/memory/sessions/session-1/graph-delta?turnId=turn-2&baseTurnId=turn-1`,
@@ -69,10 +74,7 @@ describe('handleNodeUIRequest Stage 5 memory/publication routes', () => {
 
   it('returns 400 for invalid turn id in graph-delta route', async () => {
     const delta = recorder(() => undefined);
-    harness.setArgs([
-      {} as any, '.', undefined, undefined, undefined,
-      { getSessionGraphDelta: delta.fn } as any, undefined,
-    ] as any);
+    harness.setArgs(memoryAdminArgs({ getSessionGraphDelta: delta.fn }));
 
     const res = await fetch(`${baseUrl}/api/memory/sessions/session-1/graph-delta?turnId=bad/turn`);
 
@@ -84,10 +86,7 @@ describe('handleNodeUIRequest Stage 5 memory/publication routes', () => {
 
   it('returns 400 for invalid baseTurnId in graph-delta route', async () => {
     const delta = recorder(() => undefined);
-    harness.setArgs([
-      {} as any, '.', undefined, undefined, undefined,
-      { getSessionGraphDelta: delta.fn } as any, undefined,
-    ] as any);
+    harness.setArgs(memoryAdminArgs({ getSessionGraphDelta: delta.fn }));
 
     const res = await fetch(
       `${baseUrl}/api/memory/sessions/session-1/graph-delta?turnId=turn-2&baseTurnId=bad/base`,
@@ -118,10 +117,7 @@ describe('handleNodeUIRequest Stage 5 memory/publication routes', () => {
         },
       ],
     }));
-    harness.setArgs([
-      {} as any, '.', undefined, undefined, undefined,
-      { getSession: session.fn } as any, undefined,
-    ] as any);
+    harness.setArgs(memoryAdminArgs({ getSession: session.fn }));
 
     const res = await fetch(`${baseUrl}/api/memory/sessions/session-1?limit=25&order=desc`);
 
@@ -139,10 +135,7 @@ describe('handleNodeUIRequest Stage 5 memory/publication routes', () => {
 
   it('returns 400 for invalid session query parameters', async () => {
     const session = recorder(() => undefined);
-    harness.setArgs([
-      {} as any, '.', undefined, undefined, undefined,
-      { getSession: session.fn } as any, undefined,
-    ] as any);
+    harness.setArgs(memoryAdminArgs({ getSession: session.fn }));
 
     const invalidPaths = [
       '/api/memory/sessions/session-1?limit=0',
@@ -170,10 +163,7 @@ describe('handleNodeUIRequest Stage 5 memory/publication routes', () => {
   it('returns 501 Not Implemented for GET /api/memory/sessions/:id/publication (Codex B38)', async () => {
     const status = recorder(() => undefined);
     const publish = recorder(() => undefined);
-    harness.setArgs([
-      {} as any, '.', undefined, undefined, undefined,
-      { getSessionPublicationStatus: status.fn, publishSession: publish.fn } as any, undefined,
-    ] as any);
+    harness.setArgs(memoryAdminArgs({ getSessionPublicationStatus: status.fn, publishSession: publish.fn }));
 
     const res = await fetch(`${baseUrl}/api/memory/sessions/session-1/publication`);
 
@@ -190,10 +180,7 @@ describe('handleNodeUIRequest Stage 5 memory/publication routes', () => {
   it('returns 501 Not Implemented for POST /api/memory/sessions/:id/publish (Codex B38)', async () => {
     const status = recorder(() => undefined);
     const publish = recorder(() => undefined);
-    harness.setArgs([
-      {} as any, '.', undefined, undefined, undefined,
-      { getSessionPublicationStatus: status.fn, publishSession: publish.fn } as any, undefined,
-    ] as any);
+    harness.setArgs(memoryAdminArgs({ getSessionPublicationStatus: status.fn, publishSession: publish.fn }));
 
     const res = await fetch(`${baseUrl}/api/memory/sessions/session-1/publish`, {
       method: 'POST',
@@ -392,9 +379,10 @@ describe('handleNodeUIRequest node-admin scope', () => {
     db?: unknown;
     llm?: unknown;
     telemetry?: unknown;
+    memory?: unknown;
   }) {
     const tail: unknown[] = [
-      opts.db ?? {}, '.', undefined, undefined, undefined, undefined, opts.llm, opts.telemetry,
+      opts.db ?? {}, '.', undefined, undefined, undefined, opts.memory, opts.llm, opts.telemetry,
       undefined, undefined, undefined,
     ];
     if (opts.admin !== undefined) tail.push(opts.admin);
@@ -439,6 +427,74 @@ describe('handleNodeUIRequest node-admin scope', () => {
       expect((await res.json()).error).toMatch(/requires a node-level admin token/);
     }
     expect(calls).toEqual([]);
+  });
+
+  /** A chat memory manager that records which of its reads ran. */
+  function recordingMemory() {
+    const calls: string[] = [];
+    const memory = {
+      getRecentChats: async (limit: number) => {
+        calls.push(`getRecentChats:${limit}`);
+        return [{ session: 'session-1', messages: [] }];
+      },
+      getSession: async (sessionId: string) => {
+        calls.push(`getSession:${sessionId}`);
+        return { session: sessionId, messages: [] };
+      },
+      getSessionGraphDelta: async (sessionId: string, turnId: string) => {
+        calls.push(`getSessionGraphDelta:${sessionId}:${turnId}`);
+        return { mode: 'full_refresh_required', reason: 'session_empty', sessionId, turnId, triples: [] };
+      },
+    };
+    return { memory, calls };
+  }
+
+  it.each([false, undefined])('rejects chat session routes without node-admin scope (flag %s)', async (admin) => {
+    const { memory, calls } = recordingMemory();
+    harness.setArgs(scopedArgs({ admin, memory }));
+
+    const routes: Array<[method: string, path: string, action: string]> = [
+      ['GET', '/api/memory/sessions', 'read chat sessions'],
+      ['GET', '/api/memory/sessions/session-1', 'read chat sessions'],
+      ['GET', '/api/memory/sessions/session-1/graph-delta?turnId=turn-1', 'read chat sessions'],
+      ['GET', '/api/memory/sessions/session-1/publication', 'read chat sessions'],
+      ['POST', '/api/memory/sessions/session-1/publish', 'publish chat sessions'],
+      // Refused before the session id and the query are checked.
+      ['GET', '/api/memory/sessions/bad%2Fid?limit=0', 'read chat sessions'],
+    ];
+    const answers: unknown[] = [];
+    for (const [method, path] of routes) {
+      const res = await fetch(`${baseUrl}${path}`, { method });
+      answers.push({ route: `${method} ${path}`, status: res.status, error: (await res.json()).error });
+    }
+    expect(answers).toEqual(routes.map(([method, path, action]) => ({
+      route: `${method} ${path}`,
+      status: 403,
+      error: expect.stringMatching(
+        new RegExp(`requires a node-level admin token; agent-scoped tokens cannot ${action}\\.$`),
+      ),
+    })));
+    expect(calls).toEqual([]);
+  });
+
+  it('serves chat session reads to node-admin callers', async () => {
+    const { memory, calls } = recordingMemory();
+    harness.setArgs(scopedArgs({ admin: true, memory }));
+
+    const list = await fetch(`${baseUrl}/api/memory/sessions?limit=5`);
+    expect(list.status).toBe(200);
+    expect(await list.json()).toEqual({ sessions: [{ session: 'session-1', messages: [] }] });
+    const session = await fetch(`${baseUrl}/api/memory/sessions/session-1`);
+    expect(session.status).toBe(200);
+    expect(await session.json()).toEqual({ session: 'session-1', messages: [] });
+    const delta = await fetch(`${baseUrl}/api/memory/sessions/session-1/graph-delta?turnId=turn-1`);
+    expect(delta.status).toBe(200);
+    expect(await delta.json()).toMatchObject({ mode: 'full_refresh_required', turnId: 'turn-1' });
+    expect(calls).toEqual([
+      'getRecentChats:5',
+      'getSession:session-1',
+      'getSessionGraphDelta:session-1:turn-1',
+    ]);
   });
 
   it('rejects node settings changes without node-admin scope and leaves them unchanged', async () => {

@@ -6,8 +6,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startLiveDaemon, stopLiveDaemon, type LiveDaemon } from './helpers/live-daemon.js';
 
 // End to end through a real daemon on the isolated mock chain: node-wide
-// settings, node logs, agent registration and shutdown accept the node-operator
-// token and refuse an agent-scoped one, and the dashboard shell embeds the
+// settings, node logs, the dashboard's chat sessions, agent registration and
+// shutdown accept the node-operator token and refuse an agent-scoped one, and
+// the dashboard shell embeds the
 // operator token only when auth.dashboardAutoSignIn is on, and then only for a
 // loopback caller with a loopback Host. This covers
 // the daemon wiring that unit tests of the individual handlers cannot: the
@@ -139,7 +140,31 @@ describe('node-admin scope on a live daemon (mock chain)', () => {
     expect((await call('GET', '/api/status', agentToken)).status).toBe(200);
   });
 
+  // The dashboard's chat sessions are the node's own conversations.
+  const chatSessionReads = [
+    '/api/memory/sessions',
+    '/api/memory/sessions/scope-session',
+    '/api/memory/sessions/scope-session/graph-delta?turnId=scope-turn',
+  ];
+
+  it('refuses chat session reads to an agent-scoped token', async () => {
+    const answers: unknown[] = [];
+    for (const path of chatSessionReads) {
+      const res = await call('GET', path, agentToken);
+      answers.push({ path, status: res.status, error: res.body.error });
+    }
+    expect(answers).toEqual(chatSessionReads.map((path) => ({
+      path,
+      status: 403,
+      error: expect.stringMatching(/requires a node-level admin token; agent-scoped tokens cannot read chat sessions/),
+    })));
+  });
+
   it('keeps serving the node-operator token', async () => {
+    for (const path of chatSessionReads) {
+      const res = await call('GET', path, operatorToken);
+      expect(res.status, `${path}: ${JSON.stringify(res.body)}`).toBe(200);
+    }
     expect((await call('GET', '/api/node-log?lines=5', operatorToken)).status).toBe(200);
     expect((await call('GET', '/api/logs', operatorToken)).status).toBe(200);
     expect((await call('PUT', '/api/settings/shared-memory-ttl', operatorToken, { ttlDays: -1 })).status).toBe(400);
