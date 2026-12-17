@@ -6,7 +6,7 @@ import {
   type TrackedChildProcess,
 } from '../rfc64-persistence-lifecycle/process-lifecycle.js';
 import { assertFinalizedReady, type FinalizedMode } from './finalized-mode.ts';
-import { assertRuntimeProcessIdentityV1 } from '../rfc64-runtime-process-evidence.mts';
+import { assertRuntimeProcessIdentityV1, type RuntimeProcessIdentityV1 } from '../rfc64-runtime-process-evidence.mts';
 import { GATE2_AGENT_EVENT_PREFIX, GATE2_ADAPTER_PROTOCOL_VERSION, GATE2_REAL_DKG_AGENT_ADAPTER_ID } from './model.js';
 
 const DEFAULT_EVENT_TIMEOUT_MS = 45_000;
@@ -18,6 +18,21 @@ export interface Gate2AgentEvent {
   readonly requestId?: string;
   readonly role: 'author' | 'receiver';
   readonly [key: string]: unknown;
+}
+
+export interface Gate2ReadyEvent extends Gate2AgentEvent {
+  readonly event: 'ready';
+  readonly adapterId: typeof GATE2_REAL_DKG_AGENT_ADAPTER_ID;
+  readonly protocolVersion: typeof GATE2_ADAPTER_PROTOCOL_VERSION;
+  readonly agentClass: 'DKGAgent';
+  readonly catalogServiceStarted: true;
+  readonly startupRepair: null;
+  readonly runtimeBuildManifestDigest: string;
+  readonly processIdentity: RuntimeProcessIdentityV1;
+  readonly peerId: string;
+  readonly multiaddr: string;
+  readonly finalizedRuntimeKind: FinalizedMode['kind'];
+  readonly finalizedVmRuntime: boolean;
 }
 
 export interface Gate2AgentSpawnSpec {
@@ -100,7 +115,7 @@ export class Gate2AgentChild {
     return this.waitForEvent(expectedEvent, requestId);
   }
 
-  async waitForReady(): Promise<Gate2AgentEvent> {
+  async waitForReady(): Promise<Gate2ReadyEvent> {
     const event = await this.waitForEvent('ready', null);
     assertGate2HarnessReadyV1(event, this.role, this.options.runtimeManifestDigest, this.options.expectedKind);
     return event;
@@ -239,7 +254,8 @@ export function assertGate2HarnessReadyV1(
   expectedRole: Gate2AgentChildOptions['role'],
   runtimeManifestDigest: string,
   expectedKind: FinalizedMode['kind'],
-): void {
+): asserts event is Gate2ReadyEvent {
+  exact(event.event, 'ready', 'ready event');
   assertFinalizedReady(event, expectedKind);
   exact(event.role, expectedRole, 'ready role');
   exact(event.adapterId, GATE2_REAL_DKG_AGENT_ADAPTER_ID, 'ready adapter');

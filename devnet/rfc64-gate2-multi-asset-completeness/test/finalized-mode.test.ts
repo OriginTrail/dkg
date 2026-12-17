@@ -1,3 +1,5 @@
+import { id } from 'ethers';
+import { Gate2AgentChild } from '../agent-child.ts';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -17,7 +19,7 @@ const mode = {
   assets: [{ assertionRoot: '0x' + '12'.repeat(32), assertionVersion: '1',
     authorAddress: '0x' + '11'.repeat(20), kaId: '1' }],
   contextGraphId: 'scope',
-  nameHash: '0x' + 'aa'.repeat(32),
+  nameHash: id('scope'),
   onChainContextGraphId: '2',
 } as const satisfies FinalizedMode;
 
@@ -39,10 +41,7 @@ test('rejects ambiguous, malformed and oversized inputs', () => {
   assert.throws(() => parseFinalizedMode(atLimit + ' '), /Oversized finalized runtime mode/);
 });
 
-test('launch overrides inherited VM settings and validates the actual child ready event', async () => {
-  const key = 'DKG_RFC64_GATE2_FINALIZED_VM_CONFIG';
-  const inherited = process.env[key];
-  process.env[key] = finalizedEnvironment(mode)[key];
+test('validates buffered and pending child startup handshakes', async () => {
   const registry = new ChildProcessRegistry();
   try {
     async function ready(finalizedMode: FinalizedMode, change: Record<string, unknown> = {}, buffered = false) {
@@ -53,15 +52,13 @@ test('launch overrides inherited VM settings and validates the actual child read
         multiaddr: '/ip4/127.0.0.1/tcp/1234', processIdentity: { hostIdentity: 'host-a', pid: 101 },
         ...finalizedReady(finalizedMode.kind), ...change,
       };
-      const child = spawnGate2HarnessAgentV1({
-        role: 'receiver', runtimeManifestDigest: 'manifest', sourceCommit: 'source',
-        repoRoot: process.cwd(), dataDir: 'data', registry, finalizedMode, eventTimeoutMs: 5000,
-      }, spec => {
-        // Substitute only the executable payload. Keep the launcher environment
-        // and the real child's line parser, pending-event queue and validation.
-        assert.deepEqual(JSON.parse(spec.env[key]!), finalizedMode);
-        return { ...spec, args: ['-e',
-          `console.log(${JSON.stringify(GATE2_AGENT_EVENT_PREFIX + JSON.stringify(event))})`] };
+      const child = new Gate2AgentChild({
+        registry, role: 'receiver', runtimeManifestDigest: 'manifest',
+        expectedKind: finalizedMode.kind, eventTimeoutMs: 5000,
+        spawn: {
+          command: process.execPath, cwd: process.cwd(), env: process.env,
+          args: ['-e', `console.log(${JSON.stringify(GATE2_AGENT_EVENT_PREFIX + JSON.stringify(event))})`],
+        },
       });
       if (buffered) await child.tracked.closed;
       return child.waitForReady();
@@ -77,8 +74,6 @@ test('launch overrides inherited VM settings and validates the actual child read
       }
     }
   } finally {
-    if (inherited === undefined) delete process.env[key];
-    else process.env[key] = inherited;
     await registry.terminateAllThenCleanup(() => {});
   }
 });
@@ -101,6 +96,9 @@ test('real adapter reports off despite inherited settings, and VM after loopback
       const event = await child.waitForReady();
       assert.equal(event.finalizedRuntimeKind, finalizedMode.kind);
       assert.equal(event.finalizedVmRuntime, finalizedMode.kind === 'vm');
+      const result = await child.request('contextGraphOnChainIdReadback', 'read-' + finalizedMode.kind,
+        'operation-completed', { contextGraphId: mode.contextGraphId });
+      assert.equal(result.output, finalizedMode.kind === 'vm' ? mode.onChainContextGraphId : null);
       await child.stop('stop-' + finalizedMode.kind);
     }
   } finally {

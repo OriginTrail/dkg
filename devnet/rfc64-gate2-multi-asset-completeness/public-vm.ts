@@ -195,7 +195,7 @@ async function execute(): Promise<void> {
       author,
       receiver,
       record(genesis.announcement, 'genesis announcement'),
-      string(receiverReady.peerId, 'receiver peer id'),
+      receiverReady.peerId,
       'genesis',
     );
 
@@ -224,7 +224,7 @@ async function execute(): Promise<void> {
       author,
       receiver,
       record(successor.announcement, 'successor announcement'),
-      string(receiverReady.peerId, 'receiver peer id'),
+      receiverReady.peerId,
       'successor',
     );
 

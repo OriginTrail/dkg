@@ -143,8 +143,8 @@ async function execute(): Promise<void> {
     ]);
     requireCp1Capabilities(authorReady, 'author');
     requireCp1Capabilities(receiverReady, 'receiver');
-    const authorPeerId = requiredString(authorReady.peerId, 'author peer ID');
-    const receiverPeerId = requiredString(receiverReady.peerId, 'receiver peer ID');
+    const authorPeerId = authorReady.peerId;
+    const receiverPeerId = receiverReady.peerId;
     if (authorPeerId === receiverPeerId) throw new Error('CP1 peer identities are not distinct');
     const authorPid = requiredPid(author.child.pid, 'author PID');
     const receiverPid = requiredPid(receiver.child.pid, 'receiver PID');

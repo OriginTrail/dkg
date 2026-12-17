@@ -120,8 +120,8 @@ async function execute(): Promise<void> {
     ]);
     requireCapabilities(authorReady, 'author');
     requireCapabilities(receiverReady, 'receiver');
-    const authorPeerId = requiredString(authorReady.peerId, 'author peer ID');
-    const receiverPeerId = requiredString(receiverReady.peerId, 'receiver peer ID');
+    const authorPeerId = authorReady.peerId;
+    const receiverPeerId = receiverReady.peerId;
     if (authorPeerId === receiverPeerId) throw new Error('private canary peer IDs are equal');
     await connectGate2HarnessAgentsV1(author, receiver, authorReady, receiverReady, 'cp1-private');
 

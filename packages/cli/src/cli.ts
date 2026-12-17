@@ -36,15 +36,8 @@ import { registerViewSemanticsCommand } from './commands/view-semantics.js';
 import { registerReadGraphsCommand } from './commands/read-graphs.js';
 import { registerBlazegraphHeapCommand } from './commands/blazegraph-heap.js';
 
-const program = new Command();
-program
-  .name('dkg')
-  .description('DKG V10 node CLI')
-  .version(getCliVersion());
-
 /* c8 ignore start -- exercised by the Gate 2 runtime harness, not CLI tests. */
-const gate2AdapterCommand = process.argv[2] === 'rfc64-gate2-adapter';
-if (gate2AdapterCommand) {
+if (process.argv[2] === 'rfc64-gate2-adapter') {
   // Testnet evidence must enter through the same built CLI module as a
   // release daemon. The adapter remains a harness-only protocol behind this
   // explicit command and is never registered in the public command tree.
@@ -57,45 +50,50 @@ if (gate2AdapterCommand) {
     '../../../devnet/rfc64-gate2-multi-asset-completeness/adapter-process.ts',
     import.meta.url,
   ).href);
+} else {
+  /* c8 ignore stop */
+  const program = new Command();
+  program
+    .name('dkg')
+    .description('DKG V10 node CLI')
+    .version(getCliVersion());
+
+  registerInitCommand(program);
+  registerAgentCommand(program);
+  registerAuthCommand(program);
+  registerLifecycleCommands(program);
+  registerNetworkCommands(program);
+  registerKnowledgeCommands(program);
+  registerKnowledgeAssetCommand(program);
+  registerSyncCommand(program);
+  registerContextGraphCommand(program);
+  registerAssertionCommand(program);
+  registerOpenclawCommand(program);
+  registerMcpCommand(program);
+  registerHermesCommand(program);
+  registerPrimeAgentCommand(program);
+  registerCclCommand(program);
+  registerIndexCommand(program);
+  registerSourceWorkerCommand(program);
+  registerPcaCommand(program);
+  registerMarketplaceCommand(program);
+  registerPublisherCommand(program);
+  registerEpcisCommand(program);
+  registerNodeOpsCommands(program);
+  registerQueryCatalogCommand(program);
+  registerEntitiesCommand(program);
+  registerMaintenanceCommands(program);
+  registerRandomSamplingCommand(program);
+  registerOkfCommand(program);
+  registerLlmCommand(program);
+  registerDebugCommand(program);
+  registerViewSemanticsCommand(program);
+  registerReadGraphsCommand(program);
+  registerBlazegraphHeapCommand(program);
+
+  // ─── dkg integration ─────────────────────────────────────────────────
+
+  registerIntegrationCommands(program);
+
+  program.parse();
 }
-/* c8 ignore stop */
-
-registerInitCommand(program);
-registerAgentCommand(program);
-registerAuthCommand(program);
-registerLifecycleCommands(program);
-registerNetworkCommands(program);
-registerKnowledgeCommands(program);
-registerKnowledgeAssetCommand(program);
-registerSyncCommand(program);
-registerContextGraphCommand(program);
-registerAssertionCommand(program);
-registerOpenclawCommand(program);
-registerMcpCommand(program);
-registerHermesCommand(program);
-registerPrimeAgentCommand(program);
-registerCclCommand(program);
-registerIndexCommand(program);
-registerSourceWorkerCommand(program);
-registerPcaCommand(program);
-registerMarketplaceCommand(program);
-registerPublisherCommand(program);
-registerEpcisCommand(program);
-registerNodeOpsCommands(program);
-registerQueryCatalogCommand(program);
-registerEntitiesCommand(program);
-registerMaintenanceCommands(program);
-registerRandomSamplingCommand(program);
-registerOkfCommand(program);
-registerLlmCommand(program);
-registerDebugCommand(program);
-registerViewSemanticsCommand(program);
-registerReadGraphsCommand(program);
-registerBlazegraphHeapCommand(program);
-
-// ─── dkg integration ─────────────────────────────────────────────────
-
-registerIntegrationCommands(program);
-
-// The Gate 2 adapter owns stdin. Parsing an empty CLI here prints help and exits mid-handshake.
-if (!gate2AdapterCommand) program.parse();

@@ -1,4 +1,5 @@
-import { plainRecord, plainArray, requiredString, type CheckedVmMode } from './finalized-mode.ts';
+import type { CheckedVmMode } from './finalized-mode.ts';
+import { plainRecord, plainArray, requiredString } from './wire-values.ts';
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 

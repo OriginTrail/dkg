@@ -167,10 +167,10 @@ async function execute(): Promise<void> {
       providerB.waitForReady(),
       receiver.waitForReady(),
     ]);
-    const authorPeerId = requiredString(authorReady.peerId, 'author peer ID');
-    const providerAPeerId = requiredString(providerAReady.peerId, 'provider A peer ID');
-    const providerBPeerId = requiredString(providerBReady.peerId, 'provider B peer ID');
-    const receiverPeerId = requiredString(receiverReady.peerId, 'receiver peer ID');
+    const authorPeerId = authorReady.peerId;
+    const providerAPeerId = providerAReady.peerId;
+    const providerBPeerId = providerBReady.peerId;
+    const receiverPeerId = receiverReady.peerId;
     exact(new Set([authorPeerId, providerAPeerId, providerBPeerId, receiverPeerId]).size, 4,
       'distinct peer count');
 

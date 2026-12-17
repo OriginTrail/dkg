@@ -19,7 +19,7 @@ import {
   cleanupPreservingPrimaryFailure,
   type ProcessExitEvidence,
 } from '../rfc64-persistence-lifecycle/process-lifecycle.js';
-import { Gate2AgentChild, type Gate2AgentEvent } from './agent-child.js';
+import { Gate2AgentChild, type Gate2AgentEvent, type Gate2ReadyEvent } from './agent-child.js';
 import {
   GATE2_ADAPTER_PROTOCOL_VERSION,
   GATE2_RAW_SCHEMA_VERSION,
@@ -173,7 +173,7 @@ async function execute(): Promise<void> {
       author,
       receiver,
       genesisAnnouncement,
-      requiredString(receiverReady.peerId, 'receiver peer ID'),
+      receiverReady.peerId,
       'genesis',
     );
 
@@ -238,7 +238,7 @@ async function execute(): Promise<void> {
         author,
         receiver,
         announcement,
-        requiredString(receiverReady.peerId, 'receiver peer ID'),
+        receiverReady.peerId,
         `exact-set-${index + 1}`,
       );
       const headDigest = requiredDigest(
@@ -388,7 +388,7 @@ async function execute(): Promise<void> {
       author,
       receiver,
       forgedAnnouncement,
-      requiredString(receiverReady.peerId, 'receiver peer ID'),
+      receiverReady.peerId,
       'forged',
     );
     const statsAfterForged = await readReceiverStats(receiver, 'after-forged');
@@ -496,7 +496,7 @@ async function execute(): Promise<void> {
       author,
       restartedReceiver,
       finalAnnouncement,
-      requiredString(restartedReady.peerId, 'restarted receiver peer ID'),
+      restartedReady.peerId,
       'replay',
     );
     const replayApplied = await readApplied(
@@ -1091,7 +1091,7 @@ function assertGate2ProductCapabilities(value: unknown, role: string): void {
   }
 }
 
-function selectReady(event: Gate2AgentEvent): Record<string, unknown> {
+function selectReady(event: Gate2ReadyEvent): Record<string, unknown> {
   return {
     adapterId: event.adapterId,
     peerId: event.peerId,

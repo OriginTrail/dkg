@@ -6,7 +6,7 @@ import process from 'node:process';
 
 import { readCleanRepositoryHead } from '../rfc64-persistence-lifecycle/evidence.js';
 import { ChildProcessRegistry } from '../rfc64-persistence-lifecycle/process-lifecycle.js';
-import { Gate2AgentChild, type Gate2AgentSpawnSpec, type Gate2AgentEvent } from './agent-child.js';
+import { Gate2AgentChild, type Gate2ReadyEvent } from './agent-child.js';
 import {
   assertGate2RuntimeManifestEqualV1,
   buildGate2RuntimeManifestV1,
@@ -78,7 +78,7 @@ export function spawnGate2HarnessAgentV1(input: {
   readonly role: Gate2HarnessAgentRoleV1;
   readonly runtimeManifestDigest: string;
   readonly sourceCommit: string;
-}, prepareSpawn: (spec: Gate2AgentSpawnSpec) => Gate2AgentSpawnSpec = spec => spec): Gate2AgentChild {
+}): Gate2AgentChild {
   const masterKeyHex = input.masterKeyHex ?? ROLE_MASTER_KEYS[input.role];
   if (!/^[0-9a-f]{64}$/u.test(masterKeyHex)) {
     throw new TypeError('harness agent masterKeyHex must be 32 lowercase hex bytes');
@@ -107,7 +107,7 @@ export function spawnGate2HarnessAgentV1(input: {
     eventTimeoutMs: input.eventTimeoutMs ?? PROCESS_TIMEOUT_MS,
     registry: input.registry,
     role,
-    spawn: prepareSpawn({
+    spawn: {
       command: process.execPath,
       args: [
         '--import',
@@ -150,15 +150,15 @@ export function spawnGate2HarnessAgentV1(input: {
         ...finalizedEnvironment(input.finalizedMode),
         NODE_ENV: 'production',
       },
-    }),
+    },
   });
 }
 
 export async function connectGate2HarnessAgentsV1(
   author: Gate2AgentChild,
   receiver: Gate2AgentChild,
-  authorReady: Gate2AgentEvent,
-  receiverReady: Gate2AgentEvent,
+  authorReady: Gate2ReadyEvent,
+  receiverReady: Gate2ReadyEvent,
   label: string,
 ): Promise<void> {
   await Promise.all([
