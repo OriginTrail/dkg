@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readGraphIri, readGraphStateGraphIri, type ReadGraphKey } from '@origintrail-official/dkg-core';
+import type { OxigraphStoreOptions } from '../src/adapters/oxigraph-read-only.js';
 import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
 import {
   READ_GRAPH_BUILD_PROGRESS_PREDICATE,
@@ -59,11 +60,14 @@ import { copiedGraphs } from './helpers/read-graph-build-resume.js';
 import { AGENT, isLayerMember, layerFixture, q, readyRow, type LayerFixture } from './helpers/read-graph-layer-conformance.js';
 import { PlanningOxigraphStore } from './helpers/read-graph-planning-store.js';
 
-/** An adapter that offers only the methods it plans, and lets a test act on each update before it is sent. */
+/**
+ * An adapter that offers only the methods it plans, and lets a test act on each update before it is sent. With
+ * `persistPath`, it writes its snapshot there, as the embedded store does, some time after an update returns.
+ */
 class HookedStore extends PlanningOxigraphStore {
   onUpdate: ((sparql: string) => Promise<void> | void) | undefined;
-  constructor() {
-    super();
+  constructor(persistPath?: string, options?: OxigraphStoreOptions) {
+    super(persistPath, options);
     for (const method of missingReadGraphMethods(this, this.readGraphCapabilities)) {
       Object.defineProperty(this, method, { value: undefined, configurable: true, writable: true });
     }
@@ -927,6 +931,70 @@ describe('a start-up after a build an earlier process left', () => {
     expect(result.resumed).toBeUndefined();
     expect(sent).toEqual(order);
     await expectUnion(adapter, next.layer, next.store, fixture, vm);
+  });
+
+  it('starts the build over at a second start, when the first stopped before the store wrote to disk the marks its journal named', async () => {
+    // The restore above, on a store that writes its snapshot to disk some time after an update returns. The first
+    // start-up marks the read graph its journal names dirty, and the process stops before the next snapshot: the second
+    // start-up finds the store as that snapshot left it, with no journal.
+    const dir = mkdtempSync(join(tmpdir(), 'read-graph-progress-'));
+    dirs.push(dir);
+    const file = join(dir, 'store.nq');
+    const opened = await open(new HookedStore(file, { flushDelayMs: 5_000 }));
+    const { adapter, fixture, dataDir, vm, order, wholeVm, store } = opened;
+    adapter.onUpdate = async (sparql) => {
+      if (!sparql.includes(READ_GRAPH_BUILD_PROGRESS_PREDICATE) || !/"v2 \d+ 2 /.test(sparql)) return;
+      adapter.onUpdate = undefined;
+      await adapter.update(`DELETE { GRAPH <${wholeVm}> { ?s ?p ?o } } WHERE { GRAPH <${order[1]}> { ?s ?p ?o } FILTER(?s != <urn:s:shared>) }`);
+      noteReadGraphStoreRestored(store);
+    };
+    expect(await buildReadGraph(opened.context, vm)).toMatchObject({ outcome: 'lost', row: { state: 'building' } });
+    await adapter.flush();
+    const stopped = join(dir, 'stopped.nq');
+    let reopened: HookedStore | undefined;
+    try {
+      await startReadGraphs(restart(adapter).store, { dataDir, maintains: ours(fixture) });
+      cpSync(file, stopped);
+      reopened = new HookedStore(stopped);
+      const next = restart(reopened);
+      const logs: string[] = [];
+      await startReadGraphs(next.store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) });
+      expect(logs).not.toContain('1 read-graph build(s) an earlier process left go on where they stopped');
+      const sent = watchCopies(reopened);
+      const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, vm);
+      expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+      expect(result.resumed).toBeUndefined();
+      expect(sent).toEqual(order);
+      await expectUnion(reopened, next.layer, next.store, fixture, vm);
+    } finally {
+      await reopened?.close();
+      await adapter.close();
+    }
+  });
+
+  it('keeps its journal at start while the store cannot write the marks to disk, or went back to an earlier state as they went in', async () => {
+    const opened = await open();
+    const { adapter, fixture, dataDir, wholeVm } = opened;
+    const stopped = await stopAt(opened, 4);
+    noteUnstoredReadGraphMark(opened.layer.runtime, wholeVm, stopped.generation);
+    const flush = adapter.flush.bind(adapter);
+    adapter.flush = () => Promise.reject(new Error('disk full'));
+    await startReadGraphs(restart(adapter).store, { dataDir, maintains: ours(fixture) });
+    expect(await storedRows(adapter)).toEqual({ [wholeVm]: `dirty@${stopped.generation + 1}` });
+    expect(readUnstoredReadGraphMarks(dataDir).has(wholeVm)).toBe(true);
+    adapter.flush = flush;
+    const restored = restart(adapter);
+    adapter.onUpdate = (sparql) => {
+      if (!sparql.includes('"dirty"')) return;
+      adapter.onUpdate = undefined;
+      noteReadGraphStoreRestored(restored.store);
+    };
+    await startReadGraphs(restored.store, { dataDir, maintains: ours(fixture) });
+    expect(adapter.onUpdate).toBeUndefined();
+    expect(readUnstoredReadGraphMarks(dataDir).has(wholeVm)).toBe(true);
+    // A start-up whose marks the store keeps lets the journal go.
+    await startReadGraphs(restart(adapter).store, { dataDir, maintains: ours(fixture) });
+    expect(readUnstoredReadGraphMarks(dataDir)).toEqual(new Map());
   });
 
   it('keeps out of service at start a read graph that a build which went on published, when its journal names the generation whose copies it kept', async () => {
