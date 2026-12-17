@@ -283,7 +283,7 @@ describe('useProjectActivityEvents — hasMore signal (PR #694 Comment 13)', () 
     act(() => {
       root.render(React.createElement(Probe, {
         entities: entitiesFrom(triples),
-        // No lifecycleEvents, no swmEvents — pure legacy path.
+        // Agent profiles omit the timeline.
         opts: { limit: 10 },
       }));
     });

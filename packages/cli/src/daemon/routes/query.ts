@@ -521,7 +521,9 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
     // unrelated authority RPC finishing first. The existing unscoped agent
     // path owns dataset privacy (including private-CG exclusion), so normalize
     // only this exact compatibility sentinel at the route boundary.
-    const contextGraphId = parsed.contextGraphId === 'all'
+    // A selected graph may itself be named "all". Explicit literal mode
+    // keeps graph authorization and partition selection on that exact ID.
+    const contextGraphId = parsed.contextGraphId === 'all' && parsed.literalContextGraphId !== true
       ? undefined
       : parsed.contextGraphId;
     if (parsed.chainEvidenceMode !== undefined && !isPublicSnapshotMode(parsed.chainEvidenceMode)) {

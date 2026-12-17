@@ -362,166 +362,6 @@ export function bucketActivity(items: ActivityItem[], now: Date = new Date()): A
   return order.map(k => buckets[k]);
 }
 
-// ─── Promotion events (N6 part 2) ────────────────────────────────
-//
-// `useSwmAttributions` queries `_shared_memory_meta` for every
-// `dkg:WorkspaceOperation` row and exposes them in two shapes:
-//
-//   1. `attributions: Map<rootUri, AgentAttribution[]>` — deduplicated
-//      by `(root, agent)`. The SWM-graph legend wants this (one
-//      colour-slot per promoter regardless of how often they re-promoted).
-//
-//   2. `events: WorkspaceOperationEvent[]` — raw per-operation rows,
-//      no dedup. Re-promotions of the same `(root, agent)` produce
-//      two rows. This is the substrate the activity feed needs: every
-//      promotion is its own event in the timeline.
-//
-// Codex Code2 (PR #656) caught us wiring the deduped map into the
-// activity feed — that silently dropped re-promotions and could show
-// outdated timestamps. The joiner below now consumes the raw event
-// list. No new SPARQL — same `useSwmAttributions` query, two
-// projections.
-//
-// Kept as a small pure helper that takes data + an entity lookup so
-// the joiner is testable without a network query — the React hook
-// below just wires the live `useSwmAttributions` result in.
-
-/**
- * Raw per-operation event shape, mirrored from
- * `useSwmAttributions.WorkspaceOperationEvent`. Re-declared here as a
- * structural subset so this file doesn't have to import the SWM hook
- * type and can be exercised by tests with plain object literals.
- *
- * @deprecated Use `WorkspaceOperationEvent` directly when consuming
- *   the live hook — this alias is retained for symmetry with the
- *   pre-Code2 `PromotionAttribution` callers but is now a strict
- *   superset (`rootUri` is required).
- */
-export interface PromotionAttribution {
-  agent: string;
-  opUri: string;
-  publishedAt: string;
-  subGraph?: string;
-  /** The root entity URI this promotion event applies to. Was
-   *  implicit in the previous Map key; now explicit so the row can
-   *  also surface multiple roots from one op id. */
-  rootUri: string;
-}
-
-export interface BuildPromotionEventsOptions {
-  /** Per-URI entity lookup. Used to recover entity label + trustLevel
-   *  for the promoted root. URIs that don't resolve still produce a row
-   *  with a `null`-ish entity stub so the feed never silently drops a
-   *  promotion just because the root URI hasn't loaded yet. */
-  entitiesByUri: Map<string, MemoryEntity>;
-  /** Optional: filter to a single agent (the promoter). */
-  agentUri?: string;
-  /** Optional: filter to a single sub-graph slug. */
-  subGraph?: string;
-  /** Cap on rows returned. Promotion rows are interleaved with
-   *  entity-derived rows by the joiner hook below; the joiner enforces
-   *  the *combined* cap, not a per-stream cap. */
-  limit?: number;
-}
-
-/**
- * Pure helper — turns a raw `_shared_memory_meta` event list into a
- * flat list of `'promoted'` activity items, ready to merge with the
- * entity-derived feed. Skips rows whose timestamp can't be parsed
- * (the meta graph encodes them as ISO strings — failures are not
- * expected in practice but we'd rather drop than render an "Invalid
- * Date" row).
- *
- * Stub rows (root not in `entitiesByUri`) are emitted as
- * `clickable: false` so the row stays in the timeline but doesn't
- * navigate to a detail view that would immediately clear itself
- * (Codex Code3, PR #656).
- */
-export function buildPromotionEvents(
-  events: ReadonlyArray<PromotionAttribution>,
-  opts: BuildPromotionEventsOptions,
-): ActivityItem[] {
-  const { entitiesByUri, agentUri, subGraph, limit = 200 } = opts;
-  const out: ActivityItem[] = [];
-  for (const evt of events) {
-    if (agentUri && evt.agent !== agentUri) continue;
-    if (subGraph && evt.subGraph !== subGraph) continue;
-    const at = parseDateLike(evt.publishedAt);
-    if (!at) continue;
-    // Local-1 (PR #656) — `evt.rootUri` is the raw SPARQL binding
-    // value and can be wrapped (`<urn:...>`), while `entitiesByUri`
-    // is keyed by canonical URIs (the same canonicalisation
-    // `buildEntities` applies). Without this step every promotion of
-    // a wrapped-URI root would fall through to the stub branch and
-    // render as a non-clickable static row, even though the entity
-    // is loaded. Same C8 / R2-1 pattern as the earlier #639 fixes.
-    const canonicalRoot = canonicalEntityUri(evt.rootUri);
-    const entity = entitiesByUri.get(canonicalRoot);
-    const resolved = entity != null;
-    out.push({
-      // Per-op id (Code1 + Code4) — keys off the operation URI plus
-      // the (canonical) root URI so (a) two re-promotions of the
-      // same (root, agent) with different `opUri`s reconcile as
-      // distinct rows, and (b) a single `WorkspaceOperation` that
-      // promotes multiple roots produces a distinct id per root
-      // (the opUri alone would collide). Use the canonical form so
-      // a wrapped + unwrapped event for the same root don't render
-      // as two rows.
-      id: buildActivityId('promoted', evt.opUri, at, canonicalRoot),
-      // When the entity isn't in `entitiesByUri` (data race, or a
-      // promotion of a root that was already published past SWM
-      // before this hook ran), synthesise a stub so the row still
-      // renders cleanly. A URI-tail label is good enough for the row.
-      entity: entity ?? syntheticEntityStub(canonicalRoot),
-      at,
-      // Author on a `'promoted'` row is the *promoter* (the agent
-      // who moved this entity into SWM), not the original `prov:
-      // wasAttributedTo` author. Different events, different agents.
-      authorUri: evt.agent,
-      // Promotion is intentionally not a "typed activity" — clears
-      // the `typeIri` filter contract: typed-only callers won't see
-      // promotion rows. Renderer leans on `event === 'promoted'`.
-      kindUri: null,
-      subGraph: evt.subGraph ?? null,
-      // Trust layer is `shared` by construction — the entity has
-      // just landed in SWM. Even if the entity object isn't loaded
-      // yet, the row is about the SWM transition.
-      layer: 'shared',
-      event: 'promoted',
-      // Code3 — stub rows can't navigate to a detail view that
-      // ProjectView would immediately clear. Render them as static
-      // text instead of an interactive button.
-      clickable: resolved,
-    });
-  }
-  out.sort((a, b) => {
-    if (a.at && b.at) return b.at.getTime() - a.at.getTime();
-    if (a.at && !b.at) return -1;
-    if (!a.at && b.at) return 1;
-    return a.entity.label.localeCompare(b.entity.label);
-  });
-  return out.slice(0, limit);
-}
-
-function syntheticEntityStub(uri: string): MemoryEntity {
-  // URI-tail label so the row reads ("promoted <tail>") even when
-  // the underlying entity hasn't loaded into `entitiesByUri` yet.
-  // R2-Local-2 (PR #656) — reuse `uriTail` from `useMemoryEntities`
-  // so stub labels match the rest of the surface; the previous
-  // `[#/]` split collapsed canonical `urn:dkg:thing:...` URIs to
-  // the entire URN.
-  return {
-    uri,
-    label: uriTail(uri),
-    types: [],
-    trustLevel: 'shared',
-    layers: new Set(['shared']),
-    subGraphs: new Set(),
-    properties: new Map(),
-    connections: [],
-  };
-}
-
 // N6 polish (task #23) — bundle-keyed activity rows sourced from
 // `dkg:AssertionCreated` / `dkg:AssertionPromoted` events
 // (`useAssertionLifecycleEvents`). One row per event (a single
@@ -600,64 +440,16 @@ export function buildLifecycleActivityRows(
 // options; callers who need a real cross-source filter should
 // surface a follow-up.
 export interface UseProjectActivityEventsOptions extends Omit<UseProjectActivityOptions, 'excludeEvents'> {
-  /**
-   * Raw per-operation event log from `useSwmAttributions.events`.
-   * When omitted (or empty) the joiner reduces to plain
-   * `useProjectActivity(entities, opts)`. Code2 (PR #656) — we now
-   * consume the raw event list, not the deduped attribution map, so
-   * re-promotions surface as distinct rows.
-   *
-   * N6 polish (task #23) — superseded by `lifecycleEvents` on the
-   * Overview feed (which prefers the agent-DID-keyed lifecycle
-   * source). Kept on the option for AgentProfileView and other
-   * legacy callers that still want the peer-id-keyed SWM stream.
-   * When BOTH are supplied, `lifecycleEvents` wins for created+promoted
-   * rows and `swmEvents`-derived promotion rows are dropped so we
-   * don't render the same WM→SWM transition twice.
-   */
-  swmEvents?: ReadonlyArray<PromotionAttribution>;
-  /**
-   * N6 polish (task #23) — bundle-keyed lifecycle events from
-   * `useAssertionLifecycleEvents`. One row per `dkg:AssertionCreated`
-   * / `dkg:AssertionPromoted` event, with the per-bundle root-entity
-   * count surfaced inline so a single promote of N entities reads as
-   * ONE row. Agent attribution is DID-keyed (no `12D3…` peer ids).
-   * When supplied, this is the source of `'added'` (from created)
-   * and `'promoted'` rows on the feed; the legacy entity-list
-   * `dcterms:created` and `swmEvents` promotion rows are suppressed
-   * to avoid double-counting the same transition.
-   */
+  /** When present, replace entity-derived additions with the graph's timeline. */
   lifecycleEvents?: ReadonlyArray<FeedEvent>;
 }
 
-/**
- * Joiner hook return shape — `items` plus the explicit `hasMore`
- * signal so consumers can render an honest "saturated" indicator
- * (e.g. ActivityFeed's title badge `${limit}+`). PR #694 Comment 13
- * — the previous `items.length >= effectiveLimit` heuristic
- * overstated at the boundary (a project with exactly `limit` rows
- * would render `${limit}+` even though no rows were dropped).
- * `hasMore` is computed pre-slice in the joiner, so callers don't
- * have to guess.
- */
-export interface ProjectActivityEventsResult {
-  items: ActivityItem[];
-  hasMore: boolean;
-}
-
-/**
- * Joiner hook — `useProjectActivity` plus the SWM promotion stream.
- * Existing callers (AgentProfileView) keep using `useProjectActivity`
- * directly when they don't want promotion rows polluting a per-agent
- * typed-activity slice. The Overview "Recent activity" feed swaps to
- * this one and feeds in the live `useAssertionLifecycleEvents().events`
- * result (preferred) or `useSwmAttributions().events` (legacy).
- */
+// AgentProfileView uses entity activity. Overview also supplies the graph timeline.
 export function useProjectActivityEvents(
   entityList: MemoryEntity[],
   opts: UseProjectActivityEventsOptions = {},
 ): ProjectActivityEventsResult {
-  const { swmEvents, lifecycleEvents, ...baseOpts } = opts;
+  const { lifecycleEvents, ...baseOpts } = opts;
   // PR #694 Comment 14 — push the `'added'` suppression DOWN into base
   // when lifecycle is supplied. Filtering at source means base's slice
   // operates on the post-filter set, so typed Decision/Task/PR rows
@@ -677,31 +469,12 @@ export function useProjectActivityEvents(
     // PR #694 Comment 15 — `hasMore` from base is now honest (computed
     // from the post-filter, pre-slice count) so we can propagate it
     // instead of hard-coding `false`.
-    if (opts.typeIri) return { items: baseResult.items, hasMore: baseResult.hasMore };
-    if (!useLifecycle && (!swmEvents || swmEvents.length === 0)) {
-      // Legacy path (no lifecycle, no SWM) — base is the only source;
-      // its `hasMore` is the honest signal.
-      return { items: baseResult.items, hasMore: baseResult.hasMore };
-    }
-
-    let promotions: ActivityItem[];
-    if (useLifecycle) {
-      promotions = buildLifecycleActivityRows(lifecycleEvents!, {
-        agentUri: baseOpts.agentUri,
-        subGraph: baseOpts.subGraph,
-        limit: Number.POSITIVE_INFINITY,
-      });
-    } else {
-      const entitiesByUri = new Map<string, MemoryEntity>();
-      for (const e of entityList) entitiesByUri.set(e.uri, e);
-      promotions = buildPromotionEvents(swmEvents!, {
-        entitiesByUri,
-        agentUri: baseOpts.agentUri,
-        subGraph: baseOpts.subGraph,
-        // No per-stream limit — apply the combined cap below.
-        limit: Number.POSITIVE_INFINITY,
-      });
-    }
+    if (opts.typeIri || !lifecycleEvents) return { items: baseResult.items, hasMore: baseResult.hasMore };
+    const promotions = buildLifecycleActivityRows(lifecycleEvents, {
+      agentUri: baseOpts.agentUri,
+      subGraph: baseOpts.subGraph,
+      limit: Number.POSITIVE_INFINITY,
+    });
 
     const merged = [...baseResult.items, ...promotions];
     merged.sort((a, b) => {
@@ -716,7 +489,7 @@ export function useProjectActivityEvents(
     // there's more activity than the badge total represents.
     const hasMore = baseResult.hasMore || merged.length > cap;
     return { items: merged.slice(0, cap), hasMore };
-  }, [baseResult, swmEvents, lifecycleEvents, useLifecycle, entityList, baseOpts.agentUri, baseOpts.subGraph, baseOpts.limit, opts.typeIri]);
+  }, [baseResult, lifecycleEvents, baseOpts.agentUri, baseOpts.subGraph, baseOpts.limit, opts.typeIri]);
 }
 
 /** "2h ago" / "3d ago" / "Apr 18" — compact relative-time label. */

@@ -16,7 +16,7 @@ it('shows remote KA and legacy operations even when local lifecycle events are e
   ] } } as never);
   const peer = await peerPromotions('cg', '12D3own');
   expect(postQueryDeduped).toHaveBeenCalledWith({
-    contextGraphId: 'cg', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
+    contextGraphId: 'cg', literalContextGraphId: true, includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
     sparql: peerPromotionQuery('12D3own'),
   });
   expect(buildLifecycleActivityRows(peer)).toMatchObject([

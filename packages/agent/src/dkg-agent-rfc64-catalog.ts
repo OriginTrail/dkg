@@ -1,3 +1,4 @@
+import { recordCatalogPromotions } from './rfc64/catalog-promotion-activity.js';
 import type { Rfc64CatalogSelectionV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 export type { Rfc64CatalogSelectionV1, Rfc64CatalogConnectionReplayStatusV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 import { selectCatalogReplayGraphsV1, resolveCatalogReplayRolesV1, type CatalogReplayRolesV1 } from './rfc64/catalog-replay-selection-v1.js';
@@ -5096,6 +5097,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           store: this.store,
           verifyIssuerSignature: clients.verifyIssuerSignature,
           beforeAppliedHeadCommit,
+          observeAppliedShares: seals => recordCatalogPromotions(this, seals).catch(error => {
+            this.log.warn(createOperationContext('sync'), `Catalog activity projection failed: ${String(error)}`);
+          }),
           acquireLegacySwmBoundaryLease: (scope, request) =>
             acquireRfc64LegacySwmBoundaryReceiverLeaseV1(this, scope, request),
           transportTimeoutMs: clients.transportTimeoutMs,

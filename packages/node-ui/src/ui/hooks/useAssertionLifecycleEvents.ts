@@ -234,6 +234,7 @@ export function useAssertionLifecycleEvents(
             signal: controller.signal,
             body: JSON.stringify({
               sparql: buildLifecycleEventsQuery(contextGraphId),
+              literalContextGraphId: true,
               contextGraphId,
             }),
           });

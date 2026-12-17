@@ -1,3 +1,4 @@
+import { peerPromotionRequest } from '../../node-ui/src/ui/hooks/peer-promotion-query.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
  * The daemon's query routes, through a real agent on a mock chain, for an
@@ -167,4 +168,31 @@ it('keeps the routes answering a caller who may read the context graph', async (
   expect(bounded.status, bounded.body).toBe(200);
   expect(JSON.parse(bounded.body).result.bindings).toEqual([{ s: MARKER }]);
   expect((await post('/api/profile/query-catalog/read', LOCAL_PRIVATE_CG, {})).status).toBe(200);
+});
+
+it.each(['selected', 'all'])('keeps Overview promotions scoped to the literal graph %s', async id => {
+  const agent = await fixture('local-fallback');
+  const post = await startRoutes(agent, OWNER);
+  const dkg = 'http://dkg.io/ontology/';
+  for (const graphId of [id, 'other']) {
+    await agent.createContextGraph({ id: graphId, name: graphId, callerAgentAddress: OWNER });
+    const graph = `did:dkg:context-graph:${graphId}/_shared_memory_meta`;
+    for (const op of ['first', 'second', 'storage-ack-123', 'catalog']) {
+      const catalog = op === 'catalog';
+      const subject = catalog ? 'urn:dkg:catalog-promotion:' + graphId : 'urn:dkg:share:' + graphId + ':' + op;
+      const q = (predicate: string, object: string) => ({ graph, subject, predicate, object });
+      await agent.store.insert([
+        q('http://www.w3.org/1999/02/22-rdf-syntax-ns#type', dkg + (catalog ? 'CatalogPromotion' : 'WorkspaceOperation')),
+        q('http://www.w3.org/ns/prov#wasAttributedTo', 'did:dkg:agent:remote'),
+        q(dkg + 'kaUal', 'urn:asset'), q(dkg + 'publishedAt', '"2026-05-10T11:00:00Z"'),
+        ...catalog ? [] : [q(dkg + 'publisherPeerId', '"12D3peer"'), q(dkg + 'shareOperationId', JSON.stringify(op))],
+      ]);
+    }
+  }
+  const read = await post('/api/query', id, peerPromotionRequest(id, '12D3local'));
+  expect(read.status, read.body).toBe(200);
+  const bindings = JSON.parse(read.body).result.bindings;
+  expect(bindings.map((row: { op: string }) => row.op).sort()).toEqual([
+    'urn:dkg:catalog-promotion:<id>', 'urn:dkg:share:<id>:first', 'urn:dkg:share:<id>:second',
+  ]);
 });

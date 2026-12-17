@@ -17,9 +17,7 @@ import { useProjectProfile, ProjectProfileContext } from '../hooks/useProjectPro
 import { useAgents, AgentsContext } from '../hooks/useAgents.js';
 import { useCurrentAgent } from '../hooks/useCurrentAgent.js';
 import { useSwmAttributions } from '../hooks/useSwmAttributions.js';
-import { assertionFeedEvent } from '../hooks/activity-event.js';
-import { usePeerPromotions } from '../hooks/usePeerPromotions.js';
-import { useAssertionLifecycleEvents } from '../hooks/useAssertionLifecycleEvents.js';
+import { useOverviewActivity } from '../hooks/useOverviewActivity.js';
 import { ActivityFeed } from '../components/ActivityFeed.js';
 import { MemoryReadStatus } from '../components/MemoryReadStatus.js';
 import { SubGraphBar } from '../components/SubGraphBar.js';
@@ -376,32 +374,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
   const swmAttributionNeeded = shouldFetchSwmAttribution({ activeLayer, activeSubGraph });
   const swmAttributionsResult = useSwmAttributions(swmAttributionNeeded ? contextGraphId : undefined);
 
-  // N6 polish (task #23) — bundle-keyed lifecycle events feed the
-  // Overview activity feed. Gated to Overview only (PR #694 Comment
-  // 20 — we don't fire the 5k-row SPARQL on WM/SWM/VM/Query tabs
-  // where nothing consumes it). The hook now PRESERVES its last
-  // successful result when the gate flips off (PR #694 Comment 16),
-  // so returning to Overview shows the cached events immediately
-  // while a background refresh runs — no empty-feed flicker. SWM
-  // graph attribution coloring stays on `useSwmAttributions`
-  // (separate source of truth for the legend).
-  const overviewIsActive = !activeSubGraph && activeLayer === 'overview';
-  const lifecycleEventsResult = useAssertionLifecycleEvents(
-    overviewIsActive ? contextGraphId : undefined,
-  );
-  // [] keeps entity-derived additions suppressed while local events load.
-  // Either source can answer independently, always for the selected graph.
-  const peerPromotions = usePeerPromotions(overviewIsActive ? contextGraphId : undefined);
-  useMemoryGraphEvents(contextGraphId, () => {
-    if (overviewIsActive) peerPromotions.refresh();
-  }, { layers: ['swm'] });
-  const sameGraph = lifecycleEventsResult.resultContextGraphId === contextGraphId;
-  const overviewLifecycleEvents = overviewIsActive
-    ? [...(sameGraph ? lifecycleEventsResult.events.map(assertionFeedEvent) : []), ...(peerPromotions.data ?? [])]
-    : undefined;
-  const overviewLifecycleError = overviewIsActive
-    ? (sameGraph ? lifecycleEventsResult.error : null) ?? peerPromotions.error
-    : null;
+  const activity = useOverviewActivity(contextGraphId, !activeSubGraph && activeLayer === 'overview');
 
   const refreshParticipants = useCallback(() => {
     const targetId = cg?.id;
@@ -798,7 +771,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
         onRefresh={() => {
           rawMemory.refresh();
           vmReceipts.refresh();
-          if (overviewIsActive) peerPromotions.refresh();
+          activity.refresh();
         }}
       />
 
@@ -903,8 +876,8 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
           <div data-section="activity">
             <ActivityFeed
               entities={rawMemory.entityList}
-              lifecycleEvents={overviewLifecycleEvents}
-              lifecycleError={overviewLifecycleError}
+              lifecycleEvents={activity.events}
+              lifecycleError={activity.error}
               onSelectEntity={handleOverviewActivityNavigate}
               title="Recent activity"
               limit={40}

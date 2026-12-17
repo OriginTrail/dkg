@@ -1,3 +1,5 @@
+import { recordCatalogPromotions } from '../src/rfc64/catalog-promotion-activity.js';
+import { contextGraphSharedMemoryMetaUri, toAgentDid, TypedEventBus } from '@origintrail-official/dkg-core';
 import { Rfc64PublicCatalogReceiverV1 } from '../src/rfc64/public-catalog-receiver-v1.js';
 import { createRfc64BoundedPublicRootCatalogNativeReconcilerV1 } from '../src/rfc64/public-catalog-native-reconciler-v1.js';
 import { mkdir } from 'node:fs/promises';
@@ -634,6 +636,28 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
       inventoryRowCount: 0,
       appliedHeadStatus: 'applied',
     });
+  }, 30_000);
+
+  it('projects a replayed catalog-only root share once under its original author', async () => {
+    let target: Parameters<typeof recordCatalogPromotions>[0];
+    const owner = createNativeGate1FixtureOwner({
+      observeAppliedShares: seals => recordCatalogPromotions(target, seals),
+    });
+    try {
+      const fixture = await owner.setupLiveReceiver();
+      target = { store: fixture.receiverStore, eventBus: new TypedEventBus(), listLocalAgents: () => [] };
+      await fixture.bootstrap();
+      await fixture.synchronize();
+      await fixture.synchronize();
+      const result = await fixture.receiverStore.query(`SELECT ?author ?asset WHERE {
+        GRAPH <${contextGraphSharedMemoryMetaUri(CONTEXT_GRAPH_ID)}> {
+          ?op a <http://dkg.io/ontology/CatalogPromotion> ;
+            <http://www.w3.org/ns/prov#wasAttributedTo> ?author ;
+            <http://dkg.io/ontology/kaUal> ?asset .
+        }
+      }`);
+      expect(result).toMatchObject({ bindings: [{ author: toAgentDid(AUTHOR), asset: UAL }] });
+    } finally { await owner.dispose(); }
   }, 30_000);
 
   it('bootstraps exact empty genesis then activates one successor without manual seeding', async () => {
