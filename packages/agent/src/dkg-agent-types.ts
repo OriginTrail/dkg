@@ -379,7 +379,7 @@ export interface PublishOpts {
   allowedPeers?: string[];
   /** Target sub-graph within the context graph (e.g. "code", "decisions"). */
   subGraphName?: string;
-  /** Optional on-chain publish lifetime override in epochs. */
+  /** Initial lifetime in epochs. A value shorter or longer than the PCA lock charges full TRAC to the signer. */
   publishEpochs?: number;
   /** Optional token-pricing basis for graph-scoped initial publications. */
   pricingPolicy?: PublicationPricingPolicy;

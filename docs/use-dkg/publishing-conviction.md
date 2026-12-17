@@ -27,7 +27,23 @@ dkg pca register-agent <accountId> <agentAddress>
 
 The agent address must be a valid non-zero EVM address. Register the transaction-signing wallet address that will publish with the PCA. The daemon verifies registration with an on-chain read after the transaction lands when the adapter supports it.
 
-The agent wallet still needs native gas, but it does not need an on-chain node identity. Node identity is only publisher-node attribution; PCA payment eligibility comes from PCA agent registration.
+The agent wallet still needs native gas, but it does not need an on-chain node identity. Node identity controls publisher attribution. Registering the signing wallet is only one requirement for payment.
+
+### Which wallet pays for an initial publish?
+
+The contract checks for an **exact match** between the initial lifetime and the account's `lockDurationEpochs`. The signing wallet must be registered with an active account that can cover the discounted cost. Otherwise the contract attempts to collect the full TRAC amount from that wallet. Without enough balance and allowance the transaction can revert.
+
+For a 24-epoch lock and a funded, active account with a registered signer, the payment paths are as follows.
+
+| Requested lifetime | Payer |
+| --- | --- |
+| 12 epochs | Signing wallet at full price |
+| 24 epochs | PCA at the discounted price |
+| 25 epochs | Signing wallet at full price |
+
+Omit `--publish-epochs` in `dkg ka publish` or `dkg ka publish-async` to allow automatic lifetime selection. The ordinary default is 12 epochs. If PCA coverage can be established, the publisher can select the lock duration instead. An explicit CLI value, HTTP `options.publishEpochs` or SDK `publishEpochs` is preserved. Check the **actual signing wallet** when using an asynchronous publisher. Gas still comes from the signer.
+
+This rule applies to initial publication. Paid updates use a separate remaining-lifetime check. The lower-level payment helper accepting a shorter lifetime does not change initial publication eligibility.
 
 ## Deregister a Publishing Agent
 
