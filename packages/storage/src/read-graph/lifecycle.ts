@@ -5,6 +5,7 @@ import { noteReadGraphBackendPartitions } from '../read-graph-partition-presence
 import { noteReadGraphPartitionsOfRuntime } from './data-directories.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import { noteUnstoredReadGraphMark } from './mark-journal.js';
+import { ReadGraphBuildTrace } from './build-trace.js';
 import type { InMemoryReadGraphStateMirror, ReadGraphBackendRuntime } from './runtime.js';
 import { CURRENT_READ_GRAPH_VERSIONS, newReadGraphGeneration, nextReadGraphState,
   readGraphStateCompareAndSet, readGraphStateReset,
@@ -34,6 +35,8 @@ export class ReadGraphLifecycle {
   readonly maintenance: TripleStore;
   readonly versions: ReadGraphVersions;
   protected readonly options: QueryOptions;
+  /** Where the job is, for its warning when it fails (`./build-trace.ts`). */
+  readonly trace = new ReadGraphBuildTrace();
   replacedRow = false;
 
   constructor(private readonly lifecycleContext: ReadGraphLifecycleContext, readonly readGraph: string) {
@@ -66,6 +69,8 @@ export class ReadGraphLifecycle {
    * and the mark noted: the build's record is no base to go on from.
    */
   async transition(from: ReadGraphStateRow | undefined, change: ReadGraphTransition): Promise<ReadGraphStateRow | undefined> {
+    const publishing = change.kind === 'publish-ready';
+    this.trace.at(publishing ? 'publish' : 'state transition', publishing ? undefined : { action: change.kind });
     const to = nextReadGraphState(from, change);
     if (change.kind !== 'publish-ready') setMirror(this.runtime.mirror, this.readGraph, to);
     let failure: { readonly error: unknown } | undefined;
@@ -78,11 +83,15 @@ export class ReadGraphLifecycle {
     try {
       stored = await this.stored();
     } catch (error) {
-      // Neither the change nor its read landed: the store may still hold the row the change was planned from.
+      // Verification failed, so the outcome of the earlier update is still unknown.
+      if (failure) this.trace.passed(failure.error);
       if (failure && to?.state !== 'ready' && from !== undefined) noteUnstoredReadGraphMark(this.runtime, this.readGraph, from.generation);
       throw error;
     }
-    if (stored.damaged) throw new ReadGraphJobError(`The state row of ${this.readGraph} is damaged`);
+    if (stored.damaged) {
+      if (failure) this.trace.passed(failure.error);
+      throw new ReadGraphJobError(`The state row of ${this.readGraph} is damaged`);
+    }
     if (failure && !sameReadGraphRow(stored.row, to)) {
       const unmarked = to?.state !== 'ready' && (stored.row?.state === 'ready'
         || (change.kind === 'mark-dirty' && (stored.row?.state === 'building' || stored.row?.state === 'rebuilding')));
@@ -90,6 +99,8 @@ export class ReadGraphLifecycle {
       else setMirror(this.runtime.mirror, this.readGraph, stored.row);
       throw failure.error;
     }
+    // The change landed though its request failed.
+    if (failure) this.trace.passed(failure.error);
     setMirror(this.runtime.mirror, this.readGraph, stored.row);
     return stored.row;
   }
@@ -103,6 +114,7 @@ export class ReadGraphLifecycle {
    * holds no row as it is.
    */
   async reconcile(follow = true): Promise<ReadGraphStateRow | undefined> {
+    this.trace.at('state transition', { action: 'read' });
     const stored = await this.stored();
     if (stored.damaged) return this.reset();
     const mirrored = this.runtime.mirror.get(this.readGraph);
@@ -122,6 +134,7 @@ export class ReadGraphLifecycle {
     this.noteMayHoldPartitions();
     this.replacedRow = true;
     this.runtime.mirror.set(row);
+    this.trace.at('state transition', { action: 'reset' });
     await this.send(readGraphStateReset(row));
     const stored = await this.stored();
     if (stored.damaged) throw new ReadGraphJobError(`The state row of ${this.readGraph} is damaged`);

@@ -19,6 +19,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
   Context Graph, as testnet nodes use `testnet-marketplace`. A node that
   turns the marketplace on needs no `contextGraphId` in its settings; a node
   that names its own graph keeps it.
+- A read-graph build that fails now says where, at the end of its
+  warning: the step, the batch (its member graphs, the triples counted
+  for it, which window of a large member graph, which send of the
+  batch), how long the failed request ran and waited in the node's store
+  queue, and the failures the build went on from before it. On
+  Blazegraph it also names the update's `queryId` and whether its cancel
+  was answered. Only the warning changes; builds do not.
 
 ### Fixed
 

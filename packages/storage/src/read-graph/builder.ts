@@ -22,6 +22,7 @@ import { CoalescingRecurringTask, compareCodePoint, parseReadGraphIri, readGraph
 import { withDefaultStoreWorkPriority } from '../store-priority-scheduler.js';
 import type { TripleStore } from '../triple-store.js';
 import { isReadGraphSnapshotImportHeld } from './snapshot-import-state.js';
+import { describeReadGraphBuildFailure, readGraphBuildFailureOf } from './build-trace.js';
 import { readGraphRuntimeOf } from './read-graph-store.js';
 import { buildReadGraph, refreshReadGraphRegistry, type ReadGraphBatching, type ReadGraphJobResult } from './rebuild.js';
 import { CURRENT_READ_GRAPH_VERSIONS, servingReadGraphGeneration, type ReadGraphVersions } from './state.js';
@@ -153,7 +154,8 @@ export class ReadGraphBuilder {
       } catch (error) {
         if (signal.aborted) throw error;
         this.#retry(readGraph, error);
-        this.#options.warn?.(`Read graph ${readGraph} could not be built: ${messageOf(error)}`);
+        // Where the build failed, the store request that failed and the earlier failures it went on from (`./build-trace.ts`).
+        this.#options.warn?.(`Read graph ${readGraph} could not be built: ${messageOf(error)}${describeReadGraphBuildFailure(readGraphBuildFailureOf(error))}`);
       } finally {
         this.#building = undefined;
         this.#pending -= 1;
