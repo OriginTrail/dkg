@@ -1,5 +1,8 @@
 /** Compare strings lexicographically by Unicode code point. */
 export function compareCodePoint(leftValue: string, rightValue: string): number {
+  // Snapshot rows often share an entire graph or subject IRI.
+  if (leftValue === rightValue) return 0;
+
   let leftIndex = 0;
   let rightIndex = 0;
   while (leftIndex < leftValue.length && rightIndex < rightValue.length) {

@@ -193,7 +193,7 @@ export interface MessengerDeps {
 }
 
 /** Router options exposed by Messenger's legacy pass-through send. */
-export type SendOpts = Pick<SendOptions, 'timeoutMs' | 'payloadReuse' | 'signal'>;
+export type SendOpts = Pick<SendOptions, 'timeoutMs' | 'payloadReuse' | 'signal' | 'onPayloadSubmitted'>;
 
 /**
  * Result of `Messenger.sendReliable`. Three terminal shapes:

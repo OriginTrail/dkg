@@ -11,8 +11,11 @@
  *
  * In order:
  *   1. The seller tests a service's backend, adds two services from the next
- *      epoch, one with a backend key, and restarts; in that epoch both
- *      offers reach the buyers' catalogs through the MCG.
+ *      epoch, one with a backend key, and a third with no epoch, so from the
+ *      running one, and restarts. The third is offered at once, reaches the
+ *      buyers' catalogs, and is withdrawn; in the next epoch the other two
+ *      offers reach the buyers' catalogs through the MCG, and a service
+ *      listed from the epoch that ended is refused.
  *   2. The wallet buyer funds the epoch and saves a standing plan; the account
  *      buyer is granted by the account owner's wallet and pays from the
  *      account's base. The chain and each buyer's records agree.
@@ -77,8 +80,11 @@ const STAMP = Date.now().toString(36);
 const MCG = `devnet-marketplace-${STAMP}`;
 const MODEL_A = `urn:devnet:marketplace-flows:${STAMP}:echo-a`;
 const MODEL_B = `urn:devnet:marketplace-flows:${STAMP}:echo-b`;
+/** Added with no epoch, so listed from the running one, then withdrawn. */
+const MODEL_NOW = `urn:devnet:marketplace-flows:${STAMP}:echo-now`;
 const SERVICE_A = ethers.id(MODEL_A).toLowerCase();
 const SERVICE_B = ethers.id(MODEL_B).toLowerCase();
+const SERVICE_NOW = ethers.id(MODEL_NOW).toLowerCase();
 const BACKEND_KEY_B = `devnet-backend-key-${STAMP}`;
 /** Wei per token: what the seller asks, and the most the buyers pay. */
 const PRICE = 1_000_000_000_000n;
@@ -250,7 +256,7 @@ afterAll(async () => {
 }, 900_000);
 
 describe.sequential('the marketplace on devnet nodes', () => {
-  step('1a. the seller tests a backend and adds two services, listed from the next epoch', async () => {
+  step('1a. the seller tests a backend and adds three services: two from the next epoch, and one, given no epoch, from the running one', async () => {
     editMarketplaceBlock(SELLER, (block) => ({
       ...block,
       contextGraphId: MCG,
@@ -269,17 +275,18 @@ describe.sequential('the marketplace on devnet nodes', () => {
     const keyed = ok(await api(seller, 'POST', `${M}/seller/offerings/test`, { setup: setupOf(MODEL_B, 'echo-b', BACKEND_KEY_B) }), 'test call B');
     expect(keyed).toMatchObject({ ok: true, sample: answerText('echo-b') });
 
-    const now = await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_A, 'echo-a'), fromEpoch: E });
-    expect(now.status, `a service listed from the running epoch: ${JSON.stringify(now.json)}`).toBe(400);
     const addedA = ok(await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_A, 'echo-a'), fromEpoch: E + 1 }), 'add A');
     expect(addedA).toMatchObject({ serviceId: SERVICE_A, waitsForRestart: true, restartNeeded: true, listing: null });
     const addedB = ok(await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_B, 'echo-b', BACKEND_KEY_B), fromEpoch: E + 1 }), 'add B');
     expect(addedB).toMatchObject({ serviceId: SERVICE_B, waitsForRestart: true });
+    const addedNow = ok(await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_NOW, 'echo-a') }), 'add a service with no epoch');
+    expect(addedNow).toMatchObject({ serviceId: SERVICE_NOW, waitsForRestart: true });
 
     const block = marketplaceBlock(SELLER)!;
     expect(block.contextGraphId).toBe(MCG);
     expect(block.seller.enabled, 'the first service added turns selling on').toBe(true);
-    expect(block.seller.services.map((s: any) => [s.model, s.listFromEpoch])).toEqual([[MODEL_A, E + 1], [MODEL_B, E + 1]]);
+    expect(block.seller.services.map((s: any) => [s.model, s.listFromEpoch]), 'the service given no epoch is listed from the running one')
+      .toEqual([[MODEL_A, E + 1], [MODEL_B, E + 1], [MODEL_NOW, E]]);
     expect(block.seller.services[1].backend.apiKeyFile, 'the pasted key is kept in a file').toMatch(/backend-keys/);
     expect(JSON.stringify(block), 'the pasted key is not in the config').not.toContain(BACKEND_KEY_B);
 
@@ -287,29 +294,54 @@ describe.sequential('the marketplace on devnet nodes', () => {
     await waitForMarketplace(seller, { selling: true });
     const view = await sellerView();
     expect(view.identityId).toBe(sellerId);
-    expect(view.offerings.map((o: any) => o.serviceId).sort()).toEqual([SERVICE_A, SERVICE_B].sort());
-    for (const o of view.offerings) expect(o.listing?.listed ?? false, `${o.serviceId} is not listed before epoch ${E + 1}`).toBe(false);
-  }, 360_000);
+    expect(view.offerings.map((o: any) => o.serviceId).sort()).toEqual([SERVICE_A, SERVICE_B, SERVICE_NOW].sort());
+    for (const o of view.offerings.filter((o: any) => o.serviceId !== SERVICE_NOW)) {
+      expect(o.listing?.listed ?? false, `${o.serviceId} is not listed before epoch ${E + 1}`).toBe(false);
+    }
+    await waitFor(`the seller lists the service with no epoch in epoch ${E}`, LISTING_TIMEOUT_MS, 3_000, async () => {
+      const offering = (await sellerView()).offerings.find((o: any) => o.serviceId === SERVICE_NOW);
+      return offering?.listing?.listed ? offering : null;
+    });
+    expect(Number(await chain.chronos.getCurrentEpoch()), 'still the running epoch').toBe(E);
+  }, LISTING_TIMEOUT_MS + 360_000);
 
-  step('1b. the buyers turn buying on; no offer of the new services is listed yet', async () => {
+  step('1b. the buyers turn buying on; their catalogs offer the service given no epoch in the running epoch, and not the other two yet; the seller withdraws it', async () => {
     for (const node of [buyer, accountBuyer]) {
       editMarketplaceBlock(node.num, (block) => ({ ...block, contextGraphId: MCG, tickSeconds: 5 }));
       const saved = ok(await api(node, 'PUT', `${M}/settings`, { buying: true }), `node${node.num} buying on`);
       expect(saved.restartNeeded).toBe(true);
       await restartNode(node.num);
       await waitForMarketplace(node, { buying: true });
-      const ids = (await catalogOf(node)).services.map((s: any) => s.serviceId);
+      const catalog = await waitFor(`node${node.num} lists the service with no epoch`, LISTING_TIMEOUT_MS, 3_000, async () => {
+        const c = await api(node, 'GET', `${M}/catalog`);
+        return (c.json?.services ?? []).some((s: any) => s.serviceId === SERVICE_NOW) ? c.json : null;
+      });
+      expect(catalog.epoch, 'the running epoch').toBe(E);
+      const card = catalog.services.find((s: any) => s.serviceId === SERVICE_NOW);
+      expect(card).toMatchObject({ serviceClass: 'inference', label: MODEL_NOW, priceMin: String(PRICE), priceMax: String(PRICE) });
+      expect(card.offers.map((o: any) => o.seller)).toEqual([sellerId]);
+      const ids = catalog.services.map((s: any) => s.serviceId);
       expect(ids).not.toContain(SERVICE_A);
       expect(ids).not.toContain(SERVICE_B);
     }
-  }, 480_000);
+    // Withdrawn, it leaves both catalogs: the steps that follow see the two services of the next epoch only.
+    ok(await api(seller, 'POST', `${M}/seller/offerings/${SERVICE_NOW}/withdraw`), 'withdraw the service with no epoch');
+    for (const node of [buyer, accountBuyer]) {
+      await waitFor(`node${node.num} no longer lists the service with no epoch`, LISTING_TIMEOUT_MS, 3_000, async () =>
+        (await catalogOf(node)).services.some((s: any) => s.serviceId === SERVICE_NOW) ? null : true);
+    }
+  }, 4 * LISTING_TIMEOUT_MS + 480_000);
 
-  step('1c. in the next epoch the seller lists both services, and both buyers see the offers', async () => {
+  step('1c. in the next epoch the seller lists both services, and both buyers see the offers; a service from the epoch that ended is refused', async () => {
     await warpToEpoch(state, chain.chronos, E + 1);
     await waitFor('the seller lists A and B', LISTING_TIMEOUT_MS, 3_000, async () => {
       const view = await sellerView();
       return view.offerings.filter((o: any) => o.listing?.listed).length === 2 ? view : null;
     });
+    // Epoch E is before the running one and at least 1, even on a fresh devnet: only the running epoch's rule refuses it.
+    const past = await api(seller, 'POST', `${M}/seller/offerings`, { setup: setupOf(MODEL_A, 'echo-a'), fromEpoch: E });
+    expect(past.status, `a service listed from epoch ${E}, before the running one: ${JSON.stringify(past.json)}`).toBe(400);
+    expect(String(past.json?.error)).toContain(`the running epoch (${E + 1})`);
     for (const node of [buyer, accountBuyer]) {
       const catalog = await waitFor(`node${node.num} lists A and B`, LISTING_TIMEOUT_MS, 3_000, async () => {
         const c = await api(node, 'GET', `${M}/catalog`);

@@ -86,7 +86,40 @@ function makeCtx(
   return { ctx, res };
 }
 
+const pluginKeys = [
+  'req', 'res', 'agent', 'publisherControl',
+  'publisherState', 'config', 'rfc64Catalog', 'rfc64CatalogActivationState',
+  'rfc64PublicCatalog', 'startedAt', 'dashDb', 'opWallets',
+  'network', 'tracker', 'memoryManager', 'bridgeAuthToken',
+  'nodeVersion', 'nodeCommit', 'catchupTracker', 'extractionRegistry',
+  'fileStore', 'extractionStatus', 'assertionImportLocks', 'vectorStore',
+  'embeddingProvider', 'entitySearch', 'validTokens', 'apiHost',
+  'apiPortRef', 'routePlugins', 'admission', 'eventLoopDelay',
+  'localLlm', 'routeRpcTransport', 'semanticRuntimeHost', 'ensureSemanticRuntime',
+  'marketplace', 'marketplaceGateway', 'marketplaceSeller', 'url',
+  'path', 'actor', 'authentication', 'requestAgentAddress',
+  'emitMemoryGraphChanged', 'emitNotification', 'requestToken', 'requestIdentity',
+  'publisherRuntime', 'publisherAvailability',
+] as const satisfies readonly (keyof import('../../../src/daemon/plugin-api.js').RequestContext)[];
+
 describe('handlePluginRoutes', () => {
+  it('projects the published keys only, including the optional identity alias', async () => {
+    let received: Parameters<RoutePlugin['handle']>[0] | undefined;
+    const { ctx } = makeCtx([{ name: 'capture', handle(value) { received = value; } }]);
+    for (const key of pluginKeys) {
+      if (!(key in ctx)) Object.defineProperty(ctx, key, { enumerable: true, value: undefined });
+    }
+    const secret = Symbol('internal');
+    Object.assign(ctx, { [secret]: true });
+    Object.defineProperty(ctx, 'futureInternal', {
+      enumerable: true,
+      get: () => { throw new Error('read an internal field'); },
+    });
+    await handlePluginRoutes(ctx);
+    expect(Reflect.ownKeys(received!).sort()).toEqual([...pluginKeys].sort());
+    expect(received?.requestIdentity).toEqual({ principal: { kind: 'anonymous' }, credentialToken: undefined });
+  });
+
   // Throw-path tests would otherwise dump real stack traces from the
   // dispatcher's `console.error` breadcrumb. Hand-rolled capture (no vitest
   // mock API — nothing under test is faked): save/restore the real
@@ -109,6 +142,7 @@ describe('handlePluginRoutes', () => {
     const plugin: RoutePlugin = {
       name: 'compat-request-token',
       handle(ctx) {
+        expect(ctx.requestIdentity?.credentialToken).toBe(ctx.requestToken);
         seen.push(ctx.requestToken);
       },
     };
