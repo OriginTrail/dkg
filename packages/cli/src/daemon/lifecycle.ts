@@ -1274,6 +1274,8 @@ async function runDaemonInnerWithStartupOwnership(
     log(`FATAL: ${apiRefusal}`);
     throw new Error(`Refusing to start: ${apiRefusal}`);
   }
+  // Once daemon.log is ready and before the dashboard database opens: a relay setting that is not a boolean warns and keeps the role default.
+  const serveRelay = daemonRelayEnabled(config.nodeRole, config, (message) => log(`[warn] ${message}`));
   refuseBrotliOnDaemonFetch(log);
   const backpressureMonitor = new BackpressureMonitor({
     emit: (level, message) => log(`[${level}] ${message}`),
@@ -1766,7 +1768,6 @@ async function runDaemonInnerWithStartupOwnership(
         ? `${chainBase.chainId}:hub=none`
         : 'none:hub=none';
 
-  const serveRelay = daemonRelayEnabled(role, config);
   if (role === 'core' && serveRelay && config.core?.allowDegradedRelay === false) {
     const hostInterfaces = Object.values(osModule.networkInterfaces())
       .flat()

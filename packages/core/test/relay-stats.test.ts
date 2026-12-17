@@ -49,9 +49,22 @@ describe('relay statistics', () => {
     expect(Boolean(vi.mocked(createLibp2p).mock.calls.at(-1)?.[0]?.services?.relay)).toBe(serving);
   });
 
-  it('rejects string settings before binding a relay', async () => {
-    const node = new DKGNode({ enableRelayServer: 'false' as unknown as boolean });
-    await expect(node.start()).rejects.toThrow('enableRelayServer must be a boolean');
+  it.each([
+    ['core', 'false', true, 1], ['edge', 'true', false, 1],
+    ['core', null, true, 0], ['edge', null, false, 0],
+  ] as const)('starts %s with the role default when enableRelayServer=%s', async (nodeRole, enableRelayServer, serving, warnings) => {
+    const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const node = new DKGNode({ enableMdns: false, nodeRole, enableRelayServer: enableRelayServer as unknown as boolean });
+      nodes.push(node);
+      await node.start();
+      const { createLibp2p } = await import('libp2p');
+      expect(Boolean(vi.mocked(createLibp2p).mock.calls.at(-1)?.[0]?.services?.relay)).toBe(serving);
+      const relayWarnings = consoleWarn.mock.calls.filter(([message]) => String(message).includes('enableRelayServer must be'));
+      expect(relayWarnings).toHaveLength(warnings);
+    } finally {
+      consoleWarn.mockRestore();
+    }
   });
 
   it('reports unavailable statistics before start and after stop', async () => {
