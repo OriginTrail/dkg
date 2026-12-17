@@ -344,6 +344,7 @@ describe('useProjectProfile — forSubGraph Root binding (S3, Codex Bug E)', () 
 
     expect(captured!.contextGraphId).toBe('project-b');
     expect(captured!.displayName).toBe('project-b');
+    expect(captured!.hasProfileRoot).toBe(false);
     expect(captured!.error).toBe('project B unavailable');
     expect(captured!.savedQueries).toEqual([]);
     expect(captured!.queryCatalogs).toEqual([]);

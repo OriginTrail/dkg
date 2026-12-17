@@ -114,6 +114,11 @@ export function useContextGraphInventory() {
   const loaded = useProjectsStore(state => state.inventoryLoaded);
   const error = useProjectsStore(state => state.inventoryError);
   useEffect(retainInventory, []);
+  // Effects run after the first render. Never paint an inventory that belongs
+  // to a prior token while retainInventory starts the next request.
+  if (authKey !== currentApiToken()) {
+    return { contextGraphs: [], loading: true, error: null, identity, inventoryLoading: true, inventoryError: null };
+  }
   const listLoading = loading || (!loaded && contextGraphs.length === 0);
   return { contextGraphs, loading: listLoading, error, identity,
     inventoryLoading: listLoading || identity.loading, inventoryError: error || identity.error };

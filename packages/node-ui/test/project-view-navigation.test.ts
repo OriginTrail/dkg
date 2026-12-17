@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 
 import React from 'react';
+import { useProjectsStore } from '../src/ui/stores/projects.js';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -146,6 +147,7 @@ function resetMemory() {
 resetMemory();
 
 const profile = {
+  hasProfileRoot: false,
   primaryColor: '#64748b',
   forSubGraph: (slug: string) => ({ slug, displayName: slug, color: '#38bdf8', icon: '#', description: '' }),
 };
@@ -181,6 +183,7 @@ vi.mock('../src/ui/api.js', () => ({
 }));
 
 vi.mock('../src/ui/hooks/useNodeEvents.js', () => ({
+  subscribeNodeEvents: () => () => {},
   useNodeEvents: () => {},
   useMemoryGraphEvents: () => {},
 }));
@@ -555,8 +558,26 @@ describe('ProjectView entity detail navigation', () => {
     expect(document.body.textContent).not.toContain('Resource details unavailable');
   });
 
+  it('opens a listed raw graph while the next inventory read is still pending', async () => {
+    await act(async () => root.unmount());
+    apiWrapperMock.fetchContextGraphs.mockImplementationOnce(() => new Promise(() => {}));
+    root = createRoot(document.getElementById('root')!);
+    await act(async () => root.render(React.createElement(ProjectView, { contextGraphId: 'cg-test' })));
+    expect(query('overview-card')).toBeTruthy();
+    expect(document.body.textContent).toContain('No project profile found');
+    expect(document.body.textContent).not.toContain('Loading context graph');
+  });
+
+  it('leaves loading after a successful empty inventory refresh', async () => {
+    apiWrapperMock.fetchContextGraphs.mockResolvedValueOnce({ contextGraphs: [] });
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    await flush();
+    expect(document.body.textContent).toContain('Context graph not found.');
+  });
+
   it('retries a context graph list that failed to load', async () => {
     await act(async () => root.unmount());
+    useProjectsStore.setState({ contextGraphs: [], inventoryLoaded: false, inventoryError: null });
     apiWrapperMock.fetchContextGraphs.mockRejectedValueOnce(new Error('HTTP 503'));
     root = createRoot(document.getElementById('root')!);
     await act(async () => {
