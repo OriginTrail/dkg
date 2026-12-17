@@ -35,6 +35,7 @@ export interface Gate2AgentChildOptions {
   readonly registry: ChildProcessRegistry;
   readonly role: 'author' | 'receiver';
   readonly spawn: Gate2AgentSpawnSpec;
+  readonly validateReady?: (event: Gate2AgentEvent) => void;
 }
 
 interface PendingEvent {
@@ -91,7 +92,13 @@ export class Gate2AgentChild {
     return `stdout tail:\n${this.#stdout}\nstderr tail:\n${this.#stderr}`;
   }
 
-  waitFor(expectedEvent: string, requestId: string | null = null): Promise<Gate2AgentEvent> {
+  async waitFor(expectedEvent: string, requestId: string | null = null): Promise<Gate2AgentEvent> {
+    const event = await this.waitForEvent(expectedEvent, requestId);
+    if (event.event === 'ready') this.options.validateReady?.(event);
+    return event;
+  }
+
+  private waitForEvent(expectedEvent: string, requestId: string | null): Promise<Gate2AgentEvent> {
     const existing = this.#events.find((event) =>
       event.event === expectedEvent && (requestId === null || event.requestId === requestId));
     if (existing !== undefined) return Promise.resolve(existing);

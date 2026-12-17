@@ -38,7 +38,6 @@ import { canonicalDocument, type CanonicalValue } from
 import { consumeGate2RuntimeLaunchReceiptV1 } from
   '../rfc64-gate2-multi-asset-completeness/runtime-provenance.ts';
 import {
-  assertGate2HarnessReadyV1,
   assertGate2HarnessSourceStateV1,
   connectGate2HarnessAgentsV1,
   spawnGate2HarnessAgentV1,
@@ -168,10 +167,6 @@ async function execute(): Promise<void> {
       providerB.waitFor('ready'),
       receiver.waitFor('ready'),
     ]);
-    assertGate2HarnessReadyV1(authorReady, 'author', launch.manifest.manifestDigest, 'off');
-    for (const ready of [providerAReady, providerBReady, receiverReady]) {
-      assertGate2HarnessReadyV1(ready, 'receiver', launch.manifest.manifestDigest, 'vm');
-    }
     const authorPeerId = requiredString(authorReady.peerId, 'author peer ID');
     const providerAPeerId = requiredString(providerAReady.peerId, 'provider A peer ID');
     const providerBPeerId = requiredString(providerBReady.peerId, 'provider B peer ID');

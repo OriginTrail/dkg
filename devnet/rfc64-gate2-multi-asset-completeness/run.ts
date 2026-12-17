@@ -50,7 +50,6 @@ import {
   type Gate2ExecutedRuntimeManifestV1,
 } from './runtime-provenance.ts';
 import {
-  assertGate2HarnessReadyV1,
   assertGate2HarnessSourceStateV1,
   connectGate2HarnessAgentsV1,
   createGate2TwoAgentDataDirsV1,
@@ -138,8 +137,6 @@ async function execute(): Promise<void> {
       author.waitFor('ready'),
       receiver.waitFor('ready'),
     ]);
-    assertGate2HarnessReadyV1(authorReady, 'author', launchReceipt.manifest.manifestDigest, 'off');
-    assertGate2HarnessReadyV1(receiverReady, 'receiver', launchReceipt.manifest.manifestDigest, 'off');
     requireCondition(authorReady.peerId !== receiverReady.peerId, 'peer identities are not distinct');
     await connectGate2HarnessAgentsV1(author, receiver, authorReady, receiverReady, 'initial');
 
@@ -486,7 +483,6 @@ async function execute(): Promise<void> {
       runtimeManifestDigest: launchReceipt.manifest.manifestDigest, sourceCommit: headBefore,
     });
     const restartedReady = await restartedReceiver.waitFor('ready');
-    assertGate2HarnessReadyV1(restartedReady, 'receiver', launchReceipt.manifest.manifestDigest, 'off');
     exact(restartedReady.peerId, receiverReady.peerId, 'receiver peer ID after restart');
     await connectGate2HarnessAgentsV1(
       author,

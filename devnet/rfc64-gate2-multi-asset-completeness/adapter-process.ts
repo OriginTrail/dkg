@@ -1,4 +1,4 @@
-import { finalizedReady, parseFinalizedMode } from './finalized-mode.ts';
+import { finalizedReady } from './finalized-mode.ts';
 import { mkdir, open, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
@@ -48,6 +48,7 @@ import {
 } from './model.js';
 import {
   RFC64_GATE2_DEPLOYMENT,
+  parseFinalizedMode,
   startFinalizedVmHarnessRuntimeV1,
   type FinalizedVmHarnessRuntimeV1,
 } from './finalized-vm-harness-runtime.ts';

@@ -38,7 +38,6 @@ import { canonicalDocument, type CanonicalValue } from
 import { consumeGate2RuntimeLaunchReceiptV1 } from
   '../rfc64-gate2-multi-asset-completeness/runtime-provenance.ts';
 import {
-  assertGate2HarnessReadyV1,
   assertGate2HarnessSourceStateV1,
   connectGate2HarnessAgentsV1,
   createGate2TwoAgentDataDirsV1,
@@ -155,8 +154,6 @@ async function execute(): Promise<void> {
       author.waitFor('ready'),
       receiver.waitFor('ready'),
     ]);
-    assertGate2HarnessReadyV1(authorReady, 'author', launch.manifest.manifestDigest, 'off');
-    assertGate2HarnessReadyV1(receiverReady, 'receiver', launch.manifest.manifestDigest, 'vm');
     const authorPeerId = requiredString(authorReady.peerId, 'author peer ID');
     const receiverPeerId = requiredString(receiverReady.peerId, 'receiver peer ID');
     if (authorPeerId === receiverPeerId) throw new Error('private canary peer IDs are equal');

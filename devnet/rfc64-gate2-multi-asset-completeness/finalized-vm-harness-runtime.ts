@@ -48,27 +48,21 @@ export interface FinalizedVmHarnessRuntimeV1 {
 
 const FINALIZED_BLOCK_HASH = `0x${'77'.repeat(32)}`;
 
-export function parseFinalizedVmHarnessConfigV1(
-  input: string,
-): Readonly<FinalizedVmHarnessConfigV1> {
-  if (Buffer.byteLength(input) > 1_000_000) {
-    throw new TypeError('finalized VM harness config exceeds 1 MiB');
-  }
-  const parsed = plainRecord(JSON.parse(input), 'finalized VM harness config');
+export function parseFinalizedMode(input: string | undefined) {
+  if (input === undefined) return { kind: 'off' } as const;
+  if (Buffer.byteLength(input) > 1_000_000) throw new TypeError('Oversized finalized runtime mode');
+  const parsed = plainRecord(JSON.parse(input), 'finalized runtime mode');
+  if (parsed.kind === 'off' && Object.keys(parsed).length === 1) return { kind: 'off' } as const;
+  if (parsed.kind !== 'vm') throw new TypeError('Expected an explicit finalized runtime mode');
+  return { kind: 'vm', config: finalizedVmConfig(parsed) } as const;
+}
+
+function finalizedVmConfig(parsed: Record<string, unknown>): Readonly<FinalizedVmHarnessConfigV1> {
   const contextGraphId = requiredString(parsed.contextGraphId, 'finalizedVm.contextGraphId');
   assertContextGraphIdV1(contextGraphId);
-  const accessPolicy = parsed.accessPolicy === undefined
-    ? 0
-    : canonicalAccessPolicy(parsed.accessPolicy, 'finalizedVm.accessPolicy');
+  const accessPolicy = canonicalAccessPolicy(parsed.accessPolicy, 'finalizedVm.accessPolicy');
   const nameHash = requiredDigest(parsed.nameHash, 'finalizedVm.nameHash');
-  const assetsInput = parsed.assets === undefined
-    ? [{
-        assertionRoot: parsed.assertionRoot,
-        assertionVersion: parsed.assertionVersion,
-        authorAddress: parsed.authorAddress,
-        kaId: parsed.kaId,
-      }]
-    : plainArray(parsed.assets, 'finalizedVm.assets');
+  const assetsInput = plainArray(parsed.assets, 'finalizedVm.assets');
   if (assetsInput.length === 0) {
     throw new TypeError('finalizedVm.assets must not be empty');
   }

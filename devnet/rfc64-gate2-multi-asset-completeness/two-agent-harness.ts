@@ -7,7 +7,7 @@ import process from 'node:process';
 import { readCleanRepositoryHead } from '../rfc64-persistence-lifecycle/evidence.js';
 import { ChildProcessRegistry } from '../rfc64-persistence-lifecycle/process-lifecycle.js';
 import { assertRuntimeProcessIdentityV1 } from '../rfc64-runtime-process-evidence.mts';
-import { Gate2AgentChild, type Gate2AgentEvent } from './agent-child.js';
+import { Gate2AgentChild, type Gate2AgentChildOptions, type Gate2AgentEvent } from './agent-child.js';
 import {
   GATE2_ADAPTER_PROTOCOL_VERSION,
   GATE2_REAL_DKG_AGENT_ADAPTER_ID,
@@ -83,7 +83,7 @@ export function spawnGate2HarnessAgentV1(input: {
   readonly role: Gate2HarnessAgentRoleV1;
   readonly runtimeManifestDigest: string;
   readonly sourceCommit: string;
-}): Gate2AgentChild {
+}, launch: (options: Gate2AgentChildOptions) => Gate2AgentChild = options => new Gate2AgentChild(options)): Gate2AgentChild {
   const masterKeyHex = input.masterKeyHex ?? ROLE_MASTER_KEYS[input.role];
   if (!/^[0-9a-f]{64}$/u.test(masterKeyHex)) {
     throw new TypeError('harness agent masterKeyHex must be 32 lowercase hex bytes');
@@ -106,7 +106,9 @@ export function spawnGate2HarnessAgentV1(input: {
   if (hostIdentity.length === 0) {
     throw new Error('runtime host identity is unavailable; set DKG_RFC64_RUNTIME_HOST_IDENTITY');
   }
-  return new Gate2AgentChild({
+  const { role, runtimeManifestDigest, finalizedMode: { kind } } = input;
+  return launch({
+    validateReady: event => assertGate2HarnessReadyV1(event, role, runtimeManifestDigest, kind),
     eventTimeoutMs: input.eventTimeoutMs ?? PROCESS_TIMEOUT_MS,
     registry: input.registry,
     role: input.role,
