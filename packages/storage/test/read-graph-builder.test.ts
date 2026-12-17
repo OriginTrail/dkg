@@ -1377,11 +1377,14 @@ describe('read-graph start-up', () => {
     expect(await startReadGraphs(restarted, { dataDir, maintains: () => true })).toEqual({ marked: 1, maintained: 1 });
     expect((await storedRows(adapter))[wholeVm]).toBe(`dirty@${built.generation + 1}`);
     expect(readUnstoredReadGraphMarks(dataDir)).toEqual(new Map());
-    // A mark for a generation the row has left keeps nothing out.
-    expect(await buildReadGraph({ ...context, store: restarted }, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    // A mark for a generation the row has left marks it all the same: a build that went on from that generation's
+    // copies publishes them under a newer one.
+    const rebuilt = (await buildReadGraph({ ...context, store: restarted }, vm)).row!;
+    expect(rebuilt.state).toBe('ready');
     writeFileSync(readGraphMarkJournalPath(dataDir), `${built.generation} ${wholeVm}\n`);
     const third = guardReadGraphPartition(wrapReadGraphLayer(adapter, { backend: 'oxigraph' }));
-    expect(await startReadGraphs(third, { dataDir, maintains: () => true })).toEqual({ marked: 0, maintained: 1 });
+    expect(await startReadGraphs(third, { dataDir, maintains: () => true })).toEqual({ marked: 1, maintained: 1 });
+    expect((await storedRows(adapter))[wholeVm]).toBe(`dirty@${rebuilt.generation + 1}`);
   });
 
   it('keeps no ready row at start when a refused mark could not be written to the journal either', async () => {
@@ -1985,7 +1988,10 @@ describe('the read-graph builder', () => {
     const builder = new ReadGraphBuilder({ store, wanted: () => [vm], batching: { pauseRatio: 0 }, now: () => now, warn: (line) => warnings.push(line) });
     builder.start();
     await builder.whenIdle();
-    expect(warnings).toEqual([`Read graph ${fixture.readGraphs.wholeVm} could not be built: store unavailable`]);
+    // The warning says where the build failed (`../src/read-graph/build-trace.ts`); the status keeps the message alone.
+    expect(warnings).toEqual([
+      `Read graph ${fixture.readGraphs.wholeVm} could not be built: store unavailable (step: copy of constant graphs; batch: 1 member graph(s), 2 triple(s) counted, send 1 of 4)`,
+    ]);
     expect(builder.status().retrying).toEqual([{ readGraph: fixture.readGraphs.wholeVm, attempts: 1, retryAt: now + 1_000, error: 'store unavailable' }]);
     builder.request();
     await builder.whenIdle();

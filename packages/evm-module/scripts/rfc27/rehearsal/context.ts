@@ -17,7 +17,14 @@ import { TX_GAS_CAP, TxReverted, TxRunner } from '../tx';
 import { deepestFailure } from './plumbing';
 import { CheckEntry, TxEntry, asNumber, asObject, asString, save } from './results';
 
-export const LIVE_JSON = 'deployments/base_sepolia_v10_contracts.json';
+/**
+ * The network whose tracked deployments the rehearsal reads: Base Sepolia, or
+ * (RFC27_NETWORK=base_mainnet or gnosis_mainnet, with RFC27_FORK_OF_MAINNET=1)
+ * the mainnet whose local fork it runs on. It must be the network hardhat runs
+ * on (createContext checks).
+ */
+export const RFC27_NETWORK = process.env.RFC27_NETWORK ?? 'base_sepolia_v10';
+export const LIVE_JSON = `deployments/${RFC27_NETWORK}_contracts.json`;
 
 /** An entry of the tracked deployments file: where a contract was before the upgrade, and when it was deployed (ms). */
 export type LiveEntry = { evmAddress: string; deploymentTimestamp: number };
@@ -54,8 +61,17 @@ export type Ctx = {
 export async function createContext(hre: HardhatRuntimeEnvironment, report: Report): Promise<Ctx> {
   const net = await guardNetwork(hre, report.redactor);
   if (!net.local) throw new Error(`refusing to run: the rehearsal runs on the local anvil fork only, and this is ${net.name}`);
+  if (hre.network.name !== RFC27_NETWORK) {
+    throw new Error(`refusing to run: RFC27_NETWORK names ${RFC27_NETWORK}, whose deployments this run would read, but hardhat runs on ${hre.network.name}`);
+  }
   const stack = await Stack.at(hre, HUB);
-  return { hre, net, report, stack, base: await stack.base(), fork: new Fork(hre, net, report), tx: new TxRunner(hre, report), txs: [] };
+  const fork = new Fork(hre, net, report);
+  // anvil's development accounts sign the rehearsal's transactions and consents: any EIP-7702 delegation set on them
+  // on the forked chain is cleared first, so each signs as a plain account of its key.
+  const signers = await Promise.all((await hre.ethers.getSigners()).map((s) => s.getAddress()));
+  const cleared = await fork.clearDelegations(signers);
+  if (cleared.length > 0) report.say(`cleared the EIP-7702 delegation code of ${cleared.join(', ')} on the fork`);
+  return { hre, net, report, stack, base: await stack.base(), fork, tx: new TxRunner(hre, report), txs: [] };
 }
 
 /** The OT-RFC-27 contracts too, as the Hub holds them now. */

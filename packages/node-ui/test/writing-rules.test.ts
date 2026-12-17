@@ -44,9 +44,6 @@ const WORDS: [RegExp, string][] = [
  * has changed fails the last test until it is removed here.
  */
 const PENDING = new Set<string>([
-  // The top-up lines are with PR 4142 (Branimir); they lose their dots there.
-  '{name} topped up · tx {tx}',
-  '{name} topped up · the budget shows it',
 ]);
 
 

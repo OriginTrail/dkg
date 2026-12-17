@@ -101,7 +101,7 @@ export async function expectEqualToMembers(
  * Give an adapter without a streamed read one, as Blazegraph declares it (`memberPages: 'stream'`): the answer of one
  * query, handed out a batch at a time as the reader takes it.
  */
-function streamAsBlazegraphDoes(adapter: TripleStore): void {
+export function streamAsBlazegraphDoes(adapter: TripleStore): void {
   Object.defineProperty(adapter, 'readGraphCapabilities', { value: { ...readGraphCapabilitiesOf(adapter)!, memberPages: 'stream' } });
   const streaming: ReadGraphStreamingAdapter = {
     async streamSelect(sparql, options) {

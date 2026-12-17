@@ -152,6 +152,7 @@ export {
   RELAY_RESERVATION_TTL_MS,
   EDGE_NODE_MAX_CONNECTIONS,
   deriveRelayCaps,
+  resolveRelayServer,
   validateRelayServerCapacity,
   type RelayCapacityValidation,
   type DerivedRelayCaps,

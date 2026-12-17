@@ -29,7 +29,7 @@ const VIEWS = [
   { row: 'Overview', path: '/marketplace', page: 'overview', view: 'mkt-overview', loaded: 'ok' },
   { row: 'Browse', path: '/marketplace/browse', page: 'browse', view: 'mkt-marketplace', loaded: 'ok' },
   { row: 'Plans', path: '/marketplace/plans', page: 'plans', view: 'mkt-plans', loaded: 'active' },
-  { row: 'Access', path: '/marketplace/access', page: 'access', view: 'mkt-access', loaded: 'ok' },
+  { row: 'API keys', path: '/marketplace/access', page: 'access', view: 'mkt-access', loaded: 'ok' },
   { row: 'Operate', path: '/marketplace/operate', page: 'operate', view: 'mkt-operate', loaded: 'active' },
 ] as const;
 

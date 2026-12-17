@@ -95,7 +95,9 @@ describe('GET /api/relay/stats — edge node (404 contract)', () => {
     expect(body).toMatchObject({
       error: 'relay-stats-not-available',
     });
-    expect(typeof body.message).toBe('string');
+    // A Core can switch relay off, so the hint names the relay setting, not the role.
+    expect(body.message).toContain('"enableRelayServer": true');
+    expect(body.message).not.toContain('nodeRole');
   });
 
   it('returns 404 when the provider returns null (relay not started yet)', async () => {

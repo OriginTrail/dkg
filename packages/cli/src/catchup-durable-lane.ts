@@ -72,6 +72,31 @@ export class CatchupDurableRequests {
 
   #attempted = 0;
 
+  /** Peers whose durable request is open, and peers whose request ran. */
+  readonly #open = new Set<string>();
+
+  readonly #ran = new Set<string>();
+
+  /**
+   * Ask one peer and {@link record} its answer, noting what the walk needs
+   * before it leaves a peer still answering (`catchup-straggler-settle.ts`).
+   */
+  async ask(peerId: string, send: () => Promise<DurableAnswer>): Promise<DurableAnswer> {
+    this.#open.add(peerId);
+    try {
+      const answer = await send();
+      if (!isRefusal(answer)) this.#ran.add(peerId);
+      return this.record(answer);
+    } finally {
+      this.#open.delete(peerId);
+    }
+  }
+
+  /** The peer has no durable request open and none that ran: its round adds nothing durable. */
+  holdsNoDurableAnswer(peerId: string): boolean {
+    return !this.#open.has(peerId) && !this.#ran.has(peerId);
+  }
+
   /**
    * Count one answer. A refusal is returned as it came. A peer's result may
    * arrive without `verifiedPrivateOnlyResponses` (the RPC is structured-cloned

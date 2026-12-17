@@ -496,6 +496,7 @@ describe('serving between two nodes on Hardhat', () => {
     expect(reconciled).toMatchObject({ status: 200, body: { epoch, final: false } });
     expect(reconciled.body.rows).toEqual([{
       subscriptionId: subscriptionIdOf(new Wallet(HARDHAT_KEYS.EXTRA2).address, epoch), budgetIndex: 0, serviceId: A, seller: Number(sellerIdentity),
+      sellerName: 'CoreNode1', // Profile registered by the Hardhat harness for CORE_OP.
       held: { count: 0, value: '0', valueTrac: '0.0' },
       landed: { count: 1, matched: 1, value: String(15n * PRICE), valueTrac: ethers.formatEther(15n * PRICE), counted: String(15n * PRICE), countedTrac: ethers.formatEther(15n * PRICE), txs: [expect.stringMatching(/^0x[0-9a-f]{64}$/)] },
     }]);
