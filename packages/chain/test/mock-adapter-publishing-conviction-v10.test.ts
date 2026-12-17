@@ -51,7 +51,7 @@ describe('MockChainAdapter — V10 conviction account create/read', () => {
     expect(base.lastPrimaryNodeChangeEpoch).toBeUndefined();
 
     const ext = (await mock.getPublishingConvictionAccountInfo(accountId, { extended: true }))!;
-    expect(ext.primaryNode).toBe(0n); // mock doesn't model RFC-51 per-node allocation
+    expect(ext.primaryNode).toBe(0n); // legacy creation without a primary node
     expect(ext.lastPrimaryNodeChangeEpoch).toBe(0);
     expect(typeof ext.currentEpoch).toBe('number');
     expect(ext.remainingAllowance).toBe(ext.baseEpochAllowance + ext.topUpBuffer);
