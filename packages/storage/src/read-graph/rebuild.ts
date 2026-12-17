@@ -51,7 +51,8 @@ import { readGraphPartitionMaintenanceStore } from '../read-graph-partition-stor
 import { isStoreOperationNotStarted } from '../store-operation-outcome.js';
 import { isStoreOperationTimeoutError } from '../store-operation-timeout.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
-import { missingReadGraphMethods, streamingAdapterOf, type ReadGraphAdapterCapabilities } from './adapter-contract.js';
+import { declaredBatchTargetMs, missingReadGraphMethods, streamingAdapterOf, type ReadGraphAdapterCapabilities } from './adapter-contract.js';
+import { timed } from './batch-clock.js';
 import {
   mayResumeReadGraphBuild,
   readGraphBuildProgressDelete,
@@ -393,7 +394,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
     this.serialUpdates = layer.adapterCapabilities?.serialUpdates === true;
     this.recovery = readGraphRecoveryGeneration(context.store, this.runtime);
     // The job's target, else the adapter's, else the default. Set after the spread: a target named as undefined is unset.
-    const targetBatchMs = context.batching?.targetBatchMs ?? layer.adapterCapabilities?.batchTargetMs ?? DEFAULT_READ_GRAPH_BATCHING.targetBatchMs;
+    const targetBatchMs = context.batching?.targetBatchMs ?? declaredBatchTargetMs(layer.adapterCapabilities) ?? DEFAULT_READ_GRAPH_BATCHING.targetBatchMs;
     this.batching = { ...DEFAULT_READ_GRAPH_BATCHING, ...context.batching, targetBatchMs };
     this.memberPages = layer.adapterCapabilities?.memberPages;
   }
@@ -460,8 +461,9 @@ class ReadGraphJob extends ReadGraphLifecycle {
       if (drops > 0 && drops % DROPS_PER_ROW_CHECK === 0 && !sameReadGraphRow((await this.stored()).row, row)) return false;
       const drop = readGraphFencedDrop(this.readGraph, fence, { limit });
       const began = performance.now();
+      const ran = { ms: 0 };
       try {
-        if (!(await this.batch(inService, () => this.send(drop), false))) return false;
+        if (!(await this.batch(inService, timed(ran, () => this.send(drop)), false))) return false;
       } catch (error) {
         if (!(await this.retries(error, attempt))) throw error;
         [attempt, limit] = [attempt + 1, Math.max(least, Math.floor(limit / 2))];
@@ -469,7 +471,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
       }
       attempt = 1;
       const elapsed = performance.now() - began;
-      limit = Math.max(least, Math.min(most, nextBatchSize(limit, elapsed, { ...this.batching, maxGraphsPerBatch: most })));
+      limit = Math.max(least, Math.min(most, nextBatchSize(limit, ran.ms, { ...this.batching, maxGraphsPerBatch: most })));
       await this.pause(elapsed);
     }
     return true;
@@ -494,13 +496,14 @@ class ReadGraphJob extends ReadGraphLifecycle {
       // The graphs the hold counts or sends: a batch that times out goes again as half of them.
       let tried = Math.min(next, graphs.length - at);
       let batch: FittedBatch | undefined;
+      const ran = { ms: 0 };
       try {
-        batch = await this.held(inService, async () => {
+        batch = await this.held(inService, timed(ran, async () => {
           const fitted = await this.fitted(graphs.slice(at, at + next));
           tried = fitted.graphs.length;
           if (fitted.over === undefined && fitted.held > 0) await this.sendCopy(row, readGraphBackfillBatch(this.readGraph, fence, fitted.graphs));
           return fitted;
-        });
+        }));
       } catch (error) {
         if (!(await this.retries(error, attempt))) throw error;
         [attempt, next] = [attempt + 1, Math.max(1, Math.floor(tried / 2))];
@@ -514,7 +517,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
       await copied?.(batch.graphs);
       // A copy in windows paused between its windows.
       if (batch.over !== undefined) continue;
-      if (size === undefined) next = nextBatchSize(batch.graphs.length, elapsed, this.batching);
+      if (size === undefined) next = nextBatchSize(batch.graphs.length, ran.ms, this.batching);
       await this.pause(elapsed);
     }
     return true;
