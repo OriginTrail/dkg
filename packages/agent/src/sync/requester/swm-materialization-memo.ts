@@ -33,9 +33,8 @@ export function createSwmMaterializationMemo(store: TripleStore) {
 
   return {
     readRevision,
-    has(descriptor: MaterializationVersion): boolean {
+    has(descriptor: MaterializationVersion, revision = readRevision(descriptor.assertionGraph)): boolean {
       if (!source || descriptor.publicQuadsCount <= 0) return false;
-      const revision = readRevision(descriptor.assertionGraph);
       if (!revision?.stable) return false;
       const entry = entries.get(descriptor.assertionGraph);
       if (!entry) return false;
