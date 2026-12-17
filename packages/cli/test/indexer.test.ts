@@ -26,6 +26,37 @@ describe('indexRepository', () => {
     expect(JSON.stringify(result.quads)).not.toContain('node_modules');
   });
 
+  it.each([
+    { manifest: { private: true }, workspace: undefined, expected: 'root' },
+    { manifest: { name: 'single' }, workspace: 'onlyBuiltDependencies:\n  - esbuild\n', expected: 'single' },
+  ])('indexes an unnamed or settings-only project as $expected', async ({ manifest, workspace, expected }) => {
+    await rm(join(repoRoot, 'packages'), { recursive: true });
+    const config = join(repoRoot, 'pnpm-workspace.yaml');
+    if (workspace) await write(config, workspace);
+    else await rm(config);
+    await write(join(repoRoot, 'package.json'), JSON.stringify(manifest));
+    await write(join(repoRoot, 'index.ts'), 'export function entry() {}');
+    await write(join(repoRoot, 'src/index.ts'), 'export function nested() {}');
+    const result = await indexRepository(repoRoot);
+    expect(result.packageCount).toBe(1);
+    expect(result.moduleCount).toBe(2);
+    expect(result.quads.some(q => q.subject === 'pkg:' + expected)).toBe(true);
+  });
+
+  it('honors inline package selectors and ignores unrelated YAML lists', async () => {
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['packages/app']\nonlyBuiltDependencies:\n  - esbuild\n");
+    await write(join(repoRoot, 'esbuild/package.json'), '{"name":"ignore-me"}');
+    await write(join(repoRoot, 'package.json'), '{"name":"root"}');
+    const result = await indexRepository(repoRoot);
+    expect(result.packageCount).toBe(1);
+    expect(result.quads.some(q => q.subject === 'pkg:@acme/app')).toBe(true);
+  });
+
+  it('rejects malformed selectors without broadening the scan to the entire repository', async () => {
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), 'packages: packages/*\n');
+    await expect(indexRepository(repoRoot)).rejects.toThrow('package selectors');
+  });
+
   beforeEach(async () => {
     repoRoot = await mkdtemp(join(tmpdir(), 'dkg-indexer-test-'));
 

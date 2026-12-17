@@ -16,6 +16,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { join, relative, extname, dirname } from 'node:path';
 import { existsSync } from 'node:fs';
 import ts from 'typescript';
+import yaml from 'js-yaml';
 
 const DEVGRAPH = 'https://ontology.dkg.io/devgraph#';
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
@@ -71,19 +72,27 @@ interface PkgInfo {
   deps: string[];
 }
 
-async function indexPackages(repoRoot: string): Promise<{ packages: PkgInfo[]; quads: Quad[] }> {
+async function indexPackages(repoRoot: string): Promise<{ packages: PkgInfo[]; quads: Quad[]; standalone: boolean }> {
   const quads: Quad[] = [];
   const packages: PkgInfo[] = [];
 
   const workspaceYaml = join(repoRoot, 'pnpm-workspace.yaml');
-  const workspace = existsSync(workspaceYaml);
-  const raw = workspace ? await readFile(workspaceYaml, 'utf-8') : '';
-
-  // Parse workspace patterns — handles both quoted ("packages/*") and bare (- .) entries
-  const patterns: string[] = workspace ? [] : ['.'];
-  for (const match of raw.matchAll(/^\s*-\s+"?([^"\n]+?)"?\s*$/gm)) {
-    patterns.push(match[1].trim());
+  // Only the top-level packages list declares selectors. Settings like
+  // onlyBuiltDependencies can contain unrelated lists of package names.
+  const config = existsSync(workspaceYaml)
+    ? yaml.load(await readFile(workspaceYaml, 'utf-8'), { schema: yaml.JSON_SCHEMA })
+    : undefined;
+  if (config != null && (typeof config !== 'object' || Array.isArray(config))) {
+    throw new Error('Expected a mapping in pnpm-workspace.yaml');
   }
+  const selectors = config && Object.hasOwn(config, 'packages')
+    ? (config as { packages: unknown }).packages : undefined;
+  if (selectors !== undefined && (!Array.isArray(selectors)
+    || selectors.some(value => typeof value !== 'string' || !value.trim() || value.split(/[\\/]/).includes('..')))) {
+    throw new Error('Expected repository-relative package selectors in pnpm-workspace.yaml');
+  }
+  const standalone = selectors === undefined || selectors.length === 0;
+  const patterns: string[] = standalone ? ['.'] : selectors;
 
   // Collect all workspace package names for dep resolution
   const workspacePkgNames = new Set<string>();
@@ -93,7 +102,9 @@ async function indexPackages(repoRoot: string): Promise<{ packages: PkgInfo[]; q
     if (!existsSync(pkgJson)) return;
     try {
       const pkg = JSON.parse(await readFile(pkgJson, 'utf-8'));
-      const name = pkg.name as string;
+      // An unnamed private project still owns its modules. The identifier
+      // stays stable across checkout paths and is only used in single-package mode.
+      const name = (typeof pkg?.name === 'string' && pkg.name.trim()) || (standalone ? 'root' : '');
       if (!name) return;
       workspacePkgNames.add(name);
 
@@ -148,7 +159,7 @@ async function indexPackages(repoRoot: string): Promise<{ packages: PkgInfo[]; q
     }
   }
 
-  return { packages, quads };
+  return { packages, quads, standalone };
 }
 
 // ---------------------------------------------------------------------------
@@ -660,8 +671,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   const solidityAst = options.solidityAst ?? false;
 
   // Index packages
-  const { packages, quads: pkgQuads } = await indexPackages(repoRoot);
-  const standalone = !existsSync(join(repoRoot, 'pnpm-workspace.yaml'));
+  const { packages, quads: pkgQuads, standalone } = await indexPackages(repoRoot);
   allQuads.push(...pkgQuads);
 
   // Build a map of directory → package name
