@@ -104,6 +104,9 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
   // while metadata and subsequent refreshes are still in flight.
   const { contextGraphs, loading: cgLoading, error: cgError } = useContextGraphInventory();
   const refreshContextGraphs = () => refreshContextGraphInventory(true);
+  // Revalidate on entry even when the sidebar has a warm list. Join a pending
+  // inventory request without cancelling it or hiding the last good snapshot.
+  useEffect(() => { void refreshContextGraphInventory(false, { revalidate: true }); }, [contextGraphId]);
   // One receipt load per graph, shared by the VM header facts and graph anchors.
   const vmReceipts = useVmReceiptsResource(contextGraphId);
   const [showImport, setShowImport] = useState(false);
@@ -772,7 +775,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
             </>
           ) : (
             <>
-              <span>Couldn’t refresh this context graph. Showing what was last loaded.</span>
+              <span>Couldn’t load the latest context graph. Showing what was last loaded.</span>
               <RetryButton className="v10-retry-btn" onClick={() => { void refreshContextGraphs(); }} />
             </>
           )}

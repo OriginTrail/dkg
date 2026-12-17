@@ -592,12 +592,27 @@ describe('ProjectView entity detail navigation', () => {
     expect(document.body.textContent).not.toContain('Couldn’t load context graph.');
   });
 
+  it('reports a failed revalidation on graph change and keeps the new graph visible', async () => {
+    const known = { id: 'cg-next', name: 'Next context graph' };
+    await act(async () => useProjectsStore.setState({ contextGraphs: [known] }));
+    apiWrapperMock.fetchContextGraphs.mockRejectedValueOnce(new Error('HTTP 500'));
+    await act(async () => root.render(React.createElement(ProjectView, { contextGraphId: known.id })));
+    await flush();
+    expect(apiWrapperMock.fetchContextGraphs).toHaveBeenLastCalledWith({ fresh: true });
+    expect(query('overview-card')).toBeTruthy();
+    expect(document.body.textContent).toContain('Couldn’t load the latest context graph');
+    apiWrapperMock.fetchContextGraphs.mockResolvedValueOnce({ contextGraphs: [known] });
+    await act(async () => retryIn('.v10-stale-banner').click());
+    await flush();
+    expect(document.querySelector('.v10-stale-banner')).toBeNull();
+  });
+
   it('keeps the loaded context graph when a refresh fails, and retries it', async () => {
     apiWrapperMock.fetchContextGraphs.mockRejectedValueOnce(new Error('HTTP 503'));
     // Coming back to the tab refreshes the list at once.
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
     await flush();
-    expect(document.body.textContent).toContain('Couldn’t refresh this context graph. Showing what was last loaded.');
+    expect(document.body.textContent).toContain('Couldn’t load the latest context graph. Showing what was last loaded.');
     const calls = apiWrapperMock.fetchContextGraphs.mock.calls.length;
     await act(async () => retryIn('.v10-stale-banner').click());
     await flush();
