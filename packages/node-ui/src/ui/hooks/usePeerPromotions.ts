@@ -2,27 +2,31 @@ import { useFetch } from '../hooks.js';
 import { bindingLexicalValue as value } from '../query-bindings.js';
 import { postQueryDeduped } from '../query-api.js';
 import { useAgentsStore } from '../stores/agents.js';
-import type { AssertionLifecycleEvent } from './useAssertionLifecycleEvents.js';
+import type { FeedEvent } from './activity-event.js';
 
 // Scope the dataset on the daemon. Peer IDs are base58 or multibase text.
 // Exclude our own operations before the limit, even for multi-agent nodes.
 export function peerPromotionQuery(peer: string) {
-  if (!/^[a-zA-Z0-9]+$/.test(peer)) throw new Error('Invalid local peer ID');
+  if (!/^[a-zA-Z0-9]+$/.test(peer) || peer.toLowerCase() === 'unknown') throw new Error('Invalid local peer ID');
   return `PREFIX dkg: <http://dkg.io/ontology/>
 PREFIX prov: <http://www.w3.org/ns/prov#>
-SELECT ?op ?agent ?ts ?subGraph (MIN(STR(?asset)) AS ?subject) WHERE {
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?op (MIN(?date) AS ?ts) (MIN(?author) AS ?agent)
+    (MIN(?name) AS ?subGraph) (MIN(STR(?asset)) AS ?subject) WHERE {
   GRAPH ?g {
     ?op a dkg:WorkspaceOperation ;
         dkg:publisherPeerId ?peer ;
-        dkg:publishedAt ?ts ;
-        prov:wasAttributedTo ?agent ;
+        dkg:publishedAt ?rawDate ;
+        prov:wasAttributedTo ?author ;
         ?relation ?asset .
     FILTER(?relation IN (dkg:kaUal, dkg:rootEntity))
-    FILTER(STR(?peer) != "${peer}")
-    OPTIONAL { ?op dkg:subGraphName ?subGraph }
+    FILTER(STR(?peer) != "${peer}" && LCASE(STR(?peer)) != "unknown" && REGEX(STR(?peer), "^[a-zA-Z0-9]+$"))
+    BIND(xsd:dateTime(STR(?rawDate)) AS ?date)
+    FILTER(BOUND(?date))
+    OPTIONAL { ?op dkg:subGraphName ?name }
   }
   FILTER(STRENDS(STR(?g), "/_shared_memory_meta"))
-} GROUP BY ?op ?agent ?ts ?subGraph ORDER BY DESC(?ts) ?op LIMIT 40`;
+} GROUP BY ?op ORDER BY DESC(?ts) ?op LIMIT 40`;
 }
 
 export async function peerPromotions(contextGraphId: string, peer: string) {
@@ -30,16 +34,16 @@ export async function peerPromotions(contextGraphId: string, peer: string) {
     contextGraphId, includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
     sparql: peerPromotionQuery(peer),
   });
-  const events: AssertionLifecycleEvent[] = [];
+  const events: FeedEvent[] = [];
   for (const row of result.bindings ?? []) {
     const eventUri = value(row.op);
     const agentUri = value(row.agent);
-    const assertionUri = value(row.subject);
+    const subjectUri = value(row.subject);
     const publishedAt = value(row.ts);
-    if (!eventUri || !agentUri || !assertionUri || !publishedAt) continue;
+    if (!eventUri || !agentUri || !subjectUri || !publishedAt) continue;
     events.push({
-      eventUri, agentUri, assertionUri, publishedAt, kind: 'promoted',
-      assertionName: '', subGraph: value(row.subGraph),
+      eventUri, agentUri, subjectUri, publishedAt, kind: 'promoted',
+      subGraph: value(row.subGraph),
     });
   }
   return events;

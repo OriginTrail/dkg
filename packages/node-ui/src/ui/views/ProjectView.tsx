@@ -17,6 +17,7 @@ import { useProjectProfile, ProjectProfileContext } from '../hooks/useProjectPro
 import { useAgents, AgentsContext } from '../hooks/useAgents.js';
 import { useCurrentAgent } from '../hooks/useCurrentAgent.js';
 import { useSwmAttributions } from '../hooks/useSwmAttributions.js';
+import { assertionFeedEvent } from '../hooks/activity-event.js';
 import { usePeerPromotions } from '../hooks/usePeerPromotions.js';
 import { useAssertionLifecycleEvents } from '../hooks/useAssertionLifecycleEvents.js';
 import { ActivityFeed } from '../components/ActivityFeed.js';
@@ -396,7 +397,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
   }, { layers: ['swm'] });
   const sameGraph = lifecycleEventsResult.resultContextGraphId === contextGraphId;
   const overviewLifecycleEvents = overviewIsActive
-    ? [...(sameGraph ? lifecycleEventsResult.events : []), ...(peerPromotions.data ?? [])]
+    ? [...(sameGraph ? lifecycleEventsResult.events.map(assertionFeedEvent) : []), ...(peerPromotions.data ?? [])]
     : undefined;
   const overviewLifecycleError = overviewIsActive
     ? (sameGraph ? lifecycleEventsResult.error : null) ?? peerPromotions.error

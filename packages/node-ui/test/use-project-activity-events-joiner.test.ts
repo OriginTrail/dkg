@@ -13,7 +13,7 @@ import {
   type LayeredTriple,
   type MemoryEntity,
 } from '../src/ui/hooks/useMemoryEntities.js';
-import type { AssertionLifecycleEvent } from '../src/ui/hooks/useAssertionLifecycleEvents.js';
+import type { FeedEvent } from '../src/ui/hooks/activity-event.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -117,12 +117,12 @@ describe('useProjectActivityEvents — lifecycleEvents presence semantics (PR #6
   });
 
   it('non-empty array: lifecycle promoted rows merge in; entity-list `added` rows still suppressed', () => {
-    const lifecycle: AssertionLifecycleEvent[] = [
+    const lifecycle: FeedEvent[] = [
       {
         eventUri: 'urn:evt:promote-1',
         kind: 'promoted',
-        assertionUri: 'urn:assert:doc-1',
-        assertionName: 'doc-1',
+        subjectUri: 'urn:assert:doc-1',
+        label: 'doc-1',
         agentUri: 'did:dkg:agent:bob',
         publishedAt: '2026-05-22T10:00:00Z',
         entityCount: 3,
@@ -160,14 +160,14 @@ describe('useProjectActivityEvents — hasMore signal (PR #694 Comment 13)', () 
     container.remove();
   });
 
-  function nLifecycleEvents(n: number): AssertionLifecycleEvent[] {
-    const out: AssertionLifecycleEvent[] = [];
+  function nLifecycleEvents(n: number): FeedEvent[] {
+    const out: FeedEvent[] = [];
     for (let i = 0; i < n; i++) {
       out.push({
         eventUri: `urn:evt:promote-${i}`,
         kind: 'promoted',
-        assertionUri: `urn:assert:doc-${i}`,
-        assertionName: `doc-${i}`,
+        subjectUri: `urn:assert:doc-${i}`,
+        label: `doc-${i}`,
         agentUri: 'did:dkg:agent:bob',
         // Distinct timestamps so the sort is deterministic.
         publishedAt: `2026-05-${String((i % 28) + 1).padStart(2, '0')}T10:00:00Z`,
@@ -240,12 +240,12 @@ describe('useProjectActivityEvents — hasMore signal (PR #694 Comment 13)', () 
         { subject: `urn:decision:${i}`, predicate: DC_CREATED, object: `"${ts}"`, layer: 'working' },
       );
     }
-    const lifecycle: AssertionLifecycleEvent[] = [
+    const lifecycle: FeedEvent[] = [
       {
         eventUri: 'urn:evt:promote-bundle',
         kind: 'promoted',
-        assertionUri: 'urn:assert:bundle',
-        assertionName: 'bundle',
+        subjectUri: 'urn:assert:bundle',
+        label: 'bundle',
         agentUri: 'did:dkg:agent:bob',
         publishedAt: '2026-05-30T10:00:00Z',
         entityCount: 50,

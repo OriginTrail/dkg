@@ -1,0 +1,17 @@
+import type { AssertionLifecycleEvent } from './useAssertionLifecycleEvents.js';
+
+/** The event identifies a transition. The subject can recur across many transitions. */
+export interface FeedEvent {
+  eventUri: string;
+  subjectUri: string;
+  label?: string;
+  kind: 'created' | 'promoted';
+  agentUri: string;
+  publishedAt: string;
+  subGraph?: string;
+  entityCount?: number;
+}
+
+export function assertionFeedEvent({ assertionUri, assertionName, ...event }: AssertionLifecycleEvent): FeedEvent {
+  return { ...event, subjectUri: assertionUri, label: assertionName };
+}

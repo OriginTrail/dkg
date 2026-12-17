@@ -37,7 +37,7 @@
  */
 import { useMemo } from 'react';
 import { canonicalEntityUri, uriTail, type MemoryEntity, type TrustLevel } from './useMemoryEntities.js';
-import type { AssertionLifecycleEvent } from './useAssertionLifecycleEvents.js';
+import type { FeedEvent } from './activity-event.js';
 
 // Priority order — first predicate that has a parseable value wins.
 const TIMESTAMP_PREDICATES = [
@@ -540,7 +540,7 @@ export interface BuildLifecycleActivityRowsOptions {
 }
 
 export function buildLifecycleActivityRows(
-  events: ReadonlyArray<AssertionLifecycleEvent>,
+  events: ReadonlyArray<FeedEvent>,
   opts: BuildLifecycleActivityRowsOptions = {},
 ): ActivityItem[] {
   const { agentUri, subGraph, limit = 200 } = opts;
@@ -552,15 +552,13 @@ export function buildLifecycleActivityRows(
     if (!at) continue;
     const event: ActivityEvent = evt.kind === 'promoted' ? 'promoted' : 'added';
     const layer: TrustLevel = evt.kind === 'promoted' ? 'shared' : 'working';
-    // The assertion bundle URI is the "subject" the row is about.
-    // We carry it as the entity URI so React keys + tooltip share a
-    // stable identity even before S4's assertion-detail view exists.
-    const canonicalAssertion = canonicalEntityUri(evt.assertionUri);
+    // Event identity distinguishes repeat shares of the same subject.
+    const canonicalSubject = canonicalEntityUri(evt.subjectUri);
     out.push({
-      id: buildActivityId(event, evt.eventUri, at, canonicalAssertion),
+      id: buildActivityId(event, evt.eventUri, at, canonicalSubject),
       entity: {
-        uri: canonicalAssertion,
-        label: evt.assertionName || uriTail(canonicalAssertion),
+        uri: canonicalSubject,
+        label: evt.label || uriTail(canonicalSubject),
         types: [],
         trustLevel: layer,
         layers: new Set([layer]),
@@ -629,7 +627,7 @@ export interface UseProjectActivityEventsOptions extends Omit<UseProjectActivity
    * `dcterms:created` and `swmEvents` promotion rows are suppressed
    * to avoid double-counting the same transition.
    */
-  lifecycleEvents?: ReadonlyArray<AssertionLifecycleEvent>;
+  lifecycleEvents?: ReadonlyArray<FeedEvent>;
 }
 
 /**

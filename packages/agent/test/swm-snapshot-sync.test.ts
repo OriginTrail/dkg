@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { contextGraphWorkspaceGraphUri, contextGraphWorkspaceMetaGraphUri, type OperationContext } from '@origintrail-official/dkg-core';
+import { DKGEvent, contextGraphWorkspaceGraphUri, contextGraphWorkspaceMetaGraphUri, type OperationContext } from '@origintrail-official/dkg-core';
 import { FileWorkspacePublicSnapshotStore, serializeWorkspacePublicSnapshotQuads, TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
 import { withLegacyRawLiftTestSeeder } from '../../publisher/test/_helpers/legacy-raw-lift.js';
 import type { Quad } from '@origintrail-official/dkg-storage';
@@ -11,6 +11,7 @@ import type {
   SyncPageFetchOptions,
   SyncPageResult,
 } from '../src/sync/requester/page-fetch.js';
+import { emptySharedMemorySyncResult } from '../src/sync/shared-memory-diagnostics.js';
 import { DKGAgent } from '../src/index.js';
 
 const CONTEXT_GRAPH = 'swm-snapshot-sync';
@@ -27,6 +28,29 @@ describe('SWM snapshot catch-up sync', () => {
       await agent.store.close().catch(() => {});
     }));
     await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  it('announces a metadata-only pull once for the affected graph and ignores empty pulls', async () => {
+    const node = await createAgent(await tempDataDir(), 'SnapshotEvents');
+    const events: unknown[] = [];
+    node.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, data => { events.push(data); });
+    const agent = node as unknown as {
+      canUseSharedMemoryForContextGraph: () => Promise<boolean>;
+      createSwmTargetExecutorSessionV1: () => { syncPublicTarget: () => Promise<unknown> };
+    };
+    agent.canUseSharedMemoryForContextGraph = async () => true;
+    let insertedMetaTriples = 2;
+    agent.createSwmTargetExecutorSessionV1 = () => ({
+      syncPublicTarget: async () => ({
+        ...emptySharedMemorySyncResult(), insertedMetaTriples, insertedTriples: insertedMetaTriples,
+      }),
+    });
+    await node.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH]);
+    insertedMetaTriples = 0;
+    await node.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH]);
+    expect(events).toEqual([expect.objectContaining({
+      contextGraphId: CONTEXT_GRAPH, layers: ['swm'], operation: 'shared_memory_sync',
+    })]);
   });
 
   it('syncs disk public snapshots before inserting publicSnapshotRef metadata', async () => {

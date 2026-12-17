@@ -23,7 +23,7 @@ import {
   type ActivityItem,
   type PromotionAttribution as ActivityFeedEvent,
 } from '../hooks/useProjectActivity.js';
-import type { AssertionLifecycleEvent } from '../hooks/useAssertionLifecycleEvents.js';
+import type { FeedEvent } from '../hooks/activity-event.js';
 import { useAgentsContext } from '../hooks/useAgents.js';
 import { useProjectProfileContext } from '../hooks/useProjectProfile.js';
 import { AgentChip } from './AgentChip.js';
@@ -74,7 +74,7 @@ export interface ActivityFeedProps {
    * are suppressed so we don't render the same transition twice.
    * AgentProfileView omits this; it stays on `swmEvents` for now.
    */
-  lifecycleEvents?: ReadonlyArray<AssertionLifecycleEvent>;
+  lifecycleEvents?: ReadonlyArray<FeedEvent>;
   /**
    * PR #694 Comment 8 — when set, the lifecycle SPARQL failed for
    * the current context graph. Surface a quiet inline error indicator

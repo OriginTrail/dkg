@@ -6198,6 +6198,17 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const runSync = async (
       selectedMetaFetcher?: SelectedSwmMetaFetcher,
     ): Promise<SharedMemorySyncExecution> => {
+      // Notify once per graph/round, inside the single flight. Metadata alone
+      // can introduce a new operation on an already held asset.
+      const notifyStored = (contextGraphId: string, result: SharedMemorySyncResult) => {
+        if (result.insertedMetaTriples > 0 || result.insertedDataTriples > 0) {
+          this.eventBus?.emit(DKGEvent.MEMORY_GRAPH_CHANGED, {
+            contextGraphId, layers: ['swm'], operation: 'shared_memory_sync', source: 'sync',
+            counts: { triples: result.insertedDataTriples },
+          });
+        }
+        return result;
+      };
       const syncPublicContextGraph = async (
         contextGraphId: string,
         remainingContextGraphs: number,
@@ -6218,7 +6229,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             };
           })()
           : { kind: 'ordinary' as const };
-        return recoveryExecutor.syncPublicTarget({
+        return notifyStored(contextGraphId, await recoveryExecutor.syncPublicTarget({
           ctx,
           remotePeerId,
           contextGraphId,
@@ -6229,7 +6240,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           stopOnBackoffWorthyFailure,
           mode,
           freshSnapshot: options?.freshSnapshot,
-        });
+        }));
       };
 
       const completedTargetKeys = new Set<string>();
@@ -6286,7 +6297,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                   result.backoffWorthyFailures = 1;
                 }
               }
-              return result;
+              return notifyStored(contextGraphId, result);
             } catch (error) {
               if (getSyncBackpressureBusyError(error)) throw error;
               this.log.warn(ctx, `Curator-recovery for private CG "${contextGraphId}" from ${remotePeerId} failed: ${error instanceof Error ? error.message : String(error)}`);

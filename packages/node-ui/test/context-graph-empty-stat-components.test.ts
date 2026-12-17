@@ -299,8 +299,8 @@ describe('Context Graph shared empty/stat patterns', () => {
       events.push({
         eventUri: `urn:evt:promote-${i}`,
         kind: 'promoted' as const,
-        assertionUri: `urn:assert:doc-${i}`,
-        assertionName: `doc-${i}`,
+        subjectUri: `urn:assert:doc-${i}`,
+        label: `doc-${i}`,
         agentUri: 'did:dkg:agent:bob',
         publishedAt: `2026-05-${String((i % 28) + 1).padStart(2, '0')}T10:00:00Z`,
       });
@@ -328,8 +328,8 @@ describe('Context Graph shared empty/stat patterns', () => {
       events.push({
         eventUri: `urn:evt:promote-${i}`,
         kind: 'promoted' as const,
-        assertionUri: `urn:assert:doc-${i}`,
-        assertionName: `doc-${i}`,
+        subjectUri: `urn:assert:doc-${i}`,
+        label: `doc-${i}`,
         agentUri: 'did:dkg:agent:bob',
         publishedAt: `2026-05-${String((i % 28) + 1).padStart(2, '0')}T10:00:00Z`,
       });
@@ -353,8 +353,8 @@ describe('Context Graph shared empty/stat patterns', () => {
       events.push({
         eventUri: `urn:evt:promote-${i}`,
         kind: 'promoted' as const,
-        assertionUri: `urn:assert:doc-${i}`,
-        assertionName: `doc-${i}`,
+        subjectUri: `urn:assert:doc-${i}`,
+        label: `doc-${i}`,
         agentUri: 'did:dkg:agent:bob',
         publishedAt: `2026-05-${String((i % 28) + 1).padStart(2, '0')}T10:00:00Z`,
       });
@@ -434,24 +434,24 @@ describe('Context Graph shared empty/stat patterns', () => {
       {
         eventUri: 'urn:evt:promote-1',
         kind: 'promoted' as const,
-        assertionUri: 'urn:assert:doc-1',
-        assertionName: 'doc-1',
+        subjectUri: 'urn:assert:doc-1',
+        label: 'doc-1',
         agentUri: 'did:dkg:agent:alice',
         publishedAt: '2026-05-25T10:00:00Z',
       },
       {
         eventUri: 'urn:evt:promote-2',
         kind: 'promoted' as const,
-        assertionUri: 'urn:assert:doc-2',
-        assertionName: 'doc-2',
+        subjectUri: 'urn:assert:doc-2',
+        label: 'doc-2',
         agentUri: 'did:dkg:agent:bob',
         publishedAt: '2026-05-26T10:00:00Z',
       },
       {
         eventUri: 'urn:evt:promote-3',
         kind: 'promoted' as const,
-        assertionUri: 'urn:assert:doc-3',
-        assertionName: 'doc-3',
+        subjectUri: 'urn:assert:doc-3',
+        label: 'doc-3',
         agentUri: 'did:dkg:agent:carol',
         publishedAt: '2026-05-27T10:00:00Z',
       },
