@@ -40,12 +40,13 @@ export class LocalContextGraphRegistrationStatusStore {
     this.#markProjectionDirty = options.markProjectionDirty;
   }
 
-  async read(contextGraphId: string): Promise<LocalContextGraphRegistrationStatus | null> {
+  async read(contextGraphId: string, signal?: AbortSignal): Promise<LocalContextGraphRegistrationStatus | null> {
+    signal?.throwIfAborted();
     const graph = contextGraphMetaGraphUri(contextGraphId);
     const subject = `did:dkg:context-graph:${contextGraphId}`;
     const result = await this.#store.query(
       `SELECT ?status WHERE { GRAPH <${graph}> { <${subject}> <${DKG_ONTOLOGY.DKG_REGISTRATION_STATUS}> ?status } }`,
-      { source: 'agent.contextGraph.registrationStatus' },
+      { source: 'agent.contextGraph.registrationStatus', signal },
     );
     if (result.type !== 'bindings') return null;
     const statuses = new Set(result.bindings

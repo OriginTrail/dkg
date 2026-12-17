@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
-import { startLiveDaemon, stopLiveDaemon, authHeaders, type LiveDaemon } from './helpers/live-daemon.js';
+import { startLiveDaemon, stopLiveDaemon, authHeaders, postJson, type LiveDaemon } from './helpers/live-daemon.js';
 
 /**
  * Real-node admission-control test. Boots an actual daemon with the in-flight
@@ -82,6 +82,20 @@ describe('daemon admission control (real node, maxInFlightRequests=1)', () => {
   function unexpected(answers: QueryAnswer[]): QueryAnswer[] {
     return answers.filter((r) => r.status !== 200 && r.status !== 503);
   }
+
+  it('can shed an authenticated read precondition before route dispatch', async () => {
+    const d = daemon!;
+    const registered = await postJson(d, '/api/agent/register', { name: 'read-cap-agent', framework: 'test' });
+    expect(registered.status).toBeLessThan(300);
+    const headers = { Authorization: `Bearer ${registered.body.authToken}` };
+    const url = `${d.base}/api/context-graph/read-cap-fixture/read-access`;
+    const results = await Promise.all(Array.from({ length: 50 }, async () => {
+      const response = await fetch(url, { headers });
+      return { status: response.status, retryAfter: response.headers.get('retry-after'), body: await response.text() };
+    }));
+    expect(results).toContainEqual({ status: 503, retryAfter: '1', body: SHED_BODY });
+    expect(results.some(r => r.status === 401)).toBe(false);
+  }, 60_000);
 
   it('sheds concurrent over-capacity requests with 503 + Retry-After, then recovers', async () => {
     const d = daemon!;

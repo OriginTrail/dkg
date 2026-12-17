@@ -536,11 +536,12 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
   async readLocalContextGraphRegistrationStatus(
     this: DKGAgent,
     contextGraphId: string,
+    signal?: AbortSignal,
   ): Promise<'registered' | 'unregistered' | 'pending' | null> {
     return new LocalContextGraphRegistrationStatusStore({
       store: this.store,
       markProjectionDirty: (id) => this.contextGraphMetaProjection.markDirty(id),
-    }).read(contextGraphId);
+    }).read(contextGraphId, signal);
   }
 
   /**
@@ -551,10 +552,11 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
   async isLocalFirstUnregisteredContextGraph(
     this: DKGAgent,
     contextGraphId: string,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     return this.localContextGraphProvenance.hasLocalCreate(contextGraphId)
       && this.subscribedContextGraphs.get(contextGraphId)?.onChainId === undefined
-      && await this.readLocalContextGraphRegistrationStatus(contextGraphId) === 'unregistered';
+      && await this.readLocalContextGraphRegistrationStatus(contextGraphId, signal) === 'unregistered';
   }
 
   /**
@@ -1015,7 +1017,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       && this.localContextGraphProvenance.hasLocalCreate(contextGraphId)
     ) {
       try {
-        if (await this.isLocalFirstUnregisteredContextGraph(contextGraphId)) {
+        if (await this.isLocalFirstUnregisteredContextGraph(contextGraphId, options.signal)) {
           return { kind: 'unregistered', unregisteredEvidence: 'local-create' };
         }
       } catch (err) {

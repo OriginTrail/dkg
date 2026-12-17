@@ -1,4 +1,7 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import { EventEmitter } from 'node:events';
+import { answerReadAccess } from '../src/daemon/routes/context-graph-read-access.js';
+import { ContextGraphRegistryMethods } from '@origintrail-official/dkg-agent/dist/dkg-agent-cg-registry.js';
 import {createServer, type Server} from 'node:http';
 import {handleContextGraphRoutes} from '../src/daemon/routes/context-graph.js';
 import {requestAuthentication} from './_helpers/request-authentication.js';
@@ -12,6 +15,7 @@ describe('targeted Context Graph read precondition', () => {
   const allowed = { source:'registered-chain', reason:'chain-participant', onChainId:22n, grantScope:'caller', outcome:'allowed' };
   const agent = {
     resolveContextGraphReadAuthority:vi.fn(), keepsContextGraphLocally:vi.fn().mockReturnValue(true),
+    store: { hasGraph: vi.fn(), listGraphsByPrefix: vi.fn() },
     contextGraphExists: vi.fn(), getExplicitAccessPolicy: vi.fn(),
     getContextGraphCurator: vi.fn(), getContextGraphOnChainId: vi.fn(),
     getContextGraphAllowedAgents: vi.fn(), listContextGraphs: vi.fn(),
@@ -46,11 +50,11 @@ describe('targeted Context Graph read precondition', () => {
     return {status:response.status, body:await response.json()};
   };
   it('binds both observations to an agent, disregards a supplied identity and never lists', async () => {
-    expect(await request('agent', path+'?agentAddress=foreign')).toMatchObject({status:200,body:{
+    expect(await request('agent', path+'?agentAddress=0x'+'33'.repeat(20))).toMatchObject({status:200,body:{
       contextGraphId:graphId,callerAgentAddress:caller,canRead:true,accessPolicy:'private',onChainId:'22'}});
     expect(agent.resolveContextGraphReadAuthority).toHaveBeenCalledTimes(2);
-    expect(agent.resolveContextGraphReadAuthority).toHaveBeenCalledWith(graphId, {
-      callerAgentAddress:caller, authorityReadMode:'live-current', allowSubscriptionFallback:false, signal:expect.any(AbortSignal),
+    for (const call of [1, 2]) expect(agent.resolveContextGraphReadAuthority).toHaveBeenNthCalledWith(call, graphId, {
+      callerAgentAddress:caller, authorityReadMode:'live-current', freshness:'live', allowSubscriptionFallback:false, signal:expect.any(AbortSignal),
     });
     expect(agent.listContextGraphs).not.toHaveBeenCalled();
     expect(agent.getContextGraphAllowedAgents).not.toHaveBeenCalled();
@@ -86,10 +90,38 @@ describe('targeted Context Graph read precondition', () => {
     agent.resolveContextGraphReadAuthority.mockRejectedValue(new Error('SECRET'));
     expect(await request('agent')).toEqual(outage);
   });
-  it('conceals an unheld target in the same way as an explicit denial', async () => {
-    agent.resolveContextGraphReadAuthority.mockResolvedValue({outcome:'denied',grantScope:'none',
-      source:'legacy-local',reason:'context-graph-not-held'});
-    expect(await request('agent')).toEqual(await request());
+  it('conceals absent and locally unheld registered targets like explicit denial', async () => {
+    agent.keepsContextGraphLocally.mockReturnValue(false);
+    agent.contextGraphExists.mockResolvedValue(false);
+    agent.store.hasGraph.mockResolvedValue(false);
+    agent.store.listGraphsByPrefix.mockResolvedValue([]);
+    agent.resolveContextGraphReadAuthority.mockResolvedValueOnce({outcome:'denied', grantScope:'none',
+      source:'registered-chain',reason:'agent-not-in-chain-roster'});
+    const denied = await request('agent');
+    expect(denied.status).toBe(403);
+    agent.resolveContextGraphReadAuthority.mockResolvedValueOnce({outcome:'unavailable', source:'registered-chain',
+      reason:'finalized-name-absence-unaccepted', dependency:'chain'});
+    expect(await request('agent')).toEqual(denied);
+    expect(agent.contextGraphExists).toHaveBeenCalledTimes(1);
+    expect(await request('agent')).toEqual(denied);
+    expect(agent.store.hasGraph).toHaveBeenCalledTimes(1);
+    agent.store.hasGraph.mockResolvedValue(true);
+    expect((await request('agent')).status).toBe(200);
+  });
+  it('refuses a revoked member even when the bounded roster would grant', async () => {
+    agent.resolveContextGraphReadAuthority.mockImplementation(async (_, options) =>
+      options.freshness === 'live' ? { ...allowed, outcome: 'denied', grantScope: 'none' } : allowed);
+    expect((await request('agent')).status).toBe(403);
+  });
+  it('withholds a grant if policy, authority source or registration evidence changes', async () => {
+    for (const changed of [
+      { ...allowed, grantScope: 'public', reason: 'chain-public' },
+      { ...allowed, source: 'legacy-local', onChainId: undefined },
+      { ...allowed, onChainId: undefined },
+    ]) {
+      agent.resolveContextGraphReadAuthority.mockResolvedValueOnce(allowed).mockResolvedValueOnce(changed);
+      expect(await request('agent')).toMatchObject({ status: 503, body: { retryable: true } });
+    }
   });
   it('isolates concurrent exact targets and allows only explicit matching local policy', async () => {
     agent.resolveContextGraphReadAuthority.mockImplementation(async (id) => id === graphId
@@ -122,9 +154,56 @@ describe('targeted Context Graph read precondition', () => {
     }
     expect(agent.listContextGraphs).toHaveBeenCalledTimes(20);
   });
-  it('aborts even a dependency ignoring its cancellation and returns no late grant', async () => {
-    agent.resolveContextGraphReadAuthority.mockReturnValue(new Promise(() => {}));
-    expect(await request('agent')).toMatchObject({status:503, body:{retryable:true}});
-    expect(agent.resolveContextGraphReadAuthority.mock.calls[0][1].signal.aborted).toBe(true);
-  }, 10000);
+  function directRequest() {
+    const req = new EventEmitter();
+    const res = Object.assign(new EventEmitter(), { setHeader: vi.fn(), writeHead: vi.fn(), end: vi.fn() });
+    const done = answerReadAccess({
+      req, res, agent, authentication: requestAuthentication({ kind: 'agent', token: 'agent', agentAddress: caller }),
+    } as any, encodeURIComponent(graphId));
+    return { req, res, done };
+  }
+  it('shares one deadline across both reads and ignores a late second grant', async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: (value: typeof allowed) => void;
+      agent.resolveContextGraphReadAuthority
+        .mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(allowed), 3200)))
+        .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      const { res, done } = directRequest();
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(agent.resolveContextGraphReadAuthority).toHaveBeenCalledTimes(2);
+      expect(res.end).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await done;
+      expect(res.writeHead).toHaveBeenCalledWith(503, expect.anything());
+      expect(JSON.parse(res.end.mock.calls[0][0])).toMatchObject({ retryable: true });
+      finish(allowed);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(res.end).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+  it.each(['deadline', 'disconnect'])('propagates %s to local registration status', async cause => {
+    vi.useFakeTimers();
+    try {
+      const query = vi.fn((_sparql: string, _options: { signal: AbortSignal }) => new Promise(() => {}));
+      const registry = Object.assign(Object.create(ContextGraphRegistryMethods.prototype), {
+        store: { query }, localContextGraphProvenance: { hasLocalCreate: () => true },
+        subscribedContextGraphs: new Map(),
+      });
+      agent.resolveContextGraphReadAuthority.mockImplementation(async (id, options) => {
+        await registry.isLocalFirstUnregisteredContextGraph(id, options.signal);
+        return allowed;
+      });
+      const { req, res, done } = directRequest();
+      await vi.advanceTimersByTimeAsync(1);
+      const signal = query.mock.calls[0][1].signal;
+      expect(signal.aborted).toBe(false);
+      if (cause === 'deadline') await vi.advanceTimersByTimeAsync(4999);
+      else req.emit('aborted');
+      await done;
+      expect(signal.aborted).toBe(true);
+      if (cause === 'deadline') expect(res.writeHead).toHaveBeenCalledWith(503, expect.anything());
+      else expect(res.end).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
 });

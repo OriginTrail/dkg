@@ -767,13 +767,11 @@ export class QueryMethods extends DKGAgentBase {
       callerAgentAddress?: string;
       allowSubscriptionFallback?: boolean;
       signal?: AbortSignal;
-      /**
-       * Scoped query reads and the read-only host/sync/share gates consume the
-       * finalized authority projection and fall back to current state when the
-       * index holds no evidence (e.g. no snapshot); every other caller
-       * (admission, the default `canReadContextGraph`) keeps current state.
-       */
+      // Scoped reads can select the finalized index with current-state fallback.
+      // Admission and canReadContextGraph default to current state.
       authorityReadMode?: ContextGraphAuthorityReadMode;
+      /** Strict preconditions bypass the bounded roster even for live-current reads. */
+      freshness?: 'live' | 'bounded';
     } = {},
   ): Promise<ContextGraphReadAuthorityDecision> {
     const { authorityReadMode = 'live-current', ...readOpts } = opts;
@@ -986,6 +984,7 @@ export class QueryMethods extends DKGAgentBase {
       callerAgentAddress?: string;
       allowSubscriptionFallback?: boolean;
       signal?: AbortSignal;
+      freshness?: 'live' | 'bounded';
     },
     plan: ContextGraphReadAuthorityPlan,
   ): Promise<ContextGraphReadAuthorityDecision> {

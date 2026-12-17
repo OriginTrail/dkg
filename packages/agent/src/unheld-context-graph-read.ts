@@ -8,6 +8,8 @@ import type { DKGAgent } from './dkg-agent.js';
 export interface UnheldContextGraphReadOptions {
   accessDenied?: 'empty' | 'error';
   signal?: AbortSignal;
+  /** A caller precondition also needs local evidence for a registered grant. */
+  requireRegisteredHolding?: boolean;
 }
 
 /**
@@ -35,15 +37,17 @@ export async function denyUnheldContextGraphRead(
 ): Promise<ContextGraphReadAuthorityDecision> {
   const fallback = decision.outcome === 'allowed'
     && decision.source === 'legacy-local' && decision.reason === 'local-public';
+  const checkHoldings = fallback || (options.requireRegisteredHolding === true
+    && decision.outcome === 'allowed' && decision.source === 'registered-chain');
   const unanswered = decision.outcome === 'unavailable' && (
     decision.reason === 'finalized-name-absence-unaccepted'
     || (decision.reason === 'authority-circuit-open' && options.accessDenied !== 'error'));
   if (
-    (!fallback && !unanswered)
+    (!checkHoldings && !unanswered)
     || !validateContextGraphId(contextGraphId).valid
     || agent.keepsContextGraphLocally(contextGraphId)
     || await agent.contextGraphExists(contextGraphId, { signal: options.signal })
-    || (fallback && await holdsContextGraphGraphs(agent.store, contextGraphId, options.signal))
+    || (checkHoldings && await holdsContextGraphGraphs(agent.store, contextGraphId, options.signal))
   ) return decision;
   return { outcome: 'denied', grantScope: 'none', source: decision.source, reason: 'context-graph-not-held', metadataBootstrap: 'forbidden' };
 }
