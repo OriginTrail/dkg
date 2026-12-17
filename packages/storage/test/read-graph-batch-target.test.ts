@@ -37,11 +37,14 @@ const BATCHING: Partial<ReadGraphBatching> = { pauseRatio: 0, graphsPerBatch: 8,
 
 let sequence = 0;
 
-/** Build the whole verifiable-memory read graph of a fresh context graph: fifteen member graphs, one triple each. */
+/**
+ * Build the whole verifiable-memory read graph of a fresh context graph, one triple in each member graph. The build
+ * copies the context graph's own graph and its sub-graph's, one a batch, and then fifteen listed member graphs.
+ */
 async function build(adapter: TargetStore, batching: Partial<ReadGraphBatching>) {
   const fixture = layerFixture(`batch-target-${sequence += 1}`);
   const store = guardReadGraphPartition(wrapReadGraphLayer(adapter, { backend: 'oxigraph' }));
-  const extra = Array.from({ length: 10 }, (_, i) => `${fixture.root}/_verifiable_memory/${AGENT}/r${10 + i}`);
+  const extra = Array.from({ length: 12 }, (_, i) => `${fixture.root}/_verifiable_memory/${AGENT}/r${10 + i}`);
   await adapter.insert([...fixture.facts, ...[...fixture.graphs, ...extra].map((graph, i) => q(`urn:s:${i}`, `"v${i}"`, graph))]);
   const [vm] = fixture.keys as [ReadGraphKey];
   return buildReadGraph({ store, batching }, vm);
@@ -52,12 +55,12 @@ describe('read-graph batch target', () => {
     // Every copy batch takes longer than the declared 1 ms, so each one halves the next.
     const adapter = new TargetStore(1);
     expect((await build(adapter, BATCHING)).outcome).toBe('done');
-    expect(adapter.copies).toEqual([8, 4, 2, 1]);
+    expect(adapter.copies).toEqual([1, 1, 8, 4, 2, 1]);
   });
 
   it('keeps a target the job\'s own batching names over the adapter\'s', async () => {
     const adapter = new TargetStore(1);
     expect((await build(adapter, { ...BATCHING, targetBatchMs: 1e9 })).outcome).toBe('done');
-    expect(adapter.copies).toEqual([8, 7]);
+    expect(adapter.copies).toEqual([1, 1, 8, 7]);
   });
 });
