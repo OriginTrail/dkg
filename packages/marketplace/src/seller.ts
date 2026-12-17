@@ -104,6 +104,7 @@ import {
   quoteRequestFromWire,
   receiptToWire,
   refusal,
+  requestFromWire,
   requestToWire,
   resultCommitmentOf,
   serveEnvelopeFromWire,
@@ -391,7 +392,18 @@ export class Seller {
     try {
       const identityId = await chain.getIdentityId();
       const open = identityId > 0n && await chain.isShardingTableMember(identityId);
-      this.domain ??= (await chain.getMarketplaceContracts()).requestDomain;
+      const domain = (await chain.getMarketplaceContracts()).requestDomain;
+      const previous = this.domain;
+      this.domain = domain;
+      if (previous && (previous.chainId !== domain.chainId || previous.name !== domain.name
+        || previous.version !== domain.version || previous.verifyingContract.toLowerCase() !== domain.verifyingContract.toLowerCase())) {
+        // Old subscription lookups may still be in flight. Their entry
+        // identity checks prevent a late answer from restoring the cache.
+        this.subscriptions.clear();
+        const outstanding = [...this.ledger.inState('served'), ...this.ledger.inState('sent')];
+        const value = outstanding.reduce((sum, call) => sum + BigInt(call.receipt.valueWei), 0n);
+        this.deps.log?.(`[marketplace] signing domain changed from ${previous.verifyingContract} to ${domain.verifyingContract}. ${outstanding.length} outstanding receipts worth ${value} wei may no longer settle. Already submitted batches still require confirmation.`);
+      }
       this.identityId = identityId;
       this.open = open;
     } catch (err) {
@@ -450,8 +462,11 @@ export class Seller {
     if (!this.open || !this.domain) return refusal('NotServing');
     // The request as this seller would have been named in it: a request for another seller recovers to another key.
     const request: ServiceRequest = { ...call.request, seller: this.identityId };
-    const requestDigest = hashServiceRequest(this.domain, request);
-    const repeat = this.repeatOf(requestDigest, call.signature, from, call.body, startedAt);
+    // Bind the entire call to its request. A tick may replace the gate
+    // while the backend is running, including before the receipt is signed.
+    const domain = this.domain;
+    const requestDigest = hashServiceRequest(domain, request);
+    const repeat = this.repeatOf(domain, request, requestDigest, call.signature, from, call.body, startedAt);
     if (repeat) return repeat;
 
     const chain = this.deps.chain;
@@ -509,7 +524,7 @@ export class Seller {
     // One call at a time per subscription: its nonces are one set, whatever the budget.
     return this.lock.run(request.subscriptionId, async () => {
       // A repeat that came while the call it repeats was served gets its answer too.
-      const repeated = this.repeatOf(requestDigest, call.signature, from, call.body, startedAt);
+      const repeated = this.repeatOf(domain, request, requestDigest, call.signature, from, call.body, startedAt);
       if (repeated) return repeated;
       // 6. A nonce new to the ledger. 7. Budget left, less this seller's receipts not landed, covers the call.
       if (this.ledger.nonceUsed(request.subscriptionId, request.nonce.toString())) return refusal('NonceUsed');
@@ -525,11 +540,11 @@ export class Seller {
       if (definition) {
         if (unitCap < 1n) return refusal('UnitsTooFew');
         const at = { requestDigest, signature: call.signature, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, from, startedAt, inTime };
-        return this.calls.serve(callService!, definition, request, inputs!, at, this.domain!);
+        return this.calls.serve(callService!, definition, request, inputs!, at, domain);
       }
       const room = unitCap - inputUnitsBound(call.body as InferenceBody);
       if (room <= 0n) return refusal('UnitsTooFew');
-      return this.run(model!, request, call as { signature: string; body: InferenceBody }, { requestDigest, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, unitCap, room, from });
+      return this.run(model!, request, call as { signature: string; body: InferenceBody }, { domain, requestDigest, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, unitCap, room, from });
     });
   }
 
@@ -541,15 +556,20 @@ export class Seller {
     service: SellerService,
     request: ServiceRequest,
     call: { signature: string; body: InferenceBody },
-    at: { requestDigest: string; budgetIndex: number; buyer: string; epoch: number; unitCap: bigint; room: bigint; from: string },
+    at: { domain: MarketplaceDomain; requestDigest: string; budgetIndex: number; buyer: string; epoch: number; unitCap: bigint; room: bigint; from: string },
   ): Promise<ServeResponse> {
     const { requestDigest, unitCap } = at;
+    const minimum = service.connector.minOutputTokens ?? 1;
+    if (call.body.max_tokens < minimum) return refusal('BadRequest', `this service needs at least ${minimum} output tokens`);
+    if (at.room < BigInt(minimum)) return refusal('UnitsTooFew');
     let completion;
     try {
       const { max_tokens: maxTokens, ...body } = call.body;
       // A call with tools refused as made may first wait, within its time limit, for the check of the backend's tools.
       // No more output than the cap pays for once the input takes the most it could.
-      completion = await this.backendFor(service).complete({ ...body, maxTokens: Number(minBig(BigInt(maxTokens), at.room)) });
+      completion = await this.backendFor(service).complete({
+        ...body, maxTokens: Number(minBig(BigInt(maxTokens), at.room)),
+      }, request.subscriptionId);
     } catch (err) {
       // The backend's detail (a missing key's variable, an address, its own words) stays in the log.
       this.deps.log?.(`[marketplace] the backend of ${service.model} failed: ${err instanceof UpstreamError ? err.message : String(err)}`);
@@ -575,7 +595,7 @@ export class Seller {
         valueWei: units * request.pricePerUnit,
         completedAt,
       };
-      const receiptSignature = await this.deps.chain.signTypedDataAs(this.deps.signer, this.domain!, QUERY_INFERENCE_RECEIPT_TYPES, { ...receipt });
+      const receiptSignature = await this.deps.chain.signTypedDataAs(this.deps.signer, at.domain, QUERY_INFERENCE_RECEIPT_TYPES, { ...receipt });
       const served: ServedCall & { result: ServeResult } = {
         requestDigest,
         subscriptionId: request.subscriptionId,
@@ -603,8 +623,20 @@ export class Seller {
    * signature are public once its receipt lands; the stored refusal of one whose backend ran but gave nothing to
    * sign. `undefined` for a call new to the seller.
    */
-  private repeatOf(requestDigest: string, signature: string, from: string, body: unknown, startedAt: number): SellerResponse | Promise<SellerResponse> | undefined {
-    const served = this.ledger.served(requestDigest);
+  private repeatOf(
+    domain: MarketplaceDomain, request: ServiceRequest, requestDigest: string,
+    signature: string, from: string, body: unknown, startedAt: number,
+  ): SellerResponse | Promise<SellerResponse> | undefined {
+    let served = this.ledger.served(requestDigest);
+    if (!served) {
+      // Rotation changes the digest of a byte-for-byte retry. Compare the
+      // complete signed fields under ONE domain, then require the original
+      // signature and peer. Never validate a new call against an old domain.
+      const prior = this.ledger.servedByNonce(request.subscriptionId, request.nonce.toString());
+      if (prior?.signature === signature && hashServiceRequest(domain, requestFromWire(prior.request)) === requestDigest) {
+        served = prior;
+      }
+    }
     if (served) {
       if (served.signature !== signature) return refusal('BadSignature');
       if (served.peerId !== from) return refusal('NonceUsed');

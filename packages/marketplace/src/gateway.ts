@@ -65,6 +65,7 @@ import { ethers } from 'ethers';
 import {
   SERVICE_CLASS_INFERENCE,
   hashServiceRequest,
+  hashQueryInferenceReceipt,
   signServiceRequest,
   subscriptionIdOf,
   type EpochTimes,
@@ -76,6 +77,7 @@ import {
   type ServiceRequest,
   type Subscription,
 } from '@origintrail-official/dkg-chain';
+import { migrateReceipts } from './gateway-receipt-domains.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
 import { callOutcome, exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
@@ -268,7 +270,6 @@ export class Gateway {
   /** subscription id => the groups landed for it, read up to `toBlock`. */
   private readonly scans = new Map<string, { toBlock: number; groups: LandedGroup[] }>();
   private readonly sessionKeys = new Map<string, ethers.Wallet>();
-  private domain: MarketplaceDomain | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking: Promise<void> | undefined;
   /**
@@ -345,6 +346,16 @@ export class Gateway {
   /** Read the calls kept, the epochs made final and the nonce counters (the ledger). Call once before serving. */
   async load(): Promise<void> {
     await this.ledger.load();
+    const legacy = this.ledger.epochsBefore(Infinity).flatMap(e => this.ledger.callsOf(e)).filter(isKept)
+      .filter(r => !r.receiptDigest);
+    if (legacy.length) {
+      // An offline upgrade can retry on reconciliation without blocking the gateway.
+      try {
+        await migrateReceipts(this.ledger, this.deps.chain, legacy, await this.domainOf());
+      } catch {
+        this.deps.log?.('[marketplace] receipt digest migration deferred until reconciliation');
+      }
+    }
     for (const r of this.ledger.openCalls()) this.unsettled(r);
   }
 
@@ -621,7 +632,10 @@ export class Gateway {
     }
     const receipt = checked.receipt!;
     // Kept as decoded, its key charged the receipt's value in the same record; the ledger gives back the call's reservation.
-    await this.ledger.recordAccepted({ ...kept, receipt: receiptToWire(receipt), receiptSignature: answer.receiptSignature, state: 'held' }, c.times.now);
+    await this.ledger.recordAccepted({
+      ...kept, receipt: receiptToWire(receipt), receiptSignature: answer.receiptSignature,
+      receiptDigest: hashQueryInferenceReceipt(domain, receipt), state: 'held',
+    }, c.times.now);
     const left = c.budget.value - used - this.ledger.heldValue(c.budgetKey);
     const served: ServedForCaller = {
       callId: kept.callId, receipt, seller: route.seller, budgetLeft: left > 0n ? left : 0n, ...(answer.usage ? { usage: answer.usage } : {}),
@@ -700,7 +714,14 @@ export class Gateway {
     if (!(await chain.subscriptionExists(subscriptionId))) return [];
     const budgets = await chain.getBudgets(subscriptionId);
     const used = await this.usedOf(receipts);
-    return reconcileSubscription(await this.domainOf(), receipts, await this.landedFor(subscriptionId), (r) => used.has(r.callId),
+    const domain = await this.domainOf();
+    const landed = await this.landedFor(subscriptionId);
+    const recovered = await migrateReceipts(this.ledger, this.deps.chain, receipts, domain, landed, used);
+    const prepared = receipts.map(r => {
+      const digest = recovered.get(r.callId);
+      return digest ? { ...r, receiptDigest: digest } : r;
+    });
+    return reconcileSubscription(domain, prepared, landed, (r) => used.has(r.callId),
       (i) => budgets[i]?.serviceId.toLowerCase() ?? '');
   }
 
@@ -742,7 +763,6 @@ export class Gateway {
   }
 
   private async domainOf(): Promise<MarketplaceDomain> {
-    this.domain ??= (await this.deps.chain.getMarketplaceContracts()).requestDomain;
-    return this.domain;
+    return (await this.deps.chain.getMarketplaceContracts()).requestDomain;
   }
 }

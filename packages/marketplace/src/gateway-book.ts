@@ -27,6 +27,8 @@ import type { ReceiptWire, ServiceRequestWire } from './wire.js';
  * seller's code), never answered (`unanswered`), or the node stopped while it waited (`sent`).
  */
 export interface HeldReceipt {
+  /** Digest at acceptance, absent on receipts recorded before domain rotation support. */
+  receiptDigest?: string;
   callId: string;
   /** The subscription's epoch. */
   epoch: number;
