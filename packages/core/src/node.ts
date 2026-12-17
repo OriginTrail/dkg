@@ -5,6 +5,7 @@ import {
   EDGE_NODE_MAX_CONNECTIONS,
   DEFAULT_RELAY_RESERVATION_COUNT,
   validateRelayReservationCount,
+  resolveRelayServer,
   validateRelayServerCapacity,
   deriveRelayCaps,
 } from './relay-capacity-policy.js';
@@ -507,8 +508,7 @@ export class DKGNode {
       peerDiscovery.push(mdns());
     }
 
-    const isCore = this.config.nodeRole === 'core';
-    const enableRelay = this.config.enableRelayServer ?? isCore;
+    const enableRelay = resolveRelayServer(this.config);
 
     // Relay-server capacity tuning. When relay is enabled, derive HOP/STOP
     // stream caps and the connectionManager.maxConnections ceiling from
