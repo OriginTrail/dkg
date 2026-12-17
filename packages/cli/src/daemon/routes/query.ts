@@ -534,23 +534,8 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
     const includeSharedMemoryMeta = parsed.includeSharedMemoryMeta === true;
     const view = parsed.view;
     const agentAddress = parsed.agentAddress;
-    // the
-    // RFC-29 multi-agent WM isolation gate is fail-closed by default.
-    // For cross-agent `view: 'working-memory'` reads on nodes with
-    // more than one local agent, the caller MUST supply
-    // `agentAuthSignature` (a signature over a canonical challenge
-    // proving ownership of the agent's private key). Before this the
-    // daemon's `/api/query` endpoint only forwarded `agentAddress`,
-    // so any multi-agent caller got `[]` back from a strict-default
-    // node — effectively downgrading every /api/query hit to
-    // "denied". Plumb the signature through so clients that DO sign
-    // (mcp_auth / OpenClaw adapters after r22-1) can pass the gate.
-    // NOTE: `agentAuthSignature` plumbing is scoped out of this backend-tests
-    // branch because the corresponding `DKGAgent.query` sig-param and the
-    // signed-request verifier in agent/src/dkg-agent.ts are not ported here
-    // (they depend on the A-5/A-15 gossip-signing changes which explode PR
-    // scope). The HTTP-layer signed-request auth (CLI-10) is NOT affected —
-    // it lives in `auth.ts#httpAuthGuard` and is fully ported and tested.
+    // The authenticated caller selects its own WM by default. A supplied
+    // address is a target only. QueryMethods enforces caller isolation.
     const verifiedGraph = parsed.verifiedGraph;
     const assertionName = parsed.assertionName;
     const subGraphName = parsed.subGraphName;
@@ -694,15 +679,6 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
           priority: queryLifecycle.priority,
           source: queryLifecycle.source,
           maxResponseBytes: API_QUERY_MAX_STORE_RESPONSE_BYTES,
-          // the daemon admin
-          // token is the authorisation anchor for cross-agent WM reads
-          // (adapter-openclaw and the CLI rely on this). Pass it through
-          // so DKGAgent.query knows to skip the multi-agent signed-proof
-          // gate. Per-agent tokens still go through the regular caller-
-          // matches-target invariant inside DKGAgent.query.
-          // NOTE: `adminAuthenticated` pass-through scoped out for the same
-          // reason as `agentAuthSignature` above — DKGAgent.query on this
-          // branch doesn't accept it; it's landing via the agent-side fixes.
           minTrust: minTrust as TrustLevel | undefined,
           operationCtx: ctx,
         });

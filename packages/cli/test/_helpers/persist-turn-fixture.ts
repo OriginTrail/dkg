@@ -31,6 +31,7 @@ import { handleOpenclawRoutes } from '../../src/daemon/routes/openclaw.js';
 import { handlePrimeAgentRoutes } from '../../src/daemon/routes/prime-agent.js';
 import { lexicalTerm, readChatTurnFootprint, summarizeGraphDelta } from './chat-turn-footprint.js';
 import { scopedSubject } from './legacy-chat-turn.js';
+import { handleQueryRoutes } from '../../src/daemon/routes/query.js';
 import { requestAuthentication } from './request-authentication.js';
 
 export const PERSIST_TURN = '/api/openclaw-channel/persist-turn';
@@ -144,6 +145,14 @@ export function createPersistTurnFixture() {
           requestAgentAddress: agentAddress,
           authentication: requestAuthentication({ kind: 'nodeOperator' }),
         } as any;
+        if (url.pathname === '/api/query') {
+          ctx.authentication = requestAuthentication({ kind: 'agent', token: 'caller', agentAddress });
+          ctx.tracker = { start() {}, startPhase() {}, completePhase() {}, complete() {}, fail() {}, cancel() {} };
+          return handleQueryRoutes(ctx).catch(error => {
+            res.statusCode = 500;
+            res.end(JSON.stringify({ error: String(error) }));
+          });
+        }
         // The three local-agent channels, each with its own persist-turn route, all
         // in front of the one real chat-memory stack.
         for (const handle of [handleOpenclawRoutes, handleHermesRoutes, handlePrimeAgentRoutes]) {
@@ -247,6 +256,7 @@ export function createPersistTurnFixture() {
     select,
     footprint,
     /** The running instance's parts, for a suite that reads or writes the store itself. */
+    get baseUrl() { return baseUrl; },
     get agent() { return agent; },
     get memoryManager() { return memoryManager; },
     get agentAddress() { return agentAddress; },

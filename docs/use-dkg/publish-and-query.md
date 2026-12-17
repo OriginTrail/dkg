@@ -99,3 +99,19 @@ When querying sub-graph-routed data, use named graph patterns with `GRAPH ?g { .
 ### Reads immediately after restart
 
 The restart-readiness fix is currently source-only; check the installed release before relying on this behavior. While a locally created graph restores its shared-memory catalog authority, an authorized local agent's read can return `503 CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE` with `Retry-After: 3`. Retry the same read after that delay. The response does not mean the graph is empty, and does not require sharing or publishing the data again. Working-memory and verifiable-memory queries keep their existing behavior. Access denials for other callers remain unchanged.
+
+## Read your Working Memory through SPARQL
+
+Use a single graph and the authenticated agent's own view. For example, to retrieve a chat turn saved in Working Memory, run
+
+```sh
+dkg query agent-context --working-memory -q 'SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10'
+```
+
+With an agent bearer token, POST the following JSON to `/api/query`.
+
+```json
+{"contextGraphId":"agent-context","view":"working-memory","sparql":"SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10"}
+```
+
+Omit `agentAddress` for the caller's own view. An address in the body cannot grant access to another agent. The legacy `includeWorkspace` flag aliases `includeSharedMemory`. Replace it with the explicit view for draft retrieval. Keep shared queries separate.

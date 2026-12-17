@@ -178,6 +178,7 @@ program
   .description('Run a SPARQL query against a context graph (or all)')
   .option('-q, --sparql <query>', 'SPARQL query string')
   .option('-f, --file <path>', 'File containing SPARQL query')
+  .option('--working-memory', 'Read the authenticated agent’s drafts in a single context graph')
   .option('--include-shared-memory', 'Include shared (unpublished) memory in the query - use for data promoted through the KA lifecycle before on-chain registration')
   .action(async (contextGraph: string | undefined, opts: ActionOpts) => {
     try {
@@ -193,9 +194,12 @@ program
         process.exit(1);
       }
 
-      const { result } = await client.query(sparql, contextGraph, {
-        includeSharedMemory: Boolean(opts.includeSharedMemory),
-      });
+      if (opts.workingMemory && (!contextGraph || contextGraph === 'all' || opts.includeSharedMemory)) {
+        throw new Error('--working-memory requires one context graph and cannot be combined with --include-shared-memory');
+      }
+      const { result } = await client.query(sparql, contextGraph, opts.workingMemory
+        ? { view: 'working-memory' }
+        : { includeSharedMemory: Boolean(opts.includeSharedMemory) });
 
       if (result?.type === 'bindings' && result.bindings) {
         const { bindings } = result;
