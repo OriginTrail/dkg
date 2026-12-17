@@ -92,8 +92,18 @@ def test_offline_memory_never_reads_or_replays_legacy_data(provider_factory):
 def test_live_edit_and_recall_round_trip(provider_factory):
     provider = provider_factory()
     rows = []
-    provider_factory.get.return_value = {"quads": rows}
+    provider_factory.get.return_value = {"quads": rows, "agentAddress": "operator"}
     def append(path, payload):
+        if path == "/api/query":
+            assert payload["view"] == "working-memory"
+            assert payload["contextGraphId"] == "agent-context"
+            assert payload["assertionName"] == "memory"
+            assert payload["agentAddress"] == "operator"
+            assert "FILTER NOT EXISTS" in payload["sparql"]
+            retired = {(q["subject"], q["object"]) for q in rows if q["predicate"] == "urn:hermes:removed"}
+            return {"bindings": [{"s": q["subject"], "o": q["object"]} for q in rows
+                                 if q["predicate"] == "urn:hermes:content"
+                                 and (q["subject"], q["object"]) not in retired]}
         rows.extend(payload["quads"])
         return {"written": len(payload["quads"])}
     provider_factory.post.side_effect = append
@@ -102,6 +112,19 @@ def test_live_edit_and_recall_round_trip(provider_factory):
         assert provider._recall_facts() == ([] if action == "remove" else [{"target": "memory", "content": content}])
     rows.clear()
     assert provider._recall_facts() == []
+    special = 'C:\\new\\test\t"tea"'
+    assert call(provider, "dkg_memory", content=special)["success"]
+    assert provider._recall_facts() == [{"target": "memory", "content": special}]
+    assert call(provider, "dkg_memory", action="remove", content=special)["success"]
+    assert provider._recall_facts() == []
+
+
+def test_disconnect_between_read_and_write(provider_factory):
+    provider = provider_factory()
+    provider_factory.get.return_value = {"quads": []}
+    provider_factory.post.return_value = {"success": False, "error": "connection refused"}
+    provider_factory.health.return_value = False
+    assert "offline" in call(provider, "dkg_memory", content="fact")["error"]
 
 
 @pytest.mark.parametrize("response", [{"success": False, "error": "disk full"}, {"ok": False}, RuntimeError("broken connection")])
@@ -126,13 +149,14 @@ def test_online_memory_and_validation(provider_factory):
     assert "Unknown DKG tool" in call(provider, "typo")["error"]
 
 
-def test_recall_decodes_wire_quads_without_fallback(provider_factory):
+def test_recall_decodes_scoped_sparql_bindings_without_fallback(provider_factory):
     provider = provider_factory()
-    provider_factory.get.return_value = {"result": {"quads": [
-        {"s": "urn:1", "p": {"value": "urn:hermes:content"}, "o": '"[user]\\nLikes tea"'},
-        {"subject": "urn:2", "predicate": "urn:hermes:content", "object": {"term": '"[memory]\\nRemember \\\"tea\\\""'}},
-        {"subject": "urn:3", "predicate": "urn:hermes:content", "object": "legacy fact"},
-        {"predicate": "urn:other", "object": "ignore"}, "invalid",
+    provider_factory.get.return_value = {"agentAddress": "operator"}
+    provider_factory.post.return_value = {"result": {"bindings": [
+        {"s": "urn:1", "o": '"[user]\\nLikes tea"'},
+        {"s": "urn:2", "o": {"term": '"[memory]\\nRemember \\\"tea\\\""'}},
+        {"s": "urn:3", "o": "legacy fact"},
+        {}, "invalid",
     ]}}
     assert provider._recall_facts() == [
         {"target": "user", "content": "Likes tea"},
@@ -140,9 +164,9 @@ def test_recall_decodes_wire_quads_without_fallback(provider_factory):
         {"target": "memory", "content": "legacy fact"},
     ]
     provider.on_session_end([])
-    for response in [{"quads": []}, RuntimeError("offline")]:
-        provider_factory.get.side_effect = response if isinstance(response, Exception) else None
-        provider_factory.get.return_value = response
+    for response in [{"bindings": []}, RuntimeError("offline")]:
+        provider_factory.post.side_effect = response if isinstance(response, Exception) else None
+        provider_factory.post.return_value = response
         assert "legacy fact" not in provider.system_prompt_block()
     provider._assertion_id = ""
     assert "legacy fact" not in provider.system_prompt_block()

@@ -59,7 +59,7 @@ def test_bad_config_and_unavailable_host(plugin_module, hermes_host, monkeypatch
     ("no", "direct", False), (True, "disabled", False), ("unknown", "request", False), ("unknown", "direct", True)])
 def test_publish_policy_changes_schemas_prompt_and_dispatch_together(provider_factory, allow, exposure, expected):
     provider = provider_factory({"allow_direct_publish": allow, "publish_tool": exposure})
-    provider_factory.get.return_value = {"quads": [{"predicate": "urn:hermes:content", "object": "[memory] remember"}]}
+    provider_factory.post.return_value = {"bindings": [{"s": "urn:fact", "o": "[memory] remember"}]}
     schemas = {s["name"] for s in provider.get_tool_schemas()}
     assert ("dkg_knowledge_asset_publish" in schemas) == expected
     prompt = provider.system_prompt_block()
@@ -74,7 +74,7 @@ def test_publish_policy_changes_schemas_prompt_and_dispatch_together(provider_fa
     (False, False), ("false", False), ("no", False), ("0", False), ("unknown", False)])
 def test_admin_policy_hides_mutations_but_preserves_read_tools(provider_factory, allow, expected):
     provider = provider_factory({"allow_context_graph_admin_tools": allow})
-    provider_factory.get.return_value = {"quads": [{"predicate": "urn:hermes:content", "object": "[user] profile"}]}
+    provider_factory.post.return_value = {"bindings": [{"s": "urn:fact", "o": "[user] profile"}]}
     schemas = {s["name"] for s in provider.get_tool_schemas()}
     assert ("dkg_participant_add" in schemas) == expected
     assert {"dkg_participant_list", "dkg_join_request_list"} <= schemas
