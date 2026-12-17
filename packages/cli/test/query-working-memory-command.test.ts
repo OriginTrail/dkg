@@ -1,0 +1,31 @@
+import { Command } from 'commander';
+import { registerKnowledgeCommands } from '../src/commands/knowledge.js';
+import { ApiClient } from '../src/api-client.js';
+import { expect, it, vi } from 'vitest';
+
+it('rejects ambiguous scope before I/O and preserves separate working and shared reads', async () => {
+  const client = new ApiClient(9200, 'caller');
+  const query = vi.spyOn(client, 'query').mockResolvedValue({ result: { type: 'bindings', bindings: [] } });
+  const connect = vi.spyOn(ApiClient, 'connect').mockResolvedValue(client);
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.spyOn(process, 'exit').mockImplementation(() => { throw new Error('invalid arguments'); });
+  const run = (...args: string[]) => {
+    const program = new Command().exitOverride();
+    registerKnowledgeCommands(program);
+    return program.parseAsync(['node', 'dkg', 'query', ...args]);
+  };
+  try {
+    for (const args of [[], ['all'], ['agent-context', '--include-shared-memory']]) {
+      await expect(run(...args, '--working-memory', '-q', 'ASK {}')).rejects.toThrow('invalid arguments');
+      expect(error).toHaveBeenLastCalledWith(expect.stringContaining('requires one context graph'));
+    }
+    await expect(run('all', '--working-memory', '--file', 'absent.rq')).rejects.toThrow('invalid arguments');
+    expect(error).toHaveBeenLastCalledWith(expect.stringContaining('requires one context graph'));
+    expect(connect).not.toHaveBeenCalled();
+    await run('agent-context', '--working-memory', '-q', 'ASK {}');
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { view: 'working-memory' });
+    await run('agent-context', '--include-shared-memory', '-q', 'ASK {}');
+    expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { includeSharedMemory: true });
+  } finally { vi.restoreAllMocks(); }
+});

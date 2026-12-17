@@ -105,8 +105,10 @@ The restart-readiness fix is currently source-only; check the installed release 
 Use a single graph and the authenticated agent's own view. For example, to retrieve a chat turn saved in Working Memory, run
 
 ```sh
-dkg query agent-context --working-memory -q 'SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10'
+DKG_AUTH_TOKEN="$AGENT_TOKEN" dkg query agent-context --working-memory -q 'SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10'
 ```
+
+Set `AGENT_TOKEN` to the intended agent’s bearer token. Using the local node token with no target selects the default agent’s Working Memory.
 
 With an agent bearer token, POST the following JSON to `/api/query`.
 

@@ -182,6 +182,9 @@ program
   .option('--include-shared-memory', 'Include shared (unpublished) memory in the query - use for data promoted through the KA lifecycle before on-chain registration')
   .action(async (contextGraph: string | undefined, opts: ActionOpts) => {
     try {
+      if (opts.workingMemory && (!contextGraph || contextGraph === 'all' || opts.includeSharedMemory)) {
+        throw new Error('--working-memory requires one context graph and cannot be combined with --include-shared-memory');
+      }
       const client = await ApiClient.connect();
 
       let sparql = opts.sparql;
@@ -194,9 +197,6 @@ program
         process.exit(1);
       }
 
-      if (opts.workingMemory && (!contextGraph || contextGraph === 'all' || opts.includeSharedMemory)) {
-        throw new Error('--working-memory requires one context graph and cannot be combined with --include-shared-memory');
-      }
       const { result } = await client.query(sparql, contextGraph, opts.workingMemory
         ? { view: 'working-memory' }
         : { includeSharedMemory: Boolean(opts.includeSharedMemory) });

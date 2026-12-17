@@ -67,6 +67,42 @@ beforeAll(async () => {
 
 afterAll(() => fixture.stop());
 
+it('selects the bearer’s own populated Working Memory and withholds the other agent’s rows', async () => {
+  const session = 'openclaw:dkg-ui:' + randomUUID();
+  const id = randomUUID();
+  expect((await persistTurn(turn(session, id))).status).toBe(200);
+  const ownerSubject = scopedSubject(session, id);
+  const second = await fixture.registerQueryCaller('second-reader');
+  const otherSubject = 'urn:second:' + randomUUID();
+  const options = { agentAddress: second };
+  await agent.assertion.create(AGENT_CONTEXT_GRAPH, 'second-notes', options);
+  await agent.assertion.write(AGENT_CONTEXT_GRAPH, 'second-notes', [
+    { subject: otherSubject, predicate: 'urn:note', object: '"second"' },
+  ], options);
+  async function read(token: string, subject: string, scope: Record<string, unknown>) {
+    const sparql = `SELECT ?p ?o WHERE { <${subject}> ?p ?o }`;
+    const res = await fetch(fixture.baseUrl + '/api/query', {
+      method: 'POST', signal: AbortSignal.timeout(10_000),
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ contextGraphId: AGENT_CONTEXT_GRAPH, sparql, ...scope }),
+    });
+    const body = await res.json();
+    expect(res.status, JSON.stringify(body)).toBe(200);
+    return body.result.bindings;
+  }
+  const view = 'working-memory';
+  const mine = await read('owner', ownerSubject, { view });
+  expect(mine.length).toBeGreaterThan(0);
+  expect(await read('owner', ownerSubject, { view, agentAddress })).toHaveLength(mine.length);
+  expect(await read('operator', ownerSubject, { view })).toHaveLength(mine.length);
+  expect(await read('second-reader', otherSubject, { view })).toHaveLength(1);
+  expect(await read('second-reader', otherSubject, { view, agentAddress: second })).toHaveLength(1);
+  expect(await read('second-reader', ownerSubject, { view })).toHaveLength(0);
+  expect(await read('second-reader', ownerSubject, { view, agentAddress })).toHaveLength(0);
+  expect(await read('owner', otherSubject, { view, agentAddress: second })).toHaveLength(0);
+  expect(await read('owner', ownerSubject, { includeWorkspace: true })).toHaveLength(0);
+}, 60_000);
+
 const newSessionId = () => `openclaw:e2e:${randomUUID()}`;
 const newTurnId = () => `turn-${randomUUID()}`;
 

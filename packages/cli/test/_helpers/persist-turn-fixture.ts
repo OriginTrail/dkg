@@ -22,6 +22,7 @@ import {
   AGENT_CONTEXT_GRAPH,
   CHAT_TURNS_ASSERTION,
   handleNodeUIRequest,
+  OperationTracker,
   type ChatMemoryManager,
 } from '@origintrail-official/dkg-node-ui';
 import { buildChatMemoryStack, resolveMemoryAgentAddress } from '../../src/daemon.js';
@@ -110,6 +111,7 @@ export function createPersistTurnFixture() {
   let agentAddress: string;
   let server: Server | undefined;
   let baseUrl: string;
+  const queryCallers = new Map<string, string>();
 
   /** Boot the agent, the chat-memory stack and the route server. A failed start stops the agent again. */
   async function start(): Promise<void> {
@@ -131,47 +133,60 @@ export function createPersistTurnFixture() {
         agentAddress,
       }));
 
+      queryCallers.set('owner', agentAddress);
+      const tracker = new OperationTracker(null);
       server = createServer(async (req, res) => {
-        const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-        const ctx = {
-          req,
-          res,
-          agent,
-          config: { name: 'openclaw-persist-turn-e2e', apiPort: 0, listenPort: 0, nodeRole: 'edge' },
-          memoryManager,
-          bridgeAuthToken: 'bridge-token',
-          extractionStatus: new Map(),
-          url,
-          path: url.pathname,
-          requestAgentAddress: agentAddress,
-          authentication: requestAuthentication({ kind: 'nodeOperator' }),
-        } as any;
-        if (ctx.path === '/api/sub-graph/list') {
-          await handleContextGraphRoutes(ctx);
-          return;
-        }
-        if (url.pathname === '/api/query') {
-          ctx.authentication = requestAuthentication({ kind: 'agent', token: 'caller', agentAddress });
-          ctx.tracker = { start() {}, startPhase() {}, completePhase() {}, complete() {}, fail() {}, cancel() {} };
-          return handleQueryRoutes(ctx).catch(error => {
-            res.statusCode = 500;
-            res.end(JSON.stringify({ error: String(error) }));
-          });
-        }
-        // The three local-agent channels, each with its own persist-turn route, all
-        // in front of the one real chat-memory stack.
-        for (const handle of [handleOpenclawRoutes, handleHermesRoutes, handlePrimeAgentRoutes]) {
-          await handle(ctx);
-          if (res.writableEnded) break;
-        }
-        // The dashboard's chat-history routes, the same handler the daemon runs, over
-        // the same real manager.
-        if (!res.writableEnded) {
-          await handleNodeUIRequest(req, res, url, {} as any, '.', undefined, undefined, undefined, memoryManager);
-        }
-        if (!res.writableEnded) {
-          res.statusCode = 404;
-          res.end('{}');
+        try {
+          const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+          const token = req.headers.authorization?.replace(/^Bearer /, '') ?? '';
+          const caller = url.pathname === '/api/query' ? queryCallers.get(token) : undefined;
+          if (url.pathname === '/api/query' && !caller && token !== 'operator') {
+            res.writeHead(401);
+            res.end('{}');
+            return;
+          }
+          const ctx = {
+            req,
+            res,
+            agent,
+            config: { name: 'openclaw-persist-turn-e2e', apiPort: 0, listenPort: 0, nodeRole: 'edge' },
+            memoryManager,
+            bridgeAuthToken: 'bridge-token',
+            extractionStatus: new Map(),
+            url,
+            path: url.pathname,
+            requestAgentAddress: caller ?? agentAddress,
+            authentication: caller
+              ? requestAuthentication({ kind: 'agent', token, agentAddress: caller })
+              : requestAuthentication({ kind: 'nodeOperator' }),
+            tracker,
+          } as any;
+          if (ctx.path === '/api/sub-graph/list') {
+            await handleContextGraphRoutes(ctx);
+            return;
+          }
+          if (url.pathname === '/api/query') {
+            await handleQueryRoutes(ctx);
+            return;
+          }
+          // The three local-agent channels, each with its own persist-turn route, all
+          // in front of the one real chat-memory stack.
+          for (const handle of [handleOpenclawRoutes, handleHermesRoutes, handlePrimeAgentRoutes]) {
+            await handle(ctx);
+            if (res.writableEnded) break;
+          }
+          // The dashboard's chat-history routes, the same handler the daemon runs, over
+          // the same real manager.
+          if (!res.writableEnded) {
+            await handleNodeUIRequest(req, res, url, {} as any, '.', undefined, undefined, undefined, memoryManager);
+          }
+          if (!res.writableEnded) {
+            res.statusCode = 404;
+            res.end('{}');
+          }
+        } catch (error) {
+          if (!res.headersSent) res.writeHead(500);
+          if (!res.writableEnded) res.end(JSON.stringify({ error: String(error) }));
         }
       });
       await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
@@ -262,6 +277,11 @@ export function createPersistTurnFixture() {
     footprint,
     /** The running instance's parts, for a suite that reads or writes the store itself. */
     get baseUrl() { return baseUrl; },
+    async registerQueryCaller(name: string) {
+      const { agentAddress: address } = await agent.registerAgent(name);
+      queryCallers.set(name, address);
+      return address;
+    },
     get agent() { return agent; },
     get memoryManager() { return memoryManager; },
     get agentAddress() { return agentAddress; },
