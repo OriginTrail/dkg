@@ -33,7 +33,8 @@
  * A build records how far it copied, and a later build of the same row goes
  * on from there without emptying the read graph again (`./build-progress.ts`).
  * A batch the store times out on is sent again, halved, after a wait, where
- * nothing of the first send can land after the batches that follow it. The
+ * nothing of the first send can land after the batches that follow it; a
+ * window of a member graph goes again whole, from where its copy stood. The
  * record moves past a member graph only once all of its windows returned. A copy
  * whose outcome is unknown where it can land later marks the row dirty, so the
  * next build starts over; so does one while this process holds a dirty mark of
@@ -619,16 +620,16 @@ class ReadGraphJob extends ReadGraphLifecycle {
   }
 
   /**
-   * Copy one member graph that holds more than `triplesPerCopy` triples: in windows, or whole in one operation where
-   * the adapter declares no read of a graph to take windows from. `false` when the row moved on.
+   * Copy one member graph that holds more than `triplesPerCopy` triples: in windows, or whole in one operation, which
+   * goes again as a window does, where the adapter declares no read of a graph to take windows from. `false` when the
+   * row moved on.
    */
   private async copyOver(row: ReadGraphStateRow, graph: string, inService: () => boolean): Promise<boolean> {
     if (this.memberPages !== undefined) return this.copyWindows(row, graph, this.memberPages, inService);
-    const copied = await this.held(inService, async () => {
+    return this.inWindows(inService, async () => {
       await this.sendCopy(row, readGraphBackfillBatch(this.readGraph, fenceOf(row), [graph]));
       return true;
     });
-    return copied === true;
   }
 
   /**
@@ -659,13 +660,24 @@ class ReadGraphJob extends ReadGraphLifecycle {
     }
   }
 
-  /** Advance a copy in windows, one lock hold at a time with a pause between, to its end. `false` when the row moved on. */
+  /**
+   * Advance a copy in windows, one lock hold at a time with a pause between, to its end. A window the store times out
+   * on goes again in the next hold, after a wait ({@link retries}), from where it began. `false` when the row moved on.
+   */
   private async inWindows(inService: () => boolean, advance: () => Promise<boolean>): Promise<boolean> {
-    for (;;) {
+    for (let attempt = 1; ;) {
       const began = performance.now();
-      const copied = await this.held(inService, advance);
+      let copied: boolean | undefined;
+      try {
+        copied = await this.held(inService, advance);
+      } catch (error) {
+        if (!(await this.retries(error, attempt))) throw error;
+        attempt += 1;
+        continue;
+      }
       if (copied === undefined) return false;
       if (copied) return true;
+      attempt = 1;
       await this.pause(performance.now() - began);
     }
   }
