@@ -87,6 +87,25 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
     expect(await memoryManager.getChatTurnPersistenceState(sessionId, turnId)).toBe('stored');
   });
 
+  it('discovers and restores root chat turns without a registered subgraph', async () => {
+    const sessionId = newSessionId();
+    const reply = await persistTurn(turn(sessionId, newTurnId()));
+    expect(reply.status).toBe(200);
+    const inventory = await fixture.getJson<{ rootMemory: { sessions: string } }>(
+      `/api/sub-graph/list?contextGraphId=${encodeURIComponent(memoryManager.contextGraphId)}`,
+    );
+    expect(inventory).toEqual({
+      contextGraphId: AGENT_CONTEXT_GRAPH,
+      subGraphs: [],
+      rootMemory: { view: 'working-memory', sessions: '/api/memory/sessions' },
+    });
+    const base = inventory.rootMemory.sessions;
+    const { sessions } = await fixture.getJson<{ sessions: { session: string }[] }>(base);
+    expect(sessions.some(s => s.session === sessionId)).toBe(true);
+    const { messages } = await fixture.getJson<{ messages: HistoryMessage[] }>(`${base}/${encodeURIComponent(sessionId)}`);
+    expect(messages.map(message => message.text)).toEqual([USER_TEXT, ASSISTANT_TEXT]);
+  });
+
   it('suppresses sequential resends of the same (sessionId, turnId)', async () => {
     const sessionId = newSessionId();
     const turnId = newTurnId();

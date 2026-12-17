@@ -38,6 +38,22 @@ afterEach(async () => {
 });
 
 describe('relay statistics', () => {
+  it.each([
+    ['core', undefined, true], ['edge', undefined, false],
+    ['core', false, false], ['edge', true, true],
+  ] as const)('configures %s with enableRelayServer=%s', async (nodeRole, enableRelayServer, serving) => {
+    const node = new DKGNode({ enableMdns: false, nodeRole, enableRelayServer });
+    nodes.push(node);
+    await node.start();
+    const { createLibp2p } = await import('libp2p');
+    expect(Boolean(vi.mocked(createLibp2p).mock.calls.at(-1)?.[0]?.services?.relay)).toBe(serving);
+  });
+
+  it('rejects string settings before binding a relay', async () => {
+    const node = new DKGNode({ enableRelayServer: 'false' as unknown as boolean });
+    await expect(node.start()).rejects.toThrow('enableRelayServer must be a boolean');
+  });
+
   it('reports unavailable statistics before start and after stop', async () => {
     const node = new DKGNode({ enableMdns: false, enableRelayServer: true });
     expect(node.getRelayStats()).toBeNull();

@@ -1,3 +1,4 @@
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { snapshotBuildLimits, snapshotResponseByteLimit } from './snapshot-build-limits.js';
 import type { SessionPlanMemo } from './session-plan-memo.js';
 import { assertSafeIri, compareCodePoint, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer,
@@ -518,6 +519,9 @@ export async function readExactGraphPlanSnapshot(
       rows.push(row);
       bytesEstimate = nextBytes;
     }
+    // A synchronous store can resolve every read in microtasks. Sparse batches
+    // never reach the in-batch yield, so give ready callbacks a turn here too.
+    if (index < entries.length) await yieldToEventLoop();
   }
   return rows;
 }

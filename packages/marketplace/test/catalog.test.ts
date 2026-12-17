@@ -110,12 +110,12 @@ describe('the catalog', () => {
       offers: [
         {
           // Its schedule prices the next epoch too, at the same price.
-          serviceId: A, seller: Number(OTHER), epoch, unit: 'token', pricePerUnit: '8', pricePerUnitTrac: ethers.formatEther(8n),
+          serviceId: A, seller: Number(OTHER), sellerName: `Node ${OTHER}`, epoch, unit: 'token', pricePerUnit: '8', pricePerUnitTrac: ethers.formatEther(8n),
           nextPricePerUnit: '8', nextPricePerUnitTrac: ethers.formatEther(8n), provenance: 'upstream-claimed',
           available: true, quotedAt: expect.any(Number), measured: { latencyMs: 120, tokensPerSecond: null },
         },
         {
-          serviceId: A, seller: Number(own), epoch, unit: 'token', pricePerUnit: '10', pricePerUnitTrac: ethers.formatEther(10n),
+          serviceId: A, seller: Number(own), sellerName: `Node ${own}`, epoch, unit: 'token', pricePerUnit: '10', pricePerUnitTrac: ethers.formatEther(10n),
           nextPricePerUnit: '12', nextPricePerUnitTrac: ethers.formatEther(12n), provenance: 'upstream-claimed',
           available: null, measured: { latencyMs: null, tokensPerSecond: null },
         },
@@ -130,6 +130,16 @@ describe('the catalog', () => {
     expect((await catalogView(gateway)).services.every((s) => !('covered' in s))).toBe(true);
   });
 
+  it('shares display-only lookups across concurrent views', async () => {
+    const spy = vi.spyOn(chain, 'getNodeName').mockResolvedValue('Test seller');
+    await router.pick(A, epoch, 100n);
+    expect(spy).not.toHaveBeenCalled();
+    const [all, detail] = await Promise.all([catalogView(gateway), serviceDetailView(gateway, A)]);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(all.services[0]!.offers[0]!.sellerName).toBe('Test seller');
+    expect(detail.sellers.every(seller => seller.name === 'Test seller')).toBe(true);
+  });
+
   it('shows one service with a storefront per seller, and refuses one nobody offers', async () => {
     const detail = await serviceDetailView(gateway, A.toUpperCase().replace('0X', '0x'));
     expect(detail).toMatchObject({ serviceId: A, fx: FX, priceMin: '8' });
@@ -139,7 +149,7 @@ describe('the catalog', () => {
 
   it("shows a seller's gate, offers and recent served value, and refuses an identity with no profile and no offers", async () => {
     expect(await sellerView(gateway, own)).toEqual({
-      identityId: Number(own),
+      identityId: Number(own), name: `Node ${own}`,
       gate: { profile: true, shardingTable: true, stake: expect.any(String), stakeTrac: expect.any(String), minimumStake: expect.any(String), minimumStakeTrac: expect.any(String) },
       stakeFactor18: String(10n ** 18n),
       available: null,
