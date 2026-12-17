@@ -391,6 +391,9 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
   // [] keeps entity-derived additions suppressed while local events load.
   // Either source can answer independently, always for the selected graph.
   const peerPromotions = usePeerPromotions(overviewIsActive ? contextGraphId : undefined);
+  useMemoryGraphEvents(contextGraphId, () => {
+    if (overviewIsActive) peerPromotions.refresh();
+  }, { layers: ['swm'] });
   const sameGraph = lifecycleEventsResult.resultContextGraphId === contextGraphId;
   const overviewLifecycleEvents = overviewIsActive
     ? [...(sameGraph ? lifecycleEventsResult.events : []), ...(peerPromotions.data ?? [])]
@@ -791,7 +794,11 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
         onShare={() => setShowShare(true)}
         onImport={() => setShowImport(true)}
         onNewProgram={() => setShowProgramEditor(true)}
-        onRefresh={() => { rawMemory.refresh(); vmReceipts.refresh(); }}
+        onRefresh={() => {
+          rawMemory.refresh();
+          vmReceipts.refresh();
+          if (overviewIsActive) peerPromotions.refresh();
+        }}
       />
 
       <div className="v10-memory-explorer-page v10-context-page-enter" data-view={activePage} data-cg-scroll-key="page" ref={pageRef}>

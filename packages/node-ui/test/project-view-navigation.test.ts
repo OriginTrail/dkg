@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 
 import React from 'react';
+import { useAgentsStore } from '../src/ui/stores/agents.js';
+import * as queryApi from '../src/ui/query-api.js';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -224,9 +226,12 @@ vi.mock('../src/ui/components/Modals/ShareProjectModal.js', () => ({
 }));
 
 vi.mock('../src/ui/components/ActivityFeed.js', () => ({
-  ActivityFeed: ({ onSelectEntity }: { onSelectEntity: (uri: string) => void }) =>
+  ActivityFeed: ({ onSelectEntity, lifecycleEvents }: {
+    onSelectEntity: (uri: string) => void; lifecycleEvents?: { eventUri: string }[];
+  }) =>
     React.createElement('button', {
       'data-testid': 'open-activity-entity',
+      'data-events': lifecycleEvents?.map(event => event.eventUri).join(','),
       onClick: () => onSelectEntity('urn:entity:working'),
     }, 'Open activity entity'),
 }));
@@ -288,8 +293,11 @@ vi.mock('../src/ui/components/SubGraphBar.js', () => ({
 vi.mock('../src/ui/views/project/components.js', () => ({
   ProjectHeaderStrip: ({ activeSubGraph }: { activeSubGraph: any }) =>
     React.createElement('div', { 'data-testid': 'active-subgraph' }, activeSubGraph?.slug ?? 'none'),
-  LayerSwitcher: ({ active, onSwitch }: { active: string; onSwitch: (layer: string) => void }) =>
+  LayerSwitcher: ({ active, onSwitch, onRefresh }: {
+    active: string; onSwitch: (layer: string) => void; onRefresh: () => void;
+  }) =>
     React.createElement('div', { 'data-testid': 'active-layer', 'data-layer': active },
+      React.createElement('button', { 'data-testid': 'refresh-graph', onClick: onRefresh }, 'Refresh'),
       React.createElement('button', { 'data-testid': 'switch-wm', onClick: () => onSwitch('wm') }, 'WM'),
       React.createElement('button', { 'data-testid': 'switch-swm', onClick: () => onSwitch('swm') }, 'SWM'),
       React.createElement('button', { 'data-testid': 'switch-subgraphs', onClick: () => onSwitch('graph-overview') }, 'Subgraphs')),
@@ -637,6 +645,28 @@ describe('ProjectView entity detail navigation', () => {
     expect(query('active-layer').dataset.layer).toBe('swm');
     expect(query('layer-detail').dataset.tab).toBe('graph');
     expect(query('layer-scroll').scrollTop).toBe(86);
+  });
+
+  it('refreshes new peer promotions once on the current overview only', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(queryApi, 'postQueryDeduped');
+    const row = { op: 'urn:peer:op', agent: 'did:dkg:agent:b', ts: '2026-01-01T00:00:00Z', subject: 'urn:ka' };
+    try {
+      read.mockResolvedValueOnce({ result: { bindings: [] } } as never)
+        .mockResolvedValue({ result: { bindings: [row] } } as never);
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      expect(query('open-activity-entity').dataset.events).toBe('');
+      await click('refresh-graph');
+      await flush();
+      expect(query('open-activity-entity').dataset.events).toBe('urn:peer:op');
+      await click('switch-wm');
+      await click('refresh-graph');
+      expect(read.mock.calls.filter(([body]) => String(body.sparql).includes('WorkspaceOperation'))).toHaveLength(2);
+    } finally {
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
   });
 
   it('restores page scroll when overview activity opens an entity detail', async () => {
