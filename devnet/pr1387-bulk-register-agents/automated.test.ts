@@ -37,7 +37,7 @@
  *
  * Preconditions:  ./scripts/devnet.sh start 6
  */
-import { bulkRegistrationInterface } from './bulk-interface.js';
+import { bulkRegistrationInterface } from '../_bootstrap/contracts.js';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { ethers } from 'ethers';
 import {

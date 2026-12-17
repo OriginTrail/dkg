@@ -60,10 +60,6 @@ import {
   type DevnetState,
 } from '../_bootstrap/harness.js';
 
-// Wrapper NFT ABI fragments this suite needs (harness NFT_ABI lacks transferFrom
-// / getRegisteredAgents / isAgent). The wrapper name IS in state.addrs.
-const NFT_ABI = contractInterface('DKGPublishingConvictionNFT');
-
 // Logic contract ABI fragments. The logic contract is Hub-registered as
 // "PublishingConviction" but is NOT in the harness' precomputed state.addrs,
 // so we resolve its address via the Hub directly (state.hub carries
@@ -116,7 +112,7 @@ describe('PR #1384 — PCA agents preserved across NFT transfer + clearAgents', 
 
     ctx.v = {
       state,
-      nft: contractAt(state, 'DKGPublishingConvictionNFT', NFT_ABI),
+      nft: contractAt(state, 'DKGPublishingConvictionNFT'),
       logic: new ethers.Contract(logicAddr, LOGIC_ABI, state.provider),
     };
   }, 240_000);

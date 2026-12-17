@@ -1,7 +1,9 @@
-import { expect, it } from 'vitest';
-import { agentsClearedEvent, contractInterface } from './contracts.js';
-import { bulkRegistrationInterface } from '../pr1387-bulk-register-agents/bulk-interface.js';
-import { expectPublishSuccess, parsePublishResult, KaPublishCommandError, runKaPublishLifecycle } from './harness.js';
+import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { ethers } from 'ethers';
+import { expect, it, vi } from 'vitest';
+import { agentsClearedEvent, contractInterface, bulkRegistrationInterface } from './contracts.js';
+import { contractAt, publishViaCli, expectPublishSuccess, parsePublishResult, KaPublishCommandError, runKaPublishLifecycle } from './harness.js';
 
 it('uses the shipped interfaces, including storage reverts forwarded by the logic contract', () => {
   for (const [name, method] of [
@@ -55,4 +57,44 @@ it.each(['create', 'publish'])('preserves the failed %s command and skips subseq
   await expect(attempt).rejects.toBeInstanceOf(KaPublishCommandError);
   await expect(attempt).rejects.toMatchObject({ step, ...failed });
   expect(calls).toEqual(step === 'create' ? ['create'] : ['create', 'publish']);
+});
+
+vi.mock('node:child_process', async importOriginal => ({
+  ...await importOriginal<typeof import('node:child_process')>(), spawn: vi.fn(),
+}));
+
+it('selects a tracked interface by default and respects explicit overrides', async () => {
+  const provider = new ethers.JsonRpcProvider();
+  const owner = '0x' + '11'.repeat(20);
+  const state = { provider, addrs: { ContextGraphWaiverStorage: owner } };
+  try {
+    const iface = contractAt(state, 'ContextGraphWaiverStorage').interface;
+    const event = iface.getEvent('RegistrationDepositWaived')!;
+    const log = iface.encodeEventLog(event, [1n, owner, 2n, 3n]);
+    expect(iface.parseLog(log)?.args.toArray()).toEqual([1n, owner, 2n, 3n]);
+    const custom = contractAt(state, 'ContextGraphWaiverStorage', ['function custom()']);
+    expect(custom.interface.getFunction('custom')).toBeTruthy();
+    expect(custom.interface.getEvent('RegistrationDepositWaived')).toBeNull();
+  } finally { provider.destroy(); }
+});
+
+it.each([
+  ['declined', 'KA ID: 42', false], ['confirmed', '', false], ['confirmed', 'KA ID: 0', false],
+  ['confirmed', 'KA ID: 42', true], ['tentative', 'KA ID: 42', true], ['finalized', 'KA ID: 42', true],
+] as const)('publishViaCli checks zero-exit %s %s', async (status, id, succeeds) => {
+  const calls: string[] = [];
+  vi.mocked(spawn).mockImplementation((_cmd, args) => {
+    const command = Array.isArray(args) ? args[2] : undefined;
+    calls.push(command);
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+    queueMicrotask(() => {
+      if (command === 'publish') child.stdout.emit('data', `Status: ${status} ${id}`);
+      child.emit('close', 0);
+    });
+    return child as ReturnType<typeof spawn>;
+  });
+  const result = publishViaCli({ home: '.', apiPort: 9200 }, 'cg', 'fixture.nq');
+  if (succeeds) await expect(result).resolves.toMatchObject({ status, kaId: 42n });
+  else await expect(result).rejects.toThrow(/ka publish/);
+  expect(calls).toEqual(['create', 'publish']);
 });

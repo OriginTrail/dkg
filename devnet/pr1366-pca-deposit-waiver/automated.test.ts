@@ -62,19 +62,12 @@ import {
 const HUB_OWNER_PK =
   '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 
-const WAIVER_ABI = contractInterface('ContextGraphWaiverStorage');
-
-const PARAMS_ABI = contractInterface('ParametersStorage');
-
 const CG_ABI = contractInterface('ContextGraphs');
 
 const CG_STORAGE_ABI = contractInterface('ContextGraphStorage');
 
 const TOKEN_ABI = contractInterface('Token');
 
-const waiverIface = WAIVER_ABI;
-const cgIface = CG_ABI;
-const cgStorageIface = CG_STORAGE_ABI;
 
 let uniqueCg = 0;
 const freshNameHash = () =>
@@ -120,8 +113,8 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
     // ContextGraphStorage is NOT Hub-registered — resolve it via the facade.
     cgAddr = state.addrs.ContextGraphs;
     expect(cgAddr, 'ContextGraphs must be registered in the Hub').toBeTruthy();
-    waiver = contractAt(state, 'ContextGraphWaiverStorage', WAIVER_ABI);
-    params = contractAt(state, 'ParametersStorage', PARAMS_ABI);
+    waiver = contractAt(state, 'ContextGraphWaiverStorage');
+    params = contractAt(state, 'ParametersStorage');
     token = new ethers.Contract(await state.token.getAddress(), TOKEN_ABI, state.provider);
 
     const cgRead = new ethers.Contract(cgAddr, CG_ABI, state.provider);
@@ -172,7 +165,7 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
   function parseWaivedEvent(receipt: ethers.TransactionReceipt | null) {
     for (const log of receipt?.logs ?? []) {
       try {
-        const parsed = waiverIface.parseLog(log);
+        const parsed = waiver.interface.parseLog(log);
         if (parsed?.name === 'RegistrationDepositWaived') return parsed.args;
       } catch {
         /* unrelated log */
@@ -188,7 +181,7 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
     let depositedAmount = 0n;
     for (const log of receipt?.logs ?? []) {
       try {
-        const p = cgIface.parseLog(log);
+        const p = CG_ABI.parseLog(log);
         if (p?.name === 'ContextGraphRegistrationDepositWaived') waived = true;
         if (p?.name === 'ContextGraphRegistrationDeposited') {
           deposited = true;
@@ -204,7 +197,7 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
   function cgIdFromReceipt(receipt: ethers.TransactionReceipt | null): bigint {
     for (const log of receipt?.logs ?? []) {
       try {
-        const p = cgStorageIface.parseLog(log);
+        const p = cgStorage.interface.parseLog(log);
         if (p?.name === 'ContextGraphCreated') return p.args.contextGraphId as bigint;
       } catch {
         /* not the create event */

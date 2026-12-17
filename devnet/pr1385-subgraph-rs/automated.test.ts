@@ -114,6 +114,7 @@ import {
   ensureAllIdentities,
   runDkgCli,
   runKaPublishLifecycle,
+  expectPublishSuccess,
   writeNquads,
   queryNode,
   postJson,
@@ -294,13 +295,7 @@ describe('PR #1385 — RS extraction reads named sub-graph KAs (live 6-node devn
           publishArgs: ['--sub-graph-name', s.subGraphName],
         },
       );
-      expect(
-        ['confirmed', 'finalized', 'tentative'],
-        `sub-graph publish status="${result.status}"\n${result.raw}`,
-      ).toContain(result.status);
-      expect(result.kaId, `sub-graph publish surfaced no "KA ID:"\n${result.raw}`).toBeDefined();
-      s.kaId = result.kaId!;
-      expect(s.kaId, 'sub-graph KA id must be positive').toBeGreaterThan(0n);
+      s.kaId = expectPublishSuccess(result).kaId;
       // eslint-disable-next-line no-console
       console.log(
         `#1385: published sub-graph KA — cg=${CONTEXT_GRAPH} sub=${s.subGraphName} ` +

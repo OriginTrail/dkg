@@ -21,7 +21,6 @@
  *   in-flight Random Sampling challenges. Any suite that time-warps must be
  *   ordered AFTER the RS/consensus suites (and is flagged in package.json).
  */
-import { expect } from 'vitest';
 import {
   existsSync,
   mkdirSync,
@@ -31,7 +30,7 @@ import {
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { ethers } from 'ethers';
-import { contractInterface } from './contracts.js';
+import { contractInterface, type TrackedContractName } from './contracts.js';
 import { AUTHORITY_CODE, askWithAuthorityRetry } from '../../scripts/lib/qa/authority-retry.mjs';
 import { selectBindings, type SparqlBindingCell } from './select-response.js';
 
@@ -212,7 +211,7 @@ export async function ensureAllIdentities(
 // ───────────────────────────── CLI ─────────────────────────────
 
 export function runDkgCli(
-  node: DevnetNode,
+  node: Pick<DevnetNode, 'home' | 'apiPort'>,
   args: string[],
   timeoutMs = 60_000,
 ): Promise<CliResult> {
@@ -319,15 +318,20 @@ export function parsePublishResult(stdout: string): PublishResult {
   };
 }
 
-const PUBLISH_OK = ['confirmed', 'finalized', 'tentative'];
+const PUBLISH_OK = ['confirmed', 'finalized', 'tentative'] as const;
+
+export interface SuccessfulPublish extends PublishResult {
+  status: typeof PUBLISH_OK[number];
+  kaId: bigint;
+}
 let publishSeq = 0;
 
 export async function publishViaCli(
-  node: DevnetNode,
+  node: Pick<DevnetNode, 'home' | 'apiPort'>,
   contextGraph: string,
   filePath: string,
   options: { publisherNodeIdentityId?: bigint; extraArgs?: string[] } = {},
-): Promise<PublishResult> {
+): Promise<SuccessfulPublish> {
   const publishArgs: string[] = [];
   if (options.publisherNodeIdentityId !== undefined) {
     publishArgs.push('--publisher-node-identity-id', String(options.publisherNodeIdentityId));
@@ -342,13 +346,13 @@ export async function publishViaCli(
   return expectPublishSuccess(result);
 }
 
-export function expectPublishSuccess(result: PublishResult): PublishResult {
-  expect(
-    PUBLISH_OK,
-    `ka publish status="${result.status}", expected one of ${PUBLISH_OK.join('/')}\n${result.raw}`,
-  ).toContain(result.status);
-  expect(result.kaId, `ka publish surfaced no positive "KA ID:" (kaId=${result.kaId})\n${result.raw}`).toBeGreaterThan(0n);
-  return result;
+export function expectPublishSuccess(result: PublishResult): SuccessfulPublish {
+  const status = PUBLISH_OK.find(value => value === result.status);
+  if (!status) throw new Error(`ka publish status="${result.status}", expected one of ${PUBLISH_OK.join('/')}\n${result.raw}`);
+  if (result.kaId === undefined || result.kaId <= 0n) {
+    throw new Error(`ka publish surfaced no positive "KA ID:" (kaId=${result.kaId})\n${result.raw}`);
+  }
+  return { ...result, status, kaId: result.kaId };
 }
 
 // ───────────────────────────── n-quads files ─────────────────────────────
@@ -497,11 +501,11 @@ export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
   };
 }
 
-/** Build a contract handle for any Hub-registered contract with a custom ABI. */
+/** Select the tracked ABI by Hub name unless a suite needs a composite interface. */
 export function contractAt(
-  state: DevnetState,
-  name: string,
-  abi: ethers.Interface | ethers.InterfaceAbi,
+  state: Pick<DevnetState, 'addrs' | 'provider'>,
+  name: TrackedContractName,
+  abi: ethers.Interface | ethers.InterfaceAbi = contractInterface(name),
 ): ethers.Contract {
   const addr = state.addrs[name];
   if (!addr) throw new Error(`contract ${name} not resolved (not in Hub / not deployed)`);

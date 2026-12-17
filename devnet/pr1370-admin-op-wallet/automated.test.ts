@@ -44,7 +44,6 @@
  *     key, never transfers the identity, and leaves node1 exactly as found.
  *   - No time-warp.
  */
-import { contractInterface } from '../_bootstrap/contracts.js';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { ethers } from 'ethers';
 import {
@@ -62,10 +61,6 @@ import {
 // ERC-734 key purposes (mirror evm-adapter-constants.ts).
 const ADMIN_KEY_PURPOSE = 1n;
 const OPERATIONAL_KEY_PURPOSE = 2n;
-
-// IdentityStorage read surface (confirmed in abi/IdentityStorage.json):
-//   keyHasPurpose(uint72 identityId, bytes32 _key, uint256 _purpose) -> bool
-const IDENTITY_STORAGE_ABI = contractInterface('IdentityStorage');
 
 /** ERC-734 key hash for an address (mirrors adapter `walletKeyHash`). */
 function walletKeyHash(address: string): string {
@@ -98,7 +93,7 @@ beforeAll(async () => {
   if (node.identityId === 0n) {
     throw new Error('node1 has no on-chain identity — bootstrap the devnet first');
   }
-  identityStorage = contractAt(state, 'IdentityStorage', IDENTITY_STORAGE_ABI);
+  identityStorage = contractAt(state, 'IdentityStorage');
 
   // Sanity: the route's GET surface must report the node is manageable
   // (admin key configured + profile exists) so the positive flow is meaningful.
