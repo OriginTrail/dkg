@@ -407,7 +407,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
   }
 
   async holdsTriple(): Promise<boolean> {
-    this.trace.at('drop');
+    this.trace.at('drop', { action: 'emptiness check' });
     const result = await this.maintenance.query(readGraphHoldsTripleAsk(this.readGraph), this.options);
     if (result.type !== 'boolean') throw new Error('A read-graph emptiness check expected a boolean');
     return result.value;
@@ -420,7 +420,10 @@ class ReadGraphJob extends ReadGraphLifecycle {
     const least = Math.min(MIN_TRIPLES_PER_DROP, most);
     let limit = most;
     for (let drops = 0, attempt = 1; await this.holdsTriple(); drops += 1) {
-      if (drops > 0 && drops % DROPS_PER_ROW_CHECK === 0 && !sameReadGraphRow((await this.stored()).row, row)) return false;
+      if (drops > 0 && drops % DROPS_PER_ROW_CHECK === 0) {
+        this.trace.at('drop', { action: 'row check' });
+        if (!sameReadGraphRow((await this.stored()).row, row)) return false;
+      }
       const drop = readGraphFencedDrop(this.readGraph, fence, { limit });
       this.trace.at('drop', { limit, send: [attempt, this.batching.batchAttempts] });
       const began = performance.now();
@@ -467,7 +470,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
         batch = await this.held(inService, async () => {
           const fitted = await this.fitted(graphs.slice(at, at + next));
           tried = fitted.graphs.length;
-          this.trace.more({ graphs: tried, triples: fitted.held });
+          this.trace.more({ triples: fitted.held });
           if (fitted.over === undefined && fitted.held > 0) await this.sendCopy(row, readGraphBackfillBatch(this.readGraph, fence, fitted.graphs));
           return fitted;
         });
@@ -590,6 +593,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
   private async fitted(chunk: readonly string[]): Promise<FittedBatch> {
     const budget = this.batching.triplesPerCopy;
     for (let graphs = chunk; ; graphs = graphs.slice(0, Math.ceil(graphs.length / 2))) {
+      this.trace.more({ graphs: graphs.length });
       const held = await this.count(readGraphMemberTriplesWithin(graphs, budget + 1));
       if (held <= budget) return { graphs, held };
       if (graphs.length === 1) return { graphs, held, over: graphs[0] };

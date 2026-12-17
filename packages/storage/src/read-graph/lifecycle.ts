@@ -83,11 +83,15 @@ export class ReadGraphLifecycle {
     try {
       stored = await this.stored();
     } catch (error) {
-      // Neither the change nor its read landed: the store may still hold the row the change was planned from.
+      // Verification failed, so the outcome of the earlier update is still unknown.
+      if (failure) this.trace.passed(failure.error);
       if (failure && to?.state !== 'ready' && from !== undefined) noteUnstoredReadGraphMark(this.runtime, this.readGraph, from.generation);
       throw error;
     }
-    if (stored.damaged) throw new ReadGraphJobError(`The state row of ${this.readGraph} is damaged`);
+    if (stored.damaged) {
+      if (failure) this.trace.passed(failure.error);
+      throw new ReadGraphJobError(`The state row of ${this.readGraph} is damaged`);
+    }
     if (failure && !sameReadGraphRow(stored.row, to)) {
       const unmarked = to?.state !== 'ready' && (stored.row?.state === 'ready'
         || (change.kind === 'mark-dirty' && (stored.row?.state === 'building' || stored.row?.state === 'rebuilding')));

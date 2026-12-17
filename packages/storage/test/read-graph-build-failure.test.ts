@@ -12,8 +12,11 @@ import {
 } from '../src/read-graph/build-trace.js';
 import { ReadGraphBuilder } from '../src/read-graph/builder.js';
 import { useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
+import { listReadGraphMemberGraphs } from '../src/read-graph/member-listing.js';
+import { readGraphMembership } from '../src/read-graph/membership.js';
 import { wrapReadGraphLayer } from '../src/read-graph/read-graph-store.js';
 import { buildReadGraph, markReadGraphDirty, type ReadGraphBatching, type ReadGraphJobContext } from '../src/read-graph/rebuild.js';
+import { READ_GRAPH_STATE_PREDICATES, readGraphStateRowQuery } from '../src/read-graph/state.js';
 import {
   readGraphHeldTripleCount, readGraphHoldsTripleAsk, readGraphMemberStreamQuery, readGraphMemberTriplesWithin,
 } from '../src/read-graph/statements.js';
@@ -120,6 +123,33 @@ describe('a read-graph build that fails says where', () => {
     expect(await failure(context, vm)).toEqual({ step: 'state transition', batch: { action: 'create' }, request: UPDATE, ...none });
   });
 
+  it('keeps the failed change when reading its result also times out', async () => {
+    const { adapter, context, vm } = await open();
+    adapter.failUpdate = (sparql) => {
+      if (!sparql.includes('?existingState')) return undefined;
+      adapter.failQuery = () => timeout('query');
+      return timeout('update');
+    };
+    expect(await failure(context, vm)).toEqual({
+      step: 'state transition', batch: { action: 'create' }, request: QUERY,
+      earlier: [{ step: 'state transition', action: 'create', request: UPDATE }], earlierCount: 1,
+    });
+  });
+
+  it('keeps the failed change when verification finds a damaged state row', async () => {
+    const { adapter, context, fixture, vm, wholeVm } = await open();
+    adapter.failUpdate = async (sparql) => {
+      if (!sparql.includes('?existingState')) return undefined;
+      await adapter.insert([{ subject: wholeVm, predicate: READ_GRAPH_STATE_PREDICATES.state,
+        object: '"building"', graph: `${fixture.root}/_~read/state` }]);
+      return timeout('update');
+    };
+    expect(await failure(context, vm)).toEqual({
+      step: 'state transition', batch: { action: 'create' },
+      earlier: [{ step: 'state transition', action: 'create', request: UPDATE }], earlierCount: 1,
+    });
+  });
+
   it('in the read of a record of progress', async () => {
     const { adapter, context, extra, vm } = await open();
     // A build that stops at a copy leaves its row building, and a record that the next build reads.
@@ -144,7 +174,22 @@ describe('a read-graph build that fails says where', () => {
   it('in the check of a drop for triples left', async () => {
     const { adapter, context, vm, wholeVm } = await open();
     adapter.failQuery = (sparql) => (sparql === readGraphHoldsTripleAsk(wholeVm) ? timeout('query') : undefined);
-    expect(await failure(context, vm)).toEqual({ step: 'drop', request: QUERY, ...none });
+    expect(await failure(context, vm)).toEqual({ step: 'drop', batch: { action: 'emptiness check' }, request: QUERY, ...none });
+  });
+
+  it('distinguishes a periodic row check from a drop request', async () => {
+    const { adapter, context, vm, wholeVm } = await open(40);
+    await buildReadGraph(context, vm);
+    await markReadGraphDirty(context, wholeVm);
+    const rowQuery = readGraphStateRowQuery(wholeVm);
+    let dropping = false;
+    adapter.failQuery = (sparql) => {
+      if (sparql === readGraphHoldsTripleAsk(wholeVm)) dropping = true;
+      return dropping && sparql === rowQuery ? timeout('query') : undefined;
+    };
+    expect(await failure({ ...context, batching: { ...BATCHING, triplesPerDrop: 1 } }, vm)).toEqual({
+      step: 'drop', batch: { action: 'row check' }, request: QUERY, ...none,
+    });
   });
 
   it('in the listing of the member graphs', async () => {
@@ -175,6 +220,19 @@ describe('a read-graph build that fails says where', () => {
     expect(await failure(context, vm)).toEqual({
       step: 'copy of listed graphs', batch: { graphs: 1, send: [2, 2] }, request: QUERY,
       earlier: [{ step: 'copy of listed graphs', request: QUERY }], earlierCount: 1,
+    });
+  });
+
+  it('reports the smaller graph count when a second size probe times out', async () => {
+    const { adapter, context, fixture, vm, wholeVm } = await open();
+    const membership = readGraphMembership(vm, fixture.registry, IDENTITY);
+    const { listed } = await listReadGraphMemberGraphs(adapter, wholeVm, membership, {});
+    expect(listed).toHaveLength(7);
+    const secondProbe = readGraphMemberTriplesWithin(listed.slice(0, 4), 5);
+    adapter.failQuery = (sparql) => (sparql === secondProbe ? timeout('query') : undefined);
+    const batching = { ...BATCHING, graphsPerBatch: 8, maxGraphsPerBatch: 8, triplesPerCopy: 4, batchAttempts: 1 };
+    expect(await failure({ ...context, batching }, vm)).toEqual({
+      step: 'copy of listed graphs', batch: { graphs: 4, send: [1, 1] }, request: QUERY, ...none,
     });
   });
 
@@ -261,10 +319,39 @@ describe('a read-graph build that fails says where', () => {
     Object.assign(adapter, breaking);
     adapter.failUpdate = (sparql) => (copiedGraphs(sparql)?.includes(extra[3]!) ? new Error('connection reset') : undefined);
     expect(await failure({ ...context, batching: { ...BATCHING, triplesPerCopy: 6 } }, vm)).toMatchObject({
-      step: 'copy of listed graphs', earlier: [{ step: 'member window', request: QUERY }], earlierCount: 1,
+      step: 'copy of listed graphs', earlier: [{ step: 'member window', action: 'read', request: QUERY }], earlierCount: 1,
     });
     expect(broken).toBe(true);
   });
+
+  for (const failureAt of ['reopen', 'read'] as const) {
+    it(`reports the stream ${failureAt} that failed after a successful window`, async () => {
+      const { adapter, context, big, vm } = await open(22, 'streamed');
+      const streamSelect = streamingAdapterOf(adapter)!.streamSelect.bind(adapter);
+      let reads = 0;
+      const breaking: ReadGraphStreamingAdapter = {
+        async streamSelect(sparql, options) {
+          if (sparql !== readGraphMemberStreamQuery(big)) return streamSelect(sparql, options);
+          if (reads > 0 && failureAt === 'reopen') throw timeout('query');
+          const stream = await streamSelect(sparql, options);
+          return {
+            async read(size, consume) {
+              // Seven rows let one six-triple window finish. Later reads break before a copy.
+              const rowsBeforeBreak = reads++ === 0 ? 7 : 3;
+              await stream.read(size, async (rows) => consume(rows.slice(0, rowsBeforeBreak)));
+              throw timeout('query');
+            },
+            cancel: () => stream.cancel(),
+          };
+        },
+      };
+      Object.assign(adapter, breaking);
+      const detail = await failure({ ...context, batching: { ...BATCHING, triplesPerCopy: 6, batchAttempts: 1 } }, vm);
+      expect(detail?.batch).toEqual({ graph: big, action: failureAt, send: [1, 1] });
+      expect(detail?.request).toEqual(QUERY);
+      expect(detail?.earlierCount).toBe(failureAt === 'reopen' ? 1 : 2);
+    });
+  }
 
   it('in the publication of its row', async () => {
     const { adapter, context, vm } = await open();

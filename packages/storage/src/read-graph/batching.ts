@@ -14,7 +14,7 @@ export interface ReadGraphBatching {
    * of this size.
    */
   readonly triplesPerCopy: number;
-  /** The time one copy batch should take. */
+  /** The time one copy or drop batch should take. */
   readonly targetBatchMs: number;
   /**
    * After each batch the job waits this share of the batch's time, and longer

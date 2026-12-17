@@ -6,8 +6,9 @@
  * for an update the store may still run after the node gave up on it, the ID
  * the store knows it by and how its cancel went. It is kept beside the error,
  * which reaches the caller as it was. Each part is noted where it is known:
- * the adapter first, then the scheduler that ran the request; a part noted
- * once is kept. A read-graph build's warning reads it (`./read-graph/build-trace.ts`).
+ * the adapter first, then the scheduler that ran the request. The scheduler's
+ * queue time completes the note. A read-graph build's warning reads it
+ * (`./read-graph/build-trace.ts`).
  */
 
 /** How the cancel of an update the node gave up on went. */
@@ -34,11 +35,11 @@ export interface StoreRequestFailure {
 
 const NOTES = new WeakMap<object, StoreRequestFailure>();
 
-/** Note what is known about the request that failed with `error`. A part noted before is kept. */
+/** Keep adapter details within one request. A reused error starts fresh after the scheduler records its queue time. */
 export function noteStoreRequestFailure(error: unknown, failure: StoreRequestFailure): void {
   if (typeof error !== 'object' || error === null) return;
   const noted = NOTES.get(error);
-  NOTES.set(error, noted === undefined ? failure : { ...failure, ...noted });
+  NOTES.set(error, noted === undefined || noted.queuedMs !== undefined ? failure : { ...failure, ...noted });
 }
 
 /** What was noted about the request that failed with `error`. */

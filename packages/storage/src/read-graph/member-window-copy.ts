@@ -28,6 +28,7 @@
  * parent would make it.
  */
 
+import { noteStoreRequestFailure, storeRequestFailureOf } from '../store-request-failure.js';
 import type { QueryOptions, QueryResult, TripleStore } from '../triple-store.js';
 import type { SelectRowStream } from './adapter-contract.js';
 import type { ReadGraphBuildTrace } from './build-trace.js';
@@ -306,18 +307,23 @@ export class MemberStreamCopy extends WindowKeysCopy {
           this.done.clear();
         }
         this.previous = undefined;
+        this.context.trace.at('member window', { graph: this.graph, action: this.breaks > 0 ? 'reopen' : 'open' });
         this.windows = new StreamWindows(await this.open(readGraphMemberStreamQuery(this.graph)), budget);
       }
       let window: StreamWindow;
       try {
         // A window whose copy failed came from this read, which stays open until the window is copied.
+        if (this.failed === undefined) this.context.trace.at('member window', { graph: this.graph, action: 'read' });
         window = this.failed ?? await this.windows.take();
       } catch (error) {
         if (!(error instanceof StreamBrokeOff) || options.signal?.aborted) throw error;
         this.windows = undefined;
         this.again = true;
         if ((this.breaks += 1) >= STREAM_BREAKS) {
-          throw new ReadGraphJobError(`The read of ${this.graph}, a member of ${readGraph}, broke off ${this.breaks} times with no copy between: ${String(error.cause)}`);
+          const failure = new ReadGraphJobError(`The read of ${this.graph}, a member of ${readGraph}, broke off ${this.breaks} times with no copy between: ${String(error.cause)}`);
+          const request = storeRequestFailureOf(error.cause);
+          if (request) noteStoreRequestFailure(failure, request);
+          throw failure;
         }
         this.context.trace.passed(error.cause);
         continue;

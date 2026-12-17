@@ -42,6 +42,35 @@ describe('the store scheduler notes how long a request that failed waited and ra
     expect(storeRequestFailureOf(error)).toEqual({ storeOperation: 'update', queuedMs: 40, ranMs: 250 });
   });
 
+  it('replaces a completed request on a reused error and preserves the new adapter timing', async () => {
+    const { clock, scheduler, release } = taken();
+    const error = new Error('store down');
+    const first = scheduler.run('normal', 'test.first', async () => {
+      noteStoreRequestFailure(error, { ranMs: 12, queryId: 'q-1', cancel: { outcome: 'unanswered', ms: 4 } });
+      clock.now += 16;
+      throw error;
+    }, undefined, { storeOperation: 'update' });
+    clock.now += 20;
+    await release();
+    await expect(first).rejects.toBe(error);
+    const original = storeRequestFailureOf(error);
+    expect(original).toMatchObject({ queuedMs: 20, ranMs: 12, queryId: 'q-1' });
+
+    await expect(scheduler.run('normal', 'test.second', async () => {
+      clock.now += 8;
+      throw error;
+    }, undefined, { storeOperation: 'query' })).rejects.toBe(error);
+    expect(storeRequestFailureOf(error)).toEqual({ storeOperation: 'query', queuedMs: 0, ranMs: 8 });
+
+    await expect(scheduler.run('normal', 'test.third', async () => {
+      noteStoreRequestFailure(error, { ranMs: 3, queryId: 'q-2' });
+      clock.now += 5;
+      throw error;
+    }, undefined, { storeOperation: 'update' })).rejects.toBe(error);
+    expect(storeRequestFailureOf(error)).toEqual({ storeOperation: 'update', queuedMs: 0, ranMs: 3, queryId: 'q-2' });
+    expect(original?.queryId).toBe('q-1');
+  });
+
   it('for a request its caller gave up on before it ran', async () => {
     const { clock, scheduler, release } = taken();
     const controller = new AbortController();
@@ -51,6 +80,12 @@ describe('the store scheduler notes how long a request that failed waited and ra
     controller.abort(reason);
     await expect(waiting).rejects.toBe(reason);
     expect(storeRequestFailureOf(reason)).toEqual({ queuedMs: 15 });
+    const next = new AbortController();
+    const second = scheduler.run('normal', 'test.second', async () => undefined, next.signal);
+    clock.now += 3;
+    next.abort(reason);
+    await expect(second).rejects.toBe(reason);
+    expect(storeRequestFailureOf(reason)).toEqual({ queuedMs: 3 });
     await release();
   });
 

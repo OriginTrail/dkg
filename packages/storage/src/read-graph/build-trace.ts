@@ -27,8 +27,8 @@ export type ReadGraphBuildStep =
 /** What a step was sending, as far as it is known. */
 export interface ReadGraphBuildBatch {
   /**
-   * The change of the row (`create`, `mark-dirty`, `start-rebuild`, `reset`, …) or its `read`, the `read` or `write`
-   * of a record of progress, or the count after the last window of a streamed copy.
+   * The operation within a step, such as a row change, a progress read or write,
+   * a check between drops, or a streamed read and its final count.
    */
   readonly action?: string;
   /** The member graphs of a copy batch. */
