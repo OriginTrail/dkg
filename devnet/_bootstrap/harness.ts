@@ -306,14 +306,18 @@ export async function runKaPublishLifecycle(
       `ka publish ${opts.kaName} failed (exit ${published.code})\nstdout: ${published.stdout}\nstderr: ${published.stderr}`,
     );
   }
-  const status = (/Status:\s*(\w+)/i.exec(published.stdout)?.[1] ?? 'unknown').toLowerCase();
-  const kaMatch = /K[AC] ID:\s*(\d+)/i.exec(published.stdout);
-  const txMatch = /Tx hash:\s*(0x[0-9a-fA-F]+)/i.exec(published.stdout);
+  return parsePublishResult(published.stdout);
+}
+
+export function parsePublishResult(stdout: string): PublishResult {
+  const status = (/Status:\s*(\w+)/i.exec(stdout)?.[1] ?? 'unknown').toLowerCase();
+  const kaMatch = /K[AC] ID:\s*(\d+)/i.exec(stdout);
+  const txMatch = /Tx hash:\s*(0x[0-9a-fA-F]+)/i.exec(stdout);
   return {
     status,
     kaId: kaMatch ? BigInt(kaMatch[1]!) : undefined,
     txHash: txMatch?.[1],
-    raw: published.stdout,
+    raw: stdout,
   };
 }
 
@@ -337,6 +341,10 @@ export async function publishViaCli(
     inputFile: filePath,
     publishArgs,
   });
+  return expectPublishSuccess(result);
+}
+
+export function expectPublishSuccess(result: PublishResult): PublishResult {
   expect(
     PUBLISH_OK,
     `ka publish status="${result.status}", expected one of ${PUBLISH_OK.join('/')}\n${result.raw}`,
@@ -499,7 +507,7 @@ export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
 export function contractAt(
   state: DevnetState,
   name: string,
-  abi: string[] | ethers.InterfaceAbi,
+  abi: ethers.Interface | ethers.InterfaceAbi,
 ): ethers.Contract {
   const addr = state.addrs[name];
   if (!addr) throw new Error(`contract ${name} not resolved (not in Hub / not deployed)`);

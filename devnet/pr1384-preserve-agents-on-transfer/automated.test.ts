@@ -47,6 +47,7 @@
  *
  * Preconditions: ./scripts/devnet.sh start 6
  */
+import { contractInterface } from '../_bootstrap/contracts.js';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { ethers } from 'ethers';
 import {
@@ -61,24 +62,13 @@ import {
 
 // Wrapper NFT ABI fragments this suite needs (harness NFT_ABI lacks transferFrom
 // / getRegisteredAgents / isAgent). The wrapper name IS in state.addrs.
-const NFT_ABI = [
-  'function registerAgent(uint256 accountId, address agent) external',
-  'function getRegisteredAgents(uint256 accountId) view returns (address[])',
-  'function agentToAccountId(address agent) view returns (uint256)',
-  'function isAgent(uint256 accountId, address agent) view returns (bool)',
-  'function ownerOf(uint256 tokenId) view returns (address)',
-  'function transferFrom(address from, address to, uint256 tokenId) external',
-];
+const NFT_ABI = contractInterface('DKGPublishingConvictionNFT');
 
 // Logic contract ABI fragments. The logic contract is Hub-registered as
 // "PublishingConviction" but is NOT in the harness' precomputed state.addrs,
 // so we resolve its address via the Hub directly (state.hub carries
 // getContractAddress).
-const LOGIC_ABI = [
-  'function clearAgents(uint256 accountId) external',
-  'event AgentsCleared(uint256 indexed accountId, address indexed caller, uint256 cleared)',
-  'error NotAccountOwner(uint256 accountId, address caller)',
-];
+const LOGIC_ABI = contractInterface('PublishingConviction');
 
 const lc = (a: string): string => a.toLowerCase();
 const sortedLc = (xs: string[]): string[] => xs.map(lc).sort();

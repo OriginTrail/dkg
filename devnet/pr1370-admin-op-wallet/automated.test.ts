@@ -44,6 +44,7 @@
  *     key, never transfers the identity, and leaves node1 exactly as found.
  *   - No time-warp.
  */
+import { contractInterface } from '../_bootstrap/contracts.js';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { ethers } from 'ethers';
 import {
@@ -64,10 +65,7 @@ const OPERATIONAL_KEY_PURPOSE = 2n;
 
 // IdentityStorage read surface (confirmed in abi/IdentityStorage.json):
 //   keyHasPurpose(uint72 identityId, bytes32 _key, uint256 _purpose) -> bool
-const IDENTITY_STORAGE_ABI = [
-  'function keyHasPurpose(uint72 identityId, bytes32 key, uint256 purpose) view returns (bool)',
-  'function getIdentityId(address operational) view returns (uint72)',
-];
+const IDENTITY_STORAGE_ABI = contractInterface('IdentityStorage');
 
 /** ERC-734 key hash for an address (mirrors adapter `walletKeyHash`). */
 function walletKeyHash(address: string): string {

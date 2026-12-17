@@ -106,6 +106,7 @@
  *   - Never touches node identities / op-wallets; NEVER time-warps (that breaks
  *     in-flight RS challenges this very suite needs to land).
  */
+import { contractInterface } from '../_bootstrap/contracts.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it, expect, beforeAll } from 'vitest';
@@ -417,9 +418,7 @@ describe('PR #1385 — RS extraction reads named sub-graph KAs (live 6-node devn
       // On-chain oracle: the KA's anchored V10 merkleRoot. The shared harness's
       // `state.kas` ABI only carries getLatestMerkleRootAuthor, so build a handle
       // with the accessor we need (DKGKnowledgeAssets.json:1435-1453).
-      const kas = contractAt(s.state, 'DKGKnowledgeAssets', [
-        'function getLatestMerkleRoot(uint256) view returns (bytes32)',
-      ]);
+      const kas = contractAt(s.state, 'DKGKnowledgeAssets', contractInterface('DKGKnowledgeAssets'));
       const onChainRoot: string = await kas.getLatestMerkleRoot(s.kaId);
       expect(
         /^0x[0-9a-fA-F]{64}$/.test(onChainRoot) && !/^0x0{64}$/.test(onChainRoot),
