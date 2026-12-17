@@ -187,14 +187,14 @@ vi.mock('../src/ui/api.js', () => ({
   authHeaders: () => ({}),
 }));
 
-let stream: EventTarget;
 class ViewEvents extends EventTarget {
-  constructor() { super(); stream = this; }
+  static current: ViewEvents;
+  constructor() { super(); ViewEvents.current = this; }
   close() {}
 }
 function notifyChange(contextGraphId: string, layer: string) {
   const data = JSON.stringify({ contextGraphId, layers: [layer] });
-  stream.dispatchEvent(new MessageEvent('memory_graph_changed', { data }));
+  ViewEvents.current.dispatchEvent(new MessageEvent('memory_graph_changed', { data }));
 }
 
 vi.mock('../src/ui/hooks/useMemoryEntities.js', () => ({
