@@ -190,8 +190,10 @@ describe('the offer job', () => {
     expect(new Set(assets.published.filter((p) => p.name === `offer-${A}`).map((p) => p.kaId)).size).toBe(1);
     expect(offersOf(A).map((o) => o.signedAt)).toEqual(offersOf(A).map((o) => o.signedAt).sort((x, y) => x - y));
     expect(new Set(offersOf(A).map((o) => o.signedAt)).size).toBe(4);
-    const copies = publish.mock.calls.filter(([name]) => name === `offer-${A}`).map(([, , copy]) => copy && offerIn(copy));
-    expect(copies).toEqual([undefined, ...offersOf(A).slice(0, 3)]);
+    const calls = publish.mock.calls.filter(([name]) => name === `offer-${A}`);
+    expect(calls).toHaveLength(4);
+    expect(calls[0]![2]).toBeUndefined();
+    for (let i = 1; i < calls.length; i++) expect(calls[i]![2]).toEqual(calls[i - 1]![1]);
     expect(offersOf(B)).toHaveLength(1);
 
     // The existing signed schedule prices both of the following epochs. No new offer is needed.

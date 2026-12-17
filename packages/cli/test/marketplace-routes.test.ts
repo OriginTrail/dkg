@@ -580,7 +580,7 @@ describe('the Marketplace Context Graph at boot', () => {
     const node = {
       assertion: {
         history: vi.fn(async () => (state === undefined ? null : { state })),
-        pullFrom: step('pullFrom'), discard: step('discard'), create: step('create'), write: step('write'), promote: step('promote'),
+        replacePublicDraft: step('replace'), discard: step('discard'), create: step('create'), write: step('write'), promote: step('promote'),
       },
       publishFromFinalizedAssertion: vi.fn(async () => ({ status, kaId: 42n })),
       recoverRfc64ConfirmedCatalogObligationV1: vi.fn(async () => undefined),
@@ -600,9 +600,9 @@ describe('the Marketplace Context Graph at boot', () => {
     }
     expect(published).toEqual({
       undefined: ['create', 'write', 'promote'],
-      promoted: ['pullFrom:swm', 'discard', 'create', 'write', 'promote'],
-      published: ['pullFrom:vm', 'discard', 'create', 'write', 'promote'],
-      finalized: ['pullFrom:vm', 'discard', 'create', 'write', 'promote'],
+      promoted: ['replace:swm', 'promote'],
+      published: ['replace:vm', 'promote'],
+      finalized: ['replace:vm', 'promote'],
       created: ['discard', 'create', 'write', 'promote'],
       discarded: ['create', 'write', 'promote'],
     });
@@ -611,13 +611,11 @@ describe('the Marketplace Context Graph at boot', () => {
     for (const layerState of ['published', 'finalized'] as const) {
       state = layerState;
       await assets.publish('offer-a', quads, previous);
-      expect(node.assertion.pullFrom).toHaveBeenLastCalledWith('graph', 'offer-a', 'vm', {
-        onConflict: 'replace', vmPublicCopy: previous,
-      });
+      expect(node.assertion.replacePublicDraft).toHaveBeenLastCalledWith('graph', 'offer-a', 'vm', quads, previous);
     }
     state = 'promoted';
     await assets.publish('offer-a', quads, previous);
-    expect(node.assertion.pullFrom).toHaveBeenLastCalledWith('graph', 'offer-a', 'swm', { onConflict: 'replace' });
+    expect(node.assertion.replacePublicDraft).toHaveBeenLastCalledWith('graph', 'offer-a', 'swm', quads);
     status = 'tentative';
     await expect(assets.publish('offer-a', quads)).rejects.toThrow(/not confirmed on chain \(tentative\)/);
     await assets.recover({ version: 1 });
@@ -639,7 +637,7 @@ describe('the Marketplace Context Graph at boot', () => {
     const node = {
       assertion: {
         history: vi.fn(async () => ({ state })),
-        pullFrom: mutation('pullFrom'), discard: mutation('discard'), create: mutation('create'), write: mutation('write'),
+        replacePublicDraft: mutation('replace'), discard: mutation('discard'), create: mutation('create'), write: mutation('write'),
         promote: vi.fn(async () => {
           steps.push(unfinished ? 'promote, finishing the one left' : 'promote');
           unfinished = false;
@@ -651,10 +649,10 @@ describe('the Marketplace Context Graph at boot', () => {
     };
     const assets = offerAssetsIn(node as unknown as DKGAgent, 'graph', () => true);
     expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
-    expect(steps).toEqual(['promote, finishing the one left', 'pullFrom:swm', 'discard', 'create', 'write', 'promote']);
-    expect(node.assertion.write).toHaveBeenLastCalledWith('graph', 'offer-a', quads);
+    expect(steps).toEqual(['promote, finishing the one left', 'replace:swm', 'promote']);
+    expect(node.assertion.replacePublicDraft).toHaveBeenLastCalledWith('graph', 'offer-a', 'swm', quads);
     // Any other error fails the publish as it is.
-    node.assertion.discard.mockRejectedValueOnce(Object.assign(new Error('store unavailable'), { code: 'STORE_UNAVAILABLE' }));
+    node.assertion.replacePublicDraft.mockRejectedValueOnce(Object.assign(new Error('store unavailable'), { code: 'STORE_UNAVAILABLE' }));
     await expect(assets.publish('offer-a', quads)).rejects.toThrow('store unavailable');
   });
 });

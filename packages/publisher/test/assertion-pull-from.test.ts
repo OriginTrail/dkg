@@ -525,18 +525,64 @@ describe('rootless assertionPullFrom', () => {
     const lifecycle = assertionLifecycleUri(CG, AGENT, NAME);
     const meta = contextGraphMetaUri(CG);
     const pointer = q(lifecycle, `${DKG}vmCurrentAssertion`, `"${finalized.merkleRoot.slice(2)}"`, meta);
-    const pull = (copy = vmPublicCopy) => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { vmPublicCopy: copy });
-    await expect(pull()).rejects.toThrow('Merkle mismatch');
+    const version = (v: string) => q(scope.ual, DKG + 'assertionVersion',
+      `"${v}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta);
+    const confirmed = q(scope.ual, DKG + 'status', '"confirmed"', meta);
+    const current = version(String(scope.assertionVersion));
+    const replacement = [q(ENTITY_3, SCHEMA, '"Renewed"')];
+    const replace = (copy = vmPublicCopy) =>
+      publisher.assertionReplacePublicDraft(CG, NAME, AGENT, 'vm', replacement, copy);
+    const unchanged = async () => expect(await publisher.assertionQuery(CG, NAME, AGENT)).toHaveLength(0);
+    await store.insert([confirmed, current]);
+    await expect(replace()).rejects.toThrow('confirmed VM');
     await store.insert([pointer]);
-    await expect(pull(wrong)).rejects.toThrow('Merkle mismatch');
-    await expect(pull(vmPublicCopy.slice(1))).rejects.toThrow('triple-count mismatch');
+    await expect(replace(wrong)).rejects.toThrow('Merkle mismatch');
+    await expect(replace(vmPublicCopy.slice(1))).rejects.toThrow('triple-count mismatch');
     const other = { ...pointer, object: `"${'0'.repeat(64)}"` };
-    await store.insert([other]);
-    await expect(pull()).rejects.toThrow('Merkle mismatch');
-    await store.delete([other]);
-    expect(await publisher.assertionQuery(CG, NAME, AGENT)).toHaveLength(0);
-    await expect(pull()).resolves.toMatchObject({ seededPublic: 2, seededPrivate: 0 });
-    expect(new Set((await publisher.assertionQuery(CG, NAME, AGENT)).map(key))).toEqual(new Set(vmPublicCopy.map(key)));
+    const reservation = q(lifecycle, DKG + 'reservedUal', JSON.stringify(scope.ual), meta);
+    const different = { ...reservation, object: '"did:dkg:stale"' };
+    for (const [valid, invalid] of [[pointer, other], [reservation, different]] as const) {
+      await store.insert([invalid]);
+      await expect(replace()).rejects.toThrow('confirmed VM');
+      await unchanged();
+      await store.delete([valid]);
+      await expect(replace()).rejects.toThrow('confirmed VM');
+      await unchanged();
+      await store.delete([invalid]);
+      await store.insert([valid]);
+    }
+    // Same Merkle root, different confirmed version. The old seal cannot authorize replacement.
+    const next = version(String(BigInt(scope.assertionVersion) + 1n));
+    await store.insert([next]);
+    await expect(replace()).rejects.toThrow('confirmed VM');
+    await store.delete([current]);
+    await expect(replace()).rejects.toThrow('confirmed VM');
+    await unchanged();
+    await store.delete([next]);
+    await store.insert([current]);
+    await store.dropGraph(vm);
+    await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, 'vm', replacement))
+      .rejects.toMatchObject({ code: 'PULL_FROM_EMPTY_SOURCE' });
+    await expect(replace(wrong)).rejects.toThrow('Merkle mismatch');
+    await unchanged();
+    await replace();
+    expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(replacement.map(key));
+  });
+
+  it('cannot reopen an archived seal when the same root is confirmed at a newer version', async () => {
+    const { publisher, store } = await makePublisher();
+    const prior = await seedShared(publisher, store);
+    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    const before = await publisher.assertionQuery(CG, NAME, AGENT);
+    const meta = contextGraphMetaUri(CG);
+    await store.insert([
+      q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(prior.merkleRoot.slice(2)), meta),
+      q(prior.kaUal, DKG + 'status', '"confirmed"', meta),
+      q(prior.kaUal, DKG + 'assertionVersion', `"${BigInt(prior.assertionVersion) + 1n}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta),
+    ]);
+    await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, 'vm',
+      [q(ENTITY_3, SCHEMA, '"New"')], prior.publicQuads)).rejects.toThrow('confirmed VM');
+    expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual(before);
   });
 
   it('reads only the UAL-derived VM graph, never broad VM or data-graph decoys', async () => {

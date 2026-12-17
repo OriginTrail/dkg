@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { assertionLifecycleUri, contextGraphMetaUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
+import { createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
 import { expect, it, vi } from 'vitest';
 // Avoid loading a second copy of the agent via the daemon readiness timer.
 vi.mock('../src/daemon/context-graph-readiness-repeat.js', () => ({ CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS: [] }));
@@ -29,24 +29,32 @@ it('reopens the same named marketplace asset after successive confirmed updates'
       expect(history?.vmCurrentAssertion).toBeTruthy();
       expect(history?.state).toBe('published');
       if (index === 3) {
-        // Advance the local lifecycle without changing the confirmed VM pointer or seal.
-        const marker = {
-          subject: assertionLifecycleUri(cg, history!.agentAddress, name), graph: contextGraphMetaUri(cg),
-          predicate: 'http://dkg.io/ontology/state', object: '"published"',
-        };
-        await agent.store.delete([marker]);
-        await agent.store.insert([{ ...marker, object: '"finalized"' }]);
-        expect((await agent.assertion.history(cg, name))?.state).toBe('finalized');
+        // Finalize a real unpublished successor. The archived VM seal is
+        // still the only valid proof for the previous signed offer.
+        await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
+        await agent.assertion.write(cg, name, [
+          { subject: 'urn:local:revision', predicate: 'urn:note', object: '"not published"' },
+        ]);
+        await agent.assertion.finalize(cg, name);
+        const pending = await agent.assertion.history(cg, name);
+        expect(pending?.wmCurrentAssertion).toBeTruthy();
+        expect(pending?.vmCurrentAssertion).toBe(history!.vmCurrentAssertion);
+        expect(pending?.wmCurrentAssertion).not.toBe(pending?.vmCurrentAssertion);
       }
       const scope = createGraphKnowledgeAssetScope(history!.reservedUal!, index);
       const vm = knowledgeAssetLayerGraphUri(cg, MemoryLayer.VerifiableMemory, scope);
       // Simulate a local projection that has drifted since the last receipt.
       await agent.store.dropGraph(vm);
-      await agent.store.insert(previous!.map(q => ({ ...q, graph: vm,
-        object: q.predicate.endsWith('#pricePerUnit') ? '"998"' : q.object })));
-      await expect(agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' }))
-        .rejects.toThrow('Merkle mismatch');
+      if (index === 2) {
+        await agent.store.insert(previous!.map(q => ({ ...q, graph: vm,
+          object: q.predicate.endsWith('#pricePerUnit') ? '"998"' : q.object })));
+      }
+      const before = await agent.assertion.query(cg, name);
+      await expect(publishOfferAsset(agent, cg, name, quads)).rejects.toThrow(
+        index === 2 ? 'Merkle mismatch' : 'No exact VM content',
+      );
       await expect(publishOfferAsset(agent, cg, name, quads, quads)).rejects.toThrow('Merkle mismatch');
+      expect(await agent.assertion.query(cg, name)).toEqual(before);
     }
     const result = await publishOfferAsset(agent, cg, name, quads, previous);
     ids.add(result.kaId);

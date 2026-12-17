@@ -14,20 +14,24 @@ import { readLocalAgentSubscriptionAdmission } from './context-graph-subscriptio
 
 /**
  * Stage `quads` as the asset `name` (created, written and shared, which seals
- * it). Writes add to a draft, so a sealed version is first reopened from the
- * layer it is in and its draft discarded, then the whole offer written anew.
+ * it). The publisher verifies a sealed source and replaces the entire public
+ * draft under its lifecycle lock, without staging the prior offer in WM.
  */
 async function stageOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[], previous?: OfferQuad[]): Promise<void> {
-  const state = (await agent.assertion.history(contextGraphId, name))?.state;
-  if (state === 'promoted' || state === 'published' || state === 'finalized') {
-    await agent.assertion.pullFrom(contextGraphId, name, state === 'promoted' ? 'swm' : 'vm', {
-      onConflict: 'replace',
-      ...(state !== 'promoted' && previous ? { vmPublicCopy: previous } : {}),
-    });
+  const history = await agent.assertion.history(contextGraphId, name);
+  const state = history?.state;
+  // Finalizing a new WM revision can leave the state at created. Its
+  // divergent WM pointer must never displace the last confirmed VM seal.
+  const pending = state === 'created' && history?.vmCurrentAssertion
+    && history.wmCurrentAssertion && history.wmCurrentAssertion !== history.vmCurrentAssertion;
+  if (state === 'promoted' || state === 'published' || state === 'finalized' || pending) {
+    if (state === 'promoted') await agent.assertion.replacePublicDraft(contextGraphId, name, 'swm', quads);
+    else await agent.assertion.replacePublicDraft(contextGraphId, name, 'vm', quads, previous);
+  } else {
+    if (state !== undefined && state !== 'discarded') await agent.assertion.discard(contextGraphId, name);
+    await agent.assertion.create(contextGraphId, name);
+    await agent.assertion.write(contextGraphId, name, quads);
   }
-  if (state !== undefined && state !== 'discarded') await agent.assertion.discard(contextGraphId, name);
-  await agent.assertion.create(contextGraphId, name);
-  await agent.assertion.write(contextGraphId, name, quads);
   await agent.assertion.promote(contextGraphId, name);
 }
 

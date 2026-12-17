@@ -5,7 +5,7 @@ import {
   type AssertionSeal, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
 import type { GraphManager, Quad, TripleStore } from '@origintrail-official/dkg-storage';
-import { readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { matchesReservation, readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { resolveKnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 import { assertNoKnowledgeAssetPayloadNamedGraphs } from './knowledge-asset-graph-policy.js';
@@ -43,10 +43,8 @@ export async function verifyPullRecoverySeal(input: PullRecoveryProof): Promise<
   const lifecycle = await readAssertionLifecycleRecord(
     store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation',
   );
-  const reservedUals = lifecycle.bindings.filter((row) => row.p === 'http://dkg.io/ontology/reservedUal');
   const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
-  if (reservedUals.length !== 1 || lifecycle.reservedUal !== scope.ual
-    || lifecycle.number !== BigInt(scope.kaNumber)) return undefined;
+  if (!matchesReservation(lifecycle, scope)) return undefined;
   if (!shareComplete) return undefined;
 
   // A partial clear can only REMOVE fields. Conflicting surviving fields may

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
-import { assertSafeIri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
+import { VM_CURRENT_ASSERTION_PRED } from './metadata.js';
+import { type GraphKnowledgeAssetScope, assertSafeIri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
@@ -9,6 +10,33 @@ export interface AssertionLifecycleRecord {
   readonly hasKaId: boolean;
   readonly number?: bigint;
   readonly reservedUal?: string;
+}
+
+export function matchesReservation(record: AssertionLifecycleRecord, scope: GraphKnowledgeAssetScope): boolean {
+  const uals = record.bindings.filter(row => row.p === 'http://dkg.io/ontology/reservedUal');
+  return uals.length === 1 && record.reservedUal === scope.ual && record.number === BigInt(scope.kaNumber);
+}
+
+/** A lifecycle root alone cannot distinguish two versions with the same content. */
+export async function matchesConfirmedVm(
+  store: TripleStore, contextGraphId: string, record: AssertionLifecycleRecord,
+  scope: GraphKnowledgeAssetScope, root: Uint8Array,
+): Promise<boolean> {
+  const heads = record.bindings.filter(row => row.p === VM_CURRENT_ASSERTION_PRED);
+  if (!matchesReservation(record, scope) || heads.length !== 1
+    || heads[0]?.o !== `"${ethers.hexlify(root).slice(2)}"`) return false;
+  const result = await store.query(`SELECT ?status ?version WHERE {
+    GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> {
+      <${assertSafeIri(scope.ual)}> <http://dkg.io/ontology/status> ?status ;
+        <http://dkg.io/ontology/assertionVersion> ?version .
+    }
+  }`);
+  if (result.type !== 'bindings' || result.bindings.length !== 1) return false;
+  const row = result.bindings[0];
+  if (row?.status !== '"confirmed"' || typeof row.version !== 'string') return false;
+  const version = parseRdfLiteralTerm(row.version);
+  return version?.kind === 'typed' && version.datatype === 'http://www.w3.org/2001/XMLSchema#integer'
+    && version.value === String(scope.assertionVersion);
 }
 
 /** One identity decoder. Reservations require exact RDF integers; ordinary

@@ -15,8 +15,6 @@ export interface AssertionPullFromOptions {
   onConflict?: 'reject' | 'replace';
   /** Verify an existing draft without writes. Retain this tuple before the original pull. */
   recoverExact?: ExactPullSource;
-  /** Optional local backup of a public VM assertion. Requires the exact confirmed lifecycle and seal. */
-  vmPublicCopy?: readonly Quad[];
 }
 
 export interface AssertionDraftEvidence extends ExactPullSource {
@@ -63,7 +61,6 @@ export function snapshotAssertionPullOptions(opts?: AssertionPullFromOptions): A
   return opts ? {
     ...opts,
     recoverExact: parseExactPullSource(opts.recoverExact, opts.onConflict),
-    vmPublicCopy: opts.vmPublicCopy?.map(quad => ({ ...quad })),
   } : undefined;
 }
 

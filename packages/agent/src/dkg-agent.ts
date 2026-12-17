@@ -3792,6 +3792,14 @@ export class DKGAgent extends DKGAgentBase {
         const queryAgentAddress = opts?.agentAddress ?? agentAddress;
         return agent.publisher.assertionQueryPrivate(contextGraphId, name, queryAgentAddress, opts?.subGraphName);
       },
+      /** Local seller replacement. The previous signed payload is only proof of a confirmed VM copy. */
+      async replacePublicDraft(
+        contextGraphId: string, name: string, layer: 'swm' | 'vm',
+        quads: readonly import('@origintrail-official/dkg-storage').Quad[],
+        previous?: readonly import('@origintrail-official/dkg-storage').Quad[],
+      ) {
+        return agent.publisher.assertionReplacePublicDraft(contextGraphId, name, agentAddress, layer, quads, previous);
+      },
       /** Re-open a sealed rootless KA from its exact SWM/VM graph. */
       async pullFrom(
         contextGraphId: string,
@@ -3802,7 +3810,6 @@ export class DKGAgent extends DKGAgentBase {
         const pullAgentAddress = opts?.agentAddress ?? agentAddress;
         return agent.publisher.assertionPullFrom(contextGraphId, name, pullAgentAddress, sourceLayer, {
           ...(opts?.subGraphName !== undefined ? { subGraphName: opts.subGraphName } : {}),
-          ...(opts?.vmPublicCopy !== undefined ? { vmPublicCopy: opts.vmPublicCopy } : {}),
           ...(opts?.recoverExact !== undefined ? { recoverExact: opts.recoverExact } : {}),
           ...(opts?.onConflict !== undefined ? { onConflict: opts.onConflict } : {}),
         });
