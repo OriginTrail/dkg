@@ -138,10 +138,8 @@ async function execute(): Promise<void> {
       author.waitFor('ready'),
       receiver.waitFor('ready'),
     ]);
-    assertGate2HarnessReadyV1(authorReady, 'author', launchReceipt.manifest.manifestDigest);
-    assertGate2HarnessReadyV1(receiverReady, 'receiver', launchReceipt.manifest.manifestDigest);
-    exact(authorReady.finalizedVmRuntime, false, 'author finalized VM runtime');
-    exact(receiverReady.finalizedVmRuntime, true, 'receiver finalized VM runtime');
+    assertGate2HarnessReadyV1(authorReady, 'author', launchReceipt.manifest.manifestDigest, 'off');
+    assertGate2HarnessReadyV1(receiverReady, 'receiver', launchReceipt.manifest.manifestDigest, 'vm');
     requireCondition(authorReady.peerId !== receiverReady.peerId, 'peer identities are distinct');
     requireCondition(
       authorReady.processId !== receiverReady.processId

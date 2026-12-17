@@ -119,8 +119,8 @@ async function execute(): Promise<void> {
       author.waitFor('ready'),
       receiver.waitFor('ready'),
     ]);
-    assertGate2HarnessReadyV1(authorReady, 'author', launch.manifest.manifestDigest);
-    assertGate2HarnessReadyV1(receiverReady, 'receiver', launch.manifest.manifestDigest);
+    assertGate2HarnessReadyV1(authorReady, 'author', launch.manifest.manifestDigest, 'off');
+    assertGate2HarnessReadyV1(receiverReady, 'receiver', launch.manifest.manifestDigest, 'off');
     requireCapabilities(authorReady, 'author');
     requireCapabilities(receiverReady, 'receiver');
     const authorPeerId = requiredString(authorReady.peerId, 'author peer ID');

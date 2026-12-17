@@ -29,3 +29,15 @@ export function parseFinalizedMode(input: string | undefined) {
   }
   return { kind: 'vm', config: parseFinalizedVmHarnessConfigV1(input) } as const;
 }
+
+/** Ready reports what actually started. Keep the legacy boolean consistent with the kind. */
+export function finalizedReady(kind: FinalizedMode['kind']) {
+  return { finalizedRuntimeKind: kind, finalizedVmRuntime: kind === 'vm' };
+}
+
+export function assertFinalizedReady(event: Record<string, unknown>, expected: FinalizedMode['kind']) {
+  const { finalizedRuntimeKind, finalizedVmRuntime } = finalizedReady(expected);
+  if (event.finalizedRuntimeKind !== finalizedRuntimeKind || event.finalizedVmRuntime !== finalizedVmRuntime) {
+    throw new Error(`Expected finalized runtime ${expected} in adapter ready event`);
+  }
+}

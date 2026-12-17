@@ -1,4 +1,4 @@
-import { finalizedEnvironment, type FinalizedMode } from './finalized-mode.ts';
+import { assertFinalizedReady, finalizedEnvironment, type FinalizedMode } from './finalized-mode.ts';
 import { mkdtempSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -161,7 +161,9 @@ export function assertGate2HarnessReadyV1(
   event: Gate2AgentEvent,
   expectedRole: Gate2HarnessAgentRoleV1,
   runtimeManifestDigest: string,
+  expectedKind: FinalizedMode['kind'],
 ): void {
+  assertFinalizedReady(event, expectedKind);
   exact(event.role, expectedRole, 'ready role');
   exact(event.adapterId, GATE2_REAL_DKG_AGENT_ADAPTER_ID, 'ready adapter');
   exact(event.protocolVersion, GATE2_ADAPTER_PROTOCOL_VERSION, 'ready protocol');

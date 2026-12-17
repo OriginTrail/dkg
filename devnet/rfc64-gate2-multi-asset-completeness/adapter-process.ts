@@ -1,4 +1,4 @@
-import { parseFinalizedMode } from './finalized-mode.ts';
+import { finalizedReady, parseFinalizedMode } from './finalized-mode.ts';
 import { mkdir, open, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
@@ -228,7 +228,7 @@ async function boot(): Promise<void> {
     processId: process.pid,
     processIdentity,
     runtimeBuildManifestDigest,
-    finalizedVmRuntime: mode.kind === 'vm',
+    ...finalizedReady(finalizedVmRuntime === undefined ? 'off' : 'vm'),
     startupRepair: null,
   });
 }

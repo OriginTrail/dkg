@@ -168,10 +168,9 @@ async function execute(): Promise<void> {
       providerB.waitFor('ready'),
       receiver.waitFor('ready'),
     ]);
-    assertGate2HarnessReadyV1(authorReady, 'author', launch.manifest.manifestDigest);
+    assertGate2HarnessReadyV1(authorReady, 'author', launch.manifest.manifestDigest, 'off');
     for (const ready of [providerAReady, providerBReady, receiverReady]) {
-      assertGate2HarnessReadyV1(ready, 'receiver', launch.manifest.manifestDigest);
-      exact(ready.finalizedVmRuntime, true, 'receiver finalized VM runtime');
+      assertGate2HarnessReadyV1(ready, 'receiver', launch.manifest.manifestDigest, 'vm');
     }
     const authorPeerId = requiredString(authorReady.peerId, 'author peer ID');
     const providerAPeerId = requiredString(providerAReady.peerId, 'provider A peer ID');

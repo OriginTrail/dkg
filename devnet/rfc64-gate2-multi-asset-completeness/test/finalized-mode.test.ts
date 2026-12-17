@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { finalizedEnvironment, parseFinalizedMode, type FinalizedMode } from '../finalized-mode.ts';
+import { assertFinalizedReady, finalizedReady, finalizedEnvironment, parseFinalizedMode, type FinalizedMode } from '../finalized-mode.ts';
 
 const mode = {
   kind: 'vm',
@@ -31,4 +31,15 @@ test('rejects ambiguous, malformed and oversized inputs', () => {
     assert.throws(() => parseFinalizedMode(JSON.stringify(input)));
   }
   assert.throws(() => parseFinalizedMode(' '.repeat(1_000_001)));
+});
+
+test('ready requires the expected runtime and a consistent compatibility flag', () => {
+  for (const kind of ['off', 'vm'] as const) {
+    const ready = finalizedReady(kind);
+    assert.deepEqual(ready, { finalizedRuntimeKind: kind, finalizedVmRuntime: kind === 'vm' });
+    assertFinalizedReady(ready, kind);
+    assert.throws(() => assertFinalizedReady({ finalizedVmRuntime: kind === 'vm' }, kind));
+    assert.throws(() => assertFinalizedReady({ ...ready, finalizedVmRuntime: kind !== 'vm' }, kind));
+    assert.throws(() => assertFinalizedReady(ready, kind === 'vm' ? 'off' : 'vm'));
+  }
 });

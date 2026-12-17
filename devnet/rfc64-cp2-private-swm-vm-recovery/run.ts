@@ -155,10 +155,8 @@ async function execute(): Promise<void> {
       author.waitFor('ready'),
       receiver.waitFor('ready'),
     ]);
-    assertGate2HarnessReadyV1(authorReady, 'author', launch.manifest.manifestDigest);
-    assertGate2HarnessReadyV1(receiverReady, 'receiver', launch.manifest.manifestDigest);
-    exact(authorReady.finalizedVmRuntime, false, 'author finalized VM runtime');
-    exact(receiverReady.finalizedVmRuntime, true, 'receiver finalized VM runtime');
+    assertGate2HarnessReadyV1(authorReady, 'author', launch.manifest.manifestDigest, 'off');
+    assertGate2HarnessReadyV1(receiverReady, 'receiver', launch.manifest.manifestDigest, 'vm');
     const authorPeerId = requiredString(authorReady.peerId, 'author peer ID');
     const receiverPeerId = requiredString(receiverReady.peerId, 'receiver peer ID');
     if (authorPeerId === receiverPeerId) throw new Error('private canary peer IDs are equal');
