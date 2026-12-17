@@ -257,7 +257,7 @@ describe('the marketplace buyer on Hardhat', () => {
       ['function setLastSettledWindow(uint256 accountId, uint16 w)'],
       new Wallet(HARDHAT_KEYS.DEPLOYER, createProvider()),
     );
-    expect(await chain.getServiceSubscriptionsVersion()).toBe('1.5.0');
+    expect(await chain.getServiceSubscriptionsVersion()).toBe('1.6.0');
     expect(await chain.getPublishingConvictionVersion()).toBe('10.5.0');
 
     // What PublishingConviction 10.0.8 and 10.1.0 left every account they created: scheduled in full.
