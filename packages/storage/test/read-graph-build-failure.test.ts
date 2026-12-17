@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ReadGraphKey } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
@@ -8,11 +11,13 @@ import {
   ReadGraphBuildTrace, describeReadGraphBuildFailure, readGraphBuildFailureOf, type ReadGraphBuildFailure,
 } from '../src/read-graph/build-trace.js';
 import { ReadGraphBuilder } from '../src/read-graph/builder.js';
+import { useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
 import { wrapReadGraphLayer } from '../src/read-graph/read-graph-store.js';
 import { buildReadGraph, markReadGraphDirty, type ReadGraphBatching, type ReadGraphJobContext } from '../src/read-graph/rebuild.js';
 import {
   readGraphHeldTripleCount, readGraphHoldsTripleAsk, readGraphMemberStreamQuery, readGraphMemberTriplesWithin,
 } from '../src/read-graph/statements.js';
+import { startReadGraphs } from '../src/read-graph/startup.js';
 import { StoreOperationTimeoutError } from '../src/store-operation-timeout.js';
 import { noteStoreRequestFailure, type StoreRequestFailure } from '../src/store-request-failure.js';
 import type { QueryResult, UpdateOptions } from '../src/triple-store.js';
@@ -54,8 +59,10 @@ const keyedCopy = (sparql: string, graph: string) =>
   sparql.startsWith('INSERT { GRAPH <') && copiedGraphs(sparql) === undefined && sparql.includes(`GRAPH <${graph}> { ?s ?p ?o }`);
 
 const stores: FailingStore[] = [];
+const dirs: string[] = [];
 afterEach(async () => {
   for (const store of stores.splice(0)) await store.close();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 let sequence = 0;
@@ -86,7 +93,7 @@ async function open(large = 0, reads: 'pages' | 'streamed' | 'whole' = 'pages') 
   ]);
   const context: ReadGraphJobContext = { store, batching: BATCHING };
   const [vm] = fixture.keys as [ReadGraphKey];
-  return { fixture, adapter, store, context, extra, big, vm, wholeVm: fixture.readGraphs.wholeVm };
+  return { fixture, adapter, layer, store, context, extra, big, vm, wholeVm: fixture.readGraphs.wholeVm };
 }
 
 /** Build a read graph, which fails: where the build was when it failed. */
@@ -282,6 +289,33 @@ describe('a read-graph build that fails says where', () => {
       + `earlier: 1 failure(s) the job went on from: copy of listed graphs [${update}])`,
     ]);
     expect(retrying).toMatchObject([{ readGraph: wholeVm, error: 'blazegraph update exceeded its store deadline after 30000ms' }]);
+  });
+
+  it('in a build that a start-up let go on from its record, as in any build', async () => {
+    const { adapter, context, extra, fixture, layer, vm } = await open();
+    const dataDir = mkdtempSync(join(tmpdir(), 'read-graph-failure-'));
+    dirs.push(dataDir);
+    // The data directory's journal takes the marks the store refuses, as a start-up in it makes it.
+    useReadGraphMarkJournal(layer.runtime, dataDir);
+    // The build stops at the copy of `/r11` with an error that is no timeout, and leaves its record.
+    adapter.failUpdate = (sparql) => (copiedGraphs(sparql)?.includes(extra[1]!) ? new Error('connection reset') : undefined);
+    await expect(buildReadGraph({ ...context, dataDir }, vm)).rejects.toThrow('connection reset');
+    // A new process over the same store, whose start-up lets the build go on.
+    const next = guardReadGraphPartition(wrapReadGraphLayer(adapter, { backend: 'oxigraph', readGraphs: { workingMemoryIdentity: IDENTITY } }));
+    const logs: string[] = [];
+    await startReadGraphs(next, { dataDir, maintains: (key) => key.scope.contextGraphId === fixture.contextGraphId, log: (line) => logs.push(line) });
+    expect(logs).toContain('1 read-graph build(s) an earlier process left go on where they stopped');
+    // The build goes on from `/r11`, and the copy of `/r12` times out.
+    const copied: string[] = [];
+    adapter.failUpdate = (sparql) => {
+      copied.push(...(copiedGraphs(sparql) ?? []));
+      return copiedGraphs(sparql)?.includes(extra[2]!) ? timeout('update') : undefined;
+    };
+    expect(await failure({ store: next, dataDir, batching: BATCHING }, vm)).toEqual({
+      step: 'copy of listed graphs', batch: { graphs: 1, triples: 2, send: [2, 2] }, request: UPDATE,
+      earlier: [{ step: 'copy of listed graphs', request: UPDATE }], earlierCount: 1,
+    });
+    expect(copied).toEqual([extra[1], extra[2], extra[2]]);
   });
 });
 
