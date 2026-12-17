@@ -139,7 +139,7 @@ export async function handleNodeUIRequest(
 
   // --- Relay observability ---
   //
-  // Live relay-server stats. Always 404 on edge nodes (no relay).
+  // Live relay-server stats. Always 404 on nodes that don't serve relay.
   // Per-reservee detail is included here but NOT in the periodic
   // snapshot table — the array is unbounded with reservation count
   // and not useful for time-series graphing.
@@ -147,11 +147,8 @@ export async function handleNodeUIRequest(
     if (!relayStatsProvider) {
       return json(res, 404, {
         error: 'relay-stats-not-available',
-        // nodeRole: "core" alone is sufficient — `DKGNode.start()`
-        // defaults `enableRelayServer` to true when role is core.
-        // `enableRelayServer: true` is only required to override the
-        // default on a non-core node, which is unusual.
-        message: 'This node is not running a relay server (set nodeRole: "core" in config.json).',
+        // Core serves by default, but `enableRelayServer` overrides either role.
+        message: 'This node is not running a relay server (set "enableRelayServer": true in config.json and restart to serve).',
       });
     }
     const stats = relayStatsProvider();

@@ -9,6 +9,7 @@ export {
   catchupPlaneProvenBySelectedScope,
   catchupPlaneProvenByUnanimousEmpty,
   catchupPlaneReady,
+  catchupRoundBrokeOffAnswer,
   catchupUnanimousEmptyPersistable,
   type CatchupPhaseProgress,
   type CatchupPlaneCompletionEvidence,

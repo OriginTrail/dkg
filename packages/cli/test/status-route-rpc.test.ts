@@ -254,6 +254,29 @@ async function requestStatusWithAgent(
   }
 }
 
+describe('/api/status relay overrides', () => {
+  it.each([
+    { nodeRole: 'edge', enableRelayServer: true },
+    { nodeRole: 'core', enableRelayServer: false },
+  ])('reports the $nodeRole role with enableRelayServer=$enableRelayServer', async ({ nodeRole, enableRelayServer }) => {
+    const getRelayStats = vi.fn(() => ({
+      capacity: 100, reservationCount: 3, activeCircuits: 2, bytesIn: 4n, bytesOut: 5n,
+    }));
+    const { status, body } = await requestStatusWithAgent(
+      { node: { libp2p: { getConnections: () => [] }, getRelayStats } },
+      { nodeRole, enableRelayServer },
+    );
+    expect(status).toBe(200);
+    expect(body.nodeRole).toBe(nodeRole);
+    expect(body.relay.isCore).toBe(nodeRole === 'core');
+    expect(getRelayStats).toHaveBeenCalledTimes(enableRelayServer ? 1 : 0);
+    expect(body.relay).toMatchObject({
+      reservationsHeld: enableRelayServer ? 3 : 0,
+      reservationCapacity: enableRelayServer ? 100 : null,
+    });
+  });
+});
+
 describe('/api/wallets/balances governed transport', () => {
   const hubAddress = '0x1111111111111111111111111111111111111111';
   const tokenAddress = '0x2222222222222222222222222222222222222222';

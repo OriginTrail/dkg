@@ -379,7 +379,7 @@ export interface PublishOpts {
   allowedPeers?: string[];
   /** Target sub-graph within the context graph (e.g. "code", "decisions"). */
   subGraphName?: string;
-  /** Optional on-chain publish lifetime override in epochs. */
+  /** Initial lifetime in epochs. A value shorter or longer than the PCA lock charges full TRAC to the signer. */
   publishEpochs?: number;
   /** Optional token-pricing basis for graph-scoped initial publications. */
   pricingPolicy?: PublicationPricingPolicy;
@@ -1583,15 +1583,10 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig {
    * history API returns `events: []` gracefully.
    */
   metadataProvenanceEvents?: boolean;
-  /**
-   * Core Node relay-server capacity tuning. Forwarded straight into
-   * `DKGNodeConfig.relayServerCapacity` — sets the maximum number of
-   * simultaneous circuit-relay v2 reservations this node will hold.
-   * HOP/STOP stream caps and `connectionManager.maxConnections` are
-   * derived at a 1:2 ratio. Default 1024 when omitted on a Core Node;
-   * ignored on edge nodes (with a startup warning). Invalid values
-   * fall back to the default. See `packages/core/src/types.ts` for
-   * the full rationale + ulimit -n requirements.
+  /** Serve circuit relay v2 independently of role. Defaults on for Core and off for Edge. */
+  enableRelayServer?: boolean;
+  /** Maximum concurrent relay reservations. Defaults to 1024 when serving.
+   * Ignored when disabled. See packages/cli/README.md for resource sizing.
    */
   relayServerCapacity?: number;
   /**

@@ -12,8 +12,9 @@
  * a changed membership marks its read graphs dirty. Jobs run one at a time per
  * backend (`withReadGraphBackgroundSlot`), on the store's background lane.
  * A job that fails is tried again after a delay that doubles up to ten
- * minutes; one that a newer change of its row overtook is tried again at the
- * next pass. `close()` aborts the job in progress and waits for it.
+ * minutes, and goes on from the progress the failed one recorded; one that a
+ * newer change of its row overtook is tried again at the next pass. `close()`
+ * aborts the job in progress and waits for it.
  */
 
 import { AsyncResource } from 'node:async_hooks';
@@ -21,6 +22,7 @@ import { CoalescingRecurringTask, compareCodePoint, parseReadGraphIri, readGraph
 import { withDefaultStoreWorkPriority } from '../store-priority-scheduler.js';
 import type { TripleStore } from '../triple-store.js';
 import { isReadGraphSnapshotImportHeld } from './snapshot-import-state.js';
+import { describeReadGraphBuildFailure, readGraphBuildFailureOf } from './build-trace.js';
 import { readGraphRuntimeOf } from './read-graph-store.js';
 import { buildReadGraph, refreshReadGraphRegistry, type ReadGraphBatching, type ReadGraphJobResult } from './rebuild.js';
 import { CURRENT_READ_GRAPH_VERSIONS, servingReadGraphGeneration, type ReadGraphVersions } from './state.js';
@@ -152,7 +154,8 @@ export class ReadGraphBuilder {
       } catch (error) {
         if (signal.aborted) throw error;
         this.#retry(readGraph, error);
-        this.#options.warn?.(`Read graph ${readGraph} could not be built: ${messageOf(error)}`);
+        // Where the build failed, the store request that failed and the earlier failures it went on from (`./build-trace.ts`).
+        this.#options.warn?.(`Read graph ${readGraph} could not be built: ${messageOf(error)}${describeReadGraphBuildFailure(readGraphBuildFailureOf(error))}`);
       } finally {
         this.#building = undefined;
         this.#pending -= 1;
@@ -180,7 +183,8 @@ export class ReadGraphBuilder {
     } catch {
       // The size is for the log only.
     }
-    this.#options.log(`Built read graph ${result.readGraph} in ${result.durationMs} ms, ${result.batches} batch(es)${triples}`);
+    const resumed = result.resumed === undefined ? '' : `, going on past ${result.resumed} member graph(s) an earlier attempt copied`;
+    this.#options.log(`Built read graph ${result.readGraph} in ${result.durationMs} ms, ${result.batches} batch(es)${triples}${resumed}`);
   }
 }
 
