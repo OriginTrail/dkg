@@ -61,7 +61,9 @@ export class ReadGraphLifecycle {
    * back counts as done. One that failed and did not land throws; if it would
    * have taken the read graph out of service, the mirror stays out of service
    * even where the stored row still says ready: that row shows only that the
-   * change did not land, not that the contents are fit to serve.
+   * change did not land, not that the contents are fit to serve. A dirty mark
+   * of a stored build that did not land leaves the mirror dirty the same way,
+   * and the mark noted: the build's record is no base to go on from.
    */
   async transition(from: ReadGraphStateRow | undefined, change: ReadGraphTransition): Promise<ReadGraphStateRow | undefined> {
     const to = nextReadGraphState(from, change);
@@ -82,8 +84,10 @@ export class ReadGraphLifecycle {
     }
     if (stored.damaged) throw new ReadGraphJobError(`The state row of ${this.readGraph} is damaged`);
     if (failure && !sameReadGraphRow(stored.row, to)) {
-      if (to?.state === 'ready' || stored.row?.state !== 'ready') setMirror(this.runtime.mirror, this.readGraph, stored.row);
-      else noteUnstoredReadGraphMark(this.runtime, this.readGraph, stored.row!.generation);
+      const unmarked = to?.state !== 'ready' && (stored.row?.state === 'ready'
+        || (change.kind === 'mark-dirty' && (stored.row?.state === 'building' || stored.row?.state === 'rebuilding')));
+      if (unmarked) noteUnstoredReadGraphMark(this.runtime, this.readGraph, stored.row!.generation);
+      else setMirror(this.runtime.mirror, this.readGraph, stored.row);
       throw failure.error;
     }
     setMirror(this.runtime.mirror, this.readGraph, stored.row);
