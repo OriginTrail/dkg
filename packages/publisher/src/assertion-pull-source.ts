@@ -6,6 +6,8 @@ import {
 } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
+import type { AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 import { draftRecoveryError, type ExactPullSource } from './assertion-draft-recovery.js';
 
 /** Read-only lifecycle inspection; caller policy decides whether recovery is allowed. */
@@ -21,11 +23,30 @@ interface PullSourceInput {
   subGraphName?: string;
   sourceLayer: 'swm' | 'vm';
   recoverExact?: ExactPullSource;
+  vmBackup?: { quads: readonly Quad[]; readLifecycle: () => Promise<AssertionLifecycleRecord> };
   state: AssertionPromoteState;
   loadSeals: () => Promise<ResolvedAssertionSource['loadedSeal'][]>;
   verifyRecovery: (operationId: string | undefined) => Promise<ResolvedAssertionSource | undefined>;
   readPublicQuads: (graph: string) => Promise<Quad[]>;
   readPrivateQuads: (scope: GraphKnowledgeAssetScope) => Promise<Quad[]>;
+}
+
+// A projection can drift while the local author still has the exact payload
+// of the confirmed version. Bind that copy to the current reservation and VM
+// pointer inside the assertion lock. An older recovery seal alone is insufficient.
+async function validatedPublicCopy(
+  backup: NonNullable<PullSourceInput['vmBackup']>,
+  scope: GraphKnowledgeAssetScope,
+  seal: ResolvedAssertionSource['loadedSeal']['seal'],
+  failure: unknown,
+) {
+  const record = await backup.readLifecycle();
+  const uals = record.bindings.filter(row => row.p === 'http://dkg.io/ontology/reservedUal');
+  const heads = record.bindings.filter(row => row.p === VM_CURRENT_ASSERTION_PRED);
+  const root = ethers.hexlify(seal.merkleRoot).slice(2);
+  if (uals.length !== 1 || record.reservedUal !== scope.ual || record.number !== BigInt(scope.kaNumber)
+    || heads.length !== 1 || heads[0]?.o !== `"${root}"`) throw failure;
+  return validateGraphScopedPayloadAgainstSeal(seal, backup.quads, [], 'local-vm-copy');
 }
 
 /** Normal and recovered pulls return the same complete, validated source. */
@@ -106,7 +127,11 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
         sourcePublicQuads,
         sourcePrivateQuads,
         `${sourceLayer}-memory`,
-      );
+      ).catch(error => {
+        if (!input.vmBackup || sourceLayer !== 'vm' || input.recoverExact || recovery
+          || seal.privateTripleCount !== 0 || sourcePrivateQuads.length > 0) throw error;
+        return validatedPublicCopy(input.vmBackup, scope, seal, error);
+      });
       selectedSeal = loadedSeal;
       selectedScope = scope;
       validated = candidatePayload;

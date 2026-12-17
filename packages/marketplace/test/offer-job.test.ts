@@ -175,6 +175,7 @@ describe('the offer job', () => {
   });
 
   it('updates the same asset when a price changes, signed later each time, and keeps its schedule across the epoch turn while it holds', async () => {
+    const publish = vi.spyOn(assets, 'publish');
     const seller = sellerWith();
     await seller.load();
     await settle(seller);
@@ -189,6 +190,8 @@ describe('the offer job', () => {
     expect(new Set(assets.published.filter((p) => p.name === `offer-${A}`).map((p) => p.kaId)).size).toBe(1);
     expect(offersOf(A).map((o) => o.signedAt)).toEqual(offersOf(A).map((o) => o.signedAt).sort((x, y) => x - y));
     expect(new Set(offersOf(A).map((o) => o.signedAt)).size).toBe(4);
+    const copies = publish.mock.calls.filter(([name]) => name === `offer-${A}`).map(([, , copy]) => copy && offerIn(copy));
+    expect(copies).toEqual([undefined, ...offersOf(A).slice(0, 3)]);
     expect(offersOf(B)).toHaveLength(1);
 
     // The existing signed schedule prices both of the following epochs. No new offer is needed.

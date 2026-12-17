@@ -7867,6 +7867,12 @@ export class DKGPublisher implements Publisher {
     await this.ensureSubGraphRegistered(contextGraphId, subGraphName);
     const source = await resolveAssertionPullSource({
       contextGraphId, name, agentAddress, subGraphName, sourceLayer, recoverExact: opts?.recoverExact,
+      vmBackup: opts?.vmPublicCopy && {
+        quads: opts.vmPublicCopy,
+        readLifecycle: () => readAssertionLifecycleRecord(
+          this.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation',
+        ),
+      },
       state: await this.inspectAssertionPromoteState(contextGraphId, name, agentAddress, subGraphName),
       loadSeals: () => this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName),
       verifyRecovery: (operationId) => this.verifyPullRecoverySeal(contextGraphId, name, agentAddress, operationId, subGraphName),

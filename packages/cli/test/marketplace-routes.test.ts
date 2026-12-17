@@ -607,6 +607,15 @@ describe('the Marketplace Context Graph at boot', () => {
       discarded: ['create', 'write', 'promote'],
     });
     expect(node.assertion.write).toHaveBeenLastCalledWith('graph', 'offer-a', quads);
+    const previous = [{ ...quads[0]!, object: '"0"' }];
+    state = 'published';
+    await assets.publish('offer-a', quads, previous);
+    expect(node.assertion.pullFrom).toHaveBeenLastCalledWith('graph', 'offer-a', 'vm', {
+      onConflict: 'replace', vmPublicCopy: previous,
+    });
+    state = 'promoted';
+    await assets.publish('offer-a', quads, previous);
+    expect(node.assertion.pullFrom).toHaveBeenLastCalledWith('graph', 'offer-a', 'swm', { onConflict: 'replace' });
     status = 'tentative';
     await expect(assets.publish('offer-a', quads)).rejects.toThrow(/not confirmed on chain \(tentative\)/);
     await assets.recover({ version: 1 });

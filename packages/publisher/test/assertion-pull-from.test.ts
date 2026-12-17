@@ -514,6 +514,31 @@ describe('rootless assertionPullFrom', () => {
       .toEqual(new Set(finalized.privateQuads.map(key)));
   });
 
+  it('accepts only a public copy matching the confirmed VM pointer, reservation and seal', async () => {
+    const { publisher, store } = await makePublisher();
+    const finalized = await seedShared(publisher, store);
+    const scope = createGraphKnowledgeAssetScope(finalized.kaUal, finalized.assertionVersion);
+    const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, scope);
+    const vmPublicCopy = finalized.publicQuads.map(quad => ({ ...quad, graph: '' }));
+    const wrong = vmPublicCopy.map(quad => ({ ...quad, object: '"Changed"' }));
+    await store.insert(wrong.map(quad => ({ ...quad, graph: vm })));
+    const lifecycle = assertionLifecycleUri(CG, AGENT, NAME);
+    const meta = contextGraphMetaUri(CG);
+    const pointer = q(lifecycle, `${DKG}vmCurrentAssertion`, `"${finalized.merkleRoot.slice(2)}"`, meta);
+    const pull = (copy = vmPublicCopy) => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { vmPublicCopy: copy });
+    await expect(pull()).rejects.toThrow('Merkle mismatch');
+    await store.insert([pointer]);
+    await expect(pull(wrong)).rejects.toThrow('Merkle mismatch');
+    await expect(pull(vmPublicCopy.slice(1))).rejects.toThrow('triple-count mismatch');
+    const other = { ...pointer, object: `"${'0'.repeat(64)}"` };
+    await store.insert([other]);
+    await expect(pull()).rejects.toThrow('Merkle mismatch');
+    await store.delete([other]);
+    expect(await publisher.assertionQuery(CG, NAME, AGENT)).toHaveLength(0);
+    await expect(pull()).resolves.toMatchObject({ seededPublic: 2, seededPrivate: 0 });
+    expect(new Set((await publisher.assertionQuery(CG, NAME, AGENT)).map(key))).toEqual(new Set(vmPublicCopy.map(key)));
+  });
+
   it('reads only the UAL-derived VM graph, never broad VM or data-graph decoys', async () => {
     const { publisher, store } = await makePublisher();
     const finalized = await seedShared(publisher, store, {

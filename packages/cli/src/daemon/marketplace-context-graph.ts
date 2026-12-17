@@ -17,10 +17,13 @@ import { readLocalAgentSubscriptionAdmission } from './context-graph-subscriptio
  * it). Writes add to a draft, so a sealed version is first reopened from the
  * layer it is in and its draft discarded, then the whole offer written anew.
  */
-async function stageOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[]): Promise<void> {
+async function stageOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[], previous?: OfferQuad[]): Promise<void> {
   const state = (await agent.assertion.history(contextGraphId, name))?.state;
   if (state === 'promoted' || state === 'published' || state === 'finalized') {
-    await agent.assertion.pullFrom(contextGraphId, name, state === 'promoted' ? 'swm' : 'vm', { onConflict: 'replace' });
+    await agent.assertion.pullFrom(contextGraphId, name, state === 'promoted' ? 'swm' : 'vm', {
+      onConflict: 'replace',
+      ...(state === 'published' && previous ? { vmPublicCopy: previous } : {}),
+    });
   }
   if (state !== undefined && state !== 'discarded') await agent.assertion.discard(contextGraphId, name);
   await agent.assertion.create(contextGraphId, name);
@@ -37,13 +40,13 @@ async function stageOfferAsset(agent: DKGAgent, contextGraphId: string, name: st
  * content it has, and the offer is then staged anew. Only a confirmed publish
  * counts.
  */
-export async function publishOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[]): Promise<{ kaId: bigint }> {
+export async function publishOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[], previous?: OfferQuad[]): Promise<{ kaId: bigint }> {
   try {
-    await stageOfferAsset(agent, contextGraphId, name, quads);
+    await stageOfferAsset(agent, contextGraphId, name, quads, previous);
   } catch (err) {
     if ((err as { code?: unknown } | null)?.code !== 'KA_PROMOTE_RECOVERY_REQUIRED') throw err;
     await agent.assertion.promote(contextGraphId, name);
-    await stageOfferAsset(agent, contextGraphId, name, quads);
+    await stageOfferAsset(agent, contextGraphId, name, quads, previous);
   }
   const published = await agent.publishFromFinalizedAssertion(contextGraphId, name);
   if (published.status !== 'confirmed') throw new Error(`${name} was not confirmed on chain (${published.status})`);
@@ -54,9 +57,9 @@ export async function publishOfferAsset(agent: DKGAgent, contextGraphId: string,
 export function offerAssetsIn(agent: DKGAgent, contextGraphId: string, admitted: () => boolean): OfferAssets {
   return {
     contextGraphId,
-    publish: async (name, quads) => {
+    publish: async (name, quads, previous) => {
       if (!admitted()) throw Object.assign(new Error(`"${contextGraphId}" has not admitted this node yet`), { code: 'MARKETPLACE_NOT_ADMITTED' });
-      return publishOfferAsset(agent, contextGraphId, name, quads);
+      return publishOfferAsset(agent, contextGraphId, name, quads, previous);
     },
     recover: (evidence) => agent.recoverRfc64ConfirmedCatalogObligationV1(evidence),
   };
