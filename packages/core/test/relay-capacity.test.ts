@@ -22,7 +22,8 @@ import { readSoftOpenFileLimit, type DiagnosticReporter } from '../src/fd-limit.
 //      level split also came from PR #524 review — emitting the ok
 //      line at warn level breaks operator alerting downstream.
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { resolveRelayServer } from '../src/relay-capacity-policy.js';
 import {
   DEFAULT_RELAY_SERVER_CAPACITY,
   RELAY_CAPACITY_MULTIPLIER,
@@ -319,5 +320,50 @@ describe('checkFdLimit', () => {
     expect(msg).toMatch(/error reading ulimit/);
     expect(msg).toContain('exotic test environment');
     expect(msg).toContain('>= 4096');
+  });
+});
+
+describe('resolveRelayServer', () => {
+  it('keeps the role default when the setting is unset or null', () => {
+    const warn = vi.fn();
+    expect(resolveRelayServer({ nodeRole: 'core' }, warn)).toBe(true);
+    expect(resolveRelayServer({ nodeRole: 'edge', enableRelayServer: undefined }, warn)).toBe(false);
+    expect(resolveRelayServer({ nodeRole: 'core', enableRelayServer: null }, warn)).toBe(true);
+    expect(resolveRelayServer({ enableRelayServer: null }, warn)).toBe(false);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('honours an explicit boolean for either role', () => {
+    const warn = vi.fn();
+    expect(resolveRelayServer({ nodeRole: 'core', enableRelayServer: false }, warn)).toBe(false);
+    expect(resolveRelayServer({ nodeRole: 'edge', enableRelayServer: true }, warn)).toBe(true);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['core', 'false', true, '"false"'],
+    ['edge', 'true', false, '"true"'],
+    ['core', 0, true, '0'],
+    ['edge', { on: true }, false, '{"on":true}'],
+    ['core', 10n, true, 'bigint'],
+  ] as const)('warns once and keeps the %s default for %s', (nodeRole, value, serving, shown) => {
+    const warn = vi.fn();
+    expect(resolveRelayServer({ nodeRole, enableRelayServer: value }, warn)).toBe(serving);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toBe(
+      `enableRelayServer must be true or false, got ${shown}; ` +
+        `using the ${nodeRole} default (relay server ${serving ? 'on' : 'off'})`,
+    );
+  });
+
+  it('warns on the console when no reporter is given', () => {
+    const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(resolveRelayServer({ nodeRole: 'edge', enableRelayServer: 'yes' })).toBe(false);
+      expect(consoleWarn).toHaveBeenCalledTimes(1);
+      expect(consoleWarn.mock.calls[0]?.[0]).toMatch(/^\[dkg-core\] enableRelayServer must be true or false, got "yes"/);
+    } finally {
+      consoleWarn.mockRestore();
+    }
   });
 });

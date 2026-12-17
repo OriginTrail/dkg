@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 export type { SyncPageFetchOptions } from './sync-page-fetch-options.js';
 import { eligibleDurableBoundarySource, type VerifiedDurableBoundary } from '../durable-recovery-boundary-seed.js';
 import {
@@ -509,6 +510,15 @@ interface FetchSyncPagesParams {
   maxAcceptedHeapBytesEstimate?: number;
   /** Soft, progress-only page boundary; never interrupts an in-flight request. */
   shouldStopAfterPage?: (progress: SyncPageProgress) => boolean;
+  /** Told the rows of each page as it is accepted; it cannot stop the fetch. */
+  onRowsAccepted?: (rows: number) => void;
+  /**
+   * Told as the transport writes each attempt of a page request to a stream
+   * to the peer; the call it returns is told when that attempt ends, answered
+   * or not. Building a request, admitting, routing, dialing or queueing it
+   * here, and the pause before a retry are this node's time, and are never told.
+   */
+  onRequestSent?: () => () => void;
   /** Optional bounded agent-local profiles keyed inside the requester. */
   pageSizeProfileCache?: SyncPageSizeProfileCache;
   parseAndFilter: (nquadsText: string, graphUri: string, contextGraphId: string) => Promise<{ quads: Quad[]; totalQuads: number }>;
@@ -646,6 +656,8 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     maxAcceptedQuads,
     maxAcceptedHeapBytesEstimate,
     shouldStopAfterPage,
+    onRowsAccepted,
+    onRequestSent,
     pageSizeProfileCache,
     parseAndFilter,
     send,
@@ -809,6 +821,28 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       ? rawResumedFromOffset : offset);
   };
 
+  // The transport calls this once per physical attempt, and tells it once it
+  // writes the attempt's request to a stream to the peer: each attempt is told
+  // on its own, from that write until its send settles, and nothing is told
+  // while this node still admits, routes, dials or queues it, or after the send
+  // settled.
+  // A pooled write can run in the previous request's async context.
+  const submitted = onRequestSent && AsyncLocalStorage.bind(onRequestSent);
+  const sendTellingEachAttempt: SingleUseSyncSender = submitted
+    ? async (peerId, protocolId, data, timeoutMs, messageId, signal) => {
+      let attemptEnded: (() => void) | undefined;
+      let settled = false;
+      try {
+        return await send(peerId, protocolId, data, timeoutMs, messageId, signal, {
+          onSubmitted: () => { if (!settled) attemptEnded ??= submitted(); },
+        });
+      } finally {
+        settled = true;
+        attemptEnded?.();
+      }
+    }
+    : send;
+
   const requestPage = async (
     requestOffset: number,
     selectPageSize: () => number,
@@ -855,7 +889,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
         throwIfAborted(signal);
         return request;
       },
-      send,
+      send: sendTellingEachAttempt,
       validateResponse: (responseBytes) => {
         decodedBody = decodeSyncResponse(responseBytes);
         if (decodedBody === LEGACY_SYNC_BUSY_RESPONSE) {
@@ -1052,12 +1086,16 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       }
 
       if (parsed.totalQuads === 0) {
-        if (parsed.quads.length > 0) appendInPlace(allQuads, parsed.quads);
+        if (parsed.quads.length > 0) {
+          appendInPlace(allQuads, parsed.quads);
+          onRowsAccepted?.(parsed.quads.length);
+        }
         break;
       }
 
       appendInPlace(allQuads, parsed.quads);
       offset += parsed.totalQuads;
+      if (parsed.quads.length > 0) onRowsAccepted?.(parsed.quads.length);
       // Keep the size that actually crossed the path. The requester policy
       // probes upward only after sustained success, at most doubling each time.
       adaptivePageSizer.onPageSuccess();

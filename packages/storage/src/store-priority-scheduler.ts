@@ -1,4 +1,5 @@
 import { traceShareStoreCall } from './share-store-timing.js';
+import { noteStoreRequestFailure } from './store-request-failure.js';
 import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { performance } from 'node:perf_hooks';
 import { availableParallelism } from 'node:os';
@@ -576,7 +577,7 @@ export class StorePriorityScheduler extends ObservableScheduler {
           timing?.finish('aborted');
           this.pressureCancelQueued(entry.pressureTicket, 'aborted');
           const reason = signal?.reason;
-          reject(reason instanceof Error ? reason : new Error(String(reason ?? 'aborted')));
+          reject(this.noted(entry, reason instanceof Error ? reason : new Error(String(reason ?? 'aborted'))));
           this.observeDepths();
           this.drain();
         }
@@ -600,7 +601,7 @@ export class StorePriorityScheduler extends ObservableScheduler {
         );
         timing?.finish('queue_wait_timeout');
         this.pressureRejectQueued(entry.pressureTicket, error.reason);
-        reject(error);
+        reject(this.noted(entry, error));
         this.observeDepths();
         this.drain();
       }, this.queueWaitTimeoutMs);
@@ -692,7 +693,7 @@ export class StorePriorityScheduler extends ObservableScheduler {
         pressureOutcome = 'failed';
         entry.timing?.finish('error');
         this.observeDuration(entry, startedAt, 'error');
-        entry.reject(err);
+        entry.reject(this.noted(entry, err, startedAt));
       })
       .finally(() => {
         this.activeAdmissions.delete(entry);
@@ -702,6 +703,14 @@ export class StorePriorityScheduler extends ObservableScheduler {
         this.observeDepths();
         this.drain();
       });
+  }
+
+  /** `error`, with how long its request waited in the queue and ran noted for whoever logs it (`./store-request-failure.ts`). */
+  private noted<E>(entry: Pick<QueueEntry<unknown>, 'storeOperation' | 'queuedAt'>, error: E, startedAt?: number): E {
+    const [now, operation] = [this.now(), entry.storeOperation === undefined ? {} : { storeOperation: entry.storeOperation }];
+    const ran = startedAt === undefined ? {} : { ranMs: Math.round(now - startedAt) };
+    noteStoreRequestFailure(error, { ...operation, queuedMs: Math.round((startedAt ?? now) - entry.queuedAt), ...ran });
+    return error;
   }
 
   private removeQueued(entry: QueueEntry<unknown>): boolean {

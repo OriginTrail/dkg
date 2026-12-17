@@ -28,8 +28,10 @@
  * parent would make it.
  */
 
+import { noteStoreRequestFailure, storeRequestFailureOf } from '../store-request-failure.js';
 import type { QueryOptions, QueryResult, TripleStore } from '../triple-store.js';
 import type { SelectRowStream } from './adapter-contract.js';
+import type { ReadGraphBuildTrace } from './build-trace.js';
 import { ReadGraphJobError } from './lifecycle.js';
 import { copyKeyCount, copyKeyParts, planMemberWindow, spreadKeysNotDone, type MemberTriple } from './member-windows.js';
 import {
@@ -66,6 +68,8 @@ export interface MemberWindowCopyContext {
   readonly budget: number;
   /** Send one copy, as the job sends each of its batches. */
   readonly send: (update: string) => Promise<void>;
+  /** Where the job is: each window, and the triples each copy names (`./build-trace.ts`). */
+  readonly trace: ReadGraphBuildTrace;
 }
 
 /** Keys of one copy and the number of triples they name, counted up to the budget and one more. */
@@ -92,14 +96,25 @@ abstract class WindowKeysCopy {
    */
   constructor(protected readonly context: MemberWindowCopyContext, readonly graph: string, private readonly current: boolean) {}
 
-  /** Copy the triples of one window, `next` the one after it, and remember the last. Returns the copies sent. */
+  /**
+   * Copy the triples of one window, `next` the one after it, and remember the last. Returns the copies sent. A copy
+   * that fails leaves the copy where the window began, so the window can go again whole: the wider keys it planned
+   * are not done.
+   */
   protected async copy(triples: readonly MemberTriple[], last: MemberTriple, next: MemberTriple | undefined): Promise<number> {
     const { fence, readGraph } = this.context;
+    const done = this.done.size;
     let sent = 0;
-    for (const { keys, named } of await this.parts(triples, next)) {
-      if (this.again && await this.count(readGraphKeyedTriplesHeld(readGraph, this.graph, keys, named)) >= named) continue;
-      await this.context.send(readGraphCopyKeyed(readGraph, fence, this.graph, keys));
-      sent += 1;
+    try {
+      for (const { keys, named } of await this.parts(triples, next)) {
+        this.context.trace.more({ triples: named });
+        if (this.again && await this.count(readGraphKeyedTriplesHeld(readGraph, this.graph, keys, named)) >= named) continue;
+        await this.context.send(readGraphCopyKeyed(readGraph, fence, this.graph, keys));
+        sent += 1;
+      }
+    } catch (error) {
+      forgetAfter(this.done, done);
+      throw error;
     }
     this.previous = last;
     return sent;
@@ -209,6 +224,7 @@ export class MemberWindowCopy extends WindowKeysCopy {
    */
   async advance(inService: () => boolean): Promise<boolean> {
     const pages = new MemberPages(this.context, this.graph);
+    this.place();
     if (this.position > 0 && !sameTriple((await pages.read(this.position - 1, 1))[0], this.previous)) {
       this.starts += 1;
       this.position = 0;
@@ -222,6 +238,7 @@ export class MemberWindowCopy extends WindowKeysCopy {
 
   /** Copy the window at the position and move past it. Returns whether it was the graph's last. */
   private async window(pages: MemberPages): Promise<boolean> {
+    this.place();
     const triples = await pages.read(this.position, this.context.budget);
     if (triples.length === 0) return true;
     // The window's last triple and the one after it, each read alone: a read of more may come back in another order.
@@ -231,6 +248,11 @@ export class MemberWindowCopy extends WindowKeysCopy {
     await this.copy(triples, last, next);
     this.position += triples.length;
     return next === undefined;
+  }
+
+  /** The job is at the window at the position. */
+  private place(): void {
+    this.context.trace.at('member window', { graph: this.graph, window: { number: Math.floor(this.position / this.context.budget) + 1, from: this.position } });
   }
 }
 
@@ -251,7 +273,7 @@ export class MemberWindowCopy extends WindowKeysCopy {
  * with a join: an anti-join that looked for the triples missing would hold the
  * whole graph in the store's memory. Where the count falls short, the copy
  * starts over, and after {@link WINDOWED_STARTS} starts the job fails, naming
- * the graph.
+ * the graph. A count that fails goes again alone, with no other read.
  *
  * The store sends the rows only as fast as the copy takes them, and closes a
  * read that waits too long between two windows: Blazegraph after 30 s. The
@@ -262,6 +284,10 @@ export class MemberWindowCopy extends WindowKeysCopy {
  */
 export class MemberStreamCopy extends WindowKeysCopy {
   private windows: StreamWindows | undefined;
+  /** A window taken from the read whose copy failed: the next advance copies it again before it takes another. */
+  private failed: StreamWindow | undefined;
+  /** Whether the read reached its end and its count is due: the next advance only counts. */
+  private counting = false;
   private starts = 0;
   private breaks = 0;
 
@@ -269,9 +295,10 @@ export class MemberStreamCopy extends WindowKeysCopy {
     super(context, graph, false);
   }
 
-  /** Under the lock: copy the next window. Returns whether the graph is copied to its end. */
+  /** Under the lock: copy the next window, or again the one whose copy failed. Returns whether the graph is copied to its end. */
   async advance(): Promise<boolean> {
-    const { budget, options, readGraph, store } = this.context;
+    if (this.counting) return this.heldAtEnd();
+    const { budget, options, readGraph } = this.context;
     for (;;) {
       if (this.windows === undefined) {
         if (this.breaks === 0) {
@@ -280,33 +307,59 @@ export class MemberStreamCopy extends WindowKeysCopy {
           this.done.clear();
         }
         this.previous = undefined;
+        this.context.trace.at('member window', { graph: this.graph, action: this.breaks > 0 ? 'reopen' : 'open' });
         this.windows = new StreamWindows(await this.open(readGraphMemberStreamQuery(this.graph)), budget);
       }
-      let window: { readonly triples: MemberTriple[]; readonly next: MemberTriple | undefined };
+      let window: StreamWindow;
       try {
-        window = await this.windows.take();
+        // A window whose copy failed came from this read, which stays open until the window is copied.
+        if (this.failed === undefined) this.context.trace.at('member window', { graph: this.graph, action: 'read' });
+        window = this.failed ?? await this.windows.take();
       } catch (error) {
         if (!(error instanceof StreamBrokeOff) || options.signal?.aborted) throw error;
         this.windows = undefined;
         this.again = true;
         if ((this.breaks += 1) >= STREAM_BREAKS) {
-          throw new ReadGraphJobError(`The read of ${this.graph}, a member of ${readGraph}, broke off ${this.breaks} times with no copy between: ${String(error.cause)}`);
+          const failure = new ReadGraphJobError(`The read of ${this.graph}, a member of ${readGraph}, broke off ${this.breaks} times with no copy between: ${String(error.cause)}`);
+          const request = storeRequestFailureOf(error.cause);
+          if (request) noteStoreRequestFailure(failure, request);
+          throw failure;
         }
+        this.context.trace.passed(error.cause);
         continue;
       }
-      const { triples, next } = window;
+      this.failed = undefined;
+      const { triples, next, from } = window;
+      this.context.trace.at('member window', { graph: this.graph, window: { number: Math.floor(from / budget) + 1, from } });
       const last = triples.at(-1);
-      if (last !== undefined && await this.copy(triples, last, next) > 0) this.breaks = 0;
+      try {
+        if (last !== undefined && await this.copy(triples, last, next) > 0) this.breaks = 0;
+      } catch (error) {
+        this.failed = window;
+        throw error;
+      }
       if (next !== undefined) return false;
       this.windows = undefined;
       this.breaks = 0;
-      const { size, held } = heldOf(await store.query(readGraphHeldTripleCount(readGraph, this.graph), options));
-      if (held >= size) return true;
-      if (this.starts >= WINDOWED_STARTS) {
-        throw new ReadGraphJobError(`A copy of ${this.graph}, a member of ${readGraph}, left ${size - held} of its ${size} triples out of the read graph, in each of ${this.starts} starts`);
-      }
-      return false;
+      this.counting = true;
+      return this.heldAtEnd();
     }
+  }
+
+  /**
+   * Count that the read graph holds every triple of the graph, once the read reached its end. The count stays due
+   * until it returns: a count that fails goes again alone, without another read of the graph.
+   */
+  private async heldAtEnd(): Promise<boolean> {
+    const { options, readGraph, store } = this.context;
+    this.context.trace.at('member window', { action: 'count after the last window', graph: this.graph });
+    const { size, held } = heldOf(await store.query(readGraphHeldTripleCount(readGraph, this.graph), options));
+    this.counting = false;
+    if (held >= size) return true;
+    if (this.starts >= WINDOWED_STARTS) {
+      throw new ReadGraphJobError(`A copy of ${this.graph}, a member of ${readGraph}, left ${size - held} of its ${size} triples out of the read graph, in each of ${this.starts} starts`);
+    }
+    return false;
   }
 
   /** Stop the read, where one is open: the copy ends before the graph's end. */
@@ -315,6 +368,13 @@ export class MemberStreamCopy extends WindowKeysCopy {
     this.windows = undefined;
     await windows?.cancel();
   }
+}
+
+/** A window of a streamed read: its triples, the triple after it, none after the last window, and the triples of the read before it. */
+interface StreamWindow {
+  readonly triples: MemberTriple[];
+  readonly next: MemberTriple | undefined;
+  readonly from: number;
 }
 
 /** A streamed read that failed before its end, with what it failed on. */
@@ -331,6 +391,8 @@ class StreamBrokeOff extends Error {
  */
 class StreamWindows {
   private readonly waiting: MemberTriple[] = [];
+  /** The triples handed out in windows so far. */
+  private handed = 0;
   private ended = false;
   private failure: { readonly error: unknown } | undefined;
   private wakeTaker: (() => void) | undefined;
@@ -347,7 +409,7 @@ class StreamWindows {
   }
 
   /** The next window, and the triple after it: none after the last window. */
-  async take(): Promise<{ readonly triples: MemberTriple[]; readonly next: MemberTriple | undefined }> {
+  async take(): Promise<StreamWindow> {
     while (this.waiting.length <= this.size && !this.ended) {
       await new Promise<void>((resolve) => {
         this.wakeTaker = resolve;
@@ -358,7 +420,9 @@ class StreamWindows {
     }
     if (this.failure !== undefined) throw new StreamBrokeOff(this.failure.error);
     const triples = this.waiting.splice(0, this.size);
-    return { triples, next: this.waiting[0] };
+    const from = this.handed;
+    this.handed += triples.length;
+    return { triples, next: this.waiting[0], from };
   }
 
   async cancel(): Promise<void> {
@@ -396,6 +460,12 @@ function tripleOf(row: Readonly<Record<string, string>>): MemberTriple {
   const { s, p, o } = row;
   if (s === undefined || p === undefined || o === undefined) throw new Error('A read-graph copy read a triple without a term');
   return [s, p, o] as const;
+}
+
+/** Take out of `done` each key after its first `size`, in the order they went in. */
+function forgetAfter(done: Set<string>, size: number): void {
+  let index = 0;
+  for (const key of done) if (index++ >= size) done.delete(key);
 }
 
 function sameTriple(a: MemberTriple | undefined, b: MemberTriple | undefined): boolean {
