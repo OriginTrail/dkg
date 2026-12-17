@@ -269,7 +269,7 @@ export const fetchOperation = (id: string) =>
   get<{ operation: any; logs: any[]; phases: any[] }>(`/api/operations/${id}`);
 export const fetchErrorHotspots = (periodMs?: number) => {
   const qs = periodMs ? `?periodMs=${periodMs}` : '';
-  return get<{ hotspots: Array<{ phase: string; error_count: number; last_error: string | null; last_occurred: number | null }> }>(`/api/error-hotspots${qs}`);
+  return get<{ hotspots: Array<{ phase: string; operation_name: string; error_count: number; last_error: string | null; last_occurred: number | null }> }>(`/api/error-hotspots${qs}`);
 };
 export const fetchFailedOperations = (params: { phase?: string; operationName?: string; periodMs?: number; q?: string; limit?: number } = {}) => {
   const qs = new URLSearchParams();

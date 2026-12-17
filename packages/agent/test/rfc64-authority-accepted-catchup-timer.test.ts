@@ -59,8 +59,7 @@ describe('RFC-64 accepted-authority peer catch-up timer', () => {
     for (const call of agent.queueSyncFromPeerOnConnect.mock.calls) {
       expect(call[2]).toBe(0);
       expect(call[3]).toEqual({
-        authorityScopeChanged: true,
-        authorityScopeContextGraphIds: new Set(['cg-a']),
+        authorityCatchup: { contextGraphIds: new Set(['cg-a']) },
       });
     }
   });
@@ -75,7 +74,7 @@ describe('RFC-64 accepted-authority peer catch-up timer', () => {
     scheduleCatchup(agent, 'cg-c');
     vi.advanceTimersByTime(3_000);
 
-    expect(agent.queueSyncFromPeerOnConnect.mock.calls.map((call) => call[3].authorityScopeContextGraphIds))
+    expect(agent.queueSyncFromPeerOnConnect.mock.calls.map((call) => call[3].authorityCatchup.contextGraphIds))
       .toEqual([new Set(['cg-a', 'cg-b']), new Set(['cg-c'])]);
   });
 

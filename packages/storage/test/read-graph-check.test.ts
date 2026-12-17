@@ -6,7 +6,7 @@ import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { nonEmptyNamedGraphEnumerationPattern } from '../src/adapters/graph-enumeration-query.js';
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
 import { GraphSetIndexStore } from '../src/graph-set-index-store.js';
-import { checkReadGraph, memberGraphListingQuery } from '../src/read-graph/check.js';
+import { checkReadGraph, memberGraphListingQuery, readGraphCheckCounting } from '../src/read-graph/check.js';
 import { ReadGraphCheckSchedule, startReadGraphChecks } from '../src/read-graph/check-schedule.js';
 import { withReadGraphBackgroundSlot } from '../src/read-graph/rebuild.js';
 import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
@@ -24,6 +24,7 @@ import { AGENT, layerFixture, layeredStore, q, readyRow } from './helpers/read-g
 import { PlanningOxigraphStore } from './helpers/read-graph-planning-store.js';
 
 readGraphCheckConformance('oxigraph');
+readGraphCheckConformance('oxigraph', { counting: true });
 
 /**
  * An adapter that runs `before` ahead of each query whose text `matches`,
@@ -264,6 +265,74 @@ describe('read-graph checks under concurrent writes', () => {
     expect(recorded.find((entry) => entry.metric === 'dkg.store.read_graph_checks_total')?.attributes)
       .toEqual({ mode: 'full', outcome: 'error', layer: 'vm' });
     await adapter.close();
+  });
+});
+
+describe('read-graph checks by counting', () => {
+  const everything = { sampleGraphs: 100, sampleSubjects: 100 } as const;
+
+  it('counts on Blazegraph unless told otherwise, and elsewhere only when told to', async () => {
+    const blazegraph = new BlazegraphStore('http://fixture.invalid/sparql');
+    expect(readGraphCheckCounting(blazegraph)).toEqual({ subjectHead: 50_000, engine: 'blazegraph' });
+    // Through a decorator, as below the read-graph layer.
+    expect(readGraphCheckCounting({ innerStore: blazegraph } as unknown as OxigraphStore, { subjectHead: 64 })).toEqual({ subjectHead: 64, engine: 'blazegraph' });
+    expect(readGraphCheckCounting(blazegraph, { counting: false })).toBeUndefined();
+    const oxigraph = new OxigraphStore();
+    try {
+      expect(readGraphCheckCounting(oxigraph)).toBeUndefined();
+      expect(readGraphCheckCounting(oxigraph, { counting: true, subjectHead: 3 })).toEqual({ subjectHead: 3, engine: 'standard' });
+      for (const subjectHead of [0, -1, 1.5, Number.NaN]) {
+        expect(() => readGraphCheckCounting(oxigraph, { counting: true, subjectHead }), String(subjectHead)).toThrow(/Invalid read-graph check subject head/);
+      }
+    } finally { await oxigraph.close(); }
+  });
+
+  it('runs no anti-join over a member graph when counting, only over the head of a sampled subject', async () => {
+    const { adapter, fixture, store } = await hooked();
+    const query = vi.spyOn(adapter, 'query');
+    try {
+      for (const mode of ['sampled', 'full'] as const) {
+        for (const readGraph of Object.values(fixture.readGraphs)) {
+          expect((await checkReadGraph(store, readGraph, mode, { counting: true, subjectHead: 2, ...everything })).outcome, `${mode} ${readGraph}`).toBe('consistent');
+        }
+      }
+      const sent = query.mock.calls.map(([sparql]) => sparql);
+      const antiJoins = sent.filter((sparql) => /NOT EXISTS|MINUS/.test(sparql));
+      expect(antiJoins.length).toBeGreaterThan(0);
+      for (const sparql of antiJoins) expect(sparql).toMatch(/\{ SELECT \?p \?o WHERE \{ GRAPH <[^>]+> \{ <[^>]+> \?p \?o \} \} LIMIT 2 \}\n {4}FILTER NOT EXISTS /);
+      // Every member graph's triples are counted, in both checks, and a full check counts its earlier members' triples.
+      expect(sent.filter((sparql) => sparql.includes('{ SELECT (COUNT(*) AS ?n) WHERE { GRAPH <')).length).toBeGreaterThan(0);
+      expect(sent.filter((sparql) => sparql.includes('SELECT DISTINCT ?s ?p ?o WHERE')).length).toBeGreaterThan(0);
+    } finally { await adapter.close(); }
+  });
+
+  it('probes a sampled subject on the head of its triples, and leaves a triple past the head to the full check', async () => {
+    const opened = [await hooked(), await hooked()];
+    try {
+      const [{ adapter, fixture, store }, other] = opened as [Awaited<ReturnType<typeof hooked>>, Awaited<ReturnType<typeof hooked>>];
+      const { agentWm } = fixture.readGraphs;
+      // A triple that only the read graph holds, written below the layer, of a subject its member graph holds two triples
+      // of, then a third held one through the layer. This store lists a subject's triples newest first, so a head of one
+      // reads only the held triple.
+      await adapter.insert([q('urn:s:7', '"ghost"', agentWm)]);
+      await store.insert([q('urn:s:7', '"later"', fixture.graphs[7]!)]);
+      const listed = await adapter.query(`SELECT ?o WHERE { GRAPH <${agentWm}> { <urn:s:7> ?p ?o } }`);
+      // Where the store's order puts the ghost among the read graph's triples of the subject, which a head reads in that order.
+      const at = (listed.type === 'bindings' ? listed.bindings : []).findIndex((row) => row['o'] === '"ghost"');
+      expect(at).toBeGreaterThan(0);
+      for (let head = 1; head <= at; head += 1) {
+        expect(await checkReadGraph(store, agentWm, 'sampled', { counting: true, subjectHead: head, ...everything }), `head of ${head}`)
+          .toEqual({ readGraph: agentWm, mode: 'sampled', outcome: 'consistent' });
+      }
+      expect(await checkReadGraph(store, agentWm, 'sampled', { counting: true, subjectHead: at + 1, ...everything }))
+        .toEqual({ readGraph: agentWm, mode: 'sampled', outcome: 'mismatch', direction: 'unheld' });
+      const otherWm = other.fixture.readGraphs.agentWm;
+      await other.adapter.insert([q('urn:s:7', '"ghost"', otherWm)]);
+      expect(await checkReadGraph(other.store, otherWm, 'full', { counting: true, subjectHead: 1, ...everything }))
+        .toEqual({ readGraph: otherWm, mode: 'full', outcome: 'mismatch', direction: 'unheld' });
+    } finally {
+      for (const { adapter } of opened) await adapter.close();
+    }
   });
 });
 

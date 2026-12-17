@@ -177,14 +177,15 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   /** The base fee the mock's latest block reports, in wei. */
   mockBaseFee: bigint | null = 10n ** 6n;
 
+  // The mock has fixed storage addresses and no Hub updates.
+  async *marketplaceDomainHistory(blocks: readonly number[]) {
+    if (blocks.length) yield (await this.getMarketplaceContracts()).requestDomain;
+  }
   async getMarketplaceContracts(): Promise<MarketplaceContracts> {
     const chainId = await this.getEvmChainId();
-    return {
-      chainId: Number(chainId),
-      ...ADDRESSES,
+    return { chainId: Number(chainId), ...ADDRESSES,
       requestDomain: requestDomain(chainId, ADDRESSES.queryInferenceStorage),
-      grantDomain: grantDomain(chainId, ADDRESSES.serviceSubscriptions),
-    };
+      grantDomain: grantDomain(chainId, ADDRESSES.serviceSubscriptions) };
   }
 
   async getEpochTimes(): Promise<EpochTimes> {

@@ -115,6 +115,7 @@ export function createKnowledgeAssetRouteHarness() {
     routeOverrides: { requestToken?: string; requestAgentAddress?: string } = {},
     publisherControl: Record<string, unknown> = {},
     publisherRuntime: unknown = {
+      checkVmUpdateAuthor: async () => {},
       walletIds: ['0x1111111111111111111111111111111111111111'],
       wallets: [{ address: '0x1111111111111111111111111111111111111111' }],
     },

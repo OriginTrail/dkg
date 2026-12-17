@@ -10,6 +10,7 @@ import {IServiceSpendingErrors} from "./interfaces/IServiceSpendingErrors.sol";
 import {ISubscriptionFunding} from "./interfaces/ISubscriptionFunding.sol";
 import {ContractStatus} from "./abstract/ContractStatus.sol";
 import {Chronos} from "./storage/Chronos.sol";
+import {ConvictionStakingStorage} from "./storage/ConvictionStakingStorage.sol";
 import {ParametersStorage} from "./storage/ParametersStorage.sol";
 import {PublishingConvictionStorage} from "./storage/PublishingConvictionStorage.sol";
 import {ServiceSubscriptionsStorage} from "./storage/ServiceSubscriptionsStorage.sol";
@@ -35,36 +36,50 @@ import {ECDSA} from "solady/src/utils/ECDSA.sol";
  * and epoch.
  *
  * A Conviction Account pays for a subscription as a wallet does (since 1.2.0).
- * A funded subscription moves no TRAC: `PublishingConviction.coverServiceCost`
- * spends the cost from the account's allowance as a publish does (the current
- * billing window first, then the top-up buffer, at the account's discount
- * tier; for an account scheduled in full the window only up to a cap, see
- * Gates),
- * and this contract books the whole cost in
- * `QueryInferenceStorage` under the subscription's epoch, as
+ * `PublishingConviction.coverServiceCost` spends the cost from the account's
+ * allowance as a publish does (the current billing window first, then the
+ * top-up buffer, at the account's discount tier; for an account scheduled in
+ * full the window only up to a cap, see Gates), and this contract books the
+ * cost in `QueryInferenceStorage` under the subscription's epoch, as
  * `ServiceSubscriptionsWallet` books a wallet subscription's value: the epoch
  * in which the subscription's receipt value counts. The spend itself books
- * nothing to the staker pool, so the cost is counted once, in the
- * query/inference pool.
+ * nothing to the staker pool, so the cost is counted once.
+ *
+ * The treasury fee (1.5.0). While `ParametersStorage.protocolTreasury` is set,
+ * each funding and top-up pays `protocolTreasuryFee` of its cost to it, as a
+ * publishing spend does: the pool books the cost less the fee, and the fee
+ * moves out of the vault, where the account's escrow is, through
+ * `ConvictionStakingStorage.transferStake`, after every storage write
+ * (`SubscriptionFeePaid`). As for a publish, an account that
+ * `PublishingConviction` 10.0.8 or 10.1.0 scheduled in full pays it only on
+ * the part its top-up buffer pays: its base was booked by its schedule, with
+ * the fee of that time, so the part from the base pays none.
+ * `PublishingConviction` reports which (`ServiceSpend.feeBasis`, 10.5.0), so
+ * this contract reads no account's class. While no
+ * treasury is set the fee is 0 and nothing moves, as before. The
+ * subscription's `cost`, in its record and its events, is the whole spend, the
+ * fee included.
  *
  * Architecture (the pattern of `PublishingConviction`):
  *   - Stateless logic. Every byte of service-spending state lives in
  *     `ServiceSubscriptionsStorage` and `QueryInferenceStorage`; this contract
  *     holds only Hub-resolved references. `PublishingConvictionStorage`,
- *     `ServiceSubscriptionsStorage`, `QueryInferenceStorage`, `Chronos` and
- *     `ParametersStorage` are wired at `initialize()`. `PublishingConviction`
- *     and `DKGPublishingConvictionNFT` are resolved from the Hub on every call,
+ *     `ServiceSubscriptionsStorage`, `QueryInferenceStorage`, `Chronos`,
+ *     `ParametersStorage` and, since 1.5.0, `ConvictionStakingStorage` are
+ *     wired at `initialize()`. `PublishingConviction` and
+ *     `DKGPublishingConvictionNFT` are resolved from the Hub on every call,
  *     so either can be re-registered.
  *   - It calls only the Hub, `PublishingConviction`,
  *     `PublishingConvictionStorage`, `ServiceSubscriptionsStorage`,
- *     `QueryInferenceStorage`, `Chronos`, `ParametersStorage`, the NFT's
- *     `ownerOf` and, as a staticcall before any state write, ERC-1271 wallets.
- *     It never calls the Token or the vault, and accepts no ETH. A funding
- *     needs `PublishingConviction` 10.2.0 or later, whose `coverServiceCost`
- *     books nothing to the staker pool, and a funding from an account
- *     scheduled in full needs 10.4.0 or later: 10.2.0 refuses its spends. This
- *     build (1.4.0) needs 10.4.0 or later in any case, whose
- *     `serviceBaseRemaining` `currentWindowAllowance` reads.
+ *     `QueryInferenceStorage`, `Chronos`, `ParametersStorage`, the vault's
+ *     `transferStake` for the treasury fee, the NFT's `ownerOf` and, as a
+ *     staticcall before any state write, ERC-1271 wallets. It never calls the
+ *     Token, and accepts no ETH. A funding needs `PublishingConviction`
+ *     10.2.0 or later, whose `coverServiceCost` books nothing to the staker
+ *     pool, and a funding from an account scheduled in full needs 10.4.0 or
+ *     later: 10.2.0 refuses its spends. This build (1.5.0) needs 10.5.0 or
+ *     later, whose `coverServiceCost` runs while a treasury is set; 10.4.0
+ *     added the `serviceBaseRemaining` that `currentWindowAllowance` reads.
  *
  * Gates:
  *   - Only the current NFT owner switches service spending, removes buyers,
@@ -94,13 +109,10 @@ import {ECDSA} from "solady/src/utils/ECDSA.sol";
  *     fundings are: the pool counts money from activation on, so a cost booked
  *     in an earlier epoch would never reach a pool. Every funding needs a
  *     non-zero session key.
- *   - Service spending refuses to start, and funding refuses to run, while a
- *     protocol treasury is wired: a service spend carries no treasury fee. So
- *     `ParametersStorage.protocolTreasury` must stay 0 wherever this contract
- *     runs: wiring one stops every Conviction Account funding and top-up, and
- *     the opt-in, until it is unset again. Wallet subscriptions take no fee and
- *     go on. `protocolTreasuryFee`, already set at 300 bps, takes effect only
- *     once a treasury is wired.
+ *   - A protocol treasury no longer stops service spending (1.5.0): the opt-in,
+ *     fundings and top-ups run while one is set, and pay the treasury fee
+ *     above. Until 1.4.0 they were refused with
+ *     `ServiceFundingPausedTreasuryWired`, which stays declared.
  *   - An account that `PublishingConviction` 10.0.8 or 10.1.0 scheduled in
  *     full pays for services from its current window's base only up to a cap
  *     per window, then from its top-up buffer (1.4.0, with
@@ -168,7 +180,22 @@ contract ServiceSubscriptions is
     //           `PublishingConviction.serviceBaseRemaining`, the formula the
     //           spend itself applies, for every account. Needs
     //           `PublishingConviction` 10.4.0 or later.
-    string private constant _VERSION = "1.4.0";
+    //   1.5.0 — the marketplace before it opens. The protocol treasury fee:
+    //           each funding and top-up pays `protocolTreasuryFee` of its cost
+    //           (of its top-up part, for an account scheduled in full, as for
+    //           a publish: the `feeBasis` `PublishingConviction` 10.5.0 returns)
+    //           to `protocolTreasury` out of the vault
+    //           (`ConvictionStakingStorage.transferStake`, wired at
+    //           `initialize()`), books the cost less the fee in
+    //           `QueryInferenceStorage`, and emits `SubscriptionFeePaid`; 0
+    //           while no treasury is set. The opt-in no longer reverts
+    //           `ServiceFundingPausedTreasuryWired`. Needs
+    //           `PublishingConviction` 10.5.0 or later, whose
+    //           `coverServiceCost` runs while a treasury is set. The most
+    //           budgets per subscription and how many epochs ahead a
+    //           subscription may be funded for (`subscriptionLeadEpochs`, 1 as
+    //           before) are read from `ParametersStorage` (10.1.0 or later).
+    string private constant _VERSION = "1.5.0";
 
     uint256 public constant BPS_DENOMINATOR = 10_000;
 
@@ -207,7 +234,7 @@ contract ServiceSubscriptions is
         uint256 epoch; // the subscription's epoch: the current one or the next
         address sessionKey; // the buyer's request-signing key; never zero
         bytes32 planDigest; // the buyer's commitment to its plan, opaque here
-        // 1 to maxBudgetsPerSubscription, in strictly increasing serviceId.
+        // 1 to ParametersStorage.maxBudgetsPerSubscription, in strictly increasing serviceId.
         ServiceSubscriptionsStorage.ServiceBudget[] budgets;
     }
 
@@ -220,6 +247,9 @@ contract ServiceSubscriptions is
     Chronos public chronos;
     ParametersStorage public parametersStorage;
     QueryInferenceStorage public queryInferenceStorage;
+    /// @notice The vault, which holds the accounts' escrow and pays the
+    ///         treasury fee (1.5.0).
+    ConvictionStakingStorage public convictionStakingStorage;
 
     // ============================================================
     //                          Events
@@ -298,6 +328,7 @@ contract ServiceSubscriptions is
         chronos = Chronos(hub.getContractAddress("Chronos"));
         parametersStorage = ParametersStorage(hub.getContractAddress("ParametersStorage"));
         queryInferenceStorage = QueryInferenceStorage(hub.getContractAddress("QueryInferenceStorage"));
+        convictionStakingStorage = ConvictionStakingStorage(hub.getContractAddress("ConvictionStakingStorage"));
     }
 
     function name() external pure virtual override returns (string memory) {
@@ -314,8 +345,9 @@ contract ServiceSubscriptions is
 
     /**
      * @notice Switch service spending on or off for `accountId`. Owner only.
-     * @dev Switching on needs no protocol treasury wired and an unexpired
-     *      account. An account that `PublishingConviction` 10.0.8 or 10.1.0
+     * @dev Switching on needs an unexpired account, and since 1.5.0 runs
+     *      whether or not a protocol treasury is set. An account that
+     *      `PublishingConviction` 10.0.8 or 10.1.0
      *      scheduled in full (`lastSettledWindow` at the lock while it is
      *      live) switches on as any other, and from 1.4.0 its spends come
      *      from its current window's base up to the cap per window, then from
@@ -340,7 +372,6 @@ contract ServiceSubscriptions is
         bool isOn = current.enabledAt != 0 && current.owner == msg.sender;
 
         if (enabled) {
-            _requireNoTreasury();
             PublishingConvictionStorage.Account memory acct = publishingConvictionStorage.getAccount(accountId);
             if (block.timestamp >= uint256(acct.expiresAtTimestamp)) {
                 revert AccountExpired(accountId, acct.expiresAtEpoch);
@@ -514,9 +545,11 @@ contract ServiceSubscriptions is
      *      checked ahead. Then `coverServiceCost` spends the cost (window
      *      allowance first, then the top-up buffer, the window allowance only up
      *      to the cap for an account scheduled in full); a subscription funded
-     *      ahead spends from the window the funding runs in. Last, the usage,
-     *      the cost under the subscription's epoch and the subscription record
-     *      are written. The record names the grant by its nonce: the
+     *      ahead spends from the window the funding runs in. Then the usage, the
+     *      cost less the
+     *      treasury fee under the subscription's epoch and the subscription
+     *      record are written, and last the fee, if any, is paid out of the
+     *      vault (1.5.0). The record names the grant by its nonce: the
      *      subscription accepts requests issued before that grant ends, its
      *      expiry or its revocation, whatever later grant the buyer gets.
      *
@@ -534,10 +567,15 @@ contract ServiceSubscriptions is
         address buyer = msg.sender;
 
         // 1. Funding is live, a session key, and the subscription of the
-        //    current epoch or the next one.
+        //    current epoch or one within the lead after it.
         uint256 currentEpoch = SubscriptionLib.requireLive(qis, chronos);
         if (r.sessionKey == address(0)) revert ZeroSessionKey();
-        (uint40 startsAt, uint40 endsAt) = SubscriptionLib.timesOf(chronos, r.epoch, currentEpoch);
+        (uint40 startsAt, uint40 endsAt) = SubscriptionLib.timesOf(
+            chronos,
+            r.epoch,
+            currentEpoch,
+            parametersStorage.subscriptionLeadEpochs()
+        );
 
         // 2. The opt-in and a live grant, both made by the account's current
         //    owner, the grant still live when the subscription starts.
@@ -546,7 +584,7 @@ contract ServiceSubscriptions is
         _requireLiveAtStart(r.accountId, buyer, grant, startsAt);
 
         // 3. The budgets and their value.
-        uint96 value = SubscriptionLib.fundingValue(r.budgets, subs.maxBudgetsPerSubscription());
+        uint96 value = SubscriptionLib.fundingValue(r.budgets, parametersStorage.maxBudgetsPerSubscription());
 
         // 4. One subscription per buyer and epoch.
         subscriptionId = SubscriptionLib.subscriptionIdOf(buyer, r.epoch);
@@ -568,10 +606,11 @@ contract ServiceSubscriptions is
             _currentBillingWindow(acct, chronos.epochLength())
         );
 
-        // 7. The usage, and the cost under the subscription's epoch, as a
-        //    wallet funding books its value.
+        // 7. The usage, and the cost less the treasury fee under the
+        //    subscription's epoch, as a wallet funding books its value.
         subs.recordUsage(r.accountId, buyer);
-        qis.addAccountFunding(r.epoch, spend.cost);
+        (address treasury, uint96 fee) = SubscriptionLib.treasuryFee(parametersStorage, spend.feeBasis);
+        qis.addAccountFunding(r.epoch, spend.cost - fee);
 
         // 8. The record, which names the grant it is funded under.
         subs.createSubscription(
@@ -612,6 +651,9 @@ contract ServiceSubscriptions is
             spend.discountBps,
             r.budgets
         );
+
+        // 10. The treasury fee, out of the vault, after every write.
+        _payFee(subscriptionId, treasury, fee);
     }
 
     /**
@@ -638,8 +680,9 @@ contract ServiceSubscriptions is
      *      subscription open, to requests and top-ups alike, until its own
      *      expiry (`ServiceSubscriptionsStorage.grantEnd`).
      *
-     *      The spend and the cost under the subscription's epoch follow as for
-     *      a funding, at the account's own tier; a top-up funds no new
+     *      The spend, the cost less the treasury fee under the subscription's
+     *      epoch and the fee follow as for a funding, at the account's own
+     *      tier; a top-up funds no new
      *      subscription, so the usage is unchanged, and the subscription keeps
      *      the grant it was funded under.
      * @return cost The cost spent from the allowance.
@@ -670,7 +713,7 @@ contract ServiceSubscriptions is
         SubscriptionLib.TopUp memory t = SubscriptionLib.mergeTopUp(
             subs.getBudgets(subscriptionId),
             additions,
-            subs.maxBudgetsPerSubscription(),
+            parametersStorage.maxBudgetsPerSubscription(),
             s.value
         );
 
@@ -693,8 +736,10 @@ contract ServiceSubscriptions is
             _currentBillingWindow(acct, chronos.epochLength())
         );
 
-        // 6. The cost under the subscription's epoch, and the record.
-        qis.addAccountFunding(s.epoch, spend.cost);
+        // 6. The cost less the treasury fee under the subscription's epoch,
+        //    and the record.
+        (address treasury, uint96 fee) = SubscriptionLib.treasuryFee(parametersStorage, spend.feeBasis);
+        qis.addAccountFunding(s.epoch, spend.cost - fee);
         subs.applyTopUp(
             subscriptionId,
             ServiceSubscriptionsStorage.TopUpAmounts({
@@ -710,6 +755,9 @@ contract ServiceSubscriptions is
 
         // 7.
         emit SubscriptionToppedUp(subscriptionId, s.accountId, buyer, t.value, spend.cost, planDigest, additions);
+
+        // 8. The treasury fee, out of the vault, after every write.
+        _payFee(subscriptionId, treasury, fee);
     }
 
     // ============================================================
@@ -764,8 +812,9 @@ contract ServiceSubscriptions is
      *         base allowance (`PublishingConviction.serviceBaseRemaining`,
      *         1.4.0): what is not yet spent, for an account that
      *         `PublishingConviction` 10.0.8 or 10.1.0 scheduled in full at most
-     *         the room its window has left under the cap, and 0 once the
-     *         account has expired.
+     *         the room its window has left under the cap, none once
+     *         `PublishingConviction` 10.5.0 cannot tell its base is all the
+     *         staker pool's, and 0 once the account has expired.
      * @return topUpBuffer The top-up buffer.
      * @return expired Whether the account has expired.
      * @dev Unlike `PublishingConviction.getRemainingAllowance`, it does not map
@@ -866,7 +915,8 @@ contract ServiceSubscriptions is
     /**
      * @dev Spend `value` through `coverServiceCost`, which must return the cost
      *      and the window computed here, or the funding reverts
-     *      `SpendMismatch`. The caller books `spend.cost`, the whole spend.
+     *      `SpendMismatch`. The caller books `spend.cost`, the whole spend, less
+     *      the treasury fee it pays on `spend.feeBasis` (1.5.0).
      */
     function _spend(
         uint256 accountId,
@@ -929,9 +979,12 @@ contract ServiceSubscriptions is
         if (_nft().ownerOf(accountId) != msg.sender) revert NotAccountOwner(accountId, msg.sender);
     }
 
-    function _requireNoTreasury() internal view {
-        address treasury = parametersStorage.protocolTreasury();
-        if (treasury != address(0)) revert ServiceFundingPausedTreasuryWired(treasury);
+    /// @dev Pay `fee` to `treasury` out of the vault, after every storage
+    ///      write of the funding or top-up: nothing while it is 0 (1.5.0).
+    function _payFee(bytes32 subscriptionId, address treasury, uint96 fee) internal {
+        if (fee == 0) return;
+        emit SubscriptionFeePaid(subscriptionId, treasury, fee);
+        convictionStakingStorage.transferStake(treasury, fee);
     }
 
     function _discounted(uint96 value, uint16 discountBps) internal pure returns (uint96 cost) {

@@ -1,4 +1,5 @@
-import type { AsyncLiftPublisher, AsyncLiftRunner } from '@origintrail-official/dkg-publisher';
+import type { createVmUpdateAuthorCheck } from './knowledge-asset-vm-admission.js';
+import type { AsyncLiftPublisher, AsyncLiftRunner, DKGPublisher } from '@origintrail-official/dkg-publisher';
 import type { RpcUsageWindow } from '@origintrail-official/dkg-chain';
 import type { PublisherLiveControl } from './publisher-live-control.js';
 
@@ -7,6 +8,8 @@ export interface PublisherRuntime {
   readonly publisher: AsyncLiftPublisher;
   /** Controls only this runtime’s active wallet loops. */
   readonly control: PublisherLiveControl;
+  /** Checks live publisher candidates without reserving a wallet. */
+  readonly checkVmUpdateAuthor: ReturnType<typeof createVmUpdateAuthorCheck<DKGPublisher>>;
   readonly walletIds: string[];
   readonly wallets: readonly PublisherRuntimeWallet[];
   readonly stop: () => Promise<void>;

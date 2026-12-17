@@ -6,7 +6,7 @@
  * Anything else round-trips through `/open/<encoded tab id>`.
  */
 import { PLACES, decodeTabId, type PlaceId } from './tab-target.js';
-import { MARKETPLACE_TAB, MARKETPLACE_PAGES, marketplaceEnabled, marketplacePageAt } from '../marketplace/tabs.js';
+import { MARKETPLACE_TAB, MARKETPLACE_PAGES, marketplacePageAt } from '../marketplace/tabs.js';
 
 export interface TabRoute { id: string; label: string }
 
@@ -37,8 +37,8 @@ export function pathToTab(pathname: string): TabRoute | null {
   const path = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
   const place = PLACE_BY_PATH.get(path) ?? ALIASES[path];
   if (place) return { id: place, label: PLACES[place].label };
-  // Every marketplace page is the one marketplace tab; it routes only once the section is enabled.
-  if (marketplacePageAt(path)) return marketplaceEnabled() ? { id: MARKETPLACE_TAB.id, label: MARKETPLACE_TAB.label } : null;
+  // Every marketplace page is the one marketplace tab.
+  if (marketplacePageAt(path)) return { id: MARKETPLACE_TAB.id, label: MARKETPLACE_TAB.label };
   let m = /^\/graph\/([^/]+)$/.exec(path);
   if (m) { const cg = dec(m[1]); return { id: `project:${cg}`, label: cg.slice(0, 16) }; }
   m = /^\/pca\/(\d+)$/.exec(path);

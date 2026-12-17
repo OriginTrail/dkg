@@ -13,6 +13,19 @@
     ]
   },
   {
+    "pattern": "packages/http-utils/test/fetch-brotli-refusal.test.ts",
+    "lane": "chain-rpc-node26",
+    "reason": "The required Node 26 lane also qualifies global Brotli refusal on bundled undici 8, including fresh processes and environment proxies.",
+    "cadence": "required",
+    "command": "node scripts/ci/run-chain-rpc-node26.mjs",
+    "prerequisites": [
+      "Node 26 with bundled undici 8",
+      "DKG_REQUIRE_UNDICI8_FETCH=1",
+      "pnpm frozen install",
+      "local TLS loopback"
+    ]
+  },
+  {
     "pattern": "scripts/repro/publisher-live-control-restart.test.mts",
     "lane": "native-crash-campaign",
     "reason": "Five serial runtime starts prove persisted publisher pause, resume, startup override and graceful shutdown fencing in the first required CLI shard",
@@ -238,7 +251,14 @@
   {
     "pattern": "packages/storage/test-live/read-graph-builder-qualification.blazegraph.test.ts",
     "lane": "tornado-blazegraph",
-    "reason": "Builder-level read-graph qualification through the Blazegraph adapter (a build that a newer dirty mark overtakes, and its operations arriving late; a sub-graph or a child context graph registered after its data exists; a build that stops in the middle of its copies and goes on from its record of progress, and a copy batch retried in place after a store timeout), run by the existing Blazegraph CI lane's storage config",
+    "reason": "Builder-level read-graph qualification through the Blazegraph adapter (a build that a newer dirty mark overtakes, and its operations arriving late; copies past the copy budget in windows of bounded copies through deletes between windows, each copy counted within the budget and literals of each kind, ill-typed ones included, named by their parts; blank-node triples past the budget under keys halved to fit, and a key over it that ends the job; a sub-graph or a child context graph registered after its data exists; a build that stops in the middle of its copies and goes on from its record of progress, and a copy batch retried in place after a store timeout), run by the existing Blazegraph CI lane's storage config",
+    "cadence": "required",
+    "command": "pnpm --filter @origintrail-official/dkg-storage exec vitest run --config vitest.blazegraph-prefix.config.ts"
+  },
+  {
+    "pattern": "packages/storage/test-live/blazegraph-update-cancel.blazegraph.test.ts",
+    "lane": "tornado-blazegraph",
+    "reason": "An update the client gives up on is cancelled on a live Blazegraph: it never lands, and the next update does not wait behind it, run by the existing Blazegraph CI lane's storage config",
     "cadence": "required",
     "command": "pnpm --filter @origintrail-official/dkg-storage exec vitest run --config vitest.blazegraph-prefix.config.ts"
   },
@@ -273,6 +293,18 @@
       "built runtime packages",
       "Docker with the blazegraph-image.json image",
       "free loopback ports 19990-19999"
+    ]
+  },
+  {
+    "pattern": "packages/cli/test-live/blazegraph-docker-heap-move.test.ts",
+    "lane": "tornado-blazegraph",
+    "reason": "dkg store blazegraph-heap puts a container created before 10.2.2 back as it was when a check fails, moves it onto the bounded heap with its journal, volume, port, networks and all its other settings, compared field by field as docker container inspect shows them, in one of three --apply runs that start together, and refuses one whose journal is inside the container (#2974), on real Docker in the required Blazegraph CI lane",
+    "cadence": "required",
+    "command": "pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.blazegraph-docker.config.ts",
+    "prerequisites": [
+      "built runtime packages",
+      "Docker with the blazegraph-image.json image",
+      "free loopback ports 19980-19981"
     ]
   },
   {

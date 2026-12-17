@@ -122,7 +122,6 @@ export class Router {
   private readonly latency = new Map<string, number>();
   /** wallet => the identity the chain says it signs for, and when that was read. */
   private readonly signers = new Map<string, { identityId: bigint; at: number }>();
-  private domain: MarketplaceDomain | undefined;
   private readonly clock: () => number;
 
   constructor(private readonly deps: RouterDeps) {
@@ -242,14 +241,14 @@ export class Router {
     inEpoch: (offer: O, epoch: number) => E | null,
     epochs: number[],
   ): Promise<E[]> {
-    this.domain ??= (await this.deps.chain.getMarketplaceContracts()).requestDomain;
+    const { requestDomain } = await this.deps.chain.getMarketplaceContracts();
     const now = this.clock();
     for (const [wallet, read] of this.signers) if (now - read.at >= SIGNER_TTL_MS) this.signers.delete(wallet);
     const kept = new Map<string, O>();
     for (const offer of [...offers].sort((a, b) => b.signedAt - a.signedAt || b.signature.localeCompare(a.signature))) {
       const key = `${offer.seller}:${offer.serviceId}`;
       if (kept.has(key)) continue;
-      const signer = signerOf(this.domain, offer);
+      const signer = signerOf(requestDomain, offer);
       if (signer && (await this.identityOf(signer, now)) === offer.seller) kept.set(key, offer);
     }
     return [...kept.values()].flatMap((offer) => epochs.map((epoch) => inEpoch(offer, epoch)).filter((o): o is E => o !== null));

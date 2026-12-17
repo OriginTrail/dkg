@@ -1,3 +1,4 @@
+import type { SwmCatchupDiagnostics } from './sync/swm-catchup-rounds.js';
 import type { LocalFirstWriteProvenance } from './context-graph-write-provenance.js';
 import type { CoreChainCacheNetwork } from './core-chain-cache-config.js';
 import type { PreparedContentCacheConfig } from './sync/responder/prepared-content-cache.js';
@@ -19,7 +20,6 @@ export type { ContextGraphJoinPolicyRateReservation } from './context-graph-join
  */
 
 import type { ethers } from 'ethers';
-import type { SharedMemorySyncDiagnostics } from './sync/shared-memory-diagnostics.js';
 import type { ChainAuthorityReadBudgets } from './chain-authority-read-budgets.js';
 export type {
   SharedMemorySyncDiagnostics,
@@ -505,6 +505,14 @@ export interface PeerConnectionSnapshot {
  * is broken; it must not itself break.
  */
 export interface PeerDiagnostics {
+  /** Active whole-graph refusals for this peer. Opt-in operator data. */
+  syncGraphHolds?: {
+    total: number;
+    entries: readonly {
+      contextGraphId: string; scope: string; reason: 'store-deadline' | 'too-large';
+      refusals: number; heldUntil: number;
+    }[];
+  };
   peerId: string;
   /** `true` when at least one open connection to this peer exists. */
   connected: boolean;
@@ -925,43 +933,7 @@ export interface VmReconcilePublicCoreHolderCredit {
 }
 
 /** Process-local evidence for one chain-ordinal exact-recovery rotation. */
-export interface VmReconcileRotationRecord {
-  localCgId: string;
-  onChainCgId: string;
-  ordinal: number;
-  fingerprint: string;
-  phase: 'collecting' | 'backoff';
-  /** Retry suppression is distinct from authenticated clean-absence proof. */
-  backoffKind?: 'clean-absence' | 'incomplete-cycle';
-  candidatePeerIds: Set<string>;
-  /** Peers physically attempted during the current proof cycle. */
-  attemptedPeerIds: Set<string>;
-  cleanAbsentPeerIds: Set<string>;
-  /**
-   * A process-local curator lookup completed (or its bounded cached roster was
-   * reused). This is not cryptographic or network-wide completeness evidence;
-   * observed roster changes invalidate the cycle and backoff is time-bounded.
-   */
-  curatorRosterConfirmed: boolean;
-  /** Monotonic bound after which a partial clean-absence proof restarts. */
-  collectionDeadlineAt: number;
-  /**
-   * Cursor only; every physical attempt advances it, regardless of outcome. A
-   * private graph's curator that keeps its turn clears it, so the rotation
-   * starts again at the curators.
-   */
-  lastAttemptedPeerId?: string;
-  /**
-   * Peers whose last attempt for this target ended without a verdict on their
-   * data and left the target its turn at them (a busy answer, a broken
-   * stream, a private graph's curator interrupted mid-transfer). Never
-   * read as attempted, present or absent; it orders candidates and stops the
-   * curator from keeping its turn twice in a row.
-   */
-  streamSetbackPeerIds?: Set<string>;
-  failures: number;
-  nextRetryAt: number;
-}
+export type { VmReconcileRotationRecord } from './vm-recovery-rotation-policy.js';
 
 export interface ContextGraphSubscriptionRehydrationStatus extends ContextGraphDormancyProjection {
   /** Whether persisted subscription activation was enabled for this boot. */
@@ -1205,8 +1177,8 @@ export interface DurableSyncDiagnostics {
 
 export interface CatchupSyncDiagnostics {
   noProtocolPeers: number;
-  durable: DurableSyncDiagnostics;
-  sharedMemory: SharedMemorySyncDiagnostics;
+  durable: DurableSyncDiagnostics & { deferredBackpressure: number };
+  sharedMemory: SwmCatchupDiagnostics;
 }
 
 export interface DurableSyncResult extends DurableSyncDiagnostics {

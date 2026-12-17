@@ -12,7 +12,7 @@
  * (contextGraphId / preUpdateMerkleRootCount / resolved newTokenAmount)
  * the publisher threads into BOTH the signed digest and the update tx.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { EVMChainAdapter, type EVMAdapterConfig } from '../src/evm-adapter.js';
 import { computeUpdateACKDigest } from '@origintrail-official/dkg-core';
@@ -94,6 +94,93 @@ describe('V10 UPDATE ACK digest parity (off-chain == adapter)', () => {
   const newMerkleLeafCount = 3;
   const mintAmount = 0n;
   const burnTokenIds: bigint[] = [];
+
+  function inlineFixture() {
+    const adapter = makeStubbedAdapter({
+      contextGraphId, preUpdateMerkleRootCount, currentTokenAmount, currentByteSize: newByteSize,
+    });
+    const host = adapter as any;
+    const sign = vi.fn(async (_message: Uint8Array) => { throw new Error('stop before dispatch'); });
+    const readRoots = vi.fn(async () => ['first', 'second']);
+    const readAmount = vi.fn(async () => currentTokenAmount);
+    const readGraph = vi.fn(async () => contextGraphId);
+    host.contracts.knowledgeAssetStorage = connectable({
+      getLatestMerkleRootPublisher: async () => ethers.ZeroAddress,
+      getMerkleRoots: readRoots, getTokenAmount: readAmount,
+    });
+    host.contracts.contextGraphStorage = connectable({ kaToContextGraph: readGraph });
+    host.nextSigner = () => ({ signMessage: sign });
+    const params = {
+      kaId, newMerkleRoot, newByteSize, newMerkleLeafCount, mintAmount: 2, burnTokenIds: [5n],
+      boundNewTokenAmount: 77n, publisherNodeIdentityId: 1n,
+      newCatalogRoot: new Uint8Array(32).fill(42), newCatalogLeafCount: 4,
+      authorAddress: ethers.ZeroAddress, authorR: new Uint8Array(32), authorVS: new Uint8Array(32),
+    };
+    return { adapter, host, params, sign, readRoots, readAmount, readGraph };
+  }
+
+  it('signs the already resolved transaction inputs without a second round of reads', async () => {
+    const { adapter, params, sign, readRoots, readAmount, readGraph } = inlineFixture();
+    readRoots.mockResolvedValueOnce(['first', 'second']).mockResolvedValue(['first', 'second', 'third']);
+    await expect(adapter.updateKnowledgeCollectionV10(params)).rejects.toThrow('stop before dispatch');
+    expect(sign).toHaveBeenCalledWith(computeUpdateACKDigest(
+      TEST_CHAIN_ID, KAV10_ADDRESS, contextGraphId, kaId, preUpdateMerkleRootCount, newMerkleRoot,
+      newByteSize, 77n, 2n, [5n], BigInt(newMerkleLeafCount), params.newCatalogRoot, 4n,
+    ));
+    for (const read of [readRoots, readAmount, readGraph]) expect(read).toHaveBeenCalledOnce();
+  });
+
+  it.each(['inline', 'digest', 'fields'])('refuses a Hub rotation during %s resolution', async mode => {
+    const { adapter, host, params, sign, readRoots } = inlineFixture();
+    readRoots.mockImplementationOnce(async () => {
+      host.hubBindingGeneration++;
+      host.contracts.knowledgeAssetsLifecycle = connectable({ getAddress: async () => ethers.ZeroAddress });
+      return ['first', 'second'];
+    });
+    const args = { ...params, mintAmount: 2n };
+    host.computeUpdateNewTokenAmount = async () => 77n;
+    const result = mode === 'inline' ? adapter.updateKnowledgeCollectionV10(params)
+      : mode === 'digest' ? adapter.computeV10UpdateAckDigest(args) : adapter.getUpdateAckDigestFields(args);
+    await expect(result).rejects.toThrow('Hub bindings changed');
+    expect(sign).not.toHaveBeenCalled();
+  });
+
+  it.each(['wallet wait', 'approval', 'preparation', 'unchanged'])(
+    'checks the generation throughout the serialized update (%s)', async stage => {
+      const { adapter, host, params } = inlineFixture();
+      const prepared = { transaction: {}, signer: {} };
+      const signed = { raw: 'stub' };
+      host.ensureV10ApproveTrac = vi.fn(async () => {
+        if (stage === 'approval') host.hubBindingGeneration++;
+      });
+      host.prepareV10WithAllowanceRecovery = vi.fn(async () => {
+        if (stage === 'preparation') host.hubBindingGeneration++;
+        return prepared;
+      });
+      host.signPreparedTransaction = vi.fn(async () => signed);
+      host.dispatchSerializedV10Write = async (
+        _signer: unknown, _method: unknown, _hook: unknown, build: (ctx: object) => Promise<unknown>,
+      ) => {
+        if (stage === 'wallet wait') host.hubBindingGeneration++;
+        expect(await build({})).toBe(signed);
+        return { status: 1, hash: 'stub', blockNumber: 9, index: 0 };
+      };
+      const result = adapter.updateKnowledgeCollectionV10({
+        ...params, ackSignatures: [{ identityId: 1n, r: new Uint8Array(32), vs: new Uint8Array(32) }],
+      });
+      if (stage === 'unchanged') {
+        await expect(result).resolves.toMatchObject({ success: true, hash: 'stub' });
+        expect(host.signPreparedTransaction).toHaveBeenCalledWith(prepared);
+      } else {
+        await expect(result).rejects.toThrow('Hub bindings changed');
+        expect(host.signPreparedTransaction).not.toHaveBeenCalled();
+      }
+      expect(host.ensureV10ApproveTrac).toHaveBeenCalledTimes(stage === 'wallet wait' ? 0 : 1);
+      expect(host.prepareV10WithAllowanceRecovery).toHaveBeenCalledTimes(
+        stage === 'preparation' || stage === 'unchanged' ? 1 : 0,
+      );
+    },
+  );
 
   it('metadata-only update (no byte-size growth): digests match byte-for-byte', async () => {
     // newByteSize <= currentByteSize → growth validator skipped →

@@ -21,20 +21,36 @@ export function copiedGraphs(sparql: string): string[] | undefined {
   return values === undefined ? undefined : [...values.matchAll(/<([^>]+)>/g)].map((match) => match[1]!);
 }
 
+/** A copy by keys, a window of a member graph past the copy budget: the graph, and whether it names blank-node triples. */
+function keyedCopyOf(sparql: string): { readonly graph: string; readonly spread: boolean } | undefined {
+  if (!sparql.startsWith('INSERT { GRAPH <') || copiedGraphs(sparql) !== undefined) return undefined;
+  const where = sparql.slice(sparql.indexOf('WHERE {'));
+  const graph = /GRAPH <([^>]+)> \{ \?s \?p \?o \}/.exec(where)?.[1];
+  return graph === undefined ? undefined : { graph, spread: where.includes('isBlank(') };
+}
+
 /**
  * The copy batches an adapter is asked to send, each by the member graphs it names, failed ones included, and a hook
- * that sends each one: `send` is the adapter's own update.
+ * that sends each one: `send` is the adapter's own update. Copies by keys, the windows of a member graph past the copy
+ * budget, likewise.
  */
 export function watchCopyBatches(adapter: TripleStore) {
   const watch: {
     readonly batches: string[][];
     send?: (graphs: readonly string[], send: () => Promise<void>) => Promise<void>;
+    readonly windows: Array<{ readonly graph: string; readonly sparql: string }>;
+    sendWindow?: (spread: boolean, send: () => Promise<void>) => Promise<void>;
     /** Every update that writes a record of progress, in order. */
     readonly records: string[];
-  } = { batches: [], records: [] };
+  } = { batches: [], windows: [], records: [] };
   const update = adapter.update!.bind(adapter);
   adapter.update = async (sparql, options) => {
     if (sparql.includes(READ_GRAPH_BUILD_PROGRESS_PREDICATE) && sparql.includes('INSERT')) watch.records.push(sparql);
+    const window = keyedCopyOf(sparql);
+    if (window !== undefined) {
+      watch.windows.push({ graph: window.graph, sparql });
+      return watch.sendWindow ? watch.sendWindow(window.spread, () => update(sparql, options)) : update(sparql, options);
+    }
     const graphs = copiedGraphs(sparql);
     if (graphs === undefined) return update(sparql, options);
     watch.batches.push(graphs);
@@ -47,7 +63,8 @@ export function watchCopyBatches(adapter: TripleStore) {
  * A build that stops in the middle of its copies and goes on later, on one engine through its production adapter
  * under the read-graph layer: it copies none of the member graphs its record counts again, it takes the writes made
  * while it was stopped, and it ends equal to its members, as a direct comparison and the full check say. A copy batch
- * the store times out on goes again in place.
+ * the store times out on goes again in place, and the record moves past a member graph copied in windows only once
+ * all of it is copied.
  */
 export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
   describe(`a read-graph build that goes on where it stopped (${backend})`, () => {
@@ -72,8 +89,9 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
      * A fresh context graph with ten more verifiable-memory graphs, over a fresh embedded store or the shared Blazegraph
      * namespace. Its whole verifiable-memory read graph copies one member graph per batch: the root and the `code`
      * sub-graph first, then `/1`, `/2`, `/r10` … `/r19` and the sub-graph's `/3`, and records its progress after each.
+     * With `large`, `/r12` holds that many triples more, two of them with a blank node, for a copy in windows.
      */
-    const open = async () => {
+    const open = async (large = 0) => {
       const fixture = layerFixture(`${run}-${sequence += 1}`);
       const adapter: TripleStore = shared ? new BlazegraphStore(shared.url, { timeout: 120_000 }) : new OxigraphStore();
       const config: TripleStoreConfig = shared ? { backend: 'blazegraph', options: { url: shared.url } } : { backend: 'oxigraph' };
@@ -84,7 +102,12 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         store, batching: { graphsPerBatch: 1, maxGraphsPerBatch: 1, pauseRatio: 0, checkpointMs: 0, retryDelayMs: 1, batchAttempts: 3 },
       };
       const extra = Array.from({ length: 10 }, (_, i) => `${fixture.root}/_verifiable_memory/${AGENT}/r${10 + i}`);
-      await adapter.insert([...fixture.facts, ...memberData(fixture), ...extra.flatMap((graph, i) => [q('urn:s:shared', '"both"', graph), q(`urn:s:r${i}`, `"r${i}"`, graph)])]);
+      const bulk = large === 0 ? [] : [
+        ...Array.from({ length: large - 2 }, (_, i) => q(`urn:s:big${i}`, `"b${i}"`, extra[2]!)),
+        { subject: '_:held', predicate: 'urn:p:blank', object: '"blank"', graph: extra[2]! },
+        { subject: 'urn:s:holder', predicate: 'urn:p:blank', object: '_:held', graph: extra[2]! },
+      ];
+      await adapter.insert([...fixture.facts, ...memberData(fixture), ...extra.flatMap((graph, i) => [q('urn:s:shared', '"both"', graph), q(`urn:s:r${i}`, `"r${i}"`, graph)]), ...bulk]);
       const listed = [`${fixture.root}/_verifiable_memory/${AGENT}/1`, `${fixture.root}/_verifiable_memory/${AGENT}/2`, ...extra, `${fixture.root}/code/_verifiable_memory/${AGENT}/3`];
       const order = [fixture.root, `${fixture.root}/code`, ...listed];
       const [vm] = fixture.keys as [ReadGraphKey];
@@ -201,6 +224,48 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         expect(rebuilt.resumed).toBeUndefined();
         expect(copies.batches.flat()).toEqual(order);
         await expectEqualToMembers(opened, vm, fixture.registry, 'after the build started over');
+      } finally { await opened.close(); }
+    }, 180_000);
+
+    it('moves its record past a member graph it copies in windows only once every window of it has returned', async () => {
+      const opened = await open(22);
+      const { fixture, adapter, context, copies, extra, order, vm } = opened;
+      const windowed = { ...context, batching: { ...context.batching, triplesPerCopy: 6 } };
+      try {
+        // The third window of `/r12`, which holds more than one copy may move, fails before it reaches the store.
+        copies.sendWindow = (spread, send) => (copies.windows.length === 3 ? Promise.reject(new Error('connection reset')) : send());
+        await expect(buildReadGraph(windowed, vm)).rejects.toThrow('connection reset');
+        expect(copies.batches.flat()).toEqual(order.slice(0, 6));
+        expect(copies.windows.map((window) => window.graph)).toEqual([extra[2], extra[2], extra[2]]);
+        // Two of its windows were copied, and the record still stops at the graph before it.
+        expect(await readStoredReadGraphBuildProgress(adapter, fixture.readGraphs.wholeVm)).toMatchObject({ constants: 2, after: extra[1] });
+        copies.sendWindow = undefined;
+        copies.batches.length = 0;
+        copies.windows.length = 0;
+        expect(await buildReadGraph(windowed, vm)).toMatchObject({ outcome: 'done', resumed: 6 });
+        // `/r12` is copied again, from its first window, and every graph after it once.
+        expect(copies.windows.length).toBeGreaterThan(3);
+        expect(copies.batches.flat()).toEqual(order.slice(7));
+        await expectEqualToMembers(opened, vm, fixture.registry, 'after the build went on from before the graph it copied in windows');
+      } finally { await opened.close(); }
+    }, 180_000);
+
+    it('sends a batch it cut to fit the copy budget again as half of what it sent, when the store timed out on it', async () => {
+      const opened = await open();
+      const { fixture, context, copies, order, vm } = opened;
+      try {
+        // The first eight listed graphs hold 18 triples, past a budget of 8: the batch is cut to `/1` and `/2`, which the
+        // store times out on once.
+        let timedOut = false;
+        copies.send = (graphs, send) => {
+          if (timedOut || graphs.length !== 2) return send();
+          timedOut = true;
+          return Promise.reject(new StoreOperationTimeoutError({ backend, operation: 'update', outcome: 'not_started' }));
+        };
+        const batching = { ...context.batching, graphsPerBatch: 8, maxGraphsPerBatch: 8, triplesPerCopy: 8 };
+        expect(await buildReadGraph({ ...context, batching }, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        expect(copies.batches.slice(0, 4)).toEqual([[order[0]], [order[1]], [order[2], order[3]], [order[2]]]);
+        await expectEqualToMembers(opened, vm, fixture.registry, 'after a cut batch went again');
       } finally { await opened.close(); }
     }, 180_000);
   });

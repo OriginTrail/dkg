@@ -1051,8 +1051,6 @@ function makeQueuedAgentHarness(options: {
     _stampPointer: recorder(async () => undefined),
     resolveRfc64CatalogAuthoringLaneV1: () => null,
   };
-  agentLike.afterConfirmedGraphScopedVmPublishV1 =
-    (DKGAgent.prototype as any).afterConfirmedGraphScopedVmPublishV1;
   agentLike.retireLegacySwmAfterConfirmedLocalPublish =
     (DKGAgent.prototype as any).retireLegacySwmAfterConfirmedLocalPublish;
   agentLike.retireLegacySwmAfterVerifiedVmTwin = recorder(async () => undefined);

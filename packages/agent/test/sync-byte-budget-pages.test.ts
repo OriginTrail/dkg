@@ -91,6 +91,26 @@ function pageFetchParams(overrides: Partial<PageFetchParams> = {}): PageFetchPar
 }
 
 describe('byte-budget sync pagination', () => {
+  it.each([
+    { shared: true, phase: 'data' }, { shared: true, phase: 'meta' },
+    { shared: false, phase: 'meta' }, { shared: false, phase: 'data' },
+  ] as const)('keeps per-row positions only for durable DATA ($shared, $phase)', async ({ shared, phase }) => {
+    const quad = { subject: 'urn:s', predicate: 'urn:p', object: '"o"', graph: 'urn:g' };
+    let sent = false;
+    const page = await fetchSyncPages(pageFetchParams({
+      phase, includeSharedMemory: shared,
+      send: async () => {
+        if (sent) return new Uint8Array();
+        sent = true;
+        return new TextEncoder().encode('rows');
+      },
+      parseAndFilter: async () => ({ quads: [quad, quad], totalQuads: 5, sourceIndexes: [1, 4] }),
+    }));
+    expect(page.quads).toEqual([quad, quad]);
+    expect(page.nextOffset).toBe(5);
+    expect(page.quadRawOffsets).toEqual(!shared && phase === 'data' ? [1, 4] : undefined);
+  });
+
   it.each(['data', 'meta'] as const)('negotiates shared-memory %s paging above the legacy cap', async (phase) => {
     const encoded = await buildSyncRequestEnvelope({
       contextGraphId: CG_ID, offset: 0, limit: SYNC_REQUEST_PAGE_SIZE,

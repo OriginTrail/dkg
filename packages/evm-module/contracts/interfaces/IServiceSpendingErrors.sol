@@ -14,9 +14,12 @@ pragma solidity ^0.8.20;
  */
 interface IServiceSpendingErrors {
     /// @notice `ParametersStorage.protocolTreasury()` is non-zero, so service
-    ///         spending is paused. A service spend carries no treasury fee and
-    ///         must move no TRAC: its whole cost is booked to the
-    ///         query/inference pool.
+    ///         spending is paused. PublishingConviction 10.0.8 to 10.4.0 and
+    ///         ServiceSubscriptions 1.0.0 to 1.4.0 raise it: under them a
+    ///         service spend carries no treasury fee and must move no TRAC.
+    ///         From PublishingConviction 10.5.0 and ServiceSubscriptions 1.5.0
+    ///         a service spend pays the treasury fee instead, and nothing
+    ///         raises it. It stays declared, so the ABI is unchanged.
     error ServiceFundingPausedTreasuryWired(address treasury);
 
     /// @notice `coverServiceCost` was called with a value of 0.

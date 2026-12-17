@@ -166,7 +166,7 @@ export class SellerLedger {
   private readonly calls = new Map<string, CallState>();
   private readonly batches = new Map<string, BatchRecord>();
   private readonly summaries = new Map<number, EpochSummary>();
-  private readonly nonces = new Map<string, Set<string>>();
+  private readonly nonces = new Map<string, Map<string, string>>();
   /** subscription id and budget index => the value of its receipts served or sent. */
   private readonly open = new Map<string, bigint>();
 
@@ -214,6 +214,12 @@ export class SellerLedger {
 
   stateOf(digest: string): ReceiptState | undefined {
     return this.calls.get(digest)?.state;
+  }
+
+  /** A lookup hint only. Verify the full signed request and peer before replay. */
+  servedByNonce(subscriptionId: string, nonce: string): ServedCall | undefined {
+    const digest = this.nonces.get(subscriptionId)?.get(nonce);
+    return digest === undefined ? undefined : this.served(digest);
   }
 
   nonceUsed(subscriptionId: string, nonce: string): boolean {
@@ -389,7 +395,9 @@ export class SellerLedger {
       case 'served': {
         const { type: _served, ...call } = entry;
         this.calls.set(call.requestDigest, { call, state: 'served' });
-        this.nonces.set(call.subscriptionId, (this.nonces.get(call.subscriptionId) ?? new Set<string>()).add(call.request.nonce));
+        const index = this.nonces.get(call.subscriptionId) ?? new Map<string, string>();
+        index.set(call.request.nonce, call.requestDigest);
+        this.nonces.set(call.subscriptionId, index);
         this.addOpen(call, 1n);
         return;
       }

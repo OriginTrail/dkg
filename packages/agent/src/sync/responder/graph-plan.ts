@@ -1,3 +1,5 @@
+import { freshSwmRowsPattern } from './fresh-swm-rows-pattern.js';
+import { snapshotBuildLimits, snapshotResponseByteLimit } from './snapshot-build-limits.js';
 import {
   DKG_ONTOLOGY,
   GRAPH_KA_CONTENT_SCOPE_VERSION,
@@ -58,7 +60,6 @@ import {
   readRowsPageFromExactGraphPlan,
   readExactGraphPlanSnapshot,
   readGraphScopedVmManifest,
-  snapshotResponseByteLimit,
   storeResponseActualBytes,
   snapshotBudgetError,
   type ExactGraphPagePlan,
@@ -1656,24 +1657,15 @@ async function readBoundedSwmMetaSnapshot(
   swmMetaGraphs: readonly string[],
   cache: RowListCache,
 ): Promise<readonly SyncRow[]> {
-  const limits = cache.memo.snapshotLoadLimits ?? {
-    maxRows: SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_ROWS,
-    maxBytesEstimate: SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE,
-    pageRows: SYNC_RESPONDER_SNAPSHOT_BUILD_PAGE_ROWS,
-  };
   const rows: SyncRow[] = [];
   let bytesEstimate = 0;
 
   for (const graph of dedupeStrings(swmMetaGraphs).sort(compareCodePoint)) {
+    const limits = snapshotBuildLimits(cache);
+    if (bytesEstimate > limits.maxBytesEstimate) throw limits.overflow('bytes', rows.length, bytesEstimate);
     const remainingRows = limits.maxRows - rows.length;
     if (remainingRows < 0) {
-      throw snapshotBudgetError({
-        key: cache.key,
-        reason: 'snapshot_rows',
-        rows: rows.length,
-        bytesEstimate,
-        limit: limits.maxRows,
-      });
+      throw limits.overflow('rows', rows.length, bytesEstimate);
     }
     let result;
     try {
@@ -1681,7 +1673,7 @@ async function readBoundedSwmMetaSnapshot(
         SELECT ?s ?p ?o WHERE {
           GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o }
         }
-        LIMIT ${remainingRows + 1}
+        LIMIT ${limits.readLimit(rows.length, bytesEstimate)}
       `, {
         ...syncResponderStoreOptions(undefined, 'sync.responder.readSwmMetaGraphSnapshot'),
         maxResponseBytes: snapshotResponseByteLimit(
@@ -1690,13 +1682,7 @@ async function readBoundedSwmMetaSnapshot(
       });
     } catch (error) {
       if (!(error instanceof StoreResponseTooLargeError)) throw error;
-      throw snapshotBudgetError({
-        key: cache.key,
-        reason: 'snapshot_bytes',
-        rows: rows.length,
-        bytesEstimate: bytesEstimate + storeResponseActualBytes(error),
-        limit: limits.maxBytesEstimate,
-      });
+      throw limits.overflow('bytes', rows.length, bytesEstimate + storeResponseActualBytes(error));
     }
     if (result.type !== 'bindings') continue;
     for (const binding of result.bindings) {
@@ -1706,23 +1692,11 @@ async function readBoundedSwmMetaSnapshot(
       if (!s || !p || !o) continue;
       const nextRows = rows.length + 1;
       if (nextRows > limits.maxRows) {
-        throw snapshotBudgetError({
-          key: cache.key,
-          reason: 'snapshot_rows',
-          rows: nextRows,
-          bytesEstimate,
-          limit: limits.maxRows,
-        });
+        throw limits.overflow('rows', nextRows, bytesEstimate);
       }
       const nextBytes = bytesEstimate + estimateStringRowHeapBytes(s, p, o, graph);
       if (nextBytes > limits.maxBytesEstimate) {
-        throw snapshotBudgetError({
-          key: cache.key,
-          reason: 'snapshot_bytes',
-          rows: nextRows,
-          bytesEstimate: nextBytes,
-          limit: limits.maxBytesEstimate,
-        });
+        throw limits.overflow('bytes', nextRows, nextBytes);
       }
       rows.push({ s, p, o, g: graph });
       bytesEstimate = nextBytes;
@@ -2572,9 +2546,7 @@ async function buildFreshSwmDataGraphPlan(
         SELECT (<${assertSafeIri(graph)}> AS ?g) (COUNT(*) AS ?count) WHERE {
           {
             SELECT DISTINCT ?s ?p ?o WHERE {
-              VALUES ?root { ${graphValues(roots)} }
-              GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o }
-              FILTER(?s = ?root || STRSTARTS(STR(?s), CONCAT(STR(?root), "/.well-known/genid/")))
+              ${freshSwmRowsPattern(graph, roots)}
             }
           }
         }
@@ -2619,9 +2591,7 @@ async function readFreshSwmDataRowsPageFromPlan(
     }
     const selection = entry.roots === null
       ? `GRAPH <${assertSafeIri(entry.graph)}> { ?s ?p ?o }`
-      : `VALUES ?root { ${graphValues(entry.roots)} }
-        GRAPH <${assertSafeIri(entry.graph)}> { ?s ?p ?o }
-        FILTER(?s = ?root || STRSTARTS(STR(?s), CONCAT(STR(?root), "/.well-known/genid/")))`;
+      : freshSwmRowsPattern(entry.graph, entry.roots);
     // sparql-scan-allow: R3 -- the retained session plan pre-counts each exact admitted graph, bounds skip to that graph rowCount, and LIMIT is the remaining response page
     const result = await store.query(`
       SELECT DISTINCT ?s ?p ?o WHERE {
