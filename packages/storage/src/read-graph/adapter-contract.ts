@@ -179,7 +179,7 @@ export interface ReadGraphAdapterCapabilities {
   readonly memberPages?: 'offset' | 'stream';
   /**
    * The time one batch of a read-graph job should take on this engine (`ReadGraphBatching.targetBatchMs` in
-   * `./batching.ts`), where the job's own batching names none. Absent means the job's default. A batch grows only while
+   * `./rebuild.ts`), where the job's own batching names none. Absent means the job's default. A batch grows only while
    * it takes under a quarter of its target and halves when it takes longer, so an engine whose smallest batch takes
    * about that quarter declares a longer target: at the default its batches shrink to one member graph and stay there.
    */
