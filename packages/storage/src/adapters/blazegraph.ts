@@ -74,6 +74,8 @@ export const DEFAULT_BLAZEGRAPH_OPERATION_TIMEOUT_MS = 30_000;
 /**
  * Every planned write sends its read-graph operations in one request; the engine runs one update at a time. A build
  * copies a large member graph from one streamed read of it (`streamSelect`): the engine keeps no position in a graph.
+ * Batches aim at one second: one member graph's count and copy take Blazegraph about 80 ms, more than a quarter of the
+ * default 200 ms, so at that target a build copies one member graph a batch and drops 500 triples a batch.
  */
 const READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
   methods: Object.freeze([
@@ -82,6 +84,7 @@ const READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
   ] as const),
   serialUpdates: true,
   memberPages: 'stream',
+  batchTargetMs: 1_000,
 });
 
 /**
