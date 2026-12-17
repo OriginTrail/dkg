@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { LAYER_HEX } from '../src/ui/layer-colors.js';
+import { LAYER_HEX, NEUTRAL_HEX } from '../src/ui/layer-colors.js';
 import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
@@ -149,6 +149,9 @@ describe('LayerGraphPanel graph lifecycle', () => {
     const graph = container.querySelector('[data-testid="rdf-graph"]') as HTMLElement;
     const nodeColors = JSON.parse(graph.getAttribute('data-node-colors') ?? '{}');
     expect(nodeColors['urn:test:root']).toBeTruthy();
+    expect(nodeColors['urn:test:target']).toBeUndefined();
+    expect(graph.getAttribute('data-default-color')).toBe(NEUTRAL_HEX.dark.node);
+    expect(nodeColors['urn:test:root']).not.toBe(NEUTRAL_HEX.dark.node);
     expect(container.textContent).not.toContain('Loading Shared Working Memory attribution…');
   });
 
@@ -182,7 +185,7 @@ describe('LayerGraphPanel graph lifecycle', () => {
     });
 
     const graph = container.querySelector('[data-testid="rdf-graph"]') as HTMLElement;
-    expect(graph.getAttribute('data-default-color')).toBe(LAYER_HEX.dark.shared);
+    expect(graph.getAttribute('data-default-color')).toBe(NEUTRAL_HEX.dark.node);
   });
 
   it('releases the SWM graph if attribution lookup stalls', async () => {
@@ -218,7 +221,7 @@ describe('LayerGraphPanel graph lifecycle', () => {
 
     const graph = container.querySelector('[data-testid="rdf-graph"]') as HTMLElement;
     expect(requestSignal?.aborted).toBe(true);
-    expect(graph.getAttribute('data-default-color')).toBe(LAYER_HEX.dark.shared);
+    expect(graph.getAttribute('data-default-color')).toBe(NEUTRAL_HEX.dark.node);
     expect(JSON.parse(graph.getAttribute('data-node-colors') ?? '{}')).toEqual({});
   });
 
@@ -331,7 +334,7 @@ describe('LayerGraphPanel graph lifecycle', () => {
       expect(graphState.mounts).toHaveLength(2);
     });
 
-    expect(graphState.mounts).toEqual([LAYER_HEX.dark.working, LAYER_HEX.dark.shared]);
+    expect(graphState.mounts).toEqual([LAYER_HEX.dark.working, NEUTRAL_HEX.dark.node]);
     expect(graphState.unmounts).toEqual([LAYER_HEX.dark.working]);
   });
 

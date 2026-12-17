@@ -265,7 +265,9 @@ export function buildLayerGraphOptions(
   palette: GraphPalette,
   nodeColors?: Record<string, string>,
 ) {
-  const color = palette.layer[LAYER_CONFIG[layer].trustLevel];
+  // The SWM layer says where a statement lives. Only its recorded roots
+  // carry attribution. An object reference alone is not evidence of authorship.
+  const color = layer === 'swm' ? palette.neutral.node : palette.layer[LAYER_CONFIG[layer].trustLevel];
   // VM ("Verifiable Memory") is the DKG hero view — we deliberately juice it:
   // thicker & brighter edges, bigger hub/leaf spread, higher gradient so every
   // node reads as a "trust gem". WM/SWM stay quieter so VM clearly wins the
@@ -280,10 +282,9 @@ export function buildLayerGraphOptions(
       predicateColors: codePredicateColors(palette),
       classAppearance: graphClassAppearance(palette),
       namespaceColors: neutraliseBuiltinNamespaces(color),
-      // Per-URI node tints (SWM attribution uses this to paint root KAs by
-      // their proposing agent). Omitted for layers that don't use it, so
-      // the style engine keeps falling back to classColors.
-      ...(nodeColors && Object.keys(nodeColors).length > 0 ? { nodeColors } : {}),
+      // StyleEngine keeps previous overrides when the property is absent.
+      // Explicitly clear them on an empty result, error or layer change.
+      nodeColors: nodeColors ?? {},
       defaultNodeColor: color,
       defaultEdgeColor: isVM ? palette.layer.verified : palette.neutral.edge, // VM: layer-purple edges; WM/SWM neutral (C15)
       edgeWidth: isVM ? 1.8 : 1.2,
