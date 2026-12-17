@@ -1,6 +1,6 @@
 import { handlePublicSnapshotJob } from './public-snapshot-job.js';
 import { handlePublicCheckpointJob } from './public-checkpoint-job.js';
-import { requireContextGraphReadAuthority } from './context-graph-read-authority.js';
+import { hasNodeOperatorReadAccess, requireContextGraphReadAuthority } from './context-graph-read-authority.js';
 import { parseContextGraphListQuery } from './context-graph-list-query.js';
 // daemon/routes/context-graph.ts
 //
@@ -1058,13 +1058,8 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     try {
       if (!(await requireContextGraphReadAuthority(ctx, contextGraphId))) return;
       const registered = await agent.listSubGraphs(contextGraphId!);
-      // Enumerate named graphs through the graph-set index, then aggregate
-      // exact-IRI query batches. Sub-graph ownership is inferred from the
-      // named-graph path segment after the context-graph id:
-      //   did:dkg:context-graph:<cg>/<subGraph>/assertion/<author>/<name>
-      //   did:dkg:context-graph:<cg>/<subGraph>   (committed sub-graph view)
-      // Unlike the old GRAPH ?g aggregate, this never creates a giant VALUES
-      // allow-list or an unbounded CartesianProductJoinIterator in Oxigraph.
+      // Batch exact names from the graph-set index. Registered subgraphs are
+      // distinct from root chat assertions, which have their own session API.
       const counts = new Map<string, { entityCount: number; tripleCount: number }>();
       try {
         const prefix = `did:dkg:context-graph:${contextGraphId}/`;
@@ -1098,7 +1093,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         entityCount: counts.get(sg.name)?.entityCount ?? 0,
         tripleCount: counts.get(sg.name)?.tripleCount ?? 0,
       }));
-      return jsonResponse(res, 200, { contextGraphId, subGraphs: items });
+      const rootMemory = hasNodeOperatorReadAccess(ctx) && memoryManager?.contextGraphId === contextGraphId
+        ? { view: 'working-memory', sessions: '/api/memory/sessions' }
+        : undefined;
+      return jsonResponse(res, 200, { contextGraphId, subGraphs: items, rootMemory });
     } catch (err: any) {
       if (err.message?.includes("not found") || err.message?.includes("Invalid")) {
         return jsonResponse(res, 400, { error: err.message });
