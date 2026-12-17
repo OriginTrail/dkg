@@ -174,6 +174,12 @@ is.
     keeps running. The log says why.
 - **The node UI has a new look,** with a Marketplace section in its
   sidebar.
+- **Marketplace seller names and RPC diagnostics.**
+  Consumer vocabulary version 7 adds `profileStorage.getName`. Refresh clients
+  that validate the exact vocabulary. Names are optional display text and
+  may be shared by different sellers. Keep using the numeric identity for
+  routing and accounting.
+
 - **RPC usage diagnostics report vocabulary version 4.**
   `GET /api/diagnostics/rpc-usage` reports `consumerVocabularyVersion` 4,
   which adds the marketplace's contract lookups and views to its consumer
