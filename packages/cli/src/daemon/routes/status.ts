@@ -75,7 +75,7 @@ import { resolveManagedOxigraphPort } from '../oxigraph-managed.js';
 import { parseStatusQuery, type StoreQuadsStatusFields } from '../../status-store-quads-wire.js';
 import { requestExternalStoreQuads, peekCachedExternalStoreQuads } from '../store-quads-cache.js';
 import { probeExternalStore } from '../store-reachability.js';
-import { backpressureRegistry, computeNetworkId, createOperationContext, DKGEvent, Logger, PayloadTooLargeError, GET_VIEWS, TrustLevel, validateSubGraphName, validateAssertionName, isSafeIri, assertSafeIri, sparqlIri, contextGraphSharedMemoryUri, contextGraphAssertionUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
+import { backpressureRegistry, computeNetworkId, createOperationContext, DKGEvent, Logger, PayloadTooLargeError, GET_VIEWS, TrustLevel, validateSubGraphName, validateAssertionName, isSafeIri, assertSafeIri, sparqlIri, contextGraphSharedMemoryUri, contextGraphAssertionUri, contextGraphMetaUri, resolveRelayServer } from '@origintrail-official/dkg-core';
 import { findReservedSubjectPrefix, isSkolemizedUri } from '@origintrail-official/dkg-publisher';
 import {
   DashboardDB,
@@ -687,17 +687,17 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
       config.blockExplorerUrl ?? deriveBlockExplorerUrl(chainConf?.chainId);
     const identityId = agent.publisher.getIdentityId();
     const localAgentIntegrations = listLocalAgentIntegrations(config);
-    // Relay capability + capacity snapshot. Shape built by `buildRelayStatusBlock`
-    // (../relay-status-block.ts) — same shape on edge and core (role-irrelevant
-    // fields null) so consumers parse one schema. Common alerts:
+    // Relay capability + capacity snapshot, keyed on the resolved relay setting (startup
+    // already warned about a bad value). Shape built by `buildRelayStatusBlock`, the same
+    // whether or not this node serves, so consumers parse one schema. Common alerts:
     //   relay.isCore && reservationsHeld === reservationCapacity
     //     → Core at saturation, grow the fleet
     //   relay.isCore && relay.natStatus === 'private'
     //     → Core boots but the network can't reach it
-    const isCore = (config.nodeRole ?? 'edge') === 'core';
-    const relayStats = isCore ? agent.node.getRelayStats() : null;
+    const servesRelay = resolveRelayServer(config, () => {});
+    const relayStats = servesRelay ? agent.node.getRelayStats() : null;
     const relayBlock = buildRelayStatusBlock({
-      isCore,
+      isCore: servesRelay,
       relayStats,
       natStatus: daemonState.natStatus,
       advertisedAddresses: agent.multiaddrs,

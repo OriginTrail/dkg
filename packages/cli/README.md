@@ -140,8 +140,9 @@ are in [Async Queue Operations](../../docs/use-dkg/async-queue-operations.md).
 Set `enableRelayServer` in `config.json` and restart the daemon to choose
 whether this node accepts circuit relay v2 reservations. Set it to `false`
 to run a Core without serving relay traffic, or `true` to serve explicitly
-on a publicly reachable host. Use JSON booleans. When omitted, Core serves
-and Edge does not. This preserves the existing relay fleet for peers behind NAT.
+on a publicly reachable host. Use JSON booleans. When omitted or `null`, Core
+serves and Edge does not. Any other value logs a warning at startup and keeps
+that role default. This preserves the existing relay fleet for peers behind NAT.
 Serving consumes connection slots and bandwidth. Capacity limits bound
 reservations but do not provide a peer allowlist.
 

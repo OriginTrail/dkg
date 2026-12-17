@@ -203,14 +203,30 @@ export function recommendOpenFileLimit(maxConnections: number): number {
   return Math.max(MIN_OPEN_FILE_LIMIT, maxConnections * FD_HEADROOM_MULTIPLIER);
 }
 
-/** Keep established deployments serving, but let operators override either role. */
-export function resolveRelayServer(config: {
-  nodeRole?: 'core' | 'edge';
-  enableRelayServer?: boolean;
-}): boolean {
-  if (config.enableRelayServer === undefined) return config.nodeRole === 'core';
-  if (typeof config.enableRelayServer !== 'boolean') {
-    throw new TypeError('enableRelayServer must be a boolean');
+/**
+ * Keep established deployments serving, but let operators override either role.
+ * `null` counts as unset. Any other value that is not a boolean, such as the
+ * string "false" from a hand-edited config, keeps the role default and is
+ * reported once through `warn`, so it cannot stop a node from starting.
+ */
+export function resolveRelayServer(
+  config: { nodeRole?: 'core' | 'edge'; enableRelayServer?: unknown },
+  warn: (message: string) => void = (message) => console.warn(`[dkg-core] ${message}`),
+): boolean {
+  const roleDefault = config.nodeRole === 'core';
+  const setting = config.enableRelayServer;
+  if (typeof setting === 'boolean') return setting;
+  if (setting != null) {
+    const fallback = roleDefault ? 'core default (relay server on)' : 'edge default (relay server off)';
+    warn(`enableRelayServer must be true or false, got ${describeSetting(setting)}; using the ${fallback}`);
   }
-  return config.enableRelayServer;
+  return roleDefault;
+}
+
+function describeSetting(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? typeof value;
+  } catch {
+    return typeof value;
+  }
 }

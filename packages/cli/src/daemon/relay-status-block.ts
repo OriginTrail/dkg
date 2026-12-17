@@ -21,7 +21,8 @@ export interface RelayStatsSubset {
 }
 
 export interface BuildRelayStatusBlockOpts {
-  /** `nodeRole === 'core'`. Determines whether `relayStats` is non-null + which fields populate. */
+  /** Whether this node serves relay: the resolved `enableRelayServer`, on for Core by default.
+   * Determines whether `relayStats` is non-null + which fields populate. */
   isCore: boolean;
   /**
    * Result of `agent.node.getRelayStats()`. Null on edge nodes (no relay
