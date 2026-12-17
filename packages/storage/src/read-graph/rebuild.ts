@@ -392,7 +392,9 @@ class ReadGraphJob extends ReadGraphLifecycle {
       versions: context.versions, options: jobOptions(context), dataDir: context.dataDir }, readGraph);
     this.serialUpdates = layer.adapterCapabilities?.serialUpdates === true;
     this.recovery = readGraphRecoveryGeneration(context.store, this.runtime);
-    this.batching = { ...DEFAULT_READ_GRAPH_BATCHING, targetBatchMs: layer.adapterCapabilities?.batchTargetMs ?? DEFAULT_READ_GRAPH_BATCHING.targetBatchMs, ...context.batching };
+    // The job's target, else the adapter's, else the default. Set after the spread: a target named as undefined is unset.
+    const targetBatchMs = context.batching?.targetBatchMs ?? layer.adapterCapabilities?.batchTargetMs ?? DEFAULT_READ_GRAPH_BATCHING.targetBatchMs;
+    this.batching = { ...DEFAULT_READ_GRAPH_BATCHING, ...context.batching, targetBatchMs };
     this.memberPages = layer.adapterCapabilities?.memberPages;
   }
 

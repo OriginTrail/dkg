@@ -63,4 +63,11 @@ describe('read-graph batch target', () => {
     expect((await build(adapter, { ...BATCHING, targetBatchMs: 1e9 })).outcome).toBe('done');
     expect(adapter.copies).toEqual([1, 1, 8, 7]);
   });
+
+  it('keeps the adapter\'s target when the job\'s batching names its own as undefined', async () => {
+    // As a caller that forwards an unset option does: the batches still halve toward the adapter's 1 ms.
+    const adapter = new TargetStore(1);
+    expect((await build(adapter, { ...BATCHING, targetBatchMs: undefined })).outcome).toBe('done');
+    expect(adapter.copies).toEqual([1, 1, 8, 4, 2, 1]);
+  });
 });
