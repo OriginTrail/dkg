@@ -68,4 +68,18 @@ it('reopens the same named marketplace asset after successive confirmed updates'
   const terms = (quads: typeof current) => quads.map(({ subject, predicate, object }) =>
     JSON.stringify([subject, predicate, object])).sort();
   expect(terms(current)).toEqual(terms(previous!));
+
+  // A chain publish did not run after promoting the next offer. Interrupt
+  // the retry again after staging from SWM, before it can promote.
+  const update = previous!.map(q => q.predicate.endsWith('#pricePerUnit') ? { ...q, object: '"20"' } : q);
+  await agent.assertion.replacePublicDraft(cg, name, update, previous);
+  await agent.assertion.promote(cg, name);
+  expect((await agent.assertion.history(cg, name))?.state).toBe('promoted');
+  await agent.assertion.replacePublicDraft(cg, name, update, previous);
+  expect((await agent.assertion.history(cg, name))?.state).toBe('created');
+  const renewed = update.map(q => q.predicate.endsWith('#pricePerUnit') ? { ...q, object: '"21"' } : q);
+  const retry = await publishOfferAsset(agent, cg, name, renewed, previous);
+  expect(ids.has(retry.kaId)).toBe(true);
+  await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
+  expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(renewed));
 }, 120_000);

@@ -3794,11 +3794,12 @@ export class DKGAgent extends DKGAgentBase {
       },
       /** Local seller replacement. The previous signed payload is only proof of a confirmed VM copy. */
       async replacePublicDraft(
-        contextGraphId: string, name: string, layer: 'swm' | 'vm',
+        contextGraphId: string, name: string,
         quads: readonly import('@origintrail-official/dkg-storage').Quad[],
         previous?: readonly import('@origintrail-official/dkg-storage').Quad[],
       ) {
-        return agent.publisher.assertionReplacePublicDraft(contextGraphId, name, agentAddress, layer, quads, previous);
+        const { author, allocateKaNumber } = resolveAuthorAndAllocator(undefined);
+        return agent.publisher.assertionReplacePublicDraft(contextGraphId, name, author, quads, previous, allocateKaNumber);
       },
       /** Re-open a sealed rootless KA from its exact SWM/VM graph. */
       async pullFrom(

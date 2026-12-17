@@ -21,10 +21,6 @@ interface PullSourceInput {
   subGraphName?: string;
   sourceLayer: 'swm' | 'vm';
   recoverExact?: ExactPullSource;
-  vmReplacement?: {
-    previous?: readonly Quad[];
-    matchesHead: (scope: GraphKnowledgeAssetScope, root: Uint8Array) => Promise<boolean>;
-  };
   state: AssertionPromoteState;
   loadSeals: () => Promise<ResolvedAssertionSource['loadedSeal'][]>;
   verifyRecovery: (operationId: string | undefined) => Promise<ResolvedAssertionSource | undefined>;
@@ -85,13 +81,6 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
 
     try {
       const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
-      // Pin replacements before reading even an intact projection. An older
-      // archive can share the current Merkle root without being the VM head.
-      const replacement = sourceLayer === 'vm' ? input.vmReplacement : undefined;
-      if (replacement && !await replacement.matchesHead(scope, seal.merkleRoot)) {
-        candidateError ??= new Error('Offer source does not match the confirmed VM version and reservation');
-        continue;
-      }
       const sourceGraph = knowledgeAssetLayerGraphUri(
         contextGraphId,
         sourceLayer === 'swm'
@@ -104,10 +93,7 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
         (quad) => !isSwmMerkleExcludedQuad(quad),
       );
       const sourcePrivateQuads = await input.readPrivateQuads(scope);
-      const previous = !input.recoverExact && !recovery && seal.privateTripleCount === 0
-        && sourcePrivateQuads.length === 0 ? replacement?.previous : undefined;
-      const empty = sourcePublicQuads.length === 0 && sourcePrivateQuads.length === 0;
-      if (empty && !previous) {
+      if (sourcePublicQuads.length === 0 && sourcePrivateQuads.length === 0) {
         throw Object.assign(
           new Error(
             `No exact ${sourceLayer.toUpperCase()} content found for sealed KA ${scope.ual} assertion ${scope.assertionVersion}; WM draft was not modified.`,
@@ -115,14 +101,12 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
           { code: 'PULL_FROM_EMPTY_SOURCE' },
         );
       }
-      const candidatePayload = empty && previous
-        ? await validateGraphScopedPayloadAgainstSeal(seal, previous, [], 'local-vm-copy')
-        : await validateGraphScopedPayloadAgainstSeal(
-          seal, sourcePublicQuads, sourcePrivateQuads, `${sourceLayer}-memory`,
-        ).catch(error => {
-          if (!previous) throw error;
-          return validateGraphScopedPayloadAgainstSeal(seal, previous, [], 'local-vm-copy');
-        });
+      const candidatePayload = await validateGraphScopedPayloadAgainstSeal(
+        seal,
+        sourcePublicQuads,
+        sourcePrivateQuads,
+        `${sourceLayer}-memory`,
+      );
       selectedSeal = loadedSeal;
       selectedScope = scope;
       validated = candidatePayload;

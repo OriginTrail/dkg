@@ -18,20 +18,7 @@ import { readLocalAgentSubscriptionAdmission } from './context-graph-subscriptio
  * draft under its lifecycle lock, without staging the prior offer in WM.
  */
 async function stageOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[], previous?: OfferQuad[]): Promise<void> {
-  const history = await agent.assertion.history(contextGraphId, name);
-  const state = history?.state;
-  // Finalizing a new WM revision can leave the state at created. Its
-  // divergent WM pointer must never displace the last confirmed VM seal.
-  const pending = state === 'created' && history?.vmCurrentAssertion
-    && history.wmCurrentAssertion && history.wmCurrentAssertion !== history.vmCurrentAssertion;
-  if (state === 'promoted' || state === 'published' || state === 'finalized' || pending) {
-    if (state === 'promoted') await agent.assertion.replacePublicDraft(contextGraphId, name, 'swm', quads);
-    else await agent.assertion.replacePublicDraft(contextGraphId, name, 'vm', quads, previous);
-  } else {
-    if (state !== undefined && state !== 'discarded') await agent.assertion.discard(contextGraphId, name);
-    await agent.assertion.create(contextGraphId, name);
-    await agent.assertion.write(contextGraphId, name, quads);
-  }
+  await agent.assertion.replacePublicDraft(contextGraphId, name, quads, previous);
   await agent.assertion.promote(contextGraphId, name);
 }
 
