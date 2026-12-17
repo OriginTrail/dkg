@@ -5063,7 +5063,7 @@ export class DKGPublisher implements Publisher {
     // Curated update → the PUBLIC catalog N-quads + the catalog footprint
     // (THE BYTESIZE TRAP, §3: the core's parity check is vs `newByteSize`, which
     // we therefore set to `updateCatalogByteSize`). Public update → unchanged:
-    // full update quads inline (when no private roots are mixed in) + updateByteSize.
+    // public partition inline within the cap. Private data stays local.
     let updateStagingQuads: Uint8Array | undefined;
     let effectiveUpdateByteSize = updateByteSize;
     if (useEncryptedInlineUpdate) {
