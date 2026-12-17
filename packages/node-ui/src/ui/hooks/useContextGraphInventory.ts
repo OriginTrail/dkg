@@ -20,7 +20,7 @@ let unsubscribeEvents: (() => void) | null = null;
 const credentialsChanged: InventoryResult = { ok: false, error: 'Credentials changed while refreshing context graphs' };
 
 /** Every caller follows the current same-credential workflow, including forced supersession. */
-export function refreshContextGraphInventory(force = false): Promise<InventoryResult> {
+export function refreshContextGraphInventory(force = false, options?: { revalidate?: boolean }): Promise<InventoryResult> {
   const token = currentApiToken();
   if (authKey !== null && authKey !== token) {
     active?.settle(credentialsChanged);
@@ -39,7 +39,7 @@ export function refreshContextGraphInventory(force = false): Promise<InventoryRe
   previous?.settle(promise);
   useProjectsStore.setState({ loading: true });
   const identity = force ? refreshCurrentAgent() : ensureCurrentAgent();
-  const list = Promise.resolve().then(() => api.fetchContextGraphs({ fresh: force }))
+  const list = Promise.resolve().then(() => api.fetchContextGraphs({ fresh: force || options?.revalidate === true }))
     .then(({ contextGraphs }): InventoryResult => {
       if (!Array.isArray(contextGraphs)) throw new Error('Invalid context graph list response');
       return { ok: true, contextGraphs };
@@ -114,6 +114,11 @@ export function useContextGraphInventory() {
   const loaded = useProjectsStore(state => state.inventoryLoaded);
   const error = useProjectsStore(state => state.inventoryError);
   useEffect(retainInventory, []);
+  // Effects run after the first render. Never paint an inventory that belongs
+  // to a prior token while retainInventory starts the next request.
+  if (authKey !== currentApiToken()) {
+    return { contextGraphs: [], loading: true, error: null, identity, inventoryLoading: true, inventoryError: null };
+  }
   const listLoading = loading || (!loaded && contextGraphs.length === 0);
   return { contextGraphs, loading: listLoading, error, identity,
     inventoryLoading: listLoading || identity.loading, inventoryError: error || identity.error };

@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 
 import React from 'react';
+import { useProjectsStore } from '../src/ui/stores/projects.js';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -146,6 +147,7 @@ function resetMemory() {
 resetMemory();
 
 const profile = {
+  hasProfileRoot: false,
   primaryColor: '#64748b',
   forSubGraph: (slug: string) => ({ slug, displayName: slug, color: '#38bdf8', icon: '#', description: '' }),
 };
@@ -181,6 +183,7 @@ vi.mock('../src/ui/api.js', () => ({
 }));
 
 vi.mock('../src/ui/hooks/useNodeEvents.js', () => ({
+  subscribeNodeEvents: () => () => {},
   useNodeEvents: () => {},
   useMemoryGraphEvents: () => {},
 }));
@@ -555,8 +558,26 @@ describe('ProjectView entity detail navigation', () => {
     expect(document.body.textContent).not.toContain('Resource details unavailable');
   });
 
+  it('opens a listed raw graph while the next inventory read is still pending', async () => {
+    await act(async () => root.unmount());
+    apiWrapperMock.fetchContextGraphs.mockImplementationOnce(() => new Promise(() => {}));
+    root = createRoot(document.getElementById('root')!);
+    await act(async () => root.render(React.createElement(ProjectView, { contextGraphId: 'cg-test' })));
+    expect(query('overview-card')).toBeTruthy();
+    expect(document.body.textContent).toContain('No project profile found');
+    expect(document.body.textContent).not.toContain('Loading context graph');
+  });
+
+  it('leaves loading after a successful empty inventory refresh', async () => {
+    apiWrapperMock.fetchContextGraphs.mockResolvedValueOnce({ contextGraphs: [] });
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    await flush();
+    expect(document.body.textContent).toContain('Context graph not found.');
+  });
+
   it('retries a context graph list that failed to load', async () => {
     await act(async () => root.unmount());
+    useProjectsStore.setState({ contextGraphs: [], inventoryLoaded: false, inventoryError: null });
     apiWrapperMock.fetchContextGraphs.mockRejectedValueOnce(new Error('HTTP 503'));
     root = createRoot(document.getElementById('root')!);
     await act(async () => {
@@ -571,12 +592,27 @@ describe('ProjectView entity detail navigation', () => {
     expect(document.body.textContent).not.toContain('Couldn’t load context graph.');
   });
 
+  it('reports a failed revalidation on graph change and keeps the new graph visible', async () => {
+    const known = { id: 'cg-next', name: 'Next context graph' };
+    await act(async () => useProjectsStore.setState({ contextGraphs: [known] }));
+    apiWrapperMock.fetchContextGraphs.mockRejectedValueOnce(new Error('HTTP 500'));
+    await act(async () => root.render(React.createElement(ProjectView, { contextGraphId: known.id })));
+    await flush();
+    expect(apiWrapperMock.fetchContextGraphs).toHaveBeenLastCalledWith({ fresh: true });
+    expect(query('overview-card')).toBeTruthy();
+    expect(document.body.textContent).toContain('Couldn’t load the latest context graph');
+    apiWrapperMock.fetchContextGraphs.mockResolvedValueOnce({ contextGraphs: [known] });
+    await act(async () => retryIn('.v10-stale-banner').click());
+    await flush();
+    expect(document.querySelector('.v10-stale-banner')).toBeNull();
+  });
+
   it('keeps the loaded context graph when a refresh fails, and retries it', async () => {
     apiWrapperMock.fetchContextGraphs.mockRejectedValueOnce(new Error('HTTP 503'));
     // Coming back to the tab refreshes the list at once.
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
     await flush();
-    expect(document.body.textContent).toContain('Couldn’t refresh this context graph. Showing what was last loaded.');
+    expect(document.body.textContent).toContain('Couldn’t load the latest context graph. Showing what was last loaded.');
     const calls = apiWrapperMock.fetchContextGraphs.mock.calls.length;
     await act(async () => retryIn('.v10-stale-banner').click());
     await flush();
