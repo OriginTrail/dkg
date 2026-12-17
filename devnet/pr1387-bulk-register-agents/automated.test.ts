@@ -37,7 +37,7 @@
  *
  * Preconditions:  ./scripts/devnet.sh start 6
  */
-import { contractInterface } from '../_bootstrap/contracts.js';
+import { bulkRegistrationInterface } from './bulk-interface.js';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { ethers } from 'ethers';
 import {
@@ -61,7 +61,7 @@ import {
 // originates there); we add its fragment so ethers can best-effort decode the
 // cross-contract custom error. Decoding is a bonus — the load-bearing checks
 // are rejects.toThrow() + the post-state sentinel reads.
-const PUBLISHING_CONVICTION_ABI = contractInterface('PublishingConviction');
+const PUBLISHING_CONVICTION_ABI = bulkRegistrationInterface();
 
 // `agentToAccountId` returns 0 for an unregistered address (PublishingConviction
 // .sol:392 documents 0 as the "never registered" sentinel; real accountIds are

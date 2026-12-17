@@ -31,6 +31,7 @@ import {
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { ethers } from 'ethers';
+import { contractInterface } from './contracts.js';
 import { AUTHORITY_CODE, askWithAuthorityRetry } from '../../scripts/lib/qa/authority-retry.mjs';
 import { selectBindings, type SparqlBindingCell } from './select-response.js';
 
@@ -269,19 +270,26 @@ export interface KaLifecycleOptions {
   publishArgs?: string[];
 }
 
-/**
- * The two-step #1410 KA publish lifecycle (`ka create --share` stages WM ->
- * finalize -> SWM, then `ka publish` lands SWM -> VM on-chain) with its output
- * parsing, in ONE place. `runCli` abstracts how a suite spawns the CLI — each
- * suite keeps its own node/env/timeout mechanics — while this helper owns the
- * argument contract and the stdout contract (`Status:`, `KA ID:`, `Tx hash:`).
- * Negative scenarios can inspect the failing step, exit code and both output streams.
- * A failed create never attempts publication.
- */
-export async function runKaPublishAttempt(
+export class KaPublishCommandError extends Error implements CliResult {
+  readonly code: number;
+  readonly stdout: string;
+  readonly stderr: string;
+
+  constructor(readonly step: 'create' | 'publish', kaName: string, result: CliResult) {
+    const command = step === 'create' ? 'create --share' : 'publish';
+    super(`ka ${command} ${kaName} failed (exit ${result.code})\nstdout: ${result.stdout}\nstderr: ${result.stderr}`);
+    this.name = 'KaPublishCommandError';
+    this.code = result.code;
+    this.stdout = result.stdout;
+    this.stderr = result.stderr;
+  }
+}
+
+/** Require successful command exits. The caller selects acceptable statuses and IDs. */
+export async function runKaPublishLifecycle(
   runCli: (args: string[]) => Promise<CliResult>,
   opts: KaLifecycleOptions,
-): Promise<CliResult & ({ step: 'create' } | { step: 'publish'; parsed: PublishResult })> {
+): Promise<PublishResult> {
   const created = await runCli([
     'ka', 'create', opts.kaName,
     '--context-graph-id', opts.contextGraphId,
@@ -289,28 +297,14 @@ export async function runKaPublishAttempt(
     '--share',
     ...(opts.createArgs ?? []),
   ]);
-  if (created.code !== 0) return { ...created, step: 'create' };
+  if (created.code !== 0) throw new KaPublishCommandError('create', opts.kaName, created);
   const published = await runCli([
     'ka', 'publish', opts.kaName,
     '--context-graph-id', opts.contextGraphId,
     ...(opts.publishArgs ?? []),
   ]);
-  return { ...published, step: 'publish', parsed: parsePublishResult(published.stdout) };
-}
-
-/** Existing callers require a successful CLI exit and choose their own allowed statuses. */
-export async function runKaPublishLifecycle(
-  runCli: (args: string[]) => Promise<CliResult>,
-  opts: KaLifecycleOptions,
-): Promise<PublishResult> {
-  const result = await runKaPublishAttempt(runCli, opts);
-  if (result.step === 'create' || result.code !== 0) {
-    const command = result.step === 'create' ? 'create --share' : 'publish';
-    throw new Error(
-      `ka ${command} ${opts.kaName} failed (exit ${result.code})\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
-    );
-  }
-  return result.parsed;
+  if (published.code !== 0) throw new KaPublishCommandError('publish', opts.kaName, published);
+  return parsePublishResult(published.stdout);
 }
 
 export function parsePublishResult(stdout: string): PublishResult {
@@ -459,10 +453,6 @@ const NFT_ABI = [
   'event AccountCreated(uint256 indexed accountId, address indexed owner, uint96 committedTRAC, uint16 discountBps, uint40 createdAtEpoch, uint40 expiresAtEpoch)',
 ];
 
-const KAS_ABI = [
-  'function getLatestMerkleRootAuthor(uint256) view returns (address)',
-];
-
 /** Probe hardhat + load the devnet state. Returns null if no devnet is up. */
 export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
   if (!existsSync(DEVNET_DIR)) return null;
@@ -501,7 +491,7 @@ export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
     addrs,
     token: new ethers.Contract(addrs.Token, TOKEN_ABI, provider),
     nft: new ethers.Contract(addrs.DKGPublishingConvictionNFT, NFT_ABI, provider),
-    kas: new ethers.Contract(addrs.DKGKnowledgeAssets, KAS_ABI, provider),
+    kas: new ethers.Contract(addrs.DKGKnowledgeAssets, contractInterface('DKGKnowledgeAssets'), provider),
     rss: new ethers.Contract(addrs.RandomSamplingStorage, rssAbi, provider),
     nodes,
   };

@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { agentsClearedEvent, contractInterface } from './contracts.js';
-import { expectPublishSuccess, parsePublishResult, runKaPublishAttempt, runKaPublishLifecycle } from './harness.js';
+import { bulkRegistrationInterface } from '../pr1387-bulk-register-agents/bulk-interface.js';
+import { expectPublishSuccess, parsePublishResult, KaPublishCommandError, runKaPublishLifecycle } from './harness.js';
 
 it('uses the shipped interfaces, including storage reverts forwarded by the logic contract', () => {
   for (const [name, method] of [
@@ -8,15 +9,16 @@ it('uses the shipped interfaces, including storage reverts forwarded by the logi
     ['ParametersStorage', 'contextGraphRegistrationDeposit'], ['Token', 'approve'],
     ['IdentityStorage', 'keyHasPurpose'], ['DKGPublishingConvictionNFT', 'transferFrom'],
     ['PublishingConviction', 'registerAgents'], ['DKGKnowledgeAssets', 'getLatestMerkleRoot'],
+    ['DKGKnowledgeAssets', 'getLatestMerkleRootAuthor'],
     ['Hub', 'owner'], ['ContextGraphStorage', 'getContextGraphOwner'],
   ] as const) expect(contractInterface(name).getFunction(method)).toBeTruthy();
   const error = contractInterface('PublishingConvictionStorage').encodeErrorResult(
     'AgentAlreadyRegistered', ['0x' + '11'.repeat(20), 2n]);
-  expect(contractInterface('PublishingConviction').parseError(error)?.name).toBe('AgentAlreadyRegistered');
+  expect(bulkRegistrationInterface().parseError(error)?.name).toBe('AgentAlreadyRegistered');
 });
 
 it('parses unsuccessful output without asserting and retains explicit positive gates', () => {
-  const failed = parsePublishResult('Status: FAILED');
+  const failed = parsePublishResult('Status: FAILED KA ID: 42');
   expect(failed.status).toBe('failed');
   expect(() => expectPublishSuccess(failed)).toThrow();
   for (const id of ['', 'KA ID: 0']) {
@@ -35,22 +37,22 @@ it('reads the owner, account and cleared count from the tracked transfer event',
 });
 
 const opts = { kaName: 'asset', contextGraphId: 'cg', inputFile: 'fixture.nq' };
-it.each([0, 2])('preserves a declined publish with exit %i', async code => {
-  const failed = { code, stdout: 'Status: declined', stderr: 'publisher refused' };
-  const run = async (args: string[]) => args[1] === 'publish' ? failed : { code: 0, stdout: '', stderr: '' };
-  expect(await runKaPublishAttempt(run, opts)).toMatchObject({
-    ...failed, step: 'publish', parsed: { status: 'declined' },
-  });
-  if (code) await expect(runKaPublishLifecycle(run, opts)).rejects.toThrow('publisher refused');
-  else expect(() => expectPublishSuccess(parsePublishResult(failed.stdout))).toThrow();
+it('leaves zero-exit declines to the caller’s status check', async () => {
+  const result = await runKaPublishLifecycle(async args => ({
+    code: 0, stdout: args[1] === 'publish' ? 'Status: declined KA ID: 42' : '', stderr: '',
+  }), opts);
+  expect(result).toMatchObject({ status: 'declined', kaId: 42n });
+  expect(() => expectPublishSuccess(result)).toThrow();
 });
 
-it('stops on a failed create and preserves the diagnostic', async () => {
-  const failed = { code: 1, stdout: '', stderr: 'invalid input' };
-  const run = async (args: string[]) => {
-    expect(args[1]).toBe('create');
-    return failed;
-  };
-  expect(await runKaPublishAttempt(run, opts)).toEqual({ ...failed, step: 'create' });
-  await expect(runKaPublishLifecycle(run, opts)).rejects.toThrow('invalid input');
+it.each(['create', 'publish'])('preserves the failed %s command and skips subsequent steps', async step => {
+  const failed = { code: 2, stdout: 'Status: declined KA ID: 42', stderr: 'refused' };
+  const calls: string[] = [];
+  const attempt = runKaPublishLifecycle(async args => {
+    calls.push(args[1]!);
+    return args[1] === step ? failed : { code: 0, stdout: '', stderr: '' };
+  }, opts);
+  await expect(attempt).rejects.toBeInstanceOf(KaPublishCommandError);
+  await expect(attempt).rejects.toMatchObject({ step, ...failed });
+  expect(calls).toEqual(step === 'create' ? ['create'] : ['create', 'publish']);
 });

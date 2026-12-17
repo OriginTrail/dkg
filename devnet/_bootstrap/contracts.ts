@@ -9,11 +9,7 @@ type Name = 'ContextGraphWaiverStorage' | 'ParametersStorage' | 'ContextGraphs' 
 /** Read the same tracked ABI JSON as the local contracts. No deployment or RPC needed. */
 export function contractInterface(name: Name): ethers.Interface {
   const abi: ethers.JsonFragment[] = load(`../../packages/evm-module/abi/${name}.json`);
-  if (name !== 'PublishingConviction') return new ethers.Interface(abi);
-  // Bulk registration can surface the storage revert through the logic contract.
-  const error = contractInterface('PublishingConvictionStorage').getError('AgentAlreadyRegistered');
-  if (!error) throw new Error('Missing registration error in PublishingConvictionStorage');
-  return new ethers.Interface([...abi, error]);
+  return new ethers.Interface(abi);
 }
 
 /** Decode the tracked PublishingConviction event, ignoring unrelated receipt logs. */
