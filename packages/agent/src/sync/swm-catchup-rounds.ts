@@ -1,4 +1,7 @@
-import { addCatchupPlaneEvidence, catchupPeerPlaneEvidence, catchupPlaneProvenByData, type CatchupPlaneCompletionEvidence } from './catchup-proof.js';
+import {
+  addCatchupPlaneEvidence, catchupPeerPlaneEvidence, catchupPlaneProvenByData, catchupPlaneReady,
+  type CatchupPlaneCompletionEvidence,
+} from './catchup-proof.js';
 import { SwmCatchupPassTracker } from './catchup-pass-policy.js';
 import { classifyDurableProgress } from './durable-progress.js';
 import {
@@ -18,6 +21,22 @@ export type SwmCatchupDiagnostics = SharedMemorySyncDiagnostics & {
   authorityUnanswered?: boolean;
 };
 
+/** How one peer's shared-memory round counts. */
+export interface SwmCatchupRoundOptions {
+  /** Selected SWM can resolve historical yields without erasing diagnostic counters. */
+  completedWithoutFailure?: boolean;
+  fromAuthority?: boolean;
+  selectedScopeProven?: boolean;
+  /** The agent accepted no row of the graph from this peer during the job. */
+  deliveredNoRows?: boolean;
+}
+
+/** One peer's shared-memory round, as a driver hands it over. */
+export interface SwmCatchupRound {
+  readonly shared: SharedMemorySyncResult;
+  readonly options?: SwmCatchupRoundOptions;
+}
+
 /** One accumulator for the first walk and every continuation in either driver. */
 export class SwmCatchupRounds {
   readonly diagnostics: SwmCatchupDiagnostics = emptySharedMemorySyncResult();
@@ -31,14 +50,8 @@ export class SwmCatchupRounds {
 
   get planeProvenByData(): boolean { return catchupPlaneProvenByData(this.completion); }
 
-  fold(peerId: string, shared: SharedMemorySyncResult, options: {
-    /** Selected SWM can resolve historical yields without erasing diagnostic counters. */
-    completedWithoutFailure?: boolean;
-    fromAuthority?: boolean;
-    selectedScopeProven?: boolean;
-  } = {}): CatchupPlaneCompletionEvidence {
-    const completed = options.completedWithoutFailure
-      ?? classifyDurableProgress(shared).completedWithoutFailure;
+  fold(peerId: string, shared: SharedMemorySyncResult, options: SwmCatchupRoundOptions = {}): CatchupPlaneCompletionEvidence {
+    const { completed, evidence } = roundEvidence(shared, options);
     // Keep the object identity used by the driver's diagnostic envelope.
     Object.assign(this.diagnostics, mergeFleetSharedMemoryDiagnostics(this.diagnostics, shared));
     this.tracker.recordPeerRound(peerId, shared.swmCoverage, completed);
@@ -47,11 +60,45 @@ export class SwmCatchupRounds {
       this.cleanDataSynced += shared.insertedDataTriples;
       if (sharedMemoryRoundFoundNothingMissing(shared)) this.cleanHeldAssets += shared.alreadyHeldAssets ?? 0;
     }
-    const evidence = catchupPeerPlaneEvidence(shared, {
-      completedWithoutFailure: completed, fromAuthority: options.fromAuthority, plane: 'shared-memory',
-    });
-    if (options.selectedScopeProven) evidence.selectedScopeCompletePeers = 1;
     addCatchupPlaneEvidence(this.completion, evidence);
     return evidence;
   }
+
+  /**
+   * Would the public plane be proven with these rounds folded in too? Each
+   * round counts exactly as `fold` would count it, into copies, and this
+   * accumulator is left as it is. `authority` says whether the graph's plane
+   * authority has answered so far, absent when the graph has none: a clean
+   * round of its own among these answers for it.
+   */
+  provenWith(rounds: readonly SwmCatchupRound[], authority?: { readonly answered: boolean }): boolean {
+    const completion = { ...this.completion };
+    let diagnostics: SwmCatchupDiagnostics = { ...this.diagnostics };
+    let authorityAnswered = authority?.answered ?? false;
+    for (const { shared, options = {} } of rounds) {
+      const { completed, evidence } = roundEvidence(shared, options);
+      diagnostics = { ...diagnostics, ...mergeFleetSharedMemoryDiagnostics(diagnostics, shared) };
+      addCatchupPlaneEvidence(completion, evidence);
+      if (options.fromAuthority && completed) authorityAnswered = true;
+    }
+    return catchupPlaneReady(completion, {
+      ...diagnostics,
+      ...(authority ? { authorityUnanswered: !authorityAnswered } : {}),
+    }, { isPrivate: false });
+  }
+}
+
+/** What one round adds to the plane's evidence, the same for `fold` and `provenWith`. */
+function roundEvidence(shared: SharedMemorySyncResult, options: SwmCatchupRoundOptions): {
+  completed: boolean;
+  evidence: CatchupPlaneCompletionEvidence;
+} {
+  const completed = options.completedWithoutFailure
+    ?? classifyDurableProgress(shared).completedWithoutFailure;
+  const evidence = catchupPeerPlaneEvidence(shared, {
+    completedWithoutFailure: completed, fromAuthority: options.fromAuthority, plane: 'shared-memory',
+    deliveredNoRows: options.deliveredNoRows,
+  });
+  if (options.selectedScopeProven) evidence.selectedScopeCompletePeers = 1;
+  return { completed, evidence };
 }
