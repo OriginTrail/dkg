@@ -75,8 +75,9 @@ export interface TelemetrySettingsCallbacks {
  * /api/saved-queries, and /ui routes. Returns true if the request was handled.
  *
  * `authToken` is embedded in the served dashboard shell as-is; the caller
- * decides whether this request may receive it. Node-wide settings changes and
- * node log reads require `callerCanAdministerNode`, which defaults to false.
+ * decides whether this request may receive it. Node-wide settings changes, node
+ * log reads and the chat session routes require `callerCanAdministerNode`,
+ * which defaults to false.
  */
 export async function handleNodeUIRequest(
   req: IncomingMessage,
@@ -493,8 +494,10 @@ export async function handleNodeUIRequest(
   }
 
   // --- Memory (chat history stored in DKG) ---
+  // Chat sessions are the node's own conversations: every session route needs node-admin scope.
 
   if (req.method === 'GET' && path === '/api/memory/sessions' && memoryManager) {
+    if (!callerCanAdministerNode) return nodeAdminRequired(res, 'GET /api/memory/sessions', 'read chat sessions');
     const rawLimit = parseInt(url.searchParams.get('limit') ?? '20', 10);
     const limit = Math.max(1, Math.min(isNaN(rawLimit) ? 20 : rawLimit, 100));
     try {
@@ -506,6 +509,7 @@ export async function handleNodeUIRequest(
   }
 
   if (req.method === 'GET' && path.startsWith('/api/memory/sessions/') && path.endsWith('/graph-delta') && memoryManager) {
+    if (!callerCanAdministerNode) return nodeAdminRequired(res, 'GET /api/memory/sessions/:id/graph-delta', 'read chat sessions');
     const sessionId = normalizeSessionId(decodeURIComponent(
       path.slice('/api/memory/sessions/'.length, -'/graph-delta'.length),
     ));
@@ -535,6 +539,7 @@ export async function handleNodeUIRequest(
     !path.endsWith('/publish') &&
     memoryManager
   ) {
+    if (!callerCanAdministerNode) return nodeAdminRequired(res, 'GET /api/memory/sessions/:id', 'read chat sessions');
     const sessionId = normalizeSessionId(decodeURIComponent(path.slice('/api/memory/sessions/'.length)));
     if (!sessionId) return json(res, 400, { error: 'Invalid session ID' });
     const rawLimit = url.searchParams.get('limit');
@@ -585,6 +590,7 @@ export async function handleNodeUIRequest(
   // follow-up issue so callers can gracefully degrade instead of
   // treating the misleading response as a real publication state.
   if (req.method === 'GET' && path.startsWith('/api/memory/sessions/') && path.endsWith('/publication') && memoryManager) {
+    if (!callerCanAdministerNode) return nodeAdminRequired(res, 'GET /api/memory/sessions/:id/publication', 'read chat sessions');
     return json(res, 501, {
       error: 'Session publication is not implemented in v1',
       errorCode: 'session_publication_not_implemented_v1',
@@ -597,6 +603,7 @@ export async function handleNodeUIRequest(
   }
 
   if (req.method === 'POST' && path.startsWith('/api/memory/sessions/') && path.endsWith('/publish') && memoryManager) {
+    if (!callerCanAdministerNode) return nodeAdminRequired(res, 'POST /api/memory/sessions/:id/publish', 'publish chat sessions');
     return json(res, 501, {
       error: 'Session publication is not implemented in v1',
       errorCode: 'session_publication_not_implemented_v1',

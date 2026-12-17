@@ -516,7 +516,7 @@ The dashboard asks for this token once per browser tab: paste the output of `dkg
 
 On a node with no reverse proxy in front of the API, you can set `"auth": { "dashboardAutoSignIn": true }` in `~/.dkg/config.json`. The dashboard then signs in without asking when it is opened on the node host itself (`http://127.0.0.1:9200/ui` or `http://localhost:9200/ui`), including through an SSH tunnel to the API port. A request under another host name, or one carrying proxy forwarding headers (`Forwarded`, any `X-Forwarded-*`, `X-Real-IP`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`, `Via`), still has to enter the token.
 
-Operations that act on the whole node (node settings and logs, shutdown, agent registration, local agent integrations, bulk publisher-queue changes) require this node-level token. Agent-scoped tokens receive `403` there.
+Operations that act on the whole node (node settings and logs, the dashboard's chat sessions, shutdown, agent registration, local agent integrations, bulk publisher-queue changes) require this node-level token. Agent-scoped tokens receive `403` there.
 
 The full node API surface (assertions, memory layers, context graphs, file ingestion, querying) is documented in [`packages/cli/skills/dkg-node/SKILL.md`](packages/cli/skills/dkg-node/SKILL.md) — this is the canonical reference loaded by any DKG-aware agent.
 
