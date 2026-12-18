@@ -71,7 +71,7 @@ function moduleBaseQuads(repoRoot: string, filePath: string, pkgName: string, li
 
 async function indexPackages(repoRoot: string) {
   const quads: Quad[] = [];
-  const { packages, workspacePkgNames, boundary } = await discoverWorkspace(repoRoot);
+  const { packages, boundary } = await discoverWorkspace(repoRoot);
   const graph = 'did:dkg:context-graph:dev-coordination';
   for (const pkg of packages) {
     const subj = uri(packageUri(pkg.name, repoRoot));
@@ -79,8 +79,7 @@ async function indexPackages(repoRoot: string) {
     quads.push({ subject: subj, predicate: uri(`${DEVGRAPH}name`), object: literal(pkg.name || 'root'), graph });
     quads.push({ subject: subj, predicate: uri(`${DEVGRAPH}path`), object: literal(pkg.path), graph });
 
-    for (const [depName, spec] of pkg.deps) {
-      if (!workspacePkgNames.has(depName) && !(typeof spec === 'string' && spec.startsWith('workspace:'))) continue;
+    for (const depName of pkg.dependencies) {
       quads.push({ subject: subj, predicate: uri(`${DEVGRAPH}dependsOn`), object: uri(packageUri(depName, repoRoot)), graph });
     }
   }
@@ -585,6 +584,21 @@ const CODE_EXTRACTORS: LanguageExtractor[] = [
   },
 ];
 
+function extractorRoutes(repoRoot: boolean) {
+  const roots = new Map<string, Map<string, LanguageExtractor>>();
+  for (const extractor of CODE_EXTRACTORS) {
+    for (const root of repoRoot ? ['.'] : extractor.roots) {
+      const routes = roots.get(root) ?? new Map<string, LanguageExtractor>();
+      for (const ext of extractor.extensions) routes.set(ext, extractor);
+      roots.set(root, routes);
+    }
+  }
+  return roots;
+}
+
+const ROOT_ROUTES = extractorRoutes(true);
+const PACKAGE_ROUTES = extractorRoutes(false);
+
 const CONTENT_EXTRACTOR: LanguageExtractor = {
   id: 'content',
   roots: ['.'],
@@ -607,53 +621,55 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
 
   // Discover every selected Solidity source before reading compiler output.
   // A compiler unit can reference a selected sibling owned by another package.
-  const selected = new Set<string>();
+  const owners = new Map<string, { name: string; dir: string }>();
   const scans = [];
   for (const pkg of packages) {
     const pkgDir = join(repoRoot, pkg.path);
-    const files = CODE_EXTRACTORS.map(extractor => ({ extractor, paths: new Set<string>() }));
-    const roots = new Map<string, Map<string, Set<string>>>();
-    const solidity = new Set<string>();
-    for (const bucket of files) {
-      const { extractor } = bucket;
-      if (extractor.id === 'solidity') bucket.paths = solidity;
-      for (const root of pkg.path === '.' ? ['.'] : extractor.roots) {
-        const byExtension = roots.get(root) ?? new Map<string, Set<string>>();
-        for (const ext of extractor.extensions) byExtension.set(ext, bucket.paths);
-        roots.set(root, byExtension);
-      }
-    }
+    const owner = { name: pkg.name, dir: pkgDir };
+    const files = new Map(CODE_EXTRACTORS.map(extractor => [extractor, new Set<string>()] as const));
     const nested = (dir: string) => dir === pkgDir ? Promise.resolve(false) : boundary(dir);
-    for (const [root, dispatch] of roots) {
-      for await (const file of walkFiles(join(pkgDir, root), dispatch, nested)) {
-        if (!file.endsWith('.d.ts')) dispatch.get(extname(file))!.add(file);
+    for (const [root, routes] of pkg.path === '.' ? ROOT_ROUTES : PACKAGE_ROUTES) {
+      for await (const file of walkFiles(join(pkgDir, root), routes, nested)) {
+        if (file.endsWith('.d.ts')) continue;
+        const extractor = routes.get(extname(file))!;
+        files.get(extractor)!.add(file);
+        if (extractor.id === 'solidity') owners.set(file, owner);
       }
     }
-    for (const file of solidity) selected.add(file);
-    scans.push({ pkg, pkgDir, files, solidity });
+    scans.push({ pkg, pkgDir, files });
   }
 
-  for (const { pkg, pkgDir, files, solidity } of scans) {
-    // Hardhat build-info can include other packages and can omit fresh
-    // files. Admit only owned candidates and consume only emitted sources.
-    if (solidityAst && existsSync(join(pkgDir, 'artifacts', 'build-info'))) {
+  // A parent compilation may be the only AST for a selected nested module.
+  // Prefer the owning package's output and consume each path in its own scan.
+  const compiled = new Map<string, Quad[]>();
+  if (solidityAst) {
+    const { indexSolidityBuildInfo } = await import('./indexer-solidity-ast.js');
+    for (const { pkgDir, pkg } of scans) {
       try {
-        const { indexSolidityBuildInfo } = await import('./indexer-solidity-ast.js');
-        const result = await indexSolidityBuildInfo(repoRoot, pkgDir, pkg.name, solidity, selected);
-        allQuads.push(...result.quads);
-        moduleCount += result.sourceCount;
-        functionCount += result.functionCount;
-        contractCount += result.contractCount;
-        for (const file of result.handledFiles) solidity.delete(file);
+        const { byFile } = await indexSolidityBuildInfo(repoRoot, pkgDir, pkg.name, owners);
+        for (const [path, rows] of byFile) {
+          if (!compiled.has(path) || owners.get(path)?.dir === pkgDir) compiled.set(path, rows);
+        }
       } catch (err) {
         process.stderr.write(`Warning [solidity-ast]: could not index ${pkg.name}: ${err}\n`);
       }
     }
-    // Keep the established language order regardless of directory entry order.
-    for (const { extractor, paths } of files) {
+    // Different compiler runs may assign different IDs to one declaration.
+    // Do not publish a compiler-local reference absent from the selected output.
+    const definitions = new Set<string>();
+    for (const rows of compiled.values()) {
+      for (const q of rows) if (q.predicate === RDF_TYPE) definitions.add(q.subject);
+    }
+    for (const [path, rows] of compiled) {
+      compiled.set(path, rows.filter(q => !q.object.startsWith('symbol:') || definitions.has(q.object)));
+    }
+  }
+
+  for (const { pkg, files } of scans) {
+    for (const [extractor, paths] of files) {
       for (const file of paths) {
         try {
-          const quads = await extractor.indexFile(repoRoot, file, pkg.name);
+          const quads = compiled.get(file) ?? await extractor.indexFile(repoRoot, file, pkg.name);
           allQuads.push(...quads);
           moduleCount++;
           functionCount += quads.filter(q => q.object === uri(`${DEVGRAPH}Function`)).length;

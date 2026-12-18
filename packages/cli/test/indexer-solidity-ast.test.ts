@@ -201,6 +201,8 @@ describe('indexSolidityBuildInfo', () => {
       const child = 'contracts/nested';
       const source = 'contracts/Token.sol';
       const nested = child + '/' + source;
+      const sibling = 'contracts/Sibling.sol';
+      await write(join(root, sibling), 'contract Sibling {}');
       const unselected = 'contracts/ignore/contracts/Other.sol';
       await write(join(root, 'package.json'), '{"name":"parent"}');
       await write(join(root, 'pnpm-workspace.yaml'), "packages: ['.', 'contracts/nested']");
@@ -214,24 +216,38 @@ describe('indexSolidityBuildInfo', () => {
       const ast = info.output.sources[source].ast;
       const token = ast.nodes.find(n => n.nodeType === 'ContractDefinition')!;
       Object.assign(token, { baseContracts: [{ baseName: { name: 'Child', referencedDeclaration: 110 } }] });
+      const members = 'nodes' in token ? token.nodes! : [];
+      const debit = members.find(n => n.id === 60)!;
+      // Only the parent's artifact has the nested function definition.
+      Object.assign(token, { nodes: members.filter(n => n.id !== 60) });
       // The excluded source deliberately collides with Token's symbol IDs.
       Object.assign(info.output.sources, {
         [nested]: { ast: { ...ast, absolutePath: nested, nodes: [{ ...token, name: 'Child',
-          id: 110, baseContracts: [], nodes: [] }] } },
+          id: 110, baseContracts: [], nodes: [debit] }] } },
         [unselected]: { ast: { ...ast, absolutePath: unselected } },
       });
       for (const filename of ['a.json', 'b.json'])
         await write(join(root, 'artifacts/build-info', filename), JSON.stringify(info));
+      const independent = buildInfoFixture();
+      Object.assign(independent.output, { sources: {
+        [sibling]: { ast: { ...ast, absolutePath: sibling, nodes: [
+          { ...token, id: 110, name: 'Sibling', baseContracts: [], nodes: [] },
+        ] } },
+      } });
+      await write(join(root, 'artifacts/build-info/c.json'), JSON.stringify(independent));
       const result = await indexRepository(root, { solidityAst });
-      expect(result.contractCount).toBe(3);
-      expect(result.moduleCount).toBe(3);
+      expect(result.contractCount).toBe(4);
+      expect(result.moduleCount).toBe(4);
       const owners = result.quads.filter(q => q.subject.startsWith('file:') && q.predicate === pred('containedIn'));
       expect(owners.map(q => [q.subject, q.object]).sort()).toEqual([
-        ['file:contracts/Fresh.sol', 'pkg:parent'], ['file:' + source, 'pkg:parent'], ['file:' + nested, 'pkg:child'],
+        ['file:contracts/Fresh.sol', 'pkg:parent'], ['file:' + sibling, 'pkg:parent'], ['file:' + source, 'pkg:parent'], ['file:' + nested, 'pkg:child'],
       ]);
       expect(result.quads.some(q => q.object === typeOf('StateVariable'))).toBe(solidityAst);
       if (solidityAst) {
         const targets = (relation: string) => result.quads.filter(q => q.predicate === pred(relation)).map(q => q.object);
+        const callee = 'symbol:' + nested + '/fn/_debit#60';
+        expect(targets('calls')).toEqual([callee]);
+        expect(result.quads.filter(q => q.subject === callee && q.object === typeOf('Function'))).toHaveLength(1);
         expect(targets('inherits')).toEqual(['symbol:' + nested + '/contract/Child']);
         expect(targets('usesModifier')).toEqual(['symbol:' + source + '/modifier/onlyOwner#40']);
         expect(JSON.stringify(result.quads)).not.toContain(unselected);
@@ -257,6 +273,20 @@ describe('indexSolidityBuildInfo', () => {
       } finally { await rm(root, { recursive: true, force: true }); }
     },
   );
+
+  it('rejects backslashes even when no selected source filter is present', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-path-ast-direct-'));
+    try {
+      const info = buildInfoFixture();
+      const ast = info.output.sources['contracts/Token.sol'].ast;
+      const absolutePath = 'contracts/dir\\Token.sol';
+      Object.assign(info.output.sources, { [absolutePath]: { ast: { ...ast, absolutePath } } });
+      await write(join(root, 'artifacts/build-info/test.json'), JSON.stringify(info));
+      const result = await indexSolidityBuildInfo(root, root, 'parent');
+      expect(result.handledFiles).toEqual([join(root, 'contracts/Token.sol')]);
+      expect(result.contractCount).toBe(1);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
 
   it('skips the regex Solidity pass when --solidityAst is set on indexRepository', async () => {
     // Full `indexRepository` with a pnpm workspace and a matching package so

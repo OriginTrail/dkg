@@ -448,20 +448,16 @@ export interface SolidityAstIndexResult {
   stateVariableCount: number;
   sourceCount: number;
   handledFiles: string[];
+  byFile: Map<string, Quad[]>;
   skippedDependencyCount: number;
 }
 
 export async function indexSolidityBuildInfo(
-  repoRoot: string, pkgDir: string, pkgName: string, ownedFiles?: ReadonlySet<string>,
-  selectedFiles = ownedFiles,
+  repoRoot: string, pkgDir: string, pkgName: string,
+  owners?: ReadonlyMap<string, { name: string; dir: string }>,
 ): Promise<SolidityAstIndexResult> {
-  const ctx: IndexContext = {
-    repoRoot, pkgDir, pkgName,
-    quads: [],
-    idToUri: new Map(), idToKind: new Map(),
-  };
   const result: SolidityAstIndexResult = {
-    quads: ctx.quads,
+    quads: [], byFile: new Map(),
     contractCount: 0, functionCount: 0, eventCount: 0,
     errorCount: 0, modifierCount: 0, stateVariableCount: 0,
     sourceCount: 0, skippedDependencyCount: 0, handledFiles: [],
@@ -471,13 +467,11 @@ export async function indexSolidityBuildInfo(
   if (!existsSync(buildInfoDir)) return result;
 
   const entries = await readdir(buildInfoDir);
-  const files = entries.filter(f => f.endsWith('.json'));
-
-  // Pass 1: register all symbol ids from all build-infos so call-graph can
-  // resolve targets even if the caller and callee were compiled in different
-  // build-info files.
-  const processed = new Map<string, { src: SourceUnit; repoRel: string }>();
+  const files = entries.filter(f => f.endsWith('.json')).sort();
   for (const file of files) {
+    // Only declarations from this compilation share an AST ID namespace.
+    const ctx: IndexContext = { repoRoot, pkgDir, pkgName, quads: [], idToUri: new Map(), idToKind: new Map() };
+    const sources = new Map<string, { src: SourceUnit; repoRel: string; owner: string }>();
     const raw = await readFile(join(buildInfoDir, file), 'utf-8');
     let info: BuildInfo;
     try { info = JSON.parse(raw) as BuildInfo; }
@@ -495,30 +489,30 @@ export async function indexSolidityBuildInfo(
         continue;
       }
       const path = join(pkgDir, ast.absolutePath);
-      if (selectedFiles && !selectedFiles.has(path)) {
+      const owner = owners?.get(path);
+      if (owners && !owner) {
         result.skippedDependencyCount++;
         continue;
       }
       registerSymbols(ctx, ast, repoRel);
-      if ((!ownedFiles || ownedFiles.has(path)) && !processed.has(path)) {
-        processed.set(path, { src: ast, repoRel });
-      }
+      if (!result.byFile.has(path)) sources.set(path, { src: ast, repoRel, owner: owner?.name ?? pkgName });
+    }
+    for (const [path, { src, repoRel, owner }] of sources) {
+      const quads: Quad[] = [];
+      emitSourceQuads({ ...ctx, pkgName: owner, quads }, src, repoRel);
+      result.byFile.set(path, quads);
+      result.quads.push(...quads);
+      result.handledFiles.push(path);
+      result.sourceCount++;
     }
   }
 
-  // Pass 2: only this package's sources consume fallback candidates.
-  for (const [path, { src, repoRel }] of processed) {
-    emitSourceQuads(ctx, src, repoRel);
-    result.handledFiles.push(path);
-    result.sourceCount++;
-  }
-
-  result.contractCount  = ctx.quads.filter(q => q.object === typeUri('Contract')).length;
-  result.functionCount  = ctx.quads.filter(q => q.object === typeUri('Function')).length;
-  result.eventCount     = ctx.quads.filter(q => q.object === typeUri('Event')).length;
-  result.errorCount     = ctx.quads.filter(q => q.object === typeUri('Error')).length;
-  result.modifierCount  = ctx.quads.filter(q => q.object === typeUri('Modifier')).length;
-  result.stateVariableCount = ctx.quads.filter(q => q.object === typeUri('StateVariable')).length;
+  result.contractCount  = result.quads.filter(q => q.object === typeUri('Contract')).length;
+  result.functionCount  = result.quads.filter(q => q.object === typeUri('Function')).length;
+  result.eventCount     = result.quads.filter(q => q.object === typeUri('Event')).length;
+  result.errorCount     = result.quads.filter(q => q.object === typeUri('Error')).length;
+  result.modifierCount  = result.quads.filter(q => q.object === typeUri('Modifier')).length;
+  result.stateVariableCount = result.quads.filter(q => q.object === typeUri('StateVariable')).length;
 
   return result;
 }

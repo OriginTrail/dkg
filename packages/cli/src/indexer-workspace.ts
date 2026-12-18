@@ -101,5 +101,13 @@ export async function discoverWorkspace(repoRoot: string) {
     }
   }
 
-  return { packages, workspacePkgNames, boundary };
+  return {
+    boundary,
+    packages: packages.map(({ deps, ...pkg }) => ({
+      ...pkg,
+      dependencies: deps.filter(([name, spec]) =>
+        workspacePkgNames.has(name) || (typeof spec === 'string' && spec.startsWith('workspace:')),
+      ).map(([name]) => name),
+    })),
+  };
 }
