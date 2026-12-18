@@ -233,9 +233,9 @@ export function startRecentSharedMemoryPulls(
 
   // A shared-memory write that reached this node means the graph is in use.
   const onMemoryGraphChanged = (data: unknown): void => {
-    const event = data as { contextGraphId?: unknown; layers?: unknown; source?: unknown } | null;
+    const event = data as { contextGraphId?: unknown; layers?: unknown; refreshOnly?: unknown } | null;
     // A poll can replay metadata. Never let its own refresh extend the activity window.
-    if (event?.source === 'sync') return;
+    if (event?.refreshOnly === true) return;
     if (typeof event?.contextGraphId !== 'string') return;
     if (!Array.isArray(event.layers) || !event.layers.includes('swm')) return;
     pulls.noteActivity(event.contextGraphId);
