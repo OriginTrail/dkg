@@ -3,7 +3,7 @@ import * as knowledge from '../src/daemon/routes/knowledge-assets.js';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import { EventEmitter } from 'node:events';
 import { answerReadAccess } from '../src/daemon/routes/context-graph-read-access.js';
-import { ContextGraphRegistryMethods } from '@origintrail-official/dkg-agent/dist/dkg-agent-cg-registry.js';
+import { DKGAgent } from '@origintrail-official/dkg-agent';
 import {createServer, type Server} from 'node:http';
 import {handleContextGraphRoutes} from '../src/daemon/routes/context-graph.js';
 import {requestAuthentication} from './_helpers/request-authentication.js';
@@ -243,15 +243,13 @@ describe('targeted Context Graph read precondition', () => {
     vi.useFakeTimers();
     try {
       const query = vi.fn((_sparql: string, _options: { signal: AbortSignal }) => new Promise(() => {}));
-      const registry = Object.assign(Object.create(ContextGraphRegistryMethods.prototype), {
+      const native = Object.assign(Object.create(DKGAgent.prototype), {
+        config: {}, chain: {}, hasAcceptedRfc64UnregisteredAuthorityV1: () => false,
         resolveContextGraphNameHashBindingTarget: () => null,
         store: { query }, localContextGraphProvenance: { hasLocalCreate: () => true },
         subscribedContextGraphs: new Map(),
       });
-      agent.resolveCallerReadEvidence.mockImplementation(async (id, _caller, signal) => {
-        await registry.resolveContextGraphRegistrationBinding(id, { signal });
-        return allowed;
-      });
+      agent.resolveCallerReadEvidence.mockImplementation(native.resolveCallerReadEvidence.bind(native));
       const { req, res, done } = directRequest();
       await vi.advanceTimersByTimeAsync(1);
       const signal = query.mock.calls[0][1].signal;
