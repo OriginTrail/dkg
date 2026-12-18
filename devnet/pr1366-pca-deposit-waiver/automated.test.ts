@@ -44,7 +44,7 @@
  *
  * Preconditions: ./scripts/devnet.sh start 6
  */
-import { contractInterface } from '../_bootstrap/contracts.js';
+import { contractInterface, findReceiptEvent, receiptEvents } from '../_bootstrap/contracts.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { ethers } from 'ethers';
 import {
@@ -154,47 +154,18 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
 
   // Parse the waiver-storage event (carries newWaivedCount + quota).
   function parseWaivedEvent(receipt: ethers.TransactionReceipt | null) {
-    for (const log of receipt?.logs ?? []) {
-      try {
-        const parsed = waiver.interface.parseLog(log);
-        if (parsed?.name === 'RegistrationDepositWaived') return parsed.args;
-      } catch {
-        /* unrelated log */
-      }
-    }
-    return null;
+    return findReceiptEvent(waiver.interface, 'RegistrationDepositWaived', receipt?.logs ?? []);
   }
 
-  // Did the facade emit its own "waived" / "deposited" markers on this receipt?
   function depositMarkers(receipt: ethers.TransactionReceipt | null) {
-    let waived = false;
-    let deposited = false;
-    let depositedAmount = 0n;
-    for (const log of receipt?.logs ?? []) {
-      try {
-        const p = cgRead.interface.parseLog(log);
-        if (p?.name === 'ContextGraphRegistrationDepositWaived') waived = true;
-        if (p?.name === 'ContextGraphRegistrationDeposited') {
-          deposited = true;
-          depositedAmount = p.args.amount as bigint;
-        }
-      } catch {
-        /* not a deposit event */
-      }
-    }
-    return { waived, deposited, depositedAmount };
+    const logs = receipt?.logs ?? [];
+    const waived = findReceiptEvent(cgRead.interface, 'ContextGraphRegistrationDepositWaived', logs) !== null;
+    const deposit = [...receiptEvents(cgRead.interface, 'ContextGraphRegistrationDeposited', logs)].at(-1);
+    return { waived, deposited: deposit !== undefined, depositedAmount: deposit?.amount ?? 0n };
   }
 
   function cgIdFromReceipt(receipt: ethers.TransactionReceipt | null): bigint {
-    for (const log of receipt?.logs ?? []) {
-      try {
-        const p = cgStorage.interface.parseLog(log);
-        if (p?.name === 'ContextGraphCreated') return p.args.contextGraphId as bigint;
-      } catch {
-        /* not the create event */
-      }
-    }
-    return 0n;
+    return findReceiptEvent(cgStorage.interface, 'ContextGraphCreated', receipt?.logs ?? [])?.contextGraphId ?? 0n;
   }
 
   // Create a curated, PCA-mode CG as `owner` (publishAuthority = owner, the PCA

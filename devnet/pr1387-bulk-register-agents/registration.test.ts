@@ -12,5 +12,7 @@ it('matches independent bulk calldata and recognizes the forwarded storage rever
   const revert = encode('AgentAlreadyRegistered(address,uint256)', ['address', 'uint256'], [agents[0], 2n]);
   expect(registrationErrorName({ data: revert })).toBe('AgentAlreadyRegistered');
   expect(registrationErrorName({ revert: { name: 'NotAccountOwner' }, data: revert })).toBe('NotAccountOwner');
-  expect(registrationErrorName({ data: '0x' })).toBeUndefined();
+  for (const data of ['0x', revert.slice(0, 10), 'malformed', null]) {
+    expect(registrationErrorName({ data })).toBeUndefined();
+  }
 });

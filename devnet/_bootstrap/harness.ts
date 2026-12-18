@@ -330,7 +330,7 @@ export async function publishViaCli(
   node: Pick<DevnetNode, 'home' | 'apiPort'>,
   contextGraph: string,
   filePath: string,
-  options: { publisherNodeIdentityId?: bigint; extraArgs?: string[]; subGraphName?: string; kaName?: string } = {},
+  options: { publisherNodeIdentityId?: bigint; extraArgs?: string[]; subGraphName?: string; kaName?: string; timeoutMs?: number } = {},
   run: typeof runDkgCli = runDkgCli,
 ): Promise<SuccessfulPublish> {
   const publishArgs: string[] = [];
@@ -339,8 +339,7 @@ export async function publishViaCli(
   }
   if (options.extraArgs) publishArgs.push(...options.extraArgs);
   const scope = options.subGraphName === undefined ? [] : ['--sub-graph-name', options.subGraphName];
-  const timeoutMs = options.subGraphName === undefined ? undefined : 120_000;
-  return expectPublishSuccess(await runKaPublishLifecycle(args => run(node, args, timeoutMs), {
+  return expectPublishSuccess(await runKaPublishLifecycle(args => run(node, args, options.timeoutMs), {
     kaName: options.kaName ?? `harness-pub-${Date.now().toString(36)}-${++publishSeq}`,
     contextGraphId: contextGraph,
     inputFile: filePath,
@@ -397,7 +396,7 @@ export function makeNquadsFile(
 
 // ───────────────────────────── chain ─────────────────────────────
 
-async function loadContractAddresses(
+export async function loadContractAddresses(
   provider: ethers.JsonRpcProvider,
   hubAddress: string,
 ): Promise<{ hub: ethers.Contract; addrs: Record<string, string> }> {

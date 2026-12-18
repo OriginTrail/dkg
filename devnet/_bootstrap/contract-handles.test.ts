@@ -1,7 +1,7 @@
-import { expect, it } from 'vitest';
-import { contractInterface } from '../_bootstrap/contracts.js';
+import { expect, it, vi } from 'vitest';
+import { contractInterface, findReceiptEvent, receiptEvents } from '../_bootstrap/contracts.js';
 import { ethers } from 'ethers';
-import { contractAt, createdAccountId, devnetHandles } from './harness.js';
+import { contractAt, createdAccountId, devnetHandles, loadContractAddresses } from './harness.js';
 
 it('exposes the tracked methods used by the devnet', () => {
   for (const [name, method] of [
@@ -65,4 +65,39 @@ it('decodes the AccountCreated layout in PublishingConviction.sol through the PC
   };
   expect(createdAccountId([{ topics: [], data: '0x' }, log])).toBe(7n);
   expect(() => createdAccountId([])).toThrow('AccountCreated not found');
+});
+
+it('routes asset storage and ordinary contracts to the correct Hub registry', async () => {
+  const provider = new ethers.JsonRpcProvider();
+  const hub = contractInterface('Hub');
+  const assets = '0x' + '11'.repeat(20);
+  const token = '0x' + '22'.repeat(20);
+  const calls: string[] = [];
+  vi.spyOn(provider, 'call').mockImplementation(async tx => {
+    const parsed = hub.parseTransaction({ data: String(tx.data) })!;
+    const key = parsed.name + '/' + parsed.args[0];
+    calls.push(key);
+    const address = key === 'getAssetStorageAddress/DKGKnowledgeAssets' ? assets
+      : key === 'getContractAddress/Token' ? token : ethers.ZeroAddress;
+    return hub.encodeFunctionResult(parsed.fragment, [address]);
+  });
+  try {
+    const { addrs } = await loadContractAddresses(provider, '0x' + '33'.repeat(20));
+    expect(addrs.DKGKnowledgeAssets).toBe(assets);
+    expect(addrs.Token).toBe(token);
+    expect(calls.filter(key => key.startsWith('getAssetStorageAddress/'))).toEqual(['getAssetStorageAddress/DKGKnowledgeAssets']);
+    expect(calls).not.toContain('getContractAddress/DKGKnowledgeAssets');
+  } finally { provider.destroy(); }
+});
+
+it('selects the first named log and counts all registrations for the requested account', () => {
+  const iface = contractInterface('PublishingConviction');
+  const register = (account: number, agent: number) => ({
+    topics: [ethers.id('AgentRegistered(uint256,address)'), ethers.toBeHex(account, 32), ethers.toBeHex(agent, 32)],
+    data: '0x',
+  });
+  const logs = [{ topics: [], data: '0x' }, register(2, 1), register(7, 2), register(2, 3)];
+  expect(findReceiptEvent(iface, 'AgentRegistered', logs)?.agent).toBe(ethers.toBeHex(1, 20));
+  expect([...receiptEvents(iface, 'AgentRegistered', logs)].filter(args => args.accountId === 2n)
+    .map(args => args.agent)).toEqual([ethers.toBeHex(1, 20), ethers.toBeHex(3, 20)]);
 });

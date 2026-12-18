@@ -60,14 +60,14 @@ it.each([
   expect(calls).toEqual(['create', 'publish']);
 });
 
-it('retains subgraph arguments and the caller timeout for both checked steps', async () => {
+it.each([undefined, 120_000])('retains subgraph arguments and caller timeout %s on both steps', async timeoutMs => {
   const cli = vi.fn(async (_node: { home: string; apiPort: number }, _args: string[], _timeout?: number) => ({ code: 0, stdout: 'Status: confirmed KA ID: 42', stderr: '' }));
   const extra = ['--sub-graph-name', 'notes'];
   const node = { home: '.', apiPort: 9200 };
-  await expect(publishViaCli(node, 'cg', 'fixture.nq', { kaName: 'asset', subGraphName: 'notes' }, cli))
+  await expect(publishViaCli(node, 'cg', 'fixture.nq', { kaName: 'asset', subGraphName: 'notes', timeoutMs }, cli))
     .resolves.toMatchObject({ kaId: 42n });
   expect(cli.mock.calls).toEqual([
-    [node, ['ka', 'create', 'asset', '--context-graph-id', 'cg', '--input-file', 'fixture.nq', '--share', ...extra], 120_000],
-    [node, ['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra], 120_000],
+    [node, ['ka', 'create', 'asset', '--context-graph-id', 'cg', '--input-file', 'fixture.nq', '--share', ...extra], timeoutMs],
+    [node, ['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra], timeoutMs],
   ]);
 });

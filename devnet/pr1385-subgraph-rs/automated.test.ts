@@ -284,7 +284,7 @@ describe('PR #1385 — RS extraction reads named sub-graph KAs (live 6-node devn
       ]);
 
       const result = await publishViaCli(node, CONTEXT_GRAPH, file, {
-        kaName: name, subGraphName: s.subGraphName,
+        kaName: name, subGraphName: s.subGraphName, timeoutMs: 120_000,
       });
       s.kaId = result.kaId;
       // eslint-disable-next-line no-console

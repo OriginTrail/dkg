@@ -37,6 +37,7 @@
  *
  * Preconditions:  ./scripts/devnet.sh start 6
  */
+import { receiptEvents } from '../_bootstrap/contracts.js';
 import { registrationErrorName } from './registration.js';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { ethers } from 'ethers';
@@ -100,21 +101,9 @@ describe('PR #1387 — bulk registerAgents on PublishingConviction', () => {
     }
 
     // One tx, K registrations: exactly K AgentRegistered events for this account.
-    const iface = pc.interface;
-    let emitted = 0;
-    for (const log of receipt?.logs ?? []) {
-      let parsed: ReturnType<typeof iface.parseLog>;
-      try {
-        parsed = iface.parseLog(log);
-      } catch {
-        continue; // Unrelated ABI; assertion failures must propagate.
-      }
-      if (parsed?.name === 'AgentRegistered' && (parsed.args.accountId as bigint) === pca.accountId) {
-        emitted += 1;
-        expect(agents).toContain(parsed.args.agent as string);
-      }
-    }
-    expect(emitted).toBe(K);
+    const registered = [...receiptEvents(pc.interface, 'AgentRegistered', receipt?.logs ?? [])]
+      .filter(args => args.accountId === pca.accountId);
+    expect(registered.map(args => args.agent).sort()).toEqual([...agents].sort());
   });
 
   it('duplicate-in-batch reverts the WHOLE tx — no partial agent survives (atomicity)', async () => {

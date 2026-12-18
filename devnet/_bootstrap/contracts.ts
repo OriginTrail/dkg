@@ -12,11 +12,18 @@ export function contractInterface(name: TrackedContractName): ethers.Interface {
   return new ethers.Interface(abi);
 }
 
-export function findReceiptEvent(
-  iface: ethers.Interface, name: string, logs: readonly { topics: readonly string[]; data: string }[],
-) {
+type ReceiptLogs = readonly { topics: readonly string[]; data: string }[];
+
+/** Decode only the named event, retaining receipt order and multiplicity. */
+export function* receiptEvents(iface: ethers.Interface, name: string, logs: ReceiptLogs) {
   const event = iface.getEvent(name);
   if (!event) throw new Error(`Unknown receipt event ${name}`);
-  const log = logs.find(entry => entry.topics[0] === event.topicHash);
-  return log ? iface.decodeEventLog(event, log.data, log.topics) : null;
+  for (const log of logs) {
+    if (log.topics[0] === event.topicHash) yield iface.decodeEventLog(event, log.data, log.topics);
+  }
+}
+
+export function findReceiptEvent(iface: ethers.Interface, name: string, logs: ReceiptLogs): ethers.Result | null {
+  for (const args of receiptEvents(iface, name, logs)) return args;
+  return null;
 }
