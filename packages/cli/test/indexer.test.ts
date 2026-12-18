@@ -32,6 +32,48 @@ describe('indexRepository', () => {
     expect(await ids('alpha')).toEqual(first);
   });
 
+  it('retains unowned source aliases in a manifest-free workspace and stops at a nested package', async () => {
+    const dir = join(repoRoot, 'isolated-alias');
+    await write(join(dir, 'pnpm-workspace.yaml'), "packages: ['packages/*']");
+    await write(join(dir, 'packages/app/package.json'), '{"name":"@acme/app"}');
+    await write(join(dir, 'shared/main.ts'), 'export const entry = 1;');
+    await write(join(dir, 'shared/other/package.json'), '{"name":"other"}');
+    await write(join(dir, 'shared/other/skip.ts'), 'export const ignored = 1;');
+    await symlink(join(dir, 'shared'), join(dir, 'packages/app/src'), 'junction');
+    const { quads } = await indexRepository(dir);
+    expect(quads.filter(q => q.subject === 'file:shared/main.ts' && q.object === 'pkg:@acme/app')).toHaveLength(1);
+    expect(quads.some(q => q.subject.includes('skip.ts'))).toBe(false);
+  });
+
+  it('forwards stable and legacy namespaces through the index command output', async () => {
+    const { Command } = await import('commander');
+    const { registerIndexCommand } = await import('../src/commands/index-command.js');
+    const { readFile } = await import('node:fs/promises');
+    async function run(dir: string, ...flags: string[]) {
+      await write(join(dir, 'package.json'), '{"name":"acme"}');
+      await write(join(dir, 'src/main.ts'), "import './feature+flag';");
+      await write(join(dir, 'src/feature+flag.ts'), 'export function flag() {}');
+      const command = new Command();
+      registerIndexCommand(command);
+      const out = join(dir, 'out.json');
+      await command.parseAsync(['index', dir, ...flags, '--output', out], { from: 'user' });
+      return JSON.parse(await readFile(out, 'utf8')) as Awaited<ReturnType<typeof indexRepository>>['quads'];
+    }
+    const second = await mkdtemp(join(tmpdir(), 'dkg-index-cli-'));
+    try {
+      const targets = async (dir: string) => (await run(dir, '--repository-id', 'acme/repo'))
+        .filter(q => q.predicate.endsWith('#imports')).map(q => q.object);
+      const clean = join(repoRoot, 'isolated-cli');
+      const first = await targets(clean);
+      expect(first).toHaveLength(1);
+      expect(await targets(second)).toEqual(first);
+      const legacy = await run(clean, '--legacy-root-ids');
+      expect(legacy.some(q => q.subject === 'file:src/main.ts' && q.object === 'file:src/feature+flag.ts')).toBe(true);
+      expect(legacy.some(q => q.subject.startsWith('symbol:src/feature+flag.ts/'))).toBe(true);
+      expect(validateWritableQuads('index', legacy)).toBeNull();
+    } finally { await rm(second, { recursive: true, force: true }); }
+  });
+
   it('links imports through a selected symlink to the unique canonical module', async () => {
     await write(join(repoRoot, 'package.json'), '{"name":"host"}');
     await write(join(repoRoot, 'src/entry.ts'), "import '../packages/link/src/main';");
@@ -60,6 +102,10 @@ describe('indexRepository', () => {
         const document = quads.find(q => q.subject.endsWith('/src/data.json') && q.object.endsWith('#Document'));
         expect(document).toBeDefined();
         expect(quads.filter(q => q.subject.endsWith('/src/main.ts') && q.predicate.endsWith('#imports'))
+          .map(q => q.object)).toEqual([document!.subject]);
+        const basic = await indexRepository(dir);
+        expect(basic.quads.some(q => q.subject === document!.subject && q.object.endsWith('#Document'))).toBe(false);
+        expect(basic.quads.filter(q => q.subject.endsWith('/src/main.ts') && q.predicate.endsWith('#imports'))
           .map(q => q.object)).toEqual([document!.subject]);
         targets.push(document!.subject);
       }

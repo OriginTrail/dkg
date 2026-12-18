@@ -152,6 +152,23 @@ describe('indexSolidityBuildInfo', () => {
     if (repoRoot) await rm(repoRoot, { recursive: true, force: true });
   });
 
+  it('keeps selected contract sources in a nested cache directory and links their calls', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-contract-cache-'));
+    try {
+      await write(join(root, 'pnpm-workspace.yaml'), "packages: ['packages/token']");
+      const dir = join(root, 'packages/token');
+      await write(join(dir, 'package.json'), '{"name":"token"}');
+      await write(join(dir, 'contracts/cache/Token.sol'), 'contract Token {}');
+      await write(join(dir, 'contracts/cache/other/package.json'), '{"name":"unselected"}');
+      await write(join(dir, 'contracts/cache/other/Skip.sol'), 'contract Skip {}');
+      const fixture = JSON.stringify(buildInfoFixture()).replaceAll('contracts/Token.sol', 'contracts/cache/Token.sol');
+      await write(join(dir, 'artifacts/build-info/fixture.json'), fixture);
+      const { quads } = await indexRepository(root, { solidityAst: true });
+      expect(quads.some(row => row.predicate === pred('calls') && row.object.includes('/fn/_debit#60'))).toBe(true);
+      expect(quads.some(row => row.subject.includes('Skip.sol'))).toBe(false);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it('emits Contract / Function / Event / Error / Modifier / StateVariable nodes', async () => {
     const result = await loadSelected(repoRoot, pkgDir);
 

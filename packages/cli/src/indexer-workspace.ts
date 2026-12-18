@@ -119,10 +119,10 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   }
 
   // Finish ownership and alias discovery before enumerating any files.
-  const plan: { owner: string; start: string; direct: boolean; routes: ReadonlyMap<string, T> }[] = [];
+  const plan: { owner: string; start: string; direct: boolean; sourceTree?: boolean; routes: ReadonlyMap<string, T> }[] = [];
   async function boundary(candidate: string, owner: string) {
     if (candidate === owner) return false;
-    if (visited.has(candidate) || candidate === repoRoot) return true;
+    if (visited.has(candidate)) return true;
     const { kind } = await inspectManifest(candidate);
     return kind === 'package' || kind === 'invalid';
   }
@@ -135,12 +135,15 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
       if (isExcluded(relative(repoRoot, canonical))) return;
       for (let parent = canonical; parent !== dir; parent = dirname(parent)) {
         if (await boundary(parent, dir)) return;
+        // A manifest-free workspace does not own an aliased source tree.
+        // checkedPath has already proved the target stays inside the repo.
+        if (parent === repoRoot) break;
       }
     }
     // The recursive repository walk covers physical roots. Checked
     // aliases can still lead into a hidden directory that walk skips.
     if (dir === repoRoot && canonical === scanRoot) return;
-    plan.push({ owner: dir, start: canonical, direct: false, routes });
+    plan.push({ owner: dir, start: canonical, direct: false, sourceTree: route === 'contracts', routes });
   }
   const entryRoutes = new Map<string, T>();
   for (const routes of roots.values()) for (const [extension, extractor] of routes) entryRoutes.set(extension, extractor);
@@ -168,11 +171,11 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     canonicalTarget,
     async *scanSources() {
       const seen = new Set<string>();
-      for (const { start, owner, direct, routes } of plan) {
+      for (const { start, owner, direct, sourceTree, routes } of plan) {
         const files = walkFiles(start, routes, async (candidate, entries) => {
           if (candidate === owner || !entries.some(entry => entry.name === 'package.json')) return false;
           return boundary(candidate, owner);
-        }, !direct);
+        }, !direct, sourceTree);
         for await (const file of files) {
           if (seen.has(file)) continue;
           seen.add(file);
@@ -191,7 +194,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
 
 export async function* walkFiles(
   dir: string, extensions: Pick<Set<string>, 'has'>, boundary?: (dir: string, entries: readonly { name: string }[]) => Promise<boolean>,
-  recursive = true,
+  recursive = true, inContracts = false,
 ): AsyncGenerator<string> {
   // Only declared packages own code. Never absorb a nested package's files
   // into its parent even if it was omitted from the workspace selectors.
@@ -210,8 +213,10 @@ export async function* walkFiles(
     const full = join(dir, entry.name);
 
     if (entry.isDirectory()) {
-      if (!recursive || skipDirs.has(entry.name)) continue;
-      yield* walkFiles(full, extensions, boundary);
+      if (!recursive || entry.name === 'node_modules' || (!inContracts && skipDirs.has(entry.name))) continue;
+      // Generated Hardhat directories are siblings of contracts/. A source
+      // such as contracts/cache/Token.sol is part of the contract tree.
+      yield* walkFiles(full, extensions, boundary, true, inContracts || (entry.name === 'contracts' && extensions.has('.sol')));
     } else if (entry.isFile() && extensions.has(extname(entry.name))) {
       yield full;
     }

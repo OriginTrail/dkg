@@ -17,6 +17,7 @@ import { join, relative, extname, dirname, sep } from 'node:path';
 import { existsSync } from 'node:fs';
 import ts from 'typescript';
 import { createHash } from 'node:crypto';
+import { isAbsoluteRfc3987IriV1 } from '@origintrail-official/dkg-rdf-utils';
 import { discoverWorkspace, walkFiles } from './indexer-workspace.js';
 
 const DEVGRAPH = 'https://ontology.dkg.io/devgraph#';
@@ -42,15 +43,18 @@ export interface SourceOwner {
   dir: string;
   packageId: string;
   prefix: string;
+  legacyRootIds?: boolean;
 }
 
-function moduleKey(repoRoot: string, filePath: string, prefix: string) {
-  return prefix + relative(repoRoot, filePath).split(sep)
-    .map(segment => encodeURIComponent(segment).replace(/%40/g, '@')).join('/');
+function moduleKey(repoRoot: string, filePath: string, { prefix, legacyRootIds }: SourceOwner) {
+  const path = relative(repoRoot, filePath).split(sep);
+  const original = path.join('/');
+  if (legacyRootIds && isAbsoluteRfc3987IriV1('file:' + original)) return original;
+  return prefix + path.map(segment => encodeURIComponent(segment).replace(/%40/g, '@')).join('/');
 }
 
 export function sourceIdentity(repoRoot: string, filePath: string, owner: SourceOwner) {
-  const key = moduleKey(repoRoot, filePath, owner.prefix);
+  const key = moduleKey(repoRoot, filePath, owner);
   return {
     repoRoot, filePath, owner, moduleUri: `file:${key}`,
     symbolUri: (name: string, kind: string) => `symbol:${key}/${kind}/${encodeURIComponent(name)}`,
@@ -104,7 +108,7 @@ async function indexPackages(repoRoot: string, options: IndexOptions) {
   const packages = selected.map(pkg => ({
     ...pkg, dir: join(repoRoot, pkg.path),
     packageId: pkg.path === '.' ? rootId : packageUri(pkg.name, repoRoot),
-    prefix: pkg.path === '.' ? prefix : '',
+    prefix: pkg.path === '.' ? prefix : '', legacyRootIds,
   }));
   const ids = new Map(packages.map(pkg => [pkg.name, pkg.packageId]));
   const graph = 'did:dkg:context-graph:dev-coordination';
@@ -645,10 +649,10 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
 
   // Include documents before resolving any import so their definition and
   // all cross-package edges use exactly the same module URI.
+  const documents = { dir: repoRoot, packageId: 'pkg:repo', prefix, legacyRootIds: options.legacyRootIds };
   if (includeContent) {
-    const owner = { dir: repoRoot, packageId: 'pkg:repo', prefix };
     for await (const file of walkFiles(repoRoot, CONTENT_EXTRACTOR.extensions)) {
-      register(file, owner, CONTENT_EXTRACTOR);
+      register(file, documents, CONTENT_EXTRACTOR);
     }
   }
 
@@ -666,8 +670,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
     const path = canonicalTarget(file);
     const registered = sources.get(path);
     if (registered) return registered.identity.moduleUri;
-    const namespace = CONTENT_EXTRACTOR.extensions.has(extname(path)) ? prefix : owner.prefix;
-    return 'file:' + moduleKey(repoRoot, path, namespace);
+    return sourceIdentity(repoRoot, path, CONTENT_EXTRACTOR.extensions.has(extname(path)) ? documents : owner).moduleUri;
   }
 
   for (const { identity, extractor } of sources.values()) {
