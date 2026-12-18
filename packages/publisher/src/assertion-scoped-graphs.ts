@@ -32,17 +32,25 @@ export async function listAssertionScopedGraphUris(
 }
 
 /** Read a physical graph with the graph term restored after CONSTRUCT. */
-async function readGraphQuads(store: TripleStore, graph: string, resultGraph = graph): Promise<Quad[]> {
-  const result = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`);
-  return result.type === 'quads' ? result.quads.map(quad => ({ ...quad, graph: resultGraph })) : [];
+async function readGraphQuads(store: TripleStore, graph: string, resultGraph = graph, stored?: Quad[]): Promise<Quad[]> {
+  const result = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`,
+    stored ? { includeStoredTerms: true } : undefined);
+  if (result.type !== 'quads') {
+    if (stored) throw new Error('Cannot snapshot stored graph');
+    return [];
+  }
+  if (stored) {
+    for (const row of result.storedQuads ?? result.quads) stored.push({ ...row, graph });
+  }
+  return result.quads.map(quad => ({ ...quad, graph: resultGraph }));
 }
 
 /** Read the logical draft, restoring callers' default and named graph terms. */
-export async function readAssertionScopedQuads(store: TripleStore, root: string): Promise<Quad[]> {
+export async function readAssertionScopedQuads(store: TripleStore, root: string, stored?: Quad[]): Promise<Quad[]> {
   const quads: Quad[] = [];
   for (const graph of await listAssertionScopedGraphUris(store, root)) {
     const originalGraph = assertionOriginalGraph(root, graph);
-    quads.push(...await readGraphQuads(store, graph, originalGraph));
+    quads.push(...await readGraphQuads(store, graph, originalGraph, stored));
   }
   return quads;
 }

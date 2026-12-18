@@ -1,6 +1,9 @@
 import { CG, AGENT, NAME, SCHEMA, DKG, ENTITY_1, ENTITY_2, ENTITY_3, makePublisher, q, key, seedDirtyDraft, seedShared, cleanupPullFixtures } from './_helpers/assertion-pull.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { GraphManager, PrivateContentStore, OxigraphStore, SharedMemoryLiteralBlobStore } from '@origintrail-official/dkg-storage';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
 import { ASSERTION_SEAL_PREDICATES, MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, contextGraphPrivateUri, createGraphKnowledgeAssetScope, generateEd25519Keypair, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { assertionWorkingGraph } from '../src/metadata.js';
@@ -375,6 +378,41 @@ describe('public offer draft replacement', () => {
     expect(await snapshot()).toEqual(before);
   });
 
+  it('verifies hydrated SWM and fences the stored terms when a literal is externalized', async () => {
+    const blobDir = await mkdtemp(join(tmpdir(), 'draft-swm-'));
+    const raw = new OxigraphStore();
+    const store = new SharedMemoryLiteralBlobStore(raw, { blobDir, thresholdBytes: 100 });
+    try {
+      const publisher = new DKGPublisher({
+        store, chain: new NoChainAdapter(), eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair(),
+      });
+      const signature = JSON.stringify('0x' + '11'.repeat(65));
+      const publicQuads = [q(ENTITY_1, SCHEMA, signature), q(ENTITY_2, SCHEMA, '"small"')];
+      const { sharedGraphUri } = await seedShared(publisher, store, { publicQuads });
+      const select = `SELECT ?o WHERE { GRAPH <${sharedGraphUri}> { <${ENTITY_1}> <${SCHEMA}> ?o } }`;
+      expect(await store.query(select)).toMatchObject({ bindings: [{ o: signature }] });
+      const physical = await raw.query(select);
+      expect(physical).toMatchObject({ bindings: [{ o: expect.any(String) }] });
+      expect(physical).not.toMatchObject({ bindings: [{ o: signature }] });
+      const replace = (value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT,
+        [q(ENTITY_3, SCHEMA, JSON.stringify(value))]);
+      await replace('accepted');
+      const apply = store.update.bind(store);
+      vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+        await store.replaceGraph(sharedGraphUri, [
+          q(ENTITY_1, SCHEMA, JSON.stringify('0x' + '22'.repeat(65)), sharedGraphUri),
+          { ...publicQuads[1]!, graph: sharedGraphUri },
+        ]);
+        await apply(...args);
+      });
+      await expect(replace('stale')).rejects.toThrow();
+      expect(await publisher.assertionQuery(CG, NAME, AGENT)).toMatchObject([{ object: '"accepted"' }]);
+    } finally {
+      await store.close();
+      await rm(blobDir, { recursive: true, force: true });
+    }
+  });
+
   it('renews a lowercase offer from the checksummed wallet without allocating again', async () => {
     const { publisher, store } = await makePublisher();
     const first = await seedShared(publisher, store);
@@ -406,7 +444,7 @@ describe('public offer draft replacement', () => {
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toContain(key(next[1]!));
   });
 
-  it.each(['public', 'private', 'head', 'live'])('rejects a delayed replacement if the SWM %s partition changes', async part => {
+  it.each(['public', 'private', 'head', 'live', 'named'])('rejects a delayed replacement if the SWM %s partition changes', async part => {
     const { publisher, store } = await makePublisher();
     const first = await seedShared(publisher, store);
     const stage = (value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, JSON.stringify(value))]);
@@ -422,6 +460,10 @@ describe('public offer draft replacement', () => {
     const manager = new GraphManager(store);
     if (part === 'live') {
       await store.insert([q(ENTITY_2, SCHEMA, '"later"', first.sharedGraphUri)]);
+    } else if (part === 'named') {
+      const child = assertionScopedGraphUri(first.sharedGraphUri, 'urn:restored');
+      await store.insert([q(ENTITY_2, SCHEMA, '"later"', child)]);
+      expect(await store.countQuads(first.sharedGraphUri)).toBe(0);
     } else if (part === 'public') {
       await store.insert(first.publicQuads.map(row => ({ ...row, graph: first.sharedGraphUri })));
     } else if (part === 'private') {

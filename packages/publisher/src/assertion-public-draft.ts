@@ -11,7 +11,7 @@ import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { planSealCopies, type AssertionSealArchive, type SealSnapshot } from './assertion-seal-archive.js';
 import { decodeAssertionLifecycleRecord, readLifecycleBindings, matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { confirmedVmMatcher, displacedVmCopy, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
-import { ASSERTION_NAMED_GRAPH_PREFIX, assertionScopedHasQuads } from './assertion-scoped-graphs.js';
+import { ASSERTION_NAMED_GRAPH_PREFIX, assertionScopedHasQuads, readAssertionScopedQuads } from './assertion-scoped-graphs.js';
 import { draftReceipt, type SealTransition } from './assertion-public-draft-commit.js';
 import { sharedSealOrder, selectSharedSeal, survivingSealMatches, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 
@@ -190,14 +190,18 @@ async function sharedTransition(
     const manager = new GraphManager(input.store);
     const graph = manager.sharedMemoryMetaUri(input.contextGraphId);
     const subject = workspaceKnowledgeAssetHeadSubject(scope.ual);
-    const head = await input.store.query(`SELECT ?p ?o WHERE { GRAPH <${assertSafeIri(graph)}> { <${assertSafeIri(subject)}> ?p ?o } }`);
+    const head = await input.store.query(`SELECT ?p ?o WHERE { GRAPH <${assertSafeIri(graph)}> { <${assertSafeIri(subject)}> ?p ?o } }`,
+      { includeStoredTerms: true });
     if (head.type !== 'bindings') throw new Error('Cannot snapshot SWM head');
     const guards: AtomicWriteGuard[] = [
-      { kind: 'subject', graph, subject, bindings: head.bindings.map(({ p, o }) => ({ p, o })) },
+      { kind: 'subject', graph, subject, bindings: (head.storedBindings ?? head.bindings).map(({ p, o }) => ({ p, o })) },
       { kind: 'graph', graph: new PrivateContentStore(input.store, manager).knowledgeAssetPrivateGraphUri(input.contextGraphId, scope), quads: [] },
       { kind: 'empty-prefix', prefix: swm + ASSERTION_NAMED_GRAPH_PREFIX },
     ];
-    const publicRows = await input.readPublic(swm);
+    // Verify the hydrated payload but compare the exact physical rows from
+    // that same read, including any blob references, in the atomic UPDATE.
+    const stored: Quad[] = [];
+    const publicRows = await readAssertionScopedQuads(input.store, swm, stored);
     const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined,
       async graph => {
         if (graph !== swm) throw new Error('Cannot verify a different SWM projection');
@@ -208,7 +212,7 @@ async function sharedTransition(
         store: input.store, contextGraphId: input.contextGraphId,
         readPublicQuads: input.readPublic, readPrivateQuads: input.readPrivate,
       }, archive, input.lifecycle, input.snapshot.seals));
-      guards.push({ kind: 'graph', graph: swm, quads: publicRows.map(q => ({ ...q, graph: swm })) });
+      guards.push({ kind: 'graph', graph: swm, quads: stored });
       return { kind: 'shared', guards, copies, root: ethers.hexlify(loaded.seal.merkleRoot) };
     }
     // Only a committed draft may outlive its prior SWM projection. Never

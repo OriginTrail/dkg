@@ -7,7 +7,7 @@ import {
   renderScopedAtomicModify, type AtomicDeleteScope, type AtomicWriteGuard, supportsAtomicSparqlModify,
   type Quad, type TripleStore,
 } from '@origintrail-official/dkg-storage';
-import { commitGuardedModify, sealPredicates, type SealSnapshot, type planSealCopies } from './assertion-seal-archive.js';
+import { commitGuardedModify, sealDeleteScope, sealPredicates, type SealSnapshot, type planSealCopies } from './assertion-seal-archive.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { draftVmBaseQuad, PUBLIC_DRAFT_STORED_RECEIPT, PUBLIC_DRAFT_RECEIPT as RECEIPT } from './assertion-lifecycle-record.js';
 import { assertionLayerPointerQuad, SWM_CURRENT_ASSERTION_PRED } from './metadata.js';
@@ -81,8 +81,8 @@ export async function commitPublicDraft(
   }
   const inserts = [next.map(q => ({ ...q, graph })), [...metadata, marker]];
   for (const copy of copies) {
-    deletes.push(copy.delete);
-    inserts.push(copy.insert.quads);
+    deletes.push(sealDeleteScope(copy));
+    inserts.push(copy.quads);
   }
   // Guard even absent and partially cleared seals. A delayed update may
   // otherwise erase the only proof of an interrupted finalization.

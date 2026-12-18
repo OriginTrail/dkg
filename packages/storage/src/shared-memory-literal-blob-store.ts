@@ -380,10 +380,14 @@ export class SharedMemoryLiteralBlobStore implements TripleStoreDecorator {
       const bindings = await map(result.bindings, async row => Object.fromEntries(
         await map(Object.entries(row), async ([key, value]) => [key, await term(value)]),
       ));
-      return { type: 'bindings', bindings } satisfies SelectResult;
+      return { type: 'bindings', bindings,
+        ...(options?.includeStoredTerms && { storedBindings: result.storedBindings ?? result.bindings }),
+      } satisfies SelectResult;
     }
     const quads = await map(result.quads, async quad => ({ ...quad, object: await term(quad.object) }));
-    return { type: 'quads', quads } satisfies ConstructResult;
+    return { type: 'quads', quads,
+      ...(options?.includeStoredTerms && { storedQuads: result.storedQuads ?? result.quads }),
+    } satisfies ConstructResult;
   }
 
   private async hydrateTerm(term: string, cache: Map<string, Promise<string>>, budget: LiteralHydrationBudget, signal?: AbortSignal): Promise<string> {

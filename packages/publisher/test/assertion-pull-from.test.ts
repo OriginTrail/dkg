@@ -581,7 +581,7 @@ describe('rootless assertionPullFrom', () => {
     expect(draft.some((quad) => quad.subject.includes('decoy'))).toBe(false);
   });
 
-  it.each(['discard', 'interrupted SWM clear', 'lost VM archive readback'])('recovers confirmed VM v1 after v2 %s', async action => {
+  it.each(['discard', 'interrupted SWM clear', 'lost VM archive readback', 'same-size edit'])('recovers confirmed VM v1 after v2 %s', async action => {
     const { publisher, store } = await makePublisher();
     const v1 = await seedShared(publisher, store, {
       publicQuads: [q(ENTITY_1, SCHEMA, '"Confirmed version one"')],
@@ -637,7 +637,18 @@ describe('rootless assertionPullFrom', () => {
         q(v1.kaUal, DKG + 'assertionVersion', '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', metaGraph),
       ]);
       await publisher.assertionPromote(CG, NAME, AGENT);
-      if (action === 'lost VM archive readback') {
+      if (action === 'same-size edit') {
+        await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+        const graph = await publisher.wmGraphUri(CG, AGENT, NAME);
+        await store.replaceGraph(graph, v2.publicQuads.map(row => ({ ...row, graph,
+          object: row.subject === ENTITY_2 ? '"Not yet shared"' : row.object,
+        })));
+        const edited = await finalizeRootlessAssertionForTest({
+          publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT, assertionVersion: 2,
+        });
+        expect(edited.publicQuads).toHaveLength(2);
+        expect(edited.publicQuads.some(row => row.object === '"Not yet shared"')).toBe(true);
+      } else if (action === 'lost VM archive readback') {
         const apply = store.update.bind(store);
         vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
           await apply(...args);
@@ -651,7 +662,8 @@ describe('rootless assertionPullFrom', () => {
         await publisher.assertionDiscard(CG, NAME, AGENT);
       } else await interruptClear(publisher, store, 4);
     }
-    const reopened = await publisher.assertionPullFrom(CG, NAME, AGENT, 'vm');
+    const reopened = await publisher.assertionPullFrom(CG, NAME, AGENT, 'vm',
+      action === 'same-size edit' ? { onConflict: 'replace' } : undefined);
 
     expect(reopened).toMatchObject({
       kaUal: v1.kaUal,
@@ -662,6 +674,10 @@ describe('rootless assertionPullFrom', () => {
       .toEqual(new Set(v1.publicQuads.map(key)));
     expect((await publisher.assertionQuery(CG, NAME, AGENT))
       .some((quad) => quad.object === '"Unpublished version two"')).toBe(false);
+    if (action === 'same-size edit') {
+      await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
+      expect(new Set((await publisher.assertionQuery(CG, NAME, AGENT)).map(key))).toEqual(new Set(v2.publicQuads.map(key)));
+    }
   });
 
   it('retains a durable SWM recovery seal across pull and draft discard', async () => {

@@ -27,7 +27,7 @@ export function assertionSealArchive(contextGraphId: string, name: string, agent
       const subject = target === 'swm' ? shared : original;
       if (loaded.subject === subject) return undefined;
       const quads = loaded.quads.filter(q => fields.has(q.predicate)).map(q => ({ ...q, graph, subject }));
-      return { delete: { graph, subjects: [subject], predicates: sealPredicates }, insert: { graph, quads } };
+      return { graph, subject, quads };
     },
   };
 }
@@ -88,35 +88,35 @@ export async function planSealCopies(
   return predecessor ? [predecessor, copy] : [copy];
 }
 
+function clearSlots(graph: string, subjects: string[]): ArchiveCopy[] {
+  return subjects.map(subject => ({ graph, subject, quads: [] }));
+}
+
+export function sealDeleteScope({ graph, subject }: ArchiveCopy) {
+  return { graph, subjects: [subject], predicates: sealPredicates };
+}
+
+async function commitSealChanges(store: TripleStore, changes: ArchiveCopy[], snapshot: SealSnapshot) {
+  const expected = snapshot.guards.map(guard => {
+    const change = changes.find(row => row.graph === guard.graph && row.subject === guard.subject);
+    return change ? { ...guard, bindings: bindings(change.quads) } : guard;
+  });
+  const plan = renderScopedAtomicModify(changes.map(sealDeleteScope),
+    changes.filter(row => row.quads.length).map(row => row.quads), snapshot.guards);
+  await commitGuardedModify(store, plan, renderAtomicSnapshotAsk(expected), 'Assertion lifecycle or seals changed during archival');
+}
+
 export async function writeSealArchive(
   store: TripleStore, copies: ArchiveCopy[], snapshot: SealSnapshot,
   remove: (pattern: { graph: string; subject: string; predicate: string }) => Promise<unknown>,
   active?: { graph: string; subjects: string[] },
 ) {
-  if (supportsAtomicSparqlModify(store)) {
-    const deletes = copies.map(copy => copy.delete);
-    if (active) deletes.push({ ...active, predicates: sealPredicates });
-    const expected = snapshot.guards.map(guard => {
-      const copy = copies.find(({ insert }) => insert.graph === guard.graph && insert.quads[0]?.subject === guard.subject);
-      if (copy) return { ...guard, bindings: bindings(copy.insert.quads) };
-      if (guard.graph === active?.graph && active.subjects.includes(guard.subject)) return { ...guard, bindings: [] };
-      return guard;
-    });
-    const plan = renderScopedAtomicModify(deletes, copies.map(copy => copy.insert.quads), snapshot.guards);
-    await commitGuardedModify(store, plan, renderAtomicSnapshotAsk(expected), 'Assertion lifecycle or seals changed during archival');
-    return;
-  }
-  // On fallback stores the predecessor copy must finish before overwriting
-  // its slot, and the active rows must survive until every copy succeeds.
-  for (const copy of copies) {
-    const { graph, subjects, predicates } = copy.delete;
-    for (const predicate of predicates) await remove({ graph, subject: subjects[0]!, predicate });
-    await store.insert(copy.insert.quads);
-  }
-  if (active) {
-    for (const subject of active.subjects) {
-      for (const predicate of sealPredicates) await remove({ graph: active.graph, subject, predicate });
-    }
+  const changes = active ? [...copies, ...clearSlots(active.graph, active.subjects)] : copies;
+  if (supportsAtomicSparqlModify(store)) return commitSealChanges(store, changes, snapshot);
+  // Preserve the predecessor before its slot is reused. Active rows clear last.
+  for (const { graph, subject, quads } of changes) {
+    for (const predicate of sealPredicates) await remove({ graph, subject, predicate });
+    if (quads.length) await store.insert(quads);
   }
 }
 
@@ -137,11 +137,8 @@ export async function clearSealsAtomically(
   store: TripleStore, archive: AssertionSealArchive, meta: string, snapshot: SealSnapshot,
 ): Promise<boolean> {
   if (!supportsAtomicSparqlModify(store)) return false;
-  const plan = renderScopedAtomicModify([
-    { graph: meta, subjects: snapshot.activeSubjects, predicates: sealPredicates },
-    { graph: archive.graph, subjects: archive.subjects, predicates: sealPredicates },
-  ], [], snapshot.guards);
-  const expected = snapshot.guards.map(guard => guard.predicates ? { ...guard, bindings: [] } : guard);
-  await commitGuardedModify(store, plan, renderAtomicSnapshotAsk(expected), 'Assertion lifecycle or seals changed during archival');
+  await commitSealChanges(store, [
+    ...clearSlots(meta, snapshot.activeSubjects), ...clearSlots(archive.graph, archive.subjects),
+  ], snapshot);
   return true;
 }

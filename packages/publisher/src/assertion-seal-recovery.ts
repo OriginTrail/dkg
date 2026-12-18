@@ -103,7 +103,11 @@ export async function activeSharedCopy(
   const active = sharedSealOrder(input.snapshot).active.filter(row => row.subject !== selected.subject);
   if (!active.length) return;
   const lifecycle = decodeAssertionLifecycleRecord(input.snapshot.lifecycle.bindings, 'strict-reservation');
-  const proof = await selectSharedSeal(active, archived =>
+  // A re-finalized edit can reuse the live version and row counts with
+  // a different root. The SWM slot can still prove the original promotion.
+  const shared = input.snapshot.seals.filter(row => archive.role(row.subject) === 'shared'
+    && active.some(({ seal }) => seal.kaUal === row.seal.kaUal && seal.assertionVersion === row.seal.assertionVersion));
+  const proof = await selectSharedSeal([...active, ...shared], archived =>
     verifyDurableSharedSeal({ ...input, archived, lifecycle, operationId: undefined }));
   return proof && archive.plan(proof.loadedSeal, 'swm');
 }
