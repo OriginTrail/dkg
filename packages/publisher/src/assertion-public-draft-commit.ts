@@ -7,7 +7,7 @@ import {
   renderScopedAtomicModify, type AtomicDeleteScope, supportsAtomicSparqlModify, tryUpdateWithTouchedGraphs,
   type Quad, type TripleStore,
 } from '@origintrail-official/dkg-storage';
-import { sealPredicates, type AssertionSealArchive } from './assertion-seal-archive.js';
+import { sealPredicates, type planSealCopies } from './assertion-seal-archive.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { DRAFT_VM_BASE, PUBLIC_DRAFT_RECEIPT as RECEIPT, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { assertionLayerPointerQuad, SWM_CURRENT_ASSERTION_PRED } from './metadata.js';
@@ -20,10 +20,9 @@ export function draftReceipt(rows: Quad[]) {
   return JSON.stringify(ethers.id(JSON.stringify([...new Set(terms)].sort())));
 }
 
-type ArchiveCopy = ReturnType<AssertionSealArchive['plan']>;
 export type SealTransition =
   | { kind: 'keep' | 'retire-shared' }
-  | { kind: 'vm' | 'shared'; root: string; copy: ArchiveCopy; preserve?: ArchiveCopy };
+  | { kind: 'vm' | 'shared'; root: string; copies: Awaited<ReturnType<typeof planSealCopies>> };
 
 export function draftVmBaseQuad(subject: string, graph: string, root: string): Quad {
   return { subject, graph, predicate: DRAFT_VM_BASE, object: JSON.stringify(ethers.hexlify(root).slice(2)) };
@@ -47,13 +46,13 @@ export function prepareReplacement(
     replaced.add(SWM_SHARE_COMPLETE_PRED);
   }
   metadata.push(...preserved.filter(q => !replaced.has(q.predicate)));
-  return { graph, meta, subject, metadata, copies: 'copy' in transition ? [transition.preserve, transition.copy] : [] };
+  return { graph, meta, subject, metadata, copies: 'copies' in transition ? transition.copies : [] };
 }
 
 /** Commit the complete plan once. Only active seals and the lifecycle
  * subject are cleared, so retries preserve previously committed events. */
 export async function commitPublicDraft(
-  store: TripleStore, replacement: ReturnType<typeof prepareReplacement>, next: Quad[], activeSubjects: string[],
+  store: TripleStore, replacement: ReturnType<typeof prepareReplacement>, next: Quad[], seals: ReadonlyMap<string, Quad[]>,
   expected: AssertionLifecycleRecord, current: Quad[], privateGraph: string,
 ): Promise<void> {
   if (!supportsAtomicSparqlModify(store)) throw new Error('Store does not support atomic public draft replacement');
@@ -61,21 +60,28 @@ export async function commitPublicDraft(
   const deletes: AtomicDeleteScope[] = [
     { graph }, { graph: meta, subjects: [subject] },
     { graph: meta, subjects: [graph], predicates: [DKG + 'memoryLayer'] },
-    { graph: meta, subjects: activeSubjects, predicates: sealPredicates },
+    { graph: meta, subjects: [...seals.keys()], predicates: sealPredicates },
   ];
   // Even an identical replacement gets a fresh generation. A successful
   // transport response alone cannot distinguish a conditional no-op.
   const marker = { subject, graph: meta, predicate: DKG + 'publicDraftCommit', object: JSON.stringify(randomUUID()) };
   const inserts = [next.map(q => ({ ...q, graph })), [...metadata, marker]];
   for (const copy of copies) {
-    if (!copy) continue;
     deletes.push(copy.delete);
     inserts.push(copy.insert.quads);
   }
-  const plan = renderScopedAtomicModify(deletes, inserts, {
-    graph: meta, subject, bindings: expected.bindings,
-    payload: { graph, quads: current, emptyGraph: privateGraph, emptyPrefix: graph + ASSERTION_NAMED_GRAPH_PREFIX },
-  });
+  // Guard even absent and partially cleared seals. A delayed update may
+  // otherwise erase the only proof of an interrupted finalization.
+  const plan = renderScopedAtomicModify(deletes, inserts, [
+    { kind: 'subject', graph: meta, subject, bindings: expected.bindings },
+    { kind: 'graph', graph, quads: current },
+    { kind: 'graph', graph: privateGraph, quads: [] },
+    { kind: 'empty-prefix', prefix: graph + ASSERTION_NAMED_GRAPH_PREFIX },
+    ...Array.from(seals, ([active, rows]) => ({
+      kind: 'subject' as const, graph: meta, subject: active, predicates: sealPredicates,
+      bindings: rows.filter(q => sealPredicates.some(p => p === q.predicate)).map(q => ({ p: q.predicate, o: q.object })),
+    })),
+  ]);
   if (!plan) throw new Error('Public draft transaction too large');
   if (!await tryUpdateWithTouchedGraphs(store, plan.update, plan.writtenGraphs, { writtenGraphs: plan.writtenGraphs }))
     throw new Error('Store does not support atomic public draft replacement');

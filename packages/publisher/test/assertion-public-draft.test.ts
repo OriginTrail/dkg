@@ -24,7 +24,7 @@ describe('public offer draft replacement', () => {
     }
   });
 
-  it.each(['absent', 'existing', 'append', 'private', 'named'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
+  it.each(['absent', 'existing', 'append', 'private', 'named', 'unstamped'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
     const { publisher, store } = await makePublisher();
     const replace = (n: number, value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT,
       [q(ENTITY_1, SCHEMA, JSON.stringify(value))], undefined,
@@ -47,6 +47,29 @@ describe('public offer draft replacement', () => {
       await apply(...delayed);
       expect(await state()).toEqual(before);
       expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toContain(key(q(ENTITY_1, SCHEMA, '"old"')));
+      return;
+    }
+    if (initial === 'unstamped') {
+      const lifecycle = assertionLifecycleUri(CG, AGENT, NAME);
+      const finalize = () => finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT });
+      const insert = store.insert.bind(store);
+      const fault = vi.spyOn(store, 'insert').mockImplementation(async rows => {
+        if (rows.some(row => row.subject === lifecycle && row.predicate === ASSERTION_SEAL_PREDICATES.ASSERTION_VERSION)) {
+          await insert(rows.filter(row => row.subject !== lifecycle));
+          throw new Error('lost version stamp');
+        }
+        return insert(rows);
+      });
+      await expect(finalize()).rejects.toThrow('lost version stamp');
+      fault.mockRestore();
+      const seal = contextGraphAssertionUri(CG, AGENT, NAME);
+      const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+      const before = await snapshot();
+      expect(await store.query(`ASK { GRAPH ?g { <${seal}> <${ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT}> ?o } }`))
+        .toMatchObject({ value: true });
+      await apply(...delayed);
+      expect(await snapshot()).toEqual(before);
+      expect((await finalize()).publicQuads.map(key)).toEqual([key(q(ENTITY_1, SCHEMA, '"old"'))]);
       return;
     }
     if (initial === 'append') {
@@ -91,6 +114,26 @@ describe('public offer draft replacement', () => {
     for (const subject of [seal, original, original + '/swm']) {
       expect(await store.query(`ASK { GRAPH ?g { <${subject}> <${predicate}> ?o } }`)).toMatchObject({ value: false });
     }
+  });
+
+  it('rejects a real conditional no-op despite an earlier receipt for the same payload', async () => {
+    const { publisher, store } = await makePublisher();
+    const payload = [q(ENTITY_1, SCHEMA, '"original"')];
+    const stage = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, payload, undefined,
+      async () => ({ number: 6n, reservedUal: `did:dkg:31337/${AGENT}/6` }));
+    await stage();
+    const first = q(ENTITY_2, SCHEMA, '"first"');
+    await publisher.assertionWrite(CG, NAME, AGENT, [first]);
+    const graph = await publisher.wmGraphUri(CG, AGENT, NAME);
+    const second = q(ENTITY_3, SCHEMA, '"second"', graph);
+    const apply = store.update.bind(store);
+    vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      await store.insert([second]);
+      return apply(...args);
+    });
+    await expect(stage()).rejects.toThrow('lifecycle changed');
+    expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort())
+      .toEqual([...payload, first, second].map(key).sort());
   });
 
   it('detects a conditional no-op even when the transport succeeds', async () => {

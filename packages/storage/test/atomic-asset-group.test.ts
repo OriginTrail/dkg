@@ -206,7 +206,7 @@ it('gates both deletes and inserts on the exact metadata subject, including abse
   const extra = { p: 'urn:state', o: 'urn:ready' };
   const apply = (bindings: typeof version[], value: string) => {
     const plan = renderScopedAtomicModify([{ graph: 'urn:data:1' }], [asset(1, value).graphQuads],
-      { graph, subject, bindings })!;
+      [{ kind: 'subject', graph, subject, bindings }])!;
     return store.update(plan.update);
   };
   const read = () => store.query('SELECT ?o WHERE { GRAPH <urn:data:1> { ?s ?p ?o } }');
@@ -229,9 +229,8 @@ it('checks payload changes independently of the lifecycle subject in a scoped MO
   const current = asset(1, 'before').graphQuads;
   const append = asset(1, 'after').graphQuads;
   const read = () => store.query('SELECT ?o WHERE { GRAPH <urn:data:1> { ?s ?p ?o } } ORDER BY ?o');
-  const replace = (quads: typeof current) => store.update(renderScopedAtomicModify([{ graph }], [asset(1, 'winner').graphQuads], {
-    graph: 'urn:meta', subject: 'urn:asset:1', bindings: [], payload: { graph, quads },
-  })!.update);
+  const replace = (quads: typeof current) => store.update(renderScopedAtomicModify([{ graph }], [asset(1, 'winner').graphQuads],
+    [{ kind: 'graph', graph, quads }])!.update);
   try {
     await store.insert([...current, ...append]);
     await replace([]);
@@ -242,5 +241,25 @@ it('checks payload changes independently of the lifecycle subject in a scoped MO
     expect(await read()).toMatchObject({ bindings: [{ o: '"before"' }] });
     await replace(current);
     expect(await read()).toMatchObject({ bindings: [{ o: '"winner"' }] });
+  } finally { await store.close(); }
+});
+
+it('guards just the selected predicates on each subject, including a missing seal', async () => {
+  const store = new OxigraphStore();
+  const graph = 'urn:meta';
+  const subject = 'urn:assertion';
+  const seal = { graph, subject, predicate: 'urn:seal', object: '"new"' };
+  const read = () => store.query('ASK { GRAPH <urn:data:1> { ?s ?p ?o } }');
+  const commit = (bindings: { p: string; o: string }[]) => store.update(renderScopedAtomicModify(
+    [{ graph: 'urn:data:1' }], [asset(1, 'winner').graphQuads],
+    [{ kind: 'subject', graph, subject, predicates: [seal.predicate], bindings }],
+  )!.update);
+  try {
+    await store.insert([seal, { ...seal, predicate: 'urn:note' }]);
+    await commit([]);
+    await commit([{ p: seal.predicate, o: '"old"' }]);
+    expect(await read()).toMatchObject({ value: false });
+    await commit([{ p: seal.predicate, o: seal.object }]);
+    expect(await read()).toMatchObject({ value: true });
   } finally { await store.close(); }
 });

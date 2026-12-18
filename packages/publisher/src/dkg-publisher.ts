@@ -130,7 +130,7 @@ import {
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
-import { assertionSealArchive, clearSealsAtomically, sealPredicates, writeSealArchive } from './assertion-seal-archive.js';
+import { assertionSealArchive, clearSealsAtomically, planSealCopies, sealPredicates, writeSealArchive } from './assertion-seal-archive.js';
 import { verifyDurableSharedSeal, verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { displacedVmCopy, resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
@@ -6437,7 +6437,7 @@ export class DKGPublisher implements Publisher {
     contextGraphId: string,
     name: string,
     agentAddress: string,
-    subGraphName?: string, layer: 'swm' | 'vm' = 'vm', subjects?: string[],
+    subGraphName?: string, layer: 'swm' | 'vm' = 'vm', subjects?: string[], snapshot?: Map<string, Quad[]>,
   ): Promise<Array<{ seal: AssertionSeal; subject: string; quads: Quad[] }>> {
     const metaGraph = contextGraphMetaUri(contextGraphId);
     const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
@@ -6458,6 +6458,7 @@ export class DKGPublisher implements Publisher {
         }`,
       );
       const quads = result.type === 'quads' ? result.quads : [];
+      if (graph === metaGraph) snapshot?.set(subject, quads);
       let seal: AssertionSeal | null | undefined;
       try { seal = parseAssertionSealQuads(quads, subject); }
       catch { continue; } // Torn active clear. The exact payload is still checked below.
@@ -6467,7 +6468,6 @@ export class DKGPublisher implements Publisher {
     return loaded;
   }
 
-  /** Copy a verified active seal to a recovery-only subject before unlocking WM. */
   private async archiveAssertionSeal(
     contextGraphId: string,
     name: string,
@@ -6478,23 +6478,19 @@ export class DKGPublisher implements Publisher {
     clearActive = false,
   ): Promise<void> {
     const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
-    const copy = archive.plan(loaded, layer);
     const active = clearActive ? { graph: contextGraphMetaUri(contextGraphId),
       subjects: await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName) } : undefined;
-    if (!copy && !active) return;
-    const copies = copy ? [copy] : [];
-    if (copy && layer === 'swm') {
+    const copies = await planSealCopies(archive, loaded, layer, async () => {
       const seals = await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName, layer, []);
-      if (seals.some(row => archive.role(row.subject) === 'shared')) {
-        const lifecycle = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
-        const preserve = await displacedVmCopy({
-          store: this.store, contextGraphId, subGraphName,
-          readPublicQuads: graph => this.assertionScopedQuads(graph),
-          readPrivateQuads: scope => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName),
-        }, archive, lifecycle, seals);
-        if (preserve) copies.unshift(preserve);
-      }
-    }
+      if (!seals.some(row => archive.role(row.subject) === 'shared')) return;
+      const lifecycle = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
+      return displacedVmCopy({
+        store: this.store, contextGraphId, subGraphName,
+        readPublicQuads: graph => this.assertionScopedQuads(graph),
+        readPrivateQuads: scope => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName),
+      }, archive, lifecycle, seals);
+    });
+    if (!copies.length && !active) return;
     await writeSealArchive(this.store, copies, pattern => this.deleteStoreByPatternWithoutCount(pattern), active);
   }
 
@@ -7856,10 +7852,11 @@ export class DKGPublisher implements Publisher {
       const archive = assertionSealArchive(contextGraphId, name, agentAddress);
       const readPublic = (graph: string) => this.assertionScopedQuads(graph);
       const readPrivate = (scope: GraphKnowledgeAssetScope) => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope);
+      const snapshot = new Map<string, Quad[]>();
       const plan = await planPublicDraft({
         store: this.store, contextGraphId, lifecycle, previous: copy, state, readPublic, readPrivate,
         graph, assertUnsealed: () => this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress),
-        seals: await this.loadAssertionSeals(contextGraphId, name, agentAddress, undefined, 'swm', activeSubjects), next, activeSubjects,
+        seals: await this.loadAssertionSeals(contextGraphId, name, agentAddress, undefined, 'swm', activeSubjects, snapshot), next, activeSubjects,
         archive,
         shareComplete: () => this.hasSwmShareComplete(contextGraphId, name, agentAddress),
         verifyShared: (archived, operationId) => verifyDurableSharedSeal({
@@ -7875,7 +7872,7 @@ export class DKGPublisher implements Publisher {
           contextGraphId, agentAddress, assertionName: name, assertionGraph: draft.graphUri,
           quadCount: next.length, timestamp: new Date(),
         }, { provenanceEvents: this.provenanceEvents }));
-        await commitPublicDraft(this.store, replacement, next, activeSubjects, lifecycle, plan.current,
+        await commitPublicDraft(this.store, replacement, next, snapshot, lifecycle, plan.current,
           this.privateStore.knowledgeAssetPrivateDraftGraphUri(contextGraphId, agentAddress, name));
       });
     });

@@ -630,7 +630,7 @@ describe('rootless assertionPullFrom', () => {
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(v2.publicQuads.map(key).sort());
   });
 
-  it.each(['pull', 'renew', 'both-archived', 'shared-only', 'stale-shared', 'swm-pull', 'swm-renew', 'swm-fallback'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {
+  it.each(['pull', 'renew', 'both-archived', 'shared-only', 'stale-shared', 'swm-pull', 'swm-renew', 'swm-fallback', 'swm-missing-vm'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {
     const { publisher, store } = await makePublisher();
     const prior = await seedShared(publisher, store);
     const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory,
@@ -650,6 +650,16 @@ describe('rootless assertionPullFrom', () => {
       await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME,
         agentAddress: AGENT, assertionVersion: 2 });
       await publisher.assertionPromote(CG, NAME, AGENT);
+      if (action === 'swm-missing-vm') {
+        await store.dropGraph(vm);
+        const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+        const before = await snapshot();
+        await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next)).rejects.toThrow(/exact VM content/);
+        expect(await snapshot()).toEqual(before);
+        await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' })).rejects.toThrow(/exact VM content/);
+        expect(await snapshot()).toEqual(before);
+        return;
+      }
       if (action === 'swm-fallback') Object.defineProperty(store, 'atomicSparqlModify', { configurable: true, value: false });
       if (action === 'swm-renew') await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
       else await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });

@@ -33,8 +33,22 @@ export function assertionSealArchive(contextGraphId: string, name: string, agent
 }
 export type AssertionSealArchive = ReturnType<typeof assertionSealArchive>;
 
+type ArchiveCopy = NonNullable<ReturnType<AssertionSealArchive['plan']>>;
+
+/** Preserve the predecessor first, including when a store must perform the
+ * writes sequentially. An existing destination needs no rewrite or proof. */
+export async function planSealCopies(
+  archive: AssertionSealArchive, loaded: { subject: string; quads: Quad[] }, layer: 'vm' | 'swm',
+  displaced: () => Promise<ArchiveCopy | undefined>,
+): Promise<ArchiveCopy[]> {
+  const copy = archive.plan(loaded, layer);
+  if (!copy) return [];
+  const predecessor = layer === 'swm' && await displaced();
+  return predecessor ? [predecessor, copy] : [copy];
+}
+
 export async function writeSealArchive(
-  store: TripleStore, copies: NonNullable<ReturnType<AssertionSealArchive['plan']>>[],
+  store: TripleStore, copies: ArchiveCopy[],
   remove: (pattern: { graph: string; subject: string; predicate: string }) => Promise<unknown>,
   active?: { graph: string; subjects: string[] },
 ) {

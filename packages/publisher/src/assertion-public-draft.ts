@@ -6,7 +6,7 @@ import {
   knowledgeAssetLayerGraphUri, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
-import type { AssertionSealArchive } from './assertion-seal-archive.js';
+import { planSealCopies, type AssertionSealArchive } from './assertion-seal-archive.js';
 import { matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { confirmedVmMatcher, displacedVmCopy, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
 import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
@@ -135,12 +135,11 @@ async function sharedTransition(
     if (!complete && !retained && !(sealedDraft && role === 'shared')) continue;
     const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined);
     if (proof) {
-      const copy = archive.plan(proof.loadedSeal, 'swm');
-      const preserve = copy && await displacedVmCopy({
+      const copies = await planSealCopies(archive, proof.loadedSeal, 'swm', () => displacedVmCopy({
         store: input.store, contextGraphId: input.contextGraphId,
         readPublicQuads: input.readPublic, readPrivateQuads: input.readPrivate,
-      }, archive, input.lifecycle, input.seals);
-      return { kind: 'shared', copy, preserve, root: ethers.hexlify(loaded.seal.merkleRoot) };
+      }, archive, input.lifecycle, input.seals));
+      return { kind: 'shared', copies, root: ethers.hexlify(loaded.seal.merkleRoot) };
     }
     // Only a committed draft may outlive its prior SWM projection. Never
     // treat a partial, changed or private projection as retired.
@@ -178,7 +177,7 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
       if (!previous || role === 'shared') throw error;
       await validateGraphScopedPayloadAgainstSeal(seal, previous, [], 'local-vm-copy');
     }
-    return { kind: 'vm', copy: input.archive.plan(loaded, 'vm'), root: ethers.hexlify(seal.merkleRoot) };
+    return { kind: 'vm', copies: await planSealCopies(input.archive, loaded, 'vm', async () => undefined), root: ethers.hexlify(seal.merkleRoot) };
   }
   throw unconfirmed();
 }

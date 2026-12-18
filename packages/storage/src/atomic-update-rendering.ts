@@ -42,14 +42,18 @@ export interface AtomicDeleteScope {
   predicates?: readonly string[];
 }
 
+export type AtomicWriteGuard =
+  | { kind: 'subject'; graph: string; subject: string; bindings: readonly { p: string; o: string }[];
+      predicates?: readonly string[] }
+  | { kind: 'graph'; graph: string; quads: readonly Quad[] }
+  | { kind: 'empty-prefix'; prefix: string };
+
 /** One SPARQL MODIFY. Independent variables keep each deletion confined to
  * its own branch. The seed solution inserts even on the first write. */
 export function renderScopedAtomicModify(
   deletes: readonly AtomicDeleteScope[],
   inserts: readonly (readonly Quad[])[],
-  expected?: { graph: string; subject: string; bindings: readonly { p: string; o: string }[]; payload?: {
-    graph: string; quads: readonly Quad[]; emptyGraph?: string; emptyPrefix?: string;
-  } },
+  guards: readonly AtomicWriteGuard[] = [],
 ) {
   function values(name: string, terms: readonly string[] | undefined) {
     if (!terms) return '';
@@ -72,32 +76,30 @@ export function renderScopedAtomicModify(
     assertQuadLiteralsMutf8Safe(quads, { label: 'atomic replacement' });
     return formatGraphBlock(assertSafeIri(graph), quads);
   });
-  // Both the lifecycle subject and root graph have exact snapshot semantics.
-  function exact(graph: string, variables: string, terms: string[], subject = '') {
+  function exact(graph: string, variables: string, terms: string[], subject = '', selector = '') {
     const target = 'GRAPH <' + assertSafeIri(graph) + '> ';
     const required = terms.length ? target + '{ ' + terms.map(row => subject + row).join(' . ') + ' }' : '';
     const difference = terms.length ? `MINUS { VALUES (${variables}) { (${terms.join(') (')}) } }` : '';
-    return ` ${required} FILTER NOT EXISTS { ${target}{ ${subject}${variables} } ${difference} }`;
+    return ` ${required} FILTER NOT EXISTS { ${selector}${target}{ ${subject}${variables} } ${difference} }`;
   }
-  let guard = '';
-  if (expected) {
-    guard = exact(expected.graph, '?priorP ?priorO', expected.bindings.map(({ p, o }) => [
-      formatSparqlTerm(p, { position: 'predicate' }), formatSparqlTerm(o, { position: 'object' }),
-    ].join(' ')), '<' + assertSafeIri(expected.subject) + '> ');
-  }
-  if (expected?.payload) {
-    const { quads, graph, emptyGraph, emptyPrefix } = expected.payload;
-    guard += exact(graph, '?priorSubject ?priorPredicate ?priorObject', quads.map(q => [
+  const guard = guards.map((condition, index) => {
+    if (condition.kind === 'empty-prefix') {
+      const prefix = JSON.stringify(assertSafeIri(condition.prefix));
+      return ` FILTER NOT EXISTS { GRAPH ?child { ?cs ?cp ?co } FILTER(STRSTARTS(STR(?child), ${prefix})) }`;
+    }
+    const predicate = '?priorP' + index;
+    const variables = predicate + ' ?priorO' + index;
+    if (condition.kind === 'subject') {
+      return exact(condition.graph, variables, condition.bindings.map(({ p, o }) => [
+        formatSparqlTerm(p, { position: 'predicate' }), formatSparqlTerm(o, { position: 'object' }),
+      ].join(' ')), '<' + assertSafeIri(condition.subject) + '> ', values(predicate, condition.predicates));
+    }
+    return exact(condition.graph, '?priorS' + index + ' ' + variables, condition.quads.map(q => [
       formatSparqlTerm(q.subject, { position: 'subject' }),
       formatSparqlTerm(q.predicate, { position: 'predicate' }),
       formatSparqlTerm(q.object, { position: 'object' }),
     ].join(' ')));
-    if (emptyGraph !== undefined) guard += exact(emptyGraph, '?ps ?pp ?po', []);
-    if (emptyPrefix !== undefined) {
-      const prefix = JSON.stringify(assertSafeIri(emptyPrefix));
-      guard += ` FILTER NOT EXISTS { GRAPH ?child { ?cs ?cp ?co } FILTER(STRSTARTS(STR(?child), ${prefix})) }`;
-    }
-  }
+  }).join(' ');
   const insert = blocks.length ? ` INSERT { ${blocks.join(' ')} }` : '';
   const update = `DELETE { ${scopes.map(s => s.pattern).join(' ')} }${insert}
     WHERE { ${guard} { { BIND(1 AS ?seed) } UNION { ${scopes.map(s => s.where).join(' } UNION { ')} } } }`;
