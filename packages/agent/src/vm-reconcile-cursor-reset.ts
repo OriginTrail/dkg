@@ -72,6 +72,7 @@ export async function resetReplacedGraphProgress<T>({
   const next = new Map<string, ContextGraphSub>();
   const targets = new Set([...selected.map(({ id }) => id), ...subscriptions.keys()]);
   const release = [...targets].map(id => beginCursorReset(agent, id));
+  const rollbackFences: Array<() => void> = [];
   const valid = () => {
     if (!current()) return false;
     for (const [id, row] of subscriptions) if (rows.get(id) !== row) return false;
@@ -91,7 +92,7 @@ export async function resetReplacedGraphProgress<T>({
       const refuted = refutesObservedBinding(id, row, incoming, previous?.nameHash, key => agent.isWireIdKeyedSubscription(key));
       const reset = { ...row, lastReconciledOrdinal: 0, ...(refuted && { onChainId: undefined }) };
       next.set(id, reset);
-      release.push(fenceSubscriptionReset(row, reset));
+      rollbackFences.push(fenceSubscriptionReset(row, reset));
       const store = config.contextGraphSubscriptionStore;
       if (row.subscribed || row.coreHosted) {
         await agent.persistContextGraphSyncStateStrict(id, reset, 'VM reconcile cursor', valid);
@@ -105,8 +106,14 @@ export async function resetReplacedGraphProgress<T>({
     for (const [id, row] of rows) {
       if (row.onChainId === incoming.onChainId && !subscriptions.has(id)) return undefined;
     }
-    return install(next);
+    const result = install(next);
+    // A queued save can still hold a retired projection after installation.
+    // Leave its weak entry in place until that last reference is gone.
+    // The installed live rows have new identities and can advance normally.
+    rollbackFences.length = 0;
+    return result;
   } finally {
+    for (const end of rollbackFences) end();
     for (const end of release) end();
   }
 }

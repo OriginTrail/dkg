@@ -154,9 +154,6 @@ export class ContextGraphStorageDiscovery {
   private readonly now: () => number;
   /** The checkpoint's records have been applied in this process. */
   private restored = false;
-  // Keep the current sweep moving even if an RPC has pruned an older block.
-  // Only the refresh frontier retries early, never the discovery cursor.
-  private retryRefresh = false;
 
   constructor(private readonly options: ContextGraphStorageDiscoveryOptions) {
     const pageSize = options.pageSize ?? CONTEXT_GRAPH_STORAGE_DISCOVERY_PAGE_SIZE;
@@ -352,6 +349,7 @@ export class ContextGraphStorageDiscovery {
       checkpoint = await this.commit({
         ...checkpoint,
         refreshNextId: applied.nextId,
+        retryRefresh: applied.retryRefresh,
         entries: applied.entries, pending: applied.pending,
       }, signal);
       read += readCount;
@@ -363,9 +361,9 @@ export class ContextGraphStorageDiscovery {
       checkpoint = await this.commit({
         ...checkpoint,
         refreshNextId: null,
-        lastRefreshAt: this.retryRefresh ? null : this.now(),
+        lastRefreshAt: checkpoint.retryRefresh ? null : this.now(),
+        retryRefresh: false,
       }, signal);
-      this.retryRefresh = false;
     }
     return Object.freeze({
       discovered,
@@ -424,6 +422,7 @@ export class ContextGraphStorageDiscovery {
     const pending = new Set(checkpoint.pending);
     const entries = new Map(saved);
     let nextId = range.nextId;
+    let retryRefresh = checkpoint.retryRefresh === true;
     for (const entry of range.entries) {
       signal?.throwIfAborted();
       const record = Object.freeze({ ...entry, observedAtBlock: range.anchorBlockNumber,
@@ -447,7 +446,7 @@ export class ContextGraphStorageDiscovery {
       if (result.checkpoint === 'retry-on-refresh' || result.checkpoint === 'defer') pending.add(record.contextGraphId);
       if (result.checkpoint === 'retry-on-refresh') continue;
       if (refreshing && result.checkpoint === 'retry') {
-        this.retryRefresh = true;
+        retryRefresh = true;
         continue;
       }
       if (result.checkpoint === 'defer' || result.checkpoint === 'retry') {
@@ -472,7 +471,7 @@ export class ContextGraphStorageDiscovery {
     // Cancellation after local work leaves the page unsaved on purpose: the
     // next pass replays it, and applying a record twice is a no-op.
     signal?.throwIfAborted();
-    return { discovered, changed, entries, pending, nextId, admitted };
+    return { discovered, changed, entries, pending, nextId, admitted, retryRefresh };
   }
 
   /**

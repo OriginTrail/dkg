@@ -628,6 +628,28 @@ describe('on-chain Context Graph facts', () => {
   });
 });
 
+it('remembers a historical hash retry across a restart mid-sweep', async () => {
+  const chain = await chainWith(2);
+  const store = createInMemoryContextGraphStorageDiscoveryStore();
+  const reads: bigint[] = [];
+  const open = (missing: boolean) => new ContextGraphStorageDiscovery({
+    store, readRange: (fromId, maxIds) => {
+      reads.push(fromId);
+      return chain.readContextGraphStorageRange({ fromId, maxIds });
+    },
+    apply: (row, origin) => ({ isNew: false, changed: false,
+      checkpoint: origin === 'read' && missing && row.contextGraphId === '1' ? 'retry' : 'merge' }),
+  });
+  await open(false).discover();
+  reads.length = 0;
+  await open(true).refresh({ minimumIntervalMs: 0, idBudget: 1 });
+  const resumed = open(false);
+  await resumed.refresh({ idBudget: 1 });
+  await resumed.refresh({ minimumIntervalMs: 60_000 });
+  await resumed.refresh({ minimumIntervalMs: 60_000 });
+  expect(reads).toEqual([1n, 2n, 1n]);
+});
+
 it('retains both proof obligations if the second slot interrupts a page', async () => {
   const chain = await chainWith(2);
   const store = createInMemoryContextGraphStorageDiscoveryStore();

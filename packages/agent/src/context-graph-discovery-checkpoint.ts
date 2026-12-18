@@ -10,6 +10,7 @@ export interface CheckpointV1 {
   readonly storageAddress: string | null;
   readonly nextId: bigint;
   readonly refreshNextId: bigint | null;
+  readonly retryRefresh?: boolean;
   readonly lastRefreshAt: number | null;
   /** Disputed IDs without an accepted row. Never hydrate a candidate as a fact. */
   readonly pending: ReadonlySet<string>;
@@ -31,6 +32,7 @@ export function encodeCheckpoint(checkpoint: CheckpointV1): unknown {
     nextId: checkpoint.nextId.toString(10),
     refreshNextId: checkpoint.refreshNextId === null ? null : checkpoint.refreshNextId.toString(10),
     lastRefreshAt: checkpoint.lastRefreshAt,
+    ...(checkpoint.retryRefresh && { retryRefresh: true }),
     ...(checkpoint.pending.size && { pending: [...checkpoint.pending].sort(compareDecimalIds) }),
     entries: [...checkpoint.entries.values()]
       .sort((a, b) => compareDecimalIds(a.contextGraphId, b.contextGraphId))
@@ -85,6 +87,7 @@ export function decodeCheckpoint(raw: unknown): CheckpointV1 | undefined {
     nextId,
     refreshNextId,
     lastRefreshAt: lastRefreshAt as number | null,
+    ...(value.retryRefresh === true && { retryRefresh: true }),
     entries, pending: new Set<string>(pending),
   });
 }

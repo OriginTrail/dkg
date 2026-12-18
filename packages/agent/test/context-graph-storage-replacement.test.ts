@@ -809,7 +809,25 @@ it.each(['unsubscribe', 'rebind'])('queues a single dormant reset behind a concu
   else expect(subscriptions.get(id)).toMatchObject({ onChainId: '77', lastReconciledOrdinal: 9 });
 });
 
-it.each(['ordinary', 'strict'])('preserves a durable reset during %s saves between two subscription writes', async mode => {
+it('blocks an existing reconcile target while the canonical proof is pending', async () => {
+  const { node, chain, id, save, page } = await setup(false, 'same-time');
+  const target = await node.resolveVmReconcileTarget(id);
+  let release!: () => void, enter!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const pending = new Promise<void>(resolve => { enter = resolve; });
+  vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockImplementationOnce(async () => {
+    enter(); await gate; return page.entries[0];
+  });
+  const refresh = node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  try {
+    await Promise.race([pending, refresh.then(() => { throw new Error('no proof read'); })]);
+    save.mockClear();
+    await node.persistVmReconcileWatermark(id, 26, target);
+    expect(save).not.toHaveBeenCalled();
+  } finally { release(); await refresh; }
+});
+
+it.each(['ordinary', 'strict', 'queued'])('preserves a durable reset during %s saves between two subscription writes', async mode => {
   const { node, page, id, save, subscriptions, boot } = await setup();
   const slot = page.entries[0]!.contextGraphId;
   const bind = async (local: string) => {
@@ -832,7 +850,14 @@ it.each(['ordinary', 'strict'])('preserves a durable reset during %s saves betwe
   try {
     await Promise.race([second, pass.then(() => { throw new Error('no second reset'); })]);
     expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(0);
-    if (mode === 'strict') await node.persistDiscoveredContextGraphSubscriptionStrict(id, node.getSubscribedContextGraphs().get(id)!);
+    if (mode === 'queued') {
+      let unblock!: () => void;
+      const hold = new Promise<void>(resolve => { unblock = resolve; });
+      const barrier = node.enqueueContextGraphSubscriptionPersistWrite(id, () => hold);
+      const queued = [barrier, node.persistContextGraphSubscriptionState(id), node.persistContextGraphSubscriptionState(id)];
+      try { release(); await pass; } finally { unblock(); }
+      await Promise.all(queued);
+    } else if (mode === 'strict') await node.persistDiscoveredContextGraphSubscriptionStrict(id, node.getSubscribedContextGraphs().get(id)!);
     else await node.persistContextGraphSubscriptionState(id);
     expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(0);
   } finally { release(); await pass; }
