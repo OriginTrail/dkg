@@ -1578,13 +1578,13 @@ export class DKGPublisher implements Publisher {
    * The callback must use the lock-owned clear operation to avoid re-entering the lane. */
   withPinnedAssertionPublish<T>(
     contextGraphId: string, name: string, agentAddress: string, subGraphName: string | undefined,
-    kaUal: string, submit: (consume: () => Promise<void>) => Promise<T>,
+    kaUal: string, submit: (consume: () => Promise<void>, owner: symbol) => Promise<T>,
   ): Promise<T> {
     // Promotion takes the named lifecycle lock before the per-KA writer
     // lock. Keep that order and fence gossip and synchronization as well.
     return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName,
       () => withPinnedSwmLock(this.writeLocks, swmKaWriteLockKey(contextGraphId, subGraphName, kaUal),
-        () => submit(() => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName))));
+        owner => submit(() => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName), owner)));
   }
 
   private withAssertionLifecycleWriteLock<T>(
@@ -2006,6 +2006,7 @@ export class DKGPublisher implements Publisher {
     options?: PublishLifecycleHooks & {
       operationCtx?: OperationContext;
       clearSharedMemoryAfter?: boolean;
+      pinnedSwmOwner?: symbol;
       /** Triggers remap: moves data from the default data graph to `/context/{id}`. */
       publishContextGraphId?: string;
       /** On-chain CG ID for the V10 chain tx (ACK digest + publishDirect). Does NOT trigger remap. */
@@ -2434,6 +2435,7 @@ export class DKGPublisher implements Publisher {
           ctx,
           graphPublish.scope.ual,
           graphPublish.scope.assertionVersion,
+          ...(options?.pinnedSwmOwner ? [options.pinnedSwmOwner] : []),
         );
       } else {
         const kaMap = skolemizeByEntity(quads);
@@ -7205,7 +7207,7 @@ export class DKGPublisher implements Publisher {
     subGraphName: string | undefined,
     ctx: OperationContext,
     kaUal: string,
-    finalizedAssertionVersion?: string | number | bigint,
+    finalizedAssertionVersion?: string | number | bigint, pinnedSwmOwner?: symbol,
   ): Promise<boolean> {
     if (scope.kind !== 'named-lifecycle') {
       throw new Error('Graph-scoped KA SWM cleanup requires an exact named-lifecycle scope');
@@ -7224,7 +7226,7 @@ export class DKGPublisher implements Publisher {
       createGraphKnowledgeAssetScope(kaUal, finalizedAssertionVersion).assertionVersion,
     );
     return await withSwmPublishStepLock(
-      this.writeLocks, swmKaWriteLockKey(contextGraphId, subGraphName, kaScope.ual),
+      this.writeLocks, swmKaWriteLockKey(contextGraphId, subGraphName, kaScope.ual), pinnedSwmOwner,
       async () => {
         const headResolution = await tryResolveKnowledgeAssetWorkspaceHead({
           store: this.store,

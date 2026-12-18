@@ -2,7 +2,7 @@ import { KA_VM_RECOVERY_INCONSISTENT_CODE } from '@origintrail-official/dkg-core
 import type { PublishedNamedKaVmLifecycleInput } from './named-ka-vm-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
 import { updateAttestationNotCustodialError, versionGapError, normalizeOptionalContextGraphId, resolveCuratedV2CatalogCapability } from './vm-publish-workflow-helpers.js';
-import { INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION } from './internal/vm-update-markers.js';
+import { INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION, INTERNAL_PINNED_UPDATE, type PinnedUpdateOwner, withRootlessUpdateLock } from './internal/vm-update-markers.js';
 export { resolveCuratedV2CatalogCapability, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope } from './vm-publish-workflow-helpers.js';
 import { readFinalizeLifecycle, readFinalizeKaNumber } from './assertion-finalize-lifecycle.js';
 import type { AssertionFinalizeResult, InternalFinalizeOptions, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
@@ -415,42 +415,6 @@ function recordPublishOutcome(
 // that already contain our canonical `urn:dkg:ka-skolem:c14nN` terms. The
 // symbol is module-private so a public `agent.update(...)` caller cannot opt
 // into the retry allowance and author protocol-reserved skolem IRIs.
-
-// Only queued execution can reuse the share snapshot frozen in its job request.
-
-
-// Serialize the full "validate current V2 head -> stage exact SWM replacement
-// -> submit update" sequence per KA. Without this, two concurrent HTTP calls
-// for the same packed id could overwrite the shared-memory graph between each
-// other's attestation check and publisher reload. Unrelated KAs remain fully
-// parallel and settled promises are removed from the map.
-const rootlessUpdateLocks = new Map<string, Promise<unknown>>();
-
-async function withRootlessUpdateLock<T>(
-  contextGraphId: string,
-  kaId: bigint,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const key = `${contextGraphId}\u0000${kaId.toString()}`;
-  const previous = rootlessUpdateLocks.get(key);
-  const work = (async () => {
-    if (previous) {
-      try {
-        await previous;
-      } catch {
-        // The previous caller observes its own failure; the next retry must
-        // still be allowed to converge the exact staged graph.
-      }
-    }
-    return fn();
-  })();
-  rootlessUpdateLocks.set(key, work);
-  try {
-    return await work;
-  } finally {
-    if (rootlessUpdateLocks.get(key) === work) rootlessUpdateLocks.delete(key);
-  }
-}
 
 function bytesEqual(left: Uint8Array | undefined, right: Uint8Array | undefined): boolean {
   if (left === undefined || right === undefined) return left === right;
@@ -2004,6 +1968,7 @@ export class PublishMethods extends DKGAgentBase {
       privateMerkleRoot?: PublishOptions['privateMerkleRoot'];
       privateTripleCount?: PublishOptions['privateTripleCount'];
       [INTERNAL_ROOTLESS_UPDATE_ORIGIN]?: true;
+      [INTERNAL_PINNED_UPDATE]?: PinnedUpdateOwner;
       [INTERNAL_QUEUED_UPDATE_OPERATION]?: Readonly<{
         shareOperationId: string;
         publisherPeerId: string;
@@ -2012,7 +1977,7 @@ export class PublishMethods extends DKGAgentBase {
       allowedPeers?: PublishOptions['allowedPeers'];
     },
   ): Promise<PublishResult> {
-    return withRootlessUpdateLock(contextGraphId, kaId, async () => {
+    return withRootlessUpdateLock(contextGraphId, kaId, opts?.[INTERNAL_PINNED_UPDATE]?.update, async () => {
     const ctx = opts?.operationCtx ?? createOperationContext('update');
     const onPhase = opts?.onPhase;
     this.log.info(ctx, `Starting update of kaId=${kaId} in context graph "${contextGraphId}" with ${quads.length} triples`);
@@ -2156,6 +2121,7 @@ export class PublishMethods extends DKGAgentBase {
     const stagedOperation = await this.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
       contextGraphId,
       shareOperationId: updateOperationId,
+      pinnedSwmOwner: opts?.[INTERNAL_PINNED_UPDATE]?.swm,
       kaUal: updateScope.ual,
       assertionVersion: updateScope.assertionVersion,
       quads: canonicalParts.publicQuads,
@@ -4752,6 +4718,7 @@ export class PublishMethods extends DKGAgentBase {
     selection: 'all' | { rootEntities: string[] },
     options?: {
       clearSharedMemoryAfter?: boolean;
+      pinnedSwmOwner?: symbol;
       operationCtx?: OperationContext;
       onPhase?: PhaseCallback;
       /** @deprecated Use subContextGraphId */
@@ -4941,6 +4908,7 @@ export class PublishMethods extends DKGAgentBase {
     const publisher = options?.publisherOverride ?? this.publisher;
     const result = await publisher.publishFromSharedMemory(contextGraphId, selection, {
       operationCtx: ctx,
+      pinnedSwmOwner: options?.pinnedSwmOwner,
       clearSharedMemoryAfter: options?.clearSharedMemoryAfter,
       onPhase: options?.onPhase,
       publishContextGraphId: ctxGraphIdStr,

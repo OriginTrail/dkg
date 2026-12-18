@@ -11,8 +11,8 @@ import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME } from './_help
 
 describe('signed creation through pinned publication', () => {
   const { startWith, postRoot, post } = createKnowledgeAssetRouteHarness();
-  it.each([[true, true], [true, false], [false, true], [false, false]])(
-    'keeps the signed commitment (agent token %s, atomic share %s)', async (scoped, atomic) => {
+  it.each([[true, true, true], [true, true, false], [true, false, false], [false, true, false], [false, false, false]])(
+    'keeps the signed commitment (agent token %s, atomic share %s, named %s)', async (scoped, atomic, named) => {
     // Each request sequence owns its chain state, including the publisher's grant.
     const operator = ethers.Wallet.createRandom();
     const chain = new MockChainAdapter('mock:31337', operator.address);
@@ -60,12 +60,26 @@ describe('signed creation through pinned publication', () => {
       merkleRoot: computeFlatKCRootV10([{ ...quads[0], object: '"original"' }], []),
     });
     const original = ethers.Signature.from(await wallet.signTypedData(previous.domain, previous.types, previous.message));
-    const prior = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, quads: [{ ...quads[0], object: '"original"' }],
+    const subGraphName = named ? 'notes' : undefined;
+    if (subGraphName) {
+      await agent.createSubGraph(CG_ID, subGraphName);
+      const rootId = reservedKaId - 1n;
+      const root = buildAuthorAttestationTypedData({
+        chainId: await chain.getEvmChainId(), kav10Address: await chain.getKnowledgeAssetsLifecycleAddress(),
+        authorAddress: wallet.address, reservedKaId: rootId, schemeVersion: 1, merkleRoot: computeFlatKCRootV10(quads, []),
+      });
+      const signature = ethers.Signature.from(await wallet.signTypedData(root.domain, root.types, root.message));
+      const sibling = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, quads, alsoShareSwm: true,
+        preSignedAuthorAttestation: { address: spelling, reservedKaId: String(rootId),
+          signature: { r: signature.r, vs: signature.yParityAndS } } });
+      expect(sibling.status, JSON.stringify(sibling.body)).toBe(201);
+    }
+    const prior = await postRoot({ contextGraphId: CG_ID, subGraphName, name: ASSERTION_NAME, quads: [{ ...quads[0], object: '"original"' }],
       preSignedAuthorAttestation: { ...preSignedAuthorAttestation, signature: { r: original.r, vs: original.yParityAndS } } });
     expect(prior.status, JSON.stringify(prior.body)).toBe(201);
     expect(prior.body.authorDigest).toBe(ethers.TypedDataEncoder.hash(previous.domain, previous.types, previous.message));
-    await agent.assertion.discard(CG_ID, ASSERTION_NAME, { agentAddress: spelling });
-    const signed = { contextGraphId: CG_ID, preSignedAuthorAttestation };
+    await agent.assertion.discard(CG_ID, ASSERTION_NAME, { agentAddress: spelling, subGraphName });
+    const signed = { contextGraphId: CG_ID, subGraphName, preSignedAuthorAttestation };
     const created = await postRoot({ ...signed, name: ASSERTION_NAME, quads, alsoShareSwm: atomic });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     const expectedAuthorDigest = created.body.authorDigest;
@@ -77,7 +91,7 @@ describe('signed creation through pinned publication', () => {
         authorAddress: operator.address, reservedKaId: slot, schemeVersion: 1, merkleRoot: computeFlatKCRootV10(quads, []),
       });
       const other = ethers.Signature.from(await operator.signTypedData(data.domain, data.types, data.message));
-      const competing = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, quads, preSignedAuthorAttestation: {
+      const competing = await postRoot({ contextGraphId: CG_ID, subGraphName, name: ASSERTION_NAME, quads, preSignedAuthorAttestation: {
         address: operator.address, reservedKaId: slot.toString(), signature: { r: other.r, vs: other.yParityAndS },
       } });
       expect(competing.status, JSON.stringify(competing.body)).toBe(201);
@@ -93,18 +107,18 @@ describe('signed creation through pinned publication', () => {
         ...preSignedAuthorAttestation, address: wallet.address.toLowerCase(),
       } });
       expect(retry, JSON.stringify(retry.body)).toMatchObject({ status: 200, body: { eip712Digest: expectedAuthorDigest } });
-      expectedShareOperationId = (await agent.assertion.promote(CG_ID, ASSERTION_NAME, { agentAddress: spelling })).shareOperationId;
+      expectedShareOperationId = (await agent.assertion.promote(CG_ID, ASSERTION_NAME, { agentAddress: spelling, subGraphName })).shareOperationId;
     } else {
       expect(created.body.swmShared).toBe(true);
     }
     expect(expectedShareOperationId).toBeTruthy();
-    const publish = { contextGraphId: CG_ID, selectedAuthorAgentAddress: spelling, expectedAuthorDigest, expectedShareOperationId };
+    const publish = { contextGraphId: CG_ID, subGraphName, selectedAuthorAgentAddress: spelling, expectedAuthorDigest, expectedShareOperationId };
     // Simulate a sync union. Both IDs have an equivalent persisted operation
     // with the same signed content. Only one is the current local promotion.
     const alias = 'zzzz-equivalent-operation';
     const graphManager = new GraphManager(agent.store);
     const kaUal = `did:dkg:${chain.chainId}/${wallet.address.toLowerCase()}/7`;
-    const input = { store: agent.store, graphManager, contextGraphId: CG_ID, kaUal };
+    const input = { store: agent.store, graphManager, contextGraphId: CG_ID, subGraphName, kaUal };
     const head = (await resolveKnowledgeAssetWorkspaceHead(input))!;
     await storeKnowledgeAssetOperationPublicQuads({
       ...input, shareOperationId: alias, assertionVersion: head.assertionVersion, quads,
@@ -114,7 +128,7 @@ describe('signed creation through pinned publication', () => {
     });
     await agent.store.insert([{
       subject: kaUal + '#dkg-swm-head', predicate: 'http://dkg.io/ontology/shareOperationId',
-      object: JSON.stringify(alias), graph: graphManager.sharedMemoryMetaUri(CG_ID),
+      object: JSON.stringify(alias), graph: graphManager.sharedMemoryMetaUri(CG_ID, subGraphName),
     }]);
     const current = await resolveKnowledgeAssetWorkspaceHead(input);
     expect(current?.shareOperationId).toBe(alias);
@@ -126,9 +140,9 @@ describe('signed creation through pinned publication', () => {
     expect(submit).not.toHaveBeenCalled();
     // Advance the complete SWM head during payload loading, retaining
     // the marker and the alternate operation's verified payload.
-    const key = swmKaWriteLockKey(CG_ID, undefined, kaUal);
+    const key = swmKaWriteLockKey(CG_ID, subGraphName, kaUal);
     const pinnedRow = { subject: kaUal + '#dkg-swm-head', predicate: 'http://dkg.io/ontology/shareOperationId',
-      object: JSON.stringify(expectedShareOperationId), graph: graphManager.sharedMemoryMetaUri(CG_ID) };
+      object: JSON.stringify(expectedShareOperationId), graph: graphManager.sharedMemoryMetaUri(CG_ID, subGraphName) };
     const loader = agent as unknown as { _loadSelectedSWMQuads(...args: unknown[]): Promise<unknown> };
     const load = loader._loadSelectedSWMQuads.bind(loader);
     const duringLoad = vi.spyOn(loader, '_loadSelectedSWMQuads').mockImplementationOnce(async (...args) => {
@@ -139,7 +153,7 @@ describe('signed creation through pinned publication', () => {
     expect((await post('vm/publish-pinned', publish)).status).toBe(409);
     expect(duringLoad).toHaveBeenCalled();
     duringLoad.mockRestore();
-    expect(await agent.publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, spelling)).toBe(true);
+    expect(await agent.publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, spelling, subGraphName)).toBe(true);
     expect(submit).not.toHaveBeenCalled();
     await agent.store.insert([pinnedRow]);
     const marker = vi.spyOn(agent.publisher, 'hasSwmShareComplete');
@@ -154,7 +168,7 @@ describe('signed creation through pinned publication', () => {
     const cleanup = agent.publisher.clearPublishedKnowledgeAssetSwm.bind(agent.publisher);
     const retire = vi.spyOn(agent.publisher, 'clearPublishedKnowledgeAssetSwm').mockImplementation(async (...args) => {
       writer = withKeyedLocks(agent.publisher.writeLocks, [key], async () => {
-        queued.push(await agent.publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, spelling));
+        queued.push(await agent.publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, spelling, subGraphName));
       });
       return cleanup(...args);
     });
@@ -167,7 +181,7 @@ describe('signed creation through pinned publication', () => {
     expect(held).toEqual([true]);
     expect(published.status, JSON.stringify(published.body)).toBe(200);
     expect(submit).toHaveBeenCalledOnce();
-    expect(await agent.publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, spelling)).toBe(false);
+    expect(await agent.publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, spelling, subGraphName)).toBe(false);
     expect(await resolveKnowledgeAssetWorkspaceHead(input)).toBeFalsy();
     expect(submit.mock.calls[0][2]?.precomputedAttestation).toMatchObject({
       reservedKaId, signature: { r: ethers.getBytes(sig.r), vs: ethers.getBytes(sig.yParityAndS) },
@@ -177,10 +191,10 @@ describe('signed creation through pinned publication', () => {
     expect(queued).toEqual([false]);
     expect(retire).toHaveBeenCalledOnce();
     if (!scoped || !atomic) return;
-    await agent.assertion.pullFrom(CG_ID, ASSERTION_NAME, 'vm', { agentAddress: spelling, onConflict: 'replace' });
+    await agent.assertion.pullFrom(CG_ID, ASSERTION_NAME, 'vm', { agentAddress: spelling, subGraphName, onConflict: 'replace' });
     const changed = [{ ...quads[0], object: '"signed update"' }];
-    await agent.assertion.write(CG_ID, ASSERTION_NAME, changed, { agentAddress: spelling });
-    const updateQuads = await agent.assertion.query(CG_ID, ASSERTION_NAME, { agentAddress: spelling });
+    await agent.assertion.write(CG_ID, ASSERTION_NAME, changed, { agentAddress: spelling, subGraphName });
+    const updateQuads = await agent.assertion.query(CG_ID, ASSERTION_NAME, { agentAddress: spelling, subGraphName });
     const update = buildAuthorAttestationTypedData({
       chainId: await chain.getEvmChainId(), kav10Address: await chain.getKnowledgeAssetsLifecycleAddress(),
       authorAddress: wallet.address, reservedKaId, schemeVersion: 1, merkleRoot: computeFlatKCRootV10(updateQuads, []),
@@ -190,15 +204,53 @@ describe('signed creation through pinned publication', () => {
       ...preSignedAuthorAttestation, signature: { r: signedUpdate.r, vs: signedUpdate.yParityAndS },
     } });
     expect(finalized.status, JSON.stringify(finalized.body)).toBe(200);
-    const promotion = await agent.assertion.promote(CG_ID, ASSERTION_NAME, { agentAddress: spelling });
-    const updated = await post('vm/publish-pinned', { ...publish, expectedAuthorDigest: finalized.body.eip712Digest,
-      expectedShareOperationId: promotion.shareOperationId });
+    const promotion = await agent.assertion.promote(CG_ID, ASSERTION_NAME, { agentAddress: spelling, subGraphName });
+    const retry = { ...publish, expectedAuthorDigest: finalized.body.eip712Digest,
+      expectedShareOperationId: promotion.shareOperationId };
+    const ack = vi.fn(async () => { throw new Error('temporary ACK failure'); });
+    const provider = vi.spyOn(agent, 'createV10UpdateACKProvider').mockReturnValueOnce(ack);
+    const updates = vi.spyOn(agent, 'update');
+    const failed = await post('vm/publish-pinned', retry);
+    expect(ack, JSON.stringify(failed.body)).toHaveBeenCalled();
+    expect(failed.status).toBeGreaterThanOrEqual(400);
+    provider.mockRestore();
+    expect((await resolveKnowledgeAssetWorkspaceHead(input))?.shareOperationId).toBe(promotion.shareOperationId);
+    // An ordinary update already owns the KA before it asks for SWM. Pause
+    // right there and begin a pinned request, then let both reach the writer.
+    const [id, graph, publicRows, privateRows, options] = updates.mock.calls[0]!;
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { release = resolve; });
+    const stage = vi.spyOn(agent.publisher, 'stageKnowledgeAssetSharedWorkingMemoryV1')
+      .mockImplementationOnce(async () => {
+        await ready;
+        return withKeyedLocks(agent.publisher.writeLocks, [key], async () => {
+          throw new Error('direct update stopped before write');
+        });
+      });
+    const direct = agent.update(id, graph, publicRows, privateRows, {
+      subGraphName, precomputedUpdateAttestation: options!.precomputedUpdateAttestation,
+    }).catch(error => error);
+    await vi.waitFor(() => expect(stage).toHaveBeenCalledOnce());
+    const loading = vi.spyOn(loader, '_loadSelectedSWMQuads');
+    const pending = post('vm/publish-pinned', retry);
+    try {
+      await vi.waitFor(() => expect(loading).toHaveBeenCalled());
+      expect(agent.publisher.writeLocks.has(key)).toBe(false);
+    } finally { release(); }
+    expect(await direct).toMatchObject({ message: 'direct update stopped before write' });
+    const updated = await pending;
+    expect(stage.mock.calls[1]?.[0]).toMatchObject({ shareOperationId: promotion.shareOperationId,
+      reuseExistingOperation: true });
+    stage.mockRestore();
+    loading.mockRestore();
+    updates.mockRestore();
     expect(updated.status, JSON.stringify(updated.body)).toBe(200);
     expect(submit).toHaveBeenCalledOnce(); // The update used the existing numeric ID.
     expect(retire).toHaveBeenCalledTimes(2);
     await writer;
     expect(queued).toEqual([false, false]);
-    expect(await agent.publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, spelling)).toBe(false);
+    if (named) expect(await agent.publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, spelling)).toBe(true);
+    expect(await agent.publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, spelling, subGraphName)).toBe(false);
     expect(await resolveKnowledgeAssetWorkspaceHead(input)).toBeFalsy();
   }, 30_000);
 });

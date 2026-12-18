@@ -1,3 +1,4 @@
+import { withRootlessUpdateLock, INTERNAL_PINNED_UPDATE, INTERNAL_QUEUED_UPDATE_OPERATION, type PinnedUpdateOwner } from './internal/vm-update-markers.js';
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
 import type { DKGAgent } from './dkg-agent.js';
@@ -233,23 +234,34 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       ),
     });
 
-    const submit = async (consume: () => Promise<void>): Promise<PublishResult> => {
+    const submit = async (consume: () => Promise<void>, owner?: PinnedUpdateOwner): Promise<PublishResult> => {
       // Payload loading can race discard or another promotion. Recheck inside
       // the same store-scoped lane used by lifecycle writers before submitting.
+      const head = pin !== undefined ? await readHead() : undefined;
       if (pin !== undefined) {
-        await checkPin(await readHead());
+        await checkPin(head);
         if (!await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName)) {
           throw Object.assign(new Error('The full share was retired during preparation.'), { code: 'PUBLISH_INTENT_STALE' });
         }
       }
       let result: PublishResult;
       if (operationPlan.kind === 'update') {
-      result = await executeSealedKnowledgeAssetVmUpdate({
-        host: this, publisher, seal, packedKaId, contextGraphId,
-        publicQuads: canonicalSwmQuads, privateQuads: canonicalPrivateQuads,
-        privateRoot: privateMerkleRoot, scope: graphScope,
-        updateOptions: { operationCtx: opts?.operationCtx, onPhase: opts?.onPhase, subGraphName: opts?.subGraphName },
-      });
+        if (pin && (!head?.publisherPeerId || head.access.kind !== 'persisted')) {
+          throw Object.assign(new Error('Missing pinned share access evidence'), { code: 'PUBLISH_INTENT_STALE' });
+        }
+        result = await executeSealedKnowledgeAssetVmUpdate({
+          host: this, publisher, seal, packedKaId, contextGraphId,
+          publicQuads: canonicalSwmQuads, privateQuads: canonicalPrivateQuads,
+          privateRoot: privateMerkleRoot, scope: graphScope,
+          updateOptions: {
+            operationCtx: opts?.operationCtx, onPhase: opts?.onPhase, subGraphName: opts?.subGraphName,
+            ...(pin && head ? {
+              [INTERNAL_PINNED_UPDATE]: owner,
+              [INTERNAL_QUEUED_UPDATE_OPERATION]: { shareOperationId: pin, publisherPeerId: head.publisherPeerId },
+              accessPolicy: head.access.accessPolicy, allowedPeers: [...head.access.allowedPeers],
+            } : {}),
+          },
+        });
 
         // #1099: the update primitive (`publisher.update`) has no SWM-drain of
         // its own — only the mint path's `publishFromSharedMemory` cleans SWM
@@ -265,6 +277,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
               opts?.operationCtx ?? createOperationContext('publishFromSWM'),
               graphScope.ual,
               graphScope.assertionVersion,
+              ...(owner ? [owner.swm] : []),
             );
             await retireLegacySwmAfterConfirmedLocalPublish(this, this.log,
               contextGraphId,
@@ -294,6 +307,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
             publishEpochs: opts?.publishEpochs,
             pricingPolicy: operationPlan.pricingPolicy,
             reservedKaId: packedKaId,
+            pinnedSwmOwner: owner?.swm,
             sharedMemoryScope,
             contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
             kaUal: graphScope.ual,
@@ -374,7 +388,9 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     };
     const result = pin === undefined
       ? await submit(() => publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName))
-      : await publisher.withPinnedAssertionPublish(contextGraphId, name, agentAddress, opts?.subGraphName, graphScope.ual, submit);
+      : await withRootlessUpdateLock(contextGraphId, packedKaId, undefined, update =>
+          publisher.withPinnedAssertionPublish(contextGraphId, name, agentAddress, opts?.subGraphName, graphScope.ual,
+            (consume, swm) => submit(consume, { update, swm })));
 
     await afterConfirmedGraphScopedVmPublishV1(this, {
       status: result.status,

@@ -40,7 +40,8 @@ function stubHead(agent: any) {
     agent.publisher.clearSwmShareComplete(...args.slice(0, 4)));
   const spy = vi.spyOn(publisherApi, 'resolveKnowledgeAssetWorkspaceHead');
   spy.mockReset();
-  const head = { assertionVersion: '1', shareOperationId: 'share-2',
+  const head = { assertionVersion: '1', shareOperationId: 'share-2', publisherPeerId: 'test-peer',
+    access: { kind: 'persisted', accessPolicy: 'public', allowedPeers: [] },
     operationAliases: [{ shareOperationId: 'share-2' }, { shareOperationId: 'share-1' }] } as publisherApi.KnowledgeAssetWorkspaceHead;
   return spy.mockResolvedValueOnce(head).mockResolvedValueOnce(head);
 }
@@ -203,11 +204,13 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     expect(markerCalls).toHaveLength(0);
     expect(deploymentReads).toEqual([]);
     stubHead(agent);
+    const observe = vi.spyOn(agent, 'observeRfc64ConfirmedVmV1');
     const result = await agent.publishFromFinalizedAssertion(CG, NAME, {
       agentAddress: AGENT_B, expectedShareOperationId: 'share-1', expectedAuthorDigest: signed(MERKLE),
       clearSharedMemoryAfter: true,
     });
 
+    expect(observe).toHaveBeenCalledWith(expect.objectContaining({ shareOperationId: 'share-1' }));
     expect(deploymentReads).toEqual(['chain', 'contract']);
     expect(result.assertionUri).toBe(assertionUri);
     expect(markerCalls).toEqual(Array(2).fill({

@@ -44,6 +44,7 @@ export interface StageKnowledgeAssetSharedWorkingMemoryInputV1 {
   readonly timestamp?: Date;
   /** Validate and reuse an already-promoted queued intent without restaging it. */
   readonly reuseExistingOperation?: true;
+  readonly pinnedSwmOwner?: symbol;
 }
 
 export interface StagedKnowledgeAssetSharedWorkingMemoryV1 {
@@ -82,7 +83,7 @@ export async function stageKnowledgeAssetSharedWorkingMemoryStorageV1(
     input.subGraphName,
     scope.ual,
   );
-  return withSwmPublishStepLock(input.writeLocks, lockKey, async () => {
+  return withSwmPublishStepLock(input.writeLocks, lockKey, input.pinnedSwmOwner, async () => {
     const publicQuads = input.quads.filter((quad) => !isSwmMerkleExcludedQuad(quad));
     const graphManager = input.graphManager;
     const swmBucket = graphManager.sharedMemoryUri(input.contextGraphId, input.subGraphName);

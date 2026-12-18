@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it } from 'vitest';
-import { withKeyedLocks, withPinnedSwmLock, withSwmPublishStepLock } from '../src/keyed-lock.js';
+import { withPinnedSwmLock, withSwmPublishStepLock } from '../src/keyed-lock.js';
 
 it('only reuses the active publisher lane for the same KA and lock domain', async () => {
   const locks = new Map<string, Promise<void>>();
@@ -11,16 +11,16 @@ it('only reuses the active publisher lane for the same KA and lock domain', asyn
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const step = async () => { events.push('step'); };
-  await withPinnedSwmLock(locks, 'asset', async () => {
-    external = withKeyedLocks(locks, ['asset'], async () => { events.push('writer'); });
-    await withSwmPublishStepLock(locks, 'asset', step);
-    await withSwmPublishStepLock(locks, 'other', async () => {
+  await withPinnedSwmLock(locks, 'asset', async owner => {
+    external = withSwmPublishStepLock(locks, 'asset', undefined, async () => { events.push('writer'); });
+    await withSwmPublishStepLock(locks, 'asset', owner, step);
+    await withSwmPublishStepLock(locks, 'other', owner, async () => {
       expect(locks.has('other')).toBe(true);
     });
-    await withSwmPublishStepLock(other, 'asset', async () => {
+    await withSwmPublishStepLock(other, 'asset', owner, async () => {
       expect(other.has('asset')).toBe(true);
     });
-    delayed = gate.then(() => withSwmPublishStepLock(locks, 'asset', async () => {
+    delayed = gate.then(() => withSwmPublishStepLock(locks, 'asset', owner, async () => {
       expect(locks.has('asset')).toBe(true);
       events.push('late');
     }));

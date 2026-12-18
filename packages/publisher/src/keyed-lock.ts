@@ -1,5 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
-
 /**
  * Gate-based multi-key lock — the single canonical implementation of this concurrency
  * idiom in the publisher package. The `withWriteLocks` methods in `dkg-publisher.ts`
@@ -86,22 +84,23 @@ export function swmKaWriteLockKey(
   return `${lockNamespace}\0ka\0${kaUal.toLowerCase()}`;
 }
 
-// A pinned publication owns both the assertion lane and the SWM lane. Only
-// its own staging and version-checked cleanup can reuse the second lane. All writers
-// (including promotions spawned from callbacks) still queue normally.
-type PinnedLane = { locks: Map<string, Promise<void>>; key: string; active: boolean };
-const pinned = new AsyncLocalStorage<PinnedLane>();
+// Re-entry requires the capability passed to this exact staging or cleanup
+// call. Hooks and other asynchronous descendants do not inherit it.
+type Writers = Map<string, Promise<void>>;
+const owners = new Map<symbol, { locks: Writers; key: string }>();
 
-export function withPinnedSwmLock<T>(locks: PinnedLane['locks'], key: string, submit: () => Promise<T>) {
+export function withPinnedSwmLock<T>(locks: Writers, key: string, submit: (owner: symbol) => Promise<T>) {
   return withKeyedLocks(locks, [key], async () => {
-    const lane = { locks, key, active: true };
-    try { return await pinned.run(lane, submit); }
-    finally { lane.active = false; }
+    const owner = Symbol('pinned SWM writer');
+    owners.set(owner, { locks, key });
+    try { return await submit(owner); }
+    finally { owners.delete(owner); }
   });
 }
 
-export function withSwmPublishStepLock<T>(locks: PinnedLane['locks'], key: string, step: () => Promise<T>) {
-  const lane = pinned.getStore();
-  return lane?.active && lane.locks === locks && lane.key === key
-    ? step() : withKeyedLocks(locks, [key], step);
+export function withSwmPublishStepLock<T>(
+  locks: Writers, key: string, owner: symbol | undefined, step: () => Promise<T>,
+) {
+  const lane = owner && owners.get(owner);
+  return lane?.locks === locks && lane.key === key ? step() : withKeyedLocks(locks, [key], step);
 }
