@@ -102,23 +102,33 @@ The restart-readiness fix is currently source-only; check the installed release 
 
 ## Read your Working Memory through SPARQL
 
-Use a single graph and the authenticated agent's own view. For example, to retrieve a chat turn saved in Working Memory, run
+The daemon saves chat turns in the default agent’s Working Memory. Use the local node operator token and omit `agentAddress`. This query reads both messages from saved turns.
+
+```sh
+dkg query agent-context --working-memory -q '
+  SELECT ?turn ?user ?reply WHERE {
+    ?turn <http://dkg.io/ontology/hasUserMessage> ?u ;
+          <http://dkg.io/ontology/hasAssistantMessage> ?a .
+    ?u <http://schema.org/text> ?user .
+    ?a <http://schema.org/text> ?reply .
+  } LIMIT 10'
+```
+
+For a draft written by a registered agent, use that agent’s bearer token. This example reads the agent’s own note in `read-drafts`.
 
 ```sh
 case ${AGENT_TOKEN-} in
   *[![:space:]]*)
-    DKG_AUTH_TOKEN="$AGENT_TOKEN" dkg query agent-context --working-memory -q 'SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10'
+    DKG_AUTH_TOKEN="$AGENT_TOKEN" dkg query read-drafts --working-memory -q 'SELECT ?o WHERE { <urn:note:second> <urn:note> ?o }'
     ;;
   *) echo 'Set AGENT_TOKEN to the intended agent bearer token.' >&2; false ;;
 esac
 ```
 
-Set `AGENT_TOKEN` to the intended agent’s bearer token. Using the local node token with no target selects the default agent’s Working Memory.
-
-With an agent bearer token, POST the following JSON to `/api/query`.
+The same agent can POST this JSON to `/api/query` with that bearer token.
 
 ```json
-{"contextGraphId":"agent-context","view":"working-memory","sparql":"SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10"}
+{"contextGraphId":"read-drafts","view":"working-memory","sparql":"SELECT ?o WHERE { <urn:note:second> <urn:note> ?o }"}
 ```
 
 Omit `agentAddress` for the caller's own view. An address in the body cannot grant access to another agent. The legacy `includeWorkspace` flag aliases `includeSharedMemory`. Replace it with the explicit view for draft retrieval. Keep shared queries separate.

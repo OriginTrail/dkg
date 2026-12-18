@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from 'node:crypto';
-import { Command } from 'commander';
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
-import { registerKnowledgeCommands } from '../src/commands/knowledge.js';
+import { execFile } from 'node:child_process';
+import { resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { afterAll, beforeAll, expect, it } from 'vitest';
 import { postJson, startLiveDaemon, stopLiveDaemon, type LiveDaemon } from './helpers/live-daemon.js';
-import { scopedSubject } from './_helpers/legacy-chat-turn.js';
+import { chatTurnFootprintQueries } from './_helpers/chat-turn-footprint.js';
 import { turn, PERSIST_TURN } from './_helpers/persist-turn-fixture.js';
 
 const graph = 'read-drafts';
@@ -32,15 +33,13 @@ async function register(name: string) {
 }
 
 async function write(who: LiveDaemon, name: string, subject: string) {
-  await post(who, '/api/knowledge-assets', { contextGraphId: graph, name });
-  await post(who, '/api/knowledge-assets/' + name + '/wm/write', {
-    contextGraphId: graph, quads: [{ subject, predicate: 'urn:note', object: JSON.stringify(name) }],
+  await post(who, '/api/knowledge-assets', {
+    contextGraphId: graph, name, quads: [{ subject, predicate: 'urn:note', object: JSON.stringify(name) }],
   });
 }
 
 beforeAll(async () => {
   daemon = await startLiveDaemon({ extraConfig: { chain: { type: 'mock' } }, env: { DKG_AUTH_TOKEN: undefined } });
-  vi.stubEnv('DKG_HOME', daemon.home);
   ({ client: alice, agentAddress: aliceAddress } = await register('alice'));
   ({ client: bob, agentAddress: bobAddress } = await register('bob'));
   await post(alice, '/api/context-graph/create', { id: graph, name: graph });
@@ -49,7 +48,6 @@ beforeAll(async () => {
   await write(bob, 'second', second);
 }, 90_000);
 afterAll(async () => {
-  vi.unstubAllEnvs();
   await stopLiveDaemon(daemon);
 });
 
@@ -62,9 +60,19 @@ async function read(who: LiveDaemon, subject: string, scope: Record<string, unkn
 it('reads a saved turn through the node operator default Working Memory view', async () => {
   const session = 'openclaw:dkg-ui:' + randomUUID();
   const id = randomUUID();
-  await post(daemon, PERSIST_TURN, turn(session, id));
-  const rows = await read(daemon, scopedSubject(session, id), { view }, 'agent-context');
-  expect(rows.length).toBeGreaterThan(0);
+  const payload = turn(session, id);
+  await post(daemon, PERSIST_TURN, payload);
+  const query = async (sparql: string) =>
+    (await post(daemon, '/api/query', { contextGraphId: 'agent-context', view, sparql })).result.bindings;
+  const turns = await query(chatTurnFootprintQueries(session, id).turns);
+  expect(turns).toHaveLength(1);
+  const rows = await query(`SELECT ?user ?reply WHERE {
+    <${turns[0].t}> <http://dkg.io/ontology/hasUserMessage> ?u ;
+      <http://dkg.io/ontology/hasAssistantMessage> ?a .
+    ?u <http://schema.org/text> ?user .
+    ?a <http://schema.org/text> ?reply .
+  }`);
+  expect(rows).toEqual([{ user: JSON.stringify(payload.userMessage), reply: JSON.stringify(payload.assistantReply) }]);
 });
 
 it('keeps two admitted callers isolated and rejects an unknown bearer', async () => {
@@ -79,9 +87,7 @@ it('keeps two admitted callers isolated and rejects an unknown bearer', async ()
 });
 
 it('keeps shared-memory aliases separate from drafts', async () => {
-  await post(alice, '/api/knowledge-assets', {
-    name: 'shared', contextGraphId: graph, quads: [{ subject: shared, predicate: 'urn:note', object: '"shared"' }],
-  });
+  await write(alice, 'shared', shared);
   await post(alice, '/api/knowledge-assets/shared/swm/share', { contextGraphId: graph });
   expect(await read(alice, shared, {})).toHaveLength(0);
   for (const scope of [{ includeWorkspace: true }, { includeSharedMemory: true }]) {
@@ -91,14 +97,13 @@ it('keeps shared-memory aliases separate from drafts', async () => {
 });
 
 it('prints the second agent’s draft through the real CLI client', async () => {
-  const output = vi.spyOn(console, 'log').mockImplementation(() => {});
-  try {
-    vi.stubEnv('DKG_API_PORT', String(daemon.apiPort));
-    vi.stubEnv('DKG_AUTH_TOKEN', bob.token!);
-    const program = new Command().exitOverride();
-    registerKnowledgeCommands(program);
-    const sparql = `SELECT ?o WHERE { <${second}> <urn:note> ?o }`;
-    await program.parseAsync(['query', graph, '--working-memory', '-q', sparql], { from: 'user' });
-    expect(output).toHaveBeenCalledWith('second');
-  } finally { output.mockRestore(); }
-});
+  const sparql = `SELECT ?o WHERE { <${second}> <urn:note> ?o }`;
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    resolve(import.meta.dirname, '../dist/cli.js'), 'query', graph, '--working-memory', '-q', sparql,
+  ], {
+    env: { ...process.env, DKG_HOME: daemon.home, DKG_API_PORT: String(daemon.apiPort), DKG_AUTH_TOKEN: bob.token! },
+    timeout: 30_000,
+  });
+  expect(stdout.trim().split(/\r?\n/).map(line => line.trim())).toContain('second');
+  expect(stdout).toContain('1 row(s)');
+}, 45_000);
