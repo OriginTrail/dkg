@@ -5,6 +5,16 @@ import { renderAtomicSnapshotAsk, executeGuardedModify, OxigraphStore, SparqlHtt
 const graph = 'urn:prior';
 const q = (subject: string, object: string) => ({ graph, subject, predicate: 'urn:p', object });
 
+it('fits four partitions of sub-kilobyte literals in one guarded update', () => {
+  const guards = ['vm', 'private', 'shared', 'successor'].map(name => {
+    const graph = 'urn:' + name;
+    const object = JSON.stringify('x'.repeat(900));
+    return { kind: 'graph' as const, graph, quads: Array.from({ length: 9500 }, (_, i) =>
+      ({ ...q('urn:s:' + i, object), graph })) };
+  });
+  expect(renderScopedAtomicModify([{ graph: 'urn:archive' }], [], guards)).not.toBeNull();
+});
+
 it('compares large graph snapshots exactly without staging a second copy', async () => {
   const store = new OxigraphStore();
   const prior = Array.from({ length: 6 }, (_, i) => q('urn:s:' + i, '"' + 'x'.repeat(50000) + '"'));
@@ -15,6 +25,12 @@ it('compares large graph snapshots exactly without staging a second copy', async
     expect(ask.length).toBeLessThan(310000);
     const matches = () => store.query(ask);
     await expect(matches()).resolves.toMatchObject({ value: true });
+    const typed = { ...removed, object: removed.object + '^^<urn:custom>' };
+    await store.delete([removed]);
+    await store.insert([typed]);
+    await expect(matches()).resolves.toMatchObject({ value: false });
+    await store.delete([typed]);
+    await store.insert([removed]);
     const extra = q('urn:extra', '"later"');
     await store.insert([extra]);
     await expect(matches()).resolves.toMatchObject({ value: false });

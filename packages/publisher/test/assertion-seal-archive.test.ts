@@ -194,7 +194,7 @@ describe('guarded seal archival and source recovery', () => {
   const large = (part: string) => Array.from({ length: 150 }, (_, i) =>
     q(ENTITY_1, 'urn:field:' + i, JSON.stringify(part + i + 'x'.repeat(58_980))));
 
-  async function confirmedVersion(oversize = false) {
+  async function confirmedVersion(oversize = false, firstPull: 'swm' | 'vm' = 'swm') {
     const { publisher, store } = await makePublisher();
     const prior = await seedShared(publisher, store, oversize
       ? { publicQuads: large('v1'), privateQuads: large('secret1') } : {});
@@ -208,7 +208,7 @@ describe('guarded seal archival and source recovery', () => {
       q(prior.kaUal, DKG + 'status', '"confirmed"', meta),
       q(prior.kaUal, DKG + 'assertionVersion', `"${prior.assertionVersion}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta),
     ]);
-    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    await publisher.assertionPullFrom(CG, NAME, AGENT, firstPull);
     const next = [q(ENTITY_3, SCHEMA, '"renewed"')];
     const pull = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' });
     const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
@@ -397,6 +397,15 @@ describe('guarded seal archival and source recovery', () => {
       await expect(renew()).rejects.toThrow(/No exact VM/);
       return;
     }
+    await renew();
+    expect(await draft()).toEqual(next.map(key).sort());
+  });
+
+  it('preserves the VM-only confirmation when an unpublished seal has identical content', async () => {
+    const { publisher, store, pull, renew, next, draft } = await confirmedVersion(false, 'vm');
+    await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME,
+      agentAddress: AGENT, assertionVersion: 2 });
+    await expect(pull()).resolves.toMatchObject({ assertionVersion: '1' });
     await renew();
     expect(await draft()).toEqual(next.map(key).sort());
   });

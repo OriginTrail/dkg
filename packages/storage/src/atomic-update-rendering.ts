@@ -127,7 +127,9 @@ function largeGraphGuard(graph: string, quads: readonly Quad[], terms: string[],
   const ordinary = new Set<string>();
   const digests = new Set<string>();
   for (const [i, quad] of quads.entries()) {
-    const literal = quad.object.length > 1024 && parseRdfLiteralTerm(quad.object, { combineSurrogatePairs: true });
+    // A partition can be large because of many individually short terms.
+    // Prefer the smaller encoding per row, including non-ASCII literals.
+    const literal = quad.object.startsWith('"') && parseRdfLiteralTerm(quad.object, { combineSurrogatePairs: true });
     if (!literal) {
       ordinary.add(terms[i]!);
       continue;
@@ -138,7 +140,9 @@ function largeGraphGuard(graph: string, quads: readonly Quad[], terms: string[],
     const digest = createHash('sha256').update(literal.value).digest('hex');
     const subject = formatSparqlTerm(quad.subject, { position: 'subject' });
     const predicate = formatSparqlTerm(quad.predicate, { position: 'predicate' });
-    digests.add(`(${subject} ${predicate} "${digest}" <${assertSafeIri(datatype)}> ${JSON.stringify(lang)})`);
+    const compact = `(${subject} ${predicate} "${digest}" <${assertSafeIri(datatype)}> ${JSON.stringify(lang)})`;
+    if (Buffer.byteLength(compact) < Buffer.byteLength(terms[i]!)) digests.add(compact);
+    else ordinary.add(terms[i]!);
   }
   const iri = assertSafeIri(graph);
   const size = `?size${index}`;

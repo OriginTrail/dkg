@@ -108,7 +108,9 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   let candidates = recovery && sourceLayer === 'swm' ? [recovery.loadedSeal] : input.snapshot.seals;
   const shared = (item: ResolvedAssertionSource['loadedSeal']) => archive.role(item.subject) === 'shared';
   let confirmationGuard: AtomicWriteGuard | undefined;
-  if (sourceLayer === 'vm' && (recovery || candidates.some(shared))) {
+  // An unpromoted successor can have identical RDF even if there is no
+  // shared archive. The confirmed version still selects the VM seal.
+  if (sourceLayer === 'vm') {
     const lifecycle = decodeAssertionLifecycleRecord(input.snapshot.lifecycle.bindings, 'strict-reservation');
     const confirmation = await confirmedVmMatcher(input.store, contextGraphId, lifecycle);
     confirmationGuard = confirmation?.guard;
