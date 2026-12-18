@@ -193,6 +193,39 @@ it('drops the numeric association on explicit opt-out without removing a local s
   expect(agent.getSubscribedContextGraphs().get(id)).toMatchObject({ subscribed: true, onChainId: undefined });
 });
 
+it('rejects a conflicting equal-block numeric lookup and retains the winning binding', async () => {
+  const chain = new MockChainAdapter();
+  const agent = await startAgent(chain, createInMemoryContextGraphStorageDiscoveryStore());
+  const { contextGraphId } = await chain.createOnChainContextGraph({ nameHash: cgHash('stale'), accessPolicy: 0, publishPolicy: 1 });
+  const range = await chain.readContextGraphStorageRange({ fromId: contextGraphId, maxIds: 1 });
+  const winner = cgHash('current');
+  const id = String(contextGraphId);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const read = vi.spyOn(chain, 'readContextGraphStorageRange').mockImplementationOnce(async () => { await gate; return range; });
+  const pending = agent.resolveContextGraphOnChainIdReference('#' + id);
+  await vi.waitFor(() => expect(read).toHaveBeenCalled());
+  agent.applyOnChainContextGraphObservation({ ...range.entries[0], nameHash: winner, observedAtBlock: range.anchorBlockNumber },
+    { source: 'storage' });
+  release();
+  expect(await pending).toMatchObject({ kind: 'unavailable', onChainId: id });
+  expect(await agent.resolveContextGraphOnChainIdReference('#' + id)).toMatchObject({ kind: 'resolved', nameHash: winner });
+});
+
+it.each([true, false])('replays a saved opt-out with a restored commitment %s', async committed => {
+  const chain = new MockChainAdapter();
+  const agent = await startAgent(chain, createInMemoryContextGraphStorageDiscoveryStore());
+  const id = 'before-restart';
+  agent.setContextGraphSubscription(id, {
+    subscribed: true, onChainId: '14', onChainHash: committed ? cgHash(id) : undefined, lastReconciledOrdinal: 20,
+  });
+  agent.applyOnChainContextGraphObservation({ contextGraphId: '14', nameHash: null, observedAtBlock: 12,
+    accessPolicy: 0, publishPolicy: 1, owner: MOCK_DEFAULT_SIGNER }, { source: 'checkpoint' });
+  const row = agent.getSubscribedContextGraphs().get(id);
+  expect(row?.onChainId).toBe(committed ? undefined : '14');
+  expect(row?.lastReconciledOrdinal).toBe(committed ? 0 : 20);
+});
+
 it.each([true, false])('admits a later inactive storage response after a concurrent refresh (matching %s)', async matching => {
   const chain = new MockChainAdapter();
   const agent = await startAgent(chain, createInMemoryContextGraphStorageDiscoveryStore());
@@ -247,6 +280,50 @@ it('skips unprovable replacements without blocking later IDs and revisits them o
   Object.defineProperty(chain, 'getContextGraphAuthoritySnapshot', { value: proof });
   await agent.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
   expect((await store.load())?.entries.map(entry => entry.nameHash).sort()).toEqual([first, second].sort());
+});
+
+it.each([true, false])('proves same-name recreations against a stable slot (changed during proof %s)', async changed => {
+  const chain = new MockChainAdapter();
+  for (let n = 0; n < 107; n++) chain.advanceBlock();
+  const store = createInMemoryContextGraphStorageDiscoveryStore();
+  const agent = await startAgent(chain, store);
+  const id = 'canonical';
+  const nameHash = cgHash(id);
+  const { contextGraphId } = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
+  chain.advanceBlock();
+  const range = await chain.readContextGraphStorageRange({ fromId: contextGraphId, maxIds: 1 });
+  const retired = { ...range.entries[0], createdAt: range.entries[0].createdAt! + 1 };
+  const height = range.anchorBlockNumber + 1;
+  vi.spyOn(chain, 'readContextGraphStorageRange').mockResolvedValueOnce({ ...range, entries: [retired], anchorBlockNumber: height });
+  agent.subscribeToContextGraph(id);
+  await agent.discoverContextGraphsFromStorage();
+  agent.setContextGraphSubscription(id, { ...agent.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 20 });
+  const saved = await store.load();
+  const snapshot = chain.getContextGraphAuthoritySnapshot.bind(chain);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const proof = vi.spyOn(chain, 'getContextGraphAuthoritySnapshot').mockImplementationOnce(async (...args) => {
+    await gate;
+    return snapshot(...args);
+  });
+  const refresh = agent.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  await vi.waitFor(() => expect(proof).toHaveBeenCalled());
+  if (changed) {
+    agent.applyOnChainContextGraphObservation({ ...retired, active: false, observedAtBlock: height + 1 }, { source: 'storage' });
+  }
+  release();
+  await refresh;
+  const row = agent.getSubscribedContextGraphs().get(id);
+  expect(row?.lastReconciledOrdinal).toBe(changed ? 20 : 0);
+  if (changed) {
+    expect(await store.load()).toMatchObject({ entries: (saved as { entries: unknown }).entries, refreshNextId: String(contextGraphId) });
+    expect(chainRows(await agent.listContextGraphs({ callerAgentAddress: null }))[0].onChain?.active).toBe(false);
+  } else {
+    expect(await store.load()).toMatchObject({ entries: [{ createdAt: range.entries[0].createdAt }] });
+    expect(agent.applyOnChainContextGraphObservation({ ...retired, createdAt: undefined,
+      owner: '0x' + '11'.repeat(20), publishPolicy: 0, observedAtBlock: height + 1 }, { source: 'event' }).changed).toBe(false);
+    expect(row?.onChainId).toBe(String(contextGraphId));
+  }
 });
 
 it.each([true, false])('rejects delayed snapshots across a shorter fork (same identity %s)', async same => {

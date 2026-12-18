@@ -194,6 +194,23 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
             }, { signal })) return { isNew: false, changed: false, checkpoint: 'defer' };
           signal?.throwIfAborted();
           if (this.onChainContextGraphFacts.get(record.contextGraphId) !== previous) return { isNew: false, changed: false, checkpoint: 'defer' };
+          // A selected public graph can have a durable cursor without a
+          // subscription. Reset it before acknowledging the new checkpoint.
+          if (supersedes(previous) || !previous) {
+            for (const id of Object.keys(this.config.rfc64CatalogExecutionPlan.selectedAuthority)) {
+              const nameHash = this.contextGraphNameCommitment(id);
+              if (nameHash !== incoming.nameHash) continue;
+              this.forceClearVmReconcileStateForContextGraph(id);
+              const deploymentId = chain.deploymentId;
+              if (deploymentId) await this.config.selectedVmReconcileCursorStore?.saveSelectedVmReconcileCursor?.({
+                deploymentId, contextGraphId: id, onChainContextGraphId: record.contextGraphId, nameHash, watermark: 0,
+              });
+              signal?.throwIfAborted();
+              if (this.onChainContextGraphFacts.get(record.contextGraphId) !== previous) {
+                return { isNew: false, changed: false, checkpoint: 'defer' };
+              }
+            }
+          }
           return this.applyObservedGraphFacts(incoming, options, 'replace');
         }
         return this.applyObservedGraphFacts(incoming, options, 'merge');
@@ -231,21 +248,36 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     const replacedFork = decision === 'replace';
     // A buffered creation event from a retired fork can have a higher
     // height than its canonical replacement. Only storage can supersede it.
-    if (options.source === 'event' && previous && this.contextGraphForks.has(incoming.onChainId)
-      && onChainContextGraphIdentityDiffers(previous, incoming)) return { isNew: false, changed: false };
+    if (options.source === 'event' && this.contextGraphForks.has(incoming.onChainId)) {
+      // Creation logs can omit the timestamp and share the replacement's
+      // name and access policy. They cannot authenticate a fork transition.
+      return { isNew: false, changed: false };
+    }
     if (!this.admitOnChainContextGraphIdentity(previous, incoming, ctx, replacedFork)) {
       return { isNew: false, changed: false };
     }
     if (replacedFork) this.contextGraphForks.set(incoming.onChainId, Symbol());
+    if (previous && onChainContextGraphIdentityDiffers(previous, incoming)) {
+      // Even an unchanged numeric id and commitment can name a new
+      // creation. Retire old cursor objects and persist the reset through
+      // the canonical setter so in-flight work cannot advance the new row.
+      for (const [id, row] of this.subscribedContextGraphs) {
+        if (row.onChainId !== incoming.onChainId) continue;
+        this.forceClearVmReconcileStateForContextGraph(id);
+        this.setContextGraphSubscription(id, { ...row, lastReconciledOrdinal: 0 });
+      }
+    }
     // The chain now says what this id commits: drop any binding it refutes
     // (ontology claims bound unchecked by older versions, persisted by Cores),
     // before it can make the id look known or answer a reverse lookup, and
     // repair a subscription keyed by this hash that never recorded it.
     // An opt-out supersedes a known name. By itself it cannot refute a
     // legacy ontology claim that never carried a commitment.
-    if (incoming.nameHash === null && previous?.nameHash != null) {
+    if (incoming.nameHash === null) {
       for (const [localId, row] of this.subscribedContextGraphs) {
-        if (row.onChainId === incoming.onChainId) this.unbindSubscriptionOnChainId(localId);
+        if (row.onChainId === incoming.onChainId && (previous?.nameHash != null || row.onChainHash)) {
+          this.unbindSubscriptionOnChainId(localId);
+        }
       }
     } else if (incoming.nameHash != null) {
       const cleared = this.clearRefutedOnChainContextGraphBindings(incoming.onChainId, incoming.nameHash);

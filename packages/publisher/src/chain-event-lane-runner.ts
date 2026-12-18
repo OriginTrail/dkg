@@ -175,7 +175,7 @@ export class ChainEventLaneRunner {
         // Independent cursors settle under their own lease before a later
         // lane's scan or validation can outlast this index revision.
         const settled = await this.persistLaneScanResult(result, now, ctx, signal);
-        await this.reportCaughtUp(settled, now, ctx, completed, signal);
+        if (await this.completeScan(settled, now, ctx, signal)) completed.add(settled.lane.spec.name);
       } else {
         scanResults.push(result);
       }
@@ -183,25 +183,27 @@ export class ChainEventLaneRunner {
     signal?.throwIfAborted();
     const currentResults = await this.revalidateScanResults(scanResults, now, ctx, signal);
     const settled = await this.persistAggregateScanResults(currentResults, activeLanes, now, ctx, signal);
-    for (const result of settled) await this.reportCaughtUp(result, now, ctx, completed, signal);
+    for (const result of settled) {
+      if (await this.completeScan(result, now, ctx, signal)) completed.add(result.lane.spec.name);
+    }
     return completed;
   }
 
-  private async reportCaughtUp(result: ChainEventPollerLaneScanResult, now: number, ctx: OperationContext,
-    completed: Set<ChainEventPollerLane>, signal?: AbortSignal,
-  ): Promise<void> {
+  private async completeScan(result: ChainEventPollerLaneScanResult, now: number, ctx: OperationContext,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     const strategy = result.lane.cursorPolicy;
     if (result.caughtUp && strategy.complete) {
       signal?.throwIfAborted();
       if (result.lease !== undefined && !await this.eventScanLeaseHolds(result.lease)) {
         if (result.stateBefore) this.retireScanResult(result, result.stateBefore, now, ctx, 'recovery completion');
-        return;
+        return false;
       }
       signal?.throwIfAborted();
       const state = result.lane.state;
       state.cursor = await strategy.complete(state.cursor, signal);
     }
-    if (result.outcome === 'scanned') completed.add(result.lane.spec.name);
+    return result.outcome === 'scanned';
   }
 
   private async readLiveHead(signal?: AbortSignal): Promise<number | undefined> {
