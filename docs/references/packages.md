@@ -17,6 +17,8 @@ Useful package-owned references:
 | OpenClaw adapter | [adapter-openclaw README](https://github.com/OriginTrail/dkg/blob/main/packages/adapter-openclaw/README.md) |
 | Prime Agent adapter | [adapter-prime-agent README](https://github.com/OriginTrail/dkg/blob/main/packages/adapter-prime-agent/README.md) |
 | Local model runtime | [local-llm README](https://github.com/OriginTrail/dkg/blob/main/packages/local-llm/README.md) |
+| Graph Computer SDK | [graph-computer README](https://github.com/OriginTrail/dkg/blob/main/packages/graph-computer/README.md) |
+| Program execution | [semantic-runtime README](https://github.com/OriginTrail/dkg/blob/main/packages/semantic-runtime/README.md) |
 | Google OKF mapper | [okf README](https://github.com/OriginTrail/dkg/blob/main/packages/okf/README.md) |
 | Agent | [agent README](https://github.com/OriginTrail/dkg/blob/main/packages/agent/README.md) |
 | Chain | [chain README](https://github.com/OriginTrail/dkg/blob/main/packages/chain/README.md) |

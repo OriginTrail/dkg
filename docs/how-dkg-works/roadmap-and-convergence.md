@@ -44,6 +44,8 @@ OriginTrail's [Verifiable Internet for AI whitepaper](https://origintrail.io/doc
 
 The public [NeuroSymbolic Marketplace RFC](https://github.com/OriginTrail/OT-RFC-repository/tree/main/RFCs/OT-RFC-27_NeuroSymbolic_Marketplace) proposes a network of query, reasoning, graph-ML, and inference services. Participants could combine knowledge and capabilities supplied by different nodes through a common service experience.
 
+The 10.2 testnet workflow covers [Marketplace status, buyer plans and seller readiness](../use-dkg/marketplace.md). The [Graph Computer developer preview](../build/graph-computer.md) runs approved Programs. These features each have their own prerequisites.
+
 The RFC reports prototype transactions for graph queries and model inference between separately operated peers. Those experiments demonstrate part of the path toward the proposed marketplace; the broader service and settlement design remains under development.
 
 ## What you can build with now

@@ -1,4 +1,4 @@
-# Contributing to DKG V9
+# Contributing to OriginTrail DKG V10
 
 Thank you for your interest in contributing to the OriginTrail Decentralized Knowledge Graph!
 
@@ -17,6 +17,12 @@ Thank you for your interest in contributing to the OriginTrail Decentralized Kno
    ```bash
    pnpm test
    ```
+
+## Run a development node
+
+Use the version of pnpm in [package.json](../package.json) and a [supported Node.js release](../docs/use-dkg/updates-and-rollback.md#nodejs-security-releases). After building, run `pnpm dkg --help` from the repository. The workspace defaults to `~/.dkg-dev/`, separate from the installed CLI's `~/.dkg/`. Update the checkout and rebuild it through pnpm. The packaged `dkg update` flow is disabled in this mode.
+
+Worktrees can share the development home. When the network's `chainResetMarker` changes, starting a different checkout can reset its local store. Use a separate `DKG_HOME` for independent data. For intentional development reuse, review the [reset logic](../packages/cli/src/daemon/chain-reset-wipe.ts) before using `DKG_SKIP_CHAIN_RESET_WIPE=1`. Check the development home for `store.nq.pre-wipe-*` backups if you need to recover a prior store.
 
 ## Development Workflow
 
@@ -111,11 +117,11 @@ pnpm test                           # Test all packages
 pnpm --filter @origintrail-official/dkg-core test   # Test a specific package
 ```
 
-See the [README](https://github.com/OriginTrail/dkg/blob/main/README.md) for the full package map.
+See the [package guide](../docs/references/packages.md) for package documentation and [benchmarks](../bench/README.md) for performance tests.
 
 ## Reporting Bugs
 
-Open a [GitHub Issue](https://github.com/OriginTrail/dkg-v9/issues/new) with:
+Include the following details when you [open a GitHub issue](https://github.com/OriginTrail/dkg/issues/new/choose).
 
 - A clear title and description.
 - Steps to reproduce.

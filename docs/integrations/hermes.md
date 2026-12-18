@@ -11,14 +11,16 @@ Connect Hermes so its agents can retain project knowledge, query shared evidence
 
 Prerequisites: a working Hermes installation and configured model access. The DKG adapter can bootstrap a node and configure the selected Hermes profile. The 10.0.23 baseline supports DKG memory tools, primary-memory integration, and Node UI chat through the local bridge or configured gateway.
 
+Setup replaces the memory provider by default. Add `--preserve-provider` to keep your current provider. Use `--profile <name>` consistently for a non-default profile. Existing nodes retain their network.
+
 ```bash
 npm install -g @origintrail-official/dkg
-dkg hermes setup --network testnet
+dkg hermes setup --network testnet --no-fund
 dkg hermes status
 dkg hermes verify
 ```
 
-Setup replaces the memory provider by default. Use `--preserve-provider` if you intend to retain the existing provider; that is a different memory configuration. Use `--profile <name>` consistently for a non-default profile. Existing nodes retain their network.
+This example skips testnet faucet funding. Working Memory needs no on-chain funds. See [Funding](../use-dkg/funding.md) before publishing.
 
 Start Hermes using its installed runtime's instructions. For the API gateway path, ensure `API_SERVER_ENABLED=true` in the selected Hermes environment and run:
 

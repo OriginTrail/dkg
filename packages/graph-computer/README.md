@@ -2,9 +2,17 @@
 
 A TypeScript client for browsers and Node.js, for uploading S-expression and TypeScript Programs, explicitly approving their effects, and invoking them locally or through another DKG node. Configure an agent signer once. The SDK handles RDF encoding, source hashing, request signatures, forwarding authorization, invocation IDs and response decoding.
 
-The client needs a modern browser on a secure origin (HTTPS or localhost), or Node.js 22.13 or newer. The **executor** still needs the Graph Computer's own runtime prerequisites, including its supported Node/WASM runtime; installing this SDK does not install a node. The SDK depends on `ethers`, not the DKG daemon, SQLite or WASM packages.
+The client needs a modern browser on a secure origin (HTTPS or localhost), or Node.js 22.13 or newer. To execute Programs, you also need a DKG node with a supported Node.js and WebAssembly runtime. Install the node separately. The SDK depends on `ethers` and `@origintrail-official/dkg-core`.
 
-This package is added to the workspace and is not yet published to npm. Build it from this checkout:
+## Install
+
+For an application, install the [published SDK](https://www.npmjs.com/package/@origintrail-official/dkg-graph-computer). The signer example below also imports `ethers` directly.
+
+```sh
+npm install @origintrail-official/dkg-graph-computer ethers
+```
+
+To work on the SDK itself, run these commands in the DKG repository.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -12,7 +20,7 @@ pnpm --filter @origintrail-official/dkg-graph-computer build
 pnpm --filter @origintrail-official/dkg-graph-computer test
 ```
 
-Workspace consumers can use `"@origintrail-official/dkg-graph-computer": "workspace:*"`. For an external application, pack the package and install that tarball; no daemon checkout is required at runtime.
+Workspace consumers can use `"@origintrail-official/dkg-graph-computer": "workspace:*"`. The runnable examples live in the repository.
 
 ## Connect with an agent signer
 

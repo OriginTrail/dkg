@@ -7,6 +7,8 @@ doc_type: how-to
 
 # Paying for Marketplace Services
 
+Start by [checking testnet status](marketplace.md). On 10.2, `dkg marketplace plan set` schedules the next epoch by default. An explicit `--add-now` can charge for the current epoch immediately. Check `dkg marketplace plan schedule` before making another change.
+
 A node with `marketplace.enabled` buys marketplace services for its agents from a standing plan: each service, its monthly amount, the most it pays per unit, and where the TRAC comes from, the buyer wallet or a Conviction Account that granted it. An epoch is 30 days on mainnet and 1 day on testnet.
 
 ## Streaming chat clients
@@ -21,7 +23,7 @@ and JSON body.
 
 ## How the node pays
 
-- **Up front, for each epoch.** The plan pays each service's monthly amount when the epoch starts, or when the plan is saved during one. It pays for the next epoch shortly before that epoch begins.
+- **Up front, for each epoch.** Each service has a budget for the paid epoch. The node pays for the next epoch shortly before it begins. An explicit addition to the current epoch is paid immediately.
 - **Unused budget is not refunded.** What a budget has left when its epoch ends is gone. Set each service's amount to what a normal month needs, not to the most a month could ever need.
 - **Pay as you go when a month needs more.** When a service spends faster than its amount allows, the node tops up its budget before it runs out, so its calls go on to the end of the epoch.
 

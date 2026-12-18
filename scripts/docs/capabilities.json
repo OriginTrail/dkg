@@ -129,7 +129,35 @@
     ]
   },
   {
-    "name": "Neuro-symbolic reasoning, GNNs, and marketplace direction",
+    "name": "Graph Computer (developer preview)",
+    "page": "docs/build/graph-computer.md",
+    "availability": "released baseline",
+    "baseline": "10.2.1",
+    "owner": "DKG maintainers",
+    "reviewedOn": "2026-12-17",
+    "validation": "Published SDK and tagged editor template reviewed. UI approval and execution pending.",
+    "sources": [
+      "packages/graph-computer/README.md",
+      "packages/node-ui/src/ui/components/Programs/ProgramEditor.tsx",
+      "packages/semantic-runtime/src/runtime-support.ts"
+    ]
+  },
+  {
+    "name": "Marketplace status and plans (testnet)",
+    "page": "docs/use-dkg/marketplace.md",
+    "availability": "released baseline",
+    "baseline": "10.2.1",
+    "owner": "DKG maintainers",
+    "reviewedOn": "2026-12-17",
+    "validation": "Published CLI and tagged status route reviewed. Live buyer, seller and settlement checks pending.",
+    "sources": [
+      "packages/cli/src/commands/marketplace.ts",
+      "packages/cli/src/daemon/routes/marketplace-status.ts",
+      "docs/use-dkg/marketplace-buying.md"
+    ]
+  },
+  {
+    "name": "Reasoning, GNNs and proposed knowledge services",
     "page": "docs/how-dkg-works/roadmap-and-convergence.md",
     "availability": "proposal",
     "baseline": null,

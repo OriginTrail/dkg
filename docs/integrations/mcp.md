@@ -13,8 +13,10 @@ Use an installed MCP-aware client such as Cursor, Claude Code, Claude Desktop, W
 
 ```bash
 npm install -g @origintrail-official/dkg
-dkg mcp setup --network testnet
+dkg mcp setup --network testnet --no-fund
 ```
+
+This example skips testnet faucet funding. Working Memory needs no on-chain funds. See [Funding](../use-dkg/funding.md) before publishing.
 
 Setup initializes a fresh node, starts it, and offers to register DKG in detected clients. Restart the chosen client. Existing nodes keep their network. Use `dkg mcp setup --dry-run` to inspect changes first.
 
