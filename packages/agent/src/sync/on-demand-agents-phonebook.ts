@@ -44,7 +44,7 @@ import {
  * `subscribe` includes startup rehydration, which re-subscribes saved graphs.
  * `share-recipient` is a private share missing a roster member's key (#2849).
  */
-export type AgentsPhonebookFetchTrigger = 'subscribe' | 'vm-reconcile' | 'share-recipient';
+export type AgentsPhonebookFetchTrigger = 'subscribe' | 'vm-reconcile' | 'share-recipient' | 'storage-ack';
 
 export type AgentsPhonebookAccessPolicy = 'public' | 'not-public' | 'unknown';
 
@@ -281,6 +281,8 @@ export class OnDemandAgentsPhonebookFetcher {
   readonly #wants = new Map<string, AgentsPhonebookFetchTrigger>();
   /** Lower-cased wallets a waiting caller needs; drained by the next fetch. */
   readonly #wantedWallets = new Map<string, Set<AgentsPhonebookWalletNeed>>();
+  /** A caller wants Core profiles, not one graph's owner; drained by the next fetch. */
+  #wantsNetwork = false;
   readonly #evaluating = new Set<string>();
   readonly #evaluations = new Set<Promise<void>>();
   readonly #curatorMissUntil = new Map<string, number>();
@@ -391,6 +393,20 @@ export class OnDemandAgentsPhonebookFetcher {
     return known;
   }
 
+  /**
+   * Ask for the network's phonebook itself, for StorageACK rounds that map
+   * sharding-table identities to Core peers. Same cooldowns; never throws.
+   */
+  requestNetworkPhonebook(): void {
+    try {
+      if (this.#closed || !this.#deps.isEnabled()) return;
+      this.#wantsNetwork = true;
+      this.#maybeStart();
+    } catch {
+      // Advisory, like every other trigger.
+    }
+  }
+
   /** Resolves once no evaluation or fetch started before this call is running. */
   async whenIdle(): Promise<void> {
     while (this.#evaluations.size > 0 || this.#inFlight !== undefined) {
@@ -405,6 +421,7 @@ export class OnDemandAgentsPhonebookFetcher {
     this.#clearRecheck();
     this.#wants.clear();
     this.#wantedWallets.clear();
+    this.#wantsNetwork = false;
     return this.whenIdle();
   }
 
@@ -457,11 +474,12 @@ export class OnDemandAgentsPhonebookFetcher {
     if (
       this.#closed
       || this.#inFlight !== undefined
-      || (this.#wants.size === 0 && this.#wantedWallets.size === 0)
+      || (this.#wants.size === 0 && this.#wantedWallets.size === 0 && !this.#wantsNetwork)
     ) return;
     if (this.#now() < this.#nextEligibleAt) {
       this.#wants.clear();
       this.#wantedWallets.clear();
+      this.#wantsNetwork = false;
       return;
     }
     this.#clearRecheck();
@@ -473,12 +491,14 @@ export class OnDemandAgentsPhonebookFetcher {
         if (this.#inFlight === fetch) this.#inFlight = undefined;
         // A share that asked late already has its answer and retries itself.
         this.#wantedWallets.clear();
-        if (this.#closed || this.#wants.size === 0) return;
+        if (this.#closed || (this.#wants.size === 0 && !this.#wantsNetwork)) return;
         // A graph that qualified after this fetch read its wanted list must
         // not stay parked there. Inside the cooldown it is dropped and asks
         // again on its next trigger; otherwise a bounded re-check picks it up.
-        if (this.#now() < this.#nextEligibleAt) this.#wants.clear();
-        else this.#scheduleRecheck();
+        if (this.#now() < this.#nextEligibleAt) {
+          this.#wants.clear();
+          this.#wantsNetwork = false;
+        } else this.#scheduleRecheck();
       });
     this.#inFlight = fetch;
   }
@@ -487,7 +507,7 @@ export class OnDemandAgentsPhonebookFetcher {
     const lifetime = this.#lifetime.signal;
     const startedAt = this.#now();
     const trigger = this.#wants.values().next().value
-      ?? (this.#wantedWallets.size > 0 ? 'share-recipient' : 'vm-reconcile');
+      ?? (this.#wantedWallets.size > 0 ? 'share-recipient' : this.#wantsNetwork ? 'storage-ack' : 'vm-reconcile');
     const candidates = orderCoresFirst(this.#deps.listConnectedPeers(), (peer) => peer.core)
       .slice(0, this.#maxCandidates);
 
@@ -553,7 +573,8 @@ export class OnDemandAgentsPhonebookFetcher {
         // is not. Also stop once every wanted curator is in.
         if (networkPhonebook || budget.signal.aborted) break;
         if (
-          (await this.#unresolvedWants(budget.signal)).length === 0
+          !this.#wantsNetwork
+          && (await this.#unresolvedWants(budget.signal)).length === 0
           && (await this.#unresolvedWallets(budget.signal)).size === 0
         ) break;
       }
@@ -581,6 +602,7 @@ export class OnDemandAgentsPhonebookFetcher {
     // Graphs that asked while this fetch ran are served by the same phonebook.
     const wanted = [...this.#wants.keys()];
     this.#wants.clear();
+    this.#wantsNetwork = false;
     const wantedWallets = new Map(this.#wantedWallets);
     this.#wantedWallets.clear();
     const unresolved = new Set(await this.#unresolvedWantsOf(wanted, lifetime));
@@ -696,6 +718,7 @@ export class OnDemandAgentsPhonebookFetcher {
     if (this.#rechecks >= this.#noPeerMaxRetries) {
       // Stop polling; the next subscribe or reconcile pass asks again.
       this.#wants.clear();
+      this.#wantsNetwork = false;
       return;
     }
     this.#rechecks += 1;

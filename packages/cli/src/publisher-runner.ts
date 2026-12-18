@@ -822,6 +822,7 @@ function createV10ACKProviderForPublisher(
         chain.verifyACKIdentityDetailed!(recoveredAddress, claimedIdentityId, options),
     } : {}),
     log: transport.log,
+    onRoundSettled: transport.onRoundSettled,
   });
 
   return async (params: V10ACKProviderParams) => {

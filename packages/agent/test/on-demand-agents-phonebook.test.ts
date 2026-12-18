@@ -1235,3 +1235,73 @@ describe('OnDemandAgentsPhonebookFetcher.ensureWallets (#2849)', () => {
     expect(h.syncCalls).toHaveLength(1);
   });
 });
+
+describe('OnDemandAgentsPhonebookFetcher — network phonebook for StorageACK rounds', () => {
+  it('fetches with the storage-ack trigger and walks past partial answers to a network phonebook', async () => {
+    const h = createHarness({
+      maxPeers: 5,
+      peers: [{ peerId: CORE_A, core: true }, { peerId: EDGE, core: false }, { peerId: CORE_B, core: true }],
+      sync: async (peerId) => peerId === CORE_A
+        ? { fetchedTriples: 900, insertedTriples: 900, complete: false }
+        : complete(peerId === CORE_B ? AGENTS_PHONEBOOK_MIN_NETWORK_TRIPLES : 40),
+    });
+
+    h.fetcher.requestNetworkPhonebook();
+    h.fetcher.requestNetworkPhonebook();
+    await h.fetcher.whenIdle();
+
+    expect(h.syncCalls.map(({ peerId }) => peerId)).toEqual([CORE_A, CORE_B]);
+    expect(h.info).toHaveLength(1);
+    expect(h.info[0]).toContain('trigger=storage-ack');
+    expect(h.info[0]).toContain('outcome=complete');
+
+    // The cooldown drops a later request instead of keeping it for later.
+    h.fetcher.requestNetworkPhonebook();
+    await h.fetcher.whenIdle();
+    expect(h.syncCalls).toHaveLength(2);
+    h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS);
+    h.fetcher.request(CG, 'subscribe');
+    await h.fetcher.whenIdle();
+    expect(h.info.at(-1)).toContain('trigger=subscribe');
+  });
+
+  it('waits for a usable peer, and asks nothing while disabled or closed', async () => {
+    const h = createHarness({ peers: [] });
+    h.setEnabled(false);
+    h.fetcher.requestNetworkPhonebook();
+    await h.fetcher.whenIdle();
+    expect(h.debug).toEqual([]);
+
+    h.setEnabled(true);
+    h.fetcher.requestNetworkPhonebook();
+    await h.fetcher.whenIdle();
+    expect(h.debug.some((line) => line.includes('trigger=storage-ack'))).toBe(true);
+    h.peers.push({ peerId: CORE_A, core: true });
+    await vi.waitFor(() => expect(h.syncCalls).toHaveLength(1));
+    await h.fetcher.whenIdle();
+    expect(h.info[0]).toContain('trigger=storage-ack');
+
+    await h.fetcher.close();
+    h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS);
+    h.fetcher.requestNetworkPhonebook();
+    await h.fetcher.whenIdle();
+    expect(h.syncCalls).toHaveLength(1);
+  });
+
+  it('never throws into its caller', () => {
+    const h = createHarness();
+    vi.mocked(h.deps.isEnabled).mockImplementation(() => { throw new Error('broken'); });
+    expect(() => h.fetcher.requestNetworkPhonebook()).not.toThrow();
+  });
+
+  it('stops re-checking for a peer after its bound and drops the request', async () => {
+    const h = createHarness({ peers: [], noPeerMaxRetries: 1 });
+    h.fetcher.requestNetworkPhonebook();
+    await h.fetcher.whenIdle();
+    await vi.waitFor(() => expect(h.debug.filter((line) => line.includes('trigger=storage-ack'))).toHaveLength(2));
+    await h.fetcher.whenIdle();
+    h.peers.push({ peerId: CORE_A, core: true });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(h.syncCalls).toEqual([]);
+  });
+});

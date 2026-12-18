@@ -18,13 +18,34 @@ export interface ACKCanonicalCandidatePeerSelectionInput {
   capability?: ACKCapabilitySelectionPolicy;
   protocol?: StorageACKProtocol;
   selfPeerId?: string;
+  /**
+   * Sharding-table ranking. When set, candidates are ordered self, recently
+   * ACK-healthy peers, connected table members, newly dialed members by
+   * stake, then connected Cores of unknown identity. Protocol preference and
+   * preferred peers still order peers within each of those tiers.
+   */
+  table?: ACKTableCandidateRanking;
 }
 
-type ACKCandidateTierName = 'requestedProtocol' | 'confirmedCore' | 'rest';
+export interface ACKTableCandidateRanking {
+  /** Peers whose ACK verified recently and that have not failed since. */
+  readonly ackHealthy: ReadonlySet<string>;
+  /** Peers that hold an identity in the publish chain's sharding table. */
+  readonly members: ReadonlySet<string>;
+  /** Members this round connected to. */
+  readonly dialed: ReadonlySet<string>;
+  /** Table position by stake, strongest first; orders the dialed tier. */
+  readonly stakeRank: ReadonlyMap<string, number>;
+}
+
+type ACKTableTierName = 'ackHealthy' | 'tableMember' | 'tableDialed';
+type ACKCandidateTierName = 'requestedProtocol' | 'confirmedCore' | 'rest' | ACKTableTierName;
 
 interface ACKCandidateTier {
   name: ACKCandidateTierName;
   peers: string[];
+  /** Already in final order: preferred peers only break ties. */
+  ranked?: boolean;
 }
 
 export interface ACKCanonicalCandidatePeerDiagnostic {
@@ -81,7 +102,42 @@ function rankPreferredWithinTier(ids: readonly string[], preferred: ReadonlySet<
 }
 
 function flattenTiers(tiers: readonly ACKCandidateTier[], preferred: ReadonlySet<string>): string[] {
-  return tiers.flatMap((tier) => rankPreferredWithinTier(tier.peers, preferred));
+  return tiers.flatMap((tier) => tier.ranked ? tier.peers : rankPreferredWithinTier(tier.peers, preferred));
+}
+
+function tableTierOf(peerId: string, table: ACKTableCandidateRanking): ACKTableTierName | undefined {
+  if (table.ackHealthy.has(peerId)) return 'ackHealthy';
+  if (!table.members.has(peerId)) return undefined;
+  return table.dialed.has(peerId) ? 'tableDialed' : 'tableMember';
+}
+
+function byStakeThenPreferred(
+  ids: readonly string[],
+  stakeRank: ReadonlyMap<string, number>,
+  preferred: ReadonlySet<string>,
+): string[] {
+  const rank = (id: string) => stakeRank.get(id) ?? Number.MAX_SAFE_INTEGER;
+  return ids
+    .map((id, index) => ({ id, index }))
+    .sort((a, b) => rank(a.id) - rank(b.id)
+      || Number(preferred.has(b.id)) - Number(preferred.has(a.id))
+      || a.index - b.index)
+    .map(({ id }) => id);
+}
+
+/** Table source is the outer order; the protocol tiers stay the inner order. */
+function applyTableRanking(
+  tiers: readonly ACKCandidateTier[],
+  table: ACKTableCandidateRanking,
+  preferred: ReadonlySet<string>,
+): ACKCandidateTier[] {
+  const sources: readonly (ACKTableTierName | undefined)[] = ['ackHealthy', 'tableMember', 'tableDialed', undefined];
+  return sources.flatMap((source) => tiers.map((tier): ACKCandidateTier => {
+    const peers = tier.peers.filter((id) => tableTierOf(id, table) === source);
+    return source === 'tableDialed'
+      ? { name: source, peers: byStakeThenPreferred(peers, table.stakeRank, preferred), ranked: true }
+      : { name: source ?? tier.name, peers };
+  }));
 }
 
 function buildCandidateTiers(input: {
@@ -171,11 +227,12 @@ export function selectCanonicalACKCandidatePeersWithDiagnostics(
   const eligible = input.verifiedSameNetworkPeerIds
     ? allowlisted.filter((id) => input.verifiedSameNetworkPeerIds!.has(id))
     : allowlisted;
-  const tiers = buildCandidateTiers({
+  const protocolTiers = buildCandidateTiers({
     connected: eligible,
     corePeers: capability?.corePeers,
     requestedProtocolPeers: capability?.requestedProtocolPeers,
   });
+  const tiers = input.table ? applyTableRanking(protocolTiers, input.table, preferredACKPeers) : protocolTiers;
 
   const remotePeers = flattenTiers(tiers, preferredACKPeers);
 

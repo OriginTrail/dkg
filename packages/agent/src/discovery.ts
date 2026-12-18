@@ -183,6 +183,31 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     return result.bindings.slice(0, 128).map(row => stripQuotes(row['peerId']));
   }
 
+  /**
+   * Core profiles that name their node's agent address, newest first. Routing
+   * hints only: StorageACK rounds map them to sharding-table identities and
+   * prove each one with a signed ACK.
+   */
+  async findCoreAgentAddresses(options: { limit: number; signal?: AbortSignal }): Promise<{ peerId: string; agentAddress: string }[]> {
+    const limit = Math.max(1, Math.min(Math.floor(options.limit), MAX_AGENT_PEER_PAGE_SIZE));
+    const result = await this.engine.query(`
+      SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) (STR(?storedAddress) AS ?agentAddress) (STR(?storedLastSeen) AS ?lastSeen) WHERE {
+        ?agent a <${DKG}Agent> ;
+               <${DKG}nodeRole> "core" ;
+               <${DKG}peerId> ?storedPeerId ;
+               <${DKG}agentAddress> ?storedAddress .
+        OPTIONAL { ?agent <${DKG}lastSeen> ?storedLastSeen }
+      }
+      ORDER BY DESC(?lastSeen)
+      LIMIT ${limit}
+    `, { contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH, signal: options.signal, source: 'discovery.findCoreAgentAddresses' });
+    options.signal?.throwIfAborted();
+    return result.bindings.slice(0, limit).map((row) => ({
+      peerId: stripQuotes(row['peerId'] ?? ''),
+      agentAddress: stripQuotes(row['agentAddress'] ?? ''),
+    })).filter((row) => row.peerId.length > 0 && row.agentAddress.length > 0);
+  }
+
   async findAgents(options: {
     framework?: string;
     agentAddress?: string;

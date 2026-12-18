@@ -1,0 +1,298 @@
+/**
+ * StorageACK candidates from the publish chain's sharding table. A round maps
+ * table identities to peers ({@link CoreTableDirectory}), dials the members it
+ * is not connected to ({@link CoreTableReachability}), then lets the usual
+ * discovery round preflight, probe and rank them with the connected Cores.
+ * When the round is decided it learns which peers ACKed, and logs one line
+ * that says what happened to every table member.
+ */
+
+import { boundedDeclineCodeLabel } from '@origintrail-official/dkg-core';
+import type {
+  ACKCanonicalCandidatePeerSelectionResult,
+  ACKRoundSettlement,
+  ACKTableCandidateRanking,
+} from '@origintrail-official/dkg-publisher';
+import {
+  CoreTableDirectory,
+  type CoreTableDirectoryPorts,
+  type CoreTableSnapshot,
+} from './core-table-directory.js';
+import {
+  CORE_TABLE_DIAL_PHASE_MS,
+  CoreTableReachability,
+  type CoreTableReachabilityPorts,
+  type CoreTableUnreachableReason,
+} from './core-table-reachability.js';
+
+/** An ACK this recent, with no failure since, ranks a peer first. */
+export const ACK_HEALTHY_WINDOW_MS = 15 * 60_000;
+const MAX_HEALTH_ENTRIES = 1024;
+const MAX_LOGGED_UNREACHABLE = 16;
+const ACK_DECLINE_PREFIX = 'STORAGE_ACK_DECLINE:';
+
+export interface CoreTableACKRoundsPorts extends CoreTableDirectoryPorts, CoreTableReachabilityPorts {
+  /** Live connected peers, without this node. */
+  connectedPeers(): string[];
+  isAcceptedPeer(peerId: string): boolean;
+  /** The peer is known to serve this StorageACK protocol. */
+  isACKCapable(peerId: string, protocol: string): boolean;
+  /** Ask for the network phonebook; called when a member has no known peer. */
+  requestPhonebook?(): void;
+  log(message: string, protocol: string): void;
+}
+
+export interface CoreTableRoundInput {
+  readonly protocol: string;
+  readonly requiredACKs: number;
+  readonly ackCandidatePeerIds?: readonly string[];
+  /** This node may ACK its own publish. */
+  readonly localAvailable: boolean;
+  /** The discovery round over `connectedPeers`, ranked by `table`. */
+  resolveRound(
+    connectedPeers: readonly string[],
+    table: ACKTableCandidateRanking,
+  ): Promise<ACKCanonicalCandidatePeerSelectionResult>;
+}
+
+interface RoundPlan {
+  readonly protocol: string;
+  readonly table: number;
+  readonly resolved: number;
+  readonly connected: number;
+  readonly dialed: number;
+  readonly admitted: number;
+  readonly capable: number;
+  /** Members this round did not ask, by identity. */
+  readonly notAsked: ReadonlyMap<bigint, CoreTableUnreachableReason>;
+}
+
+interface PeerHealth {
+  ackAt: number;
+  failedAt: number;
+}
+
+function message(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function peerIdSet(ids: readonly string[] | undefined): Set<string> {
+  return new Set((ids ?? []).map((id) => id.trim()).filter((id) => id.length > 0));
+}
+
+function formatCounts(counts: ReadonlyMap<string, number>): string {
+  return `{${[...counts].map(([code, n]) => `${code}:${n}`).join(',')}}`;
+}
+
+export class CoreTableACKRounds {
+  readonly directory: CoreTableDirectory;
+  private readonly reachability: CoreTableReachability;
+  private readonly plans = new WeakMap<readonly string[], RoundPlan>();
+  private readonly health = new Map<string, PeerHealth>();
+
+  constructor(private readonly ports: CoreTableACKRoundsPorts) {
+    this.directory = new CoreTableDirectory(ports);
+    this.reachability = new CoreTableReachability(ports);
+  }
+
+  private now(): number { return this.ports.now?.() ?? Date.now(); }
+
+  /** The round's candidates; undefined when no table was ever read, so the caller asks connected Cores. */
+  async resolve(input: CoreTableRoundInput): Promise<ACKCanonicalCandidatePeerSelectionResult | undefined> {
+    let snapshot: CoreTableSnapshot;
+    try {
+      snapshot = await this.directory.snapshot();
+    } catch (err) {
+      this.ports.log(`[ACKCollector] Sharding table unavailable, asking connected Cores only: ${message(err)}`, input.protocol);
+      return undefined;
+    }
+    const deadline = this.now() + CORE_TABLE_DIAL_PHASE_MS;
+    const connectedBefore = new Set(this.ports.connectedPeers());
+    const dialed = new Set<string>();
+    const failed = new Map<string, CoreTableUnreachableReason>();
+    await this.dial(snapshot, input, dialed, failed, deadline);
+    let selection = await this.select(snapshot, input, dialed);
+    if (selection.peers.length < input.requiredACKs && !snapshot.fresh) {
+      // Members may have joined since the cached read: read the chain again
+      // before this round is left short of quorum.
+      const known = new Set(snapshot.members.map((member) => member.peerId));
+      const fresh = await this.directory.snapshot({ fresh: true }).catch(() => undefined);
+      if (fresh) snapshot = fresh;
+      if (fresh?.members.some((member) => member.peerId && !known.has(member.peerId))) {
+        await this.dial(snapshot, input, dialed, failed, deadline);
+        selection = await this.select(snapshot, input, dialed);
+      }
+    }
+    const plan = this.plan(snapshot, input, selection, connectedBefore, dialed, failed);
+    if (plan.table > plan.resolved) this.ports.requestPhonebook?.();
+    this.plans.set(selection.peers, plan);
+    return selection;
+  }
+
+  private async dial(
+    snapshot: CoreTableSnapshot,
+    input: CoreTableRoundInput,
+    dialed: Set<string>,
+    failed: Map<string, CoreTableUnreachableReason>,
+    deadline: number,
+  ): Promise<void> {
+    const allowlist = peerIdSet(input.ackCandidatePeerIds);
+    const targets = snapshot.members.flatMap((member) => member.peerId && member.source !== 'self'
+      && !failed.has(member.peerId) && (allowlist.size === 0 || allowlist.has(member.peerId))
+      ? [{ peerId: member.peerId, stakeRank: member.stakeRank }]
+      : []);
+    if (targets.length === 0) return;
+    const result = await this.reachability.reach(targets, { budgetMs: Math.max(0, deadline - this.now()) });
+    for (const peerId of result.dialed) dialed.add(peerId);
+    for (const [peerId, reason] of result.unreachable) failed.set(peerId, reason);
+  }
+
+  private select(
+    snapshot: CoreTableSnapshot,
+    input: CoreTableRoundInput,
+    dialed: ReadonlySet<string>,
+  ): Promise<ACKCanonicalCandidatePeerSelectionResult> {
+    const members = new Set<string>();
+    const stakeRank = new Map<string, number>();
+    for (const member of snapshot.members) {
+      if (!member.peerId || member.source === 'self') continue;
+      members.add(member.peerId);
+      if (!stakeRank.has(member.peerId)) stakeRank.set(member.peerId, member.stakeRank);
+    }
+    return input.resolveRound(this.ports.connectedPeers(), {
+      ackHealthy: this.healthyPeers(), members, dialed, stakeRank,
+    });
+  }
+
+  private plan(
+    snapshot: CoreTableSnapshot,
+    input: CoreTableRoundInput,
+    selection: ACKCanonicalCandidatePeerSelectionResult,
+    connectedBefore: ReadonlySet<string>,
+    dialed: ReadonlySet<string>,
+    failed: ReadonlyMap<string, CoreTableUnreachableReason>,
+  ): RoundPlan {
+    const asked = new Set(selection.peers);
+    const live = new Set(this.ports.connectedPeers());
+    const allowlist = peerIdSet(input.ackCandidatePeerIds);
+    const notAsked = new Map<bigint, CoreTableUnreachableReason>();
+    let resolved = 0;
+    let connected = 0;
+    let admitted = 0;
+    let capable = 0;
+    for (const member of snapshot.members) {
+      const peerId = member.peerId;
+      if (!peerId) {
+        notAsked.set(member.identityId, 'unresolved');
+        continue;
+      }
+      resolved++;
+      if (member.source === 'self') {
+        if (!input.localAvailable) notAsked.set(member.identityId, 'no-ack-protocol');
+        continue;
+      }
+      if (connectedBefore.has(peerId)) connected++;
+      const accepted = live.has(peerId) && this.ports.isAcceptedPeer(peerId);
+      const supportsACK = accepted && this.ports.isACKCapable(peerId, input.protocol);
+      if (accepted) admitted++;
+      if (supportsACK) capable++;
+      if (asked.has(peerId)) continue;
+      notAsked.set(member.identityId, allowlist.size > 0 && !allowlist.has(peerId) ? 'not-allowlisted'
+        : failed.get(peerId)
+          ?? (!live.has(peerId) ? 'dial-failed'
+            : this.ports.isQuarantined(peerId) ? 'quarantined'
+              : accepted && !supportsACK ? 'no-ack-protocol' : 'not-admitted'));
+    }
+    return {
+      protocol: input.protocol,
+      table: snapshot.members.length,
+      resolved,
+      connected,
+      dialed: snapshot.members.filter((member) => member.peerId && dialed.has(member.peerId)).length,
+      admitted,
+      capable,
+      notAsked,
+    };
+  }
+
+  private healthyPeers(): ReadonlySet<string> {
+    const now = this.now();
+    const healthy = new Set<string>();
+    for (const [peerId, health] of this.health) {
+      if (health.ackAt > health.failedAt && now - health.ackAt <= ACK_HEALTHY_WINDOW_MS) healthy.add(peerId);
+    }
+    return healthy;
+  }
+
+  private mark(peerId: string, field: keyof PeerHealth, at: number): void {
+    const health = this.health.get(peerId) ?? { ackAt: Number.NEGATIVE_INFINITY, failedAt: Number.NEGATIVE_INFINITY };
+    health[field] = at;
+    this.health.delete(peerId);
+    this.health.set(peerId, health);
+    if (this.health.size > MAX_HEALTH_ENTRIES) this.health.delete(this.health.keys().next().value as string);
+  }
+
+  /** Learn from a decided round; a round that missed quorum makes the next one re-read the table. */
+  settle(round: ACKRoundSettlement): void {
+    const now = this.now();
+    for (const ack of round.acks) {
+      if (round.identityVerified) this.directory.learnACK(ack.nodeIdentityId, ack.peerId);
+      this.mark(ack.peerId, 'ackAt', now);
+    }
+    const declined = new Map<string, number>();
+    let failed = 0;
+    for (const outcome of round.outcomes) {
+      const reason = outcome.reason;
+      // No terminal reason means no answer yet, as with `no_response`.
+      if (!reason || reason === 'ACK' || reason.startsWith('ACK:') || reason === 'no_response') continue;
+      this.mark(outcome.peerId, 'failedAt', now);
+      if (reason.startsWith(ACK_DECLINE_PREFIX)) {
+        const code = boundedDeclineCodeLabel(reason.slice(ACK_DECLINE_PREFIX.length));
+        declined.set(code, (declined.get(code) ?? 0) + 1);
+      } else {
+        failed++;
+      }
+    }
+    if (round.acks.length < round.required) this.directory.invalidate();
+    const plan = this.plans.get(round.candidates);
+    if (!plan) return;
+    this.plans.delete(round.candidates);
+    const unreachable = [...plan.notAsked].slice(0, MAX_LOGGED_UNREACHABLE)
+      .map(([identityId, reason]) => `${identityId}:${reason}`);
+    if (plan.notAsked.size > MAX_LOGGED_UNREACHABLE) unreachable.push(`+${plan.notAsked.size - MAX_LOGGED_UNREACHABLE}`);
+    this.ports.log(
+      `[ACKCollector] Sharding-table round (protocol=${plan.protocol}): table=${plan.table} ` +
+      `resolved=${plan.resolved} unresolved=${plan.table - plan.resolved} connected=${plan.connected} ` +
+      `dialed=${plan.dialed} admitted=${plan.admitted} capable=${plan.capable} asked=${round.candidates.length} ` +
+      `acked=${round.acks.length}/${round.required} declined=${formatCounts(declined)} failed=${failed} ` +
+      `notAsked=${plan.notAsked.size} unreachable=${unreachable.join(',') || 'none'}`,
+      plan.protocol,
+    );
+  }
+}
+
+const roundsByHost = new WeakMap<object, Map<string, CoreTableACKRounds>>();
+
+/** One table source per agent and publish chain, created on first use. */
+export function coreTableACKRoundsFor(
+  host: object,
+  chainId: string,
+  create: () => CoreTableACKRounds,
+): CoreTableACKRounds {
+  let byChain = roundsByHost.get(host);
+  if (!byChain) {
+    byChain = new Map();
+    roundsByHost.set(host, byChain);
+  }
+  let rounds = byChain.get(chainId);
+  if (!rounds) {
+    rounds = create();
+    byChain.set(chainId, rounds);
+  }
+  return rounds;
+}
+
+/** The table source if a round ever created one; settling never creates one. */
+export function peekCoreTableACKRounds(host: object, chainId: string): CoreTableACKRounds | undefined {
+  return roundsByHost.get(host)?.get(chainId);
+}

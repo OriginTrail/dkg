@@ -6,6 +6,7 @@ export interface ACKTransport {
   sendP2P: ACKCollectorDeps['sendP2P'];
   getConnectedCorePeers: ACKCollectorDeps['getConnectedCorePeers'];
   log?: ACKCollectorDeps['log'];
+  onRoundSettled?: ACKCollectorDeps['onRoundSettled'];
 }
 
 export type ACKTransportFactory = () => ACKTransport;

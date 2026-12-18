@@ -1,0 +1,196 @@
+/**
+ * The publish chain's sharding table, mapped to the peers that answer for its
+ * identities. The chain lists identities, not peer ids, so each member's peer
+ * comes from the strongest evidence we hold, in this order: the publisher
+ * itself; a peer whose earlier StorageACK verified for that identity; the
+ * agents phonebook, whose profile address maps to that identity on chain.
+ * A phonebook peer is only a peer to try: it never excludes one, and its ACK is verified like any other.
+ */
+
+export interface CoreTableNode {
+  readonly identityId: bigint;
+  readonly stake: bigint;
+}
+
+export type CoreTablePeerSource = 'self' | 'ack' | 'phonebook';
+
+export interface CoreTableMember {
+  readonly identityId: bigint;
+  readonly stake: bigint;
+  /** Position by stake, strongest first. */
+  readonly stakeRank: number;
+  readonly peerId?: string;
+  readonly source?: CoreTablePeerSource;
+}
+
+export interface CoreTableSnapshot {
+  readonly members: readonly CoreTableMember[];
+  /** True when this snapshot read the chain instead of the cache. */
+  readonly fresh: boolean;
+}
+
+export interface CoreProfileHint {
+  readonly peerId: string;
+  readonly agentAddress: string;
+}
+
+export interface CoreTableDirectoryPorts {
+  /** Read the table; `fresh` bypasses chain-side caches. */
+  readTable(fresh: boolean): Promise<readonly CoreTableNode[]>;
+  /** Core profiles from the agents phonebook, newest first. */
+  findCoreProfiles(limit: number): Promise<readonly CoreProfileHint[]>;
+  /** 0n when the address holds no identity. */
+  identityIdForAddress?(address: string): Promise<bigint>;
+  /** The publisher's own identity, 0n for none. */
+  selfIdentityId(): Promise<bigint>;
+  readonly selfPeerId: string;
+  now?(): number;
+}
+
+export const CORE_TABLE_CACHE_MS = 60_000;
+export const CORE_TABLE_ADDRESS_CACHE_MS = 30 * 60_000;
+/** Profiles read per refresh, newest first. */
+export const CORE_TABLE_PROFILE_LIMIT = 256;
+/** Chain lookups for addresses not yet cached, per refresh. */
+export const CORE_TABLE_LOOKUPS_PER_REFRESH = 32;
+const LOOKUP_CONCURRENCY = 4;
+const MAX_REMEMBERED = 1024;
+
+const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
+
+function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > MAX_REMEMBERED) map.delete(map.keys().next().value as K);
+}
+
+function rankByStake(nodes: readonly CoreTableNode[]): CoreTableNode[] {
+  const byIdentity = new Map<bigint, CoreTableNode>();
+  for (const node of nodes) if (node.identityId > 0n && !byIdentity.has(node.identityId)) byIdentity.set(node.identityId, node);
+  return [...byIdentity.values()].sort((a, b) => (a.stake === b.stake
+    ? (a.identityId < b.identityId ? -1 : 1)
+    : (a.stake > b.stake ? -1 : 1)));
+}
+
+export class CoreTableDirectory {
+  private cached?: { nodes: readonly CoreTableNode[]; readAt: number };
+  private reading?: Promise<readonly CoreTableNode[]>;
+  /** identity → peer, per chain, from ACKs whose signer verified for that identity. */
+  private readonly ackPeers = new Map<bigint, string>();
+  private readonly phonebookPeers = new Map<bigint, string>();
+  private readonly addressIdentity = new Map<string, { identityId: bigint; at: number }>();
+  private selfIdentity?: { identityId: bigint; at: number };
+
+  constructor(private readonly ports: CoreTableDirectoryPorts) {}
+
+  private now(): number { return this.ports.now?.() ?? Date.now(); }
+
+  /** Make the next snapshot read the chain; the old table stays as the fallback. */
+  invalidate(): void { if (this.cached) this.cached = { ...this.cached, readAt: Number.NEGATIVE_INFINITY }; }
+
+  /** Remember the peer whose ACK verified for `identityId`. */
+  learnACK(identityId: bigint, peerId: string): void {
+    if (identityId <= 0n || peerId.length === 0) return;
+    for (const [identity, peer] of this.ackPeers) {
+      if (peer === peerId && identity !== identityId) this.ackPeers.delete(identity);
+    }
+    remember(this.ackPeers, identityId, peerId);
+  }
+
+  /**
+   * The table with each member's best-known peer. Reads the chain when asked
+   * to or when the cached read is older than {@link CORE_TABLE_CACHE_MS}; a
+   * failed read falls back to the last table read, and throws without one.
+   */
+  async snapshot(options: { fresh?: boolean } = {}): Promise<CoreTableSnapshot> {
+    const cached = this.cached;
+    let fresh = options.fresh === true || !cached || this.now() - cached.readAt >= CORE_TABLE_CACHE_MS;
+    let nodes = cached?.nodes ?? [];
+    if (fresh) {
+      try {
+        nodes = await this.read(options.fresh === true);
+        await this.refreshPhonebook(nodes);
+      } catch (err) {
+        if (!cached) throw err;
+        fresh = false;
+      }
+    }
+    const selfIdentity = await this.ownIdentity();
+    const members = nodes.map((node, stakeRank): CoreTableMember => {
+      const base = { identityId: node.identityId, stake: node.stake, stakeRank };
+      if (selfIdentity === node.identityId) return { ...base, peerId: this.ports.selfPeerId, source: 'self' };
+      const ackPeer = this.ackPeers.get(node.identityId);
+      if (ackPeer) return { ...base, peerId: ackPeer, source: 'ack' };
+      const phonebookPeer = this.phonebookPeers.get(node.identityId);
+      return phonebookPeer ? { ...base, peerId: phonebookPeer, source: 'phonebook' } : base;
+    });
+    return { members, fresh };
+  }
+
+  private async read(bypassChainCache: boolean): Promise<readonly CoreTableNode[]> {
+    if (!this.reading) {
+      this.reading = this.ports.readTable(bypassChainCache)
+        .then((nodes) => {
+          const ranked = rankByStake(nodes);
+          this.cached = { nodes: ranked, readAt: this.now() };
+          return ranked;
+        })
+        .finally(() => { this.reading = undefined; });
+    }
+    return this.reading;
+  }
+
+  /** A found identity is kept; "none" is asked again after the address cache period. */
+  private async ownIdentity(): Promise<bigint | undefined> {
+    const known = this.selfIdentity;
+    if (known && (known.identityId > 0n || this.now() - known.at < CORE_TABLE_ADDRESS_CACHE_MS)) return known.identityId;
+    try {
+      this.selfIdentity = { identityId: await this.ports.selfIdentityId(), at: this.now() };
+    } catch {
+      return known?.identityId;
+    }
+    return this.selfIdentity.identityId;
+  }
+
+  /** Map unmapped members through profile addresses; a failed read keeps the last mapping. */
+  private async refreshPhonebook(nodes: readonly CoreTableNode[]): Promise<void> {
+    const lookup = this.ports.identityIdForAddress?.bind(this.ports);
+    if (!lookup) return;
+    const members = new Set(nodes.map((node) => node.identityId));
+    const wanted = new Set([...members].filter((identity) => !this.ackPeers.has(identity)));
+    if (wanted.size === 0) return;
+    let profiles: readonly CoreProfileHint[];
+    try {
+      profiles = await this.ports.findCoreProfiles(CORE_TABLE_PROFILE_LIMIT);
+    } catch {
+      return;
+    }
+    const now = this.now();
+    const byAddress = new Map<string, string>();
+    for (const profile of profiles) {
+      if (!ADDRESS.test(profile.agentAddress) || profile.peerId.length === 0) continue;
+      const address = profile.agentAddress.toLowerCase();
+      if (!byAddress.has(address)) byAddress.set(address, profile.peerId);
+    }
+    const uncached = [...byAddress.keys()].filter((address) => {
+      const cached = this.addressIdentity.get(address);
+      return !cached || now - cached.at >= CORE_TABLE_ADDRESS_CACHE_MS;
+    }).slice(0, CORE_TABLE_LOOKUPS_PER_REFRESH);
+    for (let offset = 0; offset < uncached.length; offset += LOOKUP_CONCURRENCY) {
+      await Promise.all(uncached.slice(offset, offset + LOOKUP_CONCURRENCY).map(async (address) => {
+        try {
+          remember(this.addressIdentity, address, { identityId: await lookup(address), at: now });
+        } catch {
+          // An unread address is tried again on the next refresh.
+        }
+      }));
+    }
+    const mapped = new Map<bigint, string>();
+    for (const [address, peerId] of byAddress) {
+      const identityId = this.addressIdentity.get(address)?.identityId;
+      if (identityId !== undefined && wanted.has(identityId) && !mapped.has(identityId)) mapped.set(identityId, peerId);
+    }
+    for (const identity of this.phonebookPeers.keys()) if (!members.has(identity)) this.phonebookPeers.delete(identity);
+    for (const [identityId, peerId] of mapped) remember(this.phonebookPeers, identityId, peerId);
+  }
+}
