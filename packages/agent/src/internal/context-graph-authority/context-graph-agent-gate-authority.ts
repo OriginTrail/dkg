@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { ethers } from 'ethers';
-import type { ContextGraphReadAuthorityInput } from '../../context-graph-read-authority.js';
+import { selectUnregisteredReadSource, type ContextGraphReadAuthorityInput } from '../../context-graph-read-authority.js';
 import type { DKGAgent } from '../../dkg-agent.js';
 
 import type {
@@ -139,10 +139,8 @@ export async function resolveCallerMetadataGate(
     checkAuthority: async phase => {
       if (phase === 'initial') return null;
       const current = await input.getRegisteredAuthority();
-      const local = input.sources();
-      if (current.kind === 'unregistered' && !current.approvedPrivateReplicaAuthority
-        && local.resolveRfc64PrivateRoster() === undefined && !local.hasAcceptedRfc64PublicPolicy
-        && !local.isPendingMetadata) return null;
+      if (current.kind === 'unregistered'
+        && selectUnregisteredReadSource(input.sources(), current).kind === 'legacy') return null;
       return { kind: 'unavailable', reason: 'local-existence-unavailable' };
     },
   });

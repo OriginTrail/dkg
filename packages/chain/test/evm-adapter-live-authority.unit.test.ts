@@ -85,6 +85,26 @@ describe('EVM adapter: one-read live context graph authority', () => {
     expect(backup.send).not.toHaveBeenCalled();
   });
 
+  it('restarts the pinned reads before the caller deadline when the primary roster stalls', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, primary, backup, hash, abi } = namedProviders();
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 2_000);
+      primary.send.mockImplementationOnce(() => new Promise(() => {}));
+      backup.send.mockResolvedValueOnce(abi.encodeFunctionResult('getContextGraph', [OTHER, [MEMBER], 0, true, 1, 1, 0, OTHER, 0]));
+      const request = adapter.getNamedContextGraphLiveAuthority(7n, hash, { signal: controller.signal });
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(primary.send).toHaveBeenCalledTimes(2);
+      expect(backup.send.mock.calls.map(([, [, anchor]]) => anchor)).toEqual([
+        { blockHash: '0x' + '22'.repeat(32), requireCanonical: true },
+        { blockHash: '0x' + '22'.repeat(32), requireCanonical: true },
+      ]);
+      await expect(request).resolves.toMatchObject({ active: true, accessPolicy: 1 });
+      expect(controller.signal.aborted).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('restarts both canonical reads on the backup after a primary roster failure', async () => {
     const { adapter, primary, backup, hash, abi } = namedProviders();
     primary.send.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' }));

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { validateContextGraphId } from '@origintrail-official/dkg-core';
+import { contextGraphDataUri, contextGraphStorageOwnerCandidates, validateContextGraphId } from '@origintrail-official/dkg-core';
 import { holdsContextGraphGraphs, holdsReadPartition } from './context-graph-held-graphs.js';
 import type { ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -54,10 +54,15 @@ export async function holdsReadAccessGraph(agent: DKGAgent, id: string, signal: 
   signal.throwIfAborted();
   if (agent.keepsContextGraphLocally(id)
     || (await agent.getOwnCgMetaFacts(id, { signal })).declared) return true;
-  // An undeclared legacy id below a reserved partition has no unambiguous
-  // graph URI of its own. Even an exact match can belong to its parent.
-  if (id.includes('/_')) return false;
-  return holdsContextGraphGraphs(agent.store, id, signal, graph =>
-      holdsReadPartition(id, graph, signal, async owner =>
-        agent.keepsContextGraphLocally(owner) || (await agent.getOwnCgMetaFacts(owner, { signal })).declared));
+  // An exact URI can be an ordinary subgraph of its parent. An independent
+  // partition can still establish holdings unless a competing owner is local.
+  const owners = contextGraphStorageOwnerCandidates(contextGraphDataUri(id));
+  if (!owners?.includes(id) || id.includes('/_')) return false;
+  const isLocal = async (owner: string) => agent.keepsContextGraphLocally(owner)
+    || (await agent.getOwnCgMetaFacts(owner, { signal })).declared;
+  for (const owner of owners) {
+    if (owner !== id && await isLocal(owner)) return false;
+  }
+  return holdsContextGraphGraphs(agent.store, id, signal,
+    graph => holdsReadPartition(id, graph, signal, isLocal), owners.length === 1);
 }

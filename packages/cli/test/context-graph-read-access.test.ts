@@ -117,9 +117,15 @@ describe('targeted Context Graph read precondition', () => {
     expect(await request('agent')).toEqual(denied);
     expect(agent.contextGraphExists).not.toHaveBeenCalled();
     expect(await request('agent')).toEqual(denied);
-    expect(agent.store.hasGraph).toHaveBeenCalledTimes(2);
+    // A wallet/name root is also the URI of the wallet graph's subgraph.
     agent.store.hasGraph.mockResolvedValue(true);
+    expect(await request('agent')).toEqual(denied);
+    expect(agent.store.hasGraph).not.toHaveBeenCalled();
+    agent.getOwnCgMetaFacts.mockImplementation(async key => ({ declared: key === graphId }));
     expect((await request('agent')).status).toBe(200);
+    agent.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
+    expect((await request('agent', '/api/context-graph/simple/read-access')).status).toBe(200);
+    expect(agent.store.hasGraph).toHaveBeenCalledTimes(2);
   });
   it('withholds the grant when the second explicit legacy policy disappears', async () => {
     agent.resolveCallerReadEvidence.mockResolvedValue(legacy);
@@ -285,6 +291,7 @@ describe('targeted Context Graph read precondition', () => {
       const native = Object.assign(Object.create(DKGAgent.prototype), {
         config: {}, chain: {}, hasAcceptedRfc64UnregisteredAuthorityV1: () => false,
         resolveContextGraphNameHashBindingTarget: () => null,
+        contextGraphMetaProjection: { peerGateRevision: { read: () => 0 } },
         store: { query }, localContextGraphProvenance: { hasLocalCreate: () => true },
         subscribedContextGraphs: new Map(),
       });

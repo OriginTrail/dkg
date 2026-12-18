@@ -312,6 +312,19 @@ export async function resolveNativeReadOutcome(
   }
 }
 
+/** The same precedence applies when a legacy gate is rechecked after I/O. */
+export function selectUnregisteredReadSource(
+  input: Pick<ContextGraphReadAuthorityInput, 'resolveRfc64PrivateRoster' | 'hasAcceptedRfc64PublicPolicy' | 'isPendingMetadata'>,
+  registration: Extract<RegisteredContextGraphAuthority, { kind: 'unregistered' }>,
+) {
+  const replica = registration.approvedPrivateReplicaAuthority;
+  const roster = replica?.memberAddresses ?? input.resolveRfc64PrivateRoster();
+  if (roster !== undefined) return { kind: 'private', roster, replica } as const;
+  if (input.hasAcceptedRfc64PublicPolicy) return { kind: 'public' } as const;
+  if (input.isPendingMetadata) return { kind: 'pending' } as const;
+  return { kind: 'legacy' } as const;
+}
+
 async function resolveReadAuthorityFromRegistration(
   input: NativeInput,
   registeredAuthority: RegisteredContextGraphAuthority,
@@ -354,11 +367,10 @@ async function resolveReadAuthorityFromRegistration(
     return grant({ source: 'registered-chain', accessPolicy: 'private', reason: 'chain-participant', onChainId: registeredAuthority.onChainId, metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node' });
   }
 
-  const approvedPrivateReplica = registeredAuthority.approvedPrivateReplicaAuthority;
-  const replicaExpiry = approvedPrivateReplica?.delegationExpiresAtMs;
-  const rfc64Roster = approvedPrivateReplica?.memberAddresses
-    ?? input.resolveRfc64PrivateRoster();
-  if (rfc64Roster !== undefined) {
+  const localSource = selectUnregisteredReadSource(input, registeredAuthority);
+  if (localSource.kind === 'private') {
+    const { replica: approvedPrivateReplica, roster: rfc64Roster } = localSource;
+    const replicaExpiry = approvedPrivateReplica?.delegationExpiresAtMs;
     if (rfc64Roster === null) {
       return deniedDecision({ source: 'rfc64-private', reason: 'invalid-private-policy-roster' });
     }
@@ -374,7 +386,7 @@ async function resolveReadAuthorityFromRegistration(
       })
       : deniedDecision({ source: 'rfc64-private', reason: 'agent-not-in-rfc64-roster' });
   }
-  if (input.hasAcceptedRfc64PublicPolicy) {
+  if (localSource.kind === 'public') {
     return grant({ source: 'rfc64-public', accessPolicy: 'public', reason: 'accepted-public-policy', metadataBootstrap: 'eligible', grantScope: 'public' });
   }
 
@@ -382,7 +394,7 @@ async function resolveReadAuthorityFromRegistration(
   // authenticated private definition arrives. Absence of that metadata is not
   // proof the graph is public, so the legacy local-public fallback must remain
   // closed during this bootstrap window.
-  if (input.isPendingMetadata) {
+  if (localSource.kind === 'pending') {
     return unavailable('legacy-local', 'pending-authoritative-metadata', 'local-state');
   }
 

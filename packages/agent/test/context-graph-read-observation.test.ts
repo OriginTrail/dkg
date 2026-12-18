@@ -11,6 +11,7 @@ import type { DKGAgent } from '../src/dkg-agent.js';
 import { ContextGraphResolveMethods } from '../src/dkg-agent-cg-resolve.js';
 import { ContextGraphRegistryMethods, resolveRegistryBinding } from '../src/dkg-agent-cg-registry.js';
 import { WorkspaceCryptoMethods } from '../src/dkg-agent-crypto.js';
+import { JoinRequestMethods } from '../src/dkg-agent-join.js';
 import { QueryMethods } from '../src/dkg-agent-query.js';
 import { checkCallerReadAccess, observeCallerReadAccess } from '../src/context-graph-read-observation.js';
 
@@ -641,4 +642,80 @@ it.each(['_meta', '_shared_memory/peer/2'])('requires independent ownership for 
   expect(await check(nested)).toEqual({ outcome: 'refused' });
   api.getOwnCgMetaFacts.mockImplementation(async graph => ({ declared: graph === nested }));
   expect(await check(nested)).toMatchObject({ outcome: 'ok' });
+});
+
+it('requires independent evidence for an exact match that is also a parent subgraph', async () => {
+  const { api, check, lookup, live } = replica();
+  const nested = id + '/tasks';
+  lookup.mockResolvedValue(7n);
+  live.mockResolvedValue({ active: true, accessPolicy: 0, participantAgents: [] });
+  api.keepsContextGraphLocally.mockImplementation(key => key === id);
+  api.store.hasGraph.mockResolvedValue(true);
+  expect(await check(nested)).toEqual({ outcome: 'refused' });
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  expect(await check(nested)).toEqual({ outcome: 'refused' });
+  api.getOwnCgMetaFacts.mockImplementation(async key => ({ declared: key === nested }));
+  expect(await check(nested)).toMatchObject({ outcome: 'ok', authority: 'registered-chain' });
+});
+
+it('rechecks peer exclusion when the agent roster retries on the last observation', async () => {
+  const { api, check } = replica();
+  let revision = 0;
+  let reads = 0;
+  api.contextGraphMetaProjection.peerGateRevision.read = () => revision;
+  api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
+  api.discovery.mockResolvedValue({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
+  const peers = vi.fn(async () => [revision === 0 ? 'peer' : 'other']);
+  Object.assign(api, {
+    peerId: 'peer', isPrivateContextGraph: async () => true, getExplicitAccessPolicy: async () => 'private',
+    getContextGraphAllowedPeers: peers,
+    getCgMeta: async () => {
+      if (++reads === 2) revision++;
+      return { allowedAgents: [caller], participantAgents: [], revokedAgents: [] };
+    },
+  });
+  expect(await check()).toEqual({ outcome: 'refused' });
+  expect(peers).toHaveBeenCalledTimes(3);
+});
+
+it('passes cancellation to requester-state storage and refuses to cache a late result', async () => {
+  const controller = new AbortController();
+  const cache = new Map();
+  const query = vi.fn(async (_text: string, { signal }: { signal: AbortSignal }) => {
+    expect(signal).toBe(controller.signal);
+    controller.abort(new Error('disconnected'));
+    return { type: 'bindings', bindings: [{ status: '"approved"', generation: '0x' + '11'.repeat(32) }] };
+  });
+  const agent = { store: { query }, requesterJoinStateCache: () => cache } as unknown as DKGAgent;
+  await expect(JoinRequestMethods.prototype.readRequesterJoinRequestState.call(agent, id, caller, controller.signal))
+    .rejects.toThrow('disconnected');
+  expect(query).toHaveBeenCalledOnce();
+  expect(cache.size).toBe(0);
+});
+
+it.each(['public', 'private'] as const)('uses the stored %s policy on a chainless node', async policy => {
+  const { api, check } = replica();
+  const store = new OxigraphStore();
+  api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  Object.assign(api, {
+    chain: new NoChainAdapter(), store, contextGraphMetaProjection: new ContextGraphMetaProjection(store),
+    getOwnCgMetaFacts: ContextGraphResolveMethods.prototype.getOwnCgMetaFacts,
+    getCgMeta: ContextGraphResolveMethods.prototype.getCgMeta,
+    getExplicitAccessPolicy: ContextGraphResolveMethods.prototype.getExplicitAccessPolicy,
+    isPrivateContextGraph: ContextGraphResolveMethods.prototype.isPrivateContextGraph,
+    getContextGraphAllowedPeers: ContextGraphRegistryMethods.prototype.getContextGraphAllowedPeers,
+    getPrivateContextGraphParticipants: async () => [],
+  });
+  try {
+    await store.insert([
+      { graph: contextGraphMetaGraphUri(id), subject: contextGraphDataUri(id),
+        predicate: DKG_ONTOLOGY.RDF_TYPE, object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH },
+      { graph: contextGraphMetaGraphUri(id), subject: contextGraphDataUri(id),
+        predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY, object: JSON.stringify(policy) },
+    ]);
+    expect(await (api as unknown as DKGAgent).getExplicitAccessPolicy(id)).toBe(policy);
+    expect(await check()).toMatchObject(policy === 'public'
+      ? { outcome: 'ok', authority: 'legacy-local', accessPolicy: 'public' } : { outcome: 'refused' });
+  } finally { await store.close(); }
 });

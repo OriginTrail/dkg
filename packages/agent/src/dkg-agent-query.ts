@@ -705,10 +705,7 @@ export class QueryMethods extends DKGAgentBase {
       signal?: AbortSignal;
       /** Read-only gates may consume the finalized snapshot; defaults to `live-current`. */
       authorityReadMode?: ContextGraphAuthorityReadMode;
-      /**
-       * Receives the decision the answer is taken from, for a caller that has
-       * to tell a denial from an authority source that could not answer.
-       */
+      /** Distinguish denial from an unavailable authority. */
       onReadAuthorityDecision?: (decision: ContextGraphReadAuthorityDecision) => void;
     } = {},
   ): Promise<boolean> {
@@ -788,22 +785,30 @@ export class QueryMethods extends DKGAgentBase {
 
   /** The application precondition needs evidence, not only the scoped read decision. */
   async resolveCallerReadEvidence(this: DKGAgent, id: string, callerAgentAddress: string, signal: AbortSignal): Promise<NativeReadOutcome> {
-    return withRpcUsageSite(CG_AUTH_RPC_SITES.readAuthority, () => {
+    return withRpcUsageSite(CG_AUTH_RPC_SITES.readAuthority, async () => {
       const sources = () => QueryMethods.prototype.createReadSources.call(this, id, {
         callerAgentAddress, signal, allowSubscriptionFallback: false,
       }, chainAuthorityReadBudgetsOf(this).requestTimeoutMs);
-      const { registration, ...input } = sources();
-      const getRegisteredAuthority = () => withRpcUsageSite(CG_AUTH_RPC_SITES.readRegistered,
-        () => this.resolveCurrentRegisteredAuthority(id, registration()));
-      return resolveNativeReadOutcome({
-        ...input, callerOnly: true, getRegisteredAuthority,
-        getLocalAgentGate: () => withRpcUsageSite(CG_AUTH_RPC_SITES.readLocalGate, () => resolveCallerMetadataGate({
-          contextGraphId: id, getRegisteredAuthority, sources,
-          readRosterRevision: () => this.contextGraphMetaProjection.peerGateRevision.read(id),
-          getLegacyMeta: () => this.getCgMeta(id, { signal }),
-          getSubscriptionAgents: () => this.subscribedContextGraphs.get(id)?.participantAgents ?? [],
-        })),
-      });
+      // A roster retry may refresh only the agent list. Restart the entire
+      // decision if the peer gate or policy changed during this observation.
+      const revision = () => this.contextGraphMetaProjection.peerGateRevision.read(id);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const before = revision();
+        const { registration, ...input } = sources();
+        const getRegisteredAuthority = () => withRpcUsageSite(CG_AUTH_RPC_SITES.readRegistered,
+          () => this.resolveCurrentRegisteredAuthority(id, registration()));
+        const result = await resolveNativeReadOutcome({
+          ...input, callerOnly: true, getRegisteredAuthority,
+          getLocalAgentGate: () => withRpcUsageSite(CG_AUTH_RPC_SITES.readLocalGate, () => resolveCallerMetadataGate({
+            contextGraphId: id, getRegisteredAuthority, sources,
+            readRosterRevision: revision,
+            getLegacyMeta: () => this.getCgMeta(id, { signal }),
+            getSubscriptionAgents: () => this.subscribedContextGraphs.get(id)?.participantAgents ?? [],
+          })),
+        });
+        if (result.source !== 'legacy-local' || result.outcome !== 'allowed' || before === revision()) return result;
+      }
+      return unavailableContextGraphReadAuthorityDecision('legacy-local', 'local-agent-authority-unavailable', 'local-state');
     });
   }
 
@@ -816,11 +821,7 @@ export class QueryMethods extends DKGAgentBase {
       signal?: AbortSignal;
       /** Durable readiness fences require a live roster, not a bounded read. */
       freshness?: 'live' | 'bounded';
-      /**
-       * Freshly loaded durable row for this exact bootstrap candidate. Its
-       * canonical numeric id may skip name discovery, but never the fresh
-       * policy/roster authority gate below.
-       */
+      /** A fresh durable binding may skip name discovery. Always recheck live policy and membership. */
       durableSubscriptionBinding?: Readonly<DurableContextGraphSubscriptionBinding>;
     } = {},
   ): Promise<ContextGraphReadAuthorityDecision> {
