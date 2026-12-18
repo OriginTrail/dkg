@@ -6,6 +6,7 @@ import { BlazegraphNamespaceManager, BlazegraphStore, OxigraphStore,
   blazegraphNamespaceApiUrlFromSparqlEndpoint } from '@origintrail-official/dkg-storage';
 import { assertionLifecycleUri, assertionScopedGraphUri, contextGraphAssertionUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
 import { createStoreReadLane } from '../src/query-store-read-context.js';
+import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 import { resolveNamedDraft } from '../src/working-memory-route.js';
 
 async function openStore() {
@@ -83,7 +84,7 @@ it('collapses equivalent KA literals before bounding conflicting allocations', a
     const subject = assertionLifecycleUri(id, wallet, name, sub);
     const read = () => resolveNamedDraft(createStoreReadLane(store, undefined), id, wallet, name, sub);
     const allocation = (object: string) => ({ graph, subject, predicate: ka, object });
-    await store.insert([allocation('"7"'), allocation('"7"^^<http://www.w3.org/2001/XMLSchema#integer>'), allocation('"007"')]);
+    await store.insert([allocation('"7"'), allocation('"7"^^<http://www.w3.org/2001/XMLSchema#integer>'), allocation('"007"'), allocation('"+7"'), allocation('"+007"')]);
     expect(await read()).toEqual({ storedAuthor: wallet, kaNumber: 7n });
     await store.insert([allocation('"8"')]);
     await expect(read()).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
@@ -94,16 +95,20 @@ it('runs the documented chat query and returns the latest stored reply and the o
   const store = await openStore();
   try {
     const query = await readFile(new URL('../../../docs/use-dkg/working-memory/chat-working-memory.rq', import.meta.url), 'utf8');
+    const draft = contextGraphAssertionUri(id, wallet, name);
+    const backup = contextGraphAssertionUri(id, wallet, name + '-backup');
+    const timestamp = (n: number) => JSON.stringify(new Date(Date.UTC(2026, 0, n)).toISOString())
+      + '^^<http://www.w3.org/2001/XMLSchema#dateTime>';
     const schema = 'http://schema.org/', dkg = 'http://dkg.io/ontology/';
     const type = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
     const rows: Array<{ graph: string; subject: string; predicate: string; object: string }> = [];
     function add(subject: string, values: Record<string, string>) {
-      for (const [predicate, object] of Object.entries(values)) rows.push({ graph: '', subject, predicate, object });
+      for (const [predicate, object] of Object.entries(values)) rows.push({ graph: draft, subject, predicate, object });
     }
     for (const n of [1, 2]) {
       const u = 'urn:user:' + n, a = 'urn:assistant:' + n;
       const common = { [type]: schema + 'Message', [schema + 'isPartOf']: 'urn:session' };
-      add(u, { ...common, [schema + 'text']: JSON.stringify('q' + n), [schema + 'dateCreated']: JSON.stringify(String(n)) });
+      add(u, { ...common, [schema + 'text']: JSON.stringify('q' + n), [schema + 'dateCreated']: timestamp(n) });
       add(a, { ...common, [dkg + 'replyTo']: u, [schema + 'text']: JSON.stringify('initial' + n) });
       add('urn:turn:' + n, { [type]: dkg + 'ChatTurn', [schema + 'isPartOf']: 'urn:session',
         [dkg + 'hasUserMessage']: u, [dkg + 'hasAssistantMessage']: a });
@@ -111,11 +116,16 @@ it('runs the documented chat query and returns the latest stored reply and the o
     for (const n of [1, 2]) {
       add('urn:transition:' + n, { [type]: dkg + 'ChatTurnPersistenceTransition', [dkg + 'updatesTurn']: 'urn:turn:2',
         [dkg + 'persistenceState']: '"stored"', [dkg + 'assistantReply']: JSON.stringify('final' + n),
-        [schema + 'dateCreated']: JSON.stringify(String(n)) });
+        [schema + 'dateCreated']: timestamp(n) });
     }
-    await store.insert(rows);
-    const result = await store.query(query);
-    expect(result.type === 'bindings' && result.bindings).toEqual([
+    await store.insert([...rows, ...rows.map(row => ({ ...row, graph: backup,
+      subject: row.subject + ':backup',
+      object: row.object.startsWith('urn:') ? row.object + ':backup' : row.object,
+    }))]);
+    const result = await new DKGQueryEngine(store).query(query, {
+      view: 'working-memory', contextGraphId: id, assertionName: name, agentAddress: wallet,
+    });
+    expect(result.bindings).toEqual([
       { turn: 'urn:turn:2', user: '"q2"', reply: '"final2"' },
       { turn: 'urn:turn:1', user: '"q1"', reply: '"initial1"' },
     ]);

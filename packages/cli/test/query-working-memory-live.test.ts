@@ -101,15 +101,21 @@ async function seedPeerChat(home: string) {
     const legacyPeer = agent.peerId;
     // Register after writer setup but before its first turn. The writer keeps its startup identity.
     const { authToken: walletToken, agentAddress } = await agent.registerAgent('wallet-owner', { framework: 'test' });
+    const second = await agent.registerAgent('second-wallet', { framework: 'test' });
     await agent.createContextGraph({ id: 'agent-context', name: 'Chat', private: true,
-      allowedAgents: [agentAddress], callerAgentAddress: agentAddress });
+      allowedAgents: [agentAddress, second.agentAddress], callerAgentAddress: agentAddress });
+    const other = { agentAddress: second.agentAddress };
+    await agent.assertion.create('agent-context', 'other-draft', other);
+    await agent.assertion.write('agent-context', 'other-draft', [
+      { subject: 'urn:other', predicate: 'urn:note', object: '"other wallet"', graph: '' },
+    ], other);
     const payload = turn('openclaw:dkg-ui:' + randomUUID(), randomUUID(), { assistantReply: 'legacy reply' });
     expect((await legacy.persistTurn(payload)).status).toBe(200);
     await agent.assertion.create('agent-context', sdkName, { agentAddress });
     await agent.assertion.write('agent-context', sdkName, [
       { subject: 'urn:sdk', predicate: 'urn:note', object: '"long name"', graph: '' },
     ], { agentAddress });
-    return { legacyPeer, walletToken };
+    return { legacyPeer, walletToken, secondToken: second.authToken, secondAddress: second.agentAddress };
   } finally {
     await legacy.stop();
   }
@@ -118,11 +124,12 @@ async function seedPeerChat(home: string) {
 it('preserves legacy named reads while the CLI selects the authenticated wallet after migration', async () => {
   let legacyPeer = '';
   let walletToken = '';
+  let secondToken = '', secondAddress = '';
   const migrated = await startLiveDaemon({
     extraConfig: { chain: { type: 'mock' } },
     env: { DKG_AUTH_TOKEN: undefined, DKG_SKIP_CHAIN_RESET_WIPE: '1' },
     async prepareHome(home) {
-      ({ legacyPeer, walletToken } = await seedPeerChat(home));
+      ({ legacyPeer, walletToken, secondToken, secondAddress } = await seedPeerChat(home));
     },
   });
 
@@ -138,6 +145,12 @@ it('preserves legacy named reads while the CLI selects the authenticated wallet 
     expect(walletToken.length).toBeGreaterThan(0);
     expect(await select(wallet, 'agent-context', 'SELECT ?o WHERE { <urn:sdk> <urn:note> ?o }',
       { view, assertionName: sdkName, useCallerWallet: true })).toEqual([{ o: '"long name"' }]);
+    const otherQuery = 'SELECT ?o WHERE { <urn:other> <urn:note> ?o }';
+    const otherScope = { view, assertionName: 'other-draft', useCallerWallet: true } as const;
+    expect(await select({ base: migrated.base, token: secondToken }, 'agent-context', otherQuery,
+      otherScope)).toEqual([{ o: '"other wallet"' }]);
+    expect(await select(wallet, 'agent-context', otherQuery, otherScope)).toEqual([]);
+    expect(await select(wallet, 'agent-context', otherQuery, { ...otherScope, agentAddress: secondAddress })).toEqual([]);
     const replies = async (target: Scope) =>
       (await select(wallet, 'agent-context', documentedChatQuery, target)).map(row => row.reply);
     const history = await guideExample('operator', { token: migrated.token, owner: legacyPeer, target: migrated });

@@ -1,0 +1,23 @@
+{
+  "extends": [
+    "//"
+  ],
+  "tasks": {
+    "test": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/docs/use-dkg/working-memory/chat-working-memory.rq"
+      ]
+    },
+    "test:coverage": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/vitest.coverage.ts",
+        "$TURBO_ROOT$/scripts/lib/coverage-scope.mjs",
+        "$TURBO_ROOT$/scripts/ci/check-coverage.mjs",
+        "$TURBO_ROOT$/test-policy/coverage-baselines.json",
+        "$TURBO_ROOT$/docs/use-dkg/working-memory/chat-working-memory.rq"
+      ]
+    }
+  }
+}

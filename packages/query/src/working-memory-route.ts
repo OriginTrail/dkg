@@ -32,8 +32,8 @@ export async function resolveNamedDraft(
   // Collapse equivalent literal encodings before LIMIT. Keep a malformed
   // allocation visible even when the same subject has a valid number too.
   const result = await reads.query(`SELECT DISTINCT ?subject
-    (IF(isLiteral(?raw) && REGEX(STR(?raw), "^[0-9]+$"),
-        REPLACE(STR(?raw), "^0+([0-9])", "$1"), "invalid") AS ?n) WHERE {
+    (IF(isLiteral(?raw) && REGEX(STR(?raw), "^[+]?[0-9]+$"),
+        REPLACE(STR(?raw), "^[+]?0*([0-9])", "$1"), "invalid") AS ?n) WHERE {
     GRAPH <${meta}> {
       { <${exact}> <http://dkg.io/ontology/kaId> ?raw . BIND(<${exact}> AS ?subject) }
       ${alternate}
