@@ -188,6 +188,13 @@ it('renders a scoped single MODIFY and tracks insert-only and delete-only graphs
     )));
     expect(() => renderScopedAtomicModify([{ graph: 'urn:meta', subjects: [] }], insert)).toThrow(/selector/);
     expect(() => renderScopedAtomicModify([], insert)).toThrow(/requires/);
+    const clear = renderScopedAtomicModify([{ graph: 'urn:data:1', subjects: ['urn:entity:1'] }], [])!;
+    expect(clear.writtenGraphs).toEqual(['urn:data:1']);
+    await store.update(clear.update);
+    expect(await store.query(destinations)).toMatchObject({ bindings: expect.arrayContaining(survivors.map(
+      ({ graph: g, subject: s, predicate: p, object: o }) => ({ g, s, p, o }),
+    )) });
+    expect(await store.query('ASK { GRAPH <urn:data:1> { <urn:entity:1> ?p ?o } }')).toMatchObject({ value: false });
   } finally { await store.close(); }
 });
 
@@ -212,6 +219,25 @@ it('gates both deletes and inserts on the exact metadata subject, including abse
     await apply([version, extra, { p: 'urn:missing', o: '"expected"' }], 'missing fact');
     expect(await read()).toMatchObject({ bindings: [{ o: '"first"' }] });
     await apply([extra, version], 'winner');
+    expect(await read()).toMatchObject({ bindings: [{ o: '"winner"' }] });
+  } finally { await store.close(); }
+});
+
+it('checks payload changes independently of the lifecycle subject in a scoped MODIFY', async () => {
+  const store = new OxigraphStore();
+  const graph = 'urn:data:1';
+  const current = asset(1, 'before').graphQuads;
+  const append = asset(1, 'after').graphQuads;
+  const read = () => store.query('SELECT ?o WHERE { GRAPH <urn:data:1> { ?s ?p ?o } } ORDER BY ?o');
+  const replace = (quads: typeof current) => store.update(renderScopedAtomicModify([{ graph }], [asset(1, 'winner').graphQuads], {
+    graph: 'urn:meta', subject: 'urn:asset:1', bindings: [], payload: { graph, quads },
+  })!.update);
+  try {
+    await store.insert([...current, ...append]);
+    await replace([]);
+    await replace(current);
+    expect(await read()).toMatchObject({ bindings: [{ o: '"after"' }, { o: '"before"' }] });
+    await replace([...current, ...append]);
     expect(await read()).toMatchObject({ bindings: [{ o: '"winner"' }] });
   } finally { await store.close(); }
 });

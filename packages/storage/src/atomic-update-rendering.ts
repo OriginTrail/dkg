@@ -47,7 +47,7 @@ export interface AtomicDeleteScope {
 export function renderScopedAtomicModify(
   deletes: readonly AtomicDeleteScope[],
   inserts: readonly (readonly Quad[])[],
-  expected?: { graph: string; subject: string; bindings: readonly { p: string; o: string }[] },
+  expected?: { graph: string; subject: string; bindings: readonly { p: string; o: string }[]; payload?: { graph: string; quads: readonly Quad[] } },
 ) {
   function values(name: string, terms: readonly string[] | undefined) {
     if (!terms) return '';
@@ -65,7 +65,7 @@ export function renderScopedAtomicModify(
     if (!graph || quads.some(q => q.graph !== graph)) throw new Error('Expected one named graph per atomic insert group');
     return { graph, quads };
   });
-  if (!scopes.length || !writes.length) throw new Error('Atomic replacement requires deletes and inserts');
+  if (!scopes.length) throw new Error('Atomic replacement requires a delete scope');
   const blocks = writes.map(({ graph, quads }) => {
     assertQuadLiteralsMutf8Safe(quads, { label: 'atomic replacement' });
     return formatGraphBlock(assertSafeIri(graph), quads);
@@ -85,7 +85,22 @@ export function renderScopedAtomicModify(
     const extras = pairs.length ? `MINUS { VALUES (?priorP ?priorO) { ${pairs.map(([p, o]) => `(${p} ${o})`).join(' ')} } }` : '';
     guard += ` FILTER NOT EXISTS { GRAPH <${graph}> { <${subject}> ?priorP ?priorO } ${extras} }`;
   }
-  const update = `DELETE { ${scopes.map(s => s.pattern).join(' ')} } INSERT { ${blocks.join(' ')} }
+  // Appends may change the payload without changing its lifecycle subject.
+  // Compare the graph in the same store snapshot, even in provenance-lite mode.
+  if (expected?.payload) {
+    const { quads, graph } = expected.payload;
+    const terms = quads.map(q => [
+      formatSparqlTerm(q.subject, { position: 'subject' }),
+      formatSparqlTerm(q.predicate, { position: 'predicate' }),
+      formatSparqlTerm(q.object, { position: 'object' }),
+    ].join(' '));
+    const variables = '?priorSubject ?priorPredicate ?priorObject';
+    if (terms.length) guard += ` GRAPH <${assertSafeIri(graph)}> { ${terms.join(' . ')} }`;
+    const difference = terms.length ? `MINUS { VALUES (${variables}) { (${terms.join(') (')}) } }` : '';
+    guard += ` FILTER NOT EXISTS { GRAPH <${assertSafeIri(graph)}> { ${variables} } ${difference} }`;
+  }
+  const insert = blocks.length ? ` INSERT { ${blocks.join(' ')} }` : '';
+  const update = `DELETE { ${scopes.map(s => s.pattern).join(' ')} }${insert}
     WHERE { ${guard} { { BIND(1 AS ?seed) } UNION { ${scopes.map(s => s.where).join(' } UNION { ')} } } }`;
   if (Buffer.byteLength(update) > ATOMIC_ASSET_GROUP_MAX_UPDATE_BYTES) return null;
   // A DELETE mutates its destination even without an INSERT for that graph.

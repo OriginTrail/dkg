@@ -19,11 +19,13 @@ export function draftReceipt(rows: Quad[]) {
   return JSON.stringify(ethers.id(JSON.stringify([...new Set(terms)].sort())));
 }
 
-export interface SealTransition {
-  copy?: ReturnType<AssertionSealArchive['plan']>;
-  /** Missing keeps the pointer. Null retires it and its completion marker. */
-  sharedRoot?: string | null;
-  vmBase?: string;
+type ArchiveCopy = ReturnType<AssertionSealArchive['plan']>;
+export type SealTransition =
+  | { kind: 'keep' | 'retire-shared' }
+  | { kind: 'vm' | 'shared'; root: string; copy: ArchiveCopy };
+
+export function draftVmBaseQuad(subject: string, graph: string, root: string): Quad {
+  return { subject, graph, predicate: DRAFT_VM_BASE, object: JSON.stringify(ethers.hexlify(root).slice(2)) };
 }
 
 type PreparedDraft = {
@@ -31,26 +33,27 @@ type PreparedDraft = {
 };
 
 export function prepareReplacement(
-  draft: PreparedDraft, digest: string, { copy, sharedRoot, vmBase }: SealTransition, written: Quad[],
+  draft: PreparedDraft, digest: string, transition: SealTransition, written: Quad[],
 ) {
   const { graphUri: graph, metaGraph: meta, lifecycleSubject: subject, preserved, lifecycleQuads } = draft;
   const metadata = [...lifecycleQuads, ...written, { subject, graph: meta, predicate: RECEIPT, object: digest },
     { subject: graph, predicate: DKG + 'memoryLayer', object: '"WM"', graph: meta }];
-  if (vmBase) metadata.push({ subject, graph: meta, predicate: DRAFT_VM_BASE, object: vmBase });
-  if (sharedRoot) metadata.push(assertionLayerPointerQuad(subject, SWM_CURRENT_ASSERTION_PRED, sharedRoot, meta));
+  if (transition.kind === 'vm') metadata.push(draftVmBaseQuad(subject, meta, transition.root));
+  if (transition.kind === 'shared') metadata.push(assertionLayerPointerQuad(subject, SWM_CURRENT_ASSERTION_PRED, transition.root, meta));
   const replaced = new Set(metadata.filter(row => row.subject === subject).map(row => row.predicate));
-  if (sharedRoot === null) {
+  if (transition.kind === 'retire-shared') {
     replaced.add(SWM_CURRENT_ASSERTION_PRED);
     replaced.add(SWM_SHARE_COMPLETE_PRED);
   }
   metadata.push(...preserved.filter(q => !replaced.has(q.predicate)));
-  return { graph, meta, subject, metadata, copy };
+  return { graph, meta, subject, metadata, copy: 'copy' in transition ? transition.copy : undefined };
 }
 
 /** Commit the complete plan once. Only active seals and the lifecycle
  * subject are cleared, so retries preserve previously committed events. */
 export async function commitPublicDraft(
-  store: TripleStore, replacement: ReturnType<typeof prepareReplacement>, next: Quad[], activeSubjects: string[], expected: AssertionLifecycleRecord,
+  store: TripleStore, replacement: ReturnType<typeof prepareReplacement>, next: Quad[], activeSubjects: string[],
+  expected: AssertionLifecycleRecord, current: Quad[],
 ): Promise<void> {
   if (!supportsAtomicSparqlModify(store)) throw new Error('Store does not support atomic public draft replacement');
   const { graph, meta, subject, metadata, copy } = replacement;
@@ -67,7 +70,7 @@ export async function commitPublicDraft(
     deletes.push(copy.delete);
     inserts.push(copy.insert.quads);
   }
-  const plan = renderScopedAtomicModify(deletes, inserts, { graph: meta, subject, bindings: expected.bindings });
+  const plan = renderScopedAtomicModify(deletes, inserts, { graph: meta, subject, bindings: expected.bindings, payload: { graph, quads: current } });
   if (!plan) throw new Error('Public draft transaction too large');
   if (!await tryUpdateWithTouchedGraphs(store, plan.update, plan.writtenGraphs, { writtenGraphs: plan.writtenGraphs }))
     throw new Error('Store does not support atomic public draft replacement');

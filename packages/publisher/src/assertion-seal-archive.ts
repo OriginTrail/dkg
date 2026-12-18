@@ -48,3 +48,16 @@ export async function writeSealArchive(
   for (const predicate of predicates) await remove({ graph, subject: subjects[0]!, predicate });
   await store.insert(copy.insert.quads);
 }
+
+export async function clearSealsAtomically(
+  store: TripleStore, archive: AssertionSealArchive, meta: string, active: string[],
+): Promise<boolean> {
+  if (!supportsAtomicSparqlModify(store)) return false;
+  const plan = renderScopedAtomicModify([
+    { graph: meta, subjects: active, predicates: sealPredicates },
+    { graph: archive.graph, subjects: archive.subjects, predicates: sealPredicates },
+  ], []);
+  if (!plan || !await tryUpdateWithTouchedGraphs(store, plan.update, plan.writtenGraphs, { writtenGraphs: plan.writtenGraphs }))
+    throw new Error('Atomic seal clear unavailable');
+  return true;
+}

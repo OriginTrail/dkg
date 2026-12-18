@@ -108,7 +108,9 @@ it('reopens the same named marketplace asset after successive confirmed updates'
     expect.objectContaining({ subject, predicate, object }))));
   // The last step renews the term without changing price. Verify the real VM
   // projection now opens normally and the earlier price is gone.
-  await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
+  const opened = await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
+  expect(opened.assertionVersion).toBe('4');
+  expect(await agent.chain.getMerkleRootCount!([...ids][0])).toBe(4n);
   const current = await agent.assertion.query(cg, name);
   const terms = (quads: typeof current) => quads.map(({ subject, predicate, object }) =>
     JSON.stringify([subject, predicate, object])).sort();
@@ -226,7 +228,15 @@ it.each(['signer', 'pre-intent', 'retired-swm'])('recovers the latest seller sig
     now += 60;
     await seller.offers!.run();
     expect(attempts).toHaveBeenCalledTimes(failure === 'signer' ? 2 : 3);
-    expect(attempts.mock.calls[0][1]).not.toEqual(attempts.mock.calls[1][1]);
+    const signed = attempts.mock.calls.map(([, rows]) => {
+      const field = (name: string) => JSON.parse(rows.find(q => q.predicate.endsWith('#' + name))!.object);
+      return { time: Number(field('signedAt')), signature: field('signature') };
+    });
+    for (let i = 1; i < signed.length; i++) {
+      expect(signed[i].time).toBeGreaterThan(signed[i - 1].time);
+      expect(signed[i].signature).not.toBe(signed[i - 1].signature);
+    }
+    expect(signed.at(-1)!.time).toBe(now);
     expect(await agent.assertion.history(cg, name)).toMatchObject({ reservedUal: first!.reservedUal, state: 'published' });
     await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
     const terms = (quads: readonly { subject: string; predicate: string; object: string }[]) =>

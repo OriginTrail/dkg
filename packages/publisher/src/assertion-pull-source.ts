@@ -79,14 +79,16 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   }
   const sealSubject = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
   const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
-  let candidates = recovery ? [recovery.loadedSeal] : await input.loadSeals();
+  // A valid interrupted-clear proof unlocks recovery. Its shared version
+  // need not be the confirmed VM version in the independent archive.
+  let candidates = recovery && sourceLayer === 'swm' ? [recovery.loadedSeal] : await input.loadSeals();
   const shared = (item: ResolvedAssertionSource['loadedSeal']) => archive.role(item.subject) === 'shared';
-  if (sourceLayer === 'vm' && candidates.some(shared)) {
+  if (sourceLayer === 'vm' && (recovery || candidates.some(shared))) {
     const lifecycle = await readAssertionLifecycleRecord(input.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
     const matches = await confirmedVmMatcher(input.store, contextGraphId, lifecycle);
     // Pin retries to the same confirmed identity used for an ordinary pull.
     // Without confirmation, only the pre-existing active/VM path is eligible.
-    candidates = candidates.filter(item => matches ? matches(item.seal) : !shared(item));
+    candidates = candidates.filter(item => matches ? matches(item.seal) : !recovery && !shared(item));
   }
   // An opt-in retry is pinned to the current candidate. Never fall back to an
   // archived older source merely because a newer active seal has no SWM copy.

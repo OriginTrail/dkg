@@ -14,9 +14,9 @@ export type { PublisherAssertionPromoteOptions } from './assertion-promote-types
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
 import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
-import { commitPublicDraft, prepareReplacement } from './assertion-public-draft-commit.js';
+import { commitPublicDraft, draftVmBaseQuad, prepareReplacement } from './assertion-public-draft-commit.js';
 import { planPublicDraft, validatePublicDraft } from './assertion-public-draft.js';
-import { DRAFT_VM_BASE, readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readAssertionLifecycleSubjects } from './assertion-lifecycle-subjects.js';
 import { assertExpectedKaSlotMatchesLifecycle, assertExpectedKaSlotMatchesAllocation } from './assertion-reserved-slot.js';
 import { assertKaSlotOwnershipAvailable, assertionAllocationLockKey } from './assertion-ka-slot-ownership.js';
@@ -130,7 +130,7 @@ import {
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
-import { assertionSealArchive, sealPredicates, writeSealArchive } from './assertion-seal-archive.js';
+import { assertionSealArchive, clearSealsAtomically, sealPredicates, writeSealArchive } from './assertion-seal-archive.js';
 import { verifyDurableSharedSeal, verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
@@ -6343,8 +6343,10 @@ export class DKGPublisher implements Publisher {
     agentAddress: string,
     subGraphName?: string,
   ): Promise<void> {
-    await this.clearActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName);
     const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
+    const active = await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName);
+    if (await clearSealsAtomically(this.store, archive, contextGraphMetaUri(contextGraphId), active)) return;
+    await this.clearActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName);
     for (const subject of archive.subjects) {
       for (const predicate of sealPredicates) {
         await this.deleteStoreByPatternWithoutCount({ graph: archive.graph, subject, predicate });
@@ -7486,7 +7488,7 @@ export class DKGPublisher implements Publisher {
         await this.store.insert(preserved);
       }
 
-      if (opts?.vmBase) lifecycleQuads.push({ graph: metaGraph, subject: lifecycleSubject, predicate: DRAFT_VM_BASE, object: opts.vmBase });
+      if (opts?.vmBase) lifecycleQuads.push(draftVmBaseQuad(lifecycleSubject, metaGraph, opts.vmBase));
       await this.store.createGraph(graphUri);
       await this.store.insert(lifecycleQuads);
 
@@ -7857,7 +7859,7 @@ export class DKGPublisher implements Publisher {
           contextGraphId, agentAddress, assertionName: name, assertionGraph: draft.graphUri,
           quadCount: next.length, timestamp: new Date(),
         }, { provenanceEvents: this.provenanceEvents }));
-        await commitPublicDraft(this.store, replacement, next, activeSubjects, lifecycle);
+        await commitPublicDraft(this.store, replacement, next, activeSubjects, lifecycle, plan.current);
       });
     });
   }
@@ -7936,7 +7938,7 @@ export class DKGPublisher implements Publisher {
       );
     }
     await this.assertionCreateUnlocked(contextGraphId, name, agentAddress, subGraphName, {
-      vmBase: sourceLayer === 'vm' ? JSON.stringify(ethers.hexlify(selectedSeal.seal.merkleRoot).slice(2)) : undefined,
+      vmBase: sourceLayer === 'vm' ? ethers.hexlify(selectedSeal.seal.merkleRoot) : undefined,
     });
     // The source was already canonicalized and seal-verified. Re-materialize it
     // through the internal exact-graph primitive: public assertionWrite rightly

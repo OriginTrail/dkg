@@ -24,12 +24,12 @@ describe('public offer draft replacement', () => {
     }
   });
 
-  it.each(['absent', 'existing'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
+  it.each(['absent', 'existing', 'append'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
     const { publisher, store } = await makePublisher();
     const replace = (n: number, value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT,
       [q(ENTITY_1, SCHEMA, JSON.stringify(value))], undefined,
       async () => ({ number: BigInt(n), reservedUal: `did:dkg:31337/${AGENT}/${n}` }));
-    if (initial === 'existing') await replace(6, 'old');
+    if (initial !== 'absent') await replace(6, 'old');
     const apply = store.update.bind(store);
     let delayed!: Parameters<typeof apply>;
     vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
@@ -37,6 +37,14 @@ describe('public offer draft replacement', () => {
       throw new Error('timeout');
     });
     await expect(replace(7, 'stale')).rejects.toThrow('timeout');
+    if (initial === 'append') {
+      const appended = q(ENTITY_2, SCHEMA, '"appended"');
+      await publisher.assertionWrite(CG, NAME, AGENT, [appended]);
+      await apply(...delayed);
+      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort())
+        .toEqual([q(ENTITY_1, SCHEMA, '"old"'), appended].map(key).sort());
+      return;
+    }
     await replace(8, 'winner');
     const seal = await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT });
     expect(seal.kaUal).toBe(`did:dkg:31337/${AGENT}/${initial === 'absent' ? 8 : 6}`);
@@ -45,6 +53,32 @@ describe('public offer draft replacement', () => {
     const before = await snapshot();
     await apply(...delayed);
     expect(await snapshot()).toEqual(before);
+  });
+
+  it('clears active and both archive seals together without touching unrelated metadata', async () => {
+    const { publisher, store } = await makePublisher();
+    await seedShared(publisher, store);
+    const seal = contextGraphAssertionUri(CG, AGENT, NAME);
+    const original = seal + '/_recovery_seal';
+    const meta = contextGraphMetaUri(CG);
+    const archive = contextGraphPrivateUri(CG);
+    const predicate = ASSERTION_SEAL_PREDICATES.AUTHOR_SCHEME_VERSION;
+    const notes = [q(seal, 'urn:note', '"keep"', meta), q(original, 'urn:note', '"keep"', archive)];
+    await store.insert([...notes, q(original, predicate, '"1"', archive), q(original + '/swm', predicate, '"2"', archive)]);
+    const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const before = await snapshot();
+    const clear = () => publisher.clearAssertionSeal(CG, NAME, AGENT);
+    const updates = vi.spyOn(store, 'update').mockRejectedValueOnce(new Error('clear refused'));
+    await expect(clear()).rejects.toThrow('clear refused');
+    expect(await snapshot()).toEqual(before);
+    await clear();
+    expect(updates).toHaveBeenCalledTimes(2);
+    for (const row of notes) {
+      expect(await store.query(`ASK { GRAPH <${row.graph}> { <${row.subject}> <urn:note> "keep" } }`)).toMatchObject({ value: true });
+    }
+    for (const subject of [seal, original, original + '/swm']) {
+      expect(await store.query(`ASK { GRAPH ?g { <${subject}> <${predicate}> ?o } }`)).toMatchObject({ value: false });
+    }
   });
 
   it('detects a conditional no-op even when the transport succeeds', async () => {
@@ -166,7 +200,7 @@ describe('public offer draft replacement', () => {
     expect(await snapshot()).toEqual(before);
   });
 
-  it('reopens the archived SWM after staging an unpromoted offer successor', async () => {
+  it.each([true, false])('reopens archived SWM after staging a successor, discard %s', async discard => {
     const { publisher, store } = await makePublisher();
     const first = await seedShared(publisher, store);
     const seal = contextGraphAssertionUri(CG, AGENT, NAME);
@@ -180,7 +214,9 @@ describe('public offer draft replacement', () => {
       expect(await store.query(`ASK { GRAPH <${row.graph}> { <${row.subject}> <urn:note> "retained" } }`))
         .toMatchObject({ value: true });
     }
-    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
+    if (discard) await publisher.assertionDiscard(CG, NAME, AGENT);
+    const pulled = await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
+    expect(pulled).toMatchObject({ assertionVersion: first.assertionVersion, kaUal: first.kaUal });
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(first.publicQuads.map(key).sort());
   });
 
@@ -286,7 +322,7 @@ describe('public offer draft replacement', () => {
     expect(await snapshot()).toEqual(before);
   });
 
-  it('checks occupied and empty named children without reading the root payload', async () => {
+  it('rejects named children before loading WM and reads the accepted root once for the commit guard', async () => {
     const { publisher, store } = await makePublisher();
     await seedShared(publisher, store);
     await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
@@ -297,10 +333,12 @@ describe('public offer draft replacement', () => {
     const reads = vi.spyOn(store, 'query');
     const replace = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"next"')]);
     await expect(replace()).rejects.toThrow('named graphs');
+    const rootReads = () => reads.mock.calls.filter(([query]) => query.includes(`GRAPH <${root}>`) && /CONSTRUCT/i.test(query));
+    expect(rootReads()).toHaveLength(0);
     await store.delete([named]);
     await store.createGraph(child);
     await replace();
-    expect(reads.mock.calls.some(([query]) => query.includes(`GRAPH <${root}>`) && /CONSTRUCT/i.test(query))).toBe(false);
+    expect(rootReads()).toHaveLength(1);
   });
 
   it.each(['source', 'commit'])('serializes a concurrent append during %s', async stage => {

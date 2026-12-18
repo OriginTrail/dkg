@@ -55,7 +55,7 @@ function unconfirmed() {
 type PriorSource = { layer: 'local' } | { layer: 'vm' } |
   { layer: 'swm'; retainedRoot?: string };
 type DraftPlan = { kind: 'reuse' } |
-  { kind: 'replace'; digest: string; transition: SealTransition };
+  { kind: 'replace'; digest: string; transition: SealTransition; current: Quad[] };
 
 function priorSource({ phase, vm, swm, vmBase }: ReturnType<typeof publicDraftFacts>, input: DraftInput): PriorSource {
   if (phase === 'promoted') return { layer: 'swm' };
@@ -97,14 +97,14 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
       await validateGraphScopedPayloadAgainstSeal(seal, await workingMemory(), [], 'sealed-wm');
     }
   }
-  const transition = source.layer === 'swm' ? await sharedTransition(input, source.retainedRoot, sealedDraft, workingMemory, receipt)
-    : source.layer === 'vm' ? await confirmedTransition(input) : {};
+  const transition: SealTransition = source.layer === 'swm' ? await sharedTransition(input, source.retainedRoot, sealedDraft, workingMemory, receipt)
+    : source.layer === 'vm' ? await confirmedTransition(input) : { kind: 'keep' };
   if (source.layer === 'local' && !sealedDraft) await input.assertUnsealed();
   const digest = draftReceipt(input.next);
   if (created && (sealedDraft || receipt === digest)) {
     if (draftReceipt(await workingMemory()) === digest) return { kind: 'reuse' };
   }
-  return { kind: 'replace', digest, transition };
+  return { kind: 'replace', digest, transition, current: lifecycle.hasKaId ? await workingMemory() : [] };
 }
 
 function* eligibleSeals(input: DraftInput) {
@@ -134,14 +134,14 @@ async function sharedTransition(
     const retained = role !== 'active' && state.kind === 'mutable' && retainedRoot === root;
     if (!complete && !retained && !(sealedDraft && role === 'shared')) continue;
     const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined);
-    if (proof) return { copy: archive.plan(proof.loadedSeal, 'swm'), sharedRoot: ethers.hexlify(loaded.seal.merkleRoot) };
+    if (proof) return { kind: 'shared', copy: archive.plan(proof.loadedSeal, 'swm'), root: ethers.hexlify(loaded.seal.merkleRoot) };
     // Only a committed draft may outlive its prior SWM projection. Never
     // treat a partial, changed or private projection as retired.
     if (retained && receipt) {
       const swm = knowledgeAssetLayerGraphUri(input.contextGraphId, MemoryLayer.SharedWorkingMemory, scope);
       if (!await assertionScopedHasQuads(input.store, swm) && !(await input.readPrivate(scope)).length) {
         const wm = await workingMemory();
-        if (wm.length && draftReceipt(wm) === receipt) return { sharedRoot: null };
+        if (wm.length && draftReceipt(wm) === receipt) return { kind: 'retire-shared' };
       }
     }
   }
@@ -171,7 +171,7 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
       if (!previous || role === 'shared') throw error;
       await validateGraphScopedPayloadAgainstSeal(seal, previous, [], 'local-vm-copy');
     }
-    return { copy: input.archive.plan(loaded, 'vm'), vmBase: candidate.root };
+    return { kind: 'vm', copy: input.archive.plan(loaded, 'vm'), root: ethers.hexlify(seal.merkleRoot) };
   }
   throw unconfirmed();
 }
