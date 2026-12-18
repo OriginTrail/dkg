@@ -14,6 +14,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { ethers } from 'ethers';
+import { AsyncResource } from 'node:async_hooks';
 import {
   MockChainAdapter,
   type PreBroadcastSignal,
@@ -100,6 +101,25 @@ async function publisherOver(chain: SignalRecordingChain): Promise<{
 }
 
 describe('DKGPublisher awaits the pre-broadcast signal [GH#2270]', () => {
+  it('rejects reentry before a send even when the adapter delivers the hook outside the pin context', async () => {
+    const transport = new AsyncResource('rpc-test');
+    const chain = new SignalRecordingChain();
+    const send = chain.updateKnowledgeCollectionV10.bind(chain);
+    chain.updateKnowledgeCollectionV10 = params => transport.runInAsyncScope(() => send(params));
+    const { publisher, quads, precomputedUpdateAttestation } = await publisherOver(chain);
+    await publisher.assertionCreate(CG_ID, 'held', AUTHOR);
+    try {
+      const pending = publisher.withPinnedAssertionPublish(CG_ID, 'held', AUTHOR, undefined, 'urn:asset:7', () =>
+        publisher.update(KA_ID, {
+          contextGraphId: CG_ID, quads, precomputedUpdateAttestation,
+          onBeforeBroadcast: async () => { await publisher.assertionDiscard(CG_ID, 'held', AUTHOR); },
+        }));
+      await expect(pending).rejects.toMatchObject({ code: 'PUBLISH_CALLBACK_LOCK_CONFLICT' });
+      expect(chain.sent).toBe(false);
+      await publisher.assertionDiscard(CG_ID, 'held', AUTHOR);
+    } finally { transport.emitDestroy(); }
+  });
+
   it('forwards RPC acceptance for an update with its operation kind', async () => {
     const chain = new SignalRecordingChain();
     const { publisher, quads, precomputedUpdateAttestation } = await publisherOver(chain);

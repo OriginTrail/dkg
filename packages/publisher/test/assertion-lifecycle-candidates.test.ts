@@ -19,6 +19,22 @@ async function seed(store: OxigraphStore, author: string, id: string, subGraphNa
 }
 
 describe('retained lifecycle candidate evidence', () => {
+  it('keeps case-distinct sibling subgraphs separate while resolving stored wallet spelling', async () => {
+    const store = new OxigraphStore();
+    try {
+      for (const sub of ['Notes', 'notes']) {
+        await store.insert([{
+          subject: assertionLifecycleUri(CG, MIXED, NAME, sub), predicate: DKG + 'assertionName',
+          object: JSON.stringify(NAME), graph: contextGraphMetaUri(CG),
+        }]);
+      }
+      for (const sub of ['Notes', 'notes']) {
+        const found = await readAssertionLifecycleCandidates(store, CG, LOWER, NAME, sub, 'signed-finalize');
+        expect(found.map(item => item.subject)).toEqual([assertionLifecycleUri(CG, MIXED, NAME, sub)]);
+      }
+    } finally { await store.close(); }
+  });
+
   it('retains caller spelling and finds checksum/lowercase aliases without duplicates', () => {
     expect(assertionLifecycleAuthorCandidates(MIXED)).toEqual([MIXED, CHECKSUM, LOWER]);
     expect(assertionLifecycleAuthorCandidates(CHECKSUM)).toEqual([CHECKSUM, LOWER]);

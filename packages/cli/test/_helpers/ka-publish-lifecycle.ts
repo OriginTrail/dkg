@@ -74,21 +74,26 @@ type Created = (PublishScope & { kind: 'unsigned' }) | KaPublishIntent;
 type PendingCatalogReceipt = Record<string, unknown> & Pick<ConfirmedCatalogObligationPendingResponseV1,
   'status' | 'code' | 'catalogObligationPending' | 'txHash' | 'blockNumber'>;
 
+function isReceiptObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function pendingReceipt(stdout: string, intent?: KaPublishIntent): PendingCatalogReceipt | undefined {
-  let response;
+  let response: unknown;
   try { response = parseLastJsonBlock(stdout); }
   catch { return undefined; }
-  if (response?.status !== 'confirmed' || response.code !== 'CONFIRMED_CATALOG_OBLIGATION_PENDING'
+  if (!isReceiptObject(response) || response.status !== 'confirmed' || response.code !== 'CONFIRMED_CATALOG_OBLIGATION_PENDING'
     || response.catalogObligationPending !== true || typeof response.txHash !== 'string'
     || !/^0x[0-9a-f]{64}$/i.test(response.txHash) || typeof response.blockNumber !== 'number'
     || !Number.isSafeInteger(response.blockNumber) || response.blockNumber < 0) return undefined;
   if (intent) {
     const recovery = response.recovery;
-    const seal = recovery?.seal;
-    if (recovery?.contextGraphId !== intent.contextGraphId || recovery.assertionCoordinate !== intent.kaName
+    if (!isReceiptObject(recovery) || !isReceiptObject(recovery.seal)) return undefined;
+    const seal = recovery.seal;
+    if (recovery.contextGraphId !== intent.contextGraphId || recovery.assertionCoordinate !== intent.kaName
       || (recovery.subGraphName ?? undefined) !== intent.subGraphName
       || recovery.transactionHash !== response.txHash || recovery.blockNumber !== response.blockNumber
-      || seal?.reservedKaId !== String(intent.reservedKaId) || typeof seal.authorAddress !== 'string'
+      || seal.reservedKaId !== String(intent.reservedKaId) || typeof seal.authorAddress !== 'string'
       || seal.authorAddress.toLowerCase() !== intent.author.toLowerCase()) return undefined;
   }
   return response as PendingCatalogReceipt;

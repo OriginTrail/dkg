@@ -57,6 +57,23 @@ export function assertionLifecycleAuthorCandidates(author: string): string[] {
     : [author];
 }
 
+/** Only the address is case-insensitive. The graph, subgraph and name must match byte for byte. */
+function lifecycleAddressMatch(contextGraphId: string, author: string, name: string, subGraphName?: string) {
+  const expected = assertSafeIri(assertionLifecycleUri(contextGraphId, author, name, subGraphName));
+  const suffix = `:${name}`;
+  const prefix = expected.slice(0, -author.length - suffix.length);
+  return {
+    filter: `(STRSTARTS(STR(?subject), "${escapeSparqlLiteral(prefix)}")
+      && STRENDS(STR(?subject), "${escapeSparqlLiteral(suffix)}")
+      && LCASE(STR(?subject)) = "${escapeSparqlLiteral(expected.toLowerCase())}")`,
+    spelling(subject: string) {
+      if (subject.length !== expected.length || !subject.startsWith(prefix) || !subject.endsWith(suffix)) return;
+      const address = subject.slice(prefix.length, -suffix.length);
+      return address.toLowerCase() === author.toLowerCase() ? address : undefined;
+    },
+  };
+}
+
 /** Read every case-equivalent subject in one snapshot so repair can reject ambiguity. */
 export async function readAssertionLifecycleCandidates(
   store: TripleStore, contextGraphId: string, author: string, name: string, subGraphName?: string,
@@ -71,12 +88,11 @@ export async function readAssertionLifecycleCandidates(
   // Signed requests may carry a different spelling from a historical draft.
   // Discover those subjects and their reservation fields in the same read.
   const values = candidates.map(c => `<${c.subject}>`).join(' ');
-  const expected = authors.filter(value => /^0x[0-9a-fA-F]{40}$/.test(value)).map(address => ({
-    address, uri: assertionLifecycleUri(contextGraphId, address, name, subGraphName),
-  }));
+  const expected = authors.filter(value => /^0x[0-9a-fA-F]{40}$/.test(value))
+    .map(address => lifecycleAddressMatch(contextGraphId, address, name, subGraphName));
   const aliases = signed && expected.length ? `UNION { GRAPH <${graph}> {
     ?subject <http://dkg.io/ontology/assertionName> "${escapeSparqlLiteral(name)}" .
-    FILTER(LCASE(STR(?subject)) IN (${expected.map(c => `"${escapeSparqlLiteral(c.uri.toLowerCase())}"`).join(', ')}))
+    FILTER(${expected.map(match => match.filter).join(' || ')})
     ?subject ?p ?o
   } }` : '';
   const result = await store.query(`SELECT DISTINCT ?subject ?p ?o WHERE {
@@ -85,13 +101,9 @@ export async function readAssertionLifecycleCandidates(
   if (signed && result.type === 'bindings') {
     for (const { subject } of result.bindings) {
       if (!subject || candidates.some(c => c.subject === subject)) continue;
-      for (const { address, uri } of expected) {
-        const start = uri.length - name.length - 1 - address.length;
-        const spelling = subject.slice(start, start + address.length);
-        if (spelling.toLowerCase() === address.toLowerCase()
-          && subject === assertionLifecycleUri(contextGraphId, spelling, name, subGraphName)) {
-          candidates.push({ author: spelling, subject });
-        }
+      for (const match of expected) {
+        const spelling = match.spelling(subject);
+        if (spelling) candidates.push({ author: spelling, subject });
       }
     }
   }
@@ -116,9 +128,7 @@ export async function resolveAssertionReadAuthor(
   store: TripleStore, contextGraphId: string, author: string, name: string, subGraphName?: string,
 ): Promise<string> {
   if (!/^0x[0-9a-fA-F]{40}$/.test(author)) return author;
-  const expected = assertSafeIri(assertionLifecycleUri(contextGraphId, author, name, subGraphName));
-  const suffix = `:${name}`;
-  const prefix = expected.slice(0, -author.length - suffix.length);
+  const match = lifecycleAddressMatch(contextGraphId, author, name, subGraphName);
   const corrupt = () => Object.assign(new Error('Cannot resolve an unambiguous working-memory lifecycle author'),
     { code: 'KA_WM_LIFECYCLE_CORRUPT' });
   // Bound by the assertion-name predicate/value and exact meta graph. Only the
@@ -126,19 +136,14 @@ export async function resolveAssertionReadAuthor(
   const result = await store.query(`SELECT DISTINCT ?subject WHERE {
     GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> {
       ?subject <http://dkg.io/ontology/assertionName> "${escapeSparqlLiteral(name)}" .
-      FILTER(STRSTARTS(STR(?subject), "${escapeSparqlLiteral(prefix)}"))
-      FILTER(STRENDS(STR(?subject), "${escapeSparqlLiteral(suffix)}"))
-      FILTER(LCASE(STR(?subject)) = "${escapeSparqlLiteral(expected.toLowerCase())}")
+      FILTER(${match.filter})
     }
   }`, { source: 'publisher.assertion.read-author' });
   if (result.type !== 'bindings') throw corrupt();
   const authors = new Set<string>();
   for (const row of result.bindings) {
-    const subject = row.subject;
-    if (typeof subject !== 'string' || subject.length !== expected.length
-      || !subject.startsWith(prefix) || !subject.endsWith(suffix)) throw corrupt();
-    const storedAuthor = subject.slice(prefix.length, -suffix.length);
-    if (storedAuthor.toLowerCase() !== author.toLowerCase()) throw corrupt();
+    const storedAuthor = typeof row.subject === 'string' && match.spelling(row.subject);
+    if (!storedAuthor) throw corrupt();
     authors.add(storedAuthor);
   }
   if (authors.size > 1) throw corrupt();

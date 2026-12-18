@@ -11,7 +11,7 @@ import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME } from './_help
 
 describe('signed creation through pinned publication', () => {
   const { startWith, postRoot, post } = createKnowledgeAssetRouteHarness();
-  it.each(['signer', 'default'])('first signed finalize uses the open %s draft without an allocator', async lane => {
+  it.each(['signer', 'default', 'discarded', 'both'])('first signed finalize uses the open %s draft without an allocator', async lane => {
     const operator = ethers.Wallet.createRandom();
     const wallet = ethers.Wallet.createRandom();
     const chain = new MockChainAdapter('mock:31337', operator.address);
@@ -33,15 +33,20 @@ describe('signed creation through pinned publication', () => {
       authorAddress: wallet.address, reservedKaId, schemeVersion: 1, merkleRoot: computeFlatKCRootV10(quads, []),
     });
     const sig = ethers.Signature.from(await wallet.signTypedData(typed.domain, typed.types, typed.message));
-    const author = lane === 'signer' ? wallet.address : operator.address;
-    const other = lane === 'signer' ? operator.address : wallet.address;
-    if (lane === 'signer') {
+    const useSigner = lane === 'signer' || lane === 'discarded';
+    const author = useSigner ? wallet.address : operator.address;
+    const other = useSigner ? operator.address : wallet.address;
+    if (lane === 'discarded') {
+      await agent.assertion.create(CG_ID, ASSERTION_NAME, { agentAddress: operator.address });
+      await agent.assertion.discard(CG_ID, ASSERTION_NAME, { agentAddress: operator.address });
+    }
+    if (useSigner) {
       await agent.assertion.create(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address });
       await agent.assertion.write(CG_ID, ASSERTION_NAME, quads, { agentAddress: wallet.address });
     } else {
       const opened = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, quads, finalize: false });
       expect(opened.status, JSON.stringify(opened.body)).toBe(201);
-      await agent.assertion.create(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address, reservedKaId: reservedKaId + 1n });
+      await agent.assertion.create(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address, ...(lane === 'default' && { reservedKaId: reservedKaId + 1n }) });
       await agent.assertion.write(CG_ID, ASSERTION_NAME, [{ ...quads[0], object: '"other"' }], { agentAddress: wallet.address });
     }
     const snapshot = (owner: string) => agent.store.query(`SELECT ?s ?p ?o WHERE {
@@ -62,7 +67,7 @@ describe('signed creation through pinned publication', () => {
       expect.objectContaining({ p: ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT }),
       expect.objectContaining({ p: 'http://dkg.io/ontology/kaId', o: expect.stringMatching(/^"7"/) }),
     ]) });
-    if (lane === 'default') {
+    if (!useSigner) {
       expect(await agent.assertion.query(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address }))
         .toEqual([expect.objectContaining({ object: '"other"' })]);
     }
