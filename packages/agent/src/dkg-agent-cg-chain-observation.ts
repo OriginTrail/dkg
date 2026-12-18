@@ -238,7 +238,9 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     // (ontology claims bound unchecked by older versions, persisted by Cores),
     // before it can make the id look known or answer a reverse lookup, and
     // repair a subscription keyed by this hash that never recorded it.
-    if (incoming.nameHash === null && previous?.nameHash !== null) {
+    // An opt-out supersedes a known name. By itself it cannot refute a
+    // legacy ontology claim that never carried a commitment.
+    if (incoming.nameHash === null && previous?.nameHash != null) {
       for (const [localId, row] of this.subscribedContextGraphs) {
         if (row.onChainId === incoming.onChainId) this.unbindSubscriptionOnChainId(localId);
       }
