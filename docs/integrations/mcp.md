@@ -9,6 +9,10 @@ doc_type: how-to
 
 Use DKG knowledge from the agent client you already work in. MCP exposes node tools so the agent can query relationships, inspect sources, and contribute knowledge through the normal sharing and publication lifecycle.
 
+## Install and connect
+
+For a fresh testnet node, use [a supported Node.js version](../use-dkg/updates-and-rollback.md#nodejs-security-releases) and npm 10 or later. Run the commands below outside a source checkout.
+
 Use an installed MCP-aware client such as Cursor, Claude Code, Claude Desktop, Windsurf, VS Code with Copilot, Cline, or Codex CLI. DKG supplies tools over MCP stdio; the client supplies the model and conversation.
 
 ```bash
@@ -24,9 +28,9 @@ On Windows, Claude Desktop may keep its config in `%APPDATA%\Claude` or `%LOCALA
 
 ## Verify
 
-1. Run `dkg status` in the terminal.
-2. Inspect the client's DKG tool list. Ask it to call the discovered status and Context Graph listing tools.
-3. Complete the [quickstart](../getting-started/quickstart.md), including retrieval in a new conversation.
+1. Run `dkg status` in the terminal. Check the network and store health, then note the peer ID.
+2. Ask your client to call `dkg_status`. Check that its peer ID matches the one in your terminal before saving anything.
+3. [Create the Atlas project](../getting-started/quickstart.md#2-create-a-project), save the example, and [verify retrieval in a fresh conversation](../getting-started/quickstart.md#4-ask-your-agent-then-start-a-fresh-conversation).
 
 The Context Graph listing defaults to `scope: "mine"`, matching **My Context Graphs** in the Node UI: explicit caller membership, or a matching curator identity for older list responses. Discovery and subscription alone do not establish membership. Use `scope: "all"` to inspect every known graph, including discovered and system graphs; unresolved names are labelled rather than repeated as names. Query-catalog discovery uses the same membership rule.
 

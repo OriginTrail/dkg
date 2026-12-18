@@ -24,7 +24,11 @@ Use the installed node's skill and version when integrating. Live state is subst
 
 ## Browser access and authentication
 
-The API uses bearer tokens by default. The node operator can get the local token with `dkg auth show`. Keep it private. Use an agent-scoped credential where possible. Node administration requires the node-level token.
+Use an agent-scoped token for work within that agent's permissions. An ordinary agent token does not grant node administration rights.
+
+With authentication enabled, routes that check operator authority accept either the node-level bearer token or a valid agent-key request signed by an address in `auth.operatorAgentAddresses`. For example, with selling enabled, a configured operator agent can sign `GET /api/marketplace/seller/earnings` without a shared bearer token. Listing an address grants operator authority, so reserve it for trusted administrators.
+
+A local operator can retrieve the node token with `dkg auth show`. Keep it private.
 
 The dashboard normally asks for the token once per tab. Leave `auth.dashboardAutoSignIn` off behind a reverse proxy. If an operator enables it on a local node, automatic sign-in requires a loopback connection and host, with no proxy forwarding headers.
 

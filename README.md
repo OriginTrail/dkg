@@ -8,27 +8,13 @@ The OriginTrail Decentralized Knowledge Graph (DKG) lets agents query what they 
 
 ## Connect an agent
 
-Connect Claude Code, Codex, Cursor, or another [MCP client](docs/integrations/mcp.md). With [a supported Node.js version](docs/use-dkg/updates-and-rollback.md#nodejs-security-releases) and npm 10 or later, run these commands outside the source checkout to start a fresh testnet node.
+Give your agent a project decision it can cite in a new conversation. The first example stays in private Working Memory and needs no on-chain funds.
 
-```sh
-npm install -g @origintrail-official/dkg
-dkg mcp setup --network testnet --no-fund
-dkg status
-```
-
-Setup starts the node and offers to register it with detected clients. Choose your client and restart it. `--no-fund` skips the testnet faucet. Existing nodes keep their network.
-
-Check that `dkg status` shows your intended network and a reachable store. Ask your agent to call `dkg_status` and compare the peer ID with the one in your terminal.
+1. [Connect Claude Code, Codex, Cursor, or another MCP client](docs/integrations/mcp.md#install-and-connect) and check that it sees the same node as your terminal.
+2. [Create the Atlas project and save a decision](docs/getting-started/quickstart.md#2-create-a-project) with a link to the source.
+3. [Ask your agent to retrieve the evidence](docs/getting-started/quickstart.md#4-ask-your-agent-then-start-a-fresh-conversation) in a fresh conversation.
 
 Other setup guides cover [Hermes](docs/integrations/hermes.md), [OpenClaw](docs/integrations/openclaw.md), [local models](docs/use-dkg/local-llm.md), and [standalone nodes](docs/getting-started/quickstart.md).
-
-## Give your agent a fact it can cite
-
-In the [Atlas example](docs/getting-started/quickstart.md#2-create-a-project), you save a fictional project’s database choice and a reference to its architecture note. Start a fresh conversation with the same agent identity and use the full graph ID in this request.
-
-> Read the `atlas` draft in Working Memory for Context Graph `<graph ID>`. Which database does Atlas use? Show the source from the graph. Keep the draft private.
-
-The expected answer is **Oxigraph**, with the source `https://example.org/dkg-tutorial/source`. Check that your agent read both from the node. The example needs no on-chain funds.
 
 ## Decide what to share
 

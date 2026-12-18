@@ -69,6 +69,7 @@
 ## References
 
 * [Feature Availability](references/availability.md)
+* [DKG 10.2.1 Validation](references/release-validation-10-2-1.md)
 * [Tool and Route Map](references/tool-route-map.md)
 * [CLI](references/cli.md)
 * [API](references/api.md)

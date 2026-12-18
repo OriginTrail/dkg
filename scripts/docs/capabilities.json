@@ -134,8 +134,8 @@
     "availability": "released baseline",
     "baseline": "10.2.1",
     "owner": "DKG maintainers",
-    "reviewedOn": "2026-12-17",
-    "validation": "Published SDK and tagged editor template reviewed. UI approval and execution pending.",
+    "reviewedOn": "2026-12-18",
+    "validation": "[Packaged dashboard run](release-validation-10-2-1.md#graph-computer) verified approval, result and receipt on a local node.",
     "sources": [
       "packages/graph-computer/README.md",
       "packages/node-ui/src/ui/components/Programs/ProgramEditor.tsx",
@@ -148,8 +148,8 @@
     "availability": "released baseline",
     "baseline": "10.2.1",
     "owner": "DKG maintainers",
-    "reviewedOn": "2026-12-17",
-    "validation": "Published CLI and tagged status route reviewed. Live buyer, seller and settlement checks pending.",
+    "reviewedOn": "2026-12-18",
+    "validation": "[CLI and route review](release-validation-10-2-1.md#marketplace-status) and [local rollback check](release-validation-10-2-1.md#marketplace-rollback). Live testnet settlement remains unverified.",
     "sources": [
       "packages/cli/src/commands/marketplace.ts",
       "packages/cli/src/daemon/routes/marketplace-status.ts",

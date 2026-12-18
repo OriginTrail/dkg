@@ -22,7 +22,17 @@ Thank you for your interest in contributing to the OriginTrail Decentralized Kno
 
 Use the version of pnpm in [package.json](../package.json) and a [supported Node.js release](../docs/use-dkg/updates-and-rollback.md#nodejs-security-releases). After building, run `pnpm dkg --help` from the repository. The workspace defaults to `~/.dkg-dev/`, separate from the installed CLI's `~/.dkg/`. Update the checkout and rebuild it through pnpm. The packaged `dkg update` flow is disabled in this mode.
 
-Worktrees can share the development home. When the network's `chainResetMarker` changes, starting a different checkout can reset its local store. Use a separate `DKG_HOME` for independent data. For intentional development reuse, review the [reset logic](../packages/cli/src/daemon/chain-reset-wipe.ts) before using `DKG_SKIP_CHAIN_RESET_WIPE=1`. Check the development home for `store.nq.pre-wipe-*` backups if you need to recover a prior store.
+### Before switching checkouts
+
+Worktrees share the development home by default. A change to the network's `chainResetMarker` can clear data on startup. Stop writers and back up the active backend before switching markers. Use a separate `DKG_HOME` for each checkout and check where its store actually lives.
+
+| Backend | Isolation and recovery |
+| --- | --- |
+| Embedded Oxigraph | Give each checkout its own store file. If the reset renamed the development home's `store.nq`, look there for `store.nq.pre-wipe-*`. A custom file path needs its own backup. |
+| Managed Oxigraph server | Use a separate RocksDB directory for each home. Check any explicit `store.options.location`. The reset clears graphs through the server's update endpoint. Restore from a backup of the managed store. |
+| External SPARQL store | Configure distinct endpoints or namespaces, including the update URL. Two homes can still write to the same graphs. Back up the namespace using the backend's tools. A reset can clear a DKG-managed namespace or remove DKG graphs in a shared store. |
+
+The `store.nq` snapshots cover only that file. For intentional development reuse, review the [reset logic](../packages/cli/src/daemon/chain-reset-wipe.ts) before setting `DKG_SKIP_CHAIN_RESET_WIPE=1`. The override leaves the old marker in place. A subsequent start without it can still trigger the reset.
 
 ## Development Workflow
 

@@ -7,9 +7,17 @@ doc_type: how-to
 
 # Paying for Marketplace Services
 
-Start by [checking testnet status](marketplace.md). On 10.2, `dkg marketplace plan set` schedules the next epoch by default. An explicit `--add-now` can charge for the current epoch immediately. Check `dkg marketplace plan schedule` before making another change.
+Start by [checking testnet status](marketplace.md). On 10.2, `dkg marketplace plan set` schedules the next epoch by default. Use `dkg marketplace plan schedule` to inspect renewal payments.
 
 A node with `marketplace.enabled` buys marketplace services for its agents from a standing plan: each service, its monthly amount, the most it pays per unit, and where the TRAC comes from, the buyer wallet or a Conviction Account that granted it. An epoch is 30 days on mainnet and 1 day on testnet.
+
+## Check an immediate addition
+
+An explicit `--add-now` can charge the current subscription **before** the node saves the future plan. A `PlanNotSaved` response or an unchanged schedule leaves the payment outcome uncertain.
+
+1. Check `dkg marketplace subscriptions --epoch current` for the added service and budget. If you have a transaction hash, check its receipt on the selected chain.
+2. If you need to retry during the **same epoch**, repeat the exact request with the original plan file, addition file, options and `--key`. A new key can pay again.
+3. If the epoch has changed, stop and reconcile the original subscription by epoch number and the transaction before deciding what to buy. The CLI now targets a different current epoch.
 
 ## Streaming chat clients
 

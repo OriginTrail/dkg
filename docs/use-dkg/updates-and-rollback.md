@@ -25,7 +25,7 @@ Record the current version, check wallet and daemon status, finish long-running 
 ### Moving to 10.2
 
 - Check the [Node.js release](#nodejs-security-releases) on each host. Browser clients that change state should check [API origin handling](../references/api.md#browser-access-and-authentication).
-- If the node has a Marketplace plan, review the [schedule and top-ups](marketplace-buying.md) before rolling back to a version that predates scheduled starts. An older version can pay for the running epoch at its next renewal even when the plan was saved for a later epoch.
+- **Check Marketplace renewals before rollback.** A 10.1.4 buyer can pay for the current epoch as soon as it starts, even if 10.2.1 scheduled the plan for the next epoch. In a [local rollback check](../references/release-validation-10-2-1.md#marketplace-rollback), the first renewal spent 50 test TRAC. If you want to prevent a purchase, stop the node and disable buying (`marketplace.enabled` set to `false`) before starting the older version. Review [subscriptions and budgets](marketplace-buying.md) before re-enabling it.
 - In 10.2.1, `"autoUpdate": false` in `config.json` disables automatic updates. Review this setting if you rely on unattended updates.
 
 ## Install and verify
