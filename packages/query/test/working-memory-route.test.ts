@@ -105,7 +105,7 @@ it('runs the documented chat query and returns the latest stored reply and the o
     function add(subject: string, values: Record<string, string>) {
       for (const [predicate, object] of Object.entries(values)) rows.push({ graph: draft, subject, predicate, object });
     }
-    for (const n of [1, 2]) {
+    for (const n of [1, 2, 3, 4, 5]) {
       const u = 'urn:user:' + n, a = 'urn:assistant:' + n;
       const common = { [type]: schema + 'Message', [schema + 'isPartOf']: 'urn:session' };
       add(u, { ...common, [schema + 'text']: JSON.stringify('q' + n), [schema + 'dateCreated']: timestamp(n) });
@@ -113,6 +113,15 @@ it('runs the documented chat query and returns the latest stored reply and the o
       add('urn:turn:' + n, { [type]: dkg + 'ChatTurn', [schema + 'isPartOf']: 'urn:session',
         [dkg + 'hasUserMessage']: u, [dkg + 'hasAssistantMessage']: a });
     }
+    // Only one valid pair per turn. Vary one cardinality at a time so
+    // removing any of the three HAVING guards attaches the wrong reply.
+    for (const [n, predicate] of [[3, dkg + 'hasUserMessage'], [4, dkg + 'hasAssistantMessage'], [5, schema + 'isPartOf']] as const) {
+      add('urn:turn:' + n, { [predicate]: 'urn:unmatched:' + n });
+      add('urn:transition:' + n, { [type]: dkg + 'ChatTurnPersistenceTransition', [dkg + 'updatesTurn']: 'urn:turn:' + n,
+        [dkg + 'persistenceState']: '"stored"', [dkg + 'assistantReply']: '"ambiguous"', [schema + 'dateCreated']: timestamp(8) });
+    }
+    add('urn:assistant:cross', { [type]: schema + 'Message', [schema + 'isPartOf']: 'urn:other-session',
+      [dkg + 'replyTo']: 'urn:user:1', [schema + 'text']: '"wrong session"' });
     for (const n of [1, 2]) {
       add('urn:transition:' + n, { [type]: dkg + 'ChatTurnPersistenceTransition', [dkg + 'updatesTurn']: 'urn:turn:2',
         [dkg + 'persistenceState']: '"stored"', [dkg + 'assistantReply']: JSON.stringify('final' + n),
@@ -129,6 +138,9 @@ it('runs the documented chat query and returns the latest stored reply and the o
       view: 'working-memory', contextGraphId: id, assertionName: name, agentAddress: wallet,
     });
     expect(result.bindings).toEqual([
+      { turn: 'urn:turn:5', user: '"q5"', reply: '"initial5"' },
+      { turn: 'urn:turn:4', user: '"q4"', reply: '"initial4"' },
+      { turn: 'urn:turn:3', user: '"q3"', reply: '"initial3"' },
       { turn: 'urn:turn:2', user: '"q2"', reply: '"final2"' },
       { turn: 'urn:turn:1', user: '"q1"', reply: '"initial1"' },
     ]);
