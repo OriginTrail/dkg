@@ -209,7 +209,7 @@ export async function* walkFiles(
 
   if (await boundary?.(dir, entries)) return;
   for (const entry of entries) {
-    if (entry.name.startsWith('.')) continue;
+    if (entry.name === '.git' || (entry.name.startsWith('.') && !inContracts)) continue;
     const full = join(dir, entry.name);
 
     if (entry.isDirectory()) {

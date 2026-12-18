@@ -49,8 +49,11 @@ export interface SourceOwner {
 function moduleKey(repoRoot: string, filePath: string, { prefix, legacyRootIds }: SourceOwner) {
   const path = relative(repoRoot, filePath).split(sep);
   const original = path.join('/');
-  if (legacyRootIds && isAbsoluteRfc3987IriV1('file:' + original)) return original;
-  return prefix + path.map(segment => encodeURIComponent(segment).replace(/%40/g, '@')).join('/');
+  // Relative paths cannot begin with '/'. Reserve that disjoint space
+  // for legacy paths that would produce a malformed module or member IRI.
+  if (legacyRootIds && isAbsoluteRfc3987IriV1('file:' + original)
+    && isAbsoluteRfc3987IriV1('symbol:' + original + '/fn/member#0')) return original;
+  return (legacyRootIds ? '/' : prefix) + path.map(segment => encodeURIComponent(segment).replace(/%40/g, '@')).join('/');
 }
 
 export function sourceIdentity(repoRoot: string, filePath: string, owner: SourceOwner) {

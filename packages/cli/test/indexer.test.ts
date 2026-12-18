@@ -67,7 +67,12 @@ describe('indexRepository', () => {
       const first = await targets(clean);
       expect(first).toHaveLength(1);
       expect(await targets(second)).toEqual(first);
+      for (const name of ['a b', 'a%20b']) await write(join(clean, 'src', name + '.ts'), 'export function both() {}');
       const legacy = await run(clean, '--legacy-root-ids');
+      for (const path of ['src/a%20b.ts', '/src/a%20b.ts']) {
+        expect(legacy.some(q => q.subject === 'file:' + path)).toBe(true);
+        expect(legacy.some(q => q.subject.startsWith('symbol:' + path + '/'))).toBe(true);
+      }
       expect(legacy.some(q => q.subject === 'file:src/main.ts' && q.object === 'file:src/feature+flag.ts')).toBe(true);
       expect(legacy.some(q => q.subject.startsWith('symbol:src/feature+flag.ts/'))).toBe(true);
       expect(validateWritableQuads('index', legacy)).toBeNull();

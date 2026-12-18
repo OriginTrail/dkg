@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { validateWritableQuads } from '../src/daemon/knowledge-asset-quad-validation.js';
 import { indexSolidityBuildInfo } from '../src/indexer-solidity-ast.js';
 import { indexRepository, sourceIdentity } from '../src/indexer.js';
 
@@ -150,6 +151,36 @@ describe('indexSolidityBuildInfo', () => {
 
   afterAll(async () => {
     if (repoRoot) await rm(repoRoot, { recursive: true, force: true });
+  });
+
+  it('distinguishes compiler-local IDs and keeps hidden sources with fragment delimiters writable', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-solidity-hidden-'));
+    try {
+      await write(join(root, 'package.json'), '{"name":"token"}');
+      const hidden = 'contracts/.shared/a#b.sol';
+      const caller = 'contracts/Token.sol';
+      const excluded = 'contracts/ignore/Other.sol';
+      await write(join(root, hidden), 'contract Child {}');
+      await write(join(root, caller), 'contract Token {}');
+      await write(join(root, 'contracts/ignore/package.json'), '{"name":"excluded"}');
+      await write(join(root, excluded), 'contract Other {}');
+      const { info } = crossFileBuild(excluded);
+      const other = crossFileBuild(hidden).info;
+      Reflect.deleteProperty(other.output.sources, caller);
+      const artifact = (name: string) => join(root, 'artifacts/build-info/' + name + '.json');
+      await write(artifact('caller'), JSON.stringify(info));
+      await write(artifact('other'), JSON.stringify(other));
+      const run = () => indexRepository(root, { solidityAst: true, legacyRootIds: true });
+      const { quads } = await run();
+      expect(quads.some(row => row.subject.includes('a%23b.sol/fn/_debit#60'))).toBe(true);
+      expect(quads.filter(row => row.predicate === pred('calls'))).toEqual([]);
+      expect(validateWritableQuads('index', quads)).toBeNull();
+      await write(artifact('caller'), JSON.stringify(crossFileBuild(hidden).info));
+      const linked = (await run()).quads;
+      expect(linked.some(row => row.predicate === pred('calls') && row.object.includes('a%23b.sol/fn/_debit#60'))).toBe(true);
+      expect(linked.some(row => row.predicate === pred('inherits') && row.object.includes('a%23b.sol'))).toBe(true);
+      expect(validateWritableQuads('index', linked)).toBeNull();
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 
   it('keeps selected contract sources in a nested cache directory and links their calls', async () => {
