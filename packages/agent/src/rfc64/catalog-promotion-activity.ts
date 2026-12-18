@@ -63,6 +63,7 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`;
     {
       ?op a dkg:WorkspaceOperation ; dkg:publisherPeerId ?peer .
       FILTER(!STRSTARTS(STR(?op), "urn:dkg:catalog-promotion:"))
+      FILTER NOT EXISTS { ?op dkg:publisherPeerId ?otherPeer . FILTER(!sameTerm(?otherPeer, ?peer)) }
       FILTER(STR(?peer) != "${peer}" && LCASE(STR(?peer)) != "unknown" && REGEX(STR(?peer), "^[a-zA-Z0-9]+$"))
       FILTER NOT EXISTS {
         ?op dkg:shareOperationId ?id .

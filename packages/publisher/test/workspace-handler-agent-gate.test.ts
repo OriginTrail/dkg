@@ -169,6 +169,14 @@ describe('SharedMemoryHandler agent-gated gossip', () => {
     });
   });
 
+  it('applies a signed open-graph share without attributing it to an authenticated member', async () => {
+    const signer = ethers.Wallet.createRandom();
+    const wire = await signWorkspaceMessage(signer, workspaceMessage('Signed Open', 'ws-open-signed'));
+    expect((await handler.handle(wire, PEER_ID)).applied).toBe(true);
+    await expectStoredName('Signed Open');
+    expect(verifiedPromotionEvidence(store, CONTEXT_GRAPH_ID)).toEqual([]);
+  });
+
   it('accepts unsigned V2 SWM gossip for open context graphs with no policy or allowlist', async () => {
     const outcome = await handler.handle(
       workspaceMessage('Raw Open', 'ws-agent-gate-raw-open'),

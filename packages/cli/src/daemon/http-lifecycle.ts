@@ -71,12 +71,15 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
   }
   async function deliver(response: ServerResponse, registration: Registration) {
     const { frames, canRead } = registration;
+    // Keep fast decisions in FIFO order. Bound time spent behind a burst
+    // of retryable checks, including multiple sub-deadline responses.
+    let yieldAfter = Date.now() + 1_000;
     while (frames.length) {
       const frame = frames[0]!;
       const { id, retryKey } = frame;
       let message = frame.message;
       let allowed = id === undefined;
-      let timedOut = false;
+      let retryable = false;
       if (id !== undefined && canRead) {
         const { signal } = registration.lifetime;
         // A stalled authority read must not block unrelated frames or
@@ -88,8 +91,8 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
         const guard = AbortSignal.any([signal, deadline.signal]);
         try {
           const decision = await resolveWithinAbort(() => canRead(id, guard, frame.layers), guard).catch(() => false);
-          timedOut = deadline.signal.aborted;
-          const result = timedOut ? 'retry' : decision;
+          const result = deadline.signal.aborted ? 'retry' : decision;
+          retryable = result === 'retry' && (deadline.signal.aborted || Date.now() >= yieldAfter);
           // A VM notification cannot replace a missed SWM refresh for
           // the same graph. Coalesce only equivalent layer selections.
           if (retryKey && !signal.aborted) {
@@ -108,8 +111,9 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
         } finally { registration.checking = false; clearTimeout(timer); }
       }
       if (responses.get(response) !== registration) return;
-      if (timedOut) {
-        // One stalled check bounds the wait for unrelated traffic. Keep
+      if (retryable && !allowed) {
+        yieldAfter = Date.now() + 1_000;
+        // A backlog of slow retries cannot block unrelated traffic. Keep
         // graph order stable and use the same credential and drain checks.
         if (frame.fallback) frames[0] = frame.fallback;
         else frames.shift();

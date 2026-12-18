@@ -67,6 +67,23 @@ it('credits a live signed share but requires matching gossip after trusted repla
     }
     await handler.handle(wire, publisherPeerId);
     expect(await loadFeed()).toMatchObject([{ agentUri: toAgentDid(signer.address), shareOperationId }]);
+    const subject = (await loadFeed())[0]!.eventUri;
+    const graph = 'did:dkg:context-graph:' + contextGraphId + '/_shared_memory_meta';
+    for (const [predicate, object] of [
+      ['http://www.w3.org/ns/prov#wasAttributedTo', toAgentDid(recipient.address)],
+      ['http://dkg.io/ontology/publishedAt', '"2020-01-02T00:00:00.000Z"'],
+    ] as const) {
+      const original = await store.query(`SELECT ?o WHERE { GRAPH <${graph}> { <${subject}> <${predicate}> ?o } }`);
+      if (original.type !== 'bindings' || original.bindings.length !== 1) throw new Error('Expected one original value');
+      const row = { graph, subject, predicate, object: original.bindings[0]!.o! };
+      const changed = { ...row, object };
+      await store.delete([row]);
+      await store.insert([changed]);
+      expect(await loadFeed()).toMatchObject([{ eventUri: subject, agentUri: '', unverified: true }]);
+      await store.delete([changed]);
+      await store.insert([row]);
+      expect(await loadFeed()).toMatchObject([{ agentUri: toAgentDid(signer.address), shareOperationId }]);
+    }
   };
   try {
     await receive(false);
@@ -134,6 +151,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
       { graph: root + '/_meta', subject: 'urn:notes', predicate: type, object: dkg + 'SubGraph' },
       { graph: root + '/_meta', subject: 'urn:notes', predicate: 'http://schema.org/name', object: '"notes"' },
       ...Array.from({ length: 42 }, (_, n) => op(n, '12D3remote', n === 39 ? root + '/notes/_shared_memory_meta' : graph)).flat(),
+      { graph, subject: 'urn:op:42', predicate: dkg + 'publisherPeerId', object: '"12D3other"' },
       ...op(42, '12D3own'), ...op(43, ''), ...op(44, 'unknown'), ...op(45, null),
       ...op(46, '12D3remote', root + '/unregistered/_shared_memory_meta'),
       ...op(48, '12D3remote', root + '/_meta'),

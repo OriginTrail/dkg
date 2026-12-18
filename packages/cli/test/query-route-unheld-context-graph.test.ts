@@ -315,6 +315,29 @@ it('retries pending SWM behind unrelated traffic even on a busy heartbeat', asyn
   } finally { registry.closeAll(); vi.useRealTimers(); }
 });
 
+it('delivers heartbeats and unrelated traffic between slow retryable graph checks', async () => {
+  vi.useFakeTimers();
+  const registry = createDaemonSseRegistry();
+  const client = Object.assign(new EventEmitter(), { write: vi.fn(() => true), end: vi.fn() });
+  const guard = vi.fn(async () => {
+    await new Promise(resolve => setTimeout(resolve, 4000));
+    return 'retry' as const;
+  });
+  try {
+    registry.add(client as never, guard);
+    for (let i = 0; i < 20; i++) registry.broadcastGraph('cg-' + i, 'private', ['swm']);
+    await vi.advanceTimersByTimeAsync(30_000);
+    registry.broadcast('joined');
+    client.write.mockReturnValueOnce(false);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(client.write.mock.calls.flat()).toEqual([connected, ': heartbeat\n\n']);
+    client.emit('drain');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.write.mock.calls.flat()).toEqual([connected, ': heartbeat\n\n', 'joined']);
+    expect(guard.mock.calls.length).toBeLessThan(20);
+  } finally { registry.closeAll(); vi.useRealTimers(); }
+});
+
 it('rechecks private access on the same stream after revocation', async () => {
   const registry = createDaemonSseRegistry();
   const client = { write: vi.fn() };
