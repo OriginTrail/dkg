@@ -618,15 +618,24 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     await this.init();
     const storage = this.requireContextGraphStorage();
     const to = await storage.getAddress();
+    const validate = async (provider: JsonRpcProvider) => {
+      const endpoint = await this.validatedRpcEndpoint(provider).providerForRequest();
+      if (this.configuredStaticChainId === undefined) {
+        const expected = this.chainId.split(':').pop()!;
+        if (!/^[0-9]+$/.test(expected) || BigInt(expected) <= 0n || (await endpoint.getNetwork()).chainId !== BigInt(expected))
+          throw new Error('Unexpected live authority chain');
+      }
+      return endpoint;
+    };
     const eligible = this.providers.length > 1
-      ? await currentAuthorityHeads(this.providers, provider => this.validatedRpcEndpoint(provider).providerForRequest(), options.signal)
+      ? await currentAuthorityHeads(this.providers, validate, options.signal)
       : undefined;
     const authority = await this.readTipProvider('cgStorage.namedLiveAuthority', async provider => {
       options.signal?.throwIfAborted();
-      const head = eligible ? eligible.get(provider) : await provider.getBlock('latest');
+      const head = eligible ? eligible.get(provider) : await (await validate(provider)).getBlock('latest');
       // A missing head is endpoint-local. Let the same budget cover a fresh
       // anchor and both pinned calls on the next provider.
-      if (!head?.hash || !ethers.isHexString(head.hash, 32)) return null;
+      if (!head?.hash || !ethers.isHexString(head.hash, 32) || !Number.isSafeInteger(head.number) || head.number < 0) return null;
       const anchor = { blockHash: head.hash, requireCanonical: true };
       const read = async (method: 'getNameHash' | 'getContextGraph') => {
         options.signal?.throwIfAborted();
@@ -641,7 +650,16 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
           throw new Error('Context Graph name changed at the live authority block');
         }
       }
-      return decodeContextGraphLiveAuthority(await read('getContextGraph'), id);
+      const authorityBlock = { number: head.number, hash: head.hash.toLowerCase() };
+      try {
+        return { ...decodeContextGraphLiveAuthority(await read('getContextGraph'), id), authorityBlock };
+      } catch (error) {
+        // Only the typed absence of this numeric ID is a definite denial.
+        if (expectedNameHash === undefined && isNonexistentContextGraphRevert(error, id)) {
+          return { active: false, accessPolicy: 0, participantAgents: [], authorityBlock };
+        }
+        throw error;
+      }
     }, { signal: options.signal, policy: 'securityGatePointRead', isEmptyResult: value => value === null });
     if (authority === null) throw new Error('Missing live authority block');
     return authority;

@@ -38,12 +38,12 @@ describe('EVM adapter: one-read live context graph authority', () => {
       .mockResolvedValueOnce(abi.encodeFunctionResult('getNameHash', [hash]))
       .mockResolvedValueOnce(abi.encodeFunctionResult('getContextGraph', [OTHER, [], 0, true, 1, 1, 0, OTHER, 0]))
       .mockResolvedValueOnce(abi.encodeFunctionResult('getNameHash', [blockHash]));
-    const getBlock = vi.fn().mockResolvedValueOnce({ hash: blockHash }).mockResolvedValue({ hash: nextBlock });
-    adapter.readTipProvider = (_label: string, fn: (provider: unknown) => unknown) => fn({ getBlock, send });
+    const getBlock = vi.fn().mockResolvedValueOnce({ hash: blockHash, number: 9 }).mockResolvedValue({ hash: nextBlock, number: 10 });
+    adapter.readTipProvider = (_label: string, fn: (provider: unknown) => unknown) => fn({ getBlock, send, getNetwork: async () => ({ chainId: 31337n }) });
     await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).resolves
-      .toEqual({ ...AUTHORITY, participantAgents: [ethers.getAddress(MEMBER)] });
+      .toEqual({ ...AUTHORITY, participantAgents: [ethers.getAddress(MEMBER)], authorityBlock: { number: 9, hash: blockHash } });
     await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).resolves
-      .toEqual({ ...AUTHORITY, participantAgents: [] });
+      .toEqual({ ...AUTHORITY, participantAgents: [], authorityBlock: { number: 10, hash: nextBlock } });
     for (const [observation, pinned] of [blockHash, nextBlock].entries()) {
       for (const [i, method] of ['getNameHash', 'getContextGraph'].entries()) {
         expect(send.mock.calls[observation * 2 + i]).toEqual(['eth_call', [{ to: await adapter.contracts.contextGraphStorage.getAddress(),
@@ -63,6 +63,7 @@ describe('EVM adapter: one-read live context graph authority', () => {
     ]);
     adapter.contracts.contextGraphStorage.interface = abi;
     const provider = (byte: string) => ({
+      getNetwork: async () => ({ chainId: 31337n }),
       getBlock: vi.fn<() => Promise<{ hash: string; number?: number } | null>>().mockResolvedValue({ hash: '0x' + byte.repeat(32), number: 100 }),
       send: vi.fn().mockResolvedValueOnce(abi.encodeFunctionResult('getNameHash', [hash])),
     });
@@ -119,13 +120,27 @@ describe('EVM adapter: one-read live context graph authority', () => {
     }
   });
 
-  it.each(['wrong-chain', 'cancel', 'numeric'] as const)('checks live authority transport for %s', async mode => {
+  it.each(['missing', 'other', 'offline', 'wrong-chain'])('classifies a single pinned numeric slot (%s)', async mode => {
+    const { adapter, primary } = namedProviders();
+    adapter.providers = [primary];
+    adapter.readTipProvider = (_label: string, fn: (p: unknown) => unknown) => fn(primary);
+    primary.getNetwork = async () => ({ chainId: mode === 'wrong-chain' ? 1n : 31337n });
+    primary.send.mockReset().mockRejectedValue(mode === 'offline' ? new Error('timeout') :
+      callException({ data: NONEXISTENT.encodeErrorResult('ERC721NonexistentToken', [mode === 'other' ? 8n : 7n]) }));
+    const request = adapter.getNumericContextGraphLiveAuthority(7n);
+    if (mode === 'missing') await expect(request).resolves.toMatchObject({ active: false });
+    else await expect(request).rejects.toThrow();
+    if (mode === 'wrong-chain') expect(primary.getBlock).not.toHaveBeenCalled();
+    else expect(primary.send).toHaveBeenCalledWith('eth_call', [expect.anything(), { blockHash: '0x' + '22'.repeat(32), requireCanonical: true }]);
+  });
+
+  it.each(['dynamic-wrong', 'wrong-chain', 'cancel', 'numeric'] as const)('checks live authority transport for %s', async mode => {
     const { abi, hash } = namedProviders();
     const harness = createLoopbackJsonRpcTestHarness();
     let held = false, disconnected = false;
     const start = (primary: boolean) => harness.start((request, response) => {
       const reply = (value: unknown) => sendJsonRpcResult(response, request, value);
-      const invalid = !primary && mode === 'wrong-chain';
+      const invalid = !primary && (mode === 'wrong-chain' || mode === 'dynamic-wrong');
       if (request.method === 'eth_chainId') return reply(invalid ? '0x1' : '0x7a69');
       const newer = !primary && mode !== 'cancel';
       if (request.method === 'eth_getBlockByNumber') return reply({
@@ -142,11 +157,11 @@ describe('EVM adapter: one-read live context graph authority', () => {
         response.once('close', () => { disconnected = !response.writableEnded; });
         return;
       }
-      return reply(abi.encodeFunctionResult('getContextGraph', [OTHER, primary ? [MEMBER] : [], 0, true, 1, 1, 0, OTHER, 0]));
+      return reply(abi.encodeFunctionResult('getContextGraph', [OTHER, (mode === 'dynamic-wrong' ? !primary : primary) ? [MEMBER] : [], 0, true, 1, 1, 0, OTHER, 0]));
     });
     const primary = await start(true), backup = await start(false);
     const adapter: any = new EVMChainAdapter({ ...minimalConfig(), rpcUrl: primary.url,
-      rpcUrls: [primary.url, backup.url], staticNetwork: true });
+      rpcUrls: [primary.url, backup.url], staticNetwork: mode !== 'dynamic-wrong' });
     try {
       adapter.initialized = true;
       adapter.init = vi.fn(async () => {});
@@ -167,7 +182,7 @@ describe('EVM adapter: one-read live context graph authority', () => {
         await rejected;
         await vi.waitFor(() => expect(disconnected).toBe(true), { timeout: 750 });
       } else {
-        await expect(read).resolves.toMatchObject({ participantAgents: [ethers.getAddress(MEMBER)] });
+        await expect(read).resolves.toMatchObject({ participantAgents: mode === 'dynamic-wrong' ? [] : [ethers.getAddress(MEMBER)] });
         expect(backup.calls.map(call => call.method)).toContain('eth_chainId');
         expect(backup.calls.map(call => call.method)).not.toContain('eth_getBlockByNumber');
       }

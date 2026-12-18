@@ -282,6 +282,21 @@ it('never substitutes a same-name registration for a local draft', async () => {
   expect(await check()).toMatchObject({ outcome: 'ok', onChainId: 33n, accessPolicy: 'private' });
 });
 
+it('refuses to grant registered access from an older or competing second block', async () => {
+  const { api, check } = replica();
+  api.discovery.mockResolvedValue({ kind: 'registered', onChainId: 22n, provenance: 'numeric-id' });
+  const live = vi.fn();
+  Object.assign(api.chain, { getNumericContextGraphLiveAuthority: live });
+  const at = (number: number, hash: string) => ({ active: true, accessPolicy: 1, participantAgents: [caller],
+    authorityBlock: { number, hash } });
+  for (const later of [at(5, 'older'), at(6, 'other')]) {
+    live.mockResolvedValueOnce(at(6, 'current')).mockResolvedValueOnce(later);
+    expect(await check()).toMatchObject({ outcome: 'unavailable' });
+  }
+  live.mockResolvedValueOnce(at(6, 'current')).mockResolvedValueOnce({ ...at(7, 'next'), participantAgents: [] });
+  expect(await check()).toMatchObject({ outcome: 'refused' });
+});
+
 it('refuses a revoked numeric caller even if the ordinary primary would grant', async () => {
   const { api, check, live } = replica();
   api.discovery.mockResolvedValue({ kind: 'registered', onChainId: 22n, provenance: 'numeric-id' });

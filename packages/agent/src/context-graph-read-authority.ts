@@ -197,7 +197,7 @@ export interface ContextGraphReadAuthorityInput {
 
 type GrantFields = Omit<ContextGraphReadAuthorityDecisionFields, 'source' | 'onChainId'> &
   ({ grantScope: 'public'; accessPolicy: 'public' } | { grantScope: 'caller' | 'node'; accessPolicy: 'private' }) & (
-    | { source: 'registered-chain'; onChainId: bigint }
+    | { source: 'registered-chain'; onChainId: bigint; authorityBlock?: import('./registered-context-graph-authority.js').RegisteredAuthorityBlock }
     | { source: 'system' | 'rfc64-public'; accessPolicy: 'public' }
     | { source: 'rfc64-private'; accessPolicy: 'private'; replicaExpiry?: number | null; rosterCurrent?: () => boolean }
     | { source: 'legacy-local'; legacyGateCurrent?: () => boolean }
@@ -279,7 +279,7 @@ export async function resolveContextGraphReadAuthorityDecision(
 
 /** Internal combined result; ordinary scoped-read decisions keep their shape. */
 export type ContextGraphReadEvidence =
-  | { authority: 'registered-chain'; accessPolicy: 'private' | 'public'; onChainId: bigint }
+  | { authority: 'registered-chain'; accessPolicy: 'private' | 'public'; onChainId: bigint; authorityBlock?: import('./registered-context-graph-authority.js').RegisteredAuthorityBlock }
   | { authority: Exclude<ContextGraphReadAuthoritySource, 'registered-chain'>; accessPolicy: 'private' | 'public'; onChainId: null };
 
 export interface ContextGraphReadAuthorityResolution {
@@ -364,7 +364,7 @@ async function resolveReadAuthorityFromRegistration(
 ): Promise<ReturnType<typeof grant> | Exclude<ContextGraphReadAuthorityDecision, { outcome: 'allowed' }>> {
   if (registeredAuthority.kind === 'unavailable') return registrationUnavailable(registeredAuthority);
   if (registeredAuthority.kind === 'public') {
-    return grant({ source: 'registered-chain', accessPolicy: 'public', reason: 'chain-public', onChainId: registeredAuthority.onChainId, metadataBootstrap: 'eligible', grantScope: 'public' });
+    return grant({ source: 'registered-chain', ...(registeredAuthority.authorityBlock && { authorityBlock: registeredAuthority.authorityBlock }), accessPolicy: 'public', reason: 'chain-public', onChainId: registeredAuthority.onChainId, metadataBootstrap: 'eligible', grantScope: 'public' });
   }
   if (registeredAuthority.kind === 'private') {
     const onChainAgents = registeredAuthority.participantAgents;
@@ -388,7 +388,7 @@ async function resolveReadAuthorityFromRegistration(
     if (allowedPeers !== null && !allowedPeers.includes(input.getPeerId())) {
       return deniedDecision({ source: 'registered-chain', reason: 'local-peer-not-allowed', onChainId: registeredAuthority.onChainId });
     }
-    return grant({ source: 'registered-chain', accessPolicy: 'private', reason: 'chain-participant', onChainId: registeredAuthority.onChainId, metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node' });
+    return grant({ source: 'registered-chain', ...(registeredAuthority.authorityBlock && { authorityBlock: registeredAuthority.authorityBlock }), accessPolicy: 'private', reason: 'chain-participant', onChainId: registeredAuthority.onChainId, metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node' });
   }
 
   const localSource = selectUnregisteredReadSource(input, registeredAuthority);

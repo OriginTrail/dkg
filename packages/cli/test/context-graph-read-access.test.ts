@@ -163,6 +163,14 @@ describe('targeted Context Graph read precondition', () => {
     expect(agent.getExplicitAccessPolicy).toHaveBeenCalledTimes(2);
   });
 
+  it('rejects a lower second authority block and preserves an explicit second denial', async () => {
+    const first = { ...allowed, authorityBlock: { number: 10, hash: 'current' } };
+    agent.resolveCallerReadEvidence.mockResolvedValueOnce(first)
+      .mockResolvedValueOnce({ ...allowed, authorityBlock: { number: 9, hash: 'older' } });
+    expect(await request('agent')).toMatchObject({ status: 503, body: { retryable: true } });
+    agent.resolveCallerReadEvidence.mockResolvedValueOnce(first).mockResolvedValueOnce(refused);
+    expect((await request('agent')).status).toBe(403);
+  });
   it('conceals a conclusively missing numeric slot and retains retry for a timeout', async () => {
     const target = '/api/context-graph/999999/read-access';
     agent.resolveCallerReadEvidence.mockResolvedValueOnce(refused).mockResolvedValueOnce({

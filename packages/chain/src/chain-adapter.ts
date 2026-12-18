@@ -592,6 +592,8 @@ export interface ContextGraphOnChain {
  * can straddle a deactivation or a membership change; one storage read cannot.
  */
 export interface ContextGraphLiveAuthority {
+  /** Internal provenance for consecutive current-authority checks. */
+  readonly authorityBlock?: { readonly number: number; readonly hash: string };
   readonly active: boolean;
   readonly accessPolicy: number;
   readonly participantAgents: readonly string[];

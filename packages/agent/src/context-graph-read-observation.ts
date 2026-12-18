@@ -48,7 +48,7 @@ export async function observeCallerReadAccess(
   }
   if (grant.accessPolicy !== 'public' && grant.accessPolicy !== 'private') return readObservationUnavailable();
   const evidence: ContextGraphReadEvidence = grant.source === 'registered-chain'
-    ? { authority: grant.source, onChainId: grant.onChainId, accessPolicy: grant.accessPolicy }
+    ? { authority: grant.source, onChainId: grant.onChainId, accessPolicy: grant.accessPolicy, ...(grant.authorityBlock && { authorityBlock: grant.authorityBlock }) }
     : { authority: grant.source, onChainId: null, accessPolicy: grant.accessPolicy };
   if (evidence.authority === 'registered-chain' && (typeof evidence.onChainId !== 'bigint' || evidence.onChainId <= 0n || evidence.onChainId >= 1n << 256n)) {
     return readObservationUnavailable();
@@ -82,6 +82,10 @@ export async function checkCallerReadAccess(
   if (first.outcome !== 'ok') return first;
   const last = await observeCallerReadAccess(agent, id, caller, signal);
   if (last.outcome !== 'ok') return last;
+  if (first.authority === 'registered-chain' && last.authority === 'registered-chain') {
+    const a = first.authorityBlock, b = last.authorityBlock;
+    if (a && (!b || b.number < a.number || (b.number === a.number && b.hash !== a.hash))) return readObservationUnavailable();
+  }
   const after = localBinding(agent, id);
   if (agent.isContextGraphRegistrationInFlight(id)
     || (after && after.localId !== id && agent.isContextGraphRegistrationInFlight(after.localId))

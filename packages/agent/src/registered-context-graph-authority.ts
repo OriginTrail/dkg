@@ -92,6 +92,8 @@ export type ContextGraphUnregisteredEvidence =
   | 'approved-private-replica-finalized-absence';
 
 /** Stable public contract for registered Context Graph authority state. */
+export type RegisteredAuthorityBlock = { readonly number: number; readonly hash: string };
+
 export type RegisteredContextGraphAuthority =
   | {
       kind: 'unregistered';
@@ -100,8 +102,8 @@ export type RegisteredContextGraphAuthority =
       /** Current participant-only authority for an approved private replica. */
       approvedPrivateReplicaAuthority?: ApprovedPrivateReplicaAuthority;
     }
-  | { kind: 'public'; onChainId: bigint }
-  | { kind: 'private'; onChainId: bigint; participantAgents: string[] }
+  | { kind: 'public'; onChainId: bigint; authorityBlock?: RegisteredAuthorityBlock }
+  | { kind: 'private'; onChainId: bigint; participantAgents: string[]; authorityBlock?: RegisteredAuthorityBlock }
   | RegisteredContextGraphAuthorityUnavailable;
 
 /**

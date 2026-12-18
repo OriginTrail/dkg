@@ -49,7 +49,7 @@ import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import { finalizedAuthorityColdResolutionOf } from './finalized-authority-cold-resolution.js';
 import type { ContextGraphRegistrationBinding } from './dkg-agent-cg-registry.js';
 import { runBoundedOperation } from './bounded-operation.js';
-import type { ContextGraphAuthorityReadMode, RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
+import type { ContextGraphAuthorityReadMode, RegisteredAuthorityBlock, RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
 import { normalizeLiveAuthority, type LiveOnChainAccessPolicyState } from './internal/context-graph-authority/context-graph-access-policy.js';
 import { resolveFinalizedOnChainAccessPolicyState } from './internal/context-graph-authority/finalized-context-graph-access-policy.js';
 import { resolveFinalizedContextGraphNameBindingV1 } from './internal/context-graph-authority/finalized-context-graph-binding.js';
@@ -1156,6 +1156,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     if (registration.kind !== 'registered') return registration;
     const { onChainId } = registration;
 
+    let provenance: { authorityBlock?: RegisteredAuthorityBlock } = {};
     let accessPolicyState: LiveOnChainAccessPolicyState | { kind: 'inactive' } | undefined;
     // Only the finalized lanes consult the adapter capability; current-state
     // callers never touch it, so a receiver without a chain adapter (the
@@ -1207,6 +1208,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
             { signal: options.signal, label: 'pinned Context Graph authority',
               timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs },
           );
+          if (facts?.authorityBlock) provenance = { authorityBlock: facts.authorityBlock };
           accessPolicyState = normalizeLiveAuthority(facts);
           // A separate roster call could describe a different fork.
           if (accessPolicyState.kind === 'available' && accessPolicyState.accessPolicy === 1
@@ -1235,7 +1237,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       return { ...accessPolicyState, onChainId };
     }
     const accessPolicy = accessPolicyState.accessPolicy;
-    if (accessPolicy === 0) return { kind: 'public', onChainId };
+    if (accessPolicy === 0) return { kind: 'public', onChainId, ...provenance };
 
     const cacheKey = onChainId.toString();
     // A roster observed in the SAME storage read as liveness and policy is
@@ -1310,7 +1312,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       participantAgents.push(checksum);
     }
     this.onChainParticipantAgentsCache.set(cacheKey, participantAgents);
-    return { kind: 'private', onChainId, participantAgents };
+    return { kind: 'private', onChainId, participantAgents, ...provenance };
   }
 
   /**
