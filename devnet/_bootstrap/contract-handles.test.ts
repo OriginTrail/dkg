@@ -19,10 +19,17 @@ it('selects a tracked interface by default and respects explicit overrides', asy
   const owner = '0x' + '11'.repeat(20);
   const state = { provider, addrs: {
     ContextGraphWaiverStorage: owner, OtherResolvedContract: owner,
+    ContextGraphs: '0x' + '66'.repeat(20), PublishingConviction: '0x' + '77'.repeat(20),
     Token: '0x' + '22'.repeat(20), DKGPublishingConvictionNFT: '0x' + '33'.repeat(20),
     DKGKnowledgeAssets: '0x' + '44'.repeat(20), RandomSamplingStorage: '0x' + '55'.repeat(20),
   } };
   try {
+    for (const name of ['ContextGraphs', 'PublishingConviction'] as const) {
+      expect(await contractAt(state, name).getAddress()).toBe(state.addrs[name]);
+      for (const addrs of [{}, { [name]: ethers.ZeroAddress }]) {
+        expect(() => contractAt({ provider, addrs }, name)).toThrow('contract ' + name + ' not resolved');
+      }
+    }
     const iface = contractAt(state, 'ContextGraphWaiverStorage').interface;
     // Independent fixture from contracts/storage/ContextGraphWaiverStorage.sol.
     const args = iface.parseLog({

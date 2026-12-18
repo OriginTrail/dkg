@@ -7,6 +7,7 @@
     "test:devnet": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
+    "@origintrail-official/dkg-chain": "workspace:*",
     "ethers": "^6.16.0"
   },
   "devDependencies": {

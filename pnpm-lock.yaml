@@ -376,6 +376,9 @@ importers:
 
   devnet/pr1387-bulk-register-agents:
     dependencies:
+      '@origintrail-official/dkg-chain':
+        specifier: workspace:*
+        version: link:../../packages/chain
       ethers:
         specifier: ^6.16.0
         version: 6.16.0(bufferutil@4.1.0)(utf-8-validate@5.0.10)

@@ -112,8 +112,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import {
   detectDevnet,
   ensureAllIdentities,
-  runDkgCli,
-  runCheckedKaPublish,
+  publishViaCli,
   writeNquads,
   queryNode,
   postJson,
@@ -272,7 +271,7 @@ describe('PR #1385 — RS extraction reads named sub-graph KAs (live 6-node devn
 
       // ── 2+3. Stage the KA INTO the sub-graph, then publish it on-chain ──────
       // #1410 KA lifecycle CLI (`ka create --share`: WM → finalize → SWM, then
-      // `ka publish`: SWM → VM/chain) via the shared runCheckedKaPublish
+      // `ka publish`: SWM → VM/chain) via the shared publishViaCli
       // helper (devnet/_bootstrap/harness.ts), which owns the argument arrays
       // and the `Status:`/`KA ID:` stdout parsing (status lowercased). We pass
       // --sub-graph-name on BOTH steps. The n-quads file is labelled with the
@@ -284,16 +283,9 @@ describe('PR #1385 — RS extraction reads named sub-graph KAs (live 6-node devn
         `<${s.subject}> <https://schema.org/name> "${name}" <${g}>`,
       ]);
 
-      const result = await runCheckedKaPublish(
-        (args) => runDkgCli(node, args, 120_000),
-        {
-          kaName: name,
-          contextGraphId: CONTEXT_GRAPH,
-          inputFile: file,
-          createArgs: ['--sub-graph-name', s.subGraphName],
-          publishArgs: ['--sub-graph-name', s.subGraphName],
-        },
-      );
+      const result = await publishViaCli(node, CONTEXT_GRAPH, file, {
+        kaName: name, subGraphName: s.subGraphName,
+      });
       s.kaId = result.kaId;
       // eslint-disable-next-line no-console
       console.log(

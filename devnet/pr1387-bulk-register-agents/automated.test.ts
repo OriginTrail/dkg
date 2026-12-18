@@ -37,7 +37,7 @@
  *
  * Preconditions:  ./scripts/devnet.sh start 6
  */
-import { bulkRegistrationInterface } from './registration.js';
+import { registrationErrorName } from './registration.js';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { ethers } from 'ethers';
 import {
@@ -49,19 +49,6 @@ import {
   nextNonce,
   type DevnetState,
 } from '../_bootstrap/harness.js';
-
-// Verified against packages/evm-module/abi/PublishingConviction.json:
-//   registerAgents(uint256 accountId, address[] agents)
-//   clearAgents(uint256 accountId)
-//   event AgentRegistered(uint256 indexed accountId, address indexed agent)
-//   error ZeroAgentAddress()
-//   error AgentCapReached(uint256 accountId, uint256 cap)
-//   error NotAccountOwner(uint256 accountId, address caller)
-// AgentAlreadyRegistered is declared on PublishingConvictionStorage (the revert
-// originates there); we add its fragment so ethers can best-effort decode the
-// cross-contract custom error. Decoding is a bonus — the load-bearing checks
-// are rejects.toThrow() + the post-state sentinel reads.
-const PUBLISHING_CONVICTION_ABI = bulkRegistrationInterface();
 
 // `agentToAccountId` returns 0 for an unregistered address (PublishingConviction
 // .sol:392 documents 0 as the "never registered" sentinel; real accountIds are
@@ -89,7 +76,7 @@ describe('PR #1387 — bulk registerAgents on PublishingConviction', () => {
     const pca = await createFreshPca(state);
     expect(pca.accountId).toBeGreaterThan(0n);
 
-    const pc = contractAt(state, 'PublishingConviction', PUBLISHING_CONVICTION_ABI).connect(
+    const pc = contractAt(state, 'PublishingConviction').connect(
       pca.admin,
     ) as ethers.Contract;
 
@@ -113,7 +100,7 @@ describe('PR #1387 — bulk registerAgents on PublishingConviction', () => {
     }
 
     // One tx, K registrations: exactly K AgentRegistered events for this account.
-    const iface = PUBLISHING_CONVICTION_ABI;
+    const iface = pc.interface;
     let emitted = 0;
     for (const log of receipt?.logs ?? []) {
       let parsed: ReturnType<typeof iface.parseLog>;
@@ -133,7 +120,7 @@ describe('PR #1387 — bulk registerAgents on PublishingConviction', () => {
   it('duplicate-in-batch reverts the WHOLE tx — no partial agent survives (atomicity)', async () => {
     const pca = await createFreshPca(state);
 
-    const pc = contractAt(state, 'PublishingConviction', PUBLISHING_CONVICTION_ABI).connect(
+    const pc = contractAt(state, 'PublishingConviction').connect(
       pca.admin,
     ) as ethers.Contract;
 
@@ -154,7 +141,7 @@ describe('PR #1387 — bulk registerAgents on PublishingConviction', () => {
       await tx.wait();
     } catch (err) {
       reverted = true;
-      decodedErrName = (err as { revert?: { name?: string } })?.revert?.name;
+      decodedErrName = registrationErrorName(err);
     }
     expect(reverted, 'duplicate-in-batch registerAgents must revert').toBe(true);
 
@@ -179,7 +166,6 @@ describe('PR #1387 — bulk registerAgents on PublishingConviction', () => {
     const pcAsStranger = contractAt(
       state,
       'PublishingConviction',
-      PUBLISHING_CONVICTION_ABI,
     ).connect(stranger) as ethers.Contract;
 
     const [agent] = randomAgents(1);
@@ -191,7 +177,7 @@ describe('PR #1387 — bulk registerAgents on PublishingConviction', () => {
       await tx.wait();
     } catch (err) {
       reverted = true;
-      decodedErrName = (err as { revert?: { name?: string } })?.revert?.name;
+      decodedErrName = registrationErrorName(err);
     }
     expect(reverted, 'non-owner registerAgents must revert').toBe(true);
     if (decodedErrName !== undefined) {

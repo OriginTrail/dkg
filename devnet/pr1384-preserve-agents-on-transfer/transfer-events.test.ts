@@ -10,6 +10,6 @@ it('reads the indexed owner and account with the cleared count from PublishingCo
     topics: [ethers.id('AgentsCleared(uint256,address,uint256)'), ethers.toBeHex(1, 32), ethers.zeroPadValue(owner, 32)],
     data: ethers.toBeHex(2, 32),
   };
-  expect(agentsClearedEvent(iface, [log])).toEqual({ accountId: 1n, owner, count: 2n });
+  expect(agentsClearedEvent(iface, [{ topics: [], data: '0x' }, log])).toEqual({ accountId: 1n, owner, count: 2n });
   expect(agentsClearedEvent(iface, [])).toBeNull();
 });

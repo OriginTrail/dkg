@@ -48,23 +48,16 @@
  * Preconditions: ./scripts/devnet.sh start 6
  */
 import { agentsClearedEvent } from './transfer-events.js';
-import { contractInterface } from '../_bootstrap/contracts.js';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { ethers } from 'ethers';
 import {
-  detectDevnet,
+  detectDevnet, contractAt,
   ensureAllIdentities,
   createFreshPca,
   setEth,
   nextNonce,
   type DevnetState,
 } from '../_bootstrap/harness.js';
-
-// Logic contract ABI fragments. The logic contract is Hub-registered as
-// "PublishingConviction" but is NOT in the harness' precomputed state.addrs,
-// so we resolve its address via the Hub directly (state.hub carries
-// getContractAddress).
-const LOGIC_ABI = contractInterface('PublishingConviction');
 
 const lc = (a: string): string => a.toLowerCase();
 const sortedLc = (xs: string[]): string[] => xs.map(lc).sort();
@@ -105,15 +98,10 @@ describe('PR #1384 — PCA agents preserved across NFT transfer + clearAgents', 
     }
     await ensureAllIdentities(state, 4);
 
-    const logicAddr: string = await state.hub.getContractAddress('PublishingConviction');
-    if (!logicAddr || logicAddr === ethers.ZeroAddress) {
-      throw new Error('PublishingConviction logic contract not registered in Hub');
-    }
-
     ctx.v = {
       state,
       nft: state.nft,
-      logic: new ethers.Contract(logicAddr, LOGIC_ABI, state.provider),
+      logic: contractAt(state, 'PublishingConviction'),
     };
   }, 240_000);
 

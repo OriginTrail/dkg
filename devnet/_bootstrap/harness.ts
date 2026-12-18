@@ -30,7 +30,7 @@ import {
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { ethers } from 'ethers';
-import { contractInterface, type TrackedContractName } from './contracts.js';
+import { contractInterface, findReceiptEvent, type TrackedContractName } from './contracts.js';
 import { AUTHORITY_CODE, askWithAuthorityRetry } from '../../scripts/lib/qa/authority-retry.mjs';
 import { selectBindings, type SparqlBindingCell } from './select-response.js';
 
@@ -330,26 +330,23 @@ export async function publishViaCli(
   node: Pick<DevnetNode, 'home' | 'apiPort'>,
   contextGraph: string,
   filePath: string,
-  options: { publisherNodeIdentityId?: bigint; extraArgs?: string[] } = {},
+  options: { publisherNodeIdentityId?: bigint; extraArgs?: string[]; subGraphName?: string; kaName?: string } = {},
+  run: typeof runDkgCli = runDkgCli,
 ): Promise<SuccessfulPublish> {
   const publishArgs: string[] = [];
   if (options.publisherNodeIdentityId !== undefined) {
     publishArgs.push('--publisher-node-identity-id', String(options.publisherNodeIdentityId));
   }
   if (options.extraArgs) publishArgs.push(...options.extraArgs);
-  return runCheckedKaPublish((args) => runDkgCli(node, args), {
-    kaName: `harness-pub-${Date.now().toString(36)}-${++publishSeq}`,
+  const scope = options.subGraphName === undefined ? [] : ['--sub-graph-name', options.subGraphName];
+  const timeoutMs = options.subGraphName === undefined ? undefined : 120_000;
+  return expectPublishSuccess(await runKaPublishLifecycle(args => run(node, args, timeoutMs), {
+    kaName: options.kaName ?? `harness-pub-${Date.now().toString(36)}-${++publishSeq}`,
     contextGraphId: contextGraph,
     inputFile: filePath,
-    publishArgs,
-  });
-}
-
-export async function runCheckedKaPublish(
-  runCli: (args: string[]) => Promise<CliResult>,
-  options: KaLifecycleOptions,
-): Promise<SuccessfulPublish> {
-  return expectPublishSuccess(await runKaPublishLifecycle(runCli, options));
+    createArgs: scope,
+    publishArgs: [...scope, ...publishArgs],
+  }));
 }
 
 export function expectPublishSuccess(result: PublishResult): SuccessfulPublish {
@@ -492,7 +489,7 @@ export function contractAt(state: ContractState, ...args:
   [TrackedContractName] | [string, ethers.Interface | ethers.InterfaceAbi]
 ): ethers.Contract {
   const addr = state.addrs[args[0]];
-  if (!addr) throw new Error(`contract ${args[0]} not resolved (not in Hub / not deployed)`);
+  if (!addr || addr === ethers.ZeroAddress) throw new Error(`contract ${args[0]} not resolved (not in Hub / not deployed)`);
   const abi = args.length === 1 ? contractInterface(args[0]) : args[1];
   return new ethers.Contract(addr, abi, state.provider);
 }
@@ -582,19 +579,8 @@ export async function createFreshPca(
 }
 
 export function createdAccountId(logs: readonly { topics: readonly string[]; data: string }[]): bigint {
-  let accountId = 0n;
-  const iface = contractInterface('PublishingConviction');
-  for (const log of logs) {
-    try {
-      const parsed = iface.parseLog(log);
-      if (parsed?.name === 'AccountCreated') {
-        accountId = parsed.args.accountId as bigint;
-        break;
-      }
-    } catch {
-      /* other contract's event */
-    }
-  }
+  const args = findReceiptEvent(contractInterface('PublishingConviction'), 'AccountCreated', logs);
+  const accountId = (args?.accountId ?? 0n) as bigint;
   if (accountId === 0n) throw new Error('createFreshPca: AccountCreated not found');
   return accountId;
 }

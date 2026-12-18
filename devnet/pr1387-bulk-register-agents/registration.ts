@@ -1,10 +1,7 @@
-import { ethers } from 'ethers';
-import { contractInterface } from '../_bootstrap/contracts.js';
+import { decodeEvmError } from '@origintrail-official/dkg-chain';
 
-/** The bulk call can bubble up the storage contract's duplicate registration error. */
-export function bulkRegistrationInterface(): ethers.Interface {
-  const logic = contractInterface('PublishingConviction');
-  const error = contractInterface('PublishingConvictionStorage').getError('AgentAlreadyRegistered');
-  if (!error) throw new Error('Missing registration error in PublishingConvictionStorage');
-  return new ethers.Interface([...logic.fragments, error]);
+/** Ethers may leave forwarded storage errors undecoded on the logic handle. */
+export function registrationErrorName(error: unknown): string | undefined {
+  const cause = error as { revert?: { name?: string }; data?: unknown } | null;
+  return cause?.revert?.name ?? (typeof cause?.data === 'string' ? decodeEvmError(cause.data)?.name : undefined);
 }

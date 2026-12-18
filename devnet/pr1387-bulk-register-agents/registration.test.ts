@@ -1,12 +1,16 @@
 import { expect, it } from 'vitest';
+import { ethers } from 'ethers';
 import { contractInterface } from '../_bootstrap/contracts.js';
-import { bulkRegistrationInterface } from './registration.js';
+import { registrationErrorName } from './registration.js';
 
-it('encodes bulk registration and decodes the forwarded storage revert', () => {
-  const error = contractInterface('PublishingConvictionStorage').encodeErrorResult(
-    'AgentAlreadyRegistered', ['0x' + '11'.repeat(20), 2n]);
-  const bulk = bulkRegistrationInterface();
-  const data = bulk.encodeFunctionData('registerAgents', [2n, ['0x' + '11'.repeat(20)]]);
-  expect(bulk.decodeFunctionData('registerAgents', data)[0]).toBe(2n);
-  expect(bulk.parseError(error)?.name).toBe('AgentAlreadyRegistered');
+it('matches independent bulk calldata and recognizes the forwarded storage revert', () => {
+  const agents = ['0x' + '11'.repeat(20), '0x' + '22'.repeat(20)];
+  const data = contractInterface('PublishingConviction').encodeFunctionData('registerAgents', [2n, agents]);
+  const encode = (signature: string, types: string[], values: unknown[]) =>
+    ethers.id(signature).slice(0, 10) + ethers.AbiCoder.defaultAbiCoder().encode(types, values).slice(2);
+  expect(data).toBe(encode('registerAgents(uint256,address[])', ['uint256', 'address[]'], [2n, agents]));
+  const revert = encode('AgentAlreadyRegistered(address,uint256)', ['address', 'uint256'], [agents[0], 2n]);
+  expect(registrationErrorName({ data: revert })).toBe('AgentAlreadyRegistered');
+  expect(registrationErrorName({ revert: { name: 'NotAccountOwner' }, data: revert })).toBe('NotAccountOwner');
+  expect(registrationErrorName({ data: '0x' })).toBeUndefined();
 });

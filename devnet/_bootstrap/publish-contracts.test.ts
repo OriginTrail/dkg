@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { expect, it, vi } from 'vitest';
-import { runCheckedKaPublish, publishViaCli, expectPublishSuccess, parsePublishResult, KaPublishCommandError, runKaPublishLifecycle } from './harness.js';
+import { publishViaCli, expectPublishSuccess, parsePublishResult, KaPublishCommandError, runKaPublishLifecycle } from './harness.js';
 
 it('parses unsuccessful output without asserting and retains explicit positive gates', () => {
   const failed = parsePublishResult('Status: FAILED KA ID: 42');
@@ -61,12 +61,13 @@ it.each([
 });
 
 it('retains subgraph arguments and the caller timeout for both checked steps', async () => {
-  const cli = vi.fn(async (_args: string[], _timeout: number) => ({ code: 0, stdout: 'Status: confirmed KA ID: 42', stderr: '' }));
+  const cli = vi.fn(async (_node: { home: string; apiPort: number }, _args: string[], _timeout?: number) => ({ code: 0, stdout: 'Status: confirmed KA ID: 42', stderr: '' }));
   const extra = ['--sub-graph-name', 'notes'];
-  await expect(runCheckedKaPublish(args => cli(args, 120_000), { ...opts, createArgs: extra, publishArgs: extra }))
+  const node = { home: '.', apiPort: 9200 };
+  await expect(publishViaCli(node, 'cg', 'fixture.nq', { kaName: 'asset', subGraphName: 'notes' }, cli))
     .resolves.toMatchObject({ kaId: 42n });
   expect(cli.mock.calls).toEqual([
-    [['ka', 'create', 'asset', '--context-graph-id', 'cg', '--input-file', 'fixture.nq', '--share', ...extra], 120_000],
-    [['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra], 120_000],
+    [node, ['ka', 'create', 'asset', '--context-graph-id', 'cg', '--input-file', 'fixture.nq', '--share', ...extra], 120_000],
+    [node, ['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra], 120_000],
   ]);
 });
