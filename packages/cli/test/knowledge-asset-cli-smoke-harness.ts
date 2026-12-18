@@ -5,6 +5,7 @@
  * process for coverage of their full HTTP and output paths. Each suite owns
  * its DKG_HOME, stub daemon and request log.
  */
+import { missingRecipient } from './_helpers/missing-share-recipient.js';
 import { onTestFinished, vi } from 'vitest';
 import { Command, CommanderError } from 'commander';
 import { createServer } from 'node:http';
@@ -154,6 +155,13 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
     if (method === 'POST' && lifecycle) {
       const body = await readJsonBody(req);
       record({ method, url, body });
+      if (lifecycle[1] === 'swm/share' && body.contextGraphId === 'missing-recipient') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: missingRecipient,
+        }));
+        return;
+      }
       const isSharePartial = lifecycle[1] === 'swm/share' && body.contextGraphId === 'partial-share';
       const isPublishPartial = lifecycle[1] === 'vm/publish' && body.contextGraphId === 'partial-binding';
       if (lifecycle[1] === 'vm/publish' && body.contextGraphId === 'pending-obligation') {
