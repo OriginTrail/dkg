@@ -53,6 +53,9 @@ export async function observeCallerReadAccess(
   if (evidence.authority === 'legacy-local') {
     const rejection = await confirmExplicitLegacyPolicy(evidence.accessPolicy, () => agent.getExplicitAccessPolicy(id, { signal }), signal);
     if (rejection) return rejection;
+    if (grant.source !== 'legacy-local' || !grant.legacyGateCurrent?.()) {
+      return unavailable('legacy-local', 'local-agent-authority-unavailable', 'local-state');
+    }
   }
   return { outcome: 'ok', ...evidence };
 }

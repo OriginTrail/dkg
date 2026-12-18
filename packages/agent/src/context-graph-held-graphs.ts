@@ -19,11 +19,10 @@ export async function holdsContextGraphGraphs(
   contextGraphId: string,
   signal?: AbortSignal,
   acceptPartition?: (graph: string) => Promise<boolean>,
-  acceptRoot = true,
 ): Promise<boolean> {
   const root = contextGraphDataUri(contextGraphId);
   if (!isSafeIri(root)) return false;
-  if (acceptRoot && await store.hasGraph(root, { signal })) return true;
+  if (await store.hasGraph(root, { signal })) return true;
   const prefix = `${root}/_`;
   const graphs = store.listGraphsByPrefix
     ? await store.listGraphsByPrefix(prefix, { signal })

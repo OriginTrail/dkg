@@ -789,8 +789,7 @@ export class QueryMethods extends DKGAgentBase {
       const sources = () => QueryMethods.prototype.createReadSources.call(this, id, {
         callerAgentAddress, signal, allowSubscriptionFallback: false,
       }, chainAuthorityReadBudgetsOf(this).requestTimeoutMs);
-      // A roster retry may refresh only the agent list. Restart the entire
-      // decision if the peer gate or policy changed during this observation.
+      // Retry the whole decision, including peer admission, on metadata changes.
       const revision = () => this.contextGraphMetaProjection.peerGateRevision.read(id);
       for (let attempt = 0; attempt < 2; attempt++) {
         const before = revision();
@@ -806,7 +805,11 @@ export class QueryMethods extends DKGAgentBase {
             getSubscriptionAgents: () => this.subscribedContextGraphs.get(id)?.participantAgents ?? [],
           })),
         });
-        if (result.source !== 'legacy-local' || result.outcome !== 'allowed' || before === revision()) return result;
+        if (result.source !== 'legacy-local') return result;
+        if (before !== revision()) continue;
+        if (result.outcome !== 'allowed') return result;
+        const legacyGateCurrent = () => before === revision() && !this.subscribedContextGraphs.get(id)?.pendingMeta;
+        return { ...result, legacyGateCurrent };
       }
       return unavailableContextGraphReadAuthorityDecision('legacy-local', 'local-agent-authority-unavailable', 'local-state');
     });

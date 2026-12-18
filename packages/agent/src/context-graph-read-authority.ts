@@ -198,7 +198,7 @@ type GrantFields = Omit<ContextGraphReadAuthorityDecisionFields, 'source' | 'onC
     | { source: 'registered-chain'; onChainId: bigint }
     | { source: 'system' | 'rfc64-public'; accessPolicy: 'public' }
     | { source: 'rfc64-private'; accessPolicy: 'private'; replicaExpiry?: number | null }
-    | { source: 'legacy-local' }
+    | { source: 'legacy-local'; legacyGateCurrent?: () => boolean }
   );
 
 function grant(fields: GrantFields) {

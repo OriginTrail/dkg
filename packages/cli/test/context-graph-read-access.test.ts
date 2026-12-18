@@ -16,7 +16,7 @@ describe('targeted Context Graph read precondition', () => {
   const caller = '0x' + '22'.repeat(20);
   const decision = { source:'registered-chain', reason:'chain-participant', onChainId:22n, grantScope:'caller', outcome:'allowed' };
   const allowed = { ...decision, accessPolicy: 'private' };
-  const legacy = { ...allowed, source: 'legacy-local', onChainId: undefined };
+  const legacy = { ...allowed, source: 'legacy-local', onChainId: undefined, legacyGateCurrent: () => true };
   const refused = { ...decision, outcome: 'denied', grantScope: 'none' };
   const agent = {
     getOwnCgMetaFacts: vi.fn(), resolveContextGraphNameHashBindingTarget: () => null,
@@ -126,6 +126,13 @@ describe('targeted Context Graph read precondition', () => {
     agent.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
     expect((await request('agent', '/api/context-graph/simple/read-access')).status).toBe(200);
     expect(agent.store.hasGraph).toHaveBeenCalledTimes(2);
+  });
+  it('retries when the final legacy gate changed during the last policy read', async () => {
+    const current = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
+    agent.resolveCallerReadEvidence.mockResolvedValue({ ...legacy, legacyGateCurrent: current });
+    agent.getExplicitAccessPolicy.mockResolvedValue('private');
+    expect(await request('agent')).toMatchObject({ status: 503, body: { retryable: true } });
+    expect(current).toHaveBeenCalledTimes(2);
   });
   it('withholds the grant when the second explicit legacy policy disappears', async () => {
     agent.resolveCallerReadEvidence.mockResolvedValue(legacy);

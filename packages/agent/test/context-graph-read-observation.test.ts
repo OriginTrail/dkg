@@ -107,7 +107,7 @@ it('requires same-block authority for named graphs even if separate reads would 
   expect(await check('22')).toMatchObject({ outcome: 'ok', onChainId: 22n });
 });
 
-it.each(['registered', 'rfc64', 'approved-private-replica'])('withholds a legacy grant when the second metadata read activates %s', async kind => {
+it.each(['registered', 'rfc64', 'approved-private-replica', 'pending'])('withholds a legacy grant when the second metadata read activates %s', async kind => {
   const { api, check } = replica();
   api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
   api.discovery.mockResolvedValue({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
@@ -120,6 +120,7 @@ it.each(['registered', 'rfc64', 'approved-private-replica'])('withholds a legacy
       if (++reads === 2) {
         if (kind === 'registered') api.discovery.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 9n });
         else if (kind === 'rfc64') api.resolveRfc64PrivateReadRosterV1.mockReturnValue([caller]);
+        else if (kind === 'pending') api.subscribedContextGraphs.set(id, { pendingMeta: true });
         else api.discovery.mockResolvedValue({ kind: 'unregistered', approvedPrivateReplicaAuthority: { memberAddresses: [caller] } });
       }
       return { allowedAgents: [caller], participantAgents: [], revokedAgents: [] };
@@ -371,7 +372,9 @@ it('tests the endpoint holdings on a confirmed miss and preserves unrelated outa
   expect(await check(graph)).toEqual({ outcome: 'refused' });
   api.contextGraphExists.mockResolvedValue(false);
   api.store.listGraphsByPrefix.mockResolvedValue([`did:dkg:context-graph:${graph}/_working_memory/foo`]);
-  expect(await check(graph)).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
+  expect(await check(graph)).toEqual({ outcome: 'refused' }); // could be the wallet graph's subgraph
+  api.store.listGraphsByPrefix.mockResolvedValue([`did:dkg:context-graph:${id}/_working_memory/foo`]);
+  expect(await check(id)).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
   expect(api.contextGraphExists).not.toHaveBeenCalled();
   api.store.listGraphsByPrefix.mockResolvedValue([]);
   api.discovery.mockResolvedValue({ kind: 'unavailable', reason: 'chain-name-binding-unavailable' });
@@ -713,9 +716,58 @@ it.each(['public', 'private'] as const)('uses the stored %s policy on a chainles
         predicate: DKG_ONTOLOGY.RDF_TYPE, object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH },
       { graph: contextGraphMetaGraphUri(id), subject: contextGraphDataUri(id),
         predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY, object: JSON.stringify(policy) },
+      { graph: contextGraphMetaGraphUri(id), subject: contextGraphDataUri(id),
+        predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT, object: JSON.stringify(caller) },
     ]);
     expect(await (api as unknown as DKGAgent).getExplicitAccessPolicy(id)).toBe(policy);
-    expect(await check()).toMatchObject(policy === 'public'
-      ? { outcome: 'ok', authority: 'legacy-local', accessPolicy: 'public' } : { outcome: 'refused' });
+    expect(await check()).toMatchObject({ outcome: 'ok', authority: 'legacy-local', accessPolicy: policy });
+    const other = '0x' + '33'.repeat(20);
+    expect(await checkCallerReadAccess(api as unknown as DKGAgent, id, other, new AbortController().signal))
+      .toMatchObject({ outcome: policy === 'public' ? 'ok' : 'refused' });
+  } finally { await store.close(); }
+});
+
+it.each(['holdings', 'policy'])('withholds a legacy grant revoked during the last %s read', async phase => {
+  const { api, check } = replica();
+  let revision = 0, checks = 0;
+  api.contextGraphMetaProjection.peerGateRevision.read = () => revision;
+  api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
+  api.discovery.mockResolvedValue({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  let started!: () => void;
+  const pending = new Promise<void>(resolve => { started = resolve; });
+  const pause = async () => { if (++checks === 2) { started(); await barrier; } };
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  api.store.hasGraph.mockImplementation(async () => {
+    if (phase === 'holdings') await pause();
+    return true;
+  });
+  Object.assign(api, {
+    isPrivateContextGraph: async () => true,
+    getExplicitAccessPolicy: async () => { if (phase === 'policy') await pause(); return 'private'; },
+    getCgMeta: async () => ({ allowedAgents: [caller], participantAgents: [], revokedAgents: revision ? [caller] : [] }),
+  });
+  const decision = check();
+  await pending;
+  revision++;
+  release();
+  expect(await decision).toMatchObject({ outcome: 'unavailable', source: 'legacy-local' });
+});
+
+it('does not credit a parent subgraph partition to a separately registered child', async () => {
+  const { api, check, live, lookup } = replica();
+  const store = new OxigraphStore();
+  const nested = id + '/tasks';
+  lookup.mockResolvedValue(7n);
+  live.mockResolvedValue({ active: true, accessPolicy: 0, participantAgents: [] });
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  Object.assign(api, { store });
+  try {
+    await store.insert([{ graph: contextGraphDataUri(nested) + '/_working_memory/' + caller + '/1',
+      subject: 'urn:task', predicate: 'urn:title', object: '"one"' }]);
+    expect(await check(nested)).toEqual({ outcome: 'refused' });
+    api.getOwnCgMetaFacts.mockImplementation(async key => ({ declared: key === nested }));
+    expect(await check(nested)).toMatchObject({ outcome: 'ok', authority: 'registered-chain' });
   } finally { await store.close(); }
 });

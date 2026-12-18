@@ -77,6 +77,8 @@ export async function resolveContextGraphAgentGateAuthorityDecision(
  * either side of the store read, even when the roster revision is stable. */
 export async function resolveLegacyMetadataGate(
   input: Omit<ContextGraphAgentGateAuthorityInput, 'getTransportAuthority'> & {
+    // Strict reads restart the whole decision, including the peer gate.
+    attempts?: number;
     checkAuthority(phase: 'initial' | 'retry' | 'after-read'): Promise<ContextGraphAgentGateAuthority | null>;
   },
 ): Promise<ContextGraphAgentGateAuthority> {
@@ -84,7 +86,7 @@ export async function resolveLegacyMetadataGate(
   // while its store read is in flight. Re-read the entire decision a bounded
   // number of times so a burst of roster changes does not strand SWM publishing.
   // Never return a roster captured before the final revision check.
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < (input.attempts ?? 3); attempt += 1) {
     const conclusiveGate = await input.checkAuthority(attempt === 0 ? 'initial' : 'retry');
     if (conclusiveGate !== null) return conclusiveGate;
 
@@ -136,6 +138,7 @@ export async function resolveCallerMetadataGate(
 ): Promise<string[] | null> {
   const gate = await resolveLegacyMetadataGate({
     ...input,
+    attempts: 1,
     checkAuthority: async phase => {
       if (phase === 'initial') return null;
       const current = await input.getRegisteredAuthority();

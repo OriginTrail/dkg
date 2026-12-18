@@ -54,15 +54,12 @@ export async function holdsReadAccessGraph(agent: DKGAgent, id: string, signal: 
   signal.throwIfAborted();
   if (agent.keepsContextGraphLocally(id)
     || (await agent.getOwnCgMetaFacts(id, { signal })).declared) return true;
-  // An exact URI can be an ordinary subgraph of its parent. An independent
-  // partition can still establish holdings unless a competing owner is local.
+  // Both the bare URI and every reserved partition can also be a named
+  // subgraph of the parent. Neither proves ownership of an ambiguous ID.
   const owners = contextGraphStorageOwnerCandidates(contextGraphDataUri(id));
-  if (!owners?.includes(id) || id.includes('/_')) return false;
+  if (owners?.length !== 1 || owners[0] !== id || id.includes('/_')) return false;
   const isLocal = async (owner: string) => agent.keepsContextGraphLocally(owner)
     || (await agent.getOwnCgMetaFacts(owner, { signal })).declared;
-  for (const owner of owners) {
-    if (owner !== id && await isLocal(owner)) return false;
-  }
   return holdsContextGraphGraphs(agent.store, id, signal,
-    graph => holdsReadPartition(id, graph, signal, isLocal), owners.length === 1);
+    graph => holdsReadPartition(id, graph, signal, isLocal));
 }
