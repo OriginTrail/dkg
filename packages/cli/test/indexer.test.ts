@@ -356,6 +356,50 @@ describe('indexRepository', () => {
     }
   });
 
+  it('links TSX sibling and colocated Python tests without ever linking a module to itself', async () => {
+    await write(join(repoRoot, 'package.json'), '{"name":"root"}');
+    for (const path of ['src/card.tsx', 'src/card.spec.tsx', 'test/card.test.tsx', 'src/task.py', 'src/task_test.py', 'src/lone.py']) {
+      await write(join(repoRoot, path), 'value = 1');
+    }
+    const { quads } = await indexRepository(repoRoot, { repositoryId: 'client' });
+    const links = quads.filter(q => q.predicate.endsWith('#testFile'));
+    expect(links.some(q => q.subject.endsWith('/src/card.tsx') && q.object.endsWith('/test/card.test.tsx'))).toBe(true);
+    expect(links.some(q => q.subject.endsWith('/src/task.py') && q.object.endsWith('/src/task_test.py'))).toBe(true);
+    expect(links.some(q => q.subject === q.object || q.subject.endsWith('/lone.py'))).toBe(false);
+  });
+
+  it('applies package exclusions at manifest boundaries on checked source links', async () => {
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['packages/linked-app', '!shared/common']");
+    await write(join(repoRoot, 'packages/linked-app/package.json'), '{"name":"app"}');
+    await write(join(repoRoot, 'shared/common/tool.ts'), 'export const x = 1;');
+    await symlink(join(repoRoot, 'shared/common'), join(repoRoot, 'packages/linked-app/src'), 'junction');
+    const scan = async () => (await indexRepository(repoRoot)).quads.filter(q =>
+      q.subject.endsWith('/tool.ts') && q.object.endsWith('#CodeModule'));
+    expect(await scan()).toHaveLength(1);
+    await write(join(repoRoot, 'shared/common/package.json'), '{"name":"excluded"}');
+    expect(await scan()).toHaveLength(0);
+  });
+
+  it.each([true, false])('links imports to exact module subjects under a redirected contracts root (legacy %s)', async legacyRootIds => {
+    await write(join(repoRoot, 'package.json'), '{"name":"app"}');
+    await write(join(repoRoot, 'vendor/contracts/Token.sol'), 'import { Helper } from "../shared/Helper.sol"; contract Token {}');
+    await symlink(join(repoRoot, 'vendor/contracts'), join(repoRoot, 'contracts'), 'junction');
+    await write(join(repoRoot, 'shared/Helper.sol'), 'contract Helper {}');
+    await write(join(repoRoot, 'vendor/shared/Helper.sol'), 'contract Wrong {}');
+    await write(join(repoRoot, 'src/caller.js'), 'import "./target.js";');
+    await write(join(repoRoot, 'src/target.js'), 'export const x = 1;');
+    await write(join(repoRoot, 'src/caller.py'), 'from .target import x');
+    await write(join(repoRoot, 'src/target.py'), 'x = 1');
+    const { quads } = await indexRepository(repoRoot, { legacyRootIds, repositoryId: legacyRootIds ? undefined : 'tools' });
+    const modules = quads.filter(row => row.object.endsWith('#CodeModule')).map(row => row.subject);
+    for (const [caller, target] of [['Token.sol', 'shared/Helper.sol'], ['caller.js', 'src/target.js'], ['caller.py', 'src/target.py']]) {
+      const destination = modules.find(uri => uri.endsWith(target) && !uri.includes('vendor/'));
+      expect(destination).toBeDefined();
+      expect(quads.filter(row => row.subject.endsWith(caller) && row.predicate.endsWith('#imports'))
+        .map(row => row.object)).toEqual([destination]);
+    }
+  });
+
   it('retains legacy logical source paths, imports and regex Solidity fragments', async () => {
     await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['.']");
     await write(join(repoRoot, 'package.json'), '{"name":"app"}');

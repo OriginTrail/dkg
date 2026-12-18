@@ -161,7 +161,8 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
         singleFile = target.isFile() && extname(scanRoot) === '.sol' && extname(canonical) === '.sol' && routes.has('.sol');
         if (!singleFile && !target.isDirectory()) return;
       }
-      if (isExcluded(relative(repoRoot, canonical))) return;
+      // Negative package selectors have already filtered the owners. A
+      // manifest-free target is still part of the selected source route.
       for (let parent = singleFile ? dirname(canonical) : canonical; parent !== dir; parent = dirname(parent)) {
         // The physical package may never scan this subtree itself (e.g.
         // lib/ instead of src/). Register the checked route under its owner.
@@ -212,8 +213,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   }
   // New checked aliases can append routes while walking a contract tree.
   // Finish that traversal before exposing the resolver to any consumer.
-  const discovered = new Map<string, { file: string; owner: string; extractor: T }>();
-  const legacyPaths = new Map<string, string>();
+  const discovered = new Map<string, { file: string; owner: string; extractor: T; declaredPath?: string }>();
   for (const { start, logicalRoot, owner, direct, sourceTree, routes, singleFile } of plan) {
     const links: string[] = [];
     const files = singleFile ? [start] : walkFiles(start, routes, async (candidate, entries) => {
@@ -225,10 +225,9 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
       contractLinks: routes.has('.sol') ? links : undefined,
     });
     for await (const file of files) {
-      if (!discovered.has(file)) discovered.set(file, { file, owner, extractor: routes.get(extname(file))! });
-      if (logicalRoot && discovered.get(file)?.owner === owner && !legacyPaths.has(file)) {
-        legacyPaths.set(file, join(logicalRoot, relative(start, file)));
-      }
+      const source = discovered.get(file) ?? { file, owner, extractor: routes.get(extname(file))! };
+      if (logicalRoot && source.owner === owner) source.declaredPath ??= join(logicalRoot, relative(start, file));
+      discovered.set(file, source);
     }
     // Only discovery extends the work list, after the current walk ends.
     if (links.length && routes.has('.sol')) {
@@ -238,7 +237,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   }
   return {
     canonicalTarget,
-    sources: [...discovered.values()], legacyPaths,
+    sources: [...discovered.values()],
     packages: packages.map(({ deps, ...pkg }) => ({
       ...pkg,
       dependencies: deps.filter(([name, spec]) =>

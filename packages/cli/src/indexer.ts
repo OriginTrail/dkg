@@ -46,7 +46,7 @@ export interface SourceOwner {
   preserveValidPaths?: boolean;
 }
 
-export function sourceIdentity(repoRoot: string, filePath: string, owner: SourceOwner, logicalPath = filePath, testSourcePath = logicalPath) {
+export function sourceIdentity(repoRoot: string, filePath: string, owner: SourceOwner, logicalPath = filePath, declaredPath = logicalPath) {
   const path = relative(repoRoot, logicalPath).split(sep);
   const original = path.join('/');
   // Reserve a disjoint absolute path for malformed legacy IRIs. A valid
@@ -58,7 +58,7 @@ export function sourceIdentity(repoRoot: string, filePath: string, owner: Source
     return owner.preserveValidPaths && isAbsoluteRfc3987IriV1(legacy) ? legacy : scheme + escaped + suffix;
   }
   return {
-    repoRoot, filePath, logicalPath, testSourcePath, owner, moduleUri: iri('file:', ''),
+    repoRoot, filePath, logicalPath, declaredPath, owner, moduleUri: iri('file:', ''),
     symbolUri: (name: string, kind: string, declarationId?: number) =>
       iri('symbol:', '/' + kind + '/' + encodeURIComponent(name) + (declarationId === undefined ? '' : '#' + declarationId)),
   };
@@ -109,7 +109,7 @@ function resolveIndexNamespace(repoRoot: string, name: string | undefined, optio
 
 async function indexPackages(repoRoot: string, options: IndexOptions) {
   const quads: Quad[] = [];
-  const { packages: selected, sources: discovered, canonicalTarget, legacyPaths } = await discoverWorkspace(repoRoot, PACKAGE_ROUTES);
+  const { packages: selected, sources: discovered, canonicalTarget } = await discoverWorkspace(repoRoot, PACKAGE_ROUTES);
   const { rootId, prefix, legacyRootIds } = resolveIndexNamespace(repoRoot, selected.find(pkg => pkg.path === '.')?.name, options);
   const packages = selected.map(pkg => ({
     ...pkg, dir: join(repoRoot, pkg.path),
@@ -129,15 +129,41 @@ async function indexPackages(repoRoot: string, options: IndexOptions) {
     }
   }
 
-  return { packages, quads, discovered, canonicalTarget, legacyPaths, prefix, legacyRootIds };
+  return { packages, quads, discovered, canonicalTarget, prefix, legacyRootIds };
 }
 
 // ---------------------------------------------------------------------------
 // TypeScript file indexing
 // ---------------------------------------------------------------------------
 
+function addTestFile(quads: Quad[], identity: SourceIdentity, resolveTarget: ResolveTarget, graph: string) {
+  const { repoRoot, declaredPath, moduleUri } = identity;
+  const rel = relative(repoRoot, declaredPath).split(sep).join('/');
+  const sibling = rel.replace(/(^|\/)src\//, '$1test/');
+  const ext = extname(rel);
+  const candidates: string[] = [];
+  for (const path of new Set([sibling, rel])) {
+    const base = path.slice(0, -ext.length);
+    if (ext === '.py') {
+      candidates.push(base + '_test.py', base + '.test.py');
+      if (path === sibling) candidates.push(rel.replace(/(^|\/)src\//, '$1tests/'));
+    } else {
+      const plain = ext.startsWith('.ts') ? '.ts' : '.js';
+      for (const suffix of new Set([ext, plain])) candidates.push(base + '.test' + suffix, base + '.spec' + suffix);
+    }
+  }
+  for (const candidate of candidates) {
+    const file = join(repoRoot, candidate);
+    if (candidate === rel || !existsSync(file)) continue;
+    const target = resolveTarget(file);
+    if (target === moduleUri) continue;
+    quads.push({ subject: moduleUri, predicate: uri(`${DEVGRAPH}testFile`), object: uri(target), graph });
+    break;
+  }
+}
+
 async function indexTypeScriptFile(identity: SourceIdentity, resolveTarget: ResolveTarget): Promise<Quad[]> {
-  const { repoRoot, filePath } = identity;
+  const { filePath } = identity;
   const quads: Quad[] = [];
   const graph = 'did:dkg:context-graph:dev-coordination';
   const modUri = uri(identity.moduleUri);
@@ -153,7 +179,7 @@ async function indexTypeScriptFile(identity: SourceIdentity, resolveTarget: Reso
     if (ts.isImportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
       const importPath = stmt.moduleSpecifier.text;
       if (importPath.startsWith('.')) {
-        const resolved = resolveRelativeImport(identity.logicalPath, importPath);
+        const resolved = resolveRelativeImport(identity.declaredPath, importPath);
         const targetUri = uri(resolveTarget(resolved));
         quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}imports`), object: targetUri, graph });
       }
@@ -225,24 +251,12 @@ async function indexTypeScriptFile(identity: SourceIdentity, resolveTarget: Reso
   }
 
   // Check for test file
-  const rel = relative(repoRoot, identity.testSourcePath).split(sep).join('/');
-  const testCandidates = [
-    rel.replace(/(^|\/)src\//, '$1test/').replace(/\.tsx?$/, '.test.ts'),
-    rel.replace(/(^|\/)src\//, '$1test/').replace(/\.tsx?$/, '.spec.ts'),
-    rel.replace(/\.tsx?$/, '.test.ts'), rel.replace(/\.tsx?$/, '.spec.ts'),
-  ];
-  for (const tc of testCandidates) {
-    if (tc !== rel && existsSync(join(repoRoot, tc))) {
-      quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}testFile`), object: uri(resolveTarget(join(repoRoot, tc))), graph });
-      break;
-    }
-  }
-
+  addTestFile(quads, identity, resolveTarget, graph);
   return quads;
 }
 
 async function indexJavaScriptFile(identity: SourceIdentity, resolveTarget: ResolveTarget): Promise<Quad[]> {
-  const { repoRoot, filePath } = identity;
+  const { filePath } = identity;
   const graph = 'did:dkg:context-graph:dev-coordination';
   const quads: Quad[] = [];
   const modUri = uri(identity.moduleUri);
@@ -258,7 +272,7 @@ async function indexJavaScriptFile(identity: SourceIdentity, resolveTarget: Reso
     if (ts.isImportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
       const importPath = stmt.moduleSpecifier.text;
       if (importPath.startsWith('.')) {
-        const resolved = resolveRelativeImportWithExt(identity.logicalPath, importPath, '.js');
+        const resolved = resolveRelativeImportWithExt(identity.declaredPath, importPath, '.js');
         const targetUri = uri(resolveTarget(resolved));
         quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}imports`), object: targetUri, graph });
       }
@@ -290,24 +304,12 @@ async function indexJavaScriptFile(identity: SourceIdentity, resolveTarget: Reso
     }
   }
 
-  const rel = relative(repoRoot, identity.testSourcePath).split(sep).join('/');
-  const testCandidates = [
-    rel.replace(/(^|\/)src\//, '$1test/').replace(/\.jsx?$/, '.test.js'),
-    rel.replace(/(^|\/)src\//, '$1test/').replace(/\.jsx?$/, '.spec.js'),
-    rel.replace(/\.jsx?$/, '.test.js'), rel.replace(/\.jsx?$/, '.spec.js'),
-  ];
-  for (const tc of testCandidates) {
-    if (tc !== rel && existsSync(join(repoRoot, tc))) {
-      quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}testFile`), object: uri(resolveTarget(join(repoRoot, tc))), graph });
-      break;
-    }
-  }
-
+  addTestFile(quads, identity, resolveTarget, graph);
   return quads;
 }
 
 async function indexPythonFile(identity: SourceIdentity, resolveTarget: ResolveTarget): Promise<Quad[]> {
-  const { repoRoot, filePath } = identity;
+  const { filePath } = identity;
   const graph = 'did:dkg:context-graph:dev-coordination';
   const quads: Quad[] = [];
   const modUri = uri(identity.moduleUri);
@@ -325,7 +327,7 @@ async function indexPythonFile(identity: SourceIdentity, resolveTarget: ResolveT
       const leadingDots = importPath.match(/^(\.+)/)![1];
       const depth = leadingDots.length - 1;
       const moduleName = importPath.slice(leadingDots.length);
-      let baseDir = dirname(identity.logicalPath);
+      let baseDir = dirname(identity.declaredPath);
       for (let d = 0; d < depth; d++) baseDir = dirname(baseDir);
       const modulePath = moduleName ? moduleName.replace(/\./g, '/') + '.py' : '__init__.py';
       const resolved = join(baseDir, modulePath);
@@ -366,20 +368,7 @@ async function indexPythonFile(identity: SourceIdentity, resolveTarget: ResolveT
     if (ret) quads.push({ subject: fnUri, predicate: uri(`${DEVGRAPH}returnType`), object: literal(ret), graph });
   }
 
-  const rel = relative(repoRoot, identity.testSourcePath).split(sep).join('/');
-  const baseRel = rel.replace(/(^|\/)src\//, '$1test/').replace(/\.py$/, '');
-  const testCandidates = [
-    `${baseRel}_test.py`,
-    `${baseRel}.test.py`,
-    rel.replace(/(^|\/)src\//, '$1tests/'),
-  ];
-  for (const tc of testCandidates) {
-    if (tc !== rel && existsSync(join(repoRoot, tc))) {
-      quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}testFile`), object: uri(resolveTarget(join(repoRoot, tc))), graph });
-      break;
-    }
-  }
-
+  addTestFile(quads, identity, resolveTarget, graph);
   return quads;
 }
 
@@ -477,7 +466,7 @@ async function indexSolidityFile(identity: SourceIdentity, resolveTarget: Resolv
   while ((match = importRe.exec(source))) {
     const importPath = match[1];
     if (importPath.startsWith('.')) {
-      const resolved = join(dirname(identity.logicalPath), importPath);
+      const resolved = join(dirname(identity.declaredPath), importPath);
       quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}imports`), object: uri(resolveTarget(resolved)), graph });
     }
   }
@@ -631,28 +620,27 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   const solidityAst = options.solidityAst ?? false;
 
   repoRoot = await realpath(repoRoot);
-  const { packages, quads: pkgQuads, discovered, canonicalTarget, legacyPaths, prefix, legacyRootIds } = await indexPackages(repoRoot, options);
+  const { packages, quads: pkgQuads, discovered, canonicalTarget, prefix, legacyRootIds } = await indexPackages(repoRoot, options);
   allQuads.push(...pkgQuads);
 
   // Discover every selected Solidity source before reading compiler output.
   // A compiler unit can reference a selected sibling owned by another package.
   type Source = { identity: SourceIdentity; extractor: LanguageExtractor };
   const sources = new Map<string, Source>();
-  function register(file: string, owner: SourceOwner, extractor: LanguageExtractor) {
+  function register(file: string, owner: SourceOwner, extractor: LanguageExtractor, route?: string) {
     if (sources.has(file)) return;
-    const route = legacyPaths.get(file);
     sources.set(file, { identity: sourceIdentity(repoRoot, file, owner, legacyRootIds ? route : undefined, route), extractor });
   }
   // Preserve the public package/language emission order across scan routes.
   const grouped = new Map(packages.map(pkg => [pkg.dir,
-    new Map(CODE_EXTRACTORS.map(extractor => [extractor, [] as string[]] as const)),
+    new Map(CODE_EXTRACTORS.map(extractor => [extractor, [] as typeof discovered] as const)),
   ] as const));
-  for (const { file, owner, extractor } of discovered) {
-    if (!file.endsWith('.d.ts')) grouped.get(owner)!.get(extractor)!.push(file);
+  for (const source of discovered) {
+    if (!source.file.endsWith('.d.ts')) grouped.get(source.owner)!.get(source.extractor)!.push(source);
   }
   for (const pkg of packages) {
     for (const [extractor, files] of grouped.get(pkg.dir)!) {
-      for (const file of files) register(file, pkg, extractor);
+      for (const { file, declaredPath } of files) register(file, pkg, extractor, declaredPath);
     }
   }
 

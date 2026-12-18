@@ -692,6 +692,19 @@ describe('indexSolidityBuildInfo', () => {
       expect(result.quads.filter(q => q.predicate === pred('inherits')).map(q => q.object))
         .toEqual(['"MissingBase"', '"MissingBase"']);
       expect(result.quads.some(q => q.subject.includes('Broken.sol/fn/') || q.object.includes('Broken.sol/contract/Token'))).toBe(false);
+      // Supply an eligible target for a leaked compiler-local declaration.
+      // The caller still has no valid reference in its own build.
+      const alternate = JSON.parse(JSON.stringify(ast, (key, value) =>
+        key === 'id' || key === 'referencedDeclaration' ? value + 4000 : value));
+      alternate.absolutePath = 'contracts/Broken.sol';
+      await write(join(root, 'artifacts/build-info/alternate.json'), JSON.stringify({
+        output: { sources: { 'contracts/Broken.sol': { ast: alternate } } },
+      }));
+      const rebuilt = await indexRepository(root, { solidityAst: true });
+      expect(rebuilt.quads.some(q => q.subject.endsWith('Broken.sol/contract/Token') && q.object === typeOf('Contract'))).toBe(true);
+      expect(rebuilt.quads.some(q => q.subject.endsWith('Broken.sol/fn/_debit#4060'))).toBe(true);
+      expect(rebuilt.quads.filter(q => q.predicate === pred('inherits') && q.subject.includes('First.sol/'))
+        .map(q => q.object)).toEqual(['"MissingBase"']);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
