@@ -413,8 +413,10 @@ type Candidate = Omit<StagedSource, 'references'> & {
  * Prefer a consistent input snapshot before counting verified edges.
  * Owner provenance breaks ties, then the repository-relative build path. */
 function preferBuild(candidate: Candidate, prior: Candidate) {
-  if (candidate.verified !== prior.verified) return candidate.verified;
+  // Unchanged caller text cannot vouch for a stale inherited target.
+  // Fall back to a known-stale dependency set only if every build has one.
   if (candidate.staleInputs !== prior.staleInputs) return !candidate.staleInputs;
+  if (candidate.verified !== prior.verified) return candidate.verified;
   if (candidate.verifiedReferences !== prior.verifiedReferences) {
     return candidate.verifiedReferences > prior.verifiedReferences;
   }

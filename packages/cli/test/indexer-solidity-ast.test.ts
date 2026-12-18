@@ -647,7 +647,8 @@ describe('indexSolidityBuildInfo', () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
-  it.each(['a', 'z'])('prefers current inheritance over more stale local edges (%s)', async stale => {
+  it.each(['a', 'z'].flatMap(stale => [true, false].map(inputs => ({ stale, inputs }))))(
+    'prefers current inheritance over stale local edges (stale $stale, current input $inputs)', async ({ stale, inputs }) => {
     const root = await mkdtemp(join(tmpdir(), 'dkg-current-base-'));
     const file = (name: string) => 'contracts/' + name + '.sol';
     const member = (id: number, name: string, calls: number[] = []) => ({
@@ -664,7 +665,8 @@ describe('indexSolidityBuildInfo', () => {
       await write(join(root, 'package.json'), '{"name":"root"}');
       const sources = {
         [file('Child')]: { content: 'contract Child is Base { function run() public { f(); g(); } }' },
-        [file('Base')]: { content: 'contract Base is Vendor {}' },
+        [file('Base')]: { content: inputs ? 'contract Base is Vendor {}' : 'contract Base is New {}' },
+        [file('New')]: { content: 'contract New { function f() public {} function g() public {} }' },
         [file('Local')]: { content: 'contract Local { function f() public {} function g() public {} }' },
       };
       for (const [path, { content }] of Object.entries(sources)) await write(join(root, path), content);
@@ -673,12 +675,19 @@ describe('indexSolidityBuildInfo', () => {
         const input = old ? { ...sources, [file('Base')]: { content: 'contract Base is Local {}' } } : sources;
         const output = { [file('Child')]: unit(10, 'Child', [member(11, 'run', old ? [31, 32] : [41, 42])], 20),
           [file('Base')]: unit(20, 'Base', []), [file('Local')]: unit(30, 'Local', [member(31, 'f'), member(32, 'g')]) };
-        await write(join(root, 'artifacts/build-info', key + '.json'), JSON.stringify({ input: { sources: input }, output: { sources: output } }));
+        const currentTarget = inputs ? {} : { [file('New')]: unit(40, 'New', [member(41, 'f'), member(42, 'g')]) };
+        await write(join(root, 'artifacts/build-info', key + '.json'), JSON.stringify({
+          input: old || inputs ? { sources: input } : undefined,
+          output: { sources: { ...output, ...currentTarget } },
+        }));
       }
       const { quads } = await indexRepository(root, { solidityAst: true });
       expect(quads.filter(q => q.predicate === pred('inherits')).map(q => q.object))
         .toEqual([expect.stringMatching(/Base[.]sol\/contract\/Base$/)]);
-      expect(quads.filter(q => q.predicate === pred('calls'))).toEqual([]);
+      const calls = quads.filter(q => q.predicate === pred('calls')).map(q => q.object).sort();
+      expect(calls).toEqual(inputs ? [] : [
+        expect.stringMatching(/New[.]sol\/fn\/f#41$/), expect.stringMatching(/New[.]sol\/fn\/g#42$/),
+      ]);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
