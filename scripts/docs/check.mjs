@@ -27,7 +27,7 @@ function validateLinks() {
     if (page === 'docs/use-dkg/publish-and-query.md') {
       for (const example of ['chat-working-memory.rq', 'read-agent-working-memory.json',
         'read-agent-working-memory.sh', 'read-operator-working-memory.sh']) {
-        if (!targets.includes('./' + example)) failures.push(`${page}: missing working memory example link to ${example}`);
+        if (!targets.includes('./working-memory/' + example)) failures.push(`${page}: missing working memory example link to ${example}`);
       }
     }
     for (const target of targets) {

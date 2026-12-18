@@ -77,6 +77,7 @@ import {
   sleep,
   stopDaemonIfRunning,
 } from '../cli-helpers.js';
+import type { QueryOptions } from '../query-options.js';
 import type { ActionOpts, CatchupStatusCommandOptions } from '../cli-helpers.js';
 import {
   cliWithTimeout,
@@ -100,6 +101,25 @@ import { formatBindings } from '../query-output.js';
 
 function printBindings(bindings: Parameters<typeof formatBindings>[0]) {
   for (const line of formatBindings(bindings)) console.log(line);
+}
+
+function localQueryScope(contextGraph: string | undefined, opts: ActionOpts): QueryOptions {
+  if (opts.assertionName !== undefined && (!opts.workingMemory || !opts.assertionName.trim())) {
+    throw new Error('--assertion-name requires --working-memory and a nonempty name');
+  }
+  if (opts.subGraphName !== undefined && (!opts.assertionName || !opts.subGraphName.trim())) {
+    throw new Error('--sub-graph-name requires --assertion-name and a nonempty name');
+  }
+  if (opts.workingMemory && (!contextGraph || contextGraph === 'all')) {
+    throw new Error('--working-memory requires one context graph');
+  }
+  return opts.workingMemory
+    ? {
+      view: 'working-memory',
+      ...(opts.assertionName ? { assertionName: opts.assertionName } : {}),
+      ...(opts.subGraphName ? { subGraphName: opts.subGraphName } : {}),
+    }
+    : { includeSharedMemory: Boolean(opts.includeSharedMemory) };
 }
 
 export function registerKnowledgeCommands(program: Command): void {
@@ -191,15 +211,7 @@ program
   .option('--include-shared-memory', 'Include shared (unpublished) memory in the query - use for data promoted through the KA lifecycle before on-chain registration')
   .action(async (contextGraph: string | undefined, opts: ActionOpts) => {
     try {
-      if (opts.assertionName !== undefined && (!opts.workingMemory || !opts.assertionName.trim())) {
-        throw new Error('--assertion-name requires --working-memory and a nonempty name');
-      }
-      if (opts.subGraphName !== undefined && (!opts.assertionName || !opts.subGraphName.trim())) {
-        throw new Error('--sub-graph-name requires --assertion-name and a nonempty name');
-      }
-      if (opts.workingMemory && (!contextGraph || contextGraph === 'all')) {
-        throw new Error('--working-memory requires one context graph');
-      }
+      const scope = localQueryScope(contextGraph, opts);
       const client = await ApiClient.connect();
 
       let sparql = opts.sparql;
@@ -212,13 +224,7 @@ program
         process.exit(1);
       }
 
-      const { result } = await client.query(sparql, contextGraph, opts.workingMemory
-        ? {
-          view: 'working-memory',
-          ...(opts.assertionName ? { assertionName: opts.assertionName } : {}),
-          ...(opts.subGraphName ? { subGraphName: opts.subGraphName } : {}),
-        }
-        : { includeSharedMemory: Boolean(opts.includeSharedMemory) });
+      const { result } = await client.query(sparql, contextGraph, scope);
 
       if (result?.type === 'bindings' && result.bindings) {
         printBindings(result.bindings);

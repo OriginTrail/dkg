@@ -514,7 +514,7 @@ test('a document a test reads is a CI input; other documentation stays docs-only
   for (const example of [
     'chat-working-memory.rq', 'read-agent-working-memory.json', 'read-agent-working-memory.sh', 'read-operator-working-memory.sh',
   ]) {
-    const plan = pullRequestPlan([change('docs/use-dkg/' + example)]);
+    const plan = pullRequestPlan([change('docs/use-dkg/working-memory/' + example)]);
     assert.equal(plan.mode, 'delta', example);
     assert.equal(plan.lanes.bura_cli, true, example);
   }
