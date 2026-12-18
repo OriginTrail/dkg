@@ -46,21 +46,21 @@ export interface SourceOwner {
   preserveValidPaths?: boolean;
 }
 
-function moduleKey(repoRoot: string, filePath: string, { prefix, preserveValidPaths }: SourceOwner) {
-  const path = relative(repoRoot, filePath).split(sep);
+export function sourceIdentity(repoRoot: string, filePath: string, owner: SourceOwner, logicalPath = filePath) {
+  const path = relative(repoRoot, logicalPath).split(sep);
   const original = path.join('/');
-  // Relative paths cannot begin with '/'. Reserve that disjoint space
-  // for legacy paths that would produce a malformed module or member IRI.
-  if (preserveValidPaths && isAbsoluteRfc3987IriV1('file:' + original)
-    && isAbsoluteRfc3987IriV1('symbol:' + original + (extname(filePath) === '.sol' ? '/fn/member#0' : '/fn/member'))) return original;
-  return (preserveValidPaths ? '/' : prefix) + path.map(segment => encodeURIComponent(segment).replace(/%40/g, '@')).join('/');
-}
-
-export function sourceIdentity(repoRoot: string, filePath: string, owner: SourceOwner) {
-  const key = moduleKey(repoRoot, filePath, owner);
+  // Reserve a disjoint absolute path for malformed legacy IRIs. A valid
+  // module can still need escaping for an AST member with a second '#'.
+  const escaped = (owner.preserveValidPaths ? '/' : owner.prefix)
+    + path.map(segment => encodeURIComponent(segment).replace(/%40/g, '@')).join('/');
+  function iri(scheme: string, suffix: string) {
+    const legacy = scheme + original + suffix;
+    return owner.preserveValidPaths && isAbsoluteRfc3987IriV1(legacy) ? legacy : scheme + escaped + suffix;
+  }
   return {
-    repoRoot, filePath, owner, moduleUri: `file:${key}`,
-    symbolUri: (name: string, kind: string) => `symbol:${key}/${kind}/${encodeURIComponent(name)}`,
+    repoRoot, filePath, owner, moduleUri: iri('file:', ''),
+    symbolUri: (name: string, kind: string, declarationId?: number) =>
+      iri('symbol:', '/' + kind + '/' + encodeURIComponent(name) + (declarationId === undefined ? '' : '#' + declarationId)),
   };
 }
 
@@ -109,7 +109,7 @@ function resolveIndexNamespace(repoRoot: string, name: string | undefined, optio
 
 async function indexPackages(repoRoot: string, options: IndexOptions) {
   const quads: Quad[] = [];
-  const { packages: selected, sources: discovered, canonicalTarget } = await discoverWorkspace(repoRoot, PACKAGE_ROUTES);
+  const { packages: selected, sources: discovered, canonicalTarget, legacyPaths } = await discoverWorkspace(repoRoot, PACKAGE_ROUTES);
   const { rootId, prefix, legacyRootIds } = resolveIndexNamespace(repoRoot, selected.find(pkg => pkg.path === '.')?.name, options);
   const packages = selected.map(pkg => ({
     ...pkg, dir: join(repoRoot, pkg.path),
@@ -129,7 +129,7 @@ async function indexPackages(repoRoot: string, options: IndexOptions) {
     }
   }
 
-  return { packages, quads, discovered, canonicalTarget, prefix, legacyRootIds };
+  return { packages, quads, discovered, canonicalTarget, legacyPaths, prefix, legacyRootIds };
 }
 
 // ---------------------------------------------------------------------------
@@ -629,7 +629,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   const solidityAst = options.solidityAst ?? false;
 
   repoRoot = await realpath(repoRoot);
-  const { packages, quads: pkgQuads, discovered, canonicalTarget, prefix, legacyRootIds } = await indexPackages(repoRoot, options);
+  const { packages, quads: pkgQuads, discovered, canonicalTarget, legacyPaths, prefix, legacyRootIds } = await indexPackages(repoRoot, options);
   allQuads.push(...pkgQuads);
 
   // Discover every selected Solidity source before reading compiler output.
@@ -638,7 +638,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   const sources = new Map<string, Source>();
   function register(file: string, owner: SourceOwner, extractor: LanguageExtractor) {
     if (sources.has(file)) return;
-    sources.set(file, { identity: sourceIdentity(repoRoot, file, owner), extractor });
+    sources.set(file, { identity: sourceIdentity(repoRoot, file, owner, legacyRootIds ? legacyPaths.get(file) : undefined), extractor });
   }
   // Preserve the public package/language emission order across scan routes.
   const grouped = new Map(packages.map(pkg => [pkg.dir,
@@ -667,11 +667,14 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   let compiled = new Map<string, Quad[]>();
   if (solidityAst) {
     const { indexSolidityBuildInfo } = await import('./indexer-solidity-ast.js');
-    const solidity = new Map<string, SourceIdentity>();
-    for (const [file, source] of sources) {
-      if (source.extractor.indexFile === indexSolidityFile) solidity.set(file, source.identity);
-    }
-    compiled = (await indexSolidityBuildInfo(repoRoot, packages, solidity, canonicalTarget)).byFile;
+    // Compiler inputs and import edges use the same canonical registry.
+    // Compiler input must be selected Solidity and gets no fallback ID.
+    compiled = (await indexSolidityBuildInfo(repoRoot, packages, {
+      get(path) {
+        const source = sources.get(path);
+        return source?.extractor.id === 'solidity' ? source.identity : undefined;
+      },
+    }, canonicalTarget)).byFile;
   }
 
   const owners = new Map(packages.map(pkg => [pkg.dir, pkg]));

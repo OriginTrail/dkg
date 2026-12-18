@@ -33,8 +33,12 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
       || value === '!' || win32.isAbsolute(value.replace(/^!/, '')) || value.split(/[\\/]/).includes('..'))) {
     throw new Error('Expected repository-relative package selectors in pnpm-workspace.yaml');
   }
-  const patterns: string[] = selectors.length ? selectors : ['.'];
-  const excluded = patterns.filter(p => p.startsWith('!')).map(p => p.slice(1).replace(/^\.\//, ''));
+  const patterns: string[] = (selectors.length ? selectors : ['.']).map((selector: string) => {
+    const negated = selector.startsWith('!');
+    const parts = selector.slice(negated ? 1 : 0).split('/').filter(part => part && part !== '.');
+    return (negated ? '!' : '') + (parts.join('/') || '.');
+  });
+  const excluded = patterns.filter(p => p.startsWith('!')).map(p => p.slice(1));
   const isExcluded = (path: string) => excluded.some(pattern => matchesGlob(path || '.', pattern));
   const root = repoRoot;
   const visited = new Set<string>();
@@ -123,7 +127,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   }
 
   // Enumerate checked links in the same deterministic order as physical roots.
-  const plan: { owner: string; start: string; direct: boolean; singleFile?: boolean; sourceTree?: boolean; routes: ReadonlyMap<string, T> }[] = [];
+  const plan: { owner: string; start: string; logicalRoot?: string; direct: boolean; singleFile?: boolean; sourceTree?: boolean; routes: ReadonlyMap<string, T> }[] = [];
   async function boundary(candidate: string, owner: string) {
     if (candidate === owner) return false;
     if (visited.has(candidate)) return true;
@@ -131,6 +135,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     return kind === 'package' || kind === 'invalid';
   }
   const plannedLinks = new Set<string>();
+  const contractTargets = new Set<string>();
   async function prepareRoot(dir: string, route: string, routes: ReadonlyMap<string, T>, nestedContract = false) {
     const scanRoot = join(dir, route);
     if (!existsSync(scanRoot)) return;
@@ -157,11 +162,19 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
         if (parent === repoRoot) break;
       }
       aliases.set(scanRoot, canonical);
+      if (nestedContract) {
+        const targetKey = JSON.stringify([owner, canonical, singleFile, [...routes.keys()].sort()]);
+        if (contractTargets.has(targetKey)) return;
+        contractTargets.add(targetKey);
+      }
     }
     // The recursive repository walk covers physical roots. Checked
     // aliases can still lead into a hidden directory that walk skips.
     if (dir === repoRoot && canonical === scanRoot) return;
-    plan.push({ owner, start: canonical, singleFile, direct: false, sourceTree: nestedContract || route === 'contracts', routes });
+    // Older indexers entered a declared source root under its logical name.
+    // Nested links were never historical roots, and cannot rename their targets.
+    const logicalRoot = !nestedContract && owner === dir && canonical !== scanRoot ? scanRoot : undefined;
+    plan.push({ owner, start: canonical, logicalRoot, singleFile, direct: false, sourceTree: nestedContract || route === 'contracts', routes });
   }
   const entryRoutes = new Map<string, T>();
   for (const routes of roots.values()) for (const [extension, extractor] of routes) entryRoutes.set(extension, extractor);
@@ -190,18 +203,25 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   // New checked aliases can append routes while walking a contract tree.
   // Finish that traversal before exposing the resolver to any consumer.
   const discovered = new Map<string, { file: string; owner: string; extractor: T }>();
-  for (const { start, owner, direct, sourceTree, routes, singleFile } of plan) {
+  const legacyPaths = new Map<string, string>();
+  for (const { start, logicalRoot, owner, direct, sourceTree, routes, singleFile } of plan) {
+    const links: string[] = [];
     const files = singleFile ? [start] : walkFiles(start, routes, async (candidate, entries) => {
       if (candidate === owner || !entries.some(entry => entry.name === 'package.json')) return false;
       return boundary(candidate, owner);
-    }, !direct, sourceTree, path => prepareRoot(owner, relative(owner, path), routes, true));
+    }, !direct, sourceTree, routes.has('.sol') ? links : undefined);
     for await (const file of files) {
       if (!discovered.has(file)) discovered.set(file, { file, owner, extractor: routes.get(extname(file))! });
+      if (logicalRoot && discovered.get(file)?.owner === owner && !legacyPaths.has(file)) {
+        legacyPaths.set(file, join(logicalRoot, relative(start, file)));
+      }
     }
+    // Only discovery extends the work list, after the current walk ends.
+    for (const link of links.sort()) await prepareRoot(owner, relative(owner, link), routes, true);
   }
   return {
     canonicalTarget,
-    sources: [...discovered.values()],
+    sources: [...discovered.values()], legacyPaths,
     packages: packages.map(({ deps, ...pkg }) => ({
       ...pkg,
       dependencies: deps.filter(([name, spec]) =>
@@ -213,7 +233,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
 
 export async function* walkFiles(
   dir: string, extensions: Pick<Set<string>, 'has'>, boundary?: (dir: string, entries: readonly { name: string }[]) => Promise<boolean>,
-  recursive = true, inContracts = false, onContractLink?: (path: string) => Promise<void>,
+  recursive = true, inContracts = false, contractLinks?: string[],
 ): AsyncGenerator<string> {
   // Only declared packages own code. Never absorb a nested package's files
   // into its parent even if it was omitted from the workspace selectors.
@@ -235,9 +255,9 @@ export async function* walkFiles(
       if (!recursive || entry.name === 'node_modules' || (!inContracts && skipDirs.has(entry.name))) continue;
       // Generated Hardhat directories are siblings of contracts/. A source
       // such as contracts/cache/Token.sol is part of the contract tree.
-      yield* walkFiles(full, extensions, boundary, true, inContracts || (entry.name === 'contracts' && extensions.has('.sol')), onContractLink);
+      yield* walkFiles(full, extensions, boundary, true, inContracts || (entry.name === 'contracts' && contractLinks !== undefined), contractLinks);
     } else if (inContracts && entry.isSymbolicLink() && entry.name !== 'node_modules') {
-      await onContractLink?.(full);
+      contractLinks?.push(full);
     } else if (entry.isFile() && extensions.has(extname(entry.name))) {
       yield full;
     }

@@ -129,11 +129,13 @@ describe('indexRepository', () => {
       const different = await targets(second, 'acme/other');
       expect(different.module).not.toBe(first.module);
       expect(different.package).not.toBe(first.package);
-      for (const name of ['a b', 'a%20b']) await write(join(clean, 'src', name + '.ts'), 'export function both() {}');
+      await write(join(clean, 'src/a b.ts'), 'export function spaced() {}');
+      await write(join(clean, 'src/a%20b.ts'), 'export function encoded() {}');
       const legacy = await run(clean, '--legacy-root-ids');
-      for (const path of ['src/a%20b.ts', '/src/a%20b.ts']) {
-        expect(legacy.some(q => q.subject === 'file:' + path)).toBe(true);
-        expect(legacy.some(q => q.subject.startsWith('symbol:' + path + '/'))).toBe(true);
+      for (const [key, path, fn] of [['src/a%20b.ts', 'a%20b.ts', 'encoded'], ['/src/a%20b.ts', 'a b.ts', 'spaced']] as const) {
+        expect(legacy.some(q => q.subject === 'file:' + key && q.predicate.endsWith('#path')
+          && q.object === JSON.stringify(join('src', path)))).toBe(true);
+        expect(legacy.some(q => q.subject === 'symbol:' + key + '/fn/' + fn)).toBe(true);
       }
       expect(legacy.some(q => q.subject === 'file:src/main.ts' && q.object === 'file:src/feature+flag.ts')).toBe(true);
       expect(legacy.some(q => q.subject.startsWith('symbol:src/feature+flag.ts/'))).toBe(true);
@@ -301,18 +303,46 @@ describe('indexRepository', () => {
     }
   });
 
+  it('retains legacy logical source paths, imports and regex Solidity fragments', async () => {
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['.']");
+    await write(join(repoRoot, 'package.json'), '{"name":"app"}');
+    await write(join(repoRoot, 'shared/tool.ts'), 'export function tool() {}');
+    await write(join(repoRoot, 'index.ts'), "import './src/tool';");
+    await symlink(join(repoRoot, 'shared'), join(repoRoot, 'src'), 'junction');
+    await write(join(repoRoot, 'contracts/a#b.sol'), 'contract Token {}');
+    const { quads } = await indexRepository(repoRoot, { legacyRootIds: true });
+    expect(quads.some(q => q.subject === 'file:index.ts' && q.object === 'file:src/tool.ts')).toBe(true);
+    expect(quads.some(q => q.subject === 'symbol:src/tool.ts/fn/tool')).toBe(true);
+    expect(quads.some(q => q.subject === 'file:shared/tool.ts')).toBe(false);
+    expect(quads.some(q => q.subject === 'file:contracts/a#b.sol')).toBe(true);
+    expect(quads.some(q => q.subject === 'symbol:contracts/a#b.sol/contract/Token')).toBe(true);
+    expect(validateWritableQuads('index', quads)).toBeNull();
+  });
+
+  it('normalizes trailing slashes for workspace includes and excludes', async () => {
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['packages/*/', '!./packages/skip/']");
+    for (const name of ['keep', 'skip']) {
+      await write(join(repoRoot, 'packages', name, 'package.json'), JSON.stringify({ name }));
+      await write(join(repoRoot, 'packages', name, 'src/main.ts'), 'export const value = 1;');
+    }
+    const { quads } = await indexRepository(repoRoot);
+    expect(quads.some(q => q.subject === 'file:packages/keep/src/main.ts')).toBe(true);
+    expect(quads.some(q => q.subject.includes('/skip/') || q.subject === 'pkg:skip')).toBe(false);
+  });
+
   it('keeps writable workspace paths stable and escapes only invalid IRIs', async () => {
     await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['packages/*']");
     await write(join(repoRoot, 'packages/app/package.json'), '{"name":"app"}');
     const dir = 'packages/app/src/';
     await write(join(repoRoot, dir, 'index.ts'), "import './feature+flag';");
-    for (const file of ['feature+flag.ts', 'a b.ts', 'a%20b.ts']) {
-      await write(join(repoRoot, dir, file), 'export function flag() {}');
-    }
+    const files = [['feature+flag.ts', dir + 'feature+flag.ts', 'flag'],
+      ['a b.ts', '/' + dir + 'a%20b.ts', 'spaced'], ['a%20b.ts', dir + 'a%20b.ts', 'encoded']] as const;
+    for (const [file, , fn] of files) await write(join(repoRoot, dir, file), 'export function ' + fn + '() {}');
     for (const { quads } of [await indexRepository(repoRoot), await indexRepository(repoRoot)]) {
-      for (const key of [dir + 'feature+flag.ts', dir + 'a%20b.ts', '/' + dir + 'a%20b.ts']) {
-        expect(quads.some(row => row.subject === 'file:' + key)).toBe(true);
-        expect(quads.some(row => row.subject.startsWith('symbol:' + key + '/'))).toBe(true);
+      for (const [file, key, fn] of files) {
+        expect(quads.some(row => row.subject === 'file:' + key && row.predicate.endsWith('#path')
+          && row.object === JSON.stringify(join(dir, file)))).toBe(true);
+        expect(quads.some(row => row.subject === 'symbol:' + key + '/fn/' + fn)).toBe(true);
       }
       expect(quads.some(row => row.predicate.endsWith('#imports') && row.object === 'file:' + dir + 'feature+flag.ts')).toBe(true);
       expect(validateWritableQuads('index', quads)).toBeNull();

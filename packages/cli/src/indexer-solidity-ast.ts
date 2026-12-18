@@ -176,8 +176,7 @@ function declareSymbol(
   ctx: IndexContext, node: AstNode, contract: string, kind: string, name: string, types: readonly (string | null)[] = [],
 ) {
   if (!Number.isSafeInteger(node.id)) throw new Error('Missing declaration ID');
-  const base = ctx.identity.symbolUri(name || '_', kind);
-  const target = kind === 'contract' ? base : base + '#' + node.id;
+  const target = ctx.identity.symbolUri(name || '_', kind, kind === 'contract' ? undefined : node.id);
   ctx.symbols.push({ id: node.id, kind, target, key: JSON.stringify([contract, kind, name, types]) });
   return { target };
 }
@@ -394,7 +393,6 @@ type Candidate = Omit<StagedSource, 'references'> & {
   pkgDir: string;
   links: (Omit<Reference, 'kind' | 'id'> & { ref?: LocalDeclaration })[];
   verifiedReferences: number;
-  resolve(ref: LocalDeclaration): string | null | undefined;
 };
 
 /** Rank whole builds separately from compiler-local alias selection.
@@ -417,7 +415,7 @@ function signatures(symbols: Declaration[]) {
   return targets;
 }
 
-type SourceFiles = ReadonlyMap<string, SourceIdentity>;
+type SourceFiles = Pick<ReadonlyMap<string, SourceIdentity>, 'get'>;
 
 async function loadCompilation(
   repoRoot: string, pkg: SourceOwner, file: string, sources: SourceFiles,
@@ -470,16 +468,7 @@ async function loadCompilation(
       return { ...edge, ref: symbol?.kind === kind ? symbol : undefined };
     });
     const verifiedReferences = links.filter(({ ref }) => ref?.verified && ref.path !== path).length;
-    let targets: ReturnType<typeof signatures> | undefined;
-    candidates.set(path, { ...source, pkgDir, links, verifiedReferences,
-      resolve(ref) {
-        // Only the exact AST can use its local ID directly. Even an alias
-        // in the same compilation can have different declaration IDs.
-        if (source.sourceId === ref.sourceId) return ref.target;
-        targets ??= signatures(source.symbols);
-        return targets.get(ref.key);
-      },
-    });
+    candidates.set(path, { ...source, pkgDir, links, verifiedReferences });
   }
   return { candidates, skipped };
 }
@@ -522,10 +511,21 @@ export async function indexSolidityBuildInfo(
     }
   }
 
+  // Only the selected AST can use its compiler-local IDs directly. For a
+  // discarded alias, resolve against the winner's unambiguous signatures.
+  const signatureIndexes = new Map<string, ReturnType<typeof signatures>>();
+  function link(ref: LocalDeclaration) {
+    const winner = selected.get(ref.path);
+    if (!winner) return;
+    if (winner.sourceId === ref.sourceId) return ref.target;
+    let index = signatureIndexes.get(ref.path);
+    if (!index) signatureIndexes.set(ref.path, index = signatures(winner.symbols));
+    return index.get(ref.key);
+  }
   const byFile = new Map<string, Quad[]>();
   for (const [path, { quads, links }] of selected) {
     for (const { subject, relation, fallback, ref } of links) {
-      const target = ref && selected.get(ref.path)?.resolve(ref);
+      const target = ref && link(ref);
       const object = target ?? fallback;
       if (object) quads.push({ subject, predicate: predUri(relation), object, graph: DEFAULT_GRAPH });
     }

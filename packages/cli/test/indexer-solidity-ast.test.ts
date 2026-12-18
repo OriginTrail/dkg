@@ -178,7 +178,7 @@ describe('indexSolidityBuildInfo', () => {
       await write(artifact('caller'), JSON.stringify(crossFileBuild(hidden).info));
       const linked = (await run()).quads;
       expect(linked.some(row => row.predicate === pred('calls') && row.object.includes('a%23b.sol/fn/_debit#60'))).toBe(true);
-      expect(linked.some(row => row.predicate === pred('inherits') && row.object.includes('a%23b.sol'))).toBe(true);
+      expect(linked.some(row => row.predicate === pred('inherits') && row.object.includes('a#b.sol/contract/'))).toBe(true);
       expect(validateWritableQuads('index', linked)).toBeNull();
     } finally { await rm(root, { recursive: true, force: true }); }
   });
@@ -235,9 +235,16 @@ describe('indexSolidityBuildInfo', () => {
       await write(join(pkg, 'shared/Token.sol'), 'contract Token {}');
       await mkdir(join(pkg, 'contracts'));
       await symlink(join(pkg, 'shared'), join(pkg, 'contracts/shared'), 'junction');
+      await symlink(join(pkg, 'shared'), join(pkg, 'contracts/another'), 'junction');
       await symlink(join(pkg, 'contracts'), join(pkg, 'shared/back'), 'junction');
+      await write(join(pkg, 'node_modules/vendor/Skip.sol'), 'contract Vendored {}');
+      await symlink(join(pkg, 'node_modules/vendor'), join(pkg, 'contracts/vendor'), 'junction');
+      await symlink(join(pkg, 'node_modules/vendor/Skip.sol'), join(pkg, 'contracts/Skip.sol'), 'file');
       const build = JSON.stringify(buildInfoFixture()).replaceAll('contracts/Token.sol', 'contracts/shared/Token.sol');
       await write(join(pkg, 'artifacts/build-info/alias.json'), build);
+      const fallback = await indexRepository(root);
+      expect(fallback.quads.some(row => row.subject.includes('shared/Token.sol'))).toBe(true);
+      expect(fallback.quads.some(row => row.subject.includes('Skip.sol'))).toBe(false);
       const { quads } = await indexRepository(root, { solidityAst: true });
       expect(quads.filter(row => row.object === typeOf('Contract')).map(row => row.subject))
         .toEqual([expect.stringContaining('packages/token/shared/Token.sol')]);
