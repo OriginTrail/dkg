@@ -34,7 +34,7 @@ it('resolves a unique historical spelling only within the same graph, subgraph a
   } finally { await store.close(); }
 });
 
-it('rejects malformed or conflicting KA numbers on the exact lifecycle', async () => {
+it('rejects malformed KA numbers on the exact lifecycle', async () => {
   const store = new OxigraphStore();
   try {
     const subject = assertionLifecycleUri(id, wallet, name, sub);
@@ -42,6 +42,19 @@ it('rejects malformed or conflicting KA numbers on the exact lifecycle', async (
     await store.insert([{ graph, subject, predicate: ka, object: '"7x"' }]);
     await expect(read()).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
     await store.insert([{ graph, subject, predicate: ka, object: '"7"' }]);
+    await expect(read()).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
+  } finally { await store.close(); }
+});
+
+it('collapses equivalent KA literals before bounding conflicting allocations', async () => {
+  const store = new OxigraphStore();
+  try {
+    const subject = assertionLifecycleUri(id, wallet, name, sub);
+    const read = () => resolveNamedDraft(createStoreReadLane(store, undefined), id, wallet, name, sub);
+    const allocation = (object: string) => ({ graph, subject, predicate: ka, object });
+    await store.insert([allocation('"7"'), allocation('"7"^^<http://www.w3.org/2001/XMLSchema#integer>'), allocation('"007"')]);
+    expect(await read()).toEqual({ storedAuthor: wallet, kaNumber: 7n });
+    await store.insert([allocation('"8"')]);
     await expect(read()).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
   } finally { await store.close(); }
 });

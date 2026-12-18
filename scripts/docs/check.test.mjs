@@ -19,6 +19,7 @@ function fixture(t) {
   };
   const read = path => readFileSync(join(root, path), 'utf8');
   write('packages/cli/turbo.json', readFileSync(new URL('../../packages/cli/turbo.json', import.meta.url), 'utf8'));
+  write('scripts/lib/turbo-test-inputs.mjs', readFileSync(new URL('../lib/turbo-test-inputs.mjs', import.meta.url), 'utf8'));
   write('scripts/docs/check.mjs', '');
   copyFileSync(new URL('./check.mjs', import.meta.url), join(root, 'scripts/docs/check.mjs'));
   write('scripts/docs/capabilities.json', JSON.stringify([{
@@ -129,6 +130,12 @@ test('guide examples use resolved paths and must all be linked', t => {
   assert.match(missing.stderr, /missing example link to .*chat-working-memory/);
   f.write(guide, links.join('\n'));
   const config = JSON.parse(f.read('packages/cli/turbo.json'));
+  const incomplete = structuredClone(config);
+  for (const task of ['test', 'test:coverage']) {
+    incomplete.tasks[task].inputs = incomplete.tasks[task].inputs.filter(path => !path.endsWith('/' + names[0]));
+  }
+  f.write('packages/cli/turbo.json', JSON.stringify(incomplete));
+  assert.match(f.run().stderr, /missing CLI test input .*chat-working-memory/);
   const extra = '$TURBO_ROOT$/docs/use-dkg/working-memory/extra.rq';
   config.tasks.test.inputs.push(extra);
   f.write('packages/cli/turbo.json', JSON.stringify(config));

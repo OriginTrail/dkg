@@ -229,6 +229,8 @@ describe('registered agent drafts', () => {
     const scope = { view, assertionName: 'first' } as const;
     expect((await postJson(alice, '/api/query', { sparql: 'ASK { ?s ?p ?o }', contextGraphId: graph,
       view, assertionName: 7 })).status).toBe(400);
+    expect((await postJson(alice, '/api/query', { sparql: 'ASK { ?s ?p ?o }', contextGraphId: graph,
+      view, assertionName: 'unsafe/name' })).status).toBe(400);
     for (const agentAddress of [alice.agentAddress.toLowerCase(), '0x' + alice.agentAddress.slice(2).toUpperCase()]) {
       expect(await read(alice, first, { ...scope, agentAddress })).toEqual([{ p: 'urn:note', o: '"first"' }]);
       expect(await read(daemon, first, { ...scope, subGraphName, agentAddress })).toEqual([{ p: 'urn:note', o: '"nested"' }]);

@@ -27,11 +27,15 @@ export async function resolveNamedDraft(
       FILTER(STRSTARTS(STR(?subject), "${escapeSparqlLiteral(prefix)}"))
       FILTER(STRENDS(STR(?subject), "${escapeSparqlLiteral(suffix)}"))
       FILTER(LCASE(STR(?subject)) = "${escapeSparqlLiteral(exact.toLowerCase())}")
-      OPTIONAL { ?subject <http://dkg.io/ontology/kaId> ?n }
+      OPTIONAL { ?subject <http://dkg.io/ontology/kaId> ?raw }
     }` : '';
-  const result = await reads.query(`SELECT DISTINCT ?subject ?n WHERE {
+  // Collapse equivalent literal encodings before LIMIT. Keep a malformed
+  // allocation visible even when the same subject has a valid number too.
+  const result = await reads.query(`SELECT DISTINCT ?subject
+    (IF(isLiteral(?raw) && REGEX(STR(?raw), "^[0-9]+$"),
+        REPLACE(STR(?raw), "^0+([0-9])", "$1"), "invalid") AS ?n) WHERE {
     GRAPH <${meta}> {
-      { <${exact}> <http://dkg.io/ontology/kaId> ?n . BIND(<${exact}> AS ?subject) }
+      { <${exact}> <http://dkg.io/ontology/kaId> ?raw . BIND(<${exact}> AS ?subject) }
       ${alternate}
     }
   } ORDER BY DESC(?subject = <${exact}>) LIMIT 2`);
