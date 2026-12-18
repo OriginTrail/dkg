@@ -62,10 +62,11 @@ export async function confirmedVmMatcher(store: TripleStore, contextGraphId: str
   if (!lifecycle.reservedUal || roots.length !== 1) return undefined;
   const confirmed = await readConfirmedAssertionVersion(store, contextGraphId, lifecycle.reservedUal);
   if (!confirmed || roots[0]!.o !== confirmed.root) return undefined;
-  return (seal: AssertionSeal) => seal.kaUal === lifecycle.reservedUal && !!seal.kaUal
+  const matches = (seal: AssertionSeal) => seal.kaUal === lifecycle.reservedUal && !!seal.kaUal
     && !!seal.assertionVersion && String(seal.assertionVersion) === confirmed.version
     && confirmed.root === JSON.stringify(ethers.hexlify(seal.merkleRoot).slice(2))
     && matchesReservation(lifecycle, createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion));
+  return { matches, guard: confirmed.guard };
 }
 
 // Before reusing the shared slot, preserve a confirmed predecessor stranded
@@ -77,8 +78,8 @@ export async function displacedVmCopy(
 ) {
   const shared = candidates.find(row => archive.role(row.subject) === 'shared');
   if (!shared) return;
-  const matches = await confirmedVmMatcher(input.store, input.contextGraphId, lifecycle);
-  if (!matches?.(shared.seal) || candidates.some(row => archive.role(row.subject) === 'original' && matches(row.seal))) return;
+  const confirmation = await confirmedVmMatcher(input.store, input.contextGraphId, lifecycle);
+  if (!confirmation?.matches(shared.seal) || candidates.some(row => archive.role(row.subject) === 'original' && confirmation.matches(row.seal))) return;
   const scope = createGraphKnowledgeAssetScope(shared.seal.kaUal!, shared.seal.assertionVersion!);
   await (await readExactAssertionLayer({ ...input, sourceLayer: 'vm' }, shared.seal, scope)).validate();
   return archive.plan(shared, 'vm');
@@ -102,20 +103,18 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   const shared = (item: ResolvedAssertionSource['loadedSeal']) => archive.role(item.subject) === 'shared';
   if (sourceLayer === 'vm' && (recovery || candidates.some(shared))) {
     const lifecycle = decodeAssertionLifecycleRecord(input.snapshot.lifecycle.bindings, 'strict-reservation');
-    const matches = await confirmedVmMatcher(input.store, contextGraphId, lifecycle);
+    const confirmation = await confirmedVmMatcher(input.store, contextGraphId, lifecycle);
     // Pin retries to the same confirmed identity used for an ordinary pull.
     // Without confirmation, only the pre-existing active/VM path is eligible.
-    candidates = candidates.filter(item => matches ? matches(item.seal) : !recovery && !shared(item));
+    candidates = candidates.filter(item => confirmation ? confirmation.matches(item.seal) : !recovery && !shared(item));
   }
-  // Neither archive slot is intrinsically newer. When no active seal
-  // remains, require the durable SWM head to select between them first.
-  if (sourceLayer === 'swm' && candidates.length > 1
-    && candidates.every(item => archive.role(item.subject) !== 'active')) {
-    // An upgraded legacy store can have the identical parsed seal in
-    // both archive slots. Only conflicting evidence needs a workspace head.
-    if (candidates.every(item => isDeepStrictEqual(item.seal, candidates[0]!.seal))) {
-      candidates = candidates.slice(0, 1);
-    } else {
+  // Both legacy slots may contain the same seal even with an unpublished
+  // successor. Keep active aliases separate and preserve archive preference.
+  if (sourceLayer === 'swm' && candidates.length > 1) {
+    const archived = candidates.filter(item => archive.role(item.subject) !== 'active');
+    if (archived.length > 1 && isDeepStrictEqual(archived[0]!.seal, archived[1]!.seal)) {
+      candidates = candidates.filter(item => item !== archived[1]);
+    } else if (archived.length === candidates.length) {
       const current = await input.verifyRecovery('mutable');
       candidates = current ? [current.loadedSeal] : [];
     }

@@ -27,7 +27,8 @@ export function draftReceipt(rows: Quad[]) {
 
 export type SealTransition =
   | { kind: 'keep' | 'retire-shared' }
-  | { kind: 'vm' | 'shared'; root: string; copies: Awaited<ReturnType<typeof planSealCopies>> };
+  | { kind: 'shared'; root: string; copies: Awaited<ReturnType<typeof planSealCopies>> }
+  | { kind: 'vm'; root: string; copies: Awaited<ReturnType<typeof planSealCopies>>; guard: SealSnapshot['lifecycle'] };
 
 type PreparedDraft = {
   reservation: { term: Quad; number: bigint; graph: string }; metaGraph: string; lifecycleSubject: string; preserved: Quad[]; lifecycleQuads: Quad[];
@@ -47,7 +48,8 @@ export function prepareReplacement(
     replaced.add(SWM_SHARE_COMPLETE_PRED);
   }
   metadata.push(...preserved.filter(q => !replaced.has(q.predicate)));
-  return { graph, meta, subject, metadata, reservation, copies: 'copies' in transition ? transition.copies : [] };
+  return { graph, meta, subject, metadata, reservation, confirmation: transition.kind === 'vm' ? transition.guard : undefined,
+    copies: 'copies' in transition ? transition.copies : [] };
 }
 
 /** Commit the complete plan once. Only active seals and the lifecycle
@@ -81,6 +83,7 @@ export async function commitPublicDraft(
     // Promotion moves assertionGraph but retains the reservation.
     { kind: 'exclusive-reference', graph: meta, subject, predicate: reservation.predicate, target: reservation.object, ownerPredicate: DKG + 'kaId' },
     ...snapshot.guards,
+    ...(replacement.confirmation ? [replacement.confirmation] : []),
     // Even an empty reservation owns the KA's WM graph. Check the inverse
     // link inside the MODIFY, after the allocator lock may have expired.
     { kind: 'exclusive-reference', graph: meta, subject, predicate: DKG + 'assertionGraph', target: graph, ownerPredicate: DKG + 'kaId' },

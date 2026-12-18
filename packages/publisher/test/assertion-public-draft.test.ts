@@ -118,9 +118,15 @@ describe('public offer draft replacement', () => {
     const original = seal + '/_recovery_seal';
     const meta = contextGraphMetaUri(CG);
     const archive = contextGraphPrivateUri(CG);
-    const predicate = ASSERTION_SEAL_PREDICATES.AUTHOR_SCHEME_VERSION;
+    const predicates = Object.values(ASSERTION_SEAL_PREDICATES);
+    const active = await store.query(`CONSTRUCT { <${seal}> ?p ?o } WHERE { GRAPH <${meta}> { <${seal}> ?p ?o } }`);
+    if (active.type !== 'quads' || !active.quads.length) throw new Error('missing active seal');
+    const copies = [original, original + '/swm'].flatMap(subject => active.quads
+      .filter(row => predicates.some(predicate => row.predicate === predicate))
+      .map(row => ({ ...row, graph: archive, subject })));
+    expect(copies.length).toBeGreaterThan(6);
     const notes = [q(seal, 'urn:note', '"keep"', meta), q(original, 'urn:note', '"keep"', archive)];
-    await store.insert([...notes, q(original, predicate, '"1"', archive), q(original + '/swm', predicate, '"2"', archive)]);
+    await store.insert([...notes, ...copies]);
     const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
     const before = await snapshot();
     const clear = () => publisher.clearAssertionSeal(CG, NAME, AGENT);
@@ -133,7 +139,8 @@ describe('public offer draft replacement', () => {
       expect(await store.query(`ASK { GRAPH <${row.graph}> { <${row.subject}> <urn:note> "keep" } }`)).toMatchObject({ value: true });
     }
     for (const subject of [seal, original, original + '/swm']) {
-      expect(await store.query(`ASK { GRAPH ?g { <${subject}> <${predicate}> ?o } }`)).toMatchObject({ value: false });
+      const fields = predicates.map(predicate => '<' + predicate + '>').join(' ');
+      expect(await store.query(`ASK { VALUES ?p { ${fields} } GRAPH ?g { <${subject}> ?p ?o } }`)).toMatchObject({ value: false });
     }
   });
 
@@ -663,6 +670,20 @@ describe('public offer draft replacement', () => {
     await unchanged();
     const wm = await publisher.wmGraphUri(CG, AGENT, NAME);
     const note = q(wm, 'urn:note', '"retained"', meta);
+    const apply = store.update.bind(store);
+    let delayed!: Parameters<typeof apply>;
+    vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      delayed = args;
+      throw new Error('timed out before commit');
+    });
+    await expect(replace()).rejects.toThrow('timed out before commit');
+    await store.delete([current]);
+    await store.insert([next]);
+    const advanced = await snapshot();
+    await apply(...delayed);
+    expect(await snapshot()).toEqual(advanced);
+    await store.delete([next]);
+    await store.insert([current]);
     await store.insert([q(wm, DKG + 'memoryLayer', '"VM"', meta), note]);
     await replace();
     expect(await store.query(`SELECT ?layer WHERE { GRAPH <${meta}> { <${wm}> <${DKG}memoryLayer> ?layer } }`))

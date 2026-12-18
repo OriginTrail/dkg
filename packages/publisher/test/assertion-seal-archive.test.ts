@@ -13,7 +13,7 @@ afterEach(async () => {
 describe('guarded seal archival and source recovery', () => {
   it('reopens an equivalent legacy archive twice without needing a workspace head', async () => {
     const { publisher, store } = await makePublisher();
-    await seedShared(publisher, store);
+    const original = await seedShared(publisher, store);
     const reopen = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
     await reopen();
     const archive = contextGraphAssertionUri(CG, AGENT, NAME) + '/_recovery_seal';
@@ -26,6 +26,12 @@ describe('guarded seal archival and source recovery', () => {
     const head = vi.spyOn(resolution, 'resolveKnowledgeAssetWorkspaceHead').mockResolvedValue(undefined);
     await reopen();
     await reopen();
+    await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"unpublished"')]);
+    await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME,
+      agentAddress: AGENT, assertionVersion: 2 });
+    expect(head).not.toHaveBeenCalled();
+    await reopen();
+    expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(original.publicQuads.map(key).sort());
     expect(head).not.toHaveBeenCalled();
   });
 

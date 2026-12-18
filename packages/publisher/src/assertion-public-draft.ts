@@ -169,9 +169,9 @@ async function sharedTransition(
 
 async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
   const { contextGraphId, previous } = input;
-  const matches = await confirmedVmMatcher(input.store, contextGraphId, input.lifecycle);
-  if (!matches) throw unconfirmed();
-  const matching = [...eligibleSeals(input)].filter(({ loaded }) => matches(loaded.seal));
+  const confirmation = await confirmedVmMatcher(input.store, contextGraphId, input.lifecycle);
+  if (!confirmation) throw unconfirmed();
+  const matching = [...eligibleSeals(input)].filter(({ loaded }) => confirmation.matches(loaded.seal));
   // A shared-only proof cannot authenticate a cached VM projection. Prefer
   // the matching active or VM seal if both survived interrupted cleanup.
   const candidate = matching.find(({ role }) => role !== 'shared') ?? matching[0];
@@ -189,7 +189,7 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
       if (!previous || role === 'shared') throw error;
       await validateGraphScopedPayloadAgainstSeal(seal, previous, [], 'local-vm-copy');
     }
-    return { kind: 'vm', copies: await planSealCopies(input.archive, loaded, 'vm', async () => undefined), root: ethers.hexlify(seal.merkleRoot) };
+    return { kind: 'vm', guard: confirmation.guard, copies: await planSealCopies(input.archive, loaded, 'vm', async () => undefined), root: ethers.hexlify(seal.merkleRoot) };
   }
   throw unconfirmed();
 }

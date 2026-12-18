@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import { assertSafeIri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
-import type { TripleStore, QueryOptions } from '@origintrail-official/dkg-storage';
+import type { TripleStore, QueryOptions, AtomicWriteGuard } from '@origintrail-official/dkg-storage';
 
 const ASSERTION_VERSION = 'http://dkg.io/ontology/assertionVersion';
 
@@ -55,7 +55,7 @@ export async function readCurrentAssertionVersion(
  * permissive legacy maximum would let ambiguous evidence authorize an edit. */
 export async function readConfirmedAssertionVersion(
   store: TripleStore, contextGraphId: string, ual: string,
-): Promise<{ version: string; root: string } | undefined> {
+): Promise<{ version: string; root: string; guard: Extract<AtomicWriteGuard, { kind: 'subject' }> } | undefined> {
   const result = await store.query(`SELECT ?status ?version ?root WHERE {
     GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> {
       <${assertSafeIri(ual)}> <http://dkg.io/ontology/status> ?status ;
@@ -69,5 +69,13 @@ export async function readConfirmedAssertionVersion(
   const version = parseRdfLiteralTerm(row.version);
   if (version?.kind !== 'typed' || version.datatype !== 'http://www.w3.org/2001/XMLSchema#integer') return undefined;
   if (typeof row.root !== 'string' || !/^"[0-9a-f]{64}"$/.test(row.root)) return undefined;
-  return { version: version.value, root: row.root };
+  const bindings = [
+    { p: 'http://dkg.io/ontology/status', o: row.status },
+    { p: ASSERTION_VERSION, o: row.version },
+    { p: 'http://dkg.io/ontology/merkleRoot', o: row.root },
+  ];
+  return { version: version.value, root: row.root,
+    guard: { kind: 'subject', graph: contextGraphMetaUri(contextGraphId), subject: ual,
+      predicates: bindings.map(term => term.p), bindings },
+  };
 }
