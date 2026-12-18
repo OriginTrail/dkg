@@ -133,6 +133,41 @@ it('keeps healthy and legacy rows and only filters matching local inventory seal
   } finally { vi.restoreAllMocks(); await store.close(); }
 });
 
+it('revalidates just the newest live window across large unchanged author catalogs', async () => {
+  const authors = ['11', '22', '33'].map((octet, index) => {
+    const authorAddress = '0x' + octet.repeat(20);
+    return { scope: { contextGraphId: 'scope', authorAddress, subGraphName: null, networkId: 'hardhat1',
+      governanceChainId: null, governanceContractAddress: null, ownershipTransitionDigest: null, era: '0', bucketCount: '1' },
+      snapshot: { authorAddress }, verifiedHead: {}, index };
+  });
+  const persistence = {
+    controlObjects: {}, inventory: { isStagedCatalogHeadV1: () => false },
+    swmAuthorInventory: { readSwmAuthorInventoryRowV1: () => undefined },
+  };
+  try {
+    vi.spyOn(heads, 'loadRfc64OperationalAppliedHeadsV1').mockResolvedValue(authors as never);
+    const load = vi.spyOn(catalogs, 'loadExactAppliedCatalogRowsV1').mockImplementation(async (_store, _head, scope) => {
+      const author = authors.findIndex(f => f.scope.authorAddress === scope.authorAddress);
+      return Array.from({ length: 512 }, (_, i) => ({ sealDigest: String(3 * i + author) })) as never;
+    });
+    const retired = new Set<string>();
+    const read = vi.spyOn(seals, 'readCatalogSeals').mockImplementation(async (_store, requests) =>
+      requests.filter(({ row }) => !retired.has(row.sealDigest)).map(({ scope, row }) => ({
+        row, scope, payload: { kaUal: 'urn:ka:' + row.sealDigest, assertionFinalizedAt: new Date(Number(row.sealDigest)).toISOString() },
+      })) as never);
+    const observe = () => live.readRemoteCatalogSealsV1(persistence as never, {} as never, 'scope');
+    await Promise.all([observe(), observe()]);
+    expect(load).toHaveBeenCalledTimes(3);
+    retired.add('1535');
+    read.mockClear();
+    const window = await observe();
+    expect(read).toHaveBeenCalledOnce();
+    expect(read.mock.calls[0][1]).toHaveLength(48);
+    expect(window.slice(0, 40).map(entry => entry.row.sealDigest)).toEqual(
+      Array.from({ length: 40 }, (_, i) => String(1534 - i)));
+  } finally { vi.restoreAllMocks(); }
+});
+
 it('batches bounded subject reads across authors, isolates a store failure and drains on abort', async () => {
   const requests = Array.from({ length: 240 }, (_, i) => ({
     scope: { contextGraphId: 'scope', subGraphName: null, authorAddress: '0x' + (i % 2 ? '11' : '22').repeat(20) },
@@ -150,7 +185,7 @@ it('batches bounded subject reads across authors, isolates a store failure and d
   expect(max).toBe(4);
   expect(query).toHaveBeenCalledTimes(10);
   query.mockClear().mockRejectedValueOnce(new Error('transient'));
-  await expect(seals.readCatalogSeals({ query } as never, requests)).resolves.toEqual([]);
+  await expect(seals.readCatalogSeals({ query } as never, requests)).rejects.toThrow('transient');
   expect(query).toHaveBeenCalledTimes(10);
   const controller = new AbortController();
   query.mockClear().mockImplementationOnce(async () => {

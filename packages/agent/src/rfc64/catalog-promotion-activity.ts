@@ -103,7 +103,9 @@ export async function readPeerPromotions(
   }
   if (persistence) {
     signal?.throwIfAborted();
-    for (const { scope, row, payload } of await readRemoteCatalogSealsV1(persistence, agent.store, contextGraphId, signal)) {
+    const candidates = await readRemoteCatalogSealsV1(persistence, agent.store, contextGraphId, signal,
+      ({ scope, payload }) => !published.has(identity(toAgentDid(scope.authorAddress), payload.kaUal, String(payload.assertionVersion))));
+    for (const { scope, row, payload } of candidates) {
       const agentUri = toAgentDid(scope.authorAddress);
       if (published.has(identity(agentUri, payload.kaUal, String(payload.assertionVersion)))) continue;
       const eventUri = 'urn:dkg:catalog-promotion:' + row.sealDigest;

@@ -230,10 +230,12 @@ it('rechecks private access on the same stream after revocation', async () => {
   const client = { write: vi.fn() };
   const guard = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
   registry.add(client as never, guard);
-  await registry.broadcastGraph('private', 'before');
-  await registry.broadcastGraph('private', 'after');
+  registry.broadcastGraph('private', 'before');
+  registry.broadcastGraph('private', 'after');
+  registry.broadcast('barrier');
+  await vi.waitFor(() => expect(client.write).toHaveBeenCalledWith('barrier'));
   expect(guard.mock.calls).toEqual([['private'], ['private']]);
-  expect(client.write.mock.calls.flat()).toEqual([connected, 'before']);
+  expect(client.write.mock.calls.flat()).toEqual([connected, 'before', 'barrier']);
   registry.closeAll();
 });
 
@@ -246,10 +248,13 @@ it('authorizes private SWM refreshes per connected agent, failing closed on erro
   registry.add(owner as never, graphStreamGuard(agent, OWNER));
   registry.add(outsider as never, graphStreamGuard(agent, OUTSIDER));
   registry.add(unavailable as never, async () => { throw new Error('authority unavailable'); });
-  await registry.broadcastGraph(LOCAL_PRIVATE_CG, 'swm refresh');
-  expect(owner.write).toHaveBeenCalledWith('swm refresh');
-  expect(outsider.write.mock.calls.flat()).toEqual([connected]);
-  expect(unavailable.write.mock.calls.flat()).toEqual([connected]);
+  registry.broadcastGraph(LOCAL_PRIVATE_CG, 'swm refresh');
+  registry.broadcast('barrier');
+  await vi.waitFor(() => {
+    expect(owner.write.mock.calls.flat()).toEqual([connected, 'swm refresh', 'barrier']);
+    expect(outsider.write.mock.calls.flat()).toEqual([connected, 'barrier']);
+    expect(unavailable.write.mock.calls.flat()).toEqual([connected, 'barrier']);
+  });
   registry.closeAll();
 });
 
@@ -262,14 +267,14 @@ it('orders scoped checks per registration, including disconnects while a guard i
   registry.add(slow as never, guard);
   registry.add(fast as never, async () => true);
   registry.broadcast('public');
-  const first = registry.broadcastGraph('private', 'first');
-  const second = registry.broadcastGraph('public', 'second');
+  registry.broadcastGraph('private', 'first');
+  registry.broadcastGraph('public', 'second');
   await vi.waitFor(() => expect(fast.write.mock.calls.flat()).toEqual([connected, 'public', 'first', 'second']));
   expect(guard).toHaveBeenCalledTimes(1);
   registry.delete(slow as never);
   registry.add(slow as never, async () => true);
   release(true);
-  await Promise.all([first, second]);
+  await Promise.resolve();
   expect(slow.write.mock.calls.flat()).toEqual([connected, 'public', connected]);
   registry.closeAll();
   expect(guard).toHaveBeenCalledTimes(1);
@@ -293,17 +298,17 @@ it('orders frames through backpressure without stalling other streams and releas
     const fast = { write: vi.fn(() => true) };
     registry.add(slow as never, async () => true);
     registry.add(fast as never, async () => true);
-    const first = registry.broadcastGraph('private', 'one');
+    registry.broadcastGraph('private', 'one');
     registry.broadcast('public');
-    const next = registry.broadcastGraph('private', 'two');
+    registry.broadcastGraph('private', 'two');
     await vi.advanceTimersByTimeAsync(30_000);
     expect(fast.write.mock.calls.flat()).toEqual([connected, 'one', 'public', 'two', ': heartbeat\n\n']);
     expect(slow.write.mock.calls.flat()).toEqual([connected, 'one']);
     slow.emit('drain');
-    await first;
+    await vi.advanceTimersByTimeAsync(0);
     expect(slow.write.mock.calls.flat()).toEqual([connected, 'one', 'public']);
     slow.emit('close');
-    await next;
+    await vi.advanceTimersByTimeAsync(0);
     expect(slow.listenerCount('drain')).toBe(0);
     expect(registry.size).toBe(1);
     await vi.advanceTimersByTimeAsync(30_000);
@@ -320,13 +325,13 @@ it('closes a backlogged registration without writing any queued private frames',
   const slow = { write: vi.fn(), end: vi.fn() };
   let release!: (allowed: boolean) => void;
   registry.add(slow as never, () => new Promise(resolve => { release = resolve; }));
-  const first = registry.broadcastGraph('private', 'first');
+  registry.broadcastGraph('private', 'first');
   await Promise.resolve();
-  const more = Array.from({ length: 128 }, () => registry.broadcastGraph('private', 'more'));
+  for (let i = 0; i < 128; i++) registry.broadcastGraph('private', 'more');
   expect(registry.size).toBe(0);
   expect(slow.end).toHaveBeenCalledOnce();
   release(true);
-  await Promise.all([first, ...more]);
+  await Promise.resolve();
   expect(slow.write.mock.calls.flat()).toEqual([connected]);
 });
 

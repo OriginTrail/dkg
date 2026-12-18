@@ -8,11 +8,15 @@ import {
 import { readRenderedAuthorSealsV1, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 
 
-export function catalogSealLocation(scope: Readonly<AuthorCatalogScopeV1>, row: Readonly<AuthorCatalogRowV1>) {
-  const sealCoordinate = Object.freeze({
+function coordinateOf({ scope, row }: SealRequest) {
+  return Object.freeze({
     contextGraphId: scope.contextGraphId, subGraphName: scope.subGraphName,
     authorAddress: scope.authorAddress, assertionCoordinate: row.assertionCoordinate,
   });
+}
+
+export function catalogSealLocation(scope: Readonly<AuthorCatalogScopeV1>, row: Readonly<AuthorCatalogRowV1>) {
+  const sealCoordinate = coordinateOf({ scope, row });
   const placement = deriveCanonicalGraphScopedAuthorSealPlacementV1(sealCoordinate);
   return { sealCoordinate, sealMetaGraph: placement.metaGraph, sealSubject: placement.subject };
 }
@@ -52,10 +56,9 @@ export async function readExactSealSubjectRowsV1(
 type SealRequest = { scope: Readonly<AuthorCatalogScopeV1>; row: Readonly<AuthorCatalogRowV1> };
 
 export async function readCatalogSeals(store: TripleStore, requests: SealRequest[], signal?: AbortSignal) {
-  const targets = requests.map(request => ({ ...catalogSealLocation(request.scope, request.row), ...request }));
-  const seals = await readRenderedAuthorSealsV1(store, targets.map(t => t.sealCoordinate), signal);
-  return targets.flatMap(({ row, scope, sealSubject }) => {
-    const payload = seals.get(sealSubject)?.payload;
+  const seals = await readRenderedAuthorSealsV1(store, requests.map(coordinateOf), signal);
+  return requests.flatMap(({ row, scope }, index) => {
+    const payload = seals[index]?.payload;
     return payload && computeCanonicalGraphScopedAuthorSealDigestV1(payload) === row.sealDigest
       ? [{ payload, scope, row }] : [];
   });

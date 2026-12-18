@@ -1,6 +1,5 @@
 import {
   compileRfc64AuthorSealReadOperationV1,
-  deriveCanonicalGraphScopedAuthorSealPlacementV1,
   decodeCanonicalGraphScopedAuthorSealRowsV1,
   decodeCanonicalGraphScopedAuthorSealRenderedRowsV1,
   Rfc64AuthorSealReadManifestErrorV1,
@@ -144,7 +143,11 @@ export async function readRenderedAuthorSealBatchV1(
   if (!coordinates.length || coordinates.length > MAX_RENDERED_SEAL_BATCH_V1) {
     throw new RangeError('Invalid author seal batch size');
   }
-  const operations = coordinates.map(coordinate => compileRfc64AuthorSealReadOperationV1({ coordinate }));
+  return readPlannedBatch(store, coordinates.map(coordinate => compileRfc64AuthorSealReadOperationV1({ coordinate })), signal);
+}
+
+type Operation = ReturnType<typeof compileRfc64AuthorSealReadOperationV1>;
+async function readPlannedBatch(store: TripleStore, operations: Operation[], signal?: AbortSignal) {
   const { graphIri, maximumRowCount, responseByteCeiling } = operations[0]!;
   if (operations.some(op => op.graphIri !== graphIri)) throw new Error('Expected a single author seal graph');
   const decoded = new Map<string, DecodedCanonicalGraphScopedAuthorSealRowsV1>();
@@ -156,9 +159,13 @@ export async function readRenderedAuthorSealBatchV1(
     const result = await store.query(
       `SELECT ?s ?p ?o WHERE { VALUES ?s { ${values} } GRAPH <${graphIri}> { ?s ?p ?o } } LIMIT ${limit + 1}`,
       { source: 'peer-promotions', priority: 'background', signal, maxResponseBytes: subjects.size * responseByteCeiling },
-    ).catch(error => isStoreResponseTooLargeError(error) ? 'overflow' as const : null);
+    ).catch(error => {
+      signal?.throwIfAborted();
+      if (isStoreResponseTooLargeError(error)) return 'overflow' as const;
+      throw error;
+    });
     signal?.throwIfAborted();
-    if (result !== 'overflow' && result?.type !== 'bindings') return;
+    if (result !== 'overflow' && result.type !== 'bindings') throw new Error('Expected author seal bindings');
     // Isolate oversized subjects for byte overflow as well as truncated rows.
     if (result === 'overflow' || result.bindings.length > limit) {
       if (subjects.size === 1) return;
@@ -190,28 +197,39 @@ export async function readRenderedAuthorSealsV1(
   store: TripleStore, coordinates: readonly CanonicalGraphScopedAuthorSealCoordinateV1[], signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
-  const groups = new Map<string, CanonicalGraphScopedAuthorSealCoordinateV1[]>();
-  for (const coordinate of coordinates) {
-    const { metaGraph } = deriveCanonicalGraphScopedAuthorSealPlacementV1(coordinate);
-    const group = groups.get(metaGraph) ?? [];
-    group.push(coordinate);
-    groups.set(metaGraph, group);
+  const operations = coordinates.map(coordinate => compileRfc64AuthorSealReadOperationV1({ coordinate }));
+  const groups = new Map<string, Map<string, Operation>>();
+  for (const operation of operations) {
+    const group = groups.get(operation.graphIri) ?? new Map<string, Operation>();
+    group.set(operation.subjectIri, operation);
+    groups.set(operation.graphIri, group);
   }
-  const batches: CanonicalGraphScopedAuthorSealCoordinateV1[][] = [];
+  const batches: Operation[][] = [];
   for (const group of groups.values()) {
-    for (let i = 0; i < group.length; i += MAX_RENDERED_SEAL_BATCH_V1) {
-      batches.push(group.slice(i, i + MAX_RENDERED_SEAL_BATCH_V1));
+    const unique = [...group.values()];
+    for (let i = 0; i < unique.length; i += MAX_RENDERED_SEAL_BATCH_V1) {
+      batches.push(unique.slice(i, i + MAX_RENDERED_SEAL_BATCH_V1));
     }
   }
+  let failure: unknown;
   const decoded = new Map<string, DecodedCanonicalGraphScopedAuthorSealRowsV1>();
   let next = 0;
   async function worker() {
     while (next < batches.length) {
       signal?.throwIfAborted();
-      const rows = await readRenderedAuthorSealBatchV1(store, batches[next++]!, signal);
-      for (const [subject, seal] of rows) decoded.set(subject, seal);
+      try {
+        const rows = await readPlannedBatch(store, batches[next++]!, signal);
+        for (const [subject, seal] of rows) decoded.set(subject, seal);
+      } catch (error) {
+        signal?.throwIfAborted();
+        failure = error ?? new Error('Author seal read failed');
+      }
     }
   }
   await Promise.all(Array.from({ length: Math.min(4, batches.length) }, worker));
-  return decoded;
+  signal?.throwIfAborted();
+  // Missing rows are a valid empty feed. A read failure with no healthy
+  // result must leave the caller's previous successful view intact.
+  if (failure !== undefined && decoded.size === 0) throw failure;
+  return operations.map(op => decoded.get(op.subjectIri));
 }

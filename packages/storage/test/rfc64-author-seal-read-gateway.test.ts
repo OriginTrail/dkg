@@ -76,14 +76,15 @@ describe('SyncAuthorSealStoreV1', () => {
         try { return await query(sparql, options); } finally { running--; }
       });
       const result = await readRenderedAuthorSealsV1(store, coordinates);
-      expect([...result.keys()].sort()).toEqual([...new Set(rows.map(row => row.subject))].sort());
+      expect(result).toHaveLength(coordinates.length);
+      for (const item of result) expect(item?.payload).toEqual(PAYLOAD);
       expect(calls).toHaveBeenCalledTimes(5);
       expect(peak).toBe(4);
       expect(running).toBe(0);
       const controller = new AbortController();
       controller.abort(new Error('peer left'));
       await expect(readRenderedAuthorSealsV1(store, coordinates, controller.signal)).rejects.toThrow('peer left');
-      expect((await readRenderedAuthorSealsV1(store, [])).size).toBe(0);
+      expect(await readRenderedAuthorSealsV1(store, [])).toEqual([]);
       expect(calls).toHaveBeenCalledTimes(5);
     } finally { await store.close(); }
   });

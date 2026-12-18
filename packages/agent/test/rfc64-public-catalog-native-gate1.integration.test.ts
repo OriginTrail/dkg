@@ -676,7 +676,7 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
       const targets = [{ scope, row: changedDigest }, { scope, row: fixture.rowBundle.row }];
       const query = vi.spyOn(store, 'query').mockRejectedValueOnce(new Error('transient read'));
       try {
-        await expect(readCatalogSeals(store, targets)).resolves.toEqual([]);
+        await expect(readCatalogSeals(store, targets)).rejects.toThrow('transient read');
         const recovered = await readCatalogSeals(store, targets);
         expect(query).toHaveBeenCalledTimes(2);
         // Force the good stored seal into the second batch after 24 misses.
@@ -716,8 +716,11 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
       access = 'allowed';
       await expect(read()).resolves.toEqual(events);
       await fixture.synchronize();
-      expect(await read()).toEqual(events);
       const graph = contextGraphSharedMemoryMetaUri(CONTEXT_GRAPH_ID);
+      const snapshot = () => store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } } ORDER BY ?s ?p ?o`);
+      const before = await snapshot();
+      expect(await read()).toEqual(events);
+      expect(await snapshot()).toEqual(before);
       expect(await store.query(`ASK { GRAPH <${graph}> { ?op a <http://dkg.io/ontology/CatalogPromotion> } }`))
         .toMatchObject({ value: false });
     } finally { await owner.dispose(); }

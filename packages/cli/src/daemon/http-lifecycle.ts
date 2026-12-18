@@ -14,14 +14,14 @@ export function graphStreamGuard(agent: DKGAgent, callerAgentAddress?: string) {
 export interface DaemonSseRegistry {
   readonly size: number;
   add(response: ServerResponse, canRead?: (id: string) => Promise<boolean>): void;
-  broadcastGraph(id: string, message: string): Promise<void>;
+  broadcastGraph(id: string, message: string): void;
   delete(response: ServerResponse): void;
   broadcast(message: string): void;
   closeAll(): void;
 }
 
 export function createDaemonSseRegistry(): DaemonSseRegistry {
-  type Frame = { id?: string; message: string; settled: () => void };
+  type Frame = { id?: string; message: string };
   type Registration = {
     canRead?: (id: string) => Promise<boolean>;
     frames: Frame[];
@@ -36,7 +36,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
     response.off?.('close', registration.close);
     clearInterval(registration.heartbeat);
     registration.releaseDrain?.();
-    for (const frame of registration.frames.splice(0)) frame.settled();
+    registration.frames.length = 0;
     if (end) {
       try { response.end(); } catch { /* already closed */ }
     }
@@ -44,7 +44,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
   async function deliver(response: ServerResponse, registration: Registration) {
     const { frames, canRead } = registration;
     while (frames.length) {
-      const { id, message, settled } = frames[0]!;
+      const { id, message } = frames[0]!;
       let allowed = id === undefined;
       if (id !== undefined && canRead) {
         try { allowed = await canRead(id); } catch { allowed = false; }
@@ -66,7 +66,6 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
         } catch { retire(response, registration, true); return; }
       }
       frames.shift();
-      settled();
     }
   }
   function enqueue(response: ServerResponse, registration: Registration, message: string, id?: string) {
@@ -75,15 +74,13 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
       retire(response, registration, true);
       return;
     }
-    return new Promise<void>(settled => {
-      const count = registration.frames.push({ id, message, settled });
-      if (count === 1) void deliver(response, registration);
-    });
+    const count = registration.frames.push({ id, message });
+    if (count === 1) void deliver(response, registration);
   }
   return {
     get size() { return responses.size; },
-    async broadcastGraph(id, message) {
-      await Promise.all([...responses].map(([response, registration]) => enqueue(response, registration, message, id)));
+    broadcastGraph(id, message) {
+      for (const [response, registration] of responses) enqueue(response, registration, message, id);
     },
     add(response, canRead) {
       const existing = responses.get(response);
@@ -94,14 +91,14 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
       registration.heartbeat = setInterval(() => {
         // Application frames already keep the connection alive. Never
         // bypass the ordered queue while waiting for a guard or drain.
-        if (!registration.frames.length) void enqueue(response, registration, ': heartbeat\n\n');
+        if (!registration.frames.length) enqueue(response, registration, ': heartbeat\n\n');
       }, 30_000);
       registration.heartbeat.unref?.();
-      void enqueue(response, registration, 'event: connected\ndata: {}\n\n');
+      enqueue(response, registration, 'event: connected\ndata: {}\n\n');
     },
     delete(response) { responses.get(response)?.close(); },
     broadcast(message) {
-      for (const [response, registration] of responses) void enqueue(response, registration, message);
+      for (const [response, registration] of responses) enqueue(response, registration, message);
     },
     closeAll() {
       for (const [response, registration] of responses) retire(response, registration, true);
