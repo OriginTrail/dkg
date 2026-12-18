@@ -61,5 +61,5 @@ export async function holdsReadAccessGraph(agent: DKGAgent, id: string, signal: 
   const isLocal = async (owner: string) => agent.keepsContextGraphLocally(owner)
     || (await agent.getOwnCgMetaFacts(owner, { signal })).declared;
   return holdsContextGraphGraphs(agent.store, id, signal,
-    graph => holdsReadPartition(id, graph, signal, isLocal));
+    graph => holdsReadPartition(id, graph, signal, isLocal, agent.store));
 }

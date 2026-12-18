@@ -33,6 +33,9 @@ export async function observeCallerReadAccess(
     const result = admitContextGraphReadCaller(grant, caller);
     if (result.outcome === 'admitted' && result.decision.source !== 'system'
       && !await holdsReadAccessGraph(agent, id, signal)) return { outcome: 'refused' as const };
+    if (result.outcome === 'admitted' && grant.outcome === 'allowed' && grant.privateGateCurrent && !grant.privateGateCurrent()) {
+      return { outcome: 'unavailable' as const, decision: unavailable(grant.source, 'private-read-authority-changed', 'local-state') };
+    }
     return result;
   }, signal).catch(() => null);
   if (!admission || signal.aborted) return readObservationUnavailable();

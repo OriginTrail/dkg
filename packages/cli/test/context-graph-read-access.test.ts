@@ -6,6 +6,7 @@ import { answerReadAccess } from '../src/daemon/routes/context-graph-read-access
 import { DKGAgent } from '@origintrail-official/dkg-agent';
 import {createServer, type Server} from 'node:http';
 import {handleContextGraphRoutes} from '../src/daemon/routes/context-graph.js';
+import { createRequestActor } from '../src/daemon/routes/context.js';
 import {requestAuthentication} from './_helpers/request-authentication.js';
 
 describe('targeted Context Graph read precondition', () => {
@@ -43,7 +44,9 @@ describe('targeted Context Graph read precondition', () => {
       const authentication = token === 'admin' ? requestAuthentication({kind:'nodeOperator', token})
         : token === 'agent' ? requestAuthentication({kind:'agent', token, agentAddress:caller})
         : requestAuthentication({kind:'anonymous'});
-      await handleContextGraphRoutes({req, res, url, path:url.pathname, agent, authentication,
+      // Even non-agent callers have a valid effective node identity.
+      const actor = createRequestActor(authentication, () => caller);
+      await handleContextGraphRoutes({req, res, url, path:url.pathname, agent, authentication, actor,
         config:{auth:{enabled:true}}} as any);
       if (!res.writableEnded) {res.writeHead(404); res.end('{}');}
     });
@@ -55,7 +58,8 @@ describe('targeted Context Graph read precondition', () => {
   afterEach(async () => {await new Promise<void>(resolve => server.close(() => resolve()));});
   const request = async (token?: string, target = path) => {
     const response = await fetch(origin + target, {headers:token ? {authorization:'Bearer ' + token} : {}});
-    return {status:response.status, body:await response.json(), cacheControl:response.headers.get('cache-control')};
+    return {status:response.status, body:await response.json(), cacheControl:response.headers.get('cache-control'),
+      retry:response.headers.get('retry-after'), operation:response.headers.get('x-dkg-operation-id')};
   };
   it('binds both observations to an agent, disregards a supplied identity and never lists', async () => {
     expect(await request('agent', path+'?agentAddress=0x'+'33'.repeat(20))).toMatchObject({status:200,cacheControl:'no-store',body:{
@@ -101,7 +105,11 @@ describe('targeted Context Graph read precondition', () => {
     expect(outage).toMatchObject(unavailable);
     expect(JSON.stringify(outage)).not.toContain('SECRET');
     agent.resolveCallerReadEvidence.mockRejectedValue(new Error('SECRET'));
-    expect(await request('agent')).toEqual(outage);
+    const failure = await request('agent');
+    for (const result of [outage, failure]) {
+      expect(result).toMatchObject({ ...unavailable, retry: '3', operation: expect.stringMatching(/.+/) });
+    }
+    expect(failure.operation).not.toBe(outage.operation);
   });
   it('conceals absent and locally unheld registered targets like explicit denial', async () => {
     agent.keepsContextGraphLocally.mockReturnValue(false);

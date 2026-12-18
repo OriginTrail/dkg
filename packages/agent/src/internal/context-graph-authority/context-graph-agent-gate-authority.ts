@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { ethers } from 'ethers';
-import { selectUnregisteredReadSource, type ContextGraphReadAuthorityInput } from '../../context-graph-read-authority.js';
+import { registeredContextGraphAuthorityUnavailableDependency } from '../../context-graph-authority-dependency.js';
+import { ContextGraphReadAuthorityUnavailableError, selectUnregisteredReadSource, type ContextGraphReadAuthorityInput } from '../../context-graph-read-authority.js';
 import type { DKGAgent } from '../../dkg-agent.js';
 
 import type {
@@ -67,60 +68,15 @@ function conclusiveTransportGate(
 export async function resolveContextGraphAgentGateAuthorityDecision(
   input: ContextGraphAgentGateAuthorityInput,
 ): Promise<ContextGraphAgentGateAuthority> {
-  return resolveLegacyMetadataGate({
-    ...input,
-    checkAuthority: async () => conclusiveTransportGate(await input.getTransportAuthority()),
-  });
-}
-
-/** null means local metadata is still eligible. A newer authority wins on
- * either side of the store read, even when the roster revision is stable. */
-export async function resolveLegacyMetadataGate(
-  input: Omit<ContextGraphAgentGateAuthorityInput, 'getTransportAuthority'> & {
-    // Strict reads restart the whole decision, including the peer gate.
-    attempts?: number;
-    checkAuthority(phase: 'initial' | 'retry' | 'after-read'): Promise<ContextGraphAgentGateAuthority | null>;
-  },
-): Promise<ContextGraphAgentGateAuthority> {
-  // A concurrent write to this graph's roster can invalidate a legacy roster
-  // while its store read is in flight. Re-read the entire decision a bounded
-  // number of times so a burst of roster changes does not strand SWM publishing.
-  // Never return a roster captured before the final revision check.
-  for (let attempt = 0; attempt < (input.attempts ?? 3); attempt += 1) {
-    const conclusiveGate = await input.checkAuthority(attempt === 0 ? 'initial' : 'retry');
-    if (conclusiveGate !== null) return conclusiveGate;
-
-    const rosterRevision = input.readRosterRevision();
+  const check = async () => conclusiveTransportGate(await input.getTransportAuthority());
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const gate = await check();
+    if (gate) return gate;
+    const before = input.readRosterRevision();
     const meta = await input.getLegacyMeta();
-    // A private policy or registration can activate during the store read.
-    const currentConclusiveGate = await input.checkAuthority('after-read');
-    if (currentConclusiveGate !== null) return currentConclusiveGate;
-    if (input.readRosterRevision() !== rosterRevision) continue;
-
-    const seen = new Set<string>();
-    const agents: string[] = [];
-    let sawAgentGate = false;
-    const revoked = new Set(meta.revokedAgents.map((address) => address.toLowerCase()));
-    const add = (value: string | undefined) => {
-      if (!value || !ethers.isAddress(value)) return;
-      const checksum = ethers.getAddress(value);
-      const key = checksum.toLowerCase();
-      if (revoked.has(key) || seen.has(key)) return;
-      seen.add(key);
-      agents.push(checksum);
-    };
-
-    const subscriptionAgents = input.getSubscriptionAgents();
-    if (subscriptionAgents.length > 0) sawAgentGate = true;
-    for (const agentAddress of subscriptionAgents) add(agentAddress);
-
-    if (meta.allowedAgents.length > 0 || meta.participantAgents.length > 0) sawAgentGate = true;
-    for (const agentAddress of meta.allowedAgents) add(agentAddress);
-    for (const agentAddress of meta.participantAgents) add(agentAddress);
-
-    return sawAgentGate
-      ? { kind: 'available', agentAddresses: agents }
-      : { kind: 'ungated' };
+    const current = await check();
+    if (current) return current;
+    if (input.readRosterRevision() === before) return deriveLegacyGate(meta, input.getSubscriptionAgents());
   }
   return unavailableAuthority(
     'local-existence-unavailable',
@@ -128,25 +84,55 @@ export async function resolveLegacyMetadataGate(
   );
 }
 
-/** Only entered after a strict legacy decision. Revalidate after the metadata
- * read and on retries without consulting transport authority. */
+function deriveLegacyGate(
+  meta: Awaited<ReturnType<ContextGraphAgentGateAuthorityInput['getLegacyMeta']>>,
+  subscriptionAgents: ReturnType<ContextGraphAgentGateAuthorityInput['getSubscriptionAgents']>,
+): ContextGraphAgentGateAuthority {
+  const seen = new Set<string>();
+  const agents: string[] = [];
+  let sawAgentGate = false;
+  const revoked = new Set(meta.revokedAgents.map((address) => address.toLowerCase()));
+  const add = (value: string | undefined) => {
+    if (!value || !ethers.isAddress(value)) return;
+    const checksum = ethers.getAddress(value);
+    const key = checksum.toLowerCase();
+    if (revoked.has(key) || seen.has(key)) return;
+    seen.add(key);
+    agents.push(checksum);
+  };
+  if (subscriptionAgents.length > 0) sawAgentGate = true;
+  for (const agentAddress of subscriptionAgents) add(agentAddress);
+  if (meta.allowedAgents.length > 0 || meta.participantAgents.length > 0) sawAgentGate = true;
+  for (const agentAddress of meta.allowedAgents) add(agentAddress);
+  for (const agentAddress of meta.participantAgents) add(agentAddress);
+  return sawAgentGate
+    ? { kind: 'available', agentAddresses: agents }
+    : { kind: 'ungated' };
+}
+
+/** The caller retries the full admission, including the peer gate, when
+ * metadata changes. Preserve chain failure attribution during the recheck. */
 export async function resolveCallerMetadataGate(
-  input: Omit<ContextGraphAgentGateAuthorityInput, 'getTransportAuthority'> & {
+  input: Omit<ContextGraphAgentGateAuthorityInput, 'getTransportAuthority' | 'readRosterRevision'> & {
     getRegisteredAuthority(): ReturnType<DKGAgent['resolveCurrentRegisteredAuthority']>;
     sources(): Pick<ContextGraphReadAuthorityInput, 'resolveRfc64PrivateRoster' | 'hasAcceptedRfc64PublicPolicy' | 'isPendingMetadata'>;
   },
 ): Promise<string[] | null> {
-  const gate = await resolveLegacyMetadataGate({
-    ...input,
-    attempts: 1,
-    checkAuthority: async phase => {
-      if (phase === 'initial') return null;
-      const current = await input.getRegisteredAuthority();
-      if (current.kind === 'unregistered'
-        && selectUnregisteredReadSource(input.sources(), current).kind === 'legacy') return null;
-      return { kind: 'unavailable', reason: 'local-existence-unavailable' };
-    },
-  });
-  if (gate.kind === 'unavailable') throw new Error('Legacy read gate unavailable');
+  const meta = await input.getLegacyMeta();
+  const current = await input.getRegisteredAuthority();
+  if (current.kind === 'unavailable') {
+    throw new ContextGraphReadAuthorityUnavailableError(input.contextGraphId, {
+      source: 'registered-chain', reason: current.reason,
+      dependency: registeredContextGraphAuthorityUnavailableDependency(current),
+      detailCode: 'detailCode' in current ? current.detailCode : undefined,
+    });
+  }
+  if (current.kind !== 'unregistered' || selectUnregisteredReadSource(input.sources(), current).kind !== 'legacy') {
+    throw new ContextGraphReadAuthorityUnavailableError(input.contextGraphId, {
+      source: current.kind === 'unregistered' ? 'legacy-local' : 'registered-chain',
+      reason: 'read-authority-changed', dependency: 'local-state',
+    });
+  }
+  const gate = deriveLegacyGate(meta, input.getSubscriptionAgents());
   return gate.kind === 'available' ? gate.agentAddresses : null;
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
   contextGraphDataUri, contextGraphMetaUri, contextGraphPrivateUri, contextGraphSharedMemoryMetaUri,
-  contextGraphRulesUri, contextGraphCatalogUri, isSafeIri, MemoryLayer, memoryLayerSlug,
+  contextGraphRulesUri, contextGraphCatalogUri, isSafeIri, assertSafeIri, MemoryLayer, memoryLayerSlug,
 } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
@@ -39,6 +39,7 @@ export async function holdsContextGraphGraphs(
  * Check each possible owner, including the partition itself, before counting it. */
 export async function holdsReadPartition(
   id: string, graph: string, signal: AbortSignal, isLocalRoot: (id: string) => Promise<boolean>,
+  store: Pick<TripleStore, 'query'>,
 ): Promise<boolean> {
   const prefix = contextGraphDataUri(id) + '/';
   if (!graph.startsWith(prefix)) return false;
@@ -60,5 +61,14 @@ export async function holdsReadPartition(
     owner += '/' + segment;
     if (await isLocalRoot(owner)) return false;
   }
-  return true;
+  // An undeclared legacy root and a partition can share the very same
+  // URI. Require an explicit link from the requested graph's metadata.
+  signal.throwIfAborted();
+  if (!isSafeIri(graph)) return false;
+  const evidence = await store.query(`ASK { GRAPH <${assertSafeIri(contextGraphMetaUri(id))}> {
+    { ?lifecycle <http://dkg.io/ontology/assertionGraph> <${assertSafeIri(graph)}> }
+    UNION { <${graph}> <http://dkg.io/ontology/memoryLayer> ?layer }
+  } }`, { signal });
+  if (evidence.type !== 'boolean') throw new Error('Partition ownership unavailable');
+  return evidence.value;
 }

@@ -87,7 +87,8 @@ function replica() {
     keepsContextGraphLocally: vi.fn().mockReturnValue(true),
     contextGraphExists: vi.fn().mockResolvedValue(true),
     getOwnCgMetaFacts: vi.fn().mockResolvedValue({ declared: false }),
-    store: { hasGraph: vi.fn().mockResolvedValue(false), listGraphsByPrefix: vi.fn().mockResolvedValue([]) },
+    store: { hasGraph: vi.fn().mockResolvedValue(false), listGraphsByPrefix: vi.fn().mockResolvedValue([]),
+      query: vi.fn().mockResolvedValue({ type: 'boolean', value: false }) },
   };
   const agent = api as unknown as DKGAgent;
   api.resolveContextGraphRegistrationBinding.mockImplementation((graph, options) =>
@@ -126,7 +127,7 @@ it.each(['registered', 'rfc64', 'approved-private-replica', 'pending'])('withhol
       return { allowedAgents: [caller], participantAgents: [], revokedAgents: [] };
     },
   });
-  expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'local-agent-authority-unavailable' });
+  expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'read-authority-changed' });
   expect(reads).toBe(2);
   expect(transport).not.toHaveBeenCalled();
 });
@@ -374,6 +375,8 @@ it('tests the endpoint holdings on a confirmed miss and preserves unrelated outa
   api.store.listGraphsByPrefix.mockResolvedValue([`did:dkg:context-graph:${graph}/_working_memory/foo`]);
   expect(await check(graph)).toEqual({ outcome: 'refused' }); // could be the wallet graph's subgraph
   api.store.listGraphsByPrefix.mockResolvedValue([`did:dkg:context-graph:${id}/_working_memory/foo`]);
+  expect(await check(id)).toEqual({ outcome: 'refused' });
+  api.store.query.mockResolvedValue({ type: 'boolean', value: true });
   expect(await check(id)).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
   expect(api.contextGraphExists).not.toHaveBeenCalled();
   api.store.listGraphsByPrefix.mockResolvedValue([]);
@@ -457,6 +460,8 @@ it('reports exact private and public evidence and ignores declarations outside g
   api.getOwnCgMetaFacts.mockImplementation(async graph => ({ declared: graph === id + '/_meta' }));
   expect(await check()).toEqual({ outcome: 'refused' });
   api.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
+  expect(await check()).toEqual({ outcome: 'refused' });
+  api.store.query.mockResolvedValue({ type: 'boolean', value: true });
   expect(await check()).toMatchObject({ outcome: 'ok' });
 });
 
@@ -494,6 +499,8 @@ it.each(['_private', '_shared_memory_meta', '_shared_memory/peer/2', '_verifiabl
       expect(await check()).toEqual({ outcome: 'refused' });
       api.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
     }
+    expect(await check()).toEqual({ outcome: 'refused' });
+    api.store.query.mockResolvedValue({ type: 'boolean', value: true });
     expect(await check()).toMatchObject({ outcome: 'ok' });
     expect(api.store.listGraphsByPrefix).toHaveBeenCalledWith(contextGraphDataUri(id) + '/_', { signal });
     expect(api.getOwnCgMetaFacts).toHaveBeenCalledWith(id + '/' + path, { signal });
@@ -770,4 +777,60 @@ it('does not credit a parent subgraph partition to a separately registered child
     api.getOwnCgMetaFacts.mockImplementation(async key => ({ declared: key === nested }));
     expect(await check(nested)).toMatchObject({ outcome: 'ok', authority: 'registered-chain' });
   } finally { await store.close(); }
+});
+
+it('requires positive ownership for a data-only legacy child at a reserved URI', async () => {
+  const { api, check } = replica();
+  const store = new OxigraphStore();
+  const graph = contextGraphDataUri(id) + '/_working_memory';
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  Object.assign(api, { store });
+  try {
+    await store.insert([{ graph, subject: 'urn:s', predicate: 'urn:p', object: '"child"' }]);
+    expect(await check()).toEqual({ outcome: 'refused' });
+    await store.insert([{ graph: contextGraphDataUri(id) + '/_meta', subject: graph,
+      predicate: 'http://dkg.io/ontology/memoryLayer', object: '"WorkingMemory"' }]);
+    expect(await check()).toMatchObject({ outcome: 'ok' });
+  } finally { await store.close(); }
+});
+
+it('retains the classified chain outage from the post-roster registration read', async () => {
+  const { api, check } = replica();
+  api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
+  api.discovery.mockResolvedValueOnce({ kind: 'unregistered', unregisteredEvidence: 'local-create' })
+    .mockResolvedValue({ kind: 'unavailable', reason: 'chain-name-binding-unavailable', dependency: 'chain' });
+  Object.assign(api, { isPrivateContextGraph: async () => true });
+  expect(await check()).toMatchObject({ outcome: 'unavailable', source: 'registered-chain',
+    reason: 'chain-name-binding-unavailable', dependency: 'chain' });
+});
+
+it.each(['peer', 'approval', 'metadata'])('rejects a private grant invalidated during the final holdings read (%s)', async kind => {
+  const { api, check, live } = replica();
+  let revision = 0, reads = 0;
+  const approvals = new Map([[id, caller]]);
+  Object.assign(api, { localApprovedAgentByCG: approvals, peerId: 'peer', getContextGraphAllowedPeers: async () => [revision ? 'other' : 'peer'] });
+  api.contextGraphMetaProjection.peerGateRevision.read = () => revision;
+  Object.assign(api.contextGraphMetaProjection, { readContextGraphAuthorityFactsRevision: () => String(revision) });
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  if (kind === 'peer') {
+    api.discovery.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 9n });
+    live.mockResolvedValue({ active: true, accessPolicy: 1, participantAgents: [caller] });
+  } else {
+    api.discovery.mockResolvedValue({ kind: 'unregistered', approvedPrivateReplicaAuthority: {
+      memberAddresses: [caller], delegationExpiresAtMs: null,
+    } });
+  }
+  let resume!: () => void, entered!: () => void;
+  const barrier = new Promise<void>(resolve => { resume = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  api.getOwnCgMetaFacts.mockImplementation(async () => {
+    if (++reads === 2) { entered(); await barrier; }
+    return { declared: true };
+  });
+  const pending = check();
+  await Promise.race([started, pending.then(result => { throw new Error('No second read ' + JSON.stringify(result)); })]);
+  if (kind === 'approval') approvals.delete(id);
+  else revision++;
+  resume();
+  expect(await pending).toMatchObject({ outcome: 'unavailable', reason: 'private-read-authority-changed', dependency: 'local-state' });
 });

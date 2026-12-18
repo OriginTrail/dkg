@@ -392,7 +392,7 @@ import {
   contextGraphReadAuthorityDependencyOf,
   resolveContextGraphReadAuthorityDecision,
   resolveContextGraphReadAuthorityResolution,
-  resolveNativeReadOutcome, type NativeReadOutcome,
+  capturePrivateReadGate, resolveNativeReadOutcome, type NativeReadOutcome,
   resolveScopedContextGraphQueryReadAuthority,
   unavailableContextGraphReadAuthorityDecision,
   type ContextGraphReadAuthorityDecision,
@@ -783,16 +783,15 @@ export class QueryMethods extends DKGAgentBase {
     ));
   }
 
-  /** The application precondition needs evidence, not only the scoped read decision. */
   async resolveCallerReadEvidence(this: DKGAgent, id: string, callerAgentAddress: string, signal: AbortSignal): Promise<NativeReadOutcome> {
     return withRpcUsageSite(CG_AUTH_RPC_SITES.readAuthority, async () => {
       const sources = () => QueryMethods.prototype.createReadSources.call(this, id, {
         callerAgentAddress, signal, allowSubscriptionFallback: false,
       }, chainAuthorityReadBudgetsOf(this).requestTimeoutMs);
-      // Retry the whole decision, including peer admission, on metadata changes.
       const revision = () => this.contextGraphMetaProjection.peerGateRevision.read(id);
       for (let attempt = 0; attempt < 2; attempt++) {
         const before = revision();
+        const guard = capturePrivateReadGate(id, () => before === revision(), this.localApprovedAgentByCG, this.contextGraphMetaProjection);
         const { registration, ...input } = sources();
         const getRegisteredAuthority = () => withRpcUsageSite(CG_AUTH_RPC_SITES.readRegistered,
           () => this.resolveCurrentRegisteredAuthority(id, registration()));
@@ -800,12 +799,11 @@ export class QueryMethods extends DKGAgentBase {
           ...input, callerOnly: true, getRegisteredAuthority,
           getLocalAgentGate: () => withRpcUsageSite(CG_AUTH_RPC_SITES.readLocalGate, () => resolveCallerMetadataGate({
             contextGraphId: id, getRegisteredAuthority, sources,
-            readRosterRevision: revision,
             getLegacyMeta: () => this.getCgMeta(id, { signal }),
             getSubscriptionAgents: () => this.subscribedContextGraphs.get(id)?.participantAgents ?? [],
           })),
         });
-        if (result.source !== 'legacy-local') return result;
+        if (result.source !== 'legacy-local') return guard(result);
         if (before !== revision()) continue;
         if (result.outcome !== 'allowed') return result;
         const legacyGateCurrent = () => before === revision() && !this.subscribedContextGraphs.get(id)?.pendingMeta;

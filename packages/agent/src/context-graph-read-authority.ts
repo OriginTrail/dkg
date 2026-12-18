@@ -206,8 +206,24 @@ function grant(fields: GrantFields) {
 }
 
 export type NativeReadOutcome =
-  | (ReturnType<typeof grant> & { registration?: 'unregistered' })
+  | (ReturnType<typeof grant> & { registration?: 'unregistered'; privateGateCurrent?: () => boolean })
   | Exclude<ContextGraphReadAuthorityDecision, { outcome: 'allowed' }>;
+
+// Peer admission and replica approval may change while holdings are
+// loading. Carry only a synchronous check, never the approval itself.
+export function capturePrivateReadGate(
+  id: string, peerCurrent: () => boolean, approvals: ReadonlyMap<string, string>,
+  meta: { readContextGraphAuthorityFactsRevision(id: string): string },
+) {
+  const approval = approvals?.get(id);
+  const revision = meta.readContextGraphAuthorityFactsRevision?.(id);
+  const replicaCurrent = () => approvals?.get(id) === approval
+    && meta.readContextGraphAuthorityFactsRevision?.(id) === revision;
+  return (result: NativeReadOutcome): NativeReadOutcome => {
+    if (result.outcome !== 'allowed' || result.accessPolicy !== 'private') return result;
+    return { ...result, privateGateCurrent: result.source === 'registered-chain' ? peerCurrent : replicaCurrent };
+  };
+}
 
 // Ordinary legacy reads can use inferred privacy. A strict read must
 // independently confirm its granted policy after caller and possession checks.
@@ -417,6 +433,9 @@ async function resolveReadAuthorityFromRegistration(
   try {
     agentGateAddresses = await readQueryAuthorityDependency(input.signal, () => input.getLocalAgentGate());
   } catch (error) {
+    if (error instanceof ContextGraphReadAuthorityUnavailableError) {
+      return unavailable(error.source, error.reason, error.dependency, undefined, error.detailCode);
+    }
     return unavailable('legacy-local', 'local-agent-authority-unavailable', contextGraphReadAuthorityDependencyOf(error));
   }
   const agentGateAllowed = agentGateAddresses === null
