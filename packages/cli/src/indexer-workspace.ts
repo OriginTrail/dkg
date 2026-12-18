@@ -14,7 +14,7 @@ interface PkgInfo {
   deps: [string, unknown][];
 }
 
-export async function discoverWorkspace(repoRoot: string) {
+export async function discoverWorkspace(repoRoot: string, roots: readonly string[]) {
   const packages: PkgInfo[] = [];
 
   const workspaceYaml = join(repoRoot, 'pnpm-workspace.yaml');
@@ -115,31 +115,46 @@ export async function discoverWorkspace(repoRoot: string) {
     }
   }
 
+  // Finish ownership and alias discovery before enumerating any files.
+  const scanRoots = new Map<string, string>();
+  async function prepareRoot(dir: string, route: string) {
+    const scanRoot = join(dir, route);
+    if (!existsSync(scanRoot)) return;
+    const canonical = await checkedPath(scanRoot);
+    if (canonical !== scanRoot) {
+      aliases.set(scanRoot, canonical);
+      if (isExcluded(relative(repoRoot, canonical))) return;
+      for (let parent = canonical; parent !== dir; parent = dirname(parent)) {
+        if (visited.has(parent) || parent === repoRoot) return;
+        const { kind } = await inspectManifest(parent);
+        if (kind === 'package' || kind === 'invalid') return;
+      }
+    }
+    scanRoots.set(scanRoot, canonical);
+  }
+  for (const pkg of packages) {
+    for (const route of roots) await prepareRoot(join(repoRoot, pkg.path), route);
+  }
+
+  function canonicalTarget(file: string): string {
+    const used = new Set<string>();
+    // Apply the most specific checked prefix at each step. A package alias
+    // can land on a second, independently checked source-root alias.
+    while (used.size < aliases.size) {
+      let dir = dirname(file);
+      while (dir !== root && dirname(dir) !== dir && !aliases.has(dir)) dir = dirname(dir);
+      const target = aliases.get(dir);
+      if (!target || used.has(dir)) break;
+      used.add(dir);
+      file = join(target, relative(dir, file));
+    }
+    return file;
+  }
   return {
-    canonicalTarget(file: string) {
-      // Only follow package aliases that passed selector and containment checks.
-      for (let dir = dirname(file); aliases.size && dir !== root; dir = dirname(dir)) {
-        const target = aliases.get(dir);
-        if (target) return join(target, relative(dir, file));
-        if (dirname(dir) === dir) break;
-      }
-      return file;
-    },
+    canonicalTarget,
     async *scanPackage(dir: string, root: string, extensions: Pick<Set<string>, 'has'>) {
-      const scanRoot = join(dir, root);
-      if (!existsSync(scanRoot)) return;
-      const canonical = await checkedPath(scanRoot);
-      if (canonical !== scanRoot) {
-        aliases.set(scanRoot, canonical);
-        // A source-root alias may point into a sibling package. Only its
-        // physical owner can register files, regardless of selector order.
-        if (isExcluded(relative(repoRoot, canonical))) return;
-        for (let parent = canonical; parent !== dir; parent = dirname(parent)) {
-          if (visited.has(parent) || parent === repoRoot) return;
-          const { kind } = await inspectManifest(parent);
-          if (kind === 'package' || kind === 'invalid') return;
-        }
-      }
+      const canonical = scanRoots.get(join(dir, root));
+      if (!canonical) return;
       yield* walkFiles(canonical, extensions, async (candidate, entries) => {
         // Workspace members also own direct entry points at package level.
         if (root === '.' && dir !== repoRoot && candidate !== dir) return true;

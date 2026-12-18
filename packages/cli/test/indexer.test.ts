@@ -78,12 +78,26 @@ describe('indexRepository', () => {
     expect(validateWritableQuads('index', quads)).toBeNull();
   });
 
+  it('links a root source to the exact emitted test module', async () => {
+    await write(join(repoRoot, 'package.json'), '{"name":"app"}');
+    await write(join(repoRoot, 'src/sample file.ts'), 'export const value = 1;');
+    await write(join(repoRoot, 'src/sample file.test.ts'), 'export const check = true;');
+    const { quads } = await indexRepository(repoRoot);
+    const modules = quads.filter(q => q.object.endsWith('#CodeModule'));
+    const test = modules.find(q => q.subject.endsWith('/sample%20file.test.ts'));
+    expect(test).toBeDefined();
+    expect(quads.filter(q => q.subject.endsWith('/sample%20file.ts') && q.predicate.endsWith('#testFile'))
+      .map(q => q.object)).toEqual([test!.subject]);
+  });
+
   it('uses the physical owner for symlinked source roots and indexes child entry points', async () => {
     const pkg = join(repoRoot, 'packages/alias');
     await write(join(pkg, 'package.json'), '{"name":"alias"}');
     await write(join(pkg, 'index.ts'), "import './src/main'; import '../app/src/main';");
     await symlink(join(repoRoot, 'packages/app/src'), join(pkg, 'src'), 'junction');
-    for (const selectors of ["'packages/alias','packages/app'", "'packages/app','packages/alias'"]) {
+    await symlink(pkg, join(repoRoot, 'packages/link'), 'junction');
+    await write(join(repoRoot, 'packages/app/src/importer.ts'), "import '../../link/src/main';");
+    for (const selectors of ["'packages/link','packages/app'", "'packages/app','packages/link'"]) {
       await write(join(repoRoot, 'pnpm-workspace.yaml'), 'packages: [' + selectors + ']');
       const { quads } = await indexRepository(repoRoot);
       const module = 'file:packages/app/src/main.ts';
@@ -91,6 +105,8 @@ describe('indexRepository', () => {
         .toMatchObject([{ subject: module, object: 'pkg:@acme/app' }]);
       const imports = quads.filter(q => q.subject === 'file:packages/alias/index.ts' && q.predicate.endsWith('#imports'));
       expect(imports.map(q => q.object)).toEqual([module, module]);
+      const chained = quads.filter(q => q.subject.endsWith('/importer.ts') && q.predicate.endsWith('#imports'));
+      expect(chained.map(q => q.object)).toEqual([module]);
     }
   });
 

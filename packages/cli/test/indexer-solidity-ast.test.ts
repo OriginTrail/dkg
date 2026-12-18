@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { indexSolidityBuildInfo } from '../src/indexer-solidity-ast.js';
@@ -274,6 +274,11 @@ describe('indexSolidityBuildInfo', () => {
         await write(file, JSON.stringify({ ...own, ...stale }));
         expect(await calls()).toEqual(['symbol:' + nested + '/fn/_debit#60']);
         await write(file, JSON.stringify(own));
+        const verified = { ...info, input: { sources: { [nested]: { content: 'contract Child {}' } } } };
+        const parentBuild = join(root, 'artifacts/build-info/a.json');
+        await write(parentBuild, JSON.stringify(verified));
+        expect(await calls()).toEqual(['symbol:' + nested + '/fn/_debit#60']);
+        await write(parentBuild, JSON.stringify(info));
       }
       const result = await indexRepository(root, { solidityAst });
       expect(result.contractCount).toBe(solidityAst && (mode.startsWith('competing') || mode === 'removed') ? 5 : 4);
@@ -296,6 +301,29 @@ describe('indexSolidityBuildInfo', () => {
         expect(targets('usesModifier')).toEqual(['symbol:' + prefix + source + '/modifier/onlyOwner#40']);
         expect(JSON.stringify(result.quads)).not.toContain(unselected);
       }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it('uses a verified AST through a contracts alias and detects subsequent edits', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-linked-sol-'));
+    try {
+      const pkg = join(root, 'packages/token');
+      await write(join(root, 'pnpm-workspace.yaml'), "packages: ['packages/*']");
+      await write(join(pkg, 'package.json'), '{"name":"token"}');
+      const source = join(pkg, 'sources/Token.sol');
+      await write(source, 'contract Token {}');
+      await symlink(join(pkg, 'sources'), join(pkg, 'contracts'), 'junction');
+      const info = buildInfoFixture();
+      Object.assign(info.input.sources, { 'contracts/Token.sol': { content: 'contract Token {}' } });
+      await write(join(pkg, 'artifacts/build-info/linked.json'), JSON.stringify(info));
+      const { quads } = await indexRepository(root, { solidityAst: true });
+      const path = 'packages/token/sources/Token.sol';
+      expect(quads.filter(q => q.object === typeOf('CodeModule')).map(q => q.subject)).toEqual(['file:' + path]);
+      expect(quads.filter(q => q.predicate === pred('calls')).map(q => q.object)).toContain('symbol:' + path + '/fn/_debit#60');
+      await write(source, 'contract Current {}');
+      const changed = await indexRepository(root, { solidityAst: true });
+      expect(changed.quads.filter(q => q.object === typeOf('Contract')).map(q => q.subject))
+        .toEqual(['symbol:' + path + '/contract/Current']);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 

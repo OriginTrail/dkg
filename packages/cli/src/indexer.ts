@@ -83,7 +83,7 @@ function moduleBaseQuads(identity: SourceIdentity, lineCount: number): Quad[] {
 
 async function indexPackages(repoRoot: string) {
   const quads: Quad[] = [];
-  const { packages: selected, scanPackage, canonicalTarget } = await discoverWorkspace(repoRoot);
+  const { packages: selected, scanPackage, canonicalTarget } = await discoverWorkspace(repoRoot, [...PACKAGE_ROUTES.keys()]);
   // Root identity must survive adding a workspace member and must not
   // conflate unrelated checkouts with the same private package name.
   const rootId = packageUri('', repoRoot, selected.find(pkg => pkg.path === '.')?.name);
@@ -643,17 +643,21 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
     for (const [file, source] of sources) {
       if (source.extractor.indexFile === indexSolidityFile) solidity.set(file, source.identity);
     }
-    compiled = (await indexSolidityBuildInfo(repoRoot, packages, solidity)).byFile;
+    compiled = (await indexSolidityBuildInfo(repoRoot, packages, solidity, canonicalTarget)).byFile;
+  }
+
+  function resolveTarget(file: string, owner: SourceOwner) {
+    const path = canonicalTarget(file);
+    const registered = sources.get(path);
+    if (registered) return registered.identity.moduleUri;
+    const fallback = CONTENT_EXTRACTOR.extensions.has(extname(path)) ? { ...owner, prefix } : owner;
+    return sourceIdentity(repoRoot, path, fallback).moduleUri;
   }
 
   for (const { identity, extractor } of sources.values()) {
     const file = identity.filePath;
     try {
-      const quads = compiled.get(file) ?? await extractor.indexFile(identity, target => {
-        const path = canonicalTarget(target);
-        const owner = CONTENT_EXTRACTOR.extensions.has(extname(path)) ? { ...identity.owner, prefix } : identity.owner;
-        return sources.get(path)?.identity.moduleUri ?? sourceIdentity(repoRoot, path, owner).moduleUri;
-      });
+      const quads = compiled.get(file) ?? await extractor.indexFile(identity, target => resolveTarget(target, identity.owner));
       allQuads.push(...quads);
       moduleCount++;
       functionCount += quads.filter(q => q.object === uri(`${DEVGRAPH}Function`)).length;

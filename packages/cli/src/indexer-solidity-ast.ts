@@ -75,16 +75,17 @@ function natSpec(node: AstNode): string | null {
   return null;
 }
 
-function paramListToString(parameters: AstNode | undefined): string {
-  if (!parameters) return '';
-  const maybe = (parameters as unknown as { parameters?: AstNode[] }).parameters;
-  if (!Array.isArray(maybe)) return '';
-  return maybe.map(p => {
-    const td = (p as { typeDescriptions?: { typeString?: string } }).typeDescriptions;
-    const t = td?.typeString ?? (p as { typeName?: { name?: string } }).typeName?.name ?? '<?>';
-    const n = (p as { name?: string }).name ?? '';
-    return n ? `${t} ${n}` : t;
-  }).join(', ');
+function decodeParameters(parameters: AstNode | undefined) {
+  const items = parameters?.parameters ?? [];
+  if (!Array.isArray(items)) throw new Error('Malformed Solidity parameter list');
+  const decoded = items.map((p: AstNode) => ({
+    type: typeString(p) ?? (p.typeName as { name?: string })?.name ?? null,
+    name: p.name,
+  }));
+  return {
+    types: decoded.map(p => p.type),
+    display: decoded.map(p => [p.type ?? '<?>', p.name].filter(Boolean).join(' ')).join(', '),
+  };
 }
 
 function typeString(node: AstNode): string | null {
@@ -173,14 +174,13 @@ interface Declaration {
 // separately until all selected definitions across compilations are known.
 function declareSymbol(
   ctx: IndexContext, node: AstNode, contract: string, kind: string, name: string,
-): string {
+) {
   if (!Number.isSafeInteger(node.id)) throw new Error('Missing declaration ID');
-  const parameters = (node.parameters as { parameters?: AstNode[] } | undefined)?.parameters ?? [];
-  const types = parameters.map(p => typeString(p) ?? (p.typeName as { name?: string })?.name ?? null);
+  const { types, display } = decodeParameters(node.parameters as AstNode | undefined);
   const base = ctx.identity.symbolUri(name || '_', kind);
   const target = kind === 'contract' ? base : base + '#' + node.id;
   ctx.symbols.push({ id: node.id, kind, target, key: JSON.stringify([contract, kind, name, types]) });
-  return target;
+  return { target, display };
 }
 
 function emitSourceQuads(ctx: IndexContext, src: SourceUnit, repoRelPath: string): void {
@@ -214,7 +214,7 @@ function emitContractQuads(
   modUri: string,
   solcVersion: string | null,
 ): void {
-  const cUri = declareSymbol(ctx, contract, contract.name, 'contract', contract.name);
+  const { target: cUri } = declareSymbol(ctx, contract, contract.name, 'contract', contract.name);
 
   emit(ctx, t(ctx, cUri, RDF_TYPE_IRI, typeUri('Contract')));
   emit(ctx, t(ctx, cUri, predUri('name'), literal(contract.name)));
@@ -257,7 +257,7 @@ function emitStateVariableQuads(ctx: IndexContext, node: AstNode, cUri: string, 
   const v = node as AstNode & {
     name?: string; constant?: boolean; mutability?: string; visibility?: string;
   };
-  const u = declareSymbol(ctx, node, contract, 'var', v.name ?? '_');
+  const { target: u } = declareSymbol(ctx, node, contract, 'var', v.name ?? '_');
   emit(ctx, t(ctx, u, RDF_TYPE_IRI, typeUri('StateVariable')));
   if (v.name) emit(ctx, t(ctx, u, predUri('name'), literal(v.name)));
   emit(ctx, t(ctx, u, predUri('definedIn'), modUri));
@@ -273,14 +273,13 @@ function emitStateVariableQuads(ctx: IndexContext, node: AstNode, cUri: string, 
 
 function emitEventQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, contract: string): void {
   const e = node as AstNode & { name?: string; parameters?: AstNode };
-  const u = declareSymbol(ctx, node, contract, 'event', e.name ?? '_');
+  const { target: u, display: params } = declareSymbol(ctx, node, contract, 'event', e.name ?? '_');
   emit(ctx, t(ctx, u, RDF_TYPE_IRI, typeUri('Event')));
   if (e.name) emit(ctx, t(ctx, u, predUri('name'), literal(e.name)));
   emit(ctx, t(ctx, u, predUri('definedIn'), modUri));
   emit(ctx, t(ctx, cUri, predUri('hasMethod'), u));
   // Retain the legacy string form on the Contract for back-compat with existing queries.
   if (e.name) emit(ctx, t(ctx, cUri, predUri('emitsEvent'), literal(e.name)));
-  const params = paramListToString(e.parameters);
   if (params) emit(ctx, t(ctx, u, predUri('parameter'), literal(params)));
   const doc = natSpec(node);
   if (doc) emit(ctx, t(ctx, u, predUri('docstring'), literal(doc)));
@@ -288,12 +287,11 @@ function emitEventQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: 
 
 function emitErrorQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, contract: string): void {
   const e = node as AstNode & { name?: string; parameters?: AstNode };
-  const u = declareSymbol(ctx, node, contract, 'error', e.name ?? '_');
+  const { target: u, display: params } = declareSymbol(ctx, node, contract, 'error', e.name ?? '_');
   emit(ctx, t(ctx, u, RDF_TYPE_IRI, typeUri('Error')));
   if (e.name) emit(ctx, t(ctx, u, predUri('name'), literal(e.name)));
   emit(ctx, t(ctx, u, predUri('definedIn'), modUri));
   emit(ctx, t(ctx, cUri, predUri('hasMethod'), u));
-  const params = paramListToString(e.parameters);
   if (params) emit(ctx, t(ctx, u, predUri('parameter'), literal(params)));
   const doc = natSpec(node);
   if (doc) emit(ctx, t(ctx, u, predUri('docstring'), literal(doc)));
@@ -301,12 +299,11 @@ function emitErrorQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: 
 
 function emitModifierQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, contract: string): void {
   const m = node as AstNode & { name?: string; parameters?: AstNode; virtual?: boolean };
-  const u = declareSymbol(ctx, node, contract, 'modifier', m.name ?? '_');
+  const { target: u, display: params } = declareSymbol(ctx, node, contract, 'modifier', m.name ?? '_');
   emit(ctx, t(ctx, u, RDF_TYPE_IRI, typeUri('Modifier')));
   if (m.name) emit(ctx, t(ctx, u, predUri('name'), literal(m.name)));
   emit(ctx, t(ctx, u, predUri('definedIn'), modUri));
   emit(ctx, t(ctx, cUri, predUri('hasMethod'), u));
-  const params = paramListToString(m.parameters);
   if (params) emit(ctx, t(ctx, u, predUri('parameter'), literal(params)));
   if (typeof m.virtual === 'boolean') emit(ctx, t(ctx, u, predUri('isVirtual'), boolLiteral(m.virtual)));
   const doc = natSpec(node);
@@ -323,7 +320,7 @@ function emitFunctionQuads(ctx: IndexContext, node: AstNode, cUri: string, modUr
   };
   const kind = f.kind ?? 'function';
   const name = f.name || kind;
-  const u = declareSymbol(ctx, node, contract, 'fn', name);
+  const { target: u, display: params } = declareSymbol(ctx, node, contract, 'fn', name);
 
   emit(ctx, t(ctx, u, RDF_TYPE_IRI, typeUri('Function')));
   emit(ctx, t(ctx, u, predUri('name'), literal(name)));
@@ -334,9 +331,8 @@ function emitFunctionQuads(ctx: IndexContext, node: AstNode, cUri: string, modUr
   emit(ctx, t(ctx, u, predUri('functionKind'), literal(kind)));
   if (typeof f.virtual === 'boolean') emit(ctx, t(ctx, u, predUri('isVirtual'), boolLiteral(f.virtual)));
 
-  const params = paramListToString(f.parameters);
   if (params) emit(ctx, t(ctx, u, predUri('parameter'), literal(params)));
-  const returns = paramListToString(f.returnParameters);
+  const returns = decodeParameters(f.returnParameters).display;
   if (returns) emit(ctx, t(ctx, u, predUri('returnType'), literal(returns)));
   const doc = natSpec(node);
   if (doc) emit(ctx, t(ctx, u, predUri('docstring'), literal(doc)));
@@ -393,6 +389,7 @@ type LocalDeclaration = Declaration & { path: string };
 type Candidate = Pick<IndexContext, 'quads' | 'symbols' | 'identity'> & {
   pkgDir: string;
   build: string;
+  verified: boolean;
   references: Array<Pick<Reference, 'subject' | 'relation' | 'fallback'> & { ref?: LocalDeclaration }>;
 };
 
@@ -406,10 +403,13 @@ function signatures(symbols: Declaration[]) {
 
 type SourceFiles = ReadonlyMap<string, SourceIdentity>;
 
-async function loadCompilation(repoRoot: string, pkg: SourceOwner, file: string, sources: SourceFiles) {
+async function loadCompilation(
+  repoRoot: string, pkg: SourceOwner, file: string, sources: SourceFiles,
+  canonicalTarget: (path: string) => string, currentSource: (path: string) => Promise<string>,
+) {
   const pkgDir = pkg.dir;
   const declarations = new Map<number, LocalDeclaration>();
-  const emitted = new Map<string, IndexContext>();
+  const emitted = new Map<string, IndexContext & { verified: boolean }>();
   const candidates = new Map<string, Candidate>();
   let skipped = 0;
   const info = JSON.parse(await readFile(file, 'utf-8')) as BuildInfo;
@@ -418,7 +418,7 @@ async function loadCompilation(repoRoot: string, pkg: SourceOwner, file: string,
     if (src?.nodeType !== 'SourceUnit') continue;
     const repoRel = filePathFromAbsolute({ repoRoot, pkgDir }, src.absolutePath);
     if (!repoRel || src.absolutePath !== sourcePath) { skipped++; continue; }
-    const path = join(pkgDir, sourcePath);
+    const path = canonicalTarget(join(pkgDir, sourcePath));
     const identity = sources.get(path);
     if (!identity) { skipped++; continue; }
     // Some older artifacts contain only output. When compiler input is
@@ -426,19 +426,19 @@ async function loadCompilation(repoRoot: string, pkg: SourceOwner, file: string,
     const input = info.input?.sources?.[sourcePath];
     if (input) {
       try {
-        if (input.content !== await readFile(path, 'utf-8')) { skipped++; continue; }
+        if (input.content !== await currentSource(path)) { skipped++; continue; }
       } catch { skipped++; continue; }
     }
     const ctx: IndexContext = { identity, symbols: [], references: [], quads: [] };
     try {
-      emitSourceQuads(ctx, src, repoRel);
+      emitSourceQuads(ctx, src, relative(repoRoot, path).replace(/\\/g, '/'));
     } catch (err) {
       process.stderr.write(`Warning [solidity-ast]: ignoring ${sourcePath} in ${file}: ${err}\n`);
       continue;
     }
     // Publish declarations only after the entire source emitted successfully.
     for (const symbol of ctx.symbols) declarations.set(symbol.id, { ...symbol, path });
-    emitted.set(path, ctx);
+    emitted.set(path, { ...ctx, verified: Boolean(input) });
   }
   // Numeric IDs are local to this build. Retain only the declarations a
   // successful source references, including forward references.
@@ -458,7 +458,14 @@ async function loadCompilation(repoRoot: string, pkg: SourceOwner, file: string,
  * missing nested build output, regardless of package traversal order. */
 export async function indexSolidityBuildInfo(
   repoRoot: string, packages: readonly SourceOwner[], sources: SourceFiles,
+  canonicalTarget: (path: string) => string = path => path,
 ) {
+  const contents = new Map<string, Promise<string>>();
+  function currentSource(path: string) {
+    const read = contents.get(path) ?? readFile(path, 'utf-8');
+    contents.set(path, read);
+    return read;
+  }
   const selected = new Map<string, Candidate>();
   let skippedDependencyCount = 0;
   for (const pkg of packages) {
@@ -473,11 +480,12 @@ export async function indexSolidityBuildInfo(
     }
     for (const file of entries.filter(f => f.endsWith('.json')).sort()) {
       try {
-        const { candidates, skipped } = await loadCompilation(repoRoot, pkg, join(buildInfoDir, file), sources);
+        const { candidates, skipped } = await loadCompilation(repoRoot, pkg, join(buildInfoDir, file), sources, canonicalTarget, currentSource);
         skippedDependencyCount += skipped;
         for (const [path, candidate] of candidates) {
           const prior = selected.get(path);
-          if (!prior || (candidate.identity.owner.dir === pkgDir && prior.pkgDir !== pkgDir)) {
+          if (!prior || (candidate.verified && !prior.verified)
+            || (candidate.verified === prior.verified && candidate.identity.owner.dir === pkgDir && prior.pkgDir !== pkgDir)) {
             selected.set(path, candidate);
           }
         }
