@@ -381,8 +381,10 @@ export class ContextGraphStorageDiscovery {
     return this.checkpoint?.pending.has(id) === true;
   }
 
-  slotForkId(id: string) {
-    return this.checkpoint?.entries.get(id)?.forkId;
+  async slotForkId(id: string) {
+    // A failed startup read cannot certify that an untagged cursor is current.
+    // load() shares pending reads and retries after a store failure.
+    return (await this.load()).entries.get(id)?.forkId;
   }
 
   slotEvidence(id: string, blockHash: string) {

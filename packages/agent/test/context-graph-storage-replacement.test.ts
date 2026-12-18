@@ -482,6 +482,19 @@ it('reconciles a pre-existing conflicting event at equal height via a detached p
   expect(cursor().watermark).toBe(0);
 });
 
+it('defers a retired read-only watermark when the checkpoint cannot load and retries after recovery', async () => {
+  const { node, cursor, boot, id, store } = await setup(true, 'read-only');
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(cursor().watermark).toBe(19);
+  const load = vi.spyOn(store, 'load').mockRejectedValue(new Error('checkpoint offline'));
+  const reopened = await boot();
+  vi.spyOn(reopened, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
+  await expect(reopened.resolveSelectedVmReconcileTarget(id, () => true)).rejects.toThrow('checkpoint offline');
+  load.mockRestore();
+  expect((await reopened.resolveSelectedVmReconcileTarget(id, () => true)).watermarkBefore).toBe(0);
+  expect(cursor().watermark).toBe(19);
+});
+
 it('never restores non-resettable selected progress after a replacement', async () => {
   const { node, cursor, boot, id } = await setup(true, 'read-only');
   vi.spyOn(node, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);

@@ -4878,8 +4878,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
     const deploymentId = requireVmReconcileDeploymentId(this.chain.deploymentId);
     const onChainId = resolved.toString();
-    const forkId = this.config.selectedVmReconcileCursorStore?.listSelectedVmCursorIds && this.config.selectedVmReconcileCursorStore.saveSelectedVmReconcileCursor
-      ? undefined : this.contextGraphStorageDiscovery?.slotForkId(onChainId);
+    const store = this.config.selectedVmReconcileCursorStore;
+    const discovery = this.contextGraphStorageDiscovery;
+    const forkId = discovery && store && !(store.listSelectedVmCursorIds && store.saveSelectedVmReconcileCursor)
+      ? await raceVmReconcileAbort(discovery.slotForkId(onChainId), signal) : undefined;
+    if (!isCurrent() || !this.isRfc64SelectedVmReconcileTargetAllowed(localCgId)) throw new VmReconcileQueueClosedError();
     let selectedState = this.selectedVmReconcileCursors.get(localCgId);
     if (
       selectedState?.record.deploymentId !== deploymentId

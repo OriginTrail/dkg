@@ -142,7 +142,10 @@ it.each([false, true, 'opt-out', 'zero', 'recreated', 'between'] as const)('reta
   }
 });
 
-it.each([undefined, null, ethers.ZeroHash])('does not retire a verified binding on a conflicting live commitment %s', async value => {
+it.each([
+  ...[undefined, null, ethers.ZeroHash].map(value => ({ value, seeded: true })),
+  { value: undefined, seeded: false }, { value: null, seeded: false },
+])('distinguishes omitted and opted-out event commitments ($value, seeded=$seeded)', async ({ value, seeded }) => {
   const chain = new MockChainAdapter();
   const nameHash = cgHash('preserved');
   const graph = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
@@ -162,11 +165,16 @@ it.each([undefined, null, ethers.ZeroHash])('does not retire a verified binding 
     rfc64CatalogActivation: { enabled: false },
   });
   agents.push(agent);
-  agent.applyOnChainContextGraphObservation({
+  if (seeded) agent.applyOnChainContextGraphObservation({
     contextGraphId, nameHash, accessPolicy: 0, publishPolicy: 1, owner: MOCK_DEFAULT_SIGNER, observedAtBlock: 0,
   }, { source: 'checkpoint' });
   await agent.start();
   await agent.awaitInitialChainPoll();
+  if (!seeded) {
+    const observations = value === undefined ? [] : [{ onChainId: contextGraphId, nameHash: null, accessPolicy: 0 }];
+    expect(await agent.initialContextGraphDiscovery()).toEqual({ completed: true, observations });
+    return;
+  }
   const rows = chainRows(await agent.listContextGraphs({ callerAgentAddress: null }));
   // Storage still commits the original hash. Neither the retained binding
   // nor the initial-discovery list may adopt an orphaned opt-out.
