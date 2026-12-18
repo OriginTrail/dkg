@@ -112,8 +112,8 @@ export interface ContextGraphStorageDiscoveryOptions {
    */
   readonly apply: (
     record: ContextGraphStorageDiscoveryRecord,
-    origin: ContextGraphStorageDiscoveryRecordOrigin,
-    anchor?: { blockHash: string; signal?: AbortSignal; saved?: ContextGraphStorageDiscoveryRecord },
+    ...source: [origin: 'checkpoint', anchor?: undefined]
+      | [origin: 'read', anchor: { blockHash: string; signal?: AbortSignal; saved?: ContextGraphStorageDiscoveryRecord }]
   ) => ContextGraphStorageDiscoveryApplyResult | Promise<ContextGraphStorageDiscoveryApplyResult>;
   readonly log?: (message: string) => void;
   readonly pageSize?: number;

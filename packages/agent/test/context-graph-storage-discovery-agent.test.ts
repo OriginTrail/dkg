@@ -790,7 +790,7 @@ describe('historical Context Graph discovery through ContextGraphStorage enumera
   }, 60_000);
 });
 
-it('refuses numeric resolution of a disputed event until discovery proves its successor', async () => {
+it.each(['matching read', 'discovery'])('recovers a disputed event only after %s', async mode => {
   const chain = new MockChainAdapter();
   const agent = await startAgent(chain, createInMemoryContextGraphStorageDiscoveryStore());
   const nameHash = cgHash('replacement-graph');
@@ -804,7 +804,14 @@ it('refuses numeric resolution of a disputed event until discovery proves its su
   await expect(lookup()).resolves.toMatchObject({ kind: 'unavailable', onChainId: id });
   const reads = vi.spyOn(chain, 'readContextGraphStorageRange');
   await expect(lookup()).resolves.toMatchObject({ kind: 'unavailable', onChainId: id });
+  expect(reads).toHaveBeenCalledOnce();
+  reads.mockRejectedValueOnce(new Error('RPC timeout'));
+  await expect(lookup()).resolves.toMatchObject({ kind: 'unavailable', onChainId: id });
+  const expected = mode === 'matching read' ? cgHash('retired-graph') : nameHash;
+  if (mode === 'matching read') Reflect.get(chain, 'contextGraphs').get(contextGraphId).nameHash = expected;
+  else await agent.discoverContextGraphsFromStorage();
+  await expect(lookup()).resolves.toMatchObject({ kind: 'resolved', onChainId: id, nameHash: expected });
+  reads.mockClear();
+  await expect(lookup()).resolves.toMatchObject({ kind: 'resolved', onChainId: id, nameHash: expected });
   expect(reads).not.toHaveBeenCalled();
-  await agent.discoverContextGraphsFromStorage();
-  await expect(lookup()).resolves.toMatchObject({ kind: 'resolved', onChainId: id, nameHash });
 });

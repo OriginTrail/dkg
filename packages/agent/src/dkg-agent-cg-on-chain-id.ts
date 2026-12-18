@@ -167,8 +167,6 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     // Discovery's facts answer offline. The live `ContextGraphCreated` event
     // alone does not say whether the graph is still active, so read then too.
     const known = this.onChainContextGraphFacts.get(onChainId);
-    const dispute = known && disputedFacts.get(known);
-    if (dispute) return { kind: 'unavailable', onChainId, detail: dispute };
     if (known === undefined || known.active === null) {
       const read = await this.readContextGraphStorageIdOnDemand(onChainId, options);
       if (read.kind === 'unavailable' && read.identityConflict) {
@@ -183,6 +181,10 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
       }
     }
     const facts = this.onChainContextGraphFacts.get(onChainId);
+    // A matching storage read or a proven replacement installs fresh facts.
+    // A timeout or a stale reply cannot revive the disputed event in place.
+    const dispute = facts && disputedFacts.get(facts);
+    if (dispute) return { kind: 'unavailable', onChainId, detail: dispute };
     const nameHash = normalizeContextGraphNameHash(facts?.nameHash);
     const literal = literalRow();
     if (literal !== undefined && !this.isNumericContextGraphAlias(onChainId, literal, nameHash)) return AS_GIVEN;

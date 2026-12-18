@@ -170,7 +170,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         maxIds,
         ...(signal ? { signal } : {}),
       }),
-      apply: async (record, origin, anchor) => {
+      apply: async (record, ...[origin, anchor]) => {
         const source = origin === 'checkpoint' ? 'checkpoint' : 'storage';
         const options = { source, ctx, signal: anchor?.signal } as const;
         if (origin === 'checkpoint' && record.forkFenced) this.contextGraphForks.set(record.contextGraphId, Symbol());
@@ -185,18 +185,12 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         if (checkpoint !== 'replace') return { isNew: false, changed: false, checkpoint };
         anchor.signal?.throwIfAborted();
         const unchanged = () => this.onChainContextGraphFacts.get(record.contextGraphId) === previous;
-        const release: Array<() => void> = [];
-        try {
-          if (!unchanged() || !await resetReplacedGraphProgress({
-            agent: this, config: this.config, rows: this.subscribedContextGraphs, deploymentId: this.chain.deploymentId,
-            incoming, previous, release, current: () => !anchor.signal?.aborted && unchanged(),
-          }) || !unchanged()) {
-            return { isNew: false, changed: false, checkpoint: 'defer' };
-          }
-          return this.applyObservedGraphFacts(incoming, options, 'replace');
-        } finally {
-          for (const end of release) end();
-        }
+        if (!unchanged()) return { isNew: false, changed: false, checkpoint: 'defer' };
+        return await resetReplacedGraphProgress({
+          agent: this, config: this.config, rows: this.subscribedContextGraphs, deploymentId: this.chain.deploymentId,
+          incoming, previous, current: () => !anchor.signal?.aborted && unchanged(),
+          install: () => this.applyObservedGraphFacts(incoming, options, 'replace'),
+        }) ?? { isNew: false, changed: false, checkpoint: 'defer' };
       },
       log: (message) => this.log.warn(ctx, message),
     });

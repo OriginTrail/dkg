@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { withKeyedLocks } from '@origintrail-official/dkg-publisher';
+import { refutesOnChainBinding } from './context-graph-claim-proof.js';
 import type { DKGAgent } from './dkg-agent.js';
 import type { ObservedOnChainContextGraphFacts, OnChainContextGraphFacts } from './context-graph-storage-discovery.js';
 import type { ContextGraphSub, ResolvedDKGAgentConfig, SelectedVmReconcileCursorRecord, SelectedVmReconcileCursorStore } from './dkg-agent-types.js';
@@ -46,8 +47,8 @@ export async function saveSelectedCursor(
 
 /** Hold the same guard across selected and subscription writes until
  * discovery installs the new identity or abandons the checkpoint. */
-export async function resetReplacedGraphProgress({
-  agent, config, rows, deploymentId, incoming, previous, release, current,
+export async function resetReplacedGraphProgress<T>({
+  agent, config, rows, deploymentId, incoming, previous, current, install,
 }: {
   agent: DKGAgent;
   config: ResolvedDKGAgentConfig;
@@ -55,43 +56,48 @@ export async function resetReplacedGraphProgress({
   deploymentId?: string;
   incoming: ObservedOnChainContextGraphFacts;
   previous?: OnChainContextGraphFacts;
-  release: Array<() => void>;
+  install: () => T;
   current: () => boolean;
-}): Promise<boolean> {
-  const held = new Set<string>();
-  const retire = (id: string) => {
-    if (held.has(id)) return;
-    held.add(id);
-    release.push(beginCursorReset(agent, id));
-    agent.forceClearVmReconcileStateForContextGraph(id);
-  };
-  for (const id of Object.keys(config.rfc64CatalogExecutionPlan.selectedAuthority)) {
-    const nameHash = agent.contextGraphNameCommitment(id);
-    if (nameHash !== incoming.nameHash && nameHash !== previous?.nameHash) continue;
-    retire(id);
-    if (deploymentId) await saveSelectedCursor(config.selectedVmReconcileCursorStore, {
-      deploymentId, contextGraphId: id, onChainContextGraphId: incoming.onChainId, nameHash, watermark: 0,
-    }, current);
-    if (!current()) return false;
-  }
-  for (const [id, row] of rows) {
-    if (row.onChainId !== incoming.onChainId) continue;
-    retire(id);
-    const bound = () => current() && rows.get(id) === row;
-    const store = config.contextGraphSubscriptionStore;
-    if (row.subscribed || row.coreHosted) {
-      await agent.persistContextGraphSyncStateStrict(id, { ...row, lastReconciledOrdinal: 0 }, 'VM reconcile cursor', bound);
-    } else if (store) {
-      // Dormant rows retain their intent only in the store. Read inside
-      // the per-graph write queue so an unsubscribe cannot be resurrected.
-      await agent.enqueueContextGraphSubscriptionPersistWrite(id, async () => {
-        const saved = (await store.loadAll()).find(record => record.id === id);
-        if (bound() && saved?.onChainId === incoming.onChainId && (saved.subscribed || saved.coreHosted)) {
-          await store.save({ ...saved, lastReconciledOrdinal: 0 });
-        }
-      });
+}): Promise<T | undefined> {
+  const selected = Object.keys(config.rfc64CatalogExecutionPlan.selectedAuthority)
+    .map(id => ({ id, nameHash: agent.contextGraphNameCommitment(id) }))
+    .filter(({ nameHash }) => nameHash === incoming.nameHash || nameHash === previous?.nameHash);
+  const subscriptions = [...rows].filter(([, row]) => row.onChainId === incoming.onChainId);
+  const targets = new Set([...selected.map(({ id }) => id), ...subscriptions.map(([id]) => id)]);
+  const release = [...targets].map(id => beginCursorReset(agent, id));
+  const valid = () => current() && subscriptions.every(([id, row]) => rows.get(id) === row);
+  try {
+    for (const id of targets) agent.forceClearVmReconcileStateForContextGraph(id);
+    if (deploymentId) for (const { id, nameHash } of selected) {
+      await saveSelectedCursor(config.selectedVmReconcileCursorStore, {
+        deploymentId, contextGraphId: id, onChainContextGraphId: incoming.onChainId, nameHash, watermark: 0,
+      }, valid);
+      if (!valid()) return undefined;
     }
-    if (!bound()) return false;
+    for (const [id, row] of subscriptions) {
+      // The wire hash identifies the local graph. Only the numeric binding
+      // belongs to the replaced slot and must be removed on a refutation.
+      const refuted = incoming.nameHash == null
+        ? incoming.nameHash === null && (previous?.nameHash != null || Boolean(row.onChainHash))
+        : refutesOnChainBinding(id, row, incoming.onChainId, incoming.nameHash, key => agent.isWireIdKeyedSubscription(key));
+      const reset = { lastReconciledOrdinal: 0, ...(refuted && { onChainId: undefined }) };
+      const store = config.contextGraphSubscriptionStore;
+      if (row.subscribed || row.coreHosted) {
+        await agent.persistContextGraphSyncStateStrict(id, { ...row, ...reset }, 'VM reconcile cursor', valid);
+      } else if (store) {
+        // Read inside the per-graph queue so an unsubscribe cannot be resurrected.
+        await agent.enqueueContextGraphSubscriptionPersistWrite(id, async () => {
+          const saved = (await store.loadAll()).find(record => record.id === id);
+          if (valid() && saved?.onChainId === incoming.onChainId && (saved.subscribed || saved.coreHosted)) {
+            await store.save({ ...saved, ...reset });
+          }
+        });
+      }
+      if (!valid()) return undefined;
+    }
+    if (!valid()) return undefined;
+    return install();
+  } finally {
+    for (const end of release) end();
   }
-  return current();
 }

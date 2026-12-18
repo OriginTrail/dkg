@@ -482,6 +482,12 @@ export const PATH_TRIGGERS = Object.freeze([
     reason: 'the agent memory-layer tests import the CLI markdown extractor',
   },
   {
+    patterns: [/^packages\/cli\/src\/cli\.ts$/],
+    lanes: ['tornado_agent'],
+    evmScopes: [],
+    reason: 'the agent Gate 2 fallback checks restored CLI provenance during controller rollout',
+  },
+  {
     patterns: [/^packages\/cli\/src\/publisher-chain-proof\.ts$/],
     lanes: ['tornado_agent'],
     evmScopes: [],

@@ -55,12 +55,15 @@ async function setup(selected = false) {
   return { chain, id, node, page, retired, store, subscriptions, save, boot, cursor: () => cursor };
 }
 
-it('does not checkpoint a disputed timestamp supplied by a different backend', async () => {
-  const { chain, node, page, store, retired } = await setup();
-  vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValueOnce({ ...retired, createdAt: retired.createdAt + 1 });
+it.each(['createdAt', 'active', 'publishPolicy'] as const)('preserves checkpoint and cursor on a disputed %s', async field => {
+  const { chain, node, page, store, retired, cursor } = await setup(true);
+  const actual = page.entries[0]!;
+  const mismatch = { createdAt: retired.createdAt + 1, active: !actual.active, publishPolicy: actual.publishPolicy === 1 ? 0 : 1 };
+  vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValueOnce({ ...actual, [field]: mismatch[field] });
   const signal = new AbortController().signal;
   await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0, signal });
   expect(await store.load()).toMatchObject({ entries: [{ createdAt: retired.createdAt }] });
+  expect(cursor().watermark).toBe(19);
   expect(chain.readCanonicalContextGraphStorageEntry).toHaveBeenCalledWith(BigInt(retired.contextGraphId), page.anchorBlockHash, signal);
 });
 
@@ -262,7 +265,7 @@ it('blocks a subscription resolver and prior target while the zero save is pendi
   expect((await restarted.resolveVmReconcileTarget(id)).watermarkBefore).toBe(0);
 });
 
-it('preserves a capped subscription while resetting its old watermark across recreation and restart', async () => {
+it.each([false, true])('preserves capped subscription intent across replacement and restart (opt-out %s)', async optOut => {
   const { chain, node, id, subscriptions, boot } = await setup();
   const row = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
   await node.persistDiscoveredContextGraphSubscriptionStrict(id, row);
@@ -275,12 +278,28 @@ it('preserves a capped subscription while resetting its old watermark across rec
   await node.persistDiscoveredContextGraphSubscriptionStrict('a-first', active);
   const capped = await boot(1);
   expect(capped.getSubscribedContextGraphs().get(id)).toMatchObject({ subscribed: false, lastReconciledOrdinal: 19 });
-  const saved = subscriptions.get(id);
+  const saved = subscriptions.get(id)!;
+  expect(saved.onChainId).toBeDefined();
+  if (optOut) {
+    // Change the mock registry itself so the range, pinned row, authority
+    // snapshot and restart all see the same canonical opt-out.
+    Reflect.get(chain, 'contextGraphs').get(BigInt(saved.onChainId!)).nameHash = ethers.ZeroHash;
+  }
   await capped.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
-  expect(subscriptions.get(id)).toEqual({ ...saved, lastReconciledOrdinal: 0 });
+  await capped.enqueueContextGraphSubscriptionPersistWrite(id, async () => {});
+  expect(subscriptions.get(id)).toEqual({ ...saved, lastReconciledOrdinal: 0, ...(optOut && { onChainId: undefined }) });
+  if (optOut) expect(capped.getSubscribedContextGraphs().get(id)?.onChainId).toBeUndefined();
   expect(capped.getSubscribedContextGraphs().get(id)).toMatchObject({ subscribed: false, lastReconciledOrdinal: 0 });
   const restarted = await boot();
-  expect(restarted.getSubscribedContextGraphs().get(id)).toMatchObject({ subscribed: true, lastReconciledOrdinal: 0 });
+  if (optOut) {
+    // No authority survives opt-out. Keep the intent dormant until it can be admitted again.
+    expect(restarted.getContextGraphSubscriptionRehydrationStatus()?.dormantReasons.authorityUnavailable).toContain(id);
+    expect(restarted.getSubscribedContextGraphs().get(id)?.onChainId).toBeUndefined();
+    expect(subscriptions.get(id)).toMatchObject({ subscribed: true, lastReconciledOrdinal: 0 });
+    expect(subscriptions.get(id)?.onChainId).toBeUndefined();
+  } else {
+    expect(restarted.getSubscribedContextGraphs().get(id)).toMatchObject({ subscribed: true, lastReconciledOrdinal: 0 });
+  }
 });
 
 it('replays the subscription save after a partial reset of a selected and subscribed graph', async () => {

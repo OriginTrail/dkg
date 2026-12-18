@@ -2718,17 +2718,17 @@ export class SwmHostModeMethods extends DKGAgentBase {
   }
 
   /**
-   * Inverse of {@link bindSubscriptionOnChainId}: drop a local CG's on-chain
-   * id together with every piece of reconcile progress made against it. The
-   * persisted watermark and the in-memory cursor count ordinals of the graph
-   * that id named, so neither may survive the id. The canonical setter
-   * persists the unbound row.
+   * Drop a refuted id and its in-memory and persisted reconcile progress.
+   * Active rows use the canonical setter. For capped subscriptions, the
+   * replacement queue resets the saved intent directly. Persisting the
+   * inactive projection here would instead delete that subscription.
    */
   unbindSubscriptionOnChainId(this: DKGAgent, localCgId: string): void {
     const sub = this.subscribedContextGraphs.get(localCgId);
     if (sub === undefined) return;
     this.forceClearVmReconcileStateForContextGraph(localCgId);
-    this.setContextGraphSubscription(localCgId, { ...sub, onChainId: undefined, lastReconciledOrdinal: 0 });
+    this.setContextGraphSubscription(localCgId, { ...sub, onChainId: undefined, lastReconciledOrdinal: 0 },
+      { persist: Boolean(sub.subscribed || sub.coreHosted) });
   }
 
   /**

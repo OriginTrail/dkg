@@ -343,6 +343,15 @@ test('the Windows lifecycle job follows the agent lane, which covers the closure
   assert.equal(planCi({ eventName: 'push' }).lanes[windowsLane], true);
 });
 
+test('the agent lane covers shared lifecycle inputs while the protected planner skips CLI', () => {
+  const { jobs } = parse(fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8'));
+  const command = 'pnpm --dir devnet/rfc64-gate2-multi-asset-completeness run test:integration';
+  const fallback = jobs['tornado-agent'].steps.filter(step => step.run === command);
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].if, "matrix.sidecars && needs.changes.outputs.bura_cli != 'true'");
+  assert.equal(jobs['bura-cli'].steps.filter(step => step.run === command).length, 1);
+});
+
 test('candidate policy selects the CLI canary for individual Gate 2 dependencies', () => {
   for (const file of [
     'packages/cli/src/cli.ts',
