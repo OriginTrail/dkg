@@ -216,16 +216,12 @@ async function sharedTransition(
       },
     });
     if (proof) {
-      const copies = await planSealCopies(archive, proof.loadedSeal, 'swm', async () => {
-        const displaced = await displacedVmCopy({
+      const { copies, guards: predecessor } = await planSealCopies(archive, proof.loadedSeal, 'swm', () =>
+        displacedVmCopy({
           store: input.store, contextGraphId: input.contextGraphId,
           readPrivateQuads: input.readPrivate,
-        }, archive, input.lifecycle, input.snapshot.seals);
-        if (!displaced?.copy) return;
-        guards.push(...displaced.guards);
-        return displaced.copy;
-      });
-      guards.push({ kind: 'graph', graph: swm, quads: stored });
+        }, archive, input.lifecycle, input.snapshot.seals));
+      guards.push(...predecessor, { kind: 'graph', graph: swm, quads: stored });
       return { kind: 'shared', guards, copies, root: ethers.hexlify(loaded.seal.merkleRoot) };
     }
     // Only a committed draft may outlive its prior SWM projection. Never
@@ -269,7 +265,7 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
       if (!previous || role === 'shared') throw error;
       await validateGraphScopedPayloadAgainstSeal(seal, previous, [], 'local-vm-copy');
     }
-    return { kind: 'vm', guards, guard: confirmation.guard, copies: await planSealCopies(input.archive, loaded, 'vm', async () => undefined), root: ethers.hexlify(seal.merkleRoot) };
+    return { kind: 'vm', guards, guard: confirmation.guard, copies: (await planSealCopies(input.archive, loaded, 'vm', async () => undefined)).copies, root: ethers.hexlify(seal.merkleRoot) };
   }
   throw unconfirmed();
 }
@@ -284,7 +280,7 @@ async function storedDraftReceipt(store: TripleStore, next: Quad[]): Promise<str
     const batch = terms.slice(start, start + 64);
     const rows = batch.map((term, i) => `(<urn:term:${i}> ${formatSparqlTerm(term, { position: 'object' })})`).join(' ');
     const result = await store.query(`SELECT ?id ?value WHERE { VALUES (?id ?value) { ${rows} } }`,
-      { source: 'publisher.normalizeDraftTerms' });
+      { valuesOnly: true, source: 'publisher.normalizeDraftTerms' });
     if (result.type !== 'bindings' || result.bindings.length !== batch.length) throw new Error('Cannot resolve stored offer terms');
     for (const [index, term] of batch.entries()) {
       const value = result.bindings.find(row => row.id === 'urn:term:' + index)?.value;

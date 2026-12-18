@@ -80,12 +80,15 @@ type ArchiveCopy = NonNullable<ReturnType<AssertionSealArchive['plan']>>;
  * writes sequentially. An existing destination needs no rewrite or proof. */
 export async function planSealCopies(
   archive: AssertionSealArchive, loaded: { subject: string; quads: Quad[] }, layer: 'vm' | 'swm',
-  displaced: () => Promise<ArchiveCopy | undefined>,
-): Promise<ArchiveCopy[]> {
+  displaced: () => Promise<{ copy: ArchiveCopy | undefined; guards: AtomicWriteGuard[] } | undefined>,
+): Promise<{ copies: ArchiveCopy[]; guards: AtomicWriteGuard[] }> {
   const copy = archive.plan(loaded, layer);
-  if (!copy) return [];
-  const predecessor = layer === 'swm' && await displaced();
-  return predecessor ? [predecessor, copy] : [copy];
+  if (!copy) return { copies: [], guards: [] };
+  const predecessor = layer === 'swm' ? await displaced() : undefined;
+  return {
+    copies: predecessor?.copy ? [predecessor.copy, copy] : [copy],
+    guards: predecessor?.guards ?? [],
+  };
 }
 
 function clearSlots(graph: string, subjects: string[]): ArchiveCopy[] {

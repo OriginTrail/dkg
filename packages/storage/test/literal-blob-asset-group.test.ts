@@ -68,7 +68,7 @@ it('keeps normalization rows one-to-one without creating or dereferencing synthe
   try {
     const term = JSON.stringify('v'.repeat(120)) + '^^<urn:test:offer>';
     const answer = await store.query(`SELECT ?id ?value WHERE { VALUES (?id ?value) { (<urn:term:0> ${term}) } }`,
-      { source: 'publisher.normalizeDraftTerms' });
+      { valuesOnly: true });
     expect(answer).toMatchObject({ bindings: [{ id: 'urn:term:0', value: term }] });
     expect(await readdir(blobDir)).toEqual([]);
   } finally { await store.close(); await rm(blobDir, { recursive: true, force: true }); }

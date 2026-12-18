@@ -33,7 +33,7 @@ describe('write activities in assertion history', () => {
     const calls: string[] = [];
     let blocked = true;
     let owner = draftAuthor;
-    const replace = vi.spyOn(ops, 'replacePublicDraft').mockImplementation(async (_cg, _name, rows) => {
+    const replace = vi.spyOn(agent.publisher, 'assertionReplacePublicDraft').mockImplementation(async (_cg, _name, _author, rows) => {
       calls.push(blocked ? 'blocked' : 'staged ' + rows[0]!.object);
       if (blocked) throw recovery(owner);
       return { agentAddress: owner };
@@ -53,7 +53,7 @@ describe('write activities in assertion history', () => {
       expect(replace).toHaveBeenCalledTimes(2);
       for (const n of [1, 2]) {
         expect(promote).toHaveBeenNthCalledWith(n, 'graph', 'offer-a', { agentAddress: draftAuthor });
-        expect(replace).toHaveBeenNthCalledWith(n, 'graph', 'offer-a', next, previous);
+        expect(replace).toHaveBeenNthCalledWith(n, 'graph', 'offer-a', address, next, previous, expect.any(Function));
       }
       expect(calls).toEqual(['blocked', 'recovered', 'staged "2"', 'promoted']);
       blocked = true;
@@ -80,6 +80,7 @@ describe('write activities in assertion history', () => {
       expect(calls.slice(-3)).toEqual(['staged "2"', 'staged "3"', 'promoted']);
     } finally {
       getter.mockRestore();
+      replace.mockRestore();
     }
   });
 

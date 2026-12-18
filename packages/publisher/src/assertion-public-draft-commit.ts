@@ -32,8 +32,8 @@ export function draftReceipt(rows: Quad[]) {
 export type SealTransition =
   | { kind: 'keep'; guards: AtomicWriteGuard[] }
   | { kind: 'retire-shared'; guards: AtomicWriteGuard[] }
-  | { kind: 'shared'; guards: AtomicWriteGuard[]; root: string; copies: Awaited<ReturnType<typeof planSealCopies>> }
-  | { kind: 'vm'; guards: AtomicWriteGuard[]; root: string; copies: Awaited<ReturnType<typeof planSealCopies>>; guard: SealSnapshot['lifecycle'] };
+  | { kind: 'shared'; guards: AtomicWriteGuard[]; root: string; copies: Awaited<ReturnType<typeof planSealCopies>>['copies'] }
+  | { kind: 'vm'; guards: AtomicWriteGuard[]; root: string; copies: Awaited<ReturnType<typeof planSealCopies>>['copies']; guard: SealSnapshot['lifecycle'] };
 
 type PreparedDraft = {
   reservation: { term: Quad; number: bigint; graph: string }; metaGraph: string; lifecycleSubject: string; preserved: Quad[]; lifecycleQuads: Quad[];

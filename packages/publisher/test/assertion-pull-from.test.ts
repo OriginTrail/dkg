@@ -550,7 +550,7 @@ describe('rootless assertionPullFrom', () => {
       .toEqual(new Set(finalized.privateQuads.map(key)));
   });
 
-  it.each(['unchanged', 'edited', 'unrelated'])('finishes an interrupted VM base insert only on the original draft (%s)', async mode => {
+  it.each(['unchanged', 'edited', 'unrelated', 'cleanup', 'cleanup-edited'])('finishes an interrupted VM base insert only on the original draft (%s)', async mode => {
     const { publisher, store } = await makePublisher();
     const finalized = await seedShared(publisher, store, { publicQuads: [q(ENTITY_1, SCHEMA, '"first"')] });
     const scope = createGraphKnowledgeAssetScope(finalized.kaUal, finalized.assertionVersion);
@@ -558,7 +558,11 @@ describe('rootless assertionPullFrom', () => {
     await store.insert(finalized.publicQuads.map(row => ({ ...row, graph })));
     await store.dropGraph(finalized.sharedGraphUri);
     const insert = store.insert.bind(store);
-    const broken = vi.spyOn(store, 'insert').mockImplementation(async rows => {
+    const remove = store.delete.bind(store);
+    const broken = mode.startsWith('cleanup') ? vi.spyOn(store, 'delete').mockImplementation(async rows => {
+      if (rows.some(row => row.predicate.endsWith('/draftVmBasePending'))) throw new Error('marker unavailable');
+      return remove(rows);
+    }) : vi.spyOn(store, 'insert').mockImplementation(async rows => {
       if (rows.some(row => row.predicate.endsWith('/draftVmBase'))) throw new Error('marker unavailable');
       return insert(rows);
     });
@@ -572,7 +576,7 @@ describe('rootless assertionPullFrom', () => {
       const before = await read();
       await expect(pull()).rejects.toMatchObject({ code: 'WM_DRAFT_CONFLICT' });
       expect(await read()).toEqual(before);
-    } else if (mode === 'edited') {
+    } else if (mode.endsWith('edited')) {
       await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_2, SCHEMA, '"later"')]);
       await expect(pull()).rejects.toMatchObject({ code: 'WM_DRAFT_CONFLICT' });
       expect(await publisher.assertionQuery(CG, NAME, AGENT)).toContainEqual(expect.objectContaining({ subject: ENTITY_2 }));

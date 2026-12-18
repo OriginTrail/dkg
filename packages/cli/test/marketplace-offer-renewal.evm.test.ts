@@ -264,11 +264,12 @@ it.each(['signer', 'pre-intent', 'retired-swm'])('recovers the latest seller sig
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 120_000);
 
-it('recovers a claimed promotion and confirms overlapping offers in submission order on the same KA', async () => {
-  const agent = await createAgent('OverlapOffers');
-  const cg = 'offers-overlap';
+it.each(['wallet', 'peer'])('recovers a claimed promotion and confirms overlapping offers in order on the same KA (%s)', async owner => {
+  const agent = await createAgent('OverlapOffers-' + owner);
+  const cg = 'offers-overlap-' + owner;
   await agent.createContextGraph({ id: cg, name: cg });
   await agent.registerContextGraph(cg);
+  if (owner === 'peer') Reflect.set(agent, 'defaultAgentAddress', undefined);
   const model = 'urn:test:overlap';
   const serviceId = serviceIdOf(model);
   const name = `offer-${serviceId}`;
@@ -292,6 +293,11 @@ it('recovers a claimed promotion and confirms overlapping offers in submission o
   expect(claimed).toBe(true);
   const reserved = (await agent.assertion.history(cg, name))!.reservedUal!;
   expect(reserved).toBeTruthy();
+  if (owner === 'peer') {
+    const address = await agent.publisher.publisherFallbackAuthorAddress();
+    expect(reserved.toLowerCase()).toContain(address.toLowerCase());
+    expect((await agent.assertion.history(cg, name, { agentAddress: agent.peerId }))?.reservedUal).toBe(reserved);
+  }
   await expect(agent.assertion.replacePublicDraft(cg, name, offer(21))).rejects.toMatchObject({ code: 'KA_PROMOTE_RECOVERY_REQUIRED' });
   const submit = agent.publishFromFinalizedAssertion.bind(agent);
   let release!: () => void;
@@ -308,23 +314,22 @@ it('recovers a claimed promotion and confirms overlapping offers in submission o
     committed.push(Number(JSON.parse(read.bindings[0]!.v)));
     return result;
   });
-  const ops = agent.assertion;
-  const replace = vi.spyOn(ops, 'replacePublicDraft');
-  const getter = vi.spyOn(agent, 'assertion', 'get').mockReturnValue(ops);
+  const replace = vi.spyOn(agent.publisher, 'assertionReplacePublicDraft');
   try {
     const first = publishOfferAsset(agent, cg, name, offer(21));
     await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1), { timeout: 10000 });
     const staged = replace.mock.calls.length;
+    const replacement = agent.assertion.replacePublicDraft(cg, name, offer(22), offer(21));
     const later = offerAssetsIn(agent, cg, () => true).publish(name, offer(22), offer(21));
     const direct = agent.assertion.replaceAndPromotePublicDraft(cg, name, offer(23), offer(22));
     await new Promise(resolve => setImmediate(resolve));
     expect(staged).toBeGreaterThan(0);
     expect(replace).toHaveBeenCalledTimes(staged);
     release();
-    const [one, two] = await Promise.all([first, later, direct]);
-    expect(replace).toHaveBeenCalledTimes(staged + 2);
+    const [one, two] = await Promise.all([first, later, replacement, direct]);
+    expect(replace).toHaveBeenCalledTimes(staged + 3);
     expect(two.kaId).toBe(one.kaId);
     expect(committed).toEqual([21, 22]);
     expect((await agent.assertion.history(cg, name))?.reservedUal).toBe(reserved);
-  } finally { release(); publish.mockRestore(); getter.mockRestore(); replace.mockRestore(); }
+  } finally { release(); publish.mockRestore(); replace.mockRestore(); }
 }, 60_000);

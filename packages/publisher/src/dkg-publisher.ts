@@ -6461,17 +6461,15 @@ export class DKGPublisher implements Publisher {
     const input = { store: this.store, graphManager: this.graphManager, contextGraphId, subGraphName, snapshot,
       readPublicQuads: (graph: string) => this.assertionScopedQuads(graph),
       readPrivateQuads: (scope: GraphKnowledgeAssetScope) => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName) };
-    const copies = await planSealCopies(archive, loaded, layer, async () => {
+    const { copies, guards } = await planSealCopies(archive, loaded, layer, async () => {
       if (!snapshot.seals.some(row => archive.role(row.subject) === 'shared')) return;
       const lifecycle = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
-      const displaced = await displacedVmCopy(input, archive, lifecycle, snapshot.seals);
-      if (displaced) source.push(...displaced.guards);
-      return displaced?.copy;
+      return displacedVmCopy(input, archive, lifecycle, snapshot.seals);
     });
     const shared = active && layer === 'vm' && await activeSharedCopy(input, archive, loaded);
     if (shared) copies.push(shared);
     if (!copies.length && !active) return;
-    await writeSealArchive(this.store, copies, snapshot, pattern => this.deleteStoreByPatternWithoutCount(pattern), active, source);
+    await writeSealArchive(this.store, copies, snapshot, pattern => this.deleteStoreByPatternWithoutCount(pattern), active, [...source, ...guards]);
   }
 
   // ── Working Memory Assertion Operations (spec §6) ───────────────────
@@ -7925,7 +7923,7 @@ export class DKGPublisher implements Publisher {
         const record = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
         const pendingRows = record.bindings.filter(row => row.p === pending.predicate);
         if (pendingRows.length === 1 && pendingRows[0]!.o === pending.object
-          && !record.bindings.some(row => row.p === DRAFT_VM_BASE)
+          && !record.bindings.some(row => row.p === DRAFT_VM_BASE && row.o !== pending.object)
           && await this.wmGraphUri(contextGraphId, agentAddress, name, subGraphName) === wmGraph) {
           const evidence = await verifyExactAssertionDraft({ source, contextGraphId, name, agentAddress, subGraphName,
             fromLayer: sourceLayer, publicQuads: await this.assertionScopedQuads(wmGraph), privateQuads: privateDraft })
@@ -7935,7 +7933,10 @@ export class DKGPublisher implements Publisher {
             });
           if (evidence) {
             await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress, subGraphName);
-            await finishBase();
+            // A failed cleanup leaves the completed base and pending marker
+            // together. In that case only the marker still needs to be removed.
+            if (record.bindings.some(row => row.p === DRAFT_VM_BASE)) await this.store.delete([pending]);
+            else await finishBase();
             return { seeded: evidence.publicTripleCount + evidence.privateTripleCount,
               seededPublic: evidence.publicTripleCount, seededPrivate: evidence.privateTripleCount,
               fromLayer: sourceLayer, contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
