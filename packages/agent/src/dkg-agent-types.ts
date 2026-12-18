@@ -899,6 +899,7 @@ export interface VmReconcileNegativeRecord {
  * and therefore must not acquire a subscription-store dependency.
  */
 export interface SelectedVmReconcileCursorStore {
+  /** Used only with a saver. A read-only watermark cannot be reset after a fork. */
   loadSelectedVmReconcileCursor?(
     deploymentId: string,
     contextGraphId: string,

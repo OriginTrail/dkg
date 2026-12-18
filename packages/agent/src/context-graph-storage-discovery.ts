@@ -24,6 +24,7 @@
  * policy) do not go stale.
  */
 
+import { decodeCheckpoint, EMPTY_CHECKPOINT, encodeCheckpoint, type CheckpointV1 } from './context-graph-discovery-checkpoint.js';
 import type {
   ContextGraphStorageEntry,
   ContextGraphStorageRange,
@@ -52,11 +53,6 @@ export const CONTEXT_GRAPH_STORAGE_DISCOVERY_ID_BUDGET = 128;
 /** Default spacing between two completed refresh generations: one day. */
 export const CONTEXT_GRAPH_STORAGE_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 
-const CHECKPOINT_VERSION = 1;
-const DECIMAL_ID = /^[1-9][0-9]*$/;
-const LOWER_ADDRESS = /^0x[0-9a-f]{40}$/;
-const LOWER_BYTES32 = /^0x[0-9a-f]{64}$/;
-
 /**
  * Durable home of the storage discovery checkpoint. The value is opaque to the
  * store; this module owns its codec. `save` must replace the previous value
@@ -82,6 +78,7 @@ export function createInMemoryContextGraphStorageDiscoveryStore(): ContextGraphS
 export interface ContextGraphStorageDiscoveryRecord extends ContextGraphStorageEntry {
   /** A height rollback was proven for this slot. Creation events alone cannot replace it. */
   readonly forkFenced?: true;
+  readonly observedAtHash?: string;
   readonly observedAtBlock: number;
 }
 
@@ -113,7 +110,7 @@ export interface ContextGraphStorageDiscoveryOptions {
   readonly apply: (
     record: ContextGraphStorageDiscoveryRecord,
     ...source: [origin: 'checkpoint', anchor?: undefined]
-      | [origin: 'read', anchor: { blockHash: string; signal?: AbortSignal; saved?: ContextGraphStorageDiscoveryRecord }]
+      | [origin: 'read', anchor: { blockHash: string; pending?: boolean; signal?: AbortSignal; saved?: ContextGraphStorageDiscoveryRecord }]
   ) => ContextGraphStorageDiscoveryApplyResult | Promise<ContextGraphStorageDiscoveryApplyResult>;
   readonly log?: (message: string) => void;
   readonly pageSize?: number;
@@ -141,22 +138,6 @@ export interface ContextGraphStorageDiscoveryPassResult {
    */
   readonly restored: number;
 }
-
-interface CheckpointV1 {
-  readonly storageAddress: string | null;
-  readonly nextId: bigint;
-  readonly refreshNextId: bigint | null;
-  readonly lastRefreshAt: number | null;
-  readonly entries: ReadonlyMap<string, ContextGraphStorageDiscoveryRecord>;
-}
-
-const EMPTY_CHECKPOINT: CheckpointV1 = Object.freeze({
-  storageAddress: null,
-  nextId: 1n,
-  refreshNextId: null,
-  lastRefreshAt: null,
-  entries: new Map(),
-});
 
 export class ContextGraphStorageDiscovery {
   private checkpoint: CheckpointV1 | undefined;
@@ -267,7 +248,7 @@ export class ContextGraphStorageDiscovery {
         }
         break;
       }
-      const applied = await this.applyRange(range, checkpoint.entries, signal);
+      const applied = await this.applyRange(range, checkpoint, signal);
       discovered += applied.discovered;
       changed += applied.changed;
       checkpoint = await this.commit({
@@ -276,7 +257,7 @@ export class ContextGraphStorageDiscovery {
         // A new catalog is fresh as of its first page; the first refresh is
         // due one interval later, not immediately after the initial pass.
         lastRefreshAt: checkpoint.lastRefreshAt ?? this.now(),
-        entries: applied.entries,
+        entries: applied.entries, pending: applied.pending,
       }, signal);
       read += readCount;
       remaining -= readCount;
@@ -356,13 +337,13 @@ export class ContextGraphStorageDiscovery {
       checkpoint = bound.checkpoint;
       const readCount = Number(range.nextId - fromId);
       if (readCount <= 0) break;
-      const applied = await this.applyRange(range, checkpoint.entries, signal);
+      const applied = await this.applyRange(range, checkpoint, signal);
       discovered += applied.discovered;
       changed += applied.changed;
       checkpoint = await this.commit({
         ...checkpoint,
         refreshNextId: applied.nextId,
-        entries: applied.entries,
+        entries: applied.entries, pending: applied.pending,
       }, signal);
       read += readCount;
       remaining -= readCount;
@@ -388,31 +369,62 @@ export class ContextGraphStorageDiscovery {
     });
   }
 
+  needsProof(id: string): boolean {
+    return this.checkpoint?.pending.has(id) === true;
+  }
+
+  /** Resolve a detached conflict through the same serialized proof and reset
+   * as the scanner, without advancing either enumeration cursor. */
+  reconcileSlot(range: ContextGraphStorageRange, id: string, current: () => boolean, signal: AbortSignal): Promise<boolean> {
+    return this.serialize(async () => {
+      signal.throwIfAborted();
+      await this.restoreOnce();
+      const bound = this.bindStorage(await this.load(), range.storageAddress);
+      const entries = range.entries.filter(row => row.contextGraphId === id);
+      if (bound.reset || entries.length !== 1 || !current()) return false;
+      const checkpoint = bound.checkpoint;
+      const applied = await this.applyRange({ ...range, entries }, checkpoint, signal);
+      await this.commit({ ...checkpoint, entries: applied.entries, pending: applied.pending }, signal);
+      return applied.replaced;
+    });
+  }
+
   private async applyRange(
     range: ContextGraphStorageRange,
-    saved: CheckpointV1['entries'],
+    checkpoint: CheckpointV1,
     signal?: AbortSignal,
   ) {
     let discovered = 0;
     let changed = 0;
+    let replaced = false;
+    const saved = checkpoint.entries;
+    const pending = new Set(checkpoint.pending);
     const entries = new Map(saved);
     let nextId = range.nextId;
     for (const entry of range.entries) {
       signal?.throwIfAborted();
-      const record = Object.freeze({ ...entry, observedAtBlock: range.anchorBlockNumber });
+      const record = Object.freeze({ ...entry, observedAtBlock: range.anchorBlockNumber,
+        ...(/^0x[0-9a-f]{64}$/i.test(range.anchorBlockHash) && { observedAtHash: range.anchorBlockHash.toLowerCase() }) });
       const result = await this.options.apply(record, 'read', {
         blockHash: range.anchorBlockHash, signal, saved: saved.get(record.contextGraphId),
+        ...(pending.has(record.contextGraphId) && { pending: true }),
       });
       if (result.isNew) discovered += 1;
       if (result.changed) changed += 1;
       // A refresh enumerates every ID below nextId, including holes. Keep
       // the old row (if any) for comparison without blocking unrelated IDs.
+      if ((result.checkpoint === 'retry-on-refresh' || result.checkpoint === 'defer')
+        && !saved.has(record.contextGraphId)) pending.add(record.contextGraphId);
       if (result.checkpoint === 'retry-on-refresh') continue;
       if (result.checkpoint === 'defer') {
         // The cursor and its rows commit together. Retry the first
         // unproven identity even if the process restarts before refresh.
         nextId = BigInt(record.contextGraphId);
         break;
+      }
+      if (result.checkpoint === 'replace') {
+        pending.delete(record.contextGraphId);
+        replaced = true;
       }
       const existing = entries.get(record.contextGraphId);
       if (result.checkpoint === 'replace' || !existing || existing.observedAtBlock <= record.observedAtBlock) {
@@ -423,7 +435,7 @@ export class ContextGraphStorageDiscovery {
     // Cancellation after local work leaves the page unsaved on purpose: the
     // next pass replays it, and applying a record twice is a no-op.
     signal?.throwIfAborted();
-    return { discovered, changed, entries, nextId };
+    return { discovered, changed, entries, pending, nextId, replaced };
   }
 
   /**
@@ -483,110 +495,6 @@ function normalizeBudget(value: number | undefined): number {
     throw new RangeError('Context Graph storage discovery idBudget must be a positive integer');
   }
   return value;
-}
-
-function encodeCheckpoint(checkpoint: CheckpointV1): unknown {
-  return {
-    version: CHECKPOINT_VERSION,
-    storageAddress: checkpoint.storageAddress,
-    nextId: checkpoint.nextId.toString(10),
-    refreshNextId: checkpoint.refreshNextId === null ? null : checkpoint.refreshNextId.toString(10),
-    lastRefreshAt: checkpoint.lastRefreshAt,
-    entries: [...checkpoint.entries.values()]
-      .sort((a, b) => compareDecimalIds(a.contextGraphId, b.contextGraphId))
-      .map((record) => ({
-        contextGraphId: record.contextGraphId,
-        owner: record.owner,
-        active: record.active,
-        createdAt: record.createdAt,
-        accessPolicy: record.accessPolicy,
-        publishPolicy: record.publishPolicy,
-        publishAuthority: record.publishAuthority,
-        nameHash: record.nameHash,
-        observedAtBlock: record.observedAtBlock,
-        ...(record.forkFenced ? { forkFenced: true } : {}),
-      })),
-  };
-}
-
-/** Strict decoder: anything malformed yields `undefined` (enumerate afresh). */
-function decodeCheckpoint(raw: unknown): CheckpointV1 | undefined {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const value = raw as Record<string, unknown>;
-  if (value.version !== CHECKPOINT_VERSION) return undefined;
-  const storageAddress = value.storageAddress;
-  if (storageAddress !== null && (typeof storageAddress !== 'string' || !LOWER_ADDRESS.test(storageAddress))) {
-    return undefined;
-  }
-  if (typeof value.nextId !== 'string' || !DECIMAL_ID.test(value.nextId)) return undefined;
-  const nextId = BigInt(value.nextId);
-  let refreshNextId: bigint | null = null;
-  if (value.refreshNextId !== null) {
-    if (typeof value.refreshNextId !== 'string' || !DECIMAL_ID.test(value.refreshNextId)) return undefined;
-    refreshNextId = BigInt(value.refreshNextId);
-  }
-  const lastRefreshAt = value.lastRefreshAt;
-  if (lastRefreshAt !== null && !isNonNegativeSafeInteger(lastRefreshAt)) return undefined;
-  if (!Array.isArray(value.entries)) return undefined;
-  const entries = new Map<string, ContextGraphStorageDiscoveryRecord>();
-  for (const candidate of value.entries) {
-    const record = decodeRecord(candidate);
-    if (record === undefined) return undefined;
-    // Facts never exist beyond the cursor; ignore any that do.
-    if (BigInt(record.contextGraphId) >= nextId) continue;
-    entries.set(record.contextGraphId, record);
-  }
-  return Object.freeze({
-    storageAddress: storageAddress as string | null,
-    nextId,
-    refreshNextId,
-    lastRefreshAt: lastRefreshAt as number | null,
-    entries,
-  });
-}
-
-function decodeRecord(candidate: unknown): ContextGraphStorageDiscoveryRecord | undefined {
-  if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) return undefined;
-  const r = candidate as Record<string, unknown>;
-  if (typeof r.contextGraphId !== 'string' || !DECIMAL_ID.test(r.contextGraphId)) return undefined;
-  if (typeof r.owner !== 'string' || !LOWER_ADDRESS.test(r.owner)) return undefined;
-  if (typeof r.active !== 'boolean') return undefined;
-  if (!isNonNegativeSafeInteger(r.createdAt)) return undefined;
-  if (!isUint8(r.accessPolicy) || !isUint8(r.publishPolicy)) return undefined;
-  if (r.publishAuthority !== null
-    && (typeof r.publishAuthority !== 'string' || !LOWER_ADDRESS.test(r.publishAuthority))) {
-    return undefined;
-  }
-  if (r.nameHash !== null && (typeof r.nameHash !== 'string' || !LOWER_BYTES32.test(r.nameHash))) {
-    return undefined;
-  }
-  if (!isNonNegativeSafeInteger(r.observedAtBlock) || (r.forkFenced !== undefined && r.forkFenced !== true)) return undefined;
-  return Object.freeze({
-    contextGraphId: r.contextGraphId,
-    owner: r.owner,
-    active: r.active,
-    createdAt: r.createdAt as number,
-    accessPolicy: r.accessPolicy as number,
-    publishPolicy: r.publishPolicy as number,
-    publishAuthority: r.publishAuthority as string | null,
-    nameHash: r.nameHash as string | null,
-    observedAtBlock: r.observedAtBlock as number,
-    ...(r.forkFenced ? { forkFenced: true as const } : {}),
-  });
-}
-
-function isNonNegativeSafeInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-}
-
-function isUint8(value: unknown): value is number {
-  return isNonNegativeSafeInteger(value) && value <= 255;
-}
-
-function compareDecimalIds(a: string, b: string): number {
-  const x = BigInt(a);
-  const y = BigInt(b);
-  return x < y ? -1 : x > y ? 1 : 0;
 }
 
 // ----- Chain facts the node keeps per on-chain Context Graph -----

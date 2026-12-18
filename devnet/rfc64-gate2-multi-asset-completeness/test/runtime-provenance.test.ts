@@ -7,6 +7,7 @@ import { test } from 'node:test';
 
 import {
   assertGate2ExecutedRuntimeMatchesBuildV1,
+  prepareGate2RuntimeLaunchReceiptV1,
   buildGate2ExecutedRuntimeManifestV1,
   buildGate2RuntimeManifestFromEntriesV1,
   buildGate2RuntimeProvenanceV1,
@@ -200,4 +201,17 @@ test('public launcher consumes the runtime receipt and publishes the scenario re
   assert.equal(proof.catalog.headDigest, 'head');
   assert.equal(proof.verifiableMemory.graph, 'urn:public:17');
   assert.equal(proof.verifiableMemory.exactProjection, 'projection');
+});
+
+test('both Gate 2 launch paths stop before manifest or scenario loading on HEAD drift', async () => {
+  function runtime() {
+    let head = SOURCE_COMMIT;
+    return {
+      readHead: () => head,
+      build: () => { head = 'c'.repeat(40); },
+      manifest: () => assert.fail('must not create a receipt'),
+    };
+  }
+  assert.throws(() => prepareGate2RuntimeLaunchReceiptV1('.', runtime()), /HEAD changed/);
+  await assert.rejects(launchPublicVm(runtime()), /HEAD changed/);
 });

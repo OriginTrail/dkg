@@ -4886,8 +4886,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
     ) {
       let watermark = 0;
       try {
-        const persisted = await this.config.selectedVmReconcileCursorStore
-          ?.loadSelectedVmReconcileCursor?.(deploymentId, localCgId, onChainId);
+        const cursors = this.config.selectedVmReconcileCursorStore;
+        const persisted = cursors?.saveSelectedVmReconcileCursor && await cursors.loadSelectedVmReconcileCursor?.(deploymentId, localCgId, onChainId);
         if (
           persisted?.deploymentId === deploymentId
           && persisted.contextGraphId === localCgId

@@ -801,6 +801,7 @@ it.each(['matching read', 'discovery'])('recovers a disputed event only after %s
     owner: MOCK_DEFAULT_SIGNER, observedAtBlock: 0,
   }, { source: 'event' });
   const lookup = () => agent.resolveContextGraphOnChainIdReference('#' + id);
+  const proof = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValue(null);
   await expect(lookup()).resolves.toMatchObject({ kind: 'unavailable', onChainId: id });
   const reads = vi.spyOn(chain, 'readContextGraphStorageRange');
   await expect(lookup()).resolves.toMatchObject({ kind: 'unavailable', onChainId: id });
@@ -813,6 +814,7 @@ it.each(['matching read', 'discovery'])('recovers a disputed event only after %s
   }, { source: 'event' });
   reads.mockRejectedValueOnce(new Error('RPC timeout'));
   await expect(lookup()).resolves.toMatchObject({ kind: 'unavailable', onChainId: id });
+  proof.mockRestore();
   const expected = mode === 'matching read' ? cgHash('retired-graph') : nameHash;
   if (mode === 'matching read') Reflect.get(chain, 'contextGraphs').get(contextGraphId).nameHash = expected;
   else await agent.discoverContextGraphsFromStorage();

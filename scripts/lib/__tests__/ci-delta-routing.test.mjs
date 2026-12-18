@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +10,8 @@ import { CI_LANES, WORKSPACE_OWNING_EVM_SCOPES, WORKSPACE_OWNING_LANES, WORKSPAC
 import { CI_MATRICES, COVERAGE_JOBS } from '../ci-lanes.mjs';
 import { PRIMARY_LANE_JOBS, validatePrimaryResults } from '../ci-results.mjs';
 import { EVM_TEST_SCOPES } from '../../ci/evm-test-scopes.mjs';
-import { REPO_ROOT, change, gateNeeds, pullRequestPlan, selectedLanes, sourceFiles, succeeded } from './ci-plan-fixtures.mjs';
+import { CONTROLLER_POLICY_FILES } from '../../ci/trusted-controller-pins.mjs';
+import { REPO_ROOT, TRUSTED_CI_CONTROLLER_SHA, change, gateNeeds, pullRequestPlan, selectedLanes, sourceFiles, succeeded } from './ci-plan-fixtures.mjs';
 import { INSTALL_HOOK_INPUTS } from '../ci-routing.mjs';
 import { BROWSER_SUITE_DEFERRED, jobLane, laneExecution, requirement } from './lane-entrypoints.mjs';
 import { loadReferences, packageImports, traceLaneLoads, workspaceCatalog, workspaceClosure } from './load-graph.mjs';
@@ -343,7 +344,7 @@ test('the Windows lifecycle job follows the agent lane, which covers the closure
   assert.equal(planCi({ eventName: 'push' }).lanes[windowsLane], true);
 });
 
-test('the agent lane covers shared lifecycle inputs while the protected planner skips CLI', () => {
+test('each shared lifecycle input runs Gate 2 exactly once with the pinned planner', t => {
   const { jobs } = parse(fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8'));
   const command = 'pnpm --dir devnet/rfc64-gate2-multi-asset-completeness run test:integration';
   const fallback = jobs['tornado-agent'].steps.filter(step => step.run === command);
@@ -356,10 +357,24 @@ test('the agent lane covers shared lifecycle inputs while the protected planner 
     assert.equal(jobs[job].if, "needs.changes.outputs." + lane + " == 'true'");
     assert.equal(jobs[job].strategy.matrix, "${{ fromJSON(needs.build.outputs.test_matrices)['" + job + "'] }}");
   }
-  // Exercise the protected planner's two output shapes, independent of
-  // the candidate policy (which already routes shared inputs to CLI).
-  for (const selectCli of [true, false]) {
-    const agentRows = CI_MATRICES['tornado-agent'].include.filter(row => row.sidecars && !selectCli);
+  // Repository checks fetch the protected pin before running these tests.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate2-planner-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const file of CONTROLLER_POLICY_FILES) {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), execFileSync('git', [
+      '-C', REPO_ROOT, 'cat-file', 'blob', TRUSTED_CI_CONTROLLER_SHA + ':' + file,
+    ]));
+  }
+  for (const file of ['devnet/rfc64-persistence-lifecycle/process-lifecycle.ts',
+    'devnet/rfc64-persistence-lifecycle/evidence.ts', 'packages/cli/src/cli.ts']) {
+    const changes = path.join(dir, 'changes.z');
+    fs.writeFileSync(changes, Buffer.from('M\0' + file + '\0'));
+    const { lanes } = JSON.parse(execFileSync(process.execPath, [
+      'scripts/ci/plan-ci.mjs', '--event', 'pull_request', '--changes-z', changes,
+    ], { cwd: dir, encoding: 'utf8' }));
+    const selectCli = lanes.bura_cli;
+    const agentRows = CI_MATRICES['tornado-agent'].include.filter(row => lanes.tornado_agent && row.sidecars && !selectCli);
     const cliRows = CI_MATRICES['bura-cli'].include.filter(row => selectCli && row.shard === 1);
     assert.equal(agentRows.length + cliRows.length, 1);
   }

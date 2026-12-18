@@ -11,7 +11,7 @@ afterEach(async () => {
   for (const node of agents.splice(0)) await node.stop();
 });
 
-async function setup(selected = false) {
+async function setup(selected = false, mode?: 'unsaved' | 'same-time' | 'read-only') {
   const chain = new MockChainAdapter();
   const id = 'replacement';
   const nameHash = ethers.id(id);
@@ -34,7 +34,7 @@ async function setup(selected = false) {
         delete: async key => { subscriptions.delete(key); } },
       selectedVmReconcileCursorStore: {
         loadSelectedVmReconcileCursor: async () => cursor,
-        saveSelectedVmReconcileCursor: async row => { cursor = row; },
+        saveSelectedVmReconcileCursor: mode === 'read-only' ? undefined : async row => { cursor = row; },
       },
     });
     agents.push(node);
@@ -48,10 +48,16 @@ async function setup(selected = false) {
   };
   const node = await boot();
   if (!selected) node.subscribeToContextGraph(id);
-  vi.spyOn(chain, 'readContextGraphStorageRange').mockResolvedValueOnce({
-    ...page, entries: [retired], anchorBlockNumber: page.anchorBlockNumber + 1,
-  });
-  await node.discoverContextGraphsFromStorage();
+  const range = vi.spyOn(chain, 'readContextGraphStorageRange');
+  if (mode === 'unsaved') {
+    range.mockResolvedValueOnce({ ...page, entries: [retired], anchorBlockNumber: page.anchorBlockNumber - 1 });
+    expect(await node.readContextGraphStorageIdDetached(retired.contextGraphId)).toMatchObject({ kind: 'entry' });
+  } else {
+    range.mockResolvedValueOnce(mode === 'same-time' ? { ...page, anchorBlockHash: '0x' + 'ab'.repeat(32) } : {
+      ...page, entries: [retired], anchorBlockNumber: page.anchorBlockNumber + 1,
+    });
+    await node.discoverContextGraphsFromStorage();
+  }
   return { chain, id, node, page, retired, store, subscriptions, save, boot, cursor: () => cursor };
 }
 
@@ -217,14 +223,14 @@ it.each([1, 2])('defers an unproven replacement at the same or a higher height (
   const prior = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
   await node.persistDiscoveredContextGraphSubscriptionStrict(id, prior);
   const before = await store.load();
-  const pinned = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValueOnce(retired);
+  const pinned = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValue(retired);
   vi.mocked(chain.readContextGraphStorageRange).mockResolvedValueOnce({ ...page, anchorBlockNumber: page.anchorBlockNumber + delta });
   save.mockClear();
   await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
   vi.mocked(chain.readContextGraphStorageRange).mockResolvedValueOnce({ ...page, anchorBlockNumber: page.anchorBlockNumber + delta });
   expect(await node.readContextGraphStorageIdDetached(retired.contextGraphId)).toMatchObject({ kind: 'unavailable' });
   expect(Reflect.get(node, 'onChainContextGraphFacts').get(retired.contextGraphId)).toMatchObject({ createdAt: retired.createdAt });
-  expect(pinned).toHaveBeenCalledOnce();
+  expect(pinned).toHaveBeenCalledTimes(delta);
   expect(save).not.toHaveBeenCalled();
   expect(node.getSubscribedContextGraphs().get(id)).toMatchObject({ onChainId: prior.onChainId, lastReconciledOrdinal: 19 });
   expect((await store.load())?.entries).toEqual(before?.entries);
@@ -330,4 +336,43 @@ it('replays the subscription save after a partial reset of a selected and subscr
   expect(cursor().watermark).toBe(0);
   expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(0);
   expect(await store.load()).toMatchObject({ entries: [{ createdAt: page.entries[0]!.createdAt }] });
+});
+
+it('carries a disputed hole across restart without hydrating its unverified candidate', async () => {
+  const { node, chain, store, cursor, boot, retired } = await setup(true, 'unsaved');
+  const pinned = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockRejectedValueOnce(
+    new ContextGraphLiveAuthorityUnsupportedError('no hash selector'));
+  await node.discoverContextGraphsFromStorage();
+  expect(await store.load()).toMatchObject({ entries: [], pending: [retired.contextGraphId] });
+  expect(cursor().watermark).toBe(19);
+  const restarted = await boot();
+  await restarted.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(pinned).toHaveBeenCalledTimes(2);
+  expect(cursor().watermark).toBe(0);
+  expect(await store.load()).not.toHaveProperty('pending');
+});
+
+it('uses canonical proof for a different anchor at identical height and creation timestamp', async () => {
+  const { node, chain, cursor } = await setup(true, 'same-time');
+  const pinned = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry');
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(pinned).toHaveBeenCalledOnce();
+  expect(cursor().watermark).toBe(0);
+});
+
+it('recovers a newer proven slot in a detached SDK read without moving the discovery cursor', async () => {
+  const { node, cursor, retired, store } = await setup(true, 'unsaved');
+  expect(await node.readContextGraphStorageIdDetached(retired.contextGraphId)).toMatchObject({ kind: 'entry' });
+  expect(cursor().watermark).toBe(0);
+  expect(await store.load()).toMatchObject({ nextId: '1', entries: [{ forkFenced: true }] });
+});
+
+it('never restores non-resettable selected progress after a replacement', async () => {
+  const { node, cursor, boot, id } = await setup(true, 'read-only');
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(cursor().watermark).toBe(19);
+  for (const agent of [node, await boot()]) {
+    vi.spyOn(agent, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
+    expect((await agent.resolveSelectedVmReconcileTarget(id, () => true)).watermarkBefore).toBe(0);
+  }
 });

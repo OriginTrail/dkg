@@ -345,19 +345,26 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
         return current?.active != null ? { kind: 'entry' }
           : { kind: 'unavailable', detail: 'Context Graph changed while reading storage' };
       }
-      if (current && observation
-        && onChainContextGraphIdentityDiffers(current, onChainContextGraphFactsFromObservation(observation))) {
-        if (current.observedAtBlock === range.anchorBlockNumber) {
+      const discovery = this.getContextGraphStorageDiscovery();
+      const pending = discovery?.needsProof(onChainId);
+      if (observation && (pending || (current
+        && onChainContextGraphIdentityDiffers(current, onChainContextGraphFactsFromObservation(observation))))) {
+        if (!pending && current?.observedAtBlock === range.anchorBlockNumber) {
           const detail = 'Conflicting Context Graph identities at the same block';
           if (current.active === null) disputedFacts.set(current, detail);
           return { kind: 'unavailable', identityConflict: true, detail };
         }
-        if (current.observedAtBlock > range.anchorBlockNumber) return current.active != null
+        if (!pending && current && current.observedAtBlock > range.anchorBlockNumber) return current.active != null
           ? { kind: 'entry' } : { kind: 'unavailable', detail: 'Newer Context Graph status is not known' };
-        // Only discovery can prove a new identity and reset durable
-        // progress. A detached read cannot install it ahead of that pass.
+        // Standalone SDK callers may never run the periodic scanner.
+        // Queue this slot behind any in-flight pass and use its proof path.
         const detail = 'Context Graph identity needs canonical refresh';
-        if (current.active === null) disputedFacts.set(current, detail);
+        if (current?.active === null) disputedFacts.set(current, detail);
+        if (discovery && await runBoundedOperation(
+          signal => discovery.reconcileSlot(range, onChainId,
+            () => this.onChainContextGraphFacts.get(onChainId) === current, signal),
+          { label: 'Context Graph replacement', timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs },
+        )) return { kind: 'entry' };
         return { kind: 'unavailable', identityConflict: true, detail };
       }
       if (!observation) {
