@@ -53,6 +53,16 @@ describe('persistent KA slot ownership', () => {
       .rejects.toMatchObject({ code: 'KA_SLOT_ALREADY_CLAIMED' });
   });
 
+  it('checks the physical slot across namespaces for an owner with only a UAL', async () => {
+    const store = new OxigraphStore();
+    const p = await publisher(store);
+    await p.assertionCreate(CG, 'older', AUTHOR, undefined, allocation);
+    await store.deleteByPattern({ graph: contextGraphMetaUri(CG), predicate: 'http://dkg.io/ontology/kaId' });
+    await expect(p.assertionCreate(CG, 'cross-chain', AUTHOR, undefined, {
+      allocateKaNumber: async () => ({ number: 7n, reservedUal: `did:dkg:other/${AUTHOR}/7` }),
+    })).rejects.toMatchObject({ code: 'KA_SLOT_ALREADY_CLAIMED' });
+  });
+
   it('serializes simultaneous claims across publishers sharing the same store', async () => {
     const store = new OxigraphStore();
     const [a, b] = await Promise.all([publisher(store), publisher(store)]);

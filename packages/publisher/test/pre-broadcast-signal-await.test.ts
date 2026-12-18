@@ -73,7 +73,7 @@ class SignalRecordingChain extends MockChainAdapter {
   }
 }
 
-async function publisherOver(chain: SignalRecordingChain): Promise<{
+async function publisherOver(chain: MockChainAdapter): Promise<{
   publisher: DKGPublisher;
   quads: Quad[];
   precomputedUpdateAttestation: Awaited<ReturnType<typeof buildUpdateSeal>>;
@@ -398,6 +398,34 @@ describe('DKGPublisher.publish awaits the pre-broadcast signal [GH#2270]', () =>
       await publisher.assertionDiscard(CG_ID, 'other', AUTHOR);
     } finally { resume(); transport.emitDestroy(); }
   });
+
+  it.each(['create', 'update'])('does not wait on a second asset from an accepted %s notification', async kind => {
+    const chain = kind === 'create' ? new PublishSignalRecordingChain() : new SignalRecordingChain();
+    const { publisher, quads, precomputedUpdateAttestation } = await publisherOver(chain);
+    await publisher.assertionCreate(CG_ID, 'other', AUTHOR);
+    let entered!: () => void;
+    const accepted = new Promise<void>(resolve => { entered = resolve; });
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    let conflict: unknown;
+    const onBroadcastAccepted = async () => {
+      entered();
+      await gate;
+      try { await publisher.assertionDiscard(CG_ID, 'other', AUTHOR); }
+      catch (error) { conflict = error; }
+    };
+    const sent = kind === 'create'
+      ? publisher.publish({ ...(await publishArgs()), onBroadcastAccepted })
+      : publisher.update(KA_ID, { contextGraphId: CG_ID, quads, precomputedUpdateAttestation, onBroadcastAccepted });
+    await accepted;
+    await publisher.withPinnedAssertionPublish(CG_ID, 'other', AUTHOR, undefined, 'urn:asset:8', async () => {
+      resume();
+      await sent;
+      expect(conflict).toMatchObject({ code: 'PUBLISH_CALLBACK_LOCK_CONFLICT' });
+    });
+    expect(chain.sent).toBe(true);
+    await publisher.assertionDiscard(CG_ID, 'other', AUTHOR);
+  }, 5000);
 
   it('forwards RPC acceptance for a create with its operation kind', async () => {
     const chain = new PublishSignalRecordingChain();

@@ -452,6 +452,12 @@ describe('signed creation through pinned publication', () => {
       ...preSignedAuthorAttestation, signature: { r: signedUpdate.r, vs: signedUpdate.yParityAndS },
     } });
     expect(finalized.status, JSON.stringify(finalized.body)).toBe(200);
+    const vmAccess = () => agent.store.query(`SELECT ?p ?o WHERE { GRAPH <${contextGraphMetaUri(CG_ID)}> {
+      VALUES ?p { <http://dkg.io/ontology/accessPolicy> <http://dkg.io/ontology/allowedPeer> }
+      <${kaUal}> ?p ?o
+    } } ORDER BY ?p ?o`);
+    const priorAccess = await vmAccess();
+    if (!named) expect(priorAccess).toMatchObject({ type: 'bindings', bindings: expect.arrayContaining([expect.anything()]) });
     const allowedPeers = [agent.peerId];
     const promotion = await agent.assertion.promote(CG_ID, ASSERTION_NAME, { agentAddress: spelling, subGraphName,
       ...(named ? {} : { accessPolicy: 'allowList' as const, allowedPeers }) });
@@ -525,6 +531,7 @@ describe('signed creation through pinned publication', () => {
     lifecycle.mockRestore();
     updates.mockRestore();
     expect(updated.status, JSON.stringify(updated.body)).toBe(200);
+    if (!named) expect(await vmAccess()).toEqual(priorAccess);
     expect(submit).toHaveBeenCalledOnce(); // The update used the existing numeric ID.
     expect(retire).toHaveBeenCalledTimes(2);
     await writer;

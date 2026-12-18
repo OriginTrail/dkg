@@ -3725,7 +3725,7 @@ export class DKGPublisher implements Publisher {
         // precise boundary. See P-1 / P-1.2 in BUGS_FOUND.md.
         // GH#2270 PR-3 r4 — the latch, ordering and durable-boundary contract live in the one
         // `createWriteAheadHook` builder shared with `update` (see its doc for the full history).
-        const writeAhead = createWriteAheadHook({ onPhase, onBeforeBroadcast, operationKind: 'create' });
+        const writeAhead = createWriteAheadHook({ onPhase, onBeforeBroadcast, onBroadcastAccepted, operationKind: 'create' });
         const emitWriteAheadStart = writeAhead.emitWriteAheadStart;
         // OT-RFC-43 Option 1 — reserve the deterministic packed kaId for this
         // author BEFORE the on-chain mint, so the UAL is known pre-tx and the
@@ -3850,8 +3850,7 @@ export class DKGPublisher implements Publisher {
               vs: ack.signatureVS,
             })),
             onBroadcast: emitWriteAheadStart,
-            onBroadcastAccepted: (signal) =>
-              onBroadcastAccepted?.({ ...signal, operationKind: 'create' }),
+            onBroadcastAccepted: writeAhead.emitBroadcastAccepted,
             ...(writeAhead.onBeforeReplacementBroadcast
               ? { onBeforeReplacementBroadcast: writeAhead.onBeforeReplacementBroadcast }
               : {}),
@@ -5179,7 +5178,7 @@ export class DKGPublisher implements Publisher {
     let earlyReturn: PublishResult | undefined;
     // GH#2270 PR-3 r4 — the same one write-ahead hook the publish path consumes; the ordering
     // contract (latch, phases first, durable callback LAST) has exactly one owner now.
-    const writeAhead = createWriteAheadHook({ onPhase, onBeforeBroadcast, operationKind: 'update' });
+    const writeAhead = createWriteAheadHook({ onPhase, onBeforeBroadcast, onBroadcastAccepted, operationKind: 'update' });
     const emitWriteAheadStart = writeAhead.emitWriteAheadStart;
     // CRITICAL CORRECTNESS INVARIANT (consensus): the digest fields the
     // peers sign MUST be byte-identical to what the on-chain update tx
@@ -5337,8 +5336,7 @@ export class DKGPublisher implements Publisher {
               vs: ack.signatureVS,
             })),
             onBroadcast: emitWriteAheadStart,
-            onBroadcastAccepted: (signal) =>
-              onBroadcastAccepted?.({ ...signal, operationKind: 'update' }),
+            onBroadcastAccepted: writeAhead.emitBroadcastAccepted,
             ...(writeAhead.onBeforeReplacementBroadcast
               ? { onBeforeReplacementBroadcast: writeAhead.onBeforeReplacementBroadcast }
               : {}),

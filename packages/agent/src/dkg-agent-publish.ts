@@ -2225,8 +2225,13 @@ export class PublishMethods extends DKGAgentBase {
           ? { privateMerkleRoot: canonicalPrivateMerkleRoot }
           : {}),
         privateTripleCount: canonicalParts.privateQuads.length,
-        accessPolicy: opts?.accessPolicy,
-        allowedPeers: opts?.allowedPeers,
+        // Pinned updates validate the SWM envelope above. Update gossip
+        // cannot carry a policy change, so retain the confirmed VM policy
+        // on the publisher just as replicas do.
+        ...(!opts?.[INTERNAL_PINNED_UPDATE] && {
+          accessPolicy: opts?.accessPolicy,
+          allowedPeers: opts?.allowedPeers,
+        }),
         trustedNonManifestCatalogTriples:
           trustedUpdateCatalogTriples,
         v10UpdateACKProvider,
