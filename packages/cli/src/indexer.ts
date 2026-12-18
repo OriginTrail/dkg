@@ -46,7 +46,7 @@ export interface SourceOwner {
   preserveValidPaths?: boolean;
 }
 
-export function sourceIdentity(repoRoot: string, filePath: string, owner: SourceOwner, logicalPath = filePath) {
+export function sourceIdentity(repoRoot: string, filePath: string, owner: SourceOwner, logicalPath = filePath, testSourcePath = logicalPath) {
   const path = relative(repoRoot, logicalPath).split(sep);
   const original = path.join('/');
   // Reserve a disjoint absolute path for malformed legacy IRIs. A valid
@@ -58,7 +58,7 @@ export function sourceIdentity(repoRoot: string, filePath: string, owner: Source
     return owner.preserveValidPaths && isAbsoluteRfc3987IriV1(legacy) ? legacy : scheme + escaped + suffix;
   }
   return {
-    repoRoot, filePath, logicalPath, owner, moduleUri: iri('file:', ''),
+    repoRoot, filePath, logicalPath, testSourcePath, owner, moduleUri: iri('file:', ''),
     symbolUri: (name: string, kind: string, declarationId?: number) =>
       iri('symbol:', '/' + kind + '/' + encodeURIComponent(name) + (declarationId === undefined ? '' : '#' + declarationId)),
   };
@@ -225,13 +225,14 @@ async function indexTypeScriptFile(identity: SourceIdentity, resolveTarget: Reso
   }
 
   // Check for test file
-  const rel = relative(repoRoot, filePath);
+  const rel = relative(repoRoot, identity.testSourcePath).split(sep).join('/');
   const testCandidates = [
-    rel.replace('/src/', '/test/').replace('.ts', '.test.ts'),
-    rel.replace('/src/', '/test/').replace('.ts', '.spec.ts'),
+    rel.replace(/(^|\/)src\//, '$1test/').replace(/\.tsx?$/, '.test.ts'),
+    rel.replace(/(^|\/)src\//, '$1test/').replace(/\.tsx?$/, '.spec.ts'),
+    rel.replace(/\.tsx?$/, '.test.ts'), rel.replace(/\.tsx?$/, '.spec.ts'),
   ];
   for (const tc of testCandidates) {
-    if (existsSync(join(repoRoot, tc))) {
+    if (tc !== rel && existsSync(join(repoRoot, tc))) {
       quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}testFile`), object: uri(resolveTarget(join(repoRoot, tc))), graph });
       break;
     }
@@ -289,13 +290,14 @@ async function indexJavaScriptFile(identity: SourceIdentity, resolveTarget: Reso
     }
   }
 
-  const rel = relative(repoRoot, filePath);
+  const rel = relative(repoRoot, identity.testSourcePath).split(sep).join('/');
   const testCandidates = [
-    rel.replace('/src/', '/test/').replace(/\.jsx?$/, '.test.js'),
-    rel.replace('/src/', '/test/').replace(/\.jsx?$/, '.spec.js'),
+    rel.replace(/(^|\/)src\//, '$1test/').replace(/\.jsx?$/, '.test.js'),
+    rel.replace(/(^|\/)src\//, '$1test/').replace(/\.jsx?$/, '.spec.js'),
+    rel.replace(/\.jsx?$/, '.test.js'), rel.replace(/\.jsx?$/, '.spec.js'),
   ];
   for (const tc of testCandidates) {
-    if (existsSync(join(repoRoot, tc))) {
+    if (tc !== rel && existsSync(join(repoRoot, tc))) {
       quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}testFile`), object: uri(resolveTarget(join(repoRoot, tc))), graph });
       break;
     }
@@ -364,15 +366,15 @@ async function indexPythonFile(identity: SourceIdentity, resolveTarget: ResolveT
     if (ret) quads.push({ subject: fnUri, predicate: uri(`${DEVGRAPH}returnType`), object: literal(ret), graph });
   }
 
-  const rel = relative(repoRoot, filePath);
-  const baseRel = rel.replace('/src/', '/test/').replace(/\.py$/, '');
+  const rel = relative(repoRoot, identity.testSourcePath).split(sep).join('/');
+  const baseRel = rel.replace(/(^|\/)src\//, '$1test/').replace(/\.py$/, '');
   const testCandidates = [
     `${baseRel}_test.py`,
     `${baseRel}.test.py`,
-    rel.replace('/src/', '/tests/'),
+    rel.replace(/(^|\/)src\//, '$1tests/'),
   ];
   for (const tc of testCandidates) {
-    if (existsSync(join(repoRoot, tc))) {
+    if (tc !== rel && existsSync(join(repoRoot, tc))) {
       quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}testFile`), object: uri(resolveTarget(join(repoRoot, tc))), graph });
       break;
     }
@@ -638,7 +640,8 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   const sources = new Map<string, Source>();
   function register(file: string, owner: SourceOwner, extractor: LanguageExtractor) {
     if (sources.has(file)) return;
-    sources.set(file, { identity: sourceIdentity(repoRoot, file, owner, legacyRootIds ? legacyPaths.get(file) : undefined), extractor });
+    const route = legacyPaths.get(file);
+    sources.set(file, { identity: sourceIdentity(repoRoot, file, owner, legacyRootIds ? route : undefined, route), extractor });
   }
   // Preserve the public package/language emission order across scan routes.
   const grouped = new Map(packages.map(pkg => [pkg.dir,

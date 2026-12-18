@@ -76,12 +76,18 @@ function natSpec(node: AstNode): string | null {
 }
 
 function decodeParameters(parameters: AstNode | undefined) {
+  if (parameters != null && (typeof parameters !== 'object' || Array.isArray(parameters))) {
+    throw new Error('Malformed Solidity parameter list');
+  }
   const items = parameters?.parameters ?? [];
   if (!Array.isArray(items)) throw new Error('Malformed Solidity parameter list');
-  const decoded = items.map((p: AstNode) => ({
-    type: typeString(p) ?? (p.typeName as { name?: string })?.name ?? null,
-    name: p.name,
-  }));
+  const decoded = items.map((p: AstNode) => {
+    if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error('Malformed Solidity parameter');
+    const type = typeString(p) ?? (p.typeName as { name?: unknown } | undefined)?.name ?? null;
+    if (type !== null && typeof type !== 'string') throw new Error('Malformed Solidity parameter type');
+    if (p.name !== undefined && typeof p.name !== 'string') throw new Error('Malformed Solidity parameter name');
+    return { type, name: p.name ?? '' };
+  });
   return {
     types: decoded.map(p => p.type),
     display: decoded.map(p => [p.type ?? '<?>', p.name].filter(Boolean).join(' ')).join(', '),
@@ -89,8 +95,13 @@ function decodeParameters(parameters: AstNode | undefined) {
 }
 
 function typeString(node: AstNode): string | null {
-  const td = (node as { typeDescriptions?: { typeString?: string } }).typeDescriptions;
-  return td?.typeString ?? null;
+  const td = node.typeDescriptions;
+  if (td == null) return null;
+  if (typeof td !== 'object' || Array.isArray(td)) throw new Error('Malformed Solidity type description');
+  const type = (td as { typeString?: unknown }).typeString;
+  if (type == null) return null;
+  if (typeof type !== 'string') throw new Error('Malformed Solidity type string');
+  return type;
 }
 
 // Walk an AST subtree and invoke `visitor` on each descendant. Safe against
@@ -176,6 +187,7 @@ function declareSymbol(
   ctx: IndexContext, node: AstNode, contract: string, kind: string, name: string, types: readonly (string | null)[] = [],
 ) {
   if (!Number.isSafeInteger(node.id)) throw new Error('Missing declaration ID');
+  if (typeof contract !== 'string' || typeof name !== 'string') throw new Error('Malformed Solidity declaration name');
   const target = ctx.identity.symbolUri(name || '_', kind, kind === 'contract' ? undefined : node.id);
   ctx.symbols.push({ id: node.id, kind, target, key: JSON.stringify([contract, kind, name, types]) });
   return { target };

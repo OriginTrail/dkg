@@ -200,6 +200,52 @@ describe('indexRepository', () => {
     expect(validateWritableQuads('index', quads)).toBeNull();
   });
 
+  it('distinguishes exact parent exclusions from descendant patterns', async () => {
+    await write(join(repoRoot, 'packages/outer/package.json'), '{"name":"outer"}');
+    await write(join(repoRoot, 'packages/outer/inner/package.json'), '{"name":"inner"}');
+    await write(join(repoRoot, 'packages/outer/inner/src/child.ts'), 'export const child = true;');
+    for (const exclusion of ['packages/outer', 'packages/outer/**']) {
+      await write(join(repoRoot, 'pnpm-workspace.yaml'),
+        `packages: ['packages/outer', 'packages/outer/inner', '!${exclusion}']`);
+      const { quads } = await indexRepository(repoRoot);
+      expect(quads.some(q => q.object === 'pkg:outer')).toBe(false);
+      expect(quads.some(q => q.subject.endsWith('/child.ts'))).toBe(exclusion === 'packages/outer');
+    }
+  });
+
+  it('keeps logical sibling tests writable even for a redirected workspace src', async () => {
+    const dir = join(repoRoot, 'packages/redirect');
+    await write(join(dir, 'package.json'), '{"name":"redirect"}');
+    for (const ext of ['ts', 'js', 'py']) {
+      await write(join(dir, 'lib/code/sample file.' + ext), 'value = 1');
+      await write(join(dir, 'test/sample file.test.' + ext), 'check = 1');
+    }
+    await symlink(join(dir, 'lib/code'), join(dir, 'src'), 'junction');
+    for (const legacyRootIds of [true, false]) {
+      const { quads } = await indexRepository(repoRoot, { legacyRootIds });
+      expect(validateWritableQuads('index', quads)).toBeNull();
+      for (const ext of ['ts', 'js', 'py']) {
+        const target = 'file:/packages/redirect/test/sample%20file.test.' + ext;
+        expect(quads.some(q => q.subject === target && q.object.endsWith('#CodeModule'))).toBe(false);
+        expect(quads.filter(q => q.subject.endsWith('/sample%20file.' + ext) && q.predicate.endsWith('#testFile'))
+          .map(q => q.object)).toEqual([target]);
+      }
+    }
+  });
+
+  it('never links a Python entry point as its own test', async () => {
+    await write(join(repoRoot, 'package.json'), '{"name":"app"}');
+    await write(join(repoRoot, 'entry.py'), 'value = 1');
+    const links = async () => (await indexRepository(repoRoot)).quads.filter(q =>
+      q.subject.endsWith('/entry.py') && q.predicate.endsWith('#testFile'));
+    expect(await links()).toEqual([]);
+    await write(join(repoRoot, 'entry_test.py'), 'check = 1');
+    const test = (await indexRepository(repoRoot)).quads.find(q =>
+      q.subject.endsWith('/entry_test.py') && q.object.endsWith('#CodeModule'));
+    expect(test).toBeDefined();
+    expect((await links()).map(q => q.object)).toEqual([test!.subject]);
+  });
+
   it('links a root source to the exact emitted test module', async () => {
     await write(join(repoRoot, 'package.json'), '{"name":"app"}');
     await write(join(repoRoot, 'src/sample file.ts'), 'export const value = 1;');

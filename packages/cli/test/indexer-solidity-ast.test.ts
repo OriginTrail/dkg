@@ -233,6 +233,7 @@ describe('indexSolidityBuildInfo', () => {
       await write(join(root, 'pnpm-workspace.yaml'), "packages: ['packages/*']");
       await write(join(pkg, 'package.json'), '{"name":"token"}');
       await write(join(pkg, 'shared/Token.sol'), 'contract Token {}');
+      await write(join(pkg, 'shared/Unrelated.ts'), 'export const other = true;');
       await mkdir(join(pkg, 'contracts'));
       await symlink(join(pkg, 'shared'), join(pkg, 'contracts/shared'), 'junction');
       await symlink(join(pkg, 'shared'), join(pkg, 'contracts/another'), 'junction');
@@ -245,6 +246,7 @@ describe('indexSolidityBuildInfo', () => {
       const fallback = await indexRepository(root);
       expect(fallback.quads.some(row => row.subject.includes('shared/Token.sol'))).toBe(true);
       expect(fallback.quads.some(row => row.subject.includes('Skip.sol'))).toBe(false);
+      expect(fallback.quads.some(row => row.subject.includes('Unrelated.ts'))).toBe(false);
       const { quads } = await indexRepository(root, { solidityAst: true });
       expect(quads.filter(row => row.object === typeOf('Contract')).map(row => row.subject))
         .toEqual([expect.stringContaining('packages/token/shared/Token.sol')]);
@@ -646,7 +648,8 @@ describe('indexSolidityBuildInfo', () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
-  it.each([false, true])('isolates malformed sources before selecting compiler output (reversed %s)', async reverse => {
+  it.each([false, true, 'parameter type', 'parameter name', 'declaration name'])(
+    'isolates malformed sources before selecting compiler output (case %s)', async reverse => {
     const root = await mkdtemp(join(tmpdir(), 'dkg-bad-ast-'));
     try {
       const source = 'contracts/Token.sol';
@@ -666,7 +669,11 @@ describe('indexSolidityBuildInfo', () => {
         unit.absolutePath = path;
         const contract = unit.nodes.find((node: { nodeType: string }) => node.nodeType === 'ContractDefinition');
         // Fail only after the contract, its members and their references were staged.
-        if (offset === 2000) contract.nodes.push({ nodeType: 'ModifierDefinition', name: 'missingId' });
+        if (offset === 2000 && typeof reverse === 'string') {
+          contract.nodes.push({ nodeType: 'EventDefinition', id: 2801, name: reverse === 'declaration name' ? [] : 'Test',
+            parameters: { parameters: [{ name: reverse === 'parameter name' ? [] : 'amount',
+              typeDescriptions: { typeString: reverse === 'parameter type' ? {} : 'uint256' } }] } });
+        } else if (offset === 2000) contract.nodes.push({ nodeType: 'ModifierDefinition', name: 'missingId' });
         else contract.baseContracts = [{ baseName: { name: 'MissingBase', referencedDeclaration: 2010 } }];
         return [path, { ast: unit }];
       }));

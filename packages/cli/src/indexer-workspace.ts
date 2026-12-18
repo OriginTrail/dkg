@@ -108,11 +108,15 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   // repository. A globstar matches zero or more directory levels but
   // never recursively follows symlinks or vendored dependency trees.
   async function expand(dir: string, parts: string[], index: number): Promise<void> {
-    if ((dir !== root && isExcluded(relative(root, dir))) || !existsSync(dir)) return;
+    // Exclusions select packages. An excluded parent can still have a
+    // selected child. Check containment at every step and filter both paths
+    // at the leaf in addPackage.
+    if (!existsSync(dir)) return;
+    const excludedHere = dir !== root && isExcluded(relative(root, dir));
+    if (excludedHere && (index === parts.length || outsideRoot(await realpath(dir)))) return;
     const actual = await checkedPath(dir);
     if (!(await lstat(actual)).isDirectory()) return;
     if (index === parts.length) return addPackage(dir);
-    if (actual !== root && isExcluded(relative(root, actual))) return;
     const part = parts[index]!;
     if (!/[*?[{(]/.test(part)) return expand(join(dir, part), parts, index + 1);
     const deep = part === '**';
@@ -227,7 +231,10 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
       }
     }
     // Only discovery extends the work list, after the current walk ends.
-    for (const link of links.sort()) await prepareRoot(owner, relative(owner, link), routes, true);
+    if (links.length && routes.has('.sol')) {
+      const solidity = new Map([['.sol', routes.get('.sol')!]]);
+      for (const link of links.sort()) await prepareRoot(owner, relative(owner, link), solidity, true);
+    }
   }
   return {
     canonicalTarget,
