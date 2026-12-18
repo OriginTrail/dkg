@@ -1807,13 +1807,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     };
   }
 
-  /**
-   * OT-RFC-38 / LU-6 Phase B: chain-backed participant-agent allowlist
-   * parity for the mock. Mirrors {@link getContextGraphAccessPolicy}
-   * shape. Returns an empty array when the CG is unknown or has no
-   * `participantAgents` field set on the mock state — matching the
-   * Solidity getter's behavior on unregistered ids.
-   */
+  /** Mirror the Solidity getter's empty roster for unregistered IDs (OT-RFC-38). */
   async getContextGraphParticipantAgents(contextGraphId: bigint): Promise<string[]> {
     const cg = this.contextGraphs.get(contextGraphId);
     if (!cg) return [];
@@ -1822,24 +1816,18 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     return agents.map((a) => ethers.getAddress(a));
   }
 
-  /**
-   * Live single-read mirror, composed from the three point reads so tests that
-   * stub any of them keep observing exactly the calls they did before.
-   */
+  /** Compose the live read from the same conditional point reads used offline. */
   async getContextGraphLiveAuthority(
     contextGraphId: bigint,
     options: ContextGraphLiveAuthorityReadOptions = {},
   ): Promise<ContextGraphLiveAuthority | null> {
     options.signal?.throwIfAborted();
-    // Sequential and conditional on purpose: the three-read path this mirrors
-    // never read the policy of an inactive graph nor the roster of a public
-    // one, and suites that stub the point reads observe exactly those calls.
-    // Never `null`: the mock has no "minted but burned" state, and a graph the
-    // mock does not know is exactly what a stubbed liveness probe describes.
-    // Same call arity as the point-read wiring this replaces: options only when
-    // a signal is present. Note the agent now always supplies one on this path
-    // (the read is shared in flight, so a timed-out caller must be able to
-    // leave it), so a spy should pin the id rather than the whole call.
+    // The mock has no burned state. Probe liveness before policy and fetch
+    // the roster only for private graphs. Keep the original point-read arity
+    // when no signal is supplied so callers can observe the same arguments.
+    // Shared reads supply a signal so timed-out callers can detach.
+    // Probes should match the ID independently of those options.
+    // An inactive graph returns an explicit inactive result.
     const readOptions = options.signal === undefined ? undefined : { signal: options.signal };
     const live = await (readOptions === undefined
       ? this.isContextGraphActiveOnChain(contextGraphId)
@@ -1851,6 +1839,18 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     if (accessPolicy !== 1) return { active: true, accessPolicy, participantAgents: [] };
     const participantAgents = await this.getContextGraphParticipantAgents(contextGraphId);
     return { active: true, accessPolicy, participantAgents };
+  }
+
+  /** Read the name and authority from a single in-memory state, without yielding. */
+  async getNamedContextGraphLiveAuthority(
+    contextGraphId: bigint, expectedNameHash: string, options: ChainReadOptions = {},
+  ): Promise<ContextGraphLiveAuthority> {
+    options.signal?.throwIfAborted();
+    const cg = this.contextGraphs.get(contextGraphId);
+    if (!cg?.nameHash || cg.nameHash === ethers.ZeroHash || cg.nameHash !== expectedNameHash.toLowerCase()) {
+      throw new Error('Context Graph name changed at the live authority block');
+    }
+    return { active: cg.active, accessPolicy: cg.accessPolicy, participantAgents: [...cg.participantAgents] };
   }
 
   /** Offline-development mirror of the finalized RFC-64 authority snapshot. */

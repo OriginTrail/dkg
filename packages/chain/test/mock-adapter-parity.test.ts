@@ -649,6 +649,24 @@ describe('MockChainAdapter API parity with EVMChainAdapter [CH-8]', () => {
     })).rejects.toThrow(/duplicate participant agent/);
   });
 
+  it('pins a named read to the registered graph and isolates its participant snapshot', async () => {
+    const owner = '0x' + '11'.repeat(20);
+    const mock = new MockChainAdapter('mock:31337', owner);
+    const nameHash = '0x' + 'ab'.repeat(32);
+    const { contextGraphId: id } = await mock.createOnChainContextGraph({
+      accessPolicy: 1, publishPolicy: 0, nameHash, participantAgents: [owner],
+    });
+    const snapshot = await mock.getNamedContextGraphLiveAuthority(id, '0x' + 'AB'.repeat(32));
+    expect(snapshot).toEqual({ active: true, accessPolicy: 1, participantAgents: [owner] });
+    snapshot.participantAgents.pop();
+    expect((await mock.getNamedContextGraphLiveAuthority(id, nameHash)).participantAgents).toEqual([owner]);
+    await expect(mock.getNamedContextGraphLiveAuthority(id, '0x' + 'cd'.repeat(32))).rejects.toThrow('name changed');
+    await expect(mock.getNamedContextGraphLiveAuthority(id + 1n, nameHash)).rejects.toThrow('name changed');
+    await expect(mock.getNamedContextGraphLiveAuthority(id, nameHash, {
+      signal: AbortSignal.abort(new Error('cancelled')),
+    })).rejects.toThrow('cancelled');
+  });
+
   it('requires explicit accessPolicy and publishPolicy (no silent public/open default)', async () => {
     // Codex PR #595 round-5: making the policy fields optional with
     // permissive defaults (accessPolicy=0, publishPolicy=1) silently
