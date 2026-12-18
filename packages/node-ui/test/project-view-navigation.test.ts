@@ -742,7 +742,7 @@ describe('ProjectView entity detail navigation', () => {
     }
   });
 
-  it.each([{ status: 503 }, { name: 'TimeoutError' }])('retains mixed activity and retries after %o without another change', async failure => {
+  it.each([{ status: 429, retryAfterMs: 8_000 }, { status: 503 }, { name: 'TimeoutError' }])('retains mixed activity and retries after %o without another change', async failure => {
     const previous = useAgentsStore.getState().nodeStatus;
     const read = vi.spyOn(peerApi, 'peerPromotions');
     const row = (eventUri: string) => ({ eventUri, agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
@@ -759,7 +759,10 @@ describe('ProjectView entity detail navigation', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
       expect(read).toHaveBeenCalledTimes(2);
       expect(query('open-activity-entity').dataset.events).toBe('urn:workspace,urn:catalog');
-      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      const wait = failure.retryAfterMs ?? 5_000;
+      await act(async () => { await vi.advanceTimersByTimeAsync(wait - 1); });
+      expect(read).toHaveBeenCalledTimes(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
       expect(read).toHaveBeenCalledTimes(3);
       expect(query('open-activity-entity').dataset.events).toBe('urn:workspace');
       await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });

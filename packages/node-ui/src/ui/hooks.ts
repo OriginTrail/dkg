@@ -41,7 +41,7 @@ export function useViewFetch<A extends ViewParam[], T>(
   return useRead(view.load, params, intervalMs, { enabled: options.enabled, view });
 }
 
-type ReadFailure = { message: string; status?: number; name?: string };
+type ReadFailure = { message: string; status?: number; name?: string; retryAfterMs?: number };
 
 function useRead<T>(
   fetcher: (signal: AbortSignal) => Promise<T>,
@@ -97,7 +97,7 @@ function useRead<T>(
             : 'API token required — enter it at the top of the page.' });
           return;
         }
-        setError({ scope, message: err?.message ?? 'Request failed', status: err?.status, name: err?.name });
+        setError({ scope, message: err?.message ?? 'Request failed', status: err?.status, name: err?.name, retryAfterMs: err?.retryAfterMs });
       }
     } finally {
       if (request.current === controller) {

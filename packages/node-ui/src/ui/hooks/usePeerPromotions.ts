@@ -14,13 +14,14 @@ export function usePeerPromotions(contextGraphId: string | undefined, active = t
   // outcome for this graph, never a superseded request or a prior scope.
   const { refreshIfIdle, data, failure } = result;
   const retry = failure
-    ? (failure.status === 503 || failure.name === 'TimeoutError') && failure
+    ? (failure.status === 429 || failure.status === 503 || failure.name === 'TimeoutError') && failure
     : data?.retryable && data;
+  const delay = Math.min(2_147_483_647, Math.max(1_000, failure?.retryAfterMs ?? 5_000));
   useEffect(() => {
     if (!active || !contextGraphId || !peer || !retry) return;
-    const timer = setTimeout(refreshIfIdle, 5_000);
+    const timer = setTimeout(refreshIfIdle, delay);
     return () => clearTimeout(timer);
-  }, [retry, active, contextGraphId, peer, refreshIfIdle]);
+  }, [retry, delay, active, contextGraphId, peer, refreshIfIdle]);
   const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
   useNodeEvents(event => {
     if (!active || !contextGraphId || !peer || pending.current !== null) return;

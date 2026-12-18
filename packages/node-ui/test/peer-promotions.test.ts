@@ -44,3 +44,10 @@ it('keeps readable events and the overflow row while requesting another partial-
   expect(await peerPromotions('cg')).toEqual({ events, retryable: true });
   expect(await peerPromotions('cg')).toEqual({ events: events.slice(0, 40), retryable: false });
 });
+
+it('exposes the server retry delay for rate-limited feeds', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ error: 'busy' }, {
+    status: 429, headers: { 'Retry-After': '8' },
+  })));
+  await expect(peerPromotions('cg')).rejects.toMatchObject({ status: 429, retryAfterMs: 8_000 });
+});

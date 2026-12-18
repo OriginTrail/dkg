@@ -18,7 +18,7 @@ export function authHeaders(): Record<string, string> {
 export class HttpError extends Error {
   status: number;
   body?: unknown;
-  constructor(status: number, message?: string, body?: unknown) {
+  constructor(status: number, message?: string, body?: unknown, readonly retryAfterMs?: number) {
     super(message ?? `HTTP ${status}`);
     this.status = status;
     this.body = body;

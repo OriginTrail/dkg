@@ -24,6 +24,16 @@ export function broadcastMemoryChange(registry: DaemonSseRegistry, event: Memory
   registry.broadcastGraph(event.contextGraphId, encode(event), event.layers, fallback);
 }
 
+function authorizedGraphMessage(
+  id: string, frame: Partial<GraphFrame> & { message: string }, decision: Awaited<ReturnType<GraphGuard>> | null,
+): string | undefined {
+  if (decision === true) return frame.message;
+  if (decision !== 'wm-refresh' || !frame.layers?.includes('wm')) return;
+  // A local draft grant covers no peer, operation, counts or other layers.
+  const data = { contextGraphId: id, layers: ['wm'], operation: 'refresh', timestamp: new Date().toISOString() };
+  return 'event: memory_graph_changed\ndata: ' + JSON.stringify(data) + '\n\n';
+}
+
 /** HTTP-layer owner for the daemon's permanent SSE response state. */
 export interface DaemonSseRegistry {
   readonly size: number;
@@ -43,6 +53,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
     frames: Frame[];
     pending: Map<string, Frame>;
     close: () => void;
+    checking?: boolean;
     heartbeat?: ReturnType<typeof setInterval>;
   };
   const responses = new Map<ServerResponse, Registration>();
@@ -65,17 +76,20 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
       const { id, retryKey } = frame;
       let message = frame.message;
       let allowed = id === undefined;
+      let timedOut = false;
       if (id !== undefined && canRead) {
         const { signal } = registration.lifetime;
         // A stalled authority read must not block unrelated frames or
         // heartbeat delivery. An expired check never authorizes a write.
+        registration.checking = true;
         const deadline = new AbortController();
         const timer = setTimeout(() => deadline.abort(), 5_000);
         timer.unref?.();
         const guard = AbortSignal.any([signal, deadline.signal]);
         try {
           const decision = await resolveWithinAbort(() => canRead(id, guard, frame.layers), guard).catch(() => false);
-          const result = deadline.signal.aborted ? 'retry' : decision;
+          timedOut = deadline.signal.aborted;
+          const result = timedOut ? 'retry' : decision;
           // A VM notification cannot replace a missed SWM refresh for
           // the same graph. Coalesce only equivalent layer selections.
           if (retryKey && !signal.aborted) {
@@ -88,16 +102,20 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
               registration.pending.set(retryKey, { ...frame, fallback: undefined });
             } else registration.pending.delete(retryKey);
           }
-          allowed = result === true;
-          if (result === 'wm-refresh' && frame.layers?.includes('wm')) {
-            // A local draft grant covers no peer, operation, counts or other layers.
-            const data = { contextGraphId: id, layers: ['wm'], operation: 'refresh', timestamp: new Date().toISOString() };
-            message = 'event: memory_graph_changed\ndata: ' + JSON.stringify(data) + '\n\n';
-            allowed = true;
-          }
-        } finally { clearTimeout(timer); }
+          const projected = authorizedGraphMessage(id, frame, result);
+          allowed = projected !== undefined;
+          if (allowed) message = projected!;
+        } finally { registration.checking = false; clearTimeout(timer); }
       }
       if (responses.get(response) !== registration) return;
+      if (timedOut) {
+        // One stalled check bounds the wait for unrelated traffic. Keep
+        // graph order stable and use the same credential and drain checks.
+        if (frame.fallback) frames[0] = frame.fallback;
+        else frames.shift();
+        frames.sort((a, b) => Number(a.id !== undefined) - Number(b.id !== undefined));
+        continue;
+      }
       if (!allowed && frame.fallback) {
         // Re-enter the queue at this position for a separate graph check.
         frames[0] = frame.fallback;
@@ -149,7 +167,8 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
       registration.heartbeat = setInterval(() => {
         // Traffic replaces a keepalive, but must not starve a deferred
         // refresh. Retry at the tail behind any guard or outstanding drain.
-        if (!registration.frames.length) enqueue(response, registration, ': heartbeat\n\n');
+        if (!registration.frames.length || (registration.checking && registration.frames.length < 128
+          && registration.frames.every(frame => frame.id !== undefined))) enqueue(response, registration, ': heartbeat\n\n');
         for (const [key, { id, message, layers }] of registration.pending) {
           if (registration.frames.length >= 128 || registration.lifetime.signal.aborted) break;
           registration.pending.delete(key);

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { buildKnowledgeAssetUal } from '@origintrail-official/dkg-chain';
 import { ethers } from 'ethers';
-import { TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
+import { STORAGE_ACK_LEDGER_GRAPH, TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
 import {
   contextGraphMetaUri,
   contextGraphLayerUri,
@@ -118,8 +118,8 @@ describe('rootless graph-scoped KA lifecycle', () => {
     expect(sibling).toMatchObject({ type: 'boolean', value: true });
   }, 60_000);
 
-  it('async VM publish with clearAfter true clears the remaining SWM scope', async () => {
-    const agent = await createAgent('QueuedAsyncVmPublishClearAllBot');
+  it.each(['publish', 'expiry', 'ledger failure'])('refreshes after metadata removal for %s (async VM publish with clearAfter true)', async mode => {
+    const agent = await createAgent('QueuedAsyncVmPublishClearAllBot', { sharedMemoryTtlMs: 86_400_000 });
     await registerGraph(agent, 'Queued Async VM Clear All E2E');
 
     const publishedName = 'queued-async-clearall-published';
@@ -146,13 +146,43 @@ describe('rootless graph-scoped KA lifecycle', () => {
       fact('http://www.w3.org/1999/02/22-rdf-syntax-ns#type', dkg + 'WorkspaceOperation'),
       fact('http://www.w3.org/ns/prov#wasAttributedTo', toAgentDid('0x' + '55'.repeat(20))),
       fact(dkg + 'publisherPeerId', '"12D3remote"'),
-      fact(dkg + 'publishedAt', JSON.stringify(new Date().toISOString()) + '^^<http://www.w3.org/2001/XMLSchema#dateTime>'),
+      fact(dkg + 'publishedAt', JSON.stringify(new Date(mode === 'publish' ? Date.now() : 0).toISOString()) + '^^<http://www.w3.org/2001/XMLSchema#dateTime>'),
       fact(dkg + 'kaUal', 'urn:ka:peer'), fact(dkg + 'assertionVersion', '"1"^^<http://www.w3.org/2001/XMLSchema#integer>'),
     ]);
     const visible = async () => (await agent.readPeerPromotions(CG_ID)).some(event => event.eventUri === op);
     expect(await visible()).toBe(true);
-    const refreshed = vi.fn();
-    agent.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, refreshed);
+    const remove = agent.store.deleteByPattern.bind(agent.store);
+    const observations: Promise<boolean>[] = [];
+    const completed: boolean[] = [];
+    let removed = false, failed = false;
+    agent.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, event => {
+      if (event.contextGraphId !== CG_ID || event.source !== (mode === 'publish' ? 'publish' : 'cleanup')
+        || !event.layers.includes('swm')) return;
+      completed.push(removed);
+      observations.push(visible());
+    });
+    const deletion = vi.spyOn(agent.store, 'deleteByPattern').mockImplementation(async (...args) => {
+      const [pattern] = args;
+      if (mode === 'ledger failure' && pattern.graph === STORAGE_ACK_LEDGER_GRAPH && pattern.subject === op) {
+        failed = true;
+        throw new Error('ACK ledger unavailable');
+      }
+      if (pattern.graph === graph && (mode === 'publish' ? !pattern.subject : pattern.subject === op)) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        const count = await remove(...args);
+        removed = count > 0;
+        return count;
+      }
+      return remove(...args);
+    });
+    if (mode !== 'publish') {
+      try { await agent.cleanupExpiredSharedMemory(); } finally { deletion.mockRestore(); }
+      expect(failed).toBe(mode === 'ledger failure');
+      expect(completed).toEqual([true]);
+      expect(await Promise.all(observations)).toEqual([false]);
+      expect(await visible()).toBe(false);
+      return;
+    }
     const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, publishedName, {
       clearSharedMemoryAfter: true,
     });
@@ -168,8 +198,9 @@ describe('rootless graph-scoped KA lifecycle', () => {
     expect(processed?.status).toBe('finalized');
 
     expect(await visible()).toBe(false);
-    expect(refreshed.mock.calls.some(([event]) => event.contextGraphId === CG_ID
-      && event.source === 'publish' && event.layers.includes('swm'))).toBe(true);
+    deletion.mockRestore();
+    expect(completed).toEqual([true]);
+    expect(await Promise.all(observations)).toEqual([false]);
     await expectSharedNames(agent, publishedRoot, 0);
 
     await expectSharedNames(agent, retainedRoot, 0);

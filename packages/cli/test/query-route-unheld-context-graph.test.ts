@@ -350,6 +350,23 @@ it('authorizes private SWM refreshes per connected agent, failing closed on erro
   registry.closeAll();
 });
 
+it('keeps heartbeats and unrelated traffic moving through a backlog of stalled graph checks', async () => {
+  vi.useFakeTimers();
+  const registry = createDaemonSseRegistry();
+  try {
+    const client = { write: vi.fn() };
+    const guard = vi.fn(() => new Promise<boolean>(() => {}));
+    registry.add(client as never, guard);
+    for (let index = 0; index < 10; index++) registry.broadcastGraph('slow-' + index, 'private', ['swm']);
+    registry.broadcast('join');
+    await vi.advanceTimersByTimeAsync(5_100);
+    expect(client.write.mock.calls.flat()).toEqual([connected, 'join']);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(client.write.mock.calls.flat()).toEqual([connected, 'join', ': heartbeat\n\n']);
+    expect(guard.mock.calls.length).toBeLessThan(10);
+  } finally { registry.closeAll(); vi.useRealTimers(); }
+});
+
 it('times out a stalled frame guard and retries it after unrelated notifications', async () => {
   vi.useFakeTimers();
   const registry = createDaemonSseRegistry();

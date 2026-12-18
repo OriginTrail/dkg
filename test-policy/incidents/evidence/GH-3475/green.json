@@ -15,10 +15,10 @@
     "--outputFile=<report>"
   ],
   "exitCode": 0,
-  "rawReportSha256": "0cf892beb748dbc5cdd4e06a894bfe7735a6765cd3407c2184a3382737370282",
+  "rawReportSha256": "d14e68e50e879f05902779c5d2533889ac28037f6c5f7e08b0e0f64d3be2fc9d",
   "retainedReport": {
     "file": "test-policy/incidents/evidence/GH-3475/green-report.json",
-    "sha256": "22c092847c71e8b0915f16d409a8c43fac2b8a9eb507dbe8eae86d750ef4215f",
+    "sha256": "885a037975e2b190b137e605b42bef85e2faf15ffa181a1980d24dfd8235ebd5",
     "normalization": "checkout paths replaced with <checkout>; JSON formatted"
   },
   "assertions": [
@@ -29,7 +29,7 @@
       "fullName": "follow-up pull of a peer's own agent profile a Core pulls the agents graph again when its connect-time pull lacked the peer's own profile",
       "status": "passed",
       "title": "a Core pulls the agents graph again when its connect-time pull lacked the peer's own profile",
-      "duration": 2684.9982919999993,
+      "duration": 2694.9332909999994,
       "failureMessages": [],
       "meta": {},
       "tags": []

@@ -6,7 +6,12 @@ export async function peerPromotions(contextGraphId: string, signal?: AbortSigna
     method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ contextGraphId }), signal,
   }, { timeoutMs: 10_000, maxResponseBytes: null });
-  if (!response.ok) throw new HttpError(response.status, (body as { error?: string })?.error, body);
+  if (!response.ok) {
+    const header = response.headers.get('Retry-After')?.trim();
+    const delay = header && /^\d+$/.test(header) ? Number(header) * 1_000 : Date.parse(header ?? '') - Date.now();
+    throw new HttpError(response.status, (body as { error?: string } | null)?.error, body,
+      Number.isFinite(delay) ? Math.max(0, delay) : undefined);
+  }
   const { events, retryable } = body as { events: FeedEvent[]; retryable?: boolean };
   return { events, retryable: retryable === true };
 }
