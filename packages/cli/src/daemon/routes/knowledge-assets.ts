@@ -1,3 +1,4 @@
+import { decodePublishPin, type PublicationPin } from '@origintrail-official/dkg-agent/dist/finalized-publish-pin.js';
 import { CG_NOT_REGISTERED_CODE, PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
 import { admitKnowledgeAssetVmPublish, type KnowledgeAssetVmAdmissionOptions } from '../../knowledge-asset-vm-admission.js';
 import { admitShareWhileConnected } from '../share-admission-lifetime.js';
@@ -473,7 +474,6 @@ function resolveInlineVmPublishOptions(
   return resolveFinalizedPublishOptions(ctx, source);
 }
 
-type PublicationPin = { expectedAuthorDigest: string; expectedShareOperationId: string };
 type StandalonePublishRequest = {
   options: NormalizedFinalizedPublishOptions;
   author: { callerAgentAddress?: string; selectedAuthorAgentAddress?: string };
@@ -483,16 +483,13 @@ type StandalonePublishRequest = {
 function resolveAuthorPin(
   ctx: RequestContext, source: Record<string, unknown>, nested: unknown, pinned = false,
 ): PublicationPin | undefined | null {
-  const { expectedAuthorDigest, expectedShareOperationId } = source;
-  if (nested && typeof nested === 'object' && ('expectedAuthorDigest' in nested || 'expectedShareOperationId' in nested)
-    || (pinned ? typeof expectedAuthorDigest !== 'string' || !/^0x[0-9a-f]{64}$/.test(expectedAuthorDigest)
-      || typeof expectedShareOperationId !== 'string' || !expectedShareOperationId.trim()
-      : expectedAuthorDigest !== undefined || expectedShareOperationId !== undefined)) {
+  const pin = decodePublishPin(source);
+  if (nested && typeof nested === 'object' && decodePublishPin(nested) !== undefined
+    || pin === null || pinned !== (pin !== undefined)) {
     jsonResponse(ctx.res, 400, { error: 'expectedAuthorDigest and expectedShareOperationId are required together at the top level of vm/publish-pinned' });
     return null;
   }
-  return typeof expectedAuthorDigest === 'string' && typeof expectedShareOperationId === 'string'
-    ? { expectedAuthorDigest, expectedShareOperationId } : undefined;
+  return pin;
 }
 
 function resolveStandaloneVmPublishRequest(

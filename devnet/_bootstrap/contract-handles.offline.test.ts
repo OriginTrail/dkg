@@ -37,6 +37,12 @@ it('selects a tracked interface by default and respects explicit overrides', asy
     })!.args;
     expect([args.accountId, args.creator, args.newWaivedCount, args.quota]).toEqual([1n, owner, 2n, 3n]);
     const { kas, token, nft, rss } = devnetHandles(state);
+    // Independently encode DKGKnowledgeAssets.sol's (uint256) -> bytes32 call.
+    const selector = ethers.id('getLatestMerkleRoot(uint256)').slice(0, 10);
+    const calldata = selector + ethers.toBeHex(17n, 32).slice(2);
+    expect(kas.interface.encodeFunctionData('getLatestMerkleRoot', [17n])).toBe(calldata);
+    const root = '0x' + 'ab'.repeat(32);
+    expect([...kas.interface.decodeFunctionResult('getLatestMerkleRoot', root)]).toEqual([root]);
     for (const [handle, name] of [[kas, 'DKGKnowledgeAssets'], [token, 'Token'],
       [nft, 'DKGPublishingConvictionNFT'], [rss, 'RandomSamplingStorage']] as const) {
       expect(handle.runner).toBe(provider);

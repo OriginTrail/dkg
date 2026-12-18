@@ -4,13 +4,14 @@ import { PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
 import type { DKGAgent } from './dkg-agent.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
+import { decodePublishPin } from './finalized-publish-pin.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
-import { latestShareOperationId } from './vm-publish-workflow-helpers.js';
+import { latestShareOperationId, matchesPromotedShare } from './vm-publish-workflow-helpers.js';
 import { sealedAttestation, sealedAuthorDigest } from './sealed-author-digest.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
-import { validateSealedKnowledgeAssetPayload, workspaceHeadIncludesShareOperationId, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 
@@ -20,10 +21,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     name: string,
     opts?: FinalizedAssertionVmPublishOptions,
   ): Promise<PublishResult & { assertionUri: string; seal: AssertionSeal }> {
-    if (opts && ('expectedAuthorDigest' in opts || 'expectedShareOperationId' in opts)
-      && (typeof opts.expectedShareOperationId !== 'string' || !opts.expectedShareOperationId.trim()
-      || typeof opts.expectedAuthorDigest !== 'string'
-      || !/^0x[0-9a-f]{64}$/.test(opts.expectedAuthorDigest))) {
+    if (decodePublishPin(opts) === null) {
       throw Object.assign(new Error('Expected a signed author digest and share operation ID'), { code: 'PUBLISH_INTENT_STALE' });
     }
     const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
@@ -131,11 +129,14 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     const checkPin = async (head: Awaited<ReturnType<typeof readHead>>) => {
       if (pin === undefined) return;
       const history = await this.assertion.history(contextGraphId, name, { agentAddress, subGraphName: opts?.subGraphName });
-      if (!history || latestShareOperationId(history) !== pin || !head
-        || head.assertionVersion !== graphScope.assertionVersion || !workspaceHeadIncludesShareOperationId(head, pin)) {
+      if (!history || !matchesPromotedShare(head, graphScope.assertionVersion, latestShareOperationId(history), pin)
+        || !head.publisherPeerId) {
         throw Object.assign(new Error('Finalized share changed since preparation. Refusing to publish another operation.'),
           { code: 'PUBLISH_INTENT_STALE' });
       }
+      return { shareOperationId: pin, publisherPeerId: head.publisherPeerId, kaUal: graphScope.ual,
+        assertionVersion: graphScope.assertionVersion, accessPolicy: head.access.accessPolicy,
+        allowedPeers: [...head.access.allowedPeers] };
     };
     const rfc64WorkspaceHead = await readHead();
     await checkPin(rfc64WorkspaceHead);
@@ -237,28 +238,24 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     const submit = async (consume: () => Promise<void>, owner?: PinnedUpdateOwner): Promise<PublishResult> => {
       // Payload loading can race discard or another promotion. Recheck inside
       // the same store-scoped lane used by lifecycle writers before submitting.
-      const head = pin !== undefined ? await readHead() : undefined;
-      if (pin !== undefined) {
-        await checkPin(head);
+      const pinned = pin !== undefined ? await checkPin(await readHead()) : undefined;
+      if (pinned) {
         if (!await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName)) {
           throw Object.assign(new Error('The full share was retired during preparation.'), { code: 'PUBLISH_INTENT_STALE' });
         }
       }
       let result: PublishResult;
       if (operationPlan.kind === 'update') {
-        if (pin && (!head?.publisherPeerId || head.access.kind !== 'persisted')) {
-          throw Object.assign(new Error('Missing pinned share access evidence'), { code: 'PUBLISH_INTENT_STALE' });
-        }
         result = await executeSealedKnowledgeAssetVmUpdate({
           host: this, publisher, seal, packedKaId, contextGraphId,
           publicQuads: canonicalSwmQuads, privateQuads: canonicalPrivateQuads,
           privateRoot: privateMerkleRoot, scope: graphScope,
           updateOptions: {
             operationCtx: opts?.operationCtx, onPhase: opts?.onPhase, subGraphName: opts?.subGraphName,
-            ...(pin && head ? {
+            ...(pinned ? {
               [INTERNAL_PINNED_UPDATE]: owner,
-              [INTERNAL_QUEUED_UPDATE_OPERATION]: { shareOperationId: pin, publisherPeerId: head.publisherPeerId },
-              accessPolicy: head.access.accessPolicy, allowedPeers: [...head.access.allowedPeers],
+              [INTERNAL_QUEUED_UPDATE_OPERATION]: pinned,
+              accessPolicy: pinned.accessPolicy, allowedPeers: pinned.allowedPeers,
             } : {}),
           },
         });
@@ -307,7 +304,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
             publishEpochs: opts?.publishEpochs,
             pricingPolicy: operationPlan.pricingPolicy,
             reservedKaId: packedKaId,
-            pinnedSwmOwner: owner?.swm,
+            pinnedAckHead: pinned && { ...pinned, pinnedSwmOwner: owner?.swm },
             sharedMemoryScope,
             contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
             kaUal: graphScope.ual,

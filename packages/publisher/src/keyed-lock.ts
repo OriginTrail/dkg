@@ -87,14 +87,20 @@ export function swmKaWriteLockKey(
 // Re-entry requires the capability passed to this exact staging or cleanup
 // call. Hooks and other asynchronous descendants do not inherit it.
 type Writers = Map<string, Promise<void>>;
-const owners = new Map<symbol, { locks: Writers; key: string }>();
+const owners = new Map<symbol, { locks: Writers; key: string; tail: Promise<void> }>();
 
 export function withPinnedSwmLock<T>(locks: Writers, key: string, submit: (owner: symbol) => Promise<T>) {
   return withKeyedLocks(locks, [key], async () => {
     const owner = Symbol('pinned SWM writer');
-    owners.set(owner, { locks, key });
+    const lane = { locks, key, tail: Promise.resolve() };
+    owners.set(owner, lane);
     try { return await submit(owner); }
-    finally { owners.delete(owner); }
+    finally {
+      owners.delete(owner);
+      // A quorum can complete before a local ACK has finished persisting.
+      // Drain admitted writes before releasing the KA to another publisher.
+      await lane.tail;
+    }
   });
 }
 
@@ -102,5 +108,9 @@ export function withSwmPublishStepLock<T>(
   locks: Writers, key: string, owner: symbol | undefined, step: () => Promise<T>,
 ) {
   const lane = owner && owners.get(owner);
-  return lane?.locks === locks && lane.key === key ? step() : withKeyedLocks(locks, [key], step);
+  if (lane?.locks !== locks || lane.key !== key) return withKeyedLocks(locks, [key], step);
+  const result = lane.tail.then(step);
+  // The caller gets the original error. A failed step cannot poison later cleanup.
+  lane.tail = result.then(() => {}, () => {});
+  return result;
 }

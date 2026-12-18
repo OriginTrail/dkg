@@ -2170,7 +2170,7 @@ export class PublishMethods extends DKGAgentBase {
       const v10UpdateACKProvider = this.createV10UpdateACKProvider(
         updateOnChainId ?? contextGraphId,
         queuedOperation ? {
-          shareOperationId: queuedOperation.shareOperationId,
+          shareOperationId: queuedOperation.shareOperationId, pinnedSwmOwner: opts?.[INTERNAL_PINNED_UPDATE]?.swm,
           publisherPeerId: queuedOperation.publisherPeerId,
           kaUal: updateScope.ual,
           assertionVersion: updateScope.assertionVersion,
@@ -4718,7 +4718,7 @@ export class PublishMethods extends DKGAgentBase {
     selection: 'all' | { rootEntities: string[] },
     options?: {
       clearSharedMemoryAfter?: boolean;
-      pinnedSwmOwner?: symbol;
+      pinnedAckHead?: import('@origintrail-official/dkg-publisher').LocalStorageAckHeadExpectation;
       operationCtx?: OperationContext;
       onPhase?: PhaseCallback;
       /** @deprecated Use subContextGraphId */
@@ -4829,7 +4829,7 @@ export class PublishMethods extends DKGAgentBase {
 
     const onChainId = ctxGraphIdStr ?? (await this.getContextGraphOnChainId(contextGraphId)) ?? undefined;
 
-    const v10ACKProvider = this.createV10ACKProvider(contextGraphId);
+    const v10ACKProvider = this.createV10ACKProvider(contextGraphId, options?.pinnedAckHead);
 
     // RFC-001 §9.x — selection-based publish bridge. If the caller
     // already sealed the content (named-assertion lifecycle) they
@@ -4908,7 +4908,7 @@ export class PublishMethods extends DKGAgentBase {
     const publisher = options?.publisherOverride ?? this.publisher;
     const result = await publisher.publishFromSharedMemory(contextGraphId, selection, {
       operationCtx: ctx,
-      pinnedSwmOwner: options?.pinnedSwmOwner,
+      pinnedSwmOwner: options?.pinnedAckHead?.pinnedSwmOwner,
       clearSharedMemoryAfter: options?.clearSharedMemoryAfter,
       onPhase: options?.onPhase,
       publishContextGraphId: ctxGraphIdStr,

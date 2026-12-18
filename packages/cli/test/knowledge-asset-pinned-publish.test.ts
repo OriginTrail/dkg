@@ -204,7 +204,9 @@ describe('signed creation through pinned publication', () => {
       ...preSignedAuthorAttestation, signature: { r: signedUpdate.r, vs: signedUpdate.yParityAndS },
     } });
     expect(finalized.status, JSON.stringify(finalized.body)).toBe(200);
-    const promotion = await agent.assertion.promote(CG_ID, ASSERTION_NAME, { agentAddress: spelling, subGraphName });
+    const allowedPeers = [agent.peerId];
+    const promotion = await agent.assertion.promote(CG_ID, ASSERTION_NAME, { agentAddress: spelling, subGraphName,
+      ...(named ? {} : { accessPolicy: 'allowList' as const, allowedPeers }) });
     const retry = { ...publish, expectedAuthorDigest: finalized.body.eip712Digest,
       expectedShareOperationId: promotion.shareOperationId };
     const ack = vi.fn(async () => { throw new Error('temporary ACK failure'); });
@@ -214,7 +216,9 @@ describe('signed creation through pinned publication', () => {
     expect(ack, JSON.stringify(failed.body)).toHaveBeenCalled();
     expect(failed.status).toBeGreaterThanOrEqual(400);
     provider.mockRestore();
-    expect((await resolveKnowledgeAssetWorkspaceHead(input))?.shareOperationId).toBe(promotion.shareOperationId);
+    const retained = await resolveKnowledgeAssetWorkspaceHead(input);
+    expect(retained?.shareOperationId).toBe(promotion.shareOperationId);
+    if (!named) expect(retained?.access).toMatchObject({ kind: 'persisted', accessPolicy: 'allowList', allowedPeers });
     // An ordinary update already owns the KA before it asks for SWM. Pause
     // right there and begin a pinned request, then let both reach the writer.
     const [id, graph, publicRows, privateRows, options] = updates.mock.calls[0]!;

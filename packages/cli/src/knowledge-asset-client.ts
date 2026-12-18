@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { decodePublishPin } from '@origintrail-official/dkg-agent/dist/finalized-publish-pin.js';
 import type { PreSignedAuthorAttestationPayload, KnowledgeAssetCreateOptions, KnowledgeAssetCreateResponse, KnowledgeAssetWriteResponse, KnowledgeAssetShareResponse, KnowledgeAssetShareTargetOptions, KnowledgeAssetShareOptions, KnowledgeAssetShareAsyncOptions, KnowledgeAssetPublishAsyncResponse, KnowledgeAssetShareJobState, KnowledgeAssetShareJobView, AssertionCreateResponse, KnowledgeAssetPublishAuthorSelection } from './knowledge-asset-client-types.js';
 export type { PreSignedAuthorAttestationPayload, KnowledgeAssetCreateOptions, KnowledgeAssetCreateResponse, KnowledgeAssetWriteResponse, KnowledgeAssetShareResponse, KnowledgeAssetShareTargetOptions, KnowledgeAssetShareOptions, KnowledgeAssetShareAsyncOptions, KnowledgeAssetLifecycleError, KnowledgeAssetPublishAsyncResponse, KnowledgeAssetShareJobState, KnowledgeAssetShareJobView, AssertionCreateResponse, KnowledgeAssetPublishAuthorSelection } from './knowledge-asset-client-types.js';
 import { readFile } from 'node:fs/promises';
@@ -281,9 +282,7 @@ export class KnowledgeAssetClient {
       & KnowledgeAssetFinalizedPublishOptions & import('@origintrail-official/dkg-agent').FinalizedPublishPin,
   ): Promise<KnowledgeAssetPublishResponse> {
     const { subGraphName, selectedAuthorAgentAddress, expectedAuthorDigest, expectedShareOperationId, ...finalizedOptions } = options ?? {};
-    if (options && ('expectedAuthorDigest' in options || 'expectedShareOperationId' in options)
-      && (typeof expectedAuthorDigest !== 'string' || !/^0x[0-9a-f]{64}$/.test(expectedAuthorDigest)
-      || typeof expectedShareOperationId !== 'string' || !expectedShareOperationId.trim())) {
+    if (decodePublishPin(options) === null) {
       throw new TypeError('expectedAuthorDigest and expectedShareOperationId must be supplied together.');
     }
     const publishOptions = finalizedPublishOptionsPayload(finalizedOptions);

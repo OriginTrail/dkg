@@ -192,6 +192,35 @@ describe('E2E: queued VM publish retries after a round with a local self-ACK mis
     return finalized!;
   }
 
+  it('requires the publishing core’s real StorageACK for both pinned mint and update', async () => {
+    // The configured quorum is three and there are only two other cores.
+    const name = 'self-ack-pinned';
+    const subject = 'urn:self-ack:pinned';
+    await publisherCore.assertion.create(contextGraphId, name);
+    for (const version of [1, 2]) {
+      if (version === 2) await publisherCore.assertion.pullFrom(contextGraphId, name, 'vm', { onConflict: 'replace' });
+      await publisherCore.assertion.write(contextGraphId, name, [
+        { subject, predicate: 'http://schema.org/name', object: JSON.stringify('v' + version) },
+      ]);
+      const seal = await publisherCore.assertion.finalize(contextGraphId, name);
+      const share = await publisherCore.assertion.promote(contextGraphId, name);
+      const published = await publisherCore.publishFromFinalizedAssertion(contextGraphId, name, {
+        expectedAuthorDigest: seal.eip712Digest, expectedShareOperationId: share.shareOperationId,
+      });
+      expect(published.status).toBe('confirmed');
+      expect(await selfAckedVersions(published.ual)).toContain(String(version));
+      if (version === 1) {
+        for (const node of [coreB, coreC]) {
+          await expect.poll(async () => {
+            const promoted = await node.store.query(`ASK { GRAPH <${contextGraphMetaUri(contextGraphId)}> {
+              <${published.ual}> <http://dkg.io/ontology/status> "confirmed" } }`);
+            return promoted.type === 'boolean' && promoted.value;
+          }, { timeout: 30_000, interval: 500 }).toBe(true);
+        }
+      }
+    }
+  }, 180_000);
+
   it('publishes a queued KA on retry after the first round misses quorum', async () => {
     const name = 'self-ack-queued-publish';
     await publisherCore.assertion.create(contextGraphId, name);

@@ -3,6 +3,8 @@ import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equ
 
 /** Immutable queued intent known only to the publishing core, never sent on the ACK wire. */
 export interface LocalStorageAckHeadExpectation {
+  /** Local capability only. Never serialized into an ACK request. */
+  readonly pinnedSwmOwner?: symbol;
   readonly shareOperationId: string;
   readonly publisherPeerId: string;
   readonly kaUal: string;

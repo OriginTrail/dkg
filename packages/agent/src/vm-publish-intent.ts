@@ -6,11 +6,11 @@ import { planKnowledgeAssetVmPublication, type KnowledgeAssetVmPublishRequestWit
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { contextGraphMetaUri, contextGraphAssertionUri, parseAssertionSealQuads, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
 import { controlStoreOptions, GraphManager } from '@origintrail-official/dkg-storage';
-import { DKGPublisher, resolveKnowledgeAssetWorkspaceHead, workspaceHeadIncludesShareOperationId, type LiftRequestAuthorSeal, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishPreflightResult } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, resolveKnowledgeAssetWorkspaceHead, type LiftRequestAuthorSeal, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishPreflightResult } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { resolveDurableGraphScopedAuthorSealCandidateV1 } from './durable-author-seal-resolver-v1.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
-import { versionGapError, latestShareOperationId } from './vm-publish-workflow-helpers.js';
+import { versionGapError, latestShareOperationId, matchesPromotedShare } from './vm-publish-workflow-helpers.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 
 export class VmPublishIntentMethods extends DKGAgentBase {
@@ -146,12 +146,7 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       kaUal: seal.kaUal,
       subGraphName: opts?.subGraphName,
     });
-    if (
-      !head
-      || !workspaceHeadIncludesShareOperationId(head, shareOperationId)
-      || head.assertionVersion !== seal.assertionVersion
-      || head.access.kind !== 'persisted'
-    ) {
+    if (!matchesPromotedShare(head, seal.assertionVersion, shareOperationId)) {
       throw Object.assign(
         new Error(
           `Cannot publish "${name}" asynchronously: the current SWM head does not match the sealed share operation. ` +
@@ -377,10 +372,7 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       (liveHead?.access.allowedPeers ?? []).map((peerId) => peerId.trim()).filter(Boolean),
     )].sort();
     if (
-      !liveHead
-      || !workspaceHeadIncludesShareOperationId(liveHead, request.shareOperationId)
-      || liveHead.assertionVersion !== request.assertionVersion
-      || liveHead.access.kind !== 'persisted'
+      !matchesPromotedShare(liveHead, request.assertionVersion, liveShareOperationId, request.shareOperationId)
       || liveHead.access.accessPolicy !== request.accessPolicy
       || JSON.stringify(liveAllowedPeers) !== JSON.stringify(queuedAllowedPeers)
     ) {

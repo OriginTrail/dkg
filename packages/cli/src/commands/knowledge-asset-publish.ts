@@ -1,3 +1,4 @@
+import { decodePublishPin } from '@origintrail-official/dkg-agent/dist/finalized-publish-pin.js';
 import type { Command } from 'commander';
 import { ApiClient } from '../api-client.js';
 import type { ActionOpts } from '../cli-helpers.js';
@@ -30,14 +31,13 @@ export function registerKnowledgeAssetPublishCommands(kaCmd: Command): void {
     .option('--expected-share-operation-id <id>', 'Require the original share operation with the signed digest'))
     .action(async (name: string, opts: ActionOpts) => runAction(async () => {
       const contextGraphId = requiredContextGraphId(opts);
-      const { expectedAuthorDigest, expectedShareOperationId } = opts;
-      if ((expectedAuthorDigest === undefined) !== (expectedShareOperationId === undefined)) {
+      const pin = decodePublishPin(opts);
+      if (pin === null) {
         throw new Error('expectedAuthorDigest and expectedShareOperationId must be supplied together.');
       }
       const client = await ApiClient.connect();
       const base = publishRequest(opts);
-      const result = await client.knowledgeAssetPublish(contextGraphId, name, expectedAuthorDigest === undefined
-        ? base : { ...base, expectedAuthorDigest: String(expectedAuthorDigest), expectedShareOperationId: String(expectedShareOperationId) });
+      const result = await client.knowledgeAssetPublish(contextGraphId, name, pin ? { ...base, ...pin } : base);
       assertPublishComplete(result, name, contextGraphId);
       if (opts.json) {
         console.log(JSON.stringify(result, null, 2));

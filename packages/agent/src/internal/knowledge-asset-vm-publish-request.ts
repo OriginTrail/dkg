@@ -11,9 +11,8 @@ export type PublishAuthorSelection =
   | { agentAddress: string; callerAgentAddress?: never; selectedAuthorAgentAddress?: never }
   | { agentAddress?: never; callerAgentAddress?: string; selectedAuthorAgentAddress?: string };
 
-export type FinalizedPublishPin =
-  | { readonly expectedAuthorDigest: string; readonly expectedShareOperationId: string }
-  | { readonly expectedAuthorDigest?: never; readonly expectedShareOperationId?: never };
+import type { FinalizedPublishPin } from '../finalized-publish-pin.js';
+export type { FinalizedPublishPin } from '../finalized-publish-pin.js';
 
 export type FinalizedAssertionVmPublishOptions = PublishAuthorSelection & FinalizedPublishPin & {
   subGraphName?: string;
