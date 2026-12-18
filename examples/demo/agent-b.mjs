@@ -2,8 +2,8 @@
  * DKG V9 Agent Demo — Agent B (TextBot + Interactive Chat)
  *
  * Run from repo root:
- *   node demo/agent-b.mjs <agent-a-multiaddr>
- *   node demo/agent-b.mjs --relay /ip4/<RELAY_IP>/tcp/9090/p2p/<RELAY_ID> --peer <AGENT_A_PEER_ID>
+ *   node examples/demo/agent-b.mjs <agent-a-multiaddr>
+ *   node examples/demo/agent-b.mjs --relay /ip4/<RELAY_IP>/tcp/9090/p2p/<RELAY_ID> --peer <AGENT_A_PEER_ID>
  *
  * When using --relay + --peer, Agent B dials Agent A through the relay circuit.
  * Agent A prints the exact command to run.
@@ -42,8 +42,8 @@ if (dataDirIdx !== -1 && args[dataDirIdx + 1]) {
 const AGENT_A_ADDR = args[0]; // optional when using relay
 if (!dataDir) dataDir = `.dkg/agent-b`;
 if (!AGENT_A_ADDR && !relayPeers.length) {
-  console.error('Usage: node demo/agent-b.mjs <agent-a-multiaddr>');
-  console.error('   or: node demo/agent-b.mjs --relay <relay-multiaddr> --peer <agent-a-peer-id>');
+  console.error('Usage: node examples/demo/agent-b.mjs <agent-a-multiaddr>');
+  console.error('   or: node examples/demo/agent-b.mjs --relay <relay-multiaddr> --peer <agent-a-peer-id>');
   process.exit(1);
 }
 

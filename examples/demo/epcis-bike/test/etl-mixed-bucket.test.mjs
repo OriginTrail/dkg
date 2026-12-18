@@ -10,7 +10,7 @@
 //   - unscoped status / action suffixes when a bucket doesn't actually
 //     split (back-compat case for the committed fixtures)
 //
-// Run with `node demo/epcis-bike/test/etl-mixed-bucket.test.mjs`.
+// Run with `node examples/demo/epcis-bike/test/etl-mixed-bucket.test.mjs`.
 // Uses Node's built-in test runner (Node 18+); no extra deps needed.
 
 import { test } from 'node:test';

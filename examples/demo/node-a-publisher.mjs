@@ -2,7 +2,7 @@
  * DKG V9 Demo — Node A (Publisher)
  *
  * Run from repo root:
- *   node demo/node-a-publisher.mjs [port]
+ *   node examples/demo/node-a-publisher.mjs [port]
  *
  * This node publishes an ImageBot agent to the "agent-skills" contextGraph,
  * then waits for Node B to connect. Once a peer joins the contextGraph topic,
@@ -138,7 +138,7 @@ async function main() {
   console.log(' Waiting for connections...');
   console.log(` Subscribed to GossipSub topic: "${TOPIC}"`);
   console.log(' Copy this command into Terminal 2:\n');
-  console.log(`   node demo/node-b-querier.mjs ${node.multiaddrs[0]}`);
+  console.log(`   node examples/demo/node-b-querier.mjs ${node.multiaddrs[0]}`);
   console.log('\n─────────────────────────────────────────');
   console.log(' Press Ctrl+C to stop.\n');
 

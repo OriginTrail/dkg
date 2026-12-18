@@ -213,6 +213,7 @@ function isDocumentationPath(filePath) {
     || filePath === 'CONTRIBUTING.md'
     || filePath === '.editorconfig'
     || filePath === '.gitignore'
+    || filePath === 'examples/README.md'
     || /^[^/]+\.(?:md|mdx)$/i.test(filePath)
     || ((filePath.startsWith('docs/') || filePath.startsWith('dkgv10-spec/'))
       && hasDocumentationExtension(filePath))
@@ -227,8 +228,8 @@ function isDocumentationPath(filePath) {
 
   return /^packages\/[^/]+\/(?:README|CHANGELOG|CONTRIBUTING|LICENSE)(?:\.(?:md|mdx|txt))?$/i.test(filePath)
     || (/^packages\/[^/]+\/docs\//.test(filePath) && hasDocumentationExtension(filePath))
-    || /^demo\/(?:README|CHANGELOG|CONTRIBUTING|LICENSE)(?:\.(?:md|mdx|txt))?$/i.test(filePath)
-    || (filePath.startsWith('demo/docs/') && hasDocumentationExtension(filePath));
+    || /^examples\/demo\/(?:README|CHANGELOG|CONTRIBUTING|LICENSE)(?:\.(?:md|mdx|txt))?$/i.test(filePath)
+    || (filePath.startsWith('examples/demo/docs/') && hasDocumentationExtension(filePath));
 }
 
 function isGlobalFullPath(filePath) {

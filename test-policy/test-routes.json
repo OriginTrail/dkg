@@ -172,7 +172,7 @@
     "command": "resolve"
   },
   {
-    "pattern": "demo/**",
+    "pattern": "examples/demo/**",
     "lane": "demo",
     "reason": "Demo-local smoke tests",
     "cadence": "manual",

@@ -2,7 +2,7 @@
  * DKG V9 Demo — Node B (Querier)
  *
  * Run from repo root:
- *   node demo/node-b-querier.mjs <node-a-multiaddr>
+ *   node examples/demo/node-b-querier.mjs <node-a-multiaddr>
  *
  * This node:
  *  1. Connects to Node A and subscribes to the contextGraph GossipSub topic
@@ -31,7 +31,7 @@ function sleep(ms) {
 async function main() {
   const nodeAAddr = process.argv[2];
   if (!nodeAAddr) {
-    console.error('Usage: node demo/node-b-querier.mjs <node-a-multiaddr>');
+    console.error('Usage: node examples/demo/node-b-querier.mjs <node-a-multiaddr>');
     console.error('  Run node-a-publisher.mjs first, then copy the multiaddr here.');
     process.exit(1);
   }

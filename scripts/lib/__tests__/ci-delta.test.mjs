@@ -189,6 +189,8 @@ test('documentation-only PRs select no test lane or shared build', () => {
   const plan = pullRequestPlan([
     change('CHANGELOG.md'),
     change('docs/ci/overview.md'),
+    change('examples/README.md'),
+    change('examples/demo/docs/setup.md'),
     change('packages/agent/README.md'),
   ]);
   assert.equal(plan.mode, 'docs-only');
@@ -207,7 +209,7 @@ test('code and config files under documentation trees fail closed', () => {
   for (const filePath of ['docs/tool.mjs', 'docs/archive/input.json']) {
     assert.equal(pullRequestPlan([change(filePath)]).fullCi, true, filePath);
   }
-  const demoScript = pullRequestPlan([change('demo/docs/check.sh')]);
+  const demoScript = pullRequestPlan([change('examples/demo/docs/check.sh')]);
   assert.equal(demoScript.mode, 'delta');
   assert.ok(demoScript.lanes.kosava_supporting);
   assert.equal(pullRequestPlan([change('docs/diagram.png')]).mode, 'docs-only');
@@ -361,12 +363,20 @@ test('Kafka source edits select the supporting test lane and shared build', () =
   assert.deepEqual(plan.evmScopes, []);
 });
 
+test('both runnable examples select the demo test lane', () => {
+  for (const file of ['examples/demo/epcis-bike/run.mjs', 'examples/demo/kafka-streams/run.mjs']) {
+    const plan = pullRequestPlan([change(file)]);
+    assert.equal(plan.mode, 'delta', file);
+    assert.deepEqual(selectedLanes(plan), ['kosava_supporting'], file);
+  }
+});
+
 test('every tested workspace is represented by the routing manifest', () => {
   const manifests = [
     ...fs.readdirSync(path.join(REPO_ROOT, 'packages'), { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => `packages/${entry.name}`),
-    'demo',
+    'examples/demo',
   ];
 
   const testedWorkspaces = manifests.filter((workspace) => {
