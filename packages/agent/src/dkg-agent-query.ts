@@ -4,6 +4,7 @@ import { executeUnscopedQuery } from './unscoped-query-consistency.js';
 import type { AgentQueryOptions } from './agent-query-options.js';
 import { queryWithPublicSnapshotTrust } from './public-snapshot-evidence.js';
 // Query execution and read authorization mixin. Cross-calls use the composed DKGAgent.
+
 import { sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed } from './swm-read-admission.js';
 import { deniedResult } from './query-denied-result.js';
 import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
