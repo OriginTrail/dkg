@@ -166,7 +166,6 @@ provider = module.DKGMemoryProvider()
 provider._offline = False
 provider._client = FakeClient()
 provider._context_graph = "project-cg"
-provider._cache = {}
 
 result = json.loads(provider.handle_tool_call("memory_search", {"query": "alpha beta", "limit": 10}))
 assert result["query"] == "alpha beta", result
@@ -269,7 +268,6 @@ provider = module.DKGMemoryProvider()
 provider._offline = False
 provider._client = client
 provider._context_graph = "agent-context"
-provider._cache = {}
 
 result = json.loads(provider.handle_tool_call("memory_search", {"query": "alpha", "limit": 5}))
 assert result == {"query": "alpha", "count": 0, "scope": None, "hits": []}, result
@@ -337,14 +335,13 @@ provider = module.DKGMemoryProvider()
 provider._offline = False
 provider._client = EmptyClient()
 provider._context_graph = "project-cg"
-provider._cache = {"memory": [{"target": "memory", "content": "alpha stale cache"}]}
 
 online = json.loads(provider.handle_tool_call("memory_search", {"query": "alpha", "limit": 5}))
 assert online == {"query": "alpha", "count": 0, "scope": "project-cg", "hits": []}, online
 
 provider._offline = True
 offline = json.loads(provider.handle_tool_call("memory_search", {"query": "alpha", "limit": 5}))
-assert offline["offline"] is True and offline["count"] == 1, offline
+assert "offline" in offline["error"], offline
 `;
     const result = spawnSync('python', ['-B', '-c', script], {
       cwd: process.cwd(),

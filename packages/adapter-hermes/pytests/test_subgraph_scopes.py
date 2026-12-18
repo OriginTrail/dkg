@@ -84,7 +84,6 @@ def test_project_recall_keeps_agent_context_unscoped(provider_factory):
 def test_failed_scoped_search_cannot_use_unscoped_cache(provider_factory, offline):
     provider = provider_factory({"context_graph": "team"})
     provider._offline = offline
-    provider._cache = {"memory": [{"content": "tea leaves outside this subgraph"}]}
     provider_factory.post.return_value = {"success": False}
     assert "error" in tool(provider, "memory_search", {"query": "tea leaves", "sub_graph_name": "code"})
 

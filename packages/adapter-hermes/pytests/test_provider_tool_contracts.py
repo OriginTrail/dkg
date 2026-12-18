@@ -104,14 +104,14 @@ def test_invalid_tool_arguments_fail_without_io(provider_factory, tool, args, er
     provider_factory.get.assert_not_called()
 
 
-def test_status_distinguishes_offline_queue_from_connected_identity(provider_factory):
+def test_status_distinguishes_offline_from_connected_identity(provider_factory):
     provider = provider_factory()
     online = json.loads(provider.handle_tool_call("dkg_status", {}))
     assert online == {"status": "connected", "daemon_url": "http://127.0.0.1:9200", "node": {"peerId": "peer-local"}, "context_graphs": {"peerId": "peer-local"}, "assertion_id": "memory", "agent_name": "hermes", "session_id": provider._session_id, "turn_count": 0}
     provider._offline = True
     provider.on_memory_write("add", "memory", "fact")
     offline = json.loads(provider.handle_tool_call("dkg_status", {}))
-    assert offline == {"status": "offline", "daemon_url": "http://127.0.0.1:9200", "cached_memory_entries": 1, "cached_user_entries": 0, "queued_writes": 1}
+    assert offline == {"status": "offline", "daemon_url": "http://127.0.0.1:9200"}
 
 
 @pytest.mark.parametrize("quads", [None, "invalid", [42], [{"subject": "urn:s"}], []])
