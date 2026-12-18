@@ -54,6 +54,7 @@ PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`;
   const display = `?g ?op (MIN(?date) AS ?ts) (MIN(STR(?share)) AS ?shareOperationId) (COUNT(DISTINCT ?share) AS ?shareCount)
     (MIN(STR(?asset)) AS ?subject)
+    (MIN(STR(?digest)) AS ?commitment) (COUNT(DISTINCT ?digest) AS ?digestCount)
     (COUNT(DISTINCT ?ka) AS ?kaCount) (COUNT(DISTINCT ?v) AS ?versionCount) (MIN(?author) AS ?agent) (MIN(STR(?peer)) AS ?publisher)`;
   const grouped = `SELECT ${display}
     (MIN(STR(?ka)) AS ?ual) (MIN(STR(?v)) AS ?version) WHERE {
@@ -70,6 +71,7 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`;
       FILTER(!REGEX(STR(?op), ":storage-ack-[^:]+$"))
     }
     OPTIONAL { ?op dkg:shareOperationId ?share }
+    OPTIONAL { ?op dkg:publicQuadsDigest ?digest }
     ?op dkg:publishedAt ?rawDate ; prov:wasAttributedTo ?author ; ?relation ?asset .
     FILTER(?relation IN (dkg:kaUal, dkg:rootEntity, dkg:entity))
     BIND(xsd:dateTime(STR(?rawDate)) AS ?date)
@@ -158,6 +160,7 @@ export async function readPeerPromotionPage(
     const ual = term(row.ual), version = term(row.version);
     const single = term(row.kaCount) === '1' && term(row.versionCount) === '1';
     const receipt = single && receipts.find(item => item.operation === eventUri && item.shareOperationId === shareOperationId
+      && term(row.digestCount) === '1' && item.publicQuadsDigest === term(row.commitment)
       && item.subGraphName === subGraph && item.ual === ual && item.version === version && item.ual === subjectUri
       && item.publisherPeerId === term(row.publisher) && item.publisherPeerId !== agent.peerId
       && item.time === Date.parse(publishedAt) && toAgentDid(item.author) === agentUri);
@@ -174,16 +177,22 @@ export async function readPeerPromotionPage(
   for (const row of result.bindings ?? []) addWorkspace(row);
   if (persistence) {
     signal?.throwIfAborted();
-    const byPair = new Map(receipts.filter(row => !row.subGraphName && row.publisherPeerId !== agent.peerId)
-      .map(row => [identity(row.ual, row.version, row.assertionMerkleRoot), row.operation]));
+    const byPair = new Map<string, string[]>();
+    for (const row of receipts) {
+      if (row.subGraphName || row.publisherPeerId === agent.peerId) continue;
+      const id = identity(row.ual, row.version, row.assertionMerkleRoot);
+      const candidates = byPair.get(id);
+      if (candidates) candidates.push(row.operation);
+      else byPair.set(id, [row.operation]);
+    }
     const catalog = await readRemoteCatalogSealsV1(persistence, agent.store, contextGraphId, signal,
       async batch => {
         const key = ({ payload }: typeof batch[number]) =>
           identity(payload.kaUal, String(payload.assertionVersion), payload.assertionMerkleRoot);
         const unmatched = batch.filter(entry => !published.has(key(entry)));
         if (!unmatched.length || (result.bindings?.length ?? 0) < window) return { rows: unmatched };
-        // One operation per candidate keeps the read bounded. A stale
-        // receipt for a removed operation cannot validate a different one.
+        // A removed operation can share an identity with a surviving one.
+        // Check each distinct candidate against its own physical workspace row.
         const operations = [...new Set(unmatched.flatMap(entry => byPair.get(key(entry)) ?? []))];
         const older = new Set<string>();
         // A seal batch can exceed the display window. Each query is scoped

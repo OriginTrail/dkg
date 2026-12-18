@@ -1513,7 +1513,7 @@ export class SharedMemoryHandler {
           if (context.authenticatedSender && senderAgentAddress) {
             rememberVerifiedPromotion(this.store, { contextGraphId, subGraphName, shareOperationId,
               publisherPeerId, author: senderAgentAddress, time: operationTimestamp.getTime(),
-              assertionMerkleRoot: ethers.hexlify(merkleRoot),
+              assertionMerkleRoot: ethers.hexlify(merkleRoot), publicQuadsDigest: publicDigest,
               ual: contentScope.ual, version: String(contentScope.assertionVersion) });
           }
         };

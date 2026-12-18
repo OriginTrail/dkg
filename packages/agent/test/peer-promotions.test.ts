@@ -76,6 +76,7 @@ it('credits a live signed share but requires matching gossip after trusted repla
     const graph = 'did:dkg:context-graph:' + contextGraphId + '/_shared_memory_meta';
     for (const [predicate, object] of [
       ['http://www.w3.org/ns/prov#wasAttributedTo', toAgentDid(recipient.address)],
+      ['http://dkg.io/ontology/publicQuadsDigest', '"changed"'],
       ['http://dkg.io/ontology/publishedAt', '"2020-01-02T00:00:00.000Z"'],
     ] as const) {
       const original = await store.query(`SELECT ?o WHERE { GRAPH <${graph}> { <${subject}> <${predicate}> ?o } }`);
@@ -162,6 +163,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     return [
       q(type, dkg + 'WorkspaceOperation'),
       q(dkg + 'shareOperationId', JSON.stringify('share-' + n)),
+      q(dkg + 'publicQuadsDigest', '"verified"'),
       q('http://www.w3.org/ns/prov#wasAttributedTo', toAgentDid('0x' + '55'.repeat(20))),
       ...(peer === null ? [] : [q(dkg + 'publisherPeerId', JSON.stringify(peer))]),
       q(dkg + 'publishedAt', JSON.stringify(time(n)) + '^^<http://www.w3.org/2001/XMLSchema#dateTime>'),
@@ -201,7 +203,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     };
     const loadFeed = () => readPeerPromotions(reader, {} as never, contextGraphId);
     const signedRow = (n: number) => ({
-      contextGraphId, operation: 'urn:op:' + n, shareOperationId: 'share-' + n, author: '0x' + '55'.repeat(20),
+      contextGraphId, operation: 'urn:op:' + n, publicQuadsDigest: 'verified', shareOperationId: 'share-' + n, author: '0x' + '55'.repeat(20),
       time: Date.parse(time(n)), publisherPeerId: '12D3remote', ual: 'urn:ka:' + Math.min(n, 40), version: '1', assertionMerkleRoot: '0x' + 'ab'.repeat(32),
     });
     const signed = [0, 40, 41].map(signedRow);
@@ -212,6 +214,15 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     // via the feed's partial-success fallback.
     await expect(catalog.mock.results[0]!.value).resolves.toMatchObject({ rows: [] });
     expect(events[0]).toMatchObject({ agentUri: toAgentDid(signed[0]!.author), shareOperationId: 'share-41' });
+    // A stale receipt must not hide another surviving operation for the same content.
+    receipts.mockReturnValueOnce([...signed, { ...signed[0], operation: 'urn:op:retired', shareOperationId: 'retired' }]);
+    expect((await loadFeed())[0]?.eventUri).toBe('urn:op:41');
+    const changed = [40, 41].map(n => ({ graph, subject: 'urn:op:' + n, predicate: dkg + 'publicQuadsDigest', object: '"changed"' }));
+    await store.insert(changed);
+    const conflicting = await loadFeed();
+    expect(conflicting[0]).toMatchObject({ eventUri: 'urn:dkg:catalog-promotion:replayed', agentUri: toAgentDid(authorAddress) });
+    expect(conflicting[1]).toMatchObject({ eventUri: 'urn:op:41', unverified: true, agentUri: '' });
+    await store.delete(changed);
     // The same author can commit different content at an identical
     // coordinate. Neither an on-page nor an older share hides that seal.
     receipts.mockReturnValueOnce(signed.map(item => ({ ...item, assertionMerkleRoot: '0x' + 'cd'.repeat(32) })));
@@ -518,11 +529,11 @@ it('revalidates just the newest live window across large unchanged author catalo
     const bindings = window.map(({ scope, payload }, i) => ({
       op: 'urn:op:' + i, ts: new Date(i === 39 ? 1 : 2000 + i).toISOString(),
       agent: toAgentDid(scope.authorAddress), subject: payload.kaUal, ual: payload.kaUal,
-      version: '1', kaCount: '1', versionCount: '1', publisher: '12D3remote',
+      version: '1', kaCount: '1', versionCount: '1', publisher: '12D3remote', digestCount: '1', commitment: 'digest-' + i,
       shareOperationId: 'share-' + i, shareCount: '1',
     }));
     receipts.mockReturnValue(bindings.map((row, i) => ({
-      contextGraphId: 'scope', operation: row.op, publisherPeerId: row.publisher, author: window[i]!.scope.authorAddress,
+      contextGraphId: 'scope', operation: row.op, publicQuadsDigest: row.commitment, publisherPeerId: row.publisher, author: window[i]!.scope.authorAddress,
       shareOperationId: row.shareOperationId, time: Date.parse(row.ts), ual: row.ual, version: row.version,
     })));
     const reader = {

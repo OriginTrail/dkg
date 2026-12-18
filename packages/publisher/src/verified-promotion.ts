@@ -11,6 +11,7 @@ interface VerifiedPromotion {
   ual: string;
   version: string;
   assertionMerkleRoot: string;
+  publicQuadsDigest: string;
 }
 
 // Local display evidence only. Eviction or restart downgrades activity to
