@@ -419,7 +419,7 @@ it('propagates metadata confirmation outages for both legacy and bounded shared-
   const failure = new Error('STORE_UNAVAILABLE');
   const execute = vi.fn();
   const agent = composedAgent({ queryEngine: { query: execute }, log: { info() {} }, peerId: 'fixture',
-    resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', source: 'system', reason: 'fixture' }),
+    resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'caller', source: 'legacy-local', reason: 'local-agent-allowlist', metadataBootstrap: 'eligible' }),
     resolveAcceptedRfc64SharedMemoryAuthorityV1: () => 'legacy',
     resolveMetadataConfirmation: async () => { throw failure; },
     subscribedContextGraphs: new Map(),

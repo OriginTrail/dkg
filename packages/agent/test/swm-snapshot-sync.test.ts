@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { DKGEvent, contextGraphWorkspaceGraphUri, contextGraphWorkspaceMetaGraphUri, type OperationContext } from '@origintrail-official/dkg-core';
+import { createOperationContext, DKGEvent, contextGraphWorkspaceGraphUri, contextGraphWorkspaceMetaGraphUri, type OperationContext } from '@origintrail-official/dkg-core';
 import { FileWorkspacePublicSnapshotStore, serializeWorkspacePublicSnapshotQuads, TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
 import { withLegacyRawLiftTestSeeder } from '../../publisher/test/_helpers/legacy-raw-lift.js';
 import type { Quad } from '@origintrail-official/dkg-storage';
@@ -52,6 +52,22 @@ describe('SWM snapshot catch-up sync', () => {
     insertedMetaTriples = 0;
     await node.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH]);
     expect(events).toHaveLength(1);
+    const writes: unknown[] = [];
+    node.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, event => { writes.push(event); });
+    const address = '0x' + '1'.repeat(40);
+    agent.createSwmTargetExecutorSessionV1 = () => ({
+      syncPublicTarget: async () => {
+        await node.retireFinalizedSwmTwinCandidate({
+          contextGraphId: CONTEXT_GRAPH, agentAddress: address, kaNumber: 1n,
+          kaUal: `did:dkg:otp:20430/${address}/1`, swmGraph: contextGraphWorkspaceGraphUri(CONTEXT_GRAPH),
+        }, createOperationContext('sync'));
+        return emptySharedMemorySyncResult();
+      },
+    });
+    await node.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH]);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({ contextGraphId: CONTEXT_GRAPH, layers: ['swm'], operation: 'finalized_twin_retired' });
+    expect(writes).toEqual([]);
   });
 
   it('syncs disk public snapshots before inserting publicSnapshotRef metadata', async () => {

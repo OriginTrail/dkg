@@ -57,10 +57,6 @@ function useRead<T>(
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<{ scope?: unknown; message: string } | null>(null);
   const startedScope = useRef(scope);
-  const mountedRef = useRef(true);
-  const generationRef = useRef(0);
-  const inFlightRef = useRef<number | null>(null);
-
   const request = useRef<AbortController | null>(null);
   const dirty = useRef(false);
 
@@ -68,22 +64,20 @@ function useRead<T>(
     if (!enabled) return;
     // A slow poll must still be allowed to publish its result. Interval ticks
     // coalesce while it runs; explicit refreshes may supersede an old read.
-    if (!force && inFlightRef.current !== null) return;
-    const generation = ++generationRef.current;
-    inFlightRef.current = generation;
+    if (!force && request.current) return;
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
     dirty.current = false;
     try {
       const result = await fetcher(controller.signal);
-      if (mountedRef.current && generation === generationRef.current) {
+      if (request.current === controller) {
         view?.keep(session, result);
         setData({ scope, value: result });
         setError(null);
       }
     } catch (err: any) {
-      if (mountedRef.current && generation === generationRef.current) {
+      if (request.current === controller) {
         if (view && (err?.status === 401 || err?.status === 403)) {
           session?.invalidate();
           setData(null);
@@ -104,21 +98,16 @@ function useRead<T>(
         setError({ scope, message: err.message });
       }
     } finally {
-      if (inFlightRef.current === generation) {
-        inFlightRef.current = null;
+      if (request.current === controller) {
         request.current = null;
-        if (mountedRef.current) {
-          setLoading(false);
-          if (dirty.current) void read(false);
-        }
+        setLoading(false);
+        if (dirty.current) void read(false);
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, scope, ...deps]);
 
   useEffect(() => {
-    generationRef.current++;
-    mountedRef.current = true;
     startedScope.current = scope;
     setLoading(enabled);
     if (enabled) load();
@@ -146,9 +135,6 @@ function useRead<T>(
     if (typeof document === 'undefined' || !document.hidden) startTimer();
     if (enabled && typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      generationRef.current++;
-      inFlightRef.current = null;
-      mountedRef.current = false;
       dirty.current = false;
       request.current?.abort();
       request.current = null;
@@ -169,7 +155,7 @@ function useRead<T>(
     error: retention === 'scope' && error?.scope !== scope ? null : error?.message ?? null,
     refresh: load,
     invalidate: () => {
-      if (inFlightRef.current === null) void load(false);
+      if (request.current === null) void load(false);
       else dirty.current = true;
     },
   };

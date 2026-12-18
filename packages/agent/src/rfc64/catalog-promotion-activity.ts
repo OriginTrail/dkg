@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  DKGEvent, toAgentDid, computeSwmAuthorInventoryScopeDigestV1, type AuthorCatalogScopeV1,
+  DKGEvent, toAgentDid, type AuthorCatalogScopeV1,
 } from '@origintrail-official/dkg-core';
-import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { DKGAgent } from '../dkg-agent.js';
 import type { Rfc64PersistenceV1 } from './persistence-v1.js';
-import { loadExactAppliedCatalogRowsV1 } from './applied-catalog-authority-transition-v1.js';
-import { loadRfc64OperationalAppliedHeadsV1 } from './catalog-operational-applied-heads-v1.js';
-import { readCatalogSeals } from './catalog-seal-read-v1.js';
-import { mapWithConcurrency } from '../map-with-concurrency.js';
+import { readRemoteCatalogSealsV1 } from './catalog-live-seals-v1.js';
 import { admitScopedSharedMemoryRead, type ScopedSharedMemoryReader } from '../swm-read-admission.js';
 
 export interface PeerPromotion {
@@ -97,25 +93,7 @@ export async function readPeerPromotions(
   }
   if (persistence) {
     signal?.throwIfAborted();
-    const heads = await loadRfc64OperationalAppliedHeadsV1(persistence).catch(() => []);
-    const requests = await mapWithConcurrency(heads.filter(({ scope }) =>
-      scope.contextGraphId === contextGraphId && scope.subGraphName === null), 4, async ({ scope, verifiedHead, snapshot }) => {
-      signal?.throwIfAborted();
-      // A key registered for encryption says nothing about who shared a row.
-      // Staged heads and the author's signed local SWM inventory do.
-      const { catalogScopeDigest, authorAddress, currentCatalogHeadDigest } = snapshot;
-      if (persistence.inventory.isStagedCatalogHeadV1(catalogScopeDigest, authorAddress, currentCatalogHeadDigest)) return [];
-      const { bucketCount: _count, ...lane } = scope;
-      const own = persistence.swmAuthorInventory.readSwmAuthorInventorySnapshotV1(
-        computeSwmAuthorInventoryScopeDigestV1(lane), authorAddress,
-      );
-      const localSeals = new Set(own?.rows.map(row => row.sealDigest));
-      const rows = await loadExactAppliedCatalogRowsV1(
-        persistence.controlObjects, verifiedHead, scope, verifyControlEnvelopeIssuerSignatureV1,
-      ).catch(() => []);
-      return rows.filter(row => !localSeals.has(row.sealDigest)).map(row => ({ scope, row }));
-    });
-    for (const { scope, row, payload } of await readCatalogSeals(agent.store, requests.flat(), signal)) {
+    for (const { scope, row, payload } of await readRemoteCatalogSealsV1(persistence, agent.store, contextGraphId, signal)) {
       const eventUri = 'urn:dkg:catalog-promotion:' + row.sealDigest;
       // A successor reissues the whole head. Never re-date older assets to
       // its issuance time or to the time the receiver happened to replay it.

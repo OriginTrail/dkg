@@ -21,62 +21,81 @@ export interface DaemonSseRegistry {
 }
 
 export function createDaemonSseRegistry(): DaemonSseRegistry {
+  type Frame = { id?: string; message: string; settled: () => void };
   type Registration = {
     canRead?: (id: string) => Promise<boolean>;
-    tail: Promise<void>;
-    pending: number;
+    frames: Frame[];
+    close: () => void;
+    releaseDrain?: () => void;
   };
   const responses = new Map<ServerResponse, Registration>();
+  function retire(response: ServerResponse, registration: Registration, end = false) {
+    if (responses.get(response) !== registration) return;
+    responses.delete(response);
+    response.off?.('close', registration.close);
+    registration.releaseDrain?.();
+    for (const frame of registration.frames.splice(0)) frame.settled();
+    if (end) {
+      try { response.end(); } catch { /* already closed */ }
+    }
+  }
+  async function deliver(response: ServerResponse, registration: Registration) {
+    const { frames, canRead } = registration;
+    while (frames.length) {
+      const { id, message, settled } = frames[0]!;
+      let allowed = id === undefined;
+      if (id !== undefined && canRead) {
+        try { allowed = await canRead(id); } catch { allowed = false; }
+      }
+      if (responses.get(response) !== registration) return;
+      if (allowed) {
+        try {
+          if (response.write(message) === false && responses.get(response) === registration) {
+            await new Promise<void>(resolve => {
+              const release = () => {
+                response.off('drain', release);
+                registration.releaseDrain = undefined;
+                resolve();
+              };
+              registration.releaseDrain = release;
+              response.once('drain', release);
+            });
+          }
+        } catch { retire(response, registration, true); return; }
+      }
+      frames.shift();
+      settled();
+    }
+  }
+  function enqueue(response: ServerResponse, registration: Registration, message: string, id?: string) {
+    if (id !== undefined && !registration.canRead) return;
+    if (registration.frames.length >= 128) {
+      retire(response, registration, true);
+      return;
+    }
+    return new Promise<void>(settled => {
+      const count = registration.frames.push({ id, message, settled });
+      if (count === 1) void deliver(response, registration);
+    });
+  }
   return {
-    get size() {
-      return responses.size;
-    },
+    get size() { return responses.size; },
     async broadcastGraph(id, message) {
-      // Preserve dispatch order independently per listener. A slow authority
-      // check must neither block other listeners nor queue unlimited frames.
-      await Promise.all([...responses].map(([response, registration]) => {
-        const { canRead } = registration;
-        if (!canRead) return;
-        if (registration.pending >= 128) {
-          responses.delete(response);
-          try { response.end(); } catch { /* already closed */ }
-          return;
-        }
-        registration.pending++;
-        registration.tail = registration.tail.then(async () => {
-          if (responses.get(response) !== registration) return;
-          try {
-            if (!await canRead(id) || responses.get(response) !== registration) return;
-          } catch { return; }
-          try { response.write(message); } catch { responses.delete(response); }
-        }).finally(() => { registration.pending--; });
-        return registration.tail;
-      }));
+      await Promise.all([...responses].map(([response, registration]) => enqueue(response, registration, message, id)));
     },
     add(response, canRead) {
-      responses.set(response, { canRead, tail: Promise.resolve(), pending: 0 });
+      const existing = responses.get(response);
+      if (existing) retire(response, existing);
+      const registration: Registration = { canRead, frames: [], close: () => retire(response, registration) };
+      responses.set(response, registration);
+      response.once?.('close', registration.close);
     },
-    delete(response) {
-      responses.delete(response);
-    },
+    delete(response) { responses.get(response)?.close(); },
     broadcast(message) {
-      for (const response of responses.keys()) {
-        try {
-          response.write(message);
-        } catch {
-          responses.delete(response);
-        }
-      }
+      for (const [response, registration] of responses) void enqueue(response, registration, message);
     },
     closeAll() {
-      for (const response of responses.keys()) {
-        try {
-          response.end();
-        } catch {
-          // One broken stream must not prevent the rest from closing.
-        }
-      }
-      responses.clear();
+      for (const [response, registration] of responses) retire(response, registration, true);
     },
   };
 }

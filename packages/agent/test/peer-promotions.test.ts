@@ -80,7 +80,7 @@ it('keeps healthy and legacy rows and only filters matching local inventory seal
   };
   const persistence = {
     controlObjects: {}, inventory: { isStagedCatalogHeadV1: () => false },
-    swmAuthorInventory: { readSwmAuthorInventorySnapshotV1: () => ({ rows: [{ sealDigest: '44' }] }) },
+    swmAuthorInventory: { readSwmAuthorInventoryRowV1: () => ({ sealDigest: '44' }) },
   };
   const observe = (signal?: AbortSignal) => readPeerPromotions(reader, persistence as never, 'scope', undefined, signal);
   try {
@@ -101,8 +101,15 @@ it('keeps healthy and legacy rows and only filters matching local inventory seal
       'urn:legacy', 'urn:ka:43', ...Array.from({ length: 38 }, (_, n) => 'urn:ka:' + (41 - n)),
     ]);
     expect(events[1].timeSource).toBe('finalized');
-    expect(seal.mock.calls[0][1]).toHaveLength(44);
+    expect(seal.mock.calls[0][1]).toHaveLength(45);
     expect(new Set(seal.mock.calls[0][1].map(entry => entry.scope.authorAddress)).size).toBe(2);
+    const load = vi.mocked(catalogs.loadExactAppliedCatalogRowsV1);
+    expect(load).toHaveBeenCalledTimes(3);
+    await observe();
+    expect(load).toHaveBeenCalledTimes(4); // retry failed author only
+    fixtures[1].verifiedHead = { replaced: true };
+    await observe();
+    expect(load).toHaveBeenCalledTimes(6); // failed author and successor only
     const controller = new AbortController();
     seal.mockClear().mockImplementationOnce(async (_store, _requests, signal) => {
       expect(signal).toBe(controller.signal);

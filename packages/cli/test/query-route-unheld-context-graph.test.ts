@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { createDaemonSseRegistry, graphStreamGuard } from '../src/daemon/http-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
@@ -266,6 +267,27 @@ it('reports retryable authority failures on the promotion endpoint', async () =>
   internals.localAgents.set(OWNER, { agentAddress: OWNER });
   const read = await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {});
   expect(read.status, read.body).toBe(503);
+});
+
+it('orders frames through backpressure without stalling other streams and releases on close', async () => {
+  const registry = createDaemonSseRegistry();
+  const slow = Object.assign(new EventEmitter(), { write: vi.fn(() => false) });
+  const fast = { write: vi.fn(() => true) };
+  registry.add(slow as never, async () => true);
+  registry.add(fast as never, async () => true);
+  const first = registry.broadcastGraph('private', 'one');
+  registry.broadcast('public');
+  const next = registry.broadcastGraph('private', 'two');
+  await vi.waitFor(() => expect(fast.write.mock.calls.flat()).toEqual(['one', 'public', 'two']));
+  expect(slow.write.mock.calls.flat()).toEqual(['one']);
+  slow.emit('drain');
+  await first;
+  expect(slow.write.mock.calls.flat()).toEqual(['one', 'public']);
+  slow.emit('close');
+  await next;
+  expect(slow.listenerCount('drain')).toBe(0);
+  expect(registry.size).toBe(1);
+  expect(slow.write).toHaveBeenCalledTimes(2);
 });
 
 it('closes a backlogged registration without writing any queued private frames', async () => {

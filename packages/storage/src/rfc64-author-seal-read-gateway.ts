@@ -1,6 +1,7 @@
 import {
   compileRfc64AuthorSealReadOperationV1,
   decodeCanonicalGraphScopedAuthorSealRowsV1,
+  decodeCanonicalGraphScopedAuthorSealRenderedRowsV1,
   Rfc64AuthorSealReadManifestErrorV1,
   type CanonicalGraphScopedAuthorSealCoordinateV1,
   type DecodedCanonicalGraphScopedAuthorSealRowsV1,
@@ -15,7 +16,7 @@ import {
   Rfc64ExactBindingsReadResultErrorV1,
   type Rfc64ExactBindingsReadCapabilityV1,
 } from './rfc64-exact-bindings-read-capability.js';
-import { findTripleStoreCapability, type TripleStore } from './triple-store.js';
+import { findTripleStoreCapability, type Quad, type TripleStore } from './triple-store.js';
 
 export const MAX_RFC64_AUTHOR_SEAL_READ_TIMEOUT_MS_V1 = 30_000;
 
@@ -128,4 +129,55 @@ function fail(
     message,
     cause === undefined ? {} : { cause },
   );
+}
+
+export const MAX_RENDERED_SEAL_BATCH_V1 = 24;
+
+/** Best-effort presentation read. All placements, budgets and row validation
+ * come from the same manifest as exact reads. Never used as a rollback image. */
+export async function readRenderedAuthorSealBatchV1(
+  store: TripleStore, coordinates: readonly CanonicalGraphScopedAuthorSealCoordinateV1[], signal?: AbortSignal,
+): Promise<ReadonlyMap<string, DecodedCanonicalGraphScopedAuthorSealRowsV1>> {
+  signal?.throwIfAborted();
+  if (!coordinates.length || coordinates.length > MAX_RENDERED_SEAL_BATCH_V1) {
+    throw new RangeError('Invalid author seal batch size');
+  }
+  const operations = coordinates.map(coordinate => compileRfc64AuthorSealReadOperationV1({ coordinate }));
+  const { graphIri, maximumRowCount, responseByteCeiling } = operations[0]!;
+  if (operations.some(op => op.graphIri !== graphIri)) throw new Error('Expected a single author seal graph');
+  const decoded = new Map<string, DecodedCanonicalGraphScopedAuthorSealRowsV1>();
+  async function read(batch: typeof operations): Promise<void> {
+    signal?.throwIfAborted();
+    const subjects = new Map<string, Quad[]>(batch.map(op => [op.subjectIri, []]));
+    const limit = subjects.size * maximumRowCount;
+    const values = [...subjects.keys()].map(s => '<' + s + '>').join(' ');
+    const result = await store.query(
+      `SELECT ?s ?p ?o WHERE { VALUES ?s { ${values} } GRAPH <${graphIri}> { ?s ?p ?o } } LIMIT ${limit + 1}`,
+      { source: 'peer-promotions', priority: 'background', signal, maxResponseBytes: subjects.size * responseByteCeiling },
+    ).catch(() => null);
+    signal?.throwIfAborted();
+    if (result?.type !== 'bindings') return;
+    // An oversized subject can displace a neighbour. Never decode a truncated prefix.
+    if (result.bindings.length > limit) {
+      if (subjects.size === 1) return;
+      const mid = Math.ceil(batch.length / 2);
+      await read(batch.slice(0, mid));
+      await read(batch.slice(mid));
+      return;
+    }
+    for (const { s, p, o } of result.bindings) {
+      const rows = subjects.get(s);
+      if (!rows) continue;
+      if (typeof p !== 'string' || typeof o !== 'string') subjects.delete(s);
+      else rows.push({ subject: s, predicate: p, object: o, graph: graphIri });
+    }
+    for (const { subjectIri, coordinate, minimumRowCount } of batch) {
+      const rows = subjects.get(subjectIri);
+      if (!rows || rows.length < minimumRowCount || rows.length > maximumRowCount) continue;
+      try { decoded.set(subjectIri, decodeCanonicalGraphScopedAuthorSealRenderedRowsV1(rows, coordinate)); }
+      catch { /* A corrupt subject cannot hide healthy neighbours. */ }
+    }
+  }
+  await read(operations);
+  return decoded;
 }

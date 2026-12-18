@@ -712,6 +712,36 @@ describe('ProjectView entity detail navigation', () => {
     }
   });
 
+  it('recovers a missed promotion on reconnect only while Overview is active', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const reconnect = () => ViewEvents.current.dispatchEvent(new MessageEvent('connected', { data: '{}' }));
+    try {
+      read.mockResolvedValueOnce([]).mockResolvedValue([{
+        eventUri: 'urn:missed', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
+        subjectUri: 'urn:ka', kind: 'promoted',
+      }]);
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      reconnect();
+      reconnect();
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(query('open-activity-entity').dataset.events).toBe('urn:missed');
+      vi.useRealTimers();
+      await click('switch-wm');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      reconnect();
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
   it('publishes a slow read, follows up once for expiry, and cancels superseded requests', async () => {
     const previous = useAgentsStore.getState().nodeStatus;
     const read = vi.spyOn(peerApi, 'peerPromotions');

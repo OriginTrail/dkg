@@ -679,6 +679,13 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
         await expect(readCatalogSeals(store, targets)).resolves.toEqual([]);
         const recovered = await readCatalogSeals(store, targets);
         expect(query).toHaveBeenCalledTimes(2);
+        // Force the good stored seal into the second batch after 24 misses.
+        const siblings = Array.from({ length: 24 }, (_, i) => ({
+          scope, row: { ...changedDigest, assertionCoordinate: ('missing-' + i) as never },
+        }));
+        query.mockRejectedValueOnce(new Error('failed sibling batch'));
+        const surviving = await readCatalogSeals(store, [...siblings, targets[1]!]);
+        expect(surviving.map(entry => entry.payload.kaUal)).toEqual([UAL]);
         expect(recovered.map(result => result.row)).toEqual([fixture.rowBundle.row]);
       } finally { query.mockRestore(); }
       const headDigest = fixture.receiverPersistence.inventory.readAppliedCatalogHeadsSnapshotV1().heads[0].currentCatalogHeadDigest;
@@ -688,8 +695,26 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
         await expect(read()).resolves.toEqual([]);
       }
       access = 'allowed';
-      getVerifiedObjectByDigest.mockRejectedValueOnce(new Error('delegation unavailable after head verification'));
-      await expect(read()).resolves.toEqual([]);
+      const calls = getVerifiedObjectByDigest.mock.calls.length;
+      await expect(read()).resolves.toEqual(events);
+      expect(getVerifiedObjectByDigest).toHaveBeenCalledTimes(calls);
+      // Revoke access while an otherwise valid, cached head is being read.
+      let entered!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>(resolve => { entered = resolve; });
+      const resume = new Promise<void>(resolve => { release = resolve; });
+      const original = reader.query;
+      const pending = readPeerPromotions({ ...reader, query: async (...args) => {
+        entered();
+        await resume;
+        return original(...args);
+      } }, persistence, CONTEXT_GRAPH_ID);
+      await started;
+      access = 'denied';
+      release();
+      await expect(pending).resolves.toEqual([]);
+      access = 'allowed';
+      await expect(read()).resolves.toEqual(events);
       await fixture.synchronize();
       expect(await read()).toEqual(events);
       const graph = contextGraphSharedMemoryMetaUri(CONTEXT_GRAPH_ID);

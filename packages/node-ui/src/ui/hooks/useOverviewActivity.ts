@@ -10,7 +10,7 @@ export function useOverviewActivity(contextGraphId: string, active: boolean) {
   const local = useAssertionLifecycleEvents(scope);
   const peer = usePeerPromotions(scope);
   const refresh = () => { if (active) peer.refresh(); };
-  useMemoryGraphEvents(contextGraphId, peer.invalidate, { layers: ['swm'], coalesce: true });
+  useMemoryGraphEvents(contextGraphId, peer.invalidate, { layers: ['swm'], coalesce: true, onConnected: active ? peer.invalidate : undefined });
   const sameGraph = local.resultContextGraphId === contextGraphId;
   return {
     refresh,

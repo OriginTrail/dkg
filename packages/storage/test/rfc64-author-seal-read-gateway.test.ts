@@ -13,7 +13,7 @@ import {
   OxigraphWorkerStore,
   Rfc64AuthorSealReadGatewayErrorV1,
   Rfc64ExactBindingsReadResultErrorV1,
-  SyncAuthorSealStoreV1,
+  SyncAuthorSealStoreV1, readRenderedAuthorSealBatchV1,
   type Rfc64ExactBindingsReadCapabilityV1,
   type TripleStore,
 } from '../src/index.js';
@@ -54,6 +54,28 @@ const PRIVATE_PAYLOAD = Object.freeze({
 describe('SyncAuthorSealStoreV1', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('keeps the healthy subject beside malformed and overflowing neighbours, and drains aborts', async () => {
+    const store = new OxigraphStore();
+    try {
+      const other = { ...COORDINATE, assertionCoordinate: 'other' } as CanonicalGraphScopedAuthorSealCoordinateV1;
+      const good = [...projectCanonicalGraphScopedAuthorSealRowsV1(PAYLOAD, COORDINATE)];
+      const bad = [...projectCanonicalGraphScopedAuthorSealRowsV1(PRIVATE_PAYLOAD, other)];
+      const mixed = () => readRenderedAuthorSealBatchV1(store, [other, COORDINATE]);
+      await store.insert([...good, ...bad.slice(1), { ...bad[0]!, object: '"malformed"' }]);
+      expect([...(await mixed()).values()].map(row => row.payload)).toEqual([PAYLOAD]);
+      await store.insert(Array.from({ length: 35 }, (_, i) => ({ ...bad[0]!, object: `"junk${i}"` })));
+      expect([...(await mixed()).values()].map(row => row.payload)).toEqual([PAYLOAD]);
+      const abort = new AbortController();
+      vi.spyOn(store, 'query').mockImplementationOnce(async () => {
+        abort.abort(new Error('disconnected'));
+        return { type: 'bindings', bindings: [] };
+      });
+      await expect(readRenderedAuthorSealBatchV1(store, [COORDINATE], abort.signal)).rejects.toThrow('disconnected');
+      await expect(readRenderedAuthorSealBatchV1(store, [])).rejects.toThrow(/size/);
+      await expect(readRenderedAuthorSealBatchV1(store, Array(25).fill(COORDINATE))).rejects.toThrow(/size/);
+    } finally { await store.close(); }
   });
 
   it('round-trips the exact seal through embedded Oxigraph', async () => {
