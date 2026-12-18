@@ -1,3 +1,5 @@
+import type { RuntimeProcessIdentityV1 } from '../rfc64-runtime-process-evidence.mts';
+import type { FinalizedMode } from './finalized-mode.ts';
 import type {
   AssetRowV1,
   CatalogScopeV1,
@@ -62,4 +64,34 @@ export function appliedReadBackFromInventories(
     currentCatalogHeadDigest: authored.catalogHeadDigest,
     inventoryRowCount: received.inventoryRowCount,
   });
+}
+
+export interface Gate2AgentEvent {
+  readonly event: string;
+  readonly requestId?: string;
+  readonly role: 'author' | 'receiver';
+  readonly [key: string]: unknown;
+}
+
+export interface Gate2ReadyPayload {
+  readonly capabilities: unknown;
+  readonly processId: number;
+  readonly initialChainPoll: 'completed' | 'off';
+  readonly event: 'ready';
+  readonly adapterId: typeof GATE2_REAL_DKG_AGENT_ADAPTER_ID;
+  readonly protocolVersion: typeof GATE2_ADAPTER_PROTOCOL_VERSION;
+  readonly agentClass: string;
+  readonly catalogServiceStarted: boolean;
+  readonly startupRepair: null;
+  readonly runtimeBuildManifestDigest: string;
+  readonly processIdentity: RuntimeProcessIdentityV1;
+  readonly peerId: string;
+  readonly multiaddr: string;
+  readonly finalizedRuntimeKind: FinalizedMode['kind'];
+  readonly finalizedVmRuntime: boolean;
+}
+
+export type Gate2ReadyEvent = Gate2AgentEvent & Gate2ReadyPayload & {
+  readonly catalogServiceStarted: true;
+  readonly agentClass: 'DKGAgent';
 }

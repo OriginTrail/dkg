@@ -124,7 +124,6 @@ async function execute(): Promise<void> {
     } as const;
     const common = {
       eventTimeoutMs: PROCESS_EVENT_TIMEOUT_MS,
-      networkChainId: NETWORK_ID,
       registry,
       repoRoot: REPO_ROOT,
       runtimeManifestDigest: launch.manifest.manifestDigest,
@@ -132,6 +131,7 @@ async function execute(): Promise<void> {
     } as const;
     const author = spawnGate2HarnessAgentV1({
       finalizedMode: { kind: 'off' },
+      networkChainId: NETWORK_ID,
       ...common,
       role: 'author',
       catalogLocalAgentAddress: AUTHOR,

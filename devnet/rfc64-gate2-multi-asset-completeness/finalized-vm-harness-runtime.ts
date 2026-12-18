@@ -1,3 +1,5 @@
+import { RFC64_GATE2_DEPLOYMENT } from './finalized-mode.ts';
+export { RFC64_GATE2_DEPLOYMENT };
 import type { CheckedVmMode } from './finalized-mode.ts';
 import { plainRecord, plainArray, requiredString } from './wire-values.ts';
 import { createServer, type Server, type ServerResponse } from 'node:http';
@@ -14,12 +16,6 @@ import {
   createFinalizedVmLoopbackRpcV1,
   type FinalizedVmLoopbackFixtureConfigV1,
 } from '../../packages/agent/test-support/rfc64-finalized-vm-loopback-fixture.js';
-
-export const RFC64_GATE2_DEPLOYMENT = Object.freeze({
-  networkId: 'otp:20430',
-  assertedAtChainId: '20430',
-  assertedAtKav10Address: '0x4444444444444444444444444444444444444444',
-});
 
 const RFC64_GATE2_CONTEXT_GRAPH_STORAGE_ADDRESS =
   '0x3333333333333333333333333333333333333333' as EvmAddressV1;

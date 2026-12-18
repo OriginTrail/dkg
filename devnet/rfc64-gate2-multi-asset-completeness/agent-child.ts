@@ -6,34 +6,15 @@ import {
   type TrackedChildProcess,
 } from '../rfc64-persistence-lifecycle/process-lifecycle.js';
 import { assertFinalizedReady, type FinalizedMode } from './finalized-mode.ts';
-import { assertRuntimeProcessIdentityV1, type RuntimeProcessIdentityV1 } from '../rfc64-runtime-process-evidence.mts';
+import { assertRuntimeProcessIdentityV1 } from '../rfc64-runtime-process-evidence.mts';
 import { GATE2_AGENT_EVENT_PREFIX, GATE2_ADAPTER_PROTOCOL_VERSION, GATE2_REAL_DKG_AGENT_ADAPTER_ID } from './model.js';
 
 const DEFAULT_EVENT_TIMEOUT_MS = 45_000;
 const MAX_CAPTURE_BYTES = 256 * 1024;
 const MAX_EVENT_LINE_BYTES = 1_000_000;
 
-export interface Gate2AgentEvent {
-  readonly event: string;
-  readonly requestId?: string;
-  readonly role: 'author' | 'receiver';
-  readonly [key: string]: unknown;
-}
-
-export interface Gate2ReadyEvent extends Gate2AgentEvent {
-  readonly event: 'ready';
-  readonly adapterId: typeof GATE2_REAL_DKG_AGENT_ADAPTER_ID;
-  readonly protocolVersion: typeof GATE2_ADAPTER_PROTOCOL_VERSION;
-  readonly agentClass: 'DKGAgent';
-  readonly catalogServiceStarted: true;
-  readonly startupRepair: null;
-  readonly runtimeBuildManifestDigest: string;
-  readonly processIdentity: RuntimeProcessIdentityV1;
-  readonly peerId: string;
-  readonly multiaddr: string;
-  readonly finalizedRuntimeKind: FinalizedMode['kind'];
-  readonly finalizedVmRuntime: boolean;
-}
+import type { Gate2AgentEvent, Gate2ReadyEvent } from './model.js';
+export type { Gate2AgentEvent, Gate2ReadyEvent } from './model.js';
 
 export interface Gate2AgentSpawnSpec {
   readonly args: readonly string[];
@@ -111,7 +92,7 @@ export class Gate2AgentChild {
   }
 
   async waitFor(expectedEvent: string, requestId: string | null = null): Promise<Gate2AgentEvent> {
-    if (expectedEvent === 'ready') throw new Error('Use waitForReady() for the startup handshake');
+    assertRequestEvent(expectedEvent);
     return this.waitForEvent(expectedEvent, requestId);
   }
 
@@ -150,6 +131,7 @@ export class Gate2AgentChild {
     expectedEvent: string,
     input?: unknown,
   ): Promise<Gate2AgentEvent> {
+    assertRequestEvent(expectedEvent);
     const payload = input === undefined
       ? { command, requestId }
       : { command, input, requestId };
@@ -157,7 +139,7 @@ export class Gate2AgentChild {
     if (Buffer.byteLength(line) > MAX_EVENT_LINE_BYTES) {
       throw new Error('Gate 2 adapter command exceeds the 1 MiB process-protocol bound');
     }
-    const event = this.waitFor(expectedEvent, requestId);
+    const event = this.waitForEvent(expectedEvent, requestId);
     try {
       await new Promise<void>((resolveWrite, rejectWrite) => {
         this.child.stdin.write(line, (error) => {
@@ -257,6 +239,7 @@ export function assertGate2HarnessReadyV1(
 ): asserts event is Gate2ReadyEvent {
   exact(event.event, 'ready', 'ready event');
   assertFinalizedReady(event, expectedKind);
+  exact(event.initialChainPoll, expectedKind === 'vm' ? 'completed' : 'off', 'ready initial poll');
   exact(event.role, expectedRole, 'ready role');
   exact(event.adapterId, GATE2_REAL_DKG_AGENT_ADAPTER_ID, 'ready adapter');
   exact(event.protocolVersion, GATE2_ADAPTER_PROTOCOL_VERSION, 'ready protocol');
@@ -265,6 +248,7 @@ export function assertGate2HarnessReadyV1(
   exact(event.startupRepair, null, 'ready startup repair');
   exact(event.runtimeBuildManifestDigest, runtimeManifestDigest, 'ready runtime manifest');
   assertRuntimeProcessIdentityV1(event.processIdentity, 'ready process identity');
+  exact(event.processId, event.processIdentity.pid, 'ready process ID');
   requiredString(event.peerId, 'ready peer ID');
   const multiaddr = requiredString(event.multiaddr, 'ready multiaddr');
   if (!multiaddr.includes('/tcp/')) throw new Error('ready multiaddr is not TCP');
@@ -273,6 +257,10 @@ export function assertGate2HarnessReadyV1(
 function requiredString(value: unknown, label: string): string {
   if (typeof value !== 'string' || value.length === 0) throw new TypeError(`${label} is missing`);
   return value;
+}
+
+function assertRequestEvent(event: string) {
+  if (event === 'ready') throw new Error('Use waitForReady() for the startup handshake');
 }
 
 function exact(actual: unknown, expected: unknown, label: string): void {

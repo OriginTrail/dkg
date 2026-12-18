@@ -1,5 +1,11 @@
-import { plainRecord, plainArray, requiredString } from './wire-values.ts';
-import { assertContextGraphIdV1, type Digest32V1, type EvmAddressV1 } from '@origintrail-official/dkg-core';
+import { plainRecord, plainArray, requiredString, requiredDigest } from './wire-values.ts';
+import { assertContextGraphIdV1, assertCanonicalEvmAddress, type Digest32V1, type EvmAddressV1 } from '@origintrail-official/dkg-core';
+
+export const RFC64_GATE2_DEPLOYMENT = Object.freeze({
+  networkId: 'otp:20430',
+  assertedAtChainId: '20430',
+  assertedAtKav10Address: '0x4444444444444444444444444444444444444444',
+});
 
 export type FinalizedMode<Digest extends string = string, Address extends string = string> = { kind: 'off' } | {
   kind: 'vm';
@@ -89,13 +95,6 @@ export function parseFinalizedMode(input: string | undefined): CheckedFinalizedM
   });
 }
 
-function requiredDigest(value: unknown, label: string): Digest32V1 {
-  if (typeof value !== 'string' || !/^0x[0-9a-f]{64}$/u.test(value)) {
-    throw new TypeError(`${label} must be a canonical digest`);
-  }
-  return value as Digest32V1;
-}
-
 function canonicalDecimalWire(value: unknown, label: string): string {
   if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/u.test(value)) return value;
   throw new TypeError(`${label} is not a canonical non-negative integer`);
@@ -107,9 +106,6 @@ function canonicalAccessPolicy(value: unknown, label: string): 0 | 1 {
 }
 
 function canonicalEvmAddress(value: unknown, label: string): EvmAddressV1 {
-  const address = requiredString(value, label);
-  if (!/^0x[0-9a-f]{40}$/u.test(address) || address === `0x${'0'.repeat(40)}`) {
-    throw new TypeError(`${label} is not a canonical non-zero EVM address`);
-  }
-  return address as EvmAddressV1;
+  assertCanonicalEvmAddress(value, label);
+  return value;
 }

@@ -127,7 +127,6 @@ async function execute(): Promise<void> {
       role: 'receiver',
       dataDir: dataDirs.receiver,
       finalizedMode,
-      networkChainId: NETWORK_ID,
       registry: children,
       repoRoot: REPO_ROOT,
       runtimeManifestDigest: launchReceipt.manifest.manifestDigest,

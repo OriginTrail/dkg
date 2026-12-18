@@ -1,3 +1,5 @@
+import type { Gate2ReadyPayload } from './model.js';
+import { plainRecord, plainArray, requiredString, requiredDigest } from './wire-values.ts';
 import { finalizedReady, parseFinalizedMode } from './finalized-mode.ts';
 import { mkdir, open, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -208,9 +210,8 @@ async function boot(): Promise<void> {
   }
   agent = created;
   await created.start();
-  if (finalizedVmRuntime !== undefined) {
-    await created.awaitInitialChainPoll();
-  }
+  const initialChainPoll = finalizedVmRuntime === undefined
+    ? 'off' : await created.awaitInitialChainPoll().then(() => 'completed' as const);
   const tcp = created.multiaddrs.find((address) => address.includes('/tcp/'));
   if (tcp === undefined) throw new Error('real DKGAgent exposed no TCP multiaddr');
   emit({
@@ -219,15 +220,16 @@ async function boot(): Promise<void> {
     capabilities: inspectGate2ProductCapabilities(created),
     catalogServiceStarted: created.rfc64PublicCatalogStatsV1()?.started === true,
     event: 'ready',
+    initialChainPoll,
     multiaddr: tcp,
     peerId: created.peerId,
     protocolVersion: GATE2_ADAPTER_PROTOCOL_VERSION,
     processId: process.pid,
     processIdentity,
-    runtimeBuildManifestDigest,
+    runtimeBuildManifestDigest: requiredDigest(runtimeBuildManifestDigest, 'runtime manifest'),
     ...finalizedReady(finalizedVmRuntime === undefined ? 'off' : 'vm'),
     startupRepair: null,
-  });
+  } satisfies Gate2ReadyPayload);
 }
 
 function installHarnessCatalogFailureDiagnostics(created: DKGAgent): void {
@@ -1137,31 +1139,6 @@ function requireRole(expected: 'author' | 'receiver'): void {
   if (role !== expected) throw new Error(`${role} cannot handle ${expected} operation`);
 }
 
-function plainRecord(value: unknown, label: string): Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new TypeError(`${label} must be an object`);
-  }
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) {
-    throw new TypeError(`${label} must be a plain object`);
-  }
-  return value as Record<string, unknown>;
-}
-
-function plainArray(value: unknown, label: string): unknown[] {
-  if (!Array.isArray(value) || value.length > 1_024) {
-    throw new TypeError(`${label} must be a bounded Array`);
-  }
-  return value;
-}
-
-function requiredString(value: unknown, label: string): string {
-  if (typeof value !== 'string' || value.length === 0 || value.length > 4096) {
-    throw new TypeError(`${label} must be a bounded non-empty string`);
-  }
-  return value;
-}
-
 function canonicalNonZeroEvmAddress(value: unknown, label: string): EvmAddressV1 {
   const input = requiredString(value, label);
   if (!ethers.isAddress(input)) {
@@ -1172,13 +1149,6 @@ function canonicalNonZeroEvmAddress(value: unknown, label: string): EvmAddressV1
     throw new TypeError(`${label} must be a non-zero EVM address`);
   }
   return canonical as EvmAddressV1;
-}
-
-function requiredDigest(value: unknown, label: string): Digest32V1 {
-  if (typeof value !== 'string' || !/^0x[0-9a-f]{64}$/u.test(value)) {
-    throw new TypeError(`${label} must be a canonical digest`);
-  }
-  return value as Digest32V1;
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {

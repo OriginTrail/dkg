@@ -144,7 +144,6 @@ async function execute(): Promise<void> {
       dataDir: dataDirs.receiver,
       eventTimeoutMs: PROCESS_EVENT_TIMEOUT_MS,
       finalizedMode,
-      networkChainId: NETWORK_ID,
       registry,
       repoRoot: REPO_ROOT,
       runtimeManifestDigest: launch.manifest.manifestDigest,
