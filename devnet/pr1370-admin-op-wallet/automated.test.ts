@@ -62,13 +62,6 @@ import {
 const ADMIN_KEY_PURPOSE = 1n;
 const OPERATIONAL_KEY_PURPOSE = 2n;
 
-// IdentityStorage read surface (confirmed in abi/IdentityStorage.json):
-//   keyHasPurpose(uint72 identityId, bytes32 _key, uint256 _purpose) -> bool
-const IDENTITY_STORAGE_ABI = [
-  'function keyHasPurpose(uint72 identityId, bytes32 key, uint256 purpose) view returns (bool)',
-  'function getIdentityId(address operational) view returns (uint72)',
-];
-
 /** ERC-734 key hash for an address (mirrors adapter `walletKeyHash`). */
 function walletKeyHash(address: string): string {
   return ethers.keccak256(ethers.solidityPacked(['address'], [ethers.getAddress(address)]));
@@ -100,7 +93,7 @@ beforeAll(async () => {
   if (node.identityId === 0n) {
     throw new Error('node1 has no on-chain identity — bootstrap the devnet first');
   }
-  identityStorage = contractAt(state, 'IdentityStorage', IDENTITY_STORAGE_ABI);
+  identityStorage = contractAt(state, 'IdentityStorage');
 
   // Sanity: the route's GET surface must report the node is manageable
   // (admin key configured + profile exists) so the positive flow is meaningful.

@@ -32,6 +32,8 @@ export interface KnowledgeAssetCreateOptions {
 }
 
 export interface KnowledgeAssetCreateResponse {
+  /** EIP-712 digest of the finalized seal for a pre-signed create. */
+  authorDigest?: string;
   name?: string;
   assertionUri?: string;
   status?: string;

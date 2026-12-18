@@ -3,7 +3,7 @@ import type { Command } from 'commander';
 import { ApiClient, type KnowledgeAssetCreateOptions } from '../api-client.js';
 import type { ActionOpts } from '../cli-helpers.js';
 import { requiredContextGraphId, subGraphName, inputFilePath, hasQuadInput, loadWritableInput, parseFinalizeAuthorOptions, addContextGraphOption, addSubGraphOption, addQuadInputOptions, addFinalizeAuthorOptions } from './knowledge-asset-options.js';
-import { printJsonOrObject, printPendingCatalogHandoff, assertOneShotShareComplete } from './knowledge-asset-render.js';
+import { writeRecoveryJson, printJsonOrObject, printPendingCatalogHandoff, assertOneShotShareComplete } from './knowledge-asset-render.js';
 import { runAction } from './knowledge-asset-action.js';
 
 export function registerKnowledgeAssetDraftCommands(kaCmd: Command): void {
@@ -11,6 +11,7 @@ export function registerKnowledgeAssetDraftCommands(kaCmd: Command): void {
     kaCmd
       .command('create <name>')
       .description('Create a Knowledge Asset WM draft, optionally write/finalize/share in one call')
+      .option('--json', 'Print the creation result as JSON')
       .option('--no-finalize', 'Leave the WM draft editable when writing payload quads')
       .option('--share', 'After writing and finalizing payload quads, share the KA from WM to SWM')
       .option('--await-curator-ack', 'Require curator acknowledgement when --share is used'),
@@ -38,8 +39,17 @@ export function registerKnowledgeAssetDraftCommands(kaCmd: Command): void {
         ...(opts.share === true ? { alsoShareSwm: true } : {}),
         ...(opts.awaitCuratorAck === true ? { awaitCuratorAck: true } : {}),
       };
-      const result = await client.createKnowledgeAsset(contextGraphId, name, createOptions);
+      const result = await client.createKnowledgeAsset(contextGraphId, name, createOptions).catch(async (error: unknown) => {
+        const body = error && typeof error === 'object' && 'responseBody' in error ? error.responseBody : undefined;
+        if (opts.json && body && typeof body === 'object' && 'created' in body && body.created === true) {
+          await writeRecoveryJson(body);
+        }
+        throw error;
+      });
+      // Preserve the committed seal on a partial create even when sharing failed.
+      if (opts.json) await writeRecoveryJson(result);
       if (opts.share === true) assertOneShotShareComplete(result, name, contextGraphId);
+      if (opts.json) return;
       console.log('Knowledge asset create complete:');
       console.log(`  Name:           ${name}`);
       console.log(`  Context graph:  ${contextGraphId}`);

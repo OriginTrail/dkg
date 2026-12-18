@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {
-  assertSafeIri, assertAssertionCoordinateV1, assertContextGraphIdV1, assertCanonicalGraphScopedAuthorSealV1, snapshotExactDataRecord,
-  canonicalGraphScopedAuthorSealFromAssertionSealV1, parseContextGraphAssertionStorageUri,
+  canonicalGraphScopedAuthorSealFromAssertionSealV1, type ConfirmedCatalogObligationRecoveryV1,
   type CanonicalGraphScopedAuthorSealV1,
 } from '@origintrail-official/dkg-core';
 import type { OnChainPublishResult } from '@origintrail-official/dkg-chain';
@@ -18,46 +17,7 @@ export type ConfirmedCatalogObligationInputV1 = Readonly<ObserveRfc64ConfirmedVm
   readonly confirmedTransaction?: ConfirmedCatalogTransactionEvidenceV1;
 }>;
 
-/** JSON-safe caller-retained evidence; recovery validates receipt and local seal before observation. */
-export interface ConfirmedCatalogObligationRecoveryV1 {
-  readonly version: 1;
-  readonly contextGraphId: string;
-  readonly assertionCoordinate: string;
-  readonly assertionUri: string;
-  readonly subGraphName: null;
-  readonly seal: Readonly<CanonicalGraphScopedAuthorSealV1>;
-  readonly transactionHash: string;
-  readonly blockNumber: number;
-}
-
-/** Snapshot untrusted evidence once; chain/local-seal authentication is a separate step. */
-export function parseConfirmedCatalogObligationRecoveryV1(input: unknown): Readonly<ConfirmedCatalogObligationRecoveryV1> {
-  try {
-    const value = snapshotExactDataRecord(input, ['version', 'contextGraphId', 'assertionCoordinate',
-      'assertionUri', 'subGraphName', 'seal', 'transactionHash', 'blockNumber'], 'confirmed catalog recovery');
-    const seal = snapshotExactDataRecord(value.seal,
-      typeof value.seal === 'object' && value.seal !== null ? Object.getOwnPropertyNames(value.seal) : [],
-      'Confirmed catalog seal');
-    assertContextGraphIdV1(value.contextGraphId, 'confirmed recovery contextGraphId');
-    assertAssertionCoordinateV1(value.assertionCoordinate, 'confirmed recovery assertionCoordinate');
-    assertCanonicalGraphScopedAuthorSealV1(seal);
-    const coordinate = typeof value.assertionUri === 'string' ? parseContextGraphAssertionStorageUri(assertSafeIri(value.assertionUri)) : undefined;
-    if (!coordinate || coordinate.scope !== value.contextGraphId || coordinate.name !== value.assertionCoordinate) {
-      throw new Error('Invalid recovery lifecycle coordinate');
-    }
-    if (value.version !== 1 || value.subGraphName !== null || typeof value.transactionHash !== 'string'
-      || !/^0x[0-9a-fA-F]{64}$/.test(value.transactionHash)
-      || typeof value.blockNumber !== 'number' || !Number.isSafeInteger(value.blockNumber) || value.blockNumber < 0) {
-      throw new Error('Invalid recovery scalars');
-    }
-    return Object.freeze({ version: 1, contextGraphId: value.contextGraphId,
-      assertionCoordinate: value.assertionCoordinate, assertionUri: value.assertionUri as string, subGraphName: null,
-      seal: Object.freeze(seal), transactionHash: value.transactionHash, blockNumber: value.blockNumber });
-  } catch (cause) {
-    throw Object.assign(new Error('Invalid confirmed catalog recovery evidence', { cause }),
-      { code: 'CONFIRMED_CATALOG_RECOVERY_INVALID' });
-  }
-}
+export { parseConfirmedCatalogObligationRecoveryV1, type ConfirmedCatalogObligationRecoveryV1 } from '@origintrail-official/dkg-core';
 
 /** Chain confirmation succeeded, but local catalog completion is still owed. */
 export class ConfirmedCatalogObligationErrorV1 extends Error {

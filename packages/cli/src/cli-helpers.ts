@@ -16,7 +16,7 @@ import {
   resolveDkgConfigHome,
   toErrorMessage,
 } from '@origintrail-official/dkg-core';
-import yaml from 'js-yaml';
+import { loadStructuredFile } from './structured-input.js';
 import {
   loadConfig, saveConfig, configExists, configPath,
   readApiPort, dkgDir, logPath, ensureDkgDir, removeApiPort,
@@ -143,12 +143,6 @@ function parseOptionalVerifyTimeoutOption(raw: unknown): number | undefined {
   return value;
 }
 
-function loadStructuredFile(filePath: string): any {
-  const content = readFileSync(filePath, 'utf8');
-  if (filePath.endsWith('.json')) return JSON.parse(content);
-  return yaml.load(content);
-}
-
 async function loadRdfFromInput(
   opts: ActionOpts,
   defaultGraph: string,
@@ -161,7 +155,7 @@ async function loadRdfFromInput(
     const raw = await readFile(opts.file, 'utf-8');
     const format = opts.format ?? rdfParser.detectFormat(opts.file);
     const input = await rdfParser.parseRdfInput(raw, format, defaultGraph, pathToFileURL(opts.file).href);
-    console.log(`Parsed ${input.quads.length} quad(s) from ${opts.file} (${format})`);
+    if (!opts.json) console.log(`Parsed ${input.quads.length} quad(s) from ${opts.file} (${format})`);
     return input;
   }
 

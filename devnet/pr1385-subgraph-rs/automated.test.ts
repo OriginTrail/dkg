@@ -112,14 +112,12 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import {
   detectDevnet,
   ensureAllIdentities,
-  runDkgCli,
-  runKaPublishLifecycle,
+  publishViaCli,
   writeNquads,
   queryNode,
   postJson,
   getJson,
   waitFor,
-  contractAt,
   valueOf,
   lexical,
   CONTEXT_GRAPH,
@@ -273,7 +271,7 @@ describe('PR #1385 — RS extraction reads named sub-graph KAs (live 6-node devn
 
       // ── 2+3. Stage the KA INTO the sub-graph, then publish it on-chain ──────
       // #1410 KA lifecycle CLI (`ka create --share`: WM → finalize → SWM, then
-      // `ka publish`: SWM → VM/chain) via the shared runKaPublishLifecycle
+      // `ka publish`: SWM → VM/chain) via the shared publishViaCli
       // helper (devnet/_bootstrap/harness.ts), which owns the argument arrays
       // and the `Status:`/`KA ID:` stdout parsing (status lowercased). We pass
       // --sub-graph-name on BOTH steps. The n-quads file is labelled with the
@@ -285,23 +283,10 @@ describe('PR #1385 — RS extraction reads named sub-graph KAs (live 6-node devn
         `<${s.subject}> <https://schema.org/name> "${name}" <${g}>`,
       ]);
 
-      const result = await runKaPublishLifecycle(
-        (args) => runDkgCli(node, args, 120_000),
-        {
-          kaName: name,
-          contextGraphId: CONTEXT_GRAPH,
-          inputFile: file,
-          createArgs: ['--sub-graph-name', s.subGraphName],
-          publishArgs: ['--sub-graph-name', s.subGraphName],
-        },
-      );
-      expect(
-        ['confirmed', 'finalized', 'tentative'],
-        `sub-graph publish status="${result.status}"\n${result.raw}`,
-      ).toContain(result.status);
-      expect(result.kaId, `sub-graph publish surfaced no "KA ID:"\n${result.raw}`).toBeDefined();
-      s.kaId = result.kaId!;
-      expect(s.kaId, 'sub-graph KA id must be positive').toBeGreaterThan(0n);
+      const result = await publishViaCli(node, CONTEXT_GRAPH, file, {
+        kaName: name, subGraphName: s.subGraphName, timeoutMs: 120_000,
+      });
+      s.kaId = result.kaId;
       // eslint-disable-next-line no-console
       console.log(
         `#1385: published sub-graph KA — cg=${CONTEXT_GRAPH} sub=${s.subGraphName} ` +
@@ -414,13 +399,7 @@ describe('PR #1385 — RS extraction reads named sub-graph KAs (live 6-node devn
         `node${s.node.num} is not oxigraph-server (no raw SPARQL endpoint to run the real extractor against)`,
       ).toBeTruthy();
 
-      // On-chain oracle: the KA's anchored V10 merkleRoot. The shared harness's
-      // `state.kas` ABI only carries getLatestMerkleRootAuthor, so build a handle
-      // with the accessor we need (DKGKnowledgeAssets.json:1435-1453).
-      const kas = contractAt(s.state, 'DKGKnowledgeAssets', [
-        'function getLatestMerkleRoot(uint256) view returns (bytes32)',
-      ]);
-      const onChainRoot: string = await kas.getLatestMerkleRoot(s.kaId);
+      const onChainRoot: string = await s.state.kas.getLatestMerkleRoot(s.kaId);
       expect(
         /^0x[0-9a-fA-F]{64}$/.test(onChainRoot) && !/^0x0{64}$/.test(onChainRoot),
         `on-chain root for kaId=${s.kaId} is unset/zero (${onChainRoot}) — KA not anchored?`,

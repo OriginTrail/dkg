@@ -1,3 +1,31 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// This context can only forbid re-entry. It never grants lock ownership.
+// A callback can run on an adapter task outside the submitting call tree.
+// Mark the invocation itself, including an ordinary wallet submission that
+// may have a pinned publication waiting behind it.
+interface HeldKeys {
+  locks: Writers;
+  keys: readonly string[];
+  active: boolean;
+}
+const held = new AsyncLocalStorage<readonly HeldKeys[]>();
+const awaitingCallback = new AsyncLocalStorage<{ active: boolean }>();
+
+async function trackKeys<T>(locks: Writers, keys: readonly string[], run: () => Promise<T>) {
+  const entry = { locks, keys, active: true };
+  try { return await held.run([...(held.getStore() ?? []), entry], run); }
+  finally { entry.active = false; }
+}
+
+export function guardWriteAheadCallback() {
+  return async <T>(run: () => T) => {
+    const scope = { active: true };
+    try { return await awaitingCallback.run(scope, run); }
+    finally { scope.active = false; }
+  };
+}
+
 /**
  * Gate-based multi-key lock — the single canonical implementation of this concurrency
  * idiom in the publisher package. The `withWriteLocks` methods in `dkg-publisher.ts`
@@ -23,13 +51,22 @@ export async function withKeyedLocks<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   const uniqueKeys = [...new Set(keys)].sort();
+  // Never wait behind another publication during write-ahead. The other
+  // operation might already be queued on this callback's wallet. Check
+  // active pins as well because they outlive the scope admission gate.
+  if (awaitingCallback.getStore()?.active && uniqueKeys.some(key =>
+    lockMap.has(key) || (key.startsWith('swm-clear:') && activePins.get(lockMap)?.get(key.slice('swm-clear:'.length))?.size))) {
+    throw Object.assign(new Error('Write-ahead callback cannot wait for a publication lock'), {
+      code: 'PUBLISH_CALLBACK_LOCK_CONFLICT',
+    });
+  }
   const predecessor = Promise.all(uniqueKeys.map((k) => lockMap.get(k) ?? Promise.resolve()));
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });
   for (const k of uniqueKeys) lockMap.set(k, gate);
   await predecessor;
   try {
-    return await fn();
+    return await trackKeys(lockMap, uniqueKeys, fn);
   } finally {
     release();
     for (const k of uniqueKeys) {
@@ -82,4 +119,71 @@ export function swmKaWriteLockKey(
     ? `${contextGraphId}\0${subGraphName}`
     : contextGraphId;
   return `${lockNamespace}\0ka\0${kaUal.toLowerCase()}`;
+}
+
+// Re-entry requires the capability passed to this exact staging or cleanup
+// call. Hooks and other asynchronous descendants do not inherit it.
+type Writers = Map<string, Promise<void>>;
+const owners = new Map<symbol, { locks: Writers; key: string; tail: Promise<void> }>();
+
+export function withPinnedSwmLock<T>(locks: Writers, key: string, submit: (owner: symbol) => Promise<T>) {
+  return withKeyedLocks(locks, [key], async () => {
+    const owner = Symbol('pinned SWM writer');
+    const lane = { locks, key, tail: Promise.resolve() };
+    owners.set(owner, lane);
+    try { return await submit(owner); }
+    finally {
+      owners.delete(owner);
+      // A quorum can complete before a local ACK has finished persisting.
+      // Drain admitted writes before releasing the KA to another publisher.
+      await lane.tail;
+    }
+  });
+}
+
+export function withSwmPublishStepLock<T>(
+  locks: Writers, key: string, owner: symbol | undefined, step: () => Promise<T>,
+) {
+  const lane = owner && owners.get(owner);
+  if (lane?.locks !== locks || lane.key !== key) return withKeyedLocks(locks, [key], step);
+  const result = lane.tail.then(step);
+  // The caller gets the original error. A failed step cannot poison later cleanup.
+  lane.tail = result.then(() => {}, () => {});
+  return result;
+}
+
+// Admission and destructive cleanup share a short gate. Separate assets in
+// one scope may submit concurrently. A clear waits for all admitted pins,
+// including their remaining ACK writes, and queues new pins behind itself.
+const activePins = new WeakMap<Writers, Map<string, Set<Promise<void>>>>();
+
+export async function withPinnedSwmScope<T>(locks: Writers, scope: string, publish: () => Promise<T>) {
+  let release!: () => void;
+  const finished = new Promise<void>(resolve => { release = resolve; });
+  let scopes = activePins.get(locks);
+  if (!scopes) activePins.set(locks, scopes = new Map());
+  const pins = await withKeyedLocks(locks, ['swm-clear:' + scope], async () => {
+    let pending = scopes.get(scope);
+    if (!pending) scopes.set(scope, pending = new Set());
+    pending.add(finished);
+    return pending;
+  });
+  // Cleanup waits on this scope even after the admission gate was released.
+  try { return await trackKeys(locks, ['swm-clear:' + scope], publish); }
+  finally {
+    pins.delete(finished);
+    if (!pins.size) scopes.delete(scope);
+    release();
+  }
+}
+
+export async function withSwmScopeClear(locks: Writers, scope: string, clear: () => Promise<void>) {
+  const key = 'swm-clear:' + scope;
+  if (held.getStore()?.some(entry => entry.active && entry.locks === locks && entry.keys.includes(key))) {
+    throw Object.assign(new Error('SWM cleanup cannot wait for its own pin'), { code: 'PUBLISH_CALLBACK_LOCK_CONFLICT' });
+  }
+  return withKeyedLocks(locks, [key], async () => {
+    await Promise.all(activePins.get(locks)?.get(scope) ?? []);
+    await clear();
+  });
 }

@@ -29,7 +29,7 @@
  *         — lives on the LOGIC contract (the frozen wrapper hosts no batch
  *           entry point); gated by live `ownerOf(accountId) == msg.sender`,
  *           reverts NotAccountOwner(accountId, caller) otherwise.
- *       · emits AgentsCleared(accountId, caller, clearedCount).
+ *       · emits AgentsCleared(accountId, owner, cleared).
  *   - PublishingConvictionStorage.sol
  *       · addAgent push() → insertion order; agentToAccountId set.
  *       · clearAgents → zeroes agentToAccountId[a] for every a + delete()s the
@@ -47,38 +47,17 @@
  *
  * Preconditions: ./scripts/devnet.sh start 6
  */
+import { agentsClearedEvent } from './transfer-events.js';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { ethers } from 'ethers';
 import {
-  detectDevnet,
+  detectDevnet, requiredHubContract,
   ensureAllIdentities,
   createFreshPca,
-  contractAt,
   setEth,
   nextNonce,
   type DevnetState,
 } from '../_bootstrap/harness.js';
-
-// Wrapper NFT ABI fragments this suite needs (harness NFT_ABI lacks transferFrom
-// / getRegisteredAgents / isAgent). The wrapper name IS in state.addrs.
-const NFT_ABI = [
-  'function registerAgent(uint256 accountId, address agent) external',
-  'function getRegisteredAgents(uint256 accountId) view returns (address[])',
-  'function agentToAccountId(address agent) view returns (uint256)',
-  'function isAgent(uint256 accountId, address agent) view returns (bool)',
-  'function ownerOf(uint256 tokenId) view returns (address)',
-  'function transferFrom(address from, address to, uint256 tokenId) external',
-];
-
-// Logic contract ABI fragments. The logic contract is Hub-registered as
-// "PublishingConviction" but is NOT in the harness' precomputed state.addrs,
-// so we resolve its address via the Hub directly (state.hub carries
-// getContractAddress).
-const LOGIC_ABI = [
-  'function clearAgents(uint256 accountId) external',
-  'event AgentsCleared(uint256 indexed accountId, address indexed caller, uint256 cleared)',
-  'error NotAccountOwner(uint256 accountId, address caller)',
-];
 
 const lc = (a: string): string => a.toLowerCase();
 const sortedLc = (xs: string[]): string[] => xs.map(lc).sort();
@@ -119,15 +98,10 @@ describe('PR #1384 — PCA agents preserved across NFT transfer + clearAgents', 
     }
     await ensureAllIdentities(state, 4);
 
-    const logicAddr: string = await state.hub.getContractAddress('PublishingConviction');
-    if (!logicAddr || logicAddr === ethers.ZeroAddress) {
-      throw new Error('PublishingConviction logic contract not registered in Hub');
-    }
-
     ctx.v = {
       state,
-      nft: contractAt(state, 'DKGPublishingConvictionNFT', NFT_ABI),
-      logic: new ethers.Contract(logicAddr, LOGIC_ABI, state.provider),
+      nft: state.nft,
+      logic: await requiredHubContract(state, 'PublishingConviction'),
     };
   }, 240_000);
 
@@ -238,27 +212,10 @@ describe('PR #1384 — PCA agents preserved across NFT transfer + clearAgents', 
     ).wait();
 
     // AgentsCleared(accountId, B, 2) surfaced from the logic contract.
-    let cleared: { accountId: bigint; caller: string; count: bigint } | null = null;
-    for (const log of receipt!.logs) {
-      try {
-        const parsed = logic.interface.parseLog({
-          topics: log.topics as string[],
-          data: log.data,
-        });
-        if (parsed?.name === 'AgentsCleared') {
-          cleared = {
-            accountId: parsed.args.accountId as bigint,
-            caller: parsed.args.caller as string,
-            count: parsed.args.cleared as bigint,
-          };
-        }
-      } catch {
-        /* not a logic-contract event */
-      }
-    }
+    const cleared = agentsClearedEvent(logic.interface, receipt!.logs);
     expect(cleared).not.toBeNull();
     expect(cleared!.accountId).toBe(accountId);
-    expect(lc(cleared!.caller)).toBe(lc(B.address));
+    expect(lc(cleared!.owner)).toBe(lc(B.address));
     expect(cleared!.count).toBe(2n);
 
     // Enumeration getter is now empty…

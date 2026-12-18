@@ -36,9 +36,15 @@ export function assertOneShotShareComplete(result: KnowledgeAssetCreateResponse,
   }
 }
 
+/** Finish the full receipt before runAction exits on a partial result. */
+export function writeRecoveryJson(value: unknown, indent?: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(JSON.stringify(value, null, indent) + '\n', error => error ? reject(error) : resolve());
+  });
+}
+
 export function assertPublishComplete(result: KnowledgeAssetPublishResponse, name: string, contextGraphId: string): asserts result is Extract<KnowledgeAssetPublishResponse, { catalogObligationPending?: false }> {
   if (result.catalogObligationPending === true) {
-    console.log(JSON.stringify(result, null, 2));
     throw new Error('Publication is confirmed but catalog observation is pending. Retain this response and retry its observation; do not republish');
   }
   assertNoLifecycleErrors(result, `Knowledge asset VM publish completed partially for "${name}" in ${contextGraphId}`);

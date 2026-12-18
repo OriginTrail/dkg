@@ -136,6 +136,7 @@ const ASSERTION_CODE_STATUS: ReadonlyMap<string, number> = new Map([
   ['KA_SLOT_ALREADY_CLAIMED', 409],
   ['KA_RESERVED_ID_MISMATCH', 409],
   ['ASSERTION_EMPTY', 409],
+  ['AUTHOR_ATTESTATION_CONFLICT', 409],
   ['KA_WM_LIFECYCLE_REQUIRED', 409],
   ['KA_WM_LIFECYCLE_CORRUPT', 500],
   // A write into a sub-graph that neither this node nor the graph's peers it asked hold (#3293).

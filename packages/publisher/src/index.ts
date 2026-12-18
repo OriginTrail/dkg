@@ -615,8 +615,9 @@ export {
 export type { LiftRetentionAccess, LiftRetentionTransaction, VmPublishRetentionAccess } from './async-lift-retention-access.js';
 
 export { assertionLifecycleWriteLockKey } from './store-write-locks.js';
+export { readSignedFinalizeCandidates } from './assertion-lifecycle-record.js';
 
-export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates } from './assertion-lifecycle-record.js';
+export { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates, resolveAssertionReadAuthor } from './assertion-lifecycle-record.js';
 
 export { readShareCompletionEvidence, tryCreateShareCompletionEvidence, shareEvidenceMatchesRequest, type ShareCompletionEvidence } from './share-completion-evidence.js';
 export { validateShareReconciliationInput, type ShareReconciliationInput, type ShareReconciliationResult } from './share-reconciliation.js';

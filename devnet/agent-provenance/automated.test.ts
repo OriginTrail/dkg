@@ -40,11 +40,10 @@
  * gap is filed as a follow-up task in the DKG.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
-import { spawn } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
-import { runKaPublishLifecycle } from '../_bootstrap/harness';
+import { publishViaCli } from '../_bootstrap/harness';
 
 const REPO_ROOT = resolve(__dirname, '../..');
 const RPC = 'http://127.0.0.1:8545';
@@ -309,89 +308,6 @@ async function ensureIdentity(node: DevnetNode): Promise<bigint> {
     await new Promise((r) => setTimeout(r, 1000));
   }
   throw new Error(`node${node.num} did not register identity within 30s`);
-}
-
-interface CliResult {
-  code: number;
-  stdout: string;
-  stderr: string;
-}
-
-function runDkgCli(node: DevnetNode, args: string[], timeoutMs = 60_000): Promise<CliResult> {
-  return new Promise((resolveResult, rejectResult) => {
-    const child = spawn(
-      process.execPath,
-      [join(REPO_ROOT, 'packages/cli/dist/cli.js'), ...args],
-      {
-        cwd: REPO_ROOT,
-        env: {
-          ...process.env,
-          DKG_NO_BLUE_GREEN: '1',
-          DKG_HOME: node.home,
-          DKG_API_PORT: String(node.apiPort),
-        },
-      },
-    );
-    let stdout = '';
-    let stderr = '';
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      rejectResult(new Error(`dkg CLI timeout after ${timeoutMs}ms: ${args.join(' ')}`));
-    }, timeoutMs);
-    child.stdout?.on('data', (d) => { stdout += d.toString(); });
-    child.stderr?.on('data', (d) => { stderr += d.toString(); });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolveResult({ code: code ?? -1, stdout, stderr });
-    });
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      rejectResult(err);
-    });
-  });
-}
-
-/** Run `dkg ka create --share` + `dkg ka publish` and return the parsed { kaId, status, txHash }
- *  (status lowercased — every caller here compares via .toLowerCase()). */
-let publishSeq = 0;
-
-async function publishViaCli(
-  node: DevnetNode,
-  contextGraph: string,
-  filePath: string,
-  options: { publisherNodeIdentityId?: bigint } = {},
-): Promise<{ status: string; kaId?: bigint; txHash?: string; raw: string }> {
-  // #1410 replaced the one-shot `dkg publish <cg> --file` with the KA
-  // lifecycle CLI (`ka create --share` stages WM -> finalize -> SWM, then
-  // `ka publish` lands SWM -> VM on-chain) — argument arrays + Status:/KA ID:/
-  // Tx hash: stdout parsing live in the shared runKaPublishLifecycle
-  // (../_bootstrap/harness); this suite keeps its own 5-node CLI spawn.
-  const publishArgs: string[] = [];
-  if (options.publisherNodeIdentityId !== undefined) {
-    publishArgs.push('--publisher-node-identity-id', String(options.publisherNodeIdentityId));
-  }
-  const result = await runKaPublishLifecycle((args) => runDkgCli(node, args), {
-    kaName: `cli-pub-${Date.now().toString(36)}-${++publishSeq}`,
-    contextGraphId: contextGraph,
-    inputFile: filePath,
-    publishArgs,
-  });
-  // Greedy publish-outcome gate (mirrors the devnet shell _devnet_publish_status_ok
-  // contract): a CLI exit code of 0 is NOT proof of a real publish. Pin the
-  // status to a known success value and require a positive on-chain kaId so an
-  // 'unknown'/failed status — or a missing id (e.g. a "KC ID:" → "KA ID:" output
-  // rename that drifts past the helper's regex after the KC→KA transition) — fails
-  // loudly here instead of slipping through every caller as a green publish.
-  const publishOk = ['confirmed', 'finalized', 'tentative'];
-  expect(
-    publishOk,
-    `ka publish status="${result.status}", expected one of ${publishOk.join('/')}\n${result.raw}`,
-  ).toContain(result.status);
-  expect(
-    result.kaId,
-    `ka publish surfaced no positive "KA ID:" (kaId=${result.kaId})\n${result.raw}`,
-  ).toBeGreaterThan(0n);
-  return result;
 }
 
 async function loadContractAddresses(provider: ethers.JsonRpcProvider, hubAddress: string) {

@@ -192,6 +192,66 @@ describe('E2E: queued VM publish retries after a round with a local self-ACK mis
     return finalized!;
   }
 
+  it.each([undefined, 'reports'])('requires the publishing core’s real StorageACK for both pinned mint and update (%s)', async subGraphName => {
+    // The configured quorum is three and there are only two other cores.
+    const name = 'self-ack-pinned-' + (subGraphName ?? 'default');
+    const subject = 'urn:self-ack:' + name;
+    const scope = { subGraphName };
+    const allowedPeers = [coreB.peerId, coreC.peerId].sort();
+    const policy = subGraphName ? {} : { accessPolicy: 'allowList' as const, allowedPeers };
+    if (subGraphName) await publisherCore.createSubGraph(contextGraphId, subGraphName);
+    await publisherCore.assertion.create(contextGraphId, name, scope);
+    for (const version of [1, 2]) {
+      if (version === 2) await publisherCore.assertion.pullFrom(contextGraphId, name, 'vm', { ...scope, onConflict: 'replace' });
+      await publisherCore.assertion.write(contextGraphId, name, [
+        { subject, predicate: 'http://schema.org/name', object: JSON.stringify('v' + version) },
+      ], scope);
+      const seal = await publisherCore.assertion.finalize(contextGraphId, name, scope);
+      const share = await publisherCore.assertion.promote(contextGraphId, name, { ...scope, ...policy });
+      const publish = () => publisherCore.publishFromFinalizedAssertion(contextGraphId, name, {
+        ...scope, expectedAuthorDigest: seal.eip712Digest, expectedShareOperationId: share.shareOperationId,
+      });
+      if (!subGraphName && version === 2) {
+        const request = await publisherCore.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name);
+        const before = await readPublisherHead(request);
+        expect(before?.shareOperationIds).toContain(share.shareOperationId);
+        expect(before?.access.accessPolicy).toBe('allowList');
+        const hold = holdCoreC();
+        try {
+          await expect(publish()).rejects.toThrow(/storage_ack_insufficient.*2\/3/);
+        } finally { hold.mockRestore(); }
+        await expect.poll(() => selfAckedVersions(request.kaUal!), { timeout: 20_000 }).toContain(String(version));
+        expect(await readPublisherHead(request)).toEqual(before);
+      }
+      const published = await publish();
+      expect(published.status).toBe('confirmed');
+      if (!subGraphName && version === 1) {
+        expect(published.accessPolicy).toBe('allowList');
+        expect([...(published.allowedPeers ?? [])].sort()).toEqual(allowedPeers);
+      }
+      expect(await selfAckedVersions(published.ual)).toContain(String(version));
+      if (!subGraphName) {
+        await expect.poll(async () => {
+          const result = await coreB.store.query(`SELECT ?policy ?peer WHERE { GRAPH <${contextGraphMetaUri(contextGraphId)}> {
+            <${published.ual}> <http://dkg.io/ontology/status> "confirmed" ;
+              <http://dkg.io/ontology/assertionVersion> "${version}"^^<http://www.w3.org/2001/XMLSchema#integer> ;
+              <http://dkg.io/ontology/accessPolicy> ?policy ; <http://dkg.io/ontology/allowedPeer> ?peer .
+          } }`);
+          return result.type === 'bindings' ? result.bindings.map(row => [row.policy, row.peer]).sort() : [];
+        }, { timeout: 12_000, interval: 300 }).toEqual(allowedPeers.map(peer => ['"allowList"', JSON.stringify(peer)]));
+      }
+      if (version === 1) {
+        for (const node of [coreB, coreC]) {
+          await expect.poll(async () => {
+            const promoted = await node.store.query(`ASK { GRAPH <${contextGraphMetaUri(contextGraphId)}> {
+              <${published.ual}> <http://dkg.io/ontology/status> "confirmed" } }`);
+            return promoted.type === 'boolean' && promoted.value;
+          }, { timeout: 30_000, interval: 500 }).toBe(true);
+        }
+      }
+    }
+  }, 180_000);
+
   it('publishes a queued KA on retry after the first round misses quorum', async () => {
     const name = 'self-ack-queued-publish';
     await publisherCore.assertion.create(contextGraphId, name);

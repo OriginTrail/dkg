@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { type AssertionEvent, PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE, formatPublishAuthorNotCustodialMessage } from '@origintrail-official/dkg-core';
+import { workspaceHeadIncludesShareOperationId, type KnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-publisher';
 import { type Quad } from '@origintrail-official/dkg-storage';
 import { generatedPrivateCatalogTripleKeys, type PublishOptions, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
 
@@ -41,6 +42,16 @@ export function latestShareOperationId(history: {
     .reverse()
     .find((event) => event.type === 'promoted' && event.shareOperationId);
   return promoted?.shareOperationId?.trim() || history.currentShareOperationId?.trim() || undefined;
+}
+
+// An alias may lead the current head, but the requested operation still
+// has to be the most recent local promotion of this exact version.
+export function matchesPromotedShare(
+  head: KnowledgeAssetWorkspaceHead | null | undefined, version: string,
+  latestLocal: string | undefined, operation = latestLocal,
+): head is KnowledgeAssetWorkspaceHead & { access: { kind: 'persisted' } } {
+  return !!operation && latestLocal === operation && !!head && head.assertionVersion === version
+    && head.access.kind === 'persisted' && workspaceHeadIncludesShareOperationId(head, operation);
 }
 
 export function normalizeOptionalContextGraphId(value: string | null | undefined): string | undefined {

@@ -19,7 +19,9 @@ const oxigraphCacheTest = resolve(import.meta.dirname, 'oxigraph-cache.test.ts')
 
 export default defineConfig({
   test: {
-    include: [suiteManifestTest, harnessJsonTest, harnessQueryTest, selectResponseTest, queryNodeTest, ...nodeLifecycleTests, resolve(import.meta.dirname, 'host-store-stats-evidence.test.ts'), oxigraphCacheTest],
+    include: [
+      resolve(import.meta.dirname, '../*/*.offline.test.ts').replace(/\\/g, '/'),
+      suiteManifestTest, harnessJsonTest, harnessQueryTest, selectResponseTest, queryNodeTest, ...nodeLifecycleTests, resolve(import.meta.dirname, 'host-store-stats-evidence.test.ts'), oxigraphCacheTest],
     globals: false,
   },
   resolve: {

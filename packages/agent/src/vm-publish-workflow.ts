@@ -6,13 +6,14 @@ import type { AssertionSeal, OperationContext } from '@origintrail-official/dkg-
 import type { PublishResult, DKGPublisher, PublishLifecycleHooks, PublishOptions } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
-import { INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION } from './internal/vm-update-markers.js';
+import { INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION, INTERNAL_PINNED_UPDATE, type PinnedUpdateOwner } from './internal/vm-update-markers.js';
 
 export interface SealedVmUpdateOptions extends PublishLifecycleHooks {
   operationCtx?: OperationContext;
   subGraphName?: string;
   accessPolicy?: PublishOptions['accessPolicy'];
   allowedPeers?: PublishOptions['allowedPeers'];
+  [INTERNAL_PINNED_UPDATE]?: PinnedUpdateOwner;
   [INTERNAL_QUEUED_UPDATE_OPERATION]?: Readonly<{ shareOperationId: string; publisherPeerId: string }>;
 }
 
@@ -34,8 +35,9 @@ export async function executeSealedKnowledgeAssetVmUpdate(input: {
   privateRoot?: Uint8Array;
   scope: { ual: string; assertionVersion: string };
   updateOptions: SealedVmUpdateOptions;
+  preparedAttestation?: Awaited<ReturnType<SealedVmUpdateHost['_buildPrecomputedUpdateAttestationForSeal']>>;
 }): Promise<PublishResult> {
-  const precomputedUpdateAttestation = await input.host._buildPrecomputedUpdateAttestationForSeal(
+  const precomputedUpdateAttestation = input.preparedAttestation ?? await input.host._buildPrecomputedUpdateAttestationForSeal(
     input.packedKaId, input.seal, input.publisher,
   );
   return input.host.update(input.packedKaId, input.contextGraphId,

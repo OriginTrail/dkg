@@ -2,7 +2,7 @@ import { KA_VM_RECOVERY_INCONSISTENT_CODE } from '@origintrail-official/dkg-core
 import type { PublishedNamedKaVmLifecycleInput } from './named-ka-vm-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
 import { updateAttestationNotCustodialError, versionGapError, normalizeOptionalContextGraphId, resolveCuratedV2CatalogCapability } from './vm-publish-workflow-helpers.js';
-import { INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION } from './internal/vm-update-markers.js';
+import { INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION, INTERNAL_PINNED_UPDATE, type PinnedUpdateOwner, withRootlessUpdateLock } from './internal/vm-update-markers.js';
 export { resolveCuratedV2CatalogCapability, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope } from './vm-publish-workflow-helpers.js';
 import { readFinalizeLifecycle, readFinalizeKaNumber } from './assertion-finalize-lifecycle.js';
 import type { AssertionFinalizeResult, InternalFinalizeOptions, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
@@ -43,7 +43,7 @@ import { signAuthorTypedDataCompact, type WorkspaceGossipSigner } from './extern
 import { externalAuthorSignerFor, heldAuthorSigner, registeredAgentAuthorSigner } from './author-signer.js';
 import { nodeHeldAuthorEnabled, nodeHeldDefaultAuthor, nodeHeldRosterSender } from './node-held-author.js';
 import { DKGPublisher, computeFlatKCRootV10 as computeFlatKCRoot, computePrivateRootV10 as computePrivateRoot, skolemizeKnowledgeAssetParts, assertNoKnowledgeAssetPayloadNamedGraphs, assertValidPrecomputedUpdateAttestation, isReservedSubject, canonicalPublishPayload, generatedPrivateCatalogTripleKeys, resolveKnowledgeAssetOperationPublicQuads, KnowledgeAssetOperationPublicSnapshotNotFoundError, TripleStoreAsyncLiftPublisher, type PublishOptions, type UpdateOptions, type PublishResult, type PhaseCallback, type CASCondition, KA_ID_PRED, RESERVED_UAL_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishRecoveryInput, createResolveCurrentWorkspaceGossipPayload, parseEncodedWorkspaceGossipPayload, type ConfirmWorkspaceGossipBeforeCommit, type EncodedWorkspaceGossipPayload, type PrepareWorkspaceGossip } from '@origintrail-official/dkg-publisher';
-import { pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
+import { readAssertionScopedQuads, pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { join } from 'node:path';
 
@@ -146,6 +146,7 @@ import { stripLiteral, jsonLdToQuads, type JsonLdContent } from './dkg-agent-uti
 import { PRIVATE_DATA_ANCHOR } from './dkg-agent-constants.js';
 
 
+import { authorCommitment, sealedAttestation, sealedAuthorDigest, verifiesSealRetry } from './sealed-author-digest.js';
 import { ContextGraphNotFoundError, InvalidContentError, type PreSignedAuthorAttestation, type PublishOpts, type PublishAsyncOpts, type PublishAsyncContent } from './dkg-agent-types.js';
 import { normalizePublishContextGraphId, isPublishAsyncQuadEnvelope, assertQuadArray } from './dkg-agent-helpers.js';
 import { readMaxKaNumberWithRetry, isTransientChainError } from './allocator.js';
@@ -414,42 +415,6 @@ function recordPublishOutcome(
 // that already contain our canonical `urn:dkg:ka-skolem:c14nN` terms. The
 // symbol is module-private so a public `agent.update(...)` caller cannot opt
 // into the retry allowance and author protocol-reserved skolem IRIs.
-
-// Only queued execution can reuse the share snapshot frozen in its job request.
-
-
-// Serialize the full "validate current V2 head -> stage exact SWM replacement
-// -> submit update" sequence per KA. Without this, two concurrent HTTP calls
-// for the same packed id could overwrite the shared-memory graph between each
-// other's attestation check and publisher reload. Unrelated KAs remain fully
-// parallel and settled promises are removed from the map.
-const rootlessUpdateLocks = new Map<string, Promise<unknown>>();
-
-async function withRootlessUpdateLock<T>(
-  contextGraphId: string,
-  kaId: bigint,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const key = `${contextGraphId}\u0000${kaId.toString()}`;
-  const previous = rootlessUpdateLocks.get(key);
-  const work = (async () => {
-    if (previous) {
-      try {
-        await previous;
-      } catch {
-        // The previous caller observes its own failure; the next retry must
-        // still be allowed to converge the exact staged graph.
-      }
-    }
-    return fn();
-  })();
-  rootlessUpdateLocks.set(key, work);
-  try {
-    return await work;
-  } finally {
-    if (rootlessUpdateLocks.get(key) === work) rootlessUpdateLocks.delete(key);
-  }
-}
 
 function bytesEqual(left: Uint8Array | undefined, right: Uint8Array | undefined): boolean {
   if (left === undefined || right === undefined) return left === right;
@@ -2003,6 +1968,7 @@ export class PublishMethods extends DKGAgentBase {
       privateMerkleRoot?: PublishOptions['privateMerkleRoot'];
       privateTripleCount?: PublishOptions['privateTripleCount'];
       [INTERNAL_ROOTLESS_UPDATE_ORIGIN]?: true;
+      [INTERNAL_PINNED_UPDATE]?: PinnedUpdateOwner;
       [INTERNAL_QUEUED_UPDATE_OPERATION]?: Readonly<{
         shareOperationId: string;
         publisherPeerId: string;
@@ -2011,7 +1977,7 @@ export class PublishMethods extends DKGAgentBase {
       allowedPeers?: PublishOptions['allowedPeers'];
     },
   ): Promise<PublishResult> {
-    return withRootlessUpdateLock(contextGraphId, kaId, async () => {
+    return withRootlessUpdateLock(contextGraphId, kaId, opts?.[INTERNAL_PINNED_UPDATE]?.update, async () => {
     const ctx = opts?.operationCtx ?? createOperationContext('update');
     const onPhase = opts?.onPhase;
     this.log.info(ctx, `Starting update of kaId=${kaId} in context graph "${contextGraphId}" with ${quads.length} triples`);
@@ -2155,6 +2121,7 @@ export class PublishMethods extends DKGAgentBase {
     const stagedOperation = await this.publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
       contextGraphId,
       shareOperationId: updateOperationId,
+      pinnedSwmOwner: opts?.[INTERNAL_PINNED_UPDATE]?.swm,
       kaUal: updateScope.ual,
       assertionVersion: updateScope.assertionVersion,
       quads: canonicalParts.publicQuads,
@@ -2203,7 +2170,7 @@ export class PublishMethods extends DKGAgentBase {
       const v10UpdateACKProvider = this.createV10UpdateACKProvider(
         updateOnChainId ?? contextGraphId,
         queuedOperation ? {
-          shareOperationId: queuedOperation.shareOperationId,
+          shareOperationId: queuedOperation.shareOperationId, pinnedSwmOwner: opts?.[INTERNAL_PINNED_UPDATE]?.swm,
           publisherPeerId: queuedOperation.publisherPeerId,
           kaUal: updateScope.ual,
           assertionVersion: updateScope.assertionVersion,
@@ -2258,8 +2225,13 @@ export class PublishMethods extends DKGAgentBase {
           ? { privateMerkleRoot: canonicalPrivateMerkleRoot }
           : {}),
         privateTripleCount: canonicalParts.privateQuads.length,
-        accessPolicy: opts?.accessPolicy,
-        allowedPeers: opts?.allowedPeers,
+        // Pinned updates validate the SWM envelope above. Update gossip
+        // cannot carry a policy change, so retain the confirmed VM policy
+        // on the publisher just as replicas do.
+        ...(!opts?.[INTERNAL_PINNED_UPDATE] && {
+          accessPolicy: opts?.accessPolicy,
+          allowedPeers: opts?.allowedPeers,
+        }),
         trustedNonManifestCatalogTriples:
           trustedUpdateCatalogTriples,
         v10UpdateACKProvider,
@@ -2666,12 +2638,7 @@ export class PublishMethods extends DKGAgentBase {
     },
   ): Promise<void> {
     const [publicDraft, privateDraft] = await Promise.all([
-      this.publisher.assertionQuery(
-        contextGraphId,
-        name,
-        agentAddress,
-        opts?.subGraphName,
-      ),
+      this.publisher.assertionQuery(contextGraphId, name, agentAddress, opts?.subGraphName, 'exact'),
       this.publisher.assertionQueryPrivate(
         contextGraphId,
         name,
@@ -2812,12 +2779,11 @@ export class PublishMethods extends DKGAgentBase {
     //    for a private CG is injected ONLY AFTER this validation (below), so a
     //    catalog-only assertion (zero user-authored quads) is correctly
     //    rejected here rather than slipping through on the catalog quad alone.
-    const rawQuads = await this.publisher.assertionQuery(
-      contextGraphId,
-      name,
-      agentAddress,
-      opts?.subGraphName,
-    );
+    // A signed reservation has already selected the exact lifecycle and
+    // graph. Generic address lookup can conflate two historical KA slots.
+    const rawQuads = opts?.preSignedAuthorAttestation || existingSeal
+      ? await readAssertionScopedQuads(this.store, sourceWmGraphUri)
+      : await this.publisher.assertionQuery(contextGraphId, name, agentAddress, opts?.subGraphName);
     let rawPrivateQuads = await this.publisher.assertionQueryPrivate(
       contextGraphId,
       name,
@@ -3003,14 +2969,18 @@ export class PublishMethods extends DKGAgentBase {
           ?? await readFinalizeKaNumber(this.store, metaGraph, lifecycleUri, 'agent.assertionFinalize.reservedKaId') ?? 0n;
         reReservedKaId = (BigInt(ethers.getAddress(existingSeal.authorAddress)) << 96n) | reNum;
       }
-      const typedData = buildAuthorAttestationTypedData({
-        chainId: existingSeal.chainId,
-        kav10Address: existingSeal.kav10Address,
-        merkleRoot: existingSeal.merkleRoot,
-        authorAddress: existingSeal.authorAddress,
-        reservedKaId: reReservedKaId,
-        schemeVersion: existingSeal.authorSchemeVersion,
-      });
+      const attestation = sealedAttestation(existingSeal, reReservedKaId);
+      const supplied = opts?.preSignedAuthorAttestation;
+      const eip712Digest = sealedAuthorDigest(existingSeal, reReservedKaId);
+      if (supplied && (
+        supplied.address.toLowerCase() !== attestation.authorAddress.toLowerCase()
+        || supplied.reservedKaId !== attestation.reservedKaId
+        || (opts?.schemeVersion ?? AUTHOR_SCHEME_VERSION_V1) !== attestation.schemeVersion
+        || !await verifiesSealRetry(attestation, supplied.signature, eip712Digest, this.chain)
+      )) {
+        throw Object.assign(new Error('assertionFinalize: preSignedAuthorAttestation does not match existing seal'),
+          { code: 'AUTHOR_ATTESTATION_CONFLICT' });
+      }
       // Repair an interrupted finalize through the same commit protocol as a fresh seal.
       await commitFinalized(existingSeal.kaUal, existingSeal.authorAddress, existingSeal.assertionVersion, existingSeal.merkleRoot);
       return {
@@ -3031,11 +3001,7 @@ export class PublishMethods extends DKGAgentBase {
         schemeVersion: existingSeal.authorSchemeVersion,
         chainId: existingSeal.chainId,
         kav10Address: existingSeal.kav10Address,
-        eip712Digest: ethers.TypedDataEncoder.hash(
-          typedData.domain,
-          typedData.types,
-          typedData.message,
-        ),
+        eip712Digest,
       };
     }
 
@@ -3276,20 +3242,10 @@ export class PublishMethods extends DKGAgentBase {
       ) ?? assertionVersion;
     }
 
-    // 8. Build EIP-712 typed data (binds reservedKaId — OT-RFC-43 §F2).
-    const typedData = buildAuthorAttestationTypedData({
-      chainId,
-      kav10Address,
-      merkleRoot,
-      authorAddress,
-      reservedKaId,
-      schemeVersion,
+    // 8. Build EIP-712 typed data (binds reservedKaId — OT-RFC-43 `F2).
+    const { typedData, digest: eip712Digest } = authorCommitment({
+      chainId, kav10Address, merkleRoot, authorAddress, reservedKaId, schemeVersion,
     });
-    const eip712Digest = ethers.TypedDataEncoder.hash(
-      typedData.domain,
-      typedData.types,
-      typedData.message,
-    );
 
     // 9. Produce the compact signature (r, vs).
     let r: Uint8Array;
@@ -3404,8 +3360,12 @@ export class PublishMethods extends DKGAgentBase {
       });
     }
 
-    await commitFinalized(kaUal, authorAddress, assertionVersion.toString(), merkleRoot,
+    const commit = () => commitFinalized(kaUal, authorAddress, assertionVersion.toString(), merkleRoot,
       () => this.store.insert(sealQuads));
+    if (freshNumber !== undefined || preSigned) {
+      await this.publisher.withAvailableAssertionSlot(
+        contextGraphId, lifecycleUri, authorAddress, opts?.subGraphName, kaNumber, commit);
+    } else await commit();
 
     return {
       ...(guard ? { guardedOutcome: 'sealed' as const } : {}),
@@ -4760,6 +4720,7 @@ export class PublishMethods extends DKGAgentBase {
     selection: 'all' | { rootEntities: string[] },
     options?: {
       clearSharedMemoryAfter?: boolean;
+      pinnedAckHead?: import('@origintrail-official/dkg-publisher').LocalStorageAckHeadExpectation;
       operationCtx?: OperationContext;
       onPhase?: PhaseCallback;
       /** @deprecated Use subContextGraphId */
@@ -4870,7 +4831,7 @@ export class PublishMethods extends DKGAgentBase {
 
     const onChainId = ctxGraphIdStr ?? (await this.getContextGraphOnChainId(contextGraphId)) ?? undefined;
 
-    const v10ACKProvider = this.createV10ACKProvider(contextGraphId);
+    const v10ACKProvider = this.createV10ACKProvider(contextGraphId, options?.pinnedAckHead);
 
     // RFC-001 §9.x — selection-based publish bridge. If the caller
     // already sealed the content (named-assertion lifecycle) they
@@ -4949,6 +4910,11 @@ export class PublishMethods extends DKGAgentBase {
     const publisher = options?.publisherOverride ?? this.publisher;
     const result = await publisher.publishFromSharedMemory(contextGraphId, selection, {
       operationCtx: ctx,
+      pinnedSwmOwner: options?.pinnedAckHead?.pinnedSwmOwner,
+      ...(options?.pinnedAckHead && {
+        accessPolicy: options.pinnedAckHead.accessPolicy,
+        allowedPeers: [...options.pinnedAckHead.allowedPeers],
+      }),
       clearSharedMemoryAfter: options?.clearSharedMemoryAfter,
       onPhase: options?.onPhase,
       publishContextGraphId: ctxGraphIdStr,

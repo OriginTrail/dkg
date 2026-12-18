@@ -59,7 +59,7 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
-import { runKaPublishLifecycle } from '../_bootstrap/harness';
+import { publishViaCli } from '../_bootstrap/harness';
 
 // ───────────────────────────── constants ─────────────────────────────────
 const REPO_ROOT = resolve(__dirname, '../..');
@@ -223,101 +223,6 @@ async function ensureIdentity(node: DevnetNode, timeoutS = 60): Promise<bigint> 
     await new Promise((r) => setTimeout(r, 1000));
   }
   throw new Error(`node${node.num} did not register identity within ${timeoutS}s`);
-}
-
-interface CliResult {
-  code: number;
-  stdout: string;
-  stderr: string;
-}
-
-function runDkgCli(
-  node: DevnetNode,
-  args: string[],
-  timeoutMs = 60_000,
-): Promise<CliResult> {
-  return new Promise((resolveResult, rejectResult) => {
-    const child = spawn(
-      process.execPath,
-      [join(REPO_ROOT, 'packages/cli/dist/cli.js'), ...args],
-      {
-        cwd: REPO_ROOT,
-        env: {
-          ...process.env,
-          DKG_NO_BLUE_GREEN: '1',
-          DKG_HOME: node.home,
-          DKG_API_PORT: String(node.apiPort),
-        },
-      },
-    );
-    let stdout = '';
-    let stderr = '';
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      rejectResult(
-        new Error(`dkg CLI timeout after ${timeoutMs}ms: ${args.join(' ')}`),
-      );
-    }, timeoutMs);
-    child.stdout?.on('data', (d) => {
-      stdout += d.toString();
-    });
-    child.stderr?.on('data', (d) => {
-      stderr += d.toString();
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolveResult({ code: code ?? -1, stdout, stderr });
-    });
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      rejectResult(err);
-    });
-  });
-}
-
-let cliPublishSeq = 0;
-
-async function publishViaCli(
-  node: DevnetNode,
-  contextGraph: string,
-  filePath: string,
-  options: { publisherNodeIdentityId?: bigint } = {},
-): Promise<{ status: string; kaId?: bigint; txHash?: string; raw: string }> {
-  // Thin wrapper over the shared #1410 two-step lifecycle helper (`ka create
-  // --share` stages WM -> finalize -> SWM, then `ka publish` lands SWM -> VM
-  // on-chain). The harness owns the arg arrays + stdout parsing (and returns
-  // `status` lowercased); this suite keeps its own kaName scheme, CLI runner
-  // (with its timeouts) and the greedy publish-outcome gate below.
-  const kaName = `stress-pub-${Date.now().toString(36)}-${++cliPublishSeq}`;
-  const publishArgs: string[] = [];
-  if (options.publisherNodeIdentityId !== undefined) {
-    publishArgs.push(
-      '--publisher-node-identity-id',
-      String(options.publisherNodeIdentityId),
-    );
-  }
-  const result = await runKaPublishLifecycle((args) => runDkgCli(node, args), {
-    kaName,
-    contextGraphId: contextGraph,
-    inputFile: filePath,
-    publishArgs,
-  });
-  // Greedy publish-outcome gate (mirrors the devnet shell _devnet_publish_status_ok
-  // contract): a CLI exit code of 0 is NOT proof of a real publish. Pin the
-  // status to a known success value and require a positive on-chain kaId so an
-  // 'unknown'/failed status — or a missing id (e.g. a "KC ID:" → "KA ID:" output
-  // rename that drifts past this regex after the KC→KA transition) — fails
-  // loudly here instead of slipping through every caller as a green publish.
-  const publishOk = ['confirmed', 'finalized', 'tentative'];
-  expect(
-    publishOk,
-    `ka publish status="${result.status}", expected one of ${publishOk.join('/')}\n${result.raw}`,
-  ).toContain(result.status);
-  expect(
-    result.kaId,
-    `ka publish surfaced no positive "KA ID:" (kaId=${result.kaId})\n${result.raw}`,
-  ).toBeGreaterThan(0n);
-  return result;
 }
 
 // ───────────────────────── storm retry policy ─────────────────────────────

@@ -100,7 +100,7 @@ export interface SelectOptions {
 export type SparqlBindingRow = Record<string, SparqlBindingCell>;
 
 /** The envelopes a daemon puts the rows in, in the order they are tried. */
-const ENVELOPES = [
+const ENVELOPES: readonly { readonly path: string; readonly keys: readonly string[] }[] = [
   { path: 'result.bindings', keys: ['result', 'bindings'] }, // current daemon shape
   { path: 'results.bindings', keys: ['results', 'bindings'] }, // SPARQL 1.1 JSON
   { path: 'bindings', keys: ['bindings'] }, // legacy flat

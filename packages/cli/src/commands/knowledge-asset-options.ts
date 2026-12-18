@@ -1,6 +1,7 @@
 import type { Command } from 'commander';
 import type { KnowledgeAssetShareJobState, PreSignedAuthorAttestationPayload } from '../api-client.js';
-import { loadRdfFromInput, loadStructuredFile, type ActionOpts } from '../cli-helpers.js';
+import { loadRdfFromInput, type ActionOpts } from '../cli-helpers.js';
+import { parsePreSignedAuthorAttestation } from '../structured-input.js';
 import { parseOptionalPositiveInteger } from '../cli-option-parsers.js';
 
 export const SHARE_JOB_STATES: readonly KnowledgeAssetShareJobState[] = [
@@ -39,16 +40,6 @@ export function hasQuadInput(opts: ActionOpts): boolean {
 
 export async function loadWritableInput(opts: ActionOpts) {
   return loadRdfFromInput({ ...opts, file: inputFilePath(opts) }, '');
-}
-
-function parsePreSignedAuthorAttestation(raw: unknown): PreSignedAuthorAttestationPayload | undefined {
-  if (raw === undefined || raw === null || raw === '') return undefined;
-  const value = String(raw);
-  try {
-    return JSON.parse(value) as PreSignedAuthorAttestationPayload;
-  } catch {
-    return loadStructuredFile(value) as PreSignedAuthorAttestationPayload;
-  }
 }
 
 export function parseFinalizeAuthorOptions(opts: ActionOpts): {

@@ -273,7 +273,11 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     calls = [];
     const output: unknown[] = [];
     vi.spyOn(ApiClient, 'connect').mockResolvedValue(new ApiClient(Number(smokeApiPort)));
-    vi.spyOn(console, 'log').mockImplementation(value => { output.push(value); });
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk, callback) => {
+      output.push(chunk);
+      if (typeof callback === 'function') callback();
+      return true;
+    });
     const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(process, 'exit').mockImplementation(code => { throw new Error(`exit:${code}`); });
     try {

@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createServer } from 'node:http';
+import { ApiClient } from '../src/api-client.js';
+import { KnowledgeAssetClient } from '../src/knowledge-asset-client.js';
 import { createVmUpdateAuthorCheck } from '../src/knowledge-asset-vm-admission.js';
 import { PUBLISH_PRICING_POLICY_UPDATE_UNSUPPORTED_CODE } from '@origintrail-official/dkg-publisher';
 import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME } from './_helpers/knowledge-asset-route.js';
@@ -58,17 +61,105 @@ describe('knowledge asset author-selection', () => {
         },
       }, { requestToken: selectorToken, requestAgentAddress: curatorAddress });
 
-      const res = await post('vm/publish', {
+      const expectedAuthorDigest = '0x' + 'ab'.repeat(32);
+      const res = await post('vm/publish-pinned', {
         contextGraphId: CG_ID,
-        selectedAuthorAgentAddress: SELECTED,
+        selectedAuthorAgentAddress: SELECTED, expectedAuthorDigest, expectedShareOperationId: 'share-1',
       });
 
       expect(res.status).toBe(200);
       expect(seen).toHaveLength(2);
-      expect(seen[1]).toMatchObject({
-        selectedAuthorAgentAddress: SELECTED,
+      for (const attempt of seen) expect(attempt).toMatchObject({
+        selectedAuthorAgentAddress: SELECTED, expectedAuthorDigest, expectedShareOperationId: 'share-1',
         callerAgentAddress: curatorAddress,
       });
+    });
+
+    it('does not retry an HTTP 404 from pinned publish as an ordinary publish', async () => {
+      const paths: string[] = [];
+      const server = createServer((req, res) => {
+        paths.push(req.url!);
+        req.resume();
+        res.writeHead(req.url?.endsWith('/vm/publish-pinned') ? 404 : 200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unknown verb' }));
+      });
+      await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+      try {
+        const address = server.address();
+        if (!address || typeof address === 'string') throw new Error('missing loopback port');
+        const client = new ApiClient(address.port, 'test-token');
+        await expect(client.knowledgeAssetPublish(CG_ID, ASSERTION_NAME, {
+          expectedAuthorDigest: '0x' + 'ab'.repeat(32), expectedShareOperationId: 'share-1',
+        })).rejects.toMatchObject({ httpStatus: 404 });
+        expect(paths).toEqual([`/api/knowledge-assets/${encodeURIComponent(ASSERTION_NAME)}/vm/publish-pinned`]);
+      } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    });
+
+    it('never falls back to the legacy daemon publish verb when pinned', async () => {
+      const submit = vi.fn();
+      const legacyPost = vi.fn(async (path: string) => {
+        if (path.endsWith('/vm/publish')) return submit();
+        throw new Error('404 unknown verb');
+      });
+      const client = new KnowledgeAssetClient({ post: legacyPost, get: vi.fn(), postForm: vi.fn(), del: vi.fn() });
+      const created: { authorDigest?: string } = {};
+      await expect(client.knowledgeAssetPublish(CG_ID, ASSERTION_NAME, { expectedAuthorDigest: created.authorDigest }))
+        .rejects.toThrow('expectedAuthorDigest');
+      expect(legacyPost).not.toHaveBeenCalled();
+      const pin = { expectedAuthorDigest: '0x' + 'ab'.repeat(32), expectedShareOperationId: 'share-1' };
+      await expect(client.knowledgeAssetPublish(CG_ID, ASSERTION_NAME, pin)).rejects.toThrow('404');
+      expect(legacyPost).toHaveBeenCalledTimes(1);
+      expect(submit).not.toHaveBeenCalled();
+      await expect(client.createKnowledgeAsset(CG_ID, ASSERTION_NAME, { alsoPublishVm: true, ...pin })).rejects.toThrow('expectedAuthorDigest');
+      await expect(client.createKnowledgeAsset(CG_ID, ASSERTION_NAME, { alsoPublishVm: { ...pin, epochs: 1 } })).rejects.toThrow('expectedAuthorDigest');
+      await expect(client.knowledgeAssetPublishAsync(CG_ID, ASSERTION_NAME, { ...pin, selectedAuthorAgentAddress: SELECTED })).rejects.toThrow('expectedAuthorDigest');
+      expect(legacyPost).toHaveBeenCalledTimes(1);
+      await client.knowledgeAssetPublish(CG_ID, ASSERTION_NAME);
+      expect(submit).toHaveBeenCalledOnce();
+    });
+
+    it('rejects digest pins outside pinned publish before any mutation or enqueue', async () => {
+      const resolveFinalizedAssertionVmPublishIntent = vi.fn();
+      const enqueueKnowledgeAssetVmPublish = vi.fn();
+      const publishFromFinalizedAssertion = vi.fn();
+      const createAssertion = vi.fn();
+      await startWith({ create: createAssertion }, { resolveFinalizedAssertionVmPublishIntent, publishFromFinalizedAssertion },
+        {}, { enqueueKnowledgeAssetVmPublish });
+      const expectedAuthorDigest = '0x' + 'ab'.repeat(32);
+      const pair = { expectedAuthorDigest, expectedShareOperationId: 'share-1' };
+      for (const verb of ['vm/publish-async', 'vm/publish']) {
+        for (const pin of [{ expectedAuthorDigest }, pair]) {
+          expect((await post(verb, { contextGraphId: CG_ID, ...pin })).status).toBe(400);
+        }
+      }
+      for (const fields of [{ alsoPublishVm: true, expectedAuthorDigest }, { alsoPublishVm: { expectedAuthorDigest } },
+        { alsoPublishVm: true, ...pair }, { alsoPublishVm: { ...pair, epochs: 1 } }]) {
+        const quads = [{ subject: 'urn:paper', predicate: 'urn:title', object: '"Draft"', graph: '' }];
+        const result = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, quads, ...fields });
+        expect(result.status).toBe(400);
+        expect(result.body.error).toContain('expectedAuthorDigest');
+      }
+      for (const spy of [resolveFinalizedAssertionVmPublishIntent, enqueueKnowledgeAssetVmPublish,
+        publishFromFinalizedAssertion, createAssertion]) expect(spy).not.toHaveBeenCalled();
+    });
+
+    it('rejects invalid or nested digest pins before submission', async () => {
+      const publishFromFinalizedAssertion = vi.fn();
+      await startWith({}, { publishFromFinalizedAssertion });
+      const valid = '0x' + 'ab'.repeat(32);
+      const pair = { expectedAuthorDigest: valid, expectedShareOperationId: 'share-1' };
+      for (const fields of [
+        { ...pair, expectedAuthorDigest: 'invalid' }, { ...pair, expectedShareOperationId: '  ' },
+        { ...pair, options: { expectedAuthorDigest: valid } }, { ...pair, options: { expectedShareOperationId: 'share-1' } },
+        {}, { expectedAuthorDigest: valid }, { expectedShareOperationId: 'share-1' },
+        { expectedAuthorDigest: valid, options: { expectedShareOperationId: 'share-1' } }, { expectedAuthorDigest: valid, options: { expectedAuthorDigest: valid } },
+        { expectedAuthorDigest: null }, { expectedAuthorDigest: 'invalid' },
+        { options: { expectedAuthorDigest: '0x' + '12'.repeat(32) } }]) {
+        expect((await post('vm/publish-pinned', { contextGraphId: CG_ID, ...fields })).status).toBe(400);
+      }
+      expect(publishFromFinalizedAssertion).not.toHaveBeenCalled();
     });
 
     it('vm/publish-async forwards the selector and echoes the resolved author', async () => {

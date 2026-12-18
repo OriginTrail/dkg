@@ -3,7 +3,7 @@ import { type TripleStore, type GraphManager, type Quad, type QueryOptions, inva
 import { ethers } from 'ethers';
 import { ACKCommitSequence } from './ack-commit-sequence.js';
 import { tryReplaceGraphWithDurableRootCompanionAtomically, type DurableRootAtomicCompanionResolver } from './durable-root-atomic-companion.js';
-import { swmKaWriteLockKey, withKeyedLocks } from './keyed-lock.js';
+import { swmKaWriteLockKey, withSwmPublishStepLock } from './keyed-lock.js';
 import { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 import { generateKnowledgeAssetShareMetadata } from './metadata.js';
 import { assertWritableQuadTerms } from './validation.js';
@@ -168,9 +168,9 @@ export class GraphScopedACKPersistence {
     const locked = () => this.decideAndCommitUnderLock(copy);
     const locks = this.dependencies.config.workspaceWriteLocks;
     return locks
-      ? withKeyedLocks(locks, [swmKaWriteLockKey(
+      ? withSwmPublishStepLock(locks, swmKaWriteLockKey(
         request.swmGraphId, request.graphPublish.subGraphName, request.graphPublish.scope.ual,
-      )], locked)
+      ), request.context.kind === 'local' ? request.context.expectedHead?.pinnedSwmOwner : undefined, locked)
       : locked();
   }
 

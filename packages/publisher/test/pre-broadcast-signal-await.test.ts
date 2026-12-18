@@ -14,6 +14,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { ethers } from 'ethers';
+import { AsyncResource } from 'node:async_hooks';
 import {
   MockChainAdapter,
   type PreBroadcastSignal,
@@ -72,7 +73,7 @@ class SignalRecordingChain extends MockChainAdapter {
   }
 }
 
-async function publisherOver(chain: SignalRecordingChain): Promise<{
+async function publisherOver(chain: MockChainAdapter): Promise<{
   publisher: DKGPublisher;
   quads: Quad[];
   precomputedUpdateAttestation: Awaited<ReturnType<typeof buildUpdateSeal>>;
@@ -100,6 +101,25 @@ async function publisherOver(chain: SignalRecordingChain): Promise<{
 }
 
 describe('DKGPublisher awaits the pre-broadcast signal [GH#2270]', () => {
+  it('rejects reentry before a send even when the adapter delivers the hook outside the pin context', async () => {
+    const transport = new AsyncResource('rpc-test');
+    const chain = new SignalRecordingChain();
+    const send = chain.updateKnowledgeCollectionV10.bind(chain);
+    chain.updateKnowledgeCollectionV10 = params => transport.runInAsyncScope(() => send(params));
+    const { publisher, quads, precomputedUpdateAttestation } = await publisherOver(chain);
+    await publisher.assertionCreate(CG_ID, 'held', AUTHOR);
+    try {
+      const pending = publisher.withPinnedAssertionPublish(CG_ID, 'held', AUTHOR, undefined, 'urn:asset:7', () =>
+        publisher.update(KA_ID, {
+          contextGraphId: CG_ID, quads, precomputedUpdateAttestation,
+          onBeforeBroadcast: async () => { await publisher.assertionDiscard(CG_ID, 'held', AUTHOR); },
+        }));
+      await expect(pending).rejects.toMatchObject({ code: 'PUBLISH_CALLBACK_LOCK_CONFLICT' });
+      expect(chain.sent).toBe(false);
+      await publisher.assertionDiscard(CG_ID, 'held', AUTHOR);
+    } finally { transport.emitDestroy(); }
+  });
+
   it('forwards RPC acceptance for an update with its operation kind', async () => {
     const chain = new SignalRecordingChain();
     const { publisher, quads, precomputedUpdateAttestation } = await publisherOver(chain);
@@ -349,6 +369,64 @@ async function publishArgs() {
 }
 
 describe('DKGPublisher.publish awaits the pre-broadcast signal [GH#2270]', () => {
+  it('prevents an ordinary wallet hook waiting on a pinned lifecycle from a separate task', async () => {
+    const chain = new PublishSignalRecordingChain();
+    const publisher = await publishOver(chain);
+    const transport = new AsyncResource('independent-rpc');
+    const create = chain.createKnowledgeAssets.bind(chain);
+    chain.createKnowledgeAssets = params => transport.runInAsyncScope(() => create(params));
+    await publisher.assertionCreate(CG_ID, 'other', AUTHOR);
+    let entered!: () => void;
+    const callback = new Promise<void>(resolve => { entered = resolve; });
+    let resume!: () => void;
+    const pinned = new Promise<void>(resolve => { resume = resolve; });
+    const mint = publisher.publish({
+      ...(await publishArgs()),
+      onBeforeBroadcast: async () => {
+        entered();
+        await pinned;
+        await publisher.assertionDiscard(CG_ID, 'other', AUTHOR);
+      },
+    });
+    try {
+      await callback;
+      await publisher.withPinnedAssertionPublish(CG_ID, 'other', AUTHOR, undefined, 'urn:asset:8', async () => {
+        resume();
+        await expect(mint).rejects.toMatchObject({ code: 'PUBLISH_CALLBACK_LOCK_CONFLICT' });
+      });
+      expect(chain.sent).toBe(false);
+      await publisher.assertionDiscard(CG_ID, 'other', AUTHOR);
+    } finally { resume(); transport.emitDestroy(); }
+  });
+
+  it.each(['create', 'update'])('does not wait on a second asset from an accepted %s notification', async kind => {
+    const chain = kind === 'create' ? new PublishSignalRecordingChain() : new SignalRecordingChain();
+    const { publisher, quads, precomputedUpdateAttestation } = await publisherOver(chain);
+    await publisher.assertionCreate(CG_ID, 'other', AUTHOR);
+    let entered!: () => void;
+    const accepted = new Promise<void>(resolve => { entered = resolve; });
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    let conflict: unknown;
+    const onBroadcastAccepted = async () => {
+      entered();
+      await gate;
+      try { await publisher.assertionDiscard(CG_ID, 'other', AUTHOR); }
+      catch (error) { conflict = error; }
+    };
+    const sent = kind === 'create'
+      ? publisher.publish({ ...(await publishArgs()), onBroadcastAccepted })
+      : publisher.update(KA_ID, { contextGraphId: CG_ID, quads, precomputedUpdateAttestation, onBroadcastAccepted });
+    await accepted;
+    await publisher.withPinnedAssertionPublish(CG_ID, 'other', AUTHOR, undefined, 'urn:asset:8', async () => {
+      resume();
+      await sent;
+      expect(conflict).toMatchObject({ code: 'PUBLISH_CALLBACK_LOCK_CONFLICT' });
+    });
+    expect(chain.sent).toBe(true);
+    await publisher.assertionDiscard(CG_ID, 'other', AUTHOR);
+  }, 5000);
+
   it('forwards RPC acceptance for a create with its operation kind', async () => {
     const chain = new PublishSignalRecordingChain();
     const publisher = await publishOver(chain);

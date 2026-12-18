@@ -1,3 +1,4 @@
+import { sealedAttestation } from './sealed-author-digest.js';
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { CG_NOT_REGISTERED_CODE } from '@origintrail-official/dkg-core';
 import type { QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
@@ -258,13 +259,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
         publisherNodeIdentityIdOverride: request.publisherNodeIdentityIdOverride !== undefined
           ? BigInt(request.publisherNodeIdentityIdOverride)
           : publishOptions.publisherNodeIdentityIdOverride,
-        precomputedAttestation: {
-          expectedMerkleRoot: seal.merkleRoot,
-          authorAddress: seal.authorAddress,
-          signature: { r: seal.authorAttestationR, vs: seal.authorAttestationVS },
-          schemeVersion: seal.authorSchemeVersion,
-          reservedKaId: recoveredReservedKaId ?? 0n,
-        },
+        precomputedAttestation: sealedAttestation(seal, recoveredReservedKaId ?? 0n),
         onChainContextGraphId: queuedOnChainContextGraphId,
         encryptInlinePayload: queuedPublishPreparation.encryptInlinePayload,
         encryptInlineChunked: queuedPublishPreparation.encryptInlineChunked,

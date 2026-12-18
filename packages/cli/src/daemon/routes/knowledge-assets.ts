@@ -1,3 +1,4 @@
+import { decodePublishPin, type PublicationPin } from '@origintrail-official/dkg-core';
 import { CG_NOT_REGISTERED_CODE, PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
 import { admitKnowledgeAssetVmPublish, type KnowledgeAssetVmAdmissionOptions } from '../../knowledge-asset-vm-admission.js';
 import { admitShareWhileConnected } from '../share-admission-lifetime.js';
@@ -27,6 +28,7 @@ import { requireKnowledgeAssetRead } from './context-graph-read-authority.js';
 //   POST /api/knowledge-assets/:name/wm/pull-from    seed or verify draft from SWM/VM
 //   POST /api/knowledge-assets/:name/swm/share       advance the SWM pointer
 //   POST /api/knowledge-assets/:name/vm/publish      mint/update on chain
+//   POST /api/knowledge-assets/:name/vm/publish-pinned require signed author digest
 //   POST /api/knowledge-assets/:name/vm/publish-async enqueue mint/update on chain
 //
 // These delegate to the agent lifecycle methods directly. Public content
@@ -60,7 +62,7 @@ import {
   type UnavailableResponseRenderer,
 } from "../http-utils.js";
 import { validateWritableQuads } from "../knowledge-asset-quad-validation.js";
-import { validatePreSignedAuthorAttestation } from "./memory.js";
+import { decodeAuthorAttestationBytes } from "../../author-attestation-input.js";
 import { recordActivityAndNotify, recordPcaDiscount } from "./knowledge-asset-notifications.js";
 import {
   handleKaImportArtifactResolve,
@@ -183,7 +185,7 @@ function layerStatus(hist: NonNullable<KnowledgeAssetReadTarget["descriptor"]>, 
 type ResolvedFinalizeOptions = {
   subGraphName?: string;
   authorAgentAddress?: string;
-  preSignedAuthorAttestation?: NonNullable<ReturnType<typeof validatePreSignedAuthorAttestation>>;
+  preSignedAuthorAttestation?: ReturnType<typeof decodeAuthorAttestationBytes>;
   schemeVersion?: number;
 };
 
@@ -228,13 +230,14 @@ export function resolveFinalizeOptions(
     });
     return null;
   }
-  let resolvedPreSignedAttestation:
-    | { address: string; reservedKaId: bigint; signature: { r: Uint8Array; vs: Uint8Array } }
-    | undefined;
+  let resolvedPreSignedAttestation: ReturnType<typeof decodeAuthorAttestationBytes> | undefined;
   if (preSignedAuthorAttestation != null) {
-    const validated = validatePreSignedAuthorAttestation(preSignedAuthorAttestation, res);
-    if (validated === undefined) return null;
-    resolvedPreSignedAttestation = validated;
+    try {
+      resolvedPreSignedAttestation = decodeAuthorAttestationBytes(preSignedAuthorAttestation);
+    } catch (error) {
+      jsonResponse(res, 400, { error: error instanceof Error ? error.message : 'Invalid author attestation' });
+      return null;
+    }
   }
   if (
     schemeVersion != null &&
@@ -363,20 +366,15 @@ async function resolveFinalizeStorageLane(
   tokenAgentAddress?: string,
 ): Promise<{ agentAddress?: string }> {
   const tokenLane = scopedTokenStorageLane(tokenAgentAddress);
-  if (tokenLane.agentAddress) return tokenLane;
+  if (tokenLane.agentAddress || finalizeOptions.preSignedAuthorAttestation) return tokenLane;
 
   const explicitAuthorLane = resolveAuthorAgentAddressFromFinalizeOptions(finalizeOptions, undefined);
   if (!explicitAuthorLane) return {};
 
+  const subGraphName = typeof finalizeOptions.subGraphName === "string" ? finalizeOptions.subGraphName : undefined;
   const history = agent.assertion?.history;
   if (typeof history !== "function") return {};
-
-  const subGraphName =
-    typeof finalizeOptions.subGraphName === "string"
-      ? finalizeOptions.subGraphName
-      : undefined;
   const baseOptions = subGraphName ? { subGraphName } : {};
-
   let defaultHistory: unknown;
   try {
     defaultHistory = await history.call(agent.assertion, contextGraphId, name, baseOptions);
@@ -476,11 +474,32 @@ function resolveInlineVmPublishOptions(
   return resolveFinalizedPublishOptions(ctx, source);
 }
 
+type StandalonePublishRequest = {
+  options: NormalizedFinalizedPublishOptions;
+  author: { callerAgentAddress?: string; selectedAuthorAgentAddress?: string };
+  pin?: PublicationPin;
+};
+
+function resolveAuthorPin(
+  ctx: RequestContext, source: Record<string, unknown>, nested: unknown, pinned = false,
+): PublicationPin | undefined | null {
+  const pin = decodePublishPin(source);
+  if (nested && typeof nested === 'object' && decodePublishPin(nested) !== undefined
+    || pin === null || pinned !== (pin !== undefined)) {
+    jsonResponse(ctx.res, 400, { error: 'expectedAuthorDigest and expectedShareOperationId are required together at the top level of vm/publish-pinned' });
+    return null;
+  }
+  return pin;
+}
+
 function resolveStandaloneVmPublishRequest(
   ctx: RequestContext,
   source: Record<string, unknown>,
-  callerAgentAddress?: string,
-): { options: NormalizedFinalizedPublishOptions; author: { callerAgentAddress?: string; selectedAuthorAgentAddress?: string } } | null {
+  callerAgentAddress: string | undefined,
+  verb: 'publish' | 'publish-pinned' | 'publish-async',
+): StandalonePublishRequest | null {
+  const pin = resolveAuthorPin(ctx, source, source.options, verb === 'publish-pinned');
+  if (pin === null) return null;
   if (!validateFinalizedAssertionPublishShape(source, ctx.res)) return null;
   const raw = source.options;
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -501,8 +520,9 @@ function resolveStandaloneVmPublishRequest(
   if (options === null) return null;
   const selected = resolveSelectedAuthorAgentAddress(ctx, source);
   if (!selected.ok) return null;
-  return { options, author: { ...publishCallerHintLane(callerAgentAddress),
-    ...(selected.value === undefined ? {} : { selectedAuthorAgentAddress: selected.value }) } };
+  const author = { ...publishCallerHintLane(callerAgentAddress),
+    ...(selected.value === undefined ? {} : { selectedAuthorAgentAddress: selected.value }) };
+  return { options, author, ...(pin && { pin }) };
 }
 
 const SELECTED_AUTHOR_FIELD = "selectedAuthorAgentAddress";
@@ -699,6 +719,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       alsoPublishVm,
       awaitCuratorAck,
     } = parsed;
+    if (resolveAuthorPin(ctx, parsed, alsoPublishVm) === null) return;
     // No legacy alias: product callers must name the lifecycle transition.
     // `alsoShareSwm: true` is the only accepted create-route flag for advancing
     // a sealed WM assertion into SWM. The async/sync publish preflight relies on
@@ -889,6 +910,10 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           ...atomicAuthorLane,
         });
         result.merkleRoot = hex(seal.merkleRoot);
+        if (finalizeOptions?.preSignedAuthorAttestation) {
+          result.contextGraphId = resolvedContextGraphId;
+          result.authorDigest = seal.eip712Digest;
+        }
         // Surface the sealed author so clients (and tests) can confirm custodial
         // attribution on the atomic create+finalize path, mirroring the dedicated
         // wm/finalize route's response.
@@ -1380,7 +1405,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             operatorActionRequired: publisherAvailability.operatorActionRequired,
           });
         }
-        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress);
+        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress, verb);
         if (request === null) return;
         admissionOptions = {
           ...request.options,
@@ -1426,7 +1451,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       }
     }
 
-    if (layer === "vm" && verb === "publish") {
+    if (layer === "vm" && (verb === "publish" || verb === "publish-pinned")) {
       // #988: publish keeps its OWN generic-500 catch (NOT the outer
       // respondAssertionError) so on-chain/storage "Invalid"/"Unsafe" text isn't
       // down-classified to 400. Inside it, run the #971 input validation +
@@ -1434,9 +1459,8 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       try {
         // Validate the request shape + normalize options BEFORE the publish (PR
         // #971): this is a standalone request, so a 400 here mutates nothing.
-        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress);
+        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress, verb);
         if (request === null) return;
-        const opts = request.options;
         // #1116: registration moved from seal-time to publish-time, but it must
         // run AFTER the local preconditions, not before — otherwise a doomed
         // publish (not finalized / nothing in SWM) would burn registration gas
@@ -1448,9 +1472,10 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // transparently register and retry (idempotent). All other errors
         // propagate to the precondition/500 mapping below unchanged.
         let pub: FinalizedPublishResult;
-        const publishStorageLane = request.author;
+        const base = { subGraphName, ...request.options, ...request.author };
+        const publishOptions = request.pin ? { ...base, ...request.pin } : base;
         try {
-          pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, { subGraphName, ...opts, ...publishStorageLane });
+          pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, publishOptions);
         } catch (firstErr: any) {
           if (respondRetryablePublishAuthorityError(res, firstErr, { contextGraphId, name, subGraphName })) return;
           // #1116 (review B): code-first, message fallback. The publisher now
@@ -1467,7 +1492,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             if (respondIfChainRpcTransportError(res, regErr)) return;
             return jsonResponse(res, 400, buildAutoRegisterFailureBody(contextGraphId, regErr));
           }
-          pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, { subGraphName, ...opts, ...publishStorageLane });
+          pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, publishOptions);
         }
         const { httpStatus, reason } = classifyVmPublish(pub);
         if (httpStatus === 200) {

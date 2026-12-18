@@ -1,3 +1,4 @@
+import { guardWriteAheadCallback } from './keyed-lock.js';
 import type { PreBroadcastSignal, ReplacementBroadcastSignal } from '@origintrail-official/dkg-chain';
 import type { PhaseCallback, PreBroadcastRecord } from './publisher.js';
 
@@ -31,6 +32,7 @@ import type { PhaseCallback, PreBroadcastRecord } from './publisher.js';
 export function createWriteAheadHook(hooks: {
   onPhase?: PhaseCallback;
   onBeforeBroadcast?: (record: PreBroadcastRecord) => Promise<void> | void;
+  onBroadcastAccepted?: (record: PreBroadcastRecord) => Promise<void> | void;
   /**
    * GH#2270 PR #2300 r3 — WHICH BRANCH is signing, recorded because it cannot be inferred later.
    * Recovery's absence-release is create-only, and the job's request does not settle the question:
@@ -42,16 +44,23 @@ export function createWriteAheadHook(hooks: {
   operationKind: 'create' | 'update';
 }): {
   emitWriteAheadStart: (signal: PreBroadcastSignal) => Promise<void>;
+  emitBroadcastAccepted: (signal: PreBroadcastSignal) => Promise<void>;
   didWriteAhead: () => boolean;
   onBeforeReplacementBroadcast?: (signal: ReplacementBroadcastSignal) => Promise<void>;
 } {
-  const { onPhase, onBeforeBroadcast, operationKind } = hooks;
+  const { onPhase, onBeforeBroadcast, onBroadcastAccepted, operationKind } = hooks;
+  const callback = guardWriteAheadCallback();
   let wroteAhead = false;
   const emitPhase = async (phase: string, status: 'start' | 'end') => {
-    await (onPhase?.(phase, status) as unknown as Promise<void> | void);
+    await callback(() => onPhase?.(phase, status));
   };
   return {
     didWriteAhead: () => wroteAhead,
+    // The adapter still owns the wallet while it observes acceptance.
+    // It handles notification failure separately from sending the transaction.
+    emitBroadcastAccepted: async signal => {
+      await callback(() => onBroadcastAccepted?.({ ...signal, operationKind }));
+    },
     // The signal is REQUIRED (r3 3811569467): a call with no signed transaction would latch the
     // hook, emit the write-ahead phase, skip the durable callback, and then suppress the real
     // signal that follows — a state the chain interface never produces and this contract must
@@ -67,7 +76,7 @@ export function createWriteAheadHook(hooks: {
       await emitPhase(phase, 'end');
       await emitPhase('chain:writeahead', 'start');
       // The DURABLE boundary is LAST, so nothing fallible runs between it and the send.
-      await onBeforeBroadcast?.({ ...signal, operationKind });
+      await callback(() => onBeforeBroadcast?.({ ...signal, operationKind }));
     },
     ...(onBeforeBroadcast === undefined
       ? {
