@@ -46,6 +46,7 @@ export type AtomicWriteGuard =
   | { kind: 'subject'; graph: string; subject: string; bindings: readonly { p: string; o: string }[];
       predicates?: readonly string[] }
   | { kind: 'graph'; graph: string; quads: readonly Quad[] }
+  | { kind: 'staged-graph'; graph: string; stage: string; size: number }
   | { kind: 'exclusive-reference'; graph: string; subject: string; predicate: string; target: string; ownerPredicate: string }
   | { kind: 'empty-prefix'; prefix: string };
 
@@ -126,6 +127,18 @@ function renderConditions(guards: readonly AtomicWriteGuard[]) {
     return ` ${required} FILTER NOT EXISTS { ${selector}${target}{ ${subject}${variables} } ${difference} }`;
   }
   return guards.map((condition, index) => {
+    if (condition.kind === 'staged-graph') {
+      if (!Number.isSafeInteger(condition.size) || condition.size < 1) throw new Error('Invalid staging size');
+      const row = `?stS${index} ?stP${index} ?stO${index}`;
+      const stage = `GRAPH <${assertSafeIri(condition.stage)}> { ${row} }`;
+      const live = `GRAPH <${assertSafeIri(condition.graph)}> { ${row} }`;
+      // Fail closed on incomplete staging. A same-size change still fails
+      // one of the two RDF term set comparisons inside this very MODIFY.
+      return ` { SELECT (COUNT(*) AS ?stCount${index}) WHERE { ${stage} } }
+        FILTER(?stCount${index} = ${condition.size})
+        FILTER NOT EXISTS { ${stage} MINUS { ${live} } }
+        FILTER NOT EXISTS { ${live} MINUS { ${stage} } }`;
+    }
     if (condition.kind === 'exclusive-reference') {
       const owner = '?owner' + index;
       const { graph, subject, predicate, target } = condition;

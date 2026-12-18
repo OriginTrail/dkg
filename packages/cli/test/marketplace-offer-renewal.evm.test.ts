@@ -324,6 +324,7 @@ it.each(['wallet', 'peer'])('recovers a claimed promotion and confirms overlappi
       // The replacement's short lifecycle lock is released. Queue an append
       // before promotion has a chance to read or finalize this draft.
       append = Promise.allSettled([
+        agent.assertion.discard(cg, name, result).finally(() => finished.push('discard')),
         agent.assertion.write(cg, name, [price], result).finally(() => finished.push('public')),
         agent.publisher.assertionWritePrivate(cg, name, result.agentAddress, [price]).finally(() => finished.push('private')),
         agent.assertion.pullFrom(cg, name, 'swm', { ...result, onConflict: 'replace' }).finally(() => finished.push('pull')),
@@ -352,8 +353,8 @@ it.each(['wallet', 'peer'])('recovers a claimed promotion and confirms overlappi
     expect(committed).toEqual([21, 22]);
     // Confirmation has consumed the writable lifecycle before either append runs.
     const rejected = { status: 'rejected', reason: { code: 'KA_WM_LIFECYCLE_REQUIRED' } };
-    await expect(append).resolves.toMatchObject([rejected, rejected, expect.anything(), { status: 'fulfilled' }]);
-    expect(finished).toEqual(['public', 'private', 'pull', 'replace']);
+    await expect(append).resolves.toMatchObject([expect.anything(), rejected, rejected, expect.anything(), { status: 'fulfilled' }]);
+    expect(finished).toEqual(['discard', 'public', 'private', 'pull', 'replace']);
     expect((await agent.assertion.history(cg, name))?.reservedUal).toBe(reserved);
   } finally { release(); publish.mockRestore(); replace.mockRestore(); }
 }, 60_000);

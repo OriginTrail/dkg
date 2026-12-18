@@ -875,6 +875,40 @@ describe('rootless assertionPullFrom', () => {
     expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual(draft);
   });
 
+  it.each([false, true])('guards an oversized private source across archival (changed: %s)', async changed => {
+    const { publisher, store } = await makePublisher();
+    const text = 'x'.repeat(29500);
+    // Keep each projection within its own 10 MiB read limit. Rendering both
+    // twice in the old single MODIFY exceeded the 32 MiB update limit.
+    const rows = (prefix: string) => Array.from({ length: 300 }, (_, i) => q(ENTITY_1, prefix + i, '"' + text + '"'));
+    const privateQuads = rows('urn:secret:');
+    const source = await seedShared(publisher, store, { publicQuads: rows('urn:public:'), privateQuads });
+    const scope = createGraphKnowledgeAssetScope(source.kaUal, source.assertionVersion);
+    const graph = new PrivateContentStore(store, new GraphManager(store)).knowledgeAssetPrivateGraphUri(CG, scope);
+    const update = store.update.bind(store);
+    let attempted = false;
+    vi.spyOn(store, 'update').mockImplementation(async (...args) => {
+      if (!attempted && args[0].includes('DELETE {') && args[0].includes(graph)) {
+        attempted = true;
+        expect(Buffer.byteLength(args[0])).toBeLessThan(1024 * 1024);
+        if (changed) {
+          await store.delete([{ ...privateQuads[0]!, graph }]);
+          await store.insert([q(ENTITY_1, 'urn:secret:0', '"replacement"', graph)]);
+        }
+      }
+      return update(...args);
+    });
+    const pending = publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    if (changed) {
+      await expect(pending).rejects.toThrow(/changed during archival/);
+      expect(await publisher.assertionQueryPrivate(CG, NAME, AGENT)).toHaveLength(0);
+    } else {
+      await expect(pending).resolves.toMatchObject({ seededPrivate: 300 });
+      expect(await publisher.assertionQueryPrivate(CG, NAME, AGENT)).toHaveLength(300);
+    }
+    expect(attempted).toBe(true);
+  }, 60000);
+
   it.each(['before', 'after'])('distinguishes a private edit %s archive commit', async when => {
     const { publisher, store } = await makePublisher();
     const source = await seedShared(publisher, store, { privateQuads: [q(ENTITY_1, 'urn:secret', '"original"')] });

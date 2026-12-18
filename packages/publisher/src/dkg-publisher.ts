@@ -8734,13 +8734,9 @@ export class DKGPublisher implements Publisher {
     agentAddress: string,
     subGraphName?: string,
   ): Promise<void> {
-    return this.withAssertionLifecycleWriteLock(
-      contextGraphId,
-      name,
-      agentAddress,
-      subGraphName,
-      () => this.assertionDiscardUnlocked(contextGraphId, name, agentAddress, subGraphName),
-    );
+    return this.afterDraftPublication(contextGraphId, name, subGraphName, () =>
+      this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName,
+        () => this.assertionDiscardUnlocked(contextGraphId, name, agentAddress, subGraphName)));
   }
 
   private async assertionDiscardUnlocked(
