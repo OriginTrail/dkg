@@ -675,17 +675,19 @@ it('does not carry a retired cursor across deselection in a load/save-only SDK s
   config.rfc64CatalogExecutionPlan = { ...config.rfc64CatalogExecutionPlan, selectedAuthority: {} };
   await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
   expect(cursor().watermark).toBe(19);
-  const reopenedWatermark = async () => {
+  const reopen = async () => {
     const reopened = await boot();
     vi.spyOn(reopened, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
-    return (await reopened.resolveSelectedVmReconcileTarget(id, () => true)).watermarkBefore;
+    return { reopened, target: await reopened.resolveSelectedVmReconcileTarget(id, () => true) };
   };
-  expect(await reopenedWatermark()).toBe(0);
+  const { reopened, target } = await reopen();
+  expect(target.watermarkBefore).toBe(0);
   const forkId = (await store.load() as { entries: { forkId?: string }[] }).entries[0]!.forkId;
   expect(forkId).toBeTruthy();
-  Object.assign(cursor(), { forkId, watermark: 6 });
-  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
-  expect(await reopenedWatermark()).toBe(6);
+  await reopened.persistVmReconcileWatermark(id, 6, target);
+  expect(cursor()).toMatchObject({ forkId, watermark: 6 });
+  await reopened.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect((await reopen()).target.watermarkBefore).toBe(6);
 });
 
 it('drains a blocked SDK proof without admitting it after shutdown', async () => {
@@ -707,5 +709,26 @@ it('drains a blocked SDK proof without admitting it after shutdown', async () =>
     expect(lifetime.physicalRuns.size).toBeGreaterThan(0);
   } finally { resume(); await lifetime.drain(); }
   expect(await store.load()).toEqual(pending);
+  expect(cursor().watermark).toBe(19);
+});
+
+it('clears a rejected conflict on a later proven continuation without discarding progress', async () => {
+  const { node, chain, page, store, cursor, retired, id } = await setup(true);
+  const refresh = () => node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  const unsupported = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry')
+    .mockRejectedValue(new ContextGraphLiveAuthorityUnsupportedError('no pinned read'));
+  await refresh();
+  expect(await store.load()).toMatchObject({ pending: [retired.contextGraphId] });
+  const later = { ...page, entries: [retired], anchorBlockNumber: page.anchorBlockNumber + 2, anchorBlockHash: ethers.id('later') };
+  vi.mocked(chain.readContextGraphStorageRange).mockResolvedValue(later);
+  const proof = vi.spyOn(chain, 'readContextGraphBlockHash').mockResolvedValueOnce(null).mockResolvedValue(page.anchorBlockHash);
+  await refresh();
+  expect(await store.load()).toMatchObject({ pending: [retired.contextGraphId], entries: [{ observedAtHash: page.anchorBlockHash }] });
+  expect(await node.resolveContextGraphOnChainIdReference('#' + retired.contextGraphId)).toMatchObject({ kind: 'resolved' });
+  expect(proof).toHaveBeenCalledTimes(2);
+  expect(await store.load()).not.toHaveProperty('pending');
+  expect(unsupported).toHaveBeenCalledTimes(1);
+  vi.spyOn(node, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
+  expect((await node.resolveSelectedVmReconcileTarget(id, () => true)).watermarkBefore).toBe(19);
   expect(cursor().watermark).toBe(19);
 });

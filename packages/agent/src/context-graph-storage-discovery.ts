@@ -707,10 +707,15 @@ export function storageSlotAdmission(
   anchor: { blockHash: string; saved?: ContextGraphStorageDiscoveryRecord; pending?: boolean },
 ): 'pending' | 'conflict' | 'verify' | 'merge' {
   const { saved, blockHash, pending } = anchor;
+  const conflict = (previous && onChainContextGraphIdentityDiffers(previous, incoming))
+    || (saved && onChainContextGraphIdentityDiffers(onChainContextGraphFactsFromObservation(saved), incoming));
+  // A disputed row may return on a later page of the original chain. The
+  // caller must still prove the saved hash against that page before reuse.
+  if (pending && !conflict && previous && saved?.observedAtHash && saved.observedAtBlock < incoming.observedAtBlock)
+    return 'verify';
   if (pending || (saved?.observedAtHash && saved.observedAtBlock === incoming.observedAtBlock
     && saved.observedAtHash !== blockHash.toLowerCase())) return 'pending';
-  if ((previous && onChainContextGraphIdentityDiffers(previous, incoming))
-    || (saved && onChainContextGraphIdentityDiffers(onChainContextGraphFactsFromObservation(saved), incoming))) return 'conflict';
+  if (conflict) return 'conflict';
   // A proven fork may be shorter. Never accept later mutable fields
   // from an unverified provider merely because its height is greater.
   return saved?.forkFenced || (saved?.observedAtHash && saved.observedAtBlock !== incoming.observedAtBlock)

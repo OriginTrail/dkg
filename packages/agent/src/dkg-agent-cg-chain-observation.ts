@@ -200,6 +200,8 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
           anchor.signal?.throwIfAborted();
           if (unchanged()) return { isNew: false, changed: false, checkpoint: 'verified' };
         }
+        if (anchor.pending && admission === 'verify' && !chain.readContextGraphBlockHash)
+          return { isNew: false, changed: false, checkpoint: 'skip' };
         const continuity = admission === 'verify' && saved
           ? await compareSavedAnchor(chain, saved, record.observedAtBlock, anchor.blockHash, anchor.hashes, anchor.signal)
           : 'replaced';

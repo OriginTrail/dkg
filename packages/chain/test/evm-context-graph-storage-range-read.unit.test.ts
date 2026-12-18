@@ -167,9 +167,12 @@ describe('EVMChainAdapter.readContextGraphStorageRange in a background pass', ()
     const page = { height: 15, hash: ethers.id('incoming') };
     const getBlock = vi.fn(async (height: number) =>
       height === 15 ? { hash: page.hash } : height === 12 ? { hash: ethers.id('saved') } : null);
-    const rpc = makeClient([{ getBlock }], ['https://first.example']);
+    const send = vi.fn().mockResolvedValueOnce({ hash: ethers.id('saved') }).mockResolvedValueOnce({ hash: ethers.id('new-fork') });
+    const rpc = makeClient([{ getBlock, send }], ['https://first.example']);
     Object.assign(adapter, { readTipProvider: rpc.read.bind(rpc) });
     await expect(adapter.readContextGraphBlockHash(12, undefined, page)).resolves.toBe(ethers.id('saved'));
+    await expect(adapter.readContextGraphBlockHash(12, undefined, page)).resolves.toBeNull();
+    expect(send).toHaveBeenLastCalledWith('eth_getBlockByNumber', ['0xc', false]);
     await expect(adapter.readContextGraphBlockHash(11, undefined, page)).resolves.toBeNull();
     await expect(adapter.readContextGraphBlockHash(12, AbortSignal.abort(), page)).rejects.toThrow();
   });

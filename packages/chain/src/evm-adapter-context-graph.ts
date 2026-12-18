@@ -1470,7 +1470,12 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       if (!saved || !page) return saved ?? null;
       signal?.throwIfAborted();
       const current = (await provider.getBlock(page.height))?.hash;
-      return current?.toLowerCase() === page.hash.toLowerCase() ? saved : null;
+      if (current?.toLowerCase() !== page.hash.toLowerCase()) return null;
+      signal?.throwIfAborted();
+      // Bypass ethers' short getBlock cache when checking for a switch
+      // between the historical read and the incoming page observation.
+      const again = await provider.send('eth_getBlockByNumber', [ethers.toQuantity(blockNumber), false]);
+      return again?.hash?.toLowerCase() === saved.toLowerCase() ? saved : null;
     }, { signal, policy: 'securityGatePointRead' });
   }
 
