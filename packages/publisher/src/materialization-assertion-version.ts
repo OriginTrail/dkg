@@ -55,11 +55,12 @@ export async function readCurrentAssertionVersion(
  * permissive legacy maximum would let ambiguous evidence authorize an edit. */
 export async function readConfirmedAssertionVersion(
   store: TripleStore, contextGraphId: string, ual: string,
-): Promise<string | undefined> {
-  const result = await store.query(`SELECT ?status ?version WHERE {
+): Promise<{ version: string; root: string } | undefined> {
+  const result = await store.query(`SELECT ?status ?version ?root WHERE {
     GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> {
       <${assertSafeIri(ual)}> <http://dkg.io/ontology/status> ?status ;
-        <${ASSERTION_VERSION}> ?version .
+        <${ASSERTION_VERSION}> ?version ;
+        <http://dkg.io/ontology/merkleRoot> ?root .
     }
   }`);
   if (result.type !== 'bindings' || result.bindings.length !== 1) return undefined;
@@ -67,5 +68,6 @@ export async function readConfirmedAssertionVersion(
   if (row?.status !== '"confirmed"' || typeof row.version !== 'string') return undefined;
   const version = parseRdfLiteralTerm(row.version);
   if (version?.kind !== 'typed' || version.datatype !== 'http://www.w3.org/2001/XMLSchema#integer') return undefined;
-  return version.value;
+  if (typeof row.root !== 'string' || !/^"[0-9a-f]{64}"$/.test(row.root)) return undefined;
+  return { version: version.value, root: row.root };
 }

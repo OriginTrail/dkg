@@ -96,7 +96,7 @@ import {
   buildDeterministicTokenRows,
   compareRootIris,
   generateOwnershipQuads,
-  generateAssertionCreatedMetadata, assertionWorkingGraph,
+  generateAssertionCreatedMetadata, assertionWorkingGraph, assertionReservationQuad, RESERVED_UAL_PRED,
   generateAssertionWrittenMetadata,
   generateAssertionDiscardedMetadata,
   generateTentativeMetadata,
@@ -7535,11 +7535,14 @@ export class DKGPublisher implements Publisher {
     ) {
       throw new LegacyKnowledgeAssetReadOnlyError();
     }
+    let term: Quad | undefined;
     for (const row of lifecycle.bindings) {
       const p = row['p'];
       const o = row['o'];
       if (p && o != null && A2_PRESERVE_PREDS.has(p)) {
-        preserved.push({ subject: lifecycleSubject, predicate: p, object: o, graph: metaGraph });
+        const quad = { subject: lifecycleSubject, predicate: p, object: o, graph: metaGraph };
+        if (p === RESERVED_UAL_PRED) term = quad;
+        preserved.push(quad);
       }
     }
     // Preserve the lifecycle's stable identity on reopen. Allocate and check
@@ -7580,8 +7583,11 @@ export class DKGPublisher implements Publisher {
       subGraphName,
       timestamp: new Date(),
       kaNumber,
-      reservedUal,
     }, { provenanceEvents: this.provenanceEvents });
+    if (reservedUal) {
+      term = assertionReservationQuad(lifecycleSubject, reservedUal, metaGraph);
+      lifecycleQuads.push(term);
+    }
     if (!preserved.some((quad) => quad.predicate === `${A2_DKG}contentScopeVersion`)) {
       lifecycleQuads.push({
         subject: lifecycleSubject,
@@ -7590,7 +7596,6 @@ export class DKGPublisher implements Publisher {
         graph: metaGraph,
       });
     }
-    const term = [...preserved, ...lifecycleQuads].find(row => row.subject === lifecycleSubject && row.predicate === A2_DKG + 'reservedUal');
     const reservation = term && kaNumber !== undefined ? { term, number: kaNumber, graph: graphUri } : undefined;
     return { graphUri, metaGraph, lifecycleSubject, preserved, lifecycleQuads, kaNumber, reservation };
   }

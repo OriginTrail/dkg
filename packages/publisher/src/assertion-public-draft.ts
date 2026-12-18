@@ -8,7 +8,7 @@ import {
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { planSealCopies, type AssertionSealArchive, type SealSnapshot } from './assertion-seal-archive.js';
-import { priorSource, matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { confirmedVmMatcher, displacedVmCopy, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
 import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
 import { draftReceipt, type SealTransition } from './assertion-public-draft-commit.js';
@@ -54,6 +54,20 @@ function unconfirmed() {
 type DraftPlan = { kind: 'reuse' } |
   { kind: 'replace'; digest: string; transition: SealTransition; current: Quad[] };
 
+type PriorSource = { layer: 'local' } | { layer: 'vm' } |
+  { layer: 'swm'; retainedRoot?: string; unknownBase?: boolean };
+
+function priorSource({ phase, vm, swm, vmBase }: ReturnType<typeof publicDraftFacts>, mutable: boolean, hasRecord: boolean): PriorSource {
+  if (phase === 'promoted') return { layer: 'swm' };
+  if (phase === 'created' && swm && swm !== vm && (!vm || vmBase !== vm)) {
+    return { layer: 'swm', retainedRoot: swm, unknownBase: mutable && !!vm && vmBase === undefined };
+  }
+  if (!mutable) throw new Error('Offer source does not match the confirmed VM version and reservation');
+  if (vm) return { layer: 'vm' };
+  if (!hasRecord || phase === 'created' || phase === 'discarded') return { layer: 'local' };
+  throw new Error('Offer source does not match the confirmed VM version and reservation');
+}
+
 function reopenState(input: DraftInput) {
   const { lifecycle, state } = input;
   const facts = publicDraftFacts(lifecycle);
@@ -64,10 +78,10 @@ function reopenState(input: DraftInput) {
   // Pre-marker VM pulls left a stale SWM pointer but only a VM archive.
   // Never bypass an available SWM seal or a newer draft receipt. The VM
   // transition still requires the confirmed version, reservation and payload.
-  if (source.layer === 'swm' && source.unknownBase && !receipt && !sealedDraft) {
+  if (source.layer === 'swm' && source.unknownBase && !receipt) {
     const seals = [...eligibleSeals(input)];
     if (seals.some(({ role, root }) => role === 'original' && root === facts.vm)
-      && !seals.some(({ root }) => root === facts.swm)) source = { layer: 'vm' };
+      && !seals.some(({ role, root }) => role !== 'active' && root === facts.swm)) source = { layer: 'vm' };
   }
   return { source, active, sealedDraft, created: phase === 'created', receipt };
 }

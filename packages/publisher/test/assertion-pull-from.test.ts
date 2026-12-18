@@ -173,6 +173,7 @@ describe('rootless assertionPullFrom', () => {
     const confirmed = (n: number) => q(finalized.kaUal, DKG + 'assertionVersion', `"${n}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta);
     await store.insert([
       q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(finalized.merkleRoot.slice(2)), meta),
+      q(finalized.kaUal, DKG + 'merkleRoot', JSON.stringify(finalized.merkleRoot.slice(2)), meta),
       q(finalized.kaUal, DKG + 'status', '"confirmed"', meta), confirmed(1),
     ]);
     await store.insert(finalized.publicQuads.map((quad) => ({ ...quad,
@@ -193,6 +194,7 @@ describe('rootless assertionPullFrom', () => {
     await store.insert([
       ...source.publicQuads.map(row => ({ ...row, graph: assertionScopedGraphUri(vm, row.graph) })),
       q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(source.merkleRoot.slice(2)), meta),
+      q(source.kaUal, DKG + 'merkleRoot', JSON.stringify(source.merkleRoot.slice(2)), meta),
       q(source.kaUal, DKG + 'status', '"confirmed"', meta),
       q(source.kaUal, DKG + 'assertionVersion', `"${version}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta),
     ]);
@@ -630,6 +632,7 @@ describe('rootless assertionPullFrom', () => {
       await publisher.assertionDiscard(CG, NAME, AGENT);
     } else {
       await store.insert([
+        q(v1.kaUal, DKG + 'merkleRoot', JSON.stringify(v1.merkleRoot.slice(2)), metaGraph),
         q(v1.kaUal, DKG + 'status', '"confirmed"', metaGraph),
         q(v1.kaUal, DKG + 'assertionVersion', '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', metaGraph),
       ]);

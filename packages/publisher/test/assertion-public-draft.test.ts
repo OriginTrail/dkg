@@ -188,9 +188,16 @@ describe('public offer draft replacement', () => {
     await publisher.assertionReplacePublicDraft(CG, NAME, peer, next);
     expect(await publisher.wmGraphUri(CG, peer, NAME)).toBe(graph);
     expect((await publisher.assertionQuery(CG, NAME, peer)).map(key)).toEqual(next.map(key));
-    expect(await store.query(`SELECT ?g WHERE { GRAPH <${contextGraphMetaUri(CG)}> {
+    const pointers = () => store.query(`SELECT ?g WHERE { GRAPH <${contextGraphMetaUri(CG)}> {
       <${assertionLifecycleUri(CG, peer, NAME)}> <${DKG}assertionGraph> ?g
-    } }`)).toMatchObject({ bindings: [{ g: graph }] });
+    } }`);
+    expect(await pointers()).toMatchObject({ bindings: [{ g: graph }] });
+    await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, agentAddress: peer,
+      signerAddress: AGENT, name: NAME, assertionVersion: 1 });
+    await publisher.assertionPromote(CG, NAME, peer);
+    const shared = knowledgeAssetLayerGraphUri(CG, MemoryLayer.SharedWorkingMemory, scope);
+    expect(await pointers()).toMatchObject({ bindings: [{ g: shared }] });
+    expect(await store.countQuads(shared)).toBeGreaterThan(0);
   });
 
   it('rejects an altered sealed WM successor even with a valid SWM source', async () => {
@@ -501,7 +508,7 @@ describe('public offer draft replacement', () => {
     expect(new Set((await publisher.assertionQuery(CG, NAME, AGENT)).map(key))).toEqual(new Set([updated, extra].map(key)));
   });
 
-  it('reopens a legacy VM draft with a stale SWM pointer only against confirmed payload', async () => {
+  it.each([false, true])('verifies a legacy VM draft with a stale SWM pointer (sealed successor %s)', async sealed => {
     const { publisher, store } = await makePublisher();
     const first = await seedShared(publisher, store);
     const scope = createGraphKnowledgeAssetScope(first.kaUal, first.assertionVersion);
@@ -512,6 +519,7 @@ describe('public offer draft replacement', () => {
       ...first.publicQuads.map(row => ({ ...row, graph: vm })),
       q(lifecycle, DKG + 'vmCurrentAssertion', JSON.stringify(first.merkleRoot.slice(2)), meta),
       q(scope.ual, DKG + 'assertionVersion', `"${scope.assertionVersion}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta),
+      q(scope.ual, DKG + 'merkleRoot', JSON.stringify(first.merkleRoot.slice(2)), meta),
       q(scope.ual, DKG + 'status', '"confirmed"', meta),
     ]);
     await publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' });
@@ -521,6 +529,11 @@ describe('public offer draft replacement', () => {
     await store.insert([q(lifecycle, DKG + 'swmCurrentAssertion', JSON.stringify('aa'.repeat(32)), meta)]);
     const next = [q(ENTITY_3, SCHEMA, '"renewed"')];
     const replace = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
+    if (sealed) {
+      await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_2, SCHEMA, '"successor"')]);
+      await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME,
+        agentAddress: AGENT, assertionVersion: 2 });
+    }
     const tamper = q(ENTITY_3, SCHEMA, '"changed"', vm);
     await store.insert([tamper]);
     await expect(replace()).rejects.toThrow('mismatch');
@@ -555,6 +568,14 @@ describe('public offer draft replacement', () => {
     await store.insert([q(lifecycle, DKG + 'state', '"published"', meta), confirmed, current]);
     await expect(replace()).rejects.toThrow('confirmed VM');
     await store.insert([pointer]);
+    // A cached payload and lifecycle agree but the confirmed KA has a different root.
+    const root = q(scope.ual, DKG + 'merkleRoot', pointer.object, meta);
+    const mismatch = { ...root, object: JSON.stringify('ff'.repeat(32)) };
+    await store.insert([mismatch]);
+    await expect(replace()).rejects.toThrow('confirmed VM');
+    await unchanged();
+    await store.delete([mismatch]);
+    await store.insert([root]);
     const tentative = { ...confirmed, object: '"tentative"' };
     await store.delete([confirmed]);
     await store.insert([tentative]);

@@ -110,6 +110,7 @@ describe('guarded seal archival and source recovery', () => {
     const confirmed = action === 'confirmed v2' || action === 'live swm v2' ? v2 : v1;
     await store.insert([
       q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(confirmed.merkleRoot.slice(2)), meta),
+      q(v2.kaUal, DKG + 'merkleRoot', JSON.stringify(confirmed.merkleRoot.slice(2)), meta),
       q(v2.kaUal, DKG + 'status', '"confirmed"', meta),
       q(v2.kaUal, DKG + 'assertionVersion', `"${confirmed.assertionVersion}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta),
     ]);
@@ -149,6 +150,7 @@ describe('guarded seal archival and source recovery', () => {
     await store.insert([
       ...prior.publicQuads.map(row => ({ ...row, graph: vm })),
       q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(prior.merkleRoot.slice(2)), meta),
+      q(prior.kaUal, DKG + 'merkleRoot', JSON.stringify(prior.merkleRoot.slice(2)), meta),
       q(prior.kaUal, DKG + 'status', '"confirmed"', meta),
       q(prior.kaUal, DKG + 'assertionVersion', `"${prior.assertionVersion}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta),
     ]);
@@ -157,7 +159,7 @@ describe('guarded seal archival and source recovery', () => {
     const pull = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' });
     if (action.startsWith('swm-')) {
       await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"unpublished"')]);
-      await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME,
+      const newer = await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME,
         agentAddress: AGENT, assertionVersion: 2 });
       await publisher.assertionPromote(CG, NAME, AGENT);
       if (action === 'swm-missing-vm') {
@@ -191,6 +193,9 @@ describe('guarded seal archival and source recovery', () => {
       else await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
       expect(await pull()).toMatchObject({ kaUal: prior.kaUal, assertionVersion: prior.assertionVersion });
       expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(prior.publicQuads.map(key).sort());
+      expect(await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' }))
+        .toMatchObject({ kaUal: newer.kaUal, assertionVersion: newer.assertionVersion });
+      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(newer.publicQuads.map(key).sort());
       return;
     }
     if (action === 'stale-shared') {
@@ -232,6 +237,7 @@ describe('guarded seal archival and source recovery', () => {
     const current = BigInt(prior.assertionVersion);
     await store.insert([
       q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(prior.merkleRoot.slice(2)), meta),
+      q(prior.kaUal, DKG + 'merkleRoot', JSON.stringify(prior.merkleRoot.slice(2)), meta),
       q(prior.kaUal, DKG + 'status', '"confirmed"', meta),
       version(current),
     ]);

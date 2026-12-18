@@ -59,11 +59,11 @@ export async function readExactAssertionLayer(
 export async function confirmedVmMatcher(store: TripleStore, contextGraphId: string, lifecycle: AssertionLifecycleRecord) {
   const roots = lifecycle.bindings.filter(row => row.p === VM_CURRENT_ASSERTION_PRED);
   if (!lifecycle.reservedUal || roots.length !== 1) return undefined;
-  const version = await readConfirmedAssertionVersion(store, contextGraphId, lifecycle.reservedUal);
-  if (!version) return undefined;
+  const confirmed = await readConfirmedAssertionVersion(store, contextGraphId, lifecycle.reservedUal);
+  if (!confirmed || roots[0]!.o !== confirmed.root) return undefined;
   return (seal: AssertionSeal) => seal.kaUal === lifecycle.reservedUal && !!seal.kaUal
-    && !!seal.assertionVersion && String(seal.assertionVersion) === version
-    && roots[0]!.o === JSON.stringify(ethers.hexlify(seal.merkleRoot).slice(2))
+    && !!seal.assertionVersion && String(seal.assertionVersion) === confirmed.version
+    && confirmed.root === JSON.stringify(ethers.hexlify(seal.merkleRoot).slice(2))
     && matchesReservation(lifecycle, createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion));
 }
 
