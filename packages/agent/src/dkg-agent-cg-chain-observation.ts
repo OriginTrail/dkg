@@ -258,11 +258,11 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     if (incoming.nameHash === null) {
       for (const [localId, row] of this.subscribedContextGraphs) {
         if (row.onChainId === incoming.onChainId && (previous?.nameHash != null || row.onChainHash)) {
-          this.unbindSubscriptionOnChainId(localId);
+          this.unbindSubscriptionOnChainId(localId, !replacedFork);
         }
       }
     } else if (incoming.nameHash != null) {
-      const cleared = this.clearRefutedOnChainContextGraphBindings(incoming.onChainId, incoming.nameHash);
+      const cleared = this.clearRefutedOnChainContextGraphBindings(incoming.onChainId, incoming.nameHash, !replacedFork);
       if (cleared.length > 0) {
         this.log.info(
           ctx,

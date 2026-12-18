@@ -2719,16 +2719,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
   /**
    * Drop a refuted id and its in-memory and persisted reconcile progress.
-   * Active rows use the canonical setter. For capped subscriptions, the
-   * replacement queue resets the saved intent directly. Persisting the
-   * inactive projection here would instead delete that subscription.
+   * Explicit removal persists normally. Only confirmed replacement has
+   * already written the durable reset, including inactive subscriptions.
    */
-  unbindSubscriptionOnChainId(this: DKGAgent, localCgId: string): void {
+  unbindSubscriptionOnChainId(this: DKGAgent, localCgId: string, persist = true): void {
     const sub = this.subscribedContextGraphs.get(localCgId);
     if (sub === undefined) return;
     this.forceClearVmReconcileStateForContextGraph(localCgId);
-    this.setContextGraphSubscription(localCgId, { ...sub, onChainId: undefined, lastReconciledOrdinal: 0 },
-      { persist: Boolean(sub.subscribed || sub.coreHosted) });
+    this.setContextGraphSubscription(localCgId, { ...sub, onChainId: undefined, lastReconciledOrdinal: 0 }, { persist });
   }
 
   /**
