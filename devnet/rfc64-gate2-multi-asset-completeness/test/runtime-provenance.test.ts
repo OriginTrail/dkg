@@ -176,7 +176,7 @@ test('direct public-vm.ts execution rejects without touching an existing artifac
   assert.equal(readFileSync(artifact, 'utf8'), 'prior evidence');
 });
 
-test('public launcher consumes the runtime receipt and publishes the scenario result', async (t) => {
+test('a substituted build or VM scenario cannot publish a Gate 2 PASS', async t => {
   const root = mkdtempSync(resolve(tmpdir(), 'gate2-handoff-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const artifact = resolve(root, 'handoff.json');
@@ -187,45 +187,29 @@ test('public launcher consumes the runtime receipt and publishes the scenario re
     else process.env.DKG_RFC64_M2_PUBLIC_VM_ARTIFACT = previous;
   });
   process.env.DKG_RFC64_M2_PUBLIC_VM_ARTIFACT = artifact;
-  const build = t.mock.fn();
-  let observed = SOURCE_COMMIT;
-  const launch = (drift: boolean) => launchPublicVm({
-    readHead: () => SOURCE_COMMIT, build, manifest: () => manifest,
-  }, {
-    assertSource: (_, head, receipt) => {
-      if (observed !== head) throw new Error('source changed during scenario');
-      assert.equal(receipt, manifest);
-      assert.equal(head, SOURCE_COMMIT);
-      return head;
-    },
-    run: async (_, dirs, head, receipt, mode) => {
-      assert.equal(mode, 'public');
-      assert.equal(receipt, manifest);
-      assert.equal(head, SOURCE_COMMIT);
-      assert.notEqual(dirs.author, dirs.receiver);
-      if (drift) observed = 'f'.repeat(40);
-      return {
-        authorReady: { processId: 1, peerId: 'a' }, receiverReady: { processId: 2, peerId: 'b' },
-        numericId: '17', policyDigest: 'policy', successorDigest: 'head',
-        applied: { appliedInventoryDigest: 'inventory', inventoryRowCount: '1', currentCatalogHeadDigest: 'head' },
-        vmGraph: 'urn:public:17', vm: { tripleCount: 1, projectionNQuads: 'projection' }, metadata: [],
-      };
-    },
-  });
-  await launch(false);
-  assert.equal(build.mock.callCount(), 1);
-  const proof = JSON.parse(readFileSync(artifact, 'utf8'));
-  assert.equal(proof.runtimeBuildManifestDigest, manifest.manifestDigest);
-  assert.equal(proof.chain.numericContextGraphId, '17');
-  assert.equal(proof.catalog.headDigest, 'head');
-  assert.equal(proof.verifiableMemory.graph, 'urn:public:17');
-  assert.equal(proof.verifiableMemory.exactProjection, 'projection');
   writeFileSync(artifact, 'prior evidence');
-  await assert.rejects(launch(true), /source changed during scenario/u);
+  const build = t.mock.fn();
+  const runtime = { readHead: () => SOURCE_COMMIT, build, manifest: () => manifest };
+  const scenario = {
+    assertSource: () => SOURCE_COMMIT,
+    run: async () => ({
+      authorReady: { processId: 1, peerId: 'a' }, receiverReady: { processId: 2, peerId: 'b' },
+      numericId: '17', policyDigest: 'policy', successorDigest: 'head',
+      applied: { appliedInventoryDigest: 'inventory', inventoryRowCount: '1', currentCatalogHeadDigest: 'head' },
+      vmGraph: 'urn:public:17', vm: { tripleCount: 1, projectionNQuads: 'projection' }, metadata: [],
+    }),
+  };
+  // Exercise the runtime entry points as a plain JavaScript caller.
+  await assert.rejects(Reflect.apply(launchPublicVm, undefined, [runtime, scenario]), /clean-build launcher/);
+  assert.equal(build.mock.callCount(), 0);
+  const receipt = prepareGate2RuntimeLaunchReceiptV1('.', runtime);
+  const { execute } = await import('../public-vm.ts');
+  await assert.rejects(Reflect.apply(execute, undefined, [receipt, scenario]), /clean-build launcher/);
+  await assert.rejects(execute(receipt), /clean-build launcher/);
   assert.equal(readFileSync(artifact, 'utf8'), 'prior evidence');
 });
 
-test('both Gate 2 launch paths stop before manifest or scenario loading on HEAD drift', async () => {
+test('runtime preparation stops before creating a manifest on HEAD drift', () => {
   function runtime() {
     let head = SOURCE_COMMIT;
     return {
@@ -235,7 +219,6 @@ test('both Gate 2 launch paths stop before manifest or scenario loading on HEAD 
     };
   }
   assert.throws(() => prepareGate2RuntimeLaunchReceiptV1('.', runtime()), /HEAD changed/);
-  await assert.rejects(launchPublicVm(runtime()), /HEAD changed/);
 });
 
 test('fresh Gate 2 entrypoints reject drift before loading either scenario', t => {

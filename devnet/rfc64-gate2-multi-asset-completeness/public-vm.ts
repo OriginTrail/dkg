@@ -2,6 +2,7 @@ import { rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
 
+import { consumePublicVmReceipt } from './gate2-launcher.ts';
 import { runSingleVm } from './single-asset-vm.ts';
 import {
   atomicWriteExactBytes,
@@ -26,13 +27,9 @@ if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
 const REPO_ROOT = resolve(import.meta.dirname, '../..');
 const DEFAULT_ARTIFACT = join(import.meta.dirname, 'artifacts/m2-public-vm-result.json');
 
-const liveScenario = { assertSource: assertGate2HarnessSourceStateV1, run: runSingleVm };
-export type PublicVmScenario = typeof liveScenario;
-
-export async function execute(
-  launchReceipt: Readonly<Gate2RuntimeLaunchReceiptV1>, scenario: PublicVmScenario = liveScenario,
-): Promise<void> {
-  const headBefore = scenario.assertSource(
+export async function execute(launchReceipt: Readonly<Gate2RuntimeLaunchReceiptV1>): Promise<void> {
+  consumePublicVmReceipt(launchReceipt);
+  const headBefore = assertGate2HarnessSourceStateV1(
     REPO_ROOT,
     launchReceipt.sourceCommit,
     launchReceipt.manifest,
@@ -43,8 +40,8 @@ export async function execute(
   let primaryFailure: unknown;
   try {
     const { authorReady, receiverReady, numericId, successorDigest, applied, vmGraph, vm, metadata, policyDigest } =
-      await scenario.run(children, dataDirs, headBefore, launchReceipt.manifest, 'public');
-    const headAfter = scenario.assertSource(
+      await runSingleVm(children, dataDirs, headBefore, launchReceipt.manifest, 'public');
+    const headAfter = assertGate2HarnessSourceStateV1(
       REPO_ROOT,
       headBefore,
       launchReceipt.manifest,
