@@ -31,25 +31,21 @@ interface PullSourceInput {
 export async function readExactAssertionLayer(
   input: Pick<PullSourceInput, 'contextGraphId' | 'sourceLayer' | 'subGraphName' | 'readPublicQuads' | 'readPrivateQuads'>,
   seal: ResolvedAssertionSource['loadedSeal']['seal'], scope: GraphKnowledgeAssetScope,
-  publicVM?: { previous?: Quad[] },
-): Promise<ResolvedAssertionSource['payload']> {
+){
   const { contextGraphId, sourceLayer, subGraphName } = input;
   const sourceGraph = knowledgeAssetLayerGraphUri(contextGraphId,
     sourceLayer === 'swm' ? MemoryLayer.SharedWorkingMemory : MemoryLayer.VerifiableMemory, scope, subGraphName);
   const sourcePublic = (await input.readPublicQuads(sourceGraph)).filter(q => !isSwmMerkleExcludedQuad(q));
   const sourcePrivate = await input.readPrivateQuads(scope);
-  if (publicVM && sourcePrivate.length) throw new Error('Expected a public-only source');
-  // A prior signed offer is evidence only when VM content is missing or
-  // drifted. Read errors, private data and SWM pulls never use this fallback.
-  try {
-    if (!sourcePublic.length && !sourcePrivate.length) throw Object.assign(new Error(
-      `No exact ${sourceLayer.toUpperCase()} content found for sealed KA ${scope.ual} assertion ${scope.assertionVersion}; WM draft was not modified.`,
-    ), { code: 'PULL_FROM_EMPTY_SOURCE' });
-    return await validateGraphScopedPayloadAgainstSeal(seal, sourcePublic, sourcePrivate, `${sourceLayer}-memory`);
-  } catch (error) {
-    if (sourceLayer !== 'vm' || !publicVM?.previous) throw error;
-    return validateGraphScopedPayloadAgainstSeal(seal, publicVM.previous, [], 'local-vm-copy');
-  }
+  return {
+    privateCount: sourcePrivate.length,
+    validate() {
+      if (!sourcePublic.length && !sourcePrivate.length) throw Object.assign(new Error(
+        `No exact ${sourceLayer.toUpperCase()} content found for sealed KA ${scope.ual} assertion ${scope.assertionVersion}; WM draft was not modified.`,
+      ), { code: 'PULL_FROM_EMPTY_SOURCE' });
+      return validateGraphScopedPayloadAgainstSeal(seal, sourcePublic, sourcePrivate, `${sourceLayer}-memory`);
+    },
+  };
 }
 
 /** Normal and recovered pulls return the same complete, validated source. */
@@ -105,7 +101,7 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
 
     try {
       const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
-      const candidatePayload = await readExactAssertionLayer(input, seal, scope);
+      const candidatePayload = await (await readExactAssertionLayer(input, seal, scope)).validate();
       selectedSeal = loadedSeal;
       selectedScope = scope;
       validated = candidatePayload;

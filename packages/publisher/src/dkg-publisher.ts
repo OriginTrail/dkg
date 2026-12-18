@@ -14,7 +14,8 @@ export type { PublisherAssertionPromoteOptions } from './assertion-promote-types
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
 import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
-import { commitPublicDraft, publicDraftSource, validatePublicDraft } from './assertion-public-draft.js';
+import { commitPublicDraft } from './assertion-public-draft-commit.js';
+import { publicDraftSource, validatePublicDraft } from './assertion-public-draft.js';
 import { readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readAssertionLifecycleSubjects } from './assertion-lifecycle-subjects.js';
 import { assertExpectedKaSlotMatchesLifecycle, assertExpectedKaSlotMatchesAllocation } from './assertion-reserved-slot.js';
@@ -6460,7 +6461,7 @@ export class DKGPublisher implements Publisher {
     contextGraphId: string,
     name: string,
     agentAddress: string,
-    subGraphName?: string,
+    subGraphName?: string, includeOffer = false,
   ): Promise<Array<{ seal: AssertionSeal; subject: string; quads: Quad[] }>> {
     const metaGraph = contextGraphMetaUri(contextGraphId);
     const recoveryGraph = this.assertionRecoverySealGraph(contextGraphId, subGraphName);
@@ -6474,6 +6475,7 @@ export class DKGPublisher implements Publisher {
       ...(await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName))
         .map((subject) => ({ subject, graph: metaGraph })),
       { subject: recoverySubject, graph: recoveryGraph },
+      ...(includeOffer ? [{ subject: recoverySubject + '/swm', graph: recoveryGraph }] : []),
     ];
     const loaded: Array<{ seal: AssertionSeal; subject: string; quads: Quad[] }> = [];
     const seen = new Set<string>();
@@ -6841,7 +6843,7 @@ export class DKGPublisher implements Publisher {
   /** Verify the durable SWM head before reopening a shared draft. */
   private async verifyPullRecoverySeal(
     contextGraphId: string, name: string, agentAddress: string,
-    operationId: string | undefined, subGraphName?: string, shared?: ResolvedAssertionSource['loadedSeal'],
+    operationId: string | undefined, subGraphName?: string, shared?: ResolvedAssertionSource['loadedSeal'], verifiedSuccessor = false,
   ): Promise<ResolvedAssertionSource | undefined> {
     const subject = this.assertionRecoverySealSubject(contextGraphId, name, agentAddress, subGraphName);
     const archived = shared ?? (await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName))
@@ -6849,7 +6851,7 @@ export class DKGPublisher implements Publisher {
     return verifyPullRecoverySeal({
       store: this.store, graphManager: this.graphManager, contextGraphId, name, agentAddress, subGraphName,
       operationId, archived,
-      activeSubjects: await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName),
+      activeSubjects: verifiedSuccessor ? [] : await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName),
       shareComplete: await this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName),
       readPublicQuads: (graph) => this.assertionScopedQuads(graph),
       readPrivateQuads: (scope) => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName),
@@ -7875,23 +7877,26 @@ export class DKGPublisher implements Publisher {
       const lifecycle = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, undefined, 'strict-reservation');
       if ((await this.privateStore.getKnowledgeAssetPrivateDraftTriples(contextGraphId, agentAddress, name)).length)
         throw new Error('Cannot replace a private draft with a public offer');
+      const activeSubjects = await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress);
       const source = await publicDraftSource({
         store: this.store, contextGraphId, lifecycle, previous: copy, state,
-        seals: await this.loadAssertionSeals(contextGraphId, name, agentAddress), next,
-        recoverySubject: this.assertionRecoverySealSubject(contextGraphId, name, agentAddress),
-        verifyShared: (seal, id) => this.verifyPullRecoverySeal(contextGraphId, name, agentAddress, id, undefined, seal),
+        seals: await this.loadAssertionSeals(contextGraphId, name, agentAddress, undefined, true), next, activeSubjects,
+        verifyShared: (seal, id, successor) => this.verifyPullRecoverySeal(contextGraphId, name, agentAddress, id, undefined, seal, successor),
         readPublic: graph => this.assertionScopedQuads(graph),
         readPrivate: scope => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope),
       });
       if (source === 'resume') return;
-      if (source) await this.archiveAssertionSeal(contextGraphId, name, agentAddress, source.loaded);
-      else await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress);
+      if (!source) await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress);
       await this.withWriteLocks([assertionAllocationLockKey(contextGraphId, agentAddress, undefined)], async () => {
         const draft = await this.prepareAssertionDraft(contextGraphId, name, agentAddress, undefined, { lifecycle, allocateKaNumber });
-        await commitPublicDraft(this.store, draft, lifecycle, next, source, count => generateAssertionWrittenMetadata({
+        await commitPublicDraft(this.store, draft, lifecycle, next, {
+          source: source === 'replace-wm' ? undefined : source, activeSubjects,
+          recoveryGraph: this.assertionRecoverySealGraph(contextGraphId),
+          recoverySubject: this.assertionRecoverySealSubject(contextGraphId, name, agentAddress),
+        }, generateAssertionWrittenMetadata({
           contextGraphId, agentAddress, assertionName: name, assertionGraph: draft.graphUri,
-          quadCount: count, timestamp: new Date(),
-        }, { provenanceEvents: this.provenanceEvents }), () => this.clearActiveAssertionSeal(contextGraphId, name, agentAddress));
+          quadCount: next.length, timestamp: new Date(),
+        }, { provenanceEvents: this.provenanceEvents }));
       });
     });
   }

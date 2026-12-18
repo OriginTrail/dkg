@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 // Avoid loading a second copy of the agent via the daemon readiness timer.
 vi.mock('../src/daemon/context-graph-readiness-repeat.js', () => ({ CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS: [] }));
 import { createAgent } from '../../agent/test/_helpers/memory-layers.js';
-import { publishOfferAsset } from '../src/daemon/marketplace-context-graph.js';
+import { offerAssetsIn, publishOfferAsset } from '../src/daemon/marketplace-context-graph.js';
 import { serviceOfferQuads, serviceIdOf } from '@origintrail-official/dkg-marketplace';
 
 it('reopens the same named marketplace asset after successive confirmed updates', async () => {
@@ -88,8 +88,66 @@ it('reopens the same named marketplace asset after successive confirmed updates'
   await agent.assertion.replacePublicDraft(cg, name, update, previous);
   expect((await agent.assertion.history(cg, name))?.state).toBe('created');
   const renewed = update.map(q => q.predicate.endsWith('#pricePerUnit') ? { ...q, object: '"21"' } : q);
+  const signer = vi.spyOn(agent as any, 'resolveWorkspaceGossipSigningAgent');
+  signer.mockRejectedValueOnce(new Error('signer interrupted'));
+  await expect(publishOfferAsset(agent, cg, name, renewed, previous)).rejects.toThrow('signer interrupted');
   const retry = await publishOfferAsset(agent, cg, name, renewed, previous);
   expect(ids.has(retry.kaId)).toBe(true);
   await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
   expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(renewed));
+  await agent.assertion.replacePublicDraft(cg, name, update, renewed);
+  await agent.assertion.promote(cg, name);
+  const archive = () => agent.store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } FILTER(CONTAINS(STR(?s), "_recovery_seal")) } ORDER BY ?g ?s ?p ?o');
+  const before = await archive();
+  const fail = vi.spyOn(agent.store, 'update').mockRejectedValueOnce(new Error('rejected transaction'));
+  await expect(agent.assertion.replacePublicDraft(cg, name, renewed, renewed)).rejects.toThrow('rejected transaction');
+  fail.mockRestore();
+  expect(await archive()).toEqual(before);
+  await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
+  expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(renewed));
+}, 120_000);
+
+it('lets a seller retry a first listing with a new signature after backoff', async () => {
+  const { Seller } = await import('@origintrail-official/dkg-marketplace');
+  const { MockChainAdapter, marketplaceChainOf } = await import('@origintrail-official/dkg-chain');
+  const { Wallet } = await import('ethers');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const agent = await createAgent('FirstListing');
+  const cg = 'new-listing';
+  await agent.createContextGraph({ id: cg, name: 'First listing' });
+  await agent.registerContextGraph(cg);
+  const model = 'urn:test:scheduled';
+  const serviceId = serviceIdOf(model);
+  const name = `offer-${serviceId}`;
+  const wallet = Wallet.createRandom();
+  const mock = new MockChainAdapter('mock:31337', wallet.address);
+  mock.setMockACKSigner(wallet);
+  await mock.ensureProfile();
+  const chain = marketplaceChainOf(mock)!;
+  const times = await chain.getEpochTimes();
+  let now = times.now;
+  vi.spyOn(chain, 'getEpochTimes').mockImplementation(async () => ({ ...times, now }));
+  const dir = await mkdtemp(join(tmpdir(), 'offer-retry-'));
+  try {
+    const assets = offerAssetsIn(agent, cg, () => true);
+    const attempts = vi.spyOn(assets, 'publish');
+    const connector = { kind: 'openai' as const, complete: async () => ({ content: 'answer', promptTokens: 1, completionTokens: 1 }) };
+    const seller = new Seller({ chain, dir, signer: wallet.address, peerId: 'seller-peer',
+      services: [{ model, serviceId, pricePerUnit: 10n, capacity: 4, provenance: 'upstream-claimed', connector }],
+      stopServingSeconds: 180, tickSeconds: 30, offers: assets });
+    await seller.load();
+    vi.spyOn(agent as any, 'resolveWorkspaceGossipSigningAgent').mockRejectedValueOnce(new Error('signer unavailable'));
+    await seller.tick();
+    await seller.offers!.run();
+    const first = await agent.assertion.history(cg, name);
+    expect(first?.reservedUal).toBeTruthy();
+    expect(first?.wmCurrentAssertion).toBeTruthy();
+    now += 60;
+    await seller.offers!.run();
+    expect(attempts).toHaveBeenCalledTimes(2);
+    expect(attempts.mock.calls[0][1]).not.toEqual(attempts.mock.calls[1][1]);
+    expect(await agent.assertion.history(cg, name)).toMatchObject({ reservedUal: first!.reservedUal, state: 'published' });
+  } finally { await rm(dir, { recursive: true, force: true }); }
 }, 120_000);
