@@ -23,6 +23,32 @@ describe('indexRepository', () => {
     expect(imports.map(row => row.object)).toEqual(Array(2).fill('file:packages/app/test/helper.ts'));
   });
 
+  it.each(['', '  \t'])('rejects a blank repository ID %j', async repositoryId => {
+    await expect(indexRepository(repoRoot, { repositoryId })).rejects.toThrow('--repository-id');
+  });
+
+  it('keeps writable legacy fragment paths and connects documents to the selected namespace', async () => {
+    await write(join(repoRoot, 'package.json'), '{"name":"root"}');
+    await write(join(repoRoot, 'README.md'), '# Root');
+    await write(join(repoRoot, 'docs/a#b.md'), '# Release');
+    await write(join(repoRoot, 'src/a#b.ts'), 'export function feature() {}');
+    await write(join(repoRoot, 'src/link.ts'), "import './a#b';");
+    const { quads } = await indexRepository(repoRoot, { includeContent: true, legacyRootIds: true });
+    expect(quads).toEqual(expect.arrayContaining([
+      expect.objectContaining({ subject: 'file:README.md', object: 'pkg:repo' }),
+      expect.objectContaining({ subject: 'file:docs/a#b.md', object: 'pkg:repo' }),
+      expect.objectContaining({ subject: 'file:src/link.ts', object: 'file:src/a#b.ts' }),
+      expect.objectContaining({ subject: 'symbol:src/a#b.ts/fn/feature' }),
+    ]));
+    expect(validateWritableQuads('index', quads)).toBeNull();
+    const { quads: scoped } = await indexRepository(repoRoot, { includeContent: true, repositoryId: 'project' });
+    const root = scoped.find(q => q.subject.startsWith('pkg:./') && q.object.endsWith('#Package'));
+    expect(root).toBeDefined();
+    expect(scoped.some(q => q.subject.endsWith('/README.md') && q.predicate.endsWith('#containedIn')
+      && q.object === root!.subject)).toBe(true);
+    expect(validateWritableQuads('index', scoped)).toBeNull();
+  });
+
   it('preserves unprefixed documents without a root manifest in compatibility mode', async () => {
     await write(join(repoRoot, 'README.md'), '# Root');
     const { quads } = await indexRepository(repoRoot, { legacyRootIds: true, includeContent: true });

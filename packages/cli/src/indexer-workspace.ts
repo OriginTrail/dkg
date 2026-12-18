@@ -122,8 +122,8 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     if (!pattern.startsWith('!')) await expand(root, pattern.split('/').filter(p => p && p !== '.'), 0);
   }
 
-  // Finish ownership and alias discovery before enumerating any files.
-  const plan: { owner: string; start: string; direct: boolean; sourceTree?: boolean; routes: ReadonlyMap<string, T> }[] = [];
+  // Enumerate checked links in the same deterministic order as physical roots.
+  const plan: { owner: string; start: string; direct: boolean; singleFile?: boolean; sourceTree?: boolean; routes: ReadonlyMap<string, T> }[] = [];
   async function boundary(candidate: string, owner: string) {
     if (candidate === owner) return false;
     if (visited.has(candidate)) return true;
@@ -136,16 +136,18 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     if (!existsSync(scanRoot)) return;
     const canonical = await checkedPath(scanRoot);
     let owner = dir;
+    let singleFile = false;
     if (canonical !== scanRoot) {
       if (nestedContract) {
         if (plannedLinks.has(scanRoot)) return;
         plannedLinks.add(scanRoot);
         if (relative(root, canonical).split(sep).some(p => ['node_modules', '.deps', '.git'].includes(p))) return;
-        if (!(await lstat(canonical)).isDirectory()) return;
+        const target = await lstat(canonical);
+        singleFile = target.isFile() && extname(scanRoot) === '.sol' && extname(canonical) === '.sol' && routes.has('.sol');
+        if (!singleFile && !target.isDirectory()) return;
       }
-      aliases.set(scanRoot, canonical);
       if (isExcluded(relative(repoRoot, canonical))) return;
-      for (let parent = canonical; parent !== dir; parent = dirname(parent)) {
+      for (let parent = singleFile ? dirname(canonical) : canonical; parent !== dir; parent = dirname(parent)) {
         // The physical package may never scan this subtree itself (e.g.
         // lib/ instead of src/). Register the checked route under its owner.
         if (visited.has(parent)) { owner = parent; break; }
@@ -154,11 +156,12 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
         // checkedPath has already proved the target stays inside the repo.
         if (parent === repoRoot) break;
       }
+      aliases.set(scanRoot, canonical);
     }
     // The recursive repository walk covers physical roots. Checked
     // aliases can still lead into a hidden directory that walk skips.
     if (dir === repoRoot && canonical === scanRoot) return;
-    plan.push({ owner, start: canonical, direct: false, sourceTree: nestedContract || route === 'contracts', routes });
+    plan.push({ owner, start: canonical, singleFile, direct: false, sourceTree: nestedContract || route === 'contracts', routes });
   }
   const entryRoutes = new Map<string, T>();
   for (const routes of roots.values()) for (const [extension, extractor] of routes) entryRoutes.set(extension, extractor);
@@ -175,7 +178,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     // Apply the most specific checked prefix at each step. A package alias
     // can land on a second, independently checked source-root alias.
     while (used.size < aliases.size) {
-      let dir = dirname(file);
+      let dir = file;
       while (dir !== root && dirname(dir) !== dir && !aliases.has(dir)) dir = dirname(dir);
       const target = aliases.get(dir);
       if (!target || used.has(dir)) break;
@@ -184,22 +187,21 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     }
     return file;
   }
+  // New checked aliases can append routes while walking a contract tree.
+  // Finish that traversal before exposing the resolver to any consumer.
+  const discovered = new Map<string, { file: string; owner: string; extractor: T }>();
+  for (const { start, owner, direct, sourceTree, routes, singleFile } of plan) {
+    const files = singleFile ? [start] : walkFiles(start, routes, async (candidate, entries) => {
+      if (candidate === owner || !entries.some(entry => entry.name === 'package.json')) return false;
+      return boundary(candidate, owner);
+    }, !direct, sourceTree, path => prepareRoot(owner, relative(owner, path), routes, true));
+    for await (const file of files) {
+      if (!discovered.has(file)) discovered.set(file, { file, owner, extractor: routes.get(extname(file))! });
+    }
+  }
   return {
     canonicalTarget,
-    async *scanSources() {
-      const seen = new Set<string>();
-      for (const { start, owner, direct, sourceTree, routes } of plan) {
-        const files = walkFiles(start, routes, async (candidate, entries) => {
-          if (candidate === owner || !entries.some(entry => entry.name === 'package.json')) return false;
-          return boundary(candidate, owner);
-        }, !direct, sourceTree, path => prepareRoot(owner, relative(owner, path), routes, true));
-        for await (const file of files) {
-          if (seen.has(file)) continue;
-          seen.add(file);
-          yield { file, owner, extractor: routes.get(extname(file))! };
-        }
-      }
-    },
+    sources: [...discovered.values()],
     packages: packages.map(({ deps, ...pkg }) => ({
       ...pkg,
       dependencies: deps.filter(([name, spec]) =>

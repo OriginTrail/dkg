@@ -204,6 +204,28 @@ describe('indexSolidityBuildInfo', () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
+  it('resolves calls through an individual contract symlink without scanning unrelated siblings', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'file-solidity-'));
+    try {
+      const pkg = join(root, 'packages/token');
+      await write(join(root, 'pnpm-workspace.yaml'), "packages: ['packages/*']");
+      await write(join(pkg, 'package.json'), '{"name":"token"}');
+      await write(join(pkg, 'contracts/Token.sol'), 'contract Token {}');
+      await write(join(pkg, 'shared/Child.sol'), 'contract Child {}');
+      await write(join(pkg, 'shared/Other.sol'), 'contract Other {}');
+      const alias = 'contracts/Alias.sol';
+      await symlink(join(pkg, 'shared/Child.sol'), join(pkg, alias), 'file');
+      await symlink(join(pkg, 'shared/Child.sol'), join(pkg, 'contracts/Second.sol'), 'file');
+      await write(join(pkg, 'artifacts/build-info/main.json'), JSON.stringify(crossFileBuild(alias).info));
+      const { quads } = await indexRepository(root, { solidityAst: true });
+      const file = 'packages/token/shared/Child.sol';
+      expect(quads.filter(q => q.object === typeOf('CodeModule')).map(q => q.subject).sort())
+        .toEqual(['file:packages/token/contracts/Token.sol', 'file:' + file]);
+      expect(quads.filter(q => q.predicate === pred('calls')).map(q => q.object))
+        .toEqual(['symbol:' + file + '/fn/_debit#60']);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it('links compiled Solidity in a checked nested contracts directory alias', async () => {
     const root = await mkdtemp(join(tmpdir(), 'nested-solidity-'));
     try {
@@ -286,7 +308,7 @@ describe('indexSolidityBuildInfo', () => {
     Object.assign(token, { baseContracts: [{ baseName: { name: 'Child', referencedDeclaration: 110 } }] });
     const members = 'nodes' in token ? token.nodes! : [];
     const debit = members.find(n => n.id === 60)!;
-    Object.assign(debit, { parameters: { parameters: [{ typeDescriptions: { typeString: 'uint256' } }] } });
+    Object.assign(debit, { parameters: { parameters: [{ name: 'amount', typeDescriptions: { typeString: 'uint256' } }] } });
     // Only the parent's artifact has the nested function definition.
     Object.assign(token, { nodes: members.filter(n => n.id !== 60) });
     // The excluded source deliberately collides with Token's symbol IDs.
@@ -353,7 +375,9 @@ describe('indexSolidityBuildInfo', () => {
       await write(join(root, 'artifacts/build-info', filename), JSON.stringify(info));
     if (artifact !== 'parent') {
       const overload = { ...debit, id: 60, parameters: { parameters: [{ typeDescriptions: { typeString: 'address' } }] } };
-      const nodes = artifact === 'competing' ? [overload, { ...debit, id: 160 }] : [overload];
+      const renamed = { ...debit, id: 160,
+        parameters: { parameters: [{ name: 'value', typeDescriptions: { typeString: 'uint256' } }] } };
+      const nodes = artifact === 'competing' ? [overload, renamed] : [overload];
       nodes.push(...inherited.map(n => ({ ...n, id: n.id + 100 })));
       const own = { ...ast, absolutePath: source, nodes: [
         { ...token, name: 'SiblingContract', id: 310, baseContracts: [], nodes: [{ ...debit, id: 260 }] },

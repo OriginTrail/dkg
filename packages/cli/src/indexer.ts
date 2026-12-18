@@ -52,7 +52,7 @@ function moduleKey(repoRoot: string, filePath: string, { prefix, preserveValidPa
   // Relative paths cannot begin with '/'. Reserve that disjoint space
   // for legacy paths that would produce a malformed module or member IRI.
   if (preserveValidPaths && isAbsoluteRfc3987IriV1('file:' + original)
-    && isAbsoluteRfc3987IriV1('symbol:' + original + '/fn/member#0')) return original;
+    && isAbsoluteRfc3987IriV1('symbol:' + original + (extname(filePath) === '.sol' ? '/fn/member#0' : '/fn/member'))) return original;
   return (preserveValidPaths ? '/' : prefix) + path.map(segment => encodeURIComponent(segment).replace(/%40/g, '@')).join('/');
 }
 
@@ -109,7 +109,7 @@ function resolveIndexNamespace(repoRoot: string, name: string | undefined, optio
 
 async function indexPackages(repoRoot: string, options: IndexOptions) {
   const quads: Quad[] = [];
-  const { packages: selected, scanSources, canonicalTarget } = await discoverWorkspace(repoRoot, PACKAGE_ROUTES);
+  const { packages: selected, sources: discovered, canonicalTarget } = await discoverWorkspace(repoRoot, PACKAGE_ROUTES);
   const { rootId, prefix, legacyRootIds } = resolveIndexNamespace(repoRoot, selected.find(pkg => pkg.path === '.')?.name, options);
   const packages = selected.map(pkg => ({
     ...pkg, dir: join(repoRoot, pkg.path),
@@ -129,7 +129,7 @@ async function indexPackages(repoRoot: string, options: IndexOptions) {
     }
   }
 
-  return { packages, quads, scanSources, canonicalTarget, prefix, legacyRootIds };
+  return { packages, quads, discovered, canonicalTarget, prefix, legacyRootIds };
 }
 
 // ---------------------------------------------------------------------------
@@ -629,7 +629,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   const solidityAst = options.solidityAst ?? false;
 
   repoRoot = await realpath(repoRoot);
-  const { packages, quads: pkgQuads, scanSources, canonicalTarget, prefix, legacyRootIds } = await indexPackages(repoRoot, options);
+  const { packages, quads: pkgQuads, discovered, canonicalTarget, prefix, legacyRootIds } = await indexPackages(repoRoot, options);
   allQuads.push(...pkgQuads);
 
   // Discover every selected Solidity source before reading compiler output.
@@ -644,7 +644,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   const grouped = new Map(packages.map(pkg => [pkg.dir,
     new Map(CODE_EXTRACTORS.map(extractor => [extractor, [] as string[]] as const)),
   ] as const));
-  for await (const { file, owner, extractor } of scanSources()) {
+  for (const { file, owner, extractor } of discovered) {
     if (!file.endsWith('.d.ts')) grouped.get(owner)!.get(extractor)!.push(file);
   }
   for (const pkg of packages) {
@@ -655,7 +655,9 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
 
   // Include documents before resolving any import so their definition and
   // all cross-package edges use exactly the same module URI.
-  const documents = { dir: repoRoot, packageId: 'pkg:repo', prefix, preserveValidPaths: legacyRootIds };
+  const root = packages.find(pkg => pkg.dir === repoRoot);
+  const documents = { dir: repoRoot, packageId: legacyRootIds ? 'pkg:repo' : root?.packageId ?? 'pkg:repo',
+    prefix, preserveValidPaths: legacyRootIds };
   if (includeContent) {
     for await (const file of walkFiles(repoRoot, CONTENT_EXTRACTOR.extensions)) {
       register(file, documents, CONTENT_EXTRACTOR);

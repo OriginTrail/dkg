@@ -394,6 +394,7 @@ type Candidate = Omit<StagedSource, 'references'> & {
   pkgDir: string;
   links: (Omit<Reference, 'kind' | 'id'> & { ref?: LocalDeclaration })[];
   verifiedReferences: number;
+  resolve(ref: LocalDeclaration): string | null | undefined;
 };
 
 /** Rank whole builds separately from compiler-local alias selection.
@@ -469,7 +470,16 @@ async function loadCompilation(
       return { ...edge, ref: symbol?.kind === kind ? symbol : undefined };
     });
     const verifiedReferences = links.filter(({ ref }) => ref?.verified && ref.path !== path).length;
-    candidates.set(path, { ...source, pkgDir, links, verifiedReferences });
+    let targets: ReturnType<typeof signatures> | undefined;
+    candidates.set(path, { ...source, pkgDir, links, verifiedReferences,
+      resolve(ref) {
+        // Only the exact AST can use its local ID directly. Even an alias
+        // in the same compilation can have different declaration IDs.
+        if (source.sourceId === ref.sourceId) return ref.target;
+        targets ??= signatures(source.symbols);
+        return targets.get(ref.key);
+      },
+    });
   }
   return { candidates, skipped };
 }
@@ -513,14 +523,9 @@ export async function indexSolidityBuildInfo(
   }
 
   const byFile = new Map<string, Quad[]>();
-  const targets = new Map([...selected].map(([path, source]) => [path, signatures(source.symbols)]));
   for (const [path, { quads, links }] of selected) {
     for (const { subject, relation, fallback, ref } of links) {
-      // Only the exact winning AST can use a local ID directly. Another
-      // alias in the very same compilation may use different IDs.
-      const target = !ref ? undefined
-        : selected.get(ref.path)?.sourceId === ref.sourceId ? ref.target
-        : targets.get(ref.path)?.get(ref.key);
+      const target = ref && selected.get(ref.path)?.resolve(ref);
       const object = target ?? fallback;
       if (object) quads.push({ subject, predicate: predUri(relation), object, graph: DEFAULT_GRAPH });
     }
