@@ -10,8 +10,9 @@ export function usePeerPromotions(contextGraphId: string | undefined, active = t
   const result = useFetch(
     async signal => {
       try {
-        const events = await peerPromotions(contextGraphId!, signal);
-        if (!signal.aborted) setRetry(null);
+        let partial = false;
+        const events = await peerPromotions(contextGraphId!, signal, () => { partial = true; });
+        if (!signal.aborted) setRetry(partial ? signal : null);
         return events;
       } catch (error) {
         if (!signal.aborted) setRetry((error as { status?: number })?.status === 503 ? signal : null);

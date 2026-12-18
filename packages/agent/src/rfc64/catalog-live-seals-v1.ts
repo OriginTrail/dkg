@@ -18,11 +18,17 @@ export async function readRemoteCatalogSealsV1(
   persistence: Rfc64PersistenceV1, store: TripleStore, contextGraphId: string, signal?: AbortSignal,
   eligible: (batch: VerifiedSeal[]) => Promise<VerifiedSeal[]> = async batch => batch,
   completeness: 'partial' | 'complete' = 'partial',
+  window = 40, onUnknownScope?: () => void,
 ) {
   const { heads, failedGraphs } = await loadAppliedHeadSnapshot(persistence);
   const finalizedAt = ordering.get(persistence) ?? new Map<string, number>();
   ordering.set(persistence, finalizedAt);
-  let bucketFailure: unknown = failedGraphs.includes(contextGraphId) || failedGraphs.includes(undefined)
+  // The durable inventory contains a digest, not a graph name. A cold
+  // failure must not attribute a head to an unrelated graph. Let the feed
+  // explicitly signal a partial page and retry without losing readable rows.
+  const unknown = failedGraphs.includes(undefined);
+  if (unknown) onUnknownScope?.();
+  let bucketFailure: unknown = failedGraphs.includes(contextGraphId) || (unknown && !onUnknownScope)
     ? Object.assign(new Error('Applied catalog head unavailable'), { code: 'CATALOG_HEAD_UNAVAILABLE' })
     : undefined;
   const requests = await mapWithConcurrency(heads.filter(({ scope }) =>
@@ -89,11 +95,11 @@ export async function readRemoteCatalogSealsV1(
       Number.isFinite(Date.parse(entry.payload.assertionFinalizedAt)) && remote(entry)))) {
       found.set(entry.row.sealDigest, entry);
     }
-    retained = [...found.values()].sort(newest).slice(0, 40);
+    retained = [...found.values()].sort(newest).slice(0, window);
     // Unknown ranks sort first. Once the next candidate is known, the
     // retained tail bounds the entire remaining suffix, including ties.
     const next = candidates[offset + 48]?.row;
-    const tail = retained[39];
+    const tail = retained[window - 1];
     if (next && tail && order(rank(next), next.sealDigest,
       Date.parse(tail.payload.assertionFinalizedAt), tail.row.sealDigest) >= 0) break;
   }

@@ -301,6 +301,7 @@ import {
   createDaemonDetachedResponseRegistry,
   createDaemonSseRegistry,
 } from './http-lifecycle.js';
+import { broadcastMemoryChange } from './http-lifecycle.js';
 import { graphStreamGuard, streamCredentialGuard } from './graph-stream-guard.js';
 import {
   type MarkItDownTarget,
@@ -3083,9 +3084,7 @@ async function runDaemonInnerWithStartupOwnership(
     sseClients.broadcast(msg);
   }
   function emitMemoryGraphChanged(event: MemoryGraphChangedEvent) {
-    if (!event.contextGraphId) return;
-    const data = JSON.stringify({ ...event, timestamp: new Date().toISOString() });
-    void sseClients.broadcastGraph(event.contextGraphId, `event: memory_graph_changed\ndata: ${data}\n\n`, event.layers);
+    broadcastMemoryChange(sseClients, event);
   }
   // A5: single generic `notification` SSE refresh for the bell pane. Fired
   // once per scoped notification write (join_* + assertion_activity) so the

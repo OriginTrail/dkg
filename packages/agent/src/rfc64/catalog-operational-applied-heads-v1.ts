@@ -123,11 +123,14 @@ async function readRfc64OperationalAppliedHeadsV1(
   snapshots: readonly AppliedCatalogHeadSnapshotV1[],
   token: AppliedCatalogHeadsTokenV1,
   generation: number,
+  filtered: boolean,
 ): Promise<AppliedHeadRead> {
   const verified = cache.verifiedByDigest;
   let complete = true;
   const failed = new Set<string | undefined>();
-  const scopeGraphs = new Map<Digest32V1, string | null>();
+  // Private readiness reads pass a subset. Omission from that subset is
+  // not a retirement and must not erase a previously verified association.
+  const scopeGraphs = new Map<Digest32V1, string | null>(filtered ? cache.scopeGraphs : undefined);
   const loaded = await mapWithConcurrency(
     snapshots,
     RFC64_OPERATIONAL_STATUS_HEAD_READ_CONCURRENCY_V1,
@@ -183,14 +186,14 @@ async function readRfc64OperationalAppliedHeadsV1(
  */
 export async function loadRfc64OperationalAppliedHeadsV1(
   storage: Rfc64OperationalAppliedHeadsStorageV1,
-  snapshot: AppliedCatalogHeadsSnapshotV1 = storage.inventory.readAppliedCatalogHeadsSnapshotV1(),
+  snapshot?: AppliedCatalogHeadsSnapshotV1,
 ): Promise<readonly Readonly<Rfc64OperationalAppliedHeadV1>[]> {
   return (await loadAppliedHeadSnapshot(storage, snapshot)).heads;
 }
 
 export async function loadAppliedHeadSnapshot(
   storage: Rfc64OperationalAppliedHeadsStorageV1,
-  snapshot: AppliedCatalogHeadsSnapshotV1 = storage.inventory.readAppliedCatalogHeadsSnapshotV1(),
+  snapshot?: AppliedCatalogHeadsSnapshotV1,
 ): Promise<AppliedHeadRead> {
   let cache = rfc64OperationalAppliedHeadsCachesV1.get(storage);
   if (cache === undefined) {
@@ -203,7 +206,7 @@ export async function loadAppliedHeadSnapshot(
     };
     rfc64OperationalAppliedHeadsCachesV1.set(storage, cache);
   }
-  const { token, heads: snapshots } = snapshot;
+  const { token, heads: snapshots } = snapshot ?? storage.inventory.readAppliedCatalogHeadsSnapshotV1();
   if (cache.complete?.token === token) return cache.complete.read;
   if (cache.inFlight?.token === token) return cache.inFlight.read;
   cache.generation += 1;
@@ -214,7 +217,7 @@ export async function loadAppliedHeadSnapshot(
       cache,
       snapshots,
       token,
-      cache.generation,
+      cache.generation, snapshot !== undefined,
     ),
   });
   cache.inFlight = inFlight;

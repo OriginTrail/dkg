@@ -1,4 +1,4 @@
-import { admitPromotionRead, readPeerPromotions, notifyCatalogRefresh } from './rfc64/catalog-promotion-activity.js';
+import { admitPromotionRead, readPeerPromotions, withCatalogRefresh } from './rfc64/catalog-promotion-activity.js';
 import type { Rfc64CatalogSelectionV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 export type { Rfc64CatalogSelectionV1, Rfc64CatalogConnectionReplayStatusV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 import { selectCatalogReplayGraphsV1, resolveCatalogReplayRolesV1, type CatalogReplayRolesV1 } from './rfc64/catalog-replay-selection-v1.js';
@@ -4887,8 +4887,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     return admitPromotionRead(this, id, callerAgentAddress, signal);
   }
 
-  readPeerPromotions(this: DKGAgent, id: string, callerAgentAddress?: string, signal?: AbortSignal) {
-    return readPeerPromotions(this, this.rfc64PersistenceV1, id, callerAgentAddress, signal, 'complete');
+  readPeerPromotions(this: DKGAgent, id: string, callerAgentAddress?: string, signal?: AbortSignal, page?: { onPartial: () => void }) {
+    return readPeerPromotions(this, this.rfc64PersistenceV1, id, callerAgentAddress, signal, 'complete', page);
   }
 
   /** Read the exact durable applied-head record; returns null while dormant/missing. */
@@ -5101,12 +5101,13 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             deployment,
             signal,
           ) => {
-            const evidence = await nativeReceiver.synchronizeBoundedPublicRootCatalog(
-              remotePeerId,
-              announcement,
-              trustedCatalogScope,
-              deployment,
-              signal,
+            const evidence = await withCatalogRefresh(this, trustedCatalogScope,
+              () => nativeReceiver.synchronizeBoundedPublicRootCatalog(
+                remotePeerId, announcement, trustedCatalogScope, deployment, signal,
+              ),
+              () => persistence.inventory.readAppliedCatalogHeadV1(
+                computeAuthorCatalogScopeDigestV1(trustedCatalogScope), trustedCatalogScope.authorAddress,
+              )?.currentCatalogHeadDigest === announcement.catalogHeadObjectDigest,
             );
             const current = snapshotRfc64CatalogSynchronizationEvidenceV1(evidence);
             const previous = this.rfc64PublicCatalogSynchronizationEvidenceV1.get(evidence.catalogHeadDigest);
@@ -5117,7 +5118,6 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
               evidence.catalogHeadDigest,
               observed,
             );
-            notifyCatalogRefresh(this, trustedCatalogScope);
             return evidence;
           };
         const nativeReceiverClient: Rfc64BoundedPublicRootCatalogNativeReceiverClientV1 =

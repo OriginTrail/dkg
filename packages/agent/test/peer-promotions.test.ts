@@ -6,7 +6,7 @@ import { expect, it, vi } from 'vitest';
 import * as heads from '../src/rfc64/catalog-operational-applied-heads-v1.js';
 import * as catalogs from '../src/rfc64/applied-catalog-authority-transition-v1.js';
 import * as seals from '../src/rfc64/catalog-seal-read-v1.js';
-import { readPeerPromotions, peerPromotionQuery } from '../src/rfc64/catalog-promotion-activity.js';
+import { readPeerPromotions, peerPromotionQuery, withCatalogRefresh } from '../src/rfc64/catalog-promotion-activity.js';
 
 it('rejects unusable local identities and arbitrary SPARQL', () => {
   for (const peer of ['bad"', 'unknown', '']) expect(() => peerPromotionQuery(peer)).toThrow();
@@ -214,6 +214,18 @@ it('isolates graph heads and retries inventory and bucket failures without a new
     await expect(observe()).rejects.toThrow('local inventory offline');
     const expected = ['urn:dkg:catalog-promotion:allowed'];
     expect(await observe()).toEqual(expected);
+    const onPartial = vi.fn();
+    const page = () => readPeerPromotions(reader as never, persistence as never,
+      'allowed', authorAddress, undefined, 'complete', { onPartial });
+    inventory.mockResolvedValueOnce({ heads: [fixtures[0]], failedGraphs: [undefined] } as never);
+    expect((await page()).map(event => event.eventUri)).toEqual(expected);
+    expect(onPartial).toHaveBeenCalledTimes(1);
+    inventory.mockResolvedValueOnce({ heads: [], failedGraphs: [undefined] } as never);
+    await expect(page()).rejects.toMatchObject({ code: 'CATALOG_HEAD_UNAVAILABLE' });
+    inventory.mockResolvedValueOnce({ heads: fixtures, failedGraphs: ['allowed'] } as never);
+    await expect(page()).rejects.toMatchObject({ code: 'CATALOG_HEAD_UNAVAILABLE' });
+    expect((await page()).map(event => event.eventUri)).toEqual(expected);
+    expect(onPartial).toHaveBeenCalledTimes(1);
     expect(await observe('other')).toEqual([]);
     inventory.mockRejectedValueOnce(new Error('inventory failed'));
     await expect(observe()).rejects.toThrow('inventory failed');
@@ -293,6 +305,8 @@ it('revalidates just the newest live window across large unchanged author catalo
       assertSharedMemoryQueryReadinessV1: () => {},
     };
     const feed = (signal?: AbortSignal) => readPeerPromotions(reader as never, persistence as never, 'scope', undefined, signal);
+    expect(await readPeerPromotions(reader as never, persistence as never, 'scope',
+      undefined, undefined, 'complete', { onPartial: vi.fn() })).toHaveLength(41);
     const replay = await feed();
     expect(replay).toHaveLength(40);
     expect(replay.slice(0, 39).map(event => event.publishedAt)).toEqual(bindings.slice(0, 39).reverse().map(row => row.ts));
@@ -364,4 +378,17 @@ it('batches bounded subject reads across authors, isolates a store failure and d
   await rejected;
   expect(drained).toEqual([2, 0, 3, 1]);
   expect(pending).toHaveBeenCalledTimes(4);
+});
+
+it('invalidates the applied scope after post-commit diagnostics fail and preserves the error', async () => {
+  const emit = vi.fn();
+  const failure = new Error('post-commit diagnostic read failed');
+  const run = (applied: () => boolean) => withCatalogRefresh({ eventBus: { emit } } as never,
+    { contextGraphId: 'cg' } as never, async () => { throw failure; }, applied);
+  await expect(run(() => false)).rejects.toBe(failure);
+  await expect(run(() => { throw new Error('inventory offline'); })).rejects.toBe(failure);
+  expect(emit).not.toHaveBeenCalled();
+  await expect(run(() => true)).rejects.toBe(failure);
+  expect(emit).toHaveBeenCalledTimes(1);
+  expect(emit.mock.calls[0][1]).toMatchObject({ contextGraphId: 'cg', layers: ['swm'] });
 });

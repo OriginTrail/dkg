@@ -293,6 +293,8 @@ it('distinguishes a failed applied head from an empty scope without changing sta
   expect(await loadRfc64OperationalAppliedHeadsV1(fixture.storage)).toEqual([]);
   fixture.fault(HEAD_A1.objectDigest, null);
   expect(await loadRfc64OperationalAppliedHeadsV1(fixture.storage)).toHaveLength(1);
+  const filtered = createAppliedCatalogHeadsSnapshotV1([]);
+  expect(await loadRfc64OperationalAppliedHeadsV1(fixture.storage, filtered)).toEqual([]);
   fixture.setInventory([appliedSnapshot(HEAD_A2)]);
   fixture.fault(HEAD_A2.objectDigest, 'verification');
   await expect(read(graph)).rejects.toMatchObject({ code: 'CATALOG_HEAD_UNAVAILABLE' });

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAllowedHttpAuthentication, loadTokens, rotateToken, tokenFilePath } from '../src/auth.js';
 import { graphStreamGuard, streamCredentialGuard } from '../src/daemon/graph-stream-guard.js';
-import { createDaemonSseRegistry } from '../src/daemon/http-lifecycle.js';
+import { broadcastMemoryChange, createDaemonSseRegistry } from '../src/daemon/http-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
  * The daemon's query routes, through a real agent on a mock chain, for an
@@ -318,13 +318,32 @@ it('authorizes private SWM refreshes per connected agent, failing closed on erro
   registry.add(owner as never, graphStreamGuard(agent, OWNER));
   registry.add(outsider as never, graphStreamGuard(agent, OUTSIDER));
   registry.add(unavailable as never, async () => { throw new Error('authority unavailable'); });
-  registry.broadcastGraph(LOCAL_PRIVATE_CG, 'swm refresh');
+  const check = vi.spyOn(agent, 'canReadPeerPromotions').mockImplementation(async (_id, caller) => caller === OWNER);
+  registry.broadcastGraph(LOCAL_PRIVATE_CG, 'swm refresh', ['swm']);
   registry.broadcast('barrier');
   await vi.waitFor(() => {
+    expect(check).toHaveBeenCalledTimes(2);
     expect(owner.write.mock.calls.flat()).toEqual([connected, 'swm refresh', 'barrier']);
     expect(outsider.write.mock.calls.flat()).toEqual([connected, 'barrier']);
     expect(unavailable.write.mock.calls.flat()).toEqual([connected, 'barrier']);
   });
+  registry.closeAll();
+});
+
+it('keeps independently readable VM and WM invalidations during shared admission outages', async () => {
+  const registry = createDaemonSseRegistry();
+  const client = { write: vi.fn() };
+  const layers = vi.fn(async (_id: string, _signal: AbortSignal, selection?: readonly string[]) =>
+    selection?.includes('swm') ? 'retry' as const : true);
+  registry.add(client as never, layers);
+  broadcastMemoryChange(registry, { contextGraphId: LOCAL_PRIVATE_CG, layers: ['vm', 'swm', 'wm'],
+    subGraphName: 'secret', operation: 'private-operation', counts: { triples: 42 } });
+  registry.broadcast('barrier');
+  await vi.waitFor(() => expect(client.write).toHaveBeenCalledWith('barrier'));
+  expect(layers).toHaveBeenCalledTimes(2);
+  const message = client.write.mock.calls[1]![0] as string;
+  const data = JSON.parse(message.split('data: ')[1]!);
+  expect(data).toEqual({ contextGraphId: LOCAL_PRIVATE_CG, layers: ['vm', 'wm'], operation: 'refresh', timestamp: expect.any(String) });
   registry.closeAll();
 });
 

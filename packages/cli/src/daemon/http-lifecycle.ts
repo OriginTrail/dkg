@@ -1,21 +1,41 @@
+import type { MemoryGraphChangedEvent } from './routes/context.js';
 import type { Server, ServerResponse } from 'node:http';
 
 import { resolveWithinAbort } from '@origintrail-official/dkg-core';
 
 type GraphGuard = (id: string, signal: AbortSignal, layers?: readonly string[]) => Promise<boolean | 'retry'>;
 
+type GraphFrame = { id: string; message: string; retryKey: string; layers?: readonly string[]; fallback?: GraphFrame };
+function graphFrame(id: string, message: string, layers?: readonly string[]): GraphFrame {
+  const selection = layers?.slice().sort();
+  return { id, message, layers: selection, retryKey: JSON.stringify([id, selection ?? message]) };
+}
+
+export function broadcastMemoryChange(registry: DaemonSseRegistry, event: MemoryGraphChangedEvent) {
+  if (!event.contextGraphId) return;
+  const timestamp = new Date().toISOString();
+  const encode = (data: MemoryGraphChangedEvent) => `event: memory_graph_changed\ndata: ${JSON.stringify({ ...data, timestamp })}\n\n`;
+  const layers = event.layers.filter(layer => layer !== 'swm');
+  // Only the invalidation is safe outside shared admission. Drop counts,
+  // operation details, subgraph identity and sync diagnostics.
+  const fallback = layers.length && layers.length < event.layers.length
+    ? graphFrame(event.contextGraphId, encode({ contextGraphId: event.contextGraphId, layers, operation: 'refresh' }), layers)
+    : undefined;
+  registry.broadcastGraph(event.contextGraphId, encode(event), event.layers, fallback);
+}
+
 /** HTTP-layer owner for the daemon's permanent SSE response state. */
 export interface DaemonSseRegistry {
   readonly size: number;
   add(response: ServerResponse, canRead?: GraphGuard, credentialValid?: () => boolean): void;
-  broadcastGraph(id: string, message: string, layers?: readonly string[]): void;
+  broadcastGraph(id: string, message: string, layers?: readonly string[], fallback?: GraphFrame): void;
   delete(response: ServerResponse): void;
   broadcast(message: string): void;
   closeAll(): void;
 }
 
 export function createDaemonSseRegistry(): DaemonSseRegistry {
-  type Frame = { id?: string; message: string; retryKey?: string; layers?: readonly string[] };
+  type Frame = { message: string } & Partial<GraphFrame>;
   type Registration = {
     canRead?: GraphGuard;
     credentialValid?: () => boolean;
@@ -52,13 +72,18 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
           // the same graph. Coalesce only equivalent layer selections.
           if (retryKey && !signal.aborted) {
             if (result === 'retry') {
-              if (registration.pending.has(retryKey) || registration.pending.size < 128) registration.pending.set(retryKey, frame);
+              if (registration.pending.has(retryKey) || registration.pending.size < 128) registration.pending.set(retryKey, { ...frame, fallback: undefined });
             } else registration.pending.delete(retryKey);
           }
           allowed = result === true;
         } catch { allowed = false; }
       }
       if (responses.get(response) !== registration) return;
+      if (!allowed && frame.fallback) {
+        // Re-enter the queue at this position for a separate graph check.
+        frames[0] = frame.fallback;
+        continue;
+      }
       if (allowed) {
         try {
           if (registration.credentialValid && !registration.credentialValid()) {
@@ -81,21 +106,20 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
       frames.shift();
     }
   }
-  function enqueue(response: ServerResponse, registration: Registration, message: string, id?: string, retryKey?: string, layers?: readonly string[]) {
-    if (id !== undefined && !registration.canRead) return;
+  function enqueue(response: ServerResponse, registration: Registration, frame: Frame | string) {
+    if (typeof frame !== "string" && frame.id !== undefined && !registration.canRead) return;
     if (registration.frames.length >= 128) {
       retire(response, registration, true);
       return;
     }
-    const count = registration.frames.push({ id, message, retryKey, layers });
+    const count = registration.frames.push(typeof frame === 'string' ? { message: frame } : frame);
     if (count === 1) void deliver(response, registration);
   }
   return {
     get size() { return responses.size; },
-    broadcastGraph(id, message, layers) {
-      const selection = layers?.slice().sort();
-      const retryKey = JSON.stringify([id, selection ?? message]);
-      for (const [response, registration] of responses) enqueue(response, registration, message, id, retryKey, selection);
+    broadcastGraph(id, message, layers, fallback) {
+      const frame = { ...graphFrame(id, message, layers), fallback };
+      for (const [response, registration] of responses) enqueue(response, registration, frame);
     },
     add(response, canRead, credentialValid) {
       const existing = responses.get(response);
@@ -111,7 +135,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
         for (const [key, { id, message, layers }] of registration.pending) {
           if (registration.frames.length >= 128 || registration.lifetime.signal.aborted) break;
           registration.pending.delete(key);
-          enqueue(response, registration, message, id, key, layers);
+          enqueue(response, registration, { message, id, retryKey: key, layers });
         }
       }, 30_000);
       registration.heartbeat.unref?.();

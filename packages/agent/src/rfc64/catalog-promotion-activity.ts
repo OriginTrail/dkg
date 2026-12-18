@@ -21,14 +21,29 @@ export interface PeerPromotion {
   kind: 'promoted';
 }
 
-// Called by the agent only after the receiver has released its apply lease.
-export function notifyCatalogRefresh(agent: Pick<DKGAgent, 'eventBus'>, scope: Readonly<AuthorCatalogScopeV1>) {
-  agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_REFRESH, {
+// Synchronization releases the apply lease before settling. Diagnostics can
+// fail after the head is durable, so a rejection alone cannot rule out a change.
+export async function withCatalogRefresh<T>(
+  agent: Pick<DKGAgent, 'eventBus'>, scope: Readonly<AuthorCatalogScopeV1>,
+  synchronize: () => Promise<T>, isApplied: () => boolean,
+): Promise<T> {
+  const refresh = () => agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_REFRESH, {
     contextGraphId: scope.contextGraphId, layers: ['swm'], operation: 'catalog_promotion', source: 'sync',
   });
+  let result: T;
+  try {
+    result = await synchronize();
+  } catch (error) {
+    try {
+      if (isApplied()) refresh();
+    } catch { /* Preserve the original receiver error if recovery also fails. */ }
+    throw error;
+  }
+  refresh();
+  return result;
 }
 
-export function peerPromotionQuery(peer: string, keys?: readonly string[]) {
+export function peerPromotionQuery(peer: string, keys?: readonly string[], window: 40 | 41 = 40) {
   if (!/^[a-zA-Z0-9]+$/.test(peer) || peer.toLowerCase() === 'unknown') throw new Error('Invalid local peer ID');
   const prefixes = `PREFIX dkg: <http://dkg.io/ontology/>
 PREFIX prov: <http://www.w3.org/ns/prov#>
@@ -58,7 +73,7 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`;
   }
   FILTER(STRENDS(STR(?g), "/_shared_memory_meta"))
  } GROUP BY ?op`;
-  if (!keys) return `${prefixes}\n${grouped} ORDER BY DESC(?ts) ?op LIMIT 40`;
+  if (!keys) return `${prefixes}\n${grouped} ORDER BY DESC(?ts) ?op LIMIT ${window}`;
   // A match can be older than the displayed workspace window. Bound the
   // result by the candidate UALs, independent of repeated share count.
   const terms = keys.map(value => JSON.stringify(value)).join(', ');
@@ -95,10 +110,14 @@ export async function admitPromotionRead(
 export async function readPeerPromotions(
   agent: Reader, persistence: Rfc64PersistenceV1 | null | undefined, contextGraphId: string, callerAgentAddress?: string, signal?: AbortSignal,
   completeness: 'partial' | 'complete' = 'partial',
+  page?: { onPartial: () => void },
 ): Promise<PeerPromotion[]> {
   const admitted = () => admitPromotionRead(agent, contextGraphId, callerAgentAddress, signal);
   if (!contextGraphId || !await admitted()) return [];
-  const workspace = (keys?: readonly string[]) => agent.query(peerPromotionQuery(agent.peerId, keys), {
+  // The endpoint requests one lookahead row for the Overview overflow badge.
+  const window = page ? 41 : 40;
+  let unknown = false;
+  const workspace = (keys?: readonly string[]) => agent.query(peerPromotionQuery(agent.peerId, keys, window), {
     [feedAdmission]: true, contextGraphId, callerAgentAddress, signal, accessDenied: 'error', priority: 'background', source: 'api.query', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
   }).catch(error => {
     if (error instanceof QueryAccessDeniedError) return null;
@@ -133,12 +152,12 @@ export async function readPeerPromotions(
         const key = ({ payload }: typeof batch[number]) =>
           identity(payload.kaUal, String(payload.assertionVersion));
         const unmatched = batch.filter(entry => !published.has(key(entry)));
-        if (!unmatched.length || (result.bindings?.length ?? 0) < 40) return unmatched;
+        if (!unmatched.length || (result.bindings?.length ?? 0) < window) return unmatched;
         const matches = await workspace(unmatched.map(({ payload }) => payload.kaUal));
         if (!matches) { denied = true; throw new QueryAccessDeniedError(); }
         const older = new Set(matches.bindings?.map(row => identity(term(row.ual), term(row.version))));
         return unmatched.filter(entry => !older.has(key(entry)));
-      }, completeness).catch(error => {
+      }, completeness, window, page && (() => { unknown = true; })).catch(error => {
         signal?.throwIfAborted();
         if (denied) return [];
         if (completeness === 'complete') throw Object.assign(new Error('Catalog snapshot incomplete', { cause: error }), {
@@ -160,6 +179,10 @@ export async function readPeerPromotions(
   }
   signal?.throwIfAborted();
   if (events.size && !await admitted()) return [];
+  if (unknown) {
+    if (!events.size) throw Object.assign(new Error('Applied catalog head unavailable'), { code: 'CATALOG_HEAD_UNAVAILABLE' });
+    page?.onPartial();
+  }
   return [...events.values()].sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt)
-    || a.eventUri.localeCompare(b.eventUri)).slice(0, 40);
+    || a.eventUri.localeCompare(b.eventUri)).slice(0, window);
 }

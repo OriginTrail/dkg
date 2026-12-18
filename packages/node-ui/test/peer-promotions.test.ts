@@ -34,3 +34,13 @@ it('expires a stalled response and forwards a change of scope', async () => {
   next.abort(new Error('graph changed'));
   await expect(reading).rejects.toThrow('graph changed');
 });
+
+it('keeps readable events and the overflow row while requesting another partial-page read', async () => {
+  const events = Array.from({ length: 41 }, (_, i) => ({ eventUri: 'urn:op:' + i }));
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ events, retryable: true }))
+    .mockResolvedValueOnce(Response.json({ events: events.slice(0, 40) })));
+  const onPartial = vi.fn();
+  expect(await peerPromotions('cg', undefined, onPartial)).toHaveLength(41);
+  expect(await peerPromotions('cg', undefined, onPartial)).toHaveLength(40);
+  expect(onPartial).toHaveBeenCalledTimes(1);
+});
