@@ -70,6 +70,17 @@ describe('real HTTP caller-bound CG reads', () => {
     expect((await request(excluded.token, path)).status).toBe(403);
   });
 
+  it('uses the local curator policy after a live miss for the unregistered draft', async () => {
+    const path = `/api/context-graph/${draftCg}/read-access`;
+    const result = await request(allowed.token, path);
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(result.body).toMatchObject({
+      contextGraphId: draftCg, authority: 'rfc64-private', canRead: true, accessPolicy: 'private', onChainId: null,
+    });
+    expect(result.body.callerAgentAddress.toLowerCase()).toBe(allowed.address.toLowerCase());
+    expect((await request(excluded.token, path)).status).toBe(403);
+  });
+
   it.each(['', '/wm', '/wm/quads', '/wm/extraction-status'])('reads the unregistered curator own local draft at %s', async suffix => {
     const result = await request(allowed.token, `/api/knowledge-assets/local-draft${suffix}?contextGraphId=${draftCg}`);
     expect(result.status, JSON.stringify(result.body)).toBe(suffix === '/wm/extraction-status' ? 404 : 200);

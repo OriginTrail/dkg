@@ -876,9 +876,9 @@ it.each([undefined, 'tasks'])('credits a publisher lifecycle pointer only in the
   } finally { await store.close(); }
 });
 
-it('withholds a read when an accepted RFC-64 generation changes even with the same members', async () => {
+it.each(['stable', 'roster', 'policy'])('checks accepted RFC-64 generations with equal members (%s)', async change => {
   const { api, check, lookup } = replica();
-  const policy = { accessPolicy: 1 };
+  let policy = { accessPolicy: 1 };
   let roster = { members: [{ agentAddress: caller }] };
   Object.assign(api, {
     config: { networkIdentity: { chainId: 'otp:20430' } },
@@ -887,8 +887,15 @@ it('withholds a read when an accepted RFC-64 generation changes even with the sa
   });
   api.keepsContextGraphLocally.mockReturnValue(false);
   api.getOwnCgMetaFacts.mockImplementation(async () => {
-    if (lookup.mock.calls.length === 2) roster = { members: [...roster.members] };
+    if (lookup.mock.calls.length === 2) {
+      if (change === 'roster') roster = { members: [...roster.members] };
+      if (change === 'policy') policy = { ...policy };
+    }
     return { declared: true };
   });
-  expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'private-read-authority-changed' });
+  const outcome = await check();
+  expect(lookup.mock.calls.length).toBeGreaterThanOrEqual(2);
+  expect(outcome).toMatchObject(change === 'stable'
+    ? { outcome: 'ok', authority: 'rfc64-private' }
+    : { outcome: 'unavailable', reason: 'private-read-authority-changed' });
 });
