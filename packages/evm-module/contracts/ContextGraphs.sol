@@ -3,7 +3,7 @@
 pragma solidity ^0.8.20;
 
 import {ContractStatus} from "./abstract/ContractStatus.sol";
-import {IDKGPublishingConvictionNFT} from "./interfaces/IDKGPublishingConvictionNFT.sol";
+import {IContextGraphPublisherStorage} from "./interfaces/IContextGraphPublisherStorage.sol";
 import {IContextGraphWaiverStorage} from "./interfaces/IContextGraphWaiverStorage.sol";
 import {IInitializable} from "./interfaces/IInitializable.sol";
 import {INamed} from "./interfaces/INamed.sol";
@@ -22,51 +22,57 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 
 /**
  * @title ContextGraphs
- * @notice Stateless logic facade for Context Graph operations. All state lives in
- *         ContextGraphStorage (ERC-721 registry). This contract is replaceable via Hub.
+ * @notice Stateless logic facade for Context Graph operations. Graph state lives in
+ *         ContextGraphStorage (ERC-721 registry) and the publisher lists in
+ *         ContextGraphPublisherStorage. This contract is replaceable via Hub.
  *
- * @dev The legacy `addBatchToContextGraph` attestation / inclusion-proof
- *      path is REMOVED (closes audit H2). Per-CG hosting committees and
- *      per-CG quorum were removed in SPEC_CG_MEMORY_MODEL: every CG is
- *      hosted by the sharding table at publish time, and the ACK quorum
- *      is the system parameter `parametersStorage.minimumRequiredSignatures()`.
- *      The only per-CG participant list is the EOA allow-list used for
- *      curated / PCA flows.
+ * @dev OT-RFC-76 — a PCA only pays; each context graph names its own publishers.
  *
- *      Publish authorization supports the three curator types encoded in
- *      ContextGraphStorage (see decision #22):
+ *      Publishing (`KnowledgeAssetsLifecycle.publish` asks two questions):
+ *        - `isAuthorizedPublisher(cg, sender)`: may this wallet SEND a publish
+ *          into the graph? Any non-zero sender may, on an existing active graph.
+ *          Who pays is decided by KAL from the sender alone (the graph's escrow
+ *          for its NFT holder, the sender's own PCA, or the sender's TRAC).
+ *        - `registerKnowledgeAsset(cg, kaId)`: the AUTHOR check. In a curated
+ *          graph the KA's attested author (`kaId >> 96`, OT-RFC-43) MUST be on
+ *          the graph's publisher list. Open graphs accept any author.
+ *      Nobody is a publisher by default: the graph's owner, its curator and its
+ *      participant roster publish only when they are on the list. No PCA lookup
+ *      takes part in any authorization or governance decision.
  *
- *        1. EOA    — publishAuthority = wallet, accountId = 0
- *                    Read path: direct address match against stored authority.
- *        2. Safe   — publishAuthority = multisig contract, accountId = 0
- *                    (Safe executes txs as msg.sender, so address equality
- *                    works transparently; ERC-1271 is not required here)
- *        3. PCA    — accountId = DKGPublishingConvictionNFT account id;
- *                    `publishAuthority` is a CREATE-TIME SNAPSHOT only.
- *                    Read path LIVE-RESOLVES `ownerOf(accountId)` and
- *                    accepts that owner or any registered agent of the
- *                    same account. The stored snapshot is IGNORED at read
- *                    time because it goes stale the moment the PCA NFT
- *                    transfers. Governance mutators (participant-agent
- *                    allow-list) similarly live-resolve via
- *                    `_isOwnerOrAuthority`, and agents are NOT granted
- *                    governance rights — only the NFT holder is.
- *                    (Closes Codex HIGH: PCA auth drift on NFT transfer.)
+ *      Governance: only the holder of the graph's NFT edits its participant
+ *      roster (the READ list) and its publisher list, and changes its publish
+ *      policy or curator. The curator (`publishAuthority`) is a stored label
+ *      that ContextGraphStorage still requires on a curated graph; it grants
+ *      nothing. A transfer of the NFT changes neither list; the new holder may
+ *      remove any entry.
  *
- *      The NFT reference is resolved from the Hub on every authorization
- *      check so that a Phase 6 deployment made *after* the Phase 7 facade
- *      starts working without a facade redeployment.
+ *      A PCA account id given at creation only SPONSORS the graph: it is used to
+ *      try the OT-RFC-53 registration-deposit waiver and is never stored as the
+ *      graph's curator (the graph stores account id 0).
  *
- *      N17 note: KAV10's current callsite still passes the recovered node
- *      signer wallet into `isAuthorizedPublisher`. That's a Phase 8 fix at
- *      the caller — this facade is responsible for the logic being correct
- *      when a correct principal is supplied.
+ *      Graphs that existed before OT-RFC-76 have no list until one is written.
+ *      Until then a curated one is checked against the list the fill will write:
+ *      its current owner, then its roster, up to the cap; never a PCA. After the
+ *      switch the Hub writes these lists in bounded batches
+ *      (`fillExistingGraphPublishers`), adds the audited extras
+ *      (`addExistingGraphPublishers`) and closes the fill
+ *      (`closeExistingGraphFill`). The owner's first change to either list or to
+ *      the publish policy writes the graph's list first.
+ *
+ *      The legacy `addBatchToContextGraph` attestation / inclusion-proof path is
+ *      REMOVED (closes audit H2). Per-CG hosting committees and per-CG quorum
+ *      were removed in SPEC_CG_MEMORY_MODEL: every CG is hosted by the sharding
+ *      table at publish time, and the ACK quorum is the system parameter
+ *      `parametersStorage.minimumRequiredSignatures()`.
  */
 contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, ReentrancyGuard {
     string private constant _NAME = "ContextGraphs";
-    string private constant _VERSION = "10.0.4";
+    string private constant _VERSION = "10.1.0";
 
     ContextGraphStorage public contextGraphStorage;
+    /// @notice OT-RFC-76 publisher lists (who may author into a curated graph).
+    IContextGraphPublisherStorage public contextGraphPublisherStorage;
 
     // OT-RFC-53 — refs for the registration-deposit escrow. The deposit is
     // pulled into the CSS vault at creation and credited to the staker reward
@@ -77,6 +83,26 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
     EpochStorage public epochStorage;
     Chronos public chronos;
 
+    /// @notice Arguments of `createContextGraphWithPublishers`.
+    /// @param participantAgents Read roster: no zeros, no duplicates (checked by storage).
+    /// @param publishers        Initial publisher list (KA authors). Required non-empty
+    ///                          for a curated graph; kept but unused while the graph is open.
+    /// @param metadataBatchId   Batch ID describing the CG metadata (0 if none).
+    /// @param accessPolicy      0 = public/discoverable, 1 = private.
+    /// @param publishPolicy     0 = curated, 1 = open.
+    /// @param sponsorAccountId  PCA that sponsors the graph (registration-deposit
+    ///                          waiver only), or 0. Never stored on the graph.
+    /// @param nameHash          OT-RFC-38 stable wire identifier, or bytes32(0).
+    struct CreateContextGraphParams {
+        address[] participantAgents;
+        address[] publishers;
+        uint256 metadataBatchId;
+        uint8 accessPolicy;
+        uint8 publishPolicy;
+        uint256 sponsorAccountId;
+        bytes32 nameHash;
+    }
+
     /// @notice Emitted when a CG registration deposit is pulled at creation.
     event ContextGraphRegistrationDeposited(
         uint256 indexed contextGraphId,
@@ -85,9 +111,10 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
     );
 
     /// @notice OT-RFC-53: emitted when the registration deposit is WAIVED because
-    ///         the CG is backed by a PCA the creator owns or is a registered
-    ///         agent of. The PCA's locked commitment is the anti-spam stake;
-    ///         the CG carries no own escrow and its publishing is funded by the PCA.
+    ///         the CG is sponsored by a PCA the creator owns or is a registered
+    ///         agent of. The PCA's locked commitment is the anti-spam stake; the
+    ///         CG carries no own escrow. Under OT-RFC-76 `accountId` is the
+    ///         sponsor only: it gives no right in the graph.
     event ContextGraphRegistrationDepositWaived(
         uint256 indexed contextGraphId,
         uint256 indexed accountId,
@@ -97,21 +124,41 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
     /// @notice Emitted when an admin sweeps a CG's residual escrow to the pool.
     event ContextGraphEscrowSwept(uint256 indexed contextGraphId, uint96 amount);
 
+    /// @notice OT-RFC-76: when a pre-OT-RFC-76 graph's list was written (by the
+    ///         fill or by its owner's first change), its roster did not fit; its
+    ///         owner was listed and the roster only up to the cap.
+    event ExistingGraphPublisherFillTruncated(uint256 indexed contextGraphId);
+
+    /// @notice A curated graph's KA must be authored by a listed publisher.
+    error AuthorNotContextGraphPublisher(uint256 contextGraphId, address author);
+    /// @notice A curated graph cannot be created, or switched to curated, with
+    ///         an empty publisher list (0 = the graph is being created).
+    error EmptyPublisherList(uint256 contextGraphId);
+    /// @notice The one-time fill of existing graphs is closed.
+    error ExistingGraphFillClosed();
+
     constructor(address hubAddress) ContractStatus(hubAddress) {}
 
     function initialize() public onlyHub {
         contextGraphStorage = ContextGraphStorage(
             hub.getAssetStorageAddress("ContextGraphStorage")
         );
+        // OT-RFC-76: a hard dependency. Publishing into a curated graph is
+        // decided by this list alone, so the facade must not initialize
+        // without it (`getContractAddress` reverts for an unregistered name).
+        contextGraphPublisherStorage = IContextGraphPublisherStorage(
+            hub.getContractAddress("ContextGraphPublisherStorage")
+        );
         // OT-RFC-53 deposit stack — resolve EACH dependency through a tolerant,
         // individually-catchable Hub lookup (`getContractAddress` reverts for an
         // unregistered name). The feature is enabled ONLY when the WHOLE stack
         // resolves; any missing dependency leaves every ref zero and the deposit
-        // disabled (createContextGraph guards on `parametersStorage != 0`). This
-        // keeps ContextGraphs deployable on partial fixtures/upgrades without
-        // declaring the economic stack as hard deploy dependencies, and avoids
-        // the prior bug where a `try` over only the first lookup let a later
-        // lookup (Token/CSS/Epoch/Chronos) revert uncaught.
+        // disabled (`_chargeOrWaiveRegistrationDeposit` guards on
+        // `parametersStorage != 0`). This keeps ContextGraphs deployable on
+        // partial fixtures/upgrades without declaring the economic stack as hard
+        // deploy dependencies, and avoids the prior bug where a `try` over only
+        // the first lookup let a later lookup (Token/CSS/Epoch/Chronos) revert
+        // uncaught.
         address ps = _tryResolveContract("ParametersStorage");
         address tok = _tryResolveContract("Token");
         address css = _tryResolveContract("ConvictionStakingStorage");
@@ -149,25 +196,62 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
     // --- Creation ---
 
     /**
-     * @notice Create a new context graph. Mints an ERC-721 to msg.sender.
-     * @param participantAgents         EOA allow-list (no zeros, no dups)
+     * @notice Create a new context graph with its publisher list. Mints the
+     *         graph's ERC-721 to msg.sender, who becomes its owner and curator
+     *         label (curated graphs).
+     * @return contextGraphId Newly assigned context graph ID (= ERC-721 token ID)
+     *
+     * @dev Only the keys in `params.publishers` may author KAs into a curated
+     *      graph; the creator is not added implicitly. Hosts and ACK quorum are
+     *      network-level concerns (sharding table, `minimumRequiredSignatures`).
+     */
+    function createContextGraphWithPublishers(
+        CreateContextGraphParams calldata params
+    ) external nonReentrant returns (uint256 contextGraphId) {
+        bool curated = params.publishPolicy == 0;
+        if (curated && params.publishers.length == 0) revert EmptyPublisherList(0);
+
+        contextGraphId = contextGraphStorage.createContextGraph(
+            msg.sender,
+            params.participantAgents,
+            params.metadataBatchId,
+            params.accessPolicy,
+            params.publishPolicy,
+            curated ? msg.sender : address(0),
+            0,
+            params.nameHash
+        );
+
+        IContextGraphPublisherStorage list = contextGraphPublisherStorage;
+        for (uint256 i; i < params.publishers.length; ) {
+            list.addPublisher(contextGraphId, params.publishers[i]);
+            unchecked {
+                ++i;
+            }
+        }
+
+        _chargeOrWaiveRegistrationDeposit(contextGraphId, params.sponsorAccountId);
+    }
+
+    /**
+     * @notice Create a new context graph (pre-OT-RFC-76 signature, kept so
+     *         existing nodes keep working). Mints an ERC-721 to msg.sender.
+     * @param participantAgents         Read roster (no zeros, no dups)
      * @param metadataBatchId           Batch ID describing the CG metadata (0 if none)
-     * @param accessPolicy              0 = public/discoverable, 1 = private/curated
+     * @param accessPolicy              0 = public/discoverable, 1 = private
      * @param publishPolicy             0 = curated, 1 = open
-     * @param publishAuthority          Curator address (required when curated; ignored when open)
-     * @param publishAuthorityAccountId Non-zero -> PCA curator type. Requires curated. Ignored when open.
-     * @param nameHash                  OT-RFC-38 / LU-6 Phase B — opt-in stable wire
-     *                                  identifier the curator commits to (intended to be
-     *                                  `keccak256(bytes(cleartextId))` so hosting cores
-     *                                  can auto-subscribe to the SWM gossip topic on
-     *                                  receipt of `ContextGraphCreated`). Pass
-     *                                  `bytes32(0)` to opt out (host-mode discovery for
-     *                                  that CG then runs through the beacon path only).
+     * @param publishAuthority          Curator label (curated; zero defaults to msg.sender). Must be zero when open.
+     * @param publishAuthorityAccountId SPONSOR PCA (deposit waiver only), or 0. Never stored on the graph.
+     * @param nameHash                  OT-RFC-38 stable wire identifier, or bytes32(0)
      * @return contextGraphId           Newly assigned context graph ID (= ERC-721 token ID)
      *
-     * @dev Hosts and ACK quorum are network-level concerns: the sharding table
-     *      supplies hosts at publish time and `parametersStorage.minimumRequiredSignatures()`
-     *      sets the quorum. CGs do not declare a per-CG hosting committee.
+     * @dev Deprecated in favor of `createContextGraphWithPublishers`. A curated
+     *      graph's publisher list starts with what old clients publish from:
+     *      the sender, the curator argument when no PCA id is given (an old
+     *      client in PCA mode passes the PCA's owner there, which must not
+     *      become a publisher), and the create-time roster (nodes since 10.0.24
+     *      put their separate author key on it). The list is capped at
+     *      `MAX_PUBLISHERS` and the call reverts above it.
      */
     function createContextGraph(
         address[] calldata participantAgents,
@@ -178,20 +262,11 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
         uint256 publishAuthorityAccountId,
         bytes32 nameHash
     ) external nonReentrant returns (uint256 contextGraphId) {
-        // Storage validates sorting/dedup/zero-rejection, but a friendly
-        // default for curated CGs: if caller passes zero authority and the
-        // policy is curated, use msg.sender.
-        address authority = publishAuthority;
-        if (publishPolicy == 0 && authority == address(0)) {
-            authority = msg.sender;
+        // Friendly default for curated CGs: a zero curator means msg.sender.
+        address curator = publishAuthority;
+        if (publishPolicy == 0 && curator == address(0)) {
+            curator = msg.sender;
         }
-
-        // Coherence gate: when a PCA accountId is supplied, the claimed
-        // authority MUST equal the current owner of the NFT at that accountId.
-        // See _validatePCACoherence for rationale (closes "silent broadening"
-        // authorization vector where a mismatched pair stacks EOA + PCA
-        // curators on the same CG).
-        _validatePCACoherence(authority, publishAuthorityAccountId);
 
         contextGraphId = contextGraphStorage.createContextGraph(
             msg.sender,
@@ -199,35 +274,47 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
             metadataBatchId,
             accessPolicy,
             publishPolicy,
-            authority,
-            publishAuthorityAccountId,
+            curator,
+            0,
             nameHash
         );
 
-        // OT-RFC-53: anti-spam registration deposit, held as the CG's prepaid
-        // publishing escrow. Skipped when ParametersStorage is unresolved
-        // (deposit feature off) or the param is 0 (dormant default).
-        //
-        // WAIVER (quota-bounded): a CG backed by a PCA the creator owns or is a
-        // registered agent of can skip the deposit — but only up to the PCA's
-        // per-PCA quota (committedTRAC / deposit), enforced in
-        // ContextGraphWaiverStorage. So N deposit-free CGs still cost N×deposit
-        // of LOCKED PCA commitment (paid by the PCA instead of separate liquid
-        // TRAC), a sub-floor or dust PCA gets none, and a single PCA can no
-        // longer mint unlimited free CGs. A waived CG carries no escrow — the
-        // same state a dormant deposit produces — so the consume path is
-        // unchanged (it falls through to the PCA).
-        if (address(parametersStorage) != address(0)) {
-            uint96 deposit = parametersStorage.contextGraphRegistrationDeposit();
-            if (deposit > 0) {
-                if (_tryWaiveRegistrationDeposit(publishAuthorityAccountId, deposit)) {
-                    emit ContextGraphRegistrationDepositWaived(
-                        contextGraphId, publishAuthorityAccountId, msg.sender
-                    );
-                } else {
-                    _pullRegistrationDeposit(contextGraphId, deposit);
+        if (publishPolicy == 0) {
+            IContextGraphPublisherStorage list = contextGraphPublisherStorage;
+            list.addPublisher(contextGraphId, msg.sender);
+            if (publishAuthorityAccountId == 0) {
+                list.addPublisher(contextGraphId, curator);
+            }
+            for (uint256 i; i < participantAgents.length; ) {
+                list.addPublisher(contextGraphId, participantAgents[i]);
+                unchecked {
+                    ++i;
                 }
             }
+        }
+
+        _chargeOrWaiveRegistrationDeposit(contextGraphId, publishAuthorityAccountId);
+    }
+
+    /// @dev OT-RFC-53 anti-spam registration deposit, held as the CG's prepaid
+    ///      publishing escrow. Skipped when ParametersStorage is unresolved
+    ///      (deposit feature off) or the param is 0 (dormant default).
+    ///
+    ///      WAIVER (quota-bounded): a CG sponsored by a PCA the creator owns or
+    ///      is a registered agent of can skip the deposit — but only up to the
+    ///      PCA's per-PCA quota (committedTRAC / deposit), enforced in
+    ///      ContextGraphWaiverStorage. So N deposit-free CGs still cost N×deposit
+    ///      of LOCKED PCA commitment, a sub-floor or dust PCA gets none, and a
+    ///      single PCA cannot mint unlimited free CGs. A waived CG carries no
+    ///      escrow. The sponsor gets no right in the graph (OT-RFC-76).
+    function _chargeOrWaiveRegistrationDeposit(uint256 contextGraphId, uint256 sponsorAccountId) internal {
+        if (address(parametersStorage) == address(0)) return;
+        uint96 deposit = parametersStorage.contextGraphRegistrationDeposit();
+        if (deposit == 0) return;
+        if (_tryWaiveRegistrationDeposit(sponsorAccountId, deposit)) {
+            emit ContextGraphRegistrationDepositWaived(contextGraphId, sponsorAccountId, msg.sender);
+        } else {
+            _pullRegistrationDeposit(contextGraphId, deposit);
         }
     }
 
@@ -333,7 +420,7 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
         emit ContextGraphEscrowSwept(contextGraphId, swept);
     }
 
-    // --- Governance (token-holder gated) ---
+    // --- Governance (graph NFT holder only) ---
 
     modifier onlyContextGraphOwner(uint256 contextGraphId) {
         if (contextGraphStorage.getContextGraphOwner(contextGraphId) != msg.sender) {
@@ -342,369 +429,302 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
         _;
     }
 
-    /**
-     * @notice Allow the CG NFT holder OR the configured curator (EOA/Safe
-     *         direct address, or the LIVE PCA NFT owner) to mutate the
-     *         participant-agent allow-list.
-     *
-     * @dev For open-policy CGs `publishAuthority` is `address(0)` and the
-     *      stored accountId is 0, so only the owner branch can ever pass —
-     *      the authority comparison is dead code in that case. This matches
-     *      the design: open CGs don't have curators, and agent allow-lists
-     *      only matter for curated flows.
-     *
-     *      In PCA curator mode (`publishAuthorityAccountId != 0`), the stored
-     *      `publishAuthority` is a write-time snapshot that goes STALE when
-     *      the PCA NFT transfers. We therefore live-resolve the current PCA
-     *      NFT owner via `IDKGPublishingConvictionNFT.ownerOf(accountId)`
-     *      instead of trusting the stored snapshot. This closes the Codex
-     *      HIGH "PCA auth drift on NFT transfer" finding, where the old PCA
-     *      owner would otherwise retain governance rights on the CG after
-     *      transferring the PCA.
-     *
-     *      PCA REGISTERED AGENTS are NOT granted governance rights through
-     *      this modifier — agents can publish on behalf of the PCA owner
-     *      (see `isAuthorizedPublisher`), but only the PCA NFT holder
-     *      themselves can mutate the CG's participant-agent allow-list.
-     *      Governance lives with the account, not with its operational
-     *      wallets.
-     */
-    modifier onlyContextGraphOwnerOrAuthority(uint256 contextGraphId) {
-        if (!_isOwnerOrAuthority(contextGraphId, msg.sender)) {
-            revert KnowledgeAssetsLib.NotContextGraphOwnerOrAuthority(contextGraphId, msg.sender);
-        }
-        _;
-    }
-
-    /**
-     * @dev Single source of truth for owner-or-authority governance checks.
-     *      Extracted from the modifier so the same branching logic can be
-     *      reused by future governance mutators without duplicating the
-     *      PCA live-resolve dance.
-     *
-     *      Returns true when any of the following is true:
-     *        1. `caller` is the current CG NFT token holder.
-     *        2. Curator mode is EOA/Safe (accountId == 0) AND `caller` is the
-     *           stored static authority.
-     *        3. Curator mode is PCA (accountId != 0) AND `caller` is the
-     *           LIVE current owner of the PCA NFT at `accountId`. The stored
-     *           `publishAuthority` is ignored in PCA mode — it's a
-     *           create-time snapshot that goes stale on PCA transfer.
-     *
-     *      Fail-closed behavior: if the DKGPublishingConvictionNFT contract
-     *      is not resolvable from the Hub, or `ownerOf(accountId)` reverts
-     *      (account burned or never minted), governance defaults to the CG
-     *      owner branch only.
-     */
-    function _isOwnerOrAuthority(
-        uint256 contextGraphId,
-        address caller
-    ) internal view returns (bool) {
-        if (contextGraphStorage.getContextGraphOwner(contextGraphId) == caller) {
-            return true;
-        }
-
-        uint256 accountId = contextGraphStorage.getPublishAuthorityAccountId(contextGraphId);
-
-        if (accountId == 0) {
-            // EOA / Safe curator: static stored authority is authoritative.
-            (, address authority) = contextGraphStorage.getPublishPolicy(contextGraphId);
-            return caller == authority;
-        }
-
-        // PCA curator: live-resolve current NFT owner. Stored authority is
-        // ignored — it's a stale-on-transfer snapshot. Agents are NOT
-        // granted governance rights; only the NFT holder is.
-        address nftAddr;
-        try hub.getContractAddress("DKGPublishingConvictionNFT") returns (address addr) {
-            nftAddr = addr;
-        } catch {
-            return false;
-        }
-        if (nftAddr == address(0)) return false;
-
-        try IDKGPublishingConvictionNFT(nftAddr).ownerOf(accountId) returns (address currentOwner) {
-            return caller == currentOwner;
-        } catch {
-            return false;
-        }
-    }
-
+    /// @notice Change the publish policy and the curator label. The publisher
+    ///         list is not changed (a pre-OT-RFC-76 graph's list is written
+    ///         first). A non-zero account id is refused (a PCA is no longer a
+    ///         curator type), and switching to curated needs a non-empty
+    ///         publisher list.
     function updatePublishPolicy(
         uint256 contextGraphId,
         uint8 publishPolicy,
         address publishAuthority,
         uint256 publishAuthorityAccountId
     ) external onlyContextGraphOwner(contextGraphId) {
-        // Coherence gate (see _validatePCACoherence): if the new config
-        // switches to PCA mode, the authority must own the target NFT.
-        _validatePCACoherence(publishAuthority, publishAuthorityAccountId);
-
-        contextGraphStorage.updatePublishPolicy(
-            contextGraphId,
-            publishPolicy,
-            publishAuthority,
-            publishAuthorityAccountId
-        );
+        if (publishAuthorityAccountId != 0) {
+            revert KnowledgeAssetsLib.InvalidContextGraphConfig("PCA curator removed");
+        }
+        _settleLegacyList(contextGraphId);
+        if (publishPolicy == 0 && contextGraphPublisherStorage.publisherCount(contextGraphId) == 0) {
+            revert EmptyPublisherList(contextGraphId);
+        }
+        contextGraphStorage.updatePublishPolicy(contextGraphId, publishPolicy, publishAuthority, 0);
     }
 
+    /// @notice Change the curator label. It grants nothing; the publisher list
+    ///         is not touched. Passing account id 0 also clears a pre-OT-RFC-76
+    ///         PCA account id stored on the graph.
     function updatePublishAuthority(
         uint256 contextGraphId,
         address newAuthority,
         uint256 newAuthorityAccountId
     ) external onlyContextGraphOwner(contextGraphId) {
-        // Coherence gate (see _validatePCACoherence): if the rotated
-        // authority carries a non-zero accountId, the new authority must
-        // own the target NFT.
-        _validatePCACoherence(newAuthority, newAuthorityAccountId);
-
-        contextGraphStorage.updatePublishAuthority(
-            contextGraphId,
-            newAuthority,
-            newAuthorityAccountId
-        );
+        if (newAuthorityAccountId != 0) {
+            revert KnowledgeAssetsLib.InvalidContextGraphConfig("PCA curator removed");
+        }
+        contextGraphStorage.updatePublishAuthority(contextGraphId, newAuthority, 0);
     }
 
+    /// @notice Add a key to the graph's READ roster (owner only). A
+    ///         pre-OT-RFC-76 graph's publisher list is written first, so a
+    ///         roster change never changes who may publish.
     function addParticipantAgent(
         uint256 contextGraphId,
         address agent
-    ) external onlyContextGraphOwnerOrAuthority(contextGraphId) {
+    ) external onlyContextGraphOwner(contextGraphId) {
+        _settleLegacyList(contextGraphId);
         contextGraphStorage.addParticipantAgent(contextGraphId, agent);
     }
 
+    /// @notice Remove a key from the graph's READ roster (owner only). A
+    ///         pre-OT-RFC-76 graph's publisher list is written first.
     function removeParticipantAgent(
         uint256 contextGraphId,
         address agent
-    ) external onlyContextGraphOwnerOrAuthority(contextGraphId) {
+    ) external onlyContextGraphOwner(contextGraphId) {
+        _settleLegacyList(contextGraphId);
         contextGraphStorage.removeParticipantAgent(contextGraphId, agent);
+    }
+
+    /// @notice Add authors to the graph's publisher list (owner only). Already
+    ///         listed keys are skipped; the zero address and growth past
+    ///         `MAX_PUBLISHERS` revert. A pre-OT-RFC-76 graph's list is
+    ///         written first.
+    function addPublishers(
+        uint256 contextGraphId,
+        address[] calldata publishers
+    ) external onlyContextGraphOwner(contextGraphId) {
+        _settleLegacyList(contextGraphId);
+        IContextGraphPublisherStorage list = contextGraphPublisherStorage;
+        for (uint256 i; i < publishers.length; ) {
+            list.addPublisher(contextGraphId, publishers[i]);
+            unchecked {
+                ++i;
+            }
+        }
+    }
+
+    /// @notice Remove authors from the graph's publisher list (owner only).
+    ///         Keys that are not listed are skipped. An empty list freezes a
+    ///         curated graph: nobody can publish into it. A pre-OT-RFC-76
+    ///         graph's list is written first.
+    function removePublishers(
+        uint256 contextGraphId,
+        address[] calldata publishers
+    ) external onlyContextGraphOwner(contextGraphId) {
+        _settleLegacyList(contextGraphId);
+        IContextGraphPublisherStorage list = contextGraphPublisherStorage;
+        for (uint256 i; i < publishers.length; ) {
+            list.removePublisher(contextGraphId, publishers[i]);
+            unchecked {
+                ++i;
+            }
+        }
+    }
+
+    /// @notice The graph's publisher list. For a curated graph from before
+    ///         OT-RFC-76 whose list is not written yet, the list the fill will
+    ///         write, which is what the author check uses until then.
+    function getPublishers(uint256 contextGraphId) external view returns (address[] memory) {
+        if (_isUnwrittenLegacyList(contextGraphId)) {
+            (address[] memory legacy, ) = _legacyPublishers(contextGraphId);
+            return legacy;
+        }
+        return contextGraphPublisherStorage.getPublishers(contextGraphId);
+    }
+
+    // --- OT-RFC-76 fill of the graphs that existed before it ---
+
+    /**
+     * @notice Write the list of every curated graph in `[fromId, toId]` that
+     *         existed before OT-RFC-76 and has none yet: its current owner, then
+     *         its current roster, up to the cap (`_legacyPublishers`). Hub only,
+     *         until `closeExistingGraphFill`.
+     * @dev Run after the switch, in as many bounded transactions as the chain's
+     *      gas limit needs: graphs that have a list are skipped, so batches can
+     *      be repeated or overlap. Until its list is written a graph's author
+     *      check already uses that list, so the batches change nobody's rights.
+     */
+    function fillExistingGraphPublishers(uint256 fromId, uint256 toId) external onlyHub {
+        if (contextGraphPublisherStorage.existingGraphFillClosed()) revert ExistingGraphFillClosed();
+        uint256 latestId = contextGraphStorage.getLatestContextGraphId();
+        if (toId > latestId) toId = latestId;
+        if (fromId == 0) fromId = 1;
+        for (uint256 id = fromId; id <= toId; ) {
+            _settleLegacyList(id);
+            unchecked {
+                ++id;
+            }
+        }
+    }
+
+    /// @notice Audited extras of the fill: add `publishers[i]` to existing graph
+    ///         `contextGraphIds[i]`. Hub only, before the fill is closed. The
+    ///         graph's own list is written first, so its owner and roster keep
+    ///         their place.
+    function addExistingGraphPublishers(
+        uint256[] calldata contextGraphIds,
+        address[] calldata publishers
+    ) external onlyHub {
+        IContextGraphPublisherStorage list = contextGraphPublisherStorage;
+        if (list.existingGraphFillClosed()) revert ExistingGraphFillClosed();
+        if (contextGraphIds.length != publishers.length) {
+            revert KnowledgeAssetsLib.InvalidContextGraphConfig("length mismatch");
+        }
+        uint256 latestId = contextGraphStorage.getLatestContextGraphId();
+        for (uint256 i; i < contextGraphIds.length; ) {
+            uint256 id = contextGraphIds[i];
+            if (id == 0 || id > latestId) {
+                revert KnowledgeAssetsLib.InvalidContextGraphConfig("unknown context graph");
+            }
+            _settleLegacyList(id);
+            list.addPublisher(id, publishers[i]);
+            unchecked {
+                ++i;
+            }
+        }
+    }
+
+    /// @notice Close the fill for good (Hub only), once every batch has run. A
+    ///         graph still without a list keeps the owner-and-roster list until
+    ///         its owner's first change writes it.
+    function closeExistingGraphFill() external onlyHub {
+        contextGraphPublisherStorage.closeExistingGraphFill();
+    }
+
+    /// @dev A curated graph with no list yet. Only a graph from before OT-RFC-76
+    ///      can be one: a curated graph is created with at least one publisher,
+    ///      only this facade creates graphs or switches them to curated, and
+    ///      switching needs a non-empty list. Unknown ids are not.
+    function _isUnwrittenLegacyList(uint256 contextGraphId) internal view returns (bool) {
+        if (contextGraphId == 0 || contextGraphId > contextGraphStorage.getLatestContextGraphId()) return false;
+        if (contextGraphPublisherStorage.hasList(contextGraphId)) return false;
+        (uint8 policy, ) = contextGraphStorage.getPublishPolicy(contextGraphId);
+        return policy == 0;
+    }
+
+    /// @dev The list the fill writes for a graph from before OT-RFC-76: its
+    ///      current owner, then its roster in order (the owner only once), up to
+    ///      `MAX_PUBLISHERS`. `truncated` is true when roster entries were left out.
+    function _legacyPublishers(
+        uint256 contextGraphId
+    ) internal view returns (address[] memory publishers, bool truncated) {
+        address owner = contextGraphStorage.getContextGraphOwner(contextGraphId);
+        address[] memory roster = contextGraphStorage.getParticipantAgents(contextGraphId);
+        uint256 others = 0;
+        for (uint256 i; i < roster.length; ) {
+            if (roster[i] != owner) ++others;
+            unchecked {
+                ++i;
+            }
+        }
+        uint256 room = contextGraphPublisherStorage.MAX_PUBLISHERS() - 1;
+        truncated = others > room;
+        uint256 taken = truncated ? room : others;
+        publishers = new address[](taken + 1);
+        publishers[0] = owner;
+        uint256 next = 1;
+        for (uint256 i; next <= taken; ) {
+            if (roster[i] != owner) {
+                publishers[next] = roster[i];
+                ++next;
+            }
+            unchecked {
+                ++i;
+            }
+        }
+    }
+
+    /// @dev Write the list of a curated graph from before OT-RFC-76 that has
+    ///      none yet (`_legacyPublishers`). No-op for every other graph.
+    function _settleLegacyList(uint256 contextGraphId) internal {
+        if (!_isUnwrittenLegacyList(contextGraphId)) return;
+        (address[] memory publishers, bool truncated) = _legacyPublishers(contextGraphId);
+        IContextGraphPublisherStorage list = contextGraphPublisherStorage;
+        for (uint256 i; i < publishers.length; ) {
+            list.addPublisher(contextGraphId, publishers[i]);
+            unchecked {
+                ++i;
+            }
+        }
+        if (truncated) emit ExistingGraphPublisherFillTruncated(contextGraphId);
     }
 
     // --- Publish authorization ---
 
     /**
-     * @notice Check whether `publisher` is authorized to publish to a context graph.
-     *
-     * @dev Implements the 3-curator-type model per decision #22:
-     *
-     *      - Open CGs (publishPolicy == 1) allow any non-zero principal.
-     *      - Curated + EOA curator (accountId == 0): direct address equality
-     *        against the STORED `publishAuthority`. The storage layer auto-
-     *        rotates this field when the CG NFT transfers, so it is always
-     *        live for EOA/Safe mode.
-     *      - Curated + Safe multisig (accountId == 0): same direct address
-     *        equality. A Gnosis Safe IS `msg.sender` when it executes a
-     *        transaction, so any call made on behalf of the Safe arrives
-     *        here with `publisher == safeAddress`. No ERC-1271 signature
-     *        check is required at this layer.
-     *      - Curated + PCA (accountId != 0): the stored `publishAuthority`
-     *        is a CREATE-TIME SNAPSHOT that goes STALE the moment the PCA
-     *        NFT transfers. The stored snapshot is therefore IGNORED for
-     *        authorization. Instead we LIVE-RESOLVE the current PCA NFT
-     *        owner via `IDKGPublishingConvictionNFT.ownerOf(accountId)` and
-     *        accept either (a) that live owner directly or (b) a registered
-     *        agent whose `agentToAccountId(publisher) == accountId`. The live
-     *        owner check revokes the FORMER owner immediately on transfer. The
-     *        agent allow-list, however, is PRESERVED across transfer (it travels
-     *        with the PCA), so a former owner's registered agents retain publish
-     *        authority until the new owner calls `PublishingConviction.clearAgents`.
-     *
-     *      Branch order is IMPORTANT. Because the EOA/Safe branch matches on
-     *      the stored authority snapshot, it MUST NOT run in PCA mode — an
-     *      unconditional direct-equality check before the accountId branch
-     *      would silently authorize a stale ex-owner. (Closes Codex HIGH
-     *      "PCA auth drift on NFT transfer": Alice creates a CG in PCA mode,
-     *      transfers the NFT to Bob, and the stored authority still reads
-     *      Alice. The pre-fix code returned true for Alice; the fix ignores
-     *      the snapshot in PCA mode and live-resolves ownerOf(accountId)
-     *      which now returns Bob.)
-     *
-     *      The DKGPublishingConvictionNFT reference is resolved on every call
-     *      via a `try/catch` on `hub.getContractAddress("DKGPublishingConvictionNFT")`.
-     *      Hub's `getContractAddress` reverts with `ContractDoesNotExist` when
-     *      the contract is not registered (see UnorderedNamedContractDynamicSet.get),
-     *      so the catch branch handles gracefully-degraded environments where
-     *      Phase 6 has not been deployed yet. Using a fresh lookup each call
-     *      (rather than caching on `initialize()`) lets the PCA branch start
-     *      working without a facade redeployment once Phase 6 lands. Any
-     *      resolution failure in PCA mode yields `false` (fail-closed read
-     *      path — unlike the write path, which reverts).
-     *
-     *      View-only — no state mutations.
-     *
-     *      N17 note: the external signature intentionally takes the paying
-     *      principal as `publisher` rather than the recovered publisher-node
-     *      signer. The matching caller-side fix lives in `KnowledgeAssetsV10`
-     *      Phase 8 — `_executePublishCore` and `_executeUpdateCore` both pass
-     *      `msg.sender` here instead of the recovered node wallet.
+     * @notice May `publisher` SEND a publish into the graph? (OT-RFC-76: any
+     *         non-zero sender may, on an existing active graph.)
+     * @dev The KA's author is checked in `registerKnowledgeAsset`; the sender
+     *      only pays, and KAL decides who pays from the sender alone. Kept with
+     *      its pre-OT-RFC-76 ABI because KAL and nodes call it.
      */
     function isAuthorizedPublisher(
         uint256 contextGraphId,
         address publisher
     ) external view returns (bool) {
-        // 0. Bounds + liveness.
-        uint256 latestId = contextGraphStorage.getLatestContextGraphId();
-        if (contextGraphId == 0 || contextGraphId > latestId) return false;
-        if (!contextGraphStorage.isContextGraphActive(contextGraphId)) return false;
-
-        // 1. Open CGs authorize any non-zero principal.
-        (uint8 policy, address storedAuthority) = contextGraphStorage.getPublishPolicy(contextGraphId);
-        if (policy == 1) {
-            return publisher != address(0);
-        }
-
-        // 2. Curated: never authorize the zero address.
-        if (publisher == address(0)) return false;
-
-        // 3. Determine curator type from accountId FIRST — we must not run
-        //    the direct-equality branch in PCA mode because the stored
-        //    authority is a stale-on-transfer snapshot in that case.
-        uint256 authorityAccountId = contextGraphStorage.getPublishAuthorityAccountId(contextGraphId);
-
-        if (authorityAccountId == 0) {
-            // 3a. EOA / Safe curator: direct address match against the
-            //     stored authority. Storage auto-rotates this field on CG
-            //     NFT transfer, so it is always live for this mode.
-            return publisher == storedAuthority;
-        }
-
-        // 3b. PCA curator: IGNORE the stored authority snapshot entirely.
-        //     Live-resolve the NFT's current owner and accept it or any
-        //     registered agent of the same account. A missing / burned NFT
-        //     yields `false` (fail-closed read path).
-        address nftAddr;
-        try hub.getContractAddress("DKGPublishingConvictionNFT") returns (address addr) {
-            nftAddr = addr;
-        } catch {
-            return false;
-        }
-        if (nftAddr == address(0)) return false;
-
-        // Live owner match — supersedes the stale stored authority.
-        try IDKGPublishingConvictionNFT(nftAddr).ownerOf(authorityAccountId) returns (address currentOwner) {
-            if (publisher == currentOwner) return true;
-        } catch {
-            // Account burned or never existed — refuse gracefully.
-            return false;
-        }
-
-        // Registered agent of the authorized account. The agent allow-list is
-        // PRESERVED across PCA transfer (it travels with the token), so a former
-        // owner's agents keep authorizing here until the new owner explicitly
-        // resets it via `PublishingConviction.clearAgents`. The former OWNER is
-        // still revoked immediately by the live `ownerOf` check above.
-        uint256 publisherAccountId = IDKGPublishingConvictionNFT(nftAddr).agentToAccountId(publisher);
-        return publisherAccountId != 0 && publisherAccountId == authorityAccountId;
+        return publisher != address(0) && _isLiveContextGraph(contextGraphId);
     }
 
-    // --- KA registration (Phase 8 publish flow entry point) ---
+    /**
+     * @notice May a KA authored by `author` enter the graph? Open graph: any
+     *         non-zero author. Curated graph: only an author on its publisher
+     *         list (for a pre-OT-RFC-76 graph not written yet, the list the fill
+     *         will write). Nodes call it before collecting ACKs.
+     */
+    function isAuthorizedAuthor(uint256 contextGraphId, address author) external view returns (bool) {
+        if (author == address(0) || !_isLiveContextGraph(contextGraphId)) return false;
+        (uint8 policy, ) = contextGraphStorage.getPublishPolicy(contextGraphId);
+        if (policy == 1) return true;
+        return _isListedAuthor(contextGraphId, author);
+    }
+
+    /// @dev The author check of a curated graph. The listed-author path reads
+    ///      one slot; the fallback for a pre-OT-RFC-76 graph without a list
+    ///      reads its owner and roster.
+    function _isListedAuthor(uint256 contextGraphId, address author) internal view returns (bool) {
+        if (contextGraphPublisherStorage.isPublisher(contextGraphId, author)) return true;
+        if (!_isUnwrittenLegacyList(contextGraphId)) return false;
+        (address[] memory publishers, ) = _legacyPublishers(contextGraphId);
+        for (uint256 i; i < publishers.length; ) {
+            if (publishers[i] == author) return true;
+            unchecked {
+                ++i;
+            }
+        }
+        return false;
+    }
+
+    function _isLiveContextGraph(uint256 contextGraphId) internal view returns (bool) {
+        if (contextGraphId == 0 || contextGraphId > contextGraphStorage.getLatestContextGraphId()) {
+            return false;
+        }
+        return contextGraphStorage.isContextGraphActive(contextGraphId);
+    }
+
+    // --- KA registration (publish flow entry point) ---
 
     /**
-     * @notice Bind a Knowledge Asset to a Context Graph via the facade.
-     * @dev Thin wrapper over `ContextGraphStorage.registerKnowledgeAssetToContextGraph`.
-     *      Exists so Phase 8's `KnowledgeAssetsV10.publish` / `publishDirect`
-     *      can call the facade (stable interface) instead of reaching into
-     *      storage directly. `onlyContracts`-gated at the facade layer so the
-     *      entry point has one canonical caller — the KA contract — and no
-     *      direct EOA call path.
+     * @notice Bind a Knowledge Asset to a Context Graph via the facade, enforcing
+     *         the OT-RFC-76 author check.
+     * @dev KAL's `publish` is the only path that binds a KA to a graph and it
+     *      calls this right after the mint, in the same transaction. Under
+     *      OT-RFC-43 the KA id carries its attested author in its high 160
+     *      bits (`DKGKnowledgeAssets` reverts `KaIdNamespaceMismatch`
+     *      otherwise), so a curated graph refuses any KA whose author is not
+     *      on its publisher list (`_isListedAuthor`). `onlyContracts`-gated:
+     *      KAL is the caller.
      */
     function registerKnowledgeAsset(
         uint256 contextGraphId,
         uint256 kaId
     ) external onlyContracts {
+        (uint8 policy, ) = contextGraphStorage.getPublishPolicy(contextGraphId);
+        if (policy == 0) {
+            address author = address(uint160(kaId >> 96));
+            if (!_isListedAuthor(contextGraphId, author)) {
+                revert AuthorNotContextGraphPublisher(contextGraphId, author);
+            }
+        }
         contextGraphStorage.registerKnowledgeAssetToContextGraph(contextGraphId, kaId);
-    }
-
-    // --- Internal: PCA coherence validation ---
-
-    /**
-     * @notice WRITE-TIME sanity check that a claimed (authority, accountId)
-     *         pair is initially coherent for a PCA-mode CG.
-     *
-     * @dev IMPORTANT: this is a CREATE-TIME SANITY GATE, NOT a drift-
-     *      prevention guarantee. The stored `publishAuthority` is a
-     *      snapshot that this check validates ONCE at write time so the
-     *      initial config is internally consistent — "you claimed authority
-     *      X owns account Y; we verified X == ownerOf(Y) right now."
-     *
-     *      Drift AFTER write (e.g. Alice creates a CG in PCA mode, then
-     *      transfers the PCA NFT to Bob) is handled by LIVE RESOLVE at
-     *      read time in `isAuthorizedPublisher` and `_isOwnerOrAuthority`,
-     *      which IGNORE the stored snapshot in PCA mode and dereference
-     *      `ownerOf(accountId)` on every call. The stored snapshot is
-     *      retained only as a write-time audit trail and is NOT used for
-     *      authorization. (Codex HIGH: PCA auth drift on NFT transfer.)
-     *
-     *      Historical rationale (still valid): the pre-live-resolve design
-     *      ORed an EOA/Safe direct-authority branch with a PCA-agent
-     *      branch, so a mismatched pair — e.g. `publishAuthority = Alice`,
-     *      `accountId = 42` where account 42 is owned by Bob — would have
-     *      silently granted TWO curators to the same CG: Alice via the EOA
-     *      branch, Bob's agents via the PCA branch. The live-resolve fix
-     *      collapses the EOA branch out of PCA mode entirely, but the
-     *      write-time coherence check is still valuable because it catches
-     *      misconfigurations where the caller passes an authority that
-     *      does not match the NFT they claim. Without it, Alice could
-     *      create a CG with `(authority = Alice, accountId = Bob's)` and
-     *      the initial authorization surface would silently be "whoever
-     *      owns Bob's NFT now" rather than the more obvious "Alice". A
-     *      clear write-time revert keeps storage honest.
-     *
-     *      Fail-closed write-path behavior (stricter than read-path):
-     *        - If the NFT contract is not resolvable via Hub (not registered,
-     *          zero address, or Hub reverts), revert with `PCANotResolvable`.
-     *          Unlike `isAuthorizedPublisher`, which gracefully degrades on a
-     *          missing NFT, a write path that fails to resolve the NFT must
-     *          revert — otherwise it lets a PCA config land without validation.
-     *          Callers who want a non-PCA CG must pass accountId == 0 and use
-     *          EOA/Safe mode instead.
-     *        - If `ownerOf(accountId)` reverts (OZ's ERC721NonexistentToken),
-     *          revert with `PCAAccountDoesNotExist`.
-     *        - If the ownership check succeeds but the owner doesn't match the
-     *          claimed authority, revert with `PCAAuthorityMismatch`.
-     *
-     *      `accountId == 0` (non-PCA / EOA / Safe / open) skips the check
-     *      entirely — EOA/Safe modes use the stored authority verbatim at
-     *      read time and there is no PCA lookup to reconcile.
-     *
-     *      `authority == address(0)` also skips: it represents either the
-     *      open-policy state (where non-zero accountId is structurally
-     *      rejected by storage with a clear "open policy" message — we
-     *      don't want to shadow that with a PCA-specific error) or a
-     *      malformed curated state that storage's own zero-authority
-     *      guard will reject downstream. Either way, deferring to storage
-     *      gives the caller the clearer diagnostic.
-     */
-    function _validatePCACoherence(
-        address authority,
-        uint256 accountId
-    ) internal view {
-        if (accountId == 0 || authority == address(0)) return;
-
-        // Fresh Hub lookup each call (same pattern as isAuthorizedPublisher).
-        // Write paths fail closed: if we can't resolve the NFT, we refuse to
-        // store an un-validatable PCA config.
-        address nftAddr;
-        try hub.getContractAddress("DKGPublishingConvictionNFT") returns (address addr) {
-            nftAddr = addr;
-        } catch {
-            revert KnowledgeAssetsLib.PCANotResolvable(accountId);
-        }
-        if (nftAddr == address(0)) {
-            revert KnowledgeAssetsLib.PCANotResolvable(accountId);
-        }
-
-        // ownerOf reverts for never-minted tokens (OZ ERC721NonexistentToken).
-        // Wrap in try/catch so we can distinguish "no such account" from
-        // a live ownership mismatch.
-        address actualOwner;
-        try IDKGPublishingConvictionNFT(nftAddr).ownerOf(accountId) returns (address owner_) {
-            actualOwner = owner_;
-        } catch {
-            revert KnowledgeAssetsLib.PCAAccountDoesNotExist(accountId);
-        }
-
-        if (actualOwner != authority) {
-            revert KnowledgeAssetsLib.PCAAuthorityMismatch(accountId, authority, actualOwner);
-        }
     }
 }

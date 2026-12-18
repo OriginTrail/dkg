@@ -1,0 +1,329 @@
+// Unit test for the OT-RFC-76 deploy steps and fill helpers: 050a deploys
+// ContextGraphPublisherStorage once (it holds the lists, so a redeploy is
+// refused), and on a live network only in the run that switches ContextGraphs;
+// 051 queues the network's audited extras, and only those, into the
+// 998 Hub transaction of the run that first deploys the storage, never again;
+// the lists of the other existing graphs are written after the switch in
+// bounded batches (runFillBatches, scripts/fill-context-graph-publishers.ts).
+// Exercised against a mocked HRE: no chain, no real deploy.
+
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+
+import { expect } from 'chai';
+import { Interface } from 'ethers';
+
+import deployStorageFn from '../deploy/active/050a_deploy_context_graph_publisher_storage';
+import deployFn from '../deploy/active/051_deploy_context_graphs';
+import {
+  existingGraphExtrasCalls,
+  loadExtraPublishers,
+  runFillBatches,
+} from '../utils/context-graph-publisher-fill';
+
+const ABI = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'abi', 'ContextGraphs.json'), 'utf-8'));
+const iface = new Interface(ABI);
+const EXTRA = '0x294cC3E9A1e34A4F2BAeAeb420290D0313Cf70ee';
+
+function buildMockHre(opts: {
+  environment: string;
+  /** Contracts this run registers through the Hub batch (helpers.newContracts). */
+  newContracts?: string[];
+  /** Deployments-file entries: name -> recorded "deployed" flag. */
+  recorded?: Record<string, boolean>;
+  networkName?: string;
+}) {
+  const deployed: string[] = [];
+  const setParametersEncodedData: { contractName: string; encodedData: string[] }[] = [];
+  const recorded = opts.recorded ?? {};
+  const hre = {
+    network: { name: opts.networkName ?? 'base_mainnet', config: { environment: opts.environment } },
+    helpers: {
+      inConfig: (name: string) => name in recorded,
+      isDeployed: (name: string) => recorded[name] === true,
+      deploy: async ({ newContractName }: { newContractName: string }) => {
+        deployed.push(newContractName);
+      },
+      getAbi: () => ABI,
+      newContracts: (opts.newContracts ?? []).map((name) => ({ name, addr: '0x' + '11'.repeat(20) })),
+      setParametersEncodedData,
+    },
+  };
+  return { hre, deployed, setParametersEncodedData };
+}
+
+const decode = (data: string) => iface.parseTransaction({ data })!;
+
+/** Run `body` with a temporary extras file for a network no one else uses, then remove it. */
+async function withExtrasFile(contents: object, body: (networkName: string) => Promise<void>) {
+  const networkName = `ot_rfc_76_test_${process.pid}_${Date.now()}`;
+  const file = path.join(__dirname, '..', 'deployments', `${networkName}_ot_rfc_76_extra_publishers.json`);
+  fs.writeFileSync(file, JSON.stringify(contents));
+  try {
+    await body(networkName);
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
+}
+
+describe('@unit deploy/050a + 051 — OT-RFC-76 publisher storage and existing-graph fill', () => {
+  it('051 queues the audited extras, and nothing else, in the run that first deploys the storage', async () => {
+    await withExtrasFile({ contextGraphIds: ['23'], publishers: [EXTRA] }, async (networkName) => {
+      const { hre, deployed, setParametersEncodedData } = buildMockHre({
+        environment: 'mainnet',
+        networkName,
+        newContracts: ['ContextGraphPublisherStorage', 'ContextGraphs'],
+      });
+      await deployFn(hre as never);
+
+      expect(deployed).to.deep.equal(['ContextGraphs']);
+      expect(setParametersEncodedData).to.have.length(1);
+      expect(setParametersEncodedData[0].contractName).to.equal('ContextGraphs');
+      const calls = setParametersEncodedData[0].encodedData.map(decode);
+      expect(calls.map((c) => c.name)).to.deep.equal(['addExistingGraphPublishers']);
+      expect(calls[0].args[0]).to.deep.equal([23n]);
+      expect(calls[0].args[1]).to.deep.equal([EXTRA]);
+    });
+  });
+
+  it('051 queues nothing without an extras file: the fill runs after the switch, in batches', async () => {
+    const { hre, deployed, setParametersEncodedData } = buildMockHre({
+      environment: 'mainnet',
+      networkName: `ot_rfc_76_no_extras_${process.pid}`,
+      newContracts: ['ContextGraphPublisherStorage', 'ContextGraphs'],
+    });
+    await deployFn(hre as never);
+    expect(deployed).to.deep.equal(['ContextGraphs']);
+    expect(setParametersEncodedData).to.have.length(0);
+  });
+
+  it('051 queues nothing for a later facade upgrade, even with an extras file', async () => {
+    await withExtrasFile({ contextGraphIds: ['23'], publishers: [EXTRA] }, async (networkName) => {
+      const { hre, deployed, setParametersEncodedData } = buildMockHre({
+        environment: 'mainnet',
+        networkName,
+        newContracts: ['ContextGraphs'],
+        recorded: { ContextGraphPublisherStorage: true },
+      });
+      await deployFn(hre as never);
+      expect(deployed).to.deep.equal(['ContextGraphs']);
+      expect(setParametersEncodedData).to.have.length(0);
+    });
+  });
+
+  it('051 queues nothing when neither contract is new (no swap)', async () => {
+    const { hre, setParametersEncodedData } = buildMockHre({ environment: 'testnet' });
+    await deployFn(hre as never);
+    expect(setParametersEncodedData).to.have.length(0);
+  });
+
+  it('051 queues nothing on development networks, which register and initialize at once', async () => {
+    await withExtrasFile({ contextGraphIds: ['23'], publishers: [EXTRA] }, async (networkName) => {
+      const { hre, setParametersEncodedData } = buildMockHre({
+        environment: 'development',
+        networkName,
+        newContracts: ['ContextGraphPublisherStorage', 'ContextGraphs'],
+      });
+      await deployFn(hre as never);
+      expect(setParametersEncodedData).to.have.length(0);
+    });
+  });
+
+  it('050a deploys the storage the first time, and refuses to redeploy a recorded one on a live network', async () => {
+    const first = buildMockHre({ environment: 'mainnet' });
+    await deployStorageFn(first.hre as never);
+    expect(first.deployed).to.deep.equal(['ContextGraphPublisherStorage']);
+
+    const flipped = buildMockHre({ environment: 'mainnet', recorded: { ContextGraphPublisherStorage: false } });
+    let refusal: unknown;
+    try {
+      await deployStorageFn(flipped.hre as never);
+    } catch (error) {
+      refusal = error;
+    }
+    expect(String(refusal)).to.contain('must never be redeployed');
+    expect(flipped.deployed).to.deep.equal([]);
+
+    // Recorded and deployed: the helper skips it, as for every deployed contract.
+    const kept = buildMockHre({ environment: 'mainnet', recorded: { ContextGraphPublisherStorage: true } });
+    await deployStorageFn(kept.hre as never);
+    expect(kept.deployed).to.deep.equal(['ContextGraphPublisherStorage']);
+
+    // Development networks redeploy freely.
+    const dev = buildMockHre({ environment: 'development', recorded: { ContextGraphPublisherStorage: false } });
+    await deployStorageFn(dev.hre as never);
+    expect(dev.deployed).to.deep.equal(['ContextGraphPublisherStorage']);
+  });
+
+  it('050a deploys the storage on a live network only in the run that switches ContextGraphs', async () => {
+    // A full deploy for something else, with ContextGraphs recorded as deployed:
+    // no storage yet, so the switch run is still the one that first deploys it.
+    const unrelated = buildMockHre({ environment: 'mainnet', recorded: { ContextGraphs: true } });
+    await deployStorageFn(unrelated.hre as never);
+    expect(unrelated.deployed).to.deep.equal([]);
+
+    // The switch: ContextGraphs flipped to "deployed": false.
+    const swap = buildMockHre({ environment: 'mainnet', recorded: { ContextGraphs: false } });
+    await deployStorageFn(swap.hre as never);
+    expect(swap.deployed).to.deep.equal(['ContextGraphPublisherStorage']);
+
+    // Development networks deploy it with everything else.
+    const dev = buildMockHre({ environment: 'development', recorded: { ContextGraphs: true } });
+    await deployStorageFn(dev.hre as never);
+    expect(dev.deployed).to.deep.equal(['ContextGraphPublisherStorage']);
+  });
+
+  it('encodes the extras as one addExistingGraphPublishers call, and no call for none', () => {
+    const calls = existingGraphExtrasCalls(ABI, { contextGraphIds: [23n, 31n], publishers: [EXTRA, EXTRA] }).map(
+      decode,
+    );
+    expect(calls.map((c) => c.name)).to.deep.equal(['addExistingGraphPublishers']);
+    expect(calls[0].args[0]).to.deep.equal([23n, 31n]);
+    expect(calls[0].args[1]).to.deep.equal([EXTRA, EXTRA]);
+    expect(existingGraphExtrasCalls(ABI, { contextGraphIds: [], publishers: [] })).to.deep.equal([]);
+    expect(existingGraphExtrasCalls(ABI, undefined)).to.deep.equal([]);
+  });
+
+  it('reads the optional per-network extras file', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-rfc-76-'));
+    const file = path.join(dir, 'extras.json');
+    expect(loadExtraPublishers(file)).to.equal(undefined);
+
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ contextGraphIds: ['23', 31], publishers: ['0x294cc3e9a1e34a4f2baeaeb420290d0313cf70ee', EXTRA] }),
+    );
+    expect(loadExtraPublishers(file)).to.deep.equal({
+      contextGraphIds: [23n, 31n],
+      publishers: [EXTRA, EXTRA],
+    });
+
+    fs.writeFileSync(file, JSON.stringify({ contextGraphIds: ['23'], publishers: [] }));
+    expect(() => loadExtraPublishers(file)).to.throw('equal length');
+    fs.writeFileSync(file, JSON.stringify({ contextGraphIds: ['23'], publishers: ['not-an-address'] }));
+    expect(() => loadExtraPublishers(file)).to.throw();
+  });
+
+  describe('runFillBatches', () => {
+    /** Each graph costs `perGraph` gas, plus `base` per transaction. */
+    function fakeChain(opts: { perGraph: bigint; base?: bigint; pending: bigint[] }) {
+      const estimates: [bigint, bigint][] = [];
+      const sent: [bigint, bigint, bigint][] = [];
+      const count = (from: bigint, to: bigint) => BigInt(opts.pending.filter((id) => id >= from && id <= to).length);
+      return {
+        estimates,
+        sent,
+        estimate: async (from: bigint, to: bigint) => {
+          estimates.push([from, to]);
+          return (opts.base ?? 30_000n) + count(from, to) * opts.perGraph;
+        },
+        send: async (from: bigint, to: bigint, gas: bigint) => {
+          sent.push([from, to, gas]);
+        },
+      };
+    }
+
+    it('sends ranges of at most batchSize pending graphs, in id order', async () => {
+      const pending = [1n, 2n, 4n, 5n, 7n];
+      const chain = fakeChain({ perGraph: 100_000n, pending });
+      const ranges = await runFillBatches(pending, { batchSize: 2, maxGas: 12_000_000n, ...chain });
+      expect(ranges).to.deep.equal([
+        [1n, 2n],
+        [4n, 5n],
+        [7n, 7n],
+      ]);
+      expect(chain.sent.map(([from, to]) => [from, to])).to.deep.equal(ranges);
+      expect(chain.sent[0][2]).to.equal(230_000n);
+    });
+
+    it('halves a range whose estimate is over the limit until it fits, and keeps the smaller size', async () => {
+      // Twelve full graphs at about 3.3M each: 25 at once is far over 12M.
+      const pending = Array.from({ length: 12 }, (_, i) => BigInt(i + 1));
+      const chain = fakeChain({ perGraph: 3_300_000n, pending });
+      const ranges = await runFillBatches(pending, { batchSize: 25, maxGas: 12_000_000n, ...chain });
+      // 12 -> 6 -> 3 graphs per transaction (9.9M + base fits).
+      expect(ranges).to.deep.equal([
+        [1n, 3n],
+        [4n, 6n],
+        [7n, 9n],
+        [10n, 12n],
+      ]);
+      for (const [, , gas] of chain.sent) expect(gas <= 12_000_000n).to.equal(true);
+      // Two halvings were estimated and refused before the first send.
+      expect(chain.estimates.slice(0, 3)).to.deep.equal([
+        [1n, 12n],
+        [1n, 6n],
+        [1n, 3n],
+      ]);
+    });
+
+    it('halves a range whose estimate fails, as one over the block gas limit does', async () => {
+      const pending = [1n, 2n, 3n, 4n, 5n];
+      const chain = fakeChain({ perGraph: 100_000n, pending });
+      // The node refuses to estimate a range of more than two graphs.
+      const estimate = async (from: bigint, to: bigint) => {
+        if (to - from + 1n > 2n) throw new Error('gas required exceeds allowance');
+        return chain.estimate(from, to);
+      };
+      const ranges = await runFillBatches(pending, { batchSize: 25, maxGas: 12_000_000n, ...chain, estimate });
+      expect(ranges).to.deep.equal([
+        [1n, 2n],
+        [3n, 4n],
+        [5n, 5n],
+      ]);
+    });
+
+    it('stops with the node’s error when one graph alone fails to estimate', async () => {
+      const chain = fakeChain({ perGraph: 100_000n, pending: [3n] });
+      const estimate = async () => {
+        throw new Error('execution reverted: ExistingGraphFillClosed()');
+      };
+      let failure: unknown;
+      try {
+        await runFillBatches([3n], { batchSize: 25, maxGas: 12_000_000n, ...chain, estimate });
+      } catch (error) {
+        failure = error;
+      }
+      expect(String(failure)).to.contain('ExistingGraphFillClosed');
+      expect(chain.sent).to.deep.equal([]);
+    });
+
+    it('stops when one graph alone is over the limit, before sending it', async () => {
+      const chain = fakeChain({ perGraph: 20_000_000n, pending: [3n] });
+      let failure: unknown;
+      try {
+        await runFillBatches([3n], { batchSize: 25, maxGas: 12_000_000n, ...chain });
+      } catch (error) {
+        failure = error;
+      }
+      expect(String(failure)).to.contain('graph 3 alone needs');
+      expect(chain.sent).to.deep.equal([]);
+    });
+
+    it('dedups and sorts the pending ids, and sends nothing for none', async () => {
+      const pending = [9n, 3n, 3n, 5n];
+      const chain = fakeChain({ perGraph: 100_000n, pending });
+      const ranges = await runFillBatches(pending, { batchSize: 25, maxGas: 12_000_000n, ...chain });
+      expect(ranges).to.deep.equal([[3n, 9n]]);
+
+      const idle = fakeChain({ perGraph: 100_000n, pending: [] });
+      expect(await runFillBatches([], { batchSize: 25, maxGas: 12_000_000n, ...idle })).to.deep.equal([]);
+      expect(idle.estimates).to.deep.equal([]);
+    });
+
+    it('refuses a batch size that is not a positive integer', async () => {
+      const chain = fakeChain({ perGraph: 1n, pending: [1n] });
+      for (const batchSize of [0, -1, 2.5, Number.NaN]) {
+        let failure: unknown;
+        try {
+          await runFillBatches([1n], { batchSize, maxGas: 12_000_000n, ...chain });
+        } catch (error) {
+          failure = error;
+        }
+        expect(String(failure)).to.contain('positive integer');
+      }
+      expect(chain.sent).to.deep.equal([]);
+    });
+  });
+});

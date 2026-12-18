@@ -229,7 +229,8 @@ describe('PCA-backed curated context graph with an external signer', () => {
     ], true);
     expect(await waiver.waivedCgCount(accountId)).toBe(1n);
     expect(await storage.getRegistrationEscrow(onChainId)).toBe(0n);
-    expect(await storage.getPublishAuthorityAccountId(onChainId)).toBe(accountId);
+    // OT-RFC-76: the PCA only sponsors the graph (the deposit waiver above); no account id is stored.
+    expect(await storage.getPublishAuthorityAccountId(onChainId)).toBe(0n);
     expect(await storage.getContextGraphOwner(onChainId)).toBe(payers[0].address);
     expect([...await storage.getParticipantAgents(onChainId)]).toContain(author.address);
     expect(await tracBalances()).toEqual([0n, 0n]);
@@ -244,9 +245,13 @@ describe('PCA-backed curated context graph with an external signer', () => {
     const chain = (agent as unknown as { chain: EVMChainAdapter }).chain;
     const contextGraphs = await hubContract('ContextGraphs', [
       'function isAuthorizedPublisher(uint256, address) view returns (bool)',
+      'function isAuthorizedAuthor(uint256, address) view returns (bool)',
     ]);
+    // OT-RFC-76: any wallet may send and pay; the KA's author must be on the graph's publisher list,
+    // which the registration filled with the author key from the roster.
     for (const payer of payers) expect(await contextGraphs.isAuthorizedPublisher(onChainId, payer.address)).toBe(true);
-    expect(await contextGraphs.isAuthorizedPublisher(onChainId, author.address)).toBe(false);
+    expect(await contextGraphs.isAuthorizedAuthor(onChainId, author.address)).toBe(true);
+    expect(await contextGraphs.isAuthorizedAuthor(onChainId, payers[1].address)).toBe(false);
 
     const epochs = await chain.getConvictionAccountLockDurationEpochs(accountId);
     const published = await Promise.all(['one', 'two'].map((label) => publish(chain, label, epochs)));

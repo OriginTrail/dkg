@@ -21,6 +21,7 @@ import {
   ShardingTable,
 } from '../../typechain';
 import { createProfile } from '../helpers/profile-helpers';
+import { startFreshProofPeriod } from '../helpers/random-sampling-helpers';
 
 /**
  * ============================================================================
@@ -206,6 +207,8 @@ describe('@integration Regression G-3: challenge-time stake snapshot neutralizes
     const cgId = await createPublicCG();
     await seedKa(cgId);
     const node = await setupNode(minimumStake);
+    // Start a fresh proof period, so the challenges and proofs below share it.
+    await startFreshProofPeriod(RandomSampling);
     await challenge(node);
 
     const epoch = await Chronos.getCurrentEpoch();
@@ -232,6 +235,8 @@ describe('@integration Regression G-3: challenge-time stake snapshot neutralizes
 
     const small = await setupNode(minimumStake);
     const big = await setupNode(maximumStake); // genuinely holds the cap
+    // Start a fresh proof period, so the challenges and proofs below share it.
+    await startFreshProofPeriod(RandomSampling);
     await challenge(small);
     await challenge(big);
 
@@ -263,6 +268,8 @@ describe('@integration Regression G-3: challenge-time stake snapshot neutralizes
     // flash-spikes to the cap for the single proof block.
     const honest = await setupNode(minimumStake);
     const attacker = await setupNode(minimumStake);
+    // Start a fresh proof period, so the challenges and proofs below share it.
+    await startFreshProofPeriod(RandomSampling);
     await challenge(honest);
     await challenge(attacker);
 
@@ -358,7 +365,7 @@ describe('@integration Regression G-3: challenge-time stake snapshot neutralizes
     await ShardingTable.connect(accounts[0]).insertNode(identityId);
     const nodeId = BigInt(identityId);
 
-    await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+    await startFreshProofPeriod(RandomSampling);
     await RandomSampling.connect(operational).createChallenge();
     const epoch = await Chronos.getCurrentEpoch();
 

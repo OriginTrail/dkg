@@ -118,6 +118,7 @@ describe('a curator publishes a member\'s sub-graph share from shared memory (GH
   let member: DKGAgent;
   let curatorAddress: string;
   let memberAddress: string;
+  let onChainId: bigint;
   let curatorRoutes: RouteServer;
   let memberRoutes: RouteServer;
   let shareWorker: PromoteWorkerSupervisor;
@@ -151,10 +152,10 @@ describe('a curator publishes a member\'s sub-graph share from shared memory (GH
     const curatorDial = curator.multiaddrs.find((a) => a.includes('/tcp/') && !a.includes('/p2p-circuit'))!;
     await member.connectTo(curatorDial);
 
-    // The curator owns the graph and its curated publish policy (0): the
-    // member's wallet is not an authorized publisher.
+    // The curator owns the graph and its curated publish policy (0): only keys on
+    // the graph's publisher list may author into it (OT-RFC-76).
     await curator.createContextGraph({ id: CG, name: 'Curated reports' });
-    await curator.registerContextGraph(CG, { publishPolicy: 0 });
+    onChainId = BigInt((await curator.registerContextGraph(CG, { publishPolicy: 0 })).onChainId);
     curator.subscribeToContextGraph(CG);
     await curator.createSubGraph(CG, SUB_GRAPH);
 
@@ -242,7 +243,23 @@ describe('a curator publishes a member\'s sub-graph share from shared memory (GH
     );
     expect(inCuratorSwm.bindings).toEqual([{ name: TITLE }]);
 
-    // 4. The curator promotes it to Verified Memory, naming the member as author.
+    // 4. The graph's owner (the curator's chain signer) lists the member as a
+    //    publisher (OT-RFC-76: the KA's author must be on the list), then the
+    //    curator promotes it to Verified Memory, naming the member as author.
+    const owner = new ethers.Wallet(HARDHAT_KEYS.CORE_OP, createProvider());
+    const hub = new ethers.Contract(
+      getSharedContext().hubAddress,
+      ['function getContractAddress(string) view returns (address)'],
+      owner,
+    );
+    const contextGraphs = new ethers.Contract(
+      await hub.getContractAddress('ContextGraphs'),
+      ['function addPublishers(uint256, address[])', 'function isAuthorizedAuthor(uint256, address) view returns (bool)'],
+      owner,
+    );
+    expect(await contextGraphs.isAuthorizedAuthor(onChainId, memberAddress)).toBe(false);
+    await (await contextGraphs.addPublishers(onChainId, [memberAddress])).wait();
+    expect(await contextGraphs.isAuthorizedAuthor(onChainId, memberAddress)).toBe(true);
     await installHardhatACKProvider(curator as any);
     const published = await curatorRoutes.post(`/api/knowledge-assets/${NAME}/vm/publish`, {
       contextGraphId: CG,
