@@ -405,13 +405,15 @@ type Candidate = Omit<StagedSource, 'references'> & {
   pkgDir: string;
   links: (Omit<Reference, 'kind' | 'id'> & { ref?: LocalDeclaration })[];
   verifiedReferences: number;
+  staleInputs: boolean;
 };
 
 /** Rank whole builds separately from compiler-local alias selection.
- * When callers are equally current prefer more verified external edges.
+ * Prefer a consistent input snapshot before counting verified edges.
  * Owner provenance breaks ties, then deterministic artifact traversal. */
 function preferBuild(candidate: Candidate, prior: Candidate) {
   if (candidate.verified !== prior.verified) return candidate.verified;
+  if (candidate.staleInputs !== prior.staleInputs) return !candidate.staleInputs;
   if (candidate.verifiedReferences !== prior.verifiedReferences) {
     return candidate.verifiedReferences > prior.verifiedReferences;
   }
@@ -437,6 +439,7 @@ async function loadCompilation(
   const declarations = new Map<number, LocalDeclaration>();
   const emitted = new Map<string, StagedSource>();
   let skipped = 0;
+  let staleInputs = false;
   const info = JSON.parse(await readFile(file, 'utf-8')) as BuildInfo;
   for (const [sourcePath, entry] of Object.entries(info.output?.sources ?? {})) {
     const src = entry?.ast;
@@ -451,7 +454,13 @@ async function loadCompilation(
     const input = info.input?.sources?.[sourcePath];
     if (input) {
       try {
-        if (input.content !== await currentSource(path)) { skipped++; continue; }
+        if (input.content !== await currentSource(path)) {
+          // A stale base can redirect calls in a byte-identical descendant.
+          // Never let obsolete targets win by producing more local edges.
+          staleInputs = true;
+          skipped++;
+          continue;
+        }
       } catch { skipped++; continue; }
     }
     const ctx: IndexContext = { identity, symbols: [], references: [], quads: [] };
@@ -480,7 +489,7 @@ async function loadCompilation(
       return { ...edge, ref: symbol?.kind === kind ? symbol : undefined };
     });
     const verifiedReferences = links.filter(({ ref }) => ref?.verified && ref.path !== path).length;
-    candidates.set(path, { ...source, pkgDir, links, verifiedReferences });
+    candidates.set(path, { ...source, pkgDir, links, verifiedReferences, staleInputs });
   }
   return { candidates, skipped };
 }
