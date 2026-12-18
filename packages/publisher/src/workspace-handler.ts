@@ -1,3 +1,4 @@
+import { rememberVerifiedPromotion } from './verified-promotion.js';
 import type { SharedMemoryApplyOutcome, WorkspaceSenderKeyReceiver, WorkspaceSenderKeyDecryptor } from './workspace-sender-key-receive.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import {
@@ -81,6 +82,7 @@ interface WorkspaceRequestApplyContext {
   readonly signedPayload: Uint8Array;
   readonly allowedPeers: string[] | null;
   readonly trustedReplay: boolean;
+  readonly authenticatedSender: boolean;
 }
 
 type SharedMemoryLifecycleValue = string | number | bigint | (() => string | number | bigint | undefined);
@@ -1110,7 +1112,7 @@ export class SharedMemoryHandler {
 
       const applyContext: WorkspaceRequestApplyContext = {
         contextGraphId, encodedSubGraphName, fromPeerId, ctx, onPhase,
-        envelope, signedPayload, allowedPeers, trustedReplay,
+        envelope, signedPayload, allowedPeers, trustedReplay, authenticatedSender: !trustedReplay && agentGateAddresses !== null,
       };
       if (decoded.senderKeyMessage) {
         if (!supportsEncryptedPayload) {
@@ -1732,6 +1734,13 @@ export class SharedMemoryHandler {
         // head has committed. Receipt recovery must fail closed without them.
         await persistLocallyTrustedControls();
         await this.authorSeals.keep(ctx, sealedShare, contentScope, normalized, { envelope, signedPayload });
+        // The live transport bound the peer and the gated envelope authenticated
+        // the sender. Never infer either from replicated RDF or unsigned gossip.
+        if (context.authenticatedSender && senderAgentAddress) {
+          rememberVerifiedPromotion(this.store, { contextGraphId, subGraphName, shareOperationId,
+            publisherPeerId, author: senderAgentAddress, time: operationTimestamp.getTime(),
+            ual: contentScope.ual, version: String(contentScope.assertionVersion) });
+        }
 
         return swmWriteApplied;
       });

@@ -310,6 +310,7 @@ vi.mock('../src/ui/views/project/components.js', () => ({
   }) =>
     React.createElement('div', { 'data-testid': 'active-layer', 'data-layer': active },
       React.createElement('button', { 'data-testid': 'refresh-graph', onClick: onRefresh }, 'Refresh'),
+      React.createElement('button', { 'data-testid': 'switch-overview', onClick: () => onSwitch('overview') }, 'Overview'),
       React.createElement('button', { 'data-testid': 'switch-wm', onClick: () => onSwitch('wm') }, 'WM'),
       React.createElement('button', { 'data-testid': 'switch-swm', onClick: () => onSwitch('swm') }, 'SWM'),
       React.createElement('button', { 'data-testid': 'switch-subgraphs', onClick: () => onSwitch('graph-overview') }, 'Subgraphs')),
@@ -774,6 +775,34 @@ describe('ProjectView entity detail navigation', () => {
       expect(query('open-activity-entity').dataset.events).toBe('urn:recovered');
       await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
       expect(read).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
+  it('keeps a queued invalidation and a reopened Overview behind one Retry-After deadline', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    let reject!: (error: Error) => void;
+    try {
+      read.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }))
+        .mockResolvedValue({ events: [], retryable: false });
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      notifyChange('cg-test', 'swm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      await act(async () => { reject(Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 8000 })); });
+      expect(read).toHaveBeenCalledTimes(1);
+      await click('switch-wm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      await click('switch-overview');
+      await act(async () => { await vi.advanceTimersByTimeAsync(4999); });
+      expect(read).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(read).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
       read.mockRestore();

@@ -118,7 +118,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     expect(sibling).toMatchObject({ type: 'boolean', value: true });
   }, 60_000);
 
-  it.each(['publish', 'expiry', 'ledger failure'])('refreshes after metadata removal for %s (async VM publish with clearAfter true)', async mode => {
+  it.each(['publish', 'expiry', 'ledger failure', 'no progress'])('refreshes only after metadata removal for %s (async VM publish with clearAfter true)', async mode => {
     const agent = await createAgent('QueuedAsyncVmPublishClearAllBot', { sharedMemoryTtlMs: 86_400_000 });
     await registerGraph(agent, 'Queued Async VM Clear All E2E');
 
@@ -178,6 +178,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     });
     const deletion = vi.spyOn(agent.store, 'deleteByPattern').mockImplementation(async (...args) => {
       const [pattern] = args;
+      if (mode === 'no progress' && pattern.graph === graph && pattern.subject === op) return 0;
       if (mode === 'ledger failure' && pattern.graph === STORAGE_ACK_LEDGER_GRAPH && pattern.subject === op) {
         failed = true;
         throw new Error('ACK ledger unavailable');
@@ -192,6 +193,11 @@ describe('rootless graph-scoped KA lifecycle', () => {
     });
     if (mode !== 'publish') {
       try { await agent.cleanupExpiredSharedMemory(); } finally { deletion.mockRestore(); }
+      if (mode === 'no progress') {
+        expect(completed).toEqual([]);
+        expect(await visible()).toBe(true);
+        return;
+      }
       expect(failed).toBe(mode === 'ledger failure');
       expect(completed).toEqual([true]);
       expect(await Promise.all(observations)).toEqual([false]);

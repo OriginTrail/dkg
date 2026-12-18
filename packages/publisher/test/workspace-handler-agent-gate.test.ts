@@ -1,3 +1,4 @@
+import { verifiedPromotionEvidence } from '../src/verified-promotion.js';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { ethers } from 'ethers';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
@@ -176,6 +177,7 @@ describe('SharedMemoryHandler agent-gated gossip', () => {
 
     expect(outcome.applied).toBe(true);
     await expectStoredName('Raw Open');
+    expect(verifiedPromotionEvidence(store, CONTEXT_GRAPH_ID)).toEqual([]);
     // Graph-scoped KAs retain transport ownership in durable KA metadata, not
     // in the legacy per-root in-memory ownership map.
     expect(workspaceOwned.get(CONTEXT_GRAPH_ID)?.get(ENTITY)).toBeUndefined();

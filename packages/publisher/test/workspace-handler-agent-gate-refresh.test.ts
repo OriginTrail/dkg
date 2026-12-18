@@ -6,6 +6,7 @@
 // the curator. A member approved after that roster was taken writes into the
 // graph; the injected refresh oracle stands in for the agent's fresh read of the
 // canonical gate after a curator metadata refresh.
+import { verifiedPromotionEvidence } from '../src/verified-promotion.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
@@ -162,6 +163,9 @@ describe('SharedMemoryHandler: second look at the agent gate for a signer the pr
     expect(oracle).toHaveBeenCalledTimes(1);
     expect(oracle).toHaveBeenCalledWith(CONTEXT_GRAPH_ID, ethers.getAddress(newMember.address), PEER_ID);
     await expect(storedName()).resolves.toBe('"Late Member"');
+    expect(verifiedPromotionEvidence(store, CONTEXT_GRAPH_ID)).toMatchObject([
+      { publisherPeerId: PEER_ID, author: expect.stringMatching(new RegExp(newMember.address, 'i')) },
+    ]);
   });
 
   it('answers a retryable rejection when the fresh gate authority is unavailable but can heal', async () => {

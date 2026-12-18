@@ -399,7 +399,7 @@ export function buildLifecycleActivityRows(
       id: JSON.stringify([event, evt.eventUri, canonicalSubject, at, evt.subGraph ?? null, evt.shareOperationId ?? null]),
       entity: {
         uri: canonicalSubject,
-        label: evt.label || uriTail(canonicalSubject),
+        label: (evt.label || uriTail(canonicalSubject)) + (evt.unverified ? ' (unverified)' : ''),
         types: [],
         trustLevel: layer,
         layers: new Set([layer]),
@@ -408,7 +408,7 @@ export function buildLifecycleActivityRows(
         connections: [],
       },
       at,
-      authorUri: evt.agentUri,
+      authorUri: evt.unverified ? null : evt.agentUri,
       ...(evt.timeSource ? { timeSource: evt.timeSource } : {}),
       kindUri: null,
       subGraph: evt.subGraph ?? null,

@@ -2,6 +2,7 @@
 import {
   contextGraphDataUri, contextGraphSharedMemoryMetaUri, DKGEvent, QueryAccessDeniedError, toAgentDid, type AuthorCatalogScopeV1,
 } from '@origintrail-official/dkg-core';
+import { verifiedPromotionEvidence } from '@origintrail-official/dkg-publisher';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { DKGAgent } from '../dkg-agent.js';
 import type { Rfc64PersistenceV1 } from './persistence-v1.js';
@@ -16,6 +17,7 @@ export interface PeerPromotion {
   shareOperationId?: string;
   subjectUri: string;
   agentUri: string;
+  unverified?: true;
   publishedAt: string;
   /** Legacy operation time is exact. A catalog-only seal carries only finalization. */
   timeSource?: 'finalized';
@@ -45,14 +47,14 @@ export async function withCatalogRefresh<T>(
   return result;
 }
 
-export function peerPromotionQuery(peer: string, contextGraphId: string, keys?: readonly (readonly [string, string])[], window: 40 | 41 = 40) {
+export function peerPromotionQuery(peer: string, contextGraphId: string, operations?: readonly string[], window: 40 | 41 = 40) {
   if (!/^[a-zA-Z0-9]+$/.test(peer) || peer.toLowerCase() === 'unknown') throw new Error('Invalid local peer ID');
   const prefixes = `PREFIX dkg: <http://dkg.io/ontology/>
 PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`;
-  const display = keys ? 'DISTINCT' : `?g ?op (MIN(?date) AS ?ts) (MIN(STR(?share)) AS ?shareOperationId) (COUNT(DISTINCT ?share) AS ?shareCount)
+  const display = `?g ?op (MIN(?date) AS ?ts) (MIN(STR(?share)) AS ?shareOperationId) (COUNT(DISTINCT ?share) AS ?shareCount)
     (MIN(STR(?asset)) AS ?subject)
-    (COUNT(DISTINCT ?ka) AS ?kaCount) (COUNT(DISTINCT ?v) AS ?versionCount) (MIN(?author) AS ?agent)`;
+    (COUNT(DISTINCT ?ka) AS ?kaCount) (COUNT(DISTINCT ?v) AS ?versionCount) (MIN(?author) AS ?agent) (MIN(STR(?peer)) AS ?publisher)`;
   const grouped = `SELECT ${display}
     (MIN(STR(?ka)) AS ?ual) (MIN(STR(?v)) AS ?version) WHERE {
   GRAPH ?g {
@@ -73,17 +75,10 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`;
     FILTER(BOUND(?date))
     OPTIONAL { ?op dkg:kaUal ?ka ; dkg:assertionVersion ?v }
   }
-  ${keys ? `FILTER(STR(?g) = ${JSON.stringify(contextGraphSharedMemoryMetaUri(contextGraphId))})`
+  ${operations ? `FILTER(STR(?g) = ${JSON.stringify(contextGraphSharedMemoryMetaUri(contextGraphId))} && STR(?op) IN (${operations.map(op => JSON.stringify(op)).join(', ') || '""'}))`
     : 'FILTER(STRENDS(STR(?g), "/_shared_memory_meta"))'}
  } GROUP BY ?g ?op`;
-  if (!keys) return `${prefixes}\n${grouped} ORDER BY DESC(?ts) ?op ?g LIMIT ${window}`;
-  // Filter after grouping so a second version cannot be hidden by the
-  // lookup. Project only the pair, regardless of author or share count.
-  const pairs = keys.map(([ual, version]) =>
-    `(MIN(STR(?ka)) = ${JSON.stringify(ual)} && MIN(STR(?v)) = ${JSON.stringify(version)})`);
-  return `${prefixes}\n${grouped}
-HAVING (COUNT(DISTINCT ?ka) = 1 && COUNT(DISTINCT ?v) = 1
-  && (${pairs.join(' || ') || 'false'}))`;
+  return `${prefixes}\n${grouped} ORDER BY DESC(?ts) ?op ?g LIMIT ${window}`;
 }
 
 function term(value: unknown): string {
@@ -129,7 +124,7 @@ export async function readPeerPromotionPage(
   const admitted = () => admitPromotionRead(agent, contextGraphId, callerAgentAddress, signal);
   if (!contextGraphId || !await admitted()) return { events: [] };
   let unknown = false;
-  const workspace = (keys?: readonly (readonly [string, string])[]) => agent.query(peerPromotionQuery(agent.peerId, contextGraphId, keys, window), {
+  const workspace = (operations?: readonly string[]) => agent.query(peerPromotionQuery(agent.peerId, contextGraphId, operations, window), {
     [feedAdmission]: true, ...(chainEvidenceMode && { chainEvidenceMode }), contextGraphId, callerAgentAddress, signal, accessDenied: 'error', priority: 'background', source: 'api.query', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
   }).catch(error => {
     if (error instanceof QueryAccessDeniedError) return null;
@@ -142,38 +137,64 @@ export async function readPeerPromotionPage(
   // An operation is the primary activity. A catalog can only fill an
   // absent assertion, never collapse distinct operations of the same KA.
   const published = new Set<string>();
+  const receipts = verifiedPromotionEvidence(agent.store, contextGraphId);
+  const workspaceKeys = new Map<string, string>();
   // UALs already identify the author. A workspace operation may have
   // been relayed by a different signer from the catalog seal's writer.
   const identity = (ual: string, version: string) => JSON.stringify([ual, version]);
-  for (const row of result.bindings ?? []) {
+  const inspect = (row: Record<string, unknown>) => {
     const eventUri = term(row.op);
     const subjectUri = term(row.subject);
     const agentUri = term(row.agent);
     const publishedAt = term(row.ts);
-    if (!eventUri || !subjectUri || !agentUri || !Number.isFinite(Date.parse(publishedAt))) continue;
+    if (!eventUri || !subjectUri || !agentUri || !Number.isFinite(Date.parse(publishedAt))) return;
     // Scope comes from the registered metadata partition, including legacy
     // operations without a subGraphName or with an inconsistent label.
     const graph = term(row.g);
     const subGraph = graph && graph !== contextGraphSharedMemoryMetaUri(contextGraphId)
       ? graph.slice(contextGraphDataUri(contextGraphId).length + 1, -'/_shared_memory_meta'.length) : undefined;
-    if (!subGraph && term(row.kaCount) === '1' && term(row.versionCount) === '1') {
-      published.add(identity(term(row.ual), term(row.version)));
-    }
     const shareOperationId = term(row.shareCount) === '1' ? term(row.shareOperationId) : undefined;
-    events.set(JSON.stringify([graph, eventUri]), { eventUri, subjectUri, agentUri, publishedAt, kind: 'promoted',
-      ...(shareOperationId && { shareOperationId }), subGraph });
+    const key = JSON.stringify([graph, eventUri]);
+    const ual = term(row.ual), version = term(row.version);
+    const single = term(row.kaCount) === '1' && term(row.versionCount) === '1';
+    const receipt = single && receipts.find(item => item.operation === eventUri && item.shareOperationId === shareOperationId
+      && item.subGraphName === subGraph && item.ual === ual && item.version === version && item.ual === subjectUri
+      && item.publisherPeerId === term(row.publisher) && item.publisherPeerId !== agent.peerId
+      && item.time === Date.parse(publishedAt) && toAgentDid(item.author) === agentUri);
+    return { eventUri, subjectUri, publishedAt, subGraph, agentUri, shareOperationId, key, ual, version, single, receipt };
+  };
+  for (const row of result.bindings ?? []) {
+    const item = inspect(row);
+    if (!item) continue;
+    const { eventUri, subjectUri, publishedAt, subGraph, agentUri, shareOperationId, key, ual, version, single, receipt } = item;
+    if (!subGraph && single) {
+      if (receipt) published.add(identity(ual, version));
+      else workspaceKeys.set(key, identity(ual, version));
+    }
+    events.set(key, { eventUri, subjectUri, publishedAt, kind: 'promoted', subGraph,
+      ...(receipt ? { agentUri, shareOperationId } : { agentUri: '', unverified: true as const }) });
   }
   if (persistence) {
     signal?.throwIfAborted();
+    const byPair = new Map(receipts.filter(row => !row.subGraphName && row.publisherPeerId !== agent.peerId)
+      .map(row => [identity(row.ual, row.version), row.operation]));
     const catalog = await readRemoteCatalogSealsV1(persistence, agent.store, contextGraphId, signal,
       async batch => {
         const key = ({ payload }: typeof batch[number]) =>
           identity(payload.kaUal, String(payload.assertionVersion));
         const unmatched = batch.filter(entry => !published.has(key(entry)));
         if (!unmatched.length || (result.bindings?.length ?? 0) < window) return { rows: unmatched };
-        const matches = await workspace(unmatched.map(({ payload }) => [payload.kaUal, String(payload.assertionVersion)] as const));
+        // One operation per candidate keeps the read bounded. A stale
+        // receipt for a removed operation cannot validate a different one.
+        const operations = unmatched.flatMap(entry => byPair.get(key(entry)) ?? []);
+        if (!operations.length) return { rows: unmatched };
+        const matches = await workspace(operations);
         if (!matches) return { denied: true, rows: [] };
-        const older = new Set(matches.bindings?.map(row => identity(term(row.ual), term(row.version))));
+        const older = new Set<string>();
+        for (const row of matches.bindings ?? []) {
+          const item = inspect(row);
+          if (item?.receipt && !item.subGraph) older.add(identity(item.ual, item.version));
+        }
         return { rows: unmatched.filter(entry => !older.has(key(entry))) };
       }, window).catch((error): Awaited<ReturnType<typeof readRemoteCatalogSealsV1>> => ({
         rows: [], unknownScope: false, failure: error ?? new Error('Catalog read failed'),
@@ -193,6 +214,9 @@ export async function readPeerPromotionPage(
     for (const { scope, row, payload } of catalog.rows) {
       const agentUri = toAgentDid(scope.authorAddress);
       if (published.has(identity(payload.kaUal, String(payload.assertionVersion)))) continue;
+      for (const [event, pair] of workspaceKeys) {
+        if (pair === identity(payload.kaUal, String(payload.assertionVersion))) events.delete(event);
+      }
       const eventUri = 'urn:dkg:catalog-promotion:' + row.sealDigest;
       // A successor reissues the whole head. Never re-date older assets to
       // its issuance time or to the time the receiver happened to replay it.
@@ -209,8 +233,12 @@ export async function readPeerPromotionPage(
   if (unknown) {
     if (!events.size) throw Object.assign(new Error('Applied catalog head unavailable'), { code: 'CATALOG_HEAD_UNAVAILABLE' });
   }
+  // Match SPARQL's IRI ordering, independent of the process locale.
+  const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+  const graphOf = (row: PeerPromotion) => row.subGraph
+    ? contextGraphDataUri(contextGraphId) + '/' + row.subGraph + '/_shared_memory_meta'
+    : contextGraphSharedMemoryMetaUri(contextGraphId);
   const rows = [...events.values()].sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt)
-    || a.eventUri.localeCompare(b.eventUri)
-    || (a.subGraph ?? '').localeCompare(b.subGraph ?? '')).slice(0, window);
+    || compare(a.eventUri, b.eventUri) || compare(graphOf(a), graphOf(b))).slice(0, window);
   return unknown ? { events: rows, retryable: true } : { events: rows };
 }

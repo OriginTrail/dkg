@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { isMemoryGraphEventRelevant, MEMORY_GRAPH_REFRESH_DEBOUNCE_MS, useNodeEvents } from './useNodeEvents.js';
 import { useAbortableFetch } from '../hooks.js';
 import { peerPromotions } from '../peer-promotions.js';
@@ -10,10 +10,25 @@ function hasRetryDeadline(error: { status?: number; retryAfterMs?: number }) {
 
 export function usePeerPromotions(contextGraphId: string | undefined, active = true) {
   const peer = useAgentsStore(s => s.nodeStatus?.peerId);
+  const scope = JSON.stringify([contextGraphId, peer]);
+  // This timer survives Overview deactivation. Disabling the request itself
+  // also covers the automatic initial read on reactivation.
+  const [deadline, setDeadline] = useState<{ scope: string; delay: number } | null>(null);
+  const defer = useCallback((error: Parameters<typeof hasRetryDeadline>[0]) => {
+    if (!hasRetryDeadline(error)) return false;
+    setDeadline({ scope, delay: Math.min(2_147_483_647, Math.max(1_000, error.retryAfterMs!)) });
+    return true;
+  }, [scope]);
+  useEffect(() => {
+    if (!deadline) return;
+    const timer = setTimeout(() => setDeadline(null), deadline.delay);
+    return () => clearTimeout(timer);
+  }, [deadline]);
+  const coolingDown = deadline?.scope === scope;
   const result = useAbortableFetch(
     signal => peerPromotions(contextGraphId!, signal), [contextGraphId, peer], 0,
-    { enabled: active && Boolean(contextGraphId && peer), scope: JSON.stringify([contextGraphId, peer]), retention: 'scope',
-      refreshOnVisibility: false, deferInvalidation: hasRetryDeadline },
+    { enabled: active && !coolingDown && Boolean(contextGraphId && peer), scope, retention: 'scope',
+      refreshOnVisibility: false, deferInvalidation: defer },
   );
   // A settled failure retains the prior page. Only retry the latest
   // outcome for this graph, never a superseded request or a prior scope.
@@ -23,12 +38,11 @@ export function usePeerPromotions(contextGraphId: string | undefined, active = t
     : data?.retryable && data;
   const delay = Math.min(2_147_483_647, Math.max(1_000, failure?.retryAfterMs ?? 5_000));
   useEffect(() => {
-    if (!active || !contextGraphId || !peer || !retry) return;
+    if (!active || !contextGraphId || !peer || !retry || (failure && hasRetryDeadline(failure))) return;
     const timer = setTimeout(refreshIfIdle, delay);
     return () => clearTimeout(timer);
-  }, [retry, delay, active, contextGraphId, peer, refreshIfIdle]);
+  }, [retry, delay, active, contextGraphId, peer, refreshIfIdle, failure]);
   // The scheduled retry observes all changes up through its deadline.
-  const coolingDown = Boolean(failure && hasRetryDeadline(failure));
   // Visibility and event refreshes observe the same deadline. Keep the
   // scheduled retry as the only automatic read while under Retry-After.
   useEffect(() => {

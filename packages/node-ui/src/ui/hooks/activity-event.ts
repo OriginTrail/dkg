@@ -8,6 +8,7 @@ export interface FeedEvent {
   label?: string;
   kind: 'created' | 'promoted';
   agentUri: string;
+  unverified?: true;
   publishedAt: string;
   timeSource?: 'finalized';
   subGraph?: string;

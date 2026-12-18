@@ -9,6 +9,11 @@ import * as catalogs from '../src/rfc64/applied-catalog-authority-transition-v1.
 import * as seals from '../src/rfc64/catalog-seal-read-v1.js';
 import { readPeerPromotionPage, readPeerPromotions, peerPromotionQuery, withCatalogRefresh } from '../src/rfc64/catalog-promotion-activity.js';
 
+const receipts = vi.hoisted(() => vi.fn((): unknown[] => []));
+vi.mock('@origintrail-official/dkg-publisher', async importOriginal => ({
+  ...await importOriginal<typeof import('@origintrail-official/dkg-publisher')>(), verifiedPromotionEvidence: receipts,
+}));
+
 it('rejects unusable local identities and arbitrary SPARQL', () => {
   for (const peer of ['bad"', 'unknown', '']) expect(() => peerPromotionQuery(peer, 'scope')).toThrow();
 });
@@ -52,6 +57,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     const q = (predicate: string, object: string) => ({ subject: 'urn:op:' + n, graph: g, predicate, object });
     return [
       q(type, dkg + 'WorkspaceOperation'),
+      q(dkg + 'shareOperationId', JSON.stringify('share-' + n)),
       q('http://www.w3.org/ns/prov#wasAttributedTo', toAgentDid('0x' + '55'.repeat(20))),
       ...(peer === null ? [] : [q(dkg + 'publisherPeerId', JSON.stringify(peer))]),
       q(dkg + 'publishedAt', JSON.stringify(time(n)) + '^^<http://www.w3.org/2001/XMLSchema#dateTime>'),
@@ -88,11 +94,29 @@ it('keeps the newest 40 distinct operations at their share times without duplica
       assertSharedMemoryQueryReadinessV1: () => {},
       query: (sparql, opts) => engine.query(sparql, opts as never),
     }, {} as never, contextGraphId);
+    const signed = [0, 40, 41].map(n => ({
+      contextGraphId, operation: 'urn:op:' + n, shareOperationId: 'share-' + n, author: '0x' + '55'.repeat(20),
+      time: Date.parse(time(n)), publisherPeerId: '12D3remote', ual: 'urn:ka:' + Math.min(n, 40), version: '1',
+    }));
+    receipts.mockReturnValue(signed);
     const events = await loadFeed();
     expect(catalog).toHaveBeenCalledOnce();
     // Ensure lookup errors cannot masquerade as successful deduplication
     // via the feed's partial-success fallback.
     await expect(catalog.mock.results[0]!.value).resolves.toMatchObject({ rows: [] });
+    expect(events[0]).toMatchObject({ agentUri: toAgentDid(signed[0]!.author), shareOperationId: 'share-41' });
+    // A cached receipt for the same asset but a retired operation cannot
+    // confer trust on the still-present, otherwise identical pulled row.
+    receipts.mockReturnValueOnce([{ ...signed[0], operation: 'urn:op:retired' }, ...signed.slice(1)]);
+    expect((await loadFeed())[0]!.eventUri).toBe('urn:dkg:catalog-promotion:too-old');
+    receipts.mockReturnValueOnce([]);
+    const pulled = await loadFeed();
+    expect(pulled.slice(0, 2).map(event => event.eventUri)).toEqual([
+      'urn:dkg:catalog-promotion:too-old', 'urn:dkg:catalog-promotion:replayed',
+    ]);
+    expect(pulled[1]!.agentUri).toBe(toAgentDid(authorAddress));
+    expect(pulled[2]).toMatchObject({ agentUri: '', unverified: true });
+    expect(pulled[2]!.shareOperationId).toBeUndefined();
     catalog.mockImplementationOnce(async (_p, _s, _id, _signal, eligible) => ({ unknownScope: false, ...await eligible!([{
       row: { sealDigest: 'successor' }, scope: { authorAddress },
       payload: { kaUal: 'urn:ka:40', assertionVersion: '2', assertionFinalizedAt: time(49) },
@@ -116,8 +140,8 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     ]);
     const shared = (await loadFeed()).filter(row => row.eventUri === 'urn:op:39');
     expect(shared).toMatchObject([
-      { subGraph: 'plan', agentUri: 'urn:author:plan', subjectUri: 'urn:a:plan' },
-      { subGraph: 'notes', agentUri: toAgentDid('0x' + '55'.repeat(20)), subjectUri: 'urn:0' },
+      { subGraph: 'plan', agentUri: '', unverified: true, subjectUri: 'urn:a:plan' },
+      { subGraph: 'notes', agentUri: '', unverified: true, subjectUri: 'urn:0' },
     ]);
     expect(shared.map(row => new Date(row.publishedAt).toISOString())).toEqual([time(44), time(39)]);
     catalog.mockResolvedValueOnce({ rows: [], unknownScope: false, denied: true });
@@ -125,6 +149,13 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     const trust = Object.assign(new Error('trust changed during older-share lookup'), { code: 'CORE_CACHE_QUERY_TRUST_REQUIRED' });
     catalog.mockRejectedValueOnce(trust);
     await expect(loadFeed()).rejects.toBe(trust);
+    catalog.mockResolvedValueOnce({ rows: [], unknownScope: false });
+    const tied = Array.from({ length: 44 }, (_, i) => 'urn:tie:' + (i % 2 ? 'A' : 'a') + i);
+    await store.insert(tied.flatMap(subject => op(5).map(row => ({ ...row, subject,
+      object: row.predicate.endsWith('publishedAt') ? JSON.stringify(time(59)) : row.object,
+    }))));
+    const page = await loadFeed();
+    expect(page.map(row => row.eventUri)).toEqual(tied.sort().slice(0, 40));
     catalog.mockImplementationOnce(async () => {
       await markCoreTrustedGraph(store, contextGraphId);
       return { rows: [], unknownScope: false };
@@ -137,8 +168,8 @@ it('keeps the newest 40 distinct operations at their share times without duplica
         : row.predicate === dkg + 'assertionVersion' ? JSON.stringify(String(1 + n % 12))
           : row.predicate.endsWith('wasAttributedTo') ? 'urn:author:' + n : row.object,
     }))).flat());
-    const matches = await store.query(peerPromotionQuery('12D3own', contextGraphId, [['urn:ka:0', '1']]));
-    expect(matches).toMatchObject({ type: 'bindings', bindings: [{ ual: '"urn:ka:0"', version: '"1"' }] });
+    const matches = await store.query(peerPromotionQuery('12D3own', contextGraphId, ['urn:op:0']));
+    expect(matches).toMatchObject({ type: 'bindings', bindings: [{ op: 'urn:op:0', ual: '"urn:ka:0"', version: '"1"' }] });
     // Two distinct workspace operations remain, neither redated by replay.
     expect(events.slice(0, 2).map(e => new Date(e.publishedAt).toISOString())).toEqual([time(41), time(40)]);
     expect(events.map(e => [e.eventUri, e.subjectUri])).toEqual(Array.from({ length: 40 }, (_, i) => {
@@ -147,7 +178,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     }));
     expect(new Date(events[2].publishedAt).toISOString()).toBe(time(39));
     expect(events[2].subGraph).toBe('notes');
-  } finally { await store.close(); }
+  } finally { receipts.mockReset(); vi.restoreAllMocks(); await store.close(); }
 });
 
 it('keeps healthy and legacy rows and only filters matching local inventory seals', async () => {
@@ -266,6 +297,8 @@ it('isolates graph heads and retries inventory and bucket failures without a new
     const completePage = await page();
     expect(completePage.events.map(event => event.eventUri)).toEqual(expected);
     expect(completePage.retryable).toBe(undefined);
+    receipts.mockReturnValueOnce([{ contextGraphId: 'allowed', operation: 'urn:old',
+      publisherPeerId: '12D3remote', ual: 'urn:ka:allowed', version: '1' }]);
     const reads = vi.spyOn(reader, 'query')
       .mockResolvedValueOnce({ bindings: Array.from({ length: 41 }, (_, index) => ({
         op: 'urn:op:' + index, subject: 'urn:asset:' + index, agent: 'urn:author', ts: '2026-02-01T00:00:00Z',
@@ -344,8 +377,13 @@ it('revalidates just the newest live window across large unchanged author catalo
     const bindings = window.map(({ scope, payload }, i) => ({
       op: 'urn:op:' + i, ts: new Date(i === 39 ? 1 : 2000 + i).toISOString(),
       agent: toAgentDid(scope.authorAddress), subject: payload.kaUal, ual: payload.kaUal,
-      version: '1', kaCount: '1', versionCount: '1',
+      version: '1', kaCount: '1', versionCount: '1', publisher: '12D3remote',
+      shareOperationId: 'share-' + i, shareCount: '1',
     }));
+    receipts.mockReturnValue(bindings.map((row, i) => ({
+      contextGraphId: 'scope', operation: row.op, publisherPeerId: row.publisher, author: window[i]!.scope.authorAddress,
+      shareOperationId: row.shareOperationId, time: Date.parse(row.ts), ual: row.ual, version: row.version,
+    })));
     const reader = {
       peerId: '12D3self', store: { query: async () => ({ type: 'bindings', bindings: [] }) }, query: async () => ({ bindings }),
       resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', source: 'registered', grantScope: 'public' }),
@@ -372,7 +410,7 @@ it('revalidates just the newest live window across large unchanged author catalo
     expect(await feed()).toEqual(replay);
     read.mockRejectedValue(new Error('catalog offline'));
     expect((await feed()).map(row => row.eventUri)).toEqual(replay.slice(0, 39).map(row => row.eventUri).concat('urn:op:39'));
-  } finally { vi.restoreAllMocks(); }
+  } finally { receipts.mockReset(); vi.restoreAllMocks(); }
 });
 
 it('batches bounded subject reads across authors, isolates a store failure and drains on abort', async () => {
