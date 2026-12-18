@@ -207,6 +207,46 @@ describe('chain event lane head bound', () => {
     ]);
   });
 
+  it.each(['complete', 'fail', 'stop'])('keeps startup discovery pending during initialization until %s', async outcome => {
+    const { adapter } = makeChain({ head: () => 50_000, events: [] });
+    const store = laneStore({ contextGraphDiscovery: 49_900 });
+    const handler = makeHandler();
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    if (outcome === 'fail') {
+      handler.initializePendingConfirmationRecovery = async () => {
+        entered.resolve();
+        await resume.promise;
+        throw new Error('init failed');
+      };
+    } else {
+      const read = store.persistence.loadLane;
+      store.persistence.loadLane = async (...args) => {
+        entered.resolve();
+        await resume.promise;
+        return read(...args);
+      };
+    }
+    const poller = new ChainEventPoller({
+      chain: adapter, publishHandler: handler, intervalMs: 60_000, cursorPersistence: store.persistence,
+      onContextGraphCreated: async () => {},
+    });
+    const starting = poller.start();
+    try {
+      await entered.promise;
+      const waiting = poller.initialContextGraphDiscovery();
+      expect(await Promise.race([waiting, Promise.resolve('pending')])).toBe('pending');
+      if (outcome === 'stop') {
+        await poller.stop();
+        expect(await waiting).toEqual({ completed: false });
+      }
+      resume.resolve();
+      if (outcome === 'fail') await expect(starting).rejects.toThrow('init failed');
+      else await starting;
+      expect((await waiting).completed).toBe(outcome === 'complete');
+    } finally { resume.resolve(); await poller.stop(); }
+  });
+
   it('keeps a callback failure after an admitted event out of startup evidence even after a later poll', async () => {
     const events = ['14', '15'].map(contextGraphId => ({
       type: 'ContextGraphCreated' as const, blockNumber: 49_998, data: { contextGraphId, accessPolicy: 0 },

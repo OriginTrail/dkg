@@ -63,7 +63,14 @@ export function decodeLaunch(role: string | undefined, input: string | undefined
 export function parseFinalizedMode(input: string | undefined): CheckedFinalizedMode {
   if (input === undefined) return { kind: 'off' } as const;
   if (Buffer.byteLength(input) > 1_000_000) throw new TypeError('Oversized finalized runtime mode');
-  const parsed = plainRecord(JSON.parse(input), 'finalized runtime mode');
+  const wire = plainRecord(JSON.parse(input), 'finalized runtime mode');
+  // The v1 adapter accepted untagged, single-asset receivers and defaulted
+  // their policy to public. Keep tagged inputs strict.
+  const parsed = wire.kind !== undefined ? wire : {
+    ...wire, kind: 'vm',
+    accessPolicy: wire.accessPolicy === undefined ? 0 : wire.accessPolicy,
+    assets: wire.assets === undefined ? [wire] : wire.assets,
+  };
   if (parsed.kind === 'off' && Object.keys(parsed).every(key => key === 'kind' || key === 'networkChainId')) {
     if (parsed.networkChainId === undefined) return { kind: 'off' };
     const networkChainId = requiredString(parsed.networkChainId, 'networkChainId');

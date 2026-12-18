@@ -2,7 +2,7 @@ import { rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
 
-import { runSingleVm, ON_CHAIN_CONTEXT_GRAPH_ID, POLICY } from './single-asset-vm.ts';
+import { runSingleVm } from './single-asset-vm.ts';
 import {
   atomicWriteExactBytes,
 } from '../rfc64-persistence-lifecycle/evidence.js';
@@ -35,10 +35,7 @@ export async function execute(): Promise<void> {
   let primaryFailure: unknown;
   try {
     const { authorReady, receiverReady, numericId, successorDigest, applied, vmGraph, vm, metadata, policyDigest } =
-      await runSingleVm(children, dataDirs, headBefore, launchReceipt.manifest, {
-        numericId: ON_CHAIN_CONTEXT_GRAPH_ID,
-        snapshot: { policy: POLICY, policyDigest: `0x${'cd'.repeat(32)}`, roster: null },
-      });
+      await runSingleVm(children, dataDirs, headBefore, launchReceipt.manifest, 'public');
     const headAfter = assertGate2HarnessSourceStateV1(
       REPO_ROOT,
       headBefore,

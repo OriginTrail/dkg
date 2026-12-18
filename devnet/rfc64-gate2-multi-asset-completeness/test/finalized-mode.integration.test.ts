@@ -1,14 +1,15 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { buildGate2RuntimeManifestV1 } from '../runtime-provenance.ts';
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { finalizedEnvironment } from '../finalized-mode.ts';
-import { spawnGate2HarnessAgentV1 } from '../two-agent-harness.ts';
+import { Gate2AgentChild } from '../agent-child.ts';
+import { gate2Launch, spawnGate2HarnessAgentV1 } from '../two-agent-harness.ts';
 import { ChildProcessRegistry } from '../../rfc64-persistence-lifecycle/process-lifecycle.js';
-import { privateVmFixture, runSingleVm } from '../single-asset-vm.ts';
+import { runSingleVm } from '../single-asset-vm.ts';
 import { mode } from './finalized-fixture.ts';
 
 test('real adapter reports off despite inherited settings, and VM after loopback startup', async () => {
@@ -19,9 +20,26 @@ test('real adapter reports off despite inherited settings, and VM after loopback
   const inherited = process.env[key];
   const networkKey = 'DKG_RFC64_GATE2_NETWORK_CHAIN_ID';
   const inheritedNetwork = process.env[networkKey];
+  const inheritedScan = process.env.GATE2_TEST_SCAN;
+  function launchFixture(label: string, fault?: string, legacy?: object) {
+    const finalizedMode = fault === 'missing-policy' ? { ...mode, accessPolicy: 0 as const } : mode;
+    const { preload, command, cwd, env } = gate2Launch({
+      repoRoot, sourceCommit, runtimeManifestDigest, registry, role: 'receiver',
+      dataDir: join(dir, label), finalizedMode,
+    });
+    if (fault) {
+      preload.push('--import', resolve(import.meta.dirname, 'failed-head.ts'));
+      Object.assign(env, { GATE2_TEST_SCAN: fault });
+    }
+    if (legacy) Object.assign(env, { [key]: JSON.stringify(legacy), [networkKey]: 'otp:20430' });
+    const child = spawn(process.execPath, [...preload, ...command], { cwd, env, timeout: 45_000, killSignal: 'SIGKILL' });
+    return new Gate2AgentChild({ child, runtimeManifestDigest, expectedKind: 'vm', expectedChainId: 'otp:20430',
+      eventTimeoutMs: 40_000, registry, role: 'receiver' });
+  }
   const registry = new ChildProcessRegistry();
   const dir = await mkdtemp(join(tmpdir(), 'dkg-ready-'));
   try {
+    process.env.GATE2_TEST_SCAN = 'head';
     process.env[key] = finalizedEnvironment(mode)[key];
     process.env[networkKey] = 'invalid inherited network';
     for (const [i, finalizedMode] of ([
@@ -47,26 +65,31 @@ test('real adapter reports off despite inherited settings, and VM after loopback
         ? mode.onChainContextGraphId : null, JSON.stringify(finalizedMode));
       await child.stop('stop-' + finalizedMode.kind);
     }
-    const duplicate = spawnGate2HarnessAgentV1({
-      repoRoot, sourceCommit, runtimeManifestDigest, registry, role: 'receiver', discoveryFixture: 'duplicate',
-      dataDir: join(dir, 'duplicate'), finalizedMode: mode,
-    });
+    const { nameHash } = JSON.parse(finalizedEnvironment(mode)[key]);
+    const base = { contextGraphId: mode.contextGraphId, onChainContextGraphId: mode.onChainContextGraphId, nameHash };
+    for (const [index, legacy] of [
+      { ...base, ...mode.assets[0] },
+      { ...base, accessPolicy: 1, assets: [mode.assets[0], { ...mode.assets[0], kaId: '2' }] },
+    ].entries()) {
+      const receiver = launchFixture('legacy-' + index, undefined, legacy);
+      assert.equal((await receiver.waitForReady()).initialChainPoll, 'completed');
+      await receiver.stop('legacy-stop-' + index);
+    }
+    const duplicate = launchFixture('duplicate', 'duplicate');
     assert.equal((await duplicate.waitForReady()).initialChainPoll, 'completed');
     await duplicate.stop('stop-duplicate');
     for (const fault of ['head', 'tail', 'id', 'hash', 'policy', 'missing-policy', 'replaced'] as const) {
-      const failed = spawnGate2HarnessAgentV1({
-        repoRoot, sourceCommit, runtimeManifestDigest, registry, role: 'receiver',
-        dataDir: join(dir, fault), finalizedMode: fault === 'missing-policy' ? { ...mode, accessPolicy: 0 } : mode,
-        discoveryFixture: fault,
-      });
+      const failed = launchFixture(fault, fault);
       await assert.rejects(failed.waitForReady(), fault === 'head' || fault === 'tail'
         ? /boot-failed.*discovery scan failed/
         : /boot-failed.*Initial chain poll did not discover/);
-      await failed.tracked.closed;
+      assert.deepEqual(await failed.tracked.closed, { code: 1, signal: null }, failed.diagnosticTail());
       assert.equal(failed.sawEvent('boot-failed'), true, failed.diagnosticTail());
       assert.equal(failed.sawEvent('ready'), false, failed.diagnosticTail());
     }
   } finally {
+    if (inheritedScan === undefined) delete process.env.GATE2_TEST_SCAN;
+    else process.env.GATE2_TEST_SCAN = inheritedScan;
     if (inheritedNetwork === undefined) delete process.env[networkKey];
     else process.env[networkKey] = inheritedNetwork;
     if (inherited === undefined) delete process.env[key];
@@ -84,7 +107,7 @@ test('the release CLI materializes one private finalized VM asset and applies th
   try {
     const result = await runSingleVm(registry, {
       author: join(dir, 'author'), receiver: join(dir, 'receiver'),
-    }, source, manifest, privateVmFixture());
+    }, source, manifest, 'private');
     assert.equal(result.vm.tripleCount, 2);
     assert.equal(result.applied.inventoryRowCount, '1');
     assert.equal(result.applied.currentCatalogHeadDigest, result.successorDigest);

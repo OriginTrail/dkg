@@ -94,20 +94,21 @@ function privateSnapshot() {
   } };
 }
 
-export function privateVmFixture() {
-  return { numericId: null, snapshot: privateSnapshot(), identities: { author: AUTHOR_ADDRESS, receiver: RECEIVER } };
+function vmFixture(scenario: 'public' | 'private') {
+  if (scenario === 'private') return {
+    numericId: null, snapshot: privateSnapshot(), identities: { author: AUTHOR_ADDRESS, receiver: RECEIVER },
+  };
+  return {
+    numericId: ON_CHAIN_CONTEXT_GRAPH_ID, identities: undefined,
+    snapshot: { policy: POLICY, policyDigest: `0x${'cd'.repeat(32)}`, roster: null },
+  };
 }
-
-type Fixture = ReturnType<typeof privateVmFixture> | {
-  numericId: string;
-  snapshot: { policy: typeof POLICY; policyDigest: string; roster: null };
-  identities?: never;
-};
 
 export async function runSingleVm(
   children: ChildProcessRegistry, dataDirs: { author: string; receiver: string },
-  headBefore: string, manifest: Gate2RuntimeManifestV1, config: Fixture,
+  headBefore: string, manifest: Gate2RuntimeManifestV1, scenario: 'public' | 'private',
 ) {
+  const config = vmFixture(scenario);
   const { snapshot, identities } = config;
   const author = spawnGate2HarnessAgentV1({
     finalizedMode: { kind: 'off', networkChainId: NETWORK_ID },

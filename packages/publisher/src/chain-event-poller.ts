@@ -251,14 +251,17 @@ export class ChainEventPoller {
       this.pollLifecycle = new AbortController();
     }
     const lifecycle = this.pollLifecycle;
-    this.initialDiscovery = Promise.resolve({ completed: false });
-    this.publishHandler.resumePendingExpiry();
+    let settle!: (result: InitialDiscovery) => void;
+    this.initialDiscovery = new Promise(resolve => { settle = resolve; });
+    const cancelled = () => settle({ completed: false });
+    lifecycle.signal.addEventListener('abort', cancelled, { once: true });
     this.running = true;
 
     const ctx = createOperationContext('system');
 
     // Restore cursor from persistent storage (spec §5.1: scan from last processed block)
     try {
+      this.publishHandler.resumePendingExpiry();
       await this.publishHandler.initializePendingConfirmationRecovery();
       await this.laneRunner.restoreCurrentlyActive(ctx);
     } catch (error) {
@@ -294,15 +297,21 @@ export class ChainEventPoller {
 
     // Run first poll immediately, and track it so `stop()` can await it.
     const attempt = this.collecting = { observations: new Map<string, InitialObservation>(), failed: false };
-    this.initialDiscovery = this.poll()
+    this.inFlightPoll = this.poll()
       .then((completed): InitialDiscovery =>
         !lifecycle.signal.aborted && lifecycle === this.pollLifecycle && !attempt.failed
           && completed.has('contextGraphDiscovery')
           ? { completed: true, observations: Object.freeze([...attempt.observations.values()]) }
           : { completed: false })
       .catch(() => ({ completed: false as const }))
-      .finally(() => { if (this.collecting === attempt) this.collecting = undefined; });
-    this.inFlightPoll = this.initialDiscovery.then(() => { this.inFlightPoll = null; });
+      .then(settle)
+      .finally(() => {
+        lifecycle.signal.removeEventListener('abort', cancelled);
+        if (this.collecting === attempt) {
+          this.collecting = undefined;
+          this.inFlightPoll = null;
+        }
+      });
   }
 
   /**

@@ -63,10 +63,7 @@ export function assertGate2HarnessSourceStateV1(
   return head;
 }
 
-type DiscoveryFixture = 'head' | 'tail' | 'id' | 'hash' | 'policy' | 'missing-policy' | 'replaced' | 'duplicate';
-
 type LaunchInput = {
-  readonly discoveryFixture?: DiscoveryFixture;
   /** Permit the CP2 scale fixture to stage one test-only bulk predecessor. */
   readonly allowBulkCatalogPredecessor?: boolean;
   readonly catalogLocalAgentAddress?: string;
@@ -111,8 +108,7 @@ export function gate2Launch(input: LaunchInput) {
     throw new Error('runtime host identity is unavailable; set DKG_RFC64_RUNTIME_HOST_IDENTITY');
   }
   return {
-    preload: ['--import', 'tsx', '--import', RUNTIME_LOAD_HOOK,
-      ...(input.discoveryFixture ? ['--import', resolve(import.meta.dirname, 'test/failed-head.ts')] : [])],
+    preload: ['--import', 'tsx', '--import', RUNTIME_LOAD_HOOK],
     command: [CLI_ENTRY, 'rfc64-gate2-adapter', input.role],
     cwd: input.repoRoot,
     env: {
@@ -140,7 +136,6 @@ export function gate2Launch(input: LaunchInput) {
             DKG_RFC64_GATE2_CATALOG_LOCAL_AGENT_ADDRESS:
               input.catalogLocalAgentAddress,
           }),
-      ...(input.discoveryFixture && { GATE2_TEST_SCAN: input.discoveryFixture }),
       ...finalizedEnvironment(input.finalizedMode),
       NODE_ENV: 'production',
     },
@@ -153,7 +148,7 @@ export function spawnGate2HarnessAgentV1(input: LaunchInput): Gate2AgentChild {
   if (!Number.isSafeInteger(eventTimeoutMs) || eventTimeoutMs < 1) throw new TypeError('Invalid eventTimeoutMs');
   const { preload, command, cwd, env } = gate2Launch(input);
   const child = spawn(process.execPath, [...preload, ...command], {
-    cwd, env, ...(input.discoveryFixture && { timeout: 45_000, killSignal: 'SIGKILL' as const }),
+    cwd, env,
   });
   return new Gate2AgentChild({
     child, runtimeManifestDigest, expectedKind: kind, eventTimeoutMs, registry: input.registry, role,
