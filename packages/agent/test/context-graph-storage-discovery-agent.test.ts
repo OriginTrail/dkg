@@ -177,6 +177,37 @@ it('keeps a newer same-facts storage observation ahead of stale creation evidenc
   expect(await agent.initialContextGraphDiscovery()).toEqual({ completed: true, observations: [] });
 });
 
+it('drops the numeric association on explicit opt-out without removing a local subscription', async () => {
+  const chain = new MockChainAdapter();
+  const agent = await startAgent(chain, createInMemoryContextGraphStorageDiscoveryStore());
+  const id = 'opt-out-subscription';
+  const nameHash = cgHash(id);
+  agent.subscribeToContextGraph(id);
+  const observation = { contextGraphId: '14', nameHash, accessPolicy: 0 as const, publishPolicy: 1 as const, owner: MOCK_DEFAULT_SIGNER };
+  agent.applyOnChainContextGraphObservation({ ...observation, observedAtBlock: 120 }, { source: 'storage' });
+  expect(agent.heldContextGraphForOnChainId('14')?.contextGraphId).toBe(id);
+  agent.applyOnChainContextGraphObservation({ ...observation, observedAtBlock: 121, nameHash: undefined }, { source: 'storage' });
+  expect(agent.heldContextGraphForOnChainId('14')?.contextGraphId).toBe(id);
+  agent.applyOnChainContextGraphObservation({ ...observation, observedAtBlock: 122, nameHash: null }, { source: 'storage' });
+  expect(agent.heldContextGraphForOnChainId('14')).toBeNull();
+  expect(agent.getSubscribedContextGraphs().get(id)).toMatchObject({ subscribed: true, onChainId: undefined });
+});
+
+it('admits a later inactive storage response after a matching active refresh', async () => {
+  const chain = new MockChainAdapter();
+  const agent = await startAgent(chain, createInMemoryContextGraphStorageDiscoveryStore());
+  const nameHash = cgHash('newer-lookup');
+  const { contextGraphId } = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
+  const range = await chain.readContextGraphStorageRange({ fromId: contextGraphId, maxIds: 1 });
+  vi.spyOn(chain, 'readContextGraphStorageRange').mockImplementationOnce(async () => {
+    agent.applyOnChainContextGraphObservation({ ...range.entries[0], active: true, observedAtBlock: 120 }, { source: 'storage' });
+    return { ...range, anchorBlockNumber: 121, entries: [{ ...range.entries[0], active: false }] };
+  });
+  expect(await agent.readContextGraphStorageIdDetached(String(contextGraphId))).toEqual({ kind: 'entry' });
+  const rows = chainRows(await agent.listContextGraphs({ callerAgentAddress: null }));
+  expect(rows.find(row => row.onChain?.id === String(contextGraphId))?.onChain?.active).toBe(false);
+});
+
 it('fills in active status when a matching creation races the detached storage lookup', async () => {
   const chain = new MockChainAdapter();
   const agent = await startAgent(chain, createInMemoryContextGraphStorageDiscoveryStore());
@@ -238,6 +269,14 @@ it('accepts a confirmed shorter fork after a no-op refresh and rejects delayed s
   expect(await onChain(agent)).toEqual([[nameHash, 'private']]);
   release();
   await delayed;
+  expect(agent.applyOnChainContextGraphObservation({ ...fork, observedAtBlock: higher.anchorBlockNumber },
+    { source: 'event' }).changed).toBe(false);
+  expect(await onChain(agent)).toEqual([[nameHash, 'private']]);
+  canonical.mockResolvedValueOnce(false);
+  await refresh();
+  expect(await store.load()).toMatchObject({ refreshNextId: String(contextGraphId), entries: [
+    { nameHash: fork.nameHash, observedAtBlock: higher.anchorBlockNumber },
+  ] });
   expect(await onChain(agent)).toEqual([[nameHash, 'private']]);
   await refresh();
   expect(await store.load()).toMatchObject({ entries: [{ nameHash, accessPolicy: 1, observedAtBlock: record.anchorBlockNumber }] });

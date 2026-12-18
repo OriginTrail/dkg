@@ -96,7 +96,9 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     this: DKGAgent,
     onChainId: string,
   ): { contextGraphId: string; nameHash: string } | null {
-    const committed = normalizeContextGraphNameHash(this.onChainContextGraphFacts.get(onChainId)?.nameHash);
+    const nameHash = this.onChainContextGraphFacts.get(onChainId)?.nameHash;
+    if (nameHash === null) return null; // A confirmed opt-out overrides retained claims.
+    const committed = normalizeContextGraphNameHash(nameHash);
     return resolveRetainedContextGraphNumericBinding(
       this.subscribedContextGraphs, this.wireIdToLocalCgId, onChainId, committed ?? undefined,
     );
@@ -314,6 +316,7 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
   async readContextGraphStorageIdDetached(this: DKGAgent, onChainId: string): Promise<OnDemandStorageRead> {
     const read = this.chain.readContextGraphStorageRange!;
     const previous = this.onChainContextGraphFacts.get(onChainId);
+    const fork = this.contextGraphForks.get(onChainId);
     try {
       const range: ContextGraphStorageRange = await runBoundedOperation(
         (readSignal) => read.call(this.chain, { fromId: BigInt(onChainId), maxIds: 1, signal: readSignal }),
@@ -327,10 +330,10 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
       const current = this.onChainContextGraphFacts.get(onChainId);
       const entry = range.entries.find((candidate) => candidate.contextGraphId === onChainId);
       const observation = entry && contextGraphStorageObservation(entry, range.anchorBlockNumber);
-      // A matching creation event does not carry the active flag. A storage
-      // winner already has it, and must never be undone by an old flight.
-      if (current !== previous && (!current || current.active != null || !observation
-        || onChainContextGraphIdentityDiffers(current, onChainContextGraphFactsFromObservation(observation)))) {
+      // A concurrent compatible refresh may be older than this response.
+      // Only a proven fork invalidates a compatible flight regardless of height.
+      if (fork !== this.contextGraphForks.get(onChainId) || (current !== previous && (!current || !observation
+        || onChainContextGraphIdentityDiffers(current, onChainContextGraphFactsFromObservation(observation))))) {
         return current?.active != null ? { kind: 'entry' }
           : { kind: 'unavailable', detail: 'Context Graph changed while reading storage' };
       }

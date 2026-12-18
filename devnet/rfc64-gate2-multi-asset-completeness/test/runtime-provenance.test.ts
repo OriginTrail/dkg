@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
@@ -12,6 +12,7 @@ import {
   buildGate2RuntimeProvenanceV1,
   GATE2_RUNTIME_PACKAGE_CLOSURE,
 } from '../runtime-provenance.ts';
+import { launchPublicVm } from '../public-vm-launcher.ts';
 import { resolveGate2HarnessDataDirV1 } from '../two-agent-harness.ts';
 
 const SOURCE_COMMIT = 'b'.repeat(40);
@@ -159,56 +160,42 @@ test('direct run.ts execution fails closed without the clean-build launch receip
   );
 });
 
-test('public launcher calls execute and publishes the VM result to a fresh path', (t) => {
-  // Exercise the actual entrypoints and evidence writer in isolation. The
-  // expensive clean build and two-agent result are fixtures, not live proof.
+test('public launcher consumes the runtime receipt and publishes the scenario result', async (t) => {
   const root = mkdtempSync(resolve(tmpdir(), 'gate2-handoff-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const gate = resolve(root, 'devnet/gate');
-  const lifecycle = resolve(gate, '../rfc64-persistence-lifecycle');
-  mkdirSync(resolve(gate, 'src'), { recursive: true });
-  mkdirSync(lifecycle);
-  writeFileSync(resolve(root, 'package.json'), '{"type":"module"}');
-  for (const path of [
-    'launch-public-vm.ts', 'public-vm.ts', 'src/canonical.ts', '../rfc64-runtime-canonical.mts',
-    '../rfc64-persistence-lifecycle/process-lifecycle.ts',
-  ]) copyFileSync(resolve(import.meta.dirname, '..', path), resolve(gate, path));
-  copyFileSync(resolve(import.meta.dirname, '../../rfc64-persistence-lifecycle/evidence.ts'),
-    resolve(lifecycle, 'writer.ts'));
-  writeFileSync(resolve(lifecycle, 'evidence.ts'), `
-    export { atomicWriteExactBytes } from './writer.ts';
-    export const readCleanRepositoryHead = () => 'b'.repeat(40);
-  `);
-  writeFileSync(resolve(gate, 'runtime-provenance.ts'), `
-    let receipt;
-    export const runGate2CleanRuntimeBuildV1 = () => {};
-    export const buildGate2RuntimeManifestV1 = () => ({ manifestDigest: 'manifest' });
-    export const installGate2RuntimeLaunchReceiptV1 = value => { receipt = value; };
-    export const consumeGate2RuntimeLaunchReceiptV1 = () => receipt;
-  `);
-  writeFileSync(resolve(gate, 'two-agent-harness.ts'), `
-    export const assertGate2HarnessSourceStateV1 = (_, head) => head;
-    export const createGate2TwoAgentDataDirsV1 = () => ({
-      author: import.meta.dirname + '/author', receiver: import.meta.dirname + '/receiver'
-    });
-  `);
-  writeFileSync(resolve(gate, 'single-asset-vm.ts'), `
-    export async function runSingleVm(_, dirs, head, manifest, mode) {
-      if (mode !== 'public') throw Error('public mode required');
+  const artifact = resolve(root, 'handoff.json');
+  const manifest = buildGate2RuntimeManifestFromEntriesV1(SOURCE_COMMIT, FILES);
+  const previous = process.env.DKG_RFC64_M2_PUBLIC_VM_ARTIFACT;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DKG_RFC64_M2_PUBLIC_VM_ARTIFACT;
+    else process.env.DKG_RFC64_M2_PUBLIC_VM_ARTIFACT = previous;
+  });
+  process.env.DKG_RFC64_M2_PUBLIC_VM_ARTIFACT = artifact;
+  const build = t.mock.fn();
+  await launchPublicVm({
+    readHead: () => SOURCE_COMMIT, build, manifest: () => manifest,
+  }, {
+    assertSource: (_, head, receipt) => {
+      assert.equal(receipt, manifest);
+      assert.equal(head, SOURCE_COMMIT);
+      return head;
+    },
+    run: async (_, dirs, head, receipt, mode) => {
+      assert.equal(mode, 'public');
+      assert.equal(receipt, manifest);
+      assert.equal(head, SOURCE_COMMIT);
+      assert.notEqual(dirs.author, dirs.receiver);
       return {
         authorReady: { processId: 1, peerId: 'a' }, receiverReady: { processId: 2, peerId: 'b' },
         numericId: '17', policyDigest: 'policy', successorDigest: 'head',
         applied: { appliedInventoryDigest: 'inventory', inventoryRowCount: '1', currentCatalogHeadDigest: 'head' },
-        vmGraph: 'urn:public:17', vm: { tripleCount: 1, projectionNQuads: 'projection' }, metadata: []
+        vmGraph: 'urn:public:17', vm: { tripleCount: 1, projectionNQuads: 'projection' }, metadata: [],
       };
-    }
-  `);
-  const artifact = resolve(root, 'handoff.json');
-  const result = spawnSync(process.execPath, ['--import', 'tsx', resolve(gate, 'launch-public-vm.ts')], {
-    env: { ...process.env, DKG_RFC64_M2_PUBLIC_VM_ARTIFACT: artifact }, encoding: 'utf8', timeout: 30_000,
+    },
   });
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(build.mock.callCount(), 1);
   const proof = JSON.parse(readFileSync(artifact, 'utf8'));
+  assert.equal(proof.runtimeBuildManifestDigest, manifest.manifestDigest);
   assert.equal(proof.chain.numericContextGraphId, '17');
   assert.equal(proof.catalog.headDigest, 'head');
   assert.equal(proof.verifiableMemory.graph, 'urn:public:17');

@@ -22,9 +22,12 @@ import {
 const REPO_ROOT = resolve(import.meta.dirname, '../..');
 const DEFAULT_ARTIFACT = join(import.meta.dirname, 'artifacts/m2-public-vm-result.json');
 
-export async function execute(): Promise<void> {
+const liveScenario = { assertSource: assertGate2HarnessSourceStateV1, run: runSingleVm };
+export type PublicVmScenario = typeof liveScenario;
+
+export async function execute(scenario: PublicVmScenario = liveScenario): Promise<void> {
   const launchReceipt = consumeGate2RuntimeLaunchReceiptV1();
-  const headBefore = assertGate2HarnessSourceStateV1(
+  const headBefore = scenario.assertSource(
     REPO_ROOT,
     launchReceipt.sourceCommit,
     launchReceipt.manifest,
@@ -35,8 +38,8 @@ export async function execute(): Promise<void> {
   let primaryFailure: unknown;
   try {
     const { authorReady, receiverReady, numericId, successorDigest, applied, vmGraph, vm, metadata, policyDigest } =
-      await runSingleVm(children, dataDirs, headBefore, launchReceipt.manifest, 'public');
-    const headAfter = assertGate2HarnessSourceStateV1(
+      await scenario.run(children, dataDirs, headBefore, launchReceipt.manifest, 'public');
+    const headAfter = scenario.assertSource(
       REPO_ROOT,
       headBefore,
       launchReceipt.manifest,

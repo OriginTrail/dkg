@@ -82,7 +82,7 @@ type LaunchInput = {
   | { readonly role: 'receiver'; readonly finalizedMode: FinalizedMode }
 );
 
-function gate2Launch(input: LaunchInput) {
+export function gate2Launch(input: LaunchInput) {
   const masterKeyHex = input.masterKeyHex ?? ROLE_MASTER_KEYS[input.role];
   if (!/^[0-9a-f]{64}$/u.test(masterKeyHex)) {
     throw new TypeError('harness agent masterKeyHex must be 32 lowercase hex bytes');
@@ -145,31 +145,22 @@ function gate2Launch(input: LaunchInput) {
   };
 }
 
-interface Gate2Fixture {
-  readonly fault?: { preload: string; scan: string };
-  readonly legacy?: { wire: object | 'none'; expectedKind: 'vm' | 'off'; expectedChainId: string | null };
-  readonly timeout: number;
+export function spawnGate2HarnessAgentV1(input: LaunchInput): Gate2AgentChild {
+  return spawnGate2Launch(gate2Launch(input));
 }
 
-export function spawnGate2HarnessAgentV1(input: LaunchInput, fixture?: Gate2Fixture): Gate2AgentChild {
-  const { tracking, cwd, env: base } = gate2Launch(input);
+/** Process and provenance tracking shared by the typed launcher and wire fixtures. */
+export function spawnGate2Launch(
+  { tracking, cwd, env }: ReturnType<typeof gate2Launch>,
+  options: { preload?: string; timeout?: number } = {},
+): Gate2AgentChild {
   if (!Number.isSafeInteger(tracking.eventTimeoutMs) || tracking.eventTimeoutMs < 1) throw new TypeError('Invalid eventTimeoutMs');
-  const env: NodeJS.ProcessEnv = { ...base };
-  const { fault, legacy } = fixture ?? {};
-  if (fault) env.GATE2_TEST_SCAN = fault.scan;
-  if (legacy) {
-    if (legacy.wire === 'none') delete env.DKG_RFC64_GATE2_FINALIZED_VM_CONFIG;
-    else env.DKG_RFC64_GATE2_FINALIZED_VM_CONFIG = JSON.stringify(legacy.wire);
-    env.DKG_RFC64_GATE2_NETWORK_CHAIN_ID = legacy.expectedChainId ?? 'none';
-    tracking.expectedKind = legacy.expectedKind;
-    tracking.expectedChainId = legacy.expectedChainId;
-  }
   const child = spawn(process.execPath, [
     '--import', 'tsx', '--import', RUNTIME_LOAD_HOOK,
-    ...(fault ? ['--import', fault.preload] : []),
-    CLI_ENTRY, 'rfc64-gate2-adapter', input.role,
+    ...(options.preload ? ['--import', options.preload] : []),
+    CLI_ENTRY, 'rfc64-gate2-adapter', tracking.role,
   ], {
-    cwd, env, ...(fixture && { timeout: fixture.timeout, killSignal: 'SIGKILL' as const }),
+    cwd, env, ...(options.timeout && { timeout: options.timeout, killSignal: 'SIGKILL' as const }),
   });
   return new Gate2AgentChild({ child, ...tracking });
 }

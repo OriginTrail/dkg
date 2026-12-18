@@ -6,7 +6,7 @@ import { buildGate2RuntimeManifestV1 } from '../runtime-provenance.ts';
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { finalizedEnvironment } from '../finalized-mode.ts';
-import { spawnGate2HarnessAgentV1 } from '../two-agent-harness.ts';
+import { gate2Launch, spawnGate2Launch, spawnGate2HarnessAgentV1 } from '../two-agent-harness.ts';
 import { ChildProcessRegistry } from '../../rfc64-persistence-lifecycle/process-lifecycle.js';
 import { runSingleVm } from '../single-asset-vm.ts';
 import { mode } from './finalized-fixture.ts';
@@ -26,13 +26,19 @@ test('real adapter reports off despite inherited settings, and VM after loopback
       repoRoot, sourceCommit, runtimeManifestDigest, registry, role: 'receiver',
       dataDir: join(dir, label), finalizedMode, eventTimeoutMs: 40_000,
     } as const;
-    return spawnGate2HarnessAgentV1(input, {
+    const spec = gate2Launch(input);
+    const env: NodeJS.ProcessEnv = spec.env;
+    if (fault) env.GATE2_TEST_SCAN = fault;
+    if (legacy) {
+      if (legacy === 'none') delete env[key];
+      else env[key] = JSON.stringify(legacy);
+      spec.tracking.expectedKind = legacy === 'none' ? 'off' : 'vm';
+      spec.tracking.expectedChainId = legacy === 'none' ? null : 'otp:20430';
+      env[networkKey] = spec.tracking.expectedChainId ?? 'none';
+    }
+    return spawnGate2Launch(spec, {
       timeout: 45_000,
-      fault: fault ? { preload: resolve(import.meta.dirname, 'failed-head.ts'), scan: fault } : undefined,
-      legacy: legacy && {
-        wire: legacy, expectedKind: legacy === 'none' ? 'off' : 'vm',
-        expectedChainId: legacy === 'none' ? null : 'otp:20430',
-      },
+      ...(fault && { preload: resolve(import.meta.dirname, 'failed-head.ts') }),
     });
   }
   const registry = new ChildProcessRegistry();

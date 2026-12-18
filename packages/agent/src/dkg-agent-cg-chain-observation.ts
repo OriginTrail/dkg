@@ -226,14 +226,23 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     const ctx = options.ctx ?? createOperationContext('system');
     const previous = this.onChainContextGraphFacts.get(incoming.onChainId);
     const replacedFork = decision === 'replace';
+    // A buffered creation event from a retired fork can have a higher
+    // height than its canonical replacement. Only storage can supersede it.
+    if (options.source === 'event' && previous && this.contextGraphForks.has(incoming.onChainId)
+      && onChainContextGraphIdentityDiffers(previous, incoming)) return { isNew: false, changed: false };
     if (!this.admitOnChainContextGraphIdentity(previous, incoming, ctx, replacedFork)) {
       return { isNew: false, changed: false };
     }
+    if (replacedFork) this.contextGraphForks.set(incoming.onChainId, Symbol());
     // The chain now says what this id commits: drop any binding it refutes
     // (ontology claims bound unchecked by older versions, persisted by Cores),
     // before it can make the id look known or answer a reverse lookup, and
     // repair a subscription keyed by this hash that never recorded it.
-    if (incoming.nameHash != null) {
+    if (incoming.nameHash === null && previous?.nameHash !== null) {
+      for (const [localId, row] of this.subscribedContextGraphs) {
+        if (row.onChainId === incoming.onChainId) this.unbindSubscriptionOnChainId(localId);
+      }
+    } else if (incoming.nameHash != null) {
       const cleared = this.clearRefutedOnChainContextGraphBindings(incoming.onChainId, incoming.nameHash);
       if (cleared.length > 0) {
         this.log.info(

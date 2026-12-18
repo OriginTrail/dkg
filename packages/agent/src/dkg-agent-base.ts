@@ -1618,13 +1618,10 @@ export class DKGAgentBase {
     this.gossipSession = new GossipSession();
   }
   protected readonly seenOnChainIds = new Set<string>();
-  /**
-   * Chain-public facts per on-chain Context Graph id (decimal), merged from the
-   * live `ContextGraphCreated` tail and ContextGraphStorage enumeration. Feeds
-   * the `onChain` field of `listContextGraphs` rows and the proof of off-chain
-   * on-chain id claims (indexed by committed name hash for that); never an
-   * authority input on its own.
-   */
+  /** Invalidate outstanding single-slot reads on a proven fork, not an ordinary refresh. */
+  protected readonly contextGraphForks = new Map<string, symbol>();
+  /** Public event and storage facts indexed by decimal slot and name hash for
+   * listContextGraphs and off-chain claim proofs. Never an authority by themselves. */
   protected readonly onChainContextGraphFacts = new SlotFactsIndex<OnChainContextGraphFacts>();
   /** Lazily built ContextGraphStorage id enumeration (historical discovery). */
   protected contextGraphStorageDiscovery?: ContextGraphStorageDiscovery | null;
