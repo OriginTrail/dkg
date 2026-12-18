@@ -17,7 +17,7 @@ import {
   generateEd25519Keypair,
   knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
-import { GraphManager, PrivateContentStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { ChangelogStore, GraphManager, isAtomicGraphReplaceStagingGraph, PrivateContentStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher, TripleStoreAsyncPromoteQueue, assertionScopedGraphUri, computeFlatKCRootV10 } from '../src/index.js';
 import { resolveKnowledgeAssetWorkspaceHead, storeKnowledgeAssetWorkspaceHead, storeKnowledgeAssetOperationPublicQuads } from '../src/workspace-resolution.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
@@ -876,11 +876,16 @@ describe('rootless assertionPullFrom', () => {
   });
 
   it.each([false, true])('guards an oversized private source across archival (changed: %s)', async changed => {
-    const { publisher, store } = await makePublisher();
-    const text = 'x'.repeat(29500);
+    const { publisher, store } = await makePublisher(undefined, !changed);
+    const inner = store instanceof ChangelogStore ? store.innerStore : store;
+    const dropped = vi.spyOn(inner, 'dropGraph');
+    // Exercise the byte limit with fewer RDF terms so CI spends less time
+    // hashing and indexing the same 17.7 MB of public and private data.
+    const count = 150;
+    const text = 'x'.repeat(8_850_000 / count);
     // Keep each projection within its own 10 MiB read limit. Rendering both
     // twice in the old single MODIFY exceeded the 32 MiB update limit.
-    const rows = (prefix: string) => Array.from({ length: 300 }, (_, i) => q(ENTITY_1, prefix + i, '"' + text + '"'));
+    const rows = (prefix: string) => Array.from({ length: count }, (_, i) => q(ENTITY_1, prefix + i, '"' + text + '"'));
     const privateQuads = rows('urn:secret:');
     const source = await seedShared(publisher, store, { publicQuads: rows('urn:public:'), privateQuads });
     const scope = createGraphKnowledgeAssetScope(source.kaUal, source.assertionVersion);
@@ -903,11 +908,15 @@ describe('rootless assertionPullFrom', () => {
       await expect(pending).rejects.toThrow(/changed during archival/);
       expect(await publisher.assertionQueryPrivate(CG, NAME, AGENT)).toHaveLength(0);
     } else {
-      await expect(pending).resolves.toMatchObject({ seededPrivate: 300 });
-      expect(await publisher.assertionQueryPrivate(CG, NAME, AGENT)).toHaveLength(300);
+      await expect(pending).resolves.toMatchObject({ seededPrivate: count });
+      expect(await publisher.assertionQueryPrivate(CG, NAME, AGENT)).toHaveLength(count);
     }
     expect(attempted).toBe(true);
-  }, 60000);
+    const stages = dropped.mock.calls.map(([uri]) => uri).filter(isAtomicGraphReplaceStagingGraph);
+    expect(stages.length).toBeGreaterThan(0);
+    for (const stage of stages) expect(await inner.countQuads(stage)).toBe(0);
+    if (store instanceof ChangelogStore) await expect(store.dropGraph(stages[0]!)).rejects.toThrow(/reserved/);
+  }, 120_000);
 
   it.each(['before', 'after'])('distinguishes a private edit %s archive commit', async when => {
     const { publisher, store } = await makePublisher();

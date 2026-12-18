@@ -59,6 +59,29 @@ export function prepareReplacement(
     copies: 'copies' in transition ? transition.copies : [] };
 }
 
+/** Claim an existing payload before promoting it. A delayed replacement
+ * must lose its lifecycle guard even when the accepted WM is unchanged. */
+export async function claimPublicDraft(
+  store: TripleStore, snapshot: SealSnapshot, graph: string, privateGraph: string,
+  current: Quad[], transition: SealTransition,
+): Promise<void> {
+  assertPublicDraftStore(store);
+  const { subject, graph: meta } = snapshot.lifecycle;
+  const predicate = DKG + 'publicDraftCommit';
+  const object = JSON.stringify(randomUUID());
+  const plan = renderScopedAtomicModify(
+    [{ graph: meta, subjects: [subject], predicates: [predicate] }],
+    [[{ graph: meta, subject, predicate, object }]],
+    [...snapshot.guards, ...transition.guards,
+      ...(transition.kind === 'vm' ? [transition.guard] : []),
+      { kind: 'graph', graph, quads: current },
+      { kind: 'graph', graph: privateGraph, quads: [] },
+      { kind: 'empty-prefix', prefix: graph + ASSERTION_NAMED_GRAPH_PREFIX }],
+  );
+  await commitGuardedModify(store, plan, `ASK { GRAPH <${meta}> { <${subject}> <${predicate}> ${object} } }`,
+    'Public draft changed before promotion');
+}
+
 /** Commit the complete plan once. Only active seals and the lifecycle
  * subject are cleared, so retries preserve previously committed events. */
 export async function commitPublicDraft(

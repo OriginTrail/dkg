@@ -10,6 +10,7 @@ it('stages large verified snapshots and checks exact contents through cleanup', 
   const prior = Array.from({ length: 90 }, (_, i) => q('urn:s:' + i, '"' + 'x'.repeat(50000) + '"'));
   const extra = q('urn:extra', '"later"');
   const removed = prior[0]!;
+  const drop = store.dropGraph.bind(store);
   const dropped = vi.spyOn(store, 'dropGraph');
   try {
     await store.insert(prior);
@@ -38,6 +39,22 @@ it('stages large verified snapshots and checks exact contents through cleanup', 
       [{ kind: 'graph', graph, quads: prior }], apply)).rejects.toThrow('staging unavailable');
     expect(apply).not.toHaveBeenCalled();
     expect(dropped).toHaveBeenCalledTimes(2);
+    const update = store.update.bind(store);
+    let uploads = 0;
+    vi.spyOn(store, 'update').mockImplementation(async (...args) => {
+      if (++uploads === 2) throw new Error('second upload failed');
+      await update(...args);
+    });
+    let stagedRows = 0;
+    dropped.mockImplementationOnce(async (stage) => {
+      stagedRows = await store.countQuads(stage);
+      await drop(stage);
+    });
+    await expect(withBoundedGraphGuards(store, [{ kind: 'graph', graph, quads: prior }], apply))
+      .rejects.toThrow('second upload failed');
+    expect(stagedRows).toBeGreaterThan(0);
+    expect(apply).not.toHaveBeenCalled();
+    expect(await store.countQuads(dropped.mock.calls[2]![0])).toBe(0);
   } finally { await store.close(); }
 });
 

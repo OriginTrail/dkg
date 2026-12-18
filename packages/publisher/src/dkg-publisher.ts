@@ -14,7 +14,7 @@ export type { PublisherAssertionPromoteOptions } from './assertion-promote-types
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
 import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
-import { assertPublicDraftStore, commitPublicDraft, prepareReplacement } from './assertion-public-draft-commit.js';
+import { assertPublicDraftStore, claimPublicDraft, commitPublicDraft, prepareReplacement } from './assertion-public-draft-commit.js';
 import { planPublicDraft, validatePublicDraft } from './assertion-public-draft.js';
 import { DRAFT_VM_BASE, draftVmBaseQuad, readPublicDraftLifecycle, readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readAssertionLifecycleSubjects } from './assertion-lifecycle-subjects.js';
@@ -7877,7 +7877,11 @@ export class DKGPublisher implements Publisher {
         graph, assertUnsealed: () => this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress),
         snapshot, next, archive,
       });
-      if (plan.kind === 'reuse') return { agentAddress };
+      if (plan.kind === 'reuse') {
+        if (publication) await claimPublicDraft(this.store, snapshot, graph,
+          this.privateStore.knowledgeAssetPrivateDraftGraphUri(contextGraphId, agentAddress, name), plan.current, plan.transition);
+        return { agentAddress };
+      }
       assertPublicDraftStore(this.store);
       await this.withWriteLocks([assertionAllocationLockKey(contextGraphId, agentAddress, undefined)], async () => {
         const draft = await this.prepareAssertionDraft(contextGraphId, name, agentAddress, undefined, { lifecycle, allocateKaNumber });

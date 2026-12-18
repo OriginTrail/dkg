@@ -50,7 +50,7 @@ function unconfirmed() {
   return new Error('Offer source does not match the confirmed VM version and reservation');
 }
 
-type DraftPlan = { kind: 'reuse' } |
+type DraftPlan = { kind: 'reuse'; current: Quad[]; transition: SealTransition } |
   { kind: 'replace'; digest: string; storedDigest: string; transition: SealTransition; current: Quad[] };
 
 type PriorSource = { layer: 'local' } | { layer: 'vm' } |
@@ -138,7 +138,7 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
     }
   }
   if (source.layer === 'local' && !sealedDraft) await input.assertUnsealed();
-  if (created && (receipt ? receipt === digest : sealedDraft) && await matches()) return { kind: 'reuse' };
+  if (created && (receipt ? receipt === digest : sealedDraft) && await matches()) return { kind: 'reuse', current: await workingMemory(), transition };
   return { kind: 'replace', digest, storedDigest: await submittedAsStored(), transition,
     current: lifecycle.kind !== 'absent' ? await workingMemory() : [] };
 }

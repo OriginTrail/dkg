@@ -62,7 +62,7 @@ describe('public offer draft replacement', () => {
     }
   });
 
-  it.each(['absent', 'competing', 'graph-only', 'promoted', 'existing', 'append', 'private', 'named', 'unstamped'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
+  it.each(['absent', 'competing', 'graph-only', 'promoted', 'existing', 'reuse', 'append', 'private', 'named', 'unstamped'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
     const { publisher, store } = await makePublisher();
     const replace = (n: number, value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT,
       [q(ENTITY_1, SCHEMA, JSON.stringify(value))], undefined,
@@ -129,6 +129,16 @@ describe('public offer draft replacement', () => {
       await apply(...delayed);
       expect(await snapshot()).toEqual(before);
       expect((await finalize()).publicQuads.map(key)).toEqual([key(q(ENTITY_1, SCHEMA, '"old"'))]);
+      return;
+    }
+    if (initial === 'reuse') {
+      await publisher.withDraftPublication(CG, NAME, undefined, async owner => {
+        await publisher.assertionReplacePublicDraft(CG, NAME, AGENT,
+          [q(ENTITY_1, SCHEMA, '"old"')], undefined, undefined, owner);
+        await apply(...delayed);
+        const seal = await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT });
+        expect(seal.publicQuads.map(key)).toEqual([key(q(ENTITY_1, SCHEMA, '"old"'))]);
+      });
       return;
     }
     if (initial === 'append') {
