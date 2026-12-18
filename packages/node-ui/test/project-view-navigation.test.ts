@@ -782,6 +782,37 @@ describe('ProjectView entity detail navigation', () => {
     }
   });
 
+  it('keeps independent retry timers across graph switches', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const show = (contextGraphId: string) => act(async () => {
+      root.render(React.createElement(ProjectView, { contextGraphId }));
+    });
+    try {
+      apiWrapperMock.fetchContextGraphs.mockResolvedValue({ contextGraphs: [
+        { id: 'cg-test', name: 'Context graph Test' }, { id: 'cg-next', name: 'Next context graph' },
+      ] });
+      read.mockRejectedValueOnce(Object.assign(new Error('busy'), { status: 429, retryAfterMs: 8000 }))
+        .mockRejectedValueOnce(Object.assign(new Error('busy'), { status: 503, retryAfterMs: 12000 }))
+        .mockResolvedValue({ events: [], retryable: false });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await show('cg-next');
+      await show('cg-test');
+      await act(async () => { await vi.advanceTimersByTimeAsync(7999); });
+      expect(read.mock.calls.map(([id]) => id)).toEqual(['cg-test', 'cg-next']);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      await show('cg-next');
+      expect(read.mock.calls.map(([id]) => id)).toEqual(['cg-test', 'cg-next', 'cg-test']);
+      await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+      expect(read.mock.calls.map(([id]) => id)).toEqual(['cg-test', 'cg-next', 'cg-test', 'cg-next']);
+    } finally {
+      vi.useRealTimers();
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
   it('keeps a queued invalidation and a reopened Overview behind one Retry-After deadline', async () => {
     const previous = useAgentsStore.getState().nodeStatus;
     const read = vi.spyOn(peerApi, 'peerPromotions');

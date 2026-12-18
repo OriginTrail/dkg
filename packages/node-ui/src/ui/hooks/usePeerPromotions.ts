@@ -13,18 +13,31 @@ export function usePeerPromotions(contextGraphId: string | undefined, active = t
   const scope = JSON.stringify([contextGraphId, peer]);
   // This timer survives Overview deactivation. Disabling the request itself
   // also covers the automatic initial read on reactivation.
-  const [deadline, setDeadline] = useState<{ scope: string; delay: number } | null>(null);
+  const deadlines = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const [limited, setLimited] = useState<ReadonlySet<string>>(() => new Set());
   const defer = useCallback((error: Parameters<typeof hasRetryDeadline>[0]) => {
     if (!hasRetryDeadline(error)) return false;
-    setDeadline({ scope, delay: Math.min(2_147_483_647, Math.max(1_000, error.retryAfterMs!)) });
+    const delay = Math.min(2_147_483_647, Math.max(1_000, error.retryAfterMs!));
+    clearTimeout(deadlines.current.get(scope));
+    setLimited(previous => new Set(previous).add(scope));
+    deadlines.current.set(scope, setTimeout(() => {
+      deadlines.current.delete(scope);
+      setLimited(previous => {
+        const next = new Set(previous);
+        next.delete(scope);
+        return next;
+      });
+    }, delay));
     return true;
   }, [scope]);
   useEffect(() => {
-    if (!deadline) return;
-    const timer = setTimeout(() => setDeadline(null), deadline.delay);
-    return () => clearTimeout(timer);
-  }, [deadline]);
-  const coolingDown = deadline?.scope === scope;
+    const timers = deadlines.current;
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
+  const coolingDown = limited.has(scope);
   const result = useAbortableFetch(
     signal => peerPromotions(contextGraphId!, signal), [contextGraphId, peer], 0,
     { enabled: active && !coolingDown && Boolean(contextGraphId && peer), scope, retention: 'scope',

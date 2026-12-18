@@ -185,10 +185,10 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     ]);
     const catalog = vi.spyOn(live, 'readRemoteCatalogSealsV1').mockImplementation(async (_p, _s, _id, _signal, eligible) => ({ unknownScope: false, ...await eligible!([{
       row: { sealDigest: 'too-old' }, scope: { authorAddress },
-      payload: { kaUal: 'urn:ka:0', assertionVersion: '1', assertionFinalizedAt: time(50) },
+      payload: { kaUal: 'urn:ka:0', assertionMerkleRoot: '0x' + 'ab'.repeat(32), assertionVersion: '1', assertionFinalizedAt: time(50) },
     }, {
       row: { sealDigest: 'replayed' }, scope: { authorAddress },
-      payload: { kaUal: 'urn:ka:40', assertionVersion: '1', assertionFinalizedAt: time(49) },
+      payload: { kaUal: 'urn:ka:40', assertionMerkleRoot: '0x' + 'ab'.repeat(32), assertionVersion: '1', assertionFinalizedAt: time(49) },
     }] as never) }));
     const reader: Parameters<typeof readPeerPromotions>[0] = {
       store, peerId: '12D3own', keepsContextGraphLocally: () => true, contextGraphExists: async () => true,
@@ -202,7 +202,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     const loadFeed = () => readPeerPromotions(reader, {} as never, contextGraphId);
     const signedRow = (n: number) => ({
       contextGraphId, operation: 'urn:op:' + n, shareOperationId: 'share-' + n, author: '0x' + '55'.repeat(20),
-      time: Date.parse(time(n)), publisherPeerId: '12D3remote', ual: 'urn:ka:' + Math.min(n, 40), version: '1',
+      time: Date.parse(time(n)), publisherPeerId: '12D3remote', ual: 'urn:ka:' + Math.min(n, 40), version: '1', assertionMerkleRoot: '0x' + 'ab'.repeat(32),
     });
     const signed = [0, 40, 41].map(signedRow);
     receipts.mockReturnValue(signed);
@@ -212,6 +212,13 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     // via the feed's partial-success fallback.
     await expect(catalog.mock.results[0]!.value).resolves.toMatchObject({ rows: [] });
     expect(events[0]).toMatchObject({ agentUri: toAgentDid(signed[0]!.author), shareOperationId: 'share-41' });
+    // The same author can commit different content at an identical
+    // coordinate. Neither an on-page nor an older share hides that seal.
+    receipts.mockReturnValueOnce(signed.map(item => ({ ...item, assertionMerkleRoot: '0x' + 'cd'.repeat(32) })));
+    const different = await loadFeed();
+    expect(different.slice(0, 3).map(item => item.eventUri)).toEqual([
+      'urn:dkg:catalog-promotion:too-old', 'urn:dkg:catalog-promotion:replayed', 'urn:op:41',
+    ]);
     // A cached receipt for the same asset but a retired operation cannot
     // confer trust on the still-present, otherwise identical pulled row.
     receipts.mockReturnValueOnce([{ ...signed[0], operation: 'urn:op:retired' }, ...signed.slice(1)]);
@@ -230,7 +237,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     receipts.mockReturnValueOnce([]);
     catalog.mockImplementationOnce(async (_p, _s, _id, _signal, eligible) => ({ unknownScope: false, ...await eligible!([{
       row: { sealDigest: 'below-window' }, scope: { authorAddress },
-      payload: { kaUal: 'urn:ka:40', assertionVersion: '1', assertionFinalizedAt: '2020-01-01T00:00:00.000Z' },
+      payload: { kaUal: 'urn:ka:40', assertionMerkleRoot: '0x' + 'ab'.repeat(32), assertionVersion: '1', assertionFinalizedAt: '2020-01-01T00:00:00.000Z' },
     }] as never) }));
     const filled = await loadFeed();
     expect(filled).toHaveLength(40);
@@ -250,7 +257,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     catalog.mockImplementationOnce(async (_p, _s, _id, _signal, eligible) => ({
       unknownScope: false, ...await eligible!(older.map(n => ({
         row: { sealDigest: 'older-' + n }, scope: { authorAddress },
-        payload: { kaUal: 'urn:ka:' + n, assertionVersion: '1', assertionFinalizedAt: time(55) },
+        payload: { kaUal: 'urn:ka:' + n, assertionMerkleRoot: '0x' + 'ab'.repeat(32), assertionVersion: '1', assertionFinalizedAt: time(55) },
       })) as never),
     }));
     const reconciled = await readPeerPromotionPage(reader, {} as never, contextGraphId, undefined, undefined,

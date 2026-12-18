@@ -162,6 +162,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     };
     expect(await hasShare()).toBe(true);
     const exact: Promise<boolean | undefined>[] = [];
+    const atRetirement: boolean[] = [];
     let removed = false, failed = false;
     agent.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, event => {
       if (event.contextGraphId !== CG_ID || event.source !== (mode === 'publish' ? 'publish' : 'cleanup')
@@ -169,7 +170,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
       if (event.operation === 'published_twin_retired') {
         // This publication has retired its own KA. The unrelated peer
         // operation is removed by the subsequent family-wide sweep.
-        expect(removed).toBe(false);
+        atRetirement.push(removed);
         exact.push(hasShare());
         return;
       }
@@ -220,6 +221,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
 
     expect(await visible()).toBe(false);
     deletion.mockRestore();
+    expect(atRetirement).toEqual([false]);
     expect(await Promise.all(exact)).toEqual([false]);
     expect(completed).toEqual([true]);
     expect(await Promise.all(observations)).toEqual([false]);

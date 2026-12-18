@@ -1503,12 +1503,17 @@ export class SharedMemoryHandler {
             senderAgentAddress = undefined;
           }
         }
+        const merkleRoot = computeFlatKCRootV10(
+          normalized.map((quad) => ({ ...quad, graph: '' })),
+          privateMerkleRoot?.length ? [privateMerkleRoot] : [],
+        );
         const creditVerifiedGossip = () => {
           // The live transport bound the peer and the gated envelope authenticated
           // the sender. Never infer either from replicated RDF or unsigned gossip.
           if (context.authenticatedSender && senderAgentAddress) {
             rememberVerifiedPromotion(this.store, { contextGraphId, subGraphName, shareOperationId,
               publisherPeerId, author: senderAgentAddress, time: operationTimestamp.getTime(),
+              assertionMerkleRoot: ethers.hexlify(merkleRoot),
               ual: contentScope.ual, version: String(contentScope.assertionVersion) });
           }
         };
@@ -1521,10 +1526,6 @@ export class SharedMemoryHandler {
             }))
           : undefined;
         const persistLocallyTrustedControls = async (): Promise<void> => {
-          const merkleRoot = computeFlatKCRootV10(
-            normalized.map((quad) => ({ ...quad, graph: '' })),
-            privateMerkleRoot?.length ? [privateMerkleRoot] : [],
-          );
           await replaceLocallyTrustedKnowledgeAssetControlEnvelope(
             this.store,
             contentScope.ual,

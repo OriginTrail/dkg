@@ -141,7 +141,7 @@ export async function readPeerPromotionPage(
   const receipts = verifiedPromotionEvidence(agent.store, contextGraphId);
   // UALs already identify the author. A workspace operation may have
   // been relayed by a different signer from the catalog seal's writer.
-  const identity = (ual: string, version: string) => JSON.stringify([ual, version]);
+  const identity = (ual: string, version: string, root: string) => JSON.stringify([ual, version, root]);
   const inspect = (row: Record<string, unknown>) => {
     const eventUri = term(row.op);
     const subjectUri = term(row.subject);
@@ -167,7 +167,7 @@ export async function readPeerPromotionPage(
     const item = inspect(row);
     if (!item) return;
     const { eventUri, subjectUri, publishedAt, subGraph, agentUri, shareOperationId, key, ual, version, receipt } = item;
-    if (receipt && !subGraph) published.add(identity(ual, version));
+    if (receipt && !subGraph) published.add(identity(ual, version, receipt.assertionMerkleRoot));
     events.set(key, { eventUri, subjectUri, publishedAt, kind: 'promoted', subGraph,
       ...(receipt ? { agentUri, shareOperationId } : { agentUri: '', unverified: true as const }) });
   };
@@ -175,11 +175,11 @@ export async function readPeerPromotionPage(
   if (persistence) {
     signal?.throwIfAborted();
     const byPair = new Map(receipts.filter(row => !row.subGraphName && row.publisherPeerId !== agent.peerId)
-      .map(row => [identity(row.ual, row.version), row.operation]));
+      .map(row => [identity(row.ual, row.version, row.assertionMerkleRoot), row.operation]));
     const catalog = await readRemoteCatalogSealsV1(persistence, agent.store, contextGraphId, signal,
       async batch => {
         const key = ({ payload }: typeof batch[number]) =>
-          identity(payload.kaUal, String(payload.assertionVersion));
+          identity(payload.kaUal, String(payload.assertionVersion), payload.assertionMerkleRoot);
         const unmatched = batch.filter(entry => !published.has(key(entry)));
         if (!unmatched.length || (result.bindings?.length ?? 0) < window) return { rows: unmatched };
         // One operation per candidate keeps the read bounded. A stale
@@ -194,7 +194,7 @@ export async function readPeerPromotionPage(
           if (!matches) return { denied: true, rows: [] };
           for (const row of matches.bindings ?? []) {
             const item = inspect(row);
-            if (item?.receipt && !item.subGraph) older.add(identity(item.ual, item.version));
+            if (item?.receipt && !item.subGraph) older.add(identity(item.ual, item.version, item.receipt.assertionMerkleRoot));
           }
         }
         return { rows: unmatched.filter(entry => !older.has(key(entry))) };
@@ -215,7 +215,7 @@ export async function readPeerPromotionPage(
     unknown = catalog.unknownScope;
     for (const { scope, row, payload } of catalog.rows) {
       const agentUri = toAgentDid(scope.authorAddress);
-      if (published.has(identity(payload.kaUal, String(payload.assertionVersion)))) continue;
+      if (published.has(identity(payload.kaUal, String(payload.assertionVersion), payload.assertionMerkleRoot))) continue;
       const eventUri = 'urn:dkg:catalog-promotion:' + row.sealDigest;
       // A successor reissues the whole head. Never re-date older assets to
       // its issuance time or to the time the receiver happened to replay it.
