@@ -6,6 +6,9 @@
     "test": {
       "inputs": [
         "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/docs/use-dkg/chat-working-memory.rq",
+        "$TURBO_ROOT$/docs/use-dkg/read-agent-working-memory.sh",
+        "$TURBO_ROOT$/docs/use-dkg/read-operator-working-memory.sh",
         "$TURBO_ROOT$/scripts/testing/package.json",
         "$TURBO_ROOT$/scripts/testing/snapshot-storage.ts",
         "$TURBO_ROOT$/scripts/testing/ka-vm-publish.ts",
@@ -17,6 +20,9 @@
     "test:coverage": {
       "inputs": [
         "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/docs/use-dkg/chat-working-memory.rq",
+        "$TURBO_ROOT$/docs/use-dkg/read-agent-working-memory.sh",
+        "$TURBO_ROOT$/docs/use-dkg/read-operator-working-memory.sh",
         "$TURBO_ROOT$/vitest.coverage.ts",
         "$TURBO_ROOT$/scripts/lib/coverage-scope.mjs",
         "$TURBO_ROOT$/scripts/testing/ka-vm-publish.ts",

@@ -102,7 +102,7 @@ The restart-readiness fix is currently source-only; check the installed release 
 
 ## Read your Working Memory through SPARQL
 
-The daemon saves chat turns in the default agent’s Working Memory. The [operator example](./read-operator-working-memory.sh) runs the [chat query](./chat-working-memory.rq) with the local node operator token and omits `agentAddress`. Run it from the repository root to read the ten most recent exchanges.
+The daemon saves chat turns in the default agent’s Working Memory. The [operator example](./read-operator-working-memory.sh) runs the [chat query](./chat-working-memory.rq) with the local node operator token and omits `agentAddress`. Run it from the repository root to read the ten most recent exchanges. The command uses `--assertion-name chat-turns` so a migration backup in another draft cannot duplicate a reply. Omit `--assertion-name` to search across the caller’s drafts.
 
 ```sh
 sh docs/use-dkg/read-operator-working-memory.sh

@@ -46,7 +46,7 @@ afterAll(async () => {
   await stopLiveDaemon(daemon);
 });
 
-type Scope = Pick<QueryOptions, 'view' | 'agentAddress' | 'includeSharedMemory'> & { includeWorkspace?: boolean };
+type Scope = Pick<QueryOptions, 'view' | 'assertionName' | 'agentAddress' | 'includeSharedMemory'> & { includeWorkspace?: boolean };
 
 async function select(who: DaemonClient, contextGraphId: string, sparql: string, scope: Scope) {
   const body = await post(who, '/api/query', { sparql, contextGraphId, ...scope });
@@ -78,9 +78,19 @@ it('reads a completed chat reply through HTTP and the built CLI file command', a
   const assistantReply = 'Final-' + turnId;
   const payload = { sessionId, turnId, userMessage };
   await post(daemon, PERSIST_TURN, { ...payload, assistantReply: 'Working on it', persistenceState: 'pending' });
+  // Keep a copy of the pending exchange in a second assertion, as a
+  // migration does before the active assertion receives its completion.
+  const active = { view, assertionName: 'chat-turns' } as const;
+  const pending = await select(daemon, 'agent-context', 'SELECT ?subject ?predicate ?object WHERE { ?subject ?predicate ?object }', active);
+  expect(pending.length).toBeGreaterThan(0);
+  await post(daemon, '/api/knowledge-assets', {
+    contextGraphId: 'agent-context', name: 'chat-backup', finalize: false, quads: pending,
+  });
   const saved = await post(daemon, PERSIST_TURN, { ...payload, assistantReply, persistenceState: 'stored' });
   expect(saved.transitioned).toBe(true);
-  const rows = (await select(daemon, 'agent-context', documentedChatQuery, { view }))
+  const backup = await select(daemon, 'agent-context', documentedChatQuery, { view, assertionName: 'chat-backup' });
+  expect(backup.map(row => row.reply)).toContain('"Working on it"');
+  const rows = (await select(daemon, 'agent-context', documentedChatQuery, active))
     .filter(row => row.user === JSON.stringify(userMessage));
   expect(rows.map(row => row.reply)).toEqual([JSON.stringify(assistantReply)]);
   const { stdout, stderr } = await guideExample('operator');

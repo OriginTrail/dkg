@@ -26,10 +26,14 @@ it('rejects ambiguous scope before I/O and preserves separate working and shared
         code: 'commander.conflictingOption',
       });
     }
+    await expect(run('agent-context', '--assertion-name', 'chat-turns', '-q', 'ASK {}')).rejects.toThrow('invalid arguments');
+    await expect(run('agent-context', '--working-memory', '--assertion-name', ' ', '-q', 'ASK {}')).rejects.toThrow('invalid arguments');
     expect(connect).not.toHaveBeenCalled();
     await run('agent-context', '--working-memory', '-q', 'ASK {}');
     expect(query).toHaveBeenCalledTimes(1);
     expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { view: 'working-memory' });
+    await run('agent-context', '--working-memory', '--assertion-name', 'chat-turns', '-q', 'ASK {}');
+    expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { view: 'working-memory', assertionName: 'chat-turns' });
     await run('agent-context', '-q', 'ASK {}');
     expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { includeSharedMemory: false });
     await run('agent-context', '--include-shared-memory', '-q', 'ASK {}');

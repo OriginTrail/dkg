@@ -215,11 +215,15 @@ program
   .description('Run a SPARQL query against a context graph (or all)')
   .option('-q, --sparql <query>', 'SPARQL query string')
   .option('-f, --file <path>', 'File containing SPARQL query')
+  .option('--assertion-name <name>', 'Limit --working-memory to one assertion, such as chat-turns')
   .addOption(new Option('--working-memory', 'Read the authenticated agent’s drafts in a single context graph')
     .conflicts('includeSharedMemory'))
   .option('--include-shared-memory', 'Include shared (unpublished) memory in the query - use for data promoted through the KA lifecycle before on-chain registration')
   .action(async (contextGraph: string | undefined, opts: ActionOpts) => {
     try {
+      if (opts.assertionName !== undefined && (!opts.workingMemory || !opts.assertionName.trim())) {
+        throw new Error('--assertion-name requires --working-memory and a nonempty name');
+      }
       if (opts.workingMemory && (!contextGraph || contextGraph === 'all')) {
         throw new Error('--working-memory requires one context graph');
       }
@@ -236,7 +240,7 @@ program
       }
 
       const { result } = await client.query(sparql, contextGraph, opts.workingMemory
-        ? { view: 'working-memory' }
+        ? { view: 'working-memory', ...(opts.assertionName ? { assertionName: opts.assertionName } : {}) }
         : { includeSharedMemory: Boolean(opts.includeSharedMemory) });
 
       if (result?.type === 'bindings' && result.bindings) {
