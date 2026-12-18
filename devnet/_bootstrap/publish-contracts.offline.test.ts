@@ -1,53 +1,38 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { expect, it, vi } from 'vitest';
-import { publishViaCli, expectPublishSuccess, parsePublishResult, KaPublishCommandError, runKaPublishLifecycle } from './harness.js';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { publishViaCli, KaPublishCommandError } from './harness.js';
 
-it('parses unsuccessful output without asserting and retains explicit positive gates', () => {
-  const failed = parsePublishResult('Status: FAILED\nKA ID: 42');
-  expect(failed.status).toBe('failed');
-  expect(() => expectPublishSuccess(failed)).toThrow();
-  for (const id of ['', 'KA ID: 0']) {
-    expect(() => expectPublishSuccess(parsePublishResult('Status: confirmed\n' + id))).toThrow();
-  }
-  const good = parsePublishResult('Status: Finalized\nKC ID: 12\nTx hash: 0xabc');
-  expect(expectPublishSuccess(good)).toMatchObject({ kaId: 12n, txHash: '0xabc', status: 'finalized' });
-});
-
-const opts = { kaName: 'asset', contextGraphId: 'cg', inputFile: 'fixture.nq' };
-it('leaves zero-exit declines to the caller’s status check', async () => {
-  const result = await runKaPublishLifecycle(async args => ({
-    code: 0, stdout: args[1] === 'publish' ? 'Status: declined\nKA ID: 42' : '', stderr: '',
-  }), opts);
-  expect(result).toMatchObject({ status: 'declined', kaId: 42n });
-  expect(() => expectPublishSuccess(result)).toThrow();
-});
+const node = { home: '/node1', apiPort: 9201 };
+const ok = JSON.stringify({ status: 'Confirmed', kaId: '42' });
 
 it.each(['create', 'publish'])('preserves the failed %s command and skips subsequent steps', async step => {
-  const failed = { code: 2, stdout: 'Status: declined\nKA ID: 42', stderr: 'refused' };
-  const calls: string[] = [];
-  const attempt = runKaPublishLifecycle(async args => {
-    calls.push(args[1]!);
-    return args[1] === step ? failed : { code: 0, stdout: '', stderr: '' };
-  }, opts);
+  const failed = { code: 2, stdout: 'Status: declined', stderr: 'refused' };
+  const calls = mockCli(failed.stdout, step);
+  const attempt = publishViaCli(node, 'cg', 'file');
   await expect(attempt).rejects.toBeInstanceOf(KaPublishCommandError);
   await expect(attempt).rejects.toMatchObject({ step, ...failed });
-  expect(calls).toEqual(step === 'create' ? ['create'] : ['create', 'publish']);
+  expect(calls.map(args => args[1])).toEqual(step === 'create' ? ['create'] : ['create', 'publish']);
 });
 
 vi.mock('node:child_process', async importOriginal => ({
   ...await importOriginal<typeof import('node:child_process')>(), spawn: vi.fn(),
 }));
 
-function mockCli(stdout: string) {
+function mockCli(stdout: string, fail?: string) {
   const calls: string[][] = [];
-  vi.mocked(spawn).mockImplementation((_cmd, args) => {
+  vi.mocked(spawn).mockClear().mockImplementation((_cmd, args) => {
     const argv = Array.isArray(args) ? args.slice(1) : [];
     calls.push(argv);
     const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
     queueMicrotask(() => {
-      if (argv[1] === 'publish') child.stdout.emit('data', stdout);
-      child.emit('close', 0);
+      const failed = argv[1] === fail;
+      if (failed || argv[1] === 'publish') child.stdout.emit('data', stdout);
+      if (failed) child.stderr.emit('data', 'refused');
+      child.emit('close', failed ? 2 : 0);
     });
     return child as ReturnType<typeof spawn>;
   });
@@ -55,38 +40,65 @@ function mockCli(stdout: string) {
 }
 
 it.each([
-  ['declined', 'KA ID: 42', false], ['failed', 'KA ID: 42', false],
-  ['confirmed', '', false], ['confirmed', 'KA ID: 0', false],
-  ['confirmed', 'KA ID: 42', true], ['tentative', 'KA ID: 42', true], ['finalized', 'KA ID: 42', true],
-] as const)('publishViaCli checks zero-exit %s %s', async (status, id, succeeds) => {
-  const kaName = succeeds ? 'Status: failed KA ID: 99' : 'Status: confirmed KA ID: 99';
-  const calls = mockCli(`Knowledge asset VM publish complete:
-  Name:    ${kaName}
-  ${id}
-  Tx hash: 0xaabb
-  Status:  ${status}
-`);
-  const result = publishViaCli({ home: '.', apiPort: 9200 }, 'cg', 'fixture.nq', { kaName });
-  if (succeeds) await expect(result).resolves.toMatchObject({ status, kaId: 42n, txHash: '0xaabb' });
-  else await expect(result).rejects.toThrow(/ka publish/);
-  expect(calls.map(args => args[1])).toEqual(['create', 'publish']);
+  ['declined', '42'], ['failed', '42'], ['confirmed', undefined], ['confirmed', '0'],
+  ['confirmed', '-2'], ['confirmed', '2e3'], ['confirmed', 1.5], ['confirmed', Number.MAX_SAFE_INTEGER + 1],
+] as const)('rejects a zero-exit publish with %s and id %s', async (status, kaId) => {
+  mockCli(`Status: confirmed\nKA ID: 99\n${JSON.stringify({ status, kaId })}`);
+  await expect(publishViaCli(node, 'cg', 'file')).rejects.toThrow(/ka publish/);
 });
 
-it.each([undefined, 120_000])('retains subgraph arguments and caller timeout %s on both steps', async timeoutMs => {
-  const calls = mockCli('  Status: confirmed\n  KA ID: 42');
+it.each(['Confirmed', 'finalized', 'tentative'])('reads the last JSON result for %s', async status => {
+  const kaId = '90071992547409931234';
+  const raw = `Status: declined\nKA ID: 42\n${JSON.stringify({ status, kaId, txHash: '0xaabb' }, null, 2)}\n`;
+  mockCli(raw);
+  await expect(publishViaCli(node, 'cg', 'file')).resolves.toEqual({
+    status: status.toLowerCase(), kaId: BigInt(kaId), txHash: '0xaabb', raw,
+  });
+});
+
+it.each([undefined, 120_000, 240_000])('retains node, scope and timeout %s on both commands', async timeoutMs => {
+  const calls = mockCli(ok);
   const extra = ['--sub-graph-name', 'notes'];
+  const target = timeoutMs ? { home: '/node2', apiPort: 9202 } : node;
+  const signed = '{"signature":"0xab"}';
   const timer = vi.spyOn(globalThis, 'setTimeout');
   try {
-    await publishViaCli({ home: '.', apiPort: 9200 }, 'cg', 'fixture.nq', {
+    await publishViaCli(target, 'cg', 'fixture.nq', {
       kaName: 'asset', subGraphName: 'notes', timeoutMs,
-      preSignedAuthorAttestation: 'signed', publishEpochs: 3, publisherNodeIdentityId: 0n,
+      preSignedAuthorAttestation: signed, publishEpochs: 3, publisherNodeIdentityId: 0n,
     });
     expect(timer.mock.calls.map(call => call[1])).toEqual([timeoutMs ?? 60_000, timeoutMs ?? 60_000]);
   } finally { timer.mockRestore(); }
   expect(calls).toEqual([
-    ['ka', 'create', 'asset', '--context-graph-id', 'cg', '--input-file', 'fixture.nq', '--share', ...extra, '--pre-signed-author-attestation', 'signed'],
-    ['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra, '--publish-epochs', '3', '--publisher-node-identity-id', '0'],
+    ['ka', 'create', 'asset', '--context-graph-id', 'cg', '--input-file', 'fixture.nq', '--share', ...extra, '--pre-signed-author-attestation', signed],
+    ['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra, '--publish-epochs', '3', '--publisher-node-identity-id', '0', '--json'],
   ]);
+  for (const call of vi.mocked(spawn).mock.calls) {
+    expect(call[2]).toMatchObject({ env: { DKG_HOME: target.home, DKG_API_PORT: String(target.apiPort) } });
+  }
+});
+
+it.each(['', '   ', 'null', ' null ', 'false', '[]'])('rejects explicit attestation %j before staging', async preSignedAuthorAttestation => {
+  const calls = mockCli(ok);
+  await expect(publishViaCli(node, 'cg', 'file', { preSignedAuthorAttestation })).rejects.toThrow(/attestation/);
+  expect(calls).toEqual([]);
+});
+
+it.each(['json', 'yaml'])('checks the supplied %s attestation file before staging', async extension => {
+  const dir = mkdtempSync(join(tmpdir(), 'devnet-publish-'));
+  try {
+    const file = join(dir, `signed.${extension}`);
+    const calls = mockCli(ok);
+    writeFileSync(file, 'null');
+    const publish = () => publishViaCli(node, 'cg', 'file', { preSignedAuthorAttestation: file });
+    await expect(publish()).rejects.toThrow(/attestation/);
+    expect(calls).toEqual([]);
+    writeFileSync(file, extension === 'json' ? '{"signature":"0xab"}' : 'signature: "0xab"');
+    await publish();
+    expect(calls[0]!.slice(-2)).toEqual(['--pre-signed-author-attestation', file]);
+    expect(calls[1]).not.toContain(file);
+    for (const args of calls) expect(args).not.toContain('--sub-graph-name');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 it.each(['', '  '])('refuses empty subgraph %j before either command', async subGraphName => {
@@ -99,29 +111,12 @@ it.each(['', '  '])('refuses empty subgraph %j before either command', async sub
 it.each(['--sub-graph-name', '--sub-graph', '--context-graph-id', '--context-graph', '-c'])(
   'rejects a second graph scope via %s before staging either command', async flag => {
     for (const extraArgs of [[flag, 'other'], [flag + '=other']]) {
-      const cli = vi.fn();
-      const obsolete = { subGraphName: 'notes', extraArgs };
-      const creation = { ...opts, createArgs: extraArgs };
-      const publication = { ...opts, publishArgs: extraArgs };
       const calls = mockCli('');
-      await expect(publishViaCli({ home: '.', apiPort: 9200 }, 'cg', 'file', obsolete)).rejects.toThrow(/scope/);
+      for (const key of ['extraArgs', 'createArgs', 'publishArgs']) {
+        const obsolete = { subGraphName: 'notes', [key]: extraArgs };
+        await expect(publishViaCli(node, 'cg', 'file', obsolete)).rejects.toThrow(/scope/);
+      }
       expect(calls).toEqual([]);
-      await expect(runKaPublishLifecycle(cli, creation)).rejects.toThrow(/scope/);
-      await expect(runKaPublishLifecycle(cli, publication)).rejects.toThrow(/scope/);
-      expect(cli).not.toHaveBeenCalled();
     }
   },
 );
-
-it.each([undefined, 'notes'])('uses one lifecycle scope %s without dropping unrelated flags', async subGraphName => {
-  const calls: string[][] = [];
-  await runKaPublishLifecycle(async args => {
-    calls.push(args);
-    return { code: 0, stdout: 'Status: declined', stderr: '' };
-  }, { ...opts, subGraphName, publishEpochs: 3, publisherNodeIdentityId: 0n, preSignedAuthorAttestation: '-commitment.json' });
-  const scope = subGraphName ? ['--sub-graph-name', subGraphName] : [];
-  expect(calls[0]).toEqual(['ka', 'create', opts.kaName, '--context-graph-id', opts.contextGraphId,
-    '--input-file', opts.inputFile, '--share', ...scope, '--pre-signed-author-attestation', '-commitment.json']);
-  expect(calls[1]).toEqual(['ka', 'publish', opts.kaName, '--context-graph-id', opts.contextGraphId,
-    ...scope, '--publish-epochs', '3', '--publisher-node-identity-id', '0']);
-});

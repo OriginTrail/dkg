@@ -48,7 +48,7 @@ import {
   detectDevnet,
   ensureAllIdentities,
   runDkgCli,
-  runKaPublishLifecycle,
+  publishViaCli,
   waitFor,
   type CliResult,
   type DevnetNode,
@@ -343,13 +343,9 @@ describe('KA numbering is durable protocol state', () => {
     const inputFile = join(dir, `${slug}.nt`);
     writeFileSync(inputFile, `<urn:test:node-store-persistence:${slug}> <https://schema.org/name> "durable ka number" .\n`, 'utf8');
 
-    const result = await runKaPublishLifecycle((args) => runDkgCli(publisher, args, 240_000), {
-      kaName: unique('nsp-ka'),
-      contextGraphId: contextGraphId!,
-      inputFile,
+    const result = await publishViaCli(publisher, contextGraphId!, inputFile, {
+      kaName: unique('nsp-ka'), timeoutMs: 240_000,
     });
-    expect(['confirmed', 'finalized', 'tentative'], `publish status ${result.status}\n${result.raw}`).toContain(result.status);
-    expect(result.kaId, `publish surfaced no KA id\n${result.raw}`).toBeGreaterThan(0n);
 
     // The counter moved forward and is stored in the dashboard file (same file).
     expect(kaTotal(), 'ka_numbers did not advance across a publish').toBeGreaterThan(kaBefore);

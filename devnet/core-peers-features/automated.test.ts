@@ -41,12 +41,11 @@
  * waits a couple of reconcile sweeps).
  */
 import { describe, it, expect, beforeAll } from 'vitest';
-import { spawn } from 'node:child_process';
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import * as http from 'node:http';
 import { ethers } from 'ethers';
-import { runKaPublishLifecycle } from '../_bootstrap/harness';
+import { publishViaCli } from '../_bootstrap/harness';
 import * as lifecycle from '../_bootstrap/node-lifecycle';
 
 // ───────────────────────────── constants ─────────────────────────────────
@@ -201,31 +200,6 @@ async function restoreNodeIfDown(num: number, node: DevnetNode, label: string, t
 }
 
 // ───────────────────────────── publish helpers ───────────────────────────
-function runDkgCli(node: DevnetNode, args: string[], timeoutMs = 120_000): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise((resolveResult, rejectResult) => {
-    const child = spawn(process.execPath, [join(REPO_ROOT, 'packages/cli/dist/cli.js'), ...args], {
-      cwd: REPO_ROOT,
-      env: { ...process.env, DKG_NO_BLUE_GREEN: '1', DKG_HOME: node.home, DKG_API_PORT: String(node.apiPort) },
-    });
-    let stdout = '';
-    let stderr = '';
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      rejectResult(new Error(`dkg CLI timeout after ${timeoutMs}ms: ${args.join(' ')}`));
-    }, timeoutMs);
-    child.stdout?.on('data', (d) => (stdout += d.toString()));
-    child.stderr?.on('data', (d) => (stderr += d.toString()));
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolveResult({ code: code ?? -1, stdout, stderr });
-    });
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      rejectResult(err);
-    });
-  });
-}
-
 /** Write a unique nquads file and return its path + the subject we can later look for in VM. */
 function makeWitnessFile(name: string): { path: string; subject: string; literal: string } {
   const dir = join(__dirname, 'turns');
@@ -247,30 +221,11 @@ let publishSeq = 0;
 
 async function publishFromCore(node: DevnetNode, name: string): Promise<{ subject: string; literal: string; kaId?: string; status: string }> {
   const witness = makeWitnessFile(name);
-  // #1410 replaced the one-shot `dkg publish <cg> --file` with the KA
-  // lifecycle CLI (`ka create --share` then `ka publish`) — argument arrays +
-  // Status:/KA ID: stdout parsing live in the shared runKaPublishLifecycle
-  // (../_bootstrap/harness), which returns status lowercased; this suite keeps
-  // its own CLI spawn (120s timeout).
-  const result = await runKaPublishLifecycle((args) => runDkgCli(node, args), {
-    kaName: `cpf-pub-${Date.now().toString(36)}-${++publishSeq}`,
-    contextGraphId: CONTEXT_GRAPH,
-    inputFile: witness.path,
+  const result = await publishViaCli(node, CONTEXT_GRAPH, witness.path, {
+    kaName: `cpf-pub-${Date.now().toString(36)}-${++publishSeq}`, timeoutMs: 120_000,
   });
   const status = result.status;
-  const kaId = result.kaId !== undefined ? String(result.kaId) : undefined;
-  // Greedy publish-outcome gate: exit 0 is not proof of a real publish. Pin a
-  // known success status and a positive kaId so a failed/'unknown' status or a
-  // missing "KA ID:" line fails here instead of passing as a green publish.
-  const publishOk = ['confirmed', 'finalized', 'tentative'];
-  expect(
-    publishOk,
-    `publish status="${status}", expected one of ${publishOk.join('/')}\n${result.raw}`,
-  ).toContain(status);
-  expect(
-    BigInt(kaId ?? '0'),
-    `publish surfaced no positive "KA ID:" (kaId="${kaId}")\n${result.raw}`,
-  ).toBeGreaterThan(0n);
+  const kaId = String(result.kaId);
   return { subject: witness.subject, literal: witness.literal, kaId, status };
 }
 

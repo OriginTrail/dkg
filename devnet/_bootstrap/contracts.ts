@@ -2,33 +2,29 @@ import { ethers } from 'ethers';
 import { createRequire } from 'node:module';
 
 const load = createRequire(import.meta.url);
-export const CONTRACTS = {
-  Hub: { source: 'configured' },
-  DKGKnowledgeAssets: { source: 'asset' },
-  DKGPublishingConvictionNFT: { source: 'hub' },
-  Token: { source: 'hub' },
-  EpochStorageV8: { source: 'hub', abi: 'EpochStorage' },
-  Chronos: { source: 'hub' },
-  RandomSamplingStorage: { source: 'hub' },
-  StakingV10: { source: 'hub' },
-  ParametersStorage: { source: 'hub' },
-  IdentityStorage: { source: 'hub' },
-  ProfileStorage: { source: 'hub' },
-  ContextGraphs: { source: 'hub', optional: true },
-  ContextGraphWaiverStorage: { source: 'hub', optional: true },
-  PublishingConviction: { source: 'hub', onDemand: true },
-  PublishingConvictionStorage: { source: 'abi' },
-  ContextGraphStorage: { source: 'facade' },
+export const ABI_FILES = {
+  Hub: 'Hub',
+  DKGKnowledgeAssets: 'DKGKnowledgeAssets',
+  DKGPublishingConvictionNFT: 'DKGPublishingConvictionNFT',
+  Token: 'Token',
+  EpochStorageV8: 'EpochStorage',
+  Chronos: 'Chronos',
+  RandomSamplingStorage: 'RandomSamplingStorage',
+  StakingV10: 'StakingV10',
+  ParametersStorage: 'ParametersStorage',
+  IdentityStorage: 'IdentityStorage',
+  ProfileStorage: 'ProfileStorage',
+  ContextGraphs: 'ContextGraphs',
+  ContextGraphWaiverStorage: 'ContextGraphWaiverStorage',
+  PublishingConviction: 'PublishingConviction',
+  PublishingConvictionStorage: 'PublishingConvictionStorage',
+  ContextGraphStorage: 'ContextGraphStorage',
 } as const;
-export type TrackedContractName = keyof typeof CONTRACTS;
-export type HubContractName = {
-  [K in TrackedContractName]: typeof CONTRACTS[K]['source'] extends 'facade' | 'abi' ? never : K
-}[TrackedContractName];
+export type TrackedContractName = keyof typeof ABI_FILES;
 
 /** Read the same tracked ABI JSON as the local contracts. No deployment or RPC needed. */
 export function contractInterface(name: TrackedContractName): ethers.Interface {
-  const entry = CONTRACTS[name];
-  const basename = 'abi' in entry ? entry.abi : name;
+  const basename = ABI_FILES[name];
   const abi: ethers.JsonFragment[] = load(`../../packages/evm-module/abi/${basename}.json`);
   return new ethers.Interface(abi);
 }

@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { CONTRACTS, contractInterface, findReceiptEvent, receiptEvents } from '../_bootstrap/contracts.js';
+import { ABI_FILES, contractInterface, findReceiptEvent, receiptEvents } from '../_bootstrap/contracts.js';
 import { ethers } from 'ethers';
 import { bindTrackedContract, contractAt, createdAccountId, devnetHandles, loadContractAddresses, requiredHubContract } from './harness.js';
 
@@ -24,11 +24,9 @@ it('selects a tracked interface by default and respects explicit overrides', asy
     DKGKnowledgeAssets: '0x' + '44'.repeat(20), RandomSamplingStorage: '0x' + '55'.repeat(20),
   } };
   try {
-    for (const name of ['ContextGraphs', 'PublishingConviction'] as const) {
-      expect(await contractAt(state, name).getAddress()).toBe(state.addrs[name]);
-      for (const addrs of [{}, { [name]: ethers.ZeroAddress }]) {
-        expect(() => contractAt({ provider, addrs }, name)).toThrow('contract ' + name + ' not resolved');
-      }
+    expect(await contractAt(state, 'ContextGraphs').getAddress()).toBe(state.addrs.ContextGraphs);
+    for (const addrs of [{}, { ContextGraphs: ethers.ZeroAddress }]) {
+      expect(() => contractAt({ provider, addrs }, 'ContextGraphs')).toThrow('contract ContextGraphs not resolved');
     }
     const iface = contractAt(state, 'ContextGraphWaiverStorage').interface;
     // Independent fixture from contracts/storage/ContextGraphWaiverStorage.sol.
@@ -131,22 +129,26 @@ it('resolves PCA logic only on demand and preserves the RPC failure', async () =
   const address = '0x' + '77'.repeat(20);
   const hubAbi = contractInterface('Hub');
   const requiredFailure = new Error('transfer RPC offline');
-  let lookups = 0;
+  const lookups: string[] = [];
   vi.spyOn(provider, 'call').mockImplementation(async tx => {
     const parsed = hubAbi.parseTransaction({ data: String(tx.data) })!;
     if (parsed.args[0] === 'PublishingConviction') {
-      if (++lookups > 1) throw requiredFailure;
+      lookups.push(`${parsed.name}/${parsed.args[0]}`);
+      if (lookups.length > 1) throw requiredFailure;
     }
     return ethers.zeroPadValue(address, 32);
   });
   try {
     const { addrs, hub } = await loadContractAddresses(provider, configured);
     expect(addrs).not.toHaveProperty('PublishingConviction');
+    expect(lookups).toEqual([]);
+    // @ts-expect-error On-demand contracts are also rejected at runtime for untyped callers.
+    expect(() => contractAt({ provider, addrs }, 'PublishingConviction')).toThrow(/requiredHubContract/);
     const logic = await requiredHubContract({ hub, provider }, 'PublishingConviction');
     expect(await logic.getAddress()).toBe(address);
     expect(logic.interface.getFunction('registerAgents')).toBeTruthy();
     await expect(requiredHubContract({ hub, provider }, 'PublishingConviction')).rejects.toBe(requiredFailure);
-    expect(lookups).toBe(2);
+    expect(lookups).toEqual(['getContractAddress/PublishingConviction', 'getContractAddress/PublishingConviction']);
   } finally { provider.destroy(); }
 });
 
@@ -200,7 +202,7 @@ it('binds the storage address exposed by the ContextGraphs facade', async () => 
 });
 
 it('loads every mapped ABI, including the versioned epoch registry name', () => {
-  for (const name of Object.keys(CONTRACTS) as Array<keyof typeof CONTRACTS>) {
+  for (const name of Object.keys(ABI_FILES) as Array<keyof typeof ABI_FILES>) {
     expect(contractInterface(name).fragments.length, name).toBeGreaterThan(0);
   }
 });

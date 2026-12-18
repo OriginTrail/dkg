@@ -30,7 +30,8 @@ import {
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { ethers } from 'ethers';
-import { CONTRACTS, contractInterface, findReceiptEvent, type HubContractName, type TrackedContractName } from './contracts.js';
+import { parse as parseYaml } from 'yaml';
+import { contractInterface, findReceiptEvent, type TrackedContractName } from './contracts.js';
 import { AUTHORITY_CODE, askWithAuthorityRetry } from '../../scripts/lib/qa/authority-retry.mjs';
 import { selectBindings, type SparqlBindingCell } from './select-response.js';
 
@@ -259,10 +260,9 @@ export interface PublishResult {
   raw: string;
 }
 
-export interface KaLifecycleOptions {
-  kaName: string;
-  contextGraphId: string;
-  inputFile: string;
+interface KaPublishOptions {
+  kaName?: string;
+  timeoutMs?: number;
   /** Single scope shared by creation and publication. */
   subGraphName?: string;
   preSignedAuthorAttestation?: string;
@@ -285,16 +285,42 @@ export class KaPublishCommandError extends Error implements CliResult {
   }
 }
 
-/** Require successful command exits. The caller selects acceptable statuses and IDs. */
-export async function runKaPublishLifecycle(
-  runCli: (args: string[]) => Promise<CliResult>,
-  opts: KaLifecycleOptions,
-): Promise<PublishResult> {
-  if ('createArgs' in opts || 'publishArgs' in opts) throw new Error('Use typed lifecycle options for graph scope');
+const PUBLISH_OK = ['confirmed', 'finalized', 'tentative'] as const;
+
+export interface SuccessfulPublish extends PublishResult {
+  status: typeof PUBLISH_OK[number];
+  kaId: bigint;
+}
+let publishSeq = 0;
+
+// Match the CLI's inline JSON or structured file convention. Null would silently
+// select the default author, so check the explicit value before creating any KA.
+function checkAttestation(raw: string): void {
+  if (typeof raw !== 'string' || !raw.trim()) throw new Error('Empty author attestation');
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    const content = readFileSync(resolve(REPO_ROOT, raw), 'utf8');
+    value = raw.endsWith('.json') ? JSON.parse(content) : parseYaml(content);
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected an author attestation object');
+}
+
+export async function publishViaCli(
+  node: Pick<DevnetNode, 'home' | 'apiPort'>,
+  contextGraphId: string,
+  inputFile: string,
+  opts: KaPublishOptions = {},
+): Promise<SuccessfulPublish> {
+  if ('extraArgs' in opts || 'createArgs' in opts || 'publishArgs' in opts) throw new Error('Use typed options for graph scope');
   if (opts.subGraphName !== undefined && !opts.subGraphName.trim()) throw new Error('Empty subgraph name');
-  if (/[\r\n]/.test(opts.kaName)) throw new Error('Asset name must be a single line');
+  const kaName = opts.kaName ?? `harness-pub-${Date.now().toString(36)}-${++publishSeq}`;
+  if (/[\r\n]/.test(kaName)) throw new Error('Asset name must be a single line');
+  const runCli = (args: string[]) => runDkgCli(node, args, opts.timeoutMs);
   const scope = opts.subGraphName === undefined ? [] : ['--sub-graph-name', opts.subGraphName];
-  const { kaName, contextGraphId, inputFile, preSignedAuthorAttestation, publisherNodeIdentityId, publishEpochs } = opts;
+  const { preSignedAuthorAttestation, publisherNodeIdentityId, publishEpochs } = opts;
+  if (preSignedAuthorAttestation !== undefined) checkAttestation(preSignedAuthorAttestation);
   const createArgs = preSignedAuthorAttestation === undefined ? [] : ['--pre-signed-author-attestation', preSignedAuthorAttestation];
   const publishArgs = [
     ...(publishEpochs === undefined ? [] : ['--publish-epochs', String(publishEpochs)]),
@@ -311,52 +337,22 @@ export async function runKaPublishLifecycle(
   const published = await runCli([
     'ka', 'publish', kaName,
     '--context-graph-id', contextGraphId,
-    ...scope, ...publishArgs,
+    ...scope, ...publishArgs, '--json',
   ]);
   if (published.code !== 0) throw new KaPublishCommandError('publish', kaName, published);
-  return parsePublishResult(published.stdout);
+  return expectPublishSuccess(published.stdout);
 }
 
-export function parsePublishResult(stdout: string): PublishResult {
-  const status = (/^[ \t]*Status:[ \t]*(\w+)[ \t]*$/im.exec(stdout)?.[1] ?? 'unknown').toLowerCase();
-  const kaMatch = /^[ \t]*K[AC] ID:[ \t]*(\d+)[ \t]*$/im.exec(stdout);
-  const txMatch = /^[ \t]*Tx hash:[ \t]*(0x[0-9a-fA-F]+)[ \t]*$/im.exec(stdout);
-  return {
-    status,
-    kaId: kaMatch ? BigInt(kaMatch[1]!) : undefined,
-    txHash: txMatch?.[1],
-    raw: stdout,
+function expectPublishSuccess(raw: string): SuccessfulPublish {
+  const response = parseLastJsonBlock(raw, 'ka publish');
+  const id = response?.kaId;
+  const result: PublishResult = {
+    status: typeof response?.status === 'string' ? response.status.toLowerCase() : 'unknown',
+    kaId: typeof id === 'string' && /^\d+$/.test(id) ? BigInt(id)
+      : typeof id === 'number' && Number.isSafeInteger(id) ? BigInt(id) : undefined,
+    txHash: typeof response?.txHash === 'string' && /^0x[0-9a-f]+$/i.test(response.txHash) ? response.txHash : undefined,
+    raw,
   };
-}
-
-const PUBLISH_OK = ['confirmed', 'finalized', 'tentative'] as const;
-
-export interface SuccessfulPublish extends PublishResult {
-  status: typeof PUBLISH_OK[number];
-  kaId: bigint;
-}
-let publishSeq = 0;
-
-export async function publishViaCli(
-  node: Pick<DevnetNode, 'home' | 'apiPort'>,
-  contextGraph: string,
-  filePath: string,
-  options: Omit<KaLifecycleOptions, 'kaName' | 'contextGraphId' | 'inputFile'> & { kaName?: string; timeoutMs?: number } = {},
-): Promise<SuccessfulPublish> {
-  // Reject obsolete argument arrays from JavaScript callers before staging.
-  if ('extraArgs' in options) throw new Error('Use typed publish options for graph scope');
-  return expectPublishSuccess(await runKaPublishLifecycle(args => runDkgCli(node, args, options.timeoutMs), {
-    kaName: options.kaName ?? `harness-pub-${Date.now().toString(36)}-${++publishSeq}`,
-    contextGraphId: contextGraph,
-    inputFile: filePath,
-    subGraphName: options.subGraphName,
-    publisherNodeIdentityId: options.publisherNodeIdentityId,
-    publishEpochs: options.publishEpochs,
-    preSignedAuthorAttestation: options.preSignedAuthorAttestation,
-  }));
-}
-
-export function expectPublishSuccess(result: PublishResult): SuccessfulPublish {
   const status = PUBLISH_OK.find(value => value === result.status);
   if (!status) throw new Error(`ka publish status="${result.status}", expected one of ${PUBLISH_OK.join('/')}\n${result.raw}`);
   if (result.kaId === undefined || result.kaId <= 0n) {
@@ -404,18 +400,34 @@ export function makeNquadsFile(
 
 // ───────────────────────────── chain ─────────────────────────────
 
+const BOOTSTRAP = {
+  Hub: 'configured',
+  DKGKnowledgeAssets: 'asset',
+  DKGPublishingConvictionNFT: 'hub',
+  Token: 'hub',
+  EpochStorageV8: 'hub',
+  Chronos: 'hub',
+  RandomSamplingStorage: 'hub',
+  StakingV10: 'hub',
+  ParametersStorage: 'hub',
+  IdentityStorage: 'hub',
+  ProfileStorage: 'hub',
+  ContextGraphs: 'optional',
+  ContextGraphWaiverStorage: 'optional',
+} as const satisfies Partial<Record<TrackedContractName, 'configured' | 'asset' | 'hub' | 'optional'>>;
+type CachedContractName = keyof typeof BOOTSTRAP;
+
 async function registryAddress(hub: ethers.Contract, name: string, registry: 'asset' | 'hub'): Promise<string> {
   const address = registry === 'asset' ? await hub.getAssetStorageAddress(name) : await hub.getContractAddress(name);
   if (!ethers.isAddress(address) || address === ethers.ZeroAddress) throw new Error(`contract ${name} not resolved`);
   return address;
 }
 
-/** The transfer suite requires a deployment that shared bootstrap may skip.
- * Re-query the Hub so a transient probe failure cannot hide its actual status. */
+// Only PCA suites require this deployment. Propagate lookup errors to those callers.
 export async function requiredHubContract(
-  state: Pick<DevnetState, 'hub' | 'provider'>, name: Exclude<HubContractName, 'Hub'>,
+  state: Pick<DevnetState, 'hub' | 'provider'>, name: 'PublishingConviction',
 ) {
-  const address = await registryAddress(state.hub, name, CONTRACTS[name].source);
+  const address = await registryAddress(state.hub, name, 'hub');
   return bindTrackedContract(state.provider, name, address);
 }
 
@@ -425,17 +437,16 @@ export async function loadContractAddresses(
 ): Promise<{ hub: ethers.Contract; addrs: Record<string, string> }> {
   const hub = new ethers.Contract(hubAddress, contractInterface('Hub'), provider);
   const addrs: Record<string, string> = {};
-  for (const name of Object.keys(CONTRACTS) as TrackedContractName[]) {
-    const entry = CONTRACTS[name];
-    if (entry.source === 'facade' || entry.source === 'abi' || 'onDemand' in entry) continue;
-    if (entry.source === 'configured') {
+  for (const name of Object.keys(BOOTSTRAP) as CachedContractName[]) {
+    const source = BOOTSTRAP[name];
+    if (source === 'configured') {
       addrs[name] = hubAddress;
       continue;
     }
     try {
-      addrs[name] = await registryAddress(hub, name, entry.source);
+      addrs[name] = await registryAddress(hub, name, source === 'optional' ? 'hub' : source);
     } catch (err) {
-      if (!('optional' in entry && entry.optional)) throw err;
+      if (source !== 'optional') throw err;
     }
   }
   return { hub, addrs };
@@ -489,11 +500,14 @@ export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
 }
 
 /** Select the tracked ABI by Hub name unless a suite needs a composite interface. */
-export function contractAt(state: ContractState, name: HubContractName): ethers.Contract;
+export function contractAt(state: ContractState, name: CachedContractName): ethers.Contract;
 export function contractAt(state: ContractState, name: string, abi: ethers.Interface | ethers.InterfaceAbi): ethers.Contract;
 export function contractAt(state: ContractState, ...args:
-  [HubContractName] | [string, ethers.Interface | ethers.InterfaceAbi]
+  [CachedContractName] | [string, ethers.Interface | ethers.InterfaceAbi]
 ): ethers.Contract {
+  if (args.length === 1 && !Object.hasOwn(BOOTSTRAP, args[0])) {
+    throw new Error(`${args[0]} is not cached by bootstrap. Use requiredHubContract for PublishingConviction.`);
+  }
   const addr = state.addrs[args[0]];
   if (!addr || addr === ethers.ZeroAddress) throw new Error(`contract ${args[0]} not resolved (not in Hub / not deployed)`);
   return args.length === 1 ? bindTrackedContract(state.provider, args[0], addr)
