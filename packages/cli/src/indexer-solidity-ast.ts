@@ -386,12 +386,18 @@ function resolveFunctionCallTarget(expr: AstNode | undefined): number | null {
 // ---------------------------------------------------------------------------
 
 type LocalDeclaration = Declaration & { path: string };
-type Candidate = Pick<IndexContext, 'quads' | 'symbols' | 'identity'> & {
+type StagedSource = IndexContext & { verified: boolean };
+type Candidate = StagedSource & {
   pkgDir: string;
   build: string;
-  verified: boolean;
-  references: Array<Pick<Reference, 'subject' | 'relation' | 'fallback'> & { ref?: LocalDeclaration }>;
+  declarations: ReadonlyMap<number, LocalDeclaration>;
+  verifiedReferences: number;
 };
+
+function referenceTarget(declarations: ReadonlyMap<number, LocalDeclaration>, { kind, id }: Reference) {
+  const ref = id == null ? undefined : declarations.get(id);
+  return ref?.kind === kind ? ref : undefined;
+}
 
 function signatures(symbols: Declaration[]) {
   const targets = new Map<string, string | null>();
@@ -409,8 +415,7 @@ async function loadCompilation(
 ) {
   const pkgDir = pkg.dir;
   const declarations = new Map<number, LocalDeclaration>();
-  const emitted = new Map<string, IndexContext & { verified: boolean }>();
-  const candidates = new Map<string, Candidate>();
+  const emitted = new Map<string, StagedSource>();
   let skipped = 0;
   const info = JSON.parse(await readFile(file, 'utf-8')) as BuildInfo;
   for (const [sourcePath, entry] of Object.entries(info.output?.sources ?? {})) {
@@ -440,18 +445,7 @@ async function loadCompilation(
     for (const symbol of ctx.symbols) declarations.set(symbol.id, { ...symbol, path });
     emitted.set(path, { ...ctx, verified: Boolean(input) });
   }
-  // Numeric IDs are local to this build. Retain only the declarations a
-  // successful source references, including forward references.
-  for (const [path, { references, ...source }] of emitted) {
-    candidates.set(path, {
-      ...source, pkgDir, build: file,
-      references: references.map(({ subject, relation, fallback, kind, id }) => {
-        const ref = id == null ? undefined : declarations.get(id);
-        return { subject, relation, fallback, ref: ref?.kind === kind ? ref : undefined };
-      }),
-    });
-  }
-  return { candidates, skipped };
+  return { emitted, declarations, skipped };
 }
 
 /** Only complete sources compete. A parent compilation can still supply
@@ -480,13 +474,22 @@ export async function indexSolidityBuildInfo(
     }
     for (const file of entries.filter(f => f.endsWith('.json')).sort()) {
       try {
-        const { candidates, skipped } = await loadCompilation(repoRoot, pkg, join(buildInfoDir, file), sources, canonicalTarget, currentSource);
+        const { emitted, declarations, skipped } = await loadCompilation(repoRoot, pkg, join(buildInfoDir, file), sources, canonicalTarget, currentSource);
         skippedDependencyCount += skipped;
-        for (const [path, candidate] of candidates) {
+        for (const [path, source] of emitted) {
           const prior = selected.get(path);
-          if (!prior || (candidate.verified && !prior.verified)
-            || (candidate.verified === prior.verified && candidate.identity.owner.dir === pkgDir && prior.pkgDir !== pkgDir)) {
-            selected.set(path, candidate);
+          // Identical callers can have stale compiler inputs for their callees.
+          // Prefer a current dependency over a dropped reference on an otherwise
+          // equal build. Preserve owner precedence and deterministic first ties.
+          const verifiedReferences = source.references.filter(reference => {
+            const target = referenceTarget(declarations, reference);
+            return target && target.path !== path && emitted.get(target.path)?.verified;
+          }).length;
+          const owner = source.identity.owner.dir;
+          if (!prior || (source.verified && !prior.verified)
+            || (source.verified === prior.verified && (owner === pkgDir && prior.pkgDir !== owner
+              || (owner === pkgDir) === (owner === prior.pkgDir) && verifiedReferences > prior.verifiedReferences))) {
+            selected.set(path, { ...source, verifiedReferences, declarations, pkgDir, build: file });
           }
         }
       } catch (err) {
@@ -497,8 +500,10 @@ export async function indexSolidityBuildInfo(
 
   const byFile = new Map<string, Quad[]>();
   const targets = new Map([...selected].map(([path, source]) => [path, signatures(source.symbols)]));
-  for (const [path, { build, quads, references }] of selected) {
-    for (const { subject, relation, ref, fallback } of references) {
+  for (const [path, { build, quads, references, declarations }] of selected) {
+    for (const reference of references) {
+      const { subject, relation, fallback } = reference;
+      const ref = referenceTarget(declarations, reference);
       // IDs are definitive within a build. Across builds require a unique
       // matching signature on the winning source.
       const target = !ref ? undefined

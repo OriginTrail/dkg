@@ -204,6 +204,25 @@ describe('indexSolidityBuildInfo', () => {
     expect(legacyEmit).toBeDefined();
   });
 
+  function crossFileBuild(nested: string, unselected?: string) {
+    const source = 'contracts/Token.sol';
+    const info = buildInfoFixture();
+    const ast = info.output.sources[source].ast;
+    const token = ast.nodes.find(n => n.nodeType === 'ContractDefinition')!;
+    Object.assign(token, { baseContracts: [{ baseName: { name: 'Child', referencedDeclaration: 110 } }] });
+    const members = 'nodes' in token ? token.nodes! : [];
+    const debit = members.find(n => n.id === 60)!;
+    // Only the parent's artifact has the nested function definition.
+    Object.assign(token, { nodes: members.filter(n => n.id !== 60) });
+    // The excluded source deliberately collides with Token's symbol IDs.
+    Object.assign(info.output.sources, {
+      [nested]: { ast: { ...ast, absolutePath: nested, nodes: [{ ...token, name: 'Child',
+        id: 110, baseContracts: [], nodes: [debit] }] } },
+      ...(unselected && { [unselected]: { ast: { ...ast, absolutePath: unselected } } }),
+    });
+    return { info, ast, token, debit };
+  }
+
   it.each(['regex', 'parent', 'competing', 'competing-first', 'removed'])('keeps AST and fallback ownership disjoint with %s artifacts', async mode => {
     const solidityAst = mode !== 'regex';
     const root = await mkdtemp(join(tmpdir(), 'dkg-nested-ast-'));
@@ -223,20 +242,7 @@ describe('indexSolidityBuildInfo', () => {
       await write(join(root, nested), 'contract Child {}');
       await write(join(root, unselected), 'contract Other {}');
       await write(join(root, 'contracts/Fresh.sol'), 'contract Fresh {}');
-      const info = buildInfoFixture();
-      const ast = info.output.sources[source].ast;
-      const token = ast.nodes.find(n => n.nodeType === 'ContractDefinition')!;
-      Object.assign(token, { baseContracts: [{ baseName: { name: 'Child', referencedDeclaration: 110 } }] });
-      const members = 'nodes' in token ? token.nodes! : [];
-      const debit = members.find(n => n.id === 60)!;
-      // Only the parent's artifact has the nested function definition.
-      Object.assign(token, { nodes: members.filter(n => n.id !== 60) });
-      // The excluded source deliberately collides with Token's symbol IDs.
-      Object.assign(info.output.sources, {
-        [nested]: { ast: { ...ast, absolutePath: nested, nodes: [{ ...token, name: 'Child',
-          id: 110, baseContracts: [], nodes: [debit] }] } },
-        [unselected]: { ast: { ...ast, absolutePath: unselected } },
-      });
+      const { info, ast, token, debit } = crossFileBuild(nested, unselected);
       for (const filename of ['a.json', 'b.json'])
         await write(join(root, 'artifacts/build-info', filename), JSON.stringify(info));
       if (mode.startsWith('competing') || mode === 'removed') {
@@ -301,6 +307,45 @@ describe('indexSolidityBuildInfo', () => {
         expect(targets('usesModifier')).toEqual(['symbol:' + prefix + source + '/modifier/onlyOwner#40']);
         expect(JSON.stringify(result.quads)).not.toContain(unselected);
       }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each([false, true])('finds exactly one root module through a checked hidden contracts alias (AST %s)', async solidityAst => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-root-alias-'));
+    try {
+      await write(join(root, 'package.json'), '{"name":"root"}');
+      await write(join(root, '.sol/Token.sol'), 'contract Token {}');
+      await symlink(join(root, '.sol'), join(root, 'contracts'), 'junction');
+      await write(join(root, 'unselected/package.json'), '{"name":"unselected"}');
+      await write(join(root, 'unselected/src/sibling.ts'), 'export const sibling = true;');
+      await symlink(join(root, 'unselected/src'), join(root, 'src'), 'junction');
+      await write(join(root, 'artifacts/build-info/token.json'), JSON.stringify(buildInfoFixture()));
+      const { quads } = await indexRepository(root, { solidityAst });
+      const prefix = quads.find(q => q.object === typeOf('Package'))!.subject.slice(4) + '/';
+      expect(quads.filter(q => q.object === typeOf('CodeModule')).map(q => q.subject)).toEqual(['file:' + prefix + '.sol/Token.sol']);
+      expect(JSON.stringify(quads)).not.toContain('sibling.ts');
+      if (solidityAst) expect(quads.filter(q => q.predicate === pred('calls')).map(q => q.object))
+        .toContain('symbol:' + prefix + '.sol/Token.sol/fn/_debit#60');
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each(['a', 'z'])('prefers a build with a current callee when stale output sorts at %s', async stale => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-current-callee-'));
+    try {
+      const caller = 'contracts/Token.sol';
+      const callee = 'contracts/Child.sol';
+      await write(join(root, 'package.json'), '{"name":"root"}');
+      await write(join(root, caller), 'contract Token {}');
+      await write(join(root, callee), 'contract Child {}');
+      const { info } = crossFileBuild(callee);
+      for (const file of [stale, 'm']) {
+        const sources = { [caller]: { content: 'contract Token {}' },
+          [callee]: { content: file === stale ? 'contract Old {}' : 'contract Child {}' } };
+        await write(join(root, 'artifacts/build-info', file + '.json'), JSON.stringify({ ...info, input: { sources } }));
+      }
+      const { quads } = await indexRepository(root, { solidityAst: true });
+      expect(quads.filter(q => q.predicate === pred('calls')).map(q => q.object))
+        .toEqual(['symbol:' + quads.find(q => q.object === typeOf('Package'))!.subject.slice(4) + '/contracts/Child.sol/fn/_debit#60']);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 

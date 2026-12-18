@@ -117,6 +117,12 @@ export async function discoverWorkspace(repoRoot: string, roots: readonly string
 
   // Finish ownership and alias discovery before enumerating any files.
   const scanRoots = new Map<string, string>();
+  async function boundary(candidate: string, owner: string) {
+    if (candidate === owner) return false;
+    if (visited.has(candidate) || candidate === repoRoot) return true;
+    const { kind } = await inspectManifest(candidate);
+    return kind === 'package' || kind === 'invalid';
+  }
   async function prepareRoot(dir: string, route: string) {
     const scanRoot = join(dir, route);
     if (!existsSync(scanRoot)) return;
@@ -125,9 +131,7 @@ export async function discoverWorkspace(repoRoot: string, roots: readonly string
       aliases.set(scanRoot, canonical);
       if (isExcluded(relative(repoRoot, canonical))) return;
       for (let parent = canonical; parent !== dir; parent = dirname(parent)) {
-        if (visited.has(parent) || parent === repoRoot) return;
-        const { kind } = await inspectManifest(parent);
-        if (kind === 'package' || kind === 'invalid') return;
+        if (await boundary(parent, dir)) return;
       }
     }
     scanRoots.set(scanRoot, canonical);
@@ -155,12 +159,14 @@ export async function discoverWorkspace(repoRoot: string, roots: readonly string
     async *scanPackage(dir: string, root: string, extensions: Pick<Set<string>, 'has'>) {
       const canonical = scanRoots.get(join(dir, root));
       if (!canonical) return;
+      // The recursive repository scan already covered physical roots. Only
+      // explicit checked aliases need a second entry into that tree.
+      if (dir === repoRoot && root !== '.' && canonical === join(dir, root)) return;
       yield* walkFiles(canonical, extensions, async (candidate, entries) => {
         // Workspace members also own direct entry points at package level.
         if (root === '.' && dir !== repoRoot && candidate !== dir) return true;
         if (candidate === dir || !entries.some(entry => entry.name === 'package.json')) return false;
-        const { kind } = await inspectManifest(candidate);
-        return kind === 'package' || kind === 'invalid';
+        return boundary(candidate, dir);
       });
     },
     packages: packages.map(({ deps, ...pkg }) => ({

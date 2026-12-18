@@ -44,9 +44,13 @@ export interface SourceOwner {
   prefix: string;
 }
 
-export function sourceIdentity(repoRoot: string, filePath: string, owner: SourceOwner) {
-  const key = owner.prefix + relative(repoRoot, filePath).split(sep)
+function moduleKey(repoRoot: string, filePath: string, prefix: string) {
+  return prefix + relative(repoRoot, filePath).split(sep)
     .map(segment => encodeURIComponent(segment).replace(/%40/g, '@')).join('/');
+}
+
+export function sourceIdentity(repoRoot: string, filePath: string, owner: SourceOwner) {
+  const key = moduleKey(repoRoot, filePath, owner.prefix);
   return {
     repoRoot, filePath, owner, moduleUri: `file:${key}`,
     symbolUri: (name: string, kind: string) => `symbol:${key}/${kind}/${encodeURIComponent(name)}`,
@@ -56,12 +60,13 @@ export function sourceIdentity(repoRoot: string, filePath: string, owner: Source
 export type SourceIdentity = ReturnType<typeof sourceIdentity>;
 type ResolveTarget = (file: string) => string;
 
+function checkoutKey(repoRoot: string, rootName?: string) {
+  const checkout = rootName ? JSON.stringify([repoRoot, rootName]) : repoRoot;
+  return './' + createHash('sha256').update(checkout).digest('hex');
+}
+
 export function packageUri(name: string, repoRoot: string, rootName?: string): string {
-  // Keep local paths out of the graph. A dot cannot occur in sanitized names.
-  if (!name) {
-    const checkout = rootName ? JSON.stringify([repoRoot, rootName]) : repoRoot;
-    return 'pkg:./' + createHash('sha256').update(checkout).digest('hex');
-  }
+  if (!name) return 'pkg:' + checkoutKey(repoRoot, rootName);
   return `pkg:${name.replace(/[^a-zA-Z0-9@/_-]/g, '_')}`;
 }
 
@@ -86,8 +91,9 @@ async function indexPackages(repoRoot: string) {
   const { packages: selected, scanPackage, canonicalTarget } = await discoverWorkspace(repoRoot, [...PACKAGE_ROUTES.keys()]);
   // Root identity must survive adding a workspace member and must not
   // conflate unrelated checkouts with the same private package name.
-  const rootId = packageUri('', repoRoot, selected.find(pkg => pkg.path === '.')?.name);
-  const prefix = rootId.slice(4) + '/';
+  const key = checkoutKey(repoRoot, selected.find(pkg => pkg.path === '.')?.name);
+  const rootId = 'pkg:' + key;
+  const prefix = key + '/';
   const packages = selected.map(pkg => ({
     ...pkg, dir: join(repoRoot, pkg.path),
     packageId: pkg.path === '.' ? rootId : packageUri(pkg.name, repoRoot),
@@ -571,10 +577,10 @@ const CODE_EXTRACTORS: LanguageExtractor[] = [
   },
 ];
 
-function extractorRoutes(repoRoot: boolean) {
+function extractorRoutes() {
   const roots = new Map<string, Map<string, LanguageExtractor>>();
   for (const extractor of CODE_EXTRACTORS) {
-    for (const root of repoRoot ? ['.'] : ['.', ...extractor.roots]) {
+    for (const root of ['.', ...extractor.roots]) {
       const routes = roots.get(root) ?? new Map<string, LanguageExtractor>();
       for (const ext of extractor.extensions) routes.set(ext, extractor);
       roots.set(root, routes);
@@ -583,8 +589,7 @@ function extractorRoutes(repoRoot: boolean) {
   return roots;
 }
 
-const ROOT_ROUTES = extractorRoutes(true);
-const PACKAGE_ROUTES = extractorRoutes(false);
+const PACKAGE_ROUTES = extractorRoutes();
 
 const CONTENT_EXTRACTOR: LanguageExtractor = {
   id: 'content',
@@ -616,7 +621,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   }
   for (const pkg of packages) {
     const groups = new Map(CODE_EXTRACTORS.map(extractor => [extractor, [] as string[]] as const));
-    for (const [root, routes] of pkg.path === '.' ? ROOT_ROUTES : PACKAGE_ROUTES) {
+    for (const [root, routes] of PACKAGE_ROUTES) {
       for await (const file of scanPackage(pkg.dir, root, routes)) {
         if (file.endsWith('.d.ts')) continue;
         const extractor = routes.get(extname(file));
@@ -650,8 +655,8 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
     const path = canonicalTarget(file);
     const registered = sources.get(path);
     if (registered) return registered.identity.moduleUri;
-    const fallback = CONTENT_EXTRACTOR.extensions.has(extname(path)) ? { ...owner, prefix } : owner;
-    return sourceIdentity(repoRoot, path, fallback).moduleUri;
+    const namespace = CONTENT_EXTRACTOR.extensions.has(extname(path)) ? prefix : owner.prefix;
+    return 'file:' + moduleKey(repoRoot, path, namespace);
   }
 
   for (const { identity, extractor } of sources.values()) {
