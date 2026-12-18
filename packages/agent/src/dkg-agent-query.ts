@@ -397,6 +397,7 @@ import {
   contextGraphReadAuthorityDependencyOf,
   resolveContextGraphReadAuthorityDecision,
   resolveContextGraphReadAuthorityResolution,
+  resolveNativeReadOutcome, type NativeReadOutcome,
   resolveScopedContextGraphQueryReadAuthority,
   unavailableContextGraphReadAuthorityDecision,
   type ContextGraphReadAuthorityDecision,
@@ -783,10 +784,11 @@ export class QueryMethods extends DKGAgentBase {
   }
 
   /** The application precondition needs evidence, not only the scoped read decision. */
-  async resolveCallerReadEvidence(this: DKGAgent, id: string, callerAgentAddress: string, signal: AbortSignal) {
-    return withRpcUsageSite(CG_AUTH_RPC_SITES.readAuthority, () => resolveContextGraphReadAuthorityResolution(
+  async resolveCallerReadEvidence(this: DKGAgent, id: string, callerAgentAddress: string, signal: AbortSignal): Promise<NativeReadOutcome> {
+    return withRpcUsageSite(CG_AUTH_RPC_SITES.readAuthority, () => resolveNativeReadOutcome(
       QueryMethods.prototype.createContextGraphReadAuthorityInput.call(this, id, {
-        callerAgentAddress, signal, allowSubscriptionFallback: false, freshness: 'live', requireCurrentRegistration: true,
+        callerAgentAddress, signal, allowSubscriptionFallback: false, freshness: 'live',
+        registrationProvider: this.resolveCurrentRegisteredAuthority,
       }, {
         registrationTimeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs, authorityReadMode: 'live-current',
       }),
@@ -989,7 +991,7 @@ export class QueryMethods extends DKGAgentBase {
       allowSubscriptionFallback?: boolean;
       signal?: AbortSignal;
       freshness?: 'live' | 'bounded';
-      requireCurrentRegistration?: boolean;
+      registrationProvider?: DKGAgent['resolveCurrentRegisteredAuthority'];
       durableSubscriptionBinding?: Readonly<DurableContextGraphSubscriptionBinding>;
     },
     plan: ContextGraphReadAuthorityPlan,
@@ -1002,15 +1004,14 @@ export class QueryMethods extends DKGAgentBase {
       contextGraphId,
       signal: opts.signal,
       callerAgentAddress: opts.callerAgentAddress,
-      includeReadEvidence: opts.requireCurrentRegistration,
       allowSubscriptionFallback: opts.allowSubscriptionFallback !== false,
       isSystemContextGraph: (Object.values(SYSTEM_CONTEXT_GRAPHS) as string[]).includes(contextGraphId),
       getPeerId: () => this.peerId,
       getAllowedPeers: () => this.getContextGraphAllowedPeers(contextGraphId, { signal: opts.signal }),
       getRegisteredAuthority: () => withRpcUsageSite(
         CG_AUTH_RPC_SITES.readRegistered,
-        () => this.resolveRegisteredContextGraphAuthority(
-          contextGraphId,
+        () => (opts.registrationProvider ?? this.resolveRegisteredContextGraphAuthority).call(
+          this, contextGraphId,
           {
             registrationTimeoutMs,
             signal: opts.signal,
@@ -1030,7 +1031,6 @@ export class QueryMethods extends DKGAgentBase {
             // bounded roster. A durable readiness commit is not self-correcting
             // and explicitly asks for live current-chain authority instead.
             freshness: opts.freshness ?? 'bounded',
-            requireCurrentRegistration: opts.requireCurrentRegistration,
           },
         ),
       ),

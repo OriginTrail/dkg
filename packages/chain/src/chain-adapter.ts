@@ -2648,7 +2648,7 @@ export interface ChainAdapter extends MarketplaceCapability {
    * per (chainId, cgId); the allowlist is mutable on chain but
    * changes slowly, so a 5-minute TTL is a reasonable default.
    */
-  getContextGraphParticipantAgents?(contextGraphId: bigint): Promise<string[]>;
+  getContextGraphParticipantAgents?(contextGraphId: bigint, options?: ChainReadOptions): Promise<string[]>;
 
   /**
    * OT-RFC-38 / LU-6 Phase B — chain-backed `getNameHash(uint256)`

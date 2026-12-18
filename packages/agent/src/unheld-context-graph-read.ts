@@ -8,6 +8,8 @@ import type { DKGAgent } from './dkg-agent.js';
 export interface UnheldContextGraphReadOptions {
   accessDenied?: 'empty' | 'error';
   signal?: AbortSignal;
+  /** A positive registered precondition requires a projected declaration or actual holdings. */
+  requireRegisteredHolding?: boolean;
 }
 
 /**
@@ -33,17 +35,21 @@ export async function denyUnheldContextGraphRead(
   decision: ContextGraphReadAuthorityDecision,
   options: UnheldContextGraphReadOptions = {},
 ): Promise<ContextGraphReadAuthorityDecision> {
+  const registered = options.requireRegisteredHolding && decision.outcome === 'allowed'
+    && decision.source === 'registered-chain';
   const fallback = decision.outcome === 'allowed'
     && decision.source === 'legacy-local' && decision.reason === 'local-public';
   const unanswered = decision.outcome === 'unavailable' && (
     decision.reason === 'finalized-name-absence-unaccepted'
     || (decision.reason === 'authority-circuit-open' && options.accessDenied !== 'error'));
   if (
-    (!fallback && !unanswered)
+    (!registered && !fallback && !unanswered)
     || !validateContextGraphId(contextGraphId).valid
     || agent.keepsContextGraphLocally(contextGraphId)
-    || await agent.contextGraphExists(contextGraphId, { signal: options.signal })
-    || (fallback && await holdsContextGraphGraphs(agent.store, contextGraphId, options.signal))
+    || (registered
+      ? (await agent.getCgMeta(contextGraphId, { signal: options.signal })).declared
+      : await agent.contextGraphExists(contextGraphId, { signal: options.signal }))
+    || ((fallback || registered) && await holdsContextGraphGraphs(agent.store, contextGraphId, options.signal))
   ) return decision;
   return { outcome: 'denied', grantScope: 'none', source: decision.source, reason: 'context-graph-not-held', metadataBootstrap: 'forbidden' };
 }

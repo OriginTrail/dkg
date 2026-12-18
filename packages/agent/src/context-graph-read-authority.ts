@@ -162,7 +162,6 @@ export class ContextGraphReadAuthorityUnavailableError extends Error {
 }
 
 export interface ContextGraphReadAuthorityInput {
-  includeReadEvidence?: boolean;
   signal?: AbortSignal;
   contextGraphId: string;
   callerAgentAddress?: string;
@@ -194,12 +193,12 @@ type GrantFields = Omit<ContextGraphReadAuthorityDecisionFields, 'source' | 'onC
   );
 
 function grant(fields: GrantFields) {
-  const { accessPolicy, ...decision } = fields;
-  const evidence: ContextGraphReadEvidence = fields.source === 'registered-chain'
-    ? { authority: fields.source, accessPolicy, onChainId: fields.onChainId }
-    : { authority: fields.source, accessPolicy, onChainId: null };
-  return { decision: { ...decision, outcome: 'allowed' as const }, evidence };
+  return { ...fields, outcome: 'allowed' as const };
 }
+
+export type NativeReadOutcome =
+  | (ReturnType<typeof grant> & { registration?: 'unregistered' })
+  | Exclude<ContextGraphReadAuthorityDecision, { outcome: 'allowed' }>;
 
 function deniedDecision(
   fields: Omit<ContextGraphReadAuthorityDecisionFields, 'metadataBootstrap'> & {
@@ -242,7 +241,6 @@ export type ContextGraphReadEvidence =
   | { authority: Exclude<ContextGraphReadAuthoritySource, 'registered-chain'>; accessPolicy: 'private' | 'public'; onChainId: null };
 
 export interface ContextGraphReadAuthorityResolution {
-  evidence?: ContextGraphReadEvidence;
   decision: ContextGraphReadAuthorityDecision;
   registration?: 'unregistered';
 }
@@ -251,49 +249,38 @@ export interface ContextGraphReadAuthorityResolution {
 export async function resolveContextGraphReadAuthorityResolution(
   input: ContextGraphReadAuthorityInput,
 ): Promise<ContextGraphReadAuthorityResolution> {
-  // Cancellation always rejects with the caller's reason at this boundary;
-  // domain-error classification below applies only to active requests.
+  const result = await resolveNativeReadOutcome(input);
+  if (result.outcome !== 'allowed') return { decision: result };
+  const { accessPolicy: _policy, registration, ...decision } = result;
+  return registration ? { decision, registration } : { decision };
+}
+
+export async function resolveNativeReadOutcome(
+  input: ContextGraphReadAuthorityInput,
+): Promise<NativeReadOutcome> {
   input.signal?.throwIfAborted();
   try {
-    return await resolveActiveContextGraphReadAuthority(input);
+    if (input.isSystemContextGraph) {
+      return grant({ source: 'system', accessPolicy: 'public', reason: 'system-context-graph',
+        metadataBootstrap: 'eligible', grantScope: 'public' });
+    }
+    let authority: Awaited<ReturnType<ContextGraphReadAuthorityInput['getRegisteredAuthority']>>;
+    try {
+      authority = await readQueryAuthorityDependency(input.signal, () => input.getRegisteredAuthority());
+    } catch (error) {
+      return unavailable('registered-chain', 'registered-authority-error', contextGraphReadAuthorityDependencyOf(error));
+    }
+    if (authority.kind === 'inactive') {
+      return deniedDecision({ source: 'registered-chain', reason: 'inactive-or-absent', onChainId: authority.onChainId });
+    }
+    const result = await resolveReadAuthorityFromRegistration(input, authority);
+    if (result.outcome === 'allowed' && authority.kind === 'unregistered' && authority.unregisteredEvidence !== undefined) {
+      return { ...result, registration: 'unregistered' };
+    }
+    return result;
   } finally {
     input.signal?.throwIfAborted();
   }
-}
-
-async function resolveActiveContextGraphReadAuthority(
-  input: ContextGraphReadAuthorityInput,
-): Promise<ContextGraphReadAuthorityResolution> {
-  if (input.isSystemContextGraph) {
-    const system = grant({ source: 'system', accessPolicy: 'public', reason: 'system-context-graph',
-      metadataBootstrap: 'eligible', grantScope: 'public' });
-    return input.includeReadEvidence ? system : { decision: system.decision };
-  }
-
-  let registeredAuthority: Awaited<ReturnType<ContextGraphReadAuthorityInput['getRegisteredAuthority']>>;
-  try {
-    registeredAuthority = await readQueryAuthorityDependency(input.signal, () => input.getRegisteredAuthority());
-  } catch (error) {
-    return {
-      decision: unavailable(
-        'registered-chain',
-        'registered-authority-error',
-        contextGraphReadAuthorityDependencyOf(error),
-      ),
-    };
-  }
-  if (registeredAuthority.kind === 'inactive') {
-    return { decision: deniedDecision({ source: 'registered-chain', reason: 'inactive-or-absent',
-      onChainId: registeredAuthority.onChainId }) };
-  }
-  const result = await resolveReadAuthorityFromRegistration(input, registeredAuthority);
-  if (!('decision' in result)) return { decision: result };
-  return {
-    decision: result.decision,
-    ...(input.includeReadEvidence ? { evidence: result.evidence } : {}),
-    ...(registeredAuthority.kind === 'unregistered' && registeredAuthority.unregisteredEvidence !== undefined
-      ? { registration: 'unregistered' as const } : {}),
-  };
 }
 
 async function resolveReadAuthorityFromRegistration(

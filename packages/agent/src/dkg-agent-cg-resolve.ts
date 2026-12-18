@@ -47,7 +47,7 @@ import { stripLiteral } from './dkg-agent-utils.js';
 import { SYNC_PAGE_SIZE, SYNC_AUTH_MAX_AGE_MS } from './dkg-agent-constants.js';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import { finalizedAuthorityColdResolutionOf } from './finalized-authority-cold-resolution.js';
-import { resolveReadRegistrationBinding } from './dkg-agent-cg-registry.js';
+import { resolveReadRegistrationBinding, type ContextGraphRegistrationBinding } from './dkg-agent-cg-registry.js';
 import { runBoundedOperation } from './bounded-operation.js';
 import type { ContextGraphAuthorityReadMode, RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
 import type { LiveOnChainAccessPolicyState } from './internal/context-graph-authority/context-graph-access-policy.js';
@@ -461,8 +461,23 @@ type RegisteredReadOptions = {
    * decides whether a roster-mutating transaction is sent.
    */
   freshness?: 'live' | 'bounded';
-  requireCurrentRegistration?: boolean;
 };
+
+function registrationOptions(options: RegisteredReadOptions) {
+  return {
+    signal: options.signal,
+    registrationTimeoutMs: options.registrationTimeoutMs,
+    retainFinalizedSnapshot: options.authorityReadMode === 'finalized-index',
+    ...(options.durableSubscriptionBinding === undefined
+      ? {}
+      : { durableSubscriptionBinding: options.durableSubscriptionBinding }),
+    allowAcceptedRfc64FinalizedAbsence:
+      options.allowAcceptedRfc64FinalizedAbsence,
+    allowApprovedPrivateReplicaFinalizedAbsence:
+      options.allowApprovedPrivateReplicaFinalizedAbsence,
+    ...(options.freshness === undefined ? {} : { freshness: options.freshness }),
+  };
+}
 
 export class ContextGraphResolveMethods extends DKGAgentBase {
   async getCgMeta(
@@ -1112,31 +1127,25 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
    * bounded current-state read rather than to local policy.
    */
   async resolveRegisteredContextGraphAuthority(
-    this: DKGAgent, contextGraphId: string, options: RegisteredReadOptions & { requireCurrentRegistration: boolean | undefined },
-  ): Promise<RegisteredReadResult>;
-  async resolveRegisteredContextGraphAuthority(
-    this: DKGAgent, contextGraphId: string, options?: RegisteredReadOptions & { requireCurrentRegistration?: false },
-  ): Promise<RegisteredContextGraphAuthority>;
-  async resolveRegisteredContextGraphAuthority(
     this: DKGAgent, contextGraphId: string, options: RegisteredReadOptions = {},
+  ): Promise<RegisteredContextGraphAuthority> {
+    const registration = await this.resolveContextGraphRegistrationBinding(contextGraphId, registrationOptions(options));
+    const result = await ContextGraphResolveMethods.prototype.resolveBoundReadPolicy.call(this, contextGraphId, registration, options);
+    return result.kind === 'inactive'
+      ? { kind: 'unavailable', onChainId: result.onChainId, reason: 'chain-access-policy-unknown' }
+      : result;
+  }
+
+  async resolveCurrentRegisteredAuthority(
+    this: DKGAgent, contextGraphId: string, options: RegisteredReadOptions,
   ): Promise<RegisteredReadResult> {
-    const registration = await resolveReadRegistrationBinding(
-      this, this.chain, contextGraphId,
-      {
-        signal: options.signal,
-        registrationTimeoutMs: options.registrationTimeoutMs,
-        retainFinalizedSnapshot: options.authorityReadMode === 'finalized-index',
-        ...(options.durableSubscriptionBinding === undefined
-          ? {}
-          : { durableSubscriptionBinding: options.durableSubscriptionBinding }),
-        allowAcceptedRfc64FinalizedAbsence:
-          options.allowAcceptedRfc64FinalizedAbsence,
-        allowApprovedPrivateReplicaFinalizedAbsence:
-          options.allowApprovedPrivateReplicaFinalizedAbsence,
-        ...(options.freshness === undefined ? {} : { freshness: options.freshness }),
-      },
-      options.requireCurrentRegistration === true,
-    );
+    const registration = await resolveReadRegistrationBinding(this, this.chain, contextGraphId, registrationOptions(options));
+    return ContextGraphResolveMethods.prototype.resolveBoundReadPolicy.call(this, contextGraphId, registration, options);
+  }
+
+  private async resolveBoundReadPolicy(
+    this: DKGAgent, contextGraphId: string, registration: ContextGraphRegistrationBinding, options: RegisteredReadOptions,
+  ): Promise<RegisteredReadResult> {
     // Preserve source-qualified non-applicability alongside the legacy read
     // fallback; kind='unregistered' alone is deliberately not a VM exemption.
     if (registration.kind !== 'registered') return registration;
@@ -1196,9 +1205,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       }
     }
     if (accessPolicyState.kind === 'inactive') {
-      return options.requireCurrentRegistration
-        ? { kind: 'inactive', onChainId }
-        : { kind: 'unavailable', onChainId, reason: 'chain-access-policy-unknown' };
+      return { kind: 'inactive', onChainId };
     }
     if (accessPolicyState.kind === 'unavailable') {
       return { ...accessPolicyState, onChainId };
@@ -1237,7 +1244,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       }
       try {
         const result = await runBoundedOperation(
-          () => getParticipantAgents.call(this.chain, onChainId),
+          signal => getParticipantAgents.call(this.chain, onChainId, { signal }),
           {
             label: `getContextGraphParticipantAgents(${onChainId})`,
             timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs,

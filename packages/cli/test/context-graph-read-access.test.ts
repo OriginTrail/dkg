@@ -15,11 +15,9 @@ describe('targeted Context Graph read precondition', () => {
   const path = '/api/context-graph/' + encodeURIComponent(graphId) + '/read-access';
   const caller = '0x' + '22'.repeat(20);
   const decision = { source:'registered-chain', reason:'chain-participant', onChainId:22n, grantScope:'caller', outcome:'allowed' };
-  const evidence = { authority: 'registered-chain', accessPolicy: 'private', onChainId: 22n };
-  const allowed = { decision, evidence };
-  const legacy = { decision: { ...decision, source: 'legacy-local', onChainId: undefined },
-    evidence: { authority: 'legacy-local', accessPolicy: 'private', onChainId: null } };
-  const refused = { decision: { ...decision, outcome: 'denied', grantScope: 'none' } };
+  const allowed = { ...decision, accessPolicy: 'private' };
+  const legacy = { ...allowed, source: 'legacy-local', onChainId: undefined };
+  const refused = { ...decision, outcome: 'denied', grantScope: 'none' };
   const agent = {
     getCgMeta: vi.fn(),
     resolveCallerReadEvidence:vi.fn(), keepsContextGraphLocally:vi.fn().mockReturnValue(true),
@@ -71,8 +69,7 @@ describe('targeted Context Graph read precondition', () => {
   });
   it('rechecks a public result without inferring privacy from membership', async () => {
     agent.resolveCallerReadEvidence.mockResolvedValue({
-      decision: { ...decision, reason: 'chain-public', grantScope: 'public' },
-      evidence: { ...evidence, accessPolicy: 'public' },
+      ...decision, reason: 'chain-public', grantScope: 'public', accessPolicy: 'public',
     });
     expect((await request('agent')).body.accessPolicy).toBe('public');
   });
@@ -83,19 +80,19 @@ describe('targeted Context Graph read precondition', () => {
     expect(agent.resolveCallerReadEvidence).not.toHaveBeenCalled();
     agent.resolveCallerReadEvidence.mockResolvedValueOnce(allowed).mockResolvedValueOnce(refused);
     expect(await request('agent')).toEqual(denied);
-    agent.resolveCallerReadEvidence.mockResolvedValue({ decision: { ...decision, grantScope: 'node' } });
+    agent.resolveCallerReadEvidence.mockResolvedValue({ ...allowed, grantScope: 'node' });
     expect(await request('agent')).toEqual(denied);
   });
   it('rejects malformed target and treats mismatches and dependency failures as retryable', async () => {
     expect((await request('agent','/api/context-graph/%ZZ/read-access')).status).toBe(400);
     const unavailable = {status:503,body:{retryable:true,code:'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE'}};
-    agent.resolveCallerReadEvidence.mockResolvedValueOnce(allowed).mockResolvedValueOnce({ decision: { ...decision, onChainId: 23n }, evidence: { ...evidence, onChainId: 23n } });
+    agent.resolveCallerReadEvidence.mockResolvedValueOnce(allowed).mockResolvedValueOnce({ ...allowed, onChainId: 23n });
     expect(await request('agent')).toMatchObject(unavailable);
     agent.resolveCallerReadEvidence.mockResolvedValueOnce(legacy);
     agent.getExplicitAccessPolicy.mockResolvedValue(null);
     expect(await request('agent')).toMatchObject(unavailable);
-    agent.resolveCallerReadEvidence.mockResolvedValueOnce({ decision: {outcome:'unavailable',source:'registered-chain',
-      dependency:'chain',reason:'SECRET'} });
+    agent.resolveCallerReadEvidence.mockResolvedValueOnce({outcome:'unavailable',source:'registered-chain',
+      dependency:'chain',reason:'SECRET'});
     const outage=await request('agent');
     expect(outage).toMatchObject(unavailable);
     expect(JSON.stringify(outage)).not.toContain('SECRET');
@@ -107,12 +104,12 @@ describe('targeted Context Graph read precondition', () => {
     agent.contextGraphExists.mockResolvedValue(false);
     agent.store.hasGraph.mockResolvedValue(false);
     agent.store.listGraphsByPrefix.mockResolvedValue([]);
-    agent.resolveCallerReadEvidence.mockResolvedValueOnce({ decision: {outcome:'denied', grantScope:'none',
-      source:'registered-chain',reason:'agent-not-in-chain-roster'} });
+    agent.resolveCallerReadEvidence.mockResolvedValueOnce({outcome:'denied', grantScope:'none',
+      source:'registered-chain',reason:'agent-not-in-chain-roster'});
     const denied = await request('agent');
     expect(denied.status).toBe(403);
-    agent.resolveCallerReadEvidence.mockResolvedValueOnce({ decision: {outcome:'unavailable', source:'registered-chain',
-      reason:'finalized-name-absence-unaccepted', dependency:'chain'} });
+    agent.resolveCallerReadEvidence.mockResolvedValueOnce({outcome:'unavailable', source:'registered-chain',
+      reason:'finalized-name-absence-unaccepted', dependency:'chain'});
     expect(await request('agent')).toEqual(denied);
     expect(agent.contextGraphExists).toHaveBeenCalledTimes(1);
     expect(await request('agent')).toEqual(denied);
@@ -130,16 +127,16 @@ describe('targeted Context Graph read precondition', () => {
   it('conceals a conclusively missing numeric slot and retains retry for a timeout', async () => {
     const target = '/api/context-graph/999999/read-access';
     agent.resolveCallerReadEvidence.mockResolvedValueOnce(refused).mockResolvedValueOnce({
-      decision: { outcome: 'unavailable', source: 'registered-chain', dependency: 'chain', reason: 'chain-access-policy-timeout' },
+      outcome: 'unavailable', source: 'registered-chain', dependency: 'chain', reason: 'chain-access-policy-timeout',
     });
     expect((await request('agent', target)).status).toBe(403);
     expect(await request('agent', target)).toMatchObject({ status: 503, body: { retryable: true } });
   });
   it('withholds a grant if policy, authority source or registration evidence changes', async () => {
     for (const changed of [
-      { decision, evidence: { ...evidence, accessPolicy: 'public' } },
+      { ...allowed, accessPolicy: 'public' },
       legacy,
-      { decision },
+      decision,
     ]) {
       agent.resolveCallerReadEvidence.mockResolvedValueOnce(allowed).mockResolvedValueOnce(changed);
       expect(await request('agent')).toMatchObject({ status: 503, body: { retryable: true } });
@@ -176,7 +173,7 @@ describe('targeted Context Graph read precondition', () => {
     }
     expect(agent.listContextGraphs).toHaveBeenCalledTimes(20);
   });
-  it('stops dispatch after a disconnected read-access request', async () => {
+  it.each(['request', 'response'])('stops dispatch on %s disconnect', async side => {
     const req = Object.assign(new EventEmitter(), {
       method: 'GET', url: path, headers: { host: 'localhost' }, aborted: false,
     });
@@ -196,9 +193,15 @@ describe('targeted Context Graph read precondition', () => {
         authentication: requestAuthentication({ kind: 'agent', token: 'agent', agentAddress: caller }),
       } as unknown as HandleRequestInput);
       const signal = await Promise.race([lookup, done.then(() => { throw new Error('No read started'); })]);
-      req.aborted = true;
-      req.emit('aborted');
+      if (side === 'request') {
+        req.aborted = true;
+        req.emit('aborted');
+      } else {
+        res.destroyed = true;
+        res.emit('close');
+      }
       await done;
+      expect(res.writeHead).not.toHaveBeenCalled();
       expect(signal.aborted).toBe(true);
       expect(next).not.toHaveBeenCalled();
       expect(res.end).not.toHaveBeenCalled();

@@ -1145,11 +1145,11 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
    * Addresses are returned in EIP-55 checksum form to keep callers
    * consistent with the local-store accessor.
    */
-  async getContextGraphParticipantAgents(contextGraphId: bigint): Promise<string[]> {
+  async getContextGraphParticipantAgents(contextGraphId: bigint, options: ChainReadOptions = {}): Promise<string[]> {
     await this.init();
     const cgs = this.requireContextGraphStorage();
-    const raw: string[] = await this.readContract(
-      cgs, 'cgStorage.getParticipantAgents', 'getParticipantAgents', contextGraphId,
+    const raw: string[] = await this.readContractWithOptions(
+      cgs, 'cgStorage.getParticipantAgents', 'getParticipantAgents', [contextGraphId], { signal: options.signal },
     );
     return raw.map((addr: string) => ethers.getAddress(addr));
   }

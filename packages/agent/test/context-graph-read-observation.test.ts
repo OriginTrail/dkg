@@ -28,8 +28,7 @@ it.each(['missing', 'different', 'stalled'])('attributes %s legacy policy eviden
   const controller = new AbortController();
   const agent = {
     resolveCallerReadEvidence: async () => ({
-      decision: { outcome: 'allowed', source: 'legacy-local', grantScope: 'caller', reason: 'local-agent-allowlist' },
-      evidence: { authority: 'legacy-local', accessPolicy: 'private', onChainId: null },
+      outcome: 'allowed', source: 'legacy-local', grantScope: 'caller', reason: 'local-agent-allowlist', accessPolicy: 'private',
     }),
     getExplicitAccessPolicy: async () => {
       if (mode === 'stalled') {
@@ -59,6 +58,7 @@ function replica() {
       kind: 'unregistered', unregisteredEvidence: 'accepted-rfc64-finalized-absence',
     }),
     resolveRegisteredContextGraphAuthority: ContextGraphResolveMethods.prototype.resolveRegisteredContextGraphAuthority,
+    resolveCurrentRegisteredAuthority: ContextGraphResolveMethods.prototype.resolveCurrentRegisteredAuthority,
     resolveCallerReadEvidence: QueryMethods.prototype.resolveCallerReadEvidence,
     resolveContextGraphNameHashBindingTarget: () => null,
     contextGraphNameCommitment: ContextGraphResolveMethods.prototype.contextGraphNameCommitment,
@@ -99,9 +99,11 @@ it('does not reuse a cached absence and checks the subscription commitment on ea
 it('uses a fresh registration even when finalized absence alone cannot authorize fallback', async () => {
   const { api, check, lookup } = replica();
   api.resolveContextGraphRegistrationBinding.mockResolvedValue({
-    kind: 'unavailable', reason: 'finalized-name-absence-unaccepted', detailCode: 'no-accepted-authority',
+    kind: 'unavailable', reason: 'finalized-name-absence-unaccepted', detailCode: 'no-accepted-authority', registrationEvidence: 'finalized-absence',
   });
   expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
+  lookup.mockRejectedValueOnce(new Error('chain offline'));
+  expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'chain-name-binding-unavailable' });
   lookup.mockResolvedValue(37n);
   expect(await check()).toMatchObject({ outcome: 'ok', authority: 'registered-chain', onChainId: 37n });
 });
@@ -145,7 +147,7 @@ it('reports exact private and public evidence and ignores declarations outside g
   const { api, check, lookup, live } = replica();
   lookup.mockResolvedValue(9n);
   expect(await check()).toEqual({ outcome: 'ok', authority: 'registered-chain', onChainId: 9n, accessPolicy: 'private' });
-  live.mockResolvedValue({ active: true, accessPolicy: 0 });
+  live.mockResolvedValue({ active: true, accessPolicy: 0, participantAgents: [caller] });
   api.keepsContextGraphLocally.mockReturnValue(false);
   expect(await check()).toEqual({ outcome: 'refused' });
   expect(api.contextGraphExists).not.toHaveBeenCalled();
@@ -154,6 +156,34 @@ it('reports exact private and public evidence and ignores declarations outside g
   api.getCgMeta.mockResolvedValue({ declared: false });
   api.store.listGraphsByPrefix.mockResolvedValue(['did:dkg:context-graph:read-observation/_meta']);
   expect(await check()).toMatchObject({ outcome: 'ok' });
+});
+
+it.each([null, 12n])('withholds a positive finalized name when the current result becomes %s', async changed => {
+  const { api, check, lookup, live } = replica();
+  api.resolveContextGraphRegistrationBinding.mockResolvedValue({ kind: 'registered', provenance: 'name-hash', onChainId: 9n });
+  lookup.mockResolvedValueOnce(9n).mockResolvedValueOnce(changed);
+  expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'chain-name-binding-unavailable' });
+  expect(live).toHaveBeenCalledTimes(1);
+});
+
+it('aborts a queued fallback roster read and discards a late grant', async () => {
+  const { api, live } = replica();
+  const controller = new AbortController();
+  api.resolveContextGraphRegistrationBinding.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 9n });
+  live.mockResolvedValue({ active: true, accessPolicy: 1 });
+  let finish!: (agents: string[]) => void;
+  const roster = vi.fn((_id: bigint, _options: { signal: AbortSignal }) =>
+    new Promise<string[]>(resolve => { finish = resolve; }));
+  Object.assign(api.chain, { getContextGraphParticipantAgents: roster });
+  const pending = checkCallerReadAccess(api as unknown as DKGAgent, '9', caller, controller.signal);
+  await vi.waitFor(() => expect(roster).toHaveBeenCalledTimes(1));
+  const { signal } = roster.mock.calls[0][1];
+  expect(signal.aborted).toBe(false);
+  controller.abort();
+  expect(signal.aborted).toBe(true);
+  finish([caller]);
+  expect(await pending).toMatchObject({ outcome: 'unavailable' });
+  expect(live).toHaveBeenCalledTimes(1);
 });
 
 it('distinguishes a missing or inactive slot from an unanswered authority read', async () => {
@@ -205,8 +235,8 @@ it('refuses a negative liveness probe but leaves an unknown policy retryable', a
 it('fails closed when the evidence is missing, malformed or interrupted', async () => {
   const { api, check } = replica();
   const decision = { outcome: 'allowed', source: 'registered-chain', grantScope: 'caller' };
-  api.resolveCallerReadEvidence = vi.fn().mockResolvedValueOnce({ decision }).mockResolvedValueOnce({
-    decision, evidence: { authority: 'registered-chain', onChainId: 0n, accessPolicy: 'private' },
+  api.resolveCallerReadEvidence = vi.fn().mockResolvedValueOnce(decision).mockResolvedValueOnce({
+    ...decision, onChainId: 0n, accessPolicy: 'private',
   }).mockRejectedValueOnce(new Error('offline'));
   for (let i = 0; i < 3; i++) expect(await check()).toMatchObject({ outcome: 'unavailable' });
 });

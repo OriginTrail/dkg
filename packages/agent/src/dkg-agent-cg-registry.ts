@@ -452,6 +452,8 @@ export type ContextGraphRegistrationBinding =
       detail?: string;
       /** Set where the failed lookup's own error says which dependency could not answer. */
       dependency?: ContextGraphReadAuthorityDependency;
+      /** Exact absence with no local grant. A new live registration can still supersede it. */
+      registrationEvidence?: 'finalized-absence';
       /** Set where a `finalized-name-absence-unaccepted` producer classifies its `detail`. */
       detailCode?: ContextGraphFinalizedAbsenceDetailCode;
     };
@@ -464,12 +466,12 @@ export type ContextGraphRegistrationBinding =
 export async function resolveReadRegistrationBinding(
   agent: DKGAgent, chain: ChainAdapter, contextGraphId: string,
   options: NonNullable<Parameters<DKGAgent['resolveContextGraphRegistrationBinding']>[1]>,
-  requireCurrent: boolean,
 ): Promise<ContextGraphRegistrationBinding> {
   const binding = await agent.resolveContextGraphRegistrationBinding(contextGraphId, options);
-  if (!requireCurrent || binding.kind === 'registered') return binding;
-  if (binding.kind === 'unavailable' && !(binding.reason === 'finalized-name-absence-unaccepted'
-    && binding.detailCode === 'no-accepted-authority')) return binding;
+  if (binding.kind === 'unavailable' && binding.registrationEvidence !== 'finalized-absence') return binding;
+  // Numeric IDs and explicitly pinned IDs do not depend on uniqueness of a name.
+  if (binding.kind === 'registered' && binding.provenance !== 'name-hash'
+    && binding.provenance !== 'reverse-name-hash') return binding;
   const lookup = chain.resolveContextGraphIdsByNameHashes;
   const unavailable = { kind: 'unavailable', reason: 'chain-name-binding-unavailable' } as const;
   if (!lookup) return unavailable;
@@ -484,6 +486,7 @@ export async function resolveReadRegistrationBinding(
     );
     if (!result.has(key)) return unavailable;
     const current = result.get(key);
+    if (binding.kind === 'registered') return current === binding.onChainId ? binding : unavailable;
     if (current === null) return binding;
     if (typeof current !== 'bigint' || current <= 0n || current >= 1n << 256n) return unavailable;
     return { kind: 'registered', onChainId: current, provenance: 'name-hash' };
@@ -1407,6 +1410,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
             return {
               kind: 'unavailable' as const,
               reason: 'finalized-name-absence-unaccepted' as const,
+              registrationEvidence: 'finalized-absence',
               detail: 'finalized name absence has no accepted unregistered authority',
               detailCode: 'no-accepted-authority' as const,
             };
