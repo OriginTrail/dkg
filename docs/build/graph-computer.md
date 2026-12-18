@@ -37,7 +37,7 @@ If the list is empty, the operator can register a test agent with an [authentica
 
 Under **Arguments (JSON array)**, enter `[[1, 2, 3]]` and select **Run Program**. The outer array holds one argument, the list of numbers. The result should be `12`, the sum of 2, 4, and 6. Check for a successful trace, no tool or child calls, and confirmation that the result was stored. Copy the ID under **Advanced · execution ID**.
 
-To check the saved receipt, select **Retry same invocation** in the same tab with the original arguments and approval. For a completed run, compare the returned execution ID and result with the first response. The [10.2.1 browser check](../references/release-validation-10-2-1.md#graph-computer) recovered the same receipt even when the resource view had no details.
+To check the saved receipt, select **Retry same invocation** in the same tab with the original arguments and approval. The execution ID comes from the invocation ID, and this Program always returns `12`, so matching values don't show that the node returned the saved receipt. Compare the traces as well. A saved receipt keeps the first run's start time and duration, while a second run records its own. The trace panel shows the duration. The start time is `trace.startedAt` in the invocation response, which you can read in the browser's network panel or from the SDK's `Execution.trace`. A different start time means the Program ran again. The [10.2.1 browser check](../references/release-validation-10-2-1.md#graph-computer) recovered the same receipt even when the resource view had no details.
 
 Use that same retry after a lost response. **New execution** allocates a different ID and can repeat effects. Changing the arguments or approval requires a new execution.
 
