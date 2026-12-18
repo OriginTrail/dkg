@@ -30,6 +30,9 @@ describe('persistent KA slot ownership', () => {
     const before = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${contextGraphMetaUri(CG)}> { ?s ?p ?o } }`);
     const contentBefore = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${graph}> { ?s ?p ?o } }`);
     expect(contentBefore).toMatchObject({ type: 'quads', quads: expect.arrayContaining([expect.objectContaining({ object: '"retained"' })]) });
+    await expect(p.assertionCreate(CG, 'cross-chain', AUTHOR, undefined, {
+      allocateKaNumber: async () => ({ number: 7n, reservedUal: `did:dkg:other/${AUTHOR}/7` }),
+    })).rejects.toMatchObject({ code: 'KA_SLOT_ALREADY_CLAIMED' });
     await expect(p.assertionCreate(CG, 'other', AUTHOR, undefined, allocation))
       .rejects.toMatchObject({ code: 'KA_SLOT_ALREADY_CLAIMED' });
     expect(await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${contextGraphMetaUri(CG)}> { ?s ?p ?o } }`)).toEqual(before);
@@ -38,6 +41,15 @@ describe('persistent KA slot ownership', () => {
     await p.assertionDiscard(CG, 'owner', AUTHOR);
     expect(await p.assertionCreate(CG, 'owner', AUTHOR, undefined, allocation)).toBe(graph);
     await expect(p.assertionCreate(CG, 'other', AUTHOR, undefined, allocation))
+      .rejects.toMatchObject({ code: 'KA_SLOT_ALREADY_CLAIMED' });
+  });
+
+  it('retains ownership when an old lifecycle has no reserved UAL', async () => {
+    const store = new OxigraphStore();
+    const p = await publisher(store);
+    await p.assertionCreate(CG, 'legacy', AUTHOR, undefined, allocation);
+    await store.deleteByPattern({ graph: contextGraphMetaUri(CG), predicate: 'http://dkg.io/ontology/reservedUal' });
+    await expect(p.assertionCreate(CG, 'later', AUTHOR, undefined, allocation))
       .rejects.toMatchObject({ code: 'KA_SLOT_ALREADY_CLAIMED' });
   });
 

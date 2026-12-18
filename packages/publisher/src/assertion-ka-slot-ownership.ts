@@ -19,6 +19,8 @@ export async function assertKaSlotOwnershipAvailable(
 ): Promise<void> {
   const lifecycle = assertSafeIri(lifecycleSubject);
   const canonical = escapeSparqlLiteral(reservedUal.toLowerCase());
+  // The physical graph key omits the chain namespace. Older entries may only carry a UAL.
+  const suffix = escapeSparqlLiteral(`/${author.toLowerCase()}/${number}`);
   const authorDid = escapeSparqlLiteral(toAgentDid(author).toLowerCase());
   // Both current and older lifecycle metadata record these coordinates; a
   // lifecycle URI prefix cannot distinguish a root author from a subgraph.
@@ -29,13 +31,12 @@ export async function assertKaSlotOwnershipAvailable(
     GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> {
       {
         ?owner <http://dkg.io/ontology/reservedUal> ?ual .
-        FILTER(LCASE(STR(?ual)) = "${canonical}")
+        FILTER(LCASE(STR(?ual)) = "${canonical}" || STRENDS(LCASE(STR(?ual)), "${suffix}"))
       } UNION {
         VALUES ?number { "${number}"^^<http://www.w3.org/2001/XMLSchema#integer> "${number}" }
         ?owner <http://dkg.io/ontology/kaId> ?number ;
                <http://www.w3.org/ns/prov#wasAttributedTo> ?author .
         FILTER(LCASE(STR(?author)) = "${authorDid}")
-        FILTER NOT EXISTS { ?owner <http://dkg.io/ontology/reservedUal> ?reserved }
       }
       ${subgraphScope}
       FILTER(?owner != <${lifecycle}>)
