@@ -321,18 +321,20 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
    * cold-resolution budget, like the detached finalized-authority flight
    * whose waiters are bounded separately. Never rejects.
    */
-  async readContextGraphStorageIdDetached(this: DKGAgent, onChainId: string): Promise<OnDemandStorageRead> {
+  async readContextGraphStorageIdDetached(this: DKGAgent, onChainId: string, lifetime?: AbortSignal): Promise<OnDemandStorageRead> {
     const read = this.chain.readContextGraphStorageRange!;
     const previous = this.onChainContextGraphFacts.get(onChainId);
     const fork = this.contextGraphForks.get(onChainId);
     try {
+      const track = <T>(run: Promise<T>) => lifetime ? this.workLifetime.track(run) : run;
       const range: ContextGraphStorageRange = await runBoundedOperation(
-        (readSignal) => read.call(this.chain, { fromId: BigInt(onChainId), maxIds: 1, signal: readSignal }),
-        {
+        (readSignal) => track(read.call(this.chain, { fromId: BigInt(onChainId), maxIds: 1, signal: readSignal })),
+        { signal: lifetime,
           label: `readContextGraphStorageRange(#${onChainId})`,
           timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs,
         },
       );
+      lifetime?.throwIfAborted();
       // Discovery may have proved a shorter canonical fork while this
       // request was in flight. Its old height is no longer authoritative.
       const current = this.onChainContextGraphFacts.get(onChainId);
@@ -361,9 +363,9 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
         const detail = 'Context Graph identity needs canonical refresh';
         if (current?.active === null) disputedFacts.set(current, detail);
         if (discovery && await runBoundedOperation(
-          signal => discovery.reconcileSlot(range, onChainId,
-            () => this.onChainContextGraphFacts.get(onChainId) === current, signal),
-          { label: 'Context Graph replacement', timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs },
+          signal => track(discovery.reconcileSlot(range, onChainId,
+            () => this.onChainContextGraphFacts.get(onChainId) === current, signal)),
+          { signal: lifetime, label: 'Context Graph replacement', timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs },
         )) return { kind: 'entry' };
         return { kind: 'unavailable', identityConflict: true, detail };
       }

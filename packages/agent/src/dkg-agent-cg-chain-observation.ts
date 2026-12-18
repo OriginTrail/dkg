@@ -34,7 +34,7 @@ import {
   type OnChainContextGraphObservation,
 } from './context-graph-storage-discovery.js';
 import { refutesOnChainBinding, refutesOptedOutBinding } from './context-graph-claim-proof.js';
-import { proveContextGraphReplacement } from './context-graph-replacement-proof.js';
+import { compareSavedAnchor, proveContextGraphReplacement } from './context-graph-replacement-proof.js';
 import { resetDormantBinding, resetReplacedGraphProgress } from './vm-reconcile-cursor-reset.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { ContextGraphSub } from './dkg-agent-types.js';
@@ -185,26 +185,26 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         if (!anchor) return this.applyObservedGraphFacts(incoming, options, 'merge');
         const admission = storageSlotAdmission(previous, incoming, anchor);
         if (admission === 'merge') return this.applyObservedGraphFacts(incoming, options, 'merge');
-        if (admission !== 'verify') await anchor.requireProof();
-        const checkpoint = await proveContextGraphReplacement(chain, record, anchor.blockHash, anchor.signal);
-        anchor.signal?.throwIfAborted();
         const unchanged = () => this.onChainContextGraphFacts.get(record.contextGraphId) === previous;
-        if (admission === 'verify') {
-          if (checkpoint !== 'replace' || !unchanged()) return { isNew: false, changed: false, checkpoint: 'skip' };
-          const saved = anchor.saved;
-          if (!saved?.observedAtHash || saved.observedAtBlock <= record.observedAtBlock) {
-            return { ...this.applyObservedGraphFacts(incoming, options, 'merge'), checkpoint: 'verified' };
-          }
-          // A lagging endpoint can still prove an older row. Check the
-          // higher finalized anchor before retiring its progress.
-          const current = await chain.isReceiptBlockFinalAndCanonical!({
-            blockNumber: saved.observedAtBlock, blockHash: saved.observedAtHash,
-          }, { signal: anchor.signal });
-          anchor.signal?.throwIfAborted();
-          if (current || !unchanged()) return { isNew: false, changed: false, checkpoint: 'skip' };
-          await anchor.requireProof();
+        const saved = anchor.saved;
+        const continuity = admission === 'verify' && saved
+          ? await compareSavedAnchor(chain, saved, record.observedAtBlock, anchor.hashes, anchor.signal)
+          : 'replaced';
+        if (continuity === 'unknown' || !unchanged()
+          || (continuity === 'same' && saved && saved.observedAtBlock > record.observedAtBlock)) {
+          return { isNew: false, changed: false, checkpoint: 'skip' };
         }
-        if (checkpoint !== 'replace') return { isNew: false, changed: false, checkpoint };
+        if (continuity === 'replaced') await anchor.requireProof();
+        if (continuity === 'replaced' || saved?.forkFenced) {
+          const checkpoint = await proveContextGraphReplacement(chain, record, anchor.blockHash, anchor.signal);
+          anchor.signal?.throwIfAborted();
+          if (checkpoint !== 'replace') return { isNew: false, changed: false,
+            checkpoint: continuity === 'replaced' ? checkpoint : 'skip' };
+        }
+        if (continuity === 'same') {
+          if (!unchanged()) return { isNew: false, changed: false, checkpoint: 'skip' };
+          return { ...this.applyObservedGraphFacts(incoming, options, 'merge'), checkpoint: 'verified' };
+        }
         if (!unchanged()) return { isNew: false, changed: false, checkpoint: 'defer' };
         return await resetReplacedGraphProgress({
           agent: this, config: this.config, rows: this.subscribedContextGraphs, deploymentId: this.chain.deploymentId,
@@ -258,7 +258,9 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
       // A live log is only a hint. A conflicting saved identity must go
       // through the same serialized, hash-pinned reset as a storage scan.
       this.chainPoller?.retireInitialContextGraph(incoming.onChainId, false);
-      if (previous && this.getContextGraphStorageDiscovery()) void this.readContextGraphStorageIdDetached(incoming.onChainId);
+      if (previous && !this.workLifetime.closed && this.getContextGraphStorageDiscovery()) {
+        void this.workLifetime.track(this.readContextGraphStorageIdDetached(incoming.onChainId, this.workLifetime.signal));
+      }
       return { isNew: false, changed: false };
     }
     if (!this.admitOnChainContextGraphIdentity(previous, incoming, ctx, replacedFork)) {

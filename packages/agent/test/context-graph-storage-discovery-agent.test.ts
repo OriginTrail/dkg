@@ -189,6 +189,10 @@ it('keeps a newer same-facts storage observation ahead of stale creation evidenc
   agent.applyOnChainContextGraphObservation({ ...facts, observedAtBlock: 80 }, { source: 'storage' });
   expect(agent.applyOnChainContextGraphObservation({ ...facts, observedAtBlock: 200 }, { source: 'storage' }))
     .toMatchObject({ changed: false });
+  const older = { ...facts, owner: '0x' + '42'.repeat(20), observedAtBlock: 150 };
+  expect(agent.applyOnChainContextGraphObservation(older, { source: 'storage' })).toMatchObject({ changed: false });
+  expect(Reflect.get(agent, 'onChainContextGraphFacts').get(facts.contextGraphId))
+    .toMatchObject({ owner: facts.owner, observedAtBlock: 200 });
   await agent.start();
   await agent.awaitInitialChainPoll();
   expect(await agent.initialContextGraphDiscovery()).toEqual({ completed: true, observations: [] });

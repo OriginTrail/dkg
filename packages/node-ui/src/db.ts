@@ -2008,6 +2008,12 @@ export class DashboardDB {
     `).run(record);
   }
 
+  listSelectedVmCursorIds(deployment: string, slot: string): string[] {
+    return (this.stmt('listSelectedVmCursorIds', `SELECT context_graph_id FROM selected_vm_reconcile_cursors
+      WHERE deployment_id = ? AND on_chain_context_graph_id = ?`).all(deployment, slot) as {context_graph_id: string}[])
+      .map(row => row.context_graph_id);
+  }
+
   getSelectedVmReconcileCursor(
     deploymentId: string,
     contextGraphId: string,

@@ -1734,11 +1734,11 @@ export interface ChainAdapter extends MarketplaceCapability {
      */
     hasContextGraphNameRegistry?(): Promise<boolean>;
     /**
-     * Enumerate sequential IDs at the node's finality anchor, capped at
-     * `getLatestContextGraphId()`. Callers own the cursor. Rejects only
-     * when `fromId` is unreadable.
+     * Enumerate IDs from the caller's cursor to the latest finalized ID. Rejects only for an unreadable first ID.
      */
     readContextGraphStorageRange?(options: ContextGraphStorageRangeOptions): Promise<ContextGraphStorageRange>;
+    /** Null means the endpoint cannot see the height. It proves no replacement. */
+    readContextGraphBlockHash?(blockNumber: number, signal?: AbortSignal): Promise<string | null>;
     /** Re-read a fork replacement at the exact canonical page hash. */
     readCanonicalContextGraphStorageEntry?(
       id: bigint, blockHash: string, signal?: AbortSignal,

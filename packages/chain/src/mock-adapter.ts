@@ -843,11 +843,12 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     return;
   }
 
-  async hasContextGraphRegistryScanWatermark(): Promise<boolean> {
-    return false;
-  }
-
+  async hasContextGraphRegistryScanWatermark(): Promise<boolean> { return false; }
   async hasContextGraphNameRegistry(): Promise<boolean> { return false; }
+  async readContextGraphBlockHash(blockNumber: number, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    return blockNumber < this.nextBlock ? mockBlockHash(blockNumber) : null;
+  }
 
   async readCanonicalContextGraphStorageEntry(id: bigint, blockHash: string, signal?: AbortSignal) {
     const page = await this.readContextGraphStorageRange({ fromId: id, maxIds: 1, signal });

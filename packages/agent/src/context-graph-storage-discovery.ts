@@ -112,6 +112,7 @@ export interface ContextGraphStorageDiscoveryOptions {
     ...source: [origin: 'checkpoint', anchor?: undefined]
       | [origin: 'read', anchor: {
         blockHash: string; pending?: boolean; signal?: AbortSignal; saved?: ContextGraphStorageDiscoveryRecord;
+        hashes: Map<number, Promise<string | null>>;
         requireProof(): Promise<void>;
       }]
   ) => ContextGraphStorageDiscoveryApplyResult | Promise<ContextGraphStorageDiscoveryApplyResult>;
@@ -404,6 +405,7 @@ export class ContextGraphStorageDiscovery {
     let discovered = 0;
     let changed = 0;
     let admitted = false;
+    const hashes = new Map<number, Promise<string | null>>();
     const saved = checkpoint.entries;
     // Keep all proof obligations until the final page save. Installing a
     // second marker must never clear an earlier one or advance the cursor.
@@ -416,7 +418,7 @@ export class ContextGraphStorageDiscovery {
       const record = Object.freeze({ ...entry, observedAtBlock: range.anchorBlockNumber,
         ...(/^0x[0-9a-f]{64}$/i.test(range.anchorBlockHash) && { observedAtHash: range.anchorBlockHash.toLowerCase() }) });
       const result = await this.options.apply(record, 'read', {
-        blockHash: range.anchorBlockHash, signal, saved: saved.get(record.contextGraphId),
+        blockHash: range.anchorBlockHash, signal, hashes, saved: saved.get(record.contextGraphId),
         ...(pending.has(record.contextGraphId) && { pending: true }),
         requireProof: async () => {
           const id = record.contextGraphId;
@@ -704,7 +706,8 @@ export function storageSlotAdmission(
     || (saved && onChainContextGraphIdentityDiffers(onChainContextGraphFactsFromObservation(saved), incoming))) return 'conflict';
   // A proven fork may be shorter. Never accept later mutable fields
   // from an unverified provider merely because its height is greater.
-  return saved?.forkFenced ? 'verify' : 'merge';
+  return saved?.forkFenced || (saved?.observedAtHash && saved.observedAtBlock !== incoming.observedAtBlock)
+    ? 'verify' : 'merge';
 }
 
 /** True when two observations of one id disagree on a write-once field. */

@@ -222,6 +222,9 @@ describe('runDaemonInner StorageACK timing wiring', () => {
       const store = createArg.selectedVmReconcileCursorStore;
       expect(store).toBeDefined();
       await store.saveSelectedVmReconcileCursor(record);
+      await expect(store.listSelectedVmCursorIds(record.deploymentId, record.onChainContextGraphId))
+        .resolves.toEqual([record.contextGraphId]);
+      await expect(store.listSelectedVmCursorIds(record.deploymentId, '299')).resolves.toEqual([]);
       await expect(store.loadSelectedVmReconcileCursor(
         record.deploymentId,
         record.contextGraphId,

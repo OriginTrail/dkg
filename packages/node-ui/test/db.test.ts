@@ -2039,6 +2039,8 @@ describe('DashboardDB — selected-only VM reconcile cursors', () => {
       updated_at: 300,
     });
 
+    expect(db.listSelectedVmCursorIds('evm:84532:hub=0xaaa', '298')).toEqual(['selected-public']);
+    expect(db.listSelectedVmCursorIds('evm:84532:hub=0xbbb', '299')).toEqual([]);
     expect(db.getSelectedVmReconcileCursor(
       'evm:84532:hub=0xaaa',
       'selected-public',

@@ -1460,6 +1460,13 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     return this.contracts.contextGraphNameRegistry !== undefined;
   }
 
+  async readContextGraphBlockHash(blockNumber: number, signal?: AbortSignal) {
+    await this.init();
+    signal?.throwIfAborted();
+    return this.readTipProvider('cgStorage.blockHash', async provider =>
+      (await provider.getBlock(blockNumber))?.hash ?? null, { signal, policy: 'securityGatePointRead' });
+  }
+
   async readCanonicalContextGraphStorageEntry(id: bigint, blockHash: string, signal?: AbortSignal) {
     await this.init();
     try {

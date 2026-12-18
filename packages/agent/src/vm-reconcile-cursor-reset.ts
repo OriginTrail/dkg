@@ -74,9 +74,14 @@ export async function resetReplacedGraphProgress<T>({
   install: (resets: ReadonlyMap<string, ContextGraphSub>) => T;
   current: () => boolean;
 }): Promise<T | undefined> {
-  const selected = Object.keys(config.rfc64CatalogExecutionPlan.selectedAuthority)
+  // A persisted cursor outlives selection. Enumerate only this deployment
+  // and slot, without creating a subscription or changing the execution plan.
+  const persisted = new Set(deploymentId
+    ? await config.selectedVmReconcileCursorStore?.listSelectedVmCursorIds?.(deploymentId, incoming.onChainId) : []);
+  if (!current()) return undefined;
+  const selected = [...new Set([...persisted, ...Object.keys(config.rfc64CatalogExecutionPlan.selectedAuthority)])]
     .map(id => ({ id, nameHash: agent.contextGraphNameCommitment(id) }))
-    .filter(({ nameHash }) => nameHash === incoming.nameHash || nameHash === previous?.nameHash);
+    .filter(({ id, nameHash }) => persisted.has(id) || nameHash === incoming.nameHash || nameHash === previous?.nameHash);
   const subscriptions = new Map([...rows].filter(([, row]) => row.onChainId === incoming.onChainId));
   const next = new Map<string, ContextGraphSub>();
   const targets = new Set([...selected.map(({ id }) => id), ...subscriptions.keys()]);

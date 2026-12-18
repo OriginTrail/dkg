@@ -516,7 +516,8 @@ it('preserves a saved binding and progress when an orphan creation log opts out'
   expect(subscriptions.get(id)).toMatchObject({ onChainId: retired.contextGraphId, lastReconciledOrdinal: 19 });
 });
 
-it.each([true, false])('checks the saved higher anchor before applying a shorter fenced refresh (canonical %s)', async canonical => {
+it.each(['same', 'missing', 'not final', 'replaced'])('checks the saved higher anchor before a shorter fenced refresh (%s)', async state => {
+  const canonical = state !== 'replaced';
   const { node, chain, subscriptions, store, id, page } = await setup(false, 'same-time');
   const refresh = () => node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
   await refresh();
@@ -528,7 +529,10 @@ it.each([true, false])('checks the saved higher anchor before applying a shorter
     ...page, entries: [lower], anchorBlockHash, anchorBlockNumber: page.anchorBlockNumber - 1,
   });
   vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValueOnce(lower);
-  vi.spyOn(chain, 'isReceiptBlockFinalAndCanonical').mockImplementation(async ({ blockHash }) => blockHash === anchorBlockHash || canonical);
+  vi.spyOn(chain, 'readContextGraphBlockHash').mockResolvedValueOnce(
+    state === 'same' ? page.anchorBlockHash : state === 'missing' ? null : ethers.id('confirmed different block'));
+  vi.spyOn(chain, 'isReceiptBlockFinalAndCanonical').mockImplementation(async ({ blockHash }) =>
+    blockHash === anchorBlockHash || state === 'replaced');
   await refresh();
   expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(canonical ? 19 : 0);
   expect(Reflect.get(node, 'onChainContextGraphFacts').get(lower.contextGraphId).active).toBe(canonical);
@@ -561,4 +565,58 @@ it('zeros both selected cursor keys on a canonical change of graph name', async 
   const restarted = await boot();
   configure(restarted);
   expect((await restarted.resolveSelectedVmReconcileTarget(incoming, () => true)).watermarkBefore).toBe(0);
+});
+
+it('checks continuity on a taller identical replacement before overwriting the saved hash', async () => {
+  const { node, chain, cursor, page, store } = await setup(true, 'same-time');
+  chain.advanceBlock();
+  const history = vi.spyOn(chain, 'readContextGraphBlockHash');
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(history).toHaveBeenCalledWith(page.anchorBlockNumber, undefined);
+  expect(cursor().watermark).toBe(0);
+  expect(await store.load()).toMatchObject({ entries: [{ observedAtBlock: page.anchorBlockNumber + 1, forkFenced: true }] });
+});
+
+it('resets a deselected durable cursor before reselection without creating intent', async () => {
+  const { node, boot, chain, id, subscriptions, cursor } = await setup(true);
+  const config = Reflect.get(node, 'config');
+  config.rfc64CatalogExecutionPlan = { ...config.rfc64CatalogExecutionPlan, selectedAuthority: {} };
+  const list = vi.fn(async () => [id]);
+  config.selectedVmReconcileCursorStore = { ...config.selectedVmReconcileCursorStore, listSelectedVmCursorIds: list };
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(list).toHaveBeenCalledWith(chain.deploymentId, cursor().onChainContextGraphId);
+  expect(cursor().watermark).toBe(0);
+  expect(subscriptions.has(id)).toBe(false);
+  const restarted = await boot();
+  vi.spyOn(restarted, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
+  expect((await restarted.resolveSelectedVmReconcileTarget(id, () => true)).watermarkBefore).toBe(0);
+  expect(subscriptions.has(id)).toBe(false);
+});
+
+it('drains delayed live conflict reads and discards their results during shutdown', async () => {
+  const { node, chain, page, cursor, store, retired } = await setup(true);
+  const before = await store.load();
+  let resume!: () => void;
+  const held = new Promise<void>(resolve => { resume = resolve; });
+  let entered!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  let readSignal: AbortSignal | undefined;
+  vi.mocked(chain.readContextGraphStorageRange).mockImplementationOnce(async ({ signal }) => {
+    readSignal = signal;
+    entered();
+    await held;
+    return page;
+  });
+  node.applyOnChainContextGraphObservation({ ...page.entries[0]!, observedAtBlock: page.anchorBlockNumber }, { source: 'event' });
+  await started;
+  const lifetime = Reflect.get(node, 'workLifetime');
+  lifetime.close();
+  expect(readSignal?.aborted).toBe(true);
+  await new Promise(resolve => setImmediate(resolve));
+  expect(lifetime.physicalRuns.size).toBeGreaterThan(0);
+  resume();
+  await lifetime.drain();
+  expect(cursor().watermark).toBe(19);
+  expect(await store.load()).toEqual(before);
+  expect(Reflect.get(node, 'onChainContextGraphFacts').get(retired.contextGraphId).createdAt).toBe(retired.createdAt);
 });
