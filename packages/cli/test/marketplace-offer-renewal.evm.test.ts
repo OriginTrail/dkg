@@ -263,3 +263,60 @@ it.each(['signer', 'pre-intent', 'retired-swm'])('recovers the latest seller sig
     expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(attempts.mock.calls.at(-1)![1]));
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 120_000);
+
+it('recovers a claimed promotion and confirms overlapping offers in submission order on the same KA', async () => {
+  const agent = await createAgent('OverlapOffers');
+  const cg = 'offers-overlap';
+  await agent.createContextGraph({ id: cg, name: cg });
+  await agent.registerContextGraph(cg);
+  const model = 'urn:test:overlap';
+  const serviceId = serviceIdOf(model);
+  const name = `offer-${serviceId}`;
+  const offer = (price: number) => serviceOfferQuads({
+    seller: 1n, serviceId, serviceClass: 1, unit: 'token', model, provenance: 'upstream-claimed',
+    capacity: null, peerId: 'seller-peer', pricePerUnit: BigInt(price), priceEpoch: 1,
+    validUntilEpoch: 15, withdrawn: false, signedAt: price, signature: '0x' + price.toString(16).repeat(65),
+  });
+  const insert = agent.store.insert.bind(agent.store);
+  let claimed = false;
+  const fail = vi.spyOn(agent.store, 'insert').mockImplementation(async (...args) => {
+    const result = await insert(...args);
+    if (!claimed && args[0].some(q => q.predicate.endsWith('/promoteOperationIntent'))) {
+      claimed = true;
+      throw new Error('interrupted after claim');
+    }
+    return result;
+  });
+  try { await expect(publishOfferAsset(agent, cg, name, offer(20))).rejects.toThrow(); }
+  finally { fail.mockRestore(); }
+  expect(claimed).toBe(true);
+  const reserved = (await agent.assertion.history(cg, name))!.reservedUal!;
+  expect(reserved).toBeTruthy();
+  await expect(agent.assertion.replacePublicDraft(cg, name, offer(21))).rejects.toMatchObject({ code: 'KA_PROMOTE_RECOVERY_REQUIRED' });
+  const submit = agent.publishFromFinalizedAssertion.bind(agent);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const committed: number[] = [];
+  const publish = vi.spyOn(agent, 'publishFromFinalizedAssertion').mockImplementation(async (...args) => {
+    if (!committed.length) await gate;
+    const result = await submit(...args);
+    const graph = knowledgeAssetLayerGraphUri(cg, MemoryLayer.VerifiableMemory,
+      createGraphKnowledgeAssetScope(reserved, committed.length + 1));
+    const read = await agent.store.query(`SELECT ?v WHERE { GRAPH <${graph}> {
+      ?s ?p ?v FILTER(STRENDS(STR(?p), "#pricePerUnit")) } }`);
+    if (read.type !== 'bindings' || read.bindings.length !== 1) throw new Error('missing confirmed price');
+    committed.push(Number(JSON.parse(read.bindings[0]!.v)));
+    return result;
+  });
+  try {
+    const first = publishOfferAsset(agent, cg, name, offer(21));
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1), { timeout: 10000 });
+    const later = offerAssetsIn(agent, cg, () => true).publish(name, offer(22), offer(21));
+    await new Promise(resolve => setImmediate(resolve));
+    release();
+    const [one, two] = await Promise.all([first, later]);
+    expect(two.kaId).toBe(one.kaId);
+    expect(committed).toEqual([21, 22]);
+    expect((await agent.assertion.history(cg, name))?.reservedUal).toBe(reserved);
+  } finally { release(); publish.mockRestore(); }
+}, 60_000);

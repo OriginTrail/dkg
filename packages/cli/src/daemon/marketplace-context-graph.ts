@@ -7,10 +7,15 @@
  * The seller and the buyer's gateway each subscribe to the graph once it
  * admits the node, as the subscribe route admits a caller.
  */
+import { withKeyedLocks } from '@origintrail-official/dkg-publisher';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import type { OfferAssets, OfferQuad } from '@origintrail-official/dkg-marketplace';
 import { CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS } from './context-graph-readiness-repeat.js';
 import { readLocalAgentSubscriptionAdmission } from './context-graph-subscription-admission.js';
+
+// The same seller may enter through several handles. Keep staging, any
+// interrupted promotion and VM submission together per agent and offer.
+const publications = new WeakMap<DKGAgent, Map<string, Promise<void>>>();
 
 /**
  * Publish `quads` as the asset `name` in the graph's Verifiable Memory, as the
@@ -22,10 +27,16 @@ import { readLocalAgentSubscriptionAdmission } from './context-graph-subscriptio
  * counts.
  */
 export async function publishOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[], previous?: OfferQuad[]): Promise<{ kaId: bigint }> {
-  const owner = await agent.assertion.replaceAndPromotePublicDraft(contextGraphId, name, quads, previous);
-  const published = await agent.publishFromFinalizedAssertion(contextGraphId, name, owner);
-  if (published.status !== 'confirmed') throw new Error(`${name} was not confirmed on chain (${published.status})`);
-  return { kaId: published.kaId };
+  let locks = publications.get(agent);
+  if (!locks) publications.set(agent, locks = new Map());
+  const next = quads.map(row => ({ ...row }));
+  const prior = previous?.map(row => ({ ...row }));
+  return withKeyedLocks(locks, [JSON.stringify([contextGraphId, name])], async () => {
+    const owner = await agent.assertion.replaceAndPromotePublicDraft(contextGraphId, name, next, prior);
+    const published = await agent.publishFromFinalizedAssertion(contextGraphId, name, owner);
+    if (published.status !== 'confirmed') throw new Error(`${name} was not confirmed on chain (${published.status})`);
+    return { kaId: published.kaId };
+  });
 }
 
 /** Where a seller's offers go: the graph's Verifiable Memory, once `admitted()` says the graph admits the node. */

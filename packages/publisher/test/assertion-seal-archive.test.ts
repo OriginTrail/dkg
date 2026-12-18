@@ -1,6 +1,6 @@
 import { CG, AGENT, NAME, SCHEMA, DKG, ENTITY_3, makePublisher, q, key, seedShared, cleanupPullFixtures } from './_helpers/assertion-pull.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ASSERTION_SEAL_PREDICATES, MemoryLayer, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, contextGraphPrivateUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
+import { ASSERTION_SEAL_PREDICATES, MemoryLayer, contextGraphSharedMemoryMetaUri, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, contextGraphPrivateUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { computeFlatKCRootV10 } from '../src/index.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 
@@ -22,17 +22,24 @@ describe('guarded seal archival and source recovery', () => {
     if (rows.type !== 'quads' || !rows.quads.length) throw new Error('missing archived seal');
     await store.insert(rows.quads.map(row => ({ ...row, subject: archive, graph })));
     await store.deleteByPattern({ graph, subject: archive + '/swm' });
-    const resolution = await import('../src/workspace-resolution.js');
-    const head = vi.spyOn(resolution, 'resolveKnowledgeAssetWorkspaceHead').mockResolvedValue(undefined);
-    await reopen();
-    await reopen();
+    const meta = contextGraphSharedMemoryMetaUri(CG);
+    const subject = original.kaUal + '#dkg-swm-head';
+    const saved = await store.query(`CONSTRUCT { <${subject}> ?p ?o } WHERE { GRAPH <${meta}> { <${subject}> ?p ?o } }`);
+    if (saved.type !== 'quads' || !saved.quads.length) throw new Error('missing workspace head');
+    expect(await store.deleteByPattern({ graph: meta, subject })).toBeGreaterThan(0);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await reopen();
+      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(original.publicQuads.map(key).sort());
+    }
+    // Unlike a legacy pull, an intervening seller replacement requires
+    // the durable head for its compare-and-swap.
+    await store.insert(saved.quads.map(row => ({ ...row, graph: meta })));
     await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"unpublished"')]);
     await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME,
       agentAddress: AGENT, assertionVersion: 2 });
-    expect(head).not.toHaveBeenCalled();
+    expect(await store.deleteByPattern({ graph: meta, subject })).toBeGreaterThan(0);
     await reopen();
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(original.publicQuads.map(key).sort());
-    expect(head).not.toHaveBeenCalled();
   });
 
   it.each(['archive', 'active', 'finalization'])('a late archive MODIFY cannot clear a newer %s', async change => {
