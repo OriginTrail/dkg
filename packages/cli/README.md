@@ -135,6 +135,28 @@ sharing, share retries and finished-job cleanup. Each is read once at daemon
 start. Their defaults, how to change them and the log line that confirms each
 are in [Async Queue Operations](../../docs/use-dkg/async-queue-operations.md).
 
+## PCA-funded publishing attribution
+
+A wallet registered as a Publishing Conviction Account (PCA) agent may
+sign for another node’s account. For example, a wallet on node 11 can
+publish with a claim of 11 and use PCA 77 designated to node 22. The wallet
+pays gas. The claim identifies the publisher in the transaction. Committed
+publishing allocation follows the account’s schedule for node 22. Adding an
+agent changes who may spend the PCA’s budget and leaves that schedule intact.
+
+For an ordinary confirmed PCA-funded publish, `dkg ka publish --json` and the
+synchronous VM publish response expose `publishAttribution` next to the
+confirmed `convictionCostCovered`. The signer wallet, signer identity and
+publisher claim can differ. Check `publisherDiffersFromPrimary` for a
+mismatch. This is advisory and does not reject sponsored publishing.
+
+IDs are decimal strings. A primary node of zero means no designation.
+`allocationNode` is null when no node is designated, historical reads are
+unavailable, or a re-designation in this epoch makes the previous recipient
+unknown. Check `allocationStatus` to distinguish these cases. Creation seeds
+the current epoch. A later primary-node change takes effect next epoch.
+Receipt recovery and older nodes can omit the diagnostic fields.
+
 ## Running a Core Node (relay operator)
 
 Set `enableRelayServer` in `config.json` and restart the daemon to choose
