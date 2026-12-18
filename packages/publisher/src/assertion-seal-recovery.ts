@@ -5,7 +5,7 @@ import {
   type AssertionSeal, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
 import type { GraphManager, Quad, TripleStore } from '@origintrail-official/dkg-storage';
-import { decodeAssertionLifecycleRecord, matchesReservation, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { decodeAssertionLifecycleRecord, matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { isKnowledgeAssetWorkspaceHeadCorruptError, resolveKnowledgeAssetWorkspaceHead, type ResolveKnowledgeAssetWorkspaceHeadParams } from './workspace-resolution.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 import { assertNoKnowledgeAssetPayloadNamedGraphs } from './knowledge-asset-graph-policy.js';
@@ -112,6 +112,15 @@ export async function activeSharedCopy(
       verifyDurableSharedSeal({ ...input, archived, lifecycle, operationId: undefined }));
     return proof && archive.plan(proof.loadedSeal, 'swm');
   } catch (error) {
+    // The VM source already verified. Before the dedicated SWM archive
+    // existed, a new WM edit could reuse the shared version and counts.
+    // Only skip an unlinked edit. Never ignore a disputed promotion, an
+    // archived candidate, a private payload mismatch, or a storage error.
+    if (error instanceof SealPayloadMismatch && !shared.length && active.length === 1
+      && active[0]!.seal.privateTripleCount === 0 && archive.role(selected.subject) === 'original') {
+      const { phase, swm } = publicDraftFacts(lifecycle);
+      if (phase === 'created' && swm !== JSON.stringify(ethers.hexlify(active[0]!.seal.merkleRoot).slice(2))) return;
+    }
     if (!isKnowledgeAssetWorkspaceHeadCorruptError(error)) throw error;
     // A previous promotion's completion marker can survive re-finalization.
     // Only ignore a dangling head if no active seal owns the physical SWM

@@ -225,6 +225,13 @@ describe('public offer draft replacement', () => {
     await expect(replace()).rejects.toThrow('timeout');
     if (mode === 'named child') {
       await store.insert([q(ENTITY_2, SCHEMA, '"child"', assertionScopedGraphUri(old, 'urn:graph:late'))]);
+    } else if (mode === 'changed blank') {
+      await store.update(`DELETE { GRAPH <${old}> { ?b <${SCHEMA}> "old" } }
+        INSERT { GRAPH <${old}> { ?b <${SCHEMA}> "edited" } }
+        WHERE { GRAPH <${old}> { ?b <${SCHEMA}> "old" FILTER(isBlank(?b)) } }`);
+      expect(await store.query(`ASK { GRAPH <${old}> { <${ENTITY_1}> <${SCHEMA}> ?a .
+        ?a <${SCHEMA}> ?b . ?b <${SCHEMA}> "edited" FILTER(isBlank(?a) && isBlank(?b) && ?a != ?b) } }`))
+        .toMatchObject({ type: 'boolean', value: true });
     } else if (mode === 'collapsed blanks') {
       await store.dropGraph(old);
       await store.insert([q(ENTITY_1, SCHEMA, '_:x', old), q('_:x', SCHEMA, '_:x', old), q('_:x', SCHEMA, '"old"', old)]);

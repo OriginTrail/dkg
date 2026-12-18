@@ -183,7 +183,7 @@ describe('guarded seal archival and source recovery', () => {
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(v2.publicQuads.map(key).sort());
   });
 
-  it.each(['pull', 'renew', 'both-archived', 'shared-only', 'stale-shared', 'swm-pull', 'swm-renew', 'swm-recreate', 'swm-fallback', 'swm-copy-failed', 'swm-missing-vm', 'swm-advance', 'swm-dangling', 'unpublished'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {
+  async function confirmedVersion() {
     const { publisher, store } = await makePublisher();
     const prior = await seedShared(publisher, store);
     const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory,
@@ -199,114 +199,146 @@ describe('guarded seal archival and source recovery', () => {
     await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
     const next = [q(ENTITY_3, SCHEMA, '"renewed"')];
     const pull = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' });
-    if (action.startsWith('swm-') || action === 'unpublished') {
-      await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"unpublished"')]);
-      const newer = await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME,
-        agentAddress: AGENT, assertionVersion: 2 });
-      if (action === 'unpublished' || action === 'swm-dangling') {
-        if (action === 'swm-dangling') await publisher.assertionPromote(CG, NAME, AGENT);
-        const workspace = 'did:dkg:context-graph:' + CG + '/_shared_memory_meta';
-        const head = prior.kaUal + '#dkg-swm-head';
-        await store.deleteByPattern({ graph: workspace, subject: head, predicate: DKG + 'shareOperationId' });
-        await store.insert([q(head, DKG + 'shareOperationId', '"dangling"', workspace)]);
-        if (action === 'swm-dangling') {
-          const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
-          const before = await snapshot();
-          await expect(pull()).rejects.toThrow('unfinished promote');
-          expect(await snapshot()).toEqual(before);
-          return;
-        }
-        await pull();
-        expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(prior.publicQuads.map(key).sort());
-        return;
-      }
-      await publisher.assertionPromote(CG, NAME, AGENT);
-      if (action === 'swm-advance') {
-        const apply = store.update.bind(store);
-        let delayed!: Parameters<typeof apply>;
-        vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
-          delayed = args;
-          throw new Error('queued retirement');
-        });
-        await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next)).rejects.toThrow('queued retirement');
-        const version = (number: bigint) => q(prior.kaUal, DKG + 'assertionVersion',
-          `"${number}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta);
-        const current = BigInt(prior.assertionVersion);
-        await store.delete([version(current)]);
-        await store.insert([version(current + 1n)]);
-        const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
-        const advanced = await snapshot();
-        await apply(...delayed);
-        expect(await snapshot()).toEqual(advanced);
-        return;
-      }
-      if (action === 'swm-missing-vm') {
-        await store.dropGraph(vm);
-        const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
-        const before = await snapshot();
-        await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next)).rejects.toThrow(/exact VM content/);
-        expect(await snapshot()).toEqual(before);
-        await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' })).rejects.toThrow(/exact VM content/);
-        expect(await snapshot()).toEqual(before);
-        return;
-      }
-      if (action === 'swm-fallback' || action === 'swm-copy-failed') {
-        Object.defineProperty(store, 'atomicSparqlModify', { configurable: true, value: false });
-      }
-      if (action === 'swm-copy-failed') {
-        const insert = store.insert.bind(store);
-        const original = contextGraphAssertionUri(CG, AGENT, NAME) + '/_recovery_seal';
-        const failure = vi.spyOn(store, 'insert').mockImplementation(async (quads, options) => {
-          if (quads.some(row => row.subject === original)) throw new Error('predecessor copy failed');
-          return insert(quads, options);
-        });
-        const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
-        const before = await snapshot();
-        await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' }))
-          .rejects.toThrow('predecessor copy failed');
-        failure.mockRestore();
-        expect(await snapshot()).toEqual(before);
-      }
-      if (action === 'swm-renew') await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
-      else await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
-      expect(await pull()).toMatchObject({ kaUal: prior.kaUal, assertionVersion: prior.assertionVersion });
-      if (action === 'swm-recreate') {
-        await publisher.assertionDiscard(CG, NAME, AGENT);
-        await publisher.assertionCreate(CG, NAME, AGENT);
-        await store.dropGraph(knowledgeAssetLayerGraphUri(CG, MemoryLayer.SharedWorkingMemory,
-          createGraphKnowledgeAssetScope(newer.kaUal, newer.assertionVersion)));
-        await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
-        expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(next.map(key));
-        return;
-      }
-      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(prior.publicQuads.map(key).sort());
-      expect(await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' }))
-        .toMatchObject({ kaUal: newer.kaUal, assertionVersion: newer.assertionVersion });
-      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(newer.publicQuads.map(key).sort());
-      return;
-    }
-    if (action === 'stale-shared') {
-      const version = (n: bigint) => q(prior.kaUal, DKG + 'assertionVersion', `"${n}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta);
+    const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const advance = async () => {
+      const version = (n: bigint) => q(prior.kaUal, DKG + 'assertionVersion',
+        `"${n}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta);
       const current = BigInt(prior.assertionVersion);
       await store.delete([version(current)]);
       await store.insert([version(current + 1n)]);
-      await expect(pull()).rejects.toThrow(/seal/i);
-      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(prior.publicQuads.map(key).sort());
+    };
+    const draft = async () => (await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort();
+    const renew = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
+    return { publisher, store, prior, vm, next, pull, snapshot, advance, draft, renew };
+  }
+
+  async function withSuccessor(promote = true) {
+    const fixture = await confirmedVersion();
+    const { publisher, store, draft, prior, pull } = fixture;
+    await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"unpublished"')]);
+    const newer = await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME,
+      agentAddress: AGENT, assertionVersion: 2 });
+    if (promote) await publisher.assertionPromote(CG, NAME, AGENT);
+    const pullShared = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
+    const reopenConfirmed = async () => {
+      expect(await pull()).toMatchObject({ kaUal: prior.kaUal, assertionVersion: prior.assertionVersion });
+      expect(await draft()).toEqual(prior.publicQuads.map(key).sort());
+    };
+    const roundTrip = async () => {
+      await reopenConfirmed();
+      expect(await pullShared()).toMatchObject({ kaUal: newer.kaUal, assertionVersion: newer.assertionVersion });
+      expect(await draft()).toEqual(newer.publicQuads.map(key).sort());
+    };
+    return { ...fixture, newer, pullShared, reopenConfirmed, roundTrip };
+  }
+
+  it.each([true, false])('requires a complete head only for a live successor (promoted %s)', async promoted => {
+    const { store, prior, snapshot, pull, reopenConfirmed } = await withSuccessor(promoted);
+    const workspace = 'did:dkg:context-graph:' + CG + '/_shared_memory_meta';
+    const head = prior.kaUal + '#dkg-swm-head';
+    await store.deleteByPattern({ graph: workspace, subject: head, predicate: DKG + 'shareOperationId' });
+    await store.insert([q(head, DKG + 'shareOperationId', '"dangling"', workspace)]);
+    if (!promoted) return reopenConfirmed();
+    const before = await snapshot();
+    await expect(pull()).rejects.toThrow('unfinished promote');
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('rejects a delayed SWM retirement after the confirmed version advances', async () => {
+    const { store, renew, advance, snapshot } = await withSuccessor();
+    const apply = store.update.bind(store);
+    let delayed!: Parameters<typeof apply>;
+    vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      delayed = args;
+      throw new Error('queued retirement');
+    });
+    await expect(renew()).rejects.toThrow('queued retirement');
+    await advance();
+    const advanced = await snapshot();
+    await apply(...delayed);
+    expect(await snapshot()).toEqual(advanced);
+  });
+
+  it('leaves the active seal intact when the VM predecessor is missing', async () => {
+    const { store, vm, snapshot, pullShared } = await withSuccessor();
+    await store.dropGraph(vm);
+    const before = await snapshot();
+    await expect(pullShared()).rejects.toThrow(/exact VM content/);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('preserves state and retries after a predecessor copy fails without atomic MODIFY', async () => {
+    const { store, pullShared, snapshot, roundTrip } = await withSuccessor();
+    Object.defineProperty(store, 'atomicSparqlModify', { configurable: true, value: false });
+    const insert = store.insert.bind(store);
+    const original = contextGraphAssertionUri(CG, AGENT, NAME) + '/_recovery_seal';
+    const failure = vi.spyOn(store, 'insert').mockImplementation(async (quads, options) => {
+      if (quads.some(row => row.subject === original)) throw new Error('predecessor copy failed');
+      return insert(quads, options);
+    });
+    const before = await snapshot();
+    await expect(pullShared()).rejects.toThrow('predecessor copy failed');
+    failure.mockRestore();
+    expect(await snapshot()).toEqual(before);
+    await pullShared();
+    await roundTrip();
+  });
+
+  it.each([true, false])('round-trips both layers after a shared pull (atomic %s)', async atomic => {
+    const { store, pullShared, roundTrip } = await withSuccessor();
+    if (!atomic) Object.defineProperty(store, 'atomicSparqlModify', { configurable: true, value: false });
+    await pullShared();
+    await roundTrip();
+  });
+
+  it('round-trips both layers after renewing a shared successor', async () => {
+    const { renew, roundTrip } = await withSuccessor();
+    await renew();
+    await roundTrip();
+  });
+
+  it('recreates from VM after the live successor graph disappears', async () => {
+    const { pullShared, reopenConfirmed, publisher, store, newer, renew, draft, next } = await withSuccessor();
+    await pullShared();
+    await reopenConfirmed();
+    await publisher.assertionDiscard(CG, NAME, AGENT);
+    await publisher.assertionCreate(CG, NAME, AGENT);
+    await store.dropGraph(knowledgeAssetLayerGraphUri(CG, MemoryLayer.SharedWorkingMemory,
+      createGraphKnowledgeAssetScope(newer.kaUal, newer.assertionVersion)));
+    await renew();
+    expect(await draft()).toEqual(next.map(key));
+  });
+
+  it('rejects a stale shared seal after VM advances', async () => {
+    const { advance, pull, draft, prior } = await confirmedVersion();
+    await advance();
+    await expect(pull()).rejects.toThrow(/seal/i);
+    expect(await draft()).toEqual(prior.publicQuads.map(key).sort());
+  });
+
+  it.each([true, false])('requires exact VM evidence when the live graph is gone (archived %s)', async archived => {
+    const { publisher, store, vm, pull, prior, next, draft } = await confirmedVersion();
+    if (archived) await pull();
+    await store.dropGraph(vm);
+    const renew = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next, prior.publicQuads);
+    if (!archived) {
+      await expect(renew()).rejects.toThrow(/No exact VM/);
       return;
     }
-    if (action === 'both-archived') await pull();
-    if (action === 'both-archived' || action === 'shared-only') {
-      await store.dropGraph(vm);
-      const renew = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next, prior.publicQuads);
-      if (action === 'shared-only') {
-        await expect(renew()).rejects.toThrow(/No exact VM/);
-        return;
-      }
-      await renew();
-    } else if (action === 'pull') await pull();
-    else await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
-    expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort())
-      .toEqual((action === 'pull' ? prior.publicQuads : next).map(key).sort());
+    await renew();
+    expect(await draft()).toEqual(next.map(key).sort());
+  });
+
+  it('pulls a confirmed version from the shared archive', async () => {
+    const { pull, draft, prior } = await confirmedVersion();
+    await pull();
+    expect(await draft()).toEqual(prior.publicQuads.map(key).sort());
+  });
+
+  it('renews directly from a confirmed version with a shared seal', async () => {
+    const { renew, draft, next } = await confirmedVersion();
+    await renew();
+    expect(await draft()).toEqual(next.map(key).sort());
   });
 
   it('cannot reopen an archived seal when the same root is confirmed at a newer version', async () => {

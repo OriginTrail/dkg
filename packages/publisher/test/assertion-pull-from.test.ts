@@ -18,7 +18,7 @@ import {
   knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
-import { DKGPublisher, TripleStoreAsyncPromoteQueue, assertionScopedGraphUri } from '../src/index.js';
+import { DKGPublisher, TripleStoreAsyncPromoteQueue, assertionScopedGraphUri, computeFlatKCRootV10 } from '../src/index.js';
 import { resolveKnowledgeAssetWorkspaceHead, storeKnowledgeAssetWorkspaceHead, storeKnowledgeAssetOperationPublicQuads } from '../src/workspace-resolution.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 
@@ -581,7 +581,7 @@ describe('rootless assertionPullFrom', () => {
     expect(draft.some((quad) => quad.subject.includes('decoy'))).toBe(false);
   });
 
-  it.each(['discard', 'interrupted SWM clear', 'lost VM archive readback', 'same-size edit'])('recovers confirmed VM v1 after v2 %s', async action => {
+  it.each(['discard', 'interrupted SWM clear', 'lost VM archive readback', 'same-size edit', 'legacy same-size edit'])('recovers confirmed VM v1 after v2 %s', async action => {
     const { publisher, store } = await makePublisher();
     const v1 = await seedShared(publisher, store, {
       publicQuads: [q(ENTITY_1, SCHEMA, '"Confirmed version one"')],
@@ -637,7 +637,7 @@ describe('rootless assertionPullFrom', () => {
         q(v1.kaUal, DKG + 'assertionVersion', '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', metaGraph),
       ]);
       await publisher.assertionPromote(CG, NAME, AGENT);
-      if (action === 'same-size edit') {
+      if (action.endsWith('same-size edit')) {
         await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
         const graph = await publisher.wmGraphUri(CG, AGENT, NAME);
         await store.replaceGraph(graph, v2.publicQuads.map(row => ({ ...row, graph,
@@ -648,6 +648,22 @@ describe('rootless assertionPullFrom', () => {
         });
         expect(edited.publicQuads).toHaveLength(2);
         expect(edited.publicQuads.some(row => row.object === '"Not yet shared"')).toBe(true);
+        if (action === 'legacy same-size edit') {
+          // Older pulls kept the confirmed predecessor but no SWM seal slot.
+          const original = sealSubject + '/_recovery_seal';
+          const archive = contextGraphPrivateUri(CG);
+          await store.deleteByPattern({ graph: archive, subject: original + '/swm' });
+          const hasRoot = (subject: string) => store.query(
+            `ASK { GRAPH <${archive}> { <${subject}> <${ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT}> ?root } }`);
+          expect(await hasRoot(original)).toMatchObject({ type: 'boolean', value: true });
+          expect(await hasRoot(original + '/swm')).toMatchObject({ type: 'boolean', value: false });
+          const root = Buffer.from(computeFlatKCRootV10(edited.publicQuads, [])).toString('hex');
+          const link = q(lifecycle, DKG + 'swmCurrentAssertion', JSON.stringify(root), metaGraph);
+          await store.insert([link]);
+          await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' }))
+            .rejects.toThrow(/Merkle mismatch/);
+          await store.delete([link]);
+        }
       } else if (action === 'lost VM archive readback') {
         const apply = store.update.bind(store);
         vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
@@ -663,7 +679,7 @@ describe('rootless assertionPullFrom', () => {
       } else await interruptClear(publisher, store, 4);
     }
     const reopened = await publisher.assertionPullFrom(CG, NAME, AGENT, 'vm',
-      action === 'same-size edit' ? { onConflict: 'replace' } : undefined);
+      action.endsWith('same-size edit') ? { onConflict: 'replace' } : undefined);
 
     expect(reopened).toMatchObject({
       kaUal: v1.kaUal,
