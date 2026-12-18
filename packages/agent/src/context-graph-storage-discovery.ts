@@ -114,7 +114,7 @@ export interface ContextGraphStorageDiscoveryOptions {
   readonly apply: (
     record: ContextGraphStorageDiscoveryRecord,
     origin: ContextGraphStorageDiscoveryRecordOrigin,
-    anchor?: { blockHash: string; signal?: AbortSignal },
+    anchor?: { blockHash: string; signal?: AbortSignal; saved?: ContextGraphStorageDiscoveryRecord },
   ) => ContextGraphStorageDiscoveryApplyResult | Promise<ContextGraphStorageDiscoveryApplyResult>;
   readonly log?: (message: string) => void;
   readonly pageSize?: number;
@@ -268,7 +268,7 @@ export class ContextGraphStorageDiscovery {
         }
         break;
       }
-      const applied = await this.applyRange(range, signal);
+      const applied = await this.applyRange(range, checkpoint.entries, signal);
       discovered += applied.discovered;
       changed += applied.changed;
       checkpoint = await this.commit({
@@ -356,7 +356,7 @@ export class ContextGraphStorageDiscovery {
       checkpoint = bound.checkpoint;
       const readCount = Number(range.nextId - fromId);
       if (readCount <= 0) break;
-      const applied = await this.applyRange(range, signal);
+      const applied = await this.applyRange(range, checkpoint.entries, signal);
       discovered += applied.discovered;
       changed += applied.changed;
       checkpoint = await this.commit({
@@ -389,6 +389,7 @@ export class ContextGraphStorageDiscovery {
 
   private async applyRange(
     range: ContextGraphStorageRange,
+    saved: CheckpointV1['entries'],
     signal?: AbortSignal,
   ): Promise<{ discovered: number; changed: number; records: ContextGraphStorageDiscoveryRecord[] }> {
     let discovered = 0;
@@ -397,7 +398,9 @@ export class ContextGraphStorageDiscovery {
     for (const entry of range.entries) {
       signal?.throwIfAborted();
       const record = Object.freeze({ ...entry, observedAtBlock: range.anchorBlockNumber });
-      const result = await this.options.apply(record, 'read', { blockHash: range.anchorBlockHash, signal });
+      const result = await this.options.apply(record, 'read', {
+        blockHash: range.anchorBlockHash, signal, saved: saved.get(record.contextGraphId),
+      });
       if (result.isNew) discovered += 1;
       if (result.changed) changed += 1;
       if (!result.skipCheckpoint) records.push(result.replacedFork ? { ...record, replacedFork: true } : record);
@@ -643,8 +646,8 @@ export function contextGraphStorageObservation(
 export interface OnChainContextGraphFacts {
   /** Positive decimal ContextGraphStorage id. */
   readonly onChainId: string;
-  readonly nameHash: string | null;
-  readonly nameUnobserved?: true;
+  /** Undefined for legacy observations without the field, null for explicit opt-out. */
+  readonly nameHash: string | null | undefined;
   /** Current ERC-721 owner, lowercase (the creator unless ownership was transferred). */
   readonly owner: string | null;
   readonly accessPolicy: number | null;
@@ -670,7 +673,7 @@ export type ObservedOnChainContextGraphFacts = Omit<OnChainContextGraphFacts, 'p
 
 /**
  * The name hash an observation commits, lowercase, or null for an opt-out:
- * absent, empty, or bytes32(0). Enumeration already reads bytes32(0) as null;
+ * null, empty, or bytes32(0). Enumeration already reads bytes32(0) as null;
  * the live `ContextGraphCreated` event forwards the raw zero word.
  */
 function committedObservationNameHash(nameHash: unknown): string | null {
@@ -691,8 +694,7 @@ export function onChainContextGraphFactsFromObservation(
   const publishPolicy = observation.publishPolicy ?? null;
   return {
     onChainId: observation.contextGraphId,
-    nameHash: committedObservationNameHash(observation.nameHash),
-    ...(observation.nameHash === undefined ? { nameUnobserved: true as const } : {}),
+    nameHash: observation.nameHash === undefined ? undefined : committedObservationNameHash(observation.nameHash),
     owner: observation.owner ? observation.owner.toLowerCase() : null,
     accessPolicy: Number.isSafeInteger(observation.accessPolicy) ? observation.accessPolicy : null,
     publishPolicy,
@@ -722,8 +724,7 @@ export function mergeOnChainContextGraphFacts(
   if (onChainContextGraphIdentityDiffers(older, newer)) return settledOnChainContextGraphFacts(newer);
   return Object.freeze({
     onChainId: newer.onChainId,
-    nameHash: newer.nameUnobserved ? older.nameHash : newer.nameHash,
-    ...(newer.nameUnobserved && older.nameUnobserved ? { nameUnobserved: true as const } : {}),
+    nameHash: newer.nameHash === undefined ? older.nameHash : newer.nameHash,
     owner: newer.owner ?? older.owner,
     accessPolicy: newer.accessPolicy ?? older.accessPolicy,
     publishPolicy: newer.publishPolicy ?? older.publishPolicy,
@@ -765,7 +766,7 @@ export function onChainContextGraphIdentityDiffers(
   b: ObservedOnChainContextGraphFacts,
 ): boolean {
   const differs = <T>(x: T | null, y: T | null) => x !== null && y !== null && x !== y;
-  return (!a.nameUnobserved && !b.nameUnobserved && a.nameHash !== b.nameHash)
+  return (a.nameHash !== undefined && b.nameHash !== undefined && a.nameHash !== b.nameHash)
     || differs(a.accessPolicy, b.accessPolicy)
     || differs(a.createdAt, b.createdAt);
 }
@@ -775,7 +776,7 @@ export function sameOnChainContextGraphFacts(
   b: OnChainContextGraphFacts,
 ): boolean {
   return a !== undefined
-    && a.nameHash === b.nameHash && a.nameUnobserved === b.nameUnobserved
+    && a.nameHash === b.nameHash
     && a.owner === b.owner
     && a.accessPolicy === b.accessPolicy
     && a.publishPolicy === b.publishPolicy

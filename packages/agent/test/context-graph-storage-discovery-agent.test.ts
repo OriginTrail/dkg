@@ -125,6 +125,38 @@ it.each([false, true, 'opt-out', 'zero'] as const)('retains only matching startu
   }
 });
 
+it.each([undefined, null, ethers.ZeroHash])('decodes the live name commitment %s through the poller', async value => {
+  const chain = new MockChainAdapter();
+  const nameHash = cgHash('preserved');
+  const graph = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
+  const contextGraphId = String(graph.contextGraphId);
+  const listen = chain.listenForEvents.bind(chain);
+  chain.listenForEvents = async function* (filter) {
+    for await (const event of listen(filter)) {
+      if (event.type !== 'ContextGraphCreated') { yield event; continue; }
+      const data = { ...event.data };
+      if (value === undefined) delete data.nameHash;
+      else data.nameHash = value;
+      yield { ...event, data };
+    }
+  };
+  const agent = await RealDKGAgent.create({
+    name: 'LegacyEvent', listenHost: '127.0.0.1', nodeRole: 'edge', chainAdapter: chain,
+    rfc64CatalogActivation: { enabled: false },
+  });
+  agents.push(agent);
+  agent.applyOnChainContextGraphObservation({
+    contextGraphId, nameHash, accessPolicy: 0, publishPolicy: 1, owner: MOCK_DEFAULT_SIGNER, observedAtBlock: 0,
+  }, { source: 'checkpoint' });
+  await agent.start();
+  await agent.awaitInitialChainPoll();
+  const rows = chainRows(await agent.listContextGraphs({ callerAgentAddress: null }));
+  expect(rows.map(row => row.id)).toEqual(value === undefined ? [nameHash] : []);
+  expect(await agent.initialContextGraphDiscovery()).toMatchObject({
+    completed: true, observations: value === undefined ? [] : [{ onChainId: contextGraphId, nameHash: null }],
+  });
+});
+
 it('keeps a newer same-facts storage observation ahead of stale creation evidence', async () => {
   const chain = new MockChainAdapter();
   for (let block = 0; block < 100; block++) chain.advanceBlock();
@@ -153,23 +185,42 @@ it('accepts a confirmed shorter fork after a no-op refresh and rejects delayed s
   const record = await chain.readContextGraphStorageRange({ fromId: contextGraphId, maxIds: 1 });
   const store = createInMemoryContextGraphStorageDiscoveryStore();
   const agent = await startAgent(chain, store);
-  const fork = { ...record.entries[0], accessPolicy: 0, observedAtBlock: record.anchorBlockNumber + 1 };
-  agent.applyOnChainContextGraphObservation(fork, { source: 'storage' });
-  expect(agent.applyOnChainContextGraphObservation({ ...fork, observedAtBlock: fork.observedAtBlock + 1 },
+  const fork = { ...record.entries[0], nameHash: cgHash('retired'), accessPolicy: 0 as const };
+  const higher = { ...record, entries: [fork], anchorBlockNumber: record.anchorBlockNumber + 1 };
+  const read = vi.spyOn(chain, 'readContextGraphStorageRange').mockResolvedValueOnce(higher);
+  await agent.discoverContextGraphsFromStorage();
+  expect(await store.load()).toMatchObject({ entries: [{ nameHash: fork.nameHash, observedAtBlock: higher.anchorBlockNumber }] });
+  expect(agent.applyOnChainContextGraphObservation({ ...fork, observedAtBlock: higher.anchorBlockNumber + 1 },
     { source: 'storage' }).changed).toBe(false);
   const canonical = vi.spyOn(chain, 'isReceiptBlockFinalAndCanonical').mockResolvedValueOnce(false);
-  const policy = async () => (await agent.listContextGraphs({ callerAgentAddress: null }))
-    .find(row => row.onChain?.id === String(contextGraphId))?.onChain?.access;
-  await agent.discoverContextGraphsFromStorage();
-  expect(await policy()).toBe('public');
-  expect(await store.load()).toMatchObject({ entries: [] });
-  await agent.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  const onChain = async (node: DKGAgent) => chainRows(await node.listContextGraphs({ callerAgentAddress: null }))
+    .filter(row => row.onChain?.id === String(contextGraphId)).map(row => [row.id, row.onChain?.access]);
+  const refresh = () => agent.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  await refresh();
+  expect(await onChain(agent)).toEqual([[fork.nameHash, 'public']]);
+  expect(await store.load()).toMatchObject({ entries: [{ nameHash: fork.nameHash, observedAtBlock: higher.anchorBlockNumber }] });
+
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  read.mockImplementationOnce(async () => { await held; return { ...higher, anchorBlockNumber: higher.anchorBlockNumber + 2 }; });
+  const delayed = agent.readContextGraphStorageIdDetached(String(contextGraphId));
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+  vi.spyOn(store, 'save').mockRejectedValueOnce(new Error('interrupted save'));
+  await expect(refresh()).rejects.toThrow('interrupted save');
   expect(canonical).toHaveBeenCalledWith({ blockNumber: record.anchorBlockNumber, blockHash: record.anchorBlockHash }, expect.anything());
-  expect(await policy()).toBe('private');
-  expect(await store.load()).toMatchObject({ entries: [{ nameHash, accessPolicy: 1 }] });
+  expect(await store.load()).toMatchObject({ entries: [{ nameHash: fork.nameHash, observedAtBlock: higher.anchorBlockNumber }] });
+  expect(await onChain(agent)).toEqual([[nameHash, 'private']]);
+  release();
+  await delayed;
+  expect(await onChain(agent)).toEqual([[nameHash, 'private']]);
+  await refresh();
+  expect(await store.load()).toMatchObject({ entries: [{ nameHash, accessPolicy: 1, observedAtBlock: record.anchorBlockNumber }] });
   expect(agent.applyOnChainContextGraphObservation({ ...fork, observedAtBlock: record.anchorBlockNumber - 1 },
     { source: 'event' }).changed).toBe(false);
-  expect(await policy()).toBe('private');
+  expect(await onChain(agent)).toEqual([[nameHash, 'private']]);
+  for (let n = 0; n < BEYOND_LIVE_LOOKBACK_BLOCKS; n++) chain.advanceBlock();
+  const restored = await startAgent(chain, store, 'AfterFailedSave');
+  expect(await onChain(restored)).toEqual([[nameHash, 'private']]);
 });
 
 it('distinguishes live discovery from matching checkpoint facts after a failed head read', async () => {

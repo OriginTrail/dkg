@@ -7,7 +7,7 @@ import process from 'node:process';
 
 import { readCleanRepositoryHead } from '../rfc64-persistence-lifecycle/evidence.js';
 import { ChildProcessRegistry } from '../rfc64-persistence-lifecycle/process-lifecycle.js';
-import { Gate2AgentChild, type Gate2ReadyEvent } from './agent-child.js';
+import { Gate2AgentChild, type Gate2AgentChildOptions, type Gate2ReadyEvent } from './agent-child.js';
 import {
   assertGate2RuntimeManifestEqualV1,
   buildGate2RuntimeManifestV1,
@@ -108,6 +108,11 @@ export function gate2Launch(input: LaunchInput) {
     throw new Error('runtime host identity is unavailable; set DKG_RFC64_RUNTIME_HOST_IDENTITY');
   }
   return {
+    tracking: {
+      registry: input.registry, role: input.role, runtimeManifestDigest: input.runtimeManifestDigest,
+      eventTimeoutMs: input.eventTimeoutMs ?? PROCESS_TIMEOUT_MS,
+      expectedKind: input.finalizedMode.kind, expectedChainId: expectedNetwork(input.finalizedMode),
+    },
     preload: ['--import', 'tsx', '--import', RUNTIME_LOAD_HOOK],
     command: [CLI_ENTRY, 'rfc64-gate2-adapter', input.role],
     cwd: input.repoRoot,
@@ -143,27 +148,24 @@ export function gate2Launch(input: LaunchInput) {
 }
 
 export function spawnGate2HarnessAgentV1(input: LaunchInput): Gate2AgentChild {
-  return launchGate2Child(input, gate2Launch(input));
+  return launchGate2Child(gate2Launch(input));
 }
 
 /** Normal and fault-injected processes share tracking and cleanup. */
 export function launchGate2Child(
-  input: LaunchInput,
-  launch: Omit<ReturnType<typeof gate2Launch>, 'env'> & { env: NodeJS.ProcessEnv },
-  fixture?: { timeout: number; chainless: boolean },
+  launch: Omit<ReturnType<typeof gate2Launch>, 'env' | 'tracking'> & {
+    env: NodeJS.ProcessEnv;
+    tracking: Omit<Gate2AgentChildOptions, 'child'> & { eventTimeoutMs: number };
+    timeout?: number;
+  },
 ): Gate2AgentChild {
-  const { role, runtimeManifestDigest, finalizedMode } = input;
-  const eventTimeoutMs = input.eventTimeoutMs ?? PROCESS_TIMEOUT_MS;
+  const { eventTimeoutMs } = launch.tracking;
   if (!Number.isSafeInteger(eventTimeoutMs) || eventTimeoutMs < 1) throw new TypeError('Invalid eventTimeoutMs');
   const { preload, command, cwd, env } = launch;
   const child = spawn(process.execPath, [...preload, ...command], {
-    cwd, env, ...(fixture && { timeout: fixture.timeout, killSignal: 'SIGKILL' as const }),
+    cwd, env, ...(launch.timeout !== undefined && { timeout: launch.timeout, killSignal: 'SIGKILL' as const }),
   });
-  return new Gate2AgentChild({
-    child, runtimeManifestDigest, eventTimeoutMs, registry: input.registry, role,
-    expectedKind: fixture?.chainless ? 'off' : finalizedMode.kind,
-    expectedChainId: fixture?.chainless ? null : expectedNetwork(finalizedMode),
-  });
+  return new Gate2AgentChild({ child, ...launch.tracking });
 }
 
 export async function connectGate2HarnessAgentsV1(

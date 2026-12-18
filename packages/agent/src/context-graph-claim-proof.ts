@@ -40,7 +40,7 @@ export interface ProvenOnChainBinding {
 
 /** The slot facts this module reads: what each on-chain id commits. */
 export interface CommittedNameHashes {
-  get(onChainId: string): { readonly nameHash: string | null } | undefined;
+  get(onChainId: string): { readonly nameHash: string | null | undefined } | undefined;
   /** The on-chain ids whose committed name hash is `nameHash`. */
   onChainIdsCommitting(nameHash: string): Iterable<string>;
 }
@@ -59,7 +59,7 @@ export function committedNameHashOf(value: unknown): string | null {
  * hash, so the slots that commit one name are found without a scan. A slot
  * that commits no name is not indexed.
  */
-export class SlotFactsIndex<F extends { readonly nameHash: string | null }>
+export class SlotFactsIndex<F extends { readonly nameHash: string | null | undefined }>
   extends Map<string, F>
   implements CommittedNameHashes {
   private readonly byNameHash = new Map<string, Set<string>>();

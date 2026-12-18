@@ -37,7 +37,14 @@ test('real adapter reports off despite inherited settings, and VM after loopback
       delete env[key];
       env[networkKey] = 'none';
     } else if (legacy) Object.assign(env, { [key]: JSON.stringify(legacy), [networkKey]: 'otp:20430' });
-    return launchGate2Child(input, { ...launch, env }, { timeout: 45_000, chainless: legacy === 'none' });
+    return launchGate2Child({
+      ...launch, env, timeout: 45_000,
+      tracking: {
+        ...launch.tracking,
+        expectedKind: legacy === 'none' ? 'off' : 'vm',
+        expectedChainId: legacy === 'none' ? null : 'otp:20430',
+      },
+    });
   }
   const registry = new ChildProcessRegistry();
   const dir = await mkdtemp(join(tmpdir(), 'dkg-ready-'));

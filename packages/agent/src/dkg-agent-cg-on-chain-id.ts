@@ -313,6 +313,7 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
    */
   async readContextGraphStorageIdDetached(this: DKGAgent, onChainId: string): Promise<OnDemandStorageRead> {
     const read = this.chain.readContextGraphStorageRange!;
+    const previous = this.onChainContextGraphFacts.get(onChainId);
     try {
       const range: ContextGraphStorageRange = await runBoundedOperation(
         (readSignal) => read.call(this.chain, { fromId: BigInt(onChainId), maxIds: 1, signal: readSignal }),
@@ -321,6 +322,13 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
           timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs,
         },
       );
+      // Discovery may have proved a shorter canonical fork while this
+      // request was in flight. Its old height is no longer authoritative.
+      const current = this.onChainContextGraphFacts.get(onChainId);
+      if (current !== previous) {
+        return current?.active != null ? { kind: 'entry' }
+          : { kind: 'unavailable', detail: 'Context Graph changed while reading storage' };
+      }
       const entry = range.entries.find((candidate) => candidate.contextGraphId === onChainId);
       if (entry === undefined) {
         // Ids are sequential and never burned: above the latest id the graph

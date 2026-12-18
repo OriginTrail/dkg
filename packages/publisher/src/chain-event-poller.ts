@@ -187,12 +187,12 @@ export class ChainEventPoller {
   /** The agent acknowledges an event only after identity admission. A
    * checkpoint, storage refresh or later scan cannot supply this evidence. */
   recordAdmittedContextGraph(
-    observation: { onChainId: string; nameHash: string | null; accessPolicy: number | null }, signal?: AbortSignal,
+    observation: { onChainId: string; nameHash: string | null | undefined; accessPolicy: number | null }, signal?: AbortSignal,
   ) {
     const event = this.startupEvent;
     if (!event || event.id !== observation.onChainId || signal !== event.signal || signal?.aborted) return;
     const { onChainId, nameHash, accessPolicy } = observation;
-    if (!event.validPolicy || accessPolicy === null) this.collecting?.observations.delete(onChainId);
+    if (!event.validPolicy || accessPolicy === null || nameHash === undefined) this.collecting?.observations.delete(onChainId);
     else this.collecting?.observations.set(onChainId, Object.freeze({ onChainId, nameHash, accessPolicy }));
   }
 
@@ -520,12 +520,14 @@ export class ChainEventPoller {
     // can derive the SWM gossip topic without round-tripping back to
     // chain. Field name on the adapter event surface is `nameHash`.
     const rawNameHash = data['nameHash'];
-    const nameHash: string | null = typeof rawNameHash === 'string' && rawNameHash.length > 0
+    // A legacy event did not observe a name commitment. Never turn that
+    // omission into evidence that the creator opted out.
+    const nameHash = rawNameHash === undefined ? undefined : typeof rawNameHash === 'string' && rawNameHash.length > 0
       ? rawNameHash.toLowerCase()
       : null;
 
     this.log.info(ctx,
-      `Chain event: ContextGraphCreated block=${event.blockNumber} id=${contextGraphId.slice(0, 16)}… creator=${creator.slice(0, 10)}… nameHash=${nameHash ? nameHash.slice(0, 10) + '…' : '(opt-out)'}`,
+      `Chain event: ContextGraphCreated block=${event.blockNumber} id=${contextGraphId.slice(0, 16)}… creator=${creator.slice(0, 10)}… nameHash=${nameHash ? nameHash.slice(0, 10) + '…' : nameHash === undefined ? '(unknown)' : '(opt-out)'}`,
     );
 
     // The discovery lane dispatches serially. Preserve the historical
