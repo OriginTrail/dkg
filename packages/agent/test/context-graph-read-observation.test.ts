@@ -735,7 +735,7 @@ it.each(['public', 'private'] as const)('uses the stored %s policy on a chainles
   } finally { await store.close(); }
 });
 
-it.each(['holdings', 'policy'])('withholds a legacy grant revoked during the last %s read', async phase => {
+it.each(['holdings', 'policy', 'roster'])('withholds a legacy grant revoked during the last %s read', async phase => {
   const { api, check } = replica();
   let revision = 0, checks = 0;
   api.contextGraphMetaProjection.peerGateRevision.read = () => revision;
@@ -753,12 +753,13 @@ it.each(['holdings', 'policy'])('withholds a legacy grant revoked during the las
   });
   Object.assign(api, {
     isPrivateContextGraph: async () => true,
-    getExplicitAccessPolicy: async () => { if (phase === 'policy') await pause(); return 'private'; },
+    getExplicitAccessPolicy: async () => { if (phase !== 'holdings') await pause(); return 'private'; },
     getCgMeta: async () => ({ allowedAgents: [caller], participantAgents: [], revokedAgents: revision ? [caller] : [] }),
   });
   const decision = check();
   await pending;
-  revision++;
+  if (phase === 'roster') api.resolveRfc64PrivateReadRosterV1.mockReturnValue(['0x' + '34'.repeat(20)]);
+  else revision++;
   release();
   expect(await decision).toMatchObject({ outcome: 'unavailable', source: 'legacy-local' });
 });
@@ -898,4 +899,58 @@ it.each(['stable', 'roster', 'policy'])('checks accepted RFC-64 generations with
   expect(outcome).toMatchObject(change === 'stable'
     ? { outcome: 'ok', authority: 'rfc64-private' }
     : { outcome: 'unavailable', reason: 'private-read-authority-changed' });
+});
+
+it.each([42n, 73n])('distinguishes decimal custody keys from literal numeric names bound to slot %s', async slot => {
+  const { api, check, live } = replica();
+  const subscription = { coreHosted: true, onChainId: String(slot) };
+  api.subscribedContextGraphs.set('42', subscription);
+  const name = vi.fn().mockResolvedValue(NAME_HASH);
+  Object.assign(api.chain, { getContextGraphNameHash: name });
+  Object.assign(api, { resolveContextGraphNameHashBindingTarget: () => ({ localId: '42', subscription }) });
+  api.discovery.mockResolvedValue({ kind: 'registered', provenance: 'authoritative', onChainId: slot });
+  if (slot === 42n) {
+    expect(await check('42')).toMatchObject({ outcome: 'ok', authority: 'registered-chain' });
+    expect(name).not.toHaveBeenCalled();
+    expect(live).toHaveBeenCalledTimes(2);
+  } else {
+    expect(await check('42')).toMatchObject({ outcome: 'unavailable' });
+    expect(live).not.toHaveBeenCalled();
+    name.mockResolvedValue(api.contextGraphNameCommitment.call(api as unknown as DKGAgent, '42'));
+    expect(await check('42')).toMatchObject({ outcome: 'ok', authority: 'registered-chain' });
+  }
+});
+
+it('requires a wallet graph to own its partition independently of its parent', async () => {
+  const { api, check } = replica();
+  const store = new OxigraphStore();
+  const wallet = 'wallet/' + caller;
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  Object.assign(api, { store });
+  try {
+    const pointer = generateAssertionCreatedMetadata({
+      contextGraphId: wallet, assertionName: 'notes', agentAddress: caller, kaNumber: 1n, timestamp: new Date(0),
+    }).find(row => row.predicate === 'http://dkg.io/ontology/assertionGraph')!;
+    await store.insert([{ graph: pointer.object, subject: 'urn:note', predicate: 'urn:label', object: '"test"' },
+      { ...pointer, graph: contextGraphDataUri('wallet') + '/_meta' }]);
+    expect(await check(wallet)).toEqual({ outcome: 'refused' });
+    await store.insert([pointer]);
+    expect(await check(wallet)).toMatchObject({ outcome: 'ok', authority: 'rfc64-private' });
+  } finally { await store.close(); }
+});
+
+it.each(['staging', caller])('requires committed shared memory even with ownership evidence (%s)', async owner => {
+  const { api, check } = replica();
+  const store = new OxigraphStore();
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  Object.assign(api, { store });
+  try {
+    const graph = contextGraphDataUri(id) + '/_shared_memory/' + owner + '/1';
+    await store.insert([
+      { graph, subject: 'urn:note', predicate: 'urn:label', object: '"test"' },
+      { graph: contextGraphDataUri(id) + '/_meta', subject: 'urn:lifecycle',
+        predicate: 'http://dkg.io/ontology/assertionGraph', object: graph },
+    ]);
+    expect(await check()).toMatchObject(owner === 'staging' ? { outcome: 'refused' } : { outcome: 'ok' });
+  } finally { await store.close(); }
 });

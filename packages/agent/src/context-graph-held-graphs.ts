@@ -19,10 +19,11 @@ export async function holdsContextGraphGraphs(
   contextGraphId: string,
   signal?: AbortSignal,
   acceptPartition?: (graph: string) => Promise<boolean>,
+  allowRoot = true,
 ): Promise<boolean> {
   const root = contextGraphDataUri(contextGraphId);
   if (!isSafeIri(root)) return false;
-  if (await store.hasGraph(root, { signal })) return true;
+  if (allowRoot && await store.hasGraph(root, { signal })) return true;
   // Strict callers can also prove a named subgraph partition using a
   // lifecycle pointer in this parent's metadata. Legacy reads stay narrow.
   const prefix = acceptPartition ? `${root}/` : `${root}/_`;

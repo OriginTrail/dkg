@@ -9,6 +9,7 @@
  * the distinction between an authoritative denial and unavailable authority.
  */
 
+import { deriveLegacyGate, type ContextGraphAgentGateAuthorityInput } from './internal/context-graph-authority/context-graph-agent-gate-authority.js';
 import { privateRosterGuard } from './rfc64/private-read-roster-v1.js';
 import { resolveWithinAbort } from '@origintrail-official/dkg-core';
 import { readQueryAuthorityDependency } from './query-authority-dependency.js';
@@ -299,7 +300,9 @@ export async function resolveContextGraphReadAuthorityResolution(
 
 type NativeInput = Omit<ContextGraphReadAuthorityInput, 'getRegisteredAuthority'> & {
   /** Strict caller evidence cannot use node-only roster grants. */
-  callerOnly?: true;
+  callerLegacy?: Pick<ContextGraphAgentGateAuthorityInput, 'getLegacyMeta' | 'getSubscriptionAgents'> & {
+    sources(): Pick<ContextGraphReadAuthorityInput, 'resolveRfc64PrivateRoster' | 'hasAcceptedRfc64PublicPolicy' | 'isPendingMetadata'>;
+  };
   getRegisteredAuthority(): Promise<RegisteredContextGraphAuthority | { kind: 'inactive'; onChainId: bigint }>;
 };
 
@@ -344,20 +347,22 @@ export function selectUnregisteredReadSource(
   return { kind: 'legacy' } as const;
 }
 
+function registrationUnavailable(registeredAuthority: Extract<RegisteredContextGraphAuthority, { kind: 'unavailable' }>) {
+  return unavailable(
+    'registered-chain',
+    registeredAuthority.reason,
+    registeredContextGraphAuthorityUnavailableDependency(registeredAuthority),
+    registeredAuthority.onChainId,
+    'detailCode' in registeredAuthority ? registeredAuthority.detailCode : undefined,
+    'confirmedRegistrationAbsence' in registeredAuthority ? registeredAuthority.confirmedRegistrationAbsence : undefined,
+  );
+}
+
 async function resolveReadAuthorityFromRegistration(
   input: NativeInput,
   registeredAuthority: RegisteredContextGraphAuthority,
 ): Promise<ReturnType<typeof grant> | Exclude<ContextGraphReadAuthorityDecision, { outcome: 'allowed' }>> {
-  if (registeredAuthority.kind === 'unavailable') {
-    return unavailable(
-      'registered-chain',
-      registeredAuthority.reason,
-      registeredContextGraphAuthorityUnavailableDependency(registeredAuthority),
-      registeredAuthority.onChainId,
-      'detailCode' in registeredAuthority ? registeredAuthority.detailCode : undefined,
-      'confirmedRegistrationAbsence' in registeredAuthority ? registeredAuthority.confirmedRegistrationAbsence : undefined,
-    );
-  }
+  if (registeredAuthority.kind === 'unavailable') return registrationUnavailable(registeredAuthority);
   if (registeredAuthority.kind === 'public') {
     return grant({ source: 'registered-chain', accessPolicy: 'public', reason: 'chain-public', onChainId: registeredAuthority.onChainId, metadataBootstrap: 'eligible', grantScope: 'public' });
   }
@@ -400,7 +405,7 @@ async function resolveReadAuthorityFromRegistration(
     return input.isAgentAllowed(effectiveCaller, rfc64Roster)
       ? grant({ source: 'rfc64-private', accessPolicy: 'private', reason: 'rfc64-participant',
         metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node',
-        ...(input.callerOnly && !approvedPrivateReplica
+        ...(input.callerLegacy && !approvedPrivateReplica
           ? { rosterCurrent: privateRosterGuard(rfc64Roster, () => input.resolveRfc64PrivateRoster()) } : {}),
         // A proof missing its deadline cannot be extended across more I/O.
         ...(approvedPrivateReplica ? { replicaExpiry: replicaExpiry === undefined ? 0 : replicaExpiry } : {}),
@@ -436,7 +441,22 @@ async function resolveReadAuthorityFromRegistration(
 
   let agentGateAddresses: string[] | null;
   try {
-    agentGateAddresses = await readQueryAuthorityDependency(input.signal, () => input.getLocalAgentGate());
+    const legacy = input.callerLegacy;
+    if (legacy) {
+      // A registration or accepted policy can supersede legacy metadata
+      // while loading it. Recheck precedence before deriving a caller gate.
+      const meta = await readQueryAuthorityDependency(input.signal, () => legacy.getLegacyMeta());
+      const current = await readQueryAuthorityDependency(input.signal, () => input.getRegisteredAuthority());
+      if (current.kind === 'unavailable') return registrationUnavailable(current);
+      if (current.kind !== 'unregistered' || selectUnregisteredReadSource(legacy.sources(), current).kind !== 'legacy') {
+        return unavailable(current.kind === 'unregistered' ? 'legacy-local' : 'registered-chain',
+          'read-authority-changed', 'local-state');
+      }
+      const gate = deriveLegacyGate(meta, legacy.getSubscriptionAgents());
+      agentGateAddresses = gate.kind === 'available' ? gate.agentAddresses : null;
+    } else {
+      agentGateAddresses = await readQueryAuthorityDependency(input.signal, () => input.getLocalAgentGate());
+    }
   } catch (error) {
     if (error instanceof ContextGraphReadAuthorityUnavailableError) {
       return unavailable(error.source, error.reason, error.dependency, undefined, error.detailCode);
@@ -478,7 +498,7 @@ async function resolveReadAuthorityFromRegistration(
   ) {
     return grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-caller-participant', metadataBootstrap: 'eligible', grantScope: 'caller' });
   }
-  if (input.callerOnly) {
+  if (input.callerLegacy) {
     return deniedDecision({ source: 'legacy-local', reason: 'legacy-participant-not-allowed' });
   }
   if ((!participants || participants.length === 0) && allowedPeers !== null) {

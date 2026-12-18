@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { ethers } from 'ethers';
-import { registeredContextGraphAuthorityUnavailableDependency } from '../../context-graph-authority-dependency.js';
-import { ContextGraphReadAuthorityUnavailableError, selectUnregisteredReadSource, type ContextGraphReadAuthorityInput } from '../../context-graph-read-authority.js';
-import type { DKGAgent } from '../../dkg-agent.js';
-
 import type {
   ContextGraphAgentGateAuthority,
   ContextGraphAgentGateUnavailableReason,
@@ -84,7 +80,7 @@ export async function resolveContextGraphAgentGateAuthorityDecision(
   );
 }
 
-function deriveLegacyGate(
+export function deriveLegacyGate(
   meta: Awaited<ReturnType<ContextGraphAgentGateAuthorityInput['getLegacyMeta']>>,
   subscriptionAgents: ReturnType<ContextGraphAgentGateAuthorityInput['getSubscriptionAgents']>,
 ): ContextGraphAgentGateAuthority {
@@ -108,31 +104,4 @@ function deriveLegacyGate(
   return sawAgentGate
     ? { kind: 'available', agentAddresses: agents }
     : { kind: 'ungated' };
-}
-
-/** The caller retries the full admission, including the peer gate, when
- * metadata changes. Preserve chain failure attribution during the recheck. */
-export async function resolveCallerMetadataGate(
-  input: Omit<ContextGraphAgentGateAuthorityInput, 'getTransportAuthority' | 'readRosterRevision'> & {
-    getRegisteredAuthority(): ReturnType<DKGAgent['resolveCurrentRegisteredAuthority']>;
-    sources(): Pick<ContextGraphReadAuthorityInput, 'resolveRfc64PrivateRoster' | 'hasAcceptedRfc64PublicPolicy' | 'isPendingMetadata'>;
-  },
-): Promise<string[] | null> {
-  const meta = await input.getLegacyMeta();
-  const current = await input.getRegisteredAuthority();
-  if (current.kind === 'unavailable') {
-    throw new ContextGraphReadAuthorityUnavailableError(input.contextGraphId, {
-      source: 'registered-chain', reason: current.reason,
-      dependency: registeredContextGraphAuthorityUnavailableDependency(current),
-      detailCode: 'detailCode' in current ? current.detailCode : undefined,
-    });
-  }
-  if (current.kind !== 'unregistered' || selectUnregisteredReadSource(input.sources(), current).kind !== 'legacy') {
-    throw new ContextGraphReadAuthorityUnavailableError(input.contextGraphId, {
-      source: current.kind === 'unregistered' ? 'legacy-local' : 'registered-chain',
-      reason: 'read-authority-changed', dependency: 'local-state',
-    });
-  }
-  const gate = deriveLegacyGate(meta, input.getSubscriptionAgents());
-  return gate.kind === 'available' ? gate.agentAddresses : null;
 }

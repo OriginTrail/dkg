@@ -30,6 +30,14 @@ export async function resolveCurrentRegistration(
       const local = await binding.fallback();
       return local.kind === 'unavailable' ? { ...local, confirmedRegistrationAbsence: true as const } : local;
     };
+    // A core may retain a slot under its decimal ID without learning its name.
+    // An explicit commitment or a numeric name pinned elsewhere still binds.
+    if (route.kind === 'local' && route.target.localId === contextGraphId
+      && route.target.subscription.coreHosted && route.target.subscription.onChainHash === undefined
+      && route.target.subscription.onChainId === contextGraphId && binding.kind === 'registered'
+      && binding.provenance === 'authoritative' && String(binding.onChainId) === contextGraphId) {
+      return { ...binding, provenance: 'numeric-id' };
+    }
     // Without a chain, a bare decimal is a local name. Possession and
     // explicit local policy are still checked by the strict read path.
     if (binding.kind === 'registered' && binding.provenance === 'numeric-id') {

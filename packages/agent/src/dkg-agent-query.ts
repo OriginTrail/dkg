@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-import { resolveCallerMetadataGate } from './internal/context-graph-authority/context-graph-agent-gate-authority.js';
 import { executeUnscopedQuery } from './unscoped-query-consistency.js';
 import type { AgentQueryOptions } from './agent-query-options.js';
 import { queryWithPublicSnapshotTrust } from './public-snapshot-evidence.js';
@@ -392,7 +391,7 @@ import {
   contextGraphReadAuthorityDependencyOf,
   resolveContextGraphReadAuthorityDecision,
   resolveContextGraphReadAuthorityResolution,
-  capturePrivateReadGate, resolveNativeReadOutcome, type NativeReadOutcome,
+  capturePrivateReadGate, selectUnregisteredReadSource, resolveNativeReadOutcome, type NativeReadOutcome,
   resolveScopedContextGraphQueryReadAuthority,
   unavailableContextGraphReadAuthorityDecision,
   type ContextGraphReadAuthorityDecision,
@@ -796,17 +795,17 @@ export class QueryMethods extends DKGAgentBase {
         const getRegisteredAuthority = () => withRpcUsageSite(CG_AUTH_RPC_SITES.readRegistered,
           () => this.resolveCurrentRegisteredAuthority(id, registration()));
         const result = await resolveNativeReadOutcome({
-          ...input, callerOnly: true, getRegisteredAuthority,
-          getLocalAgentGate: () => withRpcUsageSite(CG_AUTH_RPC_SITES.readLocalGate, () => resolveCallerMetadataGate({
-            contextGraphId: id, getRegisteredAuthority, sources,
-            getLegacyMeta: () => this.getCgMeta(id, { signal }),
+          ...input, getRegisteredAuthority,
+          callerLegacy: {
+            sources,
+            getLegacyMeta: () => withRpcUsageSite(CG_AUTH_RPC_SITES.readLocalGate, () => this.getCgMeta(id, { signal })),
             getSubscriptionAgents: () => this.subscribedContextGraphs.get(id)?.participantAgents ?? [],
-          })),
+          },
         });
         if (result.source !== 'legacy-local') return guard(result);
         if (before !== revision()) continue;
         if (result.outcome !== 'allowed') return result;
-        const legacyGateCurrent = () => before === revision() && !this.subscribedContextGraphs.get(id)?.pendingMeta;
+        const legacyGateCurrent = () => before === revision() && selectUnregisteredReadSource(sources(), { kind: 'unregistered' }).kind === 'legacy';
         return { ...result, legacyGateCurrent };
       }
       return unavailableContextGraphReadAuthorityDecision('legacy-local', 'local-agent-authority-unavailable', 'local-state');
