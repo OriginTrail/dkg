@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+import { randomUUID } from 'node:crypto';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { documentedChatQuery } from './_helpers/documented-chat-query.js';
+import { createLegacyChatTurnWriter, legacySubject, scopedSubject } from './_helpers/legacy-chat-turn.js';
+import { createPersistTurnFixture, turn, ASSISTANT_TEXT } from './_helpers/persist-turn-fixture.js';
+
+let fixture: ReturnType<typeof createPersistTurnFixture>;
+const { writeLegacyTurn, writeStoredTransition } = createLegacyChatTurnWriter(() => fixture);
+const read = () => fixture.select(documentedChatQuery);
+const session = () => 'openclaw:e2e:' + randomUUID();
+
+beforeEach(async () => {
+  fixture = createPersistTurnFixture();
+  await fixture.start();
+});
+afterEach(async () => { await fixture.stop(); });
+
+it('shows one original reply until recovery, then the latest stored completion', async () => {
+  const id = randomUUID();
+  const sid = session();
+  const subject = scopedSubject(sid, id);
+  const write = async (persistenceState: 'pending' | 'failed' | 'stored', assistantReply: string) => {
+    const result = await fixture.persistTurn(turn(sid, id, {
+      persistenceState, assistantReply, ...(persistenceState === 'failed' ? { failureReason: 'timeout' } : {}),
+    }));
+    expect(result.status).toBe(200);
+  };
+  const single = async (reply: string) => expect(await read()).toMatchObject([
+    { turn: subject, reply: JSON.stringify(reply) },
+  ]);
+  await write('pending', 'in progress');
+  await single('in progress');
+  await write('failed', 'failure notice');
+  await single('in progress');
+  await write('stored', 'recovered');
+  await single('recovered');
+  const now = Date.now();
+  await writeStoredTransition(subject, id, 'newest', new Date(now + 120_000));
+  await writeStoredTransition(subject, id, 'older', new Date(now + 60_000));
+  await single('newest');
+});
+
+it('includes direct stored turns and replyTo exchanges without a turn subject', async () => {
+  const sid = session();
+  const id = randomUUID();
+  expect((await fixture.persistTurn(turn(sid, id))).status).toBe(200);
+  await fixture.memoryManager.storeChatExchange(session(), 'no-id question', 'no-id answer');
+  const rows = await read();
+  expect(rows).toHaveLength(2);
+  expect(rows.find(row => row.turn === scopedSubject(sid, id))?.reply).toBe(JSON.stringify(ASSISTANT_TEXT));
+  const other = rows.find(row => row.user === '"no-id question"');
+  expect(other?.turn).toBeUndefined();
+  expect(other?.reply).toBe('"no-id answer"');
+});
+
+it.each([true, false])('leaves an ambiguous legacy completion unassigned (same session %s)', async same => {
+  const id = randomUUID();
+  const sid = session();
+  for (const label of ['a', 'b']) {
+    await writeLegacyTurn(same ? sid : session(), id, {
+      persistenceState: 'pending', userText: 'q ' + label, assistantText: 'original ' + label,
+    });
+  }
+  await writeStoredTransition(legacySubject(id), id, 'ambiguous completion');
+  expect((await read()).map(row => [row.user, row.reply]).sort()).toEqual([
+    ['"q a"', '"original a"'], ['"q b"', '"original b"'],
+  ]);
+});
+
+it('returns the ten newest exchanges across sessions in descending publication order', async () => {
+  const sessions = [session(), session()];
+  const expected = [];
+  for (let i = 0; i < 11; i++) {
+    const id = randomUUID();
+    const userText = 'q ' + i;
+    const assistantText = 'answer ' + i;
+    await writeLegacyTurn(sessions[i % 2]!, id, {
+      persistenceState: 'stored', userText, assistantText,
+    }, new Date(Date.UTC(2026, 0, 1, 0, i)));
+    expected.unshift({ turn: legacySubject(id), user: JSON.stringify(userText), reply: JSON.stringify(assistantText) });
+  }
+  expect(await read()).toEqual(expected.slice(0, 10));
+});

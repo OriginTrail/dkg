@@ -208,10 +208,15 @@ program
           console.log('No results.');
           return;
         }
-        const keys = Object.keys(bindings[0]);
-        const widths = keys.map(k => Math.max(k.length, ...bindings.map(
-          (row) => stripQuotes(String(row[k] ?? '')).length,
-        )));
+        // OPTIONAL variables may be unbound in any row, including the first.
+        const columns = new Map<string, number>();
+        for (const row of bindings) {
+          for (const [key, value] of Object.entries(row)) {
+            columns.set(key, Math.max(columns.get(key) ?? key.length, stripQuotes(String(value ?? '')).length));
+          }
+        }
+        const keys = [...columns.keys()];
+        const widths = [...columns.values()];
 
         const header = keys.map((k, i) => k.padEnd(widths[i])).join('  ');
         console.log(header);

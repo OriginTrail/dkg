@@ -38,7 +38,7 @@ export function createLegacyChatTurnWriter(
   parts: () => { agent: DKGAgent; agentAddress: string; memoryManager: ChatMemoryManager },
 ) {
   /** What `storeChatExchange` wrote for a turn with a turn id before session-scoped subjects. */
-  async function writeLegacyTurn(sessionId: string, turnId: string, turnState: LegacyTurnState): Promise<void> {
+  async function writeLegacyTurn(sessionId: string, turnId: string, turnState: LegacyTurnState, at = new Date()): Promise<void> {
     const { agent, agentAddress, memoryManager } = parts();
     await memoryManager.ensureInitialized();
     const suffix = randomUUID().slice(0, 8);
@@ -46,7 +46,6 @@ export function createLegacyChatTurnWriter(
     const turnUri = legacySubject(turnId);
     const user = `${CHAT}msg:legacy-user-${suffix}`;
     const assistant = `${CHAT}msg:legacy-assistant-${suffix}`;
-    const at = new Date();
     const stamp = (offsetMs: number) => `"${new Date(at.getTime() + offsetMs).toISOString()}"^^<${XSD_DATETIME_IRI}>`;
     await agent.assertion.write(AGENT_CONTEXT_GRAPH, CHAT_TURNS_ASSERTION, [
       quad(session, RDF_TYPE_IRI, `${SCHEMA_ORG}Conversation`),

@@ -36,3 +36,21 @@ it('rejects ambiguous scope before I/O and preserves separate working and shared
     expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { includeSharedMemory: true });
   } finally { vi.restoreAllMocks(); }
 });
+
+it('renders optional columns first bound after the newest exchange', async () => {
+  const client = new ApiClient(9200, 'caller');
+  vi.spyOn(ApiClient, 'connect').mockResolvedValue(client);
+  vi.spyOn(client, 'query').mockResolvedValue({ result: { type: 'bindings', bindings: [
+    { user: '"new"' }, { user: '"old"', turn: 'urn:turn:42' },
+  ] } });
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const program = new Command().exitOverride();
+    registerKnowledgeCommands(program);
+    await program.parseAsync(['node', 'dkg', 'query', 'agent-context', '--working-memory', '-q', 'SELECT * WHERE {}']);
+    const lines = log.mock.calls.map(([line]) => String(line));
+    expect(lines).toContainEqual(expect.stringMatching(/^user\s+turn\s*$/));
+    expect(lines).toContainEqual(expect.stringMatching(/^new\s+$/));
+    expect(lines).toContainEqual(expect.stringMatching(/^old\s+urn:turn:42\s*$/));
+  } finally { vi.restoreAllMocks(); }
+});
