@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { documentedChatQuery } from './_helpers/documented-chat-query.js';
-import { createLegacyChatTurnWriter, legacySubject, scopedSubject } from './_helpers/legacy-chat-turn.js';
+import { CHAT, SCHEMA_ORG, createLegacyChatTurnWriter, legacySubject, scopedSubject } from './_helpers/legacy-chat-turn.js';
 import { createPersistTurnFixture, turn, ASSISTANT_TEXT } from './_helpers/persist-turn-fixture.js';
 
 let fixture: ReturnType<typeof createPersistTurnFixture>;
@@ -73,6 +73,18 @@ it('keeps the one legacy subject when a pending turn is completed', async () => 
   }));
   expect(result.body).toMatchObject({ transitioned: true });
   await single('final reply');
+});
+
+it('leaves a legacy completion unassigned when only the session is ambiguous', async () => {
+  const id = randomUUID();
+  await writeLegacyTurn(session(), id, {
+    persistenceState: 'pending', userText: 'one question', assistantText: 'original reply',
+  });
+  await fixture.agent.assertion.write('agent-context', 'chat-turns', [{
+    subject: legacySubject(id), predicate: SCHEMA_ORG + 'isPartOf', object: CHAT + 'session:' + session(), graph: '',
+  }], { agentAddress: fixture.agentAddress });
+  await writeStoredTransition(legacySubject(id), id, 'ambiguous completion');
+  expect(await read()).toMatchObject([{ turn: legacySubject(id), reply: '"original reply"' }]);
 });
 
 it.each([true, false])('leaves an ambiguous legacy completion unassigned (same session %s)', async same => {

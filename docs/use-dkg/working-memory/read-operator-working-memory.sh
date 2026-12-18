@@ -6,6 +6,9 @@ if DKG_OPERATOR_TOKEN="${DKG_OPERATOR_TOKEN-}" node -e 'process.exit(process.env
   if [ -n "${DKG_CHAT_OWNER-}" ]; then
     set -- "$@" --assertion-owner "$DKG_CHAT_OWNER"
   fi
+  if [ -n "${DKG_CHAT_SUBGRAPH-}" ]; then
+    set -- "$@" --sub-graph-name "$DKG_CHAT_SUBGRAPH"
+  fi
   DKG_AUTH_TOKEN="$DKG_OPERATOR_TOKEN" dkg query "$@"
 else
   echo 'Set DKG_OPERATOR_TOKEN to the target node operator bearer token.' >&2

@@ -74,13 +74,13 @@ function namedCli(node: LiveDaemon, token: string, contextGraph: string, name: s
 }
 
 const called = 'guide-called-cli';
-async function guideExample(example: 'operator' | 'agent', token?: string, sparql = request.sparql, inherited?: string, owner?: string, target = daemon) {
+async function guideExample(example: 'operator' | 'agent', token?: string, sparql = request.sparql, inherited?: string, owner?: string, target = daemon, subgraph?: string) {
   const root = resolve(import.meta.dirname, '../../..');
   const script = join(root, 'docs/use-dkg/working-memory/read-' + example + '-working-memory.sh');
   expect(existsSync(join(target.home, 'auth.token'))).toBe(true);
   const env = { ...process.env, CONTEXT_GRAPH: graph, SPARQL: sparql, DKG_HOME: target.home, DKG_API_PORT: 'home',
     DKG_TEST_ENTRY: resolve(import.meta.dirname, '../dist/cli.js'), AGENT_TOKEN: example === 'agent' ? token : undefined,
-    DKG_OPERATOR_TOKEN: example === 'operator' ? token : undefined, DKG_AUTH_TOKEN: inherited, DKG_CHAT_OWNER: owner };
+    DKG_OPERATOR_TOKEN: example === 'operator' ? token : undefined, DKG_AUTH_TOKEN: inherited, DKG_CHAT_OWNER: owner, DKG_CHAT_SUBGRAPH: subgraph };
   const wrapper = `dkg() { echo ${called} >&2; node "$DKG_TEST_ENTRY" "$@"; }`;
   return promisify(execFile)('sh', ['-c', wrapper + '\n. "$1"', 'sh', script], { cwd: root, env, timeout: 30_000 });
 }
@@ -165,6 +165,11 @@ it('reads a completed chat reply through HTTP and the built CLI file command', a
   await post(daemon, '/api/knowledge-assets', {
     contextGraphId: 'agent-context', name: 'chat-backup', finalize: false, quads: pending,
   });
+  await post(daemon, '/api/sub-graph/create', { contextGraphId: 'agent-context', subGraphName: 'code' });
+  await post(daemon, '/api/knowledge-assets', {
+    contextGraphId: 'agent-context', name: 'chat-turns', subGraphName: 'code', finalize: false,
+    quads: pending.map(row => row.object === '"Working on it"' ? { ...row, object: '"Nested only"' } : row),
+  });
   const saved = await post(daemon, PERSIST_TURN, { ...payload, assistantReply, persistenceState: 'stored' });
   expect(saved.transitioned).toBe(true);
   const backup = await select(daemon, 'agent-context', documentedChatQuery, { view, assertionName: 'chat-backup' });
@@ -183,7 +188,10 @@ it('reads a completed chat reply through HTTP and the built CLI file command', a
   expect(stderr).toContain(called);
   expect(stdout).toContain(rows[0].turn);
   expect(stdout.split('\n').filter(line => line.includes(userMessage))).toEqual([expect.stringContaining(assistantReply)]);
-}, 45_000);
+  const nested = await guideExample('operator', daemon.token, undefined, undefined, undefined, daemon, 'code');
+  expect(nested.stdout.split('\n').filter(line => line.includes(userMessage))).toEqual([expect.stringContaining('Nested only')]);
+  expect(nested.stdout).not.toContain(assistantReply);
+}, 60_000);
 
 describe('registered agent drafts', () => {
   let alice: Caller;
@@ -220,6 +228,10 @@ describe('registered agent drafts', () => {
       quads: [{ subject: first, predicate: 'urn:note', object: '"nested"' }],
     });
     const scope = { view, assertionName: 'first' } as const;
+    for (const agentAddress of [alice.agentAddress.toLowerCase(), '0x' + alice.agentAddress.slice(2).toUpperCase()]) {
+      expect(await read(alice, first, { ...scope, agentAddress })).toEqual([{ p: 'urn:note', o: '"first"' }]);
+      expect(await read(daemon, first, { ...scope, subGraphName, agentAddress })).toEqual([{ p: 'urn:note', o: '"nested"' }]);
+    }
     expect(await read(alice, first, scope)).toEqual([{ p: 'urn:note', o: '"first"' }]);
     expect(await read(alice, first, { ...scope, subGraphName })).toEqual([{ p: 'urn:note', o: '"nested"' }]);
     const query = 'SELECT ?value WHERE { <urn:note:first> <urn:note> ?value }';

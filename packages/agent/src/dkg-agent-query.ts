@@ -113,6 +113,7 @@ import {
 import { PrivateContentStore, createTripleStore, type TripleStore, type TripleStoreConfig, type Quad, type LargeLiteralStorageConfig } from '@origintrail-official/dkg-storage';
 import { EVMChainAdapter, NoChainAdapter, enrichEvmError, buildKnowledgeAssetUal, type EVMAdapterConfig, type ChainAdapter, type CreateContextGraphParams, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult, type TxResult, type V10PublishingConvictionAccountInfo } from '@origintrail-official/dkg-chain';
 import {
+  resolveAssertionReadAuthor,
   DKGPublisher, PublishHandler, SharedMemoryHandler, UpdateHandler, ChainEventPoller, AccessHandler, AccessClient,
   PublishJournal, StaleWriteError,
   ACKCollector, StorageACKHandler,
@@ -576,14 +577,8 @@ export class QueryMethods extends DKGAgentBase {
     // so an agent-bound caller cannot escape its own WM by just not
     // supplying the field.
     //
-    // Legacy preservation (Codex iter-9 re-review): if the caller is
-    // the node default agent, default to `this.peerId` instead of
-    // the EVM address. Pre-existing WM data for the default agent
-    // lives under the peerId-keyed namespace; defaulting to the EVM
-    // form would strand that data. The isolation check below is
-    // alias-aware (`canonicaliseWmId`), so both forms resolve to the
-    // same canonical identity and still pass the caller===target
-    // invariant.
+    // Existing default-agent calls use the peer namespace unless a named
+    // read opts into its wallet. Both aliases pass the same isolation check.
     const callerIsDefaultAgent = resolveWmIdentity(callerAgentAddressStr).isDefaultAgentAddress;
     const agentAddressStr =
       opts.agentAddress
@@ -605,15 +600,15 @@ export class QueryMethods extends DKGAgentBase {
       return deniedResult(sparql, opts.accessDenied);
     }
 
-    // #1106 (3): an UNAUTHENTICATED / admin caller omitting `agentAddress`
-    // on a working-memory read previously fell back to the bare peerId
-    // namespace — but rc.17 WM data is keyed by the agent's EVM wallet, so
-    // "query my node's WM" silently returned 0 rows. Default to the node's
-    // primary agent wallet when configured; the peerId remains the fallback
-    // for nodes without a default agent (it is also the documented legacy
-    // namespace). The authenticated-caller default above is unchanged.
-    const effectiveWmAddress =
+    // An operator defaults to the startup wallet, falling back to the peer
+    // when no wallet exists. Authenticated targets were selected above.
+    const targetWmAddress =
       agentAddressStr ?? (opts.view === 'working-memory' ? (this.defaultAgentAddress ?? this.peerId) : undefined);
+    // Resolve the stored spelling only after authorizing the exact identity.
+    // Named graph IRIs are case-sensitive even for equivalent wallet addresses.
+    const effectiveWmAddress = opts.view === 'working-memory' && opts.contextGraphId && opts.assertionName && targetWmAddress
+      ? await resolveAssertionReadAuthor(this.store, opts.contextGraphId, targetWmAddress, opts.assertionName, opts.subGraphName)
+      : targetWmAddress;
     // PR #1107 review (🟡): the wallet address and the peerId are TWO graph
     // namespaces for the SAME identity (the node default agent) — legacy
     // drafts live under peerId, rc.17+ drafts under the EVM wallet. Whenever
