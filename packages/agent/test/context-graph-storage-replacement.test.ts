@@ -248,6 +248,12 @@ it('blocks a subscription resolver and prior target while the zero save is pendi
   const sub = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
   await node.persistDiscoveredContextGraphSubscriptionStrict(id, sub);
   const target = await node.resolveVmReconcileTarget(id);
+  let allow!: () => void, checking!: () => void;
+  const authority = new Promise<boolean>(resolve => { allow = () => resolve(true); });
+  const inFlight = new Promise<void>(resolve => { checking = resolve; });
+  vi.spyOn(node, 'canReadContextGraph').mockImplementationOnce(() => { checking(); return authority; });
+  const resolving = node.resolveVmReconcileTarget(id);
+  await inFlight;
   let release!: () => void, entered!: () => void;
   const barrier = new Promise<void>(resolve => { release = resolve; });
   const started = new Promise<void>(resolve => { entered = resolve; });
@@ -258,14 +264,16 @@ it('blocks a subscription resolver and prior target while the zero save is pendi
   try {
     await expect(node.resolveVmReconcileTarget(id)).rejects.toMatchObject({ name: 'VmReconcileQueueClosedError' });
     await node.persistVmReconcileWatermark(id, 26, target);
-  } finally { release(); await reset; }
+  } finally { release(); await reset; allow(); }
+  await expect(resolving).rejects.toMatchObject({ name: 'VmReconcileQueueClosedError' });
+  expect((await node.resolveVmReconcileTarget(id)).watermarkBefore).toBe(0);
   expect(save.mock.calls.map(([row]) => row.lastReconciledOrdinal)).toEqual([0]);
   const restarted = await boot();
   expect(restarted.getSubscribedContextGraphs().get(id)?.lastReconciledOrdinal).toBe(0);
   expect((await restarted.resolveVmReconcileTarget(id)).watermarkBefore).toBe(0);
 });
 
-it.each([false, true])('preserves capped subscription intent across replacement and restart (opt-out %s)', async optOut => {
+it.each([false, true, 'event'] as const)('preserves capped subscription intent across replacement and restart (opt-out %s)', async optOut => {
   const { chain, node, id, subscriptions, boot } = await setup();
   const row = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
   await node.persistDiscoveredContextGraphSubscriptionStrict(id, row);
@@ -285,7 +293,11 @@ it.each([false, true])('preserves capped subscription intent across replacement 
     // snapshot and restart all see the same canonical opt-out.
     Reflect.get(chain, 'contextGraphs').get(BigInt(saved.onChainId!)).nameHash = ethers.ZeroHash;
   }
-  await capped.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  if (optOut === 'event') {
+    capped.applyOnChainContextGraphObservation({
+      contextGraphId: saved.onChainId!, nameHash: null, observedAtBlock: 1000, accessPolicy: 0, publishPolicy: 1,
+    }, { source: 'event' });
+  } else await capped.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
   await capped.enqueueContextGraphSubscriptionPersistWrite(id, async () => {});
   expect(subscriptions.get(id)).toEqual({ ...saved, lastReconciledOrdinal: 0, ...(optOut && { onChainId: undefined }) });
   if (optOut) expect(capped.getSubscribedContextGraphs().get(id)?.onChainId).toBeUndefined();

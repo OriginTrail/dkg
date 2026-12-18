@@ -1,4 +1,4 @@
-import { saveSelectedCursor, cursorResolutionGuard, cursorResetPending } from './vm-reconcile-cursor-reset.js';
+import { resetDormantBinding, saveSelectedCursor, cursorResolutionGuard, cursorResetPending } from './vm-reconcile-cursor-reset.js';
 import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -2717,16 +2717,17 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
   }
 
-  /**
-   * Drop a refuted id and its in-memory and persisted reconcile progress.
-   * Explicit removal persists normally. Only confirmed replacement has
-   * already written the durable reset, including inactive subscriptions.
-   */
-  unbindSubscriptionOnChainId(this: DKGAgent, localCgId: string, persist = true): void {
+  /** Drop a refuted binding. Only confirmed replacement has already saved the reset. */
+  unbindSubscriptionOnChainId(this: DKGAgent, localCgId: string, mode: 'explicit' | 'chain' | 'saved' = 'explicit'): void {
     const sub = this.subscribedContextGraphs.get(localCgId);
     if (sub === undefined) return;
     this.forceClearVmReconcileStateForContextGraph(localCgId);
-    this.setContextGraphSubscription(localCgId, { ...sub, onChainId: undefined, lastReconciledOrdinal: 0 }, { persist });
+    const dormant = mode === 'chain' && !sub.subscribed && !sub.coreHosted;
+    this.setContextGraphSubscription(localCgId, { ...sub, onChainId: undefined, lastReconciledOrdinal: 0 }, { persist: mode !== 'saved' && !dormant });
+    if (dormant) {
+      void resetDormantBinding(this, this.config.contextGraphSubscriptionStore, localCgId, sub.onChainId, true)
+        .catch(error => this.log.warn(createOperationContext('system'), 'Failed to reset dormant subscription ' + localCgId + ': ' + String(error)));
+    }
   }
 
   /**

@@ -709,6 +709,10 @@ export function onChainContextGraphFactsFromObservation(
   };
 }
 
+// A dispute belongs to the event identity, including newer copies of
+// that event. Never serialize this process-local evidence into checkpoints.
+export const disputedFacts = new WeakMap<OnChainContextGraphFacts, string>();
+
 /**
  * Merge one observation into the facts already known. The newer observation
  * (by block) wins field by field; a field it does not carry keeps the older

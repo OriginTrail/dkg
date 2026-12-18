@@ -22,6 +22,7 @@ import {
   CONTEXT_GRAPH_STORAGE_REFRESH_INTERVAL_MS,
   ContextGraphStorageDiscovery,
   createInMemoryContextGraphStorageDiscoveryStore,
+  disputedFacts,
   mergeOnChainContextGraphFacts,
   onChainContextGraphFactsFromObservation,
   onChainContextGraphIdentityDiffers,
@@ -258,7 +259,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     if (incoming.nameHash === null) {
       for (const [localId, row] of this.subscribedContextGraphs) {
         if (row.onChainId === incoming.onChainId && (previous?.nameHash != null || row.onChainHash)) {
-          this.unbindSubscriptionOnChainId(localId, !replacedFork);
+          this.unbindSubscriptionOnChainId(localId, replacedFork ? 'saved' : 'chain');
         }
       }
     } else if (incoming.nameHash != null) {
@@ -430,6 +431,10 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     incoming: ObservedOnChainContextGraphFacts,
   ): boolean {
     const merged = mergeOnChainContextGraphFacts(previous, incoming);
+    if (previous && merged.active === null && !onChainContextGraphIdentityDiffers(previous, merged)) {
+      const dispute = disputedFacts.get(previous);
+      if (dispute) disputedFacts.set(merged, dispute);
+    }
     // An unchanged refresh still fences older conflicting observations.
     // Keep its block without invalidating a list whose visible facts are unchanged.
     if (sameOnChainContextGraphFacts(previous, merged)) {

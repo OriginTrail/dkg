@@ -7,7 +7,7 @@ import test from 'node:test';
 import ts from 'typescript';
 import { parse } from 'yaml';
 import { CI_LANES, WORKSPACE_OWNING_EVM_SCOPES, WORKSPACE_OWNING_LANES, WORKSPACE_RULES, needsSharedBuild, planCi } from '../ci-delta.mjs';
-import { COVERAGE_JOBS } from '../ci-lanes.mjs';
+import { CI_MATRICES, COVERAGE_JOBS } from '../ci-lanes.mjs';
 import { PRIMARY_LANE_JOBS, validatePrimaryResults } from '../ci-results.mjs';
 import { EVM_TEST_SCOPES } from '../../ci/evm-test-scopes.mjs';
 import { REPO_ROOT, change, gateNeeds, pullRequestPlan, selectedLanes, sourceFiles, succeeded } from './ci-plan-fixtures.mjs';
@@ -349,7 +349,20 @@ test('the agent lane covers shared lifecycle inputs while the protected planner 
   const fallback = jobs['tornado-agent'].steps.filter(step => step.run === command);
   assert.equal(fallback.length, 1);
   assert.equal(fallback[0].if, "matrix.sidecars && needs.changes.outputs.bura_cli != 'true'");
-  assert.equal(jobs['bura-cli'].steps.filter(step => step.run === command).length, 1);
+  const cli = jobs['bura-cli'].steps.filter(step => step.run === command);
+  assert.equal(cli.length, 1);
+  assert.equal(cli[0].if, 'matrix.shard == 1');
+  for (const [job, lane] of [['bura-cli', 'bura_cli'], ['tornado-agent', 'tornado_agent']]) {
+    assert.equal(jobs[job].if, "needs.changes.outputs." + lane + " == 'true'");
+    assert.equal(jobs[job].strategy.matrix, "${{ fromJSON(needs.build.outputs.test_matrices)['" + job + "'] }}");
+  }
+  // Exercise the protected planner's two output shapes, independent of
+  // the candidate policy (which already routes shared inputs to CLI).
+  for (const selectCli of [true, false]) {
+    const agentRows = CI_MATRICES['tornado-agent'].include.filter(row => row.sidecars && !selectCli);
+    const cliRows = CI_MATRICES['bura-cli'].include.filter(row => selectCli && row.shard === 1);
+    assert.equal(agentRows.length + cliRows.length, 1);
+  }
 });
 
 test('candidate policy selects the CLI canary for individual Gate 2 dependencies', () => {

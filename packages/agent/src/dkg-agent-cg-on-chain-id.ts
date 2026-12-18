@@ -30,7 +30,7 @@ import {
   type ResolveContextGraphOnChainIdOptions,
   type RetiredNumericContextGraphSubscription,
 } from './context-graph-on-chain-reference.js';
-import { contextGraphStorageObservation, onChainContextGraphFactsFromObservation, onChainContextGraphIdentityDiffers } from './context-graph-storage-discovery.js';
+import { disputedFacts, contextGraphStorageObservation, onChainContextGraphFactsFromObservation, onChainContextGraphIdentityDiffers } from './context-graph-storage-discovery.js';
 import { resolveRetainedContextGraphNumericBinding } from './context-graph-name-binding-target.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -43,10 +43,6 @@ type OnDemandStorageRead =
   | { readonly kind: 'absent'; readonly latestId: string }
   | { readonly kind: 'unavailable'; readonly detail: string; readonly identityConflict?: true }
   | { readonly kind: 'unsupported' };
-
-// Bind a dispute to the exact cached fact. A timeout on a second lookup
-// cannot revive it. Discovery replaces the object when it settles identity.
-const disputedFacts = new WeakMap<object, string>();
 
 /** In-flight ContextGraphStorage reads per agent, one per on-chain id. */
 const onChainIdReadFlights = new WeakMap<object, Map<string, Promise<OnDemandStorageRead>>>();

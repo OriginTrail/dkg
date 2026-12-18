@@ -805,6 +805,12 @@ it.each(['matching read', 'discovery'])('recovers a disputed event only after %s
   const reads = vi.spyOn(chain, 'readContextGraphStorageRange');
   await expect(lookup()).resolves.toMatchObject({ kind: 'unavailable', onChainId: id });
   expect(reads).toHaveBeenCalledOnce();
+  // The same event can arrive with a fresher observation block. It is
+  // still not storage evidence for the disputed identity.
+  agent.applyOnChainContextGraphObservation({
+    contextGraphId: id, nameHash: cgHash('retired-graph'), accessPolicy: 0, publishPolicy: 1,
+    owner: MOCK_DEFAULT_SIGNER, observedAtBlock: 1,
+  }, { source: 'event' });
   reads.mockRejectedValueOnce(new Error('RPC timeout'));
   await expect(lookup()).resolves.toMatchObject({ kind: 'unavailable', onChainId: id });
   const expected = mode === 'matching read' ? cgHash('retired-graph') : nameHash;

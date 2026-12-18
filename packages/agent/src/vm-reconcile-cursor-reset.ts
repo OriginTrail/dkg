@@ -45,6 +45,21 @@ export async function saveSelectedCursor(
   });
 }
 
+// A dormant row describes activation, not durable membership. Only patch
+// an existing saved intent, in queue order with unsubscribe and rebind.
+export async function resetDormantBinding(
+  agent: DKGAgent, store: ResolvedDKGAgentConfig['contextGraphSubscriptionStore'],
+  id: string, expected: string | undefined, refuted: boolean, valid: () => boolean = () => true,
+) {
+  if (!store || !expected) return;
+  await agent.enqueueContextGraphSubscriptionPersistWrite(id, async () => {
+    const saved = (await store.loadAll()).find(record => record.id === id);
+    if (valid() && saved?.onChainId === expected && (saved.subscribed || saved.coreHosted)) {
+      await store.save({ ...saved, lastReconciledOrdinal: 0, ...(refuted && { onChainId: undefined }) });
+    }
+  });
+}
+
 /** Hold the same guard across selected and subscription writes until
  * discovery installs the new identity or abandons the checkpoint. */
 export async function resetReplacedGraphProgress<T>({
@@ -85,13 +100,7 @@ export async function resetReplacedGraphProgress<T>({
       if (row.subscribed || row.coreHosted) {
         await agent.persistContextGraphSyncStateStrict(id, { ...row, ...reset }, 'VM reconcile cursor', valid);
       } else if (store) {
-        // Read inside the per-graph queue so an unsubscribe cannot be resurrected.
-        await agent.enqueueContextGraphSubscriptionPersistWrite(id, async () => {
-          const saved = (await store.loadAll()).find(record => record.id === id);
-          if (valid() && saved?.onChainId === incoming.onChainId && (saved.subscribed || saved.coreHosted)) {
-            await store.save({ ...saved, ...reset });
-          }
-        });
+        await resetDormantBinding(agent, store, id, incoming.onChainId, refuted, valid);
       }
       if (!valid()) return undefined;
     }
