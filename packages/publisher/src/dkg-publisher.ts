@@ -7511,18 +7511,42 @@ export class DKGPublisher implements Publisher {
       allocateKaNumber?: () => Promise<{ number: bigint; reservedUal: string }>;
       expectedKaNumber?: bigint;
       lifecycle?: AssertionLifecycleRecord;
-      publicDraft?: Quad[];
       onDisposition?: (disposition: 'created' | 'sealed-noop') => void;
     },
   ): Promise<string> {
-    return this.withWriteLocks([assertionAllocationLockKey(contextGraphId, agentAddress, subGraphName)], () =>
-      this.assertionCreateWithAllocationLock(contextGraphId, name, agentAddress, subGraphName, opts));
+    return this.withWriteLocks([assertionAllocationLockKey(contextGraphId, agentAddress, subGraphName)], async () => {
+      const { graphUri, metaGraph, lifecycleSubject, preserved, lifecycleQuads } =
+        await this.prepareAssertionDraft(contextGraphId, name, agentAddress, subGraphName, opts);
+      // An explicit create also clears the previous create/discard event history.
+      const staleEvents = await readAssertionLifecycleSubjects(this.store, metaGraph, lifecycleSubject);
+      if (staleEvents.type === 'bindings') {
+        for (const row of staleEvents.bindings) {
+          const subj = row['s'];
+          if (subj) await this.deleteStoreByPatternWithoutCount({ graph: metaGraph, subject: subj });
+        }
+      }
+      if (preserved.length > 0) {
+        await this.store.insert(preserved);
+      }
+
+      await this.store.createGraph(graphUri);
+      await this.store.insert(lifecycleQuads);
+
+      await this.store.insert([{
+        subject: graphUri,
+        predicate: 'http://dkg.io/ontology/memoryLayer',
+        object: '"WM"',
+        graph: metaGraph,
+      }]);
+
+      return graphUri;
+    });
   }
 
-  private async assertionCreateWithAllocationLock(
+  private async prepareAssertionDraft(
     contextGraphId: string, name: string, agentAddress: string, subGraphName?: string,
-    opts?: { allocateKaNumber?: () => Promise<{ number: bigint; reservedUal: string }>; expectedKaNumber?: bigint; lifecycle?: AssertionLifecycleRecord; publicDraft?: Quad[] },
-  ): Promise<string> {
+    opts?: { allocateKaNumber?: () => Promise<{ number: bigint; reservedUal: string }>; expectedKaNumber?: bigint; lifecycle?: AssertionLifecycleRecord },
+  ) {
     await this.ensureSubGraphRegistered(contextGraphId, subGraphName);
 
     // Clear supported lifecycle data from a previous create/discard cycle
@@ -7625,36 +7649,7 @@ export class DKGPublisher implements Publisher {
         graph: metaGraph,
       });
     }
-    if (opts?.publicDraft) {
-      await commitPublicDraft(this.store, graphUri, metaGraph, lifecycleSubject, opts.publicDraft,
-        preserved, lifecycleQuads, generateAssertionWrittenMetadata({
-          contextGraphId, agentAddress, assertionName: name, assertionGraph: graphUri,
-          quadCount: opts.publicDraft.length, timestamp: new Date(),
-        }, { provenanceEvents: this.provenanceEvents }));
-      return graphUri;
-    }
-    const staleEvents = await readAssertionLifecycleSubjects(this.store, metaGraph, lifecycleSubject);
-    if (staleEvents.type === 'bindings') {
-      for (const row of staleEvents.bindings) {
-        const subj = row['s'];
-        if (subj) await this.deleteStoreByPatternWithoutCount({ graph: metaGraph, subject: subj });
-      }
-    }
-    if (preserved.length > 0) {
-      await this.store.insert(preserved);
-    }
-
-    await this.store.createGraph(graphUri);
-    await this.store.insert(lifecycleQuads);
-
-    await this.store.insert([{
-      subject: graphUri,
-      predicate: 'http://dkg.io/ontology/memoryLayer',
-      object: '"WM"',
-      graph: metaGraph,
-    }]);
-
-    return graphUri;
+    return { graphUri, metaGraph, lifecycleSubject, preserved, lifecycleQuads };
   }
 
   async assertionWrite(
@@ -7882,15 +7877,22 @@ export class DKGPublisher implements Publisher {
         throw new Error('Cannot replace a private draft with a public offer');
       const source = await publicDraftSource({
         store: this.store, contextGraphId, lifecycle, previous: copy, state,
-        loadSeals: () => this.loadAssertionSeals(contextGraphId, name, agentAddress),
+        seals: await this.loadAssertionSeals(contextGraphId, name, agentAddress), next,
+        recoverySubject: this.assertionRecoverySealSubject(contextGraphId, name, agentAddress),
         verifyShared: (seal, id) => this.verifyPullRecoverySeal(contextGraphId, name, agentAddress, id, undefined, seal),
         readPublic: graph => this.assertionScopedQuads(graph),
         readPrivate: scope => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope),
       });
-      if (source) await this.archiveAssertionSeal(contextGraphId, name, agentAddress, source);
+      if (source === 'resume') return;
+      if (source) await this.archiveAssertionSeal(contextGraphId, name, agentAddress, source.loaded);
       else await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress);
-      await this.assertionCreateUnlocked(contextGraphId, name, agentAddress, undefined, { lifecycle, allocateKaNumber, publicDraft: next });
-      if (source) await this.clearActiveAssertionSeal(contextGraphId, name, agentAddress);
+      await this.withWriteLocks([assertionAllocationLockKey(contextGraphId, agentAddress, undefined)], async () => {
+        const draft = await this.prepareAssertionDraft(contextGraphId, name, agentAddress, undefined, { lifecycle, allocateKaNumber });
+        await commitPublicDraft(this.store, draft, lifecycle, next, source, count => generateAssertionWrittenMetadata({
+          contextGraphId, agentAddress, assertionName: name, assertionGraph: draft.graphUri,
+          quadCount: count, timestamp: new Date(),
+        }, { provenanceEvents: this.provenanceEvents }), () => this.clearActiveAssertionSeal(contextGraphId, name, agentAddress));
+      });
     });
   }
 

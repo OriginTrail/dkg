@@ -47,10 +47,13 @@ export async function readAssertionScopedQuads(store: TripleStore, root: string)
   return quads;
 }
 
-export async function assertionScopedHasQuads(store: TripleStore, root: string): Promise<boolean> {
-  for (const graph of await listAssertionScopedGraphUris(store, root)) {
+export async function assertionScopedHasQuads(
+  store: TripleStore, root: string, mode: AssertionScopedGraphRootMode = 'if-present',
+): Promise<boolean> {
+  for (const graph of await listAssertionScopedGraphUris(store, root, mode)) {
     const result = await store.query(`ASK { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`);
-    if (result.type === 'boolean' && result.value) return true;
+    if (result.type !== 'boolean') throw new Error('Missing assertion graph occupancy result');
+    if (result.value) return true;
   }
   return false;
 }

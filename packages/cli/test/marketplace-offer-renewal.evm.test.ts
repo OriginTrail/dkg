@@ -24,6 +24,15 @@ it('reopens the same named marketplace asset after successive confirmed updates'
       validUntilEpoch: index === 3 ? 30 : 15, withdrawn: false, signedAt: index + 1,
       signature: '0x' + (15 + index).toString(16).padStart(2, '0').repeat(65),
     });
+    let reservation: string | undefined;
+    if (index === 0) {
+      vi.spyOn(agent as any, 'resolveWorkspaceGossipSigningAgent').mockRejectedValueOnce(new Error('signer unavailable'));
+      await expect(publishOfferAsset(agent, cg, name, quads)).rejects.toThrow('signer unavailable');
+      const sealed = await agent.assertion.history(cg, name);
+      expect(sealed?.wmCurrentAssertion).toBeTruthy();
+      reservation = sealed?.reservedUal;
+      expect(reservation).toBeTruthy();
+    }
     if (index >= 2) {
       const history = await agent.assertion.history(cg, name);
       expect(history?.vmCurrentAssertion).toBeTruthy();
@@ -57,6 +66,7 @@ it('reopens the same named marketplace asset after successive confirmed updates'
       expect(await agent.assertion.query(cg, name)).toEqual(before);
     }
     const result = await publishOfferAsset(agent, cg, name, quads, previous);
+    if (reservation) expect((await agent.assertion.history(cg, name))?.reservedUal).toBe(reservation);
     ids.add(result.kaId);
     previous = quads;
   }

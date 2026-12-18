@@ -50,7 +50,8 @@ function legacySeal(rootEntities: string[]): Quad[] {
 
 describe('rootless assertionPullFrom', () => {
   const sealPredicates = Object.values(ASSERTION_SEAL_PREDICATES);
-  async function interruptClear(publisher: DKGPublisher, store: TripleStore, boundary: number) {
+  async function interruptClear(publisher: DKGPublisher, store: TripleStore, boundary: number,
+    action: () => Promise<unknown> = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')) {
     const original = store.deleteByPatternWithoutCount!.bind(store);
     const subjects = new Set([contextGraphAssertionUri(CG, AGENT, NAME), await publisher.wmGraphUri(CG, AGENT, NAME)]);
     let deleted = 0;
@@ -65,8 +66,7 @@ describe('rootless assertionPullFrom', () => {
       }
       return original(pattern, options);
     });
-    await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm'))
-      .rejects.toThrow('injected active-seal clear failure');
+    await expect(action()).rejects.toThrow('injected active-seal clear failure');
     fault.mockRestore();
   }
 
@@ -530,9 +530,12 @@ describe('rootless assertionPullFrom', () => {
     const { publisher, store } = await makePublisher();
     await seedShared(publisher, store);
     await seedDirtyDraft(publisher, store, [q(ENTITY_1, SCHEMA, '"unsaved"')]);
-    const snapshot = () => store.query(`SELECT ?g ?s ?p ?o WHERE {
-      GRAPH ?g { ?s ?p ?o } FILTER (?g = <${contextGraphMetaUri(CG)}> || ?s = <${ENTITY_1}>)
-    } ORDER BY ?g ?s ?p ?o`);
+    const snapshot = async () => [
+      (await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort(),
+      await store.query(`SELECT ?s ?p ?o WHERE {
+        GRAPH <${contextGraphMetaUri(CG)}> { ?s ?p ?o }
+      } ORDER BY ?s ?p ?o`),
+    ];
     const before = await snapshot();
     const replace = (p: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, p, '"new"')]);
     await expect(replace('urn:invalid predicate')).rejects.toThrow('IRI');
@@ -544,20 +547,95 @@ describe('rootless assertionPullFrom', () => {
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual([key(q(ENTITY_3, SCHEMA, '"new"'))]);
   });
 
-  it('serializes a concurrent append behind the entire public replacement', async () => {
+  it('keeps the public WM, seal and private data of a finalized successor intact', async () => {
     const { publisher, store } = await makePublisher();
     await seedShared(publisher, store);
     await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    await publisher.assertionWritePrivate(CG, NAME, AGENT, [q(ENTITY_2, SCHEMA, '"private"')]);
+    const successor = await finalizeRootlessAssertionForTest({
+      publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT, assertionVersion: 2,
+    });
+    expect(successor.privateQuads).toHaveLength(1);
+    const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const before = await snapshot();
+    await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"new"')]))
+      .rejects.toThrow('private draft');
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it.each(['metadata', 'partial clear', 'complete clear'])('finishes a committed replacement after %s failure', async fault => {
+    const { publisher, store } = await makePublisher();
+    const first = await seedShared(publisher, store);
+    const payload = [q(ENTITY_3, SCHEMA, '"replacement"')];
+    const replace = (writer = publisher) => writer.assertionReplacePublicDraft(CG, NAME, AGENT, payload);
+    const atomic = vi.spyOn(store, 'replaceGraphAndSubject');
+    if (fault === 'metadata') {
+      const insert = store.insert.bind(store);
+      const intercept = vi.spyOn(store, 'insert').mockImplementation(async rows => {
+        if (rows.some(r => r.predicate === DKG + 'memoryLayer' && r.object === '"WM"')) throw new Error('metadata error');
+        return insert(rows);
+      });
+      await expect(replace()).rejects.toMatchObject({ code: 'PUBLIC_DRAFT_COMMITTED_PENDING' });
+      intercept.mockRestore();
+    } else {
+      await interruptClear(publisher, store, fault === 'partial clear' ? 4 : sealPredicates.length * 2, replace);
+    }
+    expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(payload.map(key));
+    const restarted = new DKGPublisher({ store, chain: new NoChainAdapter(),
+      eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair() });
+    await replace(restarted);
+    expect(atomic).toHaveBeenCalledTimes(1);
+    const second = await finalizeRootlessAssertionForTest({
+      publisher: restarted, store, contextGraphId: CG, name: NAME, agentAddress: AGENT, assertionVersion: 2,
+    });
+    expect(second.kaUal).toBe(first.kaUal);
+    expect(second.publicQuads.map(key)).toEqual(payload.map(key));
+    await restarted.assertionPromote(CG, NAME, AGENT);
+  });
+
+  it('checks occupied and empty named children without reading the root payload', async () => {
+    const { publisher, store } = await makePublisher();
+    await seedShared(publisher, store);
+    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    const root = await publisher.wmGraphUri(CG, AGENT, NAME);
+    const child = assertionScopedGraphUri(root, 'urn:child');
+    const named = q(ENTITY_1, SCHEMA, '"named"', child);
+    await store.insert([named]);
+    const reads = vi.spyOn(store, 'query');
+    const replace = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"next"')]);
+    await expect(replace()).rejects.toThrow('named graphs');
+    await store.delete([named]);
+    await store.createGraph(child);
+    await replace();
+    expect(reads.mock.calls.some(([query]) => query.includes(`GRAPH <${root}>`) && /CONSTRUCT/i.test(query))).toBe(false);
+  });
+
+  it.each(['source', 'commit'])('serializes a concurrent append during %s', async stage => {
+    const { publisher, store } = await makePublisher();
+    const first = await seedShared(publisher, store);
+    const swm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.SharedWorkingMemory,
+      createGraphKnowledgeAssetScope(first.kaUal, first.assertionVersion));
     const replace = store.replaceGraphAndSubject.bind(store);
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     let signal!: () => void;
     const started = new Promise<void>(resolve => { signal = resolve; });
-    vi.spyOn(store, 'replaceGraphAndSubject').mockImplementationOnce(async (...args) => {
-      signal();
-      await gate;
-      return replace(...args);
-    });
+    if (stage === 'source') {
+      const read = store.query.bind(store);
+      vi.spyOn(store, 'query').mockImplementation(async (query, options) => {
+        if (query.includes(`GRAPH <${swm}>`) && /CONSTRUCT/i.test(query)) {
+          signal();
+          await gate;
+        }
+        return read(query, options);
+      });
+    } else {
+      vi.spyOn(store, 'replaceGraphAndSubject').mockImplementationOnce(async (...args) => {
+        signal();
+        await gate;
+        return replace(...args);
+      });
+    }
     const updated = q(ENTITY_3, SCHEMA, '"new"');
     const extra = q(ENTITY_2, SCHEMA, '"append"');
     const replacement = publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [updated]);
@@ -597,6 +675,15 @@ describe('rootless assertionPullFrom', () => {
     await store.insert([q(lifecycle, DKG + 'state', '"published"', meta), confirmed, current]);
     await expect(replace()).rejects.toThrow('confirmed VM');
     await store.insert([pointer]);
+    const tentative = { ...confirmed, object: '"tentative"' };
+    await store.delete([confirmed]);
+    await store.insert([tentative]);
+    const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const before = await snapshot();
+    await expect(replace()).rejects.toThrow('confirmed VM');
+    expect(await snapshot()).toEqual(before);
+    await store.delete([tentative]);
+    await store.insert([confirmed]);
     await expect(replace(wrong)).rejects.toThrow('Merkle mismatch');
     await expect(replace(vmPublicCopy.slice(1))).rejects.toThrow('triple-count mismatch');
     const other = { ...pointer, object: `"${'0'.repeat(64)}"` };
