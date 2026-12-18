@@ -35,7 +35,7 @@ import {
 } from './context-graph-storage-discovery.js';
 import { refutesOptedOutBinding } from './context-graph-claim-proof.js';
 import { proveContextGraphReplacement } from './context-graph-replacement-proof.js';
-import { resetReplacedGraphProgress } from './vm-reconcile-cursor-reset.js';
+import { resetDormantBinding, resetReplacedGraphProgress } from './vm-reconcile-cursor-reset.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { ContextGraphSub } from './dkg-agent-types.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -182,14 +182,19 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         // A failover may show a competing identity at any height. Both
         // memory and disk matter after a failed checkpoint save.
         const incoming = onChainContextGraphFactsFromObservation(record);
-        if (!anchor || storageSlotAdmission(previous, incoming, anchor) === 'merge') {
-          return this.applyObservedGraphFacts(incoming, options, 'merge');
-        }
-        await anchor.requireProof();
+        if (!anchor) return this.applyObservedGraphFacts(incoming, options, 'merge');
+        const admission = storageSlotAdmission(previous, incoming, anchor);
+        if (admission === 'merge') return this.applyObservedGraphFacts(incoming, options, 'merge');
+        if (admission !== 'verify') await anchor.requireProof();
         const checkpoint = await proveContextGraphReplacement(chain, record, anchor.blockHash, anchor.signal);
-        if (checkpoint !== 'replace') return { isNew: false, changed: false, checkpoint };
         anchor.signal?.throwIfAborted();
         const unchanged = () => this.onChainContextGraphFacts.get(record.contextGraphId) === previous;
+        if (admission === 'verify') {
+          // Revalidate a mutable update without retiring progress again.
+          if (checkpoint !== 'replace' || !unchanged()) return { isNew: false, changed: false, checkpoint: 'skip' };
+          return { ...this.applyObservedGraphFacts(incoming, options, 'merge'), checkpoint: 'verified' };
+        }
+        if (checkpoint !== 'replace') return { isNew: false, changed: false, checkpoint };
         if (!unchanged()) return { isNew: false, changed: false, checkpoint: 'defer' };
         return await resetReplacedGraphProgress({
           agent: this, config: this.config, rows: this.subscribedContextGraphs, deploymentId: this.chain.deploymentId,
@@ -257,9 +262,14 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         // An inactive projection can represent a saved subscription waiting
         // for an activation slot. Never project that row as a deletion.
         this.forceClearVmReconcileStateForContextGraph(id);
-        this.setContextGraphSubscription(id, { ...row, lastReconciledOrdinal: 0 }, {
-          persist: Boolean(row.subscribed || row.coreHosted),
-        });
+        const active = Boolean(row.subscribed || row.coreHosted);
+        this.setContextGraphSubscription(id, { ...row, lastReconciledOrdinal: 0 }, { persist: active });
+        if (!active) {
+          // Preserve capped subscription intent even if this event leaves
+          // the numeric binding in place. A later unbind is queued after it.
+          void resetDormantBinding(this, this.config.contextGraphSubscriptionStore, id, row.onChainId, false)
+            .catch(error => this.log.warn(ctx, 'Failed to reset dormant subscription ' + id + ': ' + String(error)));
+        }
       }
     }
     // The chain now says what this id commits: drop any binding it refutes

@@ -627,3 +627,26 @@ describe('on-chain Context Graph facts', () => {
     });
   });
 });
+
+it('retains both proof obligations if the second slot interrupts a page', async () => {
+  const chain = await chainWith(2);
+  const store = createInMemoryContextGraphStorageDiscoveryStore();
+  const retry: string[] = [];
+  const open = (interrupt: boolean) => new ContextGraphStorageDiscovery({
+    store,
+    readRange: (fromId, maxIds) => chain.readContextGraphStorageRange({ fromId, maxIds }),
+    apply: async (record, ...[origin, anchor]) => {
+      if (origin === 'read') {
+        await anchor.requireProof();
+        if (interrupt && record.contextGraphId === '2') throw new Error('second lookup interrupted');
+        if (anchor.pending) retry.push(record.contextGraphId);
+      }
+      return { isNew: false, changed: true, checkpoint: 'replace' };
+    },
+  });
+  await expect(open(true).discover()).rejects.toThrow('second lookup interrupted');
+  expect(await store.load()).toMatchObject({ nextId: '1', entries: [], pending: ['1', '2'] });
+  await open(false).discover();
+  expect(retry).toEqual(['1', '2']);
+  expect(await store.load()).not.toHaveProperty('pending');
+});

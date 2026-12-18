@@ -354,7 +354,7 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
           if (current.active === null) disputedFacts.set(current, detail);
           return { kind: 'unavailable', identityConflict: true, detail };
         }
-        if (admission !== 'pending' && current && current.observedAtBlock > range.anchorBlockNumber) return current.active != null
+        if (current !== previous && current && current.observedAtBlock > range.anchorBlockNumber) return current.active != null
           ? { kind: 'entry' } : { kind: 'unavailable', detail: 'Newer Context Graph status is not known' };
         // Standalone SDK callers may never run the periodic scanner.
         // Queue this slot behind any in-flight pass and use its proof path.

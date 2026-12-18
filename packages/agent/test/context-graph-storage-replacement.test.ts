@@ -61,12 +61,13 @@ async function setup(selected = false, mode?: 'unsaved' | 'same-time' | 'read-on
   return { chain, id, node, page, retired, store, subscriptions, save, boot, cursor: () => cursor };
 }
 
-it.each(['createdAt', 'active', 'publishPolicy', 'owner', 'publishAuthority'] as const)('preserves checkpoint and cursor on a disputed %s', async field => {
+it.each(['createdAt', 'active', 'publishPolicy', 'owner', 'publishAuthority', 'accessPolicy', 'nameHash'] as const)('preserves checkpoint and cursor on a disputed %s', async field => {
   const { chain, node, page, store, retired, cursor } = await setup(true);
   const actual = page.entries[0]!;
   const mismatch = {
     createdAt: retired.createdAt + 1, active: !actual.active, publishPolicy: actual.publishPolicy === 1 ? 0 : 1,
     owner: '0x' + 'cf'.repeat(20), publishAuthority: '0x' + 'bd'.repeat(20),
+    accessPolicy: actual.accessPolicy === 0 ? 1 : 0, nameHash: ethers.id('unrelated'),
   };
   expect(mismatch[field]).not.toBe(actual[field]);
   vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValueOnce({ ...actual, [field]: mismatch[field] });
@@ -284,7 +285,8 @@ it('blocks a subscription resolver and prior target while the zero save is pendi
   expect((await restarted.resolveVmReconcileTarget(id)).watermarkBefore).toBe(0);
 });
 
-it.each([false, true, 'event'] as const)('preserves capped subscription intent across replacement and restart (opt-out %s)', async optOut => {
+it.each([false, true, 'event', 'same-name event'] as const)('preserves capped subscription intent across replacement and restart (%s)', async mode => {
+  const optOut = mode === true || mode === 'event';
   const { chain, node, id, subscriptions, boot } = await setup();
   const row = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
   await node.persistDiscoveredContextGraphSubscriptionStrict(id, row);
@@ -304,7 +306,13 @@ it.each([false, true, 'event'] as const)('preserves capped subscription intent a
     // snapshot and restart all see the same canonical opt-out.
     Reflect.get(chain, 'contextGraphs').get(BigInt(saved.onChainId!)).nameHash = ethers.ZeroHash;
   }
-  if (optOut === 'event') {
+  if (mode === 'same-name event') {
+    const accessPolicy = 1;
+    Reflect.get(chain, 'contextGraphs').get(BigInt(saved.onChainId!)).accessPolicy = accessPolicy;
+    capped.applyOnChainContextGraphObservation({
+      contextGraphId: saved.onChainId!, nameHash: ethers.id(id), observedAtBlock: 1000, accessPolicy, publishPolicy: 1,
+    }, { source: 'event' });
+  } else if (mode === 'event') {
     capped.applyOnChainContextGraphObservation({
       contextGraphId: saved.onChainId!, nameHash: null, observedAtBlock: 1000, accessPolicy: 0, publishPolicy: 1,
     }, { source: 'event' });
@@ -320,6 +328,11 @@ it.each([false, true, 'event'] as const)('preserves capped subscription intent a
     expect(restarted.getSubscribedContextGraphs().get(id)?.onChainId).toBeUndefined();
     expect(subscriptions.get(id)).toMatchObject({ subscribed: true, lastReconciledOrdinal: 0 });
     expect(subscriptions.get(id)?.onChainId).toBeUndefined();
+  } else if (mode === 'same-name event') {
+    // The replacement is private. Preserve the saved intent without
+    // reactivating a node that has no membership on the new fork.
+    expect(subscriptions.get(id)).toMatchObject({ onChainId: saved.onChainId, subscribed: true, lastReconciledOrdinal: 0 });
+    expect(restarted.getSubscribedContextGraphs().get(id)).toMatchObject({ subscribed: false, lastReconciledOrdinal: 0 });
   } else {
     expect(restarted.getSubscribedContextGraphs().get(id)).toMatchObject({ subscribed: true, lastReconciledOrdinal: 0 });
   }
@@ -436,4 +449,34 @@ it('never restores non-resettable selected progress after a replacement', async 
     vi.spyOn(agent, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
     expect((await agent.resolveSelectedVmReconcileTarget(id, () => true)).watermarkBefore).toBe(0);
   }
+});
+
+it('does not merge a taller retired fork after proof, but accepts later canonical mutable facts', async () => {
+  const { node, page, chain, store } = await setup(true, 'same-time');
+  const refresh = () => node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  await refresh();
+  const current = page.entries[0]!;
+  const facts = () => Reflect.get(node, 'onChainContextGraphFacts').get(current.contextGraphId);
+  expect(facts().active).toBe(true);
+  vi.mocked(chain.readContextGraphStorageRange).mockResolvedValueOnce({
+    ...page, anchorBlockNumber: page.anchorBlockNumber + 5, anchorBlockHash: ethers.id('stale'),
+    entries: [{ ...current, active: false }],
+  });
+  await refresh();
+  expect(facts().active).toBe(true);
+  expect(await store.load()).toMatchObject({ entries: [{ forkFenced: true, active: true, observedAtBlock: page.anchorBlockNumber }] });
+  Reflect.get(chain, 'contextGraphs').get(BigInt(current.contextGraphId)).active = false;
+  chain.advanceBlock();
+  await refresh();
+  expect(facts().active).toBe(false);
+  expect(await store.load()).toMatchObject({ entries: [{ forkFenced: true, active: false, observedAtBlock: page.anchorBlockNumber + 1 }] });
+});
+
+it('proves a stable lower detached conflict before serving a cached entry', async () => {
+  const { node, cursor, chain, page, retired, store } = await setup(true);
+  const pinned = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry');
+  expect(await node.readContextGraphStorageIdDetached(retired.contextGraphId)).toMatchObject({ kind: 'entry' });
+  expect(pinned).toHaveBeenCalledWith(BigInt(retired.contextGraphId), page.anchorBlockHash, expect.any(AbortSignal));
+  expect(cursor().watermark).toBe(0);
+  expect(await store.load()).toMatchObject({ entries: [{ createdAt: page.entries[0]!.createdAt, forkFenced: true }] });
 });

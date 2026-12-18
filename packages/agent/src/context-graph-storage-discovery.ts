@@ -89,7 +89,7 @@ export interface ContextGraphStorageDiscoveryApplyResult {
   /** Any recorded fact for the id changed. */
   readonly changed: boolean;
   /** Transient proof failure retries the page. An unsupported proof retries on the next refresh. */
-  readonly checkpoint?: 'defer' | 'retry-on-refresh' | 'replace' | 'merge';
+  readonly checkpoint?: 'defer' | 'retry-on-refresh' | 'replace' | 'verified' | 'skip' | 'merge';
 }
 
 /** Where an applied record came from: a chain read, or the durable checkpoint. */
@@ -388,7 +388,7 @@ export class ContextGraphStorageDiscovery {
       const checkpoint = bound.checkpoint;
       const applied = await this.applyRange({ ...range, entries }, checkpoint, signal);
       await this.commit({ ...checkpoint, entries: applied.entries, pending: applied.pending }, signal);
-      return applied.replaced;
+      return applied.admitted;
     });
   }
 
@@ -399,7 +399,7 @@ export class ContextGraphStorageDiscovery {
   ) {
     let discovered = 0;
     let changed = 0;
-    let replaced = false;
+    let admitted = false;
     const saved = checkpoint.entries;
     // Keep all proof obligations until the final page save. Installing a
     // second marker must never clear an earlier one or advance the cursor.
@@ -435,10 +435,9 @@ export class ContextGraphStorageDiscovery {
         nextId = BigInt(record.contextGraphId);
         break;
       }
-      if (result.checkpoint === 'replace') {
-        pending.delete(record.contextGraphId);
-        replaced = true;
-      }
+      if (result.checkpoint === 'skip') continue;
+      if (result.checkpoint === 'replace') pending.delete(record.contextGraphId);
+      if (result.checkpoint === 'replace' || result.checkpoint === 'verified') admitted = true;
       const existing = entries.get(record.contextGraphId);
       if (result.checkpoint === 'replace' || !existing || existing.observedAtBlock <= record.observedAtBlock) {
         entries.set(record.contextGraphId, result.checkpoint === 'replace' || existing?.forkFenced
@@ -448,7 +447,7 @@ export class ContextGraphStorageDiscovery {
     // Cancellation after local work leaves the page unsaved on purpose: the
     // next pass replays it, and applying a record twice is a no-op.
     signal?.throwIfAborted();
-    return { discovered, changed, entries, pending, nextId, replaced };
+    return { discovered, changed, entries, pending, nextId, admitted };
   }
 
   /**
@@ -693,13 +692,15 @@ export function storageSlotAdmission(
   previous: ObservedOnChainContextGraphFacts | undefined,
   incoming: ObservedOnChainContextGraphFacts,
   anchor: { blockHash: string; saved?: ContextGraphStorageDiscoveryRecord; pending?: boolean },
-): 'pending' | 'conflict' | 'merge' {
+): 'pending' | 'conflict' | 'verify' | 'merge' {
   const { saved, blockHash, pending } = anchor;
   if (pending || (saved?.observedAtHash && saved.observedAtBlock === incoming.observedAtBlock
     && saved.observedAtHash !== blockHash.toLowerCase())) return 'pending';
   if ((previous && onChainContextGraphIdentityDiffers(previous, incoming))
     || (saved && onChainContextGraphIdentityDiffers(onChainContextGraphFactsFromObservation(saved), incoming))) return 'conflict';
-  return 'merge';
+  // A proven fork may be shorter. Never accept later mutable fields
+  // from an unverified provider merely because its height is greater.
+  return saved?.forkFenced ? 'verify' : 'merge';
 }
 
 /** True when two observations of one id disagree on a write-once field. */
