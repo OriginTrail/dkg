@@ -388,14 +388,12 @@ function resolveFunctionCallTarget(expr: AstNode | undefined): number | null {
 // Public entry points
 // ---------------------------------------------------------------------------
 
-interface Compilation {
+type LocalDeclaration = Declaration & { path: string };
+type Candidate = Pick<IndexContext, 'quads' | 'symbols' | 'identity'> & {
   pkgDir: string;
-  declarations: Map<number, Declaration & { path: string }>;
-}
-
-interface Candidate extends IndexContext {
-  compilation: Compilation;
-}
+  build: string;
+  references: Array<Pick<Reference, 'subject' | 'relation' | 'fallback'> & { ref?: LocalDeclaration }>;
+};
 
 function signatures(symbols: Declaration[]) {
   const targets = new Map<string, string | null>();
@@ -409,7 +407,8 @@ type SourceFiles = ReadonlyMap<string, SourceIdentity>;
 
 async function loadCompilation(repoRoot: string, pkg: SourceOwner, file: string, sources: SourceFiles) {
   const pkgDir = pkg.dir;
-  const compilation: Compilation = { pkgDir, declarations: new Map() };
+  const declarations = new Map<number, LocalDeclaration>();
+  const emitted = new Map<string, IndexContext>();
   const candidates = new Map<string, Candidate>();
   let skipped = 0;
   const info = JSON.parse(await readFile(file, 'utf-8')) as BuildInfo;
@@ -421,7 +420,7 @@ async function loadCompilation(repoRoot: string, pkg: SourceOwner, file: string,
     const path = join(pkgDir, sourcePath);
     const identity = sources.get(path);
     if (!identity) { skipped++; continue; }
-    const ctx: Candidate = { compilation, identity, symbols: [], references: [], quads: [] };
+    const ctx: IndexContext = { identity, symbols: [], references: [], quads: [] };
     try {
       emitSourceQuads(ctx, src, repoRel);
     } catch (err) {
@@ -429,8 +428,19 @@ async function loadCompilation(repoRoot: string, pkg: SourceOwner, file: string,
       continue;
     }
     // Publish declarations only after the entire source emitted successfully.
-    for (const symbol of ctx.symbols) compilation.declarations.set(symbol.id, { ...symbol, path });
-    candidates.set(path, ctx);
+    for (const symbol of ctx.symbols) declarations.set(symbol.id, { ...symbol, path });
+    emitted.set(path, ctx);
+  }
+  // Numeric IDs are local to this build. Retain only the declarations a
+  // successful source references, including forward references.
+  for (const [path, { references, ...source }] of emitted) {
+    candidates.set(path, {
+      ...source, pkgDir, build: file,
+      references: references.map(({ subject, relation, fallback, kind, id }) => {
+        const ref = id == null ? undefined : declarations.get(id);
+        return { subject, relation, fallback, ref: ref?.kind === kind ? ref : undefined };
+      }),
+    });
   }
   return { candidates, skipped };
 }
@@ -458,7 +468,7 @@ export async function indexSolidityBuildInfo(
         skippedDependencyCount += skipped;
         for (const [path, candidate] of candidates) {
           const prior = selected.get(path);
-          if (!prior || (candidate.identity.owner.dir === pkgDir && prior.compilation.pkgDir !== pkgDir)) {
+          if (!prior || (candidate.identity.owner.dir === pkgDir && prior.pkgDir !== pkgDir)) {
             selected.set(path, candidate);
           }
         }
@@ -470,13 +480,12 @@ export async function indexSolidityBuildInfo(
 
   const byFile = new Map<string, Quad[]>();
   const targets = new Map([...selected].map(([path, source]) => [path, signatures(source.symbols)]));
-  for (const [path, { compilation, quads, references }] of selected) {
-    for (const { subject, relation, kind, id, fallback } of references) {
-      const ref = id == null ? undefined : compilation.declarations.get(id);
+  for (const [path, { build, quads, references }] of selected) {
+    for (const { subject, relation, ref, fallback } of references) {
       // IDs are definitive within a build. Across builds require a unique
       // matching signature on the winning source.
-      const target = ref?.kind !== kind ? undefined
-        : selected.get(ref.path)?.compilation === compilation ? ref.target
+      const target = !ref ? undefined
+        : selected.get(ref.path)?.build === build ? ref.target
         : targets.get(ref.path)?.get(ref.key);
       const object = target ?? fallback;
       if (object) quads.push({ subject, predicate: predUri(relation), object, graph: DEFAULT_GRAPH });

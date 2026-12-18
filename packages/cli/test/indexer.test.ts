@@ -12,6 +12,40 @@ async function write(path: string, content: string): Promise<void> {
 describe('indexRepository', () => {
   let repoRoot = '';
 
+  it('separates named repositories indexed successively at the same mount point', async () => {
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['.']");
+    await write(join(repoRoot, 'src/index.ts'), "import './data.json';");
+    await write(join(repoRoot, 'src/data.json'), '{}');
+    const ids = async (name: string) => {
+      await write(join(repoRoot, 'package.json'), JSON.stringify({ name }));
+      const { quads } = await indexRepository(repoRoot, { includeContent: true });
+      const pkg = quads.find(q => q.object.endsWith('#Package'))!.subject;
+      const module = quads.find(q => q.subject.endsWith('/src/index.ts') && q.object === pkg)!.subject;
+      const doc = quads.find(q => q.subject.endsWith('/src/data.json') && q.object.endsWith('#Document'))!.subject;
+      expect(quads.some(q => q.subject === module && q.predicate.endsWith('#imports') && q.object === doc)).toBe(true);
+      return [pkg, module, doc];
+    };
+    const first = await ids('alpha');
+    const second = await ids('beta');
+    expect(second.every(id => !first.includes(id))).toBe(true);
+    expect(await ids('alpha')).toEqual(first);
+  });
+
+  it('links imports through a selected symlink to the unique canonical module', async () => {
+    await write(join(repoRoot, 'package.json'), '{"name":"host"}');
+    await write(join(repoRoot, 'src/entry.ts'), "import '../packages/link/src/main';");
+    await write(join(repoRoot, 'modules/real/package.json'), '{"name":"real"}');
+    await write(join(repoRoot, 'modules/real/src/main.ts'), 'export const x = 1;');
+    await symlink(join(repoRoot, 'modules/real'), join(repoRoot, 'packages/link'), 'junction');
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['modules/real', 'packages/link']");
+    const { quads } = await indexRepository(repoRoot);
+    const module = 'file:modules/real/src/main.ts';
+    expect(quads.filter(q => q.subject === module && q.object.endsWith('#CodeModule'))).toHaveLength(1);
+    expect(quads.some(q => q.subject === module && q.object === 'pkg:real')).toBe(true);
+    expect(quads.filter(q => q.subject.endsWith('/entry.ts') && q.predicate.endsWith('#imports')).map(q => q.object))
+      .toEqual([module]);
+  });
+
   it('links JSON imports to repository-specific documents', async () => {
     const other = await mkdtemp(join(tmpdir(), 'dkg-indexer-other-'));
     try {

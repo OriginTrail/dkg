@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { join, extname, relative, isAbsolute, win32, sep, matchesGlob } from 'node:path';
+import { dirname, join, extname, relative, isAbsolute, win32, sep, matchesGlob } from 'node:path';
 import yaml from 'js-yaml';
 
 function isModuleScope(pkg: Record<string, unknown>) {
@@ -38,6 +38,7 @@ export async function discoverWorkspace(repoRoot: string) {
   const isExcluded = (path: string) => excluded.some(pattern => matchesGlob(path || '.', pattern));
   const root = repoRoot;
   const visited = new Set<string>();
+  const aliases = new Map<string, string>();
   async function checkedPath(path: string) {
     const actual = await realpath(path);
     const rel = relative(root, actual);
@@ -51,15 +52,12 @@ export async function discoverWorkspace(repoRoot: string) {
   type Manifest = { kind: 'absent' | 'invalid' }
     | { kind: 'loader' | 'package'; value: Record<string, unknown> };
   const snapshots = new Map<string, Manifest>();
-  async function inspectManifest(dir: string, present?: boolean): Promise<Manifest> {
-    if (present === false) return { kind: 'absent' };
+  async function inspectManifest(dir: string): Promise<Manifest> {
     const path = join(dir, 'package.json');
-    if (present === undefined) {
-      try { await lstat(path); }
-      catch (error) {
-        if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return { kind: 'absent' };
-        throw error;
-      }
+    try { await lstat(path); }
+    catch (error) {
+      if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return { kind: 'absent' };
+      throw error;
     }
     let real: string;
     try { real = await checkedPath(path); }
@@ -86,7 +84,9 @@ export async function discoverWorkspace(repoRoot: string) {
     const manifest = await inspectManifest(pkgDir);
     if (!('value' in manifest)) return;
     const directory = await checkedPath(pkgDir);
-    if (isExcluded(relative(root, directory)) || visited.has(directory)) return;
+    if (isExcluded(relative(root, directory))) return;
+    if (pkgDir !== directory) aliases.set(pkgDir, directory);
+    if (visited.has(directory)) return;
     visited.add(directory);
     const pkg = manifest.value;
     const pkgPath = relative(root, directory) || '.';
@@ -116,13 +116,22 @@ export async function discoverWorkspace(repoRoot: string) {
   }
 
   return {
+    canonicalTarget(file: string) {
+      // Only follow package aliases that passed selector and containment checks.
+      for (let dir = dirname(file); aliases.size && dir !== root; dir = dirname(dir)) {
+        const target = aliases.get(dir);
+        if (target) return join(target, relative(dir, file));
+        if (dirname(dir) === dir) break;
+      }
+      return file;
+    },
     async *scanPackage(dir: string, root: string, extensions: Pick<Set<string>, 'has'>) {
       const scanRoot = join(dir, root);
       if (!existsSync(scanRoot)) return;
       await checkedPath(scanRoot);
-      yield* walkFiles(scanRoot, extensions, async (candidate, hasManifest) => {
-        if (candidate === dir) return false;
-        const { kind } = await inspectManifest(candidate, hasManifest);
+      yield* walkFiles(scanRoot, extensions, async (candidate, entries) => {
+        if (candidate === dir || !entries.some(entry => entry.name === 'package.json')) return false;
+        const { kind } = await inspectManifest(candidate);
         return kind === 'package' || kind === 'invalid';
       });
     },
@@ -136,7 +145,7 @@ export async function discoverWorkspace(repoRoot: string) {
 }
 
 export async function* walkFiles(
-  dir: string, extensions: Pick<Set<string>, 'has'>, boundary?: (dir: string, hasManifest: boolean) => Promise<boolean>,
+  dir: string, extensions: Pick<Set<string>, 'has'>, boundary?: (dir: string, entries: readonly { name: string }[]) => Promise<boolean>,
 ): AsyncGenerator<string> {
   // Only declared packages own code. Never absorb a nested package's files
   // into its parent even if it was omitted from the workspace selectors.
@@ -149,7 +158,7 @@ export async function* walkFiles(
     return;
   }
 
-  if (await boundary?.(dir, entries.some(entry => entry.name === 'package.json'))) return;
+  if (await boundary?.(dir, entries)) return;
   for (const entry of entries) {
     if (entry.name.startsWith('.')) continue;
     const full = join(dir, entry.name);

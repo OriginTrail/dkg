@@ -242,7 +242,10 @@ describe('indexSolidityBuildInfo', () => {
       if (mode.startsWith('competing') || mode === 'removed') {
         const overload = { ...debit, id: 60, parameters: { parameters: [{ typeDescriptions: { typeString: 'address' } }] } };
         const nodes = mode.startsWith('competing') ? [overload, { ...debit, id: 160 }] : [overload];
-        const own = { ...ast, absolutePath: source, nodes: [{ ...token, name: 'Child', id: 210, baseContracts: [], nodes }] };
+        const own = { ...ast, absolutePath: source, nodes: [
+          { ...token, name: 'SiblingContract', id: 310, baseContracts: [], nodes: [{ ...debit, id: 260 }] },
+          { ...token, name: 'Child', id: 210, baseContracts: [], nodes },
+        ] };
         await write(join(root, child, 'artifacts/build-info/own.json'), JSON.stringify({ output: { sources: { [source]: { ast: own } } } }));
       }
       const independent = buildInfoFixture();
@@ -253,7 +256,7 @@ describe('indexSolidityBuildInfo', () => {
       } });
       await write(join(root, 'artifacts/build-info/c.json'), JSON.stringify(independent));
       const result = await indexRepository(root, { solidityAst });
-      expect(result.contractCount).toBe(4);
+      expect(result.contractCount).toBe(solidityAst && (mode.startsWith('competing') || mode === 'removed') ? 5 : 4);
       expect(result.moduleCount).toBe(4);
       const owners = result.quads.filter(q => q.subject.startsWith('file:') && q.predicate === pred('containedIn'));
       const parent = result.quads.find(q => q.object === typeOf('Package') && q.subject !== 'pkg:child')!.subject;
@@ -266,7 +269,8 @@ describe('indexSolidityBuildInfo', () => {
       if (solidityAst) {
         const targets = (relation: string) => result.quads.filter(q => q.predicate === pred(relation)).map(q => q.object);
         const callee = 'symbol:' + nested + '/fn/_debit#' + (mode.startsWith('competing') ? 160 : 60);
-        expect(targets('calls')).toEqual(mode === 'removed' ? [] : [callee]);
+        expect(result.quads.filter(q => q.predicate === pred('calls')).map(q => [q.subject, q.object]))
+          .toEqual(mode === 'removed' ? [] : [['symbol:' + prefix + source + '/fn/transfer#50', callee]]);
         expect(result.quads.filter(q => q.subject === callee && q.object === typeOf('Function'))).toHaveLength(1);
         expect(targets('inherits')).toEqual(['symbol:' + nested + '/contract/Child']);
         expect(targets('usesModifier')).toEqual(['symbol:' + prefix + source + '/modifier/onlyOwner#40']);

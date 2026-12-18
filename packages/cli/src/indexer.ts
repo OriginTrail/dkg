@@ -55,9 +55,12 @@ export function sourceIdentity(repoRoot: string, filePath: string, owner: Source
 export type SourceIdentity = ReturnType<typeof sourceIdentity>;
 type ResolveTarget = (file: string) => string;
 
-export function packageUri(name: string, repoRoot: string): string {
+export function packageUri(name: string, repoRoot: string, rootName?: string): string {
   // Keep local paths out of the graph. A dot cannot occur in sanitized names.
-  if (!name) return 'pkg:./' + createHash('sha256').update(repoRoot).digest('hex');
+  if (!name) {
+    const checkout = rootName ? JSON.stringify([repoRoot, rootName]) : repoRoot;
+    return 'pkg:./' + createHash('sha256').update(checkout).digest('hex');
+  }
   return `pkg:${name.replace(/[^a-zA-Z0-9@/_-]/g, '_')}`;
 }
 
@@ -79,10 +82,10 @@ function moduleBaseQuads(identity: SourceIdentity, lineCount: number): Quad[] {
 
 async function indexPackages(repoRoot: string) {
   const quads: Quad[] = [];
-  const { packages: selected, scanPackage } = await discoverWorkspace(repoRoot);
+  const { packages: selected, scanPackage, canonicalTarget } = await discoverWorkspace(repoRoot);
   // Root identity must survive adding a workspace member and must not
   // conflate unrelated checkouts with the same private package name.
-  const rootId = packageUri('', repoRoot);
+  const rootId = packageUri('', repoRoot, selected.find(pkg => pkg.path === '.')?.name);
   const prefix = rootId.slice(4) + '/';
   const packages = selected.map(pkg => ({
     ...pkg, dir: join(repoRoot, pkg.path),
@@ -102,7 +105,7 @@ async function indexPackages(repoRoot: string) {
     }
   }
 
-  return { packages, quads, scanPackage, prefix };
+  return { packages, quads, scanPackage, canonicalTarget, prefix };
 }
 
 // ---------------------------------------------------------------------------
@@ -599,25 +602,34 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   const solidityAst = options.solidityAst ?? false;
 
   repoRoot = await realpath(repoRoot);
-  const { packages, quads: pkgQuads, scanPackage, prefix } = await indexPackages(repoRoot);
+  const { packages, quads: pkgQuads, scanPackage, canonicalTarget, prefix } = await indexPackages(repoRoot);
   allQuads.push(...pkgQuads);
 
   // Discover every selected Solidity source before reading compiler output.
   // A compiler unit can reference a selected sibling owned by another package.
-  const sources = new Map<string, { identity: SourceIdentity; extractor: LanguageExtractor }>();
+  type Source = { identity: SourceIdentity; extractor: LanguageExtractor };
+  const sources = new Map<string, Source>();
+  const solidity = new Map<string, SourceIdentity>();
+  const ordered: Source[] = [];
+  function register(file: string, owner: SourceOwner, extractor: LanguageExtractor, output: Source[]) {
+    if (sources.has(file)) return;
+    const identity = sourceIdentity(repoRoot, file, owner);
+    const source = { identity, extractor };
+    sources.set(file, source);
+    output.push(source);
+    if (extractor.indexFile === indexSolidityFile) solidity.set(file, identity);
+  }
   for (const pkg of packages) {
-    const pkgDir = pkg.dir;
-    const files = new Map(CODE_EXTRACTORS.map(extractor => [extractor, new Set<string>()] as const));
+    const groups = new Map(CODE_EXTRACTORS.map(extractor => [extractor, [] as Source[]] as const));
     for (const [root, routes] of pkg.path === '.' ? ROOT_ROUTES : PACKAGE_ROUTES) {
-      for await (const file of scanPackage(pkgDir, root, routes)) {
+      for await (const file of scanPackage(pkg.dir, root, routes)) {
         if (file.endsWith('.d.ts')) continue;
-        const extractor = routes.get(extname(file))!;
-        files.get(extractor)!.add(file);
+        const extractor = routes.get(extname(file));
+        const group = extractor && groups.get(extractor);
+        if (extractor && group) register(file, pkg, extractor, group);
       }
     }
-    for (const [extractor, paths] of files) {
-      for (const file of paths) sources.set(file, { identity: sourceIdentity(repoRoot, file, pkg), extractor });
-    }
+    for (const group of groups.values()) for (const source of group) ordered.push(source);
   }
 
   // Include documents before resolving any import so their definition and
@@ -625,24 +637,21 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   if (includeContent) {
     const owner = { dir: repoRoot, packageId: 'pkg:repo', prefix };
     for await (const file of walkFiles(repoRoot, CONTENT_EXTRACTOR.extensions)) {
-      sources.set(file, { identity: sourceIdentity(repoRoot, file, owner), extractor: CONTENT_EXTRACTOR });
+      register(file, owner, CONTENT_EXTRACTOR, ordered);
     }
   }
 
   let compiled = new Map<string, Quad[]>();
   if (solidityAst) {
     const { indexSolidityBuildInfo } = await import('./indexer-solidity-ast.js');
-    const solidity = new Map<string, SourceIdentity>();
-    for (const [file, source] of sources) {
-      if (source.extractor.id === 'solidity') solidity.set(file, source.identity);
-    }
     compiled = (await indexSolidityBuildInfo(repoRoot, packages, solidity)).byFile;
   }
 
-  for (const [file, { identity, extractor }] of sources) {
+  for (const { identity, extractor } of ordered) {
+    const file = identity.filePath;
     try {
       const quads = compiled.get(file) ?? await extractor.indexFile(identity, target =>
-        sources.get(target)?.identity.moduleUri ?? sourceIdentity(repoRoot, target, identity.owner).moduleUri);
+        sources.get(canonicalTarget(target))?.identity.moduleUri ?? sourceIdentity(repoRoot, target, identity.owner).moduleUri);
       allQuads.push(...quads);
       moduleCount++;
       functionCount += quads.filter(q => q.object === uri(`${DEVGRAPH}Function`)).length;

@@ -18,7 +18,8 @@ afterEach(() => { daemonState.promoteWorkerAvailable = false; });
 describe('durable synchronous share: admission', () => {
   it('retains the missing recipient join guidance in the synchronous daemon response', () => {
     const addresses = ['0x1234567890123456789012345678901234567890'];
-    const hint = 'Have the member join through an invite, or retry once its profile has reached this node.';
+    const hint = 'Check that the allowlist uses DKG agent addresses. A wallet address alone cannot receive encrypted shares. '
+      + 'Have the member join through an invite, or retry once its profile has reached this node.';
     const cause = new WorkspaceAgentEncryptionKeyMissingError(addresses,
       new WorkspaceAgentEncryptionKeyMissingError(addresses).message + '. ' + hint);
     const context = { contextGraphId: CG, name: NAME, phase: 'swm-share' } as const;
