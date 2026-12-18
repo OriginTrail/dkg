@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { validateWritableQuads } from '../src/daemon/knowledge-asset-quad-validation.js';
 import { indexRepository } from '../src/indexer.js';
 
 async function write(path: string, content: string): Promise<void> {
@@ -66,10 +67,37 @@ describe('indexRepository', () => {
     } finally { await rm(other, { recursive: true, force: true }); }
   });
 
-  it('isolates a dangling nested manifest without dropping a healthy package or sibling', async () => {
+  it('emits writable module, symbol and import IRIs for a root file with reserved characters', async () => {
+    await write(join(repoRoot, 'package.json'), '{"name":"owner"}');
+    await write(join(repoRoot, 'a #1%.ts'), 'export function run() {}');
+    await write(join(repoRoot, 'main.ts'), "import './a #1%';");
+    const { quads } = await indexRepository(repoRoot);
+    const module = quads.find(q => q.subject.endsWith('/a%20%231%25.ts') && q.object.endsWith('#CodeModule'))!.subject;
+    expect(quads.some(q => q.subject === 'symbol:' + module.slice(5) + '/fn/run')).toBe(true);
+    expect(quads.some(q => q.predicate.endsWith('#imports') && q.object === module)).toBe(true);
+    expect(validateWritableQuads('index', quads)).toBeNull();
+  });
+
+  it('uses the physical owner for symlinked source roots and indexes child entry points', async () => {
+    const pkg = join(repoRoot, 'packages/alias');
+    await write(join(pkg, 'package.json'), '{"name":"alias"}');
+    await write(join(pkg, 'index.ts'), "import './src/main'; import '../app/src/main';");
+    await symlink(join(repoRoot, 'packages/app/src'), join(pkg, 'src'), 'junction');
+    for (const selectors of ["'packages/alias','packages/app'", "'packages/app','packages/alias'"]) {
+      await write(join(repoRoot, 'pnpm-workspace.yaml'), 'packages: [' + selectors + ']');
+      const { quads } = await indexRepository(repoRoot);
+      const module = 'file:packages/app/src/main.ts';
+      expect(quads.filter(q => q.subject.endsWith('/main.ts') && q.predicate.endsWith('#containedIn')))
+        .toMatchObject([{ subject: module, object: 'pkg:@acme/app' }]);
+      const imports = quads.filter(q => q.subject === 'file:packages/alias/index.ts' && q.predicate.endsWith('#imports'));
+      expect(imports.map(q => q.object)).toEqual([module, module]);
+    }
+  });
+
+  it.each(['missing.json', 'package.json'])('isolates a broken nested manifest pointing at %s', async target => {
     const nested = join(repoRoot, 'packages/app/src/broken');
     await write(join(nested, 'lost.ts'), 'export const ignored = 1;');
-    await symlink(join(nested, 'missing.json'), join(nested, 'package.json'), 'file');
+    await symlink(join(nested, target), join(nested, 'package.json'), 'file');
     await write(join(repoRoot, 'packages/healthy/package.json'), '{"name":"healthy"}');
     await write(join(repoRoot, 'packages/healthy/src/ok.ts'), 'export const value = 1;');
     const { quads } = await indexRepository(repoRoot);

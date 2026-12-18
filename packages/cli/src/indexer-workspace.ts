@@ -63,7 +63,7 @@ export async function discoverWorkspace(repoRoot: string) {
     try { real = await checkedPath(path); }
     catch (error) {
       // A dangling manifest still marks a boundary. Surface repository escapes.
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'invalid' };
+      if (['ENOENT', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) return { kind: 'invalid' };
       throw error;
     }
     const snapshot = snapshots.get(real);
@@ -128,8 +128,21 @@ export async function discoverWorkspace(repoRoot: string) {
     async *scanPackage(dir: string, root: string, extensions: Pick<Set<string>, 'has'>) {
       const scanRoot = join(dir, root);
       if (!existsSync(scanRoot)) return;
-      await checkedPath(scanRoot);
-      yield* walkFiles(scanRoot, extensions, async (candidate, entries) => {
+      const canonical = await checkedPath(scanRoot);
+      if (canonical !== scanRoot) {
+        aliases.set(scanRoot, canonical);
+        // A source-root alias may point into a sibling package. Only its
+        // physical owner can register files, regardless of selector order.
+        if (isExcluded(relative(repoRoot, canonical))) return;
+        for (let parent = canonical; parent !== dir; parent = dirname(parent)) {
+          if (visited.has(parent) || parent === repoRoot) return;
+          const { kind } = await inspectManifest(parent);
+          if (kind === 'package' || kind === 'invalid') return;
+        }
+      }
+      yield* walkFiles(canonical, extensions, async (candidate, entries) => {
+        // Workspace members also own direct entry points at package level.
+        if (root === '.' && dir !== repoRoot && candidate !== dir) return true;
         if (candidate === dir || !entries.some(entry => entry.name === 'package.json')) return false;
         const { kind } = await inspectManifest(candidate);
         return kind === 'package' || kind === 'invalid';

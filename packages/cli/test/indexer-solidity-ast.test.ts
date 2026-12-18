@@ -255,6 +255,26 @@ describe('indexSolidityBuildInfo', () => {
         ] } },
       } });
       await write(join(root, 'artifacts/build-info/c.json'), JSON.stringify(independent));
+      // The workspace root is always discovered first. Exercise both actual
+      // build orders directly as well as the end-to-end workspace read.
+      if (mode.startsWith('competing')) {
+        const parentOwner = { dir: root, packageId: 'pkg:parent', prefix: '' };
+        const childOwner = { dir: join(root, child), packageId: 'pkg:child', prefix: '' };
+        const parentFile = join(root, source);
+        const childFile = join(root, nested);
+        const sources = new Map([[parentFile, sourceIdentity(root, parentFile, parentOwner)],
+          [childFile, sourceIdentity(root, childFile, childOwner)]]);
+        const order = mode === 'competing-first' ? [childOwner, parentOwner] : [parentOwner, childOwner];
+        const calls = async () => (await indexSolidityBuildInfo(root, order, sources)).byFile.get(parentFile)!
+          .filter(q => q.predicate === pred('calls')).map(q => q.object);
+        expect(await calls()).toEqual(['symbol:' + nested + '/fn/_debit#160']);
+        const file = join(root, child, 'artifacts/build-info/own.json');
+        const own = JSON.parse(await (await import('node:fs/promises')).readFile(file, 'utf8'));
+        const stale = { input: { sources: { [source]: { content: 'contract Stale {}' } } } };
+        await write(file, JSON.stringify({ ...own, ...stale }));
+        expect(await calls()).toEqual(['symbol:' + nested + '/fn/_debit#60']);
+        await write(file, JSON.stringify(own));
+      }
       const result = await indexRepository(root, { solidityAst });
       expect(result.contractCount).toBe(solidityAst && (mode.startsWith('competing') || mode === 'removed') ? 5 : 4);
       expect(result.moduleCount).toBe(4);
@@ -279,6 +299,20 @@ describe('indexSolidityBuildInfo', () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
+  it('falls back to the current source when every build is stale', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-stale-sol-'));
+    try {
+      await write(join(dir, 'package.json'), '{}');
+      await write(join(dir, 'contracts/Token.sol'), 'contract Current {}');
+      const info = buildInfoFixture();
+      Object.assign(info.input.sources, { 'contracts/Token.sol': { content: 'contract Token {}' } });
+      await write(join(dir, 'artifacts/build-info/old.json'), JSON.stringify(info));
+      const { quads } = await indexRepository(dir, { solidityAst: true });
+      expect(quads.filter(q => q.object === typeOf('Contract')).map(q => q.subject))
+        .toEqual([expect.stringMatching(/contract\/Current$/)]);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
   it.each(['contracts/Mismatched.sol', 'contracts/../contracts/Token.sol', 'contracts/./Token.sol', 'contracts/dir\\Token.sol'])(
     'rejects compiler path %s without consuming the real Solidity source', async absolutePath => {
       const root = await mkdtemp(join(tmpdir(), 'dkg-path-ast-'));
@@ -288,12 +322,15 @@ describe('indexSolidityBuildInfo', () => {
         const info = buildInfoFixture();
         const ast = info.output.sources['contracts/Token.sol'].ast;
         const key = absolutePath;
+        const mismatch = key === 'contracts/Mismatched.sol';
+        if (mismatch) await write(join(root, key), 'contract OtherFallback {}');
         const path = absolutePath === 'contracts/Mismatched.sol' ? ast.absolutePath : absolutePath;
         Object.assign(info.output, { sources: { [key]: { ast: { ...ast, absolutePath: path } } } });
         await write(join(root, 'artifacts/build-info/source.json'), JSON.stringify(info));
         const result = await indexRepository(root, { solidityAst: true });
-        expect(result.moduleCount).toBe(1);
-        expect(result.quads.filter(q => q.object === typeOf('Contract')).map(q => q.subject))
+        expect(result.moduleCount).toBe(mismatch ? 2 : 1);
+        if (mismatch) expect(result.quads.some(q => q.subject.endsWith('/Mismatched.sol/contract/OtherFallback'))).toBe(true);
+        expect(result.quads.filter(q => q.object === typeOf('Contract') && q.subject.includes('/Token.sol/')).map(q => q.subject))
           .toEqual([expect.stringMatching(/^symbol:\.\/[0-9a-f]{64}\/contracts\/Token.sol\/contract\/FallbackOnly$/)]);
         expect(result.quads.some(q => q.object === typeOf('StateVariable'))).toBe(false);
       } finally { await rm(root, { recursive: true, force: true }); }

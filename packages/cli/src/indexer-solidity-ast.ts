@@ -55,6 +55,7 @@ interface SourceUnit extends AstNode {
 }
 
 interface BuildInfo {
+  input?: { sources?: Record<string, { content?: string }> };
   solcVersion: string;
   output: { sources: Record<string, { ast: SourceUnit; id?: number }> };
 }
@@ -420,6 +421,14 @@ async function loadCompilation(repoRoot: string, pkg: SourceOwner, file: string,
     const path = join(pkgDir, sourcePath);
     const identity = sources.get(path);
     if (!identity) { skipped++; continue; }
+    // Some older artifacts contain only output. When compiler input is
+    // present, a stale owner must never displace a current parent build.
+    const input = info.input?.sources?.[sourcePath];
+    if (input) {
+      try {
+        if (input.content !== await readFile(path, 'utf-8')) { skipped++; continue; }
+      } catch { skipped++; continue; }
+    }
     const ctx: IndexContext = { identity, symbols: [], references: [], quads: [] };
     try {
       emitSourceQuads(ctx, src, repoRel);

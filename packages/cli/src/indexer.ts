@@ -13,7 +13,7 @@
  */
 
 import { readFile, realpath } from 'node:fs/promises';
-import { join, relative, extname, dirname } from 'node:path';
+import { join, relative, extname, dirname, sep } from 'node:path';
 import { existsSync } from 'node:fs';
 import ts from 'typescript';
 import { createHash } from 'node:crypto';
@@ -45,7 +45,8 @@ export interface SourceOwner {
 }
 
 export function sourceIdentity(repoRoot: string, filePath: string, owner: SourceOwner) {
-  const key = owner.prefix + relative(repoRoot, filePath).replace(/\\/g, '/');
+  const key = owner.prefix + relative(repoRoot, filePath).split(sep)
+    .map(segment => encodeURIComponent(segment).replace(/%40/g, '@')).join('/');
   return {
     repoRoot, filePath, owner, moduleUri: `file:${key}`,
     symbolUri: (name: string, kind: string) => `symbol:${key}/${kind}/${encodeURIComponent(name)}`,
@@ -573,7 +574,7 @@ const CODE_EXTRACTORS: LanguageExtractor[] = [
 function extractorRoutes(repoRoot: boolean) {
   const roots = new Map<string, Map<string, LanguageExtractor>>();
   for (const extractor of CODE_EXTRACTORS) {
-    for (const root of repoRoot ? ['.'] : extractor.roots) {
+    for (const root of repoRoot ? ['.'] : ['.', ...extractor.roots]) {
       const routes = roots.get(root) ?? new Map<string, LanguageExtractor>();
       for (const ext of extractor.extensions) routes.set(ext, extractor);
       roots.set(root, routes);
@@ -609,27 +610,21 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   // A compiler unit can reference a selected sibling owned by another package.
   type Source = { identity: SourceIdentity; extractor: LanguageExtractor };
   const sources = new Map<string, Source>();
-  const solidity = new Map<string, SourceIdentity>();
-  const ordered: Source[] = [];
-  function register(file: string, owner: SourceOwner, extractor: LanguageExtractor, output: Source[]) {
+  function register(file: string, owner: SourceOwner, extractor: LanguageExtractor) {
     if (sources.has(file)) return;
-    const identity = sourceIdentity(repoRoot, file, owner);
-    const source = { identity, extractor };
-    sources.set(file, source);
-    output.push(source);
-    if (extractor.indexFile === indexSolidityFile) solidity.set(file, identity);
+    sources.set(file, { identity: sourceIdentity(repoRoot, file, owner), extractor });
   }
   for (const pkg of packages) {
-    const groups = new Map(CODE_EXTRACTORS.map(extractor => [extractor, [] as Source[]] as const));
+    const groups = new Map(CODE_EXTRACTORS.map(extractor => [extractor, [] as string[]] as const));
     for (const [root, routes] of pkg.path === '.' ? ROOT_ROUTES : PACKAGE_ROUTES) {
       for await (const file of scanPackage(pkg.dir, root, routes)) {
         if (file.endsWith('.d.ts')) continue;
         const extractor = routes.get(extname(file));
         const group = extractor && groups.get(extractor);
-        if (extractor && group) register(file, pkg, extractor, group);
+        group?.push(file);
       }
     }
-    for (const group of groups.values()) for (const source of group) ordered.push(source);
+    for (const [extractor, files] of groups) for (const file of files) register(file, pkg, extractor);
   }
 
   // Include documents before resolving any import so their definition and
@@ -637,21 +632,28 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   if (includeContent) {
     const owner = { dir: repoRoot, packageId: 'pkg:repo', prefix };
     for await (const file of walkFiles(repoRoot, CONTENT_EXTRACTOR.extensions)) {
-      register(file, owner, CONTENT_EXTRACTOR, ordered);
+      register(file, owner, CONTENT_EXTRACTOR);
     }
   }
 
   let compiled = new Map<string, Quad[]>();
   if (solidityAst) {
     const { indexSolidityBuildInfo } = await import('./indexer-solidity-ast.js');
+    const solidity = new Map<string, SourceIdentity>();
+    for (const [file, source] of sources) {
+      if (source.extractor.indexFile === indexSolidityFile) solidity.set(file, source.identity);
+    }
     compiled = (await indexSolidityBuildInfo(repoRoot, packages, solidity)).byFile;
   }
 
-  for (const { identity, extractor } of ordered) {
+  for (const { identity, extractor } of sources.values()) {
     const file = identity.filePath;
     try {
-      const quads = compiled.get(file) ?? await extractor.indexFile(identity, target =>
-        sources.get(canonicalTarget(target))?.identity.moduleUri ?? sourceIdentity(repoRoot, target, identity.owner).moduleUri);
+      const quads = compiled.get(file) ?? await extractor.indexFile(identity, target => {
+        const path = canonicalTarget(target);
+        const owner = CONTENT_EXTRACTOR.extensions.has(extname(path)) ? { ...identity.owner, prefix } : identity.owner;
+        return sources.get(path)?.identity.moduleUri ?? sourceIdentity(repoRoot, path, owner).moduleUri;
+      });
       allQuads.push(...quads);
       moduleCount++;
       functionCount += quads.filter(q => q.object === uri(`${DEVGRAPH}Function`)).length;
