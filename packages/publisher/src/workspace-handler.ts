@@ -1489,6 +1489,29 @@ export class SharedMemoryHandler {
           this.log.warn(ctx, `SWM validation rejected: ${reason}`);
           return rejectWithinLocks('validation', reason);
         }
+        // The gossip envelope carries the verified author address
+        // (`verifyAgentEnvelope` above already cryptographically bound
+        // it to `recovered`); use it for SWM `prov:wasAttributedTo` so
+        // attribution survives peer-key rotation. Falls back to peer-ID
+        // literal in the writer if envelope agentAddress is missing or
+        // unparseable. See GH #748.
+        let senderAgentAddress: string | undefined;
+        if (envelope?.agentAddress && envelope.agentAddress.length > 0) {
+          try {
+            senderAgentAddress = ethers.getAddress(envelope.agentAddress);
+          } catch {
+            senderAgentAddress = undefined;
+          }
+        }
+        const creditVerifiedGossip = () => {
+          // The live transport bound the peer and the gated envelope authenticated
+          // the sender. Never infer either from replicated RDF or unsigned gossip.
+          if (context.authenticatedSender && senderAgentAddress) {
+            rememberVerifiedPromotion(this.store, { contextGraphId, subGraphName, shareOperationId,
+              publisherPeerId, author: senderAgentAddress, time: operationTimestamp.getTime(),
+              ual: contentScope.ual, version: String(contentScope.assertionVersion) });
+          }
+        };
         const resolveRootCompanion = () => subGraphName === undefined
           ? this.resolveDurableRootAtomicCompanion?.(Object.freeze({
               contextGraphId,
@@ -1595,6 +1618,7 @@ export class SharedMemoryHandler {
               // head/sidecar tear.
               await persistLocallyTrustedControls();
               await this.authorSeals.keep(ctx, sealedShare, contentScope, normalized, { envelope, signedPayload });
+              creditVerifiedGossip();
               return swmWriteApplied;
             }
             const reason =
@@ -1687,20 +1711,6 @@ export class SharedMemoryHandler {
         await invalidateSwmMaterializationWitness(this.store, swmGraph, {
           source: 'publisher.swm.graphScopedReplace.witnessInvalidate',
         }).catch(() => {});
-        // The gossip envelope carries the verified author address
-        // (`verifyAgentEnvelope` above already cryptographically bound
-        // it to `recovered`); use it for SWM `prov:wasAttributedTo` so
-        // attribution survives peer-key rotation. Falls back to peer-ID
-        // literal in the writer if envelope agentAddress is missing or
-        // unparseable. See GH #748.
-        let senderAgentAddress: string | undefined;
-        if (envelope?.agentAddress && envelope.agentAddress.length > 0) {
-          try {
-            senderAgentAddress = ethers.getAddress(envelope.agentAddress);
-          } catch {
-            senderAgentAddress = undefined;
-          }
-        }
         await storeKnowledgeAssetOperationPublicQuads({
           store: this.store,
           graphManager: this.graphManager,
@@ -1734,13 +1744,7 @@ export class SharedMemoryHandler {
         // head has committed. Receipt recovery must fail closed without them.
         await persistLocallyTrustedControls();
         await this.authorSeals.keep(ctx, sealedShare, contentScope, normalized, { envelope, signedPayload });
-        // The live transport bound the peer and the gated envelope authenticated
-        // the sender. Never infer either from replicated RDF or unsigned gossip.
-        if (context.authenticatedSender && senderAgentAddress) {
-          rememberVerifiedPromotion(this.store, { contextGraphId, subGraphName, shareOperationId,
-            publisherPeerId, author: senderAgentAddress, time: operationTimestamp.getTime(),
-            ual: contentScope.ual, version: String(contentScope.assertionVersion) });
-        }
+        creditVerifiedGossip();
 
         return swmWriteApplied;
       });

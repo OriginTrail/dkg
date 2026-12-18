@@ -18,7 +18,7 @@ it('ranks workspace promotions and finds an older shared KA outside the feed win
   const dkg = 'http://dkg.io/ontology/';
   const engine = new DKGQueryEngine(store);
   const id = (n: number) => 'urn:' + contextGraphId + ':' + n;
-  const read = (keys?: string[]) => engine.query(peerPromotionQuery('12D3own', contextGraphId, keys), {
+  const read = (keys?: string[], exclude?: [string, string][]) => engine.query(peerPromotionQuery('12D3own', contextGraphId, keys, 40, exclude), {
     contextGraphId, includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
   });
   try {
@@ -36,6 +36,8 @@ it('ranks workspace promotions and finds an older shared KA outside the feed win
     const ranked = await read();
     expect(ranked.bindings?.map(row => row.op)).toEqual(Array.from({ length: 40 }, (_, n) => id(40 - n)));
     expect(ranked.bindings?.[0]?.shareOperationId).toContain('op-40');
+    const filled = await read(undefined, [[id(40) + ':ka', '1']]);
+    expect(filled.bindings?.at(-1)?.op).toBe(id(0));
     const older = await read([id(0), id(41)]);
     expect(older.bindings).toMatchObject([{ op: id(0), ual: JSON.stringify(id(0) + ':ka'), version: '"1"' }]);
   } finally {

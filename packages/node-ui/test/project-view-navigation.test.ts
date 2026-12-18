@@ -810,6 +810,30 @@ describe('ProjectView entity detail navigation', () => {
     }
   });
 
+  it.each([401, 403])('clears retained peer rows after %s even when there is no browser reload', async status => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const row = { eventUri: 'urn:private', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
+      subjectUri: 'urn:ka', kind: 'promoted' as const };
+    try {
+      read.mockResolvedValueOnce({ events: [row], retryable: false })
+        .mockRejectedValueOnce(Object.assign(new Error('temporary'), { status: 500 }))
+        .mockRejectedValue(Object.assign(new Error('access denied'), { status }));
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      expect(query('open-activity-entity').dataset.events).toBe('urn:private');
+      await click('refresh-graph');
+      await flush();
+      expect(query('open-activity-entity').dataset.events).toBe('urn:private');
+      await click('refresh-graph');
+      await flush();
+      expect(query('open-activity-entity').dataset.events).toBe('');
+    } finally {
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
   it('clears peer rows on a graph switch and ignores the old pending response', async () => {
     const previous = useAgentsStore.getState().nodeStatus;
     const read = vi.spyOn(peerApi, 'peerPromotions');

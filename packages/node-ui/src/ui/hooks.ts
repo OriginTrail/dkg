@@ -34,7 +34,7 @@ export function useFetch<T>(
 
 export function useAbortableFetch<T>(
   fetcher: (signal: AbortSignal) => Promise<T>, deps: unknown[] = [], intervalMs = 0,
-  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; refreshOnVisibility?: boolean; deferInvalidation?: (error: ReadFailure) => boolean } = {},
+  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; refreshOnVisibility?: boolean; clearOnAccessDenied?: boolean; deferInvalidation?: (error: ReadFailure) => boolean } = {},
 ) {
   return useRead(fetcher, deps, intervalMs, options);
 }
@@ -54,7 +54,7 @@ function useRead<T>(
   fetcher: (signal: AbortSignal) => Promise<T>,
   deps: unknown[] = [],
   intervalMs = 0,
-  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; refreshOnVisibility?: boolean; deferInvalidation?: (error: ReadFailure) => boolean; view?: ViewRead<T> } = {},
+  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; refreshOnVisibility?: boolean; clearOnAccessDenied?: boolean; deferInvalidation?: (error: ReadFailure) => boolean; view?: ViewRead<T> } = {},
 ): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; failure: ReadFailure | null; refresh: () => void; refreshIfIdle: () => void; invalidate: () => void } {
   const { enabled = true, view, refreshOnVisibility = true, deferInvalidation } = options;
   const session = view ? viewSession() : undefined;
@@ -87,7 +87,7 @@ function useRead<T>(
       }
     } catch (err: any) {
       if (request.current === controller) {
-        if (view && (err?.status === 401 || err?.status === 403)) {
+        if ((view || options.clearOnAccessDenied) && (err?.status === 401 || err?.status === 403)) {
           session?.invalidate();
           setData(null);
         }
@@ -116,7 +116,7 @@ function useRead<T>(
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, scope, deferInvalidation, ...deps]);
+  }, [enabled, scope, deferInvalidation, options.clearOnAccessDenied, ...deps]);
 
   useEffect(() => {
     startedScope.current = scope;

@@ -28,7 +28,7 @@ export function usePeerPromotions(contextGraphId: string | undefined, active = t
   const result = useAbortableFetch(
     signal => peerPromotions(contextGraphId!, signal), [contextGraphId, peer], 0,
     { enabled: active && !coolingDown && Boolean(contextGraphId && peer), scope, retention: 'scope',
-      refreshOnVisibility: false, deferInvalidation: defer },
+      refreshOnVisibility: false, clearOnAccessDenied: true, deferInvalidation: defer },
   );
   // A settled failure retains the prior page. Only retry the latest
   // outcome for this graph, never a superseded request or a prior scope.

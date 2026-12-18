@@ -14,6 +14,66 @@ vi.mock('@origintrail-official/dkg-publisher', async importOriginal => ({
   ...await importOriginal<typeof import('@origintrail-official/dkg-publisher')>(), verifiedPromotionEvidence: receipts,
 }));
 
+it('credits a live signed share but requires matching gossip after trusted replay', async () => {
+  const actual = await vi.importActual<typeof import('@origintrail-official/dkg-publisher')>('@origintrail-official/dkg-publisher');
+  const { encodeRootlessWorkspaceRequest } = await import('../../publisher/test/_helpers/rootless-workspace.js');
+  const { ethers } = await import('ethers');
+  const { TypedEventBus, computeGossipSigningPayload, contextGraphDataUri, decodeWorkspacePublishRequest,
+    encodeEncryptedWorkspacePayload, encodeGossipEnvelope, encryptWorkspacePayload, generateWorkspaceRecipientEncryptionKey,
+    GOSSIP_ENVELOPE_VERSION, GOSSIP_TYPE_WORKSPACE_PUBLISH } = await import('@origintrail-official/dkg-core');
+  const contextGraphId = 'peer-promotion-test';
+  const publisherPeerId = '12D3KooWAgentGateRefreshPeer';
+  const recipient = ethers.Wallet.createRandom();
+  const signer = ethers.Wallet.createRandom();
+  const did = 'did:dkg:agent:' + recipient.address;
+  const key = generateWorkspaceRecipientEncryptionKey(did, did + '#test-x25519');
+  const shareOperationId = 'signed-test';
+  const request = encodeRootlessWorkspaceRequest({
+    contextGraphId, publisherPeerId, shareOperationId, timestampMs: Date.now(),
+    nquads: new TextEncoder().encode(`<urn:test:entity> <http://schema.org/name> "live" <${contextGraphDataUri(contextGraphId)}> .`),
+  });
+  const { operationId, timestampMs, subGraphName } = decodeWorkspacePublishRequest(request);
+  const payload = encodeEncryptedWorkspacePayload(await encryptWorkspacePayload({
+    contextGraphId, senderIdentity: 'did:dkg:agent:' + signer.address, operationId: operationId || shareOperationId,
+    shareOperationId, timestampMs, subGraphName, plaintext: request, recipients: [key],
+  }));
+  const timestamp = new Date().toISOString();
+  const type = GOSSIP_TYPE_WORKSPACE_PUBLISH;
+  const signature = await signer.signMessage(computeGossipSigningPayload(type, contextGraphId, timestamp, payload));
+  const wire = encodeGossipEnvelope({ version: GOSSIP_ENVELOPE_VERSION, type, contextGraphId, agentAddress: signer.address,
+    timestamp, signature: ethers.getBytes(signature), payload });
+  receipts.mockImplementation(actual.verifiedPromotionEvidence as never);
+  const receive = async (replayFirst: boolean) => {
+    const store = new OxigraphStore();
+    const engine = new DKGQueryEngine(store);
+    const loadFeed = () => readPeerPromotions({
+      store, peerId: '12D3own', keepsContextGraphLocally: () => true, contextGraphExists: async () => true,
+      resolveContextGraphReadAuthority: async () => ({
+        outcome: 'allowed', source: 'rfc64-public', reason: 'accepted-public-policy', grantScope: 'public', metadataBootstrap: 'eligible',
+      }),
+      resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }),
+      assertSharedMemoryQueryReadinessV1: () => {},
+      query: (sparql, opts) => engine.query(sparql, opts as never),
+    }, null, contextGraphId);
+    const handler = new actual.SharedMemoryHandler(store, new TypedEventBus(), {
+      sharedMemoryOwnedEntities: new Map(), localAgentAddresses: () => [recipient.address],
+      workspaceRecipientPrivateKeys: () => [key],
+      contextGraphMetaOracle: async () => ({ accessPolicy: 'private', allowedAgents: [signer.address, recipient.address],
+        participantAgents: [], revokedAgents: [] }),
+    });
+    if (replayFirst) {
+      await handler.handle(wire, 'host-relay-peer', undefined, { trustedReplay: true });
+      expect((await loadFeed())[0]).toMatchObject({ unverified: true, agentUri: '' });
+    }
+    await handler.handle(wire, publisherPeerId);
+    expect(await loadFeed()).toMatchObject([{ agentUri: toAgentDid(signer.address), shareOperationId }]);
+  };
+  try {
+    await receive(false);
+    await receive(true);
+  } finally { receipts.mockReset(); }
+});
+
 it('rejects unusable local identities and arbitrary SPARQL', () => {
   for (const peer of ['bad"', 'unknown', '']) expect(() => peerPromotionQuery(peer, 'scope')).toThrow();
 });
@@ -117,6 +177,14 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     expect(pulled[1]!.agentUri).toBe(toAgentDid(authorAddress));
     expect(pulled[2]).toMatchObject({ agentUri: '', unverified: true });
     expect(pulled[2]!.shareOperationId).toBeUndefined();
+    receipts.mockReturnValueOnce([]);
+    catalog.mockImplementationOnce(async (_p, _s, _id, _signal, eligible) => ({ unknownScope: false, ...await eligible!([{
+      row: { sealDigest: 'below-window' }, scope: { authorAddress },
+      payload: { kaUal: 'urn:ka:40', assertionVersion: '1', assertionFinalizedAt: '2020-01-01T00:00:00.000Z' },
+    }] as never) }));
+    const filled = await loadFeed();
+    expect(filled).toHaveLength(40);
+    expect(filled.slice(-2).map(row => row.eventUri)).toEqual(['urn:op:1', 'urn:op:0']);
     catalog.mockImplementationOnce(async (_p, _s, _id, _signal, eligible) => ({ unknownScope: false, ...await eligible!([{
       row: { sealDigest: 'successor' }, scope: { authorAddress },
       payload: { kaUal: 'urn:ka:40', assertionVersion: '2', assertionFinalizedAt: time(49) },

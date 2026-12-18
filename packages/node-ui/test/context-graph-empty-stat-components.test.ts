@@ -222,12 +222,16 @@ describe('Context Graph shared empty/stat patterns', () => {
     const { container, unmount } = await render(React.createElement(ActivityFeed, {
       entities: [], onSelectEntity: vi.fn(), lifecycleEvents: [
         { ...op, eventUri: 'urn:catalog', subjectUri: 'urn:ka', timeSource: 'finalized' },
-        { ...op, eventUri: 'urn:legacy', subjectUri: 'urn:root' },
+        { ...op, eventUri: 'urn:legacy', subjectUri: 'urn:root', unverified: true },
       ],
     }));
     const times = Array.from(container.querySelectorAll('.v10-activity-feed-time'), el => el.textContent);
     expect(times).toHaveLength(2);
     expect(times[0]).toBe('Finalized ' + times[1]);
+    const rows = container.querySelectorAll('.v10-activity-feed-row');
+    expect(rows[0].querySelector('.v10-activity-feed-author')).not.toBeNull();
+    expect(rows[1].textContent).toContain('(unverified)');
+    expect(rows[1].querySelector('.v10-activity-feed-author')).toBeNull();
     await unmount();
   });
 
