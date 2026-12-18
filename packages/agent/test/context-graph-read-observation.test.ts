@@ -854,6 +854,28 @@ it('withholds an RFC-64 grant revoked while the final holdings lookup runs', asy
   expect(result).toMatchObject({ outcome: 'unavailable', reason: 'private-read-authority-changed' });
 });
 
+it.each(['_shared_memory', '_shared_memory/legacy', '_shared_memory/staging'])(
+  'checks ownership before crediting a named legacy bucket (%s)', async bucket => {
+    const { api, check } = replica();
+    const store = new OxigraphStore();
+    api.keepsContextGraphLocally.mockReturnValue(false);
+    Object.assign(api, { store });
+    try {
+      const pointer = generateAssertionCreatedMetadata({
+        contextGraphId: id, assertionName: 'notes', agentAddress: caller, subGraphName: 'tasks',
+        kaNumber: 1n, timestamp: new Date(0),
+      }).find(row => row.predicate === 'http://dkg.io/ontology/assertionGraph')!;
+      const graph = contextGraphDataUri(id) + '/tasks/' + bucket;
+      await store.insert([{ graph, subject: 'urn:note', predicate: 'urn:label', object: '"test"' }]);
+      expect(await check()).toEqual({ outcome: 'refused' });
+      await store.insert([{ ...pointer, object: graph }]);
+      expect(await check()).toMatchObject({ outcome: bucket.endsWith('/staging') ? 'refused' : 'ok' });
+      api.getOwnCgMetaFacts.mockImplementation(async key => ({ declared: key === id + '/tasks' }));
+      expect(await check()).toEqual({ outcome: 'refused' });
+    } finally { await store.close(); }
+  },
+);
+
 it.each([undefined, 'tasks'])('credits a publisher lifecycle pointer only in the parent metadata (%s)', async subGraphName => {
   const { api, check } = replica();
   const store = new OxigraphStore();

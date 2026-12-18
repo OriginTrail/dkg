@@ -583,6 +583,13 @@ describe('approved private bare-name replica authorization', () => {
       source: 'rfc64-private',
       reason: 'rfc64-participant',
     });
+    const { checkCallerReadAccess } = await import('../src/context-graph-read-observation.js');
+    Object.assign(Reflect.get(fixture.receiver, 'chain'), {
+      resolveContextGraphIdsByNameHashes: async ([key]: string[]) => new Map([[key, null]]),
+    });
+    expect(await checkCallerReadAccess(
+      fixture.receiver, CONTEXT_GRAPH_ID, fixture.memberAddress, new AbortController().signal,
+    )).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
     // The compatibility read fallback is allowed even though authenticated
     // metadata says registered. It is NOT evidence that VM is inapplicable.
     const bootstrap = await fixture.receiver.resolveContextGraphSubscriptionBootstrapAuthority(

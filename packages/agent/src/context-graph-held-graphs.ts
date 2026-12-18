@@ -47,7 +47,7 @@ export async function holdsReadPartition(
   const prefix = contextGraphDataUri(id) + '/';
   if (!graph.startsWith(prefix)) return false;
   const path = graph.slice(prefix.length).split('/');
-  const named = path.length === 4 && validateSubGraphName(path[0]).valid;
+  const named = path.length >= 2 && path.length <= 4 && validateSubGraphName(path[0]).valid;
   const partition = named ? path.slice(1) : path;
   const [layer, identity, number] = partition;
   const vm = memoryLayerSlug(MemoryLayer.VerifiableMemory);

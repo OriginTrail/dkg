@@ -1153,7 +1153,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
         detailCode: 'replica-binding-changed',
       };
       if (privateResolution.kind === 'confirmed-registered-meta') {
-        return source === 'legacy-current'
+        return source === 'legacy-current' && !options.confirmCurrent
           ? {
               kind: 'unregistered',
               approvedPrivateReplicaAuthority: privateResolution.authority,

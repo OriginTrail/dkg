@@ -7,7 +7,9 @@ import { ContextGraphLiveAuthorityUnsupportedError } from '../src/chain-adapter.
 import { CONTEXT_GRAPH_AUTHORITY_FUNNEL_RPC_CONSUMER } from
   '../src/context-graph-authority-rpc-sites.js';
 import { makeClient } from './rpc-failover-test-helpers.js';
-import { fixture } from './context-graph-name-hash-reverse-resolution.fixtures.js';
+import { EVMChainAdapter } from '../src/evm-adapter.js';
+import { startLoopbackRpc } from './loopback-rpc-harness.js';
+import { fixture, minimalConfig } from './context-graph-name-hash-reverse-resolution.fixtures.js';
 
 const MEMBER = '0x00000000000000000000000000000000000000a1';
 const OTHER = '0x00000000000000000000000000000000000000b2';
@@ -121,23 +123,31 @@ describe('EVM adapter: one-read live context graph authority', () => {
   });
 
   it('cancels queued participant reads before the storage contract can be called', async () => {
-    const { adapter, readContractWithOptions } = fixture();
+    const rpc = await startLoopbackRpc({});
     const governor = new RpcRequestGovernor({ maxRequestsPerSecond: 0.1, foregroundReservePercent: 0,
       burstRequests: 1, maxQueueSize: 1, startupJitterMs: 0 });
-    await governor.acquire('foreground');
-    const dispatch = vi.fn(async (_method: string, _args: unknown) => [MEMBER]);
-    readContractWithOptions.mockImplementation(async (_contract, _label, method, args, options) => {
-      await governor.acquire('foreground', options?.signal);
-      return dispatch(method, args);
+    const adapter: any = new EVMChainAdapter({
+      ...minimalConfig(), rpcUrl: rpc.url, staticNetwork: true, rpcRequestAdmission: governor,
     });
-    const controller = new AbortController();
-    const read = adapter.getContextGraphParticipantAgents(7n, { signal: controller.signal });
-    await vi.waitFor(() => expect(governor.snapshot().foregroundQueued).toBe(1));
-    const cancelled = expect(read).rejects.toThrow('caller left');
-    controller.abort(new Error('caller left'));
-    await cancelled;
-    expect(governor.snapshot().foregroundQueued).toBe(0);
-    expect(dispatch).not.toHaveBeenCalled();
+    try {
+      adapter.initialized = true;
+      adapter.init = vi.fn(async () => {});
+      adapter.contracts = { contextGraphStorage: new ethers.Contract(
+        OTHER, ['function getParticipantAgents(uint256) view returns (address[])'], adapter.provider,
+      ) };
+      await governor.acquire('foreground');
+      const controller = new AbortController();
+      const read = adapter.getContextGraphParticipantAgents(7n, { signal: controller.signal });
+      const cancelled = expect(read).rejects.toThrow('caller left');
+      await vi.waitFor(() => expect(governor.snapshot().foregroundQueued).toBe(1));
+      controller.abort(new Error('caller left'));
+      await cancelled;
+      expect(governor.snapshot().foregroundQueued).toBe(0);
+      expect(rpc.totalHits()).toBe(0);
+    } finally {
+      adapter.provider.destroy();
+      await rpc.close();
+    }
   });
 
   it('runs the identity-binding name-hash read under the bounded security-gate policy', async () => {
