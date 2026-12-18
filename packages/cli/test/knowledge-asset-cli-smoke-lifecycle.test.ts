@@ -1,3 +1,4 @@
+import { recipient, recovery } from './_helpers/missing-share-recipient.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { join } from 'node:path';
 import {
@@ -40,12 +41,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     const result = await runCli(['ka', 'share', 'paper', '-c', 'missing-recipient'], testInvocation(dkgHome, smokeApiPort))
       .catch((failure: { code: number; stderr: string }) => failure);
     expect(result).toMatchObject({ code: 1 });
-    expect(result.stderr).toContain('0x1234567890123456789012345678901234567890');
-    for (const guidance of [
-      'Check that the allowlist uses DKG agent addresses.',
-      'A wallet address alone cannot receive encrypted shares.',
-      'Have the member join through an invite, or retry once its profile has reached this node.',
-    ]) expect(result.stderr.split(guidance)).toHaveLength(2);
+    for (const guidance of [recipient, recovery]) expect(result.stderr.split(guidance)).toHaveLength(2);
     expect(calls.some(c => c.method === 'POST' && c.url === '/api/knowledge-assets/paper/swm/share')).toBe(true);
   });
 

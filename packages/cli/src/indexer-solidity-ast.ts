@@ -396,6 +396,18 @@ type Candidate = Omit<StagedSource, 'references'> & {
   verifiedReferences: number;
 };
 
+/** Rank whole builds separately from compiler-local alias selection.
+ * When callers are equally current prefer more verified external edges.
+ * Owner provenance breaks ties, then deterministic artifact traversal. */
+function preferBuild(candidate: Candidate, prior: Candidate) {
+  if (candidate.verified !== prior.verified) return candidate.verified;
+  if (candidate.verifiedReferences !== prior.verifiedReferences) {
+    return candidate.verifiedReferences > prior.verifiedReferences;
+  }
+  const owner = candidate.identity.owner.dir;
+  return candidate.pkgDir === owner && prior.pkgDir !== owner;
+}
+
 function signatures(symbols: Declaration[]) {
   const targets = new Map<string, string | null>();
   for (const symbol of symbols) {
@@ -492,16 +504,7 @@ export async function indexSolidityBuildInfo(
         skippedDependencyCount += skipped;
         for (const [path, source] of candidates) {
           const prior = selected.get(path);
-          // Identical callers can have stale compiler inputs for their callees.
-          // Prefer a current dependency over a dropped reference on an otherwise
-          // equal build. Preserve owner precedence and deterministic first ties.
-          const { verifiedReferences } = source;
-          const owner = source.identity.owner.dir;
-          if (!prior || (source.verified && !prior.verified)
-            || (source.verified === prior.verified && (owner === pkgDir && prior.pkgDir !== owner
-              || (owner === pkgDir) === (owner === prior.pkgDir) && verifiedReferences > prior.verifiedReferences))) {
-            selected.set(path, source);
-          }
+          if (!prior || preferBuild(source, prior)) selected.set(path, source);
         }
       } catch (err) {
         process.stderr.write(`Warning [solidity-ast]: could not index ${file}: ${err}\n`);

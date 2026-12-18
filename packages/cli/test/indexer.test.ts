@@ -61,12 +61,21 @@ describe('indexRepository', () => {
     }
     const second = await mkdtemp(join(tmpdir(), 'dkg-index-cli-'));
     try {
-      const targets = async (dir: string) => (await run(dir, '--repository-id', 'acme/repo'))
-        .filter(q => q.predicate.endsWith('#imports')).map(q => q.object);
+      const targets = async (dir: string, id = 'acme/repo') => {
+        const rows = await run(dir, '--repository-id', id);
+        const modules = rows.filter(q => q.predicate.endsWith('#containedIn') && q.subject.startsWith('file:'));
+        const imports = rows.filter(q => q.predicate.endsWith('#imports'));
+        expect(imports).toHaveLength(1);
+        const target = modules.find(row => row.subject === imports[0]!.object);
+        expect(target).toBeDefined();
+        return { module: target!.subject, package: target!.object };
+      };
       const clean = join(repoRoot, 'isolated-cli');
       const first = await targets(clean);
-      expect(first).toHaveLength(1);
       expect(await targets(second)).toEqual(first);
+      const different = await targets(second, 'acme/other');
+      expect(different.module).not.toBe(first.module);
+      expect(different.package).not.toBe(first.package);
       for (const name of ['a b', 'a%20b']) await write(join(clean, 'src', name + '.ts'), 'export function both() {}');
       const legacy = await run(clean, '--legacy-root-ids');
       for (const path of ['src/a%20b.ts', '/src/a%20b.ts']) {
@@ -227,13 +236,51 @@ describe('indexRepository', () => {
 
   it('indexes a recursively selected child once and honors negative selectors', async () => {
     await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['src/**', 'src/*/*', '!src/ignore/**']");
-    for (const child of ['nested/lib', 'ignore/lib']) {
+    for (const child of ['nested/lib', 'only/deep/lib', 'ignore/lib']) {
       await write(join(repoRoot, 'src', child, 'package.json'), JSON.stringify({ name: child }));
       await write(join(repoRoot, 'src', child, 'src/main.ts'), 'export const x = 1;');
     }
     const { quads } = await indexRepository(repoRoot);
     const rows = quads.filter(q => q.subject.endsWith('/main.ts') && q.predicate.endsWith('#containedIn'));
-    expect(rows).toMatchObject([{ subject: 'file:src/nested/lib/src/main.ts', object: 'pkg:nested/lib' }]);
+    expect(rows).toHaveLength(2);
+    for (const child of ['nested/lib', 'only/deep/lib']) {
+      expect(rows).toContainEqual(expect.objectContaining({ subject: 'file:src/' + child + '/src/main.ts', object: 'pkg:' + child }));
+    }
+  });
+
+  it('keeps writable workspace paths stable and escapes only invalid IRIs', async () => {
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['packages/*']");
+    await write(join(repoRoot, 'packages/app/package.json'), '{"name":"app"}');
+    const dir = 'packages/app/src/';
+    await write(join(repoRoot, dir, 'index.ts'), "import './feature+flag';");
+    for (const file of ['feature+flag.ts', 'a b.ts', 'a%20b.ts']) {
+      await write(join(repoRoot, dir, file), 'export function flag() {}');
+    }
+    for (const { quads } of [await indexRepository(repoRoot), await indexRepository(repoRoot)]) {
+      for (const key of [dir + 'feature+flag.ts', dir + 'a%20b.ts', '/' + dir + 'a%20b.ts']) {
+        expect(quads.some(row => row.subject === 'file:' + key)).toBe(true);
+        expect(quads.some(row => row.subject.startsWith('symbol:' + key + '/'))).toBe(true);
+      }
+      expect(quads.some(row => row.predicate.endsWith('#imports') && row.object === 'file:' + dir + 'feature+flag.ts')).toBe(true);
+      expect(validateWritableQuads('index', quads)).toBeNull();
+    }
+  });
+
+  it.each([true, false])('respects physical ownership of a source link into lib/ (selected %s)', async selected => {
+    const app = join(repoRoot, 'packages/consumer');
+    const lib = join(repoRoot, 'packages/lib');
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), selected ? "packages: ['packages/*']" : "packages: ['packages/consumer']");
+    await write(join(app, 'package.json'), '{"name":"consumer"}');
+    await write(join(app, 'index.ts'), "import './src/tool';");
+    await write(join(lib, 'package.json'), '{"name":"lib"}');
+    await write(join(lib, 'lib/tool.ts'), 'export function tool() {}');
+    await symlink(join(lib, 'lib'), join(app, 'src'), 'junction');
+    const { quads } = await indexRepository(repoRoot);
+    const target = 'file:packages/lib/lib/tool.ts';
+    const definitions = quads.filter(row => row.subject === target && row.predicate.endsWith('#containedIn'));
+    expect(definitions.map(row => row.object)).toEqual(selected ? ['pkg:lib'] : []);
+    if (selected) expect(quads.some(row => row.subject === 'file:packages/consumer/index.ts'
+      && row.predicate.endsWith('#imports') && row.object === target)).toBe(true);
   });
 
   it('chooses one owner for competing aliases independently of selector order', async () => {

@@ -439,6 +439,35 @@ describe('indexSolidityBuildInfo', () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
+  it.each([true, false])('keeps verified parent edges over stale owner dependencies (owner first %s)', async first => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-stale-owner-'));
+    try {
+      const parent = { dir: root, packageId: 'pkg:parent', prefix: '' };
+      const child = { dir: join(root, 'contracts/child'), packageId: 'pkg:child', prefix: '' };
+      const caller = 'contracts/Token.sol';
+      const callee = 'contracts/Child.sol';
+      const sources = new Map([caller, callee].map(path => {
+        const file = join(child.dir, path);
+        return [file, sourceIdentity(root, file, child)] as const;
+      }));
+      await write(join(child.dir, caller), 'contract Token {}');
+      await write(join(child.dir, callee), 'contract Child {}');
+      for (const owner of [parent, child]) {
+        const prefix = owner === parent ? 'contracts/child/' : '';
+        const { info } = crossFileBuild(callee);
+        const output = Object.fromEntries(Object.entries(info.output.sources).map(([key, { ast }]) =>
+          [prefix + key, { ast: { ...ast, absolutePath: prefix + key } }]));
+        const input = { sources: { [prefix + caller]: { content: 'contract Token {}' },
+          [prefix + callee]: { content: owner === parent ? 'contract Child {}' : 'contract Old {}' } } };
+        await write(join(owner.dir, 'artifacts/build-info/a.json'), JSON.stringify({ input, output: { sources: output } }));
+      }
+      const result = await indexSolidityBuildInfo(root, first ? [child, parent] : [parent, child], sources);
+      const target = 'symbol:contracts/child/contracts/Child.sol/fn/_debit#60';
+      expect(result.byFile.get(join(child.dir, caller))!.filter(q => q.predicate === pred('calls')).map(q => q.object)).toEqual([target]);
+      expect(result.byFile.get(join(child.dir, callee))!.some(q => q.subject === target)).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it.each(['a', 'z'])('prefers a build with a current callee when stale output sorts at %s', async stale => {
     const root = await mkdtemp(join(tmpdir(), 'dkg-current-callee-'));
     try {

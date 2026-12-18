@@ -43,17 +43,17 @@ export interface SourceOwner {
   dir: string;
   packageId: string;
   prefix: string;
-  legacyRootIds?: boolean;
+  preserveValidPaths?: boolean;
 }
 
-function moduleKey(repoRoot: string, filePath: string, { prefix, legacyRootIds }: SourceOwner) {
+function moduleKey(repoRoot: string, filePath: string, { prefix, preserveValidPaths }: SourceOwner) {
   const path = relative(repoRoot, filePath).split(sep);
   const original = path.join('/');
   // Relative paths cannot begin with '/'. Reserve that disjoint space
   // for legacy paths that would produce a malformed module or member IRI.
-  if (legacyRootIds && isAbsoluteRfc3987IriV1('file:' + original)
+  if (preserveValidPaths && isAbsoluteRfc3987IriV1('file:' + original)
     && isAbsoluteRfc3987IriV1('symbol:' + original + '/fn/member#0')) return original;
-  return (legacyRootIds ? '/' : prefix) + path.map(segment => encodeURIComponent(segment).replace(/%40/g, '@')).join('/');
+  return (preserveValidPaths ? '/' : prefix) + path.map(segment => encodeURIComponent(segment).replace(/%40/g, '@')).join('/');
 }
 
 export function sourceIdentity(repoRoot: string, filePath: string, owner: SourceOwner) {
@@ -115,7 +115,7 @@ async function indexPackages(repoRoot: string, options: IndexOptions) {
   const packages = selected.map(pkg => ({
     ...pkg, dir: join(repoRoot, pkg.path),
     packageId: pkg.path === '.' ? rootId : packageUri(pkg.name, repoRoot),
-    prefix: pkg.path === '.' ? prefix : '', legacyRootIds,
+    prefix: pkg.path === '.' ? prefix : '', preserveValidPaths: pkg.path !== '.' || legacyRootIds,
   }));
   const ids = new Map(packages.map(pkg => [pkg.name, pkg.packageId]));
   const graph = 'did:dkg:context-graph:dev-coordination';
@@ -656,7 +656,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
 
   // Include documents before resolving any import so their definition and
   // all cross-package edges use exactly the same module URI.
-  const documents = { dir: repoRoot, packageId: 'pkg:repo', prefix, legacyRootIds };
+  const documents = { dir: repoRoot, packageId: 'pkg:repo', prefix, preserveValidPaths: legacyRootIds };
   if (includeContent) {
     for await (const file of walkFiles(repoRoot, CONTENT_EXTRACTOR.extensions)) {
       register(file, documents, CONTENT_EXTRACTOR);

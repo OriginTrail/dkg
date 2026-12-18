@@ -133,10 +133,14 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     const scanRoot = join(dir, route);
     if (!existsSync(scanRoot)) return;
     const canonical = await checkedPath(scanRoot);
+    let owner = dir;
     if (canonical !== scanRoot) {
       aliases.set(scanRoot, canonical);
       if (isExcluded(relative(repoRoot, canonical))) return;
       for (let parent = canonical; parent !== dir; parent = dirname(parent)) {
+        // The physical package may never scan this subtree itself (e.g.
+        // lib/ instead of src/). Register the checked route under its owner.
+        if (visited.has(parent)) { owner = parent; break; }
         if (await boundary(parent, dir)) return;
         // A manifest-free workspace does not own an aliased source tree.
         // checkedPath has already proved the target stays inside the repo.
@@ -146,7 +150,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     // The recursive repository walk covers physical roots. Checked
     // aliases can still lead into a hidden directory that walk skips.
     if (dir === repoRoot && canonical === scanRoot) return;
-    plan.push({ owner: dir, start: canonical, direct: false, sourceTree: route === 'contracts', routes });
+    plan.push({ owner, start: canonical, direct: false, sourceTree: route === 'contracts', routes });
   }
   const entryRoutes = new Map<string, T>();
   for (const routes of roots.values()) for (const [extension, extractor] of routes) entryRoutes.set(extension, extractor);

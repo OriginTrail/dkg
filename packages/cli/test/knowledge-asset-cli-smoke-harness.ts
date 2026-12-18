@@ -5,6 +5,7 @@
  * process for coverage of their full HTTP and output paths. Each suite owns
  * its DKG_HOME, stub daemon and request log.
  */
+import { missingRecipient } from './_helpers/missing-share-recipient.js';
 import { onTestFinished, vi } from 'vitest';
 import { Command, CommanderError } from 'commander';
 import { createServer } from 'node:http';
@@ -157,10 +158,7 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
       if (lifecycle[1] === 'swm/share' && body.contextGraphId === 'missing-recipient') {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
-          error: 'Missing public encryption key for DKG agent 0x1234567890123456789012345678901234567890'
-            + ': this node has neither a join request from the agent nor its profile.'
-            + ' Check that the allowlist uses DKG agent addresses. A wallet address alone cannot receive encrypted shares.'
-            + ' Have the member join through an invite, or retry once its profile has reached this node.',
+          error: missingRecipient,
         }));
         return;
       }

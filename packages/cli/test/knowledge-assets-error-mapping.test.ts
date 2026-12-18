@@ -1,3 +1,4 @@
+import { missingRecipient, recipient, recovery } from './_helpers/missing-share-recipient.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WorkspaceAgentEncryptionKeyMissingError, createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
 import { USER_AUTHORED_TRUST_LEVEL_CODE, UserAuthoredTrustLevelError } from '@origintrail-official/dkg-core';
@@ -409,13 +410,8 @@ describe('knowledge-assets mutation error mapping', () => {
 
     it.each(['outage', 'missing-key'])('serializes %s on POST /api/knowledge-assets/:name/swm/share', async mode => {
       vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-      const address = '0x1234567890123456789012345678901234567890';
-      const missing = new WorkspaceAgentEncryptionKeyMissingError([address]);
-      const guidance = ['Check that the allowlist uses DKG agent addresses.',
-        'A wallet address alone cannot receive encrypted shares.',
-        'Have the member join through an invite, or retry once its profile has reached this node.'];
       const promote = vi.fn(async () => {
-        if (mode === 'missing-key') throw new WorkspaceAgentEncryptionKeyMissingError([address], [missing.message, ...guidance].join(' '));
+        if (mode === 'missing-key') throw new WorkspaceAgentEncryptionKeyMissingError([recipient], missingRecipient);
         throw shareRecipientOutage().failure;
       });
       const agent = {
@@ -453,7 +449,7 @@ describe('knowledge-assets mutation error mapping', () => {
       if (mode === 'missing-key') {
         const { error } = JSON.parse(record.body);
         expect(record.status).toBe(500);
-        for (const text of [address, ...guidance]) expect(error.split(text)).toHaveLength(2);
+        for (const text of [recipient, recovery]) expect(error.split(text)).toHaveLength(2);
         return;
       }
       expect(record.status).toBe(503);
