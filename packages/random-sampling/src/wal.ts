@@ -17,6 +17,10 @@
  * work. It records what HAS happened so diagnostics and future crash
  * recovery code can deduce what to do next.
  *
+ * The prover's writes are best-effort (`BestEffortProverWal`): when one
+ * fails, for example on a full disk, its entry is missing here. Recovery
+ * code must not assume that the log is complete.
+ *
  * Format: JSONL, one transition per line, append-only, fsync after
  * each write. Backends: in-memory (tests) and file (prod).
  */
