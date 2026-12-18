@@ -72,7 +72,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
       ...op(46, '12D3remote', root + '/unregistered/_shared_memory_meta'),
       ...op(48, '12D3remote', root + '/_meta'),
     ]);
-    const catalog = vi.spyOn(live, 'readRemoteCatalogSealsV1').mockImplementation(async (_p, _s, _id, _signal, eligible) => ({ unknownScope: false, rows: await eligible!([{
+    const catalog = vi.spyOn(live, 'readRemoteCatalogSealsV1').mockImplementation(async (_p, _s, _id, _signal, eligible) => ({ unknownScope: false, ...await eligible!([{
       row: { sealDigest: 'too-old' }, scope: { authorAddress },
       payload: { kaUal: 'urn:ka:0', assertionVersion: '1', assertionFinalizedAt: time(50) },
     }, {
@@ -93,7 +93,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     // Ensure lookup errors cannot masquerade as successful deduplication
     // via the feed's partial-success fallback.
     await expect(catalog.mock.results[0]!.value).resolves.toMatchObject({ rows: [] });
-    catalog.mockImplementationOnce(async (_p, _s, _id, _signal, eligible) => ({ unknownScope: false, rows: await eligible!([{
+    catalog.mockImplementationOnce(async (_p, _s, _id, _signal, eligible) => ({ unknownScope: false, ...await eligible!([{
       row: { sealDigest: 'successor' }, scope: { authorAddress },
       payload: { kaUal: 'urn:ka:40', assertionVersion: '2', assertionFinalizedAt: time(49) },
     }] as never) }));
@@ -120,6 +120,8 @@ it('keeps the newest 40 distinct operations at their share times without duplica
       { subGraph: 'notes', agentUri: toAgentDid('0x' + '55'.repeat(20)), subjectUri: 'urn:0' },
     ]);
     expect(shared.map(row => new Date(row.publishedAt).toISOString())).toEqual([time(44), time(39)]);
+    catalog.mockResolvedValueOnce({ rows: [], unknownScope: false, denied: true });
+    await expect(loadFeed()).resolves.toEqual([]);
     const trust = Object.assign(new Error('trust changed during older-share lookup'), { code: 'CORE_CACHE_QUERY_TRUST_REQUIRED' });
     catalog.mockRejectedValueOnce(trust);
     await expect(loadFeed()).rejects.toBe(trust);
@@ -264,6 +266,14 @@ it('isolates graph heads and retries inventory and bucket failures without a new
     const completePage = await page();
     expect(completePage.events.map(event => event.eventUri)).toEqual(expected);
     expect(completePage.retryable).toBe(undefined);
+    const reads = vi.spyOn(reader, 'query')
+      .mockResolvedValueOnce({ bindings: Array.from({ length: 41 }, (_, index) => ({
+        op: 'urn:op:' + index, subject: 'urn:asset:' + index, agent: 'urn:author', ts: '2026-02-01T00:00:00Z',
+      })) } as never)
+      .mockRejectedValueOnce(new QueryAccessDeniedError());
+    await expect(page()).resolves.toEqual({ events: [] });
+    expect(reads).toHaveBeenCalledTimes(2);
+    reads.mockRestore();
     expect(await observe('other')).toEqual([]);
     inventory.mockRejectedValueOnce(new Error('inventory failed'));
     await expect(observe()).rejects.toThrow('inventory failed');

@@ -16,10 +16,9 @@ type VerifiedSeal = Awaited<ReturnType<typeof readCatalogSeals>>[number];
 
 export async function readRemoteCatalogSealsV1(
   persistence: Rfc64PersistenceV1, store: TripleStore, contextGraphId: string, signal?: AbortSignal,
-  eligible: (batch: VerifiedSeal[]) => Promise<VerifiedSeal[]> = async batch => batch,
-  completeness: 'partial' | 'complete' = 'partial',
-  window = 40, allowUnknownScope = false,
-) {
+  eligible?: (batch: VerifiedSeal[]) => Promise<{ rows: VerifiedSeal[]; denied?: true }>,
+  window = 40,
+): Promise<{ rows: VerifiedSeal[]; unknownScope: boolean; denied?: true; failure?: unknown }> {
   const { heads, failedGraphs } = await loadAppliedHeadSnapshot(persistence);
   const finalizedAt = ordering.get(persistence) ?? new Map<string, number>();
   ordering.set(persistence, finalizedAt);
@@ -27,7 +26,7 @@ export async function readRemoteCatalogSealsV1(
   // failure must not attribute a head to an unrelated graph. Let the feed
   // explicitly signal a partial page and retry without losing readable rows.
   const unknown = failedGraphs.includes(undefined);
-  let bucketFailure: unknown = failedGraphs.includes(contextGraphId) || (unknown && !allowUnknownScope)
+  let bucketFailure: unknown = failedGraphs.includes(contextGraphId)
     ? Object.assign(new Error('Applied catalog head unavailable'), { code: 'CATALOG_HEAD_UNAVAILABLE' })
     : undefined;
   const requests = await mapWithConcurrency(heads.filter(({ scope }) =>
@@ -90,8 +89,10 @@ export async function readRemoteCatalogSealsV1(
       if (finalizedAt.size > MAX_HINTS) finalizedAt.delete(finalizedAt.keys().next().value!);
     }
     const found = new Map(retained.map(entry => [entry.row.sealDigest, entry]));
-    for (const entry of await eligible(batch.filter(entry =>
-      Number.isFinite(Date.parse(entry.payload.assertionFinalizedAt)) && remote(entry)))) {
+    const valid = batch.filter(entry => Number.isFinite(Date.parse(entry.payload.assertionFinalizedAt)) && remote(entry));
+    const selection = eligible ? await eligible(valid) : { rows: valid };
+    if (selection.denied) return { rows: [], unknownScope: unknown, denied: true };
+    for (const entry of selection.rows) {
       found.set(entry.row.sealDigest, entry);
     }
     retained = [...found.values()].sort(newest).slice(0, window);
@@ -102,6 +103,11 @@ export async function readRemoteCatalogSealsV1(
     if (next && tail && order(rank(next), next.sealDigest,
       Date.parse(tail.payload.assertionFinalizedAt), tail.row.sealDigest) >= 0) break;
   }
-  if (failure !== undefined && (completeness === 'complete' || !retained.length)) throw failure;
-  return { rows: retained, unknownScope: unknown };
+  // Standalone inventory readers have no workspace to fall back on.
+  // Page readers receive the source outcome and decide how to combine it.
+  if (!eligible && !retained.length) {
+    if (failure !== undefined) throw failure;
+    if (unknown) throw Object.assign(new Error('Applied catalog head unavailable'), { code: 'CATALOG_HEAD_UNAVAILABLE' });
+  }
+  return { rows: retained, unknownScope: unknown, ...(failure !== undefined && { failure }) };
 }

@@ -761,6 +761,7 @@ describe('ProjectView entity detail navigation', () => {
       expect(query('open-activity-entity').dataset.events).toBe('urn:workspace,urn:catalog');
       const wait = failure.retryAfterMs ?? 5_000;
       if (failure.retryAfterMs) {
+        await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
         notifyChange('cg-test', 'swm');
         notifyChange('cg-test', 'swm');
       }

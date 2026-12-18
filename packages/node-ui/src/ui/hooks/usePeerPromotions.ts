@@ -4,11 +4,16 @@ import { useAbortableFetch } from '../hooks.js';
 import { peerPromotions } from '../peer-promotions.js';
 import { useAgentsStore } from '../stores/agents.js';
 
+function hasRetryDeadline(error: { status?: number; retryAfterMs?: number }) {
+  return error.retryAfterMs != null && (error.status === 429 || error.status === 503);
+}
+
 export function usePeerPromotions(contextGraphId: string | undefined, active = true) {
   const peer = useAgentsStore(s => s.nodeStatus?.peerId);
   const result = useAbortableFetch(
     signal => peerPromotions(contextGraphId!, signal), [contextGraphId, peer], 0,
-    { enabled: active && Boolean(contextGraphId && peer), scope: JSON.stringify([contextGraphId, peer]), retention: 'scope' },
+    { enabled: active && Boolean(contextGraphId && peer), scope: JSON.stringify([contextGraphId, peer]), retention: 'scope',
+      refreshOnVisibility: false, deferInvalidation: hasRetryDeadline },
   );
   // A settled failure retains the prior page. Only retry the latest
   // outcome for this graph, never a superseded request or a prior scope.
@@ -23,7 +28,15 @@ export function usePeerPromotions(contextGraphId: string | undefined, active = t
     return () => clearTimeout(timer);
   }, [retry, delay, active, contextGraphId, peer, refreshIfIdle]);
   // The scheduled retry observes all changes up through its deadline.
-  const coolingDown = Boolean(retry && failure?.retryAfterMs != null);
+  const coolingDown = Boolean(failure && hasRetryDeadline(failure));
+  // Visibility and event refreshes observe the same deadline. Keep the
+  // scheduled retry as the only automatic read while under Retry-After.
+  useEffect(() => {
+    if (!active || !contextGraphId || !peer || coolingDown || typeof document === 'undefined') return;
+    const resume = () => { if (!document.hidden) refreshIfIdle(); };
+    document.addEventListener('visibilitychange', resume);
+    return () => document.removeEventListener('visibilitychange', resume);
+  }, [contextGraphId, peer, active, coolingDown, refreshIfIdle]);
   const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
   useNodeEvents(event => {
     if (!active || !contextGraphId || !peer || coolingDown || pending.current !== null) return;

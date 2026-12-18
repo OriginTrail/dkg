@@ -165,28 +165,30 @@ export async function readPeerPromotionPage(
   }
   if (persistence) {
     signal?.throwIfAborted();
-    let denied = false;
     const catalog = await readRemoteCatalogSealsV1(persistence, agent.store, contextGraphId, signal,
       async batch => {
         const key = ({ payload }: typeof batch[number]) =>
           identity(payload.kaUal, String(payload.assertionVersion));
         const unmatched = batch.filter(entry => !published.has(key(entry)));
-        if (!unmatched.length || (result.bindings?.length ?? 0) < window) return unmatched;
+        if (!unmatched.length || (result.bindings?.length ?? 0) < window) return { rows: unmatched };
         const matches = await workspace(unmatched.map(({ payload }) => [payload.kaUal, String(payload.assertionVersion)] as const));
-        if (!matches) { denied = true; throw new QueryAccessDeniedError(); }
+        if (!matches) return { denied: true, rows: [] };
         const older = new Set(matches.bindings?.map(row => identity(term(row.ual), term(row.version))));
-        return unmatched.filter(entry => !older.has(key(entry)));
-      }, completeness, window, allowUnknownScope).catch(error => {
-        signal?.throwIfAborted();
-        if (denied) return null;
-        if ((error as { code?: unknown } | null)?.code === 'CORE_CACHE_QUERY_TRUST_REQUIRED') throw error;
-        if (completeness === 'complete') throw Object.assign(new Error('Catalog snapshot incomplete', { cause: error }), {
-          code: 'CATALOG_HEAD_UNAVAILABLE',
-        });
-        if (!events.size) throw error;
-        return { rows: [], unknownScope: false };
+        return { rows: unmatched.filter(entry => !older.has(key(entry))) };
+      }, window).catch((error): Awaited<ReturnType<typeof readRemoteCatalogSealsV1>> => ({
+        rows: [], unknownScope: false, failure: error ?? new Error('Catalog read failed'),
+      }));
+    signal?.throwIfAborted();
+    if (catalog.denied) return { events: [] };
+    const failure = catalog.failure ?? (catalog.unknownScope && !allowUnknownScope
+      ? Object.assign(new Error('Applied catalog head unavailable'), { code: 'CATALOG_HEAD_UNAVAILABLE' }) : undefined);
+    if (failure !== undefined) {
+      if ((failure as { code?: string }).code === 'CORE_CACHE_QUERY_TRUST_REQUIRED') throw failure;
+      if (completeness === 'complete') throw Object.assign(new Error('Catalog snapshot incomplete', { cause: failure }), {
+        code: 'CATALOG_HEAD_UNAVAILABLE',
       });
-    if (!catalog || denied) return { events: [] };
+      if (!events.size && !catalog.rows.length) throw failure;
+    }
     unknown = catalog.unknownScope;
     for (const { scope, row, payload } of catalog.rows) {
       const agentUri = toAgentDid(scope.authorAddress);

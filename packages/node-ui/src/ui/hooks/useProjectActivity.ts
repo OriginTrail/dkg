@@ -396,7 +396,7 @@ export function buildLifecycleActivityRows(
     // Event identity distinguishes repeat shares of the same subject.
     const canonicalSubject = canonicalEntityUri(evt.subjectUri);
     out.push({
-      id: buildActivityId(event, evt.eventUri, at, canonicalSubject),
+      id: JSON.stringify([event, evt.eventUri, canonicalSubject, at, evt.subGraph ?? null, evt.shareOperationId ?? null]),
       entity: {
         uri: canonicalSubject,
         label: evt.label || uriTail(canonicalSubject),

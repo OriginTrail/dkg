@@ -34,7 +34,7 @@ export function useFetch<T>(
 
 export function useAbortableFetch<T>(
   fetcher: (signal: AbortSignal) => Promise<T>, deps: unknown[] = [], intervalMs = 0,
-  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean } = {},
+  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; refreshOnVisibility?: boolean; deferInvalidation?: (error: ReadFailure) => boolean } = {},
 ) {
   return useRead(fetcher, deps, intervalMs, options);
 }
@@ -54,9 +54,9 @@ function useRead<T>(
   fetcher: (signal: AbortSignal) => Promise<T>,
   deps: unknown[] = [],
   intervalMs = 0,
-  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; view?: ViewRead<T> } = {},
+  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; refreshOnVisibility?: boolean; deferInvalidation?: (error: ReadFailure) => boolean; view?: ViewRead<T> } = {},
 ): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; failure: ReadFailure | null; refresh: () => void; refreshIfIdle: () => void; invalidate: () => void } {
-  const { enabled = true, view } = options;
+  const { enabled = true, view, refreshOnVisibility = true, deferInvalidation } = options;
   const session = view ? viewSession() : undefined;
   const key = view?.key;
   const identity = useMemo(() => ({ session, key, scope: options.scope }), [session, key, options.scope]);
@@ -105,7 +105,7 @@ function useRead<T>(
           return;
         }
         // A refresh queued during the failed request must also respect backoff.
-        if (err?.retryAfterMs != null && (err.status === 429 || err.status === 503)) dirty.current = false;
+        if (err && deferInvalidation?.(err)) dirty.current = false;
         setError({ scope, message: err?.message ?? 'Request failed', status: err?.status, name: err?.name, retryAfterMs: err?.retryAfterMs });
       }
     } finally {
@@ -116,7 +116,7 @@ function useRead<T>(
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, scope, ...deps]);
+  }, [enabled, scope, deferInvalidation, ...deps]);
 
   useEffect(() => {
     startedScope.current = scope;
@@ -141,7 +141,7 @@ function useRead<T>(
     const onVisibility = () => {
       if (typeof document === 'undefined') return;
       if (document.hidden) stopTimer();
-      else { void load(false); startTimer(); }
+      else { if (refreshOnVisibility) void load(false); startTimer(); }
     };
     if (typeof document === 'undefined' || !document.hidden) startTimer();
     if (enabled && typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
@@ -152,7 +152,7 @@ function useRead<T>(
       stopTimer();
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [load, intervalMs]);
+  }, [load, intervalMs, refreshOnVisibility]);
 
   // Scoped reads retain data during a refresh, but never expose another
   // selection's data or error, including the render before effects run.

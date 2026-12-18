@@ -198,6 +198,25 @@ describe('Context Graph shared empty/stat patterns', () => {
     await unmount();
   });
 
+  it.each([0, 1])('preserves the correct scoped promotion row after removing its sibling (keep %i)', async keep => {
+    const rows = ['sales', 'engineering'].map(subGraph => ({
+      subGraph, eventUri: 'urn:op', subjectUri: 'urn:ka', agentUri: 'did:dkg:agent:b',
+      kind: 'promoted' as const, publishedAt: '2026-01-01T00:00:00Z',
+    }));
+    const feed = (lifecycleEvents: typeof rows) => React.createElement(ActivityFeed, {
+      entities: [], onSelectEntity: vi.fn(), lifecycleEvents,
+    });
+    const { container, root, unmount } = await render(feed(rows));
+    try {
+      const current = () => Array.from(container.querySelectorAll('.v10-activity-feed-row'));
+      const initial = current();
+      expect(initial).toHaveLength(2);
+      await act(async () => { root.render(feed([rows[keep]!])); });
+      expect(current()).toHaveLength(1);
+      expect(current()[0]).toBe(initial[keep]);
+    } finally { await unmount(); }
+  });
+
   it('labels the finalization estimate only on catalog promotion rows', async () => {
     const op = { agentUri: 'did:dkg:agent:b', kind: 'promoted' as const, publishedAt: '2026-01-01T00:00:00Z' };
     const { container, unmount } = await render(React.createElement(ActivityFeed, {
