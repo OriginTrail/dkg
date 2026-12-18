@@ -10,6 +10,7 @@ import {
   recordSparqlHttpWrite,
   SPARQL_HTTP_WRITE_CASES,
 } from './helpers/sparql-http-write-requests.js';
+import { createManagedOxigraphSparqlStoreV1, SparqlHttpStore } from '../src/adapters/sparql-http.js';
 
 /**
  * The requests SparqlHttpStore sends for each write method, recorded on the
@@ -60,6 +61,21 @@ describe('SparqlHttpStore write requests with read-graph operations', () => {
       expect(store.readGraphCapabilities.serialUpdates).toBe(false);
       // A generic endpoint's OFFSET pages need not keep their triples: a build copies a large member graph whole.
       expect(store.readGraphCapabilities.memberPages).toBeUndefined();
+    }
+  });
+
+  it('promises that an earlier process\'s updates have settled only on the Oxigraph server the daemon runs', () => {
+    // The daemon's server listens on loopback only; nothing here sends a request.
+    const queryEndpoint = 'http://127.0.0.1:1/query';
+    // That store is always atomic, whatever profile its options name.
+    const managed = createManagedOxigraphSparqlStoreV1({ queryEndpoint });
+    expect(managed.readGraphCapabilities).toMatchObject({ serialUpdates: false, settlesEarlierProcessUpdates: true });
+    expect(managed.readGraphCapabilities.methods).toEqual(newSparqlHttpTestStore('atomic-readback').readGraphCapabilities.methods);
+    for (const consistencyProfile of ['best-effort', 'atomic-update', 'atomic-readback'] as const) {
+      expect(newSparqlHttpTestStore(consistencyProfile).readGraphCapabilities.settlesEarlierProcessUpdates).toBeUndefined();
+      // A configuration can name the server and call it managed, but cannot make the promise.
+      const named = new SparqlHttpStore({ queryEndpoint, consistencyProfile, managedByDkg: true, managedOxigraph: true });
+      expect(named.readGraphCapabilities.settlesEarlierProcessUpdates).toBeUndefined();
     }
   });
 

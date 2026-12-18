@@ -54,8 +54,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   build that stops inside one copies that graph again. A build that a
   restart of the node interrupts goes on too, on Blazegraph and on the
   embedded Oxigraph store, when the node starts again with the same data
-  directory. On the Oxigraph server that `dkg init` sets up, and on other
-  SPARQL-over-HTTP stores, it still starts over after a restart. A copy or
+  directory. On the Oxigraph server that `dkg init` sets up, it goes on
+  after a crash or a killed process, and starts over after a graceful stop
+  in the middle of a copy. On other SPARQL-over-HTTP stores it still starts
+  over after a restart. A copy or
   drop batch that times out at the store is sent again, with fewer graphs
   or triples, and a part of a large member graph, or the count that ends
   its copy, as it was, up to four times in all before the job fails. On a SPARQL endpoint that may still
