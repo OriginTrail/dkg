@@ -27,9 +27,6 @@
  * random turn id as well as its own session, so a failure in one cannot be
  * caused by another's turns.
  */
-import { mkdtemp, rm } from 'node:fs/promises';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
@@ -63,20 +60,13 @@ let agentAddress: string;
 const { persistTurn, listed, single, graphDelta, completedTurnDelta, select, footprint } = fixture;
 const { writeLegacyTurn, writeStoredTransition } = createLegacyChatTurnWriter(() => fixture);
 
-let home: string;
 beforeAll(async () => {
-  home = await mkdtemp(join(tmpdir(), 'persist-turn-'));
-  vi.stubEnv('DKG_HOME', home);
   await fixture.start();
   ({ agent, memoryManager, agentAddress } = fixture);
 }, 60_000);
 
 afterAll(async () => {
-  try { await fixture.stop(); }
-  finally {
-    vi.unstubAllEnvs();
-    if (home) await rm(home, { recursive: true, force: true });
-  }
+  await fixture.stop();
 });
 
 const newSessionId = () => `openclaw:e2e:${randomUUID()}`;

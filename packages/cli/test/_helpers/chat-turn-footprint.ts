@@ -62,12 +62,17 @@ export const lexicalTerm = (term: string | undefined): string => {
   return match ? match[1] : (term ?? '');
 };
 
-/** The six SELECTs whose result counts make up a footprint. */
-export function chatTurnFootprintQueries(sessionId: string, turnId: string) {
+export function chatTurnPattern(sessionId: string, turnId: string) {
   const session = `<${CHAT_NS}session:${sessionId}>`;
   const turnIdLiteral = JSON.stringify(turnId);
   // The turn subject(s) of this session that carry this turn id, whatever they are named.
   const turn = `?t <${RDF_TYPE}> <${DKG_ONT}ChatTurn> . ?t <${SCHEMA}isPartOf> ${session} . ?t <${DKG_ONT}turnId> ${turnIdLiteral}`;
+  return { session, turnIdLiteral, turn };
+}
+
+/** The six SELECTs whose result counts make up a footprint. */
+export function chatTurnFootprintQueries(sessionId: string, turnId: string) {
+  const { session, turnIdLiteral, turn } = chatTurnPattern(sessionId, turnId);
   return {
     turns: `SELECT ?t WHERE { ${turn} }`,
     messages: `SELECT ?m WHERE { ?m <${RDF_TYPE}> <${SCHEMA}Message> . ?m <${SCHEMA}isPartOf> ${session} . ?m <${DKG_ONT}turnId> ${turnIdLiteral} }`,

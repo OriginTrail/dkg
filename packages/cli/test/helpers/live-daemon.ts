@@ -240,7 +240,9 @@ export async function stopLiveDaemon(daemon: LiveDaemon | undefined): Promise<vo
   await rm(daemon.home, { recursive: true, force: true }).catch(() => {});
 }
 
-export function authHeaders(daemon: LiveDaemon, extra: Record<string, string> = {}): Record<string, string> {
+export type DaemonClient = Pick<LiveDaemon, 'base' | 'token'>;
+
+export function authHeaders(daemon: DaemonClient, extra: Record<string, string> = {}): Record<string, string> {
   return {
     'Content-Type': 'application/json',
     ...(daemon.token ? { Authorization: `Bearer ${daemon.token}` } : {}),
@@ -250,7 +252,7 @@ export function authHeaders(daemon: LiveDaemon, extra: Record<string, string> = 
 
 /** POST JSON to a daemon route, returning {status, body} (body parsed if JSON). */
 export async function postJson(
-  daemon: LiveDaemon,
+  daemon: DaemonClient,
   path: string,
   payload: unknown,
 ): Promise<{ status: number; body: any }> {

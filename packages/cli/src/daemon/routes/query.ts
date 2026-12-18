@@ -604,22 +604,10 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
       tracker.completePhase(ctx, "parse");
       tracker.startPhase(ctx, "execute");
       const execT0 = Date.now();
-      // A-1 review: `callerAgentAddress` must come from an
-      // *agent-scoped* bearer token, not the node-level default.
-      // `resolveAgentAddress(token)` silently falls back to
-      // `defaultAgentAddress` / `peerId` for node-level tokens, which
-      // would make every node-level `/api/query` look like an
-      // agent-scoped WM read and deny legitimate cross-agent reads
-      // (e.g. OpenClaw sessions authenticating with
-      // `~/.dkg/auth.token` and supplying a different `agentAddress`
-      // in the body). `resolveAgentByToken` returns `undefined` for
-      // node-level tokens, so only genuine agent-scoped identities
-      // ever reach the A-1 guard.
+      // An agent token restricts Working Memory to the authenticated agent.
+      // Within an admitted graph, operators may target another agent explicitly.
+      // Anonymous callers are restricted to the node's own aliases below.
       const callerAgentAddress = authenticatedAgentAddress(authentication);
-      // The authentication boundary distinguishes agent, node-operator, and anonymous callers.
-      // Node operators retain the cross-agent OpenClaw use case; authenticated agents flow into
-      // DKGAgent.query's isolation check; only anonymous working-memory requests need this local
-      // self-alias fallback gate.
       const isAdminToken =
         canAdministerNode(authentication)
         && authentication.principal.kind === 'nodeOperator';

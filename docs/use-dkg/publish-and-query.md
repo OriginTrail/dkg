@@ -102,15 +102,20 @@ The restart-readiness fix is currently source-only; check the installed release 
 
 ## Read your Working Memory through SPARQL
 
-The daemon saves chat turns in the default agent’s Working Memory. Use the local node operator token and omit `agentAddress`. This query reads both messages from saved turns.
+The daemon saves chat turns in the default agent’s Working Memory. Use the local node operator token and omit `agentAddress`. This query reads the final reply when a turn completes through a stored transition. Otherwise it returns the original reply.
 
 ```sh
 dkg query agent-context --working-memory -q '
-  SELECT ?turn ?user ?reply WHERE {
+  SELECT ?turn ?user (COALESCE(?final, ?original) AS ?reply) WHERE {
     ?turn <http://dkg.io/ontology/hasUserMessage> ?u ;
           <http://dkg.io/ontology/hasAssistantMessage> ?a .
     ?u <http://schema.org/text> ?user .
-    ?a <http://schema.org/text> ?reply .
+    ?a <http://schema.org/text> ?original .
+    OPTIONAL {
+      ?transition <http://dkg.io/ontology/updatesTurn> ?turn ;
+        <http://dkg.io/ontology/persistenceState> "stored" ;
+        <http://dkg.io/ontology/assistantReply> ?final .
+    }
   } LIMIT 10'
 ```
 
@@ -131,4 +136,4 @@ The same agent can POST this JSON to `/api/query` with that bearer token.
 {"contextGraphId":"read-drafts","view":"working-memory","sparql":"SELECT ?o WHERE { <urn:note:second> <urn:note> ?o }"}
 ```
 
-Omit `agentAddress` for the caller's own view. An address in the body cannot grant access to another agent. The legacy `includeWorkspace` flag aliases `includeSharedMemory`. Replace it with the explicit view for draft retrieval. Keep shared queries separate.
+Omit `agentAddress` for the caller's own view. An agent token can only read that agent's drafts. A node operator can set `agentAddress` in the request body to select another agent's Working Memory within a graph the operator may read. The legacy `includeWorkspace` flag aliases `includeSharedMemory`. Replace it with the explicit view for draft retrieval. Keep shared queries separate.
