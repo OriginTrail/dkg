@@ -130,12 +130,12 @@ async function startRoutes(agent: DKGAgent, callerAgentAddress: string) {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('route server did not bind');
   /** Status, headers but `Date` and `Content-Length`, and the body with timings and the requested id masked. */
-  return async (path: string, contextGraphId: string, body: Record<string, unknown>) => {
+  return async (path: string, contextGraphId: string, body: Record<string, unknown> | null) => {
     const base = `http://127.0.0.1:${address.port}${path}`;
     const response = GET_PATHS.has(path)
       ? await fetch(`${base}?contextGraphId=${encodeURIComponent(contextGraphId)}`)
       : await fetch(base, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, contextGraphId }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body === null ? null : { ...body, contextGraphId }),
       });
     const text = (await response.text()).split(contextGraphId).join('<id>');
     return {
@@ -223,6 +223,20 @@ it('keeps a node-scoped SSE grant exclusive to the operator', async () => {
   expect(await graphStreamGuard(agent, OWNER)(LOCAL_PRIVATE_CG)).toBe(false);
 });
 
+const connected = 'event: connected\ndata: {}\n\n';
+
+it('rechecks private access on the same stream after revocation', async () => {
+  const registry = createDaemonSseRegistry();
+  const client = { write: vi.fn() };
+  const guard = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+  registry.add(client as never, guard);
+  await registry.broadcastGraph('private', 'before');
+  await registry.broadcastGraph('private', 'after');
+  expect(guard.mock.calls).toEqual([['private'], ['private']]);
+  expect(client.write.mock.calls.flat()).toEqual([connected, 'before']);
+  registry.closeAll();
+});
+
 it('authorizes private SWM refreshes per connected agent, failing closed on errors', async () => {
   const agent = await fixture('local-fallback');
   const registry = createDaemonSseRegistry();
@@ -234,8 +248,9 @@ it('authorizes private SWM refreshes per connected agent, failing closed on erro
   registry.add(unavailable as never, async () => { throw new Error('authority unavailable'); });
   await registry.broadcastGraph(LOCAL_PRIVATE_CG, 'swm refresh');
   expect(owner.write).toHaveBeenCalledWith('swm refresh');
-  expect(outsider.write).not.toHaveBeenCalled();
-  expect(unavailable.write).not.toHaveBeenCalled();
+  expect(outsider.write.mock.calls.flat()).toEqual([connected]);
+  expect(unavailable.write.mock.calls.flat()).toEqual([connected]);
+  registry.closeAll();
 });
 
 it('orders scoped checks per registration, including disconnects while a guard is pending', async () => {
@@ -249,13 +264,14 @@ it('orders scoped checks per registration, including disconnects while a guard i
   registry.broadcast('public');
   const first = registry.broadcastGraph('private', 'first');
   const second = registry.broadcastGraph('public', 'second');
-  await vi.waitFor(() => expect(fast.write.mock.calls.flat()).toEqual(['public', 'first', 'second']));
+  await vi.waitFor(() => expect(fast.write.mock.calls.flat()).toEqual([connected, 'public', 'first', 'second']));
   expect(guard).toHaveBeenCalledTimes(1);
   registry.delete(slow as never);
   registry.add(slow as never, async () => true);
   release(true);
   await Promise.all([first, second]);
-  expect(slow.write.mock.calls.flat()).toEqual(['public']);
+  expect(slow.write.mock.calls.flat()).toEqual([connected, 'public', connected]);
+  registry.closeAll();
   expect(guard).toHaveBeenCalledTimes(1);
 });
 
@@ -271,23 +287,32 @@ it('reports retryable authority failures on the promotion endpoint', async () =>
 
 it('orders frames through backpressure without stalling other streams and releases on close', async () => {
   const registry = createDaemonSseRegistry();
-  const slow = Object.assign(new EventEmitter(), { write: vi.fn(() => false) });
-  const fast = { write: vi.fn(() => true) };
-  registry.add(slow as never, async () => true);
-  registry.add(fast as never, async () => true);
-  const first = registry.broadcastGraph('private', 'one');
-  registry.broadcast('public');
-  const next = registry.broadcastGraph('private', 'two');
-  await vi.waitFor(() => expect(fast.write.mock.calls.flat()).toEqual(['one', 'public', 'two']));
-  expect(slow.write.mock.calls.flat()).toEqual(['one']);
-  slow.emit('drain');
-  await first;
-  expect(slow.write.mock.calls.flat()).toEqual(['one', 'public']);
-  slow.emit('close');
-  await next;
-  expect(slow.listenerCount('drain')).toBe(0);
-  expect(registry.size).toBe(1);
-  expect(slow.write).toHaveBeenCalledTimes(2);
+  vi.useFakeTimers();
+  try {
+    const slow = Object.assign(new EventEmitter(), { write: vi.fn(() => false).mockReturnValueOnce(true) });
+    const fast = { write: vi.fn(() => true) };
+    registry.add(slow as never, async () => true);
+    registry.add(fast as never, async () => true);
+    const first = registry.broadcastGraph('private', 'one');
+    registry.broadcast('public');
+    const next = registry.broadcastGraph('private', 'two');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fast.write.mock.calls.flat()).toEqual([connected, 'one', 'public', 'two', ': heartbeat\n\n']);
+    expect(slow.write.mock.calls.flat()).toEqual([connected, 'one']);
+    slow.emit('drain');
+    await first;
+    expect(slow.write.mock.calls.flat()).toEqual([connected, 'one', 'public']);
+    slow.emit('close');
+    await next;
+    expect(slow.listenerCount('drain')).toBe(0);
+    expect(registry.size).toBe(1);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(slow.write).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(1);
+  } finally {
+    registry.closeAll();
+    vi.useRealTimers();
+  }
 });
 
 it('closes a backlogged registration without writing any queued private frames', async () => {
@@ -302,17 +327,20 @@ it('closes a backlogged registration without writing any queued private frames',
   expect(slow.end).toHaveBeenCalledOnce();
   release(true);
   await Promise.all([first, ...more]);
-  expect(slow.write).not.toHaveBeenCalled();
+  expect(slow.write.mock.calls.flat()).toEqual([connected]);
 });
 
 it('distinguishes invalid scope, authority outage, and a failed promotion read', async () => {
   const agent = await fixture('local-fallback');
   const post = await startRoutes(agent, OWNER);
+  const read = vi.spyOn(agent, 'readPeerPromotions');
   expect((await post('/api/query/peer-promotions', ' ', {})).status).toBe(400);
+  expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, null)).status).toBe(400);
+  expect(read).not.toHaveBeenCalled();
   vi.spyOn(agent, 'resolveContextGraphReadAuthority').mockResolvedValueOnce({
     outcome: 'unavailable', source: 'legacy-local', reason: 'read-failed', dependency: 'local-state',
   } as never);
   expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).status).toBe(503);
-  vi.spyOn(agent, 'readPeerPromotions').mockRejectedValueOnce(new Error('failed'));
+  read.mockRejectedValueOnce(new Error('failed'));
   expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).status).toBe(500);
 });

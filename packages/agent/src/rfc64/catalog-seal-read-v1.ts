@@ -5,8 +5,7 @@ import {
   deriveCanonicalGraphScopedAuthorSealPlacementV1, type AuthorCatalogRowV1, type AuthorCatalogScopeV1,
   type CanonicalGraphScopedAuthorSealCoordinateV1, type Digest32V1,
 } from '@origintrail-official/dkg-core';
-import { mapWithConcurrency } from '../map-with-concurrency.js';
-import { MAX_RENDERED_SEAL_BATCH_V1, readRenderedAuthorSealBatchV1, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { readRenderedAuthorSealsV1, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 
 
 export function catalogSealLocation(scope: Readonly<AuthorCatalogScopeV1>, row: Readonly<AuthorCatalogRowV1>) {
@@ -51,34 +50,13 @@ export async function readExactSealSubjectRowsV1(
 }
 
 type SealRequest = { scope: Readonly<AuthorCatalogScopeV1>; row: Readonly<AuthorCatalogRowV1> };
-type SealTarget = SealRequest & ReturnType<typeof catalogSealLocation>;
-const SUBJECTS_PER_READ = MAX_RENDERED_SEAL_BATCH_V1;
 
-/** One bounded queue across all authors. A malformed subject cannot displace a
- * healthy neighbour. On overflow split the batch instead of trusting a prefix. */
 export async function readCatalogSeals(store: TripleStore, requests: SealRequest[], signal?: AbortSignal) {
-  const groups = new Map<string, SealTarget[]>();
-  for (const request of requests) {
-    const location = catalogSealLocation(request.scope, request.row);
-    const list = groups.get(location.sealMetaGraph) ?? [];
-    list.push({ ...location, ...request });
-    groups.set(location.sealMetaGraph, list);
-  }
-  const batches: SealTarget[][] = [];
-  for (const entries of groups.values()) {
-    for (let i = 0; i < entries.length; i += SUBJECTS_PER_READ) batches.push(entries.slice(i, i + SUBJECTS_PER_READ));
-  }
-  const verified: Array<{ scope: SealRequest['scope']; row: SealRequest['row']; payload: NonNullable<ReturnType<typeof verifiedSealPayload>> }> = [];
-  async function read(targets: SealTarget[]): Promise<void> {
-    signal?.throwIfAborted();
-    const seals = await readRenderedAuthorSealBatchV1(store, targets.map(t => t.sealCoordinate), signal);
-    for (const { row, scope, sealSubject } of targets) {
-      const payload = seals.get(sealSubject)?.payload;
-      if (payload && computeCanonicalGraphScopedAuthorSealDigestV1(payload) === row.sealDigest) {
-        verified.push({ payload, scope, row });
-      }
-    }
-  }
-  await mapWithConcurrency(batches, 4, read);
-  return verified;
+  const targets = requests.map(request => ({ ...catalogSealLocation(request.scope, request.row), ...request }));
+  const seals = await readRenderedAuthorSealsV1(store, targets.map(t => t.sealCoordinate), signal);
+  return targets.flatMap(({ row, scope, sealSubject }) => {
+    const payload = seals.get(sealSubject)?.payload;
+    return payload && computeCanonicalGraphScopedAuthorSealDigestV1(payload) === row.sealDigest
+      ? [{ payload, scope, row }] : [];
+  });
 }

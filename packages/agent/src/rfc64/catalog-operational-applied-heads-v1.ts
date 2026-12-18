@@ -9,6 +9,8 @@ import {
 } from '@origintrail-official/dkg-core';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 
+import { loadExactAppliedCatalogRowsV1 } from './applied-catalog-authority-transition-v1.js';
+import type { Rfc64PersistenceV1 } from './persistence-v1.js';
 import { mapWithConcurrency } from '../map-with-concurrency.js';
 import type { Rfc64ControlObjectOperationsV1, StoredVerifiedControlObjectV1 } from './control-object-store-v1.js';
 import type {
@@ -197,5 +199,25 @@ export async function loadRfc64OperationalAppliedHeadsV1(
     return await inFlight.heads;
   } finally {
     if (cache.inFlight === inFlight) cache.inFlight = null;
+  }
+}
+
+// The head cache retains the same verified object for an unchanged digest.
+// Losing that head releases the rows too. Never cache a failure or a live seal.
+const verifiedRows = new WeakMap<Rfc64OperationalAppliedHeadV1['verifiedHead'],
+  ReturnType<typeof loadExactAppliedCatalogRowsV1>>();
+
+export async function loadAppliedHeadRowsV1(persistence: Rfc64PersistenceV1, { verifiedHead, scope }: Rfc64OperationalAppliedHeadV1) {
+  let rows = verifiedRows.get(verifiedHead);
+  if (!rows) {
+    rows = loadExactAppliedCatalogRowsV1(
+      persistence.controlObjects, verifiedHead, scope, verifyControlEnvelopeIssuerSignatureV1,
+    );
+    verifiedRows.set(verifiedHead, rows);
+  }
+  try { return await rows; }
+  catch {
+    if (verifiedRows.get(verifiedHead) === rows) verifiedRows.delete(verifiedHead);
+    return [];
   }
 }

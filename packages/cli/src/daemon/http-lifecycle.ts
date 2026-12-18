@@ -26,6 +26,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
     canRead?: (id: string) => Promise<boolean>;
     frames: Frame[];
     close: () => void;
+    heartbeat?: ReturnType<typeof setInterval>;
     releaseDrain?: () => void;
   };
   const responses = new Map<ServerResponse, Registration>();
@@ -33,6 +34,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
     if (responses.get(response) !== registration) return;
     responses.delete(response);
     response.off?.('close', registration.close);
+    clearInterval(registration.heartbeat);
     registration.releaseDrain?.();
     for (const frame of registration.frames.splice(0)) frame.settled();
     if (end) {
@@ -89,6 +91,13 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
       const registration: Registration = { canRead, frames: [], close: () => retire(response, registration) };
       responses.set(response, registration);
       response.once?.('close', registration.close);
+      registration.heartbeat = setInterval(() => {
+        // Application frames already keep the connection alive. Never
+        // bypass the ordered queue while waiting for a guard or drain.
+        if (!registration.frames.length) void enqueue(response, registration, ': heartbeat\n\n');
+      }, 30_000);
+      registration.heartbeat.unref?.();
+      void enqueue(response, registration, 'event: connected\ndata: {}\n\n');
     },
     delete(response) { responses.get(response)?.close(); },
     broadcast(message) {

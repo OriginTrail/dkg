@@ -290,7 +290,7 @@ export {
   type Rfc64SemanticReadCapabilityV1,
 } from './rfc64-exact-bindings-read-capability.js';
 export {
-  MAX_RENDERED_SEAL_BATCH_V1, readRenderedAuthorSealBatchV1,
+  readRenderedAuthorSealsV1,
   MAX_RFC64_AUTHOR_SEAL_READ_TIMEOUT_MS_V1,
   Rfc64AuthorSealReadGatewayErrorV1,
   SyncAuthorSealStoreV1,

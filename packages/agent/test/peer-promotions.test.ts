@@ -1,3 +1,5 @@
+import { toAgentDid } from '@origintrail-official/dkg-core';
+import * as live from '../src/rfc64/catalog-live-seals-v1.js';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
 import { expect, it, vi } from 'vitest';
@@ -10,7 +12,7 @@ it('rejects unusable local identities and arbitrary SPARQL', () => {
   for (const peer of ['bad"', 'unknown', '']) expect(() => peerPromotionQuery(peer)).toThrow();
 });
 
-it('limits the newest 40 distinct remote operations after scoped selection and canonicalization', async () => {
+it('keeps the newest 40 distinct operations at their share times without duplicating catalog replay', async () => {
   const store = new OxigraphStore();
   const engine = new DKGQueryEngine(store);
   const contextGraphId = 'demo/graph';
@@ -19,18 +21,20 @@ it('limits the newest 40 distinct remote operations after scoped selection and c
   const type = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
   const dkg = 'http://dkg.io/ontology/';
   const time = (n: number) => new Date(Date.UTC(2026, 1, 1, 0, n)).toISOString();
+  const authorAddress = '0x' + '11'.repeat(20);
   const op = (n: number, peer: string | null = '12D3remote', g = graph) => {
     const q = (predicate: string, object: string) => ({ subject: 'urn:op:' + n, graph: g, predicate, object });
     return [
       q(type, dkg + 'WorkspaceOperation'),
-      q('http://www.w3.org/ns/prov#wasAttributedTo', 'did:dkg:agent:b'),
+      q('http://www.w3.org/ns/prov#wasAttributedTo', toAgentDid(authorAddress)),
       ...(peer === null ? [] : [q(dkg + 'publisherPeerId', JSON.stringify(peer))]),
       q(dkg + 'publishedAt', JSON.stringify(time(n)) + '^^<http://www.w3.org/2001/XMLSchema#dateTime>'),
       ...(n === 39 ? [
         q(dkg + 'rootEntity', 'urn:z'), q(dkg + 'rootEntity', 'urn:a'),
         q(dkg + 'publishedAt', JSON.stringify(time(47))), q(dkg + 'publishedAt', '"invalid"'),
         q(dkg + 'subGraphName', '"notes"'),
-      ] : [q(dkg + 'kaUal', 'urn:ka:' + n)]),
+      ] : [q(dkg + 'kaUal', 'urn:ka:' + (n === 41 ? 40 : n)),
+        q(dkg + 'assertionVersion', '"1"^^<http://www.w3.org/2001/XMLSchema#integer>')]),
     ];
   };
   try {
@@ -42,6 +46,10 @@ it('limits the newest 40 distinct remote operations after scoped selection and c
       ...op(46, '12D3remote', root + '/unregistered/_shared_memory_meta'),
       ...op(48, '12D3remote', root + '/_meta'),
     ]);
+    const catalog = vi.spyOn(live, 'readRemoteCatalogSealsV1').mockResolvedValue([{
+      row: { sealDigest: 'replayed' }, scope: { authorAddress },
+      payload: { kaUal: 'urn:ka:40', assertionVersion: '1', assertionFinalizedAt: time(49) },
+    }] as never);
     const events = await readPeerPromotions({
       store, peerId: '12D3own',
       resolveContextGraphReadAuthority: async () => ({
@@ -50,10 +58,14 @@ it('limits the newest 40 distinct remote operations after scoped selection and c
       resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }),
       assertSharedMemoryQueryReadinessV1: () => {},
       query: (sparql, opts) => engine.query(sparql, opts as never),
-    }, undefined, contextGraphId);
+    }, {} as never, contextGraphId);
+    expect(catalog).toHaveBeenCalledOnce();
+    catalog.mockRestore();
+    // Two distinct workspace operations remain, neither redated by replay.
+    expect(events.slice(0, 2).map(e => new Date(e.publishedAt).toISOString())).toEqual([time(41), time(40)]);
     expect(events.map(e => [e.eventUri, e.subjectUri])).toEqual(Array.from({ length: 40 }, (_, i) => {
       const n = 41 - i;
-      return ['urn:op:' + n, n === 39 ? 'urn:a' : 'urn:ka:' + n];
+      return ['urn:op:' + n, n === 39 ? 'urn:a' : 'urn:ka:' + (n === 41 ? 40 : n)];
     }));
     expect(new Date(events[2].publishedAt).toISOString()).toBe(time(39));
     expect(events[2].subGraph).toBe('notes');

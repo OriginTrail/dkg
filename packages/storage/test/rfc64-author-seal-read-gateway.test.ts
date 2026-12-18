@@ -1,3 +1,5 @@
+import { readRenderedAuthorSealBatchV1 } from '../src/rfc64-author-seal-read-gateway.js';
+import { StoreResponseTooLargeError } from '../src/http-response-limit.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -13,7 +15,7 @@ import {
   OxigraphWorkerStore,
   Rfc64AuthorSealReadGatewayErrorV1,
   Rfc64ExactBindingsReadResultErrorV1,
-  SyncAuthorSealStoreV1, readRenderedAuthorSealBatchV1,
+  SyncAuthorSealStoreV1,
   type Rfc64ExactBindingsReadCapabilityV1,
   type TripleStore,
 } from '../src/index.js';
@@ -67,6 +69,18 @@ describe('SyncAuthorSealStoreV1', () => {
       expect([...(await mixed()).values()].map(row => row.payload)).toEqual([PAYLOAD]);
       await store.insert(Array.from({ length: 35 }, (_, i) => ({ ...bad[0]!, object: `"junk${i}"` })));
       expect([...(await mixed()).values()].map(row => row.payload)).toEqual([PAYLOAD]);
+      const query = store.query.bind(store);
+      const requests: number[] = [];
+      const overflow = vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+        const limit = options!.maxResponseBytes!;
+        requests.push(limit);
+        if (sparql.includes(bad[0]!.subject)) throw new StoreResponseTooLargeError(limit, limit + 1);
+        return query(sparql, options);
+      });
+      expect([...(await mixed()).values()].map(row => row.payload)).toEqual([PAYLOAD]);
+      expect(requests).toEqual([requests[1]! * 2, requests[1], requests[1]]);
+      expect(requests[1]).toBeGreaterThan(0);
+      overflow.mockRestore();
       const abort = new AbortController();
       vi.spyOn(store, 'query').mockImplementationOnce(async () => {
         abort.abort(new Error('disconnected'));

@@ -51,7 +51,10 @@ describe('memory_graph_changed -- real daemon SSE emissions', () => {
   let cgCounter = 0;
 
   beforeAll(async () => {
-    daemon = await startLiveDaemon({ authEnabled: false });
+    const fixture = new URL('./helpers/peer-refresh-preload.mjs', import.meta.url);
+    daemon = await startLiveDaemon({ authEnabled: false, env: {
+      NODE_OPTIONS: [process.env.NODE_OPTIONS, '--import=' + fixture.href].filter(Boolean).join(' '),
+    } });
     stream = await openEventStream(daemon);
   }, 90_000);
 
@@ -91,6 +94,19 @@ describe('memory_graph_changed -- real daemon SSE emissions', () => {
     await stream.waitFor(isFrame(cg, 'assertion_created'), 8000);
     expect(stream.events.some(isFrame(cg, operation))).toBe(false);
   }
+
+  it('forwards a background peer refresh to the open stream and exposes the new operation', async () => {
+    const contextGraphId = await freshCg();
+    const read = async () => {
+      const response = await postJson(daemon, '/api/query/peer-promotions', { contextGraphId });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      return response.body.events;
+    };
+    expect(await read()).toEqual([]);
+    const frame = await stream.waitFor(isFrame(contextGraphId, 'catalog_promotion'), 8000);
+    expect(frame.data.layers).toEqual(['swm']);
+    expect(await read()).toMatchObject([{ eventUri: 'urn:share:background', subjectUri: 'urn:asset:background' }]);
+  });
 
   it('emits an assertion_created refresh on POST /api/knowledge-assets (create)', async () => {
     const cg = await freshCg();

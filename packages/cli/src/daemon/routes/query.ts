@@ -509,7 +509,8 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
 
 
   if (req.method === 'POST' && path === '/api/query/peer-promotions') {
-    const { contextGraphId } = JSON.parse(await readBody(req));
+    const body: unknown = JSON.parse(await readBody(req));
+    const contextGraphId = body && typeof body === 'object' && 'contextGraphId' in body ? body.contextGraphId : undefined;
     if (typeof contextGraphId !== 'string' || !contextGraphId.trim()) {
       return jsonResponse(res, 400, { error: 'A context graph ID is required' });
     }

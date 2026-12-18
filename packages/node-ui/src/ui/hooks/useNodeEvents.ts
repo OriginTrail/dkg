@@ -133,10 +133,8 @@ export function useNodeEvents(handler: Listener) {
 export function useMemoryGraphEvents(
   contextGraphId: string,
   handler: (event: MemoryGraphChangedData) => void,
-  options: { layers?: MemoryGraphLayer[]; debounceMs?: number; coalesce?: boolean; onConnected?: () => void } = {},
+  options: { layers?: MemoryGraphLayer[]; debounceMs?: number } = {},
 ) {
-  const connected = useRef(options.onConnected);
-  connected.current = options.onConnected;
   const handlerRef = useRef(handler);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   handlerRef.current = handler;
@@ -152,18 +150,15 @@ export function useMemoryGraphEvents(
   }, []);
 
   useNodeEvents(useCallback((event) => {
-    const reconnect = event.type === 'connected';
-    if (reconnect ? !connected.current
-      : event.type !== 'memory_graph_changed' || !isMemoryGraphEventRelevant(event.data, contextGraphId, layers)) return;
+    if (event.type !== 'memory_graph_changed') return;
+    if (!isMemoryGraphEventRelevant(event.data, contextGraphId, layers)) return;
 
-    if (options.coalesce && debounceRef.current) return;
     clearDebounce();
     debounceRef.current = setTimeout(() => {
       debounceRef.current = null;
-      if (reconnect) connected.current?.();
-      else handlerRef.current(event.data as MemoryGraphChangedData);
+      handlerRef.current(event.data as MemoryGraphChangedData);
     }, debounceMs);
-  }, [clearDebounce, contextGraphId, debounceMs, layers, options.coalesce]));
+  }, [clearDebounce, contextGraphId, debounceMs, layers]));
 
-  useEffect(() => clearDebounce, [clearDebounce, contextGraphId, layers]);
+  useEffect(() => clearDebounce, [clearDebounce]);
 }

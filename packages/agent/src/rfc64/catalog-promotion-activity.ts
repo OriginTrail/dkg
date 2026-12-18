@@ -32,7 +32,9 @@ export function peerPromotionQuery(peer: string) {
 PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 SELECT ?op (MIN(?date) AS ?ts) (MIN(?author) AS ?agent)
-    (MIN(?name) AS ?subGraph) (MIN(STR(?asset)) AS ?subject) WHERE {
+    (MIN(?name) AS ?subGraph) (MIN(STR(?asset)) AS ?subject)
+    (MIN(STR(?ka)) AS ?ual) (MIN(STR(?v)) AS ?version)
+    (COUNT(DISTINCT ?ka) AS ?kaCount) (COUNT(DISTINCT ?v) AS ?versionCount) WHERE {
   GRAPH ?g {
     {
       ?op a dkg:WorkspaceOperation ; dkg:publisherPeerId ?peer .
@@ -49,6 +51,7 @@ SELECT ?op (MIN(?date) AS ?ts) (MIN(?author) AS ?agent)
     BIND(xsd:dateTime(STR(?rawDate)) AS ?date)
     FILTER(BOUND(?date))
     OPTIONAL { ?op dkg:subGraphName ?name }
+    OPTIONAL { ?op dkg:kaUal ?ka ; dkg:assertionVersion ?v }
   }
   FILTER(STRENDS(STR(?g), "/_shared_memory_meta"))
 } GROUP BY ?op ORDER BY DESC(?ts) ?op LIMIT 40`;
@@ -83,21 +86,30 @@ export async function readPeerPromotions(
     contextGraphId, callerAgentAddress, signal, priority: 'background', source: 'api.query', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
   });
   const events = new Map<string, PeerPromotion>();
+  // An operation is the primary activity. A catalog can only fill an
+  // absent assertion, never collapse distinct operations of the same KA.
+  const published = new Set<string>();
+  const identity = (author: string, ual: string, version: string) => JSON.stringify([author, ual, version]);
   for (const row of result.bindings ?? []) {
     const eventUri = term(row.op);
     const subjectUri = term(row.subject);
     const agentUri = term(row.agent);
     const publishedAt = term(row.ts);
     if (!eventUri || !subjectUri || !agentUri || !Number.isFinite(Date.parse(publishedAt))) continue;
+    if (!term(row.subGraph) && term(row.kaCount) === '1' && term(row.versionCount) === '1') {
+      published.add(identity(agentUri, term(row.ual), term(row.version)));
+    }
     events.set(eventUri, { eventUri, subjectUri, agentUri, publishedAt, kind: 'promoted', subGraph: term(row.subGraph) || undefined });
   }
   if (persistence) {
     signal?.throwIfAborted();
     for (const { scope, row, payload } of await readRemoteCatalogSealsV1(persistence, agent.store, contextGraphId, signal)) {
+      const agentUri = toAgentDid(scope.authorAddress);
+      if (published.has(identity(agentUri, payload.kaUal, String(payload.assertionVersion)))) continue;
       const eventUri = 'urn:dkg:catalog-promotion:' + row.sealDigest;
       // A successor reissues the whole head. Never re-date older assets to
       // its issuance time or to the time the receiver happened to replay it.
-      events.set(eventUri, { eventUri, kind: 'promoted', agentUri: toAgentDid(scope.authorAddress),
+      events.set(eventUri, { eventUri, kind: 'promoted', agentUri,
         subjectUri: payload.kaUal, publishedAt: payload.assertionFinalizedAt, timeSource: 'finalized' });
     }
   }

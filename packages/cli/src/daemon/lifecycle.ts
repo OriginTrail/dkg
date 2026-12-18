@@ -3536,13 +3536,8 @@ async function runDaemonInnerWithStartupOwnership(
           "Connection": "keep-alive",
           ...corsHeaders(resolveCorsOrigin(req, corsAllowed)),
         });
-        res.write(`event: connected\ndata: {}\n\n`);
         const callerAgentAddress = authenticatedAgentAddress(authentication);
         sseClients.add(res, graphStreamGuard(agent, callerAgentAddress));
-        const heartbeat = setInterval(() => {
-          try { res.write(`: heartbeat\n\n`); } catch { /* closed */ }
-        }, 30_000);
-        req.on("close", () => { sseClients.delete(res); clearInterval(heartbeat); });
         return;
       }
 

@@ -1,5 +1,6 @@
 import {
   compileRfc64AuthorSealReadOperationV1,
+  deriveCanonicalGraphScopedAuthorSealPlacementV1,
   decodeCanonicalGraphScopedAuthorSealRowsV1,
   decodeCanonicalGraphScopedAuthorSealRenderedRowsV1,
   Rfc64AuthorSealReadManifestErrorV1,
@@ -16,6 +17,7 @@ import {
   Rfc64ExactBindingsReadResultErrorV1,
   type Rfc64ExactBindingsReadCapabilityV1,
 } from './rfc64-exact-bindings-read-capability.js';
+import { isStoreResponseTooLargeError } from './http-response-limit.js';
 import { findTripleStoreCapability, type Quad, type TripleStore } from './triple-store.js';
 
 export const MAX_RFC64_AUTHOR_SEAL_READ_TIMEOUT_MS_V1 = 30_000;
@@ -154,11 +156,11 @@ export async function readRenderedAuthorSealBatchV1(
     const result = await store.query(
       `SELECT ?s ?p ?o WHERE { VALUES ?s { ${values} } GRAPH <${graphIri}> { ?s ?p ?o } } LIMIT ${limit + 1}`,
       { source: 'peer-promotions', priority: 'background', signal, maxResponseBytes: subjects.size * responseByteCeiling },
-    ).catch(() => null);
+    ).catch(error => isStoreResponseTooLargeError(error) ? 'overflow' as const : null);
     signal?.throwIfAborted();
-    if (result?.type !== 'bindings') return;
-    // An oversized subject can displace a neighbour. Never decode a truncated prefix.
-    if (result.bindings.length > limit) {
+    if (result !== 'overflow' && result?.type !== 'bindings') return;
+    // Isolate oversized subjects for byte overflow as well as truncated rows.
+    if (result === 'overflow' || result.bindings.length > limit) {
       if (subjects.size === 1) return;
       const mid = Math.ceil(batch.length / 2);
       await read(batch.slice(0, mid));
@@ -179,5 +181,37 @@ export async function readRenderedAuthorSealBatchV1(
     }
   }
   await read(operations);
+  return decoded;
+}
+
+/** Plan physical graph-local batches here so every caller shares the same
+ * row, byte and concurrency bounds. Splits stay inside their worker. */
+export async function readRenderedAuthorSealsV1(
+  store: TripleStore, coordinates: readonly CanonicalGraphScopedAuthorSealCoordinateV1[], signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const groups = new Map<string, CanonicalGraphScopedAuthorSealCoordinateV1[]>();
+  for (const coordinate of coordinates) {
+    const { metaGraph } = deriveCanonicalGraphScopedAuthorSealPlacementV1(coordinate);
+    const group = groups.get(metaGraph) ?? [];
+    group.push(coordinate);
+    groups.set(metaGraph, group);
+  }
+  const batches: CanonicalGraphScopedAuthorSealCoordinateV1[][] = [];
+  for (const group of groups.values()) {
+    for (let i = 0; i < group.length; i += MAX_RENDERED_SEAL_BATCH_V1) {
+      batches.push(group.slice(i, i + MAX_RENDERED_SEAL_BATCH_V1));
+    }
+  }
+  const decoded = new Map<string, DecodedCanonicalGraphScopedAuthorSealRowsV1>();
+  let next = 0;
+  async function worker() {
+    while (next < batches.length) {
+      signal?.throwIfAborted();
+      const rows = await readRenderedAuthorSealBatchV1(store, batches[next++]!, signal);
+      for (const [subject, seal] of rows) decoded.set(subject, seal);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, batches.length) }, worker));
   return decoded;
 }
