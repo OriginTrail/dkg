@@ -1191,14 +1191,26 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     }
     if (accessPolicyState === undefined) {
       try {
-        accessPolicyState = await this.resolveLiveOnChainAccessPolicyState(
-          onChainId.toString(),
-          createOperationContext('system'),
-          {
-            signal: options.signal,
-            ...(options.freshness === undefined ? {} : { freshness: options.freshness }),
-          },
-        );
+        const name = registration.liveNameHash;
+        const namedRead = name && this.chain.getNamedContextGraphLiveAuthority;
+        if (name && namedRead) {
+          const facts = await runBoundedOperation(
+            signal => namedRead.call(this.chain, onChainId, name, { signal }),
+            { signal: options.signal, label: 'named Context Graph authority',
+              timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs },
+          );
+          if (facts.active === false) return { kind: 'inactive', onChainId };
+          if (facts.active !== true || (facts.accessPolicy !== 0 && facts.accessPolicy !== 1)
+            || !Array.isArray(facts.participantAgents)) {
+            return { kind: 'unavailable', onChainId, reason: 'chain-access-policy-unknown' };
+          }
+          accessPolicyState = { kind: 'available', accessPolicy: facts.accessPolicy, participantAgents: facts.participantAgents };
+        } else {
+          accessPolicyState = await this.resolveLiveOnChainAccessPolicyState(
+            onChainId.toString(), createOperationContext('system'),
+            { signal: options.signal, ...(options.freshness === undefined ? {} : { freshness: options.freshness }) },
+          );
+        }
       } catch (err) {
         return {
           kind: 'unavailable',

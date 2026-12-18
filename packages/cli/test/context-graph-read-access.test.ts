@@ -112,7 +112,7 @@ describe('targeted Context Graph read precondition', () => {
     const denied = await request('agent');
     expect(denied.status).toBe(403);
     agent.resolveCallerReadEvidence.mockResolvedValueOnce({outcome:'unavailable', source:'registered-chain',
-      reason:'finalized-name-absence-unaccepted', dependency:'chain', requireLocalHoldings:true});
+      reason:'finalized-name-absence-unaccepted', dependency:'chain', confirmedRegistrationAbsence:true});
     expect(await request('agent')).toEqual(denied);
     expect(agent.contextGraphExists).not.toHaveBeenCalled();
     expect(await request('agent')).toEqual(denied);

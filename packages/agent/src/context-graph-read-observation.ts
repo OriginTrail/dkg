@@ -7,6 +7,7 @@ import {
   type ContextGraphReadEvidence,
   type UnavailableContextGraphReadAuthorityDecision,
 } from './context-graph-read-authority.js';
+import { isApprovedMemberDelegationExpiryActive } from './context-graph-member-proof.js';
 import { holdsReadAccessGraph } from './unheld-context-graph-read.js';
 
 type Grant = { outcome: 'ok' } & ContextGraphReadEvidence;
@@ -24,7 +25,7 @@ export async function observeCallerReadAccess(
     const grant = await agent.resolveCallerReadEvidence(id, caller, signal);
     signal.throwIfAborted();
     if (grant.outcome === 'unavailable') {
-      if (grant.requireLocalHoldings && !await holdsReadAccessGraph(agent, id, signal)) {
+      if (grant.confirmedRegistrationAbsence && !await holdsReadAccessGraph(agent, id, signal)) {
         return { outcome: 'refused' as const };
       }
       return { outcome: 'unavailable' as const, decision: grant };
@@ -38,6 +39,10 @@ export async function observeCallerReadAccess(
   if (admission.outcome === 'unavailable') return admission.decision;
   if (admission.outcome === 'refused') return { outcome: 'refused' };
   const grant = admission.decision;
+  if (grant.source === 'rfc64-private' && grant.replicaExpiry !== undefined
+    && !isApprovedMemberDelegationExpiryActive(grant.replicaExpiry)) {
+    return unavailable('rfc64-private', 'replica-delegation-expired', 'local-state');
+  }
   if (grant.accessPolicy !== 'public' && grant.accessPolicy !== 'private') return readObservationUnavailable();
   const evidence: ContextGraphReadEvidence = grant.source === 'registered-chain'
     ? { authority: grant.source, onChainId: grant.onChainId, accessPolicy: grant.accessPolicy }

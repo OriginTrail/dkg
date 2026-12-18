@@ -59,7 +59,7 @@ export type SettledContextGraphReadAuthorityDecision = ContextGraphReadAuthority
 export interface UnavailableContextGraphReadAuthorityDecision extends ContextGraphReadAuthorityDecisionFields {
   outcome: 'unavailable';
   dependency: ContextGraphReadAuthorityDependency;
-  requireLocalHoldings?: true;
+  confirmedRegistrationAbsence?: true;
   /** The registered authority's classified detail, where it names one; for diagnostics only. */
   detailCode?: ContextGraphFinalizedAbsenceDetailCode;
 }
@@ -197,7 +197,7 @@ type GrantFields = Omit<ContextGraphReadAuthorityDecisionFields, 'source' | 'onC
   ({ grantScope: 'public'; accessPolicy: 'public' } | { grantScope: 'caller' | 'node'; accessPolicy: 'private' }) & (
     | { source: 'registered-chain'; onChainId: bigint }
     | { source: 'system' | 'rfc64-public'; accessPolicy: 'public' }
-    | { source: 'rfc64-private'; accessPolicy: 'private' }
+    | { source: 'rfc64-private'; accessPolicy: 'private'; replicaExpiry?: number | null }
     | { source: 'legacy-local' }
   );
 
@@ -235,7 +235,7 @@ export function unavailableContextGraphReadAuthorityDecision(
   dependency: ContextGraphReadAuthorityDependency,
   onChainId?: bigint,
   detailCode?: ContextGraphFinalizedAbsenceDetailCode,
-  requireLocalHoldings?: true,
+  confirmedRegistrationAbsence?: true,
 ): UnavailableContextGraphReadAuthorityDecision {
   return {
     outcome: 'unavailable',
@@ -245,7 +245,7 @@ export function unavailableContextGraphReadAuthorityDecision(
     ...(onChainId === undefined ? {} : { onChainId }),
     dependency,
     ...(detailCode === undefined ? {} : { detailCode }),
-    ...(requireLocalHoldings ? { requireLocalHoldings } : {}),
+    ...(confirmedRegistrationAbsence ? { confirmedRegistrationAbsence } : {}),
   };
 }
 
@@ -322,7 +322,7 @@ async function resolveReadAuthorityFromRegistration(
       registeredContextGraphAuthorityUnavailableDependency(registeredAuthority),
       registeredAuthority.onChainId,
       'detailCode' in registeredAuthority ? registeredAuthority.detailCode : undefined,
-      'requireLocalHoldings' in registeredAuthority ? registeredAuthority.requireLocalHoldings : undefined,
+      'confirmedRegistrationAbsence' in registeredAuthority ? registeredAuthority.confirmedRegistrationAbsence : undefined,
     );
   }
   if (registeredAuthority.kind === 'public') {
@@ -354,6 +354,7 @@ async function resolveReadAuthorityFromRegistration(
   }
 
   const approvedPrivateReplica = registeredAuthority.approvedPrivateReplicaAuthority;
+  const replicaExpiry = approvedPrivateReplica?.delegationExpiresAtMs;
   const rfc64Roster = approvedPrivateReplica?.memberAddresses
     ?? input.resolveRfc64PrivateRoster();
   if (rfc64Roster !== undefined) {
@@ -365,7 +366,11 @@ async function resolveReadAuthorityFromRegistration(
       ?? input.rfc64LocalAgentAddress
       ?? input.defaultAgentAddress;
     return input.isAgentAllowed(effectiveCaller, rfc64Roster)
-      ? grant({ source: 'rfc64-private', accessPolicy: 'private', reason: 'rfc64-participant', metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node' })
+      ? grant({ source: 'rfc64-private', accessPolicy: 'private', reason: 'rfc64-participant',
+        metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node',
+        // A proof missing its deadline cannot be extended across more I/O.
+        ...(approvedPrivateReplica ? { replicaExpiry: replicaExpiry === undefined ? 0 : replicaExpiry } : {}),
+      })
       : deniedDecision({ source: 'rfc64-private', reason: 'agent-not-in-rfc64-roster' });
   }
   if (input.hasAcceptedRfc64PublicPolicy) {

@@ -2582,21 +2582,19 @@ export interface ChainAdapter extends MarketplaceCapability {
   ): Promise<boolean>;
 
   /**
-   * One-read live authority: `active`, `accessPolicy` and `participantAgents`
-   * from `ContextGraphStorage.getContextGraph(uint256)` at `latest`.
-   *
-   * Resolves `null` ONLY when the chain proved the id nonexistent
-   * (`ERC721NonexistentToken`); callers must treat that exactly as a liveness
-   * probe returning `false` — terminal, never retried. Rejects with
-   * `ContextGraphLiveAuthorityUnsupportedError` on a deterministic failure of
-   * the single read (callers fall back to the three point reads) and with the
-   * transport's own error on a transient one. Optional, like the point reads
-   * it composes.
+   * One getContextGraph call at latest returns liveness, policy and participants.
+   * Only ERC721NonexistentToken yields null, a terminal inactive result.
+   * ContextGraphLiveAuthorityUnsupportedError allows the point-read fallback.
+   * Transient failures retain their transport error.
    */
   getContextGraphLiveAuthority?(
-    contextGraphId: bigint,
-    options?: ContextGraphLiveAuthorityReadOptions,
+    contextGraphId: bigint, options?: ContextGraphLiveAuthorityReadOptions,
   ): Promise<ContextGraphLiveAuthority | null>;
+
+  /** Strict named reads. The name and full live authority must match at one canonical block. */
+  getNamedContextGraphLiveAuthority?(
+    contextGraphId: bigint, expectedNameHash: string, options?: ChainReadOptions,
+  ): Promise<ContextGraphLiveAuthority>;
 
   /**
    * On-chain publish policy for `contextGraphId`. Read from

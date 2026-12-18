@@ -600,6 +600,34 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     );
   }
 
+  /** Bind the exact slot's identity and roster to one storage deployment and one live block.
+   * Retry the entire read on failover. Never fall back to unpinned point reads. */
+  async getNamedContextGraphLiveAuthority(
+    id: bigint, expectedNameHash: string, options: ChainReadOptions = {},
+  ): Promise<ContextGraphLiveAuthority> {
+    await this.init();
+    const storage = this.requireContextGraphStorage();
+    const to = await storage.getAddress();
+    return this.readTipProvider('cgStorage.namedLiveAuthority', async provider => {
+      options.signal?.throwIfAborted();
+      const head = await provider.getBlock('latest');
+      if (!head?.hash || !ethers.isHexString(head.hash, 32)) throw new Error('Missing live authority block');
+      const anchor = { blockHash: head.hash, requireCanonical: true };
+      const read = async (method: 'getNameHash' | 'getContextGraph') => {
+        options.signal?.throwIfAborted();
+        const data = storage.interface.encodeFunctionData(method, [id]);
+        const raw = await provider.send('eth_call', [{ to, data }, anchor]);
+        options.signal?.throwIfAborted();
+        return storage.interface.decodeFunctionResult(method, raw);
+      };
+      const [name] = await read('getNameHash');
+      if (name === ethers.ZeroHash || name.toLowerCase() !== expectedNameHash.toLowerCase()) {
+        throw new Error('Context Graph name changed at the live authority block');
+      }
+      return decodeContextGraphLiveAuthority(await read('getContextGraph'), id);
+    }, { signal: options.signal, policy: 'securityGatePointRead' });
+  }
+
   async createOnChainContextGraph(params: CreateOnChainContextGraphParams): Promise<CreateOnChainContextGraphResult> {
     await this.init();
     if (!this.contracts.contextGraphs || !this.contracts.contextGraphStorage) {

@@ -89,6 +89,19 @@ function replica() {
   return { api, check, lookup, live };
 }
 
+it('never falls back to an unrelated live roster after a named snapshot fails', async () => {
+  const { api, check, live, lookup } = replica();
+  api.contextGraphNameCommitment = () => NAME_HASH;
+  lookup.mockResolvedValue(22n);
+  const named = vi.fn().mockRejectedValueOnce(new Error('different fork'))
+    .mockResolvedValue({ active: true, accessPolicy: 1, participantAgents: [caller] });
+  Object.assign(api.chain, { getNamedContextGraphLiveAuthority: named });
+  expect(await check()).toMatchObject({ outcome: 'unavailable' });
+  expect(named).toHaveBeenCalledWith(22n, NAME_HASH.toLowerCase(), expect.anything());
+  expect(await check()).toMatchObject({ outcome: 'ok', authority: 'registered-chain', onChainId: 22n });
+  expect(live).not.toHaveBeenCalled();
+});
+
 it('does not reuse a cached absence and checks the subscription commitment on each observation', async () => {
   const { api, check, live } = replica();
   const commitment = '0x' + 'ab'.repeat(32);

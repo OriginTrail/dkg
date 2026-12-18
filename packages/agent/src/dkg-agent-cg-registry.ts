@@ -440,6 +440,8 @@ export type ContextGraphRegistrationBinding =
       provenance: 'authoritative' | 'ontology' | 'reverse-name-hash' | 'numeric-id' | 'name-hash';
       /** Same-request atomic evidence; never a persisted permission. */
       finalizedSnapshot?: ContextGraphAuthoritySnapshot;
+      /** Commitment to check with the live roster at a common block. */
+      liveNameHash?: string;
     }
   | {
       kind: 'unavailable';
@@ -454,7 +456,7 @@ export type ContextGraphRegistrationBinding =
       dependency?: ContextGraphReadAuthorityDependency;
       /** Set where a `finalized-name-absence-unaccepted` producer classifies its `detail`. */
       detailCode?: ContextGraphFinalizedAbsenceDetailCode;
-      requireLocalHoldings?: true;
+      confirmedRegistrationAbsence?: true;
     };
 
 type BindingOptions = NonNullable<Parameters<DKGAgent['resolveContextGraphRegistrationBinding']>[1]>;
@@ -487,7 +489,7 @@ export async function resolveRegistryBinding(
     const fallback = async () => {
       if (binding.kind !== 'absence') return binding;
       const local = await binding.fallback();
-      return local.kind === 'unavailable' ? { ...local, requireLocalHoldings: true as const } : local;
+      return local.kind === 'unavailable' ? { ...local, confirmedRegistrationAbsence: true as const } : local;
     };
     // Without a chain, a bare decimal is a local name. Possession and
     // explicit local policy are still checked by the strict read path.
@@ -508,19 +510,20 @@ export async function resolveRegistryBinding(
       const read = chain.getContextGraphNameHash;
       if (!read) return unavailable;
       const name = await runBoundedOperation(signal => read.call(chain, binding.onChainId, { signal }), budget);
-      return name?.toLowerCase() === key ? binding : unavailable;
+      return name?.toLowerCase() === key ? { ...binding, liveNameHash: key } : unavailable;
     }
     const lookup = chain.resolveContextGraphIdsByNameHashes;
     if (!lookup) return unavailable;
     const result = await runBoundedOperation(signal => lookup.call(chain, [key], { signal }), budget);
     const { registeredNames } = await validateRegistrationBatch([key], result, options.signal);
     const current = registeredNames.get(key);
-    if (binding.kind === 'registered') return current === binding.onChainId ? binding : unavailable;
+    if (binding.kind === 'registered') return current === binding.onChainId ? { ...binding, liveNameHash: key } : unavailable;
     if (binding.kind === 'absence' && binding.changed?.()) return {
       kind: 'unavailable', reason: 'finalized-name-absence-unaccepted',
-      detailCode: 'replica-binding-changed', requireLocalHoldings: true,
+      detailCode: 'replica-binding-changed',
+      ...(current === undefined ? { confirmedRegistrationAbsence: true as const } : {}),
     };
-    return current === undefined ? await fallback() : { kind: 'registered', onChainId: current, provenance: 'name-hash' };
+    return current === undefined ? await fallback() : { kind: 'registered', onChainId: current, provenance: 'name-hash', liveNameHash: key };
   } catch (error) {
     options.signal?.throwIfAborted();
     return { ...unavailable, dependency: contextGraphReadAuthorityDependencyOf(error) };

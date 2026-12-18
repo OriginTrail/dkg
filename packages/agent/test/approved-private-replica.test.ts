@@ -3012,6 +3012,50 @@ describe('approved member read while its own proof is disturbed', () => {
     } finally { clock.mockRestore(); }
   });
 
+  it('rechecks delegation expiry after the second holdings lookup', async () => {
+    const { checkCallerReadAccess } = await import('../src/context-graph-read-observation.js');
+    const start = 2_000_000_000_000;
+    const { receiver, memberAddress } = await approvedBareNameReplicaFixture({
+      delegationIssuedAt: start - 1_000, delegationExpiresAt: start + 1,
+    });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    Object.assign(Reflect.get(receiver, 'chain'), {
+      resolveContextGraphIdsByNameHashes: async ([key]: string[]) => new Map([[key, null]]),
+    });
+    vi.spyOn(receiver, 'keepsContextGraphLocally').mockReturnValue(false);
+    const read = receiver.getOwnCgMetaFacts.bind(receiver);
+    let calls = 0;
+    vi.spyOn(receiver, 'getOwnCgMetaFacts').mockImplementation(async (...args) => {
+      const facts = await read(...args);
+      if (++calls === 2) clock.mockReturnValue(start + 1);
+      return { ...facts, declared: true };
+    });
+    try {
+      const result = await checkCallerReadAccess(receiver, CONTEXT_GRAPH_ID, memberAddress, new AbortController().signal);
+      expect(calls).toBe(2);
+      expect(result).toMatchObject({ outcome: 'unavailable', reason: 'replica-delegation-expired' });
+    } finally { clock.mockRestore(); }
+  });
+
+  it('withholds a grant when registration starts during the live reverse lookup', async () => {
+    const { receiver, memberAddress } = await approvedBareNameReplicaFixture();
+    const live = vi.fn();
+    const pending = Reflect.get(receiver, 'contextGraphRegistrationsInFlight') as Set<string>;
+    const lookup = vi.fn(async ([key]: string[]) => {
+      pending.add(CONTEXT_GRAPH_ID);
+      return new Map([[key, 106n]]);
+    });
+    Object.assign(Reflect.get(receiver, 'chain'), {
+      resolveContextGraphIdsByNameHashes: lookup, getContextGraphLiveAuthority: live,
+    });
+    try {
+      await expect(receiver.resolveCallerReadEvidence(CONTEXT_GRAPH_ID, memberAddress, new AbortController().signal))
+        .resolves.toMatchObject({ outcome: 'unavailable', detailCode: 'replica-binding-changed' });
+      expect(lookup).toHaveBeenCalledOnce();
+      expect(live).not.toHaveBeenCalled();
+    } finally { pending.delete(CONTEXT_GRAPH_ID); }
+  });
+
   it('checks the live roster after a finalized miss even when replica evidence refuses fallback', async () => {
     const fixture = await approvedBareNameReplicaFixture({
       registrationStatus: 'registered', registeredMetaOnChainIds: ['106'],
