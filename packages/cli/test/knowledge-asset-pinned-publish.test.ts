@@ -1,20 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { buildAuthorAttestationTypedData } from '@origintrail-official/dkg-core';
 import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
-import { createAgent } from '../../agent/test/_helpers/memory-layers.js';
+import { DKGAgent } from '@origintrail-official/dkg-agent';
+import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { makeTestKaNumberAllocator } from '../../agent/test/_helpers/ka-allocator.js';
 import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME } from './_helpers/knowledge-asset-route.js';
-
-// Use the same agent instance as the EVM fixture for process-wide queue registration.
-vi.mock('@origintrail-official/dkg-agent', async () => import('../../agent/src/index.js'));
 
 describe('signed creation through pinned publication', () => {
   const { startWith, postRoot, post } = createKnowledgeAssetRouteHarness();
   it.each([true, false])('keeps a signed commitment and rejects same-slot substitutions (agent token %s)', async scoped => {
-    const agent = await createAgent('PinnedAuthor', { rfc64CatalogActivation: { enabled: false } });
-    await agent.createContextGraph({ id: CG_ID, name: CG_ID });
-    await agent.registerContextGraph(CG_ID);
+    // Each request sequence owns its chain state, including the publisher's grant.
+    const operator = ethers.Wallet.createRandom();
+    const chain = new MockChainAdapter('mock:31337', operator.address);
+    chain.setMockACKSigner(operator);
+    const agent = await DKGAgent.create({
+      name: 'PinnedAuthor', listenHost: '127.0.0.1', nodeRole: 'edge', chainAdapter: chain,
+      kaNumberAllocator: makeTestKaNumberAllocator(), rfc64CatalogActivation: { enabled: false },
+    });
+    onTestFinished(() => agent.stop());
+    await agent.start();
+    Object.assign(agent, { defaultAgentAddress: operator.address });
+    await agent.createContextGraph({ id: CG_ID, name: CG_ID, callerAgentAddress: operator.address });
+    await agent.registerContextGraph(CG_ID, { accessPolicy: 0, publishPolicy: 1, callerAgentAddress: operator.address });
     const wallet = ethers.Wallet.createRandom();
     const reservedKaId = (BigInt(wallet.address) << 96n) | 7n;
     const quads = [{ subject: 'urn:test:pin', predicate: 'urn:label', object: '"signed"', graph: '' }];
@@ -25,7 +34,12 @@ describe('signed creation through pinned publication', () => {
     const sig = ethers.Signature.from(await wallet.signTypedData(typed.domain, typed.types, typed.message));
     const preSignedAuthorAttestation = { address: wallet.address, reservedKaId: reservedKaId.toString(),
       signature: { r: sig.r, vs: sig.yParityAndS } };
-    const submit = vi.spyOn(agent, 'publishFromSharedMemory');
+    // Only transaction submission is stubbed. The real agent resolves the
+    // signed seal and checks the supplied digest before reaching this call.
+    const submit = vi.spyOn(agent, 'publishFromSharedMemory').mockResolvedValue({
+      status: 'confirmed', kaId: reservedKaId.toString(), ual: `did:dkg:31337/${wallet.address}/7`,
+      merkleRoot: computeFlatKCRootV10(quads, []), kas: [],
+    });
     await startWith({ create: agent.assertion.create.bind(agent.assertion), history: agent.assertion.history.bind(agent.assertion),
       write: agent.assertion.write.bind(agent.assertion), finalize: agent.assertion.finalize.bind(agent.assertion) },
       { resolveAgentByToken: (token: string) => token === 'pinned' ? wallet.address : undefined,
@@ -47,11 +61,26 @@ describe('signed creation through pinned publication', () => {
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     const expectedAuthorDigest = created.body.authorDigest;
     expect(expectedAuthorDigest).toBe(ethers.TypedDataEncoder.hash(typed.domain, typed.types, typed.message));
+    if (!scoped) {
+      const slot = (BigInt(operator.address) << 96n) | 9n;
+      const data = buildAuthorAttestationTypedData({
+        chainId: await chain.getEvmChainId(), kav10Address: await chain.getKnowledgeAssetsLifecycleAddress(),
+        authorAddress: operator.address, reservedKaId: slot, schemeVersion: 1, merkleRoot: computeFlatKCRootV10(quads, []),
+      });
+      const other = ethers.Signature.from(await operator.signTypedData(data.domain, data.types, data.message));
+      const competing = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, quads, preSignedAuthorAttestation: {
+        address: operator.address, reservedKaId: slot.toString(), signature: { r: other.r, vs: other.yParityAndS },
+      } });
+      expect(competing.status, JSON.stringify(competing.body)).toBe(201);
+      expect(competing.body.authorDigest).not.toBe(expectedAuthorDigest);
+    }
     const conflict = await post('wm/finalize', { ...signed, preSignedAuthorAttestation: {
       ...preSignedAuthorAttestation, signature: { ...preSignedAuthorAttestation.signature, r: ethers.ZeroHash },
     } });
     expect(conflict, JSON.stringify(conflict.body)).toMatchObject({ status: 409, body: { code: 'AUTHOR_ATTESTATION_CONFLICT' } });
-    const retry = await post('wm/finalize', signed);
+    const retry = await post('wm/finalize', { ...signed, preSignedAuthorAttestation: {
+      ...preSignedAuthorAttestation, address: wallet.address.toLowerCase(),
+    } });
     expect(retry, JSON.stringify(retry.body)).toMatchObject({ status: 200, body: { eip712Digest: expectedAuthorDigest } });
     await agent.assertion.promote(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address });
     const publish = { contextGraphId: CG_ID, selectedAuthorAgentAddress: wallet.address, expectedAuthorDigest };
@@ -61,5 +90,6 @@ describe('signed creation through pinned publication', () => {
     const published = await post('vm/publish-pinned', publish);
     expect(published.status, JSON.stringify(published.body)).toBe(200);
     expect(submit).toHaveBeenCalledOnce();
+    expect(submit.mock.calls[0][2]?.precomputedAttestation?.authorAddress.toLowerCase()).toBe(wallet.address.toLowerCase());
   }, 90_000);
 });

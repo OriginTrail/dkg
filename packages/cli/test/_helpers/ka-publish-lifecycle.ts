@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { parsePreSignedAuthorAttestation } from '../../packages/cli/src/structured-input.js';
+import { parsePreSignedAuthorAttestation } from '../../src/structured-input.js';
 
 export interface CliResult {
   code: number;
@@ -49,14 +49,27 @@ export interface KaPublishOptions {
   publisherNodeIdentityId?: bigint;
 }
 
+/** The exact post-create command. Never includes the signed create payload. */
+export interface KaPublishIntent {
+  readonly kaName: string;
+  readonly args: readonly string[];
+  readonly reservedKaId?: bigint;
+}
+
 export class KaPublishCommandError extends Error implements CliResult {
   readonly code: number;
   readonly stdout: string;
   readonly stderr: string;
 
-  constructor(readonly step: 'create' | 'publish', kaName: string, result: CliResult) {
+  constructor(
+    readonly step: 'create' | 'publish', kaName: string, result: CliResult,
+    readonly intent?: KaPublishIntent,
+    readonly outcome: 'not-submitted' | 'unknown' = 'unknown',
+    cause?: unknown,
+  ) {
     const command = step === 'create' ? 'create --share' : 'publish';
-    super(`ka ${command} ${kaName} failed (exit ${result.code})\nstdout: ${result.stdout}\nstderr: ${result.stderr}`);
+    const detail = cause instanceof Error ? `: ${cause.message}` : '';
+    super(`ka ${command} ${kaName} failed (exit ${result.code})${detail}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`, { cause });
     this.name = 'KaPublishCommandError';
     this.code = result.code;
     this.stdout = result.stdout;
@@ -95,24 +108,41 @@ export async function runKaPublishLifecycle(
     ...scope, ...createArgs,
   ]);
   if (created.code !== 0) throw new KaPublishCommandError('create', kaName, created);
-  signal?.throwIfAborted();
   if (attestation) {
     const { authorDigest } = parseLastJsonBlock(created.stdout, 'ka create');
     if (typeof authorDigest !== 'string' || !/^0x[0-9a-f]{64}$/.test(authorDigest))
       throw new Error('Signed create did not return an author digest. Refusing to publish.');
     publishArgs.push('--expected-author-digest', authorDigest);
   }
-  const published = await runCli([
-    'ka', 'publish', kaName,
-    '--context-graph-id', contextGraphId,
-    ...scope, ...publishArgs, '--json',
-  ]);
-  if (published.code !== 0) throw new KaPublishCommandError('publish', kaName, published);
-  const result = expectPublishSuccess(published.stdout);
-  if (attestation && result.kaId !== BigInt(attestation.reservedKaId)) {
-    throw new Error(`ka publish returned a different KA than the signed reservation\n${result.raw}`);
+  const intent = Object.freeze({
+    kaName,
+    args: Object.freeze(['ka', 'publish', kaName, '--context-graph-id', contextGraphId, ...scope, ...publishArgs, '--json']),
+    ...(attestation && { reservedKaId: BigInt(attestation.reservedKaId) }),
+  });
+  if (signal?.aborted) {
+    throw new KaPublishCommandError('publish', kaName, { code: -1, stdout: '', stderr: '' },
+      intent, 'not-submitted', signal.reason);
   }
-  return result;
+  return resumeKaPublish(runCli, intent);
+}
+
+/** After an unknown outcome, inspect the reservation before explicitly retrying. */
+export async function resumeKaPublish(
+  runCli: (args: string[]) => Promise<CliResult>, intent: KaPublishIntent,
+): Promise<PublishResult> {
+  let published: CliResult = { code: -1, stdout: '', stderr: '' };
+  try {
+    published = await runCli([...intent.args]);
+    if (published.code === 0) {
+      const result = expectPublishSuccess(published.stdout);
+      if (intent.reservedKaId !== undefined && result.kaId !== intent.reservedKaId)
+        throw new Error('ka publish returned a different KA than the signed reservation');
+      return result;
+    }
+  } catch (cause) {
+    throw new KaPublishCommandError('publish', intent.kaName, published, intent, 'unknown', cause);
+  }
+  throw new KaPublishCommandError('publish', intent.kaName, published, intent);
 }
 
 function expectPublishSuccess(raw: string): PublishResult {

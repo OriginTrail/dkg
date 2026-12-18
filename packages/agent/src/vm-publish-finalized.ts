@@ -5,7 +5,7 @@ import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
-import { sealedAuthorDigest } from './sealed-author-digest.js';
+import { sealedAuthorCommitment } from './sealed-author-digest.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
 import { validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
@@ -66,14 +66,14 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     const packedKaId =
       (BigInt(graphScope.agentAddress) << 96n)
       | BigInt(graphScope.kaNumber);
-    const recoveredReservedKaId = seal.reservedKaId ?? packedKaId;
-    if (recoveredReservedKaId !== packedKaId) {
+    if (seal.reservedKaId !== undefined && seal.reservedKaId !== packedKaId) {
       throw new Error(
-        `Graph-scoped seal reservedKaId ${recoveredReservedKaId} does not match UAL-derived kaId ${packedKaId}`,
+        `Graph-scoped seal reservedKaId ${seal.reservedKaId} does not match UAL-derived kaId ${packedKaId}`,
       );
     }
+    const commitment = sealedAuthorCommitment(seal, packedKaId);
     if (opts?.expectedAuthorDigest !== undefined) {
-      if (sealedAuthorDigest(seal, recoveredReservedKaId) !== opts.expectedAuthorDigest) {
+      if (commitment.digest !== opts.expectedAuthorDigest) {
         throw Object.assign(new Error('Signed author digest changed since finalize. Refusing to publish replacement content.'),
           { code: 'PUBLISH_INTENT_STALE' });
       }
@@ -266,7 +266,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
           publisherNodeIdentityIdOverride: opts?.publisherNodeIdentityIdOverride,
           publishEpochs: opts?.publishEpochs,
           pricingPolicy: operationPlan.pricingPolicy,
-          reservedKaId: recoveredReservedKaId,
+          reservedKaId: packedKaId,
           sharedMemoryScope,
           contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
           kaUal: graphScope.ual,
@@ -277,17 +277,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
           // Wired through to the inner publisher.publish() via
           // publishFromSharedMemory's `precomputedAttestation` option.
           // Skips the publisher's signing entirely.
-          precomputedAttestation: {
-            expectedMerkleRoot: seal.merkleRoot,
-            authorAddress: seal.authorAddress,
-            signature: { r: seal.authorAttestationR, vs: seal.authorAttestationVS },
-            schemeVersion: seal.authorSchemeVersion,
-            // §F2 — the exact packed id the seal's signature committed to. The
-            // throw above guarantees this is defined whenever the publish is
-            // going on-chain; the `?? 0n` only survives for mock/no-chain runs
-            // where it is never submitted.
-            reservedKaId: recoveredReservedKaId ?? 0n,
-          },
+          precomputedAttestation: commitment.attestation,
           publisherOverride: publisher,
         },
       );

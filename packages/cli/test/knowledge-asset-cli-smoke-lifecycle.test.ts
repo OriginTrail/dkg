@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { join } from 'node:path';
-import { runKaPublishLifecycle } from '../../../devnet/_bootstrap/ka-publish-lifecycle.js';
+import { KaPublishCommandError, resumeKaPublish, runKaPublishLifecycle } from './_helpers/ka-publish-lifecycle.js';
 import {
   openSmokeEnvironment,
   PRE_SIGNED_AUTHOR_ATTESTATION,
@@ -55,6 +55,38 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     }, dkgHome, 'attested', 'paper.nt', { preSignedAuthorAttestation: 'attestation.json' });
     await expect(attempt).rejects.toThrow('did not return an author digest');
     expect(steps).toEqual(['create']);
+  });
+
+  it('can resume the original pinned command after abort and flags uncertain submission', async () => {
+    const lifetime = new AbortController();
+    const authorDigest = '0x' + 'ca'.repeat(32);
+    const calls: string[][] = [];
+    const invoke = async (args: string[]) => {
+      calls.push(args);
+      lifetime.abort(new Error('paused'));
+      return { code: 0, stdout: JSON.stringify({ authorDigest }), stderr: '' };
+    };
+    const failure = await runKaPublishLifecycle(invoke, dkgHome, 'attested', 'paper.nt', {
+      subGraphName: 'notes', preSignedAuthorAttestation: 'attestation.json',
+    }, lifetime.signal).catch((error: unknown) => error);
+    if (!(failure instanceof KaPublishCommandError) || !failure.intent) throw failure;
+    expect(failure.outcome).toBe('not-submitted');
+    expect(calls).toHaveLength(1);
+    const { intent } = failure;
+    expect(intent.args).toEqual(['ka', 'publish', calls[0]![2], '--context-graph-id', 'attested',
+      '--sub-graph-name', 'notes', '--selected-author-agent-address', PRE_SIGNED_AUTHOR_ATTESTATION.address,
+      '--expected-author-digest', authorDigest, '--json']);
+    await resumeKaPublish(async args => {
+      calls.push(args);
+      const stdout = JSON.stringify({ status: 'confirmed', kaId: PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId });
+      return { code: 0, stdout, stderr: '' };
+    }, intent);
+    expect(calls.map(args => args[1])).toEqual(['create', 'publish']);
+    expect(calls[1]).toEqual(intent.args);
+    const timeout = new Error('timeout');
+    await expect(resumeKaPublish(async () => { throw timeout; }, intent)).rejects.toMatchObject({
+      intent, outcome: 'unknown', cause: timeout,
+    });
   });
 
   it('never starts publish when the test finishes during create', async () => {

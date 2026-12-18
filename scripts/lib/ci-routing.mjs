@@ -722,12 +722,6 @@ export const SUPPORT_PATH_ROUTES = Object.freeze([
     reason: 'RFC-64 Gate 2 adapter (started by the CLI) and the modules it loads',
   },
   {
-    // The packaged KA lifecycle smoke test runs the shared two-command publisher.
-    pattern: /^devnet\/_bootstrap\/ka-publish-lifecycle\.ts$/,
-    lanes: ['tornado_agent', 'bura_cli'],
-    reason: 'Devnet publisher and direct imports exercised by the packaged CLI smoke test',
-  },
-  {
     // Devnet harnesses are built on the agent, and agent tests, fixtures and
     // packages/agent/devnet import several of them. The Gate 0 lifecycle and
     // evidence harnesses (rfc64-persistence-lifecycle, _bootstrap) run in the

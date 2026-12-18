@@ -166,6 +166,9 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     // sole author AGENT_B — covered by publish-foreign-author-resolution.test.ts.)
     await expect(agent.publishFromFinalizedAssertion(CG, 'no-such-name')).rejects.toThrow(/is not finalized/);
 
+    const deploymentReads: string[] = [];
+    agent.chain.getEvmChainId = async () => { deploymentReads.push('chain'); return 31337n; };
+    agent.chain.getKnowledgeAssetsLifecycleAddress = async () => { deploymentReads.push('contract'); return DEPLOYMENT; };
     const signed = (merkleRoot: Uint8Array, kav10Address = DEPLOYMENT) => {
       const data = buildAuthorAttestationTypedData({
         chainId: 31337n, kav10Address, merkleRoot, authorAddress: AGENT_B,
@@ -181,11 +184,13 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     })).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining('Signed author digest changed') });
     expect(publishCalls).toHaveLength(0);
     expect(markerCalls).toHaveLength(0);
+    expect(deploymentReads).toEqual([]);
     const result = await agent.publishFromFinalizedAssertion(CG, NAME, {
       agentAddress: AGENT_B, expectedAuthorDigest: signed(MERKLE),
       clearSharedMemoryAfter: true,
     });
 
+    expect(deploymentReads).toEqual(['chain', 'contract']);
     expect(result.assertionUri).toBe(assertionUri);
     expect(markerCalls).toEqual([{
       contextGraphId: CG,

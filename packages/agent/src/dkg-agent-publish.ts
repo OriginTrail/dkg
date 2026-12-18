@@ -146,7 +146,7 @@ import { stripLiteral, jsonLdToQuads, type JsonLdContent } from './dkg-agent-uti
 import { PRIVATE_DATA_ANCHOR } from './dkg-agent-constants.js';
 
 
-import { authorCommitment, sealedAuthorDigest } from './sealed-author-digest.js';
+import { authorCommitment, sealedAuthorCommitment } from './sealed-author-digest.js';
 import { ContextGraphNotFoundError, InvalidContentError, type PreSignedAuthorAttestation, type PublishOpts, type PublishAsyncOpts, type PublishAsyncContent } from './dkg-agent-types.js';
 import { normalizePublishContextGraphId, isPublishAsyncQuadEnvelope, assertQuadArray } from './dkg-agent-helpers.js';
 import { readMaxKaNumberWithRetry, isTransientChainError } from './allocator.js';
@@ -3004,18 +3004,20 @@ export class PublishMethods extends DKGAgentBase {
           ?? await readFinalizeKaNumber(this.store, metaGraph, lifecycleUri, 'agent.assertionFinalize.reservedKaId') ?? 0n;
         reReservedKaId = (BigInt(ethers.getAddress(existingSeal.authorAddress)) << 96n) | reNum;
       }
+      const commitment = sealedAuthorCommitment(existingSeal, reReservedKaId);
+      const { attestation } = commitment;
       const supplied = opts?.preSignedAuthorAttestation;
       if (supplied && (
-        supplied.address.toLowerCase() !== existingSeal.authorAddress.toLowerCase()
-        || supplied.reservedKaId !== reReservedKaId
-        || (opts?.schemeVersion ?? AUTHOR_SCHEME_VERSION_V1) !== existingSeal.authorSchemeVersion
-        || ethers.hexlify(supplied.signature.r) !== ethers.hexlify(existingSeal.authorAttestationR)
-        || ethers.hexlify(supplied.signature.vs) !== ethers.hexlify(existingSeal.authorAttestationVS)
+        supplied.address.toLowerCase() !== attestation.authorAddress.toLowerCase()
+        || supplied.reservedKaId !== attestation.reservedKaId
+        || (opts?.schemeVersion ?? AUTHOR_SCHEME_VERSION_V1) !== attestation.schemeVersion
+        || ethers.hexlify(supplied.signature.r) !== ethers.hexlify(attestation.signature.r)
+        || ethers.hexlify(supplied.signature.vs) !== ethers.hexlify(attestation.signature.vs)
       )) {
         throw Object.assign(new Error('assertionFinalize: preSignedAuthorAttestation does not match existing seal'),
           { code: 'AUTHOR_ATTESTATION_CONFLICT' });
       }
-      const eip712Digest = sealedAuthorDigest(existingSeal, reReservedKaId);
+      const eip712Digest = commitment.digest;
       // Repair an interrupted finalize through the same commit protocol as a fresh seal.
       await commitFinalized(existingSeal.kaUal, existingSeal.authorAddress, existingSeal.assertionVersion, existingSeal.merkleRoot);
       return {

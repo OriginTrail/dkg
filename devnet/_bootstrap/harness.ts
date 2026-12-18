@@ -30,8 +30,8 @@ import {
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { ethers } from 'ethers';
-import { runKaPublishLifecycle, type KaPublishOptions, type CliResult, type PublishResult } from './ka-publish-lifecycle.js';
-export { KaPublishCommandError, parseLastJsonBlock, type CliResult, type PublishResult } from './ka-publish-lifecycle.js';
+import { runKaPublishLifecycle, type KaPublishOptions, type CliResult, type PublishResult } from '../../packages/cli/test/_helpers/ka-publish-lifecycle.js';
+export { KaPublishCommandError, resumeKaPublish, type KaPublishIntent, parseLastJsonBlock, type CliResult, type PublishResult } from '../../packages/cli/test/_helpers/ka-publish-lifecycle.js';
 import { contractInterface, findReceiptEvent, type TrackedContractName } from './contracts.js';
 import { AUTHORITY_CODE, askWithAuthorityRetry } from '../../scripts/lib/qa/authority-retry.mjs';
 import { selectBindings, type SparqlBindingCell } from './select-response.js';
@@ -84,7 +84,7 @@ export interface DevnetNode {
 export interface DevnetState {
   provider: ethers.JsonRpcProvider;
   hub: ethers.Contract;
-  addrs: Record<string, string>;
+  addrs: ContractAddresses;
   token: ethers.Contract;
   nft: ethers.Contract;
   kas: ethers.Contract;
@@ -287,6 +287,11 @@ const BOOTSTRAP = {
   ContextGraphWaiverStorage: 'optional-hub',
 } as const satisfies Partial<Record<TrackedContractName, 'configured' | 'asset' | 'hub' | 'optional-hub'>>;
 type CachedContractName = keyof typeof BOOTSTRAP;
+type OptionalContract = {
+  [K in CachedContractName]: typeof BOOTSTRAP[K] extends 'optional-hub' ? K : never;
+}[CachedContractName];
+export type ContractAddresses = Record<Exclude<CachedContractName, OptionalContract>, string>
+  & Partial<Record<OptionalContract, string>>;
 
 async function registryAddress(hub: ethers.Contract, name: string, registry: 'asset' | 'hub'): Promise<string> {
   const address = registry === 'asset' ? await hub.getAssetStorageAddress(name) : await hub.getContractAddress(name);
@@ -305,9 +310,9 @@ export async function requiredHubContract(
 export async function loadContractAddresses(
   provider: ethers.JsonRpcProvider,
   hubAddress: string,
-): Promise<{ hub: ethers.Contract; addrs: Record<string, string> }> {
+): Promise<{ hub: ethers.Contract; addrs: ContractAddresses }> {
   const hub = new ethers.Contract(hubAddress, contractInterface('Hub'), provider);
-  const addrs: Record<string, string> = {};
+  const addrs: Partial<ContractAddresses> = {};
   for (const name of Object.keys(BOOTSTRAP) as CachedContractName[]) {
     const source = BOOTSTRAP[name];
     if (source === 'configured') {
@@ -320,10 +325,12 @@ export async function loadContractAddresses(
       if (source !== 'optional-hub') throw err;
     }
   }
-  return { hub, addrs };
+  // The loop fills every key or propagates the lookup error, except optional-hub.
+  return { hub, addrs: addrs as ContractAddresses };
 }
 
-type ContractState = Pick<DevnetState, 'addrs' | 'provider'>;
+// Suites can also bind a subset or an explicitly resolved external contract.
+type ContractState = Pick<DevnetState, 'provider'> & { addrs: Record<string, string | undefined> };
 export function devnetHandles(state: ContractState) {
   return {
     token: contractAt(state, 'Token'),
@@ -377,7 +384,7 @@ export function contractAt(state: ContractState, ...args:
   [CachedContractName] | [string, ethers.Interface | ethers.InterfaceAbi]
 ): ethers.Contract {
   if (args.length === 1 && !Object.hasOwn(BOOTSTRAP, args[0])) {
-    throw new Error(`${args[0]} is not cached by bootstrap. Use requiredHubContract for PublishingConviction.`);
+    throw new Error(`${args[0]} is not cached by bootstrap. Resolve it separately before binding.`);
   }
   const addr = state.addrs[args[0]];
   if (!addr || addr === ethers.ZeroAddress) throw new Error(`contract ${args[0]} not resolved (not in Hub / not deployed)`);

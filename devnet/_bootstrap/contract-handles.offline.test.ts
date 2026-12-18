@@ -152,7 +152,7 @@ it('resolves PCA logic only on demand and preserves the RPC failure', async () =
     expect(addrs).not.toHaveProperty('PublishingConviction');
     expect(lookups).toEqual([]);
     // @ts-expect-error On-demand contracts are also rejected at runtime for untyped callers.
-    expect(() => contractAt({ provider, addrs }, 'PublishingConviction')).toThrow(/requiredHubContract/);
+    expect(() => contractAt({ provider, addrs }, 'PublishingConviction')).toThrow(/not cached by bootstrap/);
     const logic = await requiredHubContract({ hub, provider }, 'PublishingConviction');
     expect(await logic.getAddress()).toBe(address);
     expect(logic.interface.getFunction('registerAgents')).toBeTruthy();

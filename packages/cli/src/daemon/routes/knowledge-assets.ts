@@ -365,7 +365,7 @@ async function resolveFinalizeStorageLane(
   tokenAgentAddress?: string,
 ): Promise<{ agentAddress?: string }> {
   const tokenLane = scopedTokenStorageLane(tokenAgentAddress);
-  if (tokenLane.agentAddress) return tokenLane;
+  if (tokenLane.agentAddress && !finalizeOptions.preSignedAuthorAttestation) return tokenLane;
 
   const explicitAuthorLane = resolveAuthorAgentAddressFromFinalizeOptions(finalizeOptions, undefined)
     ?? finalizeOptions.preSignedAuthorAttestation?.address;
@@ -379,6 +379,21 @@ async function resolveFinalizeStorageLane(
       ? finalizeOptions.subGraphName
       : undefined;
   const baseOptions = subGraphName ? { subGraphName } : {};
+
+  const signed = finalizeOptions.preSignedAuthorAttestation;
+  if (signed) {
+    // history resolves legacy checksum spellings. Preserve that exact writer
+    // when retrying the signed reservation, even beside a default-lane seal.
+    const stored = await history.call(agent.assertion, contextGraphId, name, {
+      ...baseOptions, agentAddress: tokenLane.agentAddress ?? signed.address,
+    });
+    if (stored && isSameAgentAddress(stored.agentAddress, signed.address)
+      && stored.kaNumber === BigInt.asUintN(96, signed.reservedKaId).toString()
+      && (signed.reservedKaId >> 96n) === BigInt(signed.address)) {
+      return { agentAddress: stored.agentAddress };
+    }
+    return tokenLane;
+  }
 
   let defaultHistory: unknown;
   try {
@@ -482,23 +497,26 @@ function resolveInlineVmPublishOptions(
 type StandalonePublishRequest = {
   options: NormalizedFinalizedPublishOptions;
   author: { callerAgentAddress?: string; selectedAuthorAgentAddress?: string };
-} & ({ pinned: false } | { pinned: true; expectedAuthorDigest: string });
+};
+
+function resolveAuthorPin(
+  ctx: RequestContext, pin: unknown, nested: unknown, pinned = false,
+): string | undefined | null {
+  if (nested && typeof nested === 'object' && 'expectedAuthorDigest' in nested
+    || (pinned ? typeof pin !== 'string' || !/^0x[0-9a-f]{64}$/.test(pin) : pin !== undefined)) {
+    jsonResponse(ctx.res, 400, { error: 'expectedAuthorDigest requires a top-level lowercase 32-byte hex digest on vm/publish-pinned' });
+    return null;
+  }
+  return typeof pin === 'string' ? pin : undefined;
+}
 
 function resolveStandaloneVmPublishRequest(
   ctx: RequestContext,
   source: Record<string, unknown>,
   callerAgentAddress: string | undefined,
-  mode: 'publish' | 'publish-pinned' | 'publish-async',
 ): StandalonePublishRequest | null {
   if (!validateFinalizedAssertionPublishShape(source, ctx.res)) return null;
   const raw = source.options;
-  const pin = source.expectedAuthorDigest;
-  if ((mode === 'publish-pinned' && pin === undefined)
-    || (pin !== undefined && (mode !== 'publish-pinned' || typeof pin !== 'string' || !/^0x[0-9a-f]{64}$/.test(pin)))
-    || (raw && typeof raw === 'object' && 'expectedAuthorDigest' in raw)) {
-    jsonResponse(ctx.res, 400, { error: 'expectedAuthorDigest requires a top-level lowercase 32-byte hex digest on vm/publish-pinned' });
-    return null;
-  }
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
     if (!validateFinalizedAssertionPublishShape(raw as Record<string, unknown>, ctx.res)) return null;
     // GH#1786 — the author selector is a TOP-LEVEL field. `parseHttpFinalizedPublishOptions`
@@ -519,9 +537,7 @@ function resolveStandaloneVmPublishRequest(
   if (!selected.ok) return null;
   const author = { ...publishCallerHintLane(callerAgentAddress),
     ...(selected.value === undefined ? {} : { selectedAuthorAgentAddress: selected.value }) };
-  return typeof pin === 'string'
-    ? { options, author, pinned: true, expectedAuthorDigest: pin }
-    : { options, author, pinned: false };
+  return { options, author };
 }
 
 const SELECTED_AUTHOR_FIELD = "selectedAuthorAgentAddress";
@@ -718,10 +734,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       alsoPublishVm,
       awaitCuratorAck,
     } = parsed;
-    if (parsed.expectedAuthorDigest !== undefined
-      || (alsoPublishVm !== null && typeof alsoPublishVm === 'object' && 'expectedAuthorDigest' in alsoPublishVm)) {
-      return jsonResponse(res, 400, { error: 'expectedAuthorDigest requires standalone vm/publish-pinned' });
-    }
+    if (resolveAuthorPin(ctx, parsed.expectedAuthorDigest, alsoPublishVm) === null) return;
     // No legacy alias: product callers must name the lifecycle transition.
     // `alsoShareSwm: true` is the only accepted create-route flag for advancing
     // a sealed WM assertion into SWM. The async/sync publish preflight relies on
@@ -1404,7 +1417,8 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             operatorActionRequired: publisherAvailability.operatorActionRequired,
           });
         }
-        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress, verb);
+        if (resolveAuthorPin(ctx, parsed.expectedAuthorDigest, parsed.options) === null) return;
+        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress);
         if (request === null) return;
         admissionOptions = {
           ...request.options,
@@ -1458,7 +1472,9 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       try {
         // Validate the request shape + normalize options BEFORE the publish (PR
         // #971): this is a standalone request, so a 400 here mutates nothing.
-        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress, verb);
+        const pin = resolveAuthorPin(ctx, parsed.expectedAuthorDigest, parsed.options, verb === 'publish-pinned');
+        if (pin === null) return;
+        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress);
         if (request === null) return;
         const opts = request.options;
         // #1116: registration moved from seal-time to publish-time, but it must
@@ -1473,7 +1489,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // propagate to the precondition/500 mapping below unchanged.
         let pub: FinalizedPublishResult;
         const publishOptions = { subGraphName, ...opts, ...request.author,
-          ...(request.pinned ? { expectedAuthorDigest: request.expectedAuthorDigest } : {}) };
+          ...(pin === undefined ? {} : { expectedAuthorDigest: pin }) };
         try {
           pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, publishOptions);
         } catch (firstErr: any) {
