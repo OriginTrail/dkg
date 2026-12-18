@@ -123,6 +123,44 @@ it('rejects unusable local identities and arbitrary SPARQL', () => {
   for (const peer of ['bad"', 'unknown', '']) expect(() => peerPromotionQuery(peer, 'scope')).toThrow();
 });
 
+it('withholds a private page if access is revoked during the last trust query', async () => {
+  const store = new OxigraphStore();
+  const caller = '0x' + '12'.repeat(20);
+  let allowed = true;
+  const reader = {
+    store, peerId: '12D3own', keepsContextGraphLocally: () => true, contextGraphExists: async () => true,
+    resolveContextGraphReadAuthority: async () => allowed
+      ? { outcome: 'allowed', grantScope: 'caller', source: 'registered' }
+      : { outcome: 'denied', source: 'registered', reason: 'private' },
+    resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }),
+    assertSharedMemoryQueryReadinessV1: () => {},
+    query: async () => ({ bindings: [{ op: 'urn:private', subject: 'urn:ka', agent: toAgentDid(caller),
+      ts: '2026-01-01T00:00:00Z', g: 'did:dkg:context-graph:private/_shared_memory_meta' }] }),
+  };
+  const load = () => readPeerPromotions(reader as never, null, 'private', caller);
+  const paused = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  try {
+    expect(await load()).toMatchObject([{ eventUri: 'urn:private' }]);
+    const query = store.query.bind(store);
+    vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {
+      expect(args[0]).toContain('chainEvidenceMode');
+      paused.resolve();
+      await release.promise;
+      return query(...args);
+    });
+    const page = load();
+    await Promise.race([paused.promise, page.then(() => { throw new Error('trust query skipped'); })]);
+    allowed = false;
+    release.resolve();
+    expect(await page).toEqual([]);
+  } finally {
+    release.resolve();
+    vi.restoreAllMocks();
+    await store.close();
+  }
+});
+
 it('requires finalized scoped admission before reading any catalog and honors a later query denial', async () => {
   const caller = '0x' + '12'.repeat(20);
   const catalog = vi.spyOn(live, 'readRemoteCatalogSealsV1').mockResolvedValue({ rows: [], unknownScope: false });

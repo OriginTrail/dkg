@@ -237,6 +237,9 @@ export async function readPeerPromotionPage(
   // An import can start during the subsequent seal and admission reads.
   if (events.size && !await admitted()) return { events: [] };
   await assertPublicSnapshotQueryTrust(agent.store, contextGraphId, chainEvidenceMode, { signal });
+  // Membership can be revoked while the trust query is pending. Keep
+  // admission as the final asynchronous operation before releasing rows.
+  if (events.size && !await admitted()) return { events: [] };
   signal?.throwIfAborted();
   if (unknown) {
     if (!events.size) throw Object.assign(new Error('Applied catalog head unavailable'), { code: 'CATALOG_HEAD_UNAVAILABLE' });

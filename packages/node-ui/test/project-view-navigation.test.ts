@@ -843,15 +843,17 @@ describe('ProjectView entity detail navigation', () => {
 
   it('clears peer activity after revocation without a stream event, and pauses outside Overview', async () => {
     const previous = useAgentsStore.getState().nodeStatus;
-    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const read = vi.fn();
+    const previousFetch = vi.mocked(fetch).getMockImplementation();
     const row = { eventUri: 'urn:private', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
       subjectUri: 'urn:ka', kind: 'promoted' as const };
     let allowed = true;
     try {
       vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-      read.mockImplementation(async () => {
-        if (!allowed) throw Object.assign(new Error('access denied'), { status: 403 });
-        return { events: [row], retryable: false };
+      vi.mocked(fetch).mockImplementation(async (url, init) => {
+        if (!String(url).endsWith('/api/query/peer-promotions')) return previousFetch!(url, init);
+        read();
+        return Response.json({ events: allowed ? [row] : [] });
       });
       await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
       await flush();
@@ -867,7 +869,7 @@ describe('ProjectView entity detail navigation', () => {
       expect(read).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
-      read.mockRestore();
+      vi.mocked(fetch).mockImplementation(previousFetch!);
       await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
     }
   });
