@@ -1570,10 +1570,6 @@ export class DKGPublisher implements Publisher {
     return undefined;
   }
 
-  private withWriteLocks<T>(keys: string[], fn: () => Promise<T>): Promise<T> {
-    return withKeyedLocks(this.writeLocks, keys, fn);
-  }
-
   /** Coordinate first-time finalize reservations with ordinary creation. */
   withAvailableAssertionSlot<T>(
     contextGraphId: string, name: string, author: string, subGraphName: string | undefined, number: bigint,
@@ -1597,6 +1593,10 @@ export class DKGPublisher implements Publisher {
       () => withPinnedSwmScope(this.writeLocks, this.graphManager.sharedMemoryUri(contextGraphId, subGraphName),
         () => withPinnedSwmLock(this.writeLocks, swmKaWriteLockKey(contextGraphId, subGraphName, kaUal),
           owner => submit(() => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName), owner))));
+  }
+
+  private withWriteLocks<T>(keys: string[], fn: () => Promise<T>): Promise<T> {
+    return withKeyedLocks(this.writeLocks, keys, fn);
   }
 
   private withAssertionLifecycleWriteLock<T>(
