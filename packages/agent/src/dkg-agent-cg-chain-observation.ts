@@ -35,7 +35,8 @@ import {
 } from './context-graph-storage-discovery.js';
 import { refutesOnChainBinding, refutesOptedOutBinding } from './context-graph-claim-proof.js';
 import { compareSavedAnchor, proveContextGraphReplacement } from './context-graph-replacement-proof.js';
-import { resetDormantBinding, resetReplacedGraphProgress } from './vm-reconcile-cursor-reset.js';
+import { resetObservedSubscription } from './context-graph-subscription-policy.js';
+import { resetReplacedGraphProgress } from './vm-reconcile-cursor-reset.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { ContextGraphSub } from './dkg-agent-types.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -187,13 +188,18 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         if (admission === 'merge') return this.applyObservedGraphFacts(incoming, options, 'merge');
         const unchanged = () => this.onChainContextGraphFacts.get(record.contextGraphId) === previous;
         const saved = anchor.saved;
-        // A rejected competing row may be followed by the exact original
-        // at its saved canonical block. Preserve its progress without
-        // requiring the unsupported pinned lookup that rejected the fork.
-        if (anchor.pending && saved?.observedAtHash && record.observedAtHash === saved.observedAtHash
-          && record.observedAtBlock === saved.observedAtBlock
-          && previous && sameOnChainContextGraphFacts(previous, incoming)
-          && sameOnChainContextGraphFacts(onChainContextGraphFactsFromObservation(saved), incoming)
+        // A range-only RPC can withdraw a competing row. It cannot authorize
+        // even a change in active status or advance the disputed checkpoint.
+        const original = anchor.pending && saved && previous && sameOnChainContextGraphFacts(previous, incoming)
+          && sameOnChainContextGraphFacts(onChainContextGraphFactsFromObservation(saved), incoming);
+        const exactAnchor = saved && record.observedAtHash === saved.observedAtHash
+          && record.observedAtBlock === saved.observedAtBlock;
+        if (original && saved && !saved.forkFenced && !chain.readContextGraphBlockHash
+          && !chain.readCanonicalContextGraphStorageEntry && !chain.isReceiptBlockFinalAndCanonical
+          && (exactAnchor || record.observedAtBlock > saved.observedAtBlock)) {
+          return { isNew: false, changed: false, checkpoint: 'retain' };
+        }
+        if (original && exactAnchor && saved?.observedAtHash
           && await chain.isReceiptBlockFinalAndCanonical?.({
             blockNumber: saved.observedAtBlock, blockHash: saved.observedAtHash,
           }, { signal: anchor.signal })) {
@@ -210,7 +216,11 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
           return { isNew: false, changed: false, checkpoint: 'skip' };
         }
         if (continuity === 'replaced') await anchor.requireProof();
-        if (continuity === 'replaced' || saved?.forkFenced) {
+        // Ancestry authenticates the anchor, not the number-based range
+        // reads. Keep the original unchanged or verify the full row by hash.
+        if (continuity === 'same' && original && !saved?.forkFenced)
+          return { isNew: false, changed: false, checkpoint: 'retain' };
+        if (continuity === 'replaced' || saved?.forkFenced || anchor.pending) {
           const checkpoint = await proveContextGraphReplacement(chain, record, anchor.blockHash, anchor.signal);
           anchor.signal?.throwIfAborted();
           if (checkpoint !== 'replace') return { isNew: false, changed: false,
@@ -265,11 +275,12 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
       // name and access policy. They cannot authenticate a fork transition.
       return { isNew: false, changed: false };
     }
+    const refuted = (id: string, row: ContextGraphSub) => incoming.nameHash === null
+      ? refutesOptedOutBinding(row, incoming.onChainId, previous?.nameHash)
+      : incoming.nameHash !== undefined && refutesOnChainBinding(id, row, incoming.onChainId,
+        incoming.nameHash, key => this.isWireIdKeyedSubscription(key));
     if (options.source === 'event' && ((previous && onChainContextGraphIdentityDiffers(previous, incoming))
-      || [...this.subscribedContextGraphs].some(([id, row]) => incoming.nameHash === null
-        ? refutesOptedOutBinding(row, incoming.onChainId, previous?.nameHash)
-        : incoming.nameHash !== undefined && refutesOnChainBinding(id, row, incoming.onChainId,
-          incoming.nameHash, key => this.isWireIdKeyedSubscription(key))))) {
+      || [...this.subscribedContextGraphs].some(([id, row]) => refuted(id, row)))) {
       // A live log is only a hint. A conflicting saved identity must go
       // through the same serialized, hash-pinned reset as a storage scan.
       this.chainPoller?.retireInitialContextGraph(incoming.onChainId, false);
@@ -297,17 +308,11 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
       // the canonical setter so in-flight work cannot advance the new row.
       for (const [id, row] of this.subscribedContextGraphs) {
         if (row.onChainId !== incoming.onChainId) continue;
-        // An inactive projection can represent a saved subscription waiting
-        // for an activation slot. Never project that row as a deletion.
-        this.forceClearVmReconcileStateForContextGraph(id);
-        const active = Boolean(row.subscribed || row.coreHosted);
-        this.setContextGraphSubscription(id, { ...row, lastReconciledOrdinal: 0 }, { persist: active });
-        if (!active) {
-          // Preserve capped subscription intent even if this event leaves
-          // the numeric binding in place. A later unbind is queued after it.
-          void resetDormantBinding(this, this.config.contextGraphSubscriptionStore, id, row.onChainId, false)
-            .catch(error => this.log.warn(ctx, 'Failed to reset dormant subscription ' + id + ': ' + String(error)));
-        }
+        // Unbinding below also resets progress. Issue just one queued
+        // write for a refuted row so the two changes cannot diverge.
+        if (refuted(id, row)) continue;
+        resetObservedSubscription(this, this.config.contextGraphSubscriptionStore, id, row, false,
+          error => this.log.warn(ctx, 'Failed to reset dormant subscription ' + id + ': ' + String(error)));
       }
     }
     // The chain now says what this id commits: drop any binding it refutes

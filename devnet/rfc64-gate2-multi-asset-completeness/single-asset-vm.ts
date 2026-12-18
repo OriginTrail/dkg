@@ -325,7 +325,7 @@ export async function runSingleVm(
     receiverReady: { processId: receiverReady.processId, peerId: receiverReady.peerId },
     numericId: config.numericId, successorDigest, policyDigest,
     applied: {
-      currentCatalogHeadDigest: successorDigest,
+      currentCatalogHeadDigest: digest(applied.currentCatalogHeadDigest, 'applied catalog head'),
       appliedInventoryDigest: digest(applied.appliedInventoryDigest, 'applied inventory'),
       inventoryRowCount: string(applied.inventoryRowCount, 'inventory row count'),
     },

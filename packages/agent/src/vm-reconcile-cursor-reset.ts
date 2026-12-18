@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { resetDormantBinding } from './context-graph-subscription-policy.js';
 import { withKeyedLocks } from '@origintrail-official/dkg-publisher';
 import { refutesOnChainBinding, refutesOptedOutBinding } from './context-graph-claim-proof.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -42,21 +43,6 @@ export async function saveSelectedCursor(
   const key = JSON.stringify([record.deploymentId, record.contextGraphId, record.onChainContextGraphId]);
   await withKeyedLocks(locks, [key], async () => {
     if (current()) await store.saveSelectedVmReconcileCursor!(record);
-  });
-}
-
-// A dormant row describes activation, not durable membership. Only patch
-// an existing saved intent, in queue order with unsubscribe and rebind.
-export async function resetDormantBinding(
-  agent: DKGAgent, store: ResolvedDKGAgentConfig['contextGraphSubscriptionStore'],
-  id: string, expected: string | undefined, refuted: boolean, valid: () => boolean = () => true,
-) {
-  if (!store || !expected) return;
-  await agent.enqueueContextGraphSubscriptionPersistWrite(id, async () => {
-    const saved = (await store.loadAll()).find(record => record.id === id);
-    if (valid() && saved?.onChainId === expected && (saved.subscribed || saved.coreHosted)) {
-      await store.save({ ...saved, lastReconciledOrdinal: 0, ...(refuted && { onChainId: undefined }) });
-    }
   });
 }
 

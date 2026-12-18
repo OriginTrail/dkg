@@ -1,4 +1,4 @@
-import { resetDormantBinding, loadSelectedWatermark, saveSelectedCursor, cursorResolutionGuard, cursorResetPending } from './vm-reconcile-cursor-reset.js';
+import { loadSelectedWatermark, saveSelectedCursor, cursorResolutionGuard, cursorResetPending } from './vm-reconcile-cursor-reset.js';
 import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -18,7 +18,7 @@ import { vmReconcilePausesFor } from './internal/vm-reconcile-pauses.js';
 import {
   isCanonicalAuthoritativeContextGraphId, localContextGraphIdMatchesCommittedNameHash,
 } from './context-graph-binding-state.js';
-import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
+import { isAdmittedContextGraphSubscription, resetObservedSubscription } from './context-graph-subscription-policy.js';
 import { normalizeContextGraphNameHash } from './context-graph-name-candidate.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { createSwmHostModeHandler } from './internal/gossip/host-mode-handler.js';
@@ -2721,13 +2721,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
   unbindSubscriptionOnChainId(this: DKGAgent, localCgId: string, mode: 'explicit' | 'chain' = 'explicit'): void {
     const sub = this.subscribedContextGraphs.get(localCgId);
     if (sub === undefined) return;
-    this.forceClearVmReconcileStateForContextGraph(localCgId);
-    const dormant = mode === 'chain' && !sub.subscribed && !sub.coreHosted;
-    this.setContextGraphSubscription(localCgId, { ...sub, onChainId: undefined, lastReconciledOrdinal: 0 }, { persist: !dormant });
-    if (dormant) {
-      void resetDormantBinding(this, this.config.contextGraphSubscriptionStore, localCgId, sub.onChainId, true)
-        .catch(error => this.log.warn(createOperationContext('system'), 'Failed to reset dormant subscription ' + localCgId + ': ' + String(error)));
+    if (mode === 'chain') {
+      resetObservedSubscription(this, this.config.contextGraphSubscriptionStore, localCgId, sub, true,
+        error => this.log.warn(createOperationContext('system'), 'Failed to reset dormant subscription ' + localCgId + ': ' + String(error)));
+      return;
     }
+    this.forceClearVmReconcileStateForContextGraph(localCgId);
+    this.setContextGraphSubscription(localCgId, { ...sub, onChainId: undefined, lastReconciledOrdinal: 0 }, { persist: true });
   }
 
   /**

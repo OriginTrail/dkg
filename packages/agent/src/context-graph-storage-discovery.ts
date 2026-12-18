@@ -91,7 +91,7 @@ export interface ContextGraphStorageDiscoveryApplyResult {
   /** Any recorded fact for the id changed. */
   readonly changed: boolean;
   /** Transient proof failure retries the page. An unsupported proof retries on the next refresh. */
-  readonly checkpoint?: 'defer' | 'retry-on-refresh' | 'replace' | 'verified' | 'skip' | 'merge';
+  readonly checkpoint?: 'defer' | 'retry-on-refresh' | 'replace' | 'verified' | 'retain' | 'skip' | 'merge';
 }
 
 /** Where an applied record came from: a chain read, or the durable checkpoint. */
@@ -448,8 +448,11 @@ export class ContextGraphStorageDiscovery {
         break;
       }
       if (result.checkpoint === 'skip') continue;
-      if (result.checkpoint === 'replace' || result.checkpoint === 'verified') pending.delete(record.contextGraphId);
-      if (result.checkpoint === 'replace' || result.checkpoint === 'verified') admitted = true;
+      if (result.checkpoint === 'replace' || result.checkpoint === 'verified' || result.checkpoint === 'retain') {
+        pending.delete(record.contextGraphId);
+        admitted = true;
+        if (result.checkpoint === 'retain') continue;
+      }
       const existing = entries.get(record.contextGraphId);
       if (result.checkpoint === 'replace' || !existing || existing.observedAtBlock <= record.observedAtBlock) {
         entries.set(record.contextGraphId, result.checkpoint === 'replace' || existing?.forkFenced

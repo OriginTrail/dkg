@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
+import { resetDormantBinding } from '../src/context-graph-subscription-policy.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ContextGraphLiveAuthorityUnsupportedError, MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent, createInMemoryContextGraphStorageDiscoveryStore } from '../src/index.js';
@@ -731,4 +732,79 @@ it('clears a rejected conflict on a later proven continuation without discarding
   vi.spyOn(node, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
   expect((await node.resolveSelectedVmReconcileTarget(id, () => true)).watermarkBefore).toBe(19);
   expect(cursor().watermark).toBe(19);
+});
+
+it.each([0, 2])('reopens only the saved row after a transient range-only conflict (+%s)', async delta => {
+  const { node, chain, page, retired, store, cursor } = await setup(true);
+  const slot = retired.contextGraphId;
+  const refresh = () => node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  Object.assign(chain, { readContextGraphBlockHash: undefined, readCanonicalContextGraphStorageEntry: undefined,
+    getContextGraphAuthoritySnapshot: undefined, isReceiptBlockFinalAndCanonical: undefined });
+  const before = (await store.load())!.entries;
+  await refresh();
+  expect(await store.load()).toMatchObject({ pending: [slot], entries: before });
+  node.subscribeToContextGraph(slot, { syncMode: 'on-demand' });
+  await expect(node.resolveContextGraphOnChainIdReference(slot)).resolves.toEqual({ kind: 'as-given' });
+  await expect(node.resolveContextGraphOnChainIdReference('#' + slot)).resolves.toMatchObject({ kind: 'unavailable' });
+  expect(node.getSubscribedContextGraphs().get(slot)?.onChainId).toBeUndefined();
+  const restored = { ...page, entries: [retired], anchorBlockNumber: page.anchorBlockNumber + 1 + delta,
+    anchorBlockHash: delta ? ethers.id('later') : page.anchorBlockHash };
+  vi.mocked(chain.readContextGraphStorageRange)
+    .mockResolvedValueOnce({ ...restored, entries: [{ ...retired, active: false }] })
+    .mockResolvedValue(restored);
+  await refresh();
+  expect(await store.load()).toMatchObject({ pending: [slot], entries: before });
+  await refresh();
+  expect(await store.load()).not.toHaveProperty('pending');
+  expect((await store.load())!.entries).toEqual(before);
+  await expect(node.resolveContextGraphOnChainIdReference('#' + slot)).resolves.toMatchObject({ kind: 'resolved' });
+  expect(cursor().watermark).toBe(19);
+});
+
+it('requires a matching hash-pinned row before a continuation can change disputed facts', async () => {
+  const { node, chain, page, retired, store, cursor } = await setup(true);
+  const refresh = () => node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  const pin = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValue(retired);
+  await refresh();
+  const anchorBlockHash = ethers.id('later');
+  const inactive = { ...retired, active: false };
+  vi.mocked(chain.readContextGraphStorageRange).mockResolvedValue({
+    ...page, entries: [inactive], anchorBlockNumber: page.anchorBlockNumber + 2, anchorBlockHash,
+  });
+  vi.spyOn(chain, 'readContextGraphBlockHash').mockResolvedValue(page.anchorBlockHash);
+  vi.spyOn(chain, 'isReceiptBlockFinalAndCanonical').mockResolvedValue(true);
+  await refresh();
+  expect(pin.mock.calls.at(-1)?.[1]).toBe(anchorBlockHash);
+  expect(await store.load()).toMatchObject({ pending: [retired.contextGraphId], entries: [{ active: true }] });
+  pin.mockResolvedValue(inactive);
+  await refresh();
+  expect(await store.load()).not.toHaveProperty('pending');
+  expect(await store.load()).toMatchObject({ entries: [{ active: false, observedAtHash: anchorBlockHash }] });
+  expect(cursor().watermark).toBe(19);
+});
+
+it.each(['unsubscribe', 'rebind'])('queues a single dormant reset behind a concurrent %s', async action => {
+  const { node, id, subscriptions, save } = await setup();
+  const row = node.getSubscribedContextGraphs().get(id)!;
+  await node.persistDiscoveredContextGraphSubscriptionStrict(id, row);
+  const saved = subscriptions.get(id)!;
+  expect(saved.onChainId).toBeDefined();
+  const load = vi.fn(async (key: string) => subscriptions.get(key) ?? null);
+  const store = { save, load, loadAll: vi.fn(async () => [...subscriptions.values()]), delete: async () => {} };
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const prior = node.enqueueContextGraphSubscriptionPersistWrite(id, async () => {
+    await hold;
+    if (action === 'unsubscribe') subscriptions.delete(id);
+    else subscriptions.set(id, { ...saved, onChainId: '77', lastReconciledOrdinal: 9 });
+  });
+  const reset = resetDormantBinding(node, store, id, saved.onChainId, true);
+  save.mockClear();
+  release();
+  await Promise.all([prior, reset]);
+  expect(load).toHaveBeenCalledExactlyOnceWith(id);
+  expect(store.loadAll).not.toHaveBeenCalled();
+  expect(save).not.toHaveBeenCalled();
+  if (action === 'unsubscribe') expect(subscriptions.has(id)).toBe(false);
+  else expect(subscriptions.get(id)).toMatchObject({ onChainId: '77', lastReconciledOrdinal: 9 });
 });

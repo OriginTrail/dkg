@@ -159,6 +159,10 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     if (this.chain.chainId === 'none') return parsed.explicit ? { kind: 'unsupported', onChainId } : AS_GIVEN;
     // `#` is not a Context Graph id character: only a bare number can key a row.
     const literalRow = () => (parsed.explicit ? undefined : this.subscribedContextGraphs.get(onChainId));
+    // Only a binding to this slot could be a numeric alias. A dispute
+    // cannot override an independent, literal subscription key.
+    const direct = literalRow();
+    if (direct && direct.onChainId !== onChainId) return AS_GIVEN;
 
     // Discovery's facts answer offline. The live `ContextGraphCreated` event
     // alone does not say whether the graph is still active, so read then too.
