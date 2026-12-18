@@ -108,8 +108,10 @@ export const UNFOLLOWED_LOADS = new Map([
     'the explicitly configured external Java executable running a locally hash-pinned Blazegraph JAR; lifecycle tests use process.execPath with inline code, not a repository entry point; the launcher and its callers already select the agent lane'],
   // Programs a child-process call runs that no reading identifies: tools, or
   // node running the file named.
-  ['devnet/rfc64-gate2-multi-asset-completeness/two-agent-harness.ts: ...preload',
-    'gate2Launch runs tsx and the Gate 2 runtime-load-hook before the built CLI entry. Gate 2 and CLI sources both select bura_cli.'],
+  ["devnet/rfc64-gate2-multi-asset-completeness/two-agent-harness.ts: ...(fault ? ['--import', fault.preload] : [])",
+    'the integration fault fixture adds only test/failed-head.ts, covered explicitly by the bura_cli routing test'],
+  ["devnet/rfc64-gate2-multi-asset-completeness/test/runtime-provenance.test.ts: resolve(gate, 'launch-public-vm.ts')",
+    'a temporary copy of the public launcher under test. The original and the fixture both route to bura_cli'],
   ['devnet/rfc64-gate1-public-open/agent-child.ts: options.spawn.command',
     "the process its caller configures: run.ts starts the Gate 1 adapter process beside it under tsx; its tests start fixtures"],
   ['packages/adapter-hermes/pytests/run-pytest.mjs: cmd', 'the Python interpreters it probes and runs pytest with (-m pytest)'],

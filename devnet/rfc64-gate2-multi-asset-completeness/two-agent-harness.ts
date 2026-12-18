@@ -7,7 +7,7 @@ import process from 'node:process';
 
 import { readCleanRepositoryHead } from '../rfc64-persistence-lifecycle/evidence.js';
 import { ChildProcessRegistry } from '../rfc64-persistence-lifecycle/process-lifecycle.js';
-import { Gate2AgentChild, type Gate2AgentChildOptions, type Gate2ReadyEvent } from './agent-child.js';
+import { Gate2AgentChild, type Gate2ReadyEvent } from './agent-child.js';
 import {
   assertGate2RuntimeManifestEqualV1,
   buildGate2RuntimeManifestV1,
@@ -82,7 +82,7 @@ type LaunchInput = {
   | { readonly role: 'receiver'; readonly finalizedMode: FinalizedMode }
 );
 
-export function gate2Launch(input: LaunchInput) {
+function gate2Launch(input: LaunchInput) {
   const masterKeyHex = input.masterKeyHex ?? ROLE_MASTER_KEYS[input.role];
   if (!/^[0-9a-f]{64}$/u.test(masterKeyHex)) {
     throw new TypeError('harness agent masterKeyHex must be 32 lowercase hex bytes');
@@ -113,8 +113,6 @@ export function gate2Launch(input: LaunchInput) {
       eventTimeoutMs: input.eventTimeoutMs ?? PROCESS_TIMEOUT_MS,
       expectedKind: input.finalizedMode.kind, expectedChainId: expectedNetwork(input.finalizedMode),
     },
-    preload: ['--import', 'tsx', '--import', RUNTIME_LOAD_HOOK],
-    command: [CLI_ENTRY, 'rfc64-gate2-adapter', input.role],
     cwd: input.repoRoot,
     env: {
       ...childEnv,
@@ -147,25 +145,33 @@ export function gate2Launch(input: LaunchInput) {
   };
 }
 
-export function spawnGate2HarnessAgentV1(input: LaunchInput): Gate2AgentChild {
-  return launchGate2Child(gate2Launch(input));
+interface Gate2Fixture {
+  readonly fault?: { preload: string; scan: string };
+  readonly legacy?: { wire: object | 'none'; expectedKind: 'vm' | 'off'; expectedChainId: string | null };
+  readonly timeout: number;
 }
 
-/** Normal and fault-injected processes share tracking and cleanup. */
-export function launchGate2Child(
-  launch: Omit<ReturnType<typeof gate2Launch>, 'env' | 'tracking'> & {
-    env: NodeJS.ProcessEnv;
-    tracking: Omit<Gate2AgentChildOptions, 'child'> & { eventTimeoutMs: number };
-    timeout?: number;
-  },
-): Gate2AgentChild {
-  const { eventTimeoutMs } = launch.tracking;
-  if (!Number.isSafeInteger(eventTimeoutMs) || eventTimeoutMs < 1) throw new TypeError('Invalid eventTimeoutMs');
-  const { preload, command, cwd, env } = launch;
-  const child = spawn(process.execPath, [...preload, ...command], {
-    cwd, env, ...(launch.timeout !== undefined && { timeout: launch.timeout, killSignal: 'SIGKILL' as const }),
+export function spawnGate2HarnessAgentV1(input: LaunchInput, fixture?: Gate2Fixture): Gate2AgentChild {
+  const { tracking, cwd, env: base } = gate2Launch(input);
+  if (!Number.isSafeInteger(tracking.eventTimeoutMs) || tracking.eventTimeoutMs < 1) throw new TypeError('Invalid eventTimeoutMs');
+  const env: NodeJS.ProcessEnv = { ...base };
+  const { fault, legacy } = fixture ?? {};
+  if (fault) env.GATE2_TEST_SCAN = fault.scan;
+  if (legacy) {
+    if (legacy.wire === 'none') delete env.DKG_RFC64_GATE2_FINALIZED_VM_CONFIG;
+    else env.DKG_RFC64_GATE2_FINALIZED_VM_CONFIG = JSON.stringify(legacy.wire);
+    env.DKG_RFC64_GATE2_NETWORK_CHAIN_ID = legacy.expectedChainId ?? 'none';
+    tracking.expectedKind = legacy.expectedKind;
+    tracking.expectedChainId = legacy.expectedChainId;
+  }
+  const child = spawn(process.execPath, [
+    '--import', 'tsx', '--import', RUNTIME_LOAD_HOOK,
+    ...(fault ? ['--import', fault.preload] : []),
+    CLI_ENTRY, 'rfc64-gate2-adapter', input.role,
+  ], {
+    cwd, env, ...(fixture && { timeout: fixture.timeout, killSignal: 'SIGKILL' as const }),
   });
-  return new Gate2AgentChild({ child, ...launch.tracking });
+  return new Gate2AgentChild({ child, ...tracking });
 }
 
 export async function connectGate2HarnessAgentsV1(

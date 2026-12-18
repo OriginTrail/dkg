@@ -55,6 +55,7 @@ function harness(
   options: {
     now?: () => number;
     apply?: (record: ContextGraphStorageDiscoveryRecord) => void;
+    deferId?: string;
     pageSize?: number | 'default';
   } = {},
 ) {
@@ -72,6 +73,9 @@ function harness(
       return readRange(fromId, maxIds, signal);
     },
     apply: (record, origin) => {
+      if (origin === 'read' && options.deferId === record.contextGraphId) {
+        return { isNew: false, changed: false, checkpoint: 'defer' };
+      }
       options.apply?.(record);
       (origin === 'checkpoint' ? restored : applied).push(record.contextGraphId);
       const isNew = !known.has(record.contextGraphId);
@@ -95,6 +99,23 @@ function harness(
 }
 
 describe('ContextGraphStorageDiscovery', () => {
+  it('resumes both cursors at the first deferred record across restarts', async () => {
+    const chain = await chainWith(3);
+    const store = new RecordingStore();
+    const first = harness(chain, store, { deferId: '2' });
+    expect(await first.discovery.discover()).toMatchObject({ nextId: 2n, complete: false });
+    const second = harness(chain, store);
+    expect(await second.discovery.discover()).toMatchObject({ nextId: 4n, complete: true });
+    expect(second.restored).toEqual(['1']);
+    expect(second.applied).toEqual(['2', '3']);
+    const refresh = harness(chain, store, { deferId: '2' });
+    expect(await refresh.discovery.refresh({ minimumIntervalMs: 0 })).toMatchObject({ complete: false });
+    expect(refresh.applied).toEqual(['1']);
+    const retry = harness(chain, store);
+    expect(await retry.discovery.refresh({ minimumIntervalMs: 0 })).toMatchObject({ complete: true });
+    expect(retry.applied).toEqual(['2', '3']);
+  });
+
   it('enumerates every id in durable pages on a fresh pass', async () => {
     const chain = await chainWith(40);
     const store = new RecordingStore();

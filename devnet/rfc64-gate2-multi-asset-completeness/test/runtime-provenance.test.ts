@@ -197,9 +197,9 @@ test('public launcher calls execute and publishes the VM result to a fresh path'
       if (mode !== 'public') throw Error('public mode required');
       return {
         authorReady: { processId: 1, peerId: 'a' }, receiverReady: { processId: 2, peerId: 'b' },
-        numericId: { output: '17' }, policyDigest: 'policy', successorDigest: 'head',
-        applied: { appliedInventoryDigest: 'inventory', inventoryRowCount: 1 },
-        vmGraph: 'urn:public:17', vm: { tripleCount: 1, projectionNQuads: ['projection'] }, metadata: []
+        numericId: '17', policyDigest: 'policy', successorDigest: 'head',
+        applied: { appliedInventoryDigest: 'inventory', inventoryRowCount: '1', currentCatalogHeadDigest: 'head' },
+        vmGraph: 'urn:public:17', vm: { tripleCount: 1, projectionNQuads: 'projection' }, metadata: []
       };
     }
   `);
@@ -212,5 +212,5 @@ test('public launcher calls execute and publishes the VM result to a fresh path'
   assert.equal(proof.chain.numericContextGraphId, '17');
   assert.equal(proof.catalog.headDigest, 'head');
   assert.equal(proof.verifiableMemory.graph, 'urn:public:17');
-  assert.deepEqual(proof.verifiableMemory.exactProjection, ['projection']);
+  assert.equal(proof.verifiableMemory.exactProjection, 'projection');
 });

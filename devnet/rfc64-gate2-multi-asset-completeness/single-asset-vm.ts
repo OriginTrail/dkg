@@ -104,10 +104,22 @@ function vmFixture(scenario: 'public' | 'private') {
   };
 }
 
+interface VerifiedVmEvidence {
+  authorReady: { processId: number; peerId: string };
+  receiverReady: { processId: number; peerId: string };
+  numericId: string | null;
+  successorDigest: string;
+  policyDigest: string;
+  applied: { inventoryRowCount: string; appliedInventoryDigest: string; currentCatalogHeadDigest: string };
+  vmGraph: string;
+  vm: { tripleCount: number; projectionNQuads: string };
+  metadata: Record<string, unknown>[];
+}
+
 export async function runSingleVm(
   children: ChildProcessRegistry, dataDirs: { author: string; receiver: string },
   headBefore: string, manifest: Gate2RuntimeManifestV1, scenario: 'public' | 'private',
-) {
+): Promise<VerifiedVmEvidence> {
   const config = vmFixture(scenario);
   const { snapshot, identities } = config;
   const author = spawnGate2HarnessAgentV1({
@@ -308,7 +320,18 @@ export async function runSingleVm(
   const authorManifest = executedManifest(authorBoundary.event, 'author');
   assertGate2ExecutedRuntimeMatchesBuildV1(authorManifest, manifest);
   assertGate2ExecutedRuntimeMatchesBuildV1(receiverManifest, manifest);
-  return { authorReady, receiverReady, numericId, successorDigest, applied, vmGraph, vm, metadata, policyDigest };
+  return {
+    authorReady: { processId: authorReady.processId, peerId: authorReady.peerId },
+    receiverReady: { processId: receiverReady.processId, peerId: receiverReady.peerId },
+    numericId: config.numericId, successorDigest, policyDigest,
+    applied: {
+      currentCatalogHeadDigest: successorDigest,
+      appliedInventoryDigest: digest(applied.appliedInventoryDigest, 'applied inventory'),
+      inventoryRowCount: string(applied.inventoryRowCount, 'inventory row count'),
+    },
+    vmGraph, vm: { tripleCount: Number(vm.tripleCount), projectionNQuads: string(vm.projectionNQuads, 'VM projection') },
+    metadata,
+  };
 }
 
 async function announceAndDrain(

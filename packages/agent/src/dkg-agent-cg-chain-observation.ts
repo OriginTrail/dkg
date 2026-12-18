@@ -37,7 +37,11 @@ import type { DKGAgent } from './dkg-agent.js';
 /** Where an on-chain observation came from. */
 export type OnChainContextGraphObservationSource = 'event' | 'storage' | 'checkpoint';
 
-const confirmedReplacement = Symbol('confirmed canonical replacement');
+interface ObservationOptions {
+  source: OnChainContextGraphObservationSource;
+  ctx?: OperationContext;
+  signal?: AbortSignal;
+}
 
 export class ContextGraphChainObservationMethods extends DKGAgentBase {
   /**
@@ -166,6 +170,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
       }),
       apply: async (record, origin, anchor) => {
         const source = origin === 'checkpoint' ? 'checkpoint' : 'storage';
+        const options = { source, ctx, signal: anchor?.signal } as const;
         const previous = this.onChainContextGraphFacts.get(record.contextGraphId);
         // The in-memory observation can be ahead of persistence after a
         // failed save. Re-prove a lower replacement against either copy.
@@ -178,15 +183,17 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
           const proof = await chain.getContextGraphAuthoritySnapshot?.(BigInt(record.contextGraphId), { signal });
           const name = record.nameHash ?? '0x' + '0'.repeat(64);
           if (!proof || proof.contextGraphId !== record.contextGraphId || proof.nameHash.toLowerCase() !== name.toLowerCase()
-            || proof.accessPolicy !== record.accessPolicy || BigInt(proof.sourceBlockNumber) < BigInt(record.observedAtBlock)
+            // sourceBlockNumber identifies the last authority change.
+            // Finality and freshness belong to the storage page's anchor.
+            || proof.accessPolicy !== record.accessPolicy
             || !await chain.isReceiptBlockFinalAndCanonical?.({
               blockNumber: record.observedAtBlock, blockHash: anchor.blockHash,
-            }, { signal })) return { isNew: false, changed: false, skipCheckpoint: true };
+            }, { signal })) return { isNew: false, changed: false, checkpoint: 'defer' };
           signal?.throwIfAborted();
-          if (this.onChainContextGraphFacts.get(record.contextGraphId) !== previous) return { isNew: false, changed: false, skipCheckpoint: true };
-          return this.applyOnChainContextGraphObservation(record, { source, ctx, signal, [confirmedReplacement]: true });
+          if (this.onChainContextGraphFacts.get(record.contextGraphId) !== previous) return { isNew: false, changed: false, checkpoint: 'defer' };
+          return this.applyObservedGraphFacts(incoming, options, 'replace');
         }
-        return this.applyOnChainContextGraphObservation(record, { source, ctx, signal: anchor?.signal });
+        return this.applyObservedGraphFacts(incoming, options, 'merge');
       },
       log: (message) => this.log.warn(ctx, message),
     });
@@ -204,18 +211,21 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
   applyOnChainContextGraphObservation(
     this: DKGAgent,
     observation: OnChainContextGraphObservation,
-    options: {
-      source: OnChainContextGraphObservationSource;
-      [confirmedReplacement]?: true;
-      ctx?: OperationContext;
-      signal?: AbortSignal;
-    },
+    options: ObservationOptions,
+  ): ContextGraphStorageDiscoveryApplyResult {
+    return this.applyObservedGraphFacts(onChainContextGraphFactsFromObservation(observation), options, 'merge');
+  }
+
+  private applyObservedGraphFacts(
+    this: DKGAgent,
+    incoming: ObservedOnChainContextGraphFacts,
+    options: ObservationOptions,
+    decision: 'merge' | 'replace',
   ): ContextGraphStorageDiscoveryApplyResult {
     options.signal?.throwIfAborted();
     const ctx = options.ctx ?? createOperationContext('system');
-    const incoming = onChainContextGraphFactsFromObservation(observation);
     const previous = this.onChainContextGraphFacts.get(incoming.onChainId);
-    const replacedFork = options[confirmedReplacement];
+    const replacedFork = decision === 'replace';
     if (!this.admitOnChainContextGraphIdentity(previous, incoming, ctx, replacedFork)) {
       return { isNew: false, changed: false };
     }
@@ -248,7 +258,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     const discard = replacedFork && previous && onChainContextGraphIdentityDiffers(previous, incoming);
     const changed = this.recordOnChainContextGraphFacts(discard ? undefined : previous, incoming);
     if (options.source === 'event') this.chainPoller?.recordAdmittedContextGraph(incoming, options.signal);
-    return { isNew: !knownBefore, changed, ...(replacedFork ? { replacedFork } : {}) };
+    return { isNew: !knownBefore, changed, ...(replacedFork ? { checkpoint: 'replace' as const } : {}) };
   }
 
   /**

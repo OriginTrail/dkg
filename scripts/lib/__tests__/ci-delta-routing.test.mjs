@@ -343,11 +343,13 @@ test('the Windows lifecycle job follows the agent lane, which covers the closure
   assert.equal(planCi({ eventName: 'push' }).lanes[windowsLane], true);
 });
 
-test('the Gate 2 child, preloads and shared helpers each select the CLI canary alone', () => {
+test('candidate policy selects the CLI canary for individual Gate 2 dependencies', () => {
   for (const file of [
     'packages/cli/src/cli.ts',
     'devnet/rfc64-gate2-multi-asset-completeness/runtime-load-hook.ts',
     'devnet/rfc64-gate2-multi-asset-completeness/test/failed-head.ts',
+    'devnet/rfc64-gate2-multi-asset-completeness/test/runtime-provenance.test.ts',
+    'devnet/rfc64-gate2-multi-asset-completeness/launch-public-vm.ts',
     'devnet/rfc64-gate2-multi-asset-completeness/test/finalized-mode.integration.test.ts',
     'devnet/rfc64-persistence-lifecycle/process-lifecycle.ts',
     'devnet/rfc64-persistence-lifecycle/evidence.ts',

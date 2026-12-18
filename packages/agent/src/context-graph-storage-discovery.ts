@@ -81,8 +81,6 @@ export function createInMemoryContextGraphStorageDiscoveryStore(): ContextGraphS
 /** One enumerated slot plus the anchor block it was read at. */
 export interface ContextGraphStorageDiscoveryRecord extends ContextGraphStorageEntry {
   readonly observedAtBlock: number;
-  /** Transient proof marker, never serialized. */
-  readonly replacedFork?: true;
 }
 
 /** What applying one record changed on the node. */
@@ -91,9 +89,8 @@ export interface ContextGraphStorageDiscoveryApplyResult {
   readonly isNew: boolean;
   /** Any recorded fact for the id changed. */
   readonly changed: boolean;
-  readonly skipCheckpoint?: true;
-  /** A fresh canonical read proved a replacement below a former tip. */
-  readonly replacedFork?: true;
+  /** A deferred proof stops the page. The default merges by height. */
+  readonly checkpoint?: 'defer' | 'replace' | 'merge';
 }
 
 /** Where an applied record came from: a chain read, or the durable checkpoint. */
@@ -273,14 +270,15 @@ export class ContextGraphStorageDiscovery {
       changed += applied.changed;
       checkpoint = await this.commit({
         ...checkpoint,
-        nextId: range.nextId,
+        nextId: applied.nextId,
         // A new catalog is fresh as of its first page; the first refresh is
         // due one interval later, not immediately after the initial pass.
         lastRefreshAt: checkpoint.lastRefreshAt ?? this.now(),
-        entries: mergeRecords(checkpoint.entries, applied.records),
+        entries: applied.entries,
       }, signal);
       read += readCount;
       remaining -= readCount;
+      if (applied.nextId !== range.nextId) break;
       if (range.nextId > range.latestId) {
         complete = true;
         break;
@@ -361,11 +359,12 @@ export class ContextGraphStorageDiscovery {
       changed += applied.changed;
       checkpoint = await this.commit({
         ...checkpoint,
-        refreshNextId: range.nextId,
-        entries: mergeRecords(checkpoint.entries, applied.records),
+        refreshNextId: applied.nextId,
+        entries: applied.entries,
       }, signal);
       read += readCount;
       remaining -= readCount;
+      if (applied.nextId !== range.nextId) break;
     }
     if (complete || (checkpoint.refreshNextId !== null && checkpoint.refreshNextId >= checkpoint.nextId)) {
       complete = true;
@@ -391,10 +390,11 @@ export class ContextGraphStorageDiscovery {
     range: ContextGraphStorageRange,
     saved: CheckpointV1['entries'],
     signal?: AbortSignal,
-  ): Promise<{ discovered: number; changed: number; records: ContextGraphStorageDiscoveryRecord[] }> {
+  ) {
     let discovered = 0;
     let changed = 0;
-    const records: ContextGraphStorageDiscoveryRecord[] = [];
+    const entries = new Map(saved);
+    let nextId = range.nextId;
     for (const entry of range.entries) {
       signal?.throwIfAborted();
       const record = Object.freeze({ ...entry, observedAtBlock: range.anchorBlockNumber });
@@ -403,12 +403,21 @@ export class ContextGraphStorageDiscovery {
       });
       if (result.isNew) discovered += 1;
       if (result.changed) changed += 1;
-      if (!result.skipCheckpoint) records.push(result.replacedFork ? { ...record, replacedFork: true } : record);
+      if (result.checkpoint === 'defer') {
+        // The cursor and its rows commit together. Retry the first
+        // unproven identity even if the process restarts before refresh.
+        nextId = BigInt(record.contextGraphId);
+        break;
+      }
+      const existing = entries.get(record.contextGraphId);
+      if (result.checkpoint === 'replace' || !existing || existing.observedAtBlock <= record.observedAtBlock) {
+        entries.set(record.contextGraphId, record);
+      }
     }
     // Cancellation after local work leaves the page unsaved on purpose: the
     // next pass replays it, and applying a record twice is a no-op.
     signal?.throwIfAborted();
-    return { discovered, changed, records };
+    return { discovered, changed, entries, nextId };
   }
 
   /**
@@ -468,21 +477,6 @@ function normalizeBudget(value: number | undefined): number {
     throw new RangeError('Context Graph storage discovery idBudget must be a positive integer');
   }
   return value;
-}
-
-function mergeRecords(
-  current: ReadonlyMap<string, ContextGraphStorageDiscoveryRecord>,
-  incoming: readonly ContextGraphStorageDiscoveryRecord[],
-): ReadonlyMap<string, ContextGraphStorageDiscoveryRecord> {
-  if (incoming.length === 0) return current;
-  const merged = new Map(current);
-  for (const record of incoming) {
-    const existing = merged.get(record.contextGraphId);
-    if (record.replacedFork || existing === undefined || existing.observedAtBlock <= record.observedAtBlock) {
-      merged.set(record.contextGraphId, record);
-    }
-  }
-  return merged;
 }
 
 function encodeCheckpoint(checkpoint: CheckpointV1): unknown {

@@ -177,12 +177,33 @@ it('keeps a newer same-facts storage observation ahead of stale creation evidenc
   expect(await agent.initialContextGraphDiscovery()).toEqual({ completed: true, observations: [] });
 });
 
+it('fills in active status when a matching creation races the detached storage lookup', async () => {
+  const chain = new MockChainAdapter();
+  const agent = await startAgent(chain, createInMemoryContextGraphStorageDiscoveryStore());
+  const nameHash = cgHash('racing');
+  const { contextGraphId } = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
+  const range = await chain.readContextGraphStorageRange({ fromId: contextGraphId, maxIds: 1 });
+  vi.spyOn(chain, 'readContextGraphStorageRange').mockImplementationOnce(async () => {
+    agent.applyOnChainContextGraphObservation({
+      contextGraphId: String(contextGraphId), nameHash, accessPolicy: 0, publishPolicy: 1,
+      owner: MOCK_DEFAULT_SIGNER, observedAtBlock: range.anchorBlockNumber,
+    }, { source: 'event' });
+    return range;
+  });
+  expect(await agent.readContextGraphStorageIdDetached(String(contextGraphId))).toEqual({ kind: 'entry' });
+  const rows = chainRows(await agent.listContextGraphs({ callerAgentAddress: null }));
+  expect(rows.find(row => row.onChain?.id === String(contextGraphId))?.onChain?.active).toBe(true);
+});
+
 it('accepts a confirmed shorter fork after a no-op refresh and rejects delayed snapshots', async () => {
   const chain = new MockChainAdapter();
   for (let n = 0; n < 107; n++) chain.advanceBlock();
   const nameHash = cgHash('canonical');
   const { contextGraphId } = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 1, publishPolicy: 1 });
+  chain.advanceBlock();
   const record = await chain.readContextGraphStorageRange({ fromId: contextGraphId, maxIds: 1 });
+  const authority = await chain.getContextGraphAuthoritySnapshot(contextGraphId);
+  expect(Number(authority.sourceBlockNumber)).toBeLessThan(record.anchorBlockNumber);
   const store = createInMemoryContextGraphStorageDiscoveryStore();
   const agent = await startAgent(chain, store);
   const fork = { ...record.entries[0], nameHash: cgHash('retired'), accessPolicy: 0 as const };
@@ -192,10 +213,15 @@ it('accepts a confirmed shorter fork after a no-op refresh and rejects delayed s
   expect(await store.load()).toMatchObject({ entries: [{ nameHash: fork.nameHash, observedAtBlock: higher.anchorBlockNumber }] });
   expect(agent.applyOnChainContextGraphObservation({ ...fork, observedAtBlock: higher.anchorBlockNumber + 1 },
     { source: 'storage' }).changed).toBe(false);
-  const canonical = vi.spyOn(chain, 'isReceiptBlockFinalAndCanonical').mockResolvedValueOnce(false);
+  const canonical = vi.spyOn(chain, 'isReceiptBlockFinalAndCanonical');
   const onChain = async (node: DKGAgent) => chainRows(await node.listContextGraphs({ callerAgentAddress: null }))
     .filter(row => row.onChain?.id === String(contextGraphId)).map(row => [row.id, row.onChain?.access]);
   const refresh = () => agent.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  vi.spyOn(chain, 'getContextGraphAuthoritySnapshot').mockResolvedValueOnce({ ...authority, accessPolicy: 0 });
+  await refresh();
+  expect(await onChain(agent)).toEqual([[fork.nameHash, 'public']]);
+  expect(await store.load()).toMatchObject({ entries: [{ nameHash: fork.nameHash, observedAtBlock: higher.anchorBlockNumber }] });
+  canonical.mockResolvedValueOnce(false);
   await refresh();
   expect(await onChain(agent)).toEqual([[fork.nameHash, 'public']]);
   expect(await store.load()).toMatchObject({ entries: [{ nameHash: fork.nameHash, observedAtBlock: higher.anchorBlockNumber }] });
@@ -204,7 +230,7 @@ it('accepts a confirmed shorter fork after a no-op refresh and rejects delayed s
   const held = new Promise<void>(resolve => { release = resolve; });
   read.mockImplementationOnce(async () => { await held; return { ...higher, anchorBlockNumber: higher.anchorBlockNumber + 2 }; });
   const delayed = agent.readContextGraphStorageIdDetached(String(contextGraphId));
-  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(4));
   vi.spyOn(store, 'save').mockRejectedValueOnce(new Error('interrupted save'));
   await expect(refresh()).rejects.toThrow('interrupted save');
   expect(canonical).toHaveBeenCalledWith({ blockNumber: record.anchorBlockNumber, blockHash: record.anchorBlockHash }, expect.anything());

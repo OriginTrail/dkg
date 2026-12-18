@@ -30,7 +30,7 @@ import {
   type ResolveContextGraphOnChainIdOptions,
   type RetiredNumericContextGraphSubscription,
 } from './context-graph-on-chain-reference.js';
-import { contextGraphStorageObservation } from './context-graph-storage-discovery.js';
+import { contextGraphStorageObservation, onChainContextGraphFactsFromObservation, onChainContextGraphIdentityDiffers } from './context-graph-storage-discovery.js';
 import { resolveRetainedContextGraphNumericBinding } from './context-graph-name-binding-target.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -325,12 +325,16 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
       // Discovery may have proved a shorter canonical fork while this
       // request was in flight. Its old height is no longer authoritative.
       const current = this.onChainContextGraphFacts.get(onChainId);
-      if (current !== previous) {
+      const entry = range.entries.find((candidate) => candidate.contextGraphId === onChainId);
+      const observation = entry && contextGraphStorageObservation(entry, range.anchorBlockNumber);
+      // A matching creation event does not carry the active flag. A storage
+      // winner already has it, and must never be undone by an old flight.
+      if (current !== previous && (!current || current.active != null || !observation
+        || onChainContextGraphIdentityDiffers(current, onChainContextGraphFactsFromObservation(observation)))) {
         return current?.active != null ? { kind: 'entry' }
           : { kind: 'unavailable', detail: 'Context Graph changed while reading storage' };
       }
-      const entry = range.entries.find((candidate) => candidate.contextGraphId === onChainId);
-      if (entry === undefined) {
+      if (!observation) {
         // Ids are sequential and never burned: above the latest id the graph
         // does not exist; at or below it the serving backend is behind.
         return range.latestId < BigInt(onChainId)
@@ -338,7 +342,7 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
           : { kind: 'unavailable', detail: `id ${onChainId} is not readable yet at block ${range.anchorBlockNumber}` };
       }
       this.applyOnChainContextGraphObservation(
-        contextGraphStorageObservation(entry, range.anchorBlockNumber),
+        observation,
         { source: 'storage' },
       );
       return { kind: 'entry' };

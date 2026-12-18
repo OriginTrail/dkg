@@ -55,7 +55,7 @@ export async function execute(): Promise<void> {
       },
       policy: { digest: policyDigest, source: 'finalized-chain' },
       chain: {
-        numericContextGraphId: numericId.output,
+        numericContextGraphId: numericId,
         finalizedBlockNumber: '123',
         finalizedBlockHash: `0x${'77'.repeat(32)}`,
       },
