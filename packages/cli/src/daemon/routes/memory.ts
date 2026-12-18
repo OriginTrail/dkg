@@ -18,7 +18,6 @@ import { SUB_GRAPH_NOT_FOUND_CODE } from '@origintrail-official/dkg-publisher';
 import {
   createServer,
   type IncomingMessage,
-  type ServerResponse,
 } from "node:http";
 import { randomUUID } from "node:crypto";
 import {
@@ -352,50 +351,6 @@ import {
 
 import { actorFromRequestContext, type RequestContext } from './context.js';
 import { authorizeAgentScopedAuthorClaim, isSameAgentAddress } from './shared-assertion-helpers.js';
-
-/**
- * Validate a `preSignedAuthorAttestation` payload from a finalize request.
- *
- * Shape:
- *   { address: "0x...", signature: { r: "0x..." | number[], vs: "0x..." | number[] } }
- *
- * Returns the normalised value with byte arrays (Uint8Array) ready to forward
- * into `agent.assertion.finalize`. Returns `undefined` and writes an
- * appropriate 400 response when the payload is malformed.
- *
- * The on-chain signature check happens later inside the agent's finalize
- * path (it recovers the address from the EIP-712 digest and fails closed
- * if the recovered signer doesn't match the claimed address).
- *
- * RFC-001 Section 9.x -- Phase C -- pre-signed attestations are a finalize-time
- * concern. The publish layer no longer accepts them; they're consumed
- * here and stamped into the seal.
- */
-type PreSignedAuthorAttestation = {
-  address: string;
-  // OT-RFC-43 Section F2 -- the packed reservedKaId the author signed over. Required so
-  // the daemon honours the author's reserved slot (the digest binds it) rather
-  // than re-allocating; threaded into agent.assertion.finalize.
-  reservedKaId: bigint;
-  signature: { r: Uint8Array; vs: Uint8Array };
-};
-
-
-import { decodeAuthorAttestation } from '../../author-attestation-input.js';
-
-export function validatePreSignedAuthorAttestation(
-  raw: unknown,
-  res: ServerResponse,
-): PreSignedAuthorAttestation | undefined {
-  try {
-    const { address, reservedKaId, signature } = decodeAuthorAttestation(raw);
-    const bytes = (hex: string) => Uint8Array.from(Buffer.from(hex.slice(2), 'hex'));
-    return { address, reservedKaId: BigInt(reservedKaId), signature: { r: bytes(signature.r), vs: bytes(signature.vs) } };
-  } catch (error) {
-    jsonResponse(res, 400, { error: error instanceof Error ? error.message : 'Invalid author attestation' });
-    return undefined;
-  }
-}
 
 const swmCatchupPeerSelector = createSwmCatchupPeerSelector();
 

@@ -45,13 +45,6 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     if (seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) {
       throw new LegacyKnowledgeAssetReadOnlyError();
     }
-    if (opts?.expectedAuthorDigest !== undefined) {
-      if (seal.reservedKaId === undefined) throw new Error('Cannot verify the signed KA reservation');
-      if (sealedAuthorDigest(seal, seal.reservedKaId) !== opts.expectedAuthorDigest) {
-        throw Object.assign(new Error('Signed author digest changed since finalize. Refusing to publish replacement content.'),
-          { code: 'PUBLISH_INTENT_STALE' });
-      }
-    }
     assertConfirmedCatalogSealAdmissionV1(catalogObligationRequired, seal);
     if (
       seal.kaUal === undefined
@@ -64,6 +57,27 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       seal.kaUal,
       seal.assertionVersion,
     );
+
+    if (graphScope.agentAddress.toLowerCase() !== seal.authorAddress.toLowerCase()) {
+      throw new Error(
+        `Graph-scoped seal author ${seal.authorAddress} does not match UAL author ${graphScope.agentAddress}`,
+      );
+    }
+    const packedKaId =
+      (BigInt(graphScope.agentAddress) << 96n)
+      | BigInt(graphScope.kaNumber);
+    const recoveredReservedKaId = seal.reservedKaId ?? packedKaId;
+    if (recoveredReservedKaId !== packedKaId) {
+      throw new Error(
+        `Graph-scoped seal reservedKaId ${recoveredReservedKaId} does not match UAL-derived kaId ${packedKaId}`,
+      );
+    }
+    if (opts?.expectedAuthorDigest !== undefined) {
+      if (sealedAuthorDigest(seal, recoveredReservedKaId) !== opts.expectedAuthorDigest) {
+        throw Object.assign(new Error('Signed author digest changed since finalize. Refusing to publish replacement content.'),
+          { code: 'PUBLISH_INTENT_STALE' });
+      }
+    }
 
     // 2. Cross-check chain target — refuse to publish a sig signed
     //    against a different deployment than this daemon currently
@@ -145,14 +159,6 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     });
     const stampedNumberStr = stripLit(pointerRow?.['kaNum']);
 
-    if (graphScope.agentAddress.toLowerCase() !== seal.authorAddress.toLowerCase()) {
-      throw new Error(
-        `Graph-scoped seal author ${seal.authorAddress} does not match UAL author ${graphScope.agentAddress}`,
-      );
-    }
-    const packedKaId =
-      (BigInt(graphScope.agentAddress) << 96n)
-      | BigInt(graphScope.kaNumber);
     if (
       stampedNumberStr !== undefined
       && stampedNumberStr !== ''
@@ -163,12 +169,6 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       );
     }
     const newMerkleHexBare = ethers.hexlify(seal.merkleRoot).slice(2);
-    const recoveredReservedKaId = seal.reservedKaId ?? packedKaId;
-    if (recoveredReservedKaId !== packedKaId) {
-      throw new Error(
-        `Graph-scoped seal reservedKaId ${recoveredReservedKaId} does not match UAL-derived kaId ${packedKaId}`,
-      );
-    }
     const sharedMemoryScope: SharedMemoryGraphScope = {
       kind: 'named-lifecycle',
       identity: {

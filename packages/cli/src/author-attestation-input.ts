@@ -20,3 +20,10 @@ export function decodeAuthorAttestation(value: unknown) {
     throw new Error('Invalid author attestation. "preSignedAuthorAttestation.reservedKaId" must be a non-negative decimal string');
   return { address, reservedKaId: id, signature: words };
 }
+
+/** Convert validated wire values to the agent's compact attestation. */
+export function decodeAuthorAttestationBytes(raw: unknown) {
+  const { address, reservedKaId, signature } = decodeAuthorAttestation(raw);
+  const bytes = (hex: string) => Uint8Array.from(Buffer.from(hex.slice(2), 'hex'));
+  return { address, reservedKaId: BigInt(reservedKaId), signature: { r: bytes(signature.r), vs: bytes(signature.vs) } };
+}

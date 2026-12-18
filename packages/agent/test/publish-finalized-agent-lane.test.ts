@@ -2,7 +2,7 @@ import { confirmedPublicationCatalogConfigV1 } from './support/confirmed-publica
 import { ethers } from 'ethers';
 import { describe, expect, it } from 'vitest';
 import {
-  buildAssertionSealQuads, buildAuthorAttestationTypedData,
+  ASSERTION_SEAL_PREDICATES, buildAssertionSealQuads, buildAuthorAttestationTypedData,
   contextGraphAssertionUri,
   contextGraphSharedMemoryUri,
   assertionLifecycleUri,
@@ -308,7 +308,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     expect(legacy).toMatchObject({ type: 'boolean', value: true });
   });
 
-  it('cleans only the finalized named lifecycle after a confirmed update', async () => {
+  it.each([true, false])('cleans only the finalized named lifecycle after a confirmed update, stamped seal %s', async stamped => {
     const store = new OxigraphStore();
     const assertionUri = contextGraphAssertionUri(CG, AGENT_B, NAME);
     const metaGraph = contextGraphMetaUri(CG);
@@ -322,7 +322,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
       graph: swmGraph,
     };
     await store.insert([
-      ...buildGraphSeal(assertionUri),
+      ...buildGraphSeal(assertionUri).filter(row => stamped || row.predicate !== ASSERTION_SEAL_PREDICATES.RESERVED_KA_ID),
       { subject: lifecycleUri, predicate: VM_CURRENT_ASSERTION_PRED, object: '"prior"', graph: metaGraph },
       { subject: lifecycleUri, predicate: KA_ID_PRED, object: '"1"', graph: metaGraph },
       { ...PUBLIC_QUAD, graph: namedGraph },
@@ -364,7 +364,14 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
       };
     };
 
-    const result = await agent.publishFromFinalizedAssertion(CG, NAME, { agentAddress: AGENT_B });
+    if (!stamped) agent.config = { ...agent.config, rfc64CatalogActivation: { enabled: false } };
+    const typed = buildAuthorAttestationTypedData({ chainId: 31337n, kav10Address: DEPLOYMENT,
+      merkleRoot: MERKLE, authorAddress: AGENT_B, reservedKaId: RESERVED_KA_ID, schemeVersion: 1 });
+    const expectedAuthorDigest = ethers.TypedDataEncoder.hash(typed.domain, typed.types, typed.message);
+    await expect(agent.publishFromFinalizedAssertion(CG, NAME, { agentAddress: AGENT_B, expectedAuthorDigest: ethers.ZeroHash }))
+      .rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+    expect(updateCalls).toHaveLength(0);
+    const result = await agent.publishFromFinalizedAssertion(CG, NAME, { agentAddress: AGENT_B, expectedAuthorDigest });
 
     expect(result.status).toBe('confirmed');
     expect(updateCalls).toHaveLength(1);

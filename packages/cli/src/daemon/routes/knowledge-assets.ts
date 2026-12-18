@@ -61,7 +61,7 @@ import {
   type UnavailableResponseRenderer,
 } from "../http-utils.js";
 import { validateWritableQuads } from "../knowledge-asset-quad-validation.js";
-import { validatePreSignedAuthorAttestation } from "./memory.js";
+import { decodeAuthorAttestationBytes } from "../../author-attestation-input.js";
 import { recordActivityAndNotify, recordPcaDiscount } from "./knowledge-asset-notifications.js";
 import {
   handleKaImportArtifactResolve,
@@ -184,7 +184,7 @@ function layerStatus(hist: NonNullable<KnowledgeAssetReadTarget["descriptor"]>, 
 type ResolvedFinalizeOptions = {
   subGraphName?: string;
   authorAgentAddress?: string;
-  preSignedAuthorAttestation?: NonNullable<ReturnType<typeof validatePreSignedAuthorAttestation>>;
+  preSignedAuthorAttestation?: ReturnType<typeof decodeAuthorAttestationBytes>;
   schemeVersion?: number;
 };
 
@@ -229,13 +229,14 @@ export function resolveFinalizeOptions(
     });
     return null;
   }
-  let resolvedPreSignedAttestation:
-    | { address: string; reservedKaId: bigint; signature: { r: Uint8Array; vs: Uint8Array } }
-    | undefined;
+  let resolvedPreSignedAttestation: ReturnType<typeof decodeAuthorAttestationBytes> | undefined;
   if (preSignedAuthorAttestation != null) {
-    const validated = validatePreSignedAuthorAttestation(preSignedAuthorAttestation, res);
-    if (validated === undefined) return null;
-    resolvedPreSignedAttestation = validated;
+    try {
+      resolvedPreSignedAttestation = decodeAuthorAttestationBytes(preSignedAuthorAttestation);
+    } catch (error) {
+      jsonResponse(res, 400, { error: error instanceof Error ? error.message : 'Invalid author attestation' });
+      return null;
+    }
   }
   if (
     schemeVersion != null &&
@@ -366,7 +367,8 @@ async function resolveFinalizeStorageLane(
   const tokenLane = scopedTokenStorageLane(tokenAgentAddress);
   if (tokenLane.agentAddress) return tokenLane;
 
-  const explicitAuthorLane = resolveAuthorAgentAddressFromFinalizeOptions(finalizeOptions, undefined);
+  const explicitAuthorLane = resolveAuthorAgentAddressFromFinalizeOptions(finalizeOptions, undefined)
+    ?? finalizeOptions.preSignedAuthorAttestation?.address;
   if (!explicitAuthorLane) return {};
 
   const history = agent.assertion?.history;
@@ -477,12 +479,17 @@ function resolveInlineVmPublishOptions(
   return resolveFinalizedPublishOptions(ctx, source);
 }
 
+type StandalonePublishRequest = {
+  options: NormalizedFinalizedPublishOptions;
+  author: { callerAgentAddress?: string; selectedAuthorAgentAddress?: string };
+} & ({ pinned: false } | { pinned: true; expectedAuthorDigest: string });
+
 function resolveStandaloneVmPublishRequest(
   ctx: RequestContext,
   source: Record<string, unknown>,
   callerAgentAddress: string | undefined,
   mode: 'publish' | 'publish-pinned' | 'publish-async',
-): { options: NormalizedFinalizedPublishOptions; author: { callerAgentAddress?: string; selectedAuthorAgentAddress?: string; expectedAuthorDigest?: string } } | null {
+): StandalonePublishRequest | null {
   if (!validateFinalizedAssertionPublishShape(source, ctx.res)) return null;
   const raw = source.options;
   const pin = source.expectedAuthorDigest;
@@ -510,9 +517,11 @@ function resolveStandaloneVmPublishRequest(
   if (options === null) return null;
   const selected = resolveSelectedAuthorAgentAddress(ctx, source);
   if (!selected.ok) return null;
-  return { options, author: { ...publishCallerHintLane(callerAgentAddress),
-    ...(pin === undefined ? {} : { expectedAuthorDigest: pin }),
-    ...(selected.value === undefined ? {} : { selectedAuthorAgentAddress: selected.value }) } };
+  const author = { ...publishCallerHintLane(callerAgentAddress),
+    ...(selected.value === undefined ? {} : { selectedAuthorAgentAddress: selected.value }) };
+  return typeof pin === 'string'
+    ? { options, author, pinned: true, expectedAuthorDigest: pin }
+    : { options, author, pinned: false };
 }
 
 const SELECTED_AUTHOR_FIELD = "selectedAuthorAgentAddress";
@@ -1463,9 +1472,10 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // transparently register and retry (idempotent). All other errors
         // propagate to the precondition/500 mapping below unchanged.
         let pub: FinalizedPublishResult;
-        const publishStorageLane = request.author;
+        const publishOptions = { subGraphName, ...opts, ...request.author,
+          ...(request.pinned ? { expectedAuthorDigest: request.expectedAuthorDigest } : {}) };
         try {
-          pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, { subGraphName, ...opts, ...publishStorageLane });
+          pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, publishOptions);
         } catch (firstErr: any) {
           if (respondRetryablePublishAuthorityError(res, firstErr, { contextGraphId, name, subGraphName })) return;
           // #1116 (review B): code-first, message fallback. The publisher now
@@ -1482,7 +1492,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             if (respondIfChainRpcTransportError(res, regErr)) return;
             return jsonResponse(res, 400, buildAutoRegisterFailureBody(contextGraphId, regErr));
           }
-          pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, { subGraphName, ...opts, ...publishStorageLane });
+          pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, publishOptions);
         }
         const { httpStatus, reason } = classifyVmPublish(pub);
         if (httpStatus === 200) {

@@ -3012,7 +3012,8 @@ export class PublishMethods extends DKGAgentBase {
         || ethers.hexlify(supplied.signature.r) !== ethers.hexlify(existingSeal.authorAttestationR)
         || ethers.hexlify(supplied.signature.vs) !== ethers.hexlify(existingSeal.authorAttestationVS)
       )) {
-        throw new Error('assertionFinalize: preSignedAuthorAttestation does not match existing seal');
+        throw Object.assign(new Error('assertionFinalize: preSignedAuthorAttestation does not match existing seal'),
+          { code: 'AUTHOR_ATTESTATION_CONFLICT' });
       }
       const eip712Digest = sealedAuthorDigest(existingSeal, reReservedKaId);
       // Repair an interrupted finalize through the same commit protocol as a fresh seal.

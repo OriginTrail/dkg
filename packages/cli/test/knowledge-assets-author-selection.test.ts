@@ -115,7 +115,9 @@ describe('knowledge asset author-selection', () => {
     it('rejects invalid or nested digest pins before submission', async () => {
       const publishFromFinalizedAssertion = vi.fn();
       await startWith({}, { publishFromFinalizedAssertion });
-      for (const fields of [{}, { expectedAuthorDigest: null }, { expectedAuthorDigest: 'invalid' },
+      const valid = '0x' + 'ab'.repeat(32);
+      for (const fields of [{}, { expectedAuthorDigest: valid, options: { expectedAuthorDigest: valid } },
+        { expectedAuthorDigest: null }, { expectedAuthorDigest: 'invalid' },
         { options: { expectedAuthorDigest: '0x' + '12'.repeat(32) } }]) {
         expect((await post('vm/publish-pinned', { contextGraphId: CG_ID, ...fields })).status).toBe(400);
       }
