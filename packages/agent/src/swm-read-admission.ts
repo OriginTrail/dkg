@@ -1,3 +1,4 @@
+import type { DKGAgent } from './dkg-agent.js';
 import { admitContextGraphReadCaller, ContextGraphReadAuthorityUnavailableError, type ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 import type { ContextGraphMetadataConfirmation } from './context-graph-meta-confirmation.js';
 /** One RFC-64 decision, including delegation to the legacy authority lane. */
@@ -138,4 +139,27 @@ export function assertSharedMemoryQueryReadiness(
   throw new ContextGraphReadAuthorityUnavailableError(contextGraphId, {
     source: readAuthority.source, reason: 'shared-memory-catalog-authority-pending', dependency: 'local-state',
   });
+}
+
+export interface ScopedSharedMemoryReader {
+  resolveSharedMemoryReadAdmission: OmitThisParameter<DKGAgent['resolveSharedMemoryReadAdmission']>;
+  assertSharedMemoryQueryReadinessV1: OmitThisParameter<DKGAgent['assertSharedMemoryQueryReadinessV1']>;
+}
+
+/** Apply the same caller, readiness and outage policy to every scoped SWM query. */
+export async function admitScopedSharedMemoryRead(
+  agent: ScopedSharedMemoryReader, contextGraphId: string,
+  readAuthority: ContextGraphReadAuthorityDecision | undefined,
+  callerAgentAddress?: string, signal?: AbortSignal, strict = false,
+): Promise<boolean> {
+  signal?.throwIfAborted();
+  if (readAuthority?.outcome === 'unavailable') throw new ContextGraphReadAuthorityUnavailableError(contextGraphId, readAuthority);
+  if (readAuthority && admitContextGraphReadCaller(readAuthority, callerAgentAddress).outcome !== 'admitted') return false;
+  const shared = await agent.resolveSharedMemoryReadAdmission(contextGraphId, { callerAgentAddress, signal, readAuthority });
+  signal?.throwIfAborted();
+  agent.assertSharedMemoryQueryReadinessV1(contextGraphId, shared, readAuthority, callerAgentAddress);
+  if (shared.outcome === 'unavailable' && (strict || !sharedMemoryAdmissionFailsClosed(shared))) {
+    throw sharedMemoryAdmissionError(contextGraphId, shared);
+  }
+  return shared.outcome === 'allowed';
 }

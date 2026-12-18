@@ -144,8 +144,9 @@ export async function getWithTimeout<T>(path: string, timeoutMs: number): Promis
   return res.json() as Promise<T>;
 }
 
-export async function post<T>(path: string, body: unknown): Promise<T> {
+export async function post<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
+    ...(signal ? { signal } : {}),
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify(body),

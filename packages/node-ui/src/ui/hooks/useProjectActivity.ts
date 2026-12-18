@@ -76,6 +76,7 @@ const ACTIVITY_TYPES = new Set([
 export type ActivityEvent = 'added' | 'typed' | 'promoted' | 'published';
 
 export interface ActivityItem {
+  timeSource?: 'finalized';
   /**
    * Stable per-event identifier — `${event}|${opUri ?? entity.uri}|${atIso}`.
    * Same entity URI can produce several rows in one feed (`added` +
@@ -408,6 +409,7 @@ export function buildLifecycleActivityRows(
       },
       at,
       authorUri: evt.agentUri,
+      ...(evt.timeSource ? { timeSource: evt.timeSource } : {}),
       kindUri: null,
       subGraph: evt.subGraph ?? null,
       layer,

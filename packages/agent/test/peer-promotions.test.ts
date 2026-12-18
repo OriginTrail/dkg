@@ -43,7 +43,7 @@ it('limits the newest 40 distinct remote operations after scoped selection and c
       ...op(48, '12D3remote', root + '/_meta'),
     ]);
     const events = await readPeerPromotions({
-      store, peerId: '12D3own', listLocalAgents: () => [],
+      store, peerId: '12D3own',
       resolveContextGraphReadAuthority: async () => ({
         outcome: 'allowed', source: 'rfc64-public', reason: 'accepted-public-policy', grantScope: 'public', metadataBootstrap: 'eligible',
       }),
@@ -60,13 +60,17 @@ it('limits the newest 40 distinct remote operations after scoped selection and c
   } finally { await store.close(); }
 });
 
-it('keeps healthy and legacy rows, limits concurrent seal work and stops dispatching on abort', async () => {
+it('keeps healthy and legacy rows and only filters matching local inventory seals', async () => {
   const store = new OxigraphStore();
-  const scope = { contextGraphId: 'scope', authorAddress: '0x' + '11'.repeat(20), subGraphName: null };
-  const fixtures = [{ scope, verifiedHead: {} }, { scope, verifiedHead: {} }];
+  const fixtures = ['11', '22', '33'].map(octet => {
+    const authorAddress = '0x' + octet.repeat(20);
+    return { scope: { contextGraphId: 'scope', authorAddress, subGraphName: null, networkId: 'hardhat1',
+      governanceChainId: null, governanceContractAddress: null, ownershipTransitionDigest: null, era: '0', bucketCount: '1' },
+      snapshot: { authorAddress }, verifiedHead: {} };
+  });
   const time = (n: number) => new Date(Date.UTC(2026, 0, 1, 0, n)).toISOString();
   const reader = {
-    peerId: '12D3own', store, listLocalAgents: () => [],
+    peerId: '12D3own', store,
     resolveContextGraphReadAuthority: async () => ({
       outcome: 'allowed', source: 'rfc64-public', reason: 'accepted-public-policy', grantScope: 'public', metadataBootstrap: 'eligible',
     } as const),
@@ -74,33 +78,66 @@ it('keeps healthy and legacy rows, limits concurrent seal work and stops dispatc
     assertSharedMemoryQueryReadinessV1: () => {},
     query: async () => ({ bindings: [{ op: 'urn:legacy', subject: 'urn:legacy', agent: 'urn:peer', ts: time(50) }] }),
   };
-  const observe = (signal?: AbortSignal) => readPeerPromotions(reader, { controlObjects: {} } as never, 'scope', undefined, signal);
+  const persistence = {
+    controlObjects: {}, inventory: { isStagedCatalogHeadV1: () => false },
+    swmAuthorInventory: { readSwmAuthorInventorySnapshotV1: () => ({ rows: [{ sealDigest: '44' }] }) },
+  };
+  const observe = (signal?: AbortSignal) => readPeerPromotions(reader, persistence as never, 'scope', undefined, signal);
   try {
     vi.spyOn(heads, 'loadRfc64OperationalAppliedHeadsV1').mockResolvedValue(fixtures as never);
-    vi.spyOn(catalogs, 'loadExactAppliedCatalogRowsV1').mockRejectedValueOnce(new Error('bad bucket'))
-      .mockResolvedValue(Array.from({ length: 44 }, (_, i) => ({ sealDigest: String(i) })) as never);
-    let active = 0;
-    let max = 0;
-    const seal = vi.spyOn(seals, 'readCatalogSeal').mockImplementation(async (_store, _scope, row) => {
-      const i = Number(row.sealDigest);
-      max = Math.max(++active, max);
-      await Promise.resolve();
-      active--;
-      if (i === 42) throw new Error('invalid seal');
-      return { kaUal: 'urn:ka:' + i, assertionFinalizedAt: time(i) } as never;
+    vi.spyOn(catalogs, 'loadExactAppliedCatalogRowsV1').mockImplementation(async (_store, _head, scope) => {
+      const index = fixtures.findIndex(f => f.scope.authorAddress === scope.authorAddress);
+      if (index === 0) throw new Error('bad bucket');
+      return Array.from({ length: index === 1 ? 21 : 24 }, (_, i) => ({
+        sealDigest: String(i + (index === 1 ? 0 : 21)), assertionCoordinate: 'asset-' + index + '-' + i,
+      })) as never;
     });
+    const seal = vi.spyOn(seals, 'readCatalogSeals').mockImplementation(async (_store, requests) =>
+      requests.filter(({ row }) => Number(row.sealDigest) !== 42).map(({ scope, row }) => ({
+        row, scope, payload: { kaUal: 'urn:ka:' + row.sealDigest, assertionFinalizedAt: time(Number(row.sealDigest)) },
+      })) as never);
     const events = await observe();
     expect(events.map(event => event.subjectUri)).toEqual([
       'urn:legacy', 'urn:ka:43', ...Array.from({ length: 38 }, (_, n) => 'urn:ka:' + (41 - n)),
     ]);
-    expect(max).toBe(4);
+    expect(events[1].timeSource).toBe('finalized');
+    expect(seal.mock.calls[0][1]).toHaveLength(44);
+    expect(new Set(seal.mock.calls[0][1].map(entry => entry.scope.authorAddress)).size).toBe(2);
     const controller = new AbortController();
-    seal.mockClear().mockImplementationOnce(async (_store, _scope, _row, signal) => {
+    seal.mockClear().mockImplementationOnce(async (_store, _requests, signal) => {
       expect(signal).toBe(controller.signal);
       controller.abort(new Error('disconnected'));
-      return null;
+      return [];
     });
     await expect(observe(controller.signal)).rejects.toThrow('disconnected');
     expect(seal).toHaveBeenCalledTimes(1);
   } finally { vi.restoreAllMocks(); await store.close(); }
+});
+
+it('batches bounded subject reads across authors, isolates a store failure and drains on abort', async () => {
+  const requests = Array.from({ length: 240 }, (_, i) => ({
+    scope: { contextGraphId: 'scope', subGraphName: null, authorAddress: '0x' + (i % 2 ? '11' : '22').repeat(20) },
+    row: { assertionCoordinate: 'asset-' + i, sealDigest: String(i) },
+  })) as never;
+  let active = 0;
+  let max = 0;
+  const query = vi.fn(async () => {
+    max = Math.max(max, ++active);
+    await Promise.resolve();
+    active--;
+    return { type: 'bindings', bindings: [] };
+  });
+  await expect(seals.readCatalogSeals({ query } as never, requests)).resolves.toEqual([]);
+  expect(max).toBe(4);
+  expect(query).toHaveBeenCalledTimes(10);
+  query.mockClear().mockRejectedValueOnce(new Error('transient'));
+  await expect(seals.readCatalogSeals({ query } as never, requests)).resolves.toEqual([]);
+  expect(query).toHaveBeenCalledTimes(10);
+  const controller = new AbortController();
+  query.mockClear().mockImplementationOnce(async () => {
+    controller.abort(new Error('disconnected'));
+    return { type: 'bindings', bindings: [] };
+  });
+  await expect(seals.readCatalogSeals({ query } as never, requests, controller.signal)).rejects.toThrow('disconnected');
+  expect(query).toHaveBeenCalledTimes(1);
 });

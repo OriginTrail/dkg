@@ -26,7 +26,7 @@ function markReloadedFor401(): boolean {
 
 /** Fetch on mount or an interval. A scope may be a string or a stable opaque request identity. */
 export function useFetch<T>(
-  fetcher: () => Promise<T>, deps: unknown[] = [], intervalMs = 0,
+  fetcher: (signal: AbortSignal) => Promise<T>, deps: unknown[] = [], intervalMs = 0,
   options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean } = {},
 ) {
   return useRead(fetcher, deps, intervalMs, options);
@@ -42,11 +42,11 @@ export function useViewFetch<A extends ViewParam[], T>(
 }
 
 function useRead<T>(
-  fetcher: () => Promise<T>,
+  fetcher: (signal: AbortSignal) => Promise<T>,
   deps: unknown[] = [],
   intervalMs = 0,
   options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; view?: ViewRead<T> } = {},
-): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; refresh: () => void } {
+): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; refresh: () => void; invalidate: () => void } {
   const { enabled = true, view } = options;
   const session = view ? viewSession() : undefined;
   const key = view?.key;
@@ -61,15 +61,22 @@ function useRead<T>(
   const generationRef = useRef(0);
   const inFlightRef = useRef<number | null>(null);
 
-  const load = useCallback(async (force = true) => {
+  const request = useRef<AbortController | null>(null);
+  const dirty = useRef(false);
+
+  const load = useCallback(async function read(force = true): Promise<void> {
     if (!enabled) return;
     // A slow poll must still be allowed to publish its result. Interval ticks
     // coalesce while it runs; explicit refreshes may supersede an old read.
     if (!force && inFlightRef.current !== null) return;
     const generation = ++generationRef.current;
     inFlightRef.current = generation;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    dirty.current = false;
     try {
-      const result = await fetcher();
+      const result = await fetcher(controller.signal);
       if (mountedRef.current && generation === generationRef.current) {
         view?.keep(session, result);
         setData({ scope, value: result });
@@ -97,8 +104,14 @@ function useRead<T>(
         setError({ scope, message: err.message });
       }
     } finally {
-      if (inFlightRef.current === generation) inFlightRef.current = null;
-      if (mountedRef.current && generation === generationRef.current) setLoading(false);
+      if (inFlightRef.current === generation) {
+        inFlightRef.current = null;
+        request.current = null;
+        if (mountedRef.current) {
+          setLoading(false);
+          if (dirty.current) void read(false);
+        }
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, scope, ...deps]);
@@ -136,6 +149,9 @@ function useRead<T>(
       generationRef.current++;
       inFlightRef.current = null;
       mountedRef.current = false;
+      dirty.current = false;
+      request.current?.abort();
+      request.current = null;
       stopTimer();
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     };
@@ -152,6 +168,10 @@ function useRead<T>(
     refreshing: cached !== null,
     error: retention === 'scope' && error?.scope !== scope ? null : error?.message ?? null,
     refresh: load,
+    invalidate: () => {
+      if (inFlightRef.current === null) void load(false);
+      else dirty.current = true;
+    },
   };
 }
 

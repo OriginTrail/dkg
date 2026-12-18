@@ -712,6 +712,44 @@ describe('ProjectView entity detail navigation', () => {
     }
   });
 
+  it('publishes a slow read, follows up once for expiry, and cancels superseded requests', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const row = { eventUri: 'urn:peer:op', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z', subjectUri: 'urn:ka', kind: 'promoted' as const };
+    try {
+      let first!: () => void;
+      let expire!: () => void;
+      read.mockImplementationOnce(() => new Promise(resolve => { first = () => resolve([row]); }))
+        .mockImplementationOnce(() => new Promise(resolve => { expire = () => resolve([]); }))
+        .mockImplementation(() => new Promise(() => {}));
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      for (let i = 0; i < 3; i++) {
+        notifyChange('cg-test', 'swm');
+        await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      }
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(read.mock.calls[0][1]?.aborted).toBe(false);
+      await act(async () => first());
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(query('open-activity-entity').dataset.events).toBe('urn:peer:op');
+      await act(async () => expire());
+      expect(query('open-activity-entity').dataset.events).toBe('');
+      vi.useRealTimers();
+      await click('refresh-graph');
+      await click('refresh-graph');
+      expect(read.mock.calls[2][1]?.aborted).toBe(true);
+      expect(read.mock.calls[3][1]?.aborted).toBe(false);
+      await click('switch-wm');
+      expect(read.mock.calls[3][1]?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
   it('keeps local history visible until the newer peer event arrives, then orders both', async () => {
     const previous = useAgentsStore.getState().nodeStatus;
     const read = vi.spyOn(peerApi, 'peerPromotions');

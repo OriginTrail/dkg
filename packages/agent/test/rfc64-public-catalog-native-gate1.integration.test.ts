@@ -1,4 +1,4 @@
-import { readCatalogSeal } from '../src/rfc64/catalog-seal-read-v1.js';
+import { readCatalogSeals } from '../src/rfc64/catalog-seal-read-v1.js';
 import { readPeerPromotions } from '../src/rfc64/catalog-promotion-activity.js';
 import { contextGraphSharedMemoryMetaUri, toAgentDid } from '@origintrail-official/dkg-core';
 import { Rfc64PublicCatalogReceiverV1 } from '../src/rfc64/public-catalog-receiver-v1.js';
@@ -651,8 +651,9 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
       const getVerifiedObjectByDigest = vi.fn(controls.getVerifiedObjectByDigest.bind(controls));
       const persistence = { ...fixture.receiverPersistence, controlObjects: { ...controls, getVerifiedObjectByDigest } };
       let access: 'allowed' | 'pending' | 'denied' = 'allowed';
-      const read = () => readPeerPromotions({
-        store, peerId: '12D3local', listLocalAgents: () => [],
+      const registered = vi.fn(() => [{ agentAddress: AUTHOR }]);
+      const reader = {
+        store, peerId: '12D3local', listLocalAgents: registered,
       resolveContextGraphReadAuthority: async () => ({
         outcome: 'allowed', source: 'rfc64-public', reason: 'accepted-public-policy', grantScope: 'public', metadataBootstrap: 'eligible',
       }),
@@ -660,17 +661,26 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
         ? { outcome: 'pending', source: 'catalog-authority' } : { outcome: access },
       assertSharedMemoryQueryReadinessV1: () => {},
         query: (sparql, opts) => engine.query(sparql, opts as never),
-      }, persistence, CONTEXT_GRAPH_ID);
+      } satisfies Parameters<typeof readPeerPromotions>[0] & { listLocalAgents: typeof registered };
+      const read = () => readPeerPromotions(reader, persistence, CONTEXT_GRAPH_ID);
       // Simulate a transient failure on the first read of an already applied
       // head. Recovery is a new read of the same head, without another sync.
       getVerifiedObjectByDigest.mockRejectedValueOnce(new Error('transient catalog read'));
       await expect(read()).resolves.toEqual([]);
       const events = await read();
       expect(events).toEqual([expect.objectContaining({ agentUri: toAgentDid(AUTHOR), subjectUri: UAL,
-        publishedAt: '2026-07-19T12:34:56.789Z', kind: 'promoted' })]);
+        publishedAt: '2026-07-19T12:34:56.789Z', timeSource: 'finalized', kind: 'promoted' })]);
+      expect(registered).not.toHaveBeenCalled();
       const scope = deriveAuthorCatalogScopeFromHeadV1(fixture.successor.head.payload);
       const changedDigest = { ...fixture.rowBundle.row, sealDigest: ('0x' + '00'.repeat(32)) as never };
-      expect(await readCatalogSeal(store, scope, changedDigest)).toBeNull();
+      const targets = [{ scope, row: changedDigest }, { scope, row: fixture.rowBundle.row }];
+      const query = vi.spyOn(store, 'query').mockRejectedValueOnce(new Error('transient read'));
+      try {
+        await expect(readCatalogSeals(store, targets)).resolves.toEqual([]);
+        const recovered = await readCatalogSeals(store, targets);
+        expect(query).toHaveBeenCalledTimes(2);
+        expect(recovered.map(result => result.row)).toEqual([fixture.rowBundle.row]);
+      } finally { query.mockRestore(); }
       const headDigest = fixture.receiverPersistence.inventory.readAppliedCatalogHeadsSnapshotV1().heads[0].currentCatalogHeadDigest;
       expect(getVerifiedObjectByDigest.mock.calls.filter(([input]) => input.objectDigest === headDigest)).toHaveLength(2);
       for (const withheld of ['pending', 'denied'] as const) {

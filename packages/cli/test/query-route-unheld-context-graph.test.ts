@@ -236,3 +236,61 @@ it('authorizes private SWM refreshes per connected agent, failing closed on erro
   expect(outsider.write).not.toHaveBeenCalled();
   expect(unavailable.write).not.toHaveBeenCalled();
 });
+
+it('orders scoped checks per registration, including disconnects while a guard is pending', async () => {
+  const registry = createDaemonSseRegistry();
+  const slow = { write: vi.fn() };
+  const fast = { write: vi.fn() };
+  let release!: (allowed: boolean) => void;
+  const guard = vi.fn(() => new Promise<boolean>(resolve => { release = resolve; }));
+  registry.add(slow as never, guard);
+  registry.add(fast as never, async () => true);
+  registry.broadcast('public');
+  const first = registry.broadcastGraph('private', 'first');
+  const second = registry.broadcastGraph('public', 'second');
+  await vi.waitFor(() => expect(fast.write.mock.calls.flat()).toEqual(['public', 'first', 'second']));
+  expect(guard).toHaveBeenCalledTimes(1);
+  registry.delete(slow as never);
+  registry.add(slow as never, async () => true);
+  release(true);
+  await Promise.all([first, second]);
+  expect(slow.write.mock.calls.flat()).toEqual(['public']);
+  expect(guard).toHaveBeenCalledTimes(1);
+});
+
+it('reports retryable authority failures on the promotion endpoint', async () => {
+  const agent = await fixture('local-fallback');
+  const post = await startRoutes(agent, OWNER);
+  vi.spyOn(agent, 'resolveSharedMemoryReadAdmission').mockResolvedValue({ outcome: 'pending', source: 'catalog-authority' });
+  const internals = agent as unknown as { localAgents: Map<string, { agentAddress: string }> };
+  internals.localAgents.set(OWNER, { agentAddress: OWNER });
+  const read = await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {});
+  expect(read.status, read.body).toBe(503);
+});
+
+it('closes a backlogged registration without writing any queued private frames', async () => {
+  const registry = createDaemonSseRegistry();
+  const slow = { write: vi.fn(), end: vi.fn() };
+  let release!: (allowed: boolean) => void;
+  registry.add(slow as never, () => new Promise(resolve => { release = resolve; }));
+  const first = registry.broadcastGraph('private', 'first');
+  await Promise.resolve();
+  const more = Array.from({ length: 128 }, () => registry.broadcastGraph('private', 'more'));
+  expect(registry.size).toBe(0);
+  expect(slow.end).toHaveBeenCalledOnce();
+  release(true);
+  await Promise.all([first, ...more]);
+  expect(slow.write).not.toHaveBeenCalled();
+});
+
+it('distinguishes invalid scope, authority outage, and a failed promotion read', async () => {
+  const agent = await fixture('local-fallback');
+  const post = await startRoutes(agent, OWNER);
+  expect((await post('/api/query/peer-promotions', ' ', {})).status).toBe(400);
+  vi.spyOn(agent, 'resolveContextGraphReadAuthority').mockResolvedValueOnce({
+    outcome: 'unavailable', source: 'legacy-local', reason: 'read-failed', dependency: 'local-state',
+  } as never);
+  expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).status).toBe(503);
+  vi.spyOn(agent, 'readPeerPromotions').mockRejectedValueOnce(new Error('failed'));
+  expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).status).toBe(500);
+});

@@ -21,32 +21,46 @@ export interface DaemonSseRegistry {
 }
 
 export function createDaemonSseRegistry(): DaemonSseRegistry {
-  const guards = new WeakMap<ServerResponse, (id: string) => Promise<boolean>>();
-  const responses = new Set<ServerResponse>();
+  type Registration = {
+    canRead?: (id: string) => Promise<boolean>;
+    tail: Promise<void>;
+    pending: number;
+  };
+  const responses = new Map<ServerResponse, Registration>();
   return {
     get size() {
       return responses.size;
     },
     async broadcastGraph(id, message) {
-      await Promise.all([...responses].map(async response => {
-        const allowed = guards.get(response);
-        if (!allowed) return;
-        try {
-          if (!await allowed(id) || !responses.has(response) || guards.get(response) !== allowed) return;
-        } catch { return; }
-        try { response.write(message); } catch { responses.delete(response); }
+      // Preserve dispatch order independently per listener. A slow authority
+      // check must neither block other listeners nor queue unlimited frames.
+      await Promise.all([...responses].map(([response, registration]) => {
+        const { canRead } = registration;
+        if (!canRead) return;
+        if (registration.pending >= 128) {
+          responses.delete(response);
+          try { response.end(); } catch { /* already closed */ }
+          return;
+        }
+        registration.pending++;
+        registration.tail = registration.tail.then(async () => {
+          if (responses.get(response) !== registration) return;
+          try {
+            if (!await canRead(id) || responses.get(response) !== registration) return;
+          } catch { return; }
+          try { response.write(message); } catch { responses.delete(response); }
+        }).finally(() => { registration.pending--; });
+        return registration.tail;
       }));
     },
     add(response, canRead) {
-      if (canRead) guards.set(response, canRead);
-      else guards.delete(response);
-      responses.add(response);
+      responses.set(response, { canRead, tail: Promise.resolve(), pending: 0 });
     },
     delete(response) {
       responses.delete(response);
     },
     broadcast(message) {
-      for (const response of responses) {
+      for (const response of responses.keys()) {
         try {
           response.write(message);
         } catch {
@@ -55,7 +69,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
       }
     },
     closeAll() {
-      for (const response of responses) {
+      for (const response of responses.keys()) {
         try {
           response.end();
         } catch {

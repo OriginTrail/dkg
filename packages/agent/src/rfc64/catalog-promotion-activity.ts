@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  DKGEvent, toAgentDid, type AuthorCatalogScopeV1,
+  DKGEvent, toAgentDid, computeSwmAuthorInventoryScopeDigestV1, type AuthorCatalogScopeV1,
 } from '@origintrail-official/dkg-core';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
@@ -8,15 +8,17 @@ import type { DKGAgent } from '../dkg-agent.js';
 import type { Rfc64PersistenceV1 } from './persistence-v1.js';
 import { loadExactAppliedCatalogRowsV1 } from './applied-catalog-authority-transition-v1.js';
 import { loadRfc64OperationalAppliedHeadsV1 } from './catalog-operational-applied-heads-v1.js';
-import { readCatalogSeal } from './catalog-seal-read-v1.js';
+import { readCatalogSeals } from './catalog-seal-read-v1.js';
 import { mapWithConcurrency } from '../map-with-concurrency.js';
-import { admitContextGraphReadCaller } from '../context-graph-read-authority.js';
+import { admitScopedSharedMemoryRead, type ScopedSharedMemoryReader } from '../swm-read-admission.js';
 
 export interface PeerPromotion {
   eventUri: string;
   subjectUri: string;
   agentUri: string;
   publishedAt: string;
+  /** Legacy operation time is exact. A catalog-only seal carries only finalization. */
+  timeSource?: 'finalized';
   subGraph?: string;
   kind: 'promoted';
 }
@@ -62,12 +64,9 @@ function term(value: unknown): string {
   return value.replace(/^<(.+)>$/, '$1');
 }
 
-type Reader = Pick<DKGAgent, 'peerId' | 'store'> & {
+type Reader = Pick<DKGAgent, 'peerId' | 'store'> & ScopedSharedMemoryReader & {
   query: OmitThisParameter<DKGAgent['query']>;
   resolveContextGraphReadAuthority: OmitThisParameter<DKGAgent['resolveContextGraphReadAuthority']>;
-  resolveSharedMemoryReadAdmission: OmitThisParameter<DKGAgent['resolveSharedMemoryReadAdmission']>;
-  assertSharedMemoryQueryReadinessV1: OmitThisParameter<DKGAgent['assertSharedMemoryQueryReadinessV1']>;
-  listLocalAgents(): readonly { agentAddress: string }[];
 };
 
 /** The local applied head pins the signed bucket and seal digest. A replicated
@@ -81,14 +80,7 @@ export async function readPeerPromotions(
     const authority = await agent.resolveContextGraphReadAuthority(contextGraphId, {
       callerAgentAddress, signal, allowSubscriptionFallback: false,
     });
-    if (admitContextGraphReadCaller(authority, callerAgentAddress).outcome !== 'admitted') return false;
-    const shared = await agent.resolveSharedMemoryReadAdmission(contextGraphId, {
-      callerAgentAddress, signal, readAuthority: authority,
-    });
-    signal?.throwIfAborted();
-    if (shared.outcome !== 'allowed') return false;
-    agent.assertSharedMemoryQueryReadinessV1(contextGraphId, shared, authority, callerAgentAddress);
-    return true;
+    return admitScopedSharedMemoryRead(agent, contextGraphId, authority, callerAgentAddress, signal);
   };
   if (!contextGraphId || !await admitted()) return [];
   const result = await agent.query(peerPromotionQuery(agent.peerId), {
@@ -104,25 +96,31 @@ export async function readPeerPromotions(
     events.set(eventUri, { eventUri, subjectUri, agentUri, publishedAt, kind: 'promoted', subGraph: term(row.subGraph) || undefined });
   }
   if (persistence) {
-    const local = new Set(agent.listLocalAgents().map(a => a.agentAddress.toLowerCase()));
     signal?.throwIfAborted();
     const heads = await loadRfc64OperationalAppliedHeadsV1(persistence).catch(() => []);
-    for (const { scope, verifiedHead } of heads) {
+    const requests = await mapWithConcurrency(heads.filter(({ scope }) =>
+      scope.contextGraphId === contextGraphId && scope.subGraphName === null), 4, async ({ scope, verifiedHead, snapshot }) => {
       signal?.throwIfAborted();
-      if (scope.contextGraphId !== contextGraphId || scope.subGraphName !== null || local.has(scope.authorAddress.toLowerCase())) continue;
-      // A corrupt or temporarily unavailable catalog must not hide other publishers.
+      // A key registered for encryption says nothing about who shared a row.
+      // Staged heads and the author's signed local SWM inventory do.
+      const { catalogScopeDigest, authorAddress, currentCatalogHeadDigest } = snapshot;
+      if (persistence.inventory.isStagedCatalogHeadV1(catalogScopeDigest, authorAddress, currentCatalogHeadDigest)) return [];
+      const { bucketCount: _count, ...lane } = scope;
+      const own = persistence.swmAuthorInventory.readSwmAuthorInventorySnapshotV1(
+        computeSwmAuthorInventoryScopeDigestV1(lane), authorAddress,
+      );
+      const localSeals = new Set(own?.rows.map(row => row.sealDigest));
       const rows = await loadExactAppliedCatalogRowsV1(
         persistence.controlObjects, verifiedHead, scope, verifyControlEnvelopeIssuerSignatureV1,
       ).catch(() => []);
-      await mapWithConcurrency(rows, 4, async row => {
-        signal?.throwIfAborted();
-        const payload = await readCatalogSeal(agent.store, scope, row, signal).catch(() => null);
-        signal?.throwIfAborted();
-        if (!payload) return;
-        const eventUri = 'urn:dkg:catalog-promotion:' + row.sealDigest;
-        events.set(eventUri, { eventUri, kind: 'promoted', agentUri: toAgentDid(scope.authorAddress),
-          subjectUri: payload.kaUal, publishedAt: payload.assertionFinalizedAt });
-      });
+      return rows.filter(row => !localSeals.has(row.sealDigest)).map(row => ({ scope, row }));
+    });
+    for (const { scope, row, payload } of await readCatalogSeals(agent.store, requests.flat(), signal)) {
+      const eventUri = 'urn:dkg:catalog-promotion:' + row.sealDigest;
+      // A successor reissues the whole head. Never re-date older assets to
+      // its issuance time or to the time the receiver happened to replay it.
+      events.set(eventUri, { eventUri, kind: 'promoted', agentUri: toAgentDid(scope.authorAddress),
+        subjectUri: payload.kaUal, publishedAt: payload.assertionFinalizedAt, timeSource: 'finalized' });
     }
   }
   signal?.throwIfAborted();

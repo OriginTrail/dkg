@@ -304,6 +304,8 @@ it('delivers private shared-memory events only to an authorized agent stream', a
     expect(share.status, JSON.stringify(share.body)).toBe(200);
     const frame = (f: { event: string; data: any }) => f.event === 'memory_graph_changed' && f.data?.contextGraphId === id;
     await owner.stream.waitFor(f => frame(f) && f.data.layers.includes('swm'));
+    // The registry serializes graph checks per registration. Receiving
+    // this later frame proves the outsider's private check has finished.
     const sentinel = 'outsider-feed';
     await postJson(outsider.client, '/api/context-graph/create', { id: sentinel, name: sentinel });
     await postJson(outsider.client, '/api/knowledge-assets', { contextGraphId: sentinel, name: 'barrier' });

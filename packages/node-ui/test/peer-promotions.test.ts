@@ -8,13 +8,14 @@ vi.mock('../src/ui/http.js', () => ({ post: vi.fn() }));
 it('renders typed remote promotions without constructing a browser query', async () => {
   const op = { eventUri: 'urn:op', agentUri: 'did:dkg:agent:b', kind: 'promoted', publishedAt: '2026-01-01T00:00:00Z' };
   vi.mocked(post).mockResolvedValueOnce({ events: [
-    { ...op, subjectUri: 'urn:ka', subGraph: 'sales' },
+    { ...op, subjectUri: 'urn:ka', subGraph: 'sales', timeSource: 'finalized' },
     { ...op, eventUri: 'urn:legacy', subjectUri: 'urn:root' },
   ] });
-  const peer = await peerPromotions('cg');
-  expect(post).toHaveBeenCalledWith('/api/query/peer-promotions', { contextGraphId: 'cg' });
+  const { signal } = new AbortController();
+  const peer = await peerPromotions('cg', signal);
+  expect(post).toHaveBeenCalledWith('/api/query/peer-promotions', { contextGraphId: 'cg' }, signal);
   expect(buildLifecycleActivityRows(peer)).toMatchObject([
-    { authorUri: 'did:dkg:agent:b', entity: { uri: 'urn:ka' }, subGraph: 'sales', event: 'promoted' },
+    { authorUri: 'did:dkg:agent:b', entity: { uri: 'urn:ka' }, subGraph: 'sales', event: 'promoted', timeSource: 'finalized' },
     { entity: { uri: 'urn:root' }, event: 'promoted' },
   ]);
 });

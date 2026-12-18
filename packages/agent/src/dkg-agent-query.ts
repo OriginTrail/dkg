@@ -10,7 +10,7 @@ import { queryWithPublicSnapshotTrust } from './public-snapshot-evidence.js';
  * so cross-calls resolve against the composed class.
  */
 
-import { sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed } from './swm-read-admission.js';
+import { admitScopedSharedMemoryRead } from './swm-read-admission.js';
 import { deniedResult } from './query-denied-result.js';
 import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
 import { denyUnheldContextGraphRead } from './unheld-context-graph-read.js';
@@ -535,14 +535,8 @@ export class QueryMethods extends DKGAgentBase {
     }
 
     if (opts.contextGraphId && targetsSharedMemory) {
-      const admission = await this.resolveSharedMemoryReadAdmission(opts.contextGraphId, {
-        callerAgentAddress: callerAgentAddressStr, readAuthority: scopedReadAuthority, signal: opts.signal,
-      });
-      opts.signal?.throwIfAborted();
-      this.assertSharedMemoryQueryReadinessV1(opts.contextGraphId, admission, scopedReadAuthority, callerAgentAddressStr);
-      if (admission.outcome === 'unavailable'
-        && (!sharedMemoryAdmissionFailsClosed(admission) || opts.accessDenied === 'error')) throw sharedMemoryAdmissionError(opts.contextGraphId, admission);
-      if (admission.outcome !== 'allowed') {
+      if (!await admitScopedSharedMemoryRead(this, opts.contextGraphId, scopedReadAuthority,
+        callerAgentAddressStr, opts.signal, opts.accessDenied === 'error')) {
         this.log.info(ctx, `Shared memory query denied for unauthorized or unconfirmed context graph "${opts.contextGraphId}"`);
         return deniedResult(sparql, opts.accessDenied);
       }

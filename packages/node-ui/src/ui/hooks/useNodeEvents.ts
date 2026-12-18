@@ -133,7 +133,7 @@ export function useNodeEvents(handler: Listener) {
 export function useMemoryGraphEvents(
   contextGraphId: string,
   handler: (event: MemoryGraphChangedData) => void,
-  options: { layers?: MemoryGraphLayer[]; debounceMs?: number } = {},
+  options: { layers?: MemoryGraphLayer[]; debounceMs?: number; coalesce?: boolean } = {},
 ) {
   const handlerRef = useRef(handler);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -153,12 +153,13 @@ export function useMemoryGraphEvents(
     if (event.type !== 'memory_graph_changed') return;
     if (!isMemoryGraphEventRelevant(event.data, contextGraphId, layers)) return;
 
+    if (options.coalesce && debounceRef.current) return;
     clearDebounce();
     debounceRef.current = setTimeout(() => {
       debounceRef.current = null;
       handlerRef.current(event.data as MemoryGraphChangedData);
     }, debounceMs);
-  }, [clearDebounce, contextGraphId, debounceMs, layers]));
+  }, [clearDebounce, contextGraphId, debounceMs, layers, options.coalesce]));
 
-  useEffect(() => clearDebounce, [clearDebounce]);
+  useEffect(() => clearDebounce, [clearDebounce, contextGraphId, layers]);
 }

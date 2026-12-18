@@ -518,7 +518,8 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
       const events = await agent.readPeerPromotions(contextGraphId, authenticatedAgentAddress(authentication), lifecycle.signal);
       if (!lifecycle.signal.aborted) return jsonResponse(res, 200, { events });
     } catch (error) {
-      if (!lifecycle.signal.aborted) throw error;
+      if (lifecycle.signal.aborted || respondIfContextGraphReadAuthorityUnavailable(res, error)) return;
+      throw error;
     } finally {
       lifecycle.dispose();
     }

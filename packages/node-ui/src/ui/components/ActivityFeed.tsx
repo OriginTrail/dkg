@@ -313,7 +313,7 @@ function ActivityRow({
         </span>
       )}
       <span className="v10-activity-feed-time" title={item.at ? formatDateTime(item.at) : 'no timestamp'}>
-        {relativeTime(item.at)}
+        {item.timeSource === 'finalized' ? 'Finalized ' : ''}{relativeTime(item.at)}
       </span>
     </>
   );
