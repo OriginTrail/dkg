@@ -79,7 +79,12 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
           // the same graph. Coalesce only equivalent layer selections.
           if (retryKey && !signal.aborted) {
             if (result === 'retry') {
-              if (registration.pending.has(retryKey) || registration.pending.size < 128) registration.pending.set(retryKey, { ...frame, fallback: undefined });
+              if (!registration.pending.has(retryKey) && registration.pending.size >= 128) {
+                // Reconnect forces a fresh read. Never silently lose a graph refresh.
+                retire(response, registration, true);
+                return;
+              }
+              registration.pending.set(retryKey, { ...frame, fallback: undefined });
             } else registration.pending.delete(retryKey);
           }
           allowed = result === true;

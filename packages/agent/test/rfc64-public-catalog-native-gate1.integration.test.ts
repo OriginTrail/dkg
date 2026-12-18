@@ -694,10 +694,10 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
       } finally { query.mockRestore(); }
       const headDigest = fixture.receiverPersistence.inventory.readAppliedCatalogHeadsSnapshotV1().heads[0].currentCatalogHeadDigest;
       expect(getVerifiedObjectByDigest.mock.calls.filter(([input]) => input.objectDigest === headDigest)).toHaveLength(2);
-      for (const withheld of ['pending', 'denied'] as const) {
-        access = withheld;
-        await expect(read()).resolves.toEqual([]);
-      }
+      access = 'pending';
+      await expect(read()).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true });
+      access = 'denied';
+      await expect(read()).resolves.toEqual([]);
       access = 'allowed';
       const calls = getVerifiedObjectByDigest.mock.calls.length;
       await expect(read()).resolves.toEqual(events);
@@ -723,6 +723,11 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
       const before = await snapshot();
       expect(await read()).toEqual(events);
       expect(await snapshot()).toEqual(before);
+      const next = await fixture.synchronizeAny(fixture.multiAssetAnnouncement);
+      expect(next.catalogHeadDigest).toBe(fixture.multiAssetSuccessor.head.objectDigest);
+      expect(next.catalogHeadDigest).not.toBe(fixture.successor.head.objectDigest);
+      const advanced = await read();
+      expect(advanced.filter(event => event.subjectUri === UAL)).toEqual(events);
       expect(await store.query(`ASK { GRAPH <${graph}> { ?op a <http://dkg.io/ontology/CatalogPromotion> } }`))
         .toMatchObject({ value: false });
     } finally { await owner.dispose(); }

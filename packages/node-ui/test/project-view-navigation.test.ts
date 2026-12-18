@@ -742,14 +742,14 @@ describe('ProjectView entity detail navigation', () => {
     }
   });
 
-  it('retains mixed activity on catalog outage and retries without another change', async () => {
+  it.each([{ status: 503 }, { name: 'TimeoutError' }])('retains mixed activity and retries after %o without another change', async failure => {
     const previous = useAgentsStore.getState().nodeStatus;
     const read = vi.spyOn(peerApi, 'peerPromotions');
     const row = (eventUri: string) => ({ eventUri, agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
       subjectUri: 'urn:ka', kind: 'promoted' as const });
     try {
       read.mockResolvedValueOnce([row('urn:workspace'), row('urn:catalog')])
-        .mockRejectedValueOnce(Object.assign(new Error('catalog unavailable'), { status: 503 }))
+        .mockRejectedValueOnce(Object.assign(new Error('catalog unavailable'), failure))
         .mockImplementationOnce(async (_id, _signal, partial) => {
           partial?.();
           return [row('urn:workspace')];

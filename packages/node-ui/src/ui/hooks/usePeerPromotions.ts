@@ -15,7 +15,8 @@ export function usePeerPromotions(contextGraphId: string | undefined, active = t
         if (!signal.aborted) setRetry(partial ? signal : null);
         return events;
       } catch (error) {
-        if (!signal.aborted) setRetry((error as { status?: number })?.status === 503 ? signal : null);
+        const failure = error as { status?: number; name?: string } | null;
+        if (!signal.aborted) setRetry(failure?.status === 503 || failure?.name === 'TimeoutError' ? signal : null);
         throw error;
       }
     }, [contextGraphId, peer], 0,

@@ -529,6 +529,7 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
       if ((error as { code?: unknown } | null)?.code === 'CATALOG_HEAD_UNAVAILABLE') {
         return jsonResponse(res, 503, { code: 'CATALOG_HEAD_UNAVAILABLE', retryable: true });
       }
+      if (respondToQueryFailure(res, error)) return;
       throw error;
     } finally {
       lifecycle.dispose();

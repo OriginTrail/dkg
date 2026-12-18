@@ -430,6 +430,27 @@ it('orders frames through backpressure without stalling other streams and releas
   }
 });
 
+it('forces a fresh read on retry overflow even when the frame queue drains', async () => {
+  const registry = createDaemonSseRegistry();
+  const stream = { write: vi.fn(), end: vi.fn() };
+  const pending = vi.fn(async () => 'retry' as const);
+  registry.add(stream as never, pending);
+  for (let i = 0; i < 128; i++) {
+    registry.broadcastGraph('private-' + i, 'hidden', ['swm']);
+    if (i % 32 === 31) await new Promise(resolve => setImmediate(resolve));
+  }
+  expect(pending).toHaveBeenCalledTimes(128);
+  registry.broadcastGraph('private-0', 'again', ['swm']);
+  await new Promise(resolve => setImmediate(resolve));
+  expect(registry.size).toBe(1);
+  registry.broadcastGraph('overflow', 'hidden', ['swm']);
+  await new Promise(resolve => setImmediate(resolve));
+  expect(pending).toHaveBeenCalledTimes(130);
+  expect(registry.size).toBe(0);
+  expect(stream.end).toHaveBeenCalledOnce();
+  expect(stream.write.mock.calls.flat()).toEqual([connected]);
+});
+
 it('closes a backlogged registration without writing any queued private frames', async () => {
   const registry = createDaemonSseRegistry();
   const slow = { write: vi.fn(), end: vi.fn() };
@@ -454,6 +475,10 @@ it('distinguishes invalid scope, authority outage, and a failed promotion read',
   expect(read).not.toHaveBeenCalled();
   const endpoint = '/api/query/peer-promotions';
   expect((await post(endpoint, LOCAL_PRIVATE_CG, { chainEvidenceMode: 'anything' })).status).toBe(400);
+  read.mockRejectedValueOnce(Object.assign(new Error('trust required'), { code: 'CORE_CACHE_QUERY_TRUST_REQUIRED' }));
+  const declined = await post(endpoint, LOCAL_PRIVATE_CG, {});
+  expect(declined.status).toBe(409);
+  expect(JSON.parse(declined.body).code).toBe('CORE_CACHE_QUERY_TRUST_REQUIRED');
   read.mockImplementationOnce(async (_id, _caller, _signal, page) => {
     expect(page?.chainEvidenceMode).toBe('core-cache');
     page!.onPartial();

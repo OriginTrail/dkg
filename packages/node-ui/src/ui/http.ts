@@ -219,7 +219,7 @@ export async function fetchBoundedJson(
   else init.signal?.addEventListener('abort', cancel, { once: true });
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   const timer = limits.timeoutMs === null ? undefined : setTimeout(() => {
-    controller.abort(new Error(`Request timed out after ${Math.round(limits.timeoutMs! / 1000)}s`));
+    controller.abort(Object.assign(new Error(`Request timed out after ${Math.round(limits.timeoutMs! / 1000)}s`), { name: 'TimeoutError' }));
   }, limits.timeoutMs);
   const guard = async <T,>(work: () => Promise<T>): Promise<T> => {
     const result = await resolveWithinAbort(async () => ({ value: await work() }), controller.signal);
