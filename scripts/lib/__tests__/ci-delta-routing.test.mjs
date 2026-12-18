@@ -517,6 +517,10 @@ test('a document a test reads is a CI input; other documentation stays docs-only
     const plan = pullRequestPlan([change('docs/use-dkg/working-memory/' + example)]);
     assert.equal(plan.mode, 'delta', example);
     assert.equal(plan.lanes.bura_cli, true, example);
+    if (example === 'chat-working-memory.rq') {
+      assert.equal(plan.lanes.bura_query, true, example);
+      assert.equal(plan.lanes.tornado_blazegraph, true, example);
+    }
   }
   // A claimed file that is not documentation keeps its package rule too.
   const skill = pullRequestPlan([change('packages/cli/skills/dkg-node/SKILL.md')]);
