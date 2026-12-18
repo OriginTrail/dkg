@@ -327,6 +327,7 @@ it.each(['wallet', 'peer'])('recovers a claimed promotion and confirms overlappi
         agent.assertion.write(cg, name, [price], result).finally(() => finished.push('public')),
         agent.publisher.assertionWritePrivate(cg, name, result.agentAddress, [price]).finally(() => finished.push('private')),
         agent.assertion.pullFrom(cg, name, 'swm', { ...result, onConflict: 'replace' }).finally(() => finished.push('pull')),
+        stage(cg, name, result.agentAddress, offer(22), offer(21)).finally(() => finished.push('replace')),
       ]);
       await new Promise(resolve => setImmediate(resolve));
     }
@@ -351,8 +352,8 @@ it.each(['wallet', 'peer'])('recovers a claimed promotion and confirms overlappi
     expect(committed).toEqual([21, 22]);
     // Confirmation has consumed the writable lifecycle before either append runs.
     const rejected = { status: 'rejected', reason: { code: 'KA_WM_LIFECYCLE_REQUIRED' } };
-    await expect(append).resolves.toMatchObject([rejected, rejected, expect.anything()]);
-    expect(finished).toEqual(['public', 'private', 'pull']);
+    await expect(append).resolves.toMatchObject([rejected, rejected, expect.anything(), { status: 'fulfilled' }]);
+    expect(finished).toEqual(['public', 'private', 'pull', 'replace']);
     expect((await agent.assertion.history(cg, name))?.reservedUal).toBe(reserved);
   } finally { release(); publish.mockRestore(); replace.mockRestore(); }
 }, 60_000);

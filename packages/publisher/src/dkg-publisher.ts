@@ -1577,12 +1577,18 @@ export class DKGPublisher implements Publisher {
     return withKeyedLocks(this.writeLocks, keys, fn);
   }
 
+  private readonly draftOwners = new Map<string, symbol>();
   /** Serialize ordinary appends with staging, promotion and VM submission.
    * Acquire this outer key before any short-lived lifecycle lock. */
   withDraftPublication<T>(
-    contextGraphId: string, name: string, subGraphName: string | undefined, run: () => Promise<T>,
+    contextGraphId: string, name: string, subGraphName: string | undefined, run: (owner: symbol) => Promise<T>,
   ): Promise<T> {
-    return this.withWriteLocks([this.draftKey(contextGraphId, name, subGraphName)], run);
+    const key = this.draftKey(contextGraphId, name, subGraphName);
+    return this.withWriteLocks([key], async () => {
+      const owner = Symbol();
+      this.draftOwners.set(key, owner);
+      try { return await run(owner); } finally { this.draftOwners.delete(key); }
+    });
   }
 
   private draftKey(cg: string, name: string, sub?: string) {
@@ -7839,13 +7845,13 @@ export class DKGPublisher implements Publisher {
   /** Select and replace one public offer inside the same lock as assertionWrite. */
   async assertionReplacePublicDraft(
     contextGraphId: string, name: string, requestedAuthor: string, quads: readonly Quad[], previous?: readonly Quad[],
-    allocateKaNumber?: () => Promise<{ number: bigint; reservedUal: string }>,
+    allocateKaNumber?: () => Promise<{ number: bigint; reservedUal: string }>, publication?: symbol,
   ): Promise<{ agentAddress: string }> {
     const next = validatePublicDraft(quads);
     const copy = previous?.map(q => ({ ...q }));
     rejectUserAuthoredProtocolMetadata(next);
     rejectOversizedRdfLiterals(next, 'assertionWrite.quads');
-    return this.withAssertionLifecycleWriteLock(contextGraphId, name, requestedAuthor, undefined, async () => {
+    const stage = () => this.withAssertionLifecycleWriteLock(contextGraphId, name, requestedAuthor, undefined, async () => {
       // The lock folds EVM case. Keep the stored spelling for the lifecycle,
       // the private guard and every subsequent operation on this offer.
       const agentAddress = await resolveAssertionReadAuthor(this.store, contextGraphId, requestedAuthor, name);
@@ -7886,6 +7892,9 @@ export class DKGPublisher implements Publisher {
       });
       return { agentAddress };
     });
+    // Only the active holder for this exact draft can reenter while staging.
+    if (publication && publication === this.draftOwners.get(this.draftKey(contextGraphId, name))) return stage();
+    return this.afterDraftPublication(contextGraphId, name, undefined, stage);
   }
 
   private async assertionPullFromUnlocked(

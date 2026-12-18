@@ -3701,16 +3701,16 @@ export class DKGAgent extends DKGAgentBase {
     }
     type OfferRows = readonly import('@origintrail-official/dkg-storage').Quad[];
     type DraftOwner = { agentAddress: string };
-    async function replaceDraft(contextGraphId: string, name: string, quads: OfferRows, previous?: OfferRows) {
+    async function replaceDraft(publication: symbol, contextGraphId: string, name: string, quads: OfferRows, previous?: OfferRows) {
       // Keep the local lifecycle under its peer ID. Its KA reservation
       // belongs to the same signer the publisher uses at finalization.
       const signer = agentAddress === agent.peerId ? await agent.publisher.publisherFallbackAuthorAddress() : agentAddress;
       const { allocateKaNumber } = resolveAuthorAndAllocator(signer);
-      return agent.publisher.assertionReplacePublicDraft(contextGraphId, name, agentAddress, quads, previous, allocateKaNumber);
+      return agent.publisher.assertionReplacePublicDraft(contextGraphId, name, agentAddress, quads, previous, allocateKaNumber, publication);
     }
-    async function promoteDraft(contextGraphId: string, name: string, next: OfferRows, prior?: OfferRows): Promise<DraftOwner> {
+    async function promoteDraft(publication: symbol, contextGraphId: string, name: string, next: OfferRows, prior?: OfferRows): Promise<DraftOwner> {
       const assertion = agent.assertion;
-      const replace = () => replaceDraft(contextGraphId, name, next, prior);
+      const replace = () => replaceDraft(publication, contextGraphId, name, next, prior);
       let owner: { agentAddress: string } | undefined;
       try {
         owner = await replace();
@@ -3734,11 +3734,11 @@ export class DKGAgent extends DKGAgentBase {
     // Every entry point captures the request before waiting for this offer.
     // The lock remains held until any requested VM confirmation completes.
     function withOffer<T>(contextGraphId: string, name: string, quads: OfferRows, previous: OfferRows | undefined,
-      operation: (cg: string, name: string, next: OfferRows, prior?: OfferRows) => Promise<T>): Promise<T> {
+      operation: (publication: symbol, cg: string, name: string, next: OfferRows, prior?: OfferRows) => Promise<T>): Promise<T> {
       const next = quads.map(row => ({ ...row }));
       const prior = previous?.map(row => ({ ...row }));
-      return agent.publisher.withDraftPublication(contextGraphId, name, undefined, () =>
-        operation(contextGraphId, name, next, prior));
+      return agent.publisher.withDraftPublication(contextGraphId, name, undefined, publication =>
+        operation(publication, contextGraphId, name, next, prior));
     }
     return {
       async create(

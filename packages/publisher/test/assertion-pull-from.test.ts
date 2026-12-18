@@ -854,9 +854,11 @@ describe('rootless assertionPullFrom', () => {
     expect(leakedToRootMeta).toMatchObject({ type: 'boolean', value: false });
   });
 
-  it('leaves both seal slots intact when the SWM source changes before a delayed archive', async () => {
+  it.each(['active', 'archived'])('preserves WM and both slots when the %s SWM source changes before the update', async state => {
     const { publisher, store } = await makePublisher();
     const source = await seedShared(publisher, store);
+    if (state === 'archived') await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    const draft = await publisher.assertionQuery(CG, NAME, AGENT);
     const original = store.update.bind(store);
     const subject = contextGraphAssertionUri(CG, AGENT, NAME);
     const read = () => store.query(`SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o }
@@ -866,10 +868,11 @@ describe('rootless assertionPullFrom', () => {
       await store.insert([q(ENTITY_2, SCHEMA, '"changed"', source.sharedGraphUri)]);
       return original(...args);
     });
-    await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).rejects.toThrow(/archiv|changed|confirm/i);
+    await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' }))
+      .rejects.toThrow(/archiv|changed|confirm/i);
     expect(late).toHaveBeenCalledOnce();
     expect(await read()).toEqual(before);
-    expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual([]);
+    expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual(draft);
   });
 
   it.each(['before', 'after'])('distinguishes a private edit %s archive commit', async when => {

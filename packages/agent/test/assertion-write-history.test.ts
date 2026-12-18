@@ -53,7 +53,7 @@ describe('write activities in assertion history', () => {
       expect(replace).toHaveBeenCalledTimes(2);
       for (const n of [1, 2]) {
         expect(promote).toHaveBeenNthCalledWith(n, 'graph', 'offer-a', { agentAddress: draftAuthor });
-        expect(replace).toHaveBeenNthCalledWith(n, 'graph', 'offer-a', address, next, previous, expect.any(Function));
+        expect(replace).toHaveBeenNthCalledWith(n, 'graph', 'offer-a', address, next, previous, expect.any(Function), expect.any(Symbol));
       }
       expect(calls).toEqual(['blocked', 'recovered', 'staged "2"', 'promoted']);
       blocked = true;
