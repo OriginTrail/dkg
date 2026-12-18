@@ -12,6 +12,40 @@ async function write(path: string, content: string): Promise<void> {
 describe('indexRepository', () => {
   let repoRoot = '';
 
+  it('links a package JSON import to the emitted document', async () => {
+    await write(join(repoRoot, 'packages/app/src/data.json'), '{"value":1}');
+    await write(join(repoRoot, 'packages/app/src/main.ts'), "import data from './data.json';");
+    const { quads } = await indexRepository(repoRoot, { includeContent: true });
+    const document = quads.find(q => q.subject.endsWith('/src/data.json') && q.object.endsWith('#Document'));
+    expect(document).toBeDefined();
+    expect(quads.some(q => q.subject.endsWith('/src/main.ts') && q.predicate.endsWith('#imports')
+      && q.object === document!.subject)).toBe(true);
+  });
+
+  it('isolates a dangling nested manifest without dropping a healthy package or sibling', async () => {
+    const nested = join(repoRoot, 'packages/app/src/broken');
+    await write(join(nested, 'lost.ts'), 'export const ignored = 1;');
+    await symlink(join(nested, 'missing.json'), join(nested, 'package.json'), 'file');
+    await write(join(repoRoot, 'packages/healthy/package.json'), '{"name":"healthy"}');
+    await write(join(repoRoot, 'packages/healthy/src/ok.ts'), 'export const value = 1;');
+    const { quads } = await indexRepository(repoRoot);
+    const modules = quads.filter(q => q.object.endsWith('#CodeModule')).map(q => q.subject);
+    expect(modules).toContain('file:packages/app/src/main.ts');
+    expect(modules).toContain('file:packages/healthy/src/ok.ts');
+    expect(modules.some(id => id.endsWith('/lost.ts'))).toBe(false);
+  });
+
+  it('rejects a selected package whose src root links outside the repository', async () => {
+    const outside = await mkdtemp(join(tmpdir(), 'dkg-outside-src-'));
+    try {
+      await write(join(outside, 'other.ts'), 'export const external = 1;');
+      const src = join(repoRoot, 'packages/app/src');
+      await rm(src, { recursive: true });
+      await symlink(outside, src, 'junction');
+      await expect(indexRepository(repoRoot)).rejects.toThrow(/repository-relative/);
+    } finally { await rm(outside, { recursive: true, force: true }); }
+  });
+
   it('indexes a standalone package once, including root files and excluding dependencies', async () => {
     await rm(join(repoRoot, 'pnpm-workspace.yaml'));
     await rm(join(repoRoot, 'packages'), { recursive: true });

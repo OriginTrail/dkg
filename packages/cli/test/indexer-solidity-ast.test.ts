@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { indexSolidityBuildInfo } from '../src/indexer-solidity-ast.js';
-import { indexRepository } from '../src/indexer.js';
+import { indexRepository, sourceIdentity } from '../src/indexer.js';
 
 async function write(path: string, content: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
@@ -127,6 +127,14 @@ function buildInfoFixture() {
   };
 }
 
+function loadSelected(repoRoot: string, dir: string, paths = ['contracts/Token.sol']) {
+  const owner = { dir, packageId: 'pkg:@acme/contracts', prefix: '' };
+  return indexSolidityBuildInfo(repoRoot, [owner], new Map(paths.map(path => {
+    const file = join(dir, path);
+    return [file, { identity: sourceIdentity(repoRoot, file, owner), extractor: { id: 'solidity' } }];
+  })));
+}
+
 describe('indexSolidityBuildInfo', () => {
   let repoRoot = '';
   let pkgDir = '';
@@ -145,7 +153,7 @@ describe('indexSolidityBuildInfo', () => {
   });
 
   it('emits Contract / Function / Event / Error / Modifier / StateVariable nodes', async () => {
-    const result = await indexSolidityBuildInfo(repoRoot, [{ dir: pkgDir, packageId: 'pkg:@acme/contracts', prefix: '' }]);
+    const result = await loadSelected(repoRoot, pkgDir);
 
     expect(result.byFile.size).toBe(1);
     expect(result.skippedDependencyCount).toBe(1);
@@ -156,7 +164,7 @@ describe('indexSolidityBuildInfo', () => {
   });
 
   it('attaches visibility, stateMutability, docstring, constant flag', async () => {
-    const { byFile } = await indexSolidityBuildInfo(repoRoot, [{ dir: pkgDir, packageId: 'pkg:@acme/contracts', prefix: '' }]);
+    const { byFile } = await loadSelected(repoRoot, pkgDir);
     const quads = [...byFile.values()].flat();
 
     const hasQuad = (p: string, expectedSubstring: string): boolean =>
@@ -172,7 +180,7 @@ describe('indexSolidityBuildInfo', () => {
   });
 
   it('resolves usesModifier, calls, and emits as cross-URI references', async () => {
-    const { byFile } = await indexSolidityBuildInfo(repoRoot, [{ dir: pkgDir, packageId: 'pkg:@acme/contracts', prefix: '' }]);
+    const { byFile } = await loadSelected(repoRoot, pkgDir);
     const quads = [...byFile.values()].flat();
 
     const modifierQuads  = quads.filter(q => q.predicate === pred('usesModifier'));
@@ -188,7 +196,7 @@ describe('indexSolidityBuildInfo', () => {
   });
 
   it('keeps the legacy emitsEvent string on the Contract for back-compat', async () => {
-    const { byFile } = await indexSolidityBuildInfo(repoRoot, [{ dir: pkgDir, packageId: 'pkg:@acme/contracts', prefix: '' }]);
+    const { byFile } = await loadSelected(repoRoot, pkgDir);
     const quads = [...byFile.values()].flat();
     const legacyEmit = quads.find(
       q => q.predicate === pred('emitsEvent') && q.object === '"Transfer"',
@@ -326,9 +334,17 @@ describe('indexSolidityBuildInfo', () => {
       await write(join(root, 'packages/other', source), 'contract Other {}');
       await write(join(root, 'packages/other/artifacts/build-info/good.json'), JSON.stringify(info));
       for (const path of paths) await write(join(root, path), 'contract FallbackOnly {}');
-      const sources = Object.fromEntries((reverse ? paths.reverse() : paths).map(path => [path, { ast: {
-        ...ast, absolutePath: path, license: path.includes('Broken') ? 42 : 'MIT',
-      } }]));
+      const sources = Object.fromEntries((reverse ? paths.reverse() : paths).map(path => {
+        const offset = path.includes('First') ? 1000 : path.includes('Broken') ? 2000 : 3000;
+        const unit = JSON.parse(JSON.stringify(ast, (key, value) =>
+          key === 'id' || key === 'referencedDeclaration' ? value + offset : value));
+        unit.absolutePath = path;
+        const contract = unit.nodes.find((node: { nodeType: string }) => node.nodeType === 'ContractDefinition');
+        // Fail only after the contract, its members and their references were staged.
+        if (offset === 2000) contract.nodes.push({ nodeType: 'ModifierDefinition', name: 'missingId' });
+        else contract.baseContracts = [{ baseName: { name: 'MissingBase', referencedDeclaration: 2010 } }];
+        return [path, { ast: unit }];
+      }));
       await write(join(root, 'artifacts/build-info/bad.json'), JSON.stringify({ output: { sources } }));
       const result = await indexRepository(root, { solidityAst: true });
       expect(result.moduleCount).toBe(4);
@@ -337,10 +353,42 @@ describe('indexSolidityBuildInfo', () => {
       expect(contracts.filter(id => id.endsWith('/contract/Token'))).toHaveLength(3);
       expect(contracts.some(id => id.endsWith('/Broken.sol/contract/FallbackOnly'))).toBe(true);
       expect(result.quads.filter(q => q.predicate === pred('license'))).toHaveLength(3);
+      const calls = result.quads.filter(q => q.predicate === pred('calls'));
+      expect(calls).toHaveLength(3);
+      expect(calls.some(q => q.object.endsWith('First.sol/fn/_debit#1060'))).toBe(true);
+      expect(calls.some(q => q.object.endsWith('Last.sol/fn/_debit#3060'))).toBe(true);
+      expect(result.quads.filter(q => q.predicate === pred('inherits')).map(q => q.object))
+        .toEqual(['"MissingBase"', '"MissingBase"']);
+      expect(result.quads.some(q => q.subject.includes('Broken.sol/fn/') || q.object.includes('Broken.sol/contract/Token'))).toBe(false);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
-  it('rejects backslashes even when no selected source filter is present', async () => {
+  it('links both a base constructor and an ordinary modifier to the selected declarations', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-ctor-'));
+    try {
+      const info = buildInfoFixture();
+      const ast = info.output.sources['contracts/Token.sol'].ast;
+      const base = { id: 110, nodeType: 'ContractDefinition', name: 'Base', nodes: [] };
+      const constructor = { id: 111, nodeType: 'FunctionDefinition', kind: 'constructor', name: '',
+        modifiers: [
+          { kind: 'baseConstructorSpecifier', modifierName: { name: 'Base', referencedDeclaration: 110 } },
+          { kind: 'modifierInvocation', modifierName: { name: 'onlyOwner', referencedDeclaration: 40 } },
+        ] };
+      const contract = ast.nodes.find(node => node.nodeType === 'ContractDefinition')!;
+      Object.assign(contract, { nodes: [...contract.nodes!, constructor] });
+      Object.assign(ast, { nodes: [base, ...ast.nodes] });
+      await write(join(root, 'artifacts/build-info/fixture.json'), JSON.stringify(info));
+      const { byFile } = await loadSelected(root, root);
+      const quads = [...byFile.values()].flat();
+      const links = quads.filter(q => q.subject.endsWith('#111') && q.predicate === pred('usesModifier'));
+      expect(links.map(q => q.object)).toEqual([
+        'symbol:contracts/Token.sol/contract/Base', 'symbol:contracts/Token.sol/modifier/onlyOwner#40',
+      ]);
+      for (const link of links) expect(quads.some(q => q.subject === link.object)).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it('rejects a compiler path with a backslash even when selected', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dkg-path-ast-direct-'));
     try {
       const info = buildInfoFixture();
@@ -348,7 +396,7 @@ describe('indexSolidityBuildInfo', () => {
       const absolutePath = 'contracts/dir\\Token.sol';
       Object.assign(info.output.sources, { [absolutePath]: { ast: { ...ast, absolutePath } } });
       await write(join(root, 'artifacts/build-info/test.json'), JSON.stringify(info));
-      const result = await indexSolidityBuildInfo(root, [{ dir: root, packageId: 'pkg:parent', prefix: '' }]);
+      const result = await loadSelected(root, root, ['contracts/Token.sol', absolutePath]);
       expect([...result.byFile.keys()]).toEqual([join(root, 'contracts/Token.sol')]);
       expect([...result.byFile.values()].flat().filter(q => q.object === typeOf('Contract'))).toHaveLength(1);
     } finally { await rm(root, { recursive: true, force: true }); }

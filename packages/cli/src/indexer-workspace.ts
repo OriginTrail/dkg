@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { readFile, readdir, realpath } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { join, relative, isAbsolute, win32, sep, matchesGlob } from 'node:path';
+import { join, extname, relative, isAbsolute, win32, sep, matchesGlob } from 'node:path';
 import yaml from 'js-yaml';
 
 function isModuleScope(pkg: Record<string, unknown>) {
@@ -64,7 +64,15 @@ export async function discoverWorkspace(repoRoot: string) {
   async function boundary(dir: string, hasManifest: boolean) {
     if (!hasManifest) return false;
     const path = join(dir, 'package.json');
-    const pkg = await readManifest(await checkedPath(path));
+    let real: string;
+    try { real = await checkedPath(path); }
+    catch (error) {
+      // A dangling manifest still marks a boundary. Escapes and permission
+      // errors are not missing paths and must be surfaced.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      throw error;
+    }
+    const pkg = await readManifest(real);
     // A type-only manifest controls Node's loader, not module ownership.
     return !pkg || !isModuleScope(pkg);
   }
@@ -105,11 +113,12 @@ export async function discoverWorkspace(repoRoot: string) {
   }
 
   return {
-    boundary,
-    async checkScanRoot(dir: string) {
-      if (!existsSync(dir)) return false;
-      await checkedPath(dir);
-      return true;
+    async *scanPackage(dir: string, root: string, extensions: Pick<Set<string>, 'has'>) {
+      const scanRoot = join(dir, root);
+      if (!existsSync(scanRoot)) return;
+      await checkedPath(scanRoot);
+      yield* walkFiles(scanRoot, extensions, (candidate, hasManifest) =>
+        candidate === dir ? Promise.resolve(false) : boundary(candidate, hasManifest));
     },
     packages: packages.map(({ deps, ...pkg }) => ({
       ...pkg,
@@ -118,4 +127,32 @@ export async function discoverWorkspace(repoRoot: string) {
       ).map(([name]) => name),
     })),
   };
+}
+
+export async function* walkFiles(
+  dir: string, extensions: Pick<Set<string>, 'has'>, boundary?: (dir: string, hasManifest: boolean) => Promise<boolean>,
+): AsyncGenerator<string> {
+  // Only declared packages own code. Never absorb a nested package's files
+  // into its parent even if it was omitted from the workspace selectors.
+  const skipDirs = new Set(['node_modules', 'dist', '.git', 'artifacts', 'cache', 'typechain-types', 'deployments']);
+
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  if (await boundary?.(dir, entries.some(entry => entry.name === 'package.json'))) return;
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const full = join(dir, entry.name);
+
+    if (entry.isDirectory()) {
+      if (skipDirs.has(entry.name)) continue;
+      yield* walkFiles(full, extensions, boundary);
+    } else if (entry.isFile() && extensions.has(extname(entry.name))) {
+      yield full;
+    }
+  }
 }
