@@ -390,38 +390,27 @@ function resolveFunctionCallTarget(expr: AstNode | undefined): number | null {
 
 interface Compilation {
   pkgDir: string;
-  sources: Map<string, Candidate>;
+  declarations: Map<number, Declaration & { path: string }>;
 }
 
 interface Candidate extends IndexContext {
   compilation: Compilation;
 }
 
-function resolveReferences(compilation: Compilation, selected: Map<string, Candidate>) {
-  const refs = new Map<number, { target: string; kind: string }>();
-  for (const [path, { symbols }] of compilation.sources) {
-    const winner = selected.get(path);
-    if (!winner) continue;
-    const targets = new Map<string, string | null>();
-    for (const symbol of winner.symbols) {
-      targets.set(symbol.key, targets.has(symbol.key) ? null : symbol.target);
-    }
-    for (const symbol of symbols) {
-      // Within one compilation the ID is definitive. Across runs never
-      // guess when a declaration disappeared or its signature is ambiguous.
-      const target = winner.compilation === compilation ? symbol.target : targets.get(symbol.key);
-      if (!target) continue;
-      refs.set(symbol.id, { target, kind: symbol.kind });
-    }
+function signatures(symbols: Declaration[]) {
+  const targets = new Map<string, string | null>();
+  for (const symbol of symbols) {
+    targets.set(symbol.key, targets.has(symbol.key) ? null : symbol.target);
   }
-  return refs;
+  return targets;
 }
 
-type SourceFiles = ReadonlyMap<string, { identity: SourceIdentity; extractor: { id: string } }>;
+type SourceFiles = ReadonlyMap<string, SourceIdentity>;
 
 async function loadCompilation(repoRoot: string, pkg: SourceOwner, file: string, sources: SourceFiles) {
   const pkgDir = pkg.dir;
-  const compilation: Compilation = { pkgDir, sources: new Map() };
+  const compilation: Compilation = { pkgDir, declarations: new Map() };
+  const candidates = new Map<string, Candidate>();
   let skipped = 0;
   const info = JSON.parse(await readFile(file, 'utf-8')) as BuildInfo;
   for (const [sourcePath, entry] of Object.entries(info.output?.sources ?? {})) {
@@ -430,18 +419,20 @@ async function loadCompilation(repoRoot: string, pkg: SourceOwner, file: string,
     const repoRel = filePathFromAbsolute({ repoRoot, pkgDir }, src.absolutePath);
     if (!repoRel || src.absolutePath !== sourcePath) { skipped++; continue; }
     const path = join(pkgDir, sourcePath);
-    const source = sources.get(path);
-    if (source?.extractor.id !== 'solidity') { skipped++; continue; }
-    const ctx: Candidate = { compilation, identity: source.identity, symbols: [], references: [], quads: [] };
+    const identity = sources.get(path);
+    if (!identity) { skipped++; continue; }
+    const ctx: Candidate = { compilation, identity, symbols: [], references: [], quads: [] };
     try {
       emitSourceQuads(ctx, src, repoRel);
     } catch (err) {
       process.stderr.write(`Warning [solidity-ast]: ignoring ${sourcePath} in ${file}: ${err}\n`);
       continue;
     }
-    compilation.sources.set(path, ctx);
+    // Publish declarations only after the entire source emitted successfully.
+    for (const symbol of ctx.symbols) compilation.declarations.set(symbol.id, { ...symbol, path });
+    candidates.set(path, ctx);
   }
-  return { candidates: compilation.sources, skipped };
+  return { candidates, skipped };
 }
 
 /** Only complete sources compete. A parent compilation can still supply
@@ -478,13 +469,16 @@ export async function indexSolidityBuildInfo(
   }
 
   const byFile = new Map<string, Quad[]>();
-  const resolved = new Map<Compilation, ReturnType<typeof resolveReferences>>();
+  const targets = new Map([...selected].map(([path, source]) => [path, signatures(source.symbols)]));
   for (const [path, { compilation, quads, references }] of selected) {
-    const refs = resolved.get(compilation) ?? resolveReferences(compilation, selected);
-    resolved.set(compilation, refs);
     for (const { subject, relation, kind, id, fallback } of references) {
-      const ref = id == null ? undefined : refs.get(id);
-      const object = ref?.kind === kind ? ref.target : fallback;
+      const ref = id == null ? undefined : compilation.declarations.get(id);
+      // IDs are definitive within a build. Across builds require a unique
+      // matching signature on the winning source.
+      const target = ref?.kind !== kind ? undefined
+        : selected.get(ref.path)?.compilation === compilation ? ref.target
+        : targets.get(ref.path)?.get(ref.key);
+      const object = target ?? fallback;
       if (object) quads.push({ subject, predicate: predUri(relation), object, graph: DEFAULT_GRAPH });
     }
     byFile.set(path, quads);

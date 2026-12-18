@@ -12,14 +12,24 @@ async function write(path: string, content: string): Promise<void> {
 describe('indexRepository', () => {
   let repoRoot = '';
 
-  it('links a package JSON import to the emitted document', async () => {
-    await write(join(repoRoot, 'packages/app/src/data.json'), '{"value":1}');
-    await write(join(repoRoot, 'packages/app/src/main.ts'), "import data from './data.json';");
-    const { quads } = await indexRepository(repoRoot, { includeContent: true });
-    const document = quads.find(q => q.subject.endsWith('/src/data.json') && q.object.endsWith('#Document'));
-    expect(document).toBeDefined();
-    expect(quads.some(q => q.subject.endsWith('/src/main.ts') && q.predicate.endsWith('#imports')
-      && q.object === document!.subject)).toBe(true);
+  it('links JSON imports to repository-specific documents', async () => {
+    const other = await mkdtemp(join(tmpdir(), 'dkg-indexer-other-'));
+    try {
+      const targets = [];
+      for (const dir of [repoRoot, other]) {
+        await write(join(dir, 'pnpm-workspace.yaml'), "packages: ['packages/*']");
+        await write(join(dir, 'packages/app/package.json'), '{"name":"@acme/app"}');
+        await write(join(dir, 'packages/app/src/data.json'), '{"value":1}');
+        await write(join(dir, 'packages/app/src/main.ts'), "import data from './data.json';");
+        const { quads } = await indexRepository(dir, { includeContent: true });
+        const document = quads.find(q => q.subject.endsWith('/src/data.json') && q.object.endsWith('#Document'));
+        expect(document).toBeDefined();
+        expect(quads.filter(q => q.subject.endsWith('/src/main.ts') && q.predicate.endsWith('#imports'))
+          .map(q => q.object)).toEqual([document!.subject]);
+        targets.push(document!.subject);
+      }
+      expect(targets[0]).not.toEqual(targets[1]);
+    } finally { await rm(other, { recursive: true, force: true }); }
   });
 
   it('isolates a dangling nested manifest without dropping a healthy package or sibling', async () => {
@@ -124,7 +134,8 @@ describe('indexRepository', () => {
     await write(join(repoRoot, 'esbuild/package.json'), '{"name":"ignore-me"}');
     await write(join(repoRoot, 'package.json'), '{"name":"root"}');
     const result = await indexRepository(repoRoot);
-    expect(result.packageCount).toBe(1);
+    expect(result.packageCount).toBe(2);
+    expect(result.quads.some(q => q.subject === 'pkg:ignore-me')).toBe(false);
     expect(result.quads.some(q => q.subject === 'pkg:@acme/app')).toBe(true);
   });
 
@@ -137,7 +148,7 @@ describe('indexRepository', () => {
     await write(join(repoRoot, 'packages/app/package.json'), '{"name":"@acme/app","dependencies":{"root":"workspace:*"}}');
     await write(join(repoRoot, 'packages/app/src/main.ts'), 'import "../../../entry";');
     const standalone = await indexRepository(repoRoot);
-    await write(config, "packages: ['packages/*', '.']");
+    await write(config, "packages: ['packages/*']");
     const { quads } = await indexRepository(repoRoot);
     const owner = standalone.quads.find(q => q.object.endsWith('#Package'))!.subject;
     const prefix = owner.slice(4) + '/';

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { readFile, readdir, realpath } from 'node:fs/promises';
+import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join, extname, relative, isAbsolute, win32, sep, matchesGlob } from 'node:path';
 import yaml from 'js-yaml';
@@ -48,46 +48,47 @@ export async function discoverWorkspace(repoRoot: string) {
   }
 
   const workspacePkgNames = new Set<string>();
-  const snapshots = new Map<string, Record<string, unknown> | null>();
-  async function readManifest(path: string) {
-    if (!snapshots.has(path)) {
-      let value: Record<string, unknown> | null = null;
-      try {
-        const parsed = JSON.parse(await readFile(path, 'utf-8'));
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) value = parsed;
-      } catch { /* malformed manifests are not indexable */ }
-      snapshots.set(path, value);
-    }
-    return snapshots.get(path);
-  }
-
-  async function boundary(dir: string, hasManifest: boolean) {
-    if (!hasManifest) return false;
+  type Manifest = { kind: 'absent' | 'invalid' }
+    | { kind: 'loader' | 'package'; value: Record<string, unknown> };
+  const snapshots = new Map<string, Manifest>();
+  async function inspectManifest(dir: string, present?: boolean): Promise<Manifest> {
+    if (present === false) return { kind: 'absent' };
     const path = join(dir, 'package.json');
+    if (present === undefined) {
+      try { await lstat(path); }
+      catch (error) {
+        if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return { kind: 'absent' };
+        throw error;
+      }
+    }
     let real: string;
     try { real = await checkedPath(path); }
     catch (error) {
-      // A dangling manifest still marks a boundary. Escapes and permission
-      // errors are not missing paths and must be surfaced.
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      // A dangling manifest still marks a boundary. Surface repository escapes.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'invalid' };
       throw error;
     }
-    const pkg = await readManifest(real);
-    // A type-only manifest controls Node's loader, not module ownership.
-    return !pkg || !isModuleScope(pkg);
+    const snapshot = snapshots.get(real);
+    if (snapshot) return snapshot;
+    let result: Manifest = { kind: 'invalid' };
+    try {
+      const value = JSON.parse(await readFile(real, 'utf-8'));
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        result = { kind: isModuleScope(value) ? 'loader' : 'package', value };
+      }
+    } catch { /* unreadable or malformed manifests still block traversal */ }
+    snapshots.set(real, result);
+    return result;
   }
 
   async function addPackage(pkgDir: string) {
     if (isExcluded(relative(root, pkgDir))) return;
-    const path = join(pkgDir, 'package.json');
-    if (!existsSync(path)) return;
+    const manifest = await inspectManifest(pkgDir);
+    if (!('value' in manifest)) return;
     const directory = await checkedPath(pkgDir);
-    if (isExcluded(relative(root, directory))) return;
-    const manifest = await checkedPath(path);
-    if (visited.has(directory)) return;
+    if (isExcluded(relative(root, directory)) || visited.has(directory)) return;
     visited.add(directory);
-    const pkg = await readManifest(manifest);
-    if (!pkg) return;
+    const pkg = manifest.value;
     const pkgPath = relative(root, directory) || '.';
     const name = typeof pkg.name === 'string' ? pkg.name.trim() : '';
     if (!name && pkgPath !== '.') return;
@@ -96,6 +97,8 @@ export async function discoverWorkspace(repoRoot: string) {
     packages.push({ name, path: pkgPath, deps });
   }
 
+  // Child selectors do not need to list the workspace root.
+  await addPackage(root);
   for (const pattern of patterns) {
     if (pattern.startsWith('!')) continue;
     if (pattern.endsWith('/*')) {
@@ -117,8 +120,11 @@ export async function discoverWorkspace(repoRoot: string) {
       const scanRoot = join(dir, root);
       if (!existsSync(scanRoot)) return;
       await checkedPath(scanRoot);
-      yield* walkFiles(scanRoot, extensions, (candidate, hasManifest) =>
-        candidate === dir ? Promise.resolve(false) : boundary(candidate, hasManifest));
+      yield* walkFiles(scanRoot, extensions, async (candidate, hasManifest) => {
+        if (candidate === dir) return false;
+        const { kind } = await inspectManifest(candidate, hasManifest);
+        return kind === 'package' || kind === 'invalid';
+      });
     },
     packages: packages.map(({ deps, ...pkg }) => ({
       ...pkg,

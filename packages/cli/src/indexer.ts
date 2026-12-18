@@ -632,7 +632,11 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   let compiled = new Map<string, Quad[]>();
   if (solidityAst) {
     const { indexSolidityBuildInfo } = await import('./indexer-solidity-ast.js');
-    compiled = (await indexSolidityBuildInfo(repoRoot, packages, sources)).byFile;
+    const solidity = new Map<string, SourceIdentity>();
+    for (const [file, source] of sources) {
+      if (source.extractor.id === 'solidity') solidity.set(file, source.identity);
+    }
+    compiled = (await indexSolidityBuildInfo(repoRoot, packages, solidity)).byFile;
   }
 
   for (const [file, { identity, extractor }] of sources) {

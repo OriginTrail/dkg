@@ -131,7 +131,7 @@ function loadSelected(repoRoot: string, dir: string, paths = ['contracts/Token.s
   const owner = { dir, packageId: 'pkg:@acme/contracts', prefix: '' };
   return indexSolidityBuildInfo(repoRoot, [owner], new Map(paths.map(path => {
     const file = join(dir, path);
-    return [file, { identity: sourceIdentity(repoRoot, file, owner), extractor: { id: 'solidity' } }];
+    return [file, sourceIdentity(repoRoot, file, owner)];
   })));
 }
 
