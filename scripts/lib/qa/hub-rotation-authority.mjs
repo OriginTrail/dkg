@@ -6,9 +6,15 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { readListing } from './context-graph-listing.mjs';
 import { parseObservation } from './query-observation.mjs';
 
+// The probe counts a variable that no solution binds, so every node answers with one row
+// of 0 whatever its graphs hold. It keeps a triple pattern for two reasons. Where a node
+// answers a read without running it, it makes up an aggregate's zero row only when the
+// WHERE group needs stored data. And on Oxigraph, a constant group such as
+// `{ FILTER(false) }` loses its zero row once the view holds verified data.
+export const PROBE_PREDICATE = 'urn:dkg:hub-rotation-probe';
+export const PROBE_SPARQL = `SELECT (COUNT(?unbound) AS ?n) WHERE { ?s <${PROBE_PREDICATE}> ?o }`;
 const probe = contextGraphId => ({ version: 1, contextGraphId, view: 'verifiable-memory',
-  mode: 'complete', maxRows: 1,
-  sparql: 'SELECT (COUNT(*) AS ?n) WHERE { FILTER(false) }' });
+  mode: 'complete', maxRows: 1, sparql: PROBE_SPARQL });
 
 function observation(reply, settling = false) {
   const result = parseObservation({ transportExit: 0, httpStatus: reply.status,

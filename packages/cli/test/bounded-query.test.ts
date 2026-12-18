@@ -1,10 +1,11 @@
-import { captureAuthorityTargets, observeAuthorityTargets } from '../../../scripts/lib/qa/hub-rotation-authority.mjs';
+import { PROBE_PREDICATE, PROBE_SPARQL, captureAuthorityTargets, observeAuthorityTargets } from '../../../scripts/lib/qa/hub-rotation-authority.mjs';
 import { jsonResponse } from '../src/daemon/http-utils.js';
 import { describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { boundSelect, boundedResult } from '../src/daemon/bounded-query.js';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGQueryEngine } from '../../query/src/dkg-query-engine.js';
+import { emptyResultForSparql } from '../../query/src/sparql-guard.js';
 import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { handleBoundedQueryRoutes } from '../src/daemon/routes/bounded-query.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
@@ -672,20 +673,47 @@ it('answers a node-side limit with a retryable 503, not the bounded 422 result-s
 });
 
 
-it('accepts the Hub-rotation authority probe through the real bounded-query route', async () => {
-  const query = vi.fn(async () => ({ bindings: [{ n: '"0"^^<http://www.w3.org/2001/XMLSchema#integer>' }] }));
-  const request = async (_node: number, route: string, body?: Record<string, unknown>) => {
-    if (route === '/api/context-graph/list') return { status: 200, body: { contextGraphs: [{ id: 'test', onChainId: '1' }] } };
-    const read = context({ query }, body);
-    await handleBoundedQueryRoutes(read.ctx);
-    expect(read.res.statusCode).toBe(200);
-    return { status: read.res.statusCode, body: JSON.parse(read.res.body) };
-  };
-  const targets = await captureAuthorityTargets(request, [1]);
-  expect(targets).toEqual([{ node: 1, id: 'test' }]);
-  await observeAuthorityTargets(targets, request, { durationMs: 0 });
-  expect(query).toHaveBeenCalledTimes(2);
-  expect(query).toHaveBeenCalledWith(expect.stringContaining('FILTER(false)'), expect.objectContaining({ accessDenied: 'error' }));
+const typedZero = '"0"^^<http://www.w3.org/2001/XMLSchema#integer>';
+it('makes up the Hub-rotation probe\'s zero row where a node answers without running the query', () => {
+  // A view that resolves to no graph is answered from the query text alone.
+  expect(emptyResultForSparql(PROBE_SPARQL).bindings).toEqual([{ n: typedZero }]);
+});
+it.each([
+  { held: 'no verified data', quads: [] },
+  { held: 'a verified triple with the probe predicate', quads: [
+    { subject: 'urn:asset', predicate: PROBE_PREDICATE, object: '"x"', graph: 'did:dkg:context-graph:test/_verifiable_memory/a' },
+  ] },
+])('passes the Hub-rotation authority probe through the real route and engine on a node holding $held', async ({ quads }) => {
+  const store = new OxigraphStore();
+  try {
+    if (quads.length) await store.insert(quads);
+    const agent = composedAgent({ queryEngine: new DKGQueryEngine(store), store,
+      resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'public', source: 'registered-chain', reason: 'fixture', metadataBootstrap: 'eligible' }) });
+    const replies: Array<{ status: number; body: Record<string, unknown> }> = [];
+    const request = async (_node: number, route: string, body?: Record<string, unknown>) => {
+      if (route === '/api/context-graph/list') return { status: 200, body: { contextGraphs: [{ id: 'test', onChainId: '1' }] } };
+      const read = context(agent, body);
+      await handleBoundedQueryRoutes(read.ctx);
+      const reply = { status: read.res.statusCode, body: JSON.parse(read.res.body) };
+      replies.push(reply);
+      return reply;
+    };
+    const targets = await captureAuthorityTargets(request, [1]);
+    expect(targets).toEqual([{ node: 1, id: 'test' }]);
+    await observeAuthorityTargets(targets, request, { durationMs: 0 });
+    // Capture and one observation, each a complete answer of exactly one typed zero row.
+    expect(replies).toHaveLength(2);
+    for (const reply of replies) {
+      expect(reply.status, JSON.stringify(reply.body)).toBe(200);
+      expect(reply.body).toMatchObject({ resultComplete: true, result: { type: 'bindings', bindings: [{ n: typedZero }] } });
+    }
+    // The same view does see the stored triples: counting the matches finds each of them.
+    const control = context(agent, { view: 'verifiable-memory', mode: 'complete', maxRows: 1,
+      sparql: `SELECT (COUNT(*) AS ?n) WHERE { ?s <${PROBE_PREDICATE}> ?o }` });
+    await handleBoundedQueryRoutes(control.ctx);
+    expect(JSON.parse(control.res.body).result.bindings).toEqual([
+      { n: `"${quads.length}"^^<http://www.w3.org/2001/XMLSchema#integer>` }]);
+  } finally { await store.close(); }
 });
 
 it('returns a retryable 503 while a locally created graph restores its SWM authority', async () => {
