@@ -1476,7 +1476,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       // between the historical read and the incoming page observation.
       const again = await provider.send('eth_getBlockByNumber', [ethers.toQuantity(blockNumber), false]);
       return again?.hash?.toLowerCase() === saved.toLowerCase() ? saved : null;
-    }, { signal, policy: 'securityGatePointRead' });
+    }, { signal, policy: 'securityGatePointRead', isEmptyResult: value => value == null });
   }
 
   async readCanonicalContextGraphStorageEntry(id: bigint, blockHash: string, signal?: AbortSignal) {

@@ -827,8 +827,8 @@ it('blocks an existing reconcile target while the canonical proof is pending', a
   } finally { release(); await refresh; }
 });
 
-it.each(['ordinary', 'strict', 'queued'])('preserves a durable reset during %s saves between two subscription writes', async mode => {
-  const { node, page, id, save, subscriptions, boot } = await setup();
+it.each(['ordinary', 'strict', 'queued', 'opt-out'])('preserves a durable reset during %s saves between two subscription writes', async mode => {
+  const { node, page, id, save, subscriptions, boot, chain } = await setup();
   const slot = page.entries[0]!.contextGraphId;
   const bind = async (local: string) => {
     const row = node.setContextGraphSubscription(local, { ...node.getSubscribedContextGraphs().get(id)!,
@@ -837,6 +837,12 @@ it.each(['ordinary', 'strict', 'queued'])('preserves a durable reset during %s s
   };
   await bind(id);
   await bind('second');
+  const optOut = mode === 'opt-out';
+  if (optOut) Reflect.get(chain, 'contextGraphs').get(BigInt(slot)).nameHash = ethers.ZeroHash;
+  const verify = (row: { subscribed?: boolean; onChainId?: string; lastReconciledOrdinal?: number } | undefined) => {
+    expect(row).toMatchObject({ subscribed: true, lastReconciledOrdinal: 0 });
+    expect(row?.onChainId).toBe(optOut ? undefined : slot);
+  };
   const original = save.getMockImplementation()!;
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -859,11 +865,17 @@ it.each(['ordinary', 'strict', 'queued'])('preserves a durable reset during %s s
       await Promise.all(queued);
     } else if (mode === 'strict') await node.persistDiscoveredContextGraphSubscriptionStrict(id, node.getSubscribedContextGraphs().get(id)!);
     else await node.persistContextGraphSubscriptionState(id);
-    expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(0);
+    verify(subscriptions.get(id));
   } finally { release(); await pass; }
-  expect(subscriptions.get('second')).toMatchObject({ onChainId: slot, lastReconciledOrdinal: 0 });
+  verify(subscriptions.get(id));
+  verify(subscriptions.get('second'));
   const restored = await boot();
-  expect(restored.getSubscribedContextGraphs().get(id)?.lastReconciledOrdinal).toBe(0);
+  verify(subscriptions.get(id));
+  if (optOut) {
+    // The saved intent survives restart but no live authority remains.
+    expect(restored.getContextGraphSubscriptionRehydrationStatus()?.dormantReasons.authorityUnavailable).toContain(id);
+    expect(restored.getSubscribedContextGraphs().has(id)).toBe(false);
+  } else verify(restored.getSubscribedContextGraphs().get(id));
 });
 
 it('joins overlapping live hints and an SDK lookup when only a subscription survived', async () => {

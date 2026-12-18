@@ -177,6 +177,22 @@ describe('EVMChainAdapter.readContextGraphStorageRange in a background pass', ()
     await expect(adapter.readContextGraphBlockHash(12, AbortSignal.abort(), page)).rejects.toThrow();
   });
 
+  it.each(['absent', 'fork'])('repeats an inconclusive ancestry check on the next provider (%s)', async mode => {
+    const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
+    const saved = { hash: ethers.id('saved') };
+    const page = { height: 15, hash: ethers.id('incoming') };
+    const first = { getBlock: vi.fn().mockResolvedValueOnce(mode === 'absent' ? null : saved)
+      .mockResolvedValueOnce({ hash: ethers.id('other') }) };
+    const backup = { getBlock: vi.fn().mockResolvedValueOnce(saved).mockResolvedValueOnce(page),
+      send: vi.fn().mockResolvedValue(saved) };
+    const rpc = makeClient([first, backup], ['https://first.example', 'https://second.example']);
+    Object.assign(adapter, { readTipProvider: rpc.read.bind(rpc) });
+    await expect(adapter.readContextGraphBlockHash(12, undefined, page)).resolves.toBe(saved.hash);
+    expect(first.getBlock.mock.calls).toEqual(mode === 'absent' ? [[12]] : [[12], [15]]);
+    expect(backup.getBlock.mock.calls).toEqual([[12], [15]]);
+    expect(backup.send).toHaveBeenCalledWith('eth_getBlockByNumber', ['0xc', false]);
+  });
+
   it('rejects a historical hash from a failover provider on a different page fork', async () => {
     const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
     const saved = ethers.id('saved');
@@ -186,7 +202,10 @@ describe('EVMChainAdapter.readContextGraphStorageRange in a background pass', ()
     const backup = { getBlock: vi.fn().mockResolvedValueOnce({ hash: saved }).mockResolvedValueOnce({ hash: ethers.id('old') }) };
     const rpc = makeClient([first, backup], ['https://first.example', 'https://second.example']);
     Object.assign(adapter, { readTipProvider: rpc.read.bind(rpc) });
-    await expect(adapter.readContextGraphBlockHash(12, undefined, page)).resolves.toBeNull();
+    // A mixed empty/transport failure must preserve the RPC client's
+    // exhaustion signal. Neither endpoint proved the page's ancestry.
+    await expect(adapter.readContextGraphBlockHash(12, undefined, page))
+      .rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', exhaustionKind: 'mixed' });
     for (const provider of [first, backup]) expect(provider.getBlock.mock.calls).toEqual([[12], [15]]);
   });
 
