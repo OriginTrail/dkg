@@ -1,10 +1,22 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { mkdir, readFile, realpath, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { validateWritableQuads } from '../src/daemon/knowledge-asset-quad-validation.js';
 import { indexSolidityBuildInfo } from '../src/indexer-solidity-ast.js';
 import { indexRepository, sourceIdentity } from '../src/indexer.js';
+
+// Intercept only the test build directory listing. All file reads, including
+// the unreadable directory and compiler inputs, still hit the real store.
+const listing = vi.hoisted(() => ({ directory: '', names: [] as string[], calls: 0 }));
+vi.mock('node:fs/promises', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, readdir: (...args: Parameters<typeof fs.readdir>) => {
+    if (args[0] !== listing.directory) return fs.readdir(...args);
+    listing.calls++;
+    return Promise.resolve([...listing.names]);
+  } };
+});
 
 async function write(path: string, content: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
@@ -421,7 +433,22 @@ describe('indexSolidityBuildInfo', () => {
     return { child, source, nested, sibling, unselected, info };
   }
 
-  it.each([false, true])('uses the lexical build winner after an unreadable entry (reversed creation %s)', async reverse => {
+  it('indexes compiler output for the repository IInitializable interface through the standalone CLI path', async () => {
+    // Single-source projection from packages/evm-module Hardhat build-info
+    // 1f420b530b1f6c51562a12f686d69a01. Preserve solc's original AST and IDs.
+    const root = await mkdtemp(join(tmpdir(), 'dkg-hardhat-real-'));
+    try {
+      const info = await readFile(new URL('./fixtures/indexer-hardhat-initializable.json', import.meta.url), 'utf8');
+      const source = 'contracts/interfaces/IInitializable.sol';
+      await write(join(root, 'package.json'), '{"name":"root"}');
+      await write(join(root, source), JSON.parse(info).input.sources[source].content);
+      await write(join(root, 'artifacts/build-info/build.json'), info);
+      const { quads } = await indexRepository(root, { solidityAst: true });
+      expect(quads.some(q => q.subject.endsWith('/fn/initialize#8683'))).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each([false, true])('uses the lexical build winner after an unreadable entry (reversed listing %s)', async reverse => {
     const root = await mkdtemp(join(tmpdir(), 'dkg-ordered-builds-'));
     try {
       const source = 'contracts/Token.sol';
@@ -435,13 +462,20 @@ describe('indexSolidityBuildInfo', () => {
         await write(join(artifacts, file), JSON.stringify(buildInfoFixture(), (key, value) =>
           key === 'id' || key === 'referencedDeclaration' ? value + offset : value));
       }
+      listing.directory = await realpath(artifacts);
+      listing.calls = 0;
+      listing.names = reverse ? ['0.json', 'z.json', 'a.json'] : ['0.json', 'a.json', 'z.json'];
       const { quads } = await indexRepository(root, { solidityAst: true });
+      expect(listing.calls).toBeGreaterThan(0);
       const winner = quads.find(q => q.subject.endsWith('/fn/_debit#1060'));
       expect(winner).toBeDefined();
       expect(quads.some(q => q.predicate === pred('calls') && q.object === winner!.subject)).toBe(true);
       expect(quads.some(q => q.subject.endsWith('/fn/_debit#2060'))).toBe(false);
       expect(quads.some(q => q.predicate === pred('license'))).toBe(true);
-    } finally { await rm(root, { recursive: true, force: true }); }
+    } finally {
+      listing.directory = '';
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it.each([false, true])('ranks fresh compiler inputs with child first %s', async childFirst => {
