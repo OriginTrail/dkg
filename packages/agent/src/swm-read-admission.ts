@@ -9,7 +9,7 @@ export type PrivateRootLegacyLaneAdmission = AdmissionDecision | {
 };
 /** Shared admission facts; each failure has one explicitly discriminated shape. */
 export type SwmReadAdmission = PrivateRootLegacyLaneAdmission | {
-  outcome: 'pending'; source: 'catalog-authority';
+  outcome: 'pending'; source: 'catalog-authority' | 'metadata-durability';
 } | {
   outcome: 'unavailable'; source: 'confirmed-metadata';
   confirmation: Extract<ContextGraphMetadataConfirmation, { outcome: 'unavailable' }>;
@@ -95,7 +95,8 @@ export async function resolveSharedMemoryAdmission(reads: {
     const confirmation = await reads.confirmedMetadata();
     reads.signal?.throwIfAborted();
     if (confirmation.outcome === 'unavailable') return { outcome: 'unavailable', source: 'confirmed-metadata', confirmation };
-    if (confirmation.outcome === 'unconfirmed') return { outcome: 'denied' };
+    if (confirmation.outcome === 'unconfirmed') return confirmation.reason === 'pending-durability'
+      ? { outcome: 'pending', source: 'metadata-durability' } : { outcome: 'denied' };
     const decision = await reads.readAuthority();
     return decision.outcome === 'unavailable'
       ? { outcome: 'unavailable', source: 'read-authority', decision }
@@ -131,7 +132,7 @@ export function assertSharedMemoryQueryReadiness(
   callerAgentAddress: string | undefined,
   node: { hasLocalCreate(): boolean; isLocalAgent(address: string): boolean },
 ): void {
-  if (admission.outcome !== 'pending'
+  if (admission.outcome !== 'pending' || admission.source !== 'catalog-authority'
     || readAuthority?.outcome !== 'allowed'
     || admitContextGraphReadCaller(readAuthority, callerAgentAddress).outcome !== 'admitted'
     || !node.hasLocalCreate()

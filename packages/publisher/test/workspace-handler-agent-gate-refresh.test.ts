@@ -12,6 +12,7 @@ import { ethers } from 'ethers';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import {
   TypedEventBus,
+  toAgentDid,
   computeGossipSigningPayload,
   contextGraphDataUri,
   contextGraphSharedMemoryUri,
@@ -166,6 +167,25 @@ describe('SharedMemoryHandler: second look at the agent gate for a signer the pr
     expect(verifiedPromotionEvidence(store, CONTEXT_GRAPH_ID)).toMatchObject([
       { publisherPeerId: PEER_ID, author: expect.stringMatching(new RegExp(newMember.address, 'i')) },
     ]);
+  });
+
+  it('withholds a new live receipt while the stored author differs after trusted replay', async () => {
+    const handler = createHandler(freshGateOracle());
+    const wire = await writeBy(newMember, 'Attribution');
+    expect(await handler.handle(wire, OTHER_PEER_ID, undefined, { trustedReplay: true })).toMatchObject({ applied: true });
+    const evidence = () => verifiedPromotionEvidence(store, CONTEXT_GRAPH_ID);
+    expect(evidence()).toHaveLength(0);
+    const setAuthor = async (from: string, to: string) => {
+      const triple = (agent: string) => `?s <http://www.w3.org/ns/prov#wasAttributedTo> <${toAgentDid(agent)}>`;
+      await store.update(`DELETE { GRAPH ?g { ${triple(from)} } } INSERT { GRAPH ?g { ${triple(to)} } }
+        WHERE { GRAPH ?g { ${triple(from)} } }`);
+    };
+    await setAuthor(newMember.address, curator.address);
+    expect(await handler.handle(wire, PEER_ID)).toMatchObject({ applied: true });
+    expect(evidence()).toHaveLength(0);
+    await setAuthor(curator.address, newMember.address);
+    expect(await handler.handle(wire, PEER_ID)).toMatchObject({ applied: true });
+    expect(evidence()).toMatchObject([{ publisherPeerId: PEER_ID, author: expect.stringMatching(new RegExp(newMember.address, 'i')) }]);
   });
 
   it('credits exact live replay only after verifying the stored author, preserving evidence through a read error', async () => {

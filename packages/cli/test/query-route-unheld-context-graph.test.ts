@@ -564,6 +564,24 @@ it('closes a backlogged registration without writing any queued private frames',
   expect(slow.write.mock.calls.flat()).toEqual([connected]);
 });
 
+it('retries the feed and live refresh during metadata repair without admitting a denial', async () => {
+  const agent = await fixture('local-fallback');
+  const post = await startRoutes(agent, OWNER);
+  const read = () => post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {});
+  const guard = graphStreamGuard(agent, OWNER);
+  const refresh = () => guard(LOCAL_PRIVATE_CG, undefined, ['swm']);
+  const repair = { outcome: 'unconfirmed', reason: 'pending-durability' } as const;
+  const meta = vi.spyOn(agent, 'resolveMetadataConfirmation').mockResolvedValue(repair);
+  expect((await read()).status).toBe(503);
+  expect(await refresh()).toBe('retry');
+  meta.mockRestore();
+  expect((await read()).status).toBe(200);
+  expect(await refresh()).toBe(true);
+  vi.spyOn(agent, 'resolveSharedMemoryReadAdmission').mockResolvedValue({ outcome: 'denied' });
+  expect(await read()).toMatchObject({ status: 200, body: JSON.stringify({ events: [] }) });
+  expect(await refresh()).toBe(false);
+});
+
 it('distinguishes invalid scope, authority outage, and a failed promotion read', async () => {
   const agent = await fixture('local-fallback');
   const post = await startRoutes(agent, OWNER);
