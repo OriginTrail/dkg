@@ -170,9 +170,7 @@ describe('graph-scoped KA publish storage', () => {
       createOperationContext('test'),
       UAL,
     );
-    expect(refresh).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      contextGraphId: CONTEXT_GRAPH, layers: ['swm'], operation: 'refresh', source: 'publish',
-    }));
+    expect(refresh).not.toHaveBeenCalled();
 
     expect(await store.countQuads(swmGraph)).toBe(0);
     await expect(store.query(`ASK { GRAPH <${swmMetaGraph}> { <${head}> ?p ?o } }`))

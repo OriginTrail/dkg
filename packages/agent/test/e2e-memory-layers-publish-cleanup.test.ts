@@ -129,7 +129,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
     await writeDraft(agent, publishedName, [
       { subject: publishedRoot, predicate: 'http://schema.org/name', object: '"Published root"' },
     ]);
-    await shareReady(agent, publishedName);
+    const share = await shareReady(agent, publishedName);
 
     await writeDraft(agent, retainedName, [
       { subject: retainedRoot, predicate: 'http://schema.org/name', object: '"Retained root"' },
@@ -154,10 +154,25 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const remove = agent.store.deleteByPattern.bind(agent.store);
     const observations: Promise<boolean>[] = [];
     const completed: boolean[] = [];
+    const hasShare = async () => {
+      const result = await agent.store.query(`ASK { GRAPH <${graph}> {
+        ?s <http://dkg.io/ontology/shareOperationId> ${JSON.stringify(share.shareOperationId)}
+      } }`);
+      return result.type === 'boolean' ? result.value : undefined;
+    };
+    expect(await hasShare()).toBe(true);
+    const exact: Promise<boolean | undefined>[] = [];
     let removed = false, failed = false;
     agent.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, event => {
       if (event.contextGraphId !== CG_ID || event.source !== (mode === 'publish' ? 'publish' : 'cleanup')
         || !event.layers.includes('swm')) return;
+      if (event.operation === 'published_twin_retired') {
+        // This publication has retired its own KA. The unrelated peer
+        // operation is removed by the subsequent family-wide sweep.
+        expect(removed).toBe(false);
+        exact.push(hasShare());
+        return;
+      }
       completed.push(removed);
       observations.push(visible());
     });
@@ -199,6 +214,7 @@ describe('rootless graph-scoped KA lifecycle', () => {
 
     expect(await visible()).toBe(false);
     deletion.mockRestore();
+    expect(await Promise.all(exact)).toEqual([false]);
     expect(completed).toEqual([true]);
     expect(await Promise.all(observations)).toEqual([false]);
     await expectSharedNames(agent, publishedRoot, 0);

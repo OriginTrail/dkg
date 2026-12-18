@@ -7241,7 +7241,9 @@ export class DKGPublisher implements Publisher {
           );
           return true;
         }
-        return this.clearPublishedKnowledgeAssetSwmUnlocked(contextGraphId, scope, subGraphName, ctx, kaScope).then(() => true);
+        // Direct and queued publish provide a version. Pull retirement
+        // owns its own refresh after the unversioned cleanup returns.
+        return this.clearPublishedKnowledgeAssetSwmUnlocked(contextGraphId, scope, subGraphName, ctx, kaScope, true).then(() => true);
       },
     );
   }
@@ -7253,6 +7255,7 @@ export class DKGPublisher implements Publisher {
     subGraphName: string | undefined,
     ctx: OperationContext,
     kaScope: GraphKnowledgeAssetScope,
+    refreshPublication = false,
   ): Promise<void> {
     const swmGraph = this.graphManager.sharedMemoryUri(contextGraphId, subGraphName);
     const swmMetaGraph = this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName);
@@ -7294,9 +7297,9 @@ export class DKGPublisher implements Publisher {
       });
     }
     // Shared by immediate and queued publishes, including exact-only cleanup.
-    if (operationSubjects.length) {
+    if (refreshPublication && operationSubjects.length) {
       this.eventBus.emit(DKGEvent.MEMORY_GRAPH_REFRESH, {
-        contextGraphId, subGraphName, layers: ['swm'], operation: 'refresh', source: 'publish',
+        contextGraphId, subGraphName, layers: ['swm'], operation: 'published_twin_retired', source: 'publish',
       });
     }
     this.log.info(
