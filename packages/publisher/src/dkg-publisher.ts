@@ -7878,7 +7878,8 @@ export class DKGPublisher implements Publisher {
         snapshot, next, archive,
       });
       if (plan.kind === 'reuse') {
-        if (publication) await claimPublicDraft(this.store, snapshot, graph,
+        // A successful standalone reuse must also fence a delayed replacement.
+        await claimPublicDraft(this.store, snapshot, graph,
           this.privateStore.knowledgeAssetPrivateDraftGraphUri(contextGraphId, agentAddress, name), plan.current, plan.transition);
         return { agentAddress };
       }

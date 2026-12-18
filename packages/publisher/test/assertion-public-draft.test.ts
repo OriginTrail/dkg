@@ -39,12 +39,15 @@ describe('public offer draft replacement', () => {
       const object = JSON.stringify('v'.repeat(120)) + '^^<urn:test:offer>';
       const write = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_1, SCHEMA, object)], undefined, allocate);
       const commit = vi.spyOn(store, 'update');
-      const history = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+      // Reuse advances only the stale-write fence. Keep all other metadata and content identical.
+      const history = () => store.query(`SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o }
+        FILTER(?p != <${DKG}publicDraftCommit>) } ORDER BY ?g ?s ?p ?o`);
       await write();
       expect(commit).toHaveBeenCalledOnce();
       const before = await history();
       await write();
-      expect(commit).toHaveBeenCalledOnce();
+      expect(commit).toHaveBeenCalledTimes(2);
+      expect(commit.mock.calls[1]![0]).toContain(DKG + 'publicDraftCommit');
       expect(await history()).toEqual(before);
       expect(allocate).toHaveBeenCalledTimes(1);
       expect(await publisher.assertionQuery(CG, NAME, AGENT)).toMatchObject([{ object }]);
@@ -62,7 +65,7 @@ describe('public offer draft replacement', () => {
     }
   });
 
-  it.each(['absent', 'competing', 'graph-only', 'promoted', 'existing', 'reuse', 'append', 'private', 'named', 'unstamped'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
+  it.each(['absent', 'competing', 'graph-only', 'promoted', 'existing', 'reuse', 'standalone', 'append', 'private', 'named', 'unstamped'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
     const { publisher, store } = await makePublisher();
     const replace = (n: number, value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT,
       [q(ENTITY_1, SCHEMA, JSON.stringify(value))], undefined,
@@ -129,6 +132,13 @@ describe('public offer draft replacement', () => {
       await apply(...delayed);
       expect(await snapshot()).toEqual(before);
       expect((await finalize()).publicQuads.map(key)).toEqual([key(q(ENTITY_1, SCHEMA, '"old"'))]);
+      return;
+    }
+    if (initial === 'standalone') {
+      await replace(6, 'old');
+      await apply(...delayed);
+      const seal = await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT });
+      expect(seal.publicQuads.map(key)).toEqual([key(q(ENTITY_1, SCHEMA, '"old"'))]);
       return;
     }
     if (initial === 'reuse') {
@@ -565,7 +575,8 @@ describe('public offer draft replacement', () => {
     await store.dropGraph(first.sharedGraphUri);
     const update = vi.spyOn(store, 'update');
     await retry();
-    expect(update).not.toHaveBeenCalled();
+    expect(update).toHaveBeenCalledOnce();
+    expect(update.mock.calls[0]![0]).toContain(DKG + 'publicDraftCommit');
     await seedDirtyDraft(publisher, store, [q(ENTITY_1, SCHEMA, '"changed"')]);
     await expect(retry()).rejects.toThrow(/Cannot verify the current SWM offer/);
   });
@@ -678,7 +689,10 @@ describe('public offer draft replacement', () => {
     const next = [q(ENTITY_3, SCHEMA, retry === 'different' ? '"another"' : retry === 'language' ? '"replacement"@en-gb' : '"replacement"')];
     if (numeric) next[0]!.object = integer.replace('007', '7');
     await restarted.assertionReplacePublicDraft(CG, NAME, AGENT, numeric ? payload : next);
-    expect(atomic).toHaveBeenCalledTimes(retry === 'different' ? 2 : 1);
+    expect(atomic).toHaveBeenCalledTimes(retry === 'appended' ? 1 : 2);
+    if (retry !== 'different' && retry !== 'appended') {
+      expect(atomic.mock.calls[1]![0]).toContain(DKG + 'publicDraftCommit');
+    }
     const after = await events();
     expect(after).toEqual(expect.arrayContaining(committed));
     expect(after).toHaveLength(beforeRetry.length + (retry === 'different' || retry === 'appended' ? 2 : 0));
