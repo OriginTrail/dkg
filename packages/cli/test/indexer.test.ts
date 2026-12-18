@@ -104,7 +104,9 @@ describe('indexRepository', () => {
     const { readFile } = await import('node:fs/promises');
     async function run(dir: string, ...flags: string[]) {
       await write(join(dir, 'package.json'), '{"name":"acme"}');
-      await write(join(dir, 'src/main.ts'), "import './feature+flag';");
+      await write(join(dir, 'src/main.ts'), "import './feature+flag'; import '../schema.json';");
+      await write(join(dir, 'schema.json'), '{}');
+      await write(join(dir, 'README.md'), '# Stable document');
       await write(join(dir, 'src/feature+flag.ts'), 'export function flag() {}');
       const command = new Command();
       registerIndexCommand(command);
@@ -115,13 +117,16 @@ describe('indexRepository', () => {
     const second = await mkdtemp(join(tmpdir(), 'dkg-index-cli-'));
     try {
       const targets = async (dir: string, id = 'acme/repo') => {
-        const rows = await run(dir, '--repository-id', id);
+        const rows = await run(dir, '--repository-id', id, '--include-content');
         const modules = rows.filter(q => q.predicate.endsWith('#containedIn') && q.subject.startsWith('file:'));
         const imports = rows.filter(q => q.predicate.endsWith('#imports'));
-        expect(imports).toHaveLength(1);
-        const target = modules.find(row => row.subject === imports[0]!.object);
-        expect(target).toBeDefined();
-        return { module: target!.subject, package: target!.object };
+        expect(imports).toHaveLength(2);
+        const target = modules.find(row => row.subject.endsWith('.ts') && imports.some(edge => edge.object === row.subject))!;
+        const document = modules.find(row => row.subject.endsWith('/README.md'))!;
+        const json = modules.find(row => row.subject.endsWith('/schema.json'))!;
+        expect(imports.map(edge => edge.object)).toContain(json.subject);
+        expect(document.object).toBe(target.object);
+        return { module: target.subject, package: target.object, document: document.subject, json: json.subject };
       };
       const clean = join(repoRoot, 'isolated-cli');
       const first = await targets(clean);
@@ -129,6 +134,8 @@ describe('indexRepository', () => {
       const different = await targets(second, 'acme/other');
       expect(different.module).not.toBe(first.module);
       expect(different.package).not.toBe(first.package);
+      expect(different.document).not.toBe(first.document);
+      expect(different.json).not.toBe(first.json);
       await write(join(clean, 'src/a b.ts'), 'export function spaced() {}');
       await write(join(clean, 'src/a%20b.ts'), 'export function encoded() {}');
       const legacy = await run(clean, '--legacy-root-ids');
@@ -306,14 +313,15 @@ describe('indexRepository', () => {
   it('retains legacy logical source paths, imports and regex Solidity fragments', async () => {
     await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['.']");
     await write(join(repoRoot, 'package.json'), '{"name":"app"}');
-    await write(join(repoRoot, 'shared/tool.ts'), 'export function tool() {}');
+    await write(join(repoRoot, 'shared/source/tool.ts'), "import '../index'; export function tool() {}");
     await write(join(repoRoot, 'index.ts'), "import './src/tool';");
-    await symlink(join(repoRoot, 'shared'), join(repoRoot, 'src'), 'junction');
+    await symlink(join(repoRoot, 'shared/source'), join(repoRoot, 'src'), 'junction');
     await write(join(repoRoot, 'contracts/a#b.sol'), 'contract Token {}');
     const { quads } = await indexRepository(repoRoot, { legacyRootIds: true });
     expect(quads.some(q => q.subject === 'file:index.ts' && q.object === 'file:src/tool.ts')).toBe(true);
     expect(quads.some(q => q.subject === 'symbol:src/tool.ts/fn/tool')).toBe(true);
-    expect(quads.some(q => q.subject === 'file:shared/tool.ts')).toBe(false);
+    expect(quads.some(q => q.subject === 'file:shared/source/tool.ts')).toBe(false);
+    expect(quads.some(q => q.subject === 'file:src/tool.ts' && q.object === 'file:index.ts')).toBe(true);
     expect(quads.some(q => q.subject === 'file:contracts/a#b.sol')).toBe(true);
     expect(quads.some(q => q.subject === 'symbol:contracts/a#b.sol/contract/Token')).toBe(true);
     expect(validateWritableQuads('index', quads)).toBeNull();

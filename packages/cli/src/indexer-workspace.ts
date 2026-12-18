@@ -43,10 +43,13 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   const root = repoRoot;
   const visited = new Set<string>();
   const aliases = new Map<string, string>();
+  function outsideRoot(actual: string) {
+    const rel = relative(root, actual);
+    return rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel);
+  }
   async function checkedPath(path: string) {
     const actual = await realpath(path);
-    const rel = relative(root, actual);
-    if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
+    if (outsideRoot(actual)) {
       throw new Error('Expected repository-relative package selectors in pnpm-workspace.yaml');
     }
     return actual;
@@ -139,7 +142,10 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   async function prepareRoot(dir: string, route: string, routes: ReadonlyMap<string, T>, nestedContract = false) {
     const scanRoot = join(dir, route);
     if (!existsSync(scanRoot)) return;
-    const canonical = await checkedPath(scanRoot);
+    // Explicit roots are configuration. Incidental links found during a walk
+    // are optional, and an external target must never enter the scan plan.
+    const canonical = nestedContract ? await realpath(scanRoot) : await checkedPath(scanRoot);
+    if (nestedContract && outsideRoot(canonical)) return;
     let owner = dir;
     let singleFile = false;
     if (canonical !== scanRoot) {
@@ -209,7 +215,11 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     const files = singleFile ? [start] : walkFiles(start, routes, async (candidate, entries) => {
       if (candidate === owner || !entries.some(entry => entry.name === 'package.json')) return false;
       return boundary(candidate, owner);
-    }, !direct, sourceTree, routes.has('.sol') ? links : undefined);
+    }, {
+      recursive: !direct,
+      inContracts: sourceTree,
+      contractLinks: routes.has('.sol') ? links : undefined,
+    });
     for await (const file of files) {
       if (!discovered.has(file)) discovered.set(file, { file, owner, extractor: routes.get(extname(file))! });
       if (logicalRoot && discovered.get(file)?.owner === owner && !legacyPaths.has(file)) {
@@ -231,9 +241,16 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   };
 }
 
+interface ScanPolicy {
+  readonly recursive?: boolean;
+  readonly inContracts?: boolean;
+  /** Only source discovery follows nested contract links. Document scans never do. */
+  readonly contractLinks?: string[];
+}
+
 export async function* walkFiles(
   dir: string, extensions: Pick<Set<string>, 'has'>, boundary?: (dir: string, entries: readonly { name: string }[]) => Promise<boolean>,
-  recursive = true, inContracts = false, contractLinks?: string[],
+  { recursive = true, inContracts = false, contractLinks }: ScanPolicy = {},
 ): AsyncGenerator<string> {
   // Only declared packages own code. Never absorb a nested package's files
   // into its parent even if it was omitted from the workspace selectors.
@@ -255,7 +272,10 @@ export async function* walkFiles(
       if (!recursive || entry.name === 'node_modules' || (!inContracts && skipDirs.has(entry.name))) continue;
       // Generated Hardhat directories are siblings of contracts/. A source
       // such as contracts/cache/Token.sol is part of the contract tree.
-      yield* walkFiles(full, extensions, boundary, true, inContracts || (entry.name === 'contracts' && contractLinks !== undefined), contractLinks);
+      yield* walkFiles(full, extensions, boundary, {
+        inContracts: inContracts || (entry.name === 'contracts' && contractLinks !== undefined),
+        contractLinks,
+      });
     } else if (inContracts && entry.isSymbolicLink() && entry.name !== 'node_modules') {
       contractLinks?.push(full);
     } else if (entry.isFile() && extensions.has(extname(entry.name))) {

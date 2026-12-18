@@ -58,7 +58,7 @@ export function sourceIdentity(repoRoot: string, filePath: string, owner: Source
     return owner.preserveValidPaths && isAbsoluteRfc3987IriV1(legacy) ? legacy : scheme + escaped + suffix;
   }
   return {
-    repoRoot, filePath, owner, moduleUri: iri('file:', ''),
+    repoRoot, filePath, logicalPath, owner, moduleUri: iri('file:', ''),
     symbolUri: (name: string, kind: string, declarationId?: number) =>
       iri('symbol:', '/' + kind + '/' + encodeURIComponent(name) + (declarationId === undefined ? '' : '#' + declarationId)),
   };
@@ -153,7 +153,7 @@ async function indexTypeScriptFile(identity: SourceIdentity, resolveTarget: Reso
     if (ts.isImportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
       const importPath = stmt.moduleSpecifier.text;
       if (importPath.startsWith('.')) {
-        const resolved = resolveRelativeImport(filePath, importPath);
+        const resolved = resolveRelativeImport(identity.logicalPath, importPath);
         const targetUri = uri(resolveTarget(resolved));
         quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}imports`), object: targetUri, graph });
       }
@@ -257,7 +257,7 @@ async function indexJavaScriptFile(identity: SourceIdentity, resolveTarget: Reso
     if (ts.isImportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
       const importPath = stmt.moduleSpecifier.text;
       if (importPath.startsWith('.')) {
-        const resolved = resolveRelativeImportWithExt(filePath, importPath, '.js');
+        const resolved = resolveRelativeImportWithExt(identity.logicalPath, importPath, '.js');
         const targetUri = uri(resolveTarget(resolved));
         quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}imports`), object: targetUri, graph });
       }
@@ -323,7 +323,7 @@ async function indexPythonFile(identity: SourceIdentity, resolveTarget: ResolveT
       const leadingDots = importPath.match(/^(\.+)/)![1];
       const depth = leadingDots.length - 1;
       const moduleName = importPath.slice(leadingDots.length);
-      let baseDir = dirname(filePath);
+      let baseDir = dirname(identity.logicalPath);
       for (let d = 0; d < depth; d++) baseDir = dirname(baseDir);
       const modulePath = moduleName ? moduleName.replace(/\./g, '/') + '.py' : '__init__.py';
       const resolved = join(baseDir, modulePath);
@@ -475,7 +475,7 @@ async function indexSolidityFile(identity: SourceIdentity, resolveTarget: Resolv
   while ((match = importRe.exec(source))) {
     const importPath = match[1];
     if (importPath.startsWith('.')) {
-      const resolved = join(dirname(filePath), importPath);
+      const resolved = join(dirname(identity.logicalPath), importPath);
       quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}imports`), object: uri(resolveTarget(resolved)), graph });
     }
   }

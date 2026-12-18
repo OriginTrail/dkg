@@ -355,7 +355,23 @@ describe('indexSolidityBuildInfo', () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
-  async function nestedBuild(root: string, artifact: 'parent' | 'competing' | 'removed') {
+  it('ignores nested links outside the checkout without missing local contracts', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-external-link-'));
+    try {
+      const root = join(dir, 'repo');
+      await write(join(root, 'package.json'), '{"name":"app"}');
+      await write(join(root, 'contracts/Token.sol'), 'contract Token {}');
+      await write(join(dir, 'README.md'), '# External');
+      await write(join(dir, 'Other.sol'), 'contract Other {}');
+      for (const file of ['README.md', 'Other.sol']) await symlink(join(dir, file), join(root, 'contracts', file), 'file');
+      const { quads, contractCount } = await indexRepository(root);
+      expect(contractCount).toBe(1);
+      expect(quads.some(q => q.subject.endsWith('/contracts/Token.sol'))).toBe(true);
+      expect(JSON.stringify(quads)).not.toContain('Other.sol');
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  async function nestedBuild(root: string, artifact: 'parent' | 'competing' | 'removed' | 'ambiguous') {
     const child = 'contracts/nested';
     const source = 'contracts/Token.sol';
     const nested = child + '/' + source;
@@ -385,6 +401,7 @@ describe('indexSolidityBuildInfo', () => {
       const renamed = { ...debit, id: 160,
         parameters: { parameters: [{ name: 'value', typeDescriptions: { typeString: 'uint256' } }] } };
       const nodes = artifact === 'competing' ? [overload, renamed] : [overload];
+      if (artifact === 'ambiguous') nodes.push(renamed, { ...renamed, id: 161 });
       nodes.push(...inherited.map(n => ({ ...n, id: n.id + 100 })));
       const own = { ...ast, absolutePath: source, nodes: [
         { ...token, name: 'SiblingContract', id: 310, baseContracts: [], nodes: [{ ...debit, id: 260 }] },
@@ -434,6 +451,7 @@ describe('indexSolidityBuildInfo', () => {
     { solidityAst: true, artifact: 'parent', contracts: 4, target: 60 },
     { solidityAst: true, artifact: 'competing', contracts: 5, target: 160 },
     { solidityAst: true, artifact: 'removed', contracts: 5, target: null },
+    { solidityAst: true, artifact: 'ambiguous', contracts: 5, target: null },
   ] as const)('keeps ownership with $artifact artifacts (AST $solidityAst)', async ({ solidityAst, artifact, contracts, target }) => {
     const root = await mkdtemp(join(tmpdir(), 'dkg-nested-ast-'));
     try {
@@ -455,6 +473,10 @@ describe('indexSolidityBuildInfo', () => {
         expect(result.quads.filter(q => q.predicate === pred('calls')).map(q => [q.subject, q.object]))
           .toEqual(target === null ? [] : [['symbol:' + prefix + source + '/fn/transfer#50', callee]]);
         expect(result.quads.filter(q => q.subject === callee && q.object === typeOf('Function'))).toHaveLength(1);
+        if (artifact === 'ambiguous') {
+          for (const id of [160, 161]) expect(result.quads.some(q =>
+            q.subject === 'symbol:' + nested + '/fn/_debit#' + id && q.object === typeOf('Function'))).toBe(true);
+        }
         expect(targets('inherits')).toEqual(['symbol:' + nested + '/contract/Child']);
         const offset = artifact === 'parent' ? 0 : 100;
         for (const [relation, suffix, type] of [
