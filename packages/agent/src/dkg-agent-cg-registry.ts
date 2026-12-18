@@ -514,7 +514,7 @@ export async function resolveRegistryBinding(
     }
     const lookup = chain.resolveContextGraphIdsByNameHashes;
     if (!lookup) return unavailable;
-    const result = await runBoundedOperation(signal => lookup.call(chain, [key], { signal, retryConcurrentScalars: true }), budget);
+    const result = await runBoundedOperation(signal => lookup.call(chain, [key], { signal, purpose: 'caller-read' }), budget);
     const { registeredNames } = await validateRegistrationBatch([key], result, options.signal);
     const current = registeredNames.get(key);
     if (binding.kind === 'registered') return current === binding.onChainId ? { ...binding, liveNameHash: key } : unavailable;
@@ -523,6 +523,11 @@ export async function resolveRegistryBinding(
       detailCode: 'replica-binding-changed',
       ...(current === undefined ? { confirmedRegistrationAbsence: true as const } : {}),
     };
+    // Local creation identifies a particular draft until its own registration
+    // commits. A reverse hit for the same name cannot identify that draft.
+    if (current !== undefined && binding.kind === 'unregistered' && binding.unregisteredEvidence === 'local-create') {
+      return unavailable;
+    }
     return current === undefined ? await fallback() : { kind: 'registered', onChainId: current, provenance: 'name-hash', liveNameHash: key };
   } catch (error) {
     options.signal?.throwIfAborted();

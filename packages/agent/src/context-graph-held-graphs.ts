@@ -15,6 +15,7 @@ export async function holdsContextGraphGraphs(
   store: Pick<TripleStore, 'hasGraph' | 'listGraphs' | 'listGraphsByPrefix'>,
   contextGraphId: string,
   signal?: AbortSignal,
+  acceptPartition?: (graph: string) => Promise<boolean>,
 ): Promise<boolean> {
   const root = `did:dkg:context-graph:${contextGraphId}`;
   if (!isSafeIri(root)) return false;
@@ -23,5 +24,10 @@ export async function holdsContextGraphGraphs(
   const graphs = store.listGraphsByPrefix
     ? await store.listGraphsByPrefix(prefix, { signal })
     : (await store.listGraphs({ signal })).filter((graph) => graph.startsWith(prefix));
-  return graphs.length > 0;
+  if (!acceptPartition) return graphs.length > 0;
+  for (const graph of graphs) {
+    signal?.throwIfAborted();
+    if (graph.startsWith(prefix) && await acceptPartition(graph)) return true;
+  }
+  return false;
 }

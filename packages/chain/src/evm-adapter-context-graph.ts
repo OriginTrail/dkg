@@ -1477,9 +1477,9 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
 
   async resolveContextGraphIdsByNameHashes(
     nameHashes: readonly string[],
-    options: ChainReadOptions & { retryConcurrentScalars?: boolean } = {},
+    options: ChainReadOptions & { purpose?: 'caller-read' } = {},
   ): Promise<ReadonlyMap<string, bigint | null>> {
-    return this.getContextGraphNameHashResolver().resolveMany(nameHashes, options.signal, options.retryConcurrentScalars);
+    return this.getContextGraphNameHashResolver().resolveMany(nameHashes, options.signal, options.purpose);
   }
 
   /** See ChainAdapter.hasContextGraphNameRegistry. */

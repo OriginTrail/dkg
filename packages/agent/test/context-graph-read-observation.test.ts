@@ -3,6 +3,8 @@ import { expect, it, vi } from 'vitest';
 import { DKG_ONTOLOGY, SYSTEM_CONTEXT_GRAPHS, contextGraphDataGraphUri, contextGraphDataUri, contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ContextGraphMetaProjection } from '../src/context-graph-meta-projection.js';
+import { ContextGraphMethods } from '../../chain/src/evm-adapter-context-graph.js';
+import { EvmContextGraphNameHashResolver } from '../../chain/src/evm-context-graph-name-hash-resolver.js';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
 import { LOCAL_ID, NAME_HASH, selectedFixture } from './context-graph-registration-binding.fixture.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
@@ -101,7 +103,7 @@ it('requires same-block authority for named graphs even if separate reads would 
   expect(await check('22')).toMatchObject({ outcome: 'ok', onChainId: 22n });
 });
 
-it.each(['private-roster', 'plaintext'])('withholds a legacy grant when the second gate observes %s', async kind => {
+it.each(['private-roster', 'plaintext', 'approved-private-replica'])('withholds a legacy grant when the second gate observes %s', async kind => {
   const { api, check } = replica();
   api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
   api.discovery.mockResolvedValue({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
@@ -125,11 +127,13 @@ it('never falls back to an unrelated live roster after a named snapshot fails', 
   lookup.mockResolvedValue(22n);
   const named = vi.fn().mockRejectedValueOnce(new Error('different fork'))
     .mockResolvedValue({ active: true, accessPolicy: 1, participantAgents: [caller] });
-  Object.assign(api.chain, { getNamedContextGraphLiveAuthority: named });
+  const roster = vi.fn().mockResolvedValue([caller]);
+  Object.assign(api.chain, { getNamedContextGraphLiveAuthority: named, getContextGraphParticipantAgents: roster });
   expect(await check()).toMatchObject({ outcome: 'unavailable' });
   expect(named).toHaveBeenCalledWith(22n, NAME_HASH.toLowerCase(), expect.anything());
   named.mockResolvedValueOnce({ active: true, accessPolicy: 1 });
   expect(await check()).toMatchObject({ outcome: 'unavailable' });
+  expect(roster).not.toHaveBeenCalled();
   named.mockResolvedValueOnce({ active: true, accessPolicy: 0, participantAgents: [] })
     .mockResolvedValueOnce({ active: true, accessPolicy: 0, participantAgents: [] });
   expect(await check()).toMatchObject({ outcome: 'ok', accessPolicy: 'public' });
@@ -223,6 +227,57 @@ it.each(['authoritative', 'ontology'])('checks the actual live slot for a named 
   expect(live).toHaveBeenCalledOnce();
   expect(slot.mock.calls.map(([slotId]) => slotId)).toEqual([22n, 22n, 22n, 22n, 22n]);
   expect(lookup).not.toHaveBeenCalled();
+});
+
+it('restarts a pending scalar lookup through the strict registry and EVM batch adapter', async () => {
+  const { api, check } = replica();
+  const key = NAME_HASH.toLowerCase();
+  api.contextGraphNameCommitment = () => key;
+  let finish!: (value: null) => void;
+  const stale = new Promise<null>(resolve => { finish = resolve; });
+  const load = vi.fn().mockResolvedValue(22n).mockReturnValueOnce(stale);
+  const resolver = new EvmContextGraphNameHashResolver({
+    source: { currentSlotRevision: 0, invalidate: vi.fn(), resolve: load, resolveMany: async () => new Map([[key, 22n]]) },
+  });
+  Object.assign(api.chain, {
+    getContextGraphNameHashResolver: () => resolver,
+    resolveContextGraphIdsByNameHashes: ContextGraphMethods.prototype.resolveContextGraphIdsByNameHashes,
+  });
+  const pending = resolver.resolve(key);
+  await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+  try {
+    expect(await check()).toMatchObject({ outcome: 'ok', onChainId: 22n });
+  } finally {
+    finish(null);
+  }
+  await expect(pending).resolves.toBe(22n);
+  expect(load).toHaveBeenCalledTimes(2);
+});
+
+it('never substitutes a same-name registration for a local draft', async () => {
+  const { api, check, lookup, live } = replica();
+  api.discovery.mockResolvedValue({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
+  Object.assign(api, { isPrivateContextGraph: async () => true, getExplicitAccessPolicy: async () => 'private' });
+  api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
+  lookup.mockResolvedValue(22n);
+  live.mockResolvedValue({ active: true, accessPolicy: 0, participantAgents: [] });
+  expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'chain-name-binding-unavailable' });
+  expect(live).not.toHaveBeenCalled();
+  api.discovery.mockResolvedValue({ kind: 'registered', onChainId: 33n, provenance: 'authoritative' });
+  Object.assign(api.chain, { getContextGraphNameHash: async () => NAME_HASH });
+  api.contextGraphNameCommitment = () => NAME_HASH;
+  live.mockResolvedValue({ active: true, accessPolicy: 1, participantAgents: [caller] });
+  expect(await check()).toMatchObject({ outcome: 'ok', onChainId: 33n, accessPolicy: 'private' });
+});
+
+it('uses the separate participant read for a numeric binding', async () => {
+  const { api, check, live } = replica();
+  api.discovery.mockResolvedValue({ kind: 'registered', onChainId: 22n, provenance: 'numeric-id' });
+  live.mockResolvedValue({ active: true, accessPolicy: 1 });
+  const roster = vi.fn().mockResolvedValue([caller]);
+  Object.assign(api.chain, { getContextGraphParticipantAgents: roster });
+  expect(await check()).toMatchObject({ outcome: 'ok', accessPolicy: 'private' });
+  expect(roster).toHaveBeenCalledWith(22n, expect.anything());
 });
 
 it('admits an explicit local graph without a chain, but a configured chain must answer', async () => {
@@ -384,7 +439,12 @@ it('reports exact private and public evidence and ignores declarations outside g
   api.getOwnCgMetaFacts.mockResolvedValue({ declared: true });
   expect(await check()).toEqual({ outcome: 'ok', authority: 'registered-chain', onChainId: 9n, accessPolicy: 'public' });
   api.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
+  api.store.listGraphsByPrefix.mockResolvedValue(['did:dkg:context-graph:read-observation/_archive']);
+  expect(await check()).toEqual({ outcome: 'refused' });
   api.store.listGraphsByPrefix.mockResolvedValue(['did:dkg:context-graph:read-observation/_meta']);
+  api.getOwnCgMetaFacts.mockImplementation(async graph => ({ declared: graph === id + '/_meta' }));
+  expect(await check()).toEqual({ outcome: 'refused' });
+  api.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
   expect(await check()).toMatchObject({ outcome: 'ok' });
 });
 

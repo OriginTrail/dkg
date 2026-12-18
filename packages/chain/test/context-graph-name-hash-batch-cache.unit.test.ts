@@ -117,7 +117,7 @@ describe('bulk evidence invalidates conflicting scalar name-hash evidence', () =
       .mockResolvedValue(66n);
     const pending = Promise.all(requestClasses.map(requestClass => scalar(NAME_HASH, requestClass)));
     await vi.waitFor(() => expect(source.resolve).toHaveBeenCalledTimes(2));
-    expect((await resolver.resolveMany([NAME_HASH], undefined, true)).get(NAME_HASH)).toBe(66n);
+    expect((await resolver.resolveMany([NAME_HASH], undefined, 'caller-read')).get(NAME_HASH)).toBe(66n);
     stale.resolve(null);
     await expect(pending).resolves.toEqual([66n, 66n]);
     expect(source.resolve).toHaveBeenCalledTimes(4);

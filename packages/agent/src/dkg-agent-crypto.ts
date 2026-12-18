@@ -421,7 +421,8 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
         const authority = await this.resolveSwmTransportAuthority(contextGraphId, { signal: options.signal });
         // Strict legacy observations cannot attribute a newly authoritative
         // grant to the local roster. Check both sides of the metadata read.
-        if (options.requireLocalGate && (authority.kind === 'private-roster' || authority.kind === 'plaintext')) {
+        if (options.requireLocalGate && (authority.kind === 'private-roster'
+          || authority.kind === 'plaintext' || authority.kind === 'approved-private-replica')) {
           throw new Error('Graph authority changed during legacy access check');
         }
         return authority;
