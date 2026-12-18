@@ -57,6 +57,15 @@ describe('BestEffortProverWal', () => {
     });
   });
 
+  it('resolves when the warning itself throws, and tries it once per period', async () => {
+    const warn = vi.fn(() => { throw enospc(); });
+    const wal = new BestEffortProverWal(rejectingWal(enospc()), { warn });
+
+    await expect(wal.append(makeWalEntry(PERIOD, 'challenge'))).resolves.toBeUndefined();
+    await expect(wal.append(makeWalEntry(PERIOD, 'extracted'))).resolves.toBeUndefined();
+    expect(warn).toHaveBeenCalledOnce();
+  });
+
   it('passes writes, reads and close through to the wrapped WAL', async () => {
     const warn = vi.fn();
     const inner = new InMemoryProverWal();

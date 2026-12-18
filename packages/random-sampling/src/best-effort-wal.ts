@@ -36,14 +36,19 @@ export class BestEffortProverWal implements ProverWal {
       const period = `${entry.identityId}:${entry.epoch}:${entry.periodStartBlock}`;
       if (period === this.loggedPeriod) return;
       this.loggedPeriod = period;
-      const code = (err as { code?: unknown } | null)?.code;
-      this.log.warn('rs.wal.append-failed', {
-        status: entry.status,
-        epoch: entry.epoch,
-        periodStart: entry.periodStartBlock,
-        ...(typeof code === 'string' ? { code } : {}),
-        err: (err instanceof Error ? err.message : String(err)).slice(0, 200),
-      });
+      try {
+        const code = (err as { code?: unknown } | null)?.code;
+        this.log.warn('rs.wal.append-failed', {
+          status: entry.status,
+          epoch: entry.epoch,
+          periodStart: entry.periodStartBlock,
+          ...(typeof code === 'string' ? { code } : {}),
+          err: (err instanceof Error ? err.message : String(err)).slice(0, 200),
+        });
+      } catch {
+        // The warning is best-effort too: a logger that fails, for example
+        // on the same full disk, must not stop the proof either.
+      }
     }
   }
 
