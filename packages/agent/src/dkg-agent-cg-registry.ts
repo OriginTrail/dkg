@@ -452,35 +452,38 @@ export type ContextGraphRegistrationBinding =
       detail?: string;
       /** Set where the failed lookup's own error says which dependency could not answer. */
       dependency?: ContextGraphReadAuthorityDependency;
-      /** Exact absence with no local grant. A new live registration can still supersede it. */
-      registrationEvidence?: 'finalized-absence';
       /** Set where a `finalized-name-absence-unaccepted` producer classifies its `detail`. */
       detailCode?: ContextGraphFinalizedAbsenceDetailCode;
     };
 
-/**
- * The ordinary binding result determines fallback eligibility. A strict read
- * must also check for a new registration after a finalized miss. Only the
- * request-scoped batch lookup promises independent negative evidence.
- */
-export async function resolveReadRegistrationBinding(
-  agent: DKGAgent, chain: ChainAdapter, contextGraphId: string,
-  options: NonNullable<Parameters<DKGAgent['resolveContextGraphRegistrationBinding']>[1]>,
+type BindingOptions = NonNullable<Parameters<DKGAgent['resolveContextGraphRegistrationBinding']>[1]>;
+type RegistrationDiscovery = ContextGraphRegistrationBinding | {
+  kind: 'finalized-absence';
+  fallback: ContextGraphRegistrationBinding;
+};
+
+/** Route once and keep the exact commitment across asynchronous discovery. */
+export async function resolveRegistryBinding(
+  agent: DKGAgent, chain: ChainAdapter, contextGraphId: string, options: BindingOptions,
+  discover: (route: ContextGraphRegistrationRoute) => Promise<RegistrationDiscovery>,
 ): Promise<ContextGraphRegistrationBinding> {
+  const route = selectContextGraphRegistrationRoute(agent, contextGraphId);
+  if (!options.confirmCurrent) {
+    const result = await discover(route);
+    return result.kind === 'finalized-absence' ? result.fallback : result;
+  }
   const unavailable = { kind: 'unavailable', reason: 'chain-name-binding-unavailable' } as const;
   try {
-    const route = selectContextGraphRegistrationRoute(agent, contextGraphId);
-    const binding = await agent.resolveContextGraphRegistrationBinding(contextGraphId, { ...options, [readRoute]: route });
-    if (binding.kind === 'unavailable' && binding.registrationEvidence !== 'finalized-absence') return binding;
-    if (binding.kind === 'registered' && binding.provenance === 'numeric-id') return binding;
-    if (chain instanceof NoChainAdapter && binding.kind === 'unregistered') return binding;
-    // Use the route selected for discovery. Never resolve an alias a second
-    // time after the index await and silently confirm a different name.
     const { expectedNameHash } = resolveFinalizedContextGraphNameBindingV1({
       resolveContextGraphNameHashBindingTarget: () => route.kind === 'local' ? route.target : null,
       contextGraphNameCommitment: id => agent.contextGraphNameCommitment(id),
       contextGraphWireId: hash => agent.contextGraphWireId(hash),
     }, contextGraphId, options.durableSubscriptionBinding);
+    const discovery = await discover(route);
+    if (discovery.kind === 'unavailable') return discovery;
+    const binding = discovery.kind === 'finalized-absence' ? discovery.fallback : discovery;
+    if (binding.kind === 'registered' && binding.provenance === 'numeric-id') return binding;
+    if (chain instanceof NoChainAdapter && binding.kind === 'unregistered') return binding;
     const key = expectedNameHash.toLowerCase();
     const budget = {
       signal: options.signal, label: 'current Context Graph registration',
@@ -539,8 +542,6 @@ function localContextGraphIdFromTerm(raw: unknown): string | undefined {
     ? uri.slice(CONTEXT_GRAPH_URI_PREFIX.length)
     : undefined;
 }
-
-const readRoute = Symbol('read registration route');
 
 type ContextGraphRegistrationRoute =
   | { kind: 'system' }
@@ -990,7 +991,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     options: {
       signal?: AbortSignal;
       registrationTimeoutMs?: number;
-      [readRoute]?: ContextGraphRegistrationRoute;
+      confirmCurrent?: true;
       /** Return atomic name/policy evidence to this scoped read only. */
       retainFinalizedSnapshot?: boolean;
       /**
@@ -1007,7 +1008,13 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       freshness?: 'live' | 'bounded';
     } = {},
   ): Promise<ContextGraphRegistrationBinding> {
-    const route = options[readRoute] ?? selectContextGraphRegistrationRoute(this, contextGraphId);
+    return resolveRegistryBinding(this, this.chain, contextGraphId, options,
+      route => ContextGraphRegistryMethods.prototype.discoverRegistration.call(this, contextGraphId, options, route));
+  }
+
+  private async discoverRegistration(this: DKGAgent, contextGraphId: string, options: BindingOptions,
+    route: ContextGraphRegistrationRoute,
+  ): Promise<RegistrationDiscovery> {
     if (route.kind === 'system') {
       return { kind: 'unregistered' };
     }
@@ -1383,7 +1390,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
             signal: options.signal,
           },
         );
-        const finalizedBinding = await (async (): Promise<ContextGraphRegistrationBinding | null> => {
+        const finalizedBinding = await (async (): Promise<RegistrationDiscovery | null> => {
           // An older reader object without any finalized name capability is
           // an explicitly legacy adapter and may use the compatibility path.
           if (resolution.kind === 'legacy-current') {
@@ -1419,14 +1426,20 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
             ) {
               const privateBinding =
                 await resolveApprovedPrivateReplicaUnregisteredBinding('finalized-absence');
-              if (privateBinding !== null) return privateBinding;
+              if (privateBinding !== null) {
+                // A failed replica proof limits only unregistered fallback.
+                // A binding race still invalidates this route completely.
+                return privateBinding.kind === 'unavailable' && privateBinding.detailCode !== 'replica-binding-changed'
+                  ? { kind: 'finalized-absence', fallback: privateBinding } : privateBinding;
+              }
             }
             return {
-              kind: 'unavailable' as const,
-              reason: 'finalized-name-absence-unaccepted' as const,
-              registrationEvidence: 'finalized-absence',
-              detail: 'finalized name absence has no accepted unregistered authority',
-              detailCode: 'no-accepted-authority' as const,
+              kind: 'finalized-absence',
+              fallback: {
+                kind: 'unavailable', reason: 'finalized-name-absence-unaccepted',
+                detail: 'finalized name absence has no accepted unregistered authority',
+                detailCode: 'no-accepted-authority',
+              },
             };
           }
           if (

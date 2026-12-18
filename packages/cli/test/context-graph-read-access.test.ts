@@ -19,7 +19,7 @@ describe('targeted Context Graph read precondition', () => {
   const legacy = { ...allowed, source: 'legacy-local', onChainId: undefined };
   const refused = { ...decision, outcome: 'denied', grantScope: 'none' };
   const agent = {
-    getCgMeta: vi.fn(),
+    getOwnCgMetaFacts: vi.fn(),
     resolveCallerReadEvidence:vi.fn(), keepsContextGraphLocally:vi.fn().mockReturnValue(true),
     store: { hasGraph: vi.fn(), listGraphsByPrefix: vi.fn() },
     contextGraphExists: vi.fn(), getExplicitAccessPolicy: vi.fn(),
@@ -30,7 +30,7 @@ describe('targeted Context Graph read precondition', () => {
     vi.resetAllMocks();
     agent.resolveCallerReadEvidence.mockResolvedValue(allowed);
     agent.keepsContextGraphLocally.mockReturnValue(true);
-    agent.getCgMeta.mockResolvedValue({ declared: false });
+    agent.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
     agent.contextGraphExists.mockResolvedValue(true);
     agent.getExplicitAccessPolicy.mockResolvedValue('private');
     agent.getContextGraphCurator.mockResolvedValue('did:dkg:agent:owner');

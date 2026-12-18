@@ -2991,6 +2991,29 @@ describe('approved member read while its own proof is disturbed', () => {
       .delete(CONTEXT_GRAPH_ID);
   });
 
+  it('checks the live roster after a finalized miss even when replica evidence refuses fallback', async () => {
+    const fixture = await approvedBareNameReplicaFixture({
+      registrationStatus: 'registered', registeredMetaOnChainIds: ['106'],
+    });
+    const live = vi.fn().mockResolvedValue({
+      active: true, accessPolicy: 1, participantAgents: [fixture.memberAddress],
+    });
+    let current: bigint | null = null;
+    const lookup = vi.fn(async ([key]: string[]) => new Map([[key, current]]));
+    Object.assign(Reflect.get(fixture.receiver, 'chain'), {
+      resolveContextGraphIdsByNameHashes: lookup, getContextGraphLiveAuthority: live,
+    });
+    const observe = () => fixture.receiver.resolveCallerReadEvidence(
+      CONTEXT_GRAPH_ID, fixture.memberAddress, new AbortController().signal,
+    );
+    await expect(observe()).resolves.toMatchObject({ ...REFUSED, detailCode: 'replica-registered-metadata' });
+    expect(live).not.toHaveBeenCalled();
+    current = 106n;
+    await expect(observe()).resolves.toMatchObject({ outcome: 'allowed', source: 'registered-chain', grantScope: 'caller' });
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(live.mock.calls[0][0]).toBe(106n);
+  });
+
   it('keeps the refusal when a proof read fails, and names it', async () => {
     const fixture = await approvedBareNameReplicaFixture();
     const runs = onProofQuery(fixture, { before: () => { throw new Error('store read failed'); } });

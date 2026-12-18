@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it, vi } from 'vitest';
+import { DKG_ONTOLOGY, SYSTEM_CONTEXT_GRAPHS, contextGraphDataGraphUri, contextGraphDataUri, contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
+import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { ContextGraphMetaProjection } from '../src/context-graph-meta-projection.js';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
 import { LOCAL_ID, NAME_HASH, selectedFixture } from './context-graph-registration-binding.fixture.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
 import { ContextGraphResolveMethods } from '../src/dkg-agent-cg-resolve.js';
-import { ContextGraphRegistryMethods } from '../src/dkg-agent-cg-registry.js';
+import { ContextGraphRegistryMethods, resolveRegistryBinding } from '../src/dkg-agent-cg-registry.js';
 import { WorkspaceCryptoMethods } from '../src/dkg-agent-crypto.js';
 import { QueryMethods } from '../src/dkg-agent-query.js';
 import { checkCallerReadAccess, observeCallerReadAccess } from '../src/context-graph-read-observation.js';
@@ -14,7 +17,7 @@ const id = 'read-observation';
 
 it('uses live chain membership on both observations and leaves ordinary reads bounded', async () => {
   const { api, check, live } = replica();
-  api.resolveContextGraphRegistrationBinding.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 22n });
+  api.discovery.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 22n });
   let observations = 0;
   live.mockImplementation(async (_id: bigint, options: { freshness: string }) => ({
     active: true, accessPolicy: 1,
@@ -57,7 +60,8 @@ function replica() {
       getContextGraphLiveAuthority: live,
     },
     resolveContextGraphReadAuthority: QueryMethods.prototype.resolveContextGraphReadAuthority,
-    resolveContextGraphRegistrationBinding: vi.fn().mockResolvedValue({
+    resolveContextGraphRegistrationBinding: vi.fn(),
+    discovery: vi.fn().mockResolvedValue({
       kind: 'unregistered', unregisteredEvidence: 'accepted-rfc64-finalized-absence',
     }),
     resolveRegisteredContextGraphAuthority: ContextGraphResolveMethods.prototype.resolveRegisteredContextGraphAuthority,
@@ -75,10 +79,12 @@ function replica() {
     getContextGraphAllowedPeers: async () => null,
     keepsContextGraphLocally: vi.fn().mockReturnValue(true),
     contextGraphExists: vi.fn().mockResolvedValue(true),
-    getCgMeta: vi.fn().mockResolvedValue({ declared: false }),
+    getOwnCgMetaFacts: vi.fn().mockResolvedValue({ declared: false }),
     store: { hasGraph: vi.fn().mockResolvedValue(false), listGraphsByPrefix: vi.fn().mockResolvedValue([]) },
   };
   const agent = api as unknown as DKGAgent;
+  api.resolveContextGraphRegistrationBinding.mockImplementation((graph, options) =>
+    resolveRegistryBinding(agent, agent.chain, graph, options, api.discovery));
   const check = (graph = id) => checkCallerReadAccess(agent, graph, caller, new AbortController().signal);
   return { api, check, lookup, live };
 }
@@ -111,6 +117,7 @@ it('uses a fresh registration even when finalized absence alone cannot authorize
     },
   });
   api.contextGraphNameCommitment = () => NAME_HASH;
+  Object.assign(agent.chain, { resolveContextGraphIdsByNameHashes: api.chain.resolveContextGraphIdsByNameHashes });
   api.resolveContextGraphRegistrationBinding.mockImplementation(agent.resolveContextGraphRegistrationBinding.bind(agent));
   expect(await check(LOCAL_ID)).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
   lookup.mockRejectedValueOnce(new Error('chain offline'));
@@ -122,7 +129,7 @@ it('uses a fresh registration even when finalized absence alone cannot authorize
 
 it.each(['authoritative', 'ontology'])('checks the actual live slot for a named %s binding', async provenance => {
   const { api, live, check, lookup } = replica();
-  api.resolveContextGraphRegistrationBinding.mockResolvedValue({ kind: 'registered', provenance, onChainId: 22n });
+  api.discovery.mockResolvedValue({ kind: 'registered', provenance, onChainId: 22n });
   const slot = vi.fn().mockResolvedValue('0x' + 'aa'.repeat(32));
   Object.assign(api.chain, { getContextGraphNameHash: slot });
   expect(await check()).toMatchObject({ outcome: 'unavailable' });
@@ -130,13 +137,18 @@ it.each(['authoritative', 'ontology'])('checks the actual live slot for a named 
   slot.mockResolvedValue(api.contextGraphNameCommitment(id));
   expect(await check()).toMatchObject({ outcome: 'ok', onChainId: 22n });
   expect(slot).toHaveBeenCalledTimes(3);
+  live.mockClear();
+  slot.mockResolvedValueOnce(api.contextGraphNameCommitment(id)).mockResolvedValueOnce('0x' + 'ab'.repeat(32));
+  expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'chain-name-binding-unavailable' });
+  expect(live).toHaveBeenCalledOnce();
+  expect(slot).toHaveBeenCalledTimes(5);
   expect(lookup).not.toHaveBeenCalled();
 });
 
 it('admits an explicit local graph without a chain, but a configured chain must answer', async () => {
   const { api, check } = replica();
   api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
-  api.resolveContextGraphRegistrationBinding.mockResolvedValue({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
+  api.discovery.mockResolvedValue({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
   Reflect.deleteProperty(api.chain, 'resolveContextGraphIdsByNameHashes');
   expect(await check()).toMatchObject({ outcome: 'unavailable' });
   Object.assign(api, { chain: new NoChainAdapter() });
@@ -150,7 +162,7 @@ it('requires local holdings even when the private RFC-64 roster admits the calle
   api.keepsContextGraphLocally.mockReturnValue(false);
   expect(await check()).toEqual({ outcome: 'refused' });
   expect(api.contextGraphExists).not.toHaveBeenCalled();
-  api.getCgMeta.mockResolvedValue({ declared: true });
+  api.getOwnCgMetaFacts.mockResolvedValue({ declared: true });
   expect(await check()).toMatchObject({ outcome: 'ok', authority: 'rfc64-private' });
 });
 
@@ -189,6 +201,47 @@ it('requires a usable current lookup and propagates chain uncertainty', async ()
   expect(await check()).toMatchObject({ outcome: 'unavailable' });
 });
 
+it('requires the graph’s own declaration when discovery is the only other local evidence', async () => {
+  const { api, check, lookup, live } = replica();
+  lookup.mockResolvedValue(9n);
+  live.mockResolvedValue({ active: true, accessPolicy: 0, participantAgents: [] });
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  const store = new OxigraphStore();
+  const projection = new ContextGraphMetaProjection(store);
+  Object.assign(api, { store, contextGraphMetaProjection: projection,
+    getOwnCgMetaFacts: ContextGraphResolveMethods.prototype.getOwnCgMetaFacts });
+  const declare = (graph: string) => store.insert([{
+    graph, subject: contextGraphDataUri(id), predicate: DKG_ONTOLOGY.RDF_TYPE, object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH,
+  }]);
+  try {
+    await declare(contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.ONTOLOGY));
+    expect((await projection.get(id)).declared).toBe(true);
+    expect((await projection.getOwnMetaFacts(id)).declared).toBe(false);
+    expect(await check()).toEqual({ outcome: 'refused' });
+    await declare(contextGraphMetaGraphUri(id));
+    expect((await projection.getOwnMetaFacts(id)).declared).toBe(true);
+    expect(await check()).toMatchObject({ outcome: 'ok', onChainId: 9n });
+  } finally { await store.close(); }
+});
+
+it('skips node-only identity fallback for caller evidence without changing ordinary reads', async () => {
+  const { api, check } = replica();
+  api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
+  api.discovery.mockResolvedValue({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
+  const identity = vi.fn().mockResolvedValue(37n);
+  Object.assign(api.chain, { getIdentityId: identity });
+  Object.assign(api, {
+    isPrivateContextGraph: async () => true, getExplicitAccessPolicy: async () => 'private',
+    getContextGraphAgentGateAddresses: async () => null, getPrivateContextGraphParticipants: async () => ['37'],
+  });
+  expect(await check()).toEqual({ outcome: 'refused' });
+  expect(identity).not.toHaveBeenCalled();
+  const agent = api as unknown as DKGAgent;
+  expect(await agent.resolveContextGraphReadAuthority(id, { callerAgentAddress: caller }))
+    .toMatchObject({ outcome: 'allowed', grantScope: 'node' });
+  expect(identity).toHaveBeenCalledOnce();
+});
+
 it('reports exact private and public evidence and ignores declarations outside graph metadata', async () => {
   const { api, check, lookup, live } = replica();
   lookup.mockResolvedValue(9n);
@@ -197,16 +250,16 @@ it('reports exact private and public evidence and ignores declarations outside g
   api.keepsContextGraphLocally.mockReturnValue(false);
   expect(await check()).toEqual({ outcome: 'refused' });
   expect(api.contextGraphExists).not.toHaveBeenCalled();
-  api.getCgMeta.mockResolvedValue({ declared: true });
+  api.getOwnCgMetaFacts.mockResolvedValue({ declared: true });
   expect(await check()).toEqual({ outcome: 'ok', authority: 'registered-chain', onChainId: 9n, accessPolicy: 'public' });
-  api.getCgMeta.mockResolvedValue({ declared: false });
+  api.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
   api.store.listGraphsByPrefix.mockResolvedValue(['did:dkg:context-graph:read-observation/_meta']);
   expect(await check()).toMatchObject({ outcome: 'ok' });
 });
 
 it.each([null, 12n])('withholds a positive finalized name when the current result becomes %s', async changed => {
   const { api, check, lookup, live } = replica();
-  api.resolveContextGraphRegistrationBinding.mockResolvedValue({ kind: 'registered', provenance: 'name-hash', onChainId: 9n });
+  api.discovery.mockResolvedValue({ kind: 'registered', provenance: 'name-hash', onChainId: 9n });
   lookup.mockResolvedValueOnce(9n).mockResolvedValueOnce(changed);
   expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'chain-name-binding-unavailable' });
   expect(live).toHaveBeenCalledTimes(1);
@@ -215,7 +268,7 @@ it.each([null, 12n])('withholds a positive finalized name when the current resul
 it('aborts a queued fallback roster read and discards a late grant', async () => {
   const { api, live } = replica();
   const controller = new AbortController();
-  api.resolveContextGraphRegistrationBinding.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 9n });
+  api.discovery.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 9n });
   live.mockResolvedValue({ active: true, accessPolicy: 1 });
   let finish!: (agents: string[]) => void;
   const roster = vi.fn((_id: bigint, _options: { signal: AbortSignal }) =>
@@ -234,7 +287,7 @@ it('aborts a queued fallback roster read and discards a late grant', async () =>
 
 it('distinguishes a missing or inactive slot from an unanswered authority read', async () => {
   const { api, check, live } = replica();
-  api.resolveContextGraphRegistrationBinding.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 999999n });
+  api.discovery.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 999999n });
   live.mockResolvedValueOnce(null).mockResolvedValueOnce({ active: false }).mockRejectedValueOnce(new Error('timeout'));
   expect(await check('999999')).toEqual({ outcome: 'refused' });
   expect(await check('999999')).toEqual({ outcome: 'refused' });
@@ -269,7 +322,7 @@ it('requires agreement with explicit policy even after the resolver admits a pub
 
 it('refuses a negative liveness probe but leaves an unknown policy retryable', async () => {
   const { api, check } = replica();
-  api.resolveContextGraphRegistrationBinding.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 91n });
+  api.discovery.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 91n });
   Reflect.deleteProperty(api.chain, 'getContextGraphLiveAuthority');
   Object.assign(api.chain, {
     isContextGraphActiveOnChain: vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true),

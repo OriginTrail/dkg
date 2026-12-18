@@ -425,6 +425,14 @@ interface ContextGraphReadAuthorityPlan {
   hasAcceptedRfc64PublicPolicy?: boolean;
 }
 
+type ReadAuthorityOptions = {
+  callerAgentAddress?: string;
+  allowSubscriptionFallback?: boolean;
+  signal?: AbortSignal;
+  freshness?: 'live' | 'bounded';
+  durableSubscriptionBinding?: Readonly<DurableContextGraphSubscriptionBinding>;
+};
+
 export class QueryMethods extends DKGAgentBase {
   async query(this: DKGAgent,
     sparql: string,
@@ -786,12 +794,14 @@ export class QueryMethods extends DKGAgentBase {
   /** The application precondition needs evidence, not only the scoped read decision. */
   async resolveCallerReadEvidence(this: DKGAgent, id: string, callerAgentAddress: string, signal: AbortSignal): Promise<NativeReadOutcome> {
     return withRpcUsageSite(CG_AUTH_RPC_SITES.readAuthority, () => {
-      const input = QueryMethods.prototype.createContextGraphReadAuthorityInput.call(this, id, {
-        callerAgentAddress, signal, allowSubscriptionFallback: false, freshness: 'live',
-      }, {
-        registrationTimeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs, authorityReadMode: 'live-current',
+      const { registration, ...input } = QueryMethods.prototype.createReadSources.call(this, id, {
+        callerAgentAddress, signal, allowSubscriptionFallback: false,
+      }, chainAuthorityReadBudgetsOf(this).requestTimeoutMs);
+      return resolveNativeReadOutcome({
+        ...input, callerOnly: true,
+        getRegisteredAuthority: () => withRpcUsageSite(CG_AUTH_RPC_SITES.readRegistered,
+          () => this.resolveCurrentRegisteredAuthority(id, registration())),
       });
-      return resolveNativeReadOutcome({ ...input, getRegisteredAuthority: input.getCurrentRegisteredAuthority });
     });
   }
 
@@ -986,18 +996,27 @@ export class QueryMethods extends DKGAgentBase {
 
   private createContextGraphReadAuthorityInput(this: DKGAgent,
     contextGraphId: string,
-    opts: {
-      callerAgentAddress?: string;
-      allowSubscriptionFallback?: boolean;
-      signal?: AbortSignal;
-      freshness?: 'live' | 'bounded';
-      durableSubscriptionBinding?: Readonly<DurableContextGraphSubscriptionBinding>;
-    },
+    opts: ReadAuthorityOptions,
     plan: ContextGraphReadAuthorityPlan,
-  ): ContextGraphReadAuthorityInput & {
-    getCurrentRegisteredAuthority: () => ReturnType<DKGAgent['resolveCurrentRegisteredAuthority']>;
+  ): ContextGraphReadAuthorityInput {
+    const { registration, ...input } = QueryMethods.prototype.createReadSources.call(
+      this, contextGraphId, opts, plan.registrationTimeoutMs, plan.hasAcceptedRfc64PublicPolicy,
+    );
+    return {
+      ...input,
+      getRegisteredAuthority: () => withRpcUsageSite(CG_AUTH_RPC_SITES.readRegistered,
+        () => this.resolveRegisteredContextGraphAuthority(contextGraphId, {
+          ...registration(), authorityReadMode: plan.authorityReadMode, freshness: opts.freshness ?? 'bounded',
+          ...(opts.durableSubscriptionBinding && { durableSubscriptionBinding: opts.durableSubscriptionBinding }),
+        })),
+    };
+  }
+
+  private createReadSources(this: DKGAgent, contextGraphId: string, opts: ReadAuthorityOptions,
+    registrationTimeoutMs: number, hasAcceptedRfc64PublicPolicy?: boolean,
+  ): Omit<ContextGraphReadAuthorityInput, 'getRegisteredAuthority'> & {
+    registration: () => Parameters<DKGAgent['resolveCurrentRegisteredAuthority']>[1];
   } {
-    const { registrationTimeoutMs, authorityReadMode, hasAcceptedRfc64PublicPolicy } = plan;
     const acceptedPublicPolicies = this.config.rfc64CatalogBootstrap?.acceptedPolicies
       ?? this.config.rfc64PublicCatalogBootstrap?.acceptedPublicPolicies
       ?? [];
@@ -1005,9 +1024,6 @@ export class QueryMethods extends DKGAgentBase {
       return {
         registrationTimeoutMs,
         signal: opts.signal,
-        ...(opts.durableSubscriptionBinding === undefined
-          ? {}
-          : { durableSubscriptionBinding: opts.durableSubscriptionBinding }),
         // A policy accepted from a join approval must not answer for
         // the approval itself: without the allowance the registry runs
         // the join proof on every read, so an expired delegation or a
@@ -1016,11 +1032,6 @@ export class QueryMethods extends DKGAgentBase {
           this.hasAcceptedRfc64UnregisteredAuthorityV1?.(contextGraphId) === true
           && this.isRfc64JoinDerivedAcceptedAuthorityV1?.(contextGraphId) !== true,
         allowApprovedPrivateReplicaFinalizedAbsence: true,
-        authorityReadMode,
-        // Ordinary reads are correctable by their next read and may use a
-        // bounded roster. A durable readiness commit is not self-correcting
-        // and explicitly asks for live current-chain authority instead.
-        freshness: opts.freshness ?? 'bounded',
       };
     };
     return {
@@ -1031,10 +1042,7 @@ export class QueryMethods extends DKGAgentBase {
       isSystemContextGraph: (Object.values(SYSTEM_CONTEXT_GRAPHS) as string[]).includes(contextGraphId),
       getPeerId: () => this.peerId,
       getAllowedPeers: () => this.getContextGraphAllowedPeers(contextGraphId, { signal: opts.signal }),
-      getCurrentRegisteredAuthority: () => withRpcUsageSite(CG_AUTH_RPC_SITES.readRegistered,
-        () => this.resolveCurrentRegisteredAuthority(contextGraphId, registration())),
-      getRegisteredAuthority: () => withRpcUsageSite(CG_AUTH_RPC_SITES.readRegistered,
-        () => this.resolveRegisteredContextGraphAuthority(contextGraphId, registration())),
+      registration,
       isAgentAllowed: (agentAddress, roster) => this.isAgentAddressAllowed(agentAddress, roster),
       hasLocalAgentInRoster: (roster) => this.hasLocalAgentInGate(roster),
       resolveRfc64PrivateRoster: () => this.resolveRfc64PrivateReadRosterV1(contextGraphId),

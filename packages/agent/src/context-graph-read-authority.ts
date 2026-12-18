@@ -263,6 +263,8 @@ export async function resolveContextGraphReadAuthorityResolution(
 }
 
 type NativeInput = Omit<ContextGraphReadAuthorityInput, 'getRegisteredAuthority'> & {
+  /** Strict caller evidence cannot use node-only roster grants. */
+  callerOnly?: true;
   getRegisteredAuthority(): Promise<RegisteredContextGraphAuthority | { kind: 'inactive'; onChainId: bigint }>;
 };
 
@@ -427,6 +429,9 @@ async function resolveReadAuthorityFromRegistration(
     ))
   ) {
     return grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-caller-participant', metadataBootstrap: 'eligible', grantScope: 'caller' });
+  }
+  if (input.callerOnly) {
+    return deniedDecision({ source: 'legacy-local', reason: 'legacy-participant-not-allowed' });
   }
   if (
     input.defaultAgentAddress

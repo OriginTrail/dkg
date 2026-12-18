@@ -47,7 +47,7 @@ import { stripLiteral } from './dkg-agent-utils.js';
 import { SYNC_PAGE_SIZE, SYNC_AUTH_MAX_AGE_MS } from './dkg-agent-constants.js';
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import { finalizedAuthorityColdResolutionOf } from './finalized-authority-cold-resolution.js';
-import { resolveReadRegistrationBinding, type ContextGraphRegistrationBinding } from './dkg-agent-cg-registry.js';
+import type { ContextGraphRegistrationBinding } from './dkg-agent-cg-registry.js';
 import { runBoundedOperation } from './bounded-operation.js';
 import type { ContextGraphAuthorityReadMode, RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
 import type { LiveOnChainAccessPolicyState } from './internal/context-graph-authority/context-graph-access-policy.js';
@@ -1137,9 +1137,13 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
   }
 
   async resolveCurrentRegisteredAuthority(
-    this: DKGAgent, contextGraphId: string, options: RegisteredReadOptions,
+    this: DKGAgent, contextGraphId: string,
+    input: Pick<RegisteredReadOptions, 'signal' | 'registrationTimeoutMs' | 'allowAcceptedRfc64FinalizedAbsence' | 'allowApprovedPrivateReplicaFinalizedAbsence'>,
   ): Promise<RegisteredReadResult> {
-    const registration = await resolveReadRegistrationBinding(this, this.chain, contextGraphId, registrationOptions(options));
+    const options: RegisteredReadOptions = { ...input, freshness: 'live', authorityReadMode: 'live-current', allowCachedRoster: false };
+    const registration = await this.resolveContextGraphRegistrationBinding(contextGraphId, {
+      ...registrationOptions(options), confirmCurrent: true,
+    });
     return ContextGraphResolveMethods.prototype.resolveBoundReadPolicy.call(this, contextGraphId, registration, options);
   }
 

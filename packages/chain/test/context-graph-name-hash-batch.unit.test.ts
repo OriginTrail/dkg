@@ -27,6 +27,62 @@ function batchHistory(pages: readonly (readonly bigint[])[] = [[42n], [43n]]) {
 }
 
 describe('bounded Context Graph name-hash batch resolution', () => {
+  function longHistory() {
+    const scenario = batchHistory([]);
+    const { provider, adapter } = scenario;
+    const head = 20_001;
+    scenario.resolveContractDeployBlock.mockResolvedValue({
+      fromBlock: 100, head, scanProviders: [{ provider, backendHead: head }],
+    });
+    const statesByNameHashes = vi.fn(() => new Map([[NAME_HASH, { contextGraphId: '42' }]]));
+    const peekProjection = vi.fn(async ({ project }) => {
+      const projected = project({
+        view: { statesByNameHashes }, finalized: { number: head - 2, hash: `0x${'33'.repeat(32)}` },
+      });
+      return { hit: projected.complete, value: projected.value };
+    });
+    Object.defineProperties(adapter, {
+      deploymentId: { value: 'fixture-deployment' },
+      contextGraphAuthorityIndex: { value: { peekProjection } },
+    });
+    return { ...scenario, head, statesByNameHashes, peekProjection };
+  }
+
+  it('confirms a known name twice across a long history with one live page and slot check per observation', async () => {
+    const scenario = longHistory();
+    for (let i = 0; i < 2; i++) {
+      const result = await scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH]);
+      expect(result.get(NAME_HASH)).toBe(42n);
+    }
+    expect(scenario.queryEventLogsPage.mock.calls.map(call => call.slice(2, 4)))
+      .toEqual([[20_000, 20_001], [20_000, 20_001]]);
+    expect(scenario.getNameHash).toHaveBeenCalledTimes(2);
+    expect(scenario.peekProjection).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects a second registration in the live suffix', async () => {
+    const scenario = longHistory();
+    scenario.queryEventLogsPage.mockResolvedValue({
+      logs: [{ topics: [], data: '44' }], provider: scenario.provider,
+    });
+    await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH])).rejects.toThrow(/ambiguous/);
+  });
+
+  it('rejects a moved prefix even when the tip hash is stable', async () => {
+    const scenario = longHistory();
+    scenario.provider.getBlock.mockImplementation(async number => ({
+      number, hash: number === scenario.head ? `0x${'33'.repeat(32)}` : OTHER_HASH,
+    }));
+    await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH])).rejects.toThrow(/anchor changed/);
+  });
+
+  it('does not borrow an indexed miss to bypass the page cap', async () => {
+    const scenario = longHistory();
+    scenario.statesByNameHashes.mockReturnValue(new Map());
+    await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH])).rejects.toThrow(/budget/);
+    expect(scenario.queryEventLogsPage).not.toHaveBeenCalled();
+  });
+
   it('resolves 1200 mixed names using one complete current-slot fence', async () => {
     const scenario = fixture([NAME_HASH, OTHER_HASH]);
     const names = [NAME_HASH, OTHER_HASH, ...Array.from({ length: 1198 }, (_, n) => hash(n + 1))];

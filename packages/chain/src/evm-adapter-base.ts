@@ -1072,6 +1072,9 @@ export class EVMChainAdapterBase {
   protected getContextGraphNameHashResolver(): EvmContextGraphNameHashResolver {
     this.contextGraphNameHashResolver ??= new EvmContextGraphNameHashResolver({
       source: new EvmContextGraphNameHashFence({
+        retainedIndex: () => this.contextGraphAuthorityIndex
+          ? { index: this.contextGraphAuthorityIndex, deploymentId: this.deploymentId }
+          : undefined,
         initialize: () => this.init(),
         requireContextGraphStorage: () => this.requireContextGraphStorage(),
         providers: () => this.providers,

@@ -53,6 +53,6 @@ export async function denyUnheldContextGraphRead(
 export async function holdsReadAccessGraph(agent: DKGAgent, id: string, signal: AbortSignal): Promise<boolean> {
   signal.throwIfAborted();
   return agent.keepsContextGraphLocally(id)
-    || (await agent.getCgMeta(id, { signal })).declared
+    || (await agent.getOwnCgMetaFacts(id, { signal })).declared
     || await holdsContextGraphGraphs(agent.store, id, signal);
 }
