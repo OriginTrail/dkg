@@ -112,7 +112,8 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
   if (source.layer === 'local' && !sealedDraft) await input.assertUnsealed();
   const digest = draftReceipt(input.next);
   if (created && (sealedDraft || receipt === digest)) {
-    if (draftReceipt(await workingMemory()) === digest) return { kind: 'reuse' };
+    const stored = draftReceipt(await workingMemory());
+    if (stored === digest || (receipt === digest && await matchesNumericReadback(input, stored))) return { kind: 'reuse' };
   }
   return { kind: 'replace', digest, transition, current: lifecycle.hasKaId || lifecycle.bindings.length ? await workingMemory() : [] };
 }
@@ -192,4 +193,26 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
     return { kind: 'vm', guard: confirmation.guard, copies: await planSealCopies(input.archive, loaded, 'vm', async () => undefined), root: ethers.hexlify(seal.merkleRoot) };
   }
   throw unconfirmed();
+}
+
+// Keep the receipt bound to the exact submission. On a matching retry only,
+// ask the backend how it serializes numeric values (e.g. 007 as 7). This
+// avoids lossy JS conversions or conflating literals on lexical stores.
+async function matchesNumericReadback({ store, next }: DraftInput, stored: string): Promise<boolean> {
+  const numeric = /^"[+0-9.eE-]+"\^\^<http:\/\/www\.w3\.org\/2001\/XMLSchema#(?:integer|decimal|float|double)>$/;
+  const terms = [...new Set(next.map(q => q.object).filter(term => numeric.test(term)))];
+  if (!terms.length) return false;
+  const normalized = new Map<string, string>();
+  for (let start = 0; start < terms.length; start += 64) {
+    const batch = terms.slice(start, start + 64);
+    const rows = batch.map((term, i) => `(<urn:term:${i}> ${term})`).join(' ');
+    const result = await store.query(`SELECT ?id ?value WHERE { VALUES (?id ?value) { ${rows} } }`);
+    if (result.type !== 'bindings' || result.bindings.length !== batch.length) return false;
+    for (const [index, term] of batch.entries()) {
+      const value = result.bindings.find(row => row.id === 'urn:term:' + index)?.value;
+      if (typeof value !== 'string') return false;
+      normalized.set(term, value);
+    }
+  }
+  return stored === draftReceipt(next.map(q => ({ ...q, object: normalized.get(q.object) ?? q.object })));
 }

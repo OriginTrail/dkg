@@ -53,7 +53,8 @@ export async function readAssertionLifecycleRecord(
     const legacy = contextGraphAssertionUri(contextGraphId, author, name, subGraphName);
     // Only a pristine, name-keyed WM lifecycle can predate allocation.
     // Missing identity on a numbered or previously shared draft is corruption.
-    if (field('state').length === 1 && field('state')[0]?.o === '"created"'
+    const states = field('state');
+    if (states.length === 1 && (states[0]?.o === '"created"' || states[0]?.o === '"discarded"')
       && field('assertionGraph').length === 1 && field('assertionGraph')[0]?.o === legacy
       && !['kaId', 'reservedUal', 'assertionVersion', 'swmCurrentAssertion', 'vmCurrentAssertion',
         'wmCurrentAssertion', 'publicDraftCommit'].some(key => field(key).length)) {

@@ -15,6 +15,10 @@ import { assertionLayerPointerQuad, SWM_CURRENT_ASSERTION_PRED } from './metadat
 const DKG = 'http://dkg.io/ontology/';
 
 
+export function assertPublicDraftStore(store: TripleStore) {
+  if (!supportsAtomicSparqlModify(store)) throw new Error('Store does not support atomic public draft replacement');
+}
+
 export function draftReceipt(rows: Quad[]) {
   const terms = rows.map(q => {
     // BCP 47 tags are case-insensitive and Oxigraph folds them on write.
@@ -58,7 +62,7 @@ export async function commitPublicDraft(
   store: TripleStore, replacement: ReturnType<typeof prepareReplacement>, next: Quad[], snapshot: SealSnapshot,
   current: Quad[], privateGraph: string, unreservedGraph?: string,
 ): Promise<void> {
-  if (!supportsAtomicSparqlModify(store)) throw new Error('Store does not support atomic public draft replacement');
+  assertPublicDraftStore(store);
   const { graph, meta, subject, metadata, copies, reservation } = replacement;
   const deletes: AtomicDeleteScope[] = [
     { graph }, { graph: meta, subjects: [subject] },

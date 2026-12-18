@@ -14,7 +14,7 @@ export type { PublisherAssertionPromoteOptions } from './assertion-promote-types
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
 import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
-import { commitPublicDraft, prepareReplacement } from './assertion-public-draft-commit.js';
+import { assertPublicDraftStore, commitPublicDraft, prepareReplacement } from './assertion-public-draft-commit.js';
 import { planPublicDraft, validatePublicDraft } from './assertion-public-draft.js';
 import { DRAFT_VM_BASE, draftVmBaseQuad, readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readAssertionLifecycleSubjects } from './assertion-lifecycle-subjects.js';
@@ -7849,6 +7849,7 @@ export class DKGPublisher implements Publisher {
         }),
       });
       if (plan.kind === 'reuse') return;
+      assertPublicDraftStore(this.store);
       await this.withWriteLocks([assertionAllocationLockKey(contextGraphId, agentAddress, undefined)], async () => {
         const draft = await this.prepareAssertionDraft(contextGraphId, name, agentAddress, undefined, { lifecycle, allocateKaNumber });
         if (!draft.reservation) throw new Error('Public draft replacement requires a KA allocator and reservation');
