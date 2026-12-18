@@ -210,6 +210,21 @@ describe('confirmed catalog obligation across synchronous HTTP', () => {
       expect(f.submit).toHaveBeenCalledOnce();
     });
   }, 120_000);
+  it('recovers the daemon receipt for a pinned confirmation without resubmission', async () => {
+    await withHttpFixture('pinned', async f => {
+      const member = { agentAddress: f.authorAddress, authorAgentAddress: f.authorAddress };
+      await f.agent.assertion.create(f.cg, f.name, member);
+      await f.agent.assertion.write(f.cg, f.name, quads, member);
+      const seal = await f.agent.assertion.finalize(f.cg, f.name, member);
+      const promotion = await f.agent.assertion.promote(f.cg, f.name, member);
+      const response = await f.post(`/api/knowledge-assets/${f.name}/vm/publish-pinned`, {
+        contextGraphId: f.cg, selectedAuthorAgentAddress: f.authorAddress,
+        expectedAuthorDigest: seal.eip712Digest, expectedShareOperationId: promotion.shareOperationId,
+      });
+      await recoverWithoutResubmission(f, response);
+      expect(f.submit).toHaveBeenCalledOnce();
+    });
+  }, 120_000);
   it('retains and recovers atomic creation without another transaction', async () => {
     await withHttpFixture('atomic', async f => {
       const response = await f.post('/api/knowledge-assets', { contextGraphId: f.cg, name: f.name, quads,

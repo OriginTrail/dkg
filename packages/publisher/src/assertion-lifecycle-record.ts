@@ -74,13 +74,10 @@ function lifecycleAddressMatch(contextGraphId: string, author: string, name: str
   };
 }
 
-/** Read every case-equivalent subject in one snapshot so repair can reject ambiguity. */
-export async function readAssertionLifecycleCandidates(
-  store: TripleStore, contextGraphId: string, author: string, name: string, subGraphName?: string,
-  mode: 'reserved' | 'signed-finalize' = 'reserved', fallback?: string,
-): Promise<Array<{ author: string; subject: string; record: AssertionLifecycleRecord; phase?: 'created' | 'discarded' | 'other' }>> {
-  const signed = mode === 'signed-finalize';
-  const authors = [author, ...(signed && fallback && fallback.toLowerCase() !== author.toLowerCase() ? [fallback] : [])];
+async function loadLifecycleRows(
+  store: TripleStore, contextGraphId: string, name: string, subGraphName: string | undefined,
+  authors: readonly string[], discoverAliases: boolean,
+) {
   const candidates = authors.flatMap(assertionLifecycleAuthorCandidates).map(address => ({ author: address,
     subject: assertSafeIri(assertionLifecycleUri(contextGraphId, address, name, subGraphName)) }));
   const graph = assertSafeIri(contextGraphMetaUri(contextGraphId));
@@ -90,7 +87,7 @@ export async function readAssertionLifecycleCandidates(
   const values = candidates.map(c => `<${c.subject}>`).join(' ');
   const expected = authors.filter(value => /^0x[0-9a-fA-F]{40}$/.test(value))
     .map(address => lifecycleAddressMatch(contextGraphId, address, name, subGraphName));
-  const aliases = signed && expected.length ? `UNION { GRAPH <${graph}> {
+  const aliases = discoverAliases && expected.length ? `UNION { GRAPH <${graph}> {
     ?subject <http://dkg.io/ontology/assertionName> "${escapeSparqlLiteral(name)}" .
     FILTER(${expected.map(match => match.filter).join(' || ')})
     ?subject ?p ?o
@@ -98,7 +95,7 @@ export async function readAssertionLifecycleCandidates(
   const result = await store.query(`SELECT DISTINCT ?subject ?p ?o WHERE {
     { VALUES ?subject { ${values} } GRAPH <${graph}> { ?subject ?p ?o } } ${aliases}
   }`, { source: 'publisher.lifecycle.candidates' });
-  if (signed && result.type === 'bindings') {
+  if (discoverAliases && result.type === 'bindings') {
     for (const { subject } of result.bindings) {
       if (!subject || candidates.some(c => c.subject === subject)) continue;
       for (const match of expected) {
@@ -114,15 +111,35 @@ export async function readAssertionLifecycleCandidates(
   }
   return candidates.flatMap(candidate => {
     const bindings = result.bindings.filter(r => r.subject === candidate.subject) as Array<{ p: string; o: string }>;
-    // Only first-time signed finalization may stamp an unnumbered lane.
-    // A partial reservation, malformed number or duplicate still fails closed.
-    const unnumbered = mode === 'signed-finalize' && !bindings.some(({ p }) =>
+    return bindings.length ? [{ ...candidate, bindings }] : [];
+  });
+}
+
+/** Guarded finalize and queued repair always require a complete reservation. */
+export async function readAssertionLifecycleCandidates(
+  store: TripleStore, contextGraphId: string, author: string, name: string, subGraphName?: string,
+) {
+  const rows = await loadLifecycleRows(store, contextGraphId, name, subGraphName, [author], false);
+  return rows.map(({ bindings, ...candidate }) => ({
+    ...candidate, record: decodeAssertionLifecycleRecord(bindings, 'strict-reservation'),
+  }));
+}
+
+/** Only first-time signed finalization may stamp an unnumbered lane.
+ * A partial reservation, malformed number or duplicate still fails closed. */
+export async function readSignedFinalizeCandidates(
+  store: TripleStore, contextGraphId: string, author: string, name: string, subGraphName?: string, fallback?: string,
+) {
+  const authors = fallback && fallback.toLowerCase() !== author.toLowerCase() ? [author, fallback] : [author];
+  const rows = await loadLifecycleRows(store, contextGraphId, name, subGraphName, authors, true);
+  return rows.map(({ bindings, ...candidate }) => {
+    const unnumbered = !bindings.some(({ p }) =>
       p === 'http://dkg.io/ontology/kaId' || p === 'http://dkg.io/ontology/reservedUal');
     const states = bindings.filter(row => row.p === 'http://dkg.io/ontology/state');
     const raw = states.length === 1 ? states[0]?.o : undefined;
     const phase = raw === '"created"' ? 'created' as const : raw === '"discarded"' ? 'discarded' as const : 'other' as const;
-    return bindings.length ? [{ ...candidate, ...(signed && { phase }), record: decodeAssertionLifecycleRecord(bindings,
-      unnumbered ? 'legacy' : 'strict-reservation') }] : [];
+    return { ...candidate, phase, record: decodeAssertionLifecycleRecord(bindings,
+      unnumbered ? 'legacy' : 'strict-reservation') };
   });
 }
 

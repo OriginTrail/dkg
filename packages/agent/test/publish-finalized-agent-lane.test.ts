@@ -204,12 +204,17 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     expect(markerCalls).toHaveLength(0);
     expect(deploymentReads).toEqual([]);
     stubHead(agent);
+    const verify = vi.fn(async () => {});
+    agent.publisher.stageKnowledgeAssetSharedWorkingMemoryV1 = verify;
     const observe = vi.spyOn(agent, 'observeRfc64ConfirmedVmV1');
     const result = await agent.publishFromFinalizedAssertion(CG, NAME, {
       agentAddress: AGENT_B, expectedShareOperationId: 'share-1', expectedAuthorDigest: signed(MERKLE),
       clearSharedMemoryAfter: true,
     });
 
+    expect(verify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      contextGraphId: CG, shareOperationId: 'share-1', reuseExistingOperation: 'verify-only',
+    }));
     expect(observe).toHaveBeenCalledWith(expect.objectContaining({ shareOperationId: 'share-1' }));
     expect(deploymentReads).toEqual(['chain', 'contract']);
     expect(result.assertionUri).toBe(assertionUri);

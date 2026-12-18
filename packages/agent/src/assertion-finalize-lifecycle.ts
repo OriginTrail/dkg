@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ASSERTION_SEAL_PREDICATES, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError } from '@origintrail-official/dkg-core';
-import { readAssertionLifecycleCandidates, KA_ID_PRED, RESERVED_UAL_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { readSignedFinalizeCandidates, KA_ID_PRED, RESERVED_UAL_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { parseFinalizeGuard } from './finalize-guard.js';
 import type { PublicFinalizeOptions } from './assertion-finalize-types.js';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
@@ -76,7 +76,7 @@ export async function resolveSignedFinalizeAuthor(
   const lane = options?.agentAddress ?? fallback;
   if (!signed || (options?.agentAddress && lane.toLowerCase() !== signed.address.toLowerCase())) return lane;
   const scope = options?.subGraphName;
-  const lanes = await readAssertionLifecycleCandidates(store, contextGraphId, signed.address, name, scope, 'signed-finalize', lane);
+  const lanes = await readSignedFinalizeCandidates(store, contextGraphId, signed.address, name, scope, lane);
   const owners = lanes.filter(candidate => candidate.author.toLowerCase() === signed.address.toLowerCase());
   if (owners.length > 1) throw Object.assign(new Error('Ambiguous signed reservation'), { code: 'KA_WM_LIFECYCLE_CORRUPT' });
   const owner = owners[0];

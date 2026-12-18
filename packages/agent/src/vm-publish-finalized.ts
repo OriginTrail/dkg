@@ -259,7 +259,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       ),
     });
 
-    const submit = async (consume: () => Promise<void>, owner?: PinnedUpdateOwner): Promise<PublishResult> => {
+    const revalidatePin = async (owner?: PinnedUpdateOwner) => {
       // Payload loading can race discard or another promotion. Recheck inside
       // the same store-scoped lane used by lifecycle writers before submitting.
       const pinned = pin !== undefined ? await checkPin(await readHead()) : undefined;
@@ -271,7 +271,20 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
         if (!await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName)) {
           throw Object.assign(new Error('The full share was retired during preparation.'), { code: 'PUBLISH_INTENT_STALE' });
         }
+        if (operationPlan.kind !== 'update') {
+          // A remote quorum need not include our own ACK. Verify the exact
+          // operation bytes under the writer lock even on an edge mint.
+          await publisher.stageKnowledgeAssetSharedWorkingMemoryV1({
+            ...pinned, contextGraphId, subGraphName: opts?.subGraphName, pinnedSwmOwner: owner?.swm,
+            quads: canonicalSwmQuads, privateTripleCount: canonicalPrivateQuads.length,
+            ...(privateMerkleRoot ? { privateMerkleRoot } : {}), reuseExistingOperation: 'verify-only',
+          });
+        }
       }
+      return pinned;
+    };
+    const submit = async (consume: () => Promise<void>, owner?: PinnedUpdateOwner): Promise<PublishResult> => {
+      const pinned = await revalidatePin(owner);
       let result: PublishResult;
       if (operationPlan.kind === 'update') {
         result = await executeSealedKnowledgeAssetVmUpdate({

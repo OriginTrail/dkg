@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
 import { buildAuthorAttestationTypedData } from '../../../core/src/crypto/ack.js';
-import { assertCanonicalGraphScopedAuthorSealV1 } from '../../../core/src/canonical-author-seal-payload.js';
+import { parseConfirmedCatalogObligationRecoveryV1 } from '../../../core/src/confirmed-catalog-recovery.js';
 import type { ConfirmedCatalogObligationPendingResponseV1 } from '../../src/knowledge-asset-publish-response.js';
 import { decodePublishPin } from '../../../core/src/finalized-publish-pin.js';
 import { parsePreSignedAuthorAttestation } from '../../src/structured-input.js';
@@ -98,16 +98,14 @@ function pendingReceipt(stdout: string, intent?: KaPublishIntent): PendingCatalo
         return response as PendingCatalogReceipt;
       return undefined;
     }
-    const recovery = response.recovery;
-    if (!isReceiptObject(recovery) || !isReceiptObject(recovery.seal)) return undefined;
-    const seal = recovery.seal;
-    if (intent.subGraphName !== undefined || recovery.subGraphName !== null
-      || recovery.contextGraphId !== intent.contextGraphId || recovery.assertionCoordinate !== intent.kaName
-      || recovery.transactionHash !== response.txHash || recovery.blockNumber !== response.blockNumber
-      || seal.reservedKaId !== String(intent.reservedKaId) || typeof seal.authorAddress !== 'string'
-      || seal.authorAddress.toLowerCase() !== intent.author.toLowerCase()) return undefined;
     try {
-      assertCanonicalGraphScopedAuthorSealV1(seal);
+      const recovery = parseConfirmedCatalogObligationRecoveryV1(response.recovery);
+      const seal = recovery.seal;
+      if (intent.subGraphName !== undefined
+        || recovery.contextGraphId !== intent.contextGraphId || recovery.assertionCoordinate !== intent.kaName
+        || recovery.transactionHash !== response.txHash || recovery.blockNumber !== response.blockNumber
+        || seal.reservedKaId !== String(intent.reservedKaId)
+        || seal.authorAddress.toLowerCase() !== intent.author.toLowerCase()) return undefined;
       const typed = buildAuthorAttestationTypedData({
         chainId: BigInt(seal.assertedAtChainId), kav10Address: seal.assertedAtKav10Address,
         authorAddress: seal.authorAddress, reservedKaId: intent.reservedKaId,

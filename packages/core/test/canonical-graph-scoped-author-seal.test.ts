@@ -80,6 +80,20 @@ const COORDINATE = validatedCoordinate({
   assertionCoordinate: 'name λ',
 });
 
+it('accepts only complete recovery evidence for the declared assertion coordinate', () => {
+  const input = {
+    version: 1, contextGraphId: 'example', assertionCoordinate: 'asset', subGraphName: null,
+    assertionUri: coreBarrel.contextGraphAssertionUri('example', PAYLOAD.authorAddress, 'asset'),
+    seal: PAYLOAD, blockNumber: 12, transactionHash: '0x' + '11'.repeat(32),
+  };
+  expect(coreBarrel.parseConfirmedCatalogObligationRecoveryV1(input)).toEqual(input);
+  for (const change of [{ version: 0 }, { assertionUri: null }, { assertionCoordinate: 'other' },
+    { blockNumber: -1 }, { transactionHash: 'unknown' }, { seal: null }, { unexpected: true }]) {
+    expect(() => coreBarrel.parseConfirmedCatalogObligationRecoveryV1({ ...input, ...change }))
+      .toThrow('Invalid confirmed catalog recovery evidence');
+  }
+});
+
 describe('CanonicalGraphScopedAuthorSealV1 bytes and projection', () => {
   it('pins the normative 803-byte payload, digest, placement, and ordered rows', () => {
     expect(canonicalizeCanonicalGraphScopedAuthorSealV1(PAYLOAD)).toBe(CANONICAL);

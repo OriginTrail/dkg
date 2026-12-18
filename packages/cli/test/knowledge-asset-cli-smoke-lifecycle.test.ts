@@ -178,6 +178,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
       .rejects.toMatchObject({ intent: root, outcome: 'confirmed', receipt });
     const recovery = receipt.recovery!;
     for (const mismatch of [
+      { version: 2 }, { assertionUri: 'urn:unrelated' }, { extra: true },
       { seal: null }, { seal: [] }, { seal: 'oops' }, { seal: { ...recovery.seal, authorAddress: 7 } },
       { contextGraphId: 'different' }, { assertionCoordinate: 'different' }, { subGraphName: 'different' },
       { transactionHash: '0x' + 'de'.repeat(32) }, { blockNumber: receipt.blockNumber + 1 },

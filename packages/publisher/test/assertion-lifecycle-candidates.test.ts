@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { assertionLifecycleUri, contextGraphMetaUri, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates } from '../src/assertion-lifecycle-record.js';
+import { assertionLifecycleAuthorCandidates, readAssertionLifecycleCandidates, readSignedFinalizeCandidates } from '../src/assertion-lifecycle-record.js';
 
 const CG = 'lifecycle-candidates';
 const NAME = 'retained-asset';
@@ -29,7 +29,7 @@ describe('retained lifecycle candidate evidence', () => {
         }]);
       }
       for (const sub of ['Notes', 'notes']) {
-        const found = await readAssertionLifecycleCandidates(store, CG, LOWER, NAME, sub, 'signed-finalize');
+        const found = await readSignedFinalizeCandidates(store, CG, LOWER, NAME, sub);
         expect(found.map(item => item.subject)).toEqual([assertionLifecycleUri(CG, MIXED, NAME, sub)]);
       }
     } finally { await store.close(); }
@@ -65,7 +65,7 @@ describe('retained lifecycle candidate evidence', () => {
     const store = new OxigraphStore();
     const subject = assertionLifecycleUri(CG, CHECKSUM, NAME);
     const graph = contextGraphMetaUri(CG);
-    const read = () => readAssertionLifecycleCandidates(store, CG, LOWER, NAME, undefined, 'signed-finalize');
+    const read = () => readSignedFinalizeCandidates(store, CG, LOWER, NAME, undefined);
     try {
       await store.insert([{ subject, graph, predicate: DKG + 'assertionName', object: JSON.stringify(NAME) }]);
       expect(await read()).toMatchObject([{ author: CHECKSUM, record: { hasKaId: false } }]);

@@ -1,15 +1,16 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 // This context can only forbid re-entry. It never grants lock ownership.
-// A callback can run on an adapter task outside the submitting call tree,
-// so capture its dependencies when creating the write-ahead hook.
+// A callback can run on an adapter task outside the submitting call tree.
+// Mark the invocation itself, including an ordinary wallet submission that
+// may have a pinned publication waiting behind it.
 interface HeldKeys {
   locks: Writers;
   keys: readonly string[];
   active: boolean;
 }
 const held = new AsyncLocalStorage<readonly HeldKeys[]>();
-const awaitingCallback = new AsyncLocalStorage<readonly HeldKeys[]>();
+const awaitingCallback = new AsyncLocalStorage<{ active: boolean }>();
 
 async function trackKeys<T>(locks: Writers, keys: readonly string[], run: () => Promise<T>) {
   const entry = { locks, keys, active: true };
@@ -18,8 +19,11 @@ async function trackKeys<T>(locks: Writers, keys: readonly string[], run: () => 
 }
 
 export function guardWriteAheadCallback() {
-  const waiting = [...(awaitingCallback.getStore() ?? []), ...(held.getStore() ?? [])];
-  return <T>(run: () => T): T => awaitingCallback.run(waiting, run);
+  return async <T>(run: () => T) => {
+    const scope = { active: true };
+    try { return await awaitingCallback.run(scope, run); }
+    finally { scope.active = false; }
+  };
 }
 
 /**
@@ -47,12 +51,11 @@ export async function withKeyedLocks<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   const uniqueKeys = [...new Set(keys)].sort();
-  // A pinned callback cannot wait behind another publication. Its peer
-  // may already be waiting for us. Pins also outlive the scope admission
-  // gate, so a clear must account for those dependencies explicitly.
-  if (awaitingCallback.getStore()?.some(entry => entry.active && entry.locks === lockMap
-    && uniqueKeys.some(key => entry.keys.includes(key) || lockMap.has(key)
-      || (key.startsWith('swm-clear:') && activePins.get(lockMap)?.get(key.slice('swm-clear:'.length))?.size)))) {
+  // Never wait behind another publication during write-ahead. The other
+  // operation might already be queued on this callback's wallet. Check
+  // active pins as well because they outlive the scope admission gate.
+  if (awaitingCallback.getStore()?.active && uniqueKeys.some(key =>
+    lockMap.has(key) || (key.startsWith('swm-clear:') && activePins.get(lockMap)?.get(key.slice('swm-clear:'.length))?.size))) {
     throw Object.assign(new Error('Write-ahead callback cannot wait for a publication lock'), {
       code: 'PUBLISH_CALLBACK_LOCK_CONFLICT',
     });

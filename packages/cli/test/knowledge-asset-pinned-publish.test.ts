@@ -3,7 +3,7 @@ import { ethers } from 'ethers';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { ASSERTION_SEAL_PREDICATES, assertionLifecycleUri, contextGraphMetaUri, contextGraphAssertionUri, parseAssertionSealQuads, buildAuthorAttestationTypedData } from '@origintrail-official/dkg-core';
 import { GraphManager } from '@origintrail-official/dkg-storage';
-import { swmKaWriteLockKey, withKeyedLocks, computeFlatKCRootV10, storeKnowledgeAssetOperationPublicQuads, resolveKnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-publisher';
+import { workspaceOperationSubject, workspacePublicQuadsDigest, swmKaWriteLockKey, withKeyedLocks, computeFlatKCRootV10, storeKnowledgeAssetOperationPublicQuads, resolveKnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-publisher';
 import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { makeTestKaNumberAllocator } from '../../agent/test/_helpers/ka-allocator.js';
@@ -186,6 +186,25 @@ describe('signed creation through pinned publication', () => {
     const kaUal = `did:dkg:${chain.chainId}/${wallet.address.toLowerCase()}/7`;
     const input = { store: agent.store, graphManager, contextGraphId: CG_ID, subGraphName, kaUal };
     const head = (await resolveKnowledgeAssetWorkspaceHead(input))!;
+    if (!scoped && !atomic) {
+      const digest = { subject: workspaceOperationSubject(CG_ID, expectedShareOperationId),
+        predicate: 'http://dkg.io/ontology/publicQuadsDigest', graph: graphManager.sharedMemoryMetaUri(CG_ID, subGraphName),
+        object: JSON.stringify(head.publicQuadsDigest) };
+      const altered = { ...digest, object: JSON.stringify(workspacePublicQuadsDigest([{ ...quads[0]!, object: '"other"' }])) };
+      const mint = vi.spyOn(chain, 'createKnowledgeAssets');
+      await agent.store.delete([digest]);
+      await agent.store.insert([altered]);
+      try {
+        expect((await resolveKnowledgeAssetWorkspaceHead(input))?.publicQuadsDigest).not.toBe(head.publicQuadsDigest);
+        expect(await post('vm/publish-pinned', publish)).toMatchObject({ status: 409, body: { code: 'PUBLISH_INTENT_STALE' } });
+        expect(submit).not.toHaveBeenCalled();
+        expect(mint).not.toHaveBeenCalled();
+      } finally {
+        await agent.store.delete([altered]);
+        await agent.store.insert([digest]);
+        mint.mockRestore();
+      }
+    }
     await storeKnowledgeAssetOperationPublicQuads({
       ...input, shareOperationId: alias, assertionVersion: head.assertionVersion, quads,
       publisherPeerId: head.publisherPeerId, privateTripleCount: head.privateTripleCount,
@@ -309,6 +328,26 @@ describe('signed creation through pinned publication', () => {
       } finally { resume(); paused.mockRestore(); }
       await expect(pending).resolves.toMatchObject({ status: 'confirmed' });
       expect(submit.mock.calls[0][2]?.subGraphName).toBe('notes');
+    } else if (!scoped && !atomic) {
+      const entered = vi.spyOn(agent as unknown as { withPinnedVmPublishLocks(...args: unknown[]): Promise<unknown> },
+        'withPinnedVmPublishLocks');
+      const create = chain.createKnowledgeAssets.bind(chain);
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const mint = vi.spyOn(chain, 'createKnowledgeAssets').mockImplementationOnce(async args => {
+        await gate;
+        return create(args);
+      });
+      const first = post('vm/publish-pinned', publish);
+      try {
+        await vi.waitFor(() => expect(mint).toHaveBeenCalledOnce());
+        const second = post('vm/publish-pinned', publish);
+        await vi.waitFor(() => expect(entered).toHaveBeenCalledTimes(2));
+        release();
+        expect(await first).toMatchObject({ status: 200 });
+        expect(await second).toMatchObject({ status: 409, body: { code: 'PUBLISH_INTENT_STALE' } });
+        expect(mint).toHaveBeenCalledOnce();
+      } finally { release(); entered.mockRestore(); mint.mockRestore(); }
     } else {
       const published = await post('vm/publish-pinned', publish);
       expect(published.status, JSON.stringify(published.body)).toBe(200);

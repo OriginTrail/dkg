@@ -42,8 +42,8 @@ export interface StageKnowledgeAssetSharedWorkingMemoryInputV1 {
   readonly agentAddress?: string;
   readonly subGraphName?: string;
   readonly timestamp?: Date;
-  /** Validate and reuse an already-promoted queued intent without restaging it. */
-  readonly reuseExistingOperation?: true;
+  /** A pinned mint only verifies. Queued updates also establish the durable root companion. */
+  readonly reuseExistingOperation?: true | 'verify-only';
   readonly pinnedSwmOwner?: symbol;
 }
 
@@ -158,7 +158,7 @@ export async function stageKnowledgeAssetSharedWorkingMemoryStorageV1(
       // exact verified snapshot bytes before returning. The graph and marker
       // are one transaction; a graph-then-marker sequence would reopen the
       // crash window this boundary exists to close.
-      const companion = input.subGraphName === undefined
+      const companion = input.reuseExistingOperation !== 'verify-only' && input.subGraphName === undefined
         ? input.resolveDurableRootAtomicCompanion?.(Object.freeze({
             contextGraphId: input.contextGraphId,
             kaUal: scope.ual,
