@@ -140,18 +140,18 @@ function largeGraphGuard(graph: string, quads: readonly Quad[], terms: string[],
     const predicate = formatSparqlTerm(quad.predicate, { position: 'predicate' });
     digests.add(`(${subject} ${predicate} "${digest}" <${assertSafeIri(datatype)}> ${JSON.stringify(lang)})`);
   }
-  const target = `GRAPH <${assertSafeIri(graph)}>`;
+  const iri = assertSafeIri(graph);
   const size = `?size${index}`;
-  const count = ` { SELECT (COUNT(*) AS ${size}) WHERE { ${target} { ?s ?p ?o } } }
+  const count = ` { SELECT (COUNT(*) AS ${size}) WHERE { GRAPH <${iri}> { ?s ?p ?o } } }
     FILTER(${size} = ${ordinary.size + digests.size})`;
   // Equal cardinality and membership of every expected term exclude
   // substitutions and additions, including a change of literal type.
-  const required = ordinary.size ? ` ${target} { ${[...ordinary].join(' . ')} }` : '';
+  const required = ordinary.size ? ` GRAPH <${iri}> { ${[...ordinary].join(' . ')} }` : '';
   if (!digests.size) return count + required;
   return count + required + ` FILTER NOT EXISTS {
     VALUES (?gs ?gp ?digest ?datatype ?language) { ${[...digests].join(' ')} }
     FILTER NOT EXISTS {
-      ${target} { ?gs ?gp ?go }
+      GRAPH <${iri}> { ?gs ?gp ?go }
       FILTER(isLiteral(?go) && sameTerm(DATATYPE(?go), ?datatype) && LCASE(LANG(?go)) = ?language
         && SHA256(STR(?go)) = ?digest)
     }
