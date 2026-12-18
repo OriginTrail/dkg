@@ -6,10 +6,10 @@ import { pipeline } from 'node:stream';
 import { createGzip } from 'node:zlib';
 import { MIME } from './static-content-types.js';
 
-function acceptsGzip(header: string): boolean {
+export function acceptsGzip(header: string): boolean {
   const weights = new Map<string, number>();
   for (const item of header.toLowerCase().split(',')) {
-    const [name, ...params] = item.trim().split(/\s*;\s*/);
+    const [name, ...params] = item.split(';').map((part) => part.trim());
     if (!name) continue;
     const weight = params.length === 0 ? 1 : Number(/^q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.exec(params.join(';'))?.[1]);
     weights.set(name, Number.isFinite(weight) ? weight : 0);
