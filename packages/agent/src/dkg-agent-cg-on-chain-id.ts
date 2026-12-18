@@ -164,6 +164,22 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     const direct = literalRow();
     if (direct && direct.onChainId !== onChainId) return AS_GIVEN;
 
+    // A startup outage can hide a saved dispute even for a cached numeric alias.
+    const discovery = this.getContextGraphStorageDiscovery();
+    if (discovery && !discovery.checkpointLoaded) {
+      const budgets = chainAuthorityReadBudgetsOf(this);
+      try {
+        await runBoundedOperation(() => discovery.slotForkId(onChainId), {
+          signal: options.signal, label: 'Numeric graph checkpoint',
+          timeoutMs: options.wait === 'background' ? budgets.coldResolutionTimeoutMs : budgets.requestTimeoutMs,
+        });
+      } catch (error) {
+        return { kind: 'unavailable', onChainId, detail: error instanceof Error ? error.message : String(error) };
+      }
+      const current = literalRow();
+      if (current && current.onChainId !== onChainId) return AS_GIVEN;
+    }
+
     // Discovery's facts answer offline. The live `ContextGraphCreated` event
     // alone does not say whether the graph is still active, so read then too.
     const known = this.onChainContextGraphFacts.get(onChainId);
@@ -333,10 +349,18 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
   async readContextGraphStorageIdDetached(this: DKGAgent, onChainId: string, lifetime?: AbortSignal): Promise<OnDemandStorageRead> {
     const read = this.chain.readContextGraphStorageRange!;
     if (lifetime?.aborted) return { kind: 'unavailable', detail: 'Agent stopped' };
-    const previous = this.onChainContextGraphFacts.get(onChainId);
-    const fork = this.contextGraphForks.get(onChainId);
     try {
       const track = <T>(run: Promise<T>) => lifetime ? this.workLifetime.track(run) : run;
+      const discovery = this.getContextGraphStorageDiscovery();
+      if (discovery && !discovery.checkpointLoaded) {
+        await runBoundedOperation(() => track(discovery.slotForkId(onChainId)), {
+          signal: lifetime, label: 'Detached graph checkpoint',
+          timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs,
+        });
+        lifetime?.throwIfAborted();
+      }
+      const previous = this.onChainContextGraphFacts.get(onChainId);
+      const fork = this.contextGraphForks.get(onChainId);
       const range: ContextGraphStorageRange = await runBoundedOperation(
         (readSignal) => track(read.call(this.chain, { fromId: BigInt(onChainId), maxIds: 1, signal: readSignal })),
         { signal: lifetime,
@@ -357,7 +381,6 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
         return current?.active != null ? { kind: 'entry' }
           : { kind: 'unavailable', detail: 'Context Graph changed while reading storage' };
       }
-      const discovery = this.getContextGraphStorageDiscovery();
       const admission = observation && storageSlotAdmission(current, onChainContextGraphFactsFromObservation(observation),
         discovery?.slotEvidence(onChainId, range.anchorBlockHash) ?? { blockHash: range.anchorBlockHash });
       if ((admission && admission !== 'merge')

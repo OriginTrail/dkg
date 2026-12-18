@@ -4734,8 +4734,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
     // A pending replacement can be durable even if the cursor reset failed.
     const discovery = this.contextGraphStorageDiscovery;
+    const target = { ...binding, bindingGeneration: this.contextGraphBindingState.capture(localCgId) };
     if (discovery) await raceVmReconcileAbort(discovery.slotForkId(binding.onChainId), signal);
-    if (!isCurrent() || discovery?.hasPendingReplacement(binding.onChainId)) throw new VmReconcileQueueClosedError();
+    if (!isCurrent() || discovery?.hasPendingReplacement(binding.onChainId) || this.subscribedContextGraphs.get(localCgId) !== sub
+      || !this.contextGraphBindingState.targetStillCurrent(localCgId, sub, target)) throw new VmReconcileQueueClosedError();
     let cursor = this.reconcileCursors.get(localCgId);
     if (!cursor) {
       cursor = createCursorState(
@@ -4748,10 +4750,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
     return {
       kind: 'subscription',
       sub,
-      ...binding,
+      ...target,
       onChainCgId: BigInt(binding.onChainId),
       cursor,
-      bindingGeneration: this.contextGraphBindingState.capture(localCgId),
       watermarkBefore: cursor.watermark,
     };
   }

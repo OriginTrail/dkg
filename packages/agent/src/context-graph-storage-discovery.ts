@@ -377,6 +377,8 @@ export class ContextGraphStorageDiscovery {
     });
   }
 
+  get checkpointLoaded(): boolean { return this.checkpoint !== undefined; }
+
   hasPendingReplacement(id: string): boolean {
     return this.checkpoint?.pending.has(id) === true;
   }

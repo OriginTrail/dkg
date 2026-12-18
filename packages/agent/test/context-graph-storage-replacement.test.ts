@@ -84,7 +84,7 @@ it.each(['createdAt', 'active', 'publishPolicy', 'owner', 'publishAuthority', 'a
 });
 
 it.each([true, false])('defers restoring pending progress during a checkpoint outage (listed cursor %s)', async listed => {
-  const { node, id, boot, save, store, cursor } = await setup(listed, 'listed');
+  const { node, id, boot, save, store, cursor, page } = await setup(listed, 'listed');
   if (listed) {
     const selected = Reflect.get(node, 'config').selectedVmReconcileCursorStore;
     vi.spyOn(selected, 'saveSelectedVmReconcileCursor').mockRejectedValueOnce(new Error('offline'));
@@ -99,6 +99,11 @@ it.each([true, false])('defers restoring pending progress during a checkpoint ou
   if (listed) vi.spyOn(restarted, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
   const resolve = () => listed ? restarted.resolveSelectedVmReconcileTarget(id, () => true) : restarted.resolveVmReconcileTarget(id);
   await expect(resolve()).rejects.toThrow('checkpoint offline');
+  const slot = page.entries[0]!.contextGraphId;
+  await expect(restarted.resolveContextGraphOnChainIdReference('#' + slot)).resolves.toMatchObject({ kind: 'unavailable' });
+  const prior = Reflect.get(restarted, 'onChainContextGraphFacts').get(slot);
+  await expect(restarted.readContextGraphStorageIdDetached(slot)).resolves.toMatchObject({ kind: 'unavailable' });
+  expect(Reflect.get(restarted, 'onChainContextGraphFacts').get(slot)).toBe(prior);
   outage.mockRestore();
   await expect(resolve()).rejects.toThrow();
   await restarted.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
@@ -287,6 +292,22 @@ it('retries a selected-only reset after save failure across restart', async () =
   expect((await restarted.resolveSelectedVmReconcileTarget(id, () => true)).watermarkBefore).toBe(0);
   expect(cursor().watermark).toBe(0);
   expect(await store.load()).toMatchObject({ entries: [{ createdAt: page.entries[0]!.createdAt, forkFenced: true }] });
+});
+
+it('does not seed the new slot from a binding retired during the checkpoint read', async () => {
+  const { node, id } = await setup();
+  const original = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 80 });
+  const discovery = Reflect.get(node, 'contextGraphStorageDiscovery');
+  let resume!: () => void, started!: () => void;
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  vi.spyOn(discovery, 'slotForkId').mockImplementationOnce(async () => { started(); await gate; });
+  const target = node.resolveVmReconcileTarget(id);
+  await Promise.race([ready, target.then(() => { throw new Error('checkpoint bypassed'); })]);
+  try { node.setContextGraphSubscription(id, { ...original, onChainId: '15', lastReconciledOrdinal: 0 }); }
+  finally { resume(); }
+  await expect(target).rejects.toMatchObject({ name: 'VmReconcileQueueClosedError' });
+  expect(Reflect.get(node, 'reconcileCursors').get(id)?.watermark ?? 0).toBe(0);
 });
 
 it('blocks a subscription resolver and prior target while the zero save is pending', async () => {
