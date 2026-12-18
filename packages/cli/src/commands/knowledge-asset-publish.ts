@@ -30,12 +30,14 @@ export function registerKnowledgeAssetPublishCommands(kaCmd: Command): void {
     .option('--expected-share-operation-id <id>', 'Require the original share operation with the signed digest'))
     .action(async (name: string, opts: ActionOpts) => runAction(async () => {
       const contextGraphId = requiredContextGraphId(opts);
+      const { expectedAuthorDigest, expectedShareOperationId } = opts;
+      if ((expectedAuthorDigest === undefined) !== (expectedShareOperationId === undefined)) {
+        throw new Error('expectedAuthorDigest and expectedShareOperationId must be supplied together.');
+      }
       const client = await ApiClient.connect();
-      const result = await client.knowledgeAssetPublish(contextGraphId, name, {
-        ...publishRequest(opts),
-        ...(opts.expectedShareOperationId === undefined ? {} : { expectedShareOperationId: String(opts.expectedShareOperationId) }),
-        ...(opts.expectedAuthorDigest === undefined ? {} : { expectedAuthorDigest: String(opts.expectedAuthorDigest) }),
-      });
+      const base = publishRequest(opts);
+      const result = await client.knowledgeAssetPublish(contextGraphId, name, expectedAuthorDigest === undefined
+        ? base : { ...base, expectedAuthorDigest: String(expectedAuthorDigest), expectedShareOperationId: String(expectedShareOperationId) });
       assertPublishComplete(result, name, contextGraphId);
       if (opts.json) {
         console.log(JSON.stringify(result, null, 2));

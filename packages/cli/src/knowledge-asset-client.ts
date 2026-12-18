@@ -278,11 +278,12 @@ export class KnowledgeAssetClient {
     contextGraphId: string,
     name: string,
     options?: KnowledgeAssetPublishAuthorSelection
-      & KnowledgeAssetFinalizedPublishOptions & { expectedAuthorDigest?: string; expectedShareOperationId?: string },
+      & KnowledgeAssetFinalizedPublishOptions & import('@origintrail-official/dkg-agent').FinalizedPublishPin,
   ): Promise<KnowledgeAssetPublishResponse> {
     const { subGraphName, selectedAuthorAgentAddress, expectedAuthorDigest, expectedShareOperationId, ...finalizedOptions } = options ?? {};
     if (options && ('expectedAuthorDigest' in options || 'expectedShareOperationId' in options)
-      && (typeof expectedAuthorDigest !== 'string' || typeof expectedShareOperationId !== 'string' || !expectedShareOperationId.trim())) {
+      && (typeof expectedAuthorDigest !== 'string' || !/^0x[0-9a-f]{64}$/.test(expectedAuthorDigest)
+      || typeof expectedShareOperationId !== 'string' || !expectedShareOperationId.trim())) {
       throw new TypeError('expectedAuthorDigest and expectedShareOperationId must be supplied together.');
     }
     const publishOptions = finalizedPublishOptionsPayload(finalizedOptions);

@@ -7,26 +7,19 @@ export function authorCommitment(input: Parameters<typeof buildAuthorAttestation
   return { typedData, digest };
 }
 
-export function sealedAuthorCommitment(seal: AssertionSeal, reservedKaId: bigint) {
-  const attestation = {
+export function sealedAttestation(seal: AssertionSeal, reservedKaId: bigint) {
+  return {
     expectedMerkleRoot: seal.merkleRoot,
     authorAddress: seal.authorAddress,
     signature: { r: seal.authorAttestationR, vs: seal.authorAttestationVS },
     schemeVersion: seal.authorSchemeVersion,
     reservedKaId,
   };
-  return {
-    attestation,
-    // An unpinned publish doesn't need to compute the EIP-712 hash.
-    get digest() {
-      return authorCommitment({
-        chainId: seal.chainId,
-        kav10Address: seal.kav10Address,
-        merkleRoot: attestation.expectedMerkleRoot,
-        authorAddress: attestation.authorAddress,
-        reservedKaId,
-        schemeVersion: attestation.schemeVersion,
-      }).digest;
-    },
-  };
+}
+
+export function sealedAuthorDigest(seal: AssertionSeal, reservedKaId: bigint) {
+  return authorCommitment({
+    chainId: seal.chainId, kav10Address: seal.kav10Address, merkleRoot: seal.merkleRoot,
+    authorAddress: seal.authorAddress, reservedKaId, schemeVersion: seal.authorSchemeVersion,
+  }).digest;
 }

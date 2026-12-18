@@ -67,12 +67,12 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     expect(failure.stderr).toContain('observation');
   }, 60_000);
 
-  it('keeps the signed seal on a partial share and makes no publish request', async () => {
+  it.each(['partial-create', 'failed-share'])('keeps the signed seal after %s and makes no publish request', async kaName => {
     calls = [];
     const invocation = testInvocation(dkgHome, smokeApiPort);
     const attempt = prepareKaPublish(args => runPackagedStep(args, invocation), dkgHome,
       'attested', join(dkgHome, 'paper.nt'), {
-        kaName: 'partial-create', preSignedAuthorAttestation: join(dkgHome, 'attestation.json'),
+        kaName, preSignedAuthorAttestation: join(dkgHome, 'attestation.json'),
       });
     await expect(attempt).rejects.toMatchObject({
       step: 'create', code: 1, outcome: 'not-submitted', stdout: expect.stringContaining('0x' + '77'.repeat(32)),

@@ -11,11 +11,11 @@ export type PublishAuthorSelection =
   | { agentAddress: string; callerAgentAddress?: never; selectedAuthorAgentAddress?: never }
   | { agentAddress?: never; callerAgentAddress?: string; selectedAuthorAgentAddress?: string };
 
-export type FinalizedAssertionVmPublishOptions = PublishAuthorSelection & {
-  /** EIP-712 digest returned by the originating finalize, checked before chain access. */
-  expectedAuthorDigest?: string;
-  /** Distinguishes a later publication of the same signed root and reservation. */
-  expectedShareOperationId?: string;
+export type FinalizedPublishPin =
+  | { readonly expectedAuthorDigest: string; readonly expectedShareOperationId: string }
+  | { readonly expectedAuthorDigest?: never; readonly expectedShareOperationId?: never };
+
+export type FinalizedAssertionVmPublishOptions = PublishAuthorSelection & FinalizedPublishPin & {
   subGraphName?: string;
   operationCtx?: OperationContext;
   onPhase?: PhaseCallback;

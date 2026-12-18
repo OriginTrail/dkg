@@ -704,7 +704,7 @@ export { ListContextGraphsBudgetExceeded, isListContextGraphsBudgetExceeded, typ
 
 export { readableViewSemanticsDeltaReport } from './view-semantics-delta-report.js';
 
-export type { PublishAuthorSelection } from './internal/knowledge-asset-vm-publish-request.js';
+export type { PublishAuthorSelection, FinalizedPublishPin } from './internal/knowledge-asset-vm-publish-request.js';
 
 export {
   SwmCatchupRounds, type SwmCatchupDiagnostics, type SwmCatchupRound, type SwmCatchupRoundOptions,

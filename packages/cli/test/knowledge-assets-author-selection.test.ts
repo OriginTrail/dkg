@@ -121,7 +121,11 @@ describe('knowledge asset author-selection', () => {
       const publishFromFinalizedAssertion = vi.fn();
       await startWith({}, { publishFromFinalizedAssertion });
       const valid = '0x' + 'ab'.repeat(32);
-      for (const fields of [{}, { expectedAuthorDigest: valid }, { expectedShareOperationId: 'share-1' },
+      const pair = { expectedAuthorDigest: valid, expectedShareOperationId: 'share-1' };
+      for (const fields of [
+        { ...pair, expectedAuthorDigest: 'invalid' }, { ...pair, expectedShareOperationId: '  ' },
+        { ...pair, options: { expectedAuthorDigest: valid } }, { ...pair, options: { expectedShareOperationId: 'share-1' } },
+        {}, { expectedAuthorDigest: valid }, { expectedShareOperationId: 'share-1' },
         { expectedAuthorDigest: valid, options: { expectedShareOperationId: 'share-1' } }, { expectedAuthorDigest: valid, options: { expectedAuthorDigest: valid } },
         { expectedAuthorDigest: null }, { expectedAuthorDigest: 'invalid' },
         { options: { expectedAuthorDigest: '0x' + '12'.repeat(32) } }]) {

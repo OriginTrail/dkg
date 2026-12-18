@@ -32,9 +32,17 @@ const AGENT_B = `0x${'22'.repeat(20)}`;
 const ROOT = 'urn:test:agent-b-root';
 const DEPLOYMENT = `0x${'cc'.repeat(20)}`;
 const RESERVED_KA_ID = (BigInt(AGENT_B) << 96n) | 1n;
-function stubHead() {
-  return vi.spyOn(publisherApi, 'resolveKnowledgeAssetWorkspaceHead')
-    .mockResolvedValueOnce({ shareOperationId: 'share-1' } as publisherApi.KnowledgeAssetWorkspaceHead);
+function stubHead(agent: any) {
+  Object.defineProperty(agent, 'assertion', { configurable: true, value: {
+    history: async () => ({ events: [{ type: 'promoted', shareOperationId: 'share-1' }] }),
+  } });
+  agent.publisher.withPinnedAssertionPublish = (...args: any[]) => args[4](() =>
+    agent.publisher.clearSwmShareComplete(...args.slice(0, 4)));
+  const spy = vi.spyOn(publisherApi, 'resolveKnowledgeAssetWorkspaceHead');
+  spy.mockReset();
+  const head = { assertionVersion: '1', shareOperationId: 'share-2',
+    operationAliases: [{ shareOperationId: 'share-2' }, { shareOperationId: 'share-1' }] } as publisherApi.KnowledgeAssetWorkspaceHead;
+  return spy.mockResolvedValueOnce(head).mockResolvedValueOnce(head);
 }
 const KA_UAL = `did:dkg:hardhat:31337/${AGENT_B}/1`;
 const PUBLIC_QUAD: Quad = {
@@ -194,7 +202,7 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     expect(publishCalls).toHaveLength(0);
     expect(markerCalls).toHaveLength(0);
     expect(deploymentReads).toEqual([]);
-    stubHead();
+    stubHead(agent);
     const result = await agent.publishFromFinalizedAssertion(CG, NAME, {
       agentAddress: AGENT_B, expectedShareOperationId: 'share-1', expectedAuthorDigest: signed(MERKLE),
       clearSharedMemoryAfter: true,
@@ -202,12 +210,12 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
 
     expect(deploymentReads).toEqual(['chain', 'contract']);
     expect(result.assertionUri).toBe(assertionUri);
-    expect(markerCalls).toEqual([{
+    expect(markerCalls).toEqual(Array(2).fill({
       contextGraphId: CG,
       name: NAME,
       agentAddress: AGENT_B,
       subGraphName: undefined,
-    }]);
+    }));
     expect(publishCalls).toHaveLength(1);
     expect(publishCalls[0]).toMatchObject({
       contextGraphId: CG,
@@ -386,12 +394,12 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     await expect(agent.publishFromFinalizedAssertion(CG, NAME, { agentAddress: AGENT_B, expectedShareOperationId: 'share-1', expectedAuthorDigest: ethers.ZeroHash }))
       .rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
     expect(updateCalls).toHaveLength(0);
-    stubHead();
+    stubHead(agent);
     await expect(agent.publishFromFinalizedAssertion(CG, NAME, {
       agentAddress: AGENT_B, expectedShareOperationId: 'old-mint', expectedAuthorDigest,
     })).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
     expect(updateCalls).toHaveLength(0);
-    stubHead();
+    stubHead(agent);
     const result = await agent.publishFromFinalizedAssertion(CG, NAME, {
       agentAddress: AGENT_B, expectedShareOperationId: 'share-1', expectedAuthorDigest,
     });

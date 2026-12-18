@@ -121,8 +121,8 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
     if (method === 'POST' && url === '/api/knowledge-assets') {
       const body = await readJsonBody(req);
       record({ method, url, body });
-      if (body.name === 'partial-create') {
-        res.writeHead(207, { 'Content-Type': 'application/json' });
+      if (body.name === 'partial-create' || body.name === 'failed-share') {
+        res.writeHead(body.name === 'partial-create' ? 207 : 503, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           name: body.name,
           assertionUri: `did:dkg:context-graph:${body.contextGraphId}/assertion/0xAgent/${body.name}`,

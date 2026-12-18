@@ -1574,6 +1574,16 @@ export class DKGPublisher implements Publisher {
     return withKeyedLocks(this.writeLocks, keys, fn);
   }
 
+  /** Keep the validated local promotion stable through submission and consumption.
+   * The callback must use the lock-owned clear operation to avoid re-entering the lane. */
+  withPinnedAssertionPublish<T>(
+    contextGraphId: string, name: string, agentAddress: string, subGraphName: string | undefined,
+    submit: (consume: () => Promise<void>) => Promise<T>,
+  ): Promise<T> {
+    return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName,
+      () => submit(() => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName)));
+  }
+
   private withAssertionLifecycleWriteLock<T>(
     contextGraphId: string,
     name: string,

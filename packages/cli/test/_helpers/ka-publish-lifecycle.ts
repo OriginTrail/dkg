@@ -65,7 +65,7 @@ export interface KaPublishIntent extends PublishScope {
   readonly shareOperationId: string;
   readonly reservedKaId: bigint;
 }
-type Created = { scope: PublishScope; intent?: KaPublishIntent };
+type Created = (PublishScope & { kind: 'unsigned' }) | KaPublishIntent;
 
 export class KaPublishCommandError extends Error implements CliResult {
   readonly code: number;
@@ -97,12 +97,12 @@ export async function runKaPublishLifecycle(
   cwd: string, contextGraphId: string, inputFile: string, opts: KaPublishOptions = {},
   signal?: AbortSignal,
 ): Promise<PublishResult> {
-  const { scope, intent } = await stage(runCli, cwd, contextGraphId, inputFile, opts, signal);
+  const prepared = await stage(runCli, cwd, contextGraphId, inputFile, opts, signal);
   if (signal?.aborted) {
-    throw new KaPublishCommandError('publish', scope.kaName, { code: -1, stdout: '', stderr: '' },
-      intent, 'not-submitted', signal.reason);
+    throw new KaPublishCommandError('publish', prepared.kaName, { code: -1, stdout: '', stderr: '' },
+      prepared.kind === 'signed' ? prepared : undefined, 'not-submitted', signal.reason);
   }
-  return submit(runCli, scope, intent);
+  return submit(runCli, prepared);
 }
 
 /** Explicit preparation is available only for resumable signed publications. */
@@ -112,8 +112,8 @@ export async function prepareKaPublish(
   signal?: AbortSignal,
 ): Promise<KaPublishIntent> {
   if (!opts?.preSignedAuthorAttestation) throw new Error('Preparing a resumable publish requires a signed author attestation');
-  const { intent } = await stage(runCli, cwd, contextGraphId, inputFile, opts, signal);
-  if (!intent) throw new Error('Missing signed reservation');
+  const intent = await stage(runCli, cwd, contextGraphId, inputFile, opts, signal);
+  if (intent.kind !== 'signed') throw new Error('Missing signed reservation');
   return intent;
 }
 
@@ -145,12 +145,12 @@ async function stage(
       throw new Error('Signed create did not return an author digest. Refusing to publish.');
     if (typeof shareOperationId !== 'string' || !shareOperationId.trim())
       throw new KaPublishCommandError('create', kaName, created, undefined, 'not-submitted', new Error('Missing share operation ID'));
-    return { scope: target, intent: Object.freeze({
+    return Object.freeze({
       ...target, kind: 'signed', shareOperationId, author: attestation.address, digest: authorDigest,
       reservedKaId: BigInt(attestation.reservedKaId),
-    }) };
+    });
   }
-  return { scope: target };
+  return { ...target, kind: 'unsigned' };
 }
 
 /** After an unknown outcome, inspect the reservation before explicitly retrying. */
@@ -159,10 +159,11 @@ export async function resumeKaPublish(
 ): Promise<PublishResult> {
   if (intent?.kind !== 'signed' || !intent.author || !intent.shareOperationId?.trim() || typeof intent.reservedKaId !== 'bigint'
     || !/^0x[0-9a-f]{64}$/.test(intent.digest)) throw new Error('A signed reservation is required to resume publication');
-  return submit(runCli, intent, intent);
+  return submit(runCli, intent);
 }
 
-async function submit(runCli: (args: string[]) => Promise<CliResult>, scope: PublishScope, intent?: KaPublishIntent): Promise<PublishResult> {
+async function submit(runCli: (args: string[]) => Promise<CliResult>, scope: Created): Promise<PublishResult> {
+  const intent = scope.kind === 'signed' ? scope : undefined;
   const { kaName, contextGraphId, subGraphName, publishEpochs, publisherNodeIdentityId } = scope;
   let published: CliResult = { code: -1, stdout: '', stderr: '' };
   try {

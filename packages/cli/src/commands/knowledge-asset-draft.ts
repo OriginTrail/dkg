@@ -39,7 +39,13 @@ export function registerKnowledgeAssetDraftCommands(kaCmd: Command): void {
         ...(opts.share === true ? { alsoShareSwm: true } : {}),
         ...(opts.awaitCuratorAck === true ? { awaitCuratorAck: true } : {}),
       };
-      const result = await client.createKnowledgeAsset(contextGraphId, name, createOptions);
+      const result = await client.createKnowledgeAsset(contextGraphId, name, createOptions).catch((error: unknown) => {
+        const body = error && typeof error === 'object' && 'responseBody' in error ? error.responseBody : undefined;
+        if (opts.json && body && typeof body === 'object' && 'created' in body && body.created === true) {
+          console.log(JSON.stringify(body));
+        }
+        throw error;
+      });
       // Preserve the committed seal on a partial create even when sharing failed.
       if (opts.json) console.log(JSON.stringify(result));
       if (opts.share === true) assertOneShotShareComplete(result, name, contextGraphId);

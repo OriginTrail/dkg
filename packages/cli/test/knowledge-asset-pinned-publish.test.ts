@@ -2,7 +2,8 @@
 import { ethers } from 'ethers';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { buildAuthorAttestationTypedData } from '@origintrail-official/dkg-core';
-import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
+import { GraphManager } from '@origintrail-official/dkg-storage';
+import { computeFlatKCRootV10, storeKnowledgeAssetOperationPublicQuads, resolveKnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-publisher';
 import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { makeTestKaNumberAllocator } from '../../agent/test/_helpers/ka-allocator.js';
@@ -94,11 +95,37 @@ describe('signed creation through pinned publication', () => {
     }
     expect(expectedShareOperationId).toBeTruthy();
     const publish = { contextGraphId: CG_ID, selectedAuthorAgentAddress: spelling, expectedAuthorDigest, expectedShareOperationId };
-    const stale = await post('vm/publish-pinned', { ...publish, expectedShareOperationId: 'prior-share-of-same-root' });
+    // Simulate a sync union. Both IDs have an equivalent persisted operation
+    // with the same signed content. Only one is the current local promotion.
+    const alias = 'zzzz-equivalent-operation';
+    const graphManager = new GraphManager(agent.store);
+    const kaUal = `did:dkg:${chain.chainId}/${wallet.address.toLowerCase()}/7`;
+    const input = { store: agent.store, graphManager, contextGraphId: CG_ID, kaUal };
+    const head = (await resolveKnowledgeAssetWorkspaceHead(input))!;
+    await storeKnowledgeAssetOperationPublicQuads({
+      ...input, shareOperationId: alias, assertionVersion: head.assertionVersion, quads,
+      publisherPeerId: head.publisherPeerId, privateTripleCount: head.privateTripleCount,
+      accessPolicy: head.access.accessPolicy, allowedPeers: [...(head.access.allowedPeers ?? [])],
+      agentAddress: wallet.address, timestamp: new Date(Date.now() + 60_000),
+    });
+    await agent.store.insert([{
+      subject: kaUal + '#dkg-swm-head', predicate: 'http://dkg.io/ontology/shareOperationId',
+      object: JSON.stringify(alias), graph: graphManager.sharedMemoryMetaUri(CG_ID),
+    }]);
+    const current = await resolveKnowledgeAssetWorkspaceHead(input);
+    expect(current?.shareOperationId).toBe(alias);
+    expect(current?.shareOperationIds).toContain(expectedShareOperationId);
+    const stale = await post('vm/publish-pinned', { ...publish, expectedShareOperationId: alias });
     expect(stale, JSON.stringify(stale.body)).toMatchObject({ status: 409, body: { code: 'PUBLISH_INTENT_STALE' } });
     const denied = await post('vm/publish-pinned', { ...publish, expectedAuthorDigest: prior.body.authorDigest });
     expect(denied, JSON.stringify(denied.body)).toMatchObject({ status: 409, body: { code: 'PUBLISH_INTENT_STALE' } });
     expect(submit).not.toHaveBeenCalled();
+    const marker = vi.spyOn(agent.publisher, 'hasSwmShareComplete');
+    marker.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    expect((await post('vm/publish-pinned', publish)).status).toBe(409);
+    expect(marker).toHaveBeenCalledTimes(2);
+    expect(submit).not.toHaveBeenCalled();
+    marker.mockRestore();
     const published = await post('vm/publish-pinned', publish);
     expect(published.status, JSON.stringify(published.body)).toBe(200);
     expect(submit).toHaveBeenCalledOnce();

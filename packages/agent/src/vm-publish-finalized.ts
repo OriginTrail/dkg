@@ -5,10 +5,11 @@ import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
-import { sealedAuthorCommitment } from './sealed-author-digest.js';
+import { latestShareOperationId } from './vm-publish-workflow-helpers.js';
+import { sealedAttestation, sealedAuthorDigest } from './sealed-author-digest.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
-import { validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { validateSealedKnowledgeAssetPayload, workspaceHeadIncludesShareOperationId, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 
@@ -77,9 +78,8 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
         `Graph-scoped seal reservedKaId ${seal.reservedKaId} does not match UAL-derived kaId ${packedKaId}`,
       );
     }
-    const commitment = sealedAuthorCommitment(seal, packedKaId);
     if (opts?.expectedAuthorDigest !== undefined) {
-      if (commitment.digest !== opts.expectedAuthorDigest) {
+      if (sealedAuthorDigest(seal, packedKaId) !== opts.expectedAuthorDigest) {
         throw Object.assign(new Error('Signed author digest changed since finalize. Refusing to publish replacement content.'),
           { code: 'PUBLISH_INTENT_STALE' });
       }
@@ -119,17 +119,25 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     // fence an exact late SWM replay. Older finalized fixtures and migrated
     // stores may not have a workspace head, so confirmation remains valid
     // without installing an over-broad tombstone for those records.
-    const rfc64WorkspaceHead = await resolveKnowledgeAssetWorkspaceHead({
+    const readHead = () => resolveKnowledgeAssetWorkspaceHead({
       store: this.store,
       graphManager: new GraphManager(this.store),
       contextGraphId,
       kaUal: graphScope.ual,
       subGraphName: opts?.subGraphName,
     });
-    if (opts?.expectedShareOperationId !== undefined && rfc64WorkspaceHead?.shareOperationId !== opts.expectedShareOperationId) {
-      throw Object.assign(new Error('Finalized share changed since preparation. Refusing to publish another operation.'),
-        { code: 'PUBLISH_INTENT_STALE' });
-    }
+    const pin = opts?.expectedShareOperationId;
+    const checkPin = async (head: Awaited<ReturnType<typeof readHead>>) => {
+      if (pin === undefined) return;
+      const history = await this.assertion.history(contextGraphId, name, { agentAddress, subGraphName: opts?.subGraphName });
+      if (!history || latestShareOperationId(history) !== pin || !head
+        || head.assertionVersion !== graphScope.assertionVersion || !workspaceHeadIncludesShareOperationId(head, pin)) {
+        throw Object.assign(new Error('Finalized share changed since preparation. Refusing to publish another operation.'),
+          { code: 'PUBLISH_INTENT_STALE' });
+      }
+    };
+    const rfc64WorkspaceHead = await readHead();
+    await checkPin(rfc64WorkspaceHead);
     // Merge note (PR #1107 ← main): #1097's "auto-promote a sealed-but-unstaged
     // assertion before publish" was dropped here. main reworked the memory
     // model so that publishing a finalized-but-unshared assertion is an
@@ -225,133 +233,148 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       ),
     });
 
-    let result: PublishResult;
-    if (operationPlan.kind === 'update') {
-    result = await executeSealedKnowledgeAssetVmUpdate({
-      host: this, publisher, seal, packedKaId, contextGraphId,
-      publicQuads: canonicalSwmQuads, privateQuads: canonicalPrivateQuads,
-      privateRoot: privateMerkleRoot, scope: graphScope,
-      updateOptions: { operationCtx: opts?.operationCtx, onPhase: opts?.onPhase, subGraphName: opts?.subGraphName },
-    });
+    const submit = async (consume: () => Promise<void>): Promise<PublishResult> => {
+      // Payload loading can race discard or another promotion. Recheck inside
+      // the same store-scoped lane used by lifecycle writers before submitting.
+      if (pin !== undefined) {
+        await checkPin(await readHead());
+        if (!await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName)) {
+          throw Object.assign(new Error('The full share was retired during preparation.'), { code: 'PUBLISH_INTENT_STALE' });
+        }
+      }
+      let result: PublishResult;
+      if (operationPlan.kind === 'update') {
+      result = await executeSealedKnowledgeAssetVmUpdate({
+        host: this, publisher, seal, packedKaId, contextGraphId,
+        publicQuads: canonicalSwmQuads, privateQuads: canonicalPrivateQuads,
+        privateRoot: privateMerkleRoot, scope: graphScope,
+        updateOptions: { operationCtx: opts?.operationCtx, onPhase: opts?.onPhase, subGraphName: opts?.subGraphName },
+      });
 
-      // #1099: the update primitive (`publisher.update`) has no SWM-drain of
-      // its own — only the mint path's `publishFromSharedMemory` cleans SWM
-      // after chain confirmation. Without this, every edit-loop update left
-      // the re-shared SWM copy in place forever (locally AND on every replica
-      // that mirrored the share), so SWM and VM permanently disagreed.
+        // #1099: the update primitive (`publisher.update`) has no SWM-drain of
+        // its own — only the mint path's `publishFromSharedMemory` cleans SWM
+        // after chain confirmation. Without this, every edit-loop update left
+        // the re-shared SWM copy in place forever (locally AND on every replica
+        // that mirrored the share), so SWM and VM permanently disagreed.
+        if (result.status === 'confirmed') {
+          try {
+            await publisher.clearPublishedKnowledgeAssetSwm(
+              contextGraphId,
+              sharedMemoryScope,
+              opts?.subGraphName,
+              opts?.operationCtx ?? createOperationContext('publishFromSWM'),
+              graphScope.ual,
+              graphScope.assertionVersion,
+            );
+            await retireLegacySwmAfterConfirmedLocalPublish(this, this.log,
+              contextGraphId,
+              graphScope.ual,
+              graphScope.assertionVersion,
+              opts?.subGraphName,
+              opts?.operationCtx ?? createOperationContext('publishFromSWM'),
+            );
+          } catch (err) {
+            this.log.warn(
+              opts?.operationCtx ?? createOperationContext('publishFromSWM'),
+              `Failed to clear SWM after confirmed update of <${lifecycleUri}>: ` +
+                (err instanceof Error ? err.message : String(err)),
+            );
+          }
+        }
+
+      } else {
+          result = await this.publishFromSharedMemory(
+          contextGraphId,
+          'all',
+          {
+            operationCtx: opts?.operationCtx,
+            onPhase: opts?.onPhase,
+            subGraphName: opts?.subGraphName,
+            publisherNodeIdentityIdOverride: opts?.publisherNodeIdentityIdOverride,
+            publishEpochs: opts?.publishEpochs,
+            pricingPolicy: operationPlan.pricingPolicy,
+            reservedKaId: packedKaId,
+            sharedMemoryScope,
+            contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
+            kaUal: graphScope.ual,
+            assertionVersion: graphScope.assertionVersion,
+            publicTripleCount: seal.publicTripleCount,
+            ...(privateMerkleRoot ? { privateMerkleRoot } : {}),
+            privateTripleCount: seal.privateTripleCount,
+            // Wired through to the inner publisher.publish() via
+            // publishFromSharedMemory's `precomputedAttestation` option.
+            // Skips the publisher's signing entirely.
+            precomputedAttestation: sealedAttestation(seal, packedKaId),
+            publisherOverride: publisher,
+          },
+        );
+
+        // On confirmed mint, stamp VM pointer + publish receipt on _meta.
+        if (result.status === 'confirmed' && result.onChainResult) {
+          try {
+            const receiptQuads = buildAssertionPublishReceiptQuads({
+              assertionUri,
+              metaGraph,
+              txHash: result.onChainResult.txHash ?? '',
+              blockNumber: BigInt(result.onChainResult.blockNumber ?? 0),
+              kaId: result.onChainResult.batchId ?? 0n,
+            });
+            await this.store.insert(receiptQuads);
+          } catch (err) {
+            this.log.warn(
+              opts?.operationCtx ?? createOperationContext('publishFromSWM'),
+              `Failed to write publish receipt for <${assertionUri}>: ` +
+                (err instanceof Error ? err.message : String(err)),
+            );
+          }
+        }
+      }
+
+      // OT-RFC-43 A2 (decision 2) — stamp the VM pointer on the lifecycle URN
+      // together with update lineage and WM convergence.
+      if (result.status === 'confirmed' || result.status === 'tentative') {
+        try {
+          await this.publishedNamedKaVmLifecycleWriter({
+            contextGraphId, agentAddress, name, subGraphName: opts?.subGraphName,
+            publishedUal: result.ual || undefined, merkleRoot: newMerkleHexBare,
+            priorAssertion: operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined,
+            // Tentative results do not yet own a durable VM graph.
+            packedKaId: result.status === 'confirmed' && result.onChainResult ? packedKaId : undefined,
+          });
+        } catch (err) {
+          this.log.warn(
+            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
+            `Failed to stamp VM lifecycle marker for <${lifecycleUri}>: ` +
+              (err instanceof Error ? err.message : String(err)),
+          );
+        }
+      }
+
+      // #1116 (round 9, reviewer 🔴 #2) — a CONFIRMED publish CONSUMES the SWM full
+      // share: the mint path (publishFromSharedMemory) and the update path both
+      // DRAIN the published roots from SWM after on-chain confirmation. The
+      // swmShareComplete marker asserts "a complete full share is resident in SWM",
+      // which no longer holds once SWM is drained. Clear it (best-effort, after the
+      // chain commit) so a post-publish finalize(layer:"swm") can't pass the gate
+      // against an empty SWM, and the next publish requires a fresh full share (which
+      // re-sets the marker via assertionPromote). Covers BOTH MINT and UPDATE.
       if (result.status === 'confirmed') {
         try {
-          await publisher.clearPublishedKnowledgeAssetSwm(
-            contextGraphId,
-            sharedMemoryScope,
-            opts?.subGraphName,
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-            graphScope.ual,
-            graphScope.assertionVersion,
-          );
-          await retireLegacySwmAfterConfirmedLocalPublish(this, this.log,
-            contextGraphId,
-            graphScope.ual,
-            graphScope.assertionVersion,
-            opts?.subGraphName,
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-          );
+          await consume();
         } catch (err) {
           this.log.warn(
             opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-            `Failed to clear SWM after confirmed update of <${lifecycleUri}>: ` +
+            `Failed to clear swmShareComplete after confirmed publish of <${lifecycleUri}>: ` +
               (err instanceof Error ? err.message : String(err)),
           );
         }
       }
 
-    } else {
-        result = await this.publishFromSharedMemory(
-        contextGraphId,
-        'all',
-        {
-          operationCtx: opts?.operationCtx,
-          onPhase: opts?.onPhase,
-          subGraphName: opts?.subGraphName,
-          publisherNodeIdentityIdOverride: opts?.publisherNodeIdentityIdOverride,
-          publishEpochs: opts?.publishEpochs,
-          pricingPolicy: operationPlan.pricingPolicy,
-          reservedKaId: packedKaId,
-          sharedMemoryScope,
-          contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-          kaUal: graphScope.ual,
-          assertionVersion: graphScope.assertionVersion,
-          publicTripleCount: seal.publicTripleCount,
-          ...(privateMerkleRoot ? { privateMerkleRoot } : {}),
-          privateTripleCount: seal.privateTripleCount,
-          // Wired through to the inner publisher.publish() via
-          // publishFromSharedMemory's `precomputedAttestation` option.
-          // Skips the publisher's signing entirely.
-          precomputedAttestation: commitment.attestation,
-          publisherOverride: publisher,
-        },
-      );
-
-      // On confirmed mint, stamp VM pointer + publish receipt on _meta.
-      if (result.status === 'confirmed' && result.onChainResult) {
-        try {
-          const receiptQuads = buildAssertionPublishReceiptQuads({
-            assertionUri,
-            metaGraph,
-            txHash: result.onChainResult.txHash ?? '',
-            blockNumber: BigInt(result.onChainResult.blockNumber ?? 0),
-            kaId: result.onChainResult.batchId ?? 0n,
-          });
-          await this.store.insert(receiptQuads);
-        } catch (err) {
-          this.log.warn(
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-            `Failed to write publish receipt for <${assertionUri}>: ` +
-              (err instanceof Error ? err.message : String(err)),
-          );
-        }
-      }
-    }
-
-    // OT-RFC-43 A2 (decision 2) — stamp the VM pointer on the lifecycle URN
-    // together with update lineage and WM convergence.
-    if (result.status === 'confirmed' || result.status === 'tentative') {
-      try {
-        await this.publishedNamedKaVmLifecycleWriter({
-          contextGraphId, agentAddress, name, subGraphName: opts?.subGraphName,
-          publishedUal: result.ual || undefined, merkleRoot: newMerkleHexBare,
-          priorAssertion: operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined,
-          // Tentative results do not yet own a durable VM graph.
-          packedKaId: result.status === 'confirmed' && result.onChainResult ? packedKaId : undefined,
-        });
-      } catch (err) {
-        this.log.warn(
-          opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-          `Failed to stamp VM lifecycle marker for <${lifecycleUri}>: ` +
-            (err instanceof Error ? err.message : String(err)),
-        );
-      }
-    }
-
-    // #1116 (round 9, reviewer 🔴 #2) — a CONFIRMED publish CONSUMES the SWM full
-    // share: the mint path (publishFromSharedMemory) and the update path both
-    // DRAIN the published roots from SWM after on-chain confirmation. The
-    // swmShareComplete marker asserts "a complete full share is resident in SWM",
-    // which no longer holds once SWM is drained. Clear it (best-effort, after the
-    // chain commit) so a post-publish finalize(layer:"swm") can't pass the gate
-    // against an empty SWM, and the next publish requires a fresh full share (which
-    // re-sets the marker via assertionPromote). Covers BOTH MINT and UPDATE.
-    if (result.status === 'confirmed') {
-      try {
-        await publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName);
-      } catch (err) {
-        this.log.warn(
-          opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-          `Failed to clear swmShareComplete after confirmed publish of <${lifecycleUri}>: ` +
-            (err instanceof Error ? err.message : String(err)),
-        );
-      }
-    }
+      return result;
+    };
+    const result = pin === undefined
+      ? await submit(() => publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName))
+      : await publisher.withPinnedAssertionPublish(contextGraphId, name, agentAddress, opts?.subGraphName, submit);
 
     await afterConfirmedGraphScopedVmPublishV1(this, {
       status: result.status,
@@ -359,7 +382,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       contextGraphId, catalogObligationRequired,
       subGraphName: opts?.subGraphName,
       assertionCoordinate: name,
-      shareOperationId: rfc64WorkspaceHead?.shareOperationId,
+      shareOperationId: pin ?? rfc64WorkspaceHead?.shareOperationId,
       seal,
       assertionUri,
       ctx: opts?.operationCtx ?? createOperationContext('publishFromSWM'),

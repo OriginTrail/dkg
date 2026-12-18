@@ -1472,7 +1472,8 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // transparently register and retry (idempotent). All other errors
         // propagate to the precondition/500 mapping below unchanged.
         let pub: FinalizedPublishResult;
-        const publishOptions = { subGraphName, ...request.options, ...request.author, ...request.pin };
+        const base = { subGraphName, ...request.options, ...request.author };
+        const publishOptions = request.pin ? { ...base, ...request.pin } : base;
         try {
           pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, publishOptions);
         } catch (firstErr: any) {
