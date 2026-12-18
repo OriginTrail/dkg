@@ -348,11 +348,14 @@ test('the Gate 2 child, preloads and shared helpers each select the CLI canary a
     'packages/cli/src/cli.ts',
     'devnet/rfc64-gate2-multi-asset-completeness/runtime-load-hook.ts',
     'devnet/rfc64-gate2-multi-asset-completeness/test/failed-head.ts',
+    'devnet/rfc64-gate2-multi-asset-completeness/test/finalized-mode.integration.test.ts',
     'devnet/rfc64-persistence-lifecycle/process-lifecycle.ts',
     'devnet/rfc64-persistence-lifecycle/evidence.ts',
     ...sourceFiles('devnet').filter(path => /^devnet\/rfc64-runtime-[^/]+$/u.test(path)),
   ]) {
-    assert.equal(pullRequestPlan([change(file)]).lanes.bura_cli, true, file);
+    const plan = pullRequestPlan([change(file)]);
+    assert.equal(plan.mode, 'delta', file);
+    assert.equal(plan.lanes.bura_cli, true, file);
   }
 });
 
