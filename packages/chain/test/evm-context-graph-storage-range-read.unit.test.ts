@@ -180,12 +180,25 @@ describe('EVMChainAdapter.readContextGraphStorageRange in a background pass', ()
     });
     for (const node of [first, backup]) {
       expect(node.send).toHaveBeenCalledTimes(2);
-      for (const [method, [, anchor]] of node.send.mock.calls) {
-        expect(method).toBe('eth_call');
-        expect(anchor).toEqual({ blockHash, requireCanonical: true });
+      for (const [index, method] of ['getContextGraph', 'getNameHash'].entries()) {
+        expect(node.send).toHaveBeenNthCalledWith(index + 1, 'eth_call', [
+          { to: STORAGE, data: storageInterface.encodeFunctionData(method, [1n]) },
+          { blockHash, requireCanonical: true },
+        ]);
       }
     }
   });
+
+  it.each([Object.assign(new Error('unsupported'), { code: 'UNSUPPORTED_OPERATION' }),
+    Object.assign(new Error('RPC rejected call'), { info: { error: { code: -32602 } } })])(
+    'normalizes unsupported canonical reads after provider selection (%s)', async error => {
+      const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
+      const read = () => adapter.readCanonicalContextGraphStorageEntry(1n, ethers.id('canonical'));
+      const timeout = new Error('transport timeout');
+      Object.assign(adapter, { readTipProvider: vi.fn().mockRejectedValueOnce(error).mockRejectedValueOnce(timeout) });
+      await expect(read()).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_LIVE_AUTHORITY_UNSUPPORTED', cause: error });
+      await expect(read()).rejects.toBe(timeout);
+    });
 
   it('reads 37 ids in four requests, after one bytecode check per process', async () => {
     const { adapter, requests, labels, aggregates, blockTags } = makeBackgroundAdapter({

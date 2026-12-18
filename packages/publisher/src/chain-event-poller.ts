@@ -191,6 +191,10 @@ export class ChainEventPoller {
     if (this.initialIds.has(id) || (this.collecting && !fromEvent)) this.retiredInitial.add(id);
   }
 
+  isInitialContextGraphRetired(id: string): boolean {
+    return this.retiredInitial.has(id);
+  }
+
   private readonly initialIds = new Set<string>();
   private startupEvent?: { id: string; validPolicy: boolean; signal?: AbortSignal };
 

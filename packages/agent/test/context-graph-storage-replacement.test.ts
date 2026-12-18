@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
 import { afterEach, expect, it, vi } from 'vitest';
-import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { ContextGraphLiveAuthorityUnsupportedError, MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent, createInMemoryContextGraphStorageDiscoveryStore } from '../src/index.js';
 import type { ContextGraphSubscriptionRecord, SelectedVmReconcileCursorRecord } from '../src/dkg-agent-types.js';
 
@@ -87,23 +87,22 @@ it('resets a selected-only public graph without acquiring a subscription', async
   expect(restarted.getSubscribedContextGraphs().get(id)).toBeUndefined();
 });
 
-it.each([Object.assign(new Error('unsupported'), { code: 'UNSUPPORTED_OPERATION' }),
-  Object.assign(new Error('RPC rejected call'), { info: { error: { code: -32602 } } })])(
-  'continues past an unsupported pinned read and re-proves it next refresh (%s)', async error => {
-    const { chain, node, page, store, retired } = await setup();
-    const next = { ...page.entries[0]!, contextGraphId: '2', nameHash: ethers.id('next') };
-    vi.mocked(chain.readContextGraphStorageRange).mockResolvedValueOnce({
-      ...page, latestId: 2n, nextId: 3n, entries: [page.entries[0]!, next],
-    });
-    const pinned = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockRejectedValueOnce(error);
-    await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
-    expect(await store.load()).toMatchObject({ entries: [
-      { createdAt: retired.createdAt }, { contextGraphId: '2', nameHash: next.nameHash },
-    ] });
-    await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
-    expect(pinned).toHaveBeenCalledTimes(2);
-    expect((await store.load())?.entries[0]?.createdAt).toBe(page.entries[0]!.createdAt);
+it('continues past an unsupported pinned read and re-proves it next refresh', async () => {
+  const error = new ContextGraphLiveAuthorityUnsupportedError('canonical hash selector unavailable');
+  const { chain, node, page, store, retired } = await setup();
+  const next = { ...page.entries[0]!, contextGraphId: '2', nameHash: ethers.id('next') };
+  vi.mocked(chain.readContextGraphStorageRange).mockResolvedValueOnce({
+    ...page, latestId: 2n, nextId: 3n, entries: [page.entries[0]!, next],
   });
+  const pinned = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockRejectedValueOnce(error);
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(await store.load()).toMatchObject({ entries: [
+    { createdAt: retired.createdAt }, { contextGraphId: '2', nameHash: next.nameHash },
+  ] });
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(pinned).toHaveBeenCalledTimes(2);
+  expect((await store.load())?.entries[0]?.createdAt).toBe(page.entries[0]!.createdAt);
+});
 
 it('does not skip transient errors from a pinned read', async () => {
   const { chain, node, store, retired } = await setup();
@@ -131,12 +130,14 @@ it.each(['issued', 'paused'])('the replacement reset wins over an %s selected cu
   if (mode === 'issued') {
     const pending = persist();
     await started;
+    // This passes the initial target check but waits behind the issued save.
+    const queued = node.persistVmReconcileWatermark(id, 24, target);
     const resetting = node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
     try {
       await vi.waitFor(() => expect(Reflect.get(node, 'selectedVmReconcileCursors').has(id)).toBe(false));
       expect(writes).toEqual([]);
     } finally { release(); }
-    await Promise.all([pending, resetting]);
+    await Promise.all([pending, queued, resetting]);
   } else {
     const pending = barrier.then(persist);
     await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
@@ -149,4 +150,60 @@ it.each(['issued', 'paused'])('the replacement reset wins over an %s selected cu
   vi.spyOn(restarted, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
   expect((await restarted.resolveSelectedVmReconcileTarget(id, () => true)).cursor.watermark).toBe(0);
   expect(restarted.getSubscribedContextGraphs().get(id)).toBeUndefined();
+});
+
+it('requires canonical proof for a taller retired fork on refresh and restart', async () => {
+  const { chain, node, boot, page, retired, store } = await setup();
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  const canonical = { createdAt: page.entries[0]!.createdAt };
+  const pinned = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry');
+  const stale = { ...page, entries: [retired], anchorBlockNumber: page.anchorBlockNumber + 1,
+    anchorBlockHash: ethers.id('retired fork') };
+  for (const previous of [node, undefined]) {
+    const current = previous ?? await boot();
+    // The canonical lookup uses the unmodified mock chain, not the stale range RPC.
+    vi.mocked(chain.readContextGraphStorageRange).mockResolvedValueOnce(stale);
+    await current.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+    expect(Reflect.get(current, 'onChainContextGraphFacts').get(retired.contextGraphId)).toMatchObject(canonical);
+    expect(await store.load()).toMatchObject({ entries: [{ ...canonical, forkFenced: true }] });
+  }
+  expect(pinned).toHaveBeenCalledTimes(2);
+});
+
+it.each(['load', 'reset'])('rejects an overlapping resolver paused in %s', async mode => {
+  const { node, id, cursor } = await setup(true);
+  vi.spyOn(node, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
+  const resolve = () => node.resolveSelectedVmReconcileTarget(id, () => true);
+  const reset = () => node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  const store = Reflect.get(node, 'config').selectedVmReconcileCursorStore;
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(r => { entered = r; });
+  const barrier = new Promise<void>(r => { release = r; });
+  if (mode === 'reset') {
+    const save = store.saveSelectedVmReconcileCursor.bind(store);
+    store.saveSelectedVmReconcileCursor = async (row: SelectedVmReconcileCursorRecord) => {
+      entered();
+      await barrier;
+      await save(row);
+    };
+    const pending = reset();
+    await started;
+    try {
+      expect(cursor().watermark).toBe(19);
+      await expect(resolve()).rejects.toMatchObject({ name: 'VmReconcileQueueClosedError' });
+    } finally { release(); await pending; }
+  } else {
+    const prior = cursor();
+    vi.spyOn(store, 'loadSelectedVmReconcileCursor').mockImplementationOnce(async () => {
+      entered();
+      await barrier;
+      return prior;
+    });
+    const pending = resolve();
+    await started;
+    try { await reset(); } finally { release(); }
+    await expect(pending).rejects.toMatchObject({ name: 'VmReconcileQueueClosedError' });
+  }
+  expect(Reflect.get(node, 'selectedVmReconcileCursors').has(id)).toBe(false);
+  expect((await resolve()).watermarkBefore).toBe(0);
 });

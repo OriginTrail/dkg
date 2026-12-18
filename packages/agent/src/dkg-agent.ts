@@ -2622,11 +2622,11 @@ export class DKGAgent extends DKGAgentBase {
   async initialContextGraphDiscovery() {
     const poller = this.chainPoller;
     const result = await poller?.initialContextGraphDiscovery();
-    if (!result?.completed || poller !== this.chainPoller) return { completed: false } as const;
+    if (!poller || !result?.completed || poller !== this.chainPoller) return { completed: false } as const;
     // A newer admission can replace an identity before the scan settles.
     const observations = result.observations.filter(event => {
       const facts = this.onChainContextGraphFacts.get(event.onChainId);
-      return facts?.nameHash === event.nameHash && facts.accessPolicy === event.accessPolicy;
+      return !poller.isInitialContextGraphRetired(event.onChainId) && facts?.nameHash === event.nameHash && facts.accessPolicy === event.accessPolicy;
     });
     return { completed: true, observations: Object.freeze(observations) } as const;
   }

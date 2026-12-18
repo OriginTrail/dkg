@@ -1,4 +1,4 @@
-import { saveSelectedCursor } from './selected-vm-cursor.js';
+import { saveSelectedCursor, selectedCursorGuard } from './selected-vm-cursor.js';
 import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -4833,15 +4833,15 @@ export class SwmHostModeMethods extends DKGAgentBase {
   async resolveSelectedVmReconcileTarget(
     this: DKGAgent,
     localCgId: string,
-    isCurrent: () => boolean,
+    current: () => boolean,
     signal?: AbortSignal,
   ): Promise<VmReconcileSelectedTarget> {
+    const isCurrent = selectedCursorGuard(this, localCgId, current);
+    if (!isCurrent()) throw new VmReconcileQueueClosedError();
     const nameHash = this.contextGraphNameCommitment(localCgId);
     let resolved: bigint | null = null;
     const finalized = await this.resolveFinalizedVmReconcileBinding(
-      localCgId,
-      isCurrent,
-      signal,
+      localCgId, isCurrent, signal,
     );
     if (finalized.kind === 'absent') {
       throw new ContextGraphOnChainIdUnresolvedError(localCgId);

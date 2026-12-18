@@ -2,6 +2,24 @@
 import { withKeyedLocks } from '@origintrail-official/dkg-publisher';
 import type { SelectedVmReconcileCursorRecord, SelectedVmReconcileCursorStore } from './dkg-agent-types.js';
 
+// One generation per configured graph. A reader that overlaps any part
+// of replacement must retry, even if its old load completes after reset.
+const resets = new WeakMap<object, Map<string, { active: boolean }>>();
+
+export function beginSelectedReset(agent: object, id: string): () => void {
+  let byGraph = resets.get(agent);
+  if (!byGraph) resets.set(agent, byGraph = new Map());
+  const generation = { active: true };
+  byGraph.set(id, generation);
+  return () => { generation.active = false; };
+}
+
+export function selectedCursorGuard(agent: object, id: string, current: () => boolean): () => boolean {
+  const generation = resets.get(agent)?.get(id);
+  const available = !generation?.active;
+  return () => available && resets.get(agent)?.get(id) === generation && current();
+}
+
 const writes = new WeakMap<SelectedVmReconcileCursorStore, Map<string, Promise<void>>>();
 
 /** Both progress and replacement resets write the same durable row. Queue

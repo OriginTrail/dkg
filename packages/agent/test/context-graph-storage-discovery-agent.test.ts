@@ -90,7 +90,7 @@ afterEach(async () => {
   while (agents.length > 0) await agents.pop()!.stop().catch(() => {});
 });
 
-it.each([false, true, 'opt-out', 'zero', 'recreated'] as const)('retains only matching startup commitments (%s)', async duplicate => {
+it.each([false, true, 'opt-out', 'zero', 'recreated', 'between'] as const)('retains only matching startup commitments (%s)', async duplicate => {
   const chain = new MockChainAdapter();
   const nameHash = cgHash('startup');
   const graph = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
@@ -117,6 +117,18 @@ it.each([false, true, 'opt-out', 'zero', 'recreated'] as const)('retains only ma
       ...observation, nameHash: undefined, createdAt: 10, observedAtBlock: 202,
     }, { source: 'storage' });
     expect(await agent.initialContextGraphDiscovery()).toEqual(expected);
+    if (duplicate === 'between') {
+      const poller = Reflect.get(agent, 'chainPoller');
+      const read = poller.initialContextGraphDiscovery.bind(poller);
+      vi.spyOn(poller, 'initialContextGraphDiscovery').mockImplementationOnce(async () => {
+        const snapshot = await read();
+        expect(snapshot).toEqual(expected);
+        agent.applyOnChainContextGraphObservation({ ...observation, createdAt: 11, observedAtBlock: 203 }, { source: 'storage' });
+        return snapshot;
+      });
+      expect(await agent.initialContextGraphDiscovery()).toEqual({ completed: true, observations: [] });
+      return;
+    }
     if (duplicate === 'recreated') {
       agent.applyOnChainContextGraphObservation({ ...observation, createdAt: 11, observedAtBlock: 203 }, { source: 'storage' });
       expect(await agent.initialContextGraphDiscovery()).toEqual({ completed: true, observations: [] });
