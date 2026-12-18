@@ -9759,6 +9759,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                 );
                 break;
               }
+              this.eventBus?.emit(DKGEvent.MEMORY_GRAPH_REFRESH, {
+                contextGraphId: pid, layers: ['swm'], operation: 'shared_memory_expired', source: 'cleanup',
+                ...(wsSubGraphName ? { subGraphName: wsSubGraphName } : {}),
+              });
             }
           }
 
