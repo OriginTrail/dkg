@@ -28,20 +28,24 @@ it('credits a live signed share but requires matching gossip after trusted repla
   const did = 'did:dkg:agent:' + recipient.address;
   const key = generateWorkspaceRecipientEncryptionKey(did, did + '#test-x25519');
   const shareOperationId = 'signed-test';
-  const request = encodeRootlessWorkspaceRequest({
-    contextGraphId, publisherPeerId, shareOperationId, timestampMs: Date.now(),
-    nquads: new TextEncoder().encode(`<urn:test:entity> <http://schema.org/name> "live" <${contextGraphDataUri(contextGraphId)}> .`),
-  });
-  const { operationId, timestampMs, subGraphName } = decodeWorkspacePublishRequest(request);
-  const payload = encodeEncryptedWorkspacePayload(await encryptWorkspacePayload({
-    contextGraphId, senderIdentity: 'did:dkg:agent:' + signer.address, operationId: operationId || shareOperationId,
-    shareOperationId, timestampMs, subGraphName, plaintext: request, recipients: [key],
-  }));
-  const timestamp = new Date().toISOString();
-  const type = GOSSIP_TYPE_WORKSPACE_PUBLISH;
-  const signature = await signer.signMessage(computeGossipSigningPayload(type, contextGraphId, timestamp, payload));
-  const wire = encodeGossipEnvelope({ version: GOSSIP_ENVELOPE_VERSION, type, contextGraphId, agentAddress: signer.address,
-    timestamp, signature: ethers.getBytes(signature), payload });
+  const signedAt = async (time: number) => {
+    const request = encodeRootlessWorkspaceRequest({
+      contextGraphId, publisherPeerId, shareOperationId, timestampMs: time,
+      nquads: new TextEncoder().encode(`<urn:test:entity> <http://schema.org/name> "live" <${contextGraphDataUri(contextGraphId)}> .`),
+    });
+    const { operationId, timestampMs, subGraphName } = decodeWorkspacePublishRequest(request);
+    const payload = encodeEncryptedWorkspacePayload(await encryptWorkspacePayload({
+      contextGraphId, senderIdentity: 'did:dkg:agent:' + signer.address, operationId: operationId || shareOperationId,
+      shareOperationId, timestampMs, subGraphName, plaintext: request, recipients: [key],
+    }));
+    const timestamp = new Date().toISOString();
+    const type = GOSSIP_TYPE_WORKSPACE_PUBLISH;
+    const signature = await signer.signMessage(computeGossipSigningPayload(type, contextGraphId, timestamp, payload));
+    return encodeGossipEnvelope({ version: GOSSIP_ENVELOPE_VERSION, type, contextGraphId, agentAddress: signer.address,
+      timestamp, signature: ethers.getBytes(signature), payload });
+  };
+  const time = Date.now();
+  const wire = await signedAt(time);
   receipts.mockImplementation(actual.verifiedPromotionEvidence as never);
   const { mkdtemp, rm } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
@@ -71,6 +75,8 @@ it('credits a live signed share but requires matching gossip after trusted repla
       expect((await loadFeed())[0]).toMatchObject({ unverified: true, agentUri: '' });
     }
     await handler.handle(wire, publisherPeerId);
+    expect(await loadFeed()).toMatchObject([{ agentUri: toAgentDid(signer.address), shareOperationId }]);
+    await handler.handle(await signedAt(time + 1000), publisherPeerId);
     expect(await loadFeed()).toMatchObject([{ agentUri: toAgentDid(signer.address), shareOperationId }]);
     const subject = (await loadFeed())[0]!.eventUri;
     const graph = 'did:dkg:context-graph:' + contextGraphId + '/_shared_memory_meta';
@@ -123,7 +129,7 @@ it('rejects unusable local identities and arbitrary SPARQL', () => {
   for (const peer of ['bad"', 'unknown', '']) expect(() => peerPromotionQuery(peer, 'scope')).toThrow();
 });
 
-it('withholds a private page if access is revoked during the last trust query', async () => {
+it.each(['trust query', 'metadata confirmation'])('withholds a private page if access is revoked during the last %s', async boundary => {
   const store = new OxigraphStore();
   const caller = '0x' + '12'.repeat(20);
   let allowed = true;
@@ -143,11 +149,22 @@ it('withholds a private page if access is revoked during the last trust query', 
   try {
     expect(await load()).toMatchObject([{ eventUri: 'urn:private' }]);
     const query = store.query.bind(store);
+    let checked = false;
     vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {
       expect(args[0]).toContain('chainEvidenceMode');
-      paused.resolve();
-      await release.promise;
+      checked = true;
+      if (boundary === 'trust query') {
+        paused.resolve();
+        await release.promise;
+      }
       return query(...args);
+    });
+    vi.spyOn(reader, 'resolveSharedMemoryReadAdmission').mockImplementation(async () => {
+      if (boundary === 'metadata confirmation' && checked) {
+        paused.resolve();
+        await release.promise;
+      }
+      return { outcome: 'allowed' };
     });
     const page = load();
     await Promise.race([paused.promise, page.then(() => { throw new Error('trust query skipped'); })]);

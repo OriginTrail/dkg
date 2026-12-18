@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+import { assertSafeIri, toAgentDid } from '@origintrail-official/dkg-core';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { workspaceOperationSubject } from './workspace-metadata-subjects.js';
 
 interface VerifiedPromotion {
@@ -12,6 +14,17 @@ interface VerifiedPromotion {
   version: string;
   assertionMerkleRoot: string;
   publicQuadsDigest: string;
+}
+
+export async function matchesStoredPromotionAuthor(
+  store: TripleStore, graph: string, contextGraphId: string, shareOperationId: string, author: string,
+): Promise<boolean> {
+  const subject = assertSafeIri(workspaceOperationSubject(contextGraphId, shareOperationId));
+  const agent = assertSafeIri(toAgentDid(author));
+  const result = await store.query(`ASK { GRAPH <${assertSafeIri(graph)}> {
+    <${subject}> <http://www.w3.org/ns/prov#wasAttributedTo> <${agent}> .
+  } }`);
+  return result.type === 'boolean' && result.value;
 }
 
 // Local display evidence only. Eviction or restart downgrades activity to

@@ -7,6 +7,7 @@ import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { DKGAgent } from '../dkg-agent.js';
 import type { Rfc64PersistenceV1 } from './persistence-v1.js';
 import { readRemoteCatalogSealsV1 } from './catalog-live-seals-v1.js';
+import { admitContextGraphReadCaller, ContextGraphReadAuthorityUnavailableError } from '../context-graph-read-authority.js';
 import { denyUnheldContextGraphRead } from '../unheld-context-graph-read.js';
 import { assertPublicSnapshotQueryTrust } from '../public-snapshot-evidence.js';
 import { feedAdmission } from '../agent-query-options.js';
@@ -99,11 +100,19 @@ export async function admitPromotionRead(
   agent: Reader, contextGraphId: string, callerAgentAddress?: string, signal?: AbortSignal,
 ): Promise<boolean> {
   signal?.throwIfAborted();
-  const authority = await agent.resolveContextGraphReadAuthority(contextGraphId, {
+  const resolve = () => agent.resolveContextGraphReadAuthority(contextGraphId, {
     callerAgentAddress, signal, allowSubscriptionFallback: false, authorityReadMode: 'finalized-index',
   });
-  const scoped = await denyUnheldContextGraphRead(agent, contextGraphId, authority, { signal, accessDenied: 'error' });
-  return admitScopedSharedMemoryRead(agent, contextGraphId, scoped, callerAgentAddress, signal, 'feed');
+  const scoped = await denyUnheldContextGraphRead(agent, contextGraphId, await resolve(), { signal, accessDenied: 'error' });
+  if (!await admitScopedSharedMemoryRead(agent, contextGraphId, scoped, callerAgentAddress, signal, 'feed')) return false;
+  // Shared-memory confirmation can yield while membership is revoked. Keep
+  // the caller check last and never carry confirmation across a scope change.
+  const latest = await resolve();
+  signal?.throwIfAborted();
+  if (latest.outcome === 'unavailable') throw new ContextGraphReadAuthorityUnavailableError(contextGraphId, latest);
+  return scoped.outcome === 'allowed' && latest.outcome === 'allowed'
+    && latest.source === scoped.source && latest.onChainId === scoped.onChainId && latest.grantScope === scoped.grantScope
+    && admitContextGraphReadCaller(latest, callerAgentAddress).outcome === 'admitted';
 }
 
 /** The local applied head pins the signed bucket and seal digest. A replicated

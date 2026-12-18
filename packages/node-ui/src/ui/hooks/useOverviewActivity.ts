@@ -1,5 +1,6 @@
 import { assertionFeedEvent, mergeActivity } from './activity-event.js';
 import { useAssertionLifecycleEvents } from './useAssertionLifecycleEvents.js';
+import { useMemoryGraphEvents } from './useNodeEvents.js';
 import { usePeerPromotions } from './usePeerPromotions.js';
 
 /** Sources resolve independently. Keep the timeline present while loading so
@@ -7,6 +8,9 @@ import { usePeerPromotions } from './usePeerPromotions.js';
 export function useOverviewActivity(contextGraphId: string, active: boolean) {
   const local = useAssertionLifecycleEvents(contextGraphId, active);
   const peer = usePeerPromotions(contextGraphId, active);
+  useMemoryGraphEvents(active ? contextGraphId : '', () => {
+    if (active) local.refresh();
+  }, { layers: ['swm'] });
   const refresh = () => { if (active) { local.refresh(); peer.refresh(); } };
   return {
     refresh,

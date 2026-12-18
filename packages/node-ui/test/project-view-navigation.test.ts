@@ -967,6 +967,22 @@ describe('ProjectView entity detail navigation', () => {
     }
   });
 
+  it('picks up a new local share on a matching graph event', async () => {
+    const local = { event: 'urn:local-share', agent: 'did:dkg:agent:a', ts: '2025-12-31T23:59:00Z',
+      type: 'http://dkg.io/ontology/AssertionPromoted', assertion: 'urn:assert', name: '"Draft"' };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      vi.mocked(fetch).mockImplementation(async () => Response.json({ result: { bindings: [local] } }));
+      notifyChange('other', 'swm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      expect(query('open-activity-entity').dataset.events).not.toContain('urn:local-share');
+      notifyChange('cg-test', 'swm');
+      notifyChange('cg-test', 'swm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      expect(query('open-activity-entity').dataset.events).toBe('urn:local-share');
+    } finally { vi.useRealTimers(); }
+  });
+
   it('keeps local history visible until the newer peer event arrives, then orders both', async () => {
     const previous = useAgentsStore.getState().nodeStatus;
     const read = vi.spyOn(peerApi, 'peerPromotions');

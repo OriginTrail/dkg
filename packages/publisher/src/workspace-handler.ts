@@ -1,4 +1,4 @@
-import { rememberVerifiedPromotion } from './verified-promotion.js';
+import { matchesStoredPromotionAuthor, rememberVerifiedPromotion } from './verified-promotion.js';
 import type { SharedMemoryApplyOutcome, WorkspaceSenderKeyReceiver, WorkspaceSenderKeyDecryptor } from './workspace-sender-key-receive.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import {
@@ -1619,7 +1619,17 @@ export class SharedMemoryHandler {
               // head/sidecar tear.
               await persistLocallyTrustedControls();
               await this.authorSeals.keep(ctx, sealedShare, contentScope, normalized, { envelope, signedPayload });
-              creditVerifiedGossip();
+              // A replay leaves stored metadata unchanged. Only promote an
+              // exact match, preserving the original receipt on mismatch or read failure.
+              if (context.authenticatedSender && senderAgentAddress
+                && currentHead.operationAliases.some(alias => alias.shareOperationId === shareOperationId
+                  && Number(alias.publishedAt) === operationTimestamp.getTime())
+                && await matchesStoredPromotionAuthor(
+                  this.store, this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName),
+                  contextGraphId, shareOperationId, senderAgentAddress,
+                ).catch(() => false)) {
+                creditVerifiedGossip();
+              }
               return swmWriteApplied;
             }
             const reason =
