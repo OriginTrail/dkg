@@ -196,6 +196,39 @@ describe('public offer draft replacement', () => {
     expect(allocate).not.toHaveBeenCalled();
   });
 
+  it.each(['ordinary', 'blank', 'changed blank', 'collapsed blanks'])('guards the old name-keyed graph during migration (%s)', async mode => {
+    const { publisher, store } = await makePublisher();
+    const old = await publisher.assertionCreate(CG, NAME, AGENT);
+    const previous = mode === 'ordinary' ? [q(ENTITY_1, SCHEMA, '"old"')] : [
+      q(ENTITY_1, SCHEMA, '_:item'), q('_:item', SCHEMA, '_:other'), q('_:other', SCHEMA, '"old"'),
+    ];
+    await publisher.assertionWrite(CG, NAME, AGENT, previous);
+    const next = [q(ENTITY_3, SCHEMA, '"new"')];
+    const replace = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next, undefined,
+      async () => ({ number: 7n, reservedUal: `did:dkg:31337/${AGENT}/7` }));
+    if (mode === 'blank') {
+      await replace();
+      expect(await store.countQuads(old)).toBe(0);
+      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(next.map(key));
+      return;
+    }
+    const apply = store.update.bind(store);
+    let delayed!: Parameters<typeof apply>;
+    vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      delayed = args;
+      throw new Error('timeout');
+    });
+    await expect(replace()).rejects.toThrow('timeout');
+    if (mode === 'collapsed blanks') {
+      await store.dropGraph(old);
+      await store.insert([q(ENTITY_1, SCHEMA, '_:x', old), q('_:x', SCHEMA, '_:x', old), q('_:x', SCHEMA, '"old"', old)]);
+    } else await store.insert([q(ENTITY_2, SCHEMA, '"intervening"', old)]);
+    const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const before = await snapshot();
+    await apply(...delayed);
+    expect(await snapshot()).toEqual(before);
+  });
+
   it.each([false, true])('allocates once when replacing an unreserved name-keyed draft (discarded %s)', async discarded => {
     const { publisher, store } = await makePublisher();
     const old = await publisher.assertionCreate(CG, NAME, AGENT);
@@ -333,6 +366,20 @@ describe('public offer draft replacement', () => {
     await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"new"')]))
       .rejects.toThrow('private draft');
     expect(await snapshot()).toEqual(before);
+  });
+
+  it('accepts the exact numeric receipt after SWM retirement and rejects a changed WM graph', async () => {
+    const { publisher, store } = await makePublisher();
+    const first = await seedShared(publisher, store);
+    const payload = [q(ENTITY_3, SCHEMA, '"007"^^<http://www.w3.org/2001/XMLSchema#integer>')];
+    const retry = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, payload);
+    await retry();
+    await store.dropGraph(first.sharedGraphUri);
+    const update = vi.spyOn(store, 'update');
+    await retry();
+    expect(update).not.toHaveBeenCalled();
+    await seedDirtyDraft(publisher, store, [q(ENTITY_1, SCHEMA, '"changed"')]);
+    await expect(retry()).rejects.toThrow(/Cannot verify the current SWM offer/);
   });
 
   it.each(['private residue', 'modified WM', 'partial public'])('refuses a retired SWM retry with %s', async residue => {
@@ -690,7 +737,9 @@ describe('public offer draft replacement', () => {
       delayed = args;
       throw new Error('timed out before commit');
     });
+    const beforeTimeout = await snapshot();
     await expect(replace()).rejects.toThrow('timed out before commit');
+    expect(await snapshot()).toEqual(beforeTimeout);
     await store.delete([current]);
     await store.insert([next]);
     const advanced = await snapshot();

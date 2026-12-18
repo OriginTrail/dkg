@@ -5,13 +5,12 @@ import {
   isSwmMerkleExcludedQuad, type GraphKnowledgeAssetScope, type AssertionSeal,
 } from '@origintrail-official/dkg-core';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
-import { validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
+import { sharedSealOrder, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { assertionSealArchive, type SealSnapshot } from './assertion-seal-archive.js';
 import { draftRecoveryError, type ExactPullSource } from './assertion-draft-recovery.js';
 
 import { readConfirmedAssertionVersion } from './materialization-assertion-version.js';
 import { matchesReservation, decodeAssertionLifecycleRecord, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
-import { isDeepStrictEqual } from 'node:util';
 import { VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
 /** Read-only lifecycle inspection; caller policy decides whether recovery is allowed. */
@@ -108,17 +107,11 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
     // Without confirmation, only the pre-existing active/VM path is eligible.
     candidates = candidates.filter(item => confirmation ? confirmation.matches(item.seal) : !recovery && !shared(item));
   }
-  // Both legacy slots may contain the same seal even with an unpublished
-  // successor. Keep active aliases separate and preserve archive preference.
-  if (sourceLayer === 'swm' && candidates.length > 1) {
-    const archived = candidates.filter(item => archive.role(item.subject) !== 'active');
-    if (archived.length > 1 && isDeepStrictEqual(archived[0]!.seal, archived[1]!.seal)) {
-      candidates = candidates.filter(item => item !== archived[1]);
-    } else if (archived.length === candidates.length) {
-      const current = await input.verifyRecovery('mutable');
-      candidates = current ? [current.loadedSeal] : [];
-    }
-  }
+  const sharedOrder = sourceLayer === 'swm' && !recovery ? sharedSealOrder(input.snapshot) : undefined;
+  if (sharedOrder?.competing && !sharedOrder.active.length) {
+    const current = await input.verifyRecovery('mutable');
+    candidates = current ? [current.loadedSeal] : [];
+  } else if (sharedOrder) candidates = sharedOrder.candidates;
   // An opt-in retry is pinned to the current candidate. Never fall back to an
   // archived older source merely because a newer active seal has no SWM copy.
   if (input.recoverExact && (candidates[0]?.seal.kaUal !== input.recoverExact.kaUal
@@ -143,16 +136,8 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   // open. Validate candidates against the requested exact source graph in
   // priority order; a discarded/torn active seal must never shadow the last
   // complete VM/SWM recovery commitment.
-  const competingArchives = sourceLayer === 'swm' && !input.recoverExact
-    && loadedSeals.filter(row => archive.role(row.subject) !== 'active').length > 1;
-  for (const loadedSeal of loadedSeals) {
-    if (competingArchives && archive.role(loadedSeal.subject) !== 'active') {
-      // A finalized WM successor may fail the payload check. At that
-      // boundary identical bytes cannot distinguish two archived versions.
-      const proof = await input.verifyRecovery('successor');
-      if (proof) return proof;
-      break;
-    }
+  const successor = !input.recoverExact && sharedOrder?.competing && sharedOrder.active.length > 0;
+  for (const loadedSeal of successor ? sharedOrder.active : loadedSeals) {
     const seal = loadedSeal.seal;
     if (seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) {
       sawLegacySeal = true;
@@ -184,6 +169,10 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   }
 
   if (!selectedSeal || !selectedScope || !validated) {
+    if (successor) {
+      const proof = await input.verifyRecovery('successor');
+      if (proof) return proof;
+    }
     if (sharedError) throw sharedError;
     if (candidateError) throw candidateError;
     if (sawLegacySeal) throw new LegacyKnowledgeAssetReadOnlyError();

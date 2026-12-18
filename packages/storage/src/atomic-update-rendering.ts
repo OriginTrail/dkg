@@ -88,6 +88,36 @@ function values(name: string, terms: readonly string[] | undefined) {
   return `VALUES ${name} { ${terms.map(term => '<' + assertSafeIri(term) + '>').join(' ')} } `;
 }
 
+// A blank label is local to its result set. Match an injective assignment
+// of blank variables and require the same graph size, so neither a collapsed
+// pair nor an extra triple can satisfy a delayed replacement.
+function blankGraphGuard(graph: string, quads: readonly Quad[], index: number) {
+  const nodes = new Map<string, string>();
+  const constraints: string[] = [];
+  let bytes = 0;
+  function term(value: string, position: 'subject' | 'object') {
+    if (!value.startsWith('_:')) return formatSparqlTerm(value, { position });
+    const known = nodes.get(value);
+    if (known) return known;
+    const variable = `?blank${index}_${nodes.size}`;
+    constraints.push(`isBlank(${variable})`);
+    for (const other of nodes.values()) {
+      const distinct = `!sameTerm(${variable}, ${other})`;
+      bytes += distinct.length;
+      if (bytes > ATOMIC_ASSET_GROUP_MAX_UPDATE_BYTES) throw new Error('Atomic graph guard too large');
+      constraints.push(distinct);
+    }
+    nodes.set(value, variable);
+    return variable;
+  }
+  const patterns = new Set(quads.map(q => [term(q.subject, 'subject'),
+    formatSparqlTerm(q.predicate, { position: 'predicate' }), term(q.object, 'object')].join(' ')));
+  const target = 'GRAPH <' + assertSafeIri(graph) + '>';
+  return ` FILTER EXISTS { ${target} { ${[...patterns].join(' . ')} } FILTER(${constraints.join(' && ')}) }
+    { SELECT (COUNT(*) AS ?size${index}) WHERE { ${target} { ?gs ?gp ?go } } }
+    FILTER(?size${index} = ${patterns.size})`;
+}
+
 function renderConditions(guards: readonly AtomicWriteGuard[]) {
   function exact(graph: string, variables: string, terms: string[], subject = '', selector = '') {
     const target = 'GRAPH <' + assertSafeIri(graph) + '> ';
@@ -115,6 +145,9 @@ function renderConditions(guards: readonly AtomicWriteGuard[]) {
       return exact(condition.graph, variables, condition.bindings.map(({ p, o }) => [
         formatSparqlTerm(p, { position: 'predicate' }), formatSparqlTerm(o, { position: 'object' }),
       ].join(' ')), '<' + assertSafeIri(condition.subject) + '> ', values(predicate, condition.predicates));
+    }
+    if (condition.quads.some(q => q.subject.startsWith('_:') || q.object.startsWith('_:'))) {
+      return blankGraphGuard(condition.graph, condition.quads, index);
     }
     return exact(condition.graph, '?priorS' + index + ' ' + variables, condition.quads.map(q => [
       formatSparqlTerm(q.subject, { position: 'subject' }),

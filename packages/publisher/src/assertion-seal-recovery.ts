@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { ethers } from 'ethers';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, createGraphKnowledgeAssetScope, isSwmMerkleExcludedQuad,
@@ -31,6 +32,15 @@ export interface ResolvedAssertionSource {
   loadedSeal: { seal: AssertionSeal; subject: string; quads: Quad[] };
   scope: GraphKnowledgeAssetScope;
   payload: Awaited<ReturnType<typeof validateGraphScopedPayloadAgainstSeal>>;
+}
+
+// Active aliases have priority. Equivalent archives are one proof, but
+// distinct archives require the durable shared head after any active attempt.
+export function sharedSealOrder(snapshot: SealSnapshot) {
+  const active = snapshot.seals.filter(row => snapshot.activeSubjects.includes(row.subject));
+  const archived = snapshot.seals.filter(row => !snapshot.activeSubjects.includes(row.subject));
+  if (archived.length === 2 && isDeepStrictEqual(archived[0]!.seal, archived[1]!.seal)) archived.pop();
+  return { active, archived, candidates: [...active, ...archived], competing: archived.length > 1 };
 }
 
 class SealPayloadMismatch extends Error {}

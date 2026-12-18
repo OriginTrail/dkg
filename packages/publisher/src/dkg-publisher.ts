@@ -15,7 +15,7 @@ import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js
 import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
 import { assertPublicDraftStore, commitPublicDraft, prepareReplacement } from './assertion-public-draft-commit.js';
-import { planPublicDraft, validatePublicDraft } from './assertion-public-draft.js';
+import { planPublicDraft, readPublicDraftLifecycle, validatePublicDraft } from './assertion-public-draft.js';
 import { DRAFT_VM_BASE, draftVmBaseQuad, readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readAssertionLifecycleSubjects } from './assertion-lifecycle-subjects.js';
 import { assertExpectedKaSlotMatchesLifecycle, assertExpectedKaSlotMatchesAllocation } from './assertion-reserved-slot.js';
@@ -131,7 +131,7 @@ import {
 } from './knowledge-asset-swm-staging.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import { assertionSealArchive, readSealSnapshot, type SealSnapshot, clearSealsAtomically, planSealCopies, sealPredicates, writeSealArchive } from './assertion-seal-archive.js';
-import { selectSharedSeal, verifyDurableSharedSeal, verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
+import { sharedSealOrder, selectSharedSeal, verifyDurableSharedSeal, verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { displacedVmCopy, resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
 import type { DurableRootAtomicCompanionResolver, DurableRootCompanionAdmissionWait } from
@@ -6788,9 +6788,7 @@ export class DKGPublisher implements Publisher {
     contextGraphId: string, name: string, agentAddress: string,
     mode: 'interrupted' | 'mutable' | 'successor', operationId: string | undefined, snapshot: SealSnapshot, subGraphName?: string,
   ): Promise<ResolvedAssertionSource | undefined> {
-    const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
-    const { seals } = snapshot;
-    return selectSharedSeal(seals.filter(seal => archive.role(seal.subject) !== 'active'), archived =>
+    return selectSharedSeal(sharedSealOrder(snapshot).archived, archived =>
       verifyPullRecoverySeal({
         store: this.store, graphManager: this.graphManager, contextGraphId, subGraphName,
         operationId, archived, snapshot, mode,
@@ -7830,7 +7828,7 @@ export class DKGPublisher implements Publisher {
     await this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, undefined, async () => {
       const state = await this.inspectAssertionPromoteState(contextGraphId, name, agentAddress);
       if (state.kind === 'blocked') throw state.error;
-      const lifecycle = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, undefined, 'offer');
+      const lifecycle = await readPublicDraftLifecycle(this.store, contextGraphId, agentAddress, name);
       if ((await this.privateStore.getKnowledgeAssetPrivateDraftTriples(contextGraphId, agentAddress, name)).length)
         throw new Error('Cannot replace a private draft with a public offer');
       const graph = this.wmGraphUriFromLifecycle(contextGraphId, agentAddress, name, undefined, lifecycle);
@@ -7859,7 +7857,7 @@ export class DKGPublisher implements Publisher {
         }, { provenanceEvents: this.provenanceEvents }));
         await commitPublicDraft(this.store, replacement, next, snapshot, plan.current,
           this.privateStore.knowledgeAssetPrivateDraftGraphUri(contextGraphId, agentAddress, name),
-          !lifecycle.hasKaId && lifecycle.bindings.length ? graph : undefined);
+          lifecycle.kind === 'unreserved' ? lifecycle.oldGraph : undefined);
       });
     });
   }

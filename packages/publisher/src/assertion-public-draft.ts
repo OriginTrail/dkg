@@ -2,17 +2,17 @@
 import { ethers } from 'ethers';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertSafeIri, assertSafeRdfTerm, isSafeIri,
-  createGraphKnowledgeAssetScope,
+  contextGraphAssertionUri, createGraphKnowledgeAssetScope,
   knowledgeAssetLayerGraphUri, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { planSealCopies, type AssertionSealArchive, type SealSnapshot } from './assertion-seal-archive.js';
-import { matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { decodeAssertionLifecycleRecord, readLifecycleBindings, matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { confirmedVmMatcher, displacedVmCopy, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
 import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
 import { draftReceipt, type SealTransition } from './assertion-public-draft-commit.js';
-import { selectSharedSeal, survivingSealMatches, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
+import { sharedSealOrder, selectSharedSeal, survivingSealMatches, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 
 type LoadedSeal = ResolvedAssertionSource['loadedSeal'];
 
@@ -31,10 +31,33 @@ export function validatePublicDraft(quads: readonly Quad[]): Quad[] {
   return next;
 }
 
+type DraftLifecycle = AssertionLifecycleRecord & (
+  { kind: 'absent' } | { kind: 'reserved' } | { kind: 'unreserved'; oldGraph: string }
+);
+
+export async function readPublicDraftLifecycle(
+  store: TripleStore, contextGraphId: string, author: string, name: string,
+): Promise<DraftLifecycle> {
+  const bindings = await readLifecycleBindings(store, contextGraphId, author, name);
+  if (!bindings.length) return { kind: 'absent', bindings, hasKaId: false };
+  const field = (key: string) => bindings.filter(row => row.p === 'http://dkg.io/ontology/' + key);
+  const oldGraph = contextGraphAssertionUri(contextGraphId, author, name);
+  // Only a name-keyed lifecycle without reservation or sharing evidence
+  // can predate allocation. Numbered drafts require their original KA.
+  const states = field('state');
+  if (states.length === 1 && (states[0]?.o === '"created"' || states[0]?.o === '"discarded"')
+    && field('assertionGraph').length === 1 && field('assertionGraph')[0]?.o === oldGraph
+    && !['kaId', 'reservedUal', 'assertionVersion', 'swmCurrentAssertion', 'vmCurrentAssertion',
+      'wmCurrentAssertion', 'publicDraftCommit', 'publicDraftDigest', 'draftVmBase'].some(key => field(key).length)) {
+    return { kind: 'unreserved', oldGraph, bindings, hasKaId: false };
+  }
+  return { ...decodeAssertionLifecycleRecord(bindings, 'strict-reservation'), kind: 'reserved' };
+}
+
 interface DraftInput {
   store: TripleStore;
   contextGraphId: string;
-  lifecycle: AssertionLifecycleRecord;
+  lifecycle: DraftLifecycle;
   previous?: Quad[];
   state: Exclude<AssertionPromoteState, { kind: 'blocked' }>;
   snapshot: SealSnapshot;
@@ -72,7 +95,7 @@ function reopenState(input: DraftInput) {
   const { lifecycle, state } = input;
   const facts = publicDraftFacts(lifecycle);
   const { phase, receipt } = facts;
-  let source = priorSource(facts, state.kind === 'mutable', lifecycle.hasKaId || lifecycle.bindings.length > 0);
+  let source = priorSource(facts, state.kind === 'mutable', lifecycle.kind !== 'absent');
   const active = input.snapshot.seals.filter(candidate => input.snapshot.activeSubjects.includes(candidate.subject));
   const sealedDraft = active.length > 0 && phase === 'created' && state.kind === 'mutable';
   // Pre-marker VM pulls left a stale SWM pointer but only a VM archive.
@@ -111,15 +134,13 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
     : source.layer === 'vm' ? await confirmedTransition(input) : { kind: 'keep' };
   if (source.layer === 'local' && !sealedDraft) await input.assertUnsealed();
   const digest = draftReceipt(input.next);
-  if (created && (sealedDraft || receipt === digest)) {
-    const stored = draftReceipt(await workingMemory());
-    if (stored === digest || (receipt === digest && await matchesNumericReadback(input, stored))) return { kind: 'reuse' };
-  }
-  return { kind: 'replace', digest, transition, current: lifecycle.hasKaId || lifecycle.bindings.length ? await workingMemory() : [] };
+  if (created && (sealedDraft || receipt === digest)
+    && await matchesReceipt(input, await workingMemory(), digest, receipt === digest)) return { kind: 'reuse' };
+  return { kind: 'replace', digest, transition, current: lifecycle.kind !== 'absent' ? await workingMemory() : [] };
 }
 
-function* eligibleSeals(input: DraftInput) {
-  for (const loaded of input.snapshot.seals) {
+function* eligibleSeals(input: DraftInput, candidates = input.snapshot.seals) {
+  for (const loaded of candidates) {
     const { seal } = loaded;
     if (!seal.kaUal || !seal.assertionVersion || seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
       || seal.kaUal !== input.lifecycle.reservedUal || seal.privateTripleCount !== 0 || seal.privateMerkleRoot) continue;
@@ -136,10 +157,10 @@ async function sharedTransition(
 ): Promise<SealTransition> {
   const { state, archive } = input;
   const complete = input.lifecycle.bindings.some(row => row.p === SWM_SHARE_COMPLETE_PRED);
-  const selected = await selectSharedSeal(eligibleSeals(input), async ({ loaded, role, root, scope }): Promise<SealTransition | undefined> => {
-    if (state.kind === 'swm-seal-unavailable' && (role === 'active'
-      || !survivingSealMatches(input.snapshot, loaded, 'interrupted'))) return undefined;
-    if (sealedDraft && role === 'active') return undefined;
+  const order = sharedSealOrder(input.snapshot);
+  const candidates = sealedDraft || state.kind === 'swm-seal-unavailable' ? order.archived : order.candidates;
+  const selected = await selectSharedSeal(eligibleSeals(input, candidates), async ({ loaded, role, root, scope }): Promise<SealTransition | undefined> => {
+    if (state.kind === 'swm-seal-unavailable' && !survivingSealMatches(input.snapshot, loaded, 'interrupted')) return undefined;
     // Discard clears the completion flag. Reopening still needs both the
     // retained pointer and a matching durable head, in either archive slot.
     const retained = role !== 'active' && state.kind === 'mutable' && retainedRoot === root;
@@ -158,7 +179,7 @@ async function sharedTransition(
       const swm = knowledgeAssetLayerGraphUri(input.contextGraphId, MemoryLayer.SharedWorkingMemory, scope);
       if (!await assertionScopedHasQuads(input.store, swm) && !(await input.readPrivate(scope)).length) {
         const wm = await workingMemory();
-        if (wm.length && draftReceipt(wm) === receipt) return { kind: 'retire-shared' };
+        if (wm.length && await matchesReceipt(input, wm, receipt, draftReceipt(input.next) === receipt)) return { kind: 'retire-shared' };
       }
     }
     return undefined;
@@ -198,7 +219,10 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
 // Keep the receipt bound to the exact submission. On a matching retry only,
 // ask the backend how it serializes numeric values (e.g. 007 as 7). This
 // avoids lossy JS conversions or conflating literals on lexical stores.
-async function matchesNumericReadback({ store, next }: DraftInput, stored: string): Promise<boolean> {
+async function matchesReceipt({ store, next }: DraftInput, wm: Quad[], expected: string, exactRequest: boolean): Promise<boolean> {
+  const stored = draftReceipt(wm);
+  if (stored === expected) return true;
+  if (!exactRequest) return false;
   const numeric = /^"[+0-9.eE-]+"\^\^<http:\/\/www\.w3\.org\/2001\/XMLSchema#(?:integer|decimal|float|double)>$/;
   const terms = [...new Set(next.map(q => q.object).filter(term => numeric.test(term)))];
   if (!terms.length) return false;

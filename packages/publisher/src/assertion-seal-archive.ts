@@ -2,7 +2,7 @@
 import {
   type AssertionSeal, parseAssertionSealQuads, assertSafeIri, ASSERTION_SEAL_PREDICATES, assertionSealArchiveSubjects, contextGraphAssertionUri, contextGraphPrivateUri, contextGraphSubGraphPrivateUri,
 } from '@origintrail-official/dkg-core';
-import { findTripleStoreCapability, renderAtomicSnapshotAsk, type AtomicWriteGuard, renderScopedAtomicModify, supportsAtomicSparqlModify, tryUpdateWithTouchedGraphs, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { executeGuardedModify, renderAtomicSnapshotAsk, type AtomicWriteGuard, renderScopedAtomicModify, supportsAtomicSparqlModify, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 export const sealPredicates = Object.freeze(Object.values(ASSERTION_SEAL_PREDICATES));
 const fields = new Set<string>(sealPredicates);
 
@@ -54,12 +54,17 @@ export async function readSealSnapshot(
   const candidates = [
     ...new Set(activeSubjects),
   ].map(subject => ({ subject, graph: lifecycle.graph })).concat(archive.candidates(layer));
-  for (const { graph, subject } of candidates) {
-    const read = await store.query(`CONSTRUCT { <${assertSafeIri(subject)}> ?p ?o } WHERE {
-      GRAPH <${assertSafeIri(graph)}> { <${subject}> ?p ?o }
-    }`);
-    if (read.type !== 'quads') throw new Error('Cannot verify assertion seal snapshot');
-    const quads = read.quads;
+  // One consistent read. A distinct template subject for each exact pair
+  // preserves RDF terms (including torn rows) and scopes empty slots.
+  const pairs = candidates.map(({ graph, subject }, i) =>
+    `(<${assertSafeIri(graph)}> <${assertSafeIri(subject)}> <urn:dkg:seal-slot:${i}>)`);
+  const read = await store.query(`CONSTRUCT { ?slot ?p ?o } WHERE {
+    VALUES (?g ?subject ?slot) { ${pairs.join(' ')} }
+    GRAPH ?g { ?subject ?p ?o }
+  }`);
+  if (read.type !== 'quads') throw new Error('Cannot verify assertion seal snapshot');
+  for (const [i, { graph, subject }] of candidates.entries()) {
+    const quads = read.quads.filter(q => q.subject === 'urn:dkg:seal-slot:' + i).map(q => ({ ...q, graph, subject }));
     const terms = bindings(quads);
     if (graph === lifecycle.graph) result.activeFields.push(...terms);
     result.guards.push({ kind: 'subject', graph, subject, predicates: sealPredicates, bindings: terms });
@@ -120,23 +125,14 @@ export async function writeSealArchive(
 export async function commitGuardedModify(
   store: TripleStore, plan: ReturnType<typeof renderScopedAtomicModify>, check: string, conflict: string,
 ) {
-  if (!plan || !await tryUpdateWithTouchedGraphs(store, plan.update, plan.writtenGraphs, { writtenGraphs: plan.writtenGraphs }))
-    throw new Error('Atomic seal update unavailable');
-  const owner = findTripleStoreCapability(store, (value): value is TripleStore =>
-    (value as TripleStore)?.atomicSparqlModify === true);
-  const unconfirmed = (cause?: unknown) => Object.assign(new Error(
-    'Cannot confirm the guarded write. Read back the draft and seals before retrying.', { cause },
+  if (!plan) throw new Error('Atomic seal update unavailable');
+  const result = await executeGuardedModify(store, plan, check);
+  if (result.kind === 'committed') return;
+  if (result.kind === 'conflict') throw new Error(conflict);
+  if (result.kind === 'unavailable') throw new Error('Atomic seal update unavailable');
+  throw Object.assign(new Error(
+    'Cannot confirm the guarded write. Read back the draft and seals before retrying.', { cause: result.cause },
   ), { code: 'ASSERTION_WRITE_UNCONFIRMED' });
-  // A replica can trail an acknowledged update. Only repeat the read of
-  // this exact commit, never the guarded mutation or the signed payload.
-  for (const delay of [0, 100, 300, 700, 1000]) {
-    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-    const result = await store.query(check).catch(cause => { throw unconfirmed(cause); });
-    if (result.type !== 'boolean') throw unconfirmed();
-    if (result.value) return;
-    if (owner?.atomicSparqlReadback) throw new Error(conflict);
-  }
-  throw unconfirmed();
 }
 
 export async function clearSealsAtomically(
