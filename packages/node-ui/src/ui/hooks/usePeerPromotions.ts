@@ -23,12 +23,12 @@ export function usePeerPromotions(contextGraphId: string | undefined, active = t
   );
   // An incomplete catalog can recover without another graph event. Keep the
   // last complete result in this scope and avoid overlapping refreshes.
-  const { refresh } = result;
+  const { refreshIfIdle } = result;
   useEffect(() => {
     if (!active || !contextGraphId || !peer || !retry || retry.aborted) return;
-    const timer = setTimeout(() => { if (!retry.aborted) void refresh(false); }, 5_000);
+    const timer = setTimeout(() => { if (!retry.aborted) refreshIfIdle(); }, 5_000);
     return () => clearTimeout(timer);
-  }, [retry, active, contextGraphId, peer, refresh]);
+  }, [retry, active, contextGraphId, peer, refreshIfIdle]);
   const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
   useNodeEvents(event => {
     if (!active || !contextGraphId || !peer || pending.current !== null) return;

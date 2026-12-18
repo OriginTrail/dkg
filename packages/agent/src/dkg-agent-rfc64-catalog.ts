@@ -4887,7 +4887,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     return admitPromotionRead(this, id, callerAgentAddress, signal);
   }
 
-  readPeerPromotions(this: DKGAgent, id: string, callerAgentAddress?: string, signal?: AbortSignal, page?: { onPartial: () => void }) {
+  readPeerPromotions(this: DKGAgent, id: string, callerAgentAddress?: string, signal?: AbortSignal, page?: { onPartial: () => void; chainEvidenceMode?: 'core-cache' | 'rpc-only' }) {
     return readPeerPromotions(this, this.rfc64PersistenceV1, id, callerAgentAddress, signal, 'complete', page);
   }
 

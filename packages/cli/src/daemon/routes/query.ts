@@ -514,11 +514,15 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
     if (typeof contextGraphId !== 'string' || !contextGraphId.trim()) {
       return jsonResponse(res, 400, { error: 'A context graph ID is required' });
     }
+    const mode = body && typeof body === 'object' && 'chainEvidenceMode' in body ? body.chainEvidenceMode : undefined;
+    if (mode !== undefined && !isPublicSnapshotMode(mode)) {
+      return jsonResponse(res, 400, { error: 'Invalid chainEvidenceMode' });
+    }
     const lifecycle = createApiQueryRequestLifecycle(req, res);
     try {
       let partial = false;
       const events = await agent.readPeerPromotions(contextGraphId, authenticatedAgentAddress(authentication),
-        lifecycle.signal, { onPartial: () => { partial = true; } });
+        lifecycle.signal, { chainEvidenceMode: mode, onPartial: () => { partial = true; } });
       if (!lifecycle.signal.aborted) return jsonResponse(res, 200, partial ? { events, retryable: true } : { events });
     } catch (error) {
       if (lifecycle.signal.aborted || respondIfContextGraphReadAuthorityUnavailable(res, error)) return;

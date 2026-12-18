@@ -300,7 +300,12 @@ it('distinguishes a failed applied head from an empty scope without changing sta
   await expect(read(graph)).rejects.toMatchObject({ code: 'CATALOG_HEAD_UNAVAILABLE' });
   expect(await read('another-graph')).toEqual([]);
   fixture.setInventory([]);
+  expect(await loadRfc64OperationalAppliedHeadsV1(fixture.storage, filtered)).toEqual([]);
   expect(await read(graph)).toEqual([]);
+  fixture.setInventory([appliedSnapshot(HEAD_A2)]);
+  // Full retirement pruned the association, even though an explicit subset
+  // already completed with the same empty token.
+  await expect(read('another-graph')).rejects.toMatchObject({ code: 'CATALOG_HEAD_UNAVAILABLE' });
 });
 
 describe('RFC-64 operational applied heads', () => {

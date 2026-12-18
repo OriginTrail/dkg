@@ -66,8 +66,15 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
       let allowed = id === undefined;
       if (id !== undefined && canRead) {
         const { signal } = registration.lifetime;
+        // A stalled authority read must not block unrelated frames or
+        // heartbeat delivery. An expired check never authorizes a write.
+        const deadline = new AbortController();
+        const timer = setTimeout(() => deadline.abort(), 5_000);
+        timer.unref?.();
+        const guard = AbortSignal.any([signal, deadline.signal]);
         try {
-          const result = await resolveWithinAbort(() => canRead(id, signal, frame.layers), signal);
+          const decision = await resolveWithinAbort(() => canRead(id, guard, frame.layers), guard).catch(() => false);
+          const result = deadline.signal.aborted ? 'retry' : decision;
           // A VM notification cannot replace a missed SWM refresh for
           // the same graph. Coalesce only equivalent layer selections.
           if (retryKey && !signal.aborted) {
@@ -76,7 +83,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
             } else registration.pending.delete(retryKey);
           }
           allowed = result === true;
-        } catch { allowed = false; }
+        } finally { clearTimeout(timer); }
       }
       if (responses.get(response) !== registration) return;
       if (!allowed && frame.fallback) {

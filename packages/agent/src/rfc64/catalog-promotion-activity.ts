@@ -110,7 +110,7 @@ export async function admitPromotionRead(
 export async function readPeerPromotions(
   agent: Reader, persistence: Rfc64PersistenceV1 | null | undefined, contextGraphId: string, callerAgentAddress?: string, signal?: AbortSignal,
   completeness: 'partial' | 'complete' = 'partial',
-  page?: { onPartial: () => void },
+  page?: { onPartial: () => void; chainEvidenceMode?: 'core-cache' | 'rpc-only' },
 ): Promise<PeerPromotion[]> {
   const admitted = () => admitPromotionRead(agent, contextGraphId, callerAgentAddress, signal);
   if (!contextGraphId || !await admitted()) return [];
@@ -118,7 +118,7 @@ export async function readPeerPromotions(
   const window = page ? 41 : 40;
   let unknown = false;
   const workspace = (keys?: readonly string[]) => agent.query(peerPromotionQuery(agent.peerId, keys, window), {
-    [feedAdmission]: true, contextGraphId, callerAgentAddress, signal, accessDenied: 'error', priority: 'background', source: 'api.query', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
+    [feedAdmission]: true, ...(page?.chainEvidenceMode && { chainEvidenceMode: page.chainEvidenceMode }), contextGraphId, callerAgentAddress, signal, accessDenied: 'error', priority: 'background', source: 'api.query', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
   }).catch(error => {
     if (error instanceof QueryAccessDeniedError) return null;
     throw error;

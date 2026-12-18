@@ -46,7 +46,7 @@ function useRead<T>(
   deps: unknown[] = [],
   intervalMs = 0,
   options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; view?: ViewRead<T> } = {},
-): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; refresh: () => void; invalidate: () => void } {
+): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; refresh: () => void; refreshIfIdle: () => void; invalidate: () => void } {
   const { enabled = true, view } = options;
   const session = view ? viewSession() : undefined;
   const key = view?.key;
@@ -154,6 +154,7 @@ function useRead<T>(
     refreshing: cached !== null,
     error: retention === 'scope' && error?.scope !== scope ? null : error?.message ?? null,
     refresh: load,
+    refreshIfIdle: useCallback(() => { void load(false); }, [load]),
     invalidate: () => {
       if (request.current === null) void load(false);
       else dirty.current = true;

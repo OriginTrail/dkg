@@ -105,7 +105,7 @@ export function ProjectView({ contextGraphId }: ProjectViewProps) {
   // undefined and the view stuck on "Loading context graph…" forever, with no
   // way to tell loading from error and no retry.
   const { data: cgData, error: cgError, loading: cgLoading, refresh: refreshContextGraphs } = useFetch(
-    api.fetchContextGraphs,
+    () => api.fetchContextGraphs(),
     [],
     30_000,
   );

@@ -750,7 +750,11 @@ describe('ProjectView entity detail navigation', () => {
     try {
       read.mockResolvedValueOnce([row('urn:workspace'), row('urn:catalog')])
         .mockRejectedValueOnce(Object.assign(new Error('catalog unavailable'), { status: 503 }))
-        .mockResolvedValue([row('urn:workspace')]);
+        .mockImplementationOnce(async (_id, _signal, partial) => {
+          partial?.();
+          return [row('urn:workspace')];
+        })
+        .mockResolvedValue([row('urn:recovered')]);
       await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
       await flush();
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -761,6 +765,10 @@ describe('ProjectView entity detail navigation', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
       expect(read).toHaveBeenCalledTimes(3);
       expect(query('open-activity-entity').dataset.events).toBe('urn:workspace');
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(query('open-activity-entity').dataset.events).toBe('urn:recovered');
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(read).toHaveBeenCalledTimes(4);
     } finally {
       vi.useRealTimers();
       read.mockRestore();

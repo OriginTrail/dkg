@@ -330,6 +330,24 @@ it('authorizes private SWM refreshes per connected agent, failing closed on erro
   registry.closeAll();
 });
 
+it('times out a stalled frame guard and retries it after unrelated notifications', async () => {
+  vi.useFakeTimers();
+  const registry = createDaemonSseRegistry();
+  try {
+    const client = { write: vi.fn() };
+    const guard = vi.fn(async () => true).mockImplementationOnce(() => new Promise<boolean>(() => {}));
+    registry.add(client as never, guard);
+    registry.broadcastGraph('graph', 'guarded', ['swm']);
+    registry.broadcast('unrelated');
+    await vi.advanceTimersByTimeAsync(5_100);
+    expect(client.write).toHaveBeenCalledWith('unrelated');
+    expect(client.write).not.toHaveBeenCalledWith('guarded');
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(guard).toHaveBeenCalledTimes(2);
+    expect(client.write).toHaveBeenCalledWith('guarded');
+  } finally { registry.closeAll(); vi.useRealTimers(); }
+});
+
 it('keeps independently readable VM and WM invalidations during shared admission outages', async () => {
   const registry = createDaemonSseRegistry();
   const client = { write: vi.fn() };
@@ -434,6 +452,16 @@ it('distinguishes invalid scope, authority outage, and a failed promotion read',
   expect((await post('/api/query/peer-promotions', ' ', {})).status).toBe(400);
   expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, null)).status).toBe(400);
   expect(read).not.toHaveBeenCalled();
+  const endpoint = '/api/query/peer-promotions';
+  expect((await post(endpoint, LOCAL_PRIVATE_CG, { chainEvidenceMode: 'anything' })).status).toBe(400);
+  read.mockImplementationOnce(async (_id, _caller, _signal, page) => {
+    expect(page?.chainEvidenceMode).toBe('core-cache');
+    page!.onPartial();
+    return [{ eventUri: 'urn:partial' } as never];
+  });
+  const partial = await post(endpoint, LOCAL_PRIVATE_CG, { chainEvidenceMode: 'core-cache' });
+  expect(partial.status).toBe(200);
+  expect(JSON.parse(partial.body)).toEqual({ retryable: true, events: [{ eventUri: 'urn:partial' }] });
   vi.spyOn(agent, 'resolveContextGraphReadAuthority').mockResolvedValueOnce({
     outcome: 'unavailable', source: 'legacy-local', reason: 'read-failed', dependency: 'local-state',
   } as never);
@@ -456,6 +484,10 @@ it('distinguishes invalid scope, authority outage, and a failed promotion read',
     outcome: 'unavailable', source: 'legacy-membership', error: new Error('metadata offline'),
   } as never);
   expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).status).toBe(503);
+  swm.mockResolvedValueOnce({ outcome: 'pending', source: 'catalog-authority' });
+  expect((await post(endpoint, LOCAL_PRIVATE_CG, {})).status).toBe(503);
+  swm.mockResolvedValueOnce({ outcome: 'allowed' });
+  expect((await post(endpoint, LOCAL_PRIVATE_CG, {})).status).toBe(200);
   swm.mockResolvedValueOnce({ outcome: 'denied' });
   expect(await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).toMatchObject({ status: 200, body: JSON.stringify({ events: [] }) });
   read.mockRejectedValueOnce(Object.assign(new Error('missing'), { code: 'CATALOG_HEAD_UNAVAILABLE' }));

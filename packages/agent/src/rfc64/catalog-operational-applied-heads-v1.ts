@@ -70,6 +70,10 @@ interface Rfc64OperationalAppliedHeadsCacheV1 {
 const rfc64OperationalAppliedHeadsCachesV1 =
   new WeakMap<Rfc64OperationalAppliedHeadsStorageV1, Rfc64OperationalAppliedHeadsCacheV1>();
 
+// A subset may have the same token as a full inventory (especially an
+// empty list). It must never complete, supersede or retire a full load.
+const filteredHeadCaches = new WeakMap<Rfc64OperationalAppliedHeadsStorageV1, Rfc64OperationalAppliedHeadsCacheV1>();
+
 export function rfc64CatalogTargetScopeKeyV1(input: Readonly<{
   networkId: string;
   contextGraphId: string;
@@ -126,16 +130,18 @@ async function readRfc64OperationalAppliedHeadsV1(
   filtered: boolean,
 ): Promise<AppliedHeadRead> {
   const verified = cache.verifiedByDigest;
+  const other = (filtered ? rfc64OperationalAppliedHeadsCachesV1 : filteredHeadCaches).get(storage)?.verifiedByDigest;
   let complete = true;
   const failed = new Set<string | undefined>();
   // Private readiness reads pass a subset. Omission from that subset is
   // not a retirement and must not erase a previously verified association.
-  const scopeGraphs = new Map<Digest32V1, string | null>(filtered ? cache.scopeGraphs : undefined);
+  const scopeGraphs = new Map<Digest32V1, string | null>();
   const loaded = await mapWithConcurrency(
     snapshots,
     RFC64_OPERATIONAL_STATUS_HEAD_READ_CONCURRENCY_V1,
     async (snapshot): Promise<Readonly<Rfc64OperationalAppliedHeadV1> | null> => {
       const projection = verified.get(snapshot.currentCatalogHeadDigest)
+        ?? other?.get(snapshot.currentCatalogHeadDigest)
         ?? await readRfc64OperationalAppliedHeadProjectionV1(
           storage,
           snapshot.currentCatalogHeadDigest,
@@ -156,7 +162,7 @@ async function readRfc64OperationalAppliedHeadsV1(
   ));
   const read = Object.freeze({ heads, failedGraphs: Object.freeze([...failed]) });
   if (generation === cache.generation) {
-    cache.scopeGraphs = scopeGraphs;
+    if (!filtered) cache.scopeGraphs = scopeGraphs;
     cache.verifiedByDigest = new Map(heads.map(({ snapshot, ...projection }) => [
       snapshot.currentCatalogHeadDigest,
       Object.freeze(projection),
@@ -195,7 +201,8 @@ export async function loadAppliedHeadSnapshot(
   storage: Rfc64OperationalAppliedHeadsStorageV1,
   snapshot?: AppliedCatalogHeadsSnapshotV1,
 ): Promise<AppliedHeadRead> {
-  let cache = rfc64OperationalAppliedHeadsCachesV1.get(storage);
+  const caches = snapshot === undefined ? rfc64OperationalAppliedHeadsCachesV1 : filteredHeadCaches;
+  let cache = caches.get(storage);
   if (cache === undefined) {
     cache = {
       complete: null,
@@ -204,7 +211,7 @@ export async function loadAppliedHeadSnapshot(
       generation: 0,
       scopeGraphs: new Map(),
     };
-    rfc64OperationalAppliedHeadsCachesV1.set(storage, cache);
+    caches.set(storage, cache);
   }
   const { token, heads: snapshots } = snapshot ?? storage.inventory.readAppliedCatalogHeadsSnapshotV1();
   if (cache.complete?.token === token) return cache.complete.read;

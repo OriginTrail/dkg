@@ -158,7 +158,8 @@ export async function admitScopedSharedMemoryRead(
   const shared = await agent.resolveSharedMemoryReadAdmission(contextGraphId, { callerAgentAddress, signal, readAuthority });
   signal?.throwIfAborted();
   agent.assertSharedMemoryQueryReadinessV1(contextGraphId, shared, readAuthority, callerAgentAddress);
-  if (strict === 'feed' && shared.outcome === 'unavailable' && shared.source !== 'read-authority') {
+  if (strict === 'feed' && (shared.outcome === 'pending'
+    || (shared.outcome === 'unavailable' && shared.source !== 'read-authority'))) {
     throw new ContextGraphReadAuthorityUnavailableError(contextGraphId, {
       source: readAuthority?.source ?? 'legacy-local', reason: 'shared-memory-admission-unavailable',
       dependency: shared.source === 'confirmed-metadata' && shared.confirmation.source === 'chain-proof' ? 'chain' : 'local-state',
