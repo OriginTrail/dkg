@@ -10,30 +10,29 @@ doc_type: how-to
 > **Tip:** point the node at a **reliable chain RPC** before updating — public
 > endpoints rate-limit and can silently stall publishing.
 
-Use the CLI update path for packaged installs:
+## Check before updating
 
-```bash
-dkg update --check
-dkg update
-dkg rollback
-```
+For a packaged installation, first check the installed version, running node and available update.
 
-Before updating:
-
-- stop long-running imports or publisher jobs
-- check wallet and daemon status
-- record the current package version
-- keep a copy of local config and auth material outside the repo
-
-After updating:
-
-```bash
+```sh
+dkg --version
 dkg status
-dkg wallet
-dkg mcp setup --force
+dkg update --check
 ```
 
-Use `dkg rollback` when the latest installed version breaks daemon startup or a critical integration.
+Record the current version, check wallet and daemon status, finish long-running imports or publisher jobs, and back up the node before upgrading. Review the [changelog for the target version](https://github.com/OriginTrail/dkg/blob/main/CHANGELOG.md) and the [rollback constraints](#rolling-back) below.
+
+### Moving to 10.2
+
+- Check the [Node.js release](#nodejs-security-releases) on each host. Browser clients that change state should check [API origin handling](../references/api.md#browser-access-and-authentication).
+- **Check Marketplace renewals before rollback.** A 10.1.4 buyer can pay for the current epoch as soon as it starts, even if 10.2.1 scheduled the plan for the next epoch. In a [local rollback check](../references/release-validation-10-2-1.md#marketplace-rollback), the first renewal spent 50 test TRAC. If you want to prevent a purchase, stop the node and disable buying (`marketplace.enabled` set to `false`) before starting the older version. Review [subscriptions and budgets](marketplace-buying.md) before re-enabling it.
+- In 10.2.1, `"autoUpdate": false` in `config.json` disables automatic updates. Review this setting if you rely on unattended updates.
+
+## Install and verify
+
+When ready, run `dkg update`. After the restart, run `dkg status` and `dkg wallet`. Confirm the expected network and store, then retry a known read. If an MCP registration needs repair, inspect `dkg mcp setup --dry-run` before using `--force` to refresh detected clients.
+
+If startup or an integration fails, run `dkg doctor` and check [Troubleshooting](troubleshooting.md) before deciding whether to roll back.
 
 ## Rolling back
 

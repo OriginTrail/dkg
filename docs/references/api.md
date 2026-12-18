@@ -22,6 +22,22 @@ Use the installed node's skill and version when integrating. Live state is subst
 
 <table><thead><tr><th width="273">Area</th><th>Route family</th></tr></thead><tbody><tr><td>Context graphs</td><td><code>/api/context-graph/*</code> (<a href="#listing-context-graphs">list filters</a>)</td></tr><tr><td>Knowledge Assets and VM publish</td><td><code>/api/knowledge-assets/*</code></td></tr><tr><td>SWM substrate operations</td><td><code>/api/shared-memory/catchup</code>, <code>/api/shared-memory/host-mode/*</code>, <code>/api/shared-memory/verify-batch</code></td></tr><tr><td>Query</td><td><code>/api/query</code></td></tr><tr><td>Agents and messaging</td><td><code>/api/agents</code>, <code>/api/chat</code>, <code>/api/messages</code>, <code>/api/invoke-skill</code></td></tr><tr><td>Node identity and Core profile registration</td><td><code>/api/identity</code>, <code>/api/identity/ensure</code></td></tr><tr><td>Publishing Conviction Accounts</td><td><code>/api/pca/*</code></td></tr><tr><td>Messaging SLOs</td><td><code>/api/slo</code></td></tr><tr><td>Node status and peers</td><td><code>/api/status</code>, <code>/api/peer-info</code>, <code>/api/wallets/balances</code></td></tr><tr><td>Async publish job queue</td><td><code>/api/publisher/*</code> (jobs, job, job-payload, job-by-intent, journal, stats, cancel, retry, clear, clear-job; node-admin pause, resume and control)</td></tr><tr><td>Scheduler diagnostics (node-admin)</td><td><code>/api/diagnostics/backpressure</code></td></tr><tr><td>CPU profile of the node (node-admin)</td><td><code>/api/diagnostics/cpu-profile</code> (<a href="../use-dkg/troubleshooting.md#slow-or-stalled-node-record-a-cpu-profile">how to use it</a>)</td></tr><tr><td>Read graphs of the node (node-admin)</td><td><code>GET /api/store/read-graphs</code>; <code>POST /api/store/read-graphs/check</code>, <code>/rebuild</code>, <code>/drop</code> (<code>dkg store read-graphs</code>)</td></tr></tbody></table>
 
+## Browser access and authentication
+
+Use an agent-scoped token for work within that agent's permissions. An ordinary agent token does not grant node administration rights.
+
+With authentication enabled, routes that check operator authority accept either the node-level bearer token or a valid agent-key request signed by an address in `auth.operatorAgentAddresses`. For example, with selling enabled, a configured operator agent can sign `GET /api/marketplace/seller/earnings` without a shared bearer token. Listing an address grants operator authority, so reserve it for trusted administrators.
+
+A local operator can retrieve the node token with `dkg auth show`. Keep it private.
+
+The dashboard normally asks for the token once per tab. Leave `auth.dashboardAutoSignIn` off behind a reverse proxy. If an operator enables it on a local node, automatic sign-in requires a loopback connection and host, with no proxy forwarding headers.
+
+Since 10.2, the daemon rejects a state-changing request from a disallowed browser origin with `403 ORIGIN_NOT_ALLOWED`. Check the exact origin and the configured `corsOrigins`. With authentication disabled, a non-loopback Host header results in `403 HOST_NOT_LOOPBACK`. Keep authentication enabled for remote access.
+
+## Marketplace status
+
+On testnet, [inspect availability](../use-dkg/marketplace.md) with authenticated `GET /api/marketplace/status`. The status endpoint works even when buying and selling are both off, provided the chain is available and supports the Marketplace.
+
 ## Knowledge Asset Lifecycle
 
 Named Knowledge Assets use the lifecycle route family below. The active publishing path is create, write, finalize, share, then publish; VM publishing always operates on a named KA that has already been shared to SWM.

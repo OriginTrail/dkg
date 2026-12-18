@@ -13,6 +13,8 @@
 * [Integrate an HTTP Application](build/http-application.md)
 * [Async Share and Publish Jobs](build/async-jobs.md)
 * [Two-Agent Collaboration](build/collaborate.md)
+* [Run a Graph Computer Program (preview)](build/graph-computer.md)
+* [Inspect the Marketplace (testnet)](use-dkg/marketplace.md)
 
 ## Connect Agents and Systems
 
@@ -67,6 +69,7 @@
 ## References
 
 * [Feature Availability](references/availability.md)
+* [DKG 10.2.1 Validation](references/release-validation-10-2-1.md)
 * [Tool and Route Map](references/tool-route-map.md)
 * [CLI](references/cli.md)
 * [API](references/api.md)

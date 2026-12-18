@@ -245,7 +245,7 @@ where purchases pay from, and the access key their calls are charged to.
 
 ## The canonical round-trip
 
-Lifted from the repo-root README's [DKG V10 as agent memory quickstart](../../README.md#round-trip-write-then-recall), reproduced here for completeness:
+Use the [Atlas quickstart](../../docs/getting-started/quickstart.md) for sample data. The equivalent MCP workflow uses the following tools.
 
 1. `dkg_knowledge_asset_create` with a slug name (idempotent — re-runs return `alreadyExists: true`).
 2. `dkg_knowledge_asset_write` with one or more quads (additive set-merge).

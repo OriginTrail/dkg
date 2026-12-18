@@ -7,7 +7,17 @@ doc_type: how-to
 
 # Paying for Marketplace Services
 
+Start by [checking testnet status](marketplace.md). On 10.2, `dkg marketplace plan set` schedules the next epoch by default. Use `dkg marketplace plan schedule` to inspect renewal payments.
+
 A node with `marketplace.enabled` buys marketplace services for its agents from a standing plan: each service, its monthly amount, the most it pays per unit, and where the TRAC comes from, the buyer wallet or a Conviction Account that granted it. An epoch is 30 days on mainnet and 1 day on testnet.
+
+## Check an immediate addition
+
+An explicit `--add-now` can charge the current subscription **before** the node saves the future plan. A `PlanNotSaved` response or an unchanged schedule leaves the payment outcome uncertain.
+
+1. Check `dkg marketplace subscriptions --epoch current` for the added service and budget. If you have a transaction hash, check its receipt on the selected chain.
+2. If you need to retry during the **same epoch**, repeat the exact request with the original plan file, addition file, options and `--key`. A new key can pay again.
+3. If the epoch has changed, stop and reconcile the original subscription by epoch number and the transaction before deciding what to buy. The CLI now targets a different current epoch.
 
 ## Streaming chat clients
 
@@ -21,7 +31,7 @@ and JSON body.
 
 ## How the node pays
 
-- **Up front, for each epoch.** The plan pays each service's monthly amount when the epoch starts, or when the plan is saved during one. It pays for the next epoch shortly before that epoch begins.
+- **Up front, for each epoch.** Each service has a budget for the paid epoch. The node pays for the next epoch shortly before it begins. An explicit addition to the current epoch is paid immediately.
 - **Unused budget is not refunded.** What a budget has left when its epoch ends is gone. Set each service's amount to what a normal month needs, not to the most a month could ever need.
 - **Pay as you go when a month needs more.** When a service spends faster than its amount allows, the node tops up its budget before it runs out, so its calls go on to the end of the epoch.
 
