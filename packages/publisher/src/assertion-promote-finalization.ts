@@ -92,6 +92,7 @@ export async function finalizeCommittedAssertionPromote(
 
     // Update assertion lifecycle record in _meta: created → promoted
     const promoted = generateAssertionPromotedMetadata({
+      resolvedGraphs: { wm: graphUri, swm: swmGraphUri },
       contextGraphId,
       agentAddress,
       assertionName: name,

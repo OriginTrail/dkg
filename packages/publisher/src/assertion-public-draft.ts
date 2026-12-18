@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: Apache-2.0
+import { ethers } from 'ethers';
+import {
+  GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertSafeIri, assertSafeRdfTerm, isSafeIri,
+  createGraphKnowledgeAssetScope,
+  knowledgeAssetLayerGraphUri, type GraphKnowledgeAssetScope,
+} from '@origintrail-official/dkg-core';
+import { normalizeLiteralTerms, GraphManager, PrivateContentStore, type AtomicWriteGuard, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { readWorkspaceHeadSnapshot } from './workspace-resolution.js';
+import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
+import { planSealCopies, type AssertionSealArchive, type SealSnapshot } from './assertion-seal-archive.js';
+import { matchesReservation, publicDraftFacts, type DraftLifecycle } from './assertion-lifecycle-record.js';
+import { confirmedVmMatcher, displacedVmCopy, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
+import { ASSERTION_NAMED_GRAPH_PREFIX, assertionScopedHasQuads, readAssertionScopedSnapshot } from './assertion-scoped-graphs.js';
+import { draftReceipt, type SealTransition } from './assertion-public-draft-commit.js';
+import { verifyDurableSharedSeal, sharedSealOrder, selectSharedSeal, survivingSealMatches, validateGraphScopedPayloadAgainstSeal } from './assertion-seal-recovery.js';
+
+
+export function validatePublicDraft(quads: readonly Quad[]): Quad[] {
+  const next = quads.map(q => ({ ...q }));
+  if (!next.length || next.some(q => q.graph)) throw new Error('Expected a nonempty public draft without named graphs');
+  function iri(term: string) {
+    if (!isSafeIri(assertSafeIri(term))) throw new Error('Expected an absolute RDF IRI');
+  }
+  for (const q of next) {
+    iri(q.subject);
+    iri(q.predicate);
+    if (q.object.startsWith('"')) assertSafeRdfTerm(q.object);
+    else iri(q.object);
+  }
+  return next;
+}
+
+interface DraftInput {
+  store: TripleStore;
+  contextGraphId: string;
+  lifecycle: DraftLifecycle;
+  previous?: Quad[];
+  state: Exclude<AssertionPromoteState, { kind: 'blocked' }>;
+  snapshot: SealSnapshot;
+  next: Quad[];
+  graph: string;
+  archive: AssertionSealArchive;
+  assertUnsealed(): Promise<void>;
+  readPublic(graph: string): Promise<Quad[]>;
+  readPrivate(scope: GraphKnowledgeAssetScope): Promise<Quad[]>;
+}
+
+function unconfirmed() {
+  return new Error('Offer source does not match the confirmed VM version and reservation');
+}
+
+type DraftPlan = { kind: 'reuse'; current: Quad[]; transition: SealTransition } |
+  { kind: 'replace'; digest: string; storedDigest: string; transition: SealTransition; current: Quad[] };
+
+type PriorSource = { layer: 'local' } | { layer: 'vm' } |
+  { layer: 'swm'; retainedRoot?: string; unknownBase?: boolean };
+
+function priorSource({ phase, vm, swm, vmBase }: ReturnType<typeof publicDraftFacts>, mutable: boolean, hasRecord: boolean): PriorSource {
+  if (phase === 'promoted') return { layer: 'swm' };
+  if (phase === 'created' && swm && swm !== vm && (!vm || vmBase !== vm)) {
+    return { layer: 'swm', retainedRoot: swm, unknownBase: mutable && !!vm && vmBase === undefined };
+  }
+  if (!mutable) throw new Error('Offer source does not match the confirmed VM version and reservation');
+  if (vm) return { layer: 'vm' };
+  if (!hasRecord || phase === 'created' || phase === 'discarded') return { layer: 'local' };
+  throw new Error('Offer source does not match the confirmed VM version and reservation');
+}
+
+function reopenState(input: DraftInput) {
+  const { lifecycle, state } = input;
+  const facts = publicDraftFacts(lifecycle);
+  const { phase, receipt } = facts;
+  let source = priorSource(facts, state.kind === 'mutable', lifecycle.kind !== 'absent');
+  const active = input.snapshot.seals.filter(candidate => input.snapshot.activeSubjects.includes(candidate.subject));
+  const sealedDraft = active.length > 0 && phase === 'created' && state.kind === 'mutable';
+  // Pre-marker VM pulls left a stale SWM pointer but only a VM archive.
+  // Never bypass an available SWM seal or a newer draft receipt. The VM
+  // transition still requires the confirmed version, reservation and payload.
+  if (source.layer === 'swm' && source.unknownBase && !receipt) {
+    const seals = [...eligibleSeals(input)];
+    if (seals.some(({ role, root }) => role === 'original' && root === facts.vm)
+      && !seals.some(({ role, root }) => role !== 'active' && root === facts.swm)) source = { layer: 'vm' };
+  }
+  return { source, active, sealedDraft, created: phase === 'created', receipt, storedReceipt: facts.storedReceipt };
+}
+
+/** Validate every applicable layer under the lifecycle lock before comparing
+ * a sealed successor or a committed receipt with actual WM. */
+export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
+  const { contextGraphId, lifecycle } = input;
+  const { source, active, sealedDraft, created, receipt, storedReceipt } = reopenState(input);
+  if (await assertionScopedHasQuads(input.store, input.graph, 'named-only')) throw new Error('Cannot replace a draft with named graphs');
+  let current: Promise<Quad[]> | undefined;
+  const workingMemory = () => current ??= input.readPublic(input.graph);
+  const privateGraphs = new Set<string>();
+  const privateStore = new PrivateContentStore(input.store, new GraphManager(input.store));
+  for (const { seal } of active) {
+    if (seal.privateTripleCount !== 0 || seal.privateMerkleRoot) throw new Error('Cannot replace a private draft');
+    if (!seal.kaUal || !seal.assertionVersion || seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION)
+      throw unconfirmed();
+    const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
+    if (!matchesReservation(lifecycle, scope)) throw unconfirmed();
+    if ((await input.readPrivate(scope)).length) throw new Error('Cannot replace a private draft');
+    privateGraphs.add(privateStore.knowledgeAssetPrivateGraphUri(contextGraphId, scope));
+    if (sealedDraft) {
+      const graph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.WorkingMemory, scope);
+      if (graph !== input.graph) throw unconfirmed();
+      await validateGraphScopedPayloadAgainstSeal(seal, await workingMemory(), [], 'sealed-wm');
+    }
+  }
+  const digest = draftReceipt(input.next);
+  let backendDigest: Promise<string> | undefined;
+  const submittedAsStored = () => backendDigest ??= storedDraftReceipt(input.store, input.next);
+  // The submission digest remains the idempotency key. Its companion
+  // authenticates the prior stored RDF independently of the next request.
+  const checkPrior = async () => {
+    const wm = await workingMemory();
+    if (!wm.length) return false;
+    const observed = draftReceipt(wm);
+    if (receipt) {
+      if (storedReceipt) return observed === storedReceipt;
+      // Legacy receipts have no companion. Only the original request
+      // supplies enough evidence to reproduce its backend normalization.
+      return observed === receipt || (receipt === digest && observed === await submittedAsStored());
+    }
+    return sealedDraft && observed === digest;
+  };
+  let verified: Promise<boolean> | undefined;
+  const matches = () => verified ??= checkPrior();
+  const transition: SealTransition = source.layer === 'swm' ? await sharedTransition(input, source.retainedRoot, sealedDraft, matches, receipt)
+    : source.layer === 'vm' ? await confirmedTransition(input) : { kind: 'keep', guards: [] };
+  // A successor seal can refer to a different private partition than the
+  // confirmed version. Fence every empty partition whose seal will clear.
+  for (const graph of privateGraphs) {
+    if (!transition.guards.some(g => g.kind === 'graph' && g.graph === graph)) {
+      transition.guards.push({ kind: 'graph', graph, quads: [] });
+    }
+  }
+  if (source.layer === 'local' && !sealedDraft) await input.assertUnsealed();
+  if (created && (receipt ? receipt === digest : sealedDraft) && await matches()) return { kind: 'reuse', current: await workingMemory(), transition };
+  return { kind: 'replace', digest, storedDigest: await submittedAsStored(), transition,
+    current: lifecycle.kind !== 'absent' ? await workingMemory() : [] };
+}
+
+function* eligibleSeals(input: DraftInput, candidates = input.snapshot.seals) {
+  for (const loaded of candidates) {
+    const { seal } = loaded;
+    if (!seal.kaUal || !seal.assertionVersion || seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
+      || seal.kaUal !== input.lifecycle.reservedUal || seal.privateTripleCount !== 0 || seal.privateMerkleRoot) continue;
+    const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
+    if (matchesReservation(input.lifecycle, scope)) yield {
+      loaded, scope, role: input.archive.role(loaded.subject),
+      root: JSON.stringify(ethers.hexlify(seal.merkleRoot).slice(2)),
+    };
+  }
+}
+
+async function sharedTransition(
+  input: DraftInput, retainedRoot: string | undefined, sealedDraft: boolean, matches: () => Promise<boolean>, receipt?: string,
+): Promise<SealTransition> {
+  const { state, archive } = input;
+  const complete = input.lifecycle.bindings.some(row => row.p === SWM_SHARE_COMPLETE_PRED);
+  const order = sharedSealOrder(input.snapshot);
+  const candidates = sealedDraft || state.kind === 'swm-seal-unavailable' ? order.archived : order.candidates;
+  const selected = await selectSharedSeal(eligibleSeals(input, candidates), async ({ loaded, role, root, scope }): Promise<SealTransition | undefined> => {
+    if (state.kind === 'swm-seal-unavailable' && !survivingSealMatches(input.snapshot, loaded, 'interrupted')) return undefined;
+    // Discard clears the completion flag. Reopening still needs both the
+    // retained pointer and a matching durable head, in either archive slot.
+    const retained = role !== 'active' && state.kind === 'mutable' && retainedRoot === root;
+    if (!complete && !retained && !(sealedDraft && role === 'shared')) return undefined;
+    // Snapshot the physical partitions before verification. A delayed MODIFY
+    // must still see the same workspace head and exact public payload.
+    const swm = knowledgeAssetLayerGraphUri(input.contextGraphId, MemoryLayer.SharedWorkingMemory, scope);
+    const manager = new GraphManager(input.store);
+    const workspace = await readWorkspaceHeadSnapshot({
+      store: input.store, graphManager: manager, contextGraphId: input.contextGraphId, kaUal: scope.ual,
+    });
+    const guards: AtomicWriteGuard[] = [
+      { kind: 'graph', graph: new PrivateContentStore(input.store, manager).knowledgeAssetPrivateGraphUri(input.contextGraphId, scope), quads: [] },
+    ];
+    // Verify the hydrated payload but compare the exact physical rows from
+    // that same read, including any blob references, in the atomic UPDATE.
+    const { quads: publicRows, stored } = await readAssertionScopedSnapshot(input.store, swm);
+    const proof = await verifyDurableSharedSeal({
+      store: input.store, graphManager: manager, contextGraphId: input.contextGraphId, lifecycle: input.lifecycle,
+      archived: loaded, operationId: state.kind === 'swm-seal-unavailable' ? state.operationId : undefined,
+      workspace, readPrivateQuads: input.readPrivate, projection: { graph: swm, quads: publicRows, stored },
+    });
+    if (proof) {
+      const { copies, guards: predecessor } = await planSealCopies(archive, proof.loadedSeal, 'swm', () =>
+        displacedVmCopy({
+          store: input.store, contextGraphId: input.contextGraphId,
+          readPrivateQuads: input.readPrivate,
+        }, archive, input.lifecycle, input.snapshot.seals));
+      guards.push(...predecessor, ...proof.guards);
+      return { kind: 'shared', guards, copies, root: ethers.hexlify(loaded.seal.merkleRoot) };
+    }
+    // Only a committed draft may outlive its prior SWM projection. Never
+    // treat a partial, changed or private projection as retired.
+    if (retained && receipt) {
+      if (!publicRows.length && !await assertionScopedHasQuads(input.store, swm) && !(await input.readPrivate(scope)).length) {
+        guards.push(...workspace.guards, { kind: 'empty-prefix', prefix: swm + ASSERTION_NAMED_GRAPH_PREFIX },
+          { kind: 'graph', graph: swm, quads: [] });
+        if (await matches()) return { kind: 'retire-shared', guards };
+      }
+    }
+    return undefined;
+  });
+  if (selected) return selected;
+  if (state.kind === 'swm-seal-unavailable') throw state.error;
+  throw new Error('Cannot verify the current SWM offer');
+}
+
+async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
+  const { contextGraphId, previous } = input;
+  const confirmation = await confirmedVmMatcher(input.store, contextGraphId, input.lifecycle);
+  if (!confirmation) throw unconfirmed();
+  const matching = [...eligibleSeals(input)].filter(({ loaded }) => confirmation.matches(loaded.seal));
+  // A shared-only proof cannot authenticate a cached VM projection. Prefer
+  // the matching active or VM seal if both survived interrupted cleanup.
+  const candidate = matching.find(({ role }) => role !== 'shared') ?? matching[0];
+  if (candidate) {
+    const { loaded, role, scope } = candidate;
+    const { seal } = loaded;
+    const layer = await readExactAssertionLayer({
+      store: input.store, contextGraphId, sourceLayer: 'vm', readPrivateQuads: input.readPrivate,
+    }, seal, scope);
+    if (layer.privateCount) throw new Error('Expected a public-only source');
+    const privateGraph = new PrivateContentStore(input.store, new GraphManager(input.store))
+      .knowledgeAssetPrivateGraphUri(contextGraphId, scope);
+    const guards: AtomicWriteGuard[] = [{ kind: 'graph', graph: privateGraph, quads: [] }];
+    try {
+      await layer.validate();
+      guards.push(...layer.guards);
+    } catch (error) {
+      // A shared-only proof needs live VM payload as well as exact confirmation.
+      if (!previous || role === 'shared') throw error;
+      await validateGraphScopedPayloadAgainstSeal(seal, previous, [], 'local-vm-copy');
+    }
+    return { kind: 'vm', guards, guard: confirmation.guard, copies: (await planSealCopies(input.archive, loaded, 'vm', async () => undefined)).copies, root: ethers.hexlify(seal.merkleRoot) };
+  }
+  throw unconfirmed();
+}
+
+// Ask this backend how it represents typed terms before committing.
+// Lexical stores keep their exact spelling and no JS number conversion occurs.
+async function storedDraftReceipt(store: TripleStore, next: Quad[]): Promise<string> {
+  const terms = [...new Set(next.map(q => q.object).filter(term => term.startsWith('"') && term.includes('"^^<')))];
+  if (!terms.length) return draftReceipt(next);
+  const normalized = await normalizeLiteralTerms(store, terms);
+  return draftReceipt(next.map(q => ({ ...q, object: normalized.get(q.object) ?? q.object })));
+}

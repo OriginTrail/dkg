@@ -1,3 +1,4 @@
+import { isLiteralNormalization } from './normalize-literal-terms.js';
 import { dispatchSubjectProjection, type PreparedSubjectProjection } from './subject-projection.js';
 import { readGraphInventory, readGraphInventoryByPrefix, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import type { AtomicAssetReplacement } from './atomic-asset-group.js';
@@ -244,6 +245,9 @@ export class SharedMemoryLiteralBlobStore implements TripleStoreDecorator {
   }
 
   async query(sparql: string, options?: QueryOptions): Promise<QueryResult> {
+    // This graph-free VALUES table asks for the backend's lexical terms.
+    // There is no stored object to expand or blob placeholder to hydrate.
+    if (isLiteralNormalization(sparql, options)) return this.inner.query(sparql, options);
     const rewritten = this.rewriteLargeLiteralConstants(sparql);
     if (!rewritten) {
       const result = await this.inner.query(sparql, options);
@@ -380,10 +384,14 @@ export class SharedMemoryLiteralBlobStore implements TripleStoreDecorator {
       const bindings = await map(result.bindings, async row => Object.fromEntries(
         await map(Object.entries(row), async ([key, value]) => [key, await term(value)]),
       ));
-      return { type: 'bindings', bindings } satisfies SelectResult;
+      return { type: 'bindings', bindings,
+        ...(options?.includeStoredTerms && { storedBindings: result.storedBindings ?? result.bindings }),
+      } satisfies SelectResult;
     }
     const quads = await map(result.quads, async quad => ({ ...quad, object: await term(quad.object) }));
-    return { type: 'quads', quads } satisfies ConstructResult;
+    return { type: 'quads', quads,
+      ...(options?.includeStoredTerms && { storedQuads: result.storedQuads ?? result.quads }),
+    } satisfies ConstructResult;
   }
 
   private async hydrateTerm(term: string, cache: Map<string, Promise<string>>, budget: LiteralHydrationBudget, signal?: AbortSignal): Promise<string> {

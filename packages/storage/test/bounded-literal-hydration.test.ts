@@ -79,3 +79,31 @@ it.each(['bindings', 'quads'])('hydrates independent unbounded %s blobs concurre
   expect(result.type === 'bindings' ? result.bindings.map(row => row.o) : result.type === 'quads' ? result.quads.map(q => q.object).sort() : [])
     .toEqual(kind === 'bindings' ? values : [...values].sort());
 });
+
+it('returns stored bindings and quads from the same snapshot only on request', async () => {
+  const raw = new OxigraphStore();
+  const store = new SharedMemoryLiteralBlobStore(raw, { blobDir: await directory(), thresholdBytes: 100 });
+  cleanup.push(() => store.close());
+  const graph = 'urn:graph:offer/_shared_memory/1';
+  const object = JSON.stringify('0x' + '11'.repeat(65));
+  await store.insert([{ graph, subject: 'urn:offer', predicate: 'urn:signature', object }]);
+  const where = `WHERE { GRAPH <${graph}> { ?s ?p ?o } }`;
+  for (const query of ['SELECT ?o ' + where, 'CONSTRUCT { ?s ?p ?o } ' + where]) {
+    const physical = await raw.query(query);
+    const plain = await store.query(query);
+    const queryStore = vi.spyOn(raw, 'query');
+    const guarded = await store.query(query, { includeStoredTerms: true });
+    expect(queryStore).toHaveBeenCalledTimes(1);
+    queryStore.mockRestore();
+    if (physical.type === 'bindings') {
+      expect(plain).toEqual({ type: 'bindings', bindings: [{ o: object }] });
+      expect(guarded).toEqual({ ...plain, storedBindings: physical.bindings });
+    } else if (physical.type === 'quads') {
+      expect(plain).not.toHaveProperty('storedQuads');
+      expect(plain).toMatchObject({ quads: [{ object }] });
+      expect(guarded).toEqual({ ...plain, storedQuads: physical.quads });
+    } else throw new Error('Unexpected result');
+    await expect(store.query(query, { includeStoredTerms: true, maxLiteralHydrationBytes: 32 }))
+      .rejects.toMatchObject({ code: 'STORE_RESPONSE_TOO_LARGE' });
+  }
+});

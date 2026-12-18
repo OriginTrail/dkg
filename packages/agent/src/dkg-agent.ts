@@ -570,6 +570,7 @@ import { ContextGraphMethods } from './dkg-agent-context-graph.js';
 import { ContextGraphNameResolutionMethods } from './dkg-agent-cg-name-resolution.js';
 import { ContextGraphOnChainIdMethods } from './dkg-agent-cg-on-chain-id.js';
 import { ImportedArtifactMethods } from './imported-artifact.js';
+import { withOfferPublication } from './internal/offer-publication.js';
 // Public surface re-exported so external consumers that import directly
 // from `./dkg-agent.js` keep working. The new file `dkg-agent-types.ts`
 // is the canonical home; `packages/agent/src/index.ts` re-exports from
@@ -3699,6 +3700,48 @@ export class DKGAgent extends DKGAgentBase {
         schemeVersion: opts?.schemeVersion,
       });
     }
+    type OfferRows = readonly import('@origintrail-official/dkg-storage').Quad[];
+    type DraftOwner = { agentAddress: string };
+    async function replaceDraft(publication: symbol, contextGraphId: string, name: string, quads: OfferRows, previous?: OfferRows) {
+      // Keep the local lifecycle under its peer ID. Its KA reservation
+      // belongs to the same signer the publisher uses at finalization.
+      const signer = agentAddress === agent.peerId ? await agent.publisher.publisherFallbackAuthorAddress() : agentAddress;
+      const { allocateKaNumber } = resolveAuthorAndAllocator(signer);
+      return agent.publisher.assertionReplacePublicDraft(contextGraphId, name, agentAddress, quads, previous, allocateKaNumber, publication);
+    }
+    async function promoteDraft(publication: symbol, contextGraphId: string, name: string, next: OfferRows, prior?: OfferRows): Promise<DraftOwner> {
+      const assertion = agent.assertion;
+      const replace = () => replaceDraft(publication, contextGraphId, name, next, prior);
+      let owner: { agentAddress: string } | undefined;
+      try {
+        owner = await replace();
+        await assertion.promote(contextGraphId, name, owner);
+        return owner;
+      } catch (error) {
+        if (!(error instanceof Error) || !('code' in error) || error.code !== 'KA_PROMOTE_RECOVERY_REQUIRED') throw error;
+        if (!owner) {
+          if (!('draftAuthor' in error) || typeof error.draftAuthor !== 'string'
+            || (isAllocatableKaAuthorV1(agentAddress) ? error.draftAuthor.toLowerCase() !== agentAddress.toLowerCase()
+              : error.draftAuthor !== agentAddress)) throw error;
+          owner = { agentAddress: error.draftAuthor };
+        }
+        await assertion.promote(contextGraphId, name, owner);
+      }
+      const staged = await replace();
+      await assertion.promote(contextGraphId, name, staged);
+      return staged;
+    }
+
+    // Every entry point captures the request before waiting for this offer.
+    // The lock remains held until any requested VM confirmation completes.
+    function withOffer<T>(contextGraphId: string, name: string, quads: OfferRows, previous: OfferRows | undefined,
+      operation: (publication: symbol, cg: string, name: string, next: OfferRows, prior?: OfferRows) => Promise<T>): Promise<T> {
+      const next = quads.map(row => ({ ...row }));
+      const prior = previous?.map(row => ({ ...row }));
+      return agent.publisher.withDraftPublication(contextGraphId, name, undefined, publication =>
+        withOfferPublication(agent.store, contextGraphId, name, { seller: publication }, () =>
+          operation(publication, contextGraphId, name, next, prior)));
+    }
     return {
       async create(
         contextGraphId: string,
@@ -3791,6 +3834,20 @@ export class DKGAgent extends DKGAgentBase {
       async queryPrivate(contextGraphId: string, name: string, opts?: { subGraphName?: string; agentAddress?: string }): Promise<import('@origintrail-official/dkg-storage').Quad[]> {
         const queryAgentAddress = opts?.agentAddress ?? agentAddress;
         return agent.publisher.assertionQueryPrivate(contextGraphId, name, queryAgentAddress, opts?.subGraphName);
+      },
+      /** Local seller replacement. The previous signed payload is only proof of a confirmed VM copy. */
+      async replacePublicDraft(contextGraphId: string, name: string, quads: OfferRows, previous?: OfferRows) {
+        return withOffer(contextGraphId, name, quads, previous, replaceDraft);
+      },
+      /** Resume at most one interrupted promotion, then promote as the stored owner. */
+      replaceAndPromotePublicDraft(contextGraphId: string, name: string, quads: OfferRows, previous?: OfferRows): Promise<DraftOwner> {
+        return withOffer(contextGraphId, name, quads, previous, promoteDraft);
+      },
+      publishPublicDraft(contextGraphId: string, name: string, quads: OfferRows, previous?: OfferRows) {
+        return withOffer(contextGraphId, name, quads, previous, async (publication, cg, draft, next, prior) => {
+          const owner = await promoteDraft(publication, cg, draft, next, prior);
+          return agent.publishFromFinalizedAssertion(contextGraphId, name, owner, publication);
+        });
       },
       /** Re-open a sealed rootless KA from its exact SWM/VM graph. */
       async pullFrom(

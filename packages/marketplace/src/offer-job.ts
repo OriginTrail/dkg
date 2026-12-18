@@ -71,7 +71,8 @@ export interface OfferAssets {
   /** The graph's id, as the node's settings name it: what was published is kept by it. */
   contextGraphId: string;
   /** Publish `quads` as the asset `name`: the first time, or as an update of the one published under it. */
-  publish(name: string, quads: OfferQuad[]): Promise<{ kaId: bigint }>;
+  /** The last confirmed offer can seed a replacement only if it still matches the asset's VM seal. */
+  publish(name: string, quads: OfferQuad[], previous?: OfferQuad[]): Promise<{ kaId: bigint }>;
   /** Finish the catalog's record of a confirmed publish, from the evidence its error carried. */
   recover(evidence: unknown): Promise<void>;
 }
@@ -449,7 +450,7 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
     if (published && kind.sameTerms(published, desired) && kind.signerOf(gate.domain, published)?.toLowerCase() === this.deps.signer.toLowerCase()) return;
     const offer = await kind.sign(this.deps.chain, this.deps.signer, gate.domain, { ...desired, signedAt: Math.max(times.now, (published?.signedAt ?? 0) + 1) } as Omit<O, 'signature'>);
     try {
-      const { kaId } = await this.deps.assets.publish(`offer-${serviceId}`, kind.quads(offer));
+      const { kaId } = await this.deps.assets.publish(`offer-${serviceId}`, kind.quads(offer), published && kind.quads(published));
       await this.save(serviceId, { kaId: kaId.toString(), offer: kind.toWire(offer) });
     } catch (err) {
       // Confirmed on chain, its catalog record owed: kept as published, and finished at the next run, never sent again.

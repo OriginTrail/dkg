@@ -17,8 +17,8 @@ import {
   generateEd25519Keypair,
   knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
-import { GraphManager, PrivateContentStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
-import { DKGPublisher, TripleStoreAsyncPromoteQueue, assertionScopedGraphUri } from '../src/index.js';
+import { ChangelogStore, GraphManager, PrivateContentStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { DKGPublisher, TripleStoreAsyncPromoteQueue, assertionScopedGraphUri, computeFlatKCRootV10 } from '../src/index.js';
 import { resolveKnowledgeAssetWorkspaceHead, storeKnowledgeAssetWorkspaceHead, storeKnowledgeAssetOperationPublicQuads } from '../src/workspace-resolution.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 
@@ -51,6 +51,8 @@ function legacySeal(rootEntities: string[]): Quad[] {
 describe('rootless assertionPullFrom', () => {
   const sealPredicates = Object.values(ASSERTION_SEAL_PREDICATES);
   async function interruptClear(publisher: DKGPublisher, store: TripleStore, boundary: number) {
+    const capability = Object.getOwnPropertyDescriptor(store, 'atomicSparqlModify');
+    Object.defineProperty(store, 'atomicSparqlModify', { configurable: true, value: false });
     const original = store.deleteByPatternWithoutCount!.bind(store);
     const subjects = new Set([contextGraphAssertionUri(CG, AGENT, NAME), await publisher.wmGraphUri(CG, AGENT, NAME)]);
     let deleted = 0;
@@ -65,9 +67,13 @@ describe('rootless assertionPullFrom', () => {
       }
       return original(pattern, options);
     });
-    await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm'))
-      .rejects.toThrow('injected active-seal clear failure');
-    fault.mockRestore();
+    try {
+      await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).rejects.toThrow('injected active-seal clear failure');
+    } finally {
+      fault.mockRestore();
+      if (capability) Object.defineProperty(store, 'atomicSparqlModify', capability);
+      else Reflect.deleteProperty(store, 'atomicSparqlModify');
+    }
   }
 
   it('checks the exact source pin even through partial-seal recovery (#3350)', async () => {
@@ -120,7 +126,7 @@ describe('rootless assertionPullFrom', () => {
       await interruptClear(publisher, store, 4);
       const meta = contextGraphMetaUri(CG);
       const subject = contextGraphAssertionUri(CG, AGENT, NAME);
-      const archive = `${subject}/_recovery_seal`;
+      const archive = `${subject}/_recovery_seal/swm`;
       const privateGraph = contextGraphPrivateUri(CG);
       const swmMeta = new GraphManager(store).sharedMemoryMetaUri(CG);
       const lifecycle = assertionLifecycleUri(CG, AGENT, NAME);
@@ -163,6 +169,13 @@ describe('rootless assertionPullFrom', () => {
     const finalized = await seedShared(publisher, store);
     await interruptClear(publisher, store, 4);
     const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(finalized.kaUal, 1));
+    const meta = contextGraphMetaUri(CG);
+    const confirmed = (n: number) => q(finalized.kaUal, DKG + 'assertionVersion', `"${n}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta);
+    await store.insert([
+      q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(finalized.merkleRoot.slice(2)), meta),
+      q(finalized.kaUal, DKG + 'merkleRoot', JSON.stringify(finalized.merkleRoot.slice(2)), meta),
+      q(finalized.kaUal, DKG + 'status', '"confirmed"', meta), confirmed(1),
+    ]);
     await store.insert(finalized.publicQuads.map((quad) => ({ ...quad,
       object: '"Different same-count VM payload"', graph: assertionScopedGraphUri(vm, quad.graph) })));
     await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'vm')).rejects.toThrow('Merkle mismatch');
@@ -170,6 +183,24 @@ describe('rootless assertionPullFrom', () => {
     const reads = vi.spyOn(store, 'query');
     await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).resolves.toMatchObject({ seededPublic: 2 });
     expect(reads.mock.calls.filter(([query]) => query.includes('CONSTRUCT') && query.includes(`GRAPH <${sourceGraph}>`))).toHaveLength(1);
+  });
+
+  it.each([1, 2])('checks confirmed VM version %i after interrupted SWM clear', async version => {
+    const { publisher, store } = await makePublisher();
+    const source = await seedShared(publisher, store);
+    await interruptClear(publisher, store, 4);
+    const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(source.kaUal, 1));
+    const meta = contextGraphMetaUri(CG);
+    await store.insert([
+      ...source.publicQuads.map(row => ({ ...row, graph: assertionScopedGraphUri(vm, row.graph) })),
+      q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(source.merkleRoot.slice(2)), meta),
+      q(source.kaUal, DKG + 'merkleRoot', JSON.stringify(source.merkleRoot.slice(2)), meta),
+      q(source.kaUal, DKG + 'status', '"confirmed"', meta),
+      q(source.kaUal, DKG + 'assertionVersion', `"${version}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta),
+    ]);
+    const pull = publisher.assertionPullFrom(CG, NAME, AGENT, 'vm');
+    if (version === 1) await expect(pull).resolves.toMatchObject({ assertionVersion: '1' });
+    else await expect(pull).rejects.toMatchObject({ code: 'UNSEALED_PULL_FROM_BLOCKED' });
   });
 
   it('refuses a coherent newer SWM head with the same content and a consumed lifecycle pointer (#3332)', async () => {
@@ -193,6 +224,31 @@ describe('rootless assertionPullFrom', () => {
     expect(await store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o')).toEqual(before);
   });
 
+  it.each([false, true])('checks surviving seal fields before replacing interrupted SWM, conflict %s', async conflict => {
+    const { publisher, store } = await makePublisher();
+    await seedShared(publisher, store);
+    await interruptClear(publisher, store, 4);
+    const subject = contextGraphAssertionUri(CG, AGENT, NAME);
+    const graph = contextGraphMetaUri(CG);
+    const predicate = ASSERTION_SEAL_PREDICATES.AUTHOR_SCHEME_VERSION;
+    const original = subject + '/_recovery_seal';
+    await store.update(`WITH <${contextGraphPrivateUri(CG)}>
+      INSERT { <${original}> ?p ?o } WHERE { <${original}/swm> ?p ?o }`);
+    const next = [q(ENTITY_3, SCHEMA, '"Replacement"')];
+    const replace = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
+    if (conflict) {
+      await store.deleteByPattern({ graph, subject, predicate });
+      await store.insert([q(subject, predicate, '"2"^^<http://www.w3.org/2001/XMLSchema#integer>', graph)]);
+      const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+      const before = await snapshot();
+      await expect(replace()).rejects.toMatchObject({ code: 'KA_PROMOTE_RECOVERY_REQUIRED', draftAuthor: AGENT });
+      expect(await snapshot()).toEqual(before);
+    } else {
+      await replace();
+      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(next.map(key));
+    }
+  });
+
   it('recovers when the completed lifecycle operation pointer was consumed (#3332)', async () => {
     const { publisher, store } = await makePublisher();
     await seedShared(publisher, store);
@@ -200,26 +256,6 @@ describe('rootless assertionPullFrom', () => {
     for (const predicate of [`${DKG}shareOperationId`, `${DKG}promoteOperationIntent`]) {
       await store.deleteByPattern({ graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AGENT, NAME), predicate });
     }
-    await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).resolves.toMatchObject({ seededPublic: 2 });
-  });
-
-  it.each(['delete', 'insert'])('retries failed archive replacement at %s without clearing the active seal (#3332)', async (stage) => {
-    const { publisher, store } = await makePublisher();
-    await seedShared(publisher, store);
-    const archive = `${contextGraphAssertionUri(CG, AGENT, NAME)}/_recovery_seal`;
-    const originalDelete = store.deleteByPatternWithoutCount.bind(store);
-    const originalInsert = store.insert.bind(store);
-    const fault = stage === 'delete'
-      ? vi.spyOn(store, 'deleteByPatternWithoutCount').mockImplementation(async (pattern, options) => {
-        if (pattern.subject === archive) throw new Error('injected archive failure');
-        return originalDelete(pattern, options);
-      })
-      : vi.spyOn(store, 'insert').mockImplementation(async (quads, options) => {
-        if (quads.some((quad) => quad.subject === archive)) throw new Error('injected archive failure');
-        return originalInsert(quads, options);
-      });
-    await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).rejects.toThrow('injected archive failure');
-    fault.mockRestore();
     await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).resolves.toMatchObject({ seededPublic: 2 });
   });
 
@@ -514,6 +550,64 @@ describe('rootless assertionPullFrom', () => {
       .toEqual(new Set(finalized.privateQuads.map(key)));
   });
 
+  it.each(['unchanged', 'edited', 'unrelated', 'cleanup', 'cleanup-edited', 'cleanup-reply', 'cleanup-retry-reply'])('finishes an interrupted VM base insert only on the original draft (%s)', async mode => {
+    const { publisher, store } = await makePublisher();
+    const finalized = await seedShared(publisher, store, { publicQuads: [q(ENTITY_1, SCHEMA, '"first"')] });
+    const scope = createGraphKnowledgeAssetScope(finalized.kaUal, finalized.assertionVersion);
+    const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, scope);
+    await store.insert(finalized.publicQuads.map(row => ({ ...row, graph })));
+    await store.dropGraph(finalized.sharedGraphUri);
+    const insert = store.insert.bind(store);
+    const remove = store.delete.bind(store);
+    let attempts = 0;
+    const broken = mode.startsWith('cleanup') ? vi.spyOn(store, 'delete').mockImplementation(async rows => {
+      if (rows.some(row => row.predicate.endsWith('/draftVmBasePending'))) {
+        if (mode === 'cleanup-reply' || (mode === 'cleanup-retry-reply' && attempts++ > 0)) await remove(rows);
+        throw new Error('marker unavailable');
+      }
+      return remove(rows);
+    }) : vi.spyOn(store, 'insert').mockImplementation(async rows => {
+      if (rows.some(row => row.predicate.endsWith('/draftVmBase'))) throw new Error('marker unavailable');
+      return insert(rows);
+    });
+    const pull = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm');
+    try {
+      if (mode.endsWith('reply')) {
+        if (mode === 'cleanup-retry-reply') await expect(pull()).rejects.toThrow('marker unavailable');
+        await expect(pull()).resolves.toMatchObject({ fromLayer: 'vm', seededPublic: 1 });
+        await expect(pull()).rejects.toMatchObject({ code: 'WM_DRAFT_CONFLICT' });
+        expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(finalized.publicQuads.map(key));
+        return;
+      }
+      await expect(pull()).rejects.toThrow('marker unavailable');
+    }
+    finally { broken.mockRestore(); }
+    if (mode === 'unrelated') {
+      await store.deleteByPattern({ graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AGENT, NAME),
+        predicate: DKG + 'draftVmBasePending' });
+      const read = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+      const before = await read();
+      await expect(pull()).rejects.toMatchObject({ code: 'WM_DRAFT_CONFLICT' });
+      expect(await read()).toEqual(before);
+    } else if (mode.endsWith('edited')) {
+      await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_2, SCHEMA, '"later"')]);
+      await expect(pull()).rejects.toMatchObject({ code: 'WM_DRAFT_CONFLICT' });
+      expect(await publisher.assertionQuery(CG, NAME, AGENT)).toContainEqual(expect.objectContaining({ subject: ENTITY_2 }));
+    } else {
+      const before = await publisher.assertionQuery(CG, NAME, AGENT);
+      expect(before.map(key)).toEqual(finalized.publicQuads.map(key));
+      await expect(pull()).resolves.toMatchObject({ fromLayer: 'vm', seededPublic: 1 });
+      expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual(before);
+      const base = await store.query(`SELECT ?root ?pending WHERE { GRAPH <${contextGraphMetaUri(CG)}> {
+        <${assertionLifecycleUri(CG, AGENT, NAME)}> <${DKG}draftVmBase> ?root .
+        OPTIONAL { <${assertionLifecycleUri(CG, AGENT, NAME)}> <${DKG}draftVmBasePending> ?pending }
+      } }`);
+      expect(base).toMatchObject({ type: 'bindings', bindings: [{ root: JSON.stringify(finalized.merkleRoot.slice(2)) }] });
+      if (base.type === 'bindings') expect(base.bindings[0]?.pending).toBeUndefined();
+      await expect(pull()).rejects.toMatchObject({ code: 'WM_DRAFT_CONFLICT' });
+    }
+  });
+
   it('reads only the UAL-derived VM graph, never broad VM or data-graph decoys', async () => {
     const { publisher, store } = await makePublisher();
     const finalized = await seedShared(publisher, store, {
@@ -545,7 +639,7 @@ describe('rootless assertionPullFrom', () => {
     expect(draft.some((quad) => quad.subject.includes('decoy'))).toBe(false);
   });
 
-  it('recovers confirmed VM v1 after finalizing and discarding an unpublished v2 edit', async () => {
+  it.each(['discard', 'interrupted SWM clear', 'lost VM archive readback', 'same-size edit', 'legacy same-size edit'])('recovers confirmed VM v1 after v2 %s', async action => {
     const { publisher, store } = await makePublisher();
     const v1 = await seedShared(publisher, store, {
       publicQuads: [q(ENTITY_1, SCHEMA, '"Confirmed version one"')],
@@ -592,8 +686,79 @@ describe('rootless assertionPullFrom', () => {
     });
     expect(v2.publicQuads).toHaveLength(2);
 
-    await publisher.assertionDiscard(CG, NAME, AGENT);
-    const reopened = await publisher.assertionPullFrom(CG, NAME, AGENT, 'vm');
+    if (action === 'discard') {
+      await publisher.assertionDiscard(CG, NAME, AGENT);
+    } else {
+      await store.insert([
+        q(v1.kaUal, DKG + 'merkleRoot', JSON.stringify(v1.merkleRoot.slice(2)), metaGraph),
+        q(v1.kaUal, DKG + 'status', '"confirmed"', metaGraph),
+        q(v1.kaUal, DKG + 'assertionVersion', '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', metaGraph),
+      ]);
+      await publisher.assertionPromote(CG, NAME, AGENT);
+      if (action.endsWith('same-size edit')) {
+        await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+        const graph = await publisher.wmGraphUri(CG, AGENT, NAME);
+        await store.replaceGraph(graph, v2.publicQuads.map(row => ({ ...row, graph,
+          object: row.subject === ENTITY_2 ? '"Not yet shared"' : row.object,
+        })));
+        const edited = await finalizeRootlessAssertionForTest({
+          publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT, assertionVersion: 2,
+        });
+        expect(edited.publicQuads).toHaveLength(2);
+        expect(edited.publicQuads.some(row => row.object === '"Not yet shared"')).toBe(true);
+        if (action === 'legacy same-size edit') {
+          // Older pulls kept the confirmed predecessor but no SWM seal slot.
+          const original = sealSubject + '/_recovery_seal';
+          const archive = contextGraphPrivateUri(CG);
+          await store.deleteByPattern({ graph: archive, subject: original + '/swm' });
+          const hasRoot = (subject: string) => store.query(
+            `ASK { GRAPH <${archive}> { <${subject}> <${ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT}> ?root } }`);
+          expect(await hasRoot(original)).toMatchObject({ type: 'boolean', value: true });
+          expect(await hasRoot(original + '/swm')).toMatchObject({ type: 'boolean', value: false });
+          const root = Buffer.from(computeFlatKCRootV10(edited.publicQuads, [])).toString('hex');
+          const link = q(lifecycle, DKG + 'swmCurrentAssertion', JSON.stringify(root), metaGraph);
+          await store.insert([link]);
+          await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' }))
+            .rejects.toThrow(/Merkle mismatch/);
+          await store.delete([link]);
+        }
+      } else if (action === 'lost VM archive readback') {
+        const apply = store.update.bind(store);
+        vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+          await apply(...args);
+          vi.spyOn(store, 'query').mockRejectedValueOnce(new Error('archive readback failed'));
+        });
+        await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'vm'))
+          .rejects.toMatchObject({ code: 'ASSERTION_WRITE_UNCONFIRMED' });
+        const shared = await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+        expect(String(shared.assertionVersion)).toBe('2');
+        expect(new Set((await publisher.assertionQuery(CG, NAME, AGENT)).map(key))).toEqual(new Set(v2.publicQuads.map(key)));
+        await publisher.assertionDiscard(CG, NAME, AGENT);
+      } else {
+        await interruptClear(publisher, store, 4);
+        // The interrupted SWM proof authorizes the independent VM copy.
+        // A head change after verification must abort the archive as well.
+        const head = v1.kaUal + '#dkg-swm-head';
+        const swmMeta = new GraphManager(store).sharedMemoryMetaUri(CG);
+        const snapshot = () => store.query(`SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o }
+          FILTER(STRSTARTS(STR(?s), "${sealSubject}")) } ORDER BY ?g ?s ?p ?o`);
+        const before = await snapshot();
+        const apply = store.update.bind(store);
+        const stale = q(head, DKG + 'assertionVersion', '"999"', swmMeta);
+        const late = vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+          await store.insert([stale]);
+          return apply(...args);
+        });
+        try {
+          await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'vm')).rejects.toThrow(/archiv|changed|confirm/i);
+          expect(late).toHaveBeenCalledOnce();
+          expect(await snapshot()).toEqual(before);
+          expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual([]);
+        } finally { late.mockRestore(); await store.delete([stale]); }
+      }
+    }
+    const reopened = await publisher.assertionPullFrom(CG, NAME, AGENT, 'vm',
+      action.endsWith('same-size edit') ? { onConflict: 'replace' } : undefined);
 
     expect(reopened).toMatchObject({
       kaUal: v1.kaUal,
@@ -604,6 +769,10 @@ describe('rootless assertionPullFrom', () => {
       .toEqual(new Set(v1.publicQuads.map(key)));
     expect((await publisher.assertionQuery(CG, NAME, AGENT))
       .some((quad) => quad.object === '"Unpublished version two"')).toBe(false);
+    if (action === 'same-size edit') {
+      await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
+      expect(new Set((await publisher.assertionQuery(CG, NAME, AGENT)).map(key))).toEqual(new Set(v2.publicQuads.map(key)));
+    }
   });
 
   it('retains a durable SWM recovery seal across pull and draft discard', async () => {
@@ -674,7 +843,7 @@ describe('rootless assertionPullFrom', () => {
       .toEqual(new Set(finalized.publicQuads.map(key)));
 
     const sealSubject = contextGraphAssertionUri(CG, AGENT, NAME, subGraphName);
-    const recoverySubject = `${sealSubject}/_recovery_seal`;
+    const recoverySubject = `${sealSubject}/_recovery_seal/swm`;
     const recoveryPredicate = ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT;
     const subGraphPrivate = await store.query(
       `ASK { GRAPH <${contextGraphSubGraphPrivateUri(CG, subGraphName)}> {
@@ -698,6 +867,101 @@ describe('rootless assertionPullFrom', () => {
     expect(leakedToRootMeta).toMatchObject({ type: 'boolean', value: false });
   });
 
+  it.each(['active', 'archived'])('preserves WM and both slots when the %s SWM source changes before the update', async state => {
+    const { publisher, store } = await makePublisher();
+    const source = await seedShared(publisher, store);
+    if (state === 'archived') await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    const draft = await publisher.assertionQuery(CG, NAME, AGENT);
+    const original = store.update.bind(store);
+    const subject = contextGraphAssertionUri(CG, AGENT, NAME);
+    const read = () => store.query(`SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o }
+      FILTER(STRSTARTS(STR(?s), "${subject}")) } ORDER BY ?g ?s ?p ?o`);
+    const before = await read();
+    const late = vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      await store.insert([q(ENTITY_2, SCHEMA, '"changed"', source.sharedGraphUri)]);
+      return original(...args);
+    });
+    await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' }))
+      .rejects.toThrow(/archiv|changed|confirm/i);
+    expect(late).toHaveBeenCalledOnce();
+    expect(await read()).toEqual(before);
+    expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual(draft);
+  });
+
+  it.each([false, true])('guards an oversized private source across archival (changed: %s)', async changed => {
+    const { publisher, store } = await makePublisher(undefined, !changed);
+    const inner = store instanceof ChangelogStore ? store.innerStore : store;
+    const mutations: string[] = [];
+    // Exercise the byte limit with fewer RDF terms so CI spends less time
+    // hashing and indexing the same 17.7 MB of public and private data.
+    const count = 150;
+    const text = 'x'.repeat(8_850_000 / count);
+    // Keep each projection within its own 10 MiB read limit. Rendering both
+    // twice in the old single MODIFY exceeded the 32 MiB update limit.
+    const rows = (prefix: string) => Array.from({ length: count }, (_, i) => q(ENTITY_1, prefix + i, '"' + text + '"'));
+    const privateQuads = rows('urn:secret:');
+    const source = await seedShared(publisher, store, { publicQuads: rows('urn:public:'), privateQuads });
+    const scope = createGraphKnowledgeAssetScope(source.kaUal, source.assertionVersion);
+    const graph = new PrivateContentStore(store, new GraphManager(store)).knowledgeAssetPrivateGraphUri(CG, scope);
+    const update = store.update.bind(store);
+    let attempted = false;
+    vi.spyOn(store, 'update').mockImplementation(async (...args) => {
+      mutations.push(args[0]);
+      if (!attempted && args[0].includes('DELETE {') && args[0].includes(graph)) {
+        attempted = true;
+        expect(Buffer.byteLength(args[0])).toBeLessThan(32 * 1024 * 1024);
+        // While the archive is pending, the only stored copy is the source.
+        const copies = await inner.query('SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s <urn:secret:0> ?o } }');
+        expect(copies).toMatchObject({ bindings: [{ g: graph }] });
+        if (changed) {
+          await store.delete([{ ...privateQuads[0]!, graph }]);
+          await store.insert([q(ENTITY_1, 'urn:secret:0', '"replacement"', graph)]);
+        }
+      }
+      return update(...args);
+    });
+    const pending = publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    if (changed) {
+      await expect(pending).rejects.toThrow(/changed during archival/);
+      expect(await publisher.assertionQueryPrivate(CG, NAME, AGENT)).toHaveLength(0);
+    } else {
+      await expect(pending).resolves.toMatchObject({ seededPrivate: count });
+      expect(await publisher.assertionQueryPrivate(CG, NAME, AGENT)).toHaveLength(count);
+    }
+    expect(attempted).toBe(true);
+    expect(mutations.some(query => query.includes('urn:dkg:internal:atomic-graph-replace:'))).toBe(false);
+  }, 120_000);
+
+  it.each(['before', 'after'])('distinguishes a private edit %s archive commit', async when => {
+    const { publisher, store } = await makePublisher();
+    const source = await seedShared(publisher, store, { privateQuads: [q(ENTITY_1, 'urn:secret', '"original"')] });
+    const scope = createGraphKnowledgeAssetScope(source.kaUal, source.assertionVersion);
+    const graph = new PrivateContentStore(store, new GraphManager(store)).knowledgeAssetPrivateGraphUri(CG, scope);
+    const edit = () => store.insert([q(ENTITY_1, 'urn:secret', '"later"', graph)]);
+    const read = () => store.query(`SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o }
+      FILTER(STRSTARTS(STR(?s), "${contextGraphAssertionUri(CG, AGENT, NAME)}")) } ORDER BY ?g ?s ?p ?o`);
+    const before = await read();
+    const update = store.update.bind(store);
+    const late = vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      if (when === 'before') await edit();
+      const result = await update(...args);
+      if (when === 'after') await edit();
+      return result;
+    });
+    const pending = publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    if (when === 'before') {
+      await expect(pending).rejects.toThrow(/archiv|changed|confirm/i);
+      expect(await read()).toEqual(before);
+      expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual([]);
+    } else {
+      await expect(pending).resolves.toMatchObject({ seededPrivate: 1 });
+      expect(await publisher.assertionQueryPrivate(CG, NAME, AGENT)).toEqual([
+        expect.objectContaining({ object: '"original"' }),
+      ]);
+    }
+    expect(late).toHaveBeenCalled();
+  });
+
   it('archives the source seal while leaving the active draft unlocked for re-finalization', async () => {
     const { publisher, store } = await makePublisher();
     const first = await seedShared(publisher, store);
@@ -711,7 +975,7 @@ describe('rootless assertionPullFrom', () => {
       } }`,
     );
     expect(sealed.type === 'boolean' && sealed.value).toBe(false);
-    const recoverySubject = `${sealSubject}/_recovery_seal`;
+    const recoverySubject = `${sealSubject}/_recovery_seal/swm`;
     const recoverySeal = await store.query(
       `ASK { GRAPH <${contextGraphPrivateUri(CG)}> {
         <${recoverySubject}> <${ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT}> ?root

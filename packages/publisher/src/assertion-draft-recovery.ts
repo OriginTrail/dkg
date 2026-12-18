@@ -58,7 +58,10 @@ export function parseExactPullSource(value: unknown, onConflict: unknown = 'reje
 }
 
 export function snapshotAssertionPullOptions(opts?: AssertionPullFromOptions): AssertionPullFromOptions | undefined {
-  return opts ? { ...opts, recoverExact: parseExactPullSource(opts.recoverExact, opts.onConflict) } : undefined;
+  return opts ? {
+    ...opts,
+    recoverExact: parseExactPullSource(opts.recoverExact, opts.onConflict),
+  } : undefined;
 }
 
 /** Preserve retry classification without propagating store excerpts or exception causes. */

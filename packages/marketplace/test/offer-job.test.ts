@@ -175,6 +175,7 @@ describe('the offer job', () => {
   });
 
   it('updates the same asset when a price changes, signed later each time, and keeps its schedule across the epoch turn while it holds', async () => {
+    const publish = vi.spyOn(assets, 'publish');
     const seller = sellerWith();
     await seller.load();
     await settle(seller);
@@ -189,6 +190,10 @@ describe('the offer job', () => {
     expect(new Set(assets.published.filter((p) => p.name === `offer-${A}`).map((p) => p.kaId)).size).toBe(1);
     expect(offersOf(A).map((o) => o.signedAt)).toEqual(offersOf(A).map((o) => o.signedAt).sort((x, y) => x - y));
     expect(new Set(offersOf(A).map((o) => o.signedAt)).size).toBe(4);
+    const calls = publish.mock.calls.filter(([name]) => name === `offer-${A}`);
+    expect(calls).toHaveLength(4);
+    expect(calls[0]![2]).toBeUndefined();
+    for (let i = 1; i < calls.length; i++) expect(calls[i]![2]).toEqual(calls[i - 1]![1]);
     expect(offersOf(B)).toHaveLength(1);
 
     // The existing signed schedule prices both of the following epochs. No new offer is needed.
@@ -277,9 +282,11 @@ describe('the offer job', () => {
   });
 
   it('pays for an extension once: when the publish after it fails, a restart publishes the new last epoch and pays nothing more', async () => {
+    const publish = vi.spyOn(assets, 'publish');
     const seller = sellerWith([serviceOf(MODEL_A)]);
     await seller.load();
     await settle(seller);
+    const confirmed = structuredClone(publish.mock.calls[0][1]);
     const { epoch } = await chain.getEpochTimes();
     const kaId = assets.published[0]!.kaId;
     const extensions = vi.spyOn(chain, 'extendKnowledgeAssetLifetime');
@@ -297,6 +304,7 @@ describe('the offer job', () => {
     await restarted.load();
     await settle(restarted);
     expect(extensions).toHaveBeenCalledTimes(1);
+    expect(publish.mock.calls.at(-1)![2]).toEqual(confirmed);
     expect(assets.published.map((p) => [p.kaId, p.offer.validUntilEpoch])).toEqual([[kaId, epoch + TERM_EPOCHS], [kaId, epoch + 2 * TERM_EPOCHS]]);
     expect(restarted.offers!.listingOf(A, epoch + TERM_EPOCHS - 2)).toEqual({ listed: true, kaId: String(kaId), validUntilEpoch: epoch + 2 * TERM_EPOCHS, withdrawn: false });
     await settle(restarted);
@@ -373,6 +381,33 @@ describe('the offer job', () => {
     await seller.offers!.run();
     const { epoch } = await chain.getEpochTimes();
     expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ problem: 'error', message: 'the graph is away' });
+  });
+
+  it('renews from the exact pending signed offer after catalog recovery across restart', async () => {
+    const publish = vi.spyOn(assets, 'publish');
+    const seller = sellerWith([serviceOf(MODEL_A)]);
+    await seller.load();
+    await settle(seller);
+    const original = structuredClone(publish.mock.calls[0]![1]);
+    const batchId = assets.published[0]!.kaId;
+    assets.fail = () => Object.assign(new Error('pending'), {
+      code: 'CONFIRMED_CATALOG_OBLIGATION_PENDING', transaction: { batchId }, recoveryEvidence: EVIDENCE,
+    });
+    await seller.setNextPrice(A, 30n);
+    await settle(seller);
+    const pending = structuredClone(publish.mock.calls[1]![1]);
+    expect(pending).not.toEqual(original);
+    assets.fail = undefined;
+    const restarted = sellerWith([serviceOf(MODEL_A)]);
+    await restarted.load();
+    later(300);
+    await settle(restarted);
+    expect(assets.recovered).toEqual([EVIDENCE]);
+    expect(publish).toHaveBeenCalledTimes(2);
+    await restarted.setNextPrice(A, 40n);
+    await settle(restarted);
+    expect(publish).toHaveBeenCalledTimes(3);
+    expect(publish.mock.calls[2]![2]).toEqual(pending);
   });
 
   it('keeps a publish confirmed while its catalog record was not, finishes it from its evidence, and never publishes it again', async () => {

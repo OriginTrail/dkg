@@ -65,6 +65,7 @@ export async function finalizeRootlessAssertionForTest(params: {
   contextGraphId: string;
   name: string;
   agentAddress: string;
+  signerAddress?: string;
   subGraphName?: string;
   assertionVersion?: string | number | bigint;
 }): Promise<{
@@ -87,7 +88,7 @@ export async function finalizeRootlessAssertionForTest(params: {
   // exact value used at assertionCreate, while keeping the signed author and UAL
   // identity canonical.
   const lifecycleAgentAddress = params.agentAddress;
-  const authorAddress = ethers.getAddress(params.agentAddress);
+  const authorAddress = ethers.getAddress(params.signerAddress ?? params.agentAddress);
   const assertionUri = contextGraphAssertionUri(
     contextGraphId,
     lifecycleAgentAddress,

@@ -397,6 +397,8 @@ import './adapters/oxigraph-worker.js';
 import './adapters/blazegraph.js';
 import './adapters/sparql-http.js';
 
+export { executeGuardedModify } from './guarded-update.js';
+export { renderAtomicSnapshotAsk, renderScopedAtomicModify, type AtomicDeleteScope, type AtomicWriteGuard } from './atomic-update-rendering.js';
 export { buildAtomicAssetGroupUpdate, ATOMIC_ASSET_GROUP_MAX_ASSETS, ATOMIC_ASSET_GROUP_MAX_UPDATE_BYTES, type AtomicAssetReplacement } from './atomic-asset-group.js';
 
 export { StoreReadTransportFailure, isStoreReadTransportFailure } from './store-read-transport-failure.js';
@@ -584,3 +586,4 @@ export { quadToBlazegraphNQuad } from './adapters/blazegraph-nquads.js';
 export { ShareStoreHold, withoutShareStoreHold } from './share-store-timing.js';
 
 export { readStoredReadGraphSnapshot } from './read-graph/stored-snapshot.js';
+export { normalizeLiteralTerms } from './normalize-literal-terms.js';

@@ -319,7 +319,9 @@ describe('RFC-64 durable catalog asset resolver after the assertion was re-opene
       kaUal: seal.kaUal,
       assertionVersion: seal.assertionVersion,
     });
-    await reopenForEditing(store);
+    await reopenForEditing(store, 'shared');
+    await seedDurableSeal(store, sealedAtAnotherInstant(seal));
+    await reopenForEditing(store, 'original');
 
     await expect(resolve('public')).resolves.toMatchObject({
       assertionCoordinate: ASSERTION_COORDINATE,
@@ -555,7 +557,7 @@ async function replaceActiveSeal(
  * What a pull-from leaves of the seal: the active seal's predicates copied to the archive subject
  * in the private partition, and the active subject cleared.
  */
-async function reopenForEditing(target: OxigraphStore): Promise<void> {
+async function reopenForEditing(target: OxigraphStore, slot: 'original' | 'shared' = 'original'): Promise<void> {
   const assertionUri = contextGraphAssertionUri(CONTEXT_GRAPH_ID, AUTHOR, ASSERTION_COORDINATE);
   const metaGraph = contextGraphMetaUri(CONTEXT_GRAPH_ID);
   const active = await target.query(
@@ -564,7 +566,7 @@ async function reopenForEditing(target: OxigraphStore): Promise<void> {
   if (active.type !== 'quads' || active.quads.length === 0) throw new Error('expected an active seal');
   await target.insert(active.quads.map((quad) => ({
     ...quad,
-    subject: `${assertionUri}/_recovery_seal`,
+    subject: assertionUri + (slot === 'shared' ? '/_recovery_seal/swm' : '/_recovery_seal'),
     graph: contextGraphPrivateUri(CONTEXT_GRAPH_ID),
   })));
   await target.deleteByPattern({ graph: metaGraph, subject: assertionUri });

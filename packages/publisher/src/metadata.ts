@@ -1803,6 +1803,10 @@ export const SWM_CURRENT_ASSERTION_PRED = `${DKG}swmCurrentAssertion`;
 export const VM_CURRENT_ASSERTION_PRED = `${DKG}vmCurrentAssertion`;
 export const KA_ID_PRED = `${DKG}kaId`;
 export const RESERVED_UAL_PRED = `${DKG}reservedUal`;
+
+export function assertionReservationQuad(subject: string, reservedUal: string, graph: string): Quad {
+  return mq(subject, RESERVED_UAL_PRED, lit(reservedUal), graph);
+}
 export const PROV_WAS_REVISION_OF = `${PROV}wasRevisionOf`;
 // In-flight lane markers stamped on the lifecycle URN while a share /
 // promote operation is outstanding. Their presence means the draft is NOT
@@ -1883,6 +1887,8 @@ WHERE  { GRAPH <${metaGraph}> { OPTIONAL { <${lifecycleUri}> <${pred}> ?old } } 
 }
 
 export interface AssertionCreatedMeta {
+  /** Already-resolved WM location when a legacy peer owns a signer-backed reservation. */
+  assertionGraph?: string;
   contextGraphId: string;
   agentAddress: string;
   assertionName: string;
@@ -1908,15 +1914,23 @@ export interface LifecycleMetadataOptions {
   provenanceEvents?: boolean;
 }
 
+export function assertionWorkingGraph(
+  graphId: string, author: string, name: string, number?: bigint | number | string, subGraphName?: string,
+) {
+  return number === undefined
+    ? contextGraphAssertionUri(graphId, author, name, subGraphName)
+    : contextGraphLayerUri(graphId, MemoryLayer.WorkingMemory, author, number, subGraphName);
+}
+
 export function generateAssertionCreatedMetadata(meta: AssertionCreatedMeta, opts?: LifecycleMetadataOptions): Quad[] {
   const metaGraph = `did:dkg:context-graph:${meta.contextGraphId}/_meta`;
   const subject = assertionLifecycleUri(meta.contextGraphId, meta.agentAddress, meta.assertionName, meta.subGraphName);
   // Uniform layout: the assertionGraph pointer must name the SAME per-KA WM graph the
   // data is written to (else _meta-driven discovery/promote follows an empty name-keyed
   // graph). Number-keyed once the KA has an identity (D1), else legacy name-keyed.
-  const graphUri = meta.kaNumber !== undefined
-    ? contextGraphLayerUri(meta.contextGraphId, MemoryLayer.WorkingMemory, meta.agentAddress, meta.kaNumber, meta.subGraphName)
-    : contextGraphAssertionUri(meta.contextGraphId, meta.agentAddress, meta.assertionName, meta.subGraphName);
+  const graphUri = meta.assertionGraph ?? assertionWorkingGraph(
+    meta.contextGraphId, meta.agentAddress, meta.assertionName, meta.kaNumber, meta.subGraphName,
+  );
   const agentUri = agentDid(meta.agentAddress);
   const eventUri = `${subject}/event/${nextEventId()}`;
 
@@ -1966,7 +1980,7 @@ export function generateAssertionCreatedMetadata(meta: AssertionCreatedMeta, opt
     quads.push(mq(subject, KA_ID_PRED, intLit(BigInt(meta.kaNumber)), metaGraph));
   }
   if (meta.reservedUal) {
-    quads.push(mq(subject, RESERVED_UAL_PRED, lit(meta.reservedUal), metaGraph));
+    quads.push(assertionReservationQuad(subject, meta.reservedUal, metaGraph));
   }
 
   if (meta.subGraphName) {
@@ -1977,6 +1991,8 @@ export function generateAssertionCreatedMetadata(meta: AssertionCreatedMeta, opt
 }
 
 export interface AssertionPromotedMeta {
+  /** The lifecycle can be keyed by a peer while the content belongs to its signer. */
+  resolvedGraphs?: { wm: string; swm: string };
   contextGraphId: string;
   agentAddress: string;
   assertionName: string;
@@ -2005,10 +2021,11 @@ export function generateAssertionPromotedMetadata(meta: AssertionPromotedMeta, o
   // re-point to the SWM-layer graph so the _meta index locates SWM data correctly.
   // rc.17a: the shared bucket (contextGraphSharedMemoryUri); rc.17b flips this target
   // to the per-KA SWM graph. Without this re-stamp the index follows a stale WM pointer.
-  const wmGraphUri = meta.kaNumber !== undefined
-    ? contextGraphLayerUri(meta.contextGraphId, MemoryLayer.WorkingMemory, meta.agentAddress, meta.kaNumber, meta.subGraphName)
-    : contextGraphAssertionUri(meta.contextGraphId, meta.agentAddress, meta.assertionName, meta.subGraphName);
-  const swmGraphUri = meta.kaNumber !== undefined
+  const historicalWm = assertionWorkingGraph(
+    meta.contextGraphId, meta.agentAddress, meta.assertionName, meta.kaNumber, meta.subGraphName,
+  );
+  const wmGraphUri = meta.resolvedGraphs?.wm ?? historicalWm;
+  const swmGraphUri = meta.resolvedGraphs?.swm ?? (meta.kaNumber !== undefined
     ? contextGraphLayerUri(
         meta.contextGraphId,
         MemoryLayer.SharedWorkingMemory,
@@ -2016,12 +2033,13 @@ export function generateAssertionPromotedMetadata(meta: AssertionPromotedMeta, o
         meta.kaNumber,
         meta.subGraphName,
       )
-    : contextGraphSharedMemoryUri(meta.contextGraphId, meta.subGraphName);
+    : contextGraphSharedMemoryUri(meta.contextGraphId, meta.subGraphName));
 
   const del = [
     assertionStateQuad(subject, 'created', metaGraph),
     assertionLayerQuad(subject, MemoryLayer.WorkingMemory, metaGraph),
     mq(subject, `${DKG}assertionGraph`, wmGraphUri, metaGraph),
+    ...(historicalWm === wmGraphUri ? [] : [mq(subject, `${DKG}assertionGraph`, historicalWm, metaGraph)]),
   ];
   const ins: Quad[] = [
     // Update assertion entity (mutable fields)

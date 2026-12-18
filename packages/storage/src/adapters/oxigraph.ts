@@ -91,6 +91,7 @@ function releaseSelectTerms(rows: readonly Map<string, OxTerm>[]): void {
 
 export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   readonly atomicSparqlModify = true as const;
+  readonly atomicSparqlReadback = true;
   readonly writeRevisionCoverage = 'all-writers' as const;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
   readonly sparqlEngine = 'oxigraph' as const;

@@ -261,6 +261,7 @@ function createStoreOperationDeadline(
 export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapability, ReadGraphCapableAdapter {
   readonly sparqlEngine = 'blazegraph' as const;
   readonly atomicSparqlModify = true as const;
+  readonly atomicSparqlReadback = true;
   private readonly queryAdmission = new QueryReadAdmission<AdmittedReadDeadline>();
 
   withQueryReadAdmission<T>(work: () => Promise<T>, options?: QueryOptions): Promise<T> {

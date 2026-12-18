@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
-import { assertSafeIri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
+import { createGraphKnowledgeAssetScope, type GraphKnowledgeAssetScope, assertSafeIri, contextGraphAssertionUri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
-import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED } from './metadata.js';
+import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 
 export interface AssertionLifecycleRecord {
   readonly bindings: ReadonlyArray<Readonly<{ p: string; o: string }>>;
@@ -11,19 +12,89 @@ export interface AssertionLifecycleRecord {
   readonly reservedUal?: string;
 }
 
+// Source preference only. The current VM root, version, reservation, signature
+// and payload must still verify independently before a draft can be replaced.
+export const DRAFT_VM_BASE = 'http://dkg.io/ontology/draftVmBase';
+export const PUBLIC_DRAFT_STORED_RECEIPT = 'http://dkg.io/ontology/publicDraftStoredDigest';
+export const PUBLIC_DRAFT_RECEIPT = 'http://dkg.io/ontology/publicDraftDigest';
+
+function single(record: AssertionLifecycleRecord, predicate: string) {
+  const rows = record.bindings.filter(row => row.p === predicate);
+  if (rows.length > 1) throw new Error('Cannot verify confirmed VM or shared assertion with ambiguous lifecycle field ' + predicate);
+  return rows[0]?.o;
+}
+
+/** Reopening a shared seal needs no marketplace replacement receipt. */
+export function sharedLifecycleFacts(record: AssertionLifecycleRecord) {
+  const raw = single(record, 'http://dkg.io/ontology/state');
+  const phase = raw === '"created"' ? 'created' : raw === '"promoted"' ? 'promoted'
+    : raw === '"discarded"' ? 'discarded' : 'other';
+  return { phase, swm: single(record, SWM_CURRENT_ASSERTION_PRED) } as const;
+}
+
+export function publicDraftFacts(record: AssertionLifecycleRecord) {
+  return { ...sharedLifecycleFacts(record), vm: single(record, VM_CURRENT_ASSERTION_PRED),
+    receipt: single(record, PUBLIC_DRAFT_RECEIPT), storedReceipt: single(record, PUBLIC_DRAFT_STORED_RECEIPT),
+    vmBase: single(record, DRAFT_VM_BASE) } as const;
+}
+
+export type DraftLifecycle = AssertionLifecycleRecord & (
+  { kind: 'absent' } | { kind: 'reserved' } | { kind: 'unreserved'; oldGraph: string }
+);
+
+export async function readPublicDraftLifecycle(
+  store: TripleStore, contextGraphId: string, author: string, name: string,
+): Promise<DraftLifecycle> {
+  const bindings = await readLifecycleBindings(store, contextGraphId, author, name);
+  if (!bindings.length) return { kind: 'absent', bindings, hasKaId: false };
+  const field = (key: string) => bindings.filter(row => row.p === 'http://dkg.io/ontology/' + key);
+  const oldGraph = contextGraphAssertionUri(contextGraphId, author, name);
+  // Only a name-keyed lifecycle without reservation or sharing evidence
+  // can predate allocation. Numbered drafts require their original KA.
+  const states = field('state');
+  if (states.length === 1 && (states[0]?.o === '"created"' || states[0]?.o === '"discarded"')
+    && field('assertionGraph').length === 1 && field('assertionGraph')[0]?.o === oldGraph
+    && !['kaId', 'reservedUal', 'assertionVersion', 'swmCurrentAssertion', 'vmCurrentAssertion',
+      'wmCurrentAssertion', 'publicDraftCommit', 'publicDraftDigest', 'publicDraftStoredDigest', 'draftVmBase'].some(key => field(key).length)) {
+    return { kind: 'unreserved', oldGraph, bindings, hasKaId: false };
+  }
+  const record = decodeAssertionLifecycleRecord(bindings, 'strict-reservation');
+  const corrupt = () => Object.assign(new Error('Cannot verify the existing lifecycle KA reservation'),
+    { code: 'KA_WM_LIFECYCLE_CORRUPT' });
+  if (field('reservedUal').length !== 1 || !record.reservedUal) throw corrupt();
+  let scope: GraphKnowledgeAssetScope;
+  try { scope = createGraphKnowledgeAssetScope(record.reservedUal, 1); }
+  catch { throw corrupt(); }
+  if (record.number !== BigInt(scope.kaNumber)) throw corrupt();
+  return { ...record, kind: 'reserved' };
+}
+
+export function matchesReservation(record: AssertionLifecycleRecord, scope: GraphKnowledgeAssetScope): boolean {
+  const uals = record.bindings.filter(row => row.p === 'http://dkg.io/ontology/reservedUal');
+  return uals.length === 1 && record.reservedUal === scope.ual && record.number === BigInt(scope.kaNumber);
+}
+
 /** One identity decoder. Reservations require exact RDF integers; ordinary
  * legacy reads retain their historical permissive numeric-literal policy. */
 export async function readAssertionLifecycleRecord(
   store: TripleStore, contextGraphId: string, author: string, name: string,
   subGraphName?: string, policy: 'legacy' | 'strict-reservation' = 'legacy',
 ): Promise<AssertionLifecycleRecord> {
+  const bindings = await readLifecycleBindings(store, contextGraphId, author, name, subGraphName, policy);
+  return decodeAssertionLifecycleRecord(bindings, policy);
+}
+
+export async function readLifecycleBindings(
+  store: TripleStore, contextGraphId: string, author: string, name: string,
+  subGraphName?: string, policy: 'legacy' | 'strict-reservation' = 'strict-reservation',
+) {
   const lifecycle = assertSafeIri(assertionLifecycleUri(contextGraphId, author, name, subGraphName));
   const result = await store.query(`SELECT ?p ?o WHERE { GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> { <${lifecycle}> ?p ?o } }`);
   const corrupt = () => Object.assign(new Error('Cannot verify the existing lifecycle KA reservation'), { code: 'KA_WM_LIFECYCLE_CORRUPT' });
-  if (result.type !== 'bindings' && policy === 'strict-reservation') throw corrupt();
+  if (result.type !== 'bindings' && policy !== 'legacy') throw corrupt();
   const bindings = result.type === 'bindings' ? result.bindings.filter((r): r is { p: string; o: string } => typeof r.p === 'string' && typeof r.o === 'string') : [];
-  if (result.type === 'bindings' && policy === 'strict-reservation' && bindings.length !== result.bindings.length) throw corrupt();
-  return decodeAssertionLifecycleRecord(bindings, policy);
+  if (result.type === 'bindings' && policy !== 'legacy' && bindings.length !== result.bindings.length) throw corrupt();
+  return bindings;
 }
 
 export function decodeAssertionLifecycleRecord(
@@ -112,4 +183,8 @@ export async function resolveAssertionReadAuthor(
   if (authors.size > 1) throw corrupt();
   // An absent lifecycle retains the existing exact legacy-graph read behavior.
   return authors.values().next().value ?? author;
+}
+
+export function draftVmBaseQuad(subject: string, graph: string, root: string): Quad {
+  return { subject, graph, predicate: DRAFT_VM_BASE, object: JSON.stringify(ethers.hexlify(root).slice(2)) };
 }

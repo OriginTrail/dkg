@@ -164,6 +164,7 @@ const TERMINAL: ReadonlySet<WorkerLifecycle> = new Set<WorkerLifecycle>(['closed
 
 export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter {
   readonly atomicSparqlModify = true as const;
+  readonly atomicSparqlReadback = true;
   readonly readGraphCapabilities = OXIGRAPH_WORKER_READ_GRAPH_CAPABILITIES;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
   readonly sparqlEngine = 'oxigraph' as const;

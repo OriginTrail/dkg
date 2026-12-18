@@ -35,3 +35,9 @@ export function assertionOriginalGraph(wmGraphUri: string, scopedGraphUri: strin
 export function isAssertionScopedChildGraph(graphUri: string, wmGraphUri: string): boolean {
   return graphUri.startsWith(`${wmGraphUri}${ASSERTION_NAMED_GRAPH_PREFIX}`);
 }
+
+/** Private seal slots for the exact assertion URI, preserving owner spelling and subgraph. */
+export function assertionSealArchiveSubjects(assertionUri: string) {
+  const original = assertionUri + '/_recovery_seal';
+  return { original, shared: original + '/swm' } as const;
+}

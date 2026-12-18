@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { normalizeLiteralTerms } from '../src/normalize-literal-terms.js';
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
 import { SharedMemoryLiteralBlobStore, EXTERNAL_LITERAL_REF_DATATYPE } from '../src/shared-memory-literal-blob-store.js';
 import type { AtomicAssetReplacement } from '../src/atomic-asset-group.js';
@@ -60,4 +61,22 @@ describe('literal blob asset group mapping', () => {
       expect(publish).not.toHaveBeenCalled();
     } finally { await outer.close(); await rm(dir, { recursive: true, force: true }); }
   });
+});
+
+it('keeps normalization rows one-to-one without creating or dereferencing synthetic blob IDs', async () => {
+  const blobDir = await mkdtemp(join(tmpdir(), 'draft-terms-'));
+  const store = new SharedMemoryLiteralBlobStore(new OxigraphStore(), { blobDir, thresholdBytes: 100 });
+  try {
+    const term = JSON.stringify('v'.repeat(120)) + '^^<urn:test:offer>';
+    const terms = Array.from({ length: 66 }, (_, i) => term.replace('urn:test:offer', 'urn:test:offer:' + i));
+    const normalized = await normalizeLiteralTerms(store, terms);
+    expect([...normalized]).toEqual(terms.map(term => [term, term]));
+    expect(await readdir(blobDir)).toEqual([]);
+    const graph = 'did:dkg:context-graph:normalization/_shared_memory';
+    await store.insert([{ graph, subject: 'urn:example', predicate: 'urn:value', object: term }]);
+    expect((await readdir(blobDir)).length).toBeGreaterThan(0);
+    const result = await store.query(`SELECT ?value WHERE { GRAPH <${graph}> { <urn:example> <urn:value> ?value } }`,
+      { source: 'storage.normalizeLiteralTerms' });
+    expect(result).toMatchObject({ type: 'bindings', bindings: [{ value: term }] });
+  } finally { await store.close(); await rm(blobDir, { recursive: true, force: true }); }
 });
