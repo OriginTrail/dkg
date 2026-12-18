@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { OxigraphStore, StoreResponseTooLargeError, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
-import { assertionLifecycleUri, contextGraphLayerUri, getMetrics, MemoryLayer } from '@origintrail-official/dkg-core';
+import { assertionLifecycleUri, contextGraphAssertionUri, assertionScopedGraphUri, contextGraphLayerUri, getMetrics, MemoryLayer } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 import type { QueryOptions } from '../src/query-engine.js';
 import {
@@ -74,6 +74,32 @@ function recordingStore(inner: TripleStore) {
 const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
 
 describe('internal reads leave the caller budget', () => {
+  it('charges the exact child-only legacy draft once even with a different wallet spelling', async () => {
+    const inner = new OxigraphStore();
+    const { store, slices } = recordingStore(inner);
+    const charges: number[] = [];
+    class ChildBudget extends QueryMaterializationBudget {
+      override consumeBytes(value: number): void { charges.push(value); super.consumeBytes(value); }
+    }
+    const draft = 'notes';
+    const other = AGENT.slice(0, -2) + 'A1';
+    const root = contextGraphAssertionUri(ID, AGENT, draft);
+    const child = assertionScopedGraphUri(root, 'urn:alias:' + 'a'.repeat(300));
+    try {
+      await inner.insert([
+        quad(ROOT + '/_meta', assertionLifecycleUri(ID, other, draft), DKG + 'assertionName', '"notes"'),
+        quad(child, 'urn:exact', NAME, '"ok"'),
+      ]);
+      const result = await new DKGQueryEngine(store).query(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name }`, {
+        view: 'working-memory', contextGraphId: ID, assertionName: draft, agentAddress: AGENT,
+        materializationBudget: new ChildBudget(bytes([child]) + 128),
+      });
+      expect(result.bindings).toEqual([{ s: 'urn:exact', name: '"ok"' }]);
+      expect(slices.filter(charge => charge === bytes([child]))).toHaveLength(1);
+      expect(charges.filter(charge => charge === bytes([child]))).toHaveLength(1);
+    } finally { await inner.close(); }
+  });
+
   it.each<[string, string, QueryOptions]>([
     ['a view across registered sub-graphs and child context graphs', `SELECT ?name WHERE { ?s <${NAME}> ?name }`,
       { view: 'verifiable-memory' }],

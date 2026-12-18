@@ -534,25 +534,14 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
     const includeSharedMemoryMeta = parsed.includeSharedMemoryMeta === true;
     const view = parsed.view;
     const agentAddress = parsed.agentAddress;
-    // the
-    // RFC-29 multi-agent WM isolation gate is fail-closed by default.
-    // For cross-agent `view: 'working-memory'` reads on nodes with
-    // more than one local agent, the caller MUST supply
-    // `agentAuthSignature` (a signature over a canonical challenge
-    // proving ownership of the agent's private key). Before this the
-    // daemon's `/api/query` endpoint only forwarded `agentAddress`,
-    // so any multi-agent caller got `[]` back from a strict-default
-    // node — effectively downgrading every /api/query hit to
-    // "denied". Plumb the signature through so clients that DO sign
-    // (mcp_auth / OpenClaw adapters after r22-1) can pass the gate.
-    // NOTE: `agentAuthSignature` plumbing is scoped out of this backend-tests
-    // branch because the corresponding `DKGAgent.query` sig-param and the
-    // signed-request verifier in agent/src/dkg-agent.ts are not ported here
-    // (they depend on the A-5/A-15 gossip-signing changes which explode PR
-    // scope). The HTTP-layer signed-request auth (CLI-10) is NOT affected —
-    // it lives in `auth.ts#httpAuthGuard` and is fully ported and tested.
     const verifiedGraph = parsed.verifiedGraph;
-    const assertionName = parsed.assertionName;
+    // Older clients serialize an unselected draft as the empty string.
+    const assertionName = parsed.assertionName === '' ? undefined : parsed.assertionName;
+    if (assertionName !== undefined) {
+      if (typeof assertionName !== 'string') return jsonResponse(res, 400, { error: 'assertionName must be a string' });
+      const validation = validateAssertionName(assertionName, 'read');
+      if (!validation.valid) return jsonResponse(res, 400, { error: validation.reason });
+    }
     const subGraphName = parsed.subGraphName;
     // P-13: accept `minTrust` as a string ("SelfAttested"|"Endorsed"|
     // "PartiallyVerified"|"ConsensusVerified") or the matching integer
@@ -619,22 +608,10 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
       tracker.completePhase(ctx, "parse");
       tracker.startPhase(ctx, "execute");
       const execT0 = Date.now();
-      // A-1 review: `callerAgentAddress` must come from an
-      // *agent-scoped* bearer token, not the node-level default.
-      // `resolveAgentAddress(token)` silently falls back to
-      // `defaultAgentAddress` / `peerId` for node-level tokens, which
-      // would make every node-level `/api/query` look like an
-      // agent-scoped WM read and deny legitimate cross-agent reads
-      // (e.g. OpenClaw sessions authenticating with
-      // `~/.dkg/auth.token` and supplying a different `agentAddress`
-      // in the body). `resolveAgentByToken` returns `undefined` for
-      // node-level tokens, so only genuine agent-scoped identities
-      // ever reach the A-1 guard.
+      // An agent token restricts Working Memory to the authenticated agent.
+      // Within an admitted graph, operators may target another agent explicitly.
+      // Anonymous callers are restricted to the node's own aliases below.
       const callerAgentAddress = authenticatedAgentAddress(authentication);
-      // The authentication boundary distinguishes agent, node-operator, and anonymous callers.
-      // Node operators retain the cross-agent OpenClaw use case; authenticated agents flow into
-      // DKGAgent.query's isolation check; only anonymous working-memory requests need this local
-      // self-alias fallback gate.
       const isAdminToken =
         canAdministerNode(authentication)
         && authentication.principal.kind === 'nodeOperator';
@@ -686,6 +663,7 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
           view,
           semantics,
           agentAddress,
+          useCallerWallet: parsed.useCallerWallet === true,
           verifiedGraph,
           assertionName,
           subGraphName,
@@ -694,15 +672,6 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
           priority: queryLifecycle.priority,
           source: queryLifecycle.source,
           maxResponseBytes: API_QUERY_MAX_STORE_RESPONSE_BYTES,
-          // the daemon admin
-          // token is the authorisation anchor for cross-agent WM reads
-          // (adapter-openclaw and the CLI rely on this). Pass it through
-          // so DKGAgent.query knows to skip the multi-agent signed-proof
-          // gate. Per-agent tokens still go through the regular caller-
-          // matches-target invariant inside DKGAgent.query.
-          // NOTE: `adminAuthenticated` pass-through scoped out for the same
-          // reason as `agentAuthSignature` above — DKGAgent.query on this
-          // branch doesn't accept it; it's landing via the agent-side fixes.
           minTrust: minTrust as TrustLevel | undefined,
           operationCtx: ctx,
         });

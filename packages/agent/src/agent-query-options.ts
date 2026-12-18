@@ -49,6 +49,8 @@ export interface AgentQueryOptions {
   agentAddress?: string;
   verifiedGraph?: string;
   assertionName?: string;
+  /** Opt in to the authenticated wallet for a named WM read. Explicit targets win. */
+  useCallerWallet?: boolean;
   subGraphName?: string;
   /**
    * EVM address of the authenticated caller, as resolved by an

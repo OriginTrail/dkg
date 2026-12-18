@@ -98,7 +98,7 @@ export async function resolveAssertionReadAuthor(
       FILTER(STRENDS(STR(?subject), "${escapeSparqlLiteral(suffix)}"))
       FILTER(LCASE(STR(?subject)) = "${escapeSparqlLiteral(expected.toLowerCase())}")
     }
-  }`, { source: 'publisher.assertion.read-author' });
+  } LIMIT 2`, { source: 'publisher.assertion.read-author' });
   if (result.type !== 'bindings') throw corrupt();
   const authors = new Set<string>();
   for (const row of result.bindings) {
@@ -109,6 +109,7 @@ export async function resolveAssertionReadAuthor(
     if (storedAuthor.toLowerCase() !== author.toLowerCase()) throw corrupt();
     authors.add(storedAuthor);
   }
+  // Publisher operations require one unambiguous lifecycle owner.
   if (authors.size > 1) throw corrupt();
   // An absent lifecycle retains the existing exact legacy-graph read behavior.
   return authors.values().next().value ?? author;

@@ -2,7 +2,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/dkg-agent.js';
-import { DKGQueryEngine, type QueryOptions } from '@origintrail-official/dkg-query';
+import { contextGraphAssertionUri, assertionLifecycleUri, contextGraphMetaUri, contextGraphLayerUri, contextGraphLayerUriCandidates, MemoryLayer } from '@origintrail-official/dkg-core';
+import { DKGQueryEngine, QUERY_CATALOG_MAX_RESPONSE_BYTES, type QueryOptions } from '@origintrail-official/dkg-query';
 import { markCoreTrustedGraph } from '../src/public-snapshot-evidence.js';
 
 const stores: OxigraphStore[] = [];
@@ -45,6 +46,15 @@ describe('agent-owned working-memory identity aliases', () => {
     const fixture = node();
     expect(await fixture.agent.query(sparql, { contextGraphId: 'cg-1', view: 'working-memory', callerAgentAddress, agentAddress })).toEqual({ bindings: [] });
     expect(fixture.query).not.toHaveBeenCalled();
+  });
+  it.each([
+    [undefined, undefined, PEER], [false, undefined, PEER],
+    [true, undefined, A], [true, PEER, PEER],
+  ] as const)('resolves named wallet preference %s with target %s', async (useCallerWallet, agentAddress, expected) => {
+    const fixture = node();
+    await fixture.agent.query(sparql, { contextGraphId: 'cg-1', view: 'working-memory',
+      assertionName: 'chat-turns', callerAgentAddress: A, agentAddress, useCallerWallet });
+    expect(fixture.query.mock.calls[0][1]).toMatchObject({ agentAddress: expected });
   });
   it('falls back to the peer when no default wallet exists', async () => {
     const fixture = node(undefined);
@@ -155,4 +165,144 @@ it('rechecks caller authority after the first statistics batch before reading th
   expect(stats.some(row => row.graph === graphs[8])).toBe(false);
   expect(authority.mock.calls.length).toBeGreaterThanOrEqual(3);
   expect(reads.mock.calls.filter(([sparql]) => sparql.includes('COUNT(DISTINCT ?s)'))).toHaveLength(1);
+});
+
+it('prefers an exact named wallet draft and requires an unambiguous fallback', async () => {
+  const { agent } = node();
+  Object.assign(agent, { queryEngine: new DKGQueryEngine(agent.store) });
+  const id = 'named-drafts';
+  const lower = A.toLowerCase(), alternate = '0x' + A.slice(2).toUpperCase();
+  const seed = async (author: string, number: number) => {
+    const graph = contextGraphMetaUri(id);
+    const subject = assertionLifecycleUri(id, author, 'notes');
+    await agent.store.insert([
+      { graph, subject, predicate: 'http://dkg.io/ontology/assertionName', object: '"notes"' },
+      { graph, subject, predicate: 'http://dkg.io/ontology/kaId', object: `"${number}"` },
+      // Historical numbered rows may exist only under the stored spelling.
+      { graph: contextGraphLayerUriCandidates(id, MemoryLayer.WorkingMemory, author, number).at(-1)!,
+        subject: 'urn:draft:' + number, predicate: 'urn:title', object: '"draft"' },
+    ]);
+  };
+  const read = (agentAddress: string) => agent.query(sparql, {
+    contextGraphId: id, view: 'working-memory', callerAgentAddress: A, agentAddress, assertionName: 'notes',
+  });
+  await seed(A, 1);
+  const reads = vi.spyOn(agent.store, 'query');
+  expect((await read(alternate)).bindings).toEqual([{ s: 'urn:draft:1' }]);
+  const lookups = () => reads.mock.calls.map(([text]) => text).filter(text => text.includes('/ontology/kaId>'));
+  expect(lookups()).toHaveLength(2);
+  expect(lookups()[1]).toContain('LCASE');
+  await agent.store.insert(Array.from({ length: 1000 }, (_, n) => ({
+    graph: contextGraphMetaUri(id), subject: assertionLifecycleUri(id, A, 'other-' + n),
+    predicate: 'http://dkg.io/ontology/kaId', object: JSON.stringify(String(n + 20)),
+  })));
+  reads.mockClear();
+  expect((await read(A)).bindings).toEqual([{ s: 'urn:draft:1' }]);
+  expect(lookups()).toHaveLength(1);
+  expect(lookups()[0]).toContain('<' + assertionLifecycleUri(id, A, 'notes') + '>');
+  expect(lookups()[0]).not.toContain('LCASE');
+  await seed(lower, 2);
+  const third = '0xa' + A.slice(3);
+  await seed(third, 3);
+  expect((await read(third)).bindings).toEqual([{ s: 'urn:draft:3' }]);
+  expect((await read(A)).bindings).toEqual([{ s: 'urn:draft:1' }]);
+  expect((await read(lower)).bindings).toEqual([{ s: 'urn:draft:2' }]);
+  await expect(read(alternate)).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
+});
+
+it.each(['legacy', 'numbered'])('keeps the exact %s draft without an assertionName triple', async layout => {
+  const { agent } = node();
+  Object.assign(agent, { queryEngine: new DKGQueryEngine(agent.store) });
+  const id = 'exact-draft', other = A.toLowerCase(), graph = contextGraphMetaUri(id);
+  const otherSubject = assertionLifecycleUri(id, other, 'notes');
+  const ka = 'http://dkg.io/ontology/kaId';
+  const exact = layout === 'legacy' ? contextGraphAssertionUri(id, A, 'notes')
+    : contextGraphLayerUri(id, MemoryLayer.WorkingMemory, A, 2);
+  await agent.store.insert([
+    { graph, subject: otherSubject, predicate: 'http://dkg.io/ontology/assertionName', object: '"notes"' },
+    { graph, subject: otherSubject, predicate: ka, object: '"1"' },
+    { graph: contextGraphLayerUri(id, MemoryLayer.WorkingMemory, other, 1),
+      subject: 'urn:other', predicate: 'urn:title', object: '"other"' },
+    ...(layout === 'legacy' ? [] : [{ graph, subject: assertionLifecycleUri(id, A, 'notes'), predicate: ka, object: '"2"' }]),
+    { graph: exact, subject: 'urn:exact', predicate: 'urn:title', object: '"exact"' },
+  ]);
+  const result = await agent.query(sparql, { contextGraphId: id, view: 'working-memory',
+    agentAddress: A, callerAgentAddress: A, assertionName: 'notes' });
+  expect(result.bindings).toEqual([{ s: 'urn:exact' }]);
+});
+
+it('checks trust before the numbered peer-ID allocation and accepts long SDK names', async () => {
+  const { agent } = node();
+  Object.assign(agent, { queryEngine: new DKGQueryEngine(agent.store) });
+  const id = 'numbered-peer', name = 'legacy'.repeat(50);
+  await agent.store.insert([
+    { graph: contextGraphMetaUri(id), subject: assertionLifecycleUri(id, PEER, name),
+      predicate: 'http://dkg.io/ontology/kaId', object: '"17"' },
+    { graph: contextGraphLayerUri(id, MemoryLayer.WorkingMemory, PEER, 17),
+      subject: 'urn:peer-only', predicate: 'urn:title', object: '"peer"' },
+  ]);
+  const options = { contextGraphId: id, view: 'working-memory', callerAgentAddress: A, assertionName: name } as const;
+  await markCoreTrustedGraph(agent.store, id);
+  const reads = vi.spyOn(agent.store, 'query');
+  const allocations = () => reads.mock.calls.filter(([text]) => text.includes('/ontology/kaId>'));
+  await expect(agent.query(sparql, options)).rejects.toMatchObject({ code: 'CORE_CACHE_QUERY_TRUST_REQUIRED' });
+  expect(allocations()).toHaveLength(0);
+  const result = await agent.query(sparql, { ...options, chainEvidenceMode: 'core-cache' });
+  expect(result.bindings).toEqual([{ s: 'urn:peer-only' }]);
+  expect(allocations()).toHaveLength(1);
+});
+
+it('checks wallet authorization and snapshot trust before reading draft metadata', async () => {
+  const { agent } = node();
+  Object.assign(agent, { queryEngine: new DKGQueryEngine(agent.store) });
+  const id = 'named-trust';
+  const subject = assertionLifecycleUri(id, A, 'notes');
+  await agent.store.insert([
+    { graph: contextGraphMetaUri(id), subject, predicate: 'http://dkg.io/ontology/assertionName', object: '"notes"' },
+    { graph: contextGraphAssertionUri(id, A, 'notes'), subject: 'urn:allowed', predicate: 'urn:name', object: '"ok"' },
+  ]);
+  const options = { contextGraphId: id, view: 'working-memory', agentAddress: A.toLowerCase(),
+    callerAgentAddress: A, assertionName: 'notes' } as const;
+  const reads = vi.spyOn(agent.store, 'query');
+  const lookups = () => reads.mock.calls.filter(([text]) => text.includes('/ontology/assertionName>'));
+  expect((await agent.query(sparql, { ...options, callerAgentAddress: B })).bindings).toEqual([]);
+  expect(lookups()).toHaveLength(0);
+  await markCoreTrustedGraph(agent.store, id);
+  await expect(agent.query(sparql, options)).rejects.toMatchObject({ code: 'CORE_CACHE_QUERY_TRUST_REQUIRED' });
+  expect(lookups()).toHaveLength(0);
+  const result = await agent.query(sparql, { ...options, chainEvidenceMode: 'core-cache' });
+  expect(result.bindings).toEqual([{ s: 'urn:allowed' }]);
+  expect(lookups()).toHaveLength(1);
+});
+
+it('keeps named wallet resolution on the bounded request lane and cancels before execution', async () => {
+  const { agent } = node();
+  Object.assign(agent, { queryEngine: new DKGQueryEngine(agent.store) });
+  const controller = new AbortController();
+  const original = agent.store.query.bind(agent.store);
+  const predicate = 'urn:cancel-check:caller-predicate';
+  const query = 'SELECT ?s WHERE { ?s <' + predicate + '> ?o }';
+  const options = { contextGraphId: 'named-drafts', view: 'working-memory', agentAddress: A,
+    assertionName: 'notes', callerAgentAddress: A, priority: 'background' } as const;
+  await agent.store.insert([{
+    graph: contextGraphAssertionUri(options.contextGraphId, A, 'notes'),
+    subject: 'urn:allowed', predicate, object: '"ok"',
+  }]);
+  let entered!: () => void;
+  const start = new Promise<void>(resolve => { entered = resolve; });
+  const reads = vi.spyOn(agent.store, 'query').mockImplementation(async (sparql, options) => {
+    if (!sparql.includes('/ontology/kaId>') || options?.signal !== controller.signal) return original(sparql, options);
+    entered();
+    return new Promise((_, reject) => options?.signal?.addEventListener('abort', () => reject(options.signal?.reason), { once: true }));
+  });
+  const result = agent.query(query, { ...options, signal: controller.signal });
+  await start;
+  expect(reads.mock.calls.at(-1)?.[1]).toMatchObject({ signal: controller.signal, priority: 'background',
+    maxResponseBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES, maxLiteralHydrationBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES });
+  controller.abort(new Error('cancelled named read'));
+  await expect(result).rejects.toBe(controller.signal.reason);
+  const executed = () => reads.mock.calls.some(([text]) => text.includes(predicate));
+  expect(executed()).toBe(false);
+  expect((await agent.query(query, options)).bindings).toEqual([{ s: 'urn:allowed' }]);
+  expect(executed()).toBe(true);
 });

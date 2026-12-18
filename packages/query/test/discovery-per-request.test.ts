@@ -93,6 +93,8 @@ describe.each([false, true])('one discovery per prefix per request (index %s)', 
       quad(contextGraphAssertionUri(ID, AGENT.toLowerCase(), 'draft'), 'urn:a:4', '"named"'),
       quad(wm(AGENT, 1, 'code'), 'urn:a:5', '"code"'),
       quad(wm(AGENT, 1, 'docs'), 'urn:a:6', '"docs"'),
+      quad(wm(PEER, 2, 'code'), 'urn:a:7', '"nested-peer"'),
+      quad(wm(OTHER, 2, 'code'), 'urn:b:2', '"nested-other"'),
       quad(wm(OTHER, 1), 'urn:b:1', '"other"'),
     ]);
     const { store, discoveries, events } = recordingStore(indexed ? new GraphSetIndexStore(inner) : inner);
@@ -100,9 +102,10 @@ describe.each([false, true])('one discovery per prefix per request (index %s)', 
       const result = await new DKGQueryEngine(store).query(QUERY, {
         contextGraphId: ID, view: 'working-memory', agentAddress: AGENT, agentAddressAliases: [PEER],
       });
-      expect(names(result)).toEqual(['"canonical"', '"checksum-cased"', '"code"', '"docs"', '"named"', '"peer-id"']);
+      expect(names(result)).toEqual(['"canonical"', '"checksum-cased"', '"code"', '"docs"', '"named"', '"nested-peer"', '"peer-id"']);
       expect(Object.values(counts(discoveries)).every(count => count === 1)).toBe(true);
-      expect(Object.keys(counts(discoveries))).toHaveLength(14);
+      // Six distinct prefixes per scope, across root and two registered subgraphs.
+      expect(Object.keys(counts(discoveries))).toHaveLength(18);
       expect(events.filter(event => event.startsWith('query') && event.includes(SUB_GRAPH_TYPE))).toHaveLength(1);
     } finally { await inner.close(); }
   });

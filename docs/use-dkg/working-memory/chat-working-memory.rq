@@ -1,0 +1,26 @@
+PREFIX dkg: <http://dkg.io/ontology/>
+PREFIX schema: <http://schema.org/>
+SELECT ?turn ?user (COALESCE(?final, ?original) AS ?reply) WHERE {
+  ?u a schema:Message ; schema:isPartOf ?session ; schema:text ?user ; schema:dateCreated ?when .
+  ?a a schema:Message ; schema:isPartOf ?session ; dkg:replyTo ?u ; schema:text ?original .
+  OPTIONAL {
+    ?turn a dkg:ChatTurn ; schema:isPartOf ?session ;
+      dkg:hasUserMessage ?u ; dkg:hasAssistantMessage ?a .
+    OPTIONAL {
+      {
+        SELECT ?turn WHERE {
+          ?turn schema:isPartOf ?s ; dkg:hasUserMessage ?question ; dkg:hasAssistantMessage ?answer .
+        } GROUP BY ?turn
+          HAVING (COUNT(DISTINCT ?s) = 1 && COUNT(DISTINCT ?question) = 1 && COUNT(DISTINCT ?answer) = 1)
+      }
+      ?transition a dkg:ChatTurnPersistenceTransition ; dkg:updatesTurn ?turn ;
+        dkg:persistenceState "stored" ; dkg:assistantReply ?final ; schema:dateCreated ?at .
+      OPTIONAL {
+        ?newer a dkg:ChatTurnPersistenceTransition ; dkg:updatesTurn ?turn ;
+          dkg:persistenceState "stored" ; dkg:assistantReply ?text ; schema:dateCreated ?later .
+        FILTER(?later > ?at || (?later = ?at && STR(?newer) > STR(?transition)))
+      }
+      FILTER(!BOUND(?newer))
+    }
+  }
+} ORDER BY DESC(?when) ?u ?a LIMIT 10
