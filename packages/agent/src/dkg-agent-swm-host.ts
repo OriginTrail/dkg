@@ -1,3 +1,4 @@
+import { saveSelectedCursor } from './selected-vm-cursor.js';
 import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -5152,8 +5153,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         nameHash: target.nameHash,
         watermark,
       };
-      await this.config.selectedVmReconcileCursorStore
-        ?.saveSelectedVmReconcileCursor?.(nextRecord);
+      await saveSelectedCursor(this.config.selectedVmReconcileCursorStore, nextRecord, isTargetCurrent);
       if (!isTargetCurrent()) return;
       target.selectedState.record = nextRecord;
       this.emitReplication({

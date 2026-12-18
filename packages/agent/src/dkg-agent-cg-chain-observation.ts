@@ -31,6 +31,8 @@ import {
   type OnChainContextGraphFacts,
   type OnChainContextGraphObservation,
 } from './context-graph-storage-discovery.js';
+import { proveContextGraphReplacement } from './context-graph-replacement-proof.js';
+import { saveSelectedCursor } from './selected-vm-cursor.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 
@@ -181,23 +183,8 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         const saved = anchor?.saved && onChainContextGraphFactsFromObservation(anchor.saved);
         if (anchor && (supersedes(previous) || supersedes(saved))) {
           const signal = anchor.signal;
-          if (!chain.getContextGraphAuthoritySnapshot || !chain.isReceiptBlockFinalAndCanonical || !chain.readCanonicalContextGraphStorageEntry) {
-            return { isNew: false, changed: false, checkpoint: 'retry-on-refresh' };
-          }
-          const proof = await chain.getContextGraphAuthoritySnapshot(BigInt(record.contextGraphId), { signal });
-          const pinned = await chain.readCanonicalContextGraphStorageEntry(BigInt(record.contextGraphId), anchor.blockHash, signal);
-          if (!pinned || pinned.contextGraphId !== record.contextGraphId || pinned.createdAt !== record.createdAt
-            || pinned.owner !== record.owner || pinned.active !== record.active || pinned.publishAuthority !== record.publishAuthority
-            || pinned.nameHash !== record.nameHash || pinned.accessPolicy !== record.accessPolicy
-            || pinned.publishPolicy !== record.publishPolicy) return { isNew: false, changed: false, checkpoint: 'defer' };
-          const name = record.nameHash ?? '0x' + '0'.repeat(64);
-          if (!proof || proof.contextGraphId !== record.contextGraphId || proof.nameHash.toLowerCase() !== name.toLowerCase()
-            // sourceBlockNumber identifies the last authority change.
-            // Finality and freshness belong to the storage page's anchor.
-            || proof.accessPolicy !== record.accessPolicy
-            || !await chain.isReceiptBlockFinalAndCanonical({
-              blockNumber: record.observedAtBlock, blockHash: anchor.blockHash,
-            }, { signal })) return { isNew: false, changed: false, checkpoint: 'defer' };
+          const checkpoint = await proveContextGraphReplacement(chain, record, anchor.blockHash, signal);
+          if (checkpoint !== 'replace') return { isNew: false, changed: false, checkpoint };
           signal?.throwIfAborted();
           if (this.onChainContextGraphFacts.get(record.contextGraphId) !== previous) return { isNew: false, changed: false, checkpoint: 'defer' };
           if (!await this.resetReplacedGraphProgress(incoming, previous, signal)) {
@@ -245,9 +232,9 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
       if (nameHash !== incoming.nameHash) continue;
       this.forceClearVmReconcileStateForContextGraph(id);
       const deploymentId = this.chain.deploymentId;
-      if (deploymentId) await this.config.selectedVmReconcileCursorStore?.saveSelectedVmReconcileCursor?.({
+      if (deploymentId) await saveSelectedCursor(this.config.selectedVmReconcileCursorStore, {
         deploymentId, contextGraphId: id, onChainContextGraphId: incoming.onChainId, nameHash, watermark: 0,
-      });
+      }, current);
       if (!current()) return false;
     }
     for (const [id, row] of this.subscribedContextGraphs) {
@@ -282,7 +269,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     }
     if (replacedFork) this.contextGraphForks.set(incoming.onChainId, Symbol());
     if (previous && onChainContextGraphIdentityDiffers(previous, incoming)) {
-      this.chainPoller?.retireInitialContextGraph(incoming.onChainId);
+      this.chainPoller?.retireInitialContextGraph(incoming.onChainId, options.source === 'event');
       // Even an unchanged numeric id and commitment can name a new
       // creation. Retire old cursor objects and persist the reset through
       // the canonical setter so in-flight work cannot advance the new row.

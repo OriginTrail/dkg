@@ -230,6 +230,26 @@ describe('chain event lane head bound', () => {
     } finally { await poller.stop(); }
   });
 
+  it('keeps a retired creation out when a same-name duplicate arrives in the same scan', async () => {
+    const data = { contextGraphId: '14', accessPolicy: 0, nameHash: '0x' + 'ab'.repeat(32) };
+    const { adapter } = makeChain({ head: 50_000, events: [49_997, 49_998].map(blockNumber =>
+      ({ type: 'ContextGraphCreated' as const, blockNumber, data })) });
+    let deliveries = 0;
+    const poller = new ChainEventPoller({
+      chain: adapter, publishHandler: makeHandler(), intervalMs: 60_000,
+      cursorPersistence: laneStore({ contextGraphDiscovery: 49_900 }).persistence,
+      onContextGraphCreated: async ({ contextGraphId, signal }) => {
+        poller.recordAdmittedContextGraph({ onChainId: contextGraphId, nameHash: data.nameHash, accessPolicy: 0 }, signal);
+        if (++deliveries === 1) poller.retireInitialContextGraph(contextGraphId);
+      },
+    });
+    try {
+      await poller.start();
+      expect(await poller.initialContextGraphDiscovery()).toEqual({ completed: true, observations: [] });
+      expect(deliveries).toBe(2);
+    } finally { await poller.stop(); }
+  });
+
   it('cannot resume a cancelled poll on the next generation after recovery initialization', async () => {
     const { adapter, filters } = makeChain({ head: 50_000, events: [] });
     const store = laneStore({ contextGraphDiscovery: 49_900 });
@@ -292,7 +312,7 @@ describe('chain event lane head bound', () => {
     try {
       await entered.promise;
       const waiting = poller.initialContextGraphDiscovery();
-      expect(await Promise.race([waiting, Promise.resolve('pending')])).toBe('pending');
+      expect(await Promise.race([waiting, new Promise(resolve => setImmediate(() => resolve('pending')))])).toBe('pending');
       if (outcome === 'stop') {
         await poller.stop();
         expect(await waiting).toEqual({ completed: false });

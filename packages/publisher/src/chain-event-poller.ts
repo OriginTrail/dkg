@@ -185,8 +185,10 @@ export class ChainEventPoller {
   private readonly retiredInitial = new Set<string>();
 
   /** A later replacement invalidates even a settled startup event with the same name. */
-  retireInitialContextGraph(id: string) {
-    if (this.collecting || this.initialIds.has(id)) this.retiredInitial.add(id);
+  retireInitialContextGraph(id: string, fromEvent = false) {
+    // The first admitted creation can itself correct a stale checkpoint.
+    // A storage replacement cannot attest an event, even during startup.
+    if (this.initialIds.has(id) || (this.collecting && !fromEvent)) this.retiredInitial.add(id);
   }
 
   private readonly initialIds = new Set<string>();
@@ -203,7 +205,9 @@ export class ChainEventPoller {
     if (!event.validPolicy || accessPolicy === null || nameHash === undefined) this.collecting?.observations.delete(onChainId);
     else {
       this.initialIds.add(onChainId);
-      this.retiredInitial.delete(onChainId);
+      // A creation log has no creation timestamp. After replacement, even
+      // an admitted same-name replay is insufficient for this generation.
+      if (this.retiredInitial.has(onChainId)) return;
       this.collecting?.observations.set(onChainId, Object.freeze({ onChainId, nameHash, accessPolicy }));
     }
   }
