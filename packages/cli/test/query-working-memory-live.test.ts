@@ -2,7 +2,8 @@
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { isBindingTable } from '../src/query-bindings.js';
 import type { QueryOptions } from '../src/query-options.js';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -50,11 +51,8 @@ type Scope = Pick<QueryOptions, 'view' | 'agentAddress' | 'includeSharedMemory'>
 async function select(who: DaemonClient, contextGraphId: string, sparql: string, scope: Scope) {
   const body = await post(who, '/api/query', { sparql, contextGraphId, ...scope });
   const rows: unknown = body?.result?.bindings;
-  if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== 'object' || Array.isArray(row)
-    || Object.values(row).some(term => typeof term !== 'string'))) {
-    throw new Error('Expected SELECT bindings');
-  }
-  return rows as Record<string, string>[];
+  if (!isBindingTable(rows)) throw new Error('Expected SELECT bindings');
+  return rows;
 }
 
 function read(who: DaemonClient, subject: string, scope: Scope) {
@@ -65,16 +63,12 @@ function read(who: DaemonClient, subject: string, scope: Scope) {
 const called = 'guide-called-cli';
 async function guideExample(example: 'operator' | 'agent', token?: string) {
   const root = resolve(import.meta.dirname, '../../..');
-  const guide = readFileSync(join(root, 'docs/use-dkg/publish-and-query.md'), 'utf8');
-  const exampleId = '<!-- example working-memory-' + example + ' -->';
-  const parts = guide.split(exampleId);
-  const snippet = parts.length === 2 ? /^\s*```sh\n([\s\S]*?)\n```/.exec(parts[1]!)?.[1] : undefined;
-  if (!snippet) throw new Error('Missing or duplicate Working Memory example ' + example);
+  const script = join(root, 'docs/use-dkg/read-' + example + '-working-memory.sh');
   expect(existsSync(join(daemon.home, 'auth.token'))).toBe(true);
   const env = { ...process.env, DKG_HOME: daemon.home, DKG_API_PORT: String(daemon.apiPort),
     DKG_TEST_ENTRY: resolve(import.meta.dirname, '../dist/cli.js'), AGENT_TOKEN: token, DKG_AUTH_TOKEN: undefined };
   const wrapper = `dkg() { echo ${called} >&2; node "$DKG_TEST_ENTRY" "$@"; }`;
-  return promisify(execFile)('sh', ['-c', wrapper + '\n' + snippet], { cwd: root, env, timeout: 30_000 });
+  return promisify(execFile)('sh', ['-c', wrapper + '\n. "$1"', 'sh', script], { cwd: root, env, timeout: 30_000 });
 }
 
 it('reads a completed chat reply through HTTP and the built CLI file command', async () => {

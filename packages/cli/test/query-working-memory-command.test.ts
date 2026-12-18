@@ -40,10 +40,14 @@ it('rejects ambiguous scope before I/O and preserves separate working and shared
 it.each(['query', 'query-remote'])('%s renders late bindings without inheriting prototype values', async command => {
   const client = new ApiClient(9200, 'caller');
   vi.spyOn(ApiClient, 'connect').mockResolvedValue(client);
-  const bindings = [{ user: '"new"' }, { user: '"old"', turn: 'urn:turn:42', constructor: '"owned"' }];
+  const value = 'z'.repeat(65_536);
+  const bindings = [
+    ...Array.from({ length: 63 }, () => ({ user: '"new"' })),
+    { user: '"old"', turn: 'urn:turn:42', constructor: JSON.stringify(value) },
+  ];
   vi.spyOn(client, 'query').mockResolvedValue({ result: { type: 'bindings', bindings } });
   vi.spyOn(client, 'queryRemote').mockResolvedValue({
-    status: 'OK', operationId: 'test', truncated: false, resultCount: 2, bindings: JSON.stringify(bindings),
+    status: 'OK', operationId: 'test', truncated: false, resultCount: bindings.length, bindings: JSON.stringify(bindings),
   });
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
@@ -54,7 +58,9 @@ it.each(['query', 'query-remote'])('%s renders late bindings without inheriting 
     const lines = log.mock.calls.map(([line]) => String(line));
     expect(lines).toContainEqual(expect.stringMatching(/^user\s+turn\s+constructor\s*$/));
     expect(lines).toContainEqual(expect.stringMatching(/^new\s+$/));
-    expect(lines).toContainEqual(expect.stringMatching(/^old\s+urn:turn:42\s+owned\s*$/));
+    expect(lines).toContainEqual(expect.stringMatching(/^old\s+urn:turn:42\s+z+$/));
+    expect(lines.join('\n')).toContain(value);
+    expect(lines.join('\n').length).toBeLessThan(2 * value.length);
   } finally { vi.restoreAllMocks(); }
 });
 

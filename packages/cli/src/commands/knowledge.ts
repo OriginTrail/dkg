@@ -96,13 +96,12 @@ import {
   runForegroundSupervisor,
 } from '../cli-supervisor.js';
 
-type BindingRow = Record<string, string>;
+import { isBindingTable, type BindingRow } from '../query-bindings.js';
 
 function remoteBindings(raw: string): BindingRow[] | undefined {
   try {
     const rows: unknown = JSON.parse(raw);
-    if (Array.isArray(rows) && rows.every(row => row && typeof row === 'object' && !Array.isArray(row)
-      && Object.values(row).every(value => typeof value === 'string'))) return rows;
+    if (isBindingTable(rows)) return rows;
   } catch { /* Keep unknown response formats visible to the caller. */ }
   return undefined;
 }
@@ -120,7 +119,9 @@ function printBindings(bindings: readonly BindingRow[]) {
     }
   }
   const keys = [...columns.keys()];
-  const widths = [...columns.values()];
+  // Bound padding without shortening any result. A late OPTIONAL literal
+  // should not make every unbound row as wide as that literal.
+  const widths = [...columns.values()].map(width => Math.min(width, 64));
 
   const header = keys.map((k, i) => k.padEnd(widths[i])).join('  ');
   console.log(header);

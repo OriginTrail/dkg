@@ -102,25 +102,20 @@ The restart-readiness fix is currently source-only; check the installed release 
 
 ## Read your Working Memory through SPARQL
 
-The daemon saves chat turns in the default agent’s Working Memory. Use the local node operator token and omit `agentAddress`. Run the [chat query](./chat-working-memory.rq) from the repository root to read the ten most recent exchanges.
+The daemon saves chat turns in the default agent’s Working Memory. The [operator example](./read-operator-working-memory.sh) runs the [chat query](./chat-working-memory.rq) with the local node operator token and omits `agentAddress`. Run it from the repository root to read the ten most recent exchanges.
 
-<!-- example working-memory-operator -->
 ```sh
-dkg query agent-context --working-memory --file docs/use-dkg/chat-working-memory.rq
+sh docs/use-dkg/read-operator-working-memory.sh
 ```
 
 The query pairs each reply with its question using `replyTo` within the same session. It uses the latest stored completion only when the turn has one session and one message pair. Pending or failed updates, ambiguous legacy turns, and exchanges without a turn ID retain the original reply. For an exchange without a turn subject, `turn` is unbound.
 
 For a draft written by a registered agent, use that agent’s bearer token. This example reads the agent’s own note in `read-drafts`.
 
-<!-- example working-memory-agent -->
+Run the [agent example](./read-agent-working-memory.sh) from the repository root with `AGENT_TOKEN` set to the intended agent’s token.
+
 ```sh
-if AGENT_TOKEN="${AGENT_TOKEN-}" node -e 'process.exit(process.env.AGENT_TOKEN.trim() ? 0 : 1)'; then
-  DKG_AUTH_TOKEN="$AGENT_TOKEN" dkg query read-drafts --working-memory -q 'SELECT ?o WHERE { <urn:note:second> <urn:note> ?o }'
-else
-  echo 'Set AGENT_TOKEN to the intended agent bearer token.' >&2
-  false
-fi
+AGENT_TOKEN="$AGENT_TOKEN" sh docs/use-dkg/read-agent-working-memory.sh
 ```
 
 The same agent can POST this JSON to `/api/query` with that bearer token.
