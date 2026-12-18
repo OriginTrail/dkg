@@ -12,7 +12,6 @@
  */
 
 import {
-  DKGEvent,
   SUBSCRIPTION_SOURCES,
   createOperationContext,
   type OperationContext,
@@ -222,13 +221,10 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         this.nudgeOnChainContextGraphHostMode(incoming, localId, ctx, options.signal);
       }
     }
-    const changed = this.recordOnChainContextGraphFacts(previous, incoming);
-    if (options.source === 'event') {
-      this.eventBus.emit(DKGEvent.CONTEXT_GRAPH_CHAIN_EVENT, {
-        onChainId: incoming.onChainId, nameHash: incoming.nameHash, accessPolicy: incoming.accessPolicy,
-      });
-    }
-    return { isNew: !knownBefore, changed };
+    return {
+      isNew: !knownBefore,
+      changed: this.recordOnChainContextGraphFacts(previous, incoming),
+    };
   }
 
   /**

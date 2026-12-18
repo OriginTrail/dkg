@@ -3,7 +3,8 @@ import { join, resolve } from 'node:path';
 import process from 'node:process';
 
 import {
-  CONTEXT_GRAPH_SHARED_PROJECTION_ID_V1,
+  CONTEXT_GRAPH_SHARED_PROJECTION_ID_V1, CONTEXT_GRAPH_POLICY_OBJECT_TYPE_V1,
+  computeContextGraphPolicyObjectDigestV1, type UnsignedControlEnvelopeV1,
   MemoryLayer,
   assertCanonicalGraphScopedAuthorSealV1,
   buildAuthorAttestationTypedData,
@@ -27,7 +28,7 @@ import { canonicalDocument, type CanonicalValue } from './src/canonical.ts';
 import {
   assertGate2ExecutedRuntimeMatchesBuildV1,
   consumeGate2RuntimeLaunchReceiptV1,
-  type Gate2ExecutedRuntimeManifestV1,
+  type Gate2ExecutedRuntimeManifestV1, type Gate2RuntimeManifestV1,
 } from './runtime-provenance.ts';
 import {
   assertGate2HarnessSourceStateV1,
@@ -54,7 +55,6 @@ const KA_UAL = `did:dkg:${NETWORK_ID}/${AUTHOR_ADDRESS}/${KA_NUMBER}`;
 const ASSERTION_VERSION = '1';
 const ASSERTION_ROOT =
   '0x8d7a7be6029c98db1a7300bf47008c90084d5de4a3b97a68c043c0ea4773609f';
-const POLICY_DIGEST = `0x${'cd'.repeat(32)}`;
 const PROJECTION_NQUADS =
   '<https://example.org/alice> <https://schema.org/age> '
     + '"42"^^<http://www.w3.org/2001/XMLSchema#integer> .\n'
@@ -90,9 +90,231 @@ const POLICY = Object.freeze({
   issuedAt: '1773900000000',
 });
 
-await execute();
+const RECEIVER = new ethers.Wallet(`0x${'65'.repeat(32)}`).address.toLowerCase();
 
-async function execute(): Promise<void> {
+function privateSnapshot() {
+  const policy = { ...POLICY, accessPolicy: 1 };
+  const policyDigest = computeContextGraphPolicyObjectDigestV1({
+    issuer: AUTHOR_ADDRESS, objectType: CONTEXT_GRAPH_POLICY_OBJECT_TYPE_V1, payload: policy,
+    signatureEvidence: { kind: 'none' }, signatureSuite: 'eip191-personal-sign-digest-v1',
+  } as unknown as UnsignedControlEnvelopeV1);
+  return { policy, policyDigest, roster: {
+    networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID, ownershipTransitionDigest: null,
+    era: '0', version: '0', previousRosterDigest: null, policyDigest, administrativeDelegationDigest: null,
+    members: [
+      { agentAddress: AUTHOR_ADDRESS, roles: ['holder', 'provider'] },
+      { agentAddress: RECEIVER, roles: ['holder'] },
+    ].sort((x, y) => x.agentAddress.localeCompare(y.agentAddress)), issuedAt: '0',
+  } };
+}
+
+export async function runSingleVm(
+  children: ChildProcessRegistry, dataDirs: { author: string; receiver: string },
+  headBefore: string, manifest: Gate2RuntimeManifestV1, privateGraph = false,
+) {
+  const author = spawnGate2HarnessAgentV1({
+    finalizedMode: { kind: 'off', networkChainId: NETWORK_ID },
+    role: 'author',
+    ...(privateGraph && { catalogLocalAgentAddress: AUTHOR_ADDRESS }),
+    dataDir: dataDirs.author,
+    registry: children,
+    repoRoot: REPO_ROOT,
+    runtimeManifestDigest: manifest.manifestDigest,
+    sourceCommit: headBefore,
+  });
+  const finalizedMode = {
+    kind: 'vm',
+    accessPolicy: privateGraph ? 1 : 0,
+    assets: [{ assertionRoot: ASSERTION_ROOT, assertionVersion: ASSERTION_VERSION,
+      authorAddress: AUTHOR_ADDRESS, kaId: KA_ID }],
+    contextGraphId: CONTEXT_GRAPH_ID,
+    onChainContextGraphId: ON_CHAIN_CONTEXT_GRAPH_ID,
+  } as const;
+  const receiver = spawnGate2HarnessAgentV1({
+    role: 'receiver',
+    ...(privateGraph && { catalogLocalAgentAddress: RECEIVER }),
+    dataDir: dataDirs.receiver,
+    finalizedMode,
+    registry: children,
+    repoRoot: REPO_ROOT,
+    runtimeManifestDigest: manifest.manifestDigest,
+    sourceCommit: headBefore,
+  });
+  const [authorReady, receiverReady] = await Promise.all([
+    author.waitForReady(),
+    receiver.waitForReady(),
+  ]);
+  requireCondition(authorReady.peerId !== receiverReady.peerId, 'peer identities are distinct');
+  requireCondition(
+    authorReady.processId !== receiverReady.processId
+      && authorReady.processId !== process.pid
+      && receiverReady.processId !== process.pid,
+    'author, receiver, and harness use distinct OS processes',
+  );
+  await connectGate2HarnessAgentsV1(author, receiver, authorReady, receiverReady, 'm2-public-vm');
+
+  const snapshot = privateGraph ? privateSnapshot() : {
+    policy: POLICY, policyDigest: `0x${'cd'.repeat(32)}`, roster: null,
+  };
+  const { policyDigest } = snapshot;
+  if (privateGraph) {
+    await author.request('bindCatalogPeerAgent', 'bind-receiver', 'operation-completed',
+      { peerId: receiverReady.peerId, agentAddress: RECEIVER });
+    await receiver.request('bindCatalogPeerAgent', 'bind-author', 'operation-completed',
+      { peerId: authorReady.peerId, agentAddress: AUTHOR_ADDRESS });
+  }
+  for (const [child, role] of [[author, 'author'], [receiver, 'receiver']] as const) {
+    const response = await child.request(
+      'acceptPolicySnapshot', role + '-finalized-policy-v1', 'operation-completed', snapshot,
+    );
+    exact(outputRecord(response, role + ' policy').policyDigest, policyDigest, role + ' policy');
+  }
+
+  const scope = Object.freeze({
+    networkId: NETWORK_ID,
+    contextGraphId: CONTEXT_GRAPH_ID,
+    governanceChainId: '20430',
+    governanceContractAddress: CG_STORAGE,
+    ownershipTransitionDigest: null,
+    subGraphName: null,
+    authorAddress: AUTHOR_ADDRESS,
+    era: '0',
+    bucketCount: '1',
+  });
+  const genesis = outputRecord(await author.request(
+    'publishCatalogGenesis',
+    'm2-public-vm-genesis-v1',
+    'operation-completed',
+    {
+      scope,
+      authorPrivateKey: AUTHOR_PRIVATE_KEY,
+      issuedAt: '1773900000000',
+      catalogIssuerDelegationEffectiveAt: '1773899999000',
+      catalogIssuerDelegationExpiresAt: '1774000000000',
+    },
+  ), 'genesis');
+  await announceAndDrain(
+    author,
+    receiver,
+    record(genesis.announcement, 'genesis announcement'),
+    receiverReady.peerId,
+    'genesis',
+  );
+
+  const successor = outputRecord(await author.request(
+    'publishCatalogExactSetSuccessor',
+    'm2-public-vm-successor-v1',
+    'operation-completed',
+    {
+      previousHead: stagedHead(genesis, 'genesis'),
+      authorPrivateKey: AUTHOR_PRIVATE_KEY,
+      catalogIssuerAuthorization: record(
+        genesis.catalogIssuerAuthorization,
+        'genesis authorization',
+      ),
+      assets: [{
+        assertionCoordinate: 'm2-public-vm-process-object',
+        projectionNQuads: PROJECTION_NQUADS,
+        seal: await authorSeal(),
+      }],
+      deployment: DEPLOYMENT,
+      issuedAt: '1773900001000',
+    },
+  ), 'successor');
+  const successorDigest = digest(successor.headObjectDigest, 'successor head');
+  await announceAndDrain(
+    author,
+    receiver,
+    record(successor.announcement, 'successor announcement'),
+    receiverReady.peerId,
+    'successor',
+  );
+
+  const scopeDigest = computeAuthorCatalogScopeDigestV1(scope as never);
+  const applied = outputRecord(await receiver.request(
+    'appliedHeadReadback',
+    'm2-public-vm-applied-v1',
+    'operation-completed',
+    { catalogScopeDigest: scopeDigest, authorAddress: AUTHOR_ADDRESS },
+  ), 'applied head');
+  const terminalFailure = await receiver.request(
+    'terminalFailureReadback',
+    'm2-public-vm-failure-v1',
+    'operation-completed',
+    { catalogHeadDigest: successorDigest },
+  );
+  if (applied.currentCatalogHeadDigest !== successorDigest) {
+    throw new Error(
+      `durable applied head differs: ${JSON.stringify(applied.currentCatalogHeadDigest)}`
+        + ` != ${JSON.stringify(successorDigest)}; terminal failure: `
+        + `${JSON.stringify(terminalFailure.output)}\n`
+        + receiver.diagnosticTail(),
+    );
+  }
+  exact(applied.inventoryRowCount, '1', 'durable inventory row count');
+
+  const synchronization = outputRecord(await receiver.request(
+    'exactInventoryReadback',
+    'm2-public-vm-inventory-v1',
+    'operation-completed',
+    { catalogHeadDigest: successorDigest },
+  ), 'synchronization evidence');
+  exact(synchronization.catalogHeadDigest, successorDigest, 'synchronized head');
+  exact(synchronization.inventoryRowCount, 1, 'synchronized inventory row count');
+  exact(synchronization.appliedHeadStatus, 'applied', 'synchronized applied status');
+
+  const numericId = await receiver.request(
+    'contextGraphOnChainIdReadback',
+    'm2-public-vm-numeric-id-v1',
+    'operation-completed',
+    { contextGraphId: CONTEXT_GRAPH_ID },
+  );
+  // A private subscription never installs the open graph's local numeric binding.
+  exact(numericId.output, privateGraph ? null : ON_CHAIN_CONTEXT_GRAPH_ID, 'local numeric graph binding');
+
+  const vmGraph = contextGraphLayerUri(
+    CONTEXT_GRAPH_ID,
+    MemoryLayer.VerifiableMemory,
+    AUTHOR_ADDRESS,
+    Number(KA_NUMBER),
+  );
+  const metaGraph = contextGraphMetaUri(CONTEXT_GRAPH_ID);
+  const vm = outputRecord(await receiver.request(
+    'vmGraphReadback',
+    'm2-public-vm-readback-v1',
+    'operation-completed',
+    { vmGraph, metaGraph, ual: KA_UAL },
+  ), 'VM readback');
+  exact(vm.tripleCount, 2, 'VM triple count');
+  exact(vm.projectionNQuads, PROJECTION_NQUADS, 'exact VM projection');
+  const metadata = array(vm.metadataBindings, 'VM metadata').map((row, index) =>
+    record(row, `VM metadata row ${index}`));
+  metadataObject(metadata, 'status', '"confirmed"');
+  metadataObject(
+    metadata,
+    'batchId',
+    `"${KA_ID}"^^<http://www.w3.org/2001/XMLSchema#integer>`,
+  );
+  metadataObject(metadata, 'materializedVersion', '"123:0"');
+  requireCondition(
+    metadata.every((row) => !string(row.p, 'metadata predicate').endsWith('transactionHash')),
+    'finalized VM metadata contains no synthetic transaction hash',
+  );
+
+  exact(terminalFailure.output, null, 'receiver terminal failure');
+
+  const [receiverBoundary, authorBoundary] = await Promise.all([
+    receiver.stop('m2-public-vm-receiver-stop-v1'),
+    author.stop('m2-public-vm-author-stop-v1'),
+  ]);
+  const receiverManifest = executedManifest(receiverBoundary.event, 'receiver');
+  const authorManifest = executedManifest(authorBoundary.event, 'author');
+  assertGate2ExecutedRuntimeMatchesBuildV1(authorManifest, manifest);
+  assertGate2ExecutedRuntimeMatchesBuildV1(receiverManifest, manifest);
+  return { authorReady, receiverReady, numericId, successorDigest, applied, vmGraph, vm, metadata, policyDigest };
+}
+
+export async function execute(): Promise<void> {
   const launchReceipt = consumeGate2RuntimeLaunchReceiptV1();
   const headBefore = assertGate2HarnessSourceStateV1(
     REPO_ROOT,
@@ -104,207 +326,8 @@ async function execute(): Promise<void> {
   let operationFailed = true;
   let primaryFailure: unknown;
   try {
-    const author = spawnGate2HarnessAgentV1({
-      finalizedMode: { kind: 'off', networkChainId: NETWORK_ID },
-      role: 'author',
-      dataDir: dataDirs.author,
-      registry: children,
-      repoRoot: REPO_ROOT,
-      runtimeManifestDigest: launchReceipt.manifest.manifestDigest,
-      sourceCommit: headBefore,
-    });
-    const finalizedMode = {
-      kind: 'vm',
-      accessPolicy: 0,
-      assets: [{ assertionRoot: ASSERTION_ROOT, assertionVersion: ASSERTION_VERSION,
-        authorAddress: AUTHOR_ADDRESS, kaId: KA_ID }],
-      contextGraphId: CONTEXT_GRAPH_ID,
-      onChainContextGraphId: ON_CHAIN_CONTEXT_GRAPH_ID,
-    } as const;
-    const receiver = spawnGate2HarnessAgentV1({
-      role: 'receiver',
-      dataDir: dataDirs.receiver,
-      finalizedMode,
-      registry: children,
-      repoRoot: REPO_ROOT,
-      runtimeManifestDigest: launchReceipt.manifest.manifestDigest,
-      sourceCommit: headBefore,
-    });
-    const [authorReady, receiverReady] = await Promise.all([
-      author.waitForReady(),
-      receiver.waitForReady(),
-    ]);
-    requireCondition(authorReady.peerId !== receiverReady.peerId, 'peer identities are distinct');
-    requireCondition(
-      authorReady.processId !== receiverReady.processId
-        && authorReady.processId !== process.pid
-        && receiverReady.processId !== process.pid,
-      'author, receiver, and harness use distinct OS processes',
-    );
-    await connectGate2HarnessAgentsV1(author, receiver, authorReady, receiverReady, 'm2-public-vm');
-
-    const acceptedSnapshot = { policy: POLICY, policyDigest: POLICY_DIGEST, roster: null };
-    const [authorPolicy, receiverPolicy] = await Promise.all([
-      author.request(
-        'acceptPolicySnapshot',
-        'author-finalized-policy-v1',
-        'operation-completed',
-        acceptedSnapshot,
-      ),
-      receiver.request(
-        'acceptPolicySnapshot',
-        'receiver-finalized-policy-v1',
-        'operation-completed',
-        acceptedSnapshot,
-      ),
-    ]);
-    exact(outputRecord(authorPolicy, 'author policy').policyDigest, POLICY_DIGEST, 'author policy');
-    exact(
-      outputRecord(receiverPolicy, 'receiver policy').policyDigest,
-      POLICY_DIGEST,
-      'receiver policy',
-    );
-
-    const scope = Object.freeze({
-      networkId: NETWORK_ID,
-      contextGraphId: CONTEXT_GRAPH_ID,
-      governanceChainId: '20430',
-      governanceContractAddress: CG_STORAGE,
-      ownershipTransitionDigest: null,
-      subGraphName: null,
-      authorAddress: AUTHOR_ADDRESS,
-      era: '0',
-      bucketCount: '1',
-    });
-    const genesis = outputRecord(await author.request(
-      'publishCatalogGenesis',
-      'm2-public-vm-genesis-v1',
-      'operation-completed',
-      {
-        scope,
-        authorPrivateKey: AUTHOR_PRIVATE_KEY,
-        issuedAt: '1773900000000',
-        catalogIssuerDelegationEffectiveAt: '1773899999000',
-        catalogIssuerDelegationExpiresAt: '1774000000000',
-      },
-    ), 'genesis');
-    await announceAndDrain(
-      author,
-      receiver,
-      record(genesis.announcement, 'genesis announcement'),
-      receiverReady.peerId,
-      'genesis',
-    );
-
-    const successor = outputRecord(await author.request(
-      'publishCatalogExactSetSuccessor',
-      'm2-public-vm-successor-v1',
-      'operation-completed',
-      {
-        previousHead: stagedHead(genesis, 'genesis'),
-        authorPrivateKey: AUTHOR_PRIVATE_KEY,
-        catalogIssuerAuthorization: record(
-          genesis.catalogIssuerAuthorization,
-          'genesis authorization',
-        ),
-        assets: [{
-          assertionCoordinate: 'm2-public-vm-process-object',
-          projectionNQuads: PROJECTION_NQUADS,
-          seal: await authorSeal(),
-        }],
-        deployment: DEPLOYMENT,
-        issuedAt: '1773900001000',
-      },
-    ), 'successor');
-    const successorDigest = digest(successor.headObjectDigest, 'successor head');
-    await announceAndDrain(
-      author,
-      receiver,
-      record(successor.announcement, 'successor announcement'),
-      receiverReady.peerId,
-      'successor',
-    );
-
-    const scopeDigest = computeAuthorCatalogScopeDigestV1(scope as never);
-    const applied = outputRecord(await receiver.request(
-      'appliedHeadReadback',
-      'm2-public-vm-applied-v1',
-      'operation-completed',
-      { catalogScopeDigest: scopeDigest, authorAddress: AUTHOR_ADDRESS },
-    ), 'applied head');
-    const terminalFailure = await receiver.request(
-      'terminalFailureReadback',
-      'm2-public-vm-failure-v1',
-      'operation-completed',
-      { catalogHeadDigest: successorDigest },
-    );
-    if (applied.currentCatalogHeadDigest !== successorDigest) {
-      throw new Error(
-        `durable applied head differs: ${JSON.stringify(applied.currentCatalogHeadDigest)}`
-          + ` != ${JSON.stringify(successorDigest)}; terminal failure: `
-          + `${JSON.stringify(terminalFailure.output)}\n`
-          + receiver.diagnosticTail(),
-      );
-    }
-    exact(applied.inventoryRowCount, '1', 'durable inventory row count');
-
-    const synchronization = outputRecord(await receiver.request(
-      'exactInventoryReadback',
-      'm2-public-vm-inventory-v1',
-      'operation-completed',
-      { catalogHeadDigest: successorDigest },
-    ), 'synchronization evidence');
-    exact(synchronization.catalogHeadDigest, successorDigest, 'synchronized head');
-    exact(synchronization.inventoryRowCount, 1, 'synchronized inventory row count');
-    exact(synchronization.appliedHeadStatus, 'applied', 'synchronized applied status');
-
-    const numericId = await receiver.request(
-      'contextGraphOnChainIdReadback',
-      'm2-public-vm-numeric-id-v1',
-      'operation-completed',
-      { contextGraphId: CONTEXT_GRAPH_ID },
-    );
-    exact(numericId.output, ON_CHAIN_CONTEXT_GRAPH_ID, 'event-derived numeric context graph id');
-
-    const vmGraph = contextGraphLayerUri(
-      CONTEXT_GRAPH_ID,
-      MemoryLayer.VerifiableMemory,
-      AUTHOR_ADDRESS,
-      Number(KA_NUMBER),
-    );
-    const metaGraph = contextGraphMetaUri(CONTEXT_GRAPH_ID);
-    const vm = outputRecord(await receiver.request(
-      'vmGraphReadback',
-      'm2-public-vm-readback-v1',
-      'operation-completed',
-      { vmGraph, metaGraph, ual: KA_UAL },
-    ), 'VM readback');
-    exact(vm.tripleCount, 2, 'VM triple count');
-    exact(vm.projectionNQuads, PROJECTION_NQUADS, 'exact VM projection');
-    const metadata = array(vm.metadataBindings, 'VM metadata').map((row, index) =>
-      record(row, `VM metadata row ${index}`));
-    metadataObject(metadata, 'status', '"confirmed"');
-    metadataObject(
-      metadata,
-      'batchId',
-      `"${KA_ID}"^^<http://www.w3.org/2001/XMLSchema#integer>`,
-    );
-    metadataObject(metadata, 'materializedVersion', '"123:0"');
-    requireCondition(
-      metadata.every((row) => !string(row.p, 'metadata predicate').endsWith('transactionHash')),
-      'finalized VM metadata contains no synthetic transaction hash',
-    );
-
-    exact(terminalFailure.output, null, 'receiver terminal failure');
-
-    const [receiverBoundary, authorBoundary] = await Promise.all([
-      receiver.stop('m2-public-vm-receiver-stop-v1'),
-      author.stop('m2-public-vm-author-stop-v1'),
-    ]);
-    const receiverManifest = executedManifest(receiverBoundary.event, 'receiver');
-    const authorManifest = executedManifest(authorBoundary.event, 'author');
-    assertGate2ExecutedRuntimeMatchesBuildV1(authorManifest, launchReceipt.manifest);
-    assertGate2ExecutedRuntimeMatchesBuildV1(receiverManifest, launchReceipt.manifest);
+    const { authorReady, receiverReady, numericId, successorDigest, applied, vmGraph, vm, metadata, policyDigest } =
+      await runSingleVm(children, dataDirs, headBefore, launchReceipt.manifest);
     const headAfter = assertGate2HarnessSourceStateV1(
       REPO_ROOT,
       headBefore,
@@ -322,7 +345,7 @@ async function execute(): Promise<void> {
         authorPeerId: authorReady.peerId,
         receiverPeerId: receiverReady.peerId,
       },
-      policy: { digest: POLICY_DIGEST, source: 'finalized-chain' },
+      policy: { digest: policyDigest, source: 'finalized-chain' },
       chain: {
         numericContextGraphId: numericId.output,
         finalizedBlockNumber: '123',

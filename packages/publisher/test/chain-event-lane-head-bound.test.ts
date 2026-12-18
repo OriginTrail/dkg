@@ -171,41 +171,67 @@ describe('chain event lane head bound', () => {
     expect(warnings).toHaveLength(1);
   });
 
-  it('saves a reset cursor even when the rescan from it fails', async () => {
-    let failScan = true;
+  it('persists a reset independently of discovery success when a matching event precedes a failed tail', async () => {
     let now = 0;
-    const { adapter, filters } = makeChain({
-      head: 50_000,
-      onListen: () => {
-        if (failScan) throw new Error('rpc down');
-      },
-    });
-    const store = laneStore({ vmReconcile: 95_000 });
+    let failScan = true;
+    const { adapter } = makeChain({ head: 50_000 });
+    let delivered = 0;
+    const filters: number[] = [];
+    adapter.listenForEvents = async function* (filter) {
+      filters.push(filter.fromBlock!);
+      yield { type: 'ContextGraphCreated', data: { contextGraphId: '14', accessPolicy: 0 }, blockNumber: 49_998 };
+      if (failScan) throw new Error('rpc down');
+    };
+    const store = laneStore({ contextGraphDiscovery: 95_000 });
     const runner = new ChainEventLaneRunner({
       chain: adapter,
-      lanes: [lane(
-        'vmReconcile',
-        liveTailCursorPolicy({ legacyAggregateCursor: true }),
-        ['KnowledgeAssetRegisteredToContextGraph'],
-      )],
-      maxRange: 9_000,
-      clock: () => now,
-      log: recordingLog().log,
-      cursorPersistence: store.persistence,
+      lanes: [{
+        name: 'contextGraphDiscovery', enabled: () => true, eventTypes: () => ['ContextGraphCreated'],
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }), cadenceMs: 20,
+        dispatch: async event => { expect(event.data.contextGraphId).toBe('14'); delivered++; },
+      }],
+      maxRange: 9_000, clock: () => now, log: recordingLog().log, cursorPersistence: store.persistence,
     });
-
-    await runner.poll();
-    // A restart now reloads 49_500, not the cursor past the chain.
-    expect(store.saved).toEqual([{ lane: 'vmReconcile', block: 49_500 }]);
-
+    const initial = await runner.poll();
+    expect(delivered).toBe(1);
+    expect(initial.has('contextGraphDiscovery')).toBe(false);
+    expect(store.saved).toEqual([{ lane: 'contextGraphDiscovery', block: 49_500 }]);
     failScan = false;
     now = 60_000;
-    await runner.poll();
-    expect(ranges(filters)).toEqual([[49_501, 50_000], [49_501, 50_000]]);
+    expect((await runner.poll()).has('contextGraphDiscovery')).toBe(true);
+    expect(initial.has('contextGraphDiscovery')).toBe(false);
+    expect(filters).toEqual([49_501, 49_501]);
     expect(store.saved).toEqual([
-      { lane: 'vmReconcile', block: 49_500 },
-      { lane: 'vmReconcile', block: 50_000 },
+      { lane: 'contextGraphDiscovery', block: 49_500 },
+      { lane: 'contextGraphDiscovery', block: 50_000 },
     ]);
+  });
+
+  it('keeps a callback failure after an admitted event out of startup evidence even after a later poll', async () => {
+    const events = ['14', '15'].map(contextGraphId => ({
+      type: 'ContextGraphCreated' as const, blockNumber: 49_998, data: { contextGraphId, accessPolicy: 0 },
+    }));
+    const { adapter } = makeChain({ head: 50_000, events });
+    const seen: string[] = [];
+    const store = laneStore({ contextGraphDiscovery: 49_900 });
+    let now = 0;
+    const poller = new ChainEventPoller({
+      chain: adapter, publishHandler: makeHandler(), intervalMs: 60_000, clock: () => now,
+      cursorPersistence: store.persistence,
+      onContextGraphCreated: async ({ contextGraphId }) => {
+        seen.push(contextGraphId);
+        if (contextGraphId === '15') throw new Error('callback failed');
+      },
+    });
+    try {
+      await poller.start();
+      expect(await poller.initialContextGraphDiscovery()).toEqual({ completed: false });
+      expect(seen).toEqual(['14', '15']);
+      expect(store.saved).toContainEqual({ lane: 'contextGraphDiscovery', block: 50_000 });
+      now = 120_000;
+      await (poller as unknown as { poll(): Promise<unknown> }).poll();
+      expect(await poller.initialContextGraphDiscovery()).toEqual({ completed: false });
+    } finally { await poller.stop(); }
   });
 
   it('resets a legacy aggregate cursor above head for the poller lanes that share it', async () => {

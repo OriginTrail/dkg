@@ -23,6 +23,9 @@ export type {
   LegacyCursorPersistence,
 } from './chain-event-lane-cursor-store.js';
 
+type InitialObservation = Readonly<{ onChainId: string; nameHash: string | null; accessPolicy: number }>;
+type InitialDiscovery = { completed: true; observations: readonly InitialObservation[] } | { completed: false };
+
 /** Callback invoked when a ContextGraphCreated event is detected. */
 export type OnContextGraphCreated = (info: {
   contextGraphId: string;
@@ -179,11 +182,12 @@ export class ChainEventPoller {
    * the catch handler we attach) BEFORE the chain goes away.
    */
   private inFlightPoll: Promise<void> | null = null;
-  private initialScans: ReadonlySet<ChainEventPollerLane> = new Set();
+  private collecting?: { observations: InitialObservation[]; failed: boolean };
+  private initialDiscovery: Promise<InitialDiscovery> = Promise.resolve({ completed: false });
 
-  /** A dispatched event alone does not certify the remainder of the scan. */
-  completedInitialScan(lane: ChainEventPollerLane): boolean {
-    return this.initialScans.has(lane);
+  /** Only the first poll of this generation can settle the startup result. */
+  initialContextGraphDiscovery(): Promise<InitialDiscovery> {
+    return this.initialDiscovery;
   }
 
   /**
@@ -234,7 +238,7 @@ export class ChainEventPoller {
       this.pollLifecycle = new AbortController();
     }
     const lifecycle = this.pollLifecycle;
-    this.initialScans = new Set();
+    this.initialDiscovery = Promise.resolve({ completed: false });
     this.publishHandler.resumePendingExpiry();
     this.running = true;
 
@@ -267,7 +271,7 @@ export class ChainEventPoller {
       // chain is monotonic and the poll catches up via `MAX_RANGE`, so a
       // skipped tick is functionally identical to slightly longer cadence.
       if (this.inFlightPoll) return;
-      this.inFlightPoll = this.poll()
+      this.inFlightPoll = this.poll().then(() => {})
         .catch((err) => {
           const pollCtx = createOperationContext('system');
           this.log.error(pollCtx, `Poll failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -276,13 +280,16 @@ export class ChainEventPoller {
     }, this.intervalMs);
 
     // Run first poll immediately, and track it so `stop()` can await it.
-    const completed = new Set<ChainEventPollerLane>();
-    this.inFlightPoll = this.poll(completed)
-      .then(() => {
-        if (!lifecycle.signal.aborted && lifecycle === this.pollLifecycle) this.initialScans = completed;
-      })
-      .catch(() => {})
-      .finally(() => { this.inFlightPoll = null; });
+    const attempt = this.collecting = { observations: [] as InitialObservation[], failed: false };
+    this.initialDiscovery = this.poll()
+      .then((completed): InitialDiscovery =>
+        !lifecycle.signal.aborted && lifecycle === this.pollLifecycle && !attempt.failed
+          && completed.has('contextGraphDiscovery')
+          ? { completed: true, observations: Object.freeze(attempt.observations) }
+          : { completed: false })
+      .catch(() => ({ completed: false as const }))
+      .finally(() => { if (this.collecting === attempt) this.collecting = undefined; });
+    this.inFlightPoll = this.initialDiscovery.then(() => { this.inFlightPoll = null; });
   }
 
   /**
@@ -420,11 +427,11 @@ export class ChainEventPoller {
     ];
   }
 
-  private async poll(completed?: Set<ChainEventPollerLane>): Promise<void> {
+  private async poll(): Promise<ReadonlySet<ChainEventPollerLane>> {
     await this.publishHandler.initializePendingConfirmationRecovery();
-    await withRpcRequestContext(
+    return withRpcRequestContext(
       { requestClass: 'background', signal: this.pollLifecycle.signal },
-      () => this.laneRunner.poll(this.pollLifecycle.signal, completed),
+      () => this.laneRunner.poll(this.pollLifecycle.signal),
     );
   }
 
@@ -475,7 +482,9 @@ export class ChainEventPoller {
     const { data } = event;
     const contextGraphId = String(data['contextGraphId'] ?? '');
     const creator = String(data['creator'] ?? data['owner'] ?? data['manager'] ?? '');
-    const accessPolicy = Number(data['accessPolicy'] ?? 0);
+    const rawPolicy = data['accessPolicy'];
+    const accessPolicy = Number(rawPolicy ?? 0);
+    const attempt = this.collecting;
     const publishPolicy = data['publishPolicy'] == null ? undefined : Number(data['publishPolicy']);
     // OT-RFC-38 / LU-6 Phase B — surface the curator-committed wire id
     // verbatim. The EVM/mock adapters already normalise to a lowercase
@@ -502,7 +511,13 @@ export class ChainEventPoller {
         blockNumber: event.blockNumber,
         signal,
       });
+      // Keep the historical default for normal discovery, but a defaulted or
+      // coerced policy is never affirmative evidence for startup readiness.
+      if (attempt && (rawPolicy === 0 || rawPolicy === 1 || rawPolicy === 0n || rawPolicy === 1n)) {
+        attempt.observations.push(Object.freeze({ onChainId: contextGraphId, nameHash, accessPolicy }));
+      }
     } catch (err) {
+      if (attempt) attempt.failed = true;
       if (signal?.aborted) throw signal.reason;
       this.log.warn(ctx, `onContextGraphCreated callback failed: ${err instanceof Error ? err.message : String(err)}`);
     }

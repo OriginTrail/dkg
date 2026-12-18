@@ -16,4 +16,4 @@ if (headAfterBuild !== sourceCommit) {
 }
 const manifest = buildGate2RuntimeManifestV1(repoRoot, sourceCommit);
 installGate2RuntimeLaunchReceiptV1({ manifest, sourceCommit });
-await import('./public-vm.ts');
+await (await import('./public-vm.ts')).execute();

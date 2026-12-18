@@ -29,8 +29,6 @@ export const DKGEvent = {
   JOIN_REQUEST_RECEIVED: 'join-request:received',
   JOIN_APPROVED: 'join:approved',
   JOIN_METADATA_CONFIRMED: 'join:metadata-confirmed',
-  /** Admitted live chain event, never emitted by enumeration or checkpoint restore. */
-  CONTEXT_GRAPH_CHAIN_EVENT: 'context-graph:chain-event',
   /** A persisted subscription became live again, with the flags it had persisted. */
   CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED: 'context-graph:subscription-activated',
   JOIN_REJECTED: 'join:rejected',

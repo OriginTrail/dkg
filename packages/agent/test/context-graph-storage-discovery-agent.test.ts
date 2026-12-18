@@ -1,6 +1,6 @@
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DKGEvent, Logger, SUBSCRIPTION_SOURCES } from '@origintrail-official/dkg-core';
+import { Logger, SUBSCRIPTION_SOURCES } from '@origintrail-official/dkg-core';
 import { MOCK_DEFAULT_SIGNER, MockChainAdapter } from '@origintrail-official/dkg-chain';
 
 import {
@@ -95,36 +95,33 @@ it('distinguishes live discovery from matching checkpoint facts after a failed h
   const nameHash = cgHash('expected-graph');
   const graph = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
   const store = createInMemoryContextGraphStorageDiscoveryStore();
-  const live = vi.fn();
   async function boot() {
     const agent = await RealDKGAgent.create({
       name: 'PollingBarrier', listenHost: '127.0.0.1', nodeRole: 'edge', chainAdapter: chain,
       rfc64CatalogActivation: { enabled: false }, contextGraphStorageDiscoveryStore: store,
     });
     agents.push(agent);
-    agent.eventBus.on(DKGEvent.CONTEXT_GRAPH_CHAIN_EVENT, live);
     await agent.start();
     await agent.awaitInitialChainPoll();
     return agent;
   }
   const first = await boot();
   expect(first.activeChainId).toBe(chain.chainId);
-  expect(live).toHaveBeenCalledWith({ onChainId: String(graph.contextGraphId), nameHash, accessPolicy: 0 });
-  expect(first.initialContextGraphScanCompleted).toBe(true);
-  live.mockClear();
+  const expected = { completed: true, observations: [
+    { onChainId: String(graph.contextGraphId), nameHash, accessPolicy: 0 },
+  ] };
+  expect(await first.initialContextGraphDiscovery()).toEqual(expected);
   await first.discoverContextGraphsFromStorage();
-  expect(live).not.toHaveBeenCalled();
+  expect(await first.initialContextGraphDiscovery()).toEqual(expected);
   await first.stop();
   agents.pop();
-  live.mockClear();
   const getBlockNumber = vi.fn(async () => { throw new Error('chain head unavailable'); });
   Object.assign(chain, { getBlockNumber });
   const restarted = await boot();
-  expect(restarted.initialContextGraphScanCompleted).toBe(false);
+  expect(await restarted.initialContextGraphDiscovery()).toEqual({ completed: false });
   expect(getBlockNumber).toHaveBeenCalled();
   expect(chainRows(await restarted.listContextGraphs({ callerAgentAddress: null })))
     .toContainEqual(expect.objectContaining({ onChain: expect.objectContaining({ id: String(graph.contextGraphId) }) }));
-  expect(live).not.toHaveBeenCalled();
 });
 
 describe('historical Context Graph discovery through ContextGraphStorage enumeration', () => {

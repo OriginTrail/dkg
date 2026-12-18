@@ -110,8 +110,6 @@ export const UNFOLLOWED_LOADS = new Map([
   // node running the file named.
   ['devnet/rfc64-gate2-multi-asset-completeness/two-agent-harness.ts: ...preload',
     'gate2Launch runs tsx and the Gate 2 runtime-load-hook before the built CLI entry. Gate 2 and CLI sources both select bura_cli.'],
-  ['devnet/rfc64-gate2-multi-asset-completeness/test/finalized-mode.integration.test.ts: ...launch.preload',
-    'the same gate2Launch command with the Gate 2 test/failed-head.ts preload. All three inputs already select bura_cli.'],
   ['devnet/rfc64-gate1-public-open/agent-child.ts: options.spawn.command',
     "the process its caller configures: run.ts starts the Gate 1 adapter process beside it under tsx; its tests start fixtures"],
   ['packages/adapter-hermes/pytests/run-pytest.mjs: cmd', 'the Python interpreters it probes and runs pytest with (-m pytest)'],

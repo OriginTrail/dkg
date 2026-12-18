@@ -16,6 +16,12 @@ if (fault === 'head') {
         yield event;
         throw new Error('Scan failed after dispatch');
       }
+      if (fault === 'missing-policy') {
+        const data = { ...event.data };
+        delete data.accessPolicy;
+        yield { ...event, data };
+        continue;
+      }
       const changes = fault === 'id' ? { contextGraphId: '999' }
         : fault === 'hash' ? { nameHash: '0x' + 'ab'.repeat(32) } : { accessPolicy: 0 };
       yield { ...event, data: { ...event.data, ...changes } };

@@ -2618,9 +2618,16 @@ export class DKGAgent extends DKGAgentBase {
     await this.chainPoller?.waitForCurrentPoll();
   }
 
-  /** True only for a successfully completed startup discovery range, never for later retries. */
-  get initialContextGraphScanCompleted(): boolean {
-    return this.chainPoller?.completedInitialScan('contextGraphDiscovery') ?? false;
+  /** Retain only observations from a successful startup range that the agent admitted. */
+  async initialContextGraphDiscovery() {
+    const poller = this.chainPoller;
+    const result = await poller?.initialContextGraphDiscovery();
+    if (!result?.completed || poller !== this.chainPoller) return { completed: false } as const;
+    const observations = result.observations.filter(event => {
+      const facts = this.onChainContextGraphFacts.get(event.onChainId);
+      return facts?.nameHash === event.nameHash && facts.accessPolicy === event.accessPolicy;
+    });
+    return { completed: true, observations } as const;
   }
 
   /** Identity of the active chain adapter, or null when running chainless. */

@@ -141,12 +141,23 @@ export function gate2Launch(input: LaunchInput) {
   };
 }
 
+/** Both normal and negative launches use the packaged CLI and its load hook. */
+export function spawnGate2Process(input: LaunchInput, fixture?: {
+  preload: string; env: Record<string, string>; timeoutMs: number;
+}) {
+  const { preload, command, cwd, env } = gate2Launch(input);
+  const extra = fixture ? ['--import', fixture.preload] : [];
+  return spawn(process.execPath, [...preload, ...extra, ...command], {
+    cwd, env: { ...env, ...fixture?.env },
+    ...(fixture && { timeout: fixture.timeoutMs, killSignal: 'SIGKILL' as const }),
+  });
+}
+
 export function spawnGate2HarnessAgentV1(input: LaunchInput): Gate2AgentChild {
   const { role, runtimeManifestDigest, finalizedMode: { kind } } = input;
   const eventTimeoutMs = input.eventTimeoutMs ?? PROCESS_TIMEOUT_MS;
   if (!Number.isSafeInteger(eventTimeoutMs) || eventTimeoutMs < 1) throw new TypeError('Invalid eventTimeoutMs');
-  const { preload, command, cwd, env } = gate2Launch(input);
-  const child = spawn(process.execPath, [...preload, ...command], { cwd, env });
+  const child = spawnGate2Process(input);
   return new Gate2AgentChild({
     child, runtimeManifestDigest, expectedKind: kind, eventTimeoutMs, registry: input.registry, role,
     expectedChainId: expectedNetwork(input.finalizedMode),

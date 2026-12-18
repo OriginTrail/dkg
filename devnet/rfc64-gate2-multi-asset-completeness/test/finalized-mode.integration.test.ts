@@ -1,13 +1,14 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { buildGate2RuntimeManifestV1 } from '../runtime-provenance.ts';
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { finalizedEnvironment } from '../finalized-mode.ts';
-import { gate2Launch, spawnGate2HarnessAgentV1 } from '../two-agent-harness.ts';
+import { spawnGate2Process, spawnGate2HarnessAgentV1 } from '../two-agent-harness.ts';
 import { ChildProcessRegistry } from '../../rfc64-persistence-lifecycle/process-lifecycle.js';
+import { runSingleVm } from '../public-vm.ts';
 import { mode } from './finalized-fixture.ts';
 
 test('real adapter reports off despite inherited settings, and VM after loopback startup', async () => {
@@ -46,14 +47,13 @@ test('real adapter reports off despite inherited settings, and VM after loopback
         ? mode.onChainContextGraphId : null, JSON.stringify(finalizedMode));
       await child.stop('stop-' + finalizedMode.kind);
     }
-    for (const fault of ['head', 'tail', 'id', 'hash', 'policy']) {
-      const launch = gate2Launch({
+    for (const fault of ['head', 'tail', 'id', 'hash', 'policy', 'missing-policy']) {
+      const failed = spawnGate2Process({
         repoRoot, sourceCommit, runtimeManifestDigest, registry, role: 'receiver',
-        dataDir: join(dir, fault), finalizedMode: mode,
+        dataDir: join(dir, fault), finalizedMode: fault === 'missing-policy' ? { ...mode, accessPolicy: 0 } : mode,
+      }, {
+        preload: resolve(import.meta.dirname, 'failed-head.ts'), env: { GATE2_TEST_SCAN: fault }, timeoutMs: 45_000,
       });
-      const failed = spawn(process.execPath, [
-        ...launch.preload, '--import', resolve(import.meta.dirname, 'failed-head.ts'), ...launch.command,
-      ], { cwd: launch.cwd, env: { ...launch.env, GATE2_TEST_SCAN: fault }, timeout: 45_000 });
       const tracked = registry.track(failed);
       let stdout = '';
       let stderr = '';
@@ -70,6 +70,24 @@ test('real adapter reports off despite inherited settings, and VM after loopback
     else process.env[networkKey] = inheritedNetwork;
     if (inherited === undefined) delete process.env[key];
     else process.env[key] = inherited;
+    await registry.terminateAllThenCleanup(() => rm(dir, { recursive: true, force: true }));
+  }
+});
+
+test('the release CLI materializes one private finalized VM asset and applies the signed successor head', async () => {
+  const repoRoot = resolve(import.meta.dirname, '../../..');
+  const source = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+  const manifest = buildGate2RuntimeManifestV1(repoRoot, source);
+  const registry = new ChildProcessRegistry(20_000);
+  const dir = await mkdtemp(join(tmpdir(), 'dkg-apply-'));
+  try {
+    const result = await runSingleVm(registry, {
+      author: join(dir, 'author'), receiver: join(dir, 'receiver'),
+    }, source, manifest, true);
+    assert.equal(result.vm.tripleCount, 2);
+    assert.equal(result.applied.inventoryRowCount, '1');
+    assert.equal(result.applied.currentCatalogHeadDigest, result.successorDigest);
+  } finally {
     await registry.terminateAllThenCleanup(() => rm(dir, { recursive: true, force: true }));
   }
 });

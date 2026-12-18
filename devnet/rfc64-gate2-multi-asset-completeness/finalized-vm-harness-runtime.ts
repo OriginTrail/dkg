@@ -1,6 +1,5 @@
 import type { DKGAgent, ContextGraphSubscriptionRecord, ContextGraphSubscriptionStore } from '@origintrail-official/dkg-agent';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { DKGEvent } from '@origintrail-official/dkg-core';
 import { expectedNetwork, finalizedReady, type CheckedFinalizedMode } from './finalized-mode.ts';
 import { RFC64_GATE2_DEPLOYMENT } from './finalized-mode.ts';
 export { RFC64_GATE2_DEPLOYMENT };
@@ -159,26 +158,17 @@ export async function selectGate2Runtime(mode: CheckedFinalizedMode) {
   return {
     agentOptions,
     async start(agent: DKGAgent) {
-      let discovered = false;
-      const observe = (value: unknown) => {
-        const event = plainRecord(value, 'Context Graph chain event');
-        if (mode.kind === 'vm' && event.onChainId === mode.onChainContextGraphId) {
-          discovered = event.nameHash === mode.nameHash && event.accessPolicy === mode.accessPolicy;
+      await agent.start();
+      if (agent.activeChainId !== network) throw new Error('Agent started on the wrong network');
+      if (mode.kind === 'vm') {
+        const scan = await agent.initialContextGraphDiscovery();
+        if (!scan.completed) throw new Error('Initial chain discovery scan failed');
+        if (!scan.observations.some(event => event.onChainId === mode.onChainContextGraphId
+          && event.nameHash === mode.nameHash && event.accessPolicy === mode.accessPolicy)) {
+          throw new Error('Initial chain poll did not discover the expected Context Graph');
         }
-      };
-      if (vm) agent.eventBus.on(DKGEvent.CONTEXT_GRAPH_CHAIN_EVENT, observe);
-      try {
-        await agent.start();
-        if (agent.activeChainId !== network) throw new Error('Agent started on the wrong network');
-        if (vm) {
-          await agent.awaitInitialChainPoll();
-          if (!agent.initialContextGraphScanCompleted) throw new Error('Initial chain discovery scan failed');
-          if (!discovered) throw new Error('Initial chain poll did not discover the expected Context Graph');
-        }
-        return { ...finalizedReady(mode.kind), activeChainId: agent.activeChainId };
-      } finally {
-        if (vm) agent.eventBus.off(DKGEvent.CONTEXT_GRAPH_CHAIN_EVENT, observe);
       }
+      return { ...finalizedReady(mode.kind), activeChainId: agent.activeChainId };
     },
     async close() { await vm?.close(); },
   };
