@@ -573,7 +573,12 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     catalogReads: StoreReadLane,
   ): Promise<QueryResult> {
     const sparql = initialScope.source;
-    const facts = await this.readViewRoutingFacts(view, contextGraphId, options, catalogReads);
+    // Alias selection and dataset assembly share this request's bounded
+    // inventory. Registry queries still use the independent catalog limit.
+    const facts = await this.readViewRoutingFacts(view, contextGraphId, options, {
+      query: catalogReads.query,
+      listGraphsByPrefix: prefix => reads.listGraphsByPrefix(prefix),
+    });
     const candidates = await this.collectViewGraphs(view, contextGraphId, options, facts, reads, catalogReads);
     const allGraphs = graphCandidateIris(candidates);
     const named = explicitGraphTargets(initialScope);

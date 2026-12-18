@@ -118,6 +118,9 @@ it('runs the documented chat query and returns the latest stored reply and the o
         [dkg + 'persistenceState']: '"stored"', [dkg + 'assistantReply']: JSON.stringify('final' + n),
         [schema + 'dateCreated']: timestamp(n) });
     }
+    add('urn:transition:later-failure', { [type]: dkg + 'ChatTurnPersistenceTransition', [dkg + 'updatesTurn']: 'urn:turn:2',
+      [dkg + 'persistenceState']: '"failed"', [dkg + 'assistantReply']: '"ignore later failure"',
+      [schema + 'dateCreated']: timestamp(3) });
     await store.insert([...rows, ...rows.map(row => ({ ...row, graph: backup,
       subject: row.subject + ':backup',
       object: row.object.startsWith('urn:') ? row.object + ':backup' : row.object,
