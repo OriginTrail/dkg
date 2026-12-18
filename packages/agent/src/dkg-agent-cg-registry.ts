@@ -145,7 +145,7 @@ import { finalizedTargetPlan, projectFinalizedTargets, peekFinalizedTargets } fr
 import { isRfc64AuthorityRpcCircuitOpenErrorV1 } from
   './rfc64/authority-rpc-circuit-breaker-v1.js';
 import {
-  finalizedContextGraphSnapshotMismatchV1, resolveFinalizedContextGraphNameBindingV1,
+  finalizedContextGraphIdentityMismatchV1, finalizedContextGraphSnapshotMismatchV1, resolveFinalizedContextGraphNameBindingV1,
 } from './internal/context-graph-authority/finalized-context-graph-binding.js';
 import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
 
@@ -1117,10 +1117,11 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
      * peer gate on the typed result is what keeps SWM consumers from either
      * widening through merged metadata or rejecting a valid approved join.
      */
+    type ChangedBinding = { kind: 'binding-changed'; failure: ContextGraphRegistrationBinding };
     const resolveApprovedPrivateReplicaUnregisteredBinding = async (
       source: 'legacy-current' | 'finalized-absence',
     ):
-      Promise<ContextGraphRegistrationBinding | null> => {
+      Promise<ContextGraphRegistrationBinding | ChangedBinding | null> => {
       if (options.allowApprovedPrivateReplicaFinalizedAbsence !== true) return null;
       const approved = this.localApprovedAgentByCG?.get(contextGraphId);
       if (approved === undefined) return null;
@@ -1176,10 +1177,12 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
         )
       ) {
         return {
-          kind: 'unavailable',
-          reason: 'finalized-name-absence-unaccepted',
-          detail: 'Context Graph binding changed during private replica registration discovery',
-          detailCode: 'replica-binding-changed',
+          kind: 'binding-changed',
+          failure: {
+            kind: 'unavailable', reason: 'finalized-name-absence-unaccepted',
+            detail: 'Context Graph binding changed during private replica registration discovery',
+            detailCode: 'replica-binding-changed',
+          },
         };
       }
       if (privateResolution.kind === 'confirmed-registered-meta') {
@@ -1214,8 +1217,8 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       if (options.allowAcceptedRfc64FinalizedAbsence === true) {
         return { kind: 'unregistered' };
       }
-      return (await resolveApprovedPrivateReplicaUnregisteredBinding('legacy-current'))
-        ?? { kind: 'unregistered' };
+      const replica = await resolveApprovedPrivateReplicaUnregisteredBinding('legacy-current');
+      return replica?.kind === 'binding-changed' ? replica.failure : replica ?? { kind: 'unregistered' };
     };
 
     // A durable numeric binding is already authoritative and must stay on the
@@ -1429,7 +1432,8 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
               if (privateBinding !== null) {
                 // A failed replica proof limits only unregistered fallback.
                 // A binding race still invalidates this route completely.
-                return privateBinding.kind === 'unavailable' && privateBinding.detailCode !== 'replica-binding-changed'
+                if (privateBinding.kind === 'binding-changed') return privateBinding.failure;
+                return privateBinding.kind === 'unavailable'
                   ? { kind: 'finalized-absence', fallback: privateBinding } : privateBinding;
               }
             }
@@ -1448,9 +1452,11 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
           ) {
             throw new Error('finalized Context Graph id is outside uint256');
           }
+          const mismatch = options.confirmCurrent && !options.retainFinalizedSnapshot
+            ? finalizedContextGraphIdentityMismatchV1 : finalizedContextGraphSnapshotMismatchV1;
           if (
             target.kind === 'resolved-snapshot'
-            && finalizedContextGraphSnapshotMismatchV1(target.finalizedSnapshot, {
+            && mismatch(target.finalizedSnapshot, {
               onChainId: target.expectedOnChainId,
               nameHash: target.expectedNameHash,
             }) !== undefined

@@ -27,7 +27,9 @@ function batchHistory(pages: readonly (readonly bigint[])[] = [[42n], [43n]]) {
 }
 
 describe('bounded Context Graph name-hash batch resolution', () => {
-  function longHistory() {
+  const deployedStorage = '0x00000000000000000000000000000000000000c6';
+  const expectedScope = 'fixture-deployment:' + deployedStorage;
+  function longHistory(cachedScope = expectedScope) {
     const scenario = batchHistory([]);
     const { provider, adapter } = scenario;
     const head = 20_001;
@@ -35,7 +37,8 @@ describe('bounded Context Graph name-hash batch resolution', () => {
       fromBlock: 100, head, scanProviders: [{ provider, backendHead: head }],
     });
     const statesByNameHashes = vi.fn(() => new Map([[NAME_HASH, { contextGraphId: '42' }]]));
-    const peekProjection = vi.fn(async ({ project }) => {
+    const peekProjection = vi.fn(async ({ project, scope }) => {
+      if (scope !== cachedScope) return { hit: false };
       const projected = project({
         view: { statesByNameHashes }, finalized: { number: head - 2, hash: `0x${'33'.repeat(32)}` },
       });
@@ -58,6 +61,7 @@ describe('bounded Context Graph name-hash batch resolution', () => {
       .toEqual([[20_000, 20_001], [20_000, 20_001]]);
     expect(scenario.getNameHash).toHaveBeenCalledTimes(2);
     expect(scenario.peekProjection).toHaveBeenCalledTimes(2);
+    expect(scenario.peekProjection).toHaveBeenCalledWith(expect.objectContaining({ scope: expectedScope }));
   });
 
   it('rejects a second registration in the live suffix', async () => {
@@ -76,11 +80,29 @@ describe('bounded Context Graph name-hash batch resolution', () => {
     await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH])).rejects.toThrow(/anchor changed/);
   });
 
-  it('does not borrow an indexed miss to bypass the page cap', async () => {
+  it.each(['other-deployment:' + deployedStorage, 'fixture-deployment:' + ethers.ZeroAddress])(
+    'rejects a retained projection for a different scope %s', async scope => {
+      const scenario = longHistory(scope);
+      await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH])).rejects.toThrow(/budget/);
+      expect(scenario.queryEventLogsPage).not.toHaveBeenCalled();
+      expect(scenario.statesByNameHashes).not.toHaveBeenCalled();
+    },
+  );
+
+  it('confirms an indexed miss through the suffix and finds a later registration there', async () => {
     const scenario = longHistory();
     scenario.statesByNameHashes.mockReturnValue(new Map());
-    await expect(scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH])).rejects.toThrow(/budget/);
-    expect(scenario.queryEventLogsPage).not.toHaveBeenCalled();
+    const current = () => scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH]);
+    expect((await current()).get(NAME_HASH)).toBeNull();
+    scenario.queryEventLogsPage.mockResolvedValue({ logs: [{ topics: [], data: '42' }], provider: scenario.provider });
+    expect((await current()).get(NAME_HASH)).toBe(42n);
+    expect(scenario.queryEventLogsPage.mock.calls.map(call => call.slice(2, 4)))
+      .toEqual([[20_000, 20_001], [20_000, 20_001]]);
+    expect(scenario.getNameHash).toHaveBeenCalledTimes(1);
+    scenario.provider.getBlock.mockImplementation(async number => ({
+      number, hash: number === scenario.head ? `0x${'33'.repeat(32)}` : OTHER_HASH,
+    }));
+    await expect(current()).rejects.toThrow(/anchor changed/);
   });
 
   it('resolves 1200 mixed names using one complete current-slot fence', async () => {

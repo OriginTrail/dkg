@@ -127,21 +127,53 @@ it('uses a fresh registration even when finalized absence alone cannot authorize
   expect(miss).toHaveBeenCalled();
 });
 
+it('confirms an inactive finalized name at its current slot before classifying liveness', async () => {
+  const { api, check, lookup, live } = replica();
+  const { agent } = selectedFixture();
+  agent.subscribedContextGraphs.clear();
+  agent.wireIdToLocalCgId.clear();
+  api.contextGraphNameCommitment = () => NAME_HASH;
+  const snapshot = { contextGraphId: '37', nameHash: NAME_HASH, active: false };
+  Object.assign(agent.chain, {
+    contextGraphAuthorityIndexRevisionReader: {
+      resolveFinalizedContextGraphAuthoritySnapshotsByNameHashes: async () => new Map([[NAME_HASH, snapshot]]),
+      whenIdle: async () => {},
+    },
+    resolveContextGraphIdsByNameHashes: api.chain.resolveContextGraphIdsByNameHashes,
+  });
+  api.resolveContextGraphRegistrationBinding.mockImplementation(agent.resolveContextGraphRegistrationBinding.bind(agent));
+  expect(await agent.resolveContextGraphRegistrationBinding(LOCAL_ID)).toMatchObject({ kind: 'unavailable' });
+  lookup.mockResolvedValue(37n);
+  live.mockResolvedValueOnce({ active: false, accessPolicy: 1, participantAgents: [] });
+  expect(await check(LOCAL_ID)).toEqual({ outcome: 'refused' });
+  expect(live).toHaveBeenCalledWith(37n, expect.objectContaining({ freshness: 'live' }));
+  live.mockRejectedValueOnce(new Error('probe unanswered'));
+  expect(await check(LOCAL_ID)).toMatchObject({ outcome: 'unavailable' });
+  expect(live).toHaveBeenCalledTimes(2);
+  snapshot.nameHash = '0x' + 'cd'.repeat(32);
+  expect(await check(LOCAL_ID)).toMatchObject({ outcome: 'unavailable' });
+  expect(live).toHaveBeenCalledTimes(2);
+});
+
 it.each(['authoritative', 'ontology'])('checks the actual live slot for a named %s binding', async provenance => {
   const { api, live, check, lookup } = replica();
   api.discovery.mockResolvedValue({ kind: 'registered', provenance, onChainId: 22n });
-  const slot = vi.fn().mockResolvedValue('0x' + 'aa'.repeat(32));
+  const key = api.contextGraphNameCommitment(id);
+  const other = '0x' + 'aa'.repeat(32);
+  const names = new Map([[22n, other], [23n, key]]);
+  const slot = vi.fn(async (slotId: bigint) => names.get(slotId));
   Object.assign(api.chain, { getContextGraphNameHash: slot });
   expect(await check()).toMatchObject({ outcome: 'unavailable' });
   expect(live).not.toHaveBeenCalled();
-  slot.mockResolvedValue(api.contextGraphNameCommitment(id));
+  names.set(22n, key);
+  names.set(23n, other);
   expect(await check()).toMatchObject({ outcome: 'ok', onChainId: 22n });
   expect(slot).toHaveBeenCalledTimes(3);
   live.mockClear();
   slot.mockResolvedValueOnce(api.contextGraphNameCommitment(id)).mockResolvedValueOnce('0x' + 'ab'.repeat(32));
   expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'chain-name-binding-unavailable' });
   expect(live).toHaveBeenCalledOnce();
-  expect(slot).toHaveBeenCalledTimes(5);
+  expect(slot.mock.calls.map(([slotId]) => slotId)).toEqual([22n, 22n, 22n, 22n, 22n]);
   expect(lookup).not.toHaveBeenCalled();
 });
 
@@ -201,6 +233,24 @@ it('requires a usable current lookup and propagates chain uncertainty', async ()
   expect(await check()).toMatchObject({ outcome: 'unavailable' });
 });
 
+it('tests the endpoint holdings on a confirmed miss and preserves unrelated outages', async () => {
+  const { api, check } = replica();
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  api.discovery.mockResolvedValue({ kind: 'finalized-absence', fallback: {
+    kind: 'unavailable', reason: 'finalized-name-absence-unaccepted',
+  } });
+  const graph = 'wallet/' + caller;
+  api.contextGraphExists.mockResolvedValue(true); // ontology only
+  expect(await check(graph)).toEqual({ outcome: 'refused' });
+  api.contextGraphExists.mockResolvedValue(false);
+  api.store.listGraphsByPrefix.mockResolvedValue([`did:dkg:context-graph:${graph}/_working_memory/foo`]);
+  expect(await check(graph)).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
+  expect(api.contextGraphExists).not.toHaveBeenCalled();
+  api.store.listGraphsByPrefix.mockResolvedValue([]);
+  api.discovery.mockResolvedValue({ kind: 'unavailable', reason: 'chain-name-binding-unavailable' });
+  expect(await check(graph)).toMatchObject({ outcome: 'unavailable', reason: 'chain-name-binding-unavailable' });
+});
+
 it('requires the graph’s own declaration when discovery is the only other local evidence', async () => {
   const { api, check, lookup, live } = replica();
   lookup.mockResolvedValue(9n);
@@ -222,6 +272,24 @@ it('requires the graph’s own declaration when discovery is the only other loca
     expect((await projection.getOwnMetaFacts(id)).declared).toBe(true);
     expect(await check()).toMatchObject({ outcome: 'ok', onChainId: 9n });
   } finally { await store.close(); }
+});
+
+it('admits a matching participant without treating a peer-only grant as caller authority', async () => {
+  const { api, check } = replica();
+  api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
+  api.discovery.mockResolvedValue({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
+  const participants = vi.fn().mockResolvedValue([]);
+  Object.assign(api, {
+    peerId: 'peer', isPrivateContextGraph: async () => true, getExplicitAccessPolicy: async () => 'private',
+    getContextGraphAllowedPeers: async () => ['peer'], getContextGraphAgentGateAddresses: async () => null,
+    getPrivateContextGraphParticipants: participants,
+  });
+  expect(await check()).toEqual({ outcome: 'refused' });
+  const agent = api as unknown as DKGAgent;
+  expect(await agent.resolveContextGraphReadAuthority(id, { callerAgentAddress: caller }))
+    .toMatchObject({ outcome: 'allowed', grantScope: 'node', reason: 'legacy-peer-allowlist' });
+  participants.mockResolvedValue([caller]);
+  expect(await check()).toMatchObject({ outcome: 'ok', authority: 'legacy-local' });
 });
 
 it('skips node-only identity fallback for caller evidence without changing ordinary reads', async () => {

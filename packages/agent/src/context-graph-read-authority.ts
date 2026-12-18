@@ -9,6 +9,7 @@
  * the distinction between an authoritative denial and unavailable authority.
  */
 
+import { resolveWithinAbort } from '@origintrail-official/dkg-core';
 import { readQueryAuthorityDependency } from './query-authority-dependency.js';
 import { CONTEXT_GRAPH_AUTHORITY_RPC_SITES, withRpcUsageSite } from '@origintrail-official/dkg-chain';
 import {
@@ -206,6 +207,17 @@ function grant(fields: GrantFields) {
 export type NativeReadOutcome =
   | (ReturnType<typeof grant> & { registration?: 'unregistered' })
   | Exclude<ContextGraphReadAuthorityDecision, { outcome: 'allowed' }>;
+
+// Ordinary legacy reads can use inferred privacy. A strict read must
+// independently confirm its granted policy after caller and possession checks.
+export async function confirmExplicitLegacyPolicy(
+  expected: 'public' | 'private', read: () => Promise<unknown>, signal: AbortSignal,
+): Promise<UnavailableContextGraphReadAuthorityDecision | undefined> {
+  const explicit = await resolveWithinAbort(read, signal).catch(() => null);
+  if (signal.aborted || explicit !== expected) {
+    return unavailableContextGraphReadAuthorityDecision('legacy-local', 'local-access-policy-unavailable', 'local-state');
+  }
+}
 
 function deniedDecision(
   fields: Omit<ContextGraphReadAuthorityDecisionFields, 'metadataBootstrap'> & {
@@ -412,6 +424,17 @@ async function resolveReadAuthorityFromRegistration(
       contextGraphReadAuthorityDependencyOf(error),
     );
   }
+  if (
+    input.callerAgentAddress
+    && participants?.some((participant) => (
+      participant.toLowerCase() === input.callerAgentAddress!.toLowerCase()
+    ))
+  ) {
+    return grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-caller-participant', metadataBootstrap: 'eligible', grantScope: 'caller' });
+  }
+  if (input.callerOnly) {
+    return deniedDecision({ source: 'legacy-local', reason: 'legacy-participant-not-allowed' });
+  }
   if ((!participants || participants.length === 0) && allowedPeers !== null) {
     return allowedPeers.includes(input.getPeerId())
       ? grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-peer-allowlist', metadataBootstrap: 'eligible', grantScope: 'node' })
@@ -421,17 +444,6 @@ async function resolveReadAuthorityFromRegistration(
     return input.allowSubscriptionFallback && input.hasLegacySubscription
       ? grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-subscription', metadataBootstrap: 'eligible', grantScope: 'node' })
       : deniedDecision({ source: 'legacy-local', reason: 'no-read-authority', metadataBootstrap: 'eligible' });
-  }
-  if (
-    input.callerAgentAddress
-    && participants.some((participant) => (
-      participant.toLowerCase() === input.callerAgentAddress!.toLowerCase()
-    ))
-  ) {
-    return grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-caller-participant', metadataBootstrap: 'eligible', grantScope: 'caller' });
-  }
-  if (input.callerOnly) {
-    return deniedDecision({ source: 'legacy-local', reason: 'legacy-participant-not-allowed' });
   }
   if (
     input.defaultAgentAddress

@@ -84,7 +84,10 @@ describe('targeted Context Graph read precondition', () => {
     expect(await request('agent')).toEqual(denied);
   });
   it('rejects malformed target and treats mismatches and dependency failures as retryable', async () => {
-    expect((await request('agent','/api/context-graph/%ZZ/read-access')).status).toBe(400);
+    for (const segment of ['%ZZ', 'name%20with%20spaces']) {
+      expect((await request('agent', `/api/context-graph/${segment}/read-access`)).status).toBe(400);
+    }
+    expect(agent.resolveCallerReadEvidence).not.toHaveBeenCalled();
     const unavailable = {status:503,body:{retryable:true,code:'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE'}};
     agent.resolveCallerReadEvidence.mockResolvedValueOnce(allowed).mockResolvedValueOnce({ ...allowed, onChainId: 23n });
     expect(await request('agent')).toMatchObject(unavailable);
@@ -111,9 +114,9 @@ describe('targeted Context Graph read precondition', () => {
     agent.resolveCallerReadEvidence.mockResolvedValueOnce({outcome:'unavailable', source:'registered-chain',
       reason:'finalized-name-absence-unaccepted', dependency:'chain'});
     expect(await request('agent')).toEqual(denied);
-    expect(agent.contextGraphExists).toHaveBeenCalledTimes(1);
+    expect(agent.contextGraphExists).not.toHaveBeenCalled();
     expect(await request('agent')).toEqual(denied);
-    expect(agent.store.hasGraph).toHaveBeenCalledTimes(1);
+    expect(agent.store.hasGraph).toHaveBeenCalledTimes(2);
     agent.store.hasGraph.mockResolvedValue(true);
     expect((await request('agent')).status).toBe(200);
   });

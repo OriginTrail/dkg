@@ -13,12 +13,13 @@ export interface NameHistorySource {
 interface NamePrefix {
   head: number;
   headHash: string;
-  id: bigint;
+  id: bigint | null;
 }
 
 /**
  * A complete projection for this exact deployment can replace the old pages,
- * never the live slot and suffix checks. Do not reuse a negative answer.
+ * never the live slot and suffix checks. A missing name proves absence
+ * only through this anchor. The suffix must still establish the current answer.
  * statesByNameHashes also rejects duplicate commitments inside the prefix.
  */
 export async function retainedNamePrefix(
@@ -27,15 +28,16 @@ export async function retainedNamePrefix(
 ): Promise<NamePrefix | undefined> {
   if (!source) return;
   const signal = activeRpcRequestAbortSignal();
-  const result = await source.index.peekProjection<NamePrefix | undefined>({
+  const result = await source.index.peekProjection<NamePrefix>({
     scope: contextGraphAuthorityIndexScope(source.deploymentId, storageAddress),
     signal,
     project: ({ view, finalized }) => {
       const state = view.statesByNameHashes([name]).get(name);
       return {
-        complete: state !== undefined,
-        value: state && {
-          id: BigInt(state.contextGraphId), head: finalized.number, headHash: finalized.hash.toLowerCase(),
+        complete: true,
+        value: {
+          id: state === undefined ? null : BigInt(state.contextGraphId),
+          head: finalized.number, headHash: finalized.hash.toLowerCase(),
         },
       };
     },
@@ -54,7 +56,7 @@ export async function collectNameHistory(
 ): Promise<ReadonlyMap<string, bigint | null>> {
   const { head } = anchoredScan.headAnchor;
   const idsByHash = new Map(normalizedNameHashes.map((name) => [name, new Set<bigint>()]));
-  if (prefix) {
+  if (prefix && prefix.id !== null) {
     if (prefix.id <= 0n || prefix.id > scannedRegistryHighWater) {
       throw new Error('resolveContextGraphIdByNameHash: indexed id outside current registry');
     }

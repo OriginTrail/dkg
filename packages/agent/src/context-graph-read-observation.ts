@@ -2,12 +2,12 @@
 import { resolveWithinAbort } from '@origintrail-official/dkg-core';
 import type { DKGAgent } from './dkg-agent.js';
 import {
-  admitContextGraphReadCaller,
+  admitContextGraphReadCaller, confirmExplicitLegacyPolicy,
   unavailableContextGraphReadAuthorityDecision as unavailable,
   type ContextGraphReadEvidence,
   type UnavailableContextGraphReadAuthorityDecision,
 } from './context-graph-read-authority.js';
-import { denyUnheldContextGraphRead, holdsReadAccessGraph } from './unheld-context-graph-read.js';
+import { holdsReadAccessGraph } from './unheld-context-graph-read.js';
 
 type Grant = { outcome: 'ok' } & ContextGraphReadEvidence;
 type Observation = Grant | { outcome: 'refused' } | UnavailableContextGraphReadAuthorityDecision;
@@ -24,11 +24,10 @@ export async function observeCallerReadAccess(
     const grant = await agent.resolveCallerReadEvidence(id, caller, signal);
     signal.throwIfAborted();
     if (grant.outcome === 'unavailable') {
-      // Preserve ordinary absence concealment without widening a grant or
-      // converting unrelated authority failures to empty results.
-      const answer = await denyUnheldContextGraphRead(agent, id, grant, { accessDenied: 'error', signal });
-      return answer.outcome === 'unavailable'
-        ? { outcome: 'unavailable' as const, decision: answer } : { outcome: 'refused' as const };
+      if (grant.reason === 'finalized-name-absence-unaccepted' && !await holdsReadAccessGraph(agent, id, signal)) {
+        return { outcome: 'refused' as const };
+      }
+      return { outcome: 'unavailable' as const, decision: grant };
     }
     const result = admitContextGraphReadCaller(grant, caller);
     if (result.outcome === 'admitted' && result.decision.source !== 'system'
@@ -47,12 +46,8 @@ export async function observeCallerReadAccess(
     return readObservationUnavailable();
   }
   if (evidence.authority === 'legacy-local') {
-    const explicit = await resolveWithinAbort(
-      () => agent.getExplicitAccessPolicy(id, { signal }), signal,
-    ).catch(() => null);
-    if (signal.aborted || explicit !== evidence.accessPolicy) {
-      return unavailable(evidence.authority, 'local-access-policy-unavailable', 'local-state');
-    }
+    const rejection = await confirmExplicitLegacyPolicy(evidence.accessPolicy, () => agent.getExplicitAccessPolicy(id, { signal }), signal);
+    if (rejection) return rejection;
   }
   return { outcome: 'ok', ...evidence };
 }
