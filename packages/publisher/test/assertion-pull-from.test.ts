@@ -257,6 +257,34 @@ describe('rootless assertionPullFrom', () => {
     await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).resolves.toMatchObject({ seededPublic: 2 });
   });
 
+  it('a late archive MODIFY cannot clear a newer finalization after retry', async () => {
+    const { publisher, store } = await makePublisher();
+    await seedShared(publisher, store);
+    const apply = store.update.bind(store);
+    let delayed!: Parameters<typeof apply>;
+    vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      delayed = args;
+      throw new Error('archive timed out');
+    });
+    const reopen = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    await expect(reopen()).rejects.toThrow('archive timed out');
+    await reopen();
+    await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"successor"')]);
+    await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME,
+      agentAddress: AGENT, assertionVersion: 2 });
+    const state = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const before = await state();
+    await apply(...delayed);
+    expect(await state()).toEqual(before);
+  });
+
+  it('aborts reopening when the archive reports success without applying the guarded transition', async () => {
+    const { publisher, store } = await makePublisher();
+    await seedShared(publisher, store);
+    vi.spyOn(store, 'update').mockResolvedValueOnce(undefined);
+    await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).rejects.toThrow('changed during archival');
+  });
+
   it('keeps the old archive, unrelated fields and active seal when atomic archival fails', async () => {
     const { publisher, store } = await makePublisher();
     await seedShared(publisher, store);
@@ -630,7 +658,7 @@ describe('rootless assertionPullFrom', () => {
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(v2.publicQuads.map(key).sort());
   });
 
-  it.each(['pull', 'renew', 'both-archived', 'shared-only', 'stale-shared', 'swm-pull', 'swm-renew', 'swm-fallback', 'swm-missing-vm'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {
+  it.each(['pull', 'renew', 'both-archived', 'shared-only', 'stale-shared', 'swm-pull', 'swm-renew', 'swm-fallback', 'swm-copy-failed', 'swm-missing-vm'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {
     const { publisher, store } = await makePublisher();
     const prior = await seedShared(publisher, store);
     const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory,
@@ -660,7 +688,23 @@ describe('rootless assertionPullFrom', () => {
         expect(await snapshot()).toEqual(before);
         return;
       }
-      if (action === 'swm-fallback') Object.defineProperty(store, 'atomicSparqlModify', { configurable: true, value: false });
+      if (action === 'swm-fallback' || action === 'swm-copy-failed') {
+        Object.defineProperty(store, 'atomicSparqlModify', { configurable: true, value: false });
+      }
+      if (action === 'swm-copy-failed') {
+        const insert = store.insert.bind(store);
+        const original = contextGraphAssertionUri(CG, AGENT, NAME) + '/_recovery_seal';
+        const failure = vi.spyOn(store, 'insert').mockImplementation(async (quads, options) => {
+          if (quads.some(row => row.subject === original)) throw new Error('predecessor copy failed');
+          return insert(quads, options);
+        });
+        const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+        const before = await snapshot();
+        await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' }))
+          .rejects.toThrow('predecessor copy failed');
+        failure.mockRestore();
+        expect(await snapshot()).toEqual(before);
+      }
       if (action === 'swm-renew') await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
       else await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
       expect(await pull()).toMatchObject({ kaUal: prior.kaUal, assertionVersion: prior.assertionVersion });

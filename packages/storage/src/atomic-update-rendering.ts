@@ -55,11 +55,6 @@ export function renderScopedAtomicModify(
   inserts: readonly (readonly Quad[])[],
   guards: readonly AtomicWriteGuard[] = [],
 ) {
-  function values(name: string, terms: readonly string[] | undefined) {
-    if (!terms) return '';
-    if (!terms.length) throw new Error('Empty atomic delete selector');
-    return `VALUES ${name} { ${terms.map(term => '<' + assertSafeIri(term) + '>').join(' ')} } `;
-  }
   const scopes = deletes.map(({ graph, subjects, predicates }, index) => {
     const s = '?s' + index;
     const p = '?p' + index;
@@ -76,13 +71,30 @@ export function renderScopedAtomicModify(
     assertQuadLiteralsMutf8Safe(quads, { label: 'atomic replacement' });
     return formatGraphBlock(assertSafeIri(graph), quads);
   });
+  const guard = renderConditions(guards);
+  const insert = blocks.length ? ` INSERT { ${blocks.join(' ')} }` : '';
+  const update = `DELETE { ${scopes.map(s => s.pattern).join(' ')} }${insert}
+    WHERE { ${guard} { { BIND(1 AS ?seed) } UNION { ${scopes.map(s => s.where).join(' } UNION { ')} } } }`;
+  if (Buffer.byteLength(update) > ATOMIC_ASSET_GROUP_MAX_UPDATE_BYTES) return null;
+  // A DELETE mutates its destination even without an INSERT for that graph.
+  const writtenGraphs = [...new Set([...deletes.map(d => d.graph), ...writes.map(w => w.graph)])];
+  return { update, writtenGraphs };
+}
+
+function values(name: string, terms: readonly string[] | undefined) {
+  if (!terms) return '';
+  if (!terms.length) throw new Error('Empty atomic delete selector');
+  return `VALUES ${name} { ${terms.map(term => '<' + assertSafeIri(term) + '>').join(' ')} } `;
+}
+
+function renderConditions(guards: readonly AtomicWriteGuard[]) {
   function exact(graph: string, variables: string, terms: string[], subject = '', selector = '') {
     const target = 'GRAPH <' + assertSafeIri(graph) + '> ';
     const required = terms.length ? target + '{ ' + terms.map(row => subject + row).join(' . ') + ' }' : '';
     const difference = terms.length ? `MINUS { VALUES (${variables}) { (${terms.join(') (')}) } }` : '';
     return ` ${required} FILTER NOT EXISTS { ${selector}${target}{ ${subject}${variables} } ${difference} }`;
   }
-  const guard = guards.map((condition, index) => {
+  return guards.map((condition, index) => {
     if (condition.kind === 'empty-prefix') {
       const prefix = JSON.stringify(assertSafeIri(condition.prefix));
       return ` FILTER NOT EXISTS { GRAPH ?child { ?cs ?cp ?co } FILTER(STRSTARTS(STR(?child), ${prefix})) }`;
@@ -100,11 +112,9 @@ export function renderScopedAtomicModify(
       formatSparqlTerm(q.object, { position: 'object' }),
     ].join(' ')));
   }).join(' ');
-  const insert = blocks.length ? ` INSERT { ${blocks.join(' ')} }` : '';
-  const update = `DELETE { ${scopes.map(s => s.pattern).join(' ')} }${insert}
-    WHERE { ${guard} { { BIND(1 AS ?seed) } UNION { ${scopes.map(s => s.where).join(' } UNION { ')} } } }`;
-  if (Buffer.byteLength(update) > ATOMIC_ASSET_GROUP_MAX_UPDATE_BYTES) return null;
-  // A DELETE mutates its destination even without an INSERT for that graph.
-  const writtenGraphs = [...new Set([...deletes.map(d => d.graph), ...writes.map(w => w.graph)])];
-  return { update, writtenGraphs };
+}
+
+/** Validate a conditional MODIFY's postcondition on stores without affected-row counts. */
+export function renderAtomicSnapshotAsk(guards: readonly AtomicWriteGuard[]) {
+  return `ASK { BIND(1 AS ?seed) ${renderConditions(guards)} }`;
 }

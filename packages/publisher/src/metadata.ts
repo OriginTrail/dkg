@@ -1910,15 +1910,23 @@ export interface LifecycleMetadataOptions {
   provenanceEvents?: boolean;
 }
 
+export function assertionWorkingGraph(
+  graphId: string, author: string, name: string, number?: bigint | number | string, subGraphName?: string,
+) {
+  return number === undefined
+    ? contextGraphAssertionUri(graphId, author, name, subGraphName)
+    : contextGraphLayerUri(graphId, MemoryLayer.WorkingMemory, author, number, subGraphName);
+}
+
 export function generateAssertionCreatedMetadata(meta: AssertionCreatedMeta, opts?: LifecycleMetadataOptions): Quad[] {
   const metaGraph = `did:dkg:context-graph:${meta.contextGraphId}/_meta`;
   const subject = assertionLifecycleUri(meta.contextGraphId, meta.agentAddress, meta.assertionName, meta.subGraphName);
   // Uniform layout: the assertionGraph pointer must name the SAME per-KA WM graph the
   // data is written to (else _meta-driven discovery/promote follows an empty name-keyed
   // graph). Number-keyed once the KA has an identity (D1), else legacy name-keyed.
-  const graphUri = meta.assertionGraph ?? (meta.kaNumber !== undefined
-    ? contextGraphLayerUri(meta.contextGraphId, MemoryLayer.WorkingMemory, meta.agentAddress, meta.kaNumber, meta.subGraphName)
-    : contextGraphAssertionUri(meta.contextGraphId, meta.agentAddress, meta.assertionName, meta.subGraphName));
+  const graphUri = meta.assertionGraph ?? assertionWorkingGraph(
+    meta.contextGraphId, meta.agentAddress, meta.assertionName, meta.kaNumber, meta.subGraphName,
+  );
   const agentUri = agentDid(meta.agentAddress);
   const eventUri = `${subject}/event/${nextEventId()}`;
 
@@ -2007,9 +2015,9 @@ export function generateAssertionPromotedMetadata(meta: AssertionPromotedMeta, o
   // re-point to the SWM-layer graph so the _meta index locates SWM data correctly.
   // rc.17a: the shared bucket (contextGraphSharedMemoryUri); rc.17b flips this target
   // to the per-KA SWM graph. Without this re-stamp the index follows a stale WM pointer.
-  const wmGraphUri = meta.kaNumber !== undefined
-    ? contextGraphLayerUri(meta.contextGraphId, MemoryLayer.WorkingMemory, meta.agentAddress, meta.kaNumber, meta.subGraphName)
-    : contextGraphAssertionUri(meta.contextGraphId, meta.agentAddress, meta.assertionName, meta.subGraphName);
+  const wmGraphUri = assertionWorkingGraph(
+    meta.contextGraphId, meta.agentAddress, meta.assertionName, meta.kaNumber, meta.subGraphName,
+  );
   const swmGraphUri = meta.kaNumber !== undefined
     ? contextGraphLayerUri(
         meta.contextGraphId,

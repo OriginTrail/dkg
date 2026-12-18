@@ -14,9 +14,9 @@ export type { PublisherAssertionPromoteOptions } from './assertion-promote-types
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
 import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
-import { commitPublicDraft, draftVmBaseQuad, prepareReplacement } from './assertion-public-draft-commit.js';
+import { commitPublicDraft, prepareReplacement } from './assertion-public-draft-commit.js';
 import { planPublicDraft, validatePublicDraft } from './assertion-public-draft.js';
-import { readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { draftVmBaseQuad, readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readAssertionLifecycleSubjects } from './assertion-lifecycle-subjects.js';
 import { assertExpectedKaSlotMatchesLifecycle, assertExpectedKaSlotMatchesAllocation } from './assertion-reserved-slot.js';
 import { assertKaSlotOwnershipAvailable, assertionAllocationLockKey } from './assertion-ka-slot-ownership.js';
@@ -96,7 +96,7 @@ import {
   buildDeterministicTokenRows,
   compareRootIris,
   generateOwnershipQuads,
-  generateAssertionCreatedMetadata,
+  generateAssertionCreatedMetadata, assertionWorkingGraph,
   generateAssertionWrittenMetadata,
   generateAssertionDiscardedMetadata,
   generateTentativeMetadata,
@@ -130,7 +130,7 @@ import {
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
-import { assertionSealArchive, clearSealsAtomically, planSealCopies, sealPredicates, writeSealArchive } from './assertion-seal-archive.js';
+import { assertionSealArchive, readSealSnapshot, type SealSnapshot, clearSealsAtomically, planSealCopies, sealPredicates, writeSealArchive } from './assertion-seal-archive.js';
 import { verifyDurableSharedSeal, verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { displacedVmCopy, resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
@@ -6345,7 +6345,8 @@ export class DKGPublisher implements Publisher {
   ): Promise<void> {
     const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
     const active = await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName);
-    if (await clearSealsAtomically(this.store, archive, contextGraphMetaUri(contextGraphId), active)) return;
+    const snapshot = await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName, 'vm', active);
+    if (await clearSealsAtomically(this.store, archive, contextGraphMetaUri(contextGraphId), snapshot)) return;
     await this.clearActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName);
     for (const subject of archive.subjects) {
       for (const predicate of sealPredicates) {
@@ -6434,54 +6435,30 @@ export class DKGPublisher implements Publisher {
   }
 
   private async loadAssertionSeals(
-    contextGraphId: string,
-    name: string,
-    agentAddress: string,
-    subGraphName?: string, layer: 'swm' | 'vm' = 'vm', subjects?: string[], snapshot?: Map<string, Quad[]>,
-  ): Promise<Array<{ seal: AssertionSeal; subject: string; quads: Quad[] }>> {
-    const metaGraph = contextGraphMetaUri(contextGraphId);
-    const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
-    const candidates: Array<{ subject: string; graph: string }> = [
-      ...(subjects ?? await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName))
-        .map((subject) => ({ subject, graph: metaGraph })),
-      ...archive.candidates(layer),
-    ];
-    const loaded: Array<{ seal: AssertionSeal; subject: string; quads: Quad[] }> = [];
-    const seen = new Set<string>();
-    for (const { subject, graph } of candidates) {
-      const key = `${graph}\0${subject}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const result = await this.store.query(
-        `CONSTRUCT { <${subject}> ?p ?o } WHERE {
-          GRAPH <${graph}> { <${subject}> ?p ?o }
-        }`,
-      );
-      const quads = result.type === 'quads' ? result.quads : [];
-      if (graph === metaGraph) snapshot?.set(subject, quads);
-      let seal: AssertionSeal | null | undefined;
-      try { seal = parseAssertionSealQuads(quads, subject); }
-      catch { continue; } // Torn active clear. The exact payload is still checked below.
-      if (!seal) continue;
-      loaded.push({ seal, subject, quads });
-    }
-    return loaded;
+    contextGraphId: string, name: string, agentAddress: string, subGraphName?: string,
+    layer: 'swm' | 'vm' = 'vm', subjects?: string[], lifecycle?: AssertionLifecycleRecord,
+  ): Promise<SealSnapshot> {
+    const record = lifecycle ?? await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName);
+    const active = subjects ?? await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName);
+    return readSealSnapshot(this.store, assertionSealArchive(contextGraphId, name, agentAddress, subGraphName),
+      active, layer, { kind: 'subject', graph: contextGraphMetaUri(contextGraphId),
+        subject: assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName), bindings: record.bindings });
   }
 
   private async archiveAssertionSeal(
     contextGraphId: string,
     name: string,
     agentAddress: string,
-    loaded: { seal: AssertionSeal; subject: string; quads: Quad[] },
+    loaded: { seal: AssertionSeal; subject: string; quads: Quad[] }, snapshot: SealSnapshot,
     layer: 'swm' | 'vm',
     subGraphName?: string,
     clearActive = false,
   ): Promise<void> {
     const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
     const active = clearActive ? { graph: contextGraphMetaUri(contextGraphId),
-      subjects: await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName) } : undefined;
+      subjects: snapshot.activeSubjects } : undefined;
     const copies = await planSealCopies(archive, loaded, layer, async () => {
-      const seals = await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName, layer, []);
+      const { seals } = snapshot;
       if (!seals.some(row => archive.role(row.subject) === 'shared')) return;
       const lifecycle = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
       return displacedVmCopy({
@@ -6491,7 +6468,7 @@ export class DKGPublisher implements Publisher {
       }, archive, lifecycle, seals);
     });
     if (!copies.length && !active) return;
-    await writeSealArchive(this.store, copies, pattern => this.deleteStoreByPatternWithoutCount(pattern), active);
+    await writeSealArchive(this.store, copies, snapshot, pattern => this.deleteStoreByPatternWithoutCount(pattern), active);
   }
 
   // ── Working Memory Assertion Operations (spec §6) ───────────────────
@@ -6808,11 +6785,10 @@ export class DKGPublisher implements Publisher {
   /** Verify the durable SWM head before reopening a shared draft. */
   private async verifyPullRecoverySeal(
     contextGraphId: string, name: string, agentAddress: string,
-    operationId: string | undefined, subGraphName?: string,
+    operationId: string | undefined, snapshot: SealSnapshot, subGraphName?: string,
   ): Promise<ResolvedAssertionSource | undefined> {
     const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
-    const seals = await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName, 'swm');
-    const activeSubjects = await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName);
+    const { seals, activeSubjects } = snapshot;
     const shareComplete = await this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName);
     for (const archived of seals) {
       if (archive.role(archived.subject) === 'active') continue;
@@ -6880,9 +6856,7 @@ export class DKGPublisher implements Publisher {
     contextGraphId: string, agentAddress: string, name: string, subGraphName: string | undefined, record: AssertionLifecycleRecord,
   ): string {
     const identity = this.kaGraphIdentityFromLifecycle(contextGraphId, agentAddress, name, subGraphName, record);
-    return identity !== null
-      ? contextGraphLayerUri(contextGraphId, MemoryLayer.WorkingMemory, identity.agentAddress, identity.number, subGraphName)
-      : contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
+    return assertionWorkingGraph(contextGraphId, identity?.agentAddress ?? agentAddress, name, identity?.number, subGraphName);
   }
 
   private assertionScopedQuads(wmGraphUri: string): Promise<Quad[]> {
@@ -7852,11 +7826,11 @@ export class DKGPublisher implements Publisher {
       const archive = assertionSealArchive(contextGraphId, name, agentAddress);
       const readPublic = (graph: string) => this.assertionScopedQuads(graph);
       const readPrivate = (scope: GraphKnowledgeAssetScope) => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope);
-      const snapshot = new Map<string, Quad[]>();
+      const snapshot = await this.loadAssertionSeals(contextGraphId, name, agentAddress, undefined, 'swm', activeSubjects, lifecycle);
       const plan = await planPublicDraft({
         store: this.store, contextGraphId, lifecycle, previous: copy, state, readPublic, readPrivate,
         graph, assertUnsealed: () => this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress),
-        seals: await this.loadAssertionSeals(contextGraphId, name, agentAddress, undefined, 'swm', activeSubjects, snapshot), next, activeSubjects,
+        seals: snapshot.seals, next, activeSubjects,
         archive,
         shareComplete: () => this.hasSwmShareComplete(contextGraphId, name, agentAddress),
         verifyShared: (archived, operationId) => verifyDurableSharedSeal({
@@ -7872,7 +7846,7 @@ export class DKGPublisher implements Publisher {
           contextGraphId, agentAddress, assertionName: name, assertionGraph: draft.graphUri,
           quadCount: next.length, timestamp: new Date(),
         }, { provenanceEvents: this.provenanceEvents }));
-        await commitPublicDraft(this.store, replacement, next, snapshot, lifecycle, plan.current,
+        await commitPublicDraft(this.store, replacement, next, snapshot, plan.current,
           this.privateStore.knowledgeAssetPrivateDraftGraphUri(contextGraphId, agentAddress, name));
       });
     });
@@ -7887,11 +7861,12 @@ export class DKGPublisher implements Publisher {
   ): Promise<AssertionPullFromResult> {
     const subGraphName = opts?.subGraphName;
     await this.ensureSubGraphRegistered(contextGraphId, subGraphName);
+    const snapshot = await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName, sourceLayer);
     const source = await resolveAssertionPullSource({
       store: this.store, contextGraphId, name, agentAddress, subGraphName, sourceLayer, recoverExact: opts?.recoverExact,
       state: await this.inspectAssertionPromoteState(contextGraphId, name, agentAddress, subGraphName),
-      loadSeals: () => this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName, sourceLayer),
-      verifyRecovery: (operationId) => this.verifyPullRecoverySeal(contextGraphId, name, agentAddress, operationId, subGraphName),
+      loadSeals: async () => snapshot.seals,
+      verifyRecovery: (operationId) => this.verifyPullRecoverySeal(contextGraphId, name, agentAddress, operationId, snapshot, subGraphName),
       readPublicQuads: (graph) => this.assertionScopedQuads(graph),
       readPrivateQuads: (scope) => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName),
     }).catch(error => {
@@ -7928,7 +7903,7 @@ export class DKGPublisher implements Publisher {
 
     // Move the validated seal and clear the active subjects in a single
     // MODIFY, or finish every recovery copy before fallback deletion.
-    await this.archiveAssertionSeal(contextGraphId, name, agentAddress, selectedSeal, sourceLayer, subGraphName, true);
+    await this.archiveAssertionSeal(contextGraphId, name, agentAddress, selectedSeal, snapshot, sourceLayer, subGraphName, true);
 
     // The complete source has been validated. Only now is replace allowed to
     // remove a dirty public or private draft.
@@ -8775,7 +8750,7 @@ export class DKGPublisher implements Publisher {
         agentAddress,
         subGraphName, 'swm',
       );
-      for (const loadedSeal of loadedSeals) {
+      for (const loadedSeal of loadedSeals.seals) {
         const seal = loadedSeal.seal;
         if (
           seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
@@ -8811,7 +8786,7 @@ export class DKGPublisher implements Publisher {
             contextGraphId,
             name,
             agentAddress,
-            loadedSeal,
+            loadedSeal, loadedSeals,
             'swm',
             subGraphName,
           );

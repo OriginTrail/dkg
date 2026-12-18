@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-import { MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
+import { contextGraphMetaUri, MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { readAssertionLifecycleRecord } from '../src/assertion-lifecycle-record.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { BlazegraphStore, blazegraphNamespaceApiUrlFromSparqlEndpoint } from '@origintrail-official/dkg-storage';
 import {
-  AGENT, CG, NAME, SCHEMA, ENTITY_3, cleanupPullFixtures, key, makePublisher, q, seedShared,
+  AGENT, CG, DKG, NAME, SCHEMA, ENTITY_3, cleanupPullFixtures, key, makePublisher, q, seedShared,
 } from '../test/_helpers/assertion-pull.js';
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   await cleanupPullFixtures();
 }, 60_000);
 
@@ -77,3 +78,51 @@ it('persists the first public draft and reservation in one transaction on Blazeg
   expect(await lifecycle()).toMatchObject(reservation);
   expect(await read()).toEqual(payload.map(key));
 });
+
+it('replays a committed replacement after an indeterminate HTTP timeout without duplicating events', async () => {
+  const endpoint = process.env.BLAZEGRAPH_TEST_URL;
+  if (!endpoint) throw new Error('BLAZEGRAPH_TEST_URL is required');
+  vi.stubEnv('DKG_BLAZEGRAPH_OPERATION_TIMEOUT_MS', '3000');
+  const { publisher, store } = await makePublisher(blazegraphNamespaceApiUrlFromSparqlEndpoint(endpoint));
+  const reservation = { number: 7n, reservedUal: `did:dkg:31337/${AGENT}/7` };
+  const allocate = vi.fn(async () => reservation);
+  const payload = [q(ENTITY_3, SCHEMA, '"timeout"')];
+  const stage = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, payload, undefined, allocate);
+  const history = async () => {
+    const result = await store.query(`SELECT ?event ?type WHERE { GRAPH <${contextGraphMetaUri(CG)}> {
+      VALUES ?type { <${DKG}AssertionCreated> <${DKG}AssertionWritten> }
+      ?event a ?type
+    } } ORDER BY ?event`);
+    if (result.type !== 'bindings') throw new Error('Expected write events');
+    return result.bindings;
+  };
+  const send = globalThis.fetch.bind(globalThis);
+  let committed = 0;
+  // Forward the real SPARQL POST. Delay only delivery of its successful reply
+  // until the adapter's own deadline aborts the HTTP request.
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const response = await send(input, init);
+    if (response.ok && typeof init?.body === 'string' && init.body.includes('publicDraftCommit')
+        && new Headers(init.headers).get('content-type')?.includes('sparql-update') && ++committed === 1) {
+      await response.arrayBuffer();
+      const signal = init.signal;
+      if (!signal) throw new Error('Missing deadline');
+      await new Promise<void>(resolve => {
+        if (signal.aborted) resolve();
+        else signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      signal.throwIfAborted();
+    }
+    return response;
+  });
+  await expect(stage()).rejects.toMatchObject({ outcome: 'indeterminate' });
+  expect(committed).toBe(1);
+  const before = await history();
+  expect(before).toHaveLength(2);
+  await stage();
+  expect(committed).toBe(1);
+  expect(allocate).toHaveBeenCalledOnce();
+  expect(await readAssertionLifecycleRecord(store, CG, AGENT, NAME, undefined, 'strict-reservation')).toMatchObject(reservation);
+  expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(payload.map(key));
+  expect(await history()).toEqual(before);
+}, 60_000);

@@ -7,9 +7,9 @@ import {
   renderScopedAtomicModify, type AtomicDeleteScope, supportsAtomicSparqlModify, tryUpdateWithTouchedGraphs,
   type Quad, type TripleStore,
 } from '@origintrail-official/dkg-storage';
-import { sealPredicates, type planSealCopies } from './assertion-seal-archive.js';
+import { sealPredicates, type SealSnapshot, type planSealCopies } from './assertion-seal-archive.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
-import { DRAFT_VM_BASE, PUBLIC_DRAFT_RECEIPT as RECEIPT, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { draftVmBaseQuad, PUBLIC_DRAFT_RECEIPT as RECEIPT } from './assertion-lifecycle-record.js';
 import { assertionLayerPointerQuad, SWM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
 const DKG = 'http://dkg.io/ontology/';
@@ -23,10 +23,6 @@ export function draftReceipt(rows: Quad[]) {
 export type SealTransition =
   | { kind: 'keep' | 'retire-shared' }
   | { kind: 'vm' | 'shared'; root: string; copies: Awaited<ReturnType<typeof planSealCopies>> };
-
-export function draftVmBaseQuad(subject: string, graph: string, root: string): Quad {
-  return { subject, graph, predicate: DRAFT_VM_BASE, object: JSON.stringify(ethers.hexlify(root).slice(2)) };
-}
 
 type PreparedDraft = {
   graphUri: string; metaGraph: string; lifecycleSubject: string; preserved: Quad[]; lifecycleQuads: Quad[];
@@ -52,15 +48,15 @@ export function prepareReplacement(
 /** Commit the complete plan once. Only active seals and the lifecycle
  * subject are cleared, so retries preserve previously committed events. */
 export async function commitPublicDraft(
-  store: TripleStore, replacement: ReturnType<typeof prepareReplacement>, next: Quad[], seals: ReadonlyMap<string, Quad[]>,
-  expected: AssertionLifecycleRecord, current: Quad[], privateGraph: string,
+  store: TripleStore, replacement: ReturnType<typeof prepareReplacement>, next: Quad[], snapshot: SealSnapshot,
+  current: Quad[], privateGraph: string,
 ): Promise<void> {
   if (!supportsAtomicSparqlModify(store)) throw new Error('Store does not support atomic public draft replacement');
   const { graph, meta, subject, metadata, copies } = replacement;
   const deletes: AtomicDeleteScope[] = [
     { graph }, { graph: meta, subjects: [subject] },
     { graph: meta, subjects: [graph], predicates: [DKG + 'memoryLayer'] },
-    { graph: meta, subjects: [...seals.keys()], predicates: sealPredicates },
+    { graph: meta, subjects: snapshot.activeSubjects, predicates: sealPredicates },
   ];
   // Even an identical replacement gets a fresh generation. A successful
   // transport response alone cannot distinguish a conditional no-op.
@@ -73,14 +69,10 @@ export async function commitPublicDraft(
   // Guard even absent and partially cleared seals. A delayed update may
   // otherwise erase the only proof of an interrupted finalization.
   const plan = renderScopedAtomicModify(deletes, inserts, [
-    { kind: 'subject', graph: meta, subject, bindings: expected.bindings },
+    ...snapshot.guards,
     { kind: 'graph', graph, quads: current },
     { kind: 'graph', graph: privateGraph, quads: [] },
     { kind: 'empty-prefix', prefix: graph + ASSERTION_NAMED_GRAPH_PREFIX },
-    ...Array.from(seals, ([active, rows]) => ({
-      kind: 'subject' as const, graph: meta, subject: active, predicates: sealPredicates,
-      bindings: rows.filter(q => sealPredicates.some(p => p === q.predicate)).map(q => ({ p: q.predicate, o: q.object })),
-    })),
   ]);
   if (!plan) throw new Error('Public draft transaction too large');
   if (!await tryUpdateWithTouchedGraphs(store, plan.update, plan.writtenGraphs, { writtenGraphs: plan.writtenGraphs }))

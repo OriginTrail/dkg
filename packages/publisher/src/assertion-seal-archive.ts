@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  ASSERTION_SEAL_PREDICATES, assertionSealArchiveSubjects, contextGraphAssertionUri, contextGraphPrivateUri, contextGraphSubGraphPrivateUri,
+  type AssertionSeal, parseAssertionSealQuads, assertSafeIri, ASSERTION_SEAL_PREDICATES, assertionSealArchiveSubjects, contextGraphAssertionUri, contextGraphPrivateUri, contextGraphSubGraphPrivateUri,
 } from '@origintrail-official/dkg-core';
-import { renderScopedAtomicModify, supportsAtomicSparqlModify, tryUpdateWithTouchedGraphs, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { renderAtomicSnapshotAsk, type AtomicWriteGuard, renderScopedAtomicModify, supportsAtomicSparqlModify, tryUpdateWithTouchedGraphs, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 export const sealPredicates = Object.freeze(Object.values(ASSERTION_SEAL_PREDICATES));
 const fields = new Set<string>(sealPredicates);
 
@@ -33,6 +33,40 @@ export function assertionSealArchive(contextGraphId: string, name: string, agent
 }
 export type AssertionSealArchive = ReturnType<typeof assertionSealArchive>;
 
+type SubjectGuard = Extract<AtomicWriteGuard, { kind: 'subject' }>;
+export interface SealSnapshot {
+  seals: Array<{ seal: AssertionSeal; subject: string; quads: Quad[] }>;
+  activeSubjects: string[];
+  guards: SubjectGuard[];
+}
+
+function bindings(rows: Quad[]) {
+  return rows.filter(q => fields.has(q.predicate)).map(q => ({ p: q.predicate, o: q.object }));
+}
+
+/** Keep raw, even torn or absent, fields alongside the usable candidates. */
+export async function readSealSnapshot(
+  store: TripleStore, archive: AssertionSealArchive, activeSubjects: string[], layer: 'vm' | 'swm', lifecycle: SubjectGuard,
+): Promise<SealSnapshot> {
+  const result: SealSnapshot = { activeSubjects, seals: [], guards: [lifecycle] };
+  const candidates = [
+    ...new Set(activeSubjects),
+  ].map(subject => ({ subject, graph: lifecycle.graph })).concat(archive.candidates(layer));
+  for (const { graph, subject } of candidates) {
+    const read = await store.query(`CONSTRUCT { <${assertSafeIri(subject)}> ?p ?o } WHERE {
+      GRAPH <${assertSafeIri(graph)}> { <${subject}> ?p ?o }
+    }`);
+    if (read.type !== 'quads') throw new Error('Cannot verify assertion seal snapshot');
+    const quads = read.quads;
+    result.guards.push({ kind: 'subject', graph, subject, predicates: sealPredicates, bindings: bindings(quads) });
+    try {
+      const seal = parseAssertionSealQuads(quads, subject);
+      if (seal) result.seals.push({ seal, subject, quads });
+    } catch { /* A torn clear must still be guarded, never used as a source. */ }
+  }
+  return result;
+}
+
 type ArchiveCopy = NonNullable<ReturnType<AssertionSealArchive['plan']>>;
 
 /** Preserve the predecessor first, including when a store must perform the
@@ -48,17 +82,24 @@ export async function planSealCopies(
 }
 
 export async function writeSealArchive(
-  store: TripleStore, copies: ArchiveCopy[],
+  store: TripleStore, copies: ArchiveCopy[], snapshot: SealSnapshot,
   remove: (pattern: { graph: string; subject: string; predicate: string }) => Promise<unknown>,
   active?: { graph: string; subjects: string[] },
 ) {
   if (supportsAtomicSparqlModify(store)) {
     const deletes = copies.map(copy => copy.delete);
     if (active) deletes.push({ ...active, predicates: sealPredicates });
-    const plan = renderScopedAtomicModify(deletes, copies.map(copy => copy.insert.quads));
+    const expected = snapshot.guards.map(guard => {
+      const copy = copies.find(({ insert }) => insert.graph === guard.graph && insert.quads[0]?.subject === guard.subject);
+      if (copy) return { ...guard, bindings: bindings(copy.insert.quads) };
+      if (guard.graph === active?.graph && active.subjects.includes(guard.subject)) return { ...guard, bindings: [] };
+      return guard;
+    });
+    const plan = renderScopedAtomicModify(deletes, copies.map(copy => copy.insert.quads), snapshot.guards);
     if (!plan || !await tryUpdateWithTouchedGraphs(store, plan.update, plan.writtenGraphs, { writtenGraphs: plan.writtenGraphs })) {
       throw new Error('Atomic seal archive update unavailable');
     }
+    await verifyArchiveState(store, expected);
     return;
   }
   // On fallback stores the predecessor copy must finish before overwriting
@@ -75,15 +116,21 @@ export async function writeSealArchive(
   }
 }
 
+async function verifyArchiveState(store: TripleStore, expected: SubjectGuard[]) {
+  const check = await store.query(renderAtomicSnapshotAsk(expected));
+  if (check.type !== 'boolean' || !check.value) throw new Error('Assertion lifecycle or seals changed during archival');
+}
+
 export async function clearSealsAtomically(
-  store: TripleStore, archive: AssertionSealArchive, meta: string, active: string[],
+  store: TripleStore, archive: AssertionSealArchive, meta: string, snapshot: SealSnapshot,
 ): Promise<boolean> {
   if (!supportsAtomicSparqlModify(store)) return false;
   const plan = renderScopedAtomicModify([
-    { graph: meta, subjects: active, predicates: sealPredicates },
+    { graph: meta, subjects: snapshot.activeSubjects, predicates: sealPredicates },
     { graph: archive.graph, subjects: archive.subjects, predicates: sealPredicates },
-  ], []);
+  ], [], snapshot.guards);
   if (!plan || !await tryUpdateWithTouchedGraphs(store, plan.update, plan.writtenGraphs, { writtenGraphs: plan.writtenGraphs }))
     throw new Error('Atomic seal clear unavailable');
+  await verifyArchiveState(store, snapshot.guards.map(guard => guard.predicates ? { ...guard, bindings: [] } : guard));
   return true;
 }

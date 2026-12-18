@@ -3,7 +3,7 @@ import { ethers } from 'ethers';
 import { type GraphKnowledgeAssetScope, assertSafeIri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import { SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED } from './metadata.js';
-import type { TripleStore } from '@origintrail-official/dkg-storage';
+import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 
 export interface AssertionLifecycleRecord {
   readonly bindings: ReadonlyArray<Readonly<{ p: string; o: string }>>;
@@ -137,4 +137,20 @@ export async function resolveAssertionReadAuthor(
   if (authors.size > 1) throw corrupt();
   // An absent lifecycle retains the existing exact legacy-graph read behavior.
   return authors.values().next().value ?? author;
+}
+
+export function draftVmBaseQuad(subject: string, graph: string, root: string): Quad {
+  return { subject, graph, predicate: DRAFT_VM_BASE, object: JSON.stringify(ethers.hexlify(root).slice(2)) };
+}
+
+type PriorSource = { layer: 'local' } | { layer: 'vm' } |
+  { layer: 'swm'; retainedRoot?: string };
+
+export function priorSource({ phase, vm, swm, vmBase }: ReturnType<typeof publicDraftFacts>, mutable: boolean, hasRecord: boolean): PriorSource {
+  if (phase === 'promoted') return { layer: 'swm' };
+  if (phase === 'created' && swm && swm !== vm && (!vm || vmBase !== vm)) return { layer: 'swm', retainedRoot: swm };
+  if (!mutable) throw new Error('Offer source does not match the confirmed VM version and reservation');
+  if (vm) return { layer: 'vm' };
+  if (!hasRecord || phase === 'created' || phase === 'discarded') return { layer: 'local' };
+  throw new Error('Offer source does not match the confirmed VM version and reservation');
 }

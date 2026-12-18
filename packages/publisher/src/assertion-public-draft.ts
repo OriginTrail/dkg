@@ -7,7 +7,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { planSealCopies, type AssertionSealArchive } from './assertion-seal-archive.js';
-import { matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { priorSource, matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { confirmedVmMatcher, displacedVmCopy, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
 import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
 import { draftReceipt, type SealTransition } from './assertion-public-draft-commit.js';
@@ -52,25 +52,14 @@ function unconfirmed() {
   return new Error('Offer source does not match the confirmed VM version and reservation');
 }
 
-type PriorSource = { layer: 'local' } | { layer: 'vm' } |
-  { layer: 'swm'; retainedRoot?: string };
 type DraftPlan = { kind: 'reuse' } |
   { kind: 'replace'; digest: string; transition: SealTransition; current: Quad[] };
-
-function priorSource({ phase, vm, swm, vmBase }: ReturnType<typeof publicDraftFacts>, input: DraftInput): PriorSource {
-  if (phase === 'promoted') return { layer: 'swm' };
-  if (phase === 'created' && swm && swm !== vm && (!vm || vmBase !== vm)) return { layer: 'swm', retainedRoot: swm };
-  if (input.state.kind !== 'mutable') throw unconfirmed();
-  if (vm) return { layer: 'vm' };
-  if (!input.lifecycle.bindings.length || phase === 'created' || phase === 'discarded') return { layer: 'local' };
-  throw unconfirmed();
-}
 
 function reopenState(input: DraftInput) {
   const { lifecycle, state } = input;
   const facts = publicDraftFacts(lifecycle);
   const { phase, receipt } = facts;
-  const source = priorSource(facts, input);
+  const source = priorSource(facts, state.kind === 'mutable', lifecycle.hasKaId || lifecycle.bindings.length > 0);
   const active = input.seals.filter(candidate => input.activeSubjects.includes(candidate.subject));
   const sealedDraft = active.length > 0 && phase === 'created' && state.kind === 'mutable';
   return { source, active, sealedDraft, created: phase === 'created', receipt };
