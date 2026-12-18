@@ -1,4 +1,4 @@
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { readFileSync, existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { spawn, execSync } from 'node:child_process';
@@ -178,12 +178,13 @@ program
   .description('Run a SPARQL query against a context graph (or all)')
   .option('-q, --sparql <query>', 'SPARQL query string')
   .option('-f, --file <path>', 'File containing SPARQL query')
-  .option('--working-memory', 'Read the authenticated agent’s drafts in a single context graph')
+  .addOption(new Option('--working-memory', 'Read the authenticated agent’s drafts in a single context graph')
+    .conflicts('includeSharedMemory'))
   .option('--include-shared-memory', 'Include shared (unpublished) memory in the query - use for data promoted through the KA lifecycle before on-chain registration')
   .action(async (contextGraph: string | undefined, opts: ActionOpts) => {
     try {
-      if (opts.workingMemory && (!contextGraph || contextGraph === 'all' || opts.includeSharedMemory)) {
-        throw new Error('--working-memory requires one context graph and cannot be combined with --include-shared-memory');
+      if (opts.workingMemory && (!contextGraph || contextGraph === 'all')) {
+        throw new Error('--working-memory requires one context graph');
       }
       const client = await ApiClient.connect();
 

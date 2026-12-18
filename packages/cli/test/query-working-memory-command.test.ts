@@ -15,12 +15,17 @@ it('rejects ambiguous scope before I/O and preserves separate working and shared
     return program.parseAsync(['node', 'dkg', 'query', ...args]);
   };
   try {
-    for (const args of [[], ['all'], ['agent-context', '--include-shared-memory']]) {
+    for (const args of [[], ['all']]) {
       await expect(run(...args, '--working-memory', '-q', 'ASK {}')).rejects.toThrow('invalid arguments');
       expect(error).toHaveBeenLastCalledWith(expect.stringContaining('requires one context graph'));
     }
     await expect(run('all', '--working-memory', '--file', 'absent.rq')).rejects.toThrow('invalid arguments');
     expect(error).toHaveBeenLastCalledWith(expect.stringContaining('requires one context graph'));
+    for (const flags of [['--working-memory', '--include-shared-memory'], ['--include-shared-memory', '--working-memory']]) {
+      await expect(run('agent-context', ...flags, '--file', 'absent.rq')).rejects.toMatchObject({
+        code: 'commander.conflictingOption',
+      });
+    }
     expect(connect).not.toHaveBeenCalled();
     await run('agent-context', '--working-memory', '-q', 'ASK {}');
     expect(query).toHaveBeenCalledTimes(1);

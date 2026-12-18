@@ -102,21 +102,29 @@ The restart-readiness fix is currently source-only; check the installed release 
 
 ## Read your Working Memory through SPARQL
 
-The daemon saves chat turns in the default agent’s Working Memory. Use the local node operator token and omit `agentAddress`. This query reads the final reply when a turn completes through a stored transition. Otherwise it returns the original reply.
+The daemon saves chat turns in the default agent’s Working Memory. Use the local node operator token and omit `agentAddress`. The query pairs each reply with its question in the same session. It uses the latest stored reply when the turn belongs to one session. Pending or failed updates and ambiguous legacy turns retain their original reply.
 
 ```sh
 dkg query agent-context --working-memory -q '
+  PREFIX dkg: <http://dkg.io/ontology/>
+  PREFIX schema: <http://schema.org/>
   SELECT ?turn ?user (COALESCE(?final, ?original) AS ?reply) WHERE {
-    ?turn <http://dkg.io/ontology/hasUserMessage> ?u ;
-          <http://dkg.io/ontology/hasAssistantMessage> ?a .
-    ?u <http://schema.org/text> ?user .
-    ?a <http://schema.org/text> ?original .
+    ?turn a dkg:ChatTurn ; schema:isPartOf ?session ;
+          dkg:hasUserMessage ?u ; dkg:hasAssistantMessage ?a .
+    ?u schema:isPartOf ?session ; schema:text ?user ; schema:dateCreated ?when .
+    ?a schema:isPartOf ?session ; dkg:replyTo ?u ; schema:text ?original .
     OPTIONAL {
-      ?transition <http://dkg.io/ontology/updatesTurn> ?turn ;
-        <http://dkg.io/ontology/persistenceState> "stored" ;
-        <http://dkg.io/ontology/assistantReply> ?final .
+      ?turn schema:isPartOf ?session .
+      FILTER NOT EXISTS { ?turn schema:isPartOf ?other . FILTER(?other != ?session) }
+      ?transition a dkg:ChatTurnPersistenceTransition ; dkg:updatesTurn ?turn ;
+        dkg:persistenceState "stored" ; dkg:assistantReply ?final ; schema:dateCreated ?at .
+      FILTER NOT EXISTS {
+        ?newer a dkg:ChatTurnPersistenceTransition ; dkg:updatesTurn ?turn ;
+          dkg:persistenceState "stored" ; dkg:assistantReply ?text ; schema:dateCreated ?later .
+        FILTER(?later > ?at || (?later = ?at && STR(?newer) > STR(?transition)))
+      }
     }
-  } LIMIT 10'
+  } ORDER BY DESC(?when) ?u LIMIT 10'
 ```
 
 For a draft written by a registered agent, use that agent’s bearer token. This example reads the agent’s own note in `read-drafts`.

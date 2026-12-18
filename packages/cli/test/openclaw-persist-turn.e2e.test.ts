@@ -29,6 +29,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { documentedChatQuery } from './_helpers/documented-chat-query.js';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { AGENT_CONTEXT_GRAPH, CHAT_TURNS_ASSERTION, type ChatMemoryManager } from '@origintrail-official/dkg-node-ui';
 import { ONE_STORED_TURN, completedByTransition, completedDelta, summarizeGraphDelta } from './_helpers/chat-turn-footprint.js';
@@ -651,6 +652,10 @@ describe('turns stored under the legacy turn subject, against the real store', (
     await writeLegacyTurn(sessionB, turnId, { persistenceState: 'pending', userText: 'question b', assistantText: 'working on b' });
     // Session A completed, and the transition went onto the subject both sessions share.
     await writeStoredTransition(legacySubject(turnId), turnId, 'final answer a');
+
+    const pairs = (await select(documentedChatQuery))
+      .filter(row => row.turn === legacySubject(turnId)).map(row => [row.user, row.reply]).sort();
+    expect(pairs).toEqual([['"question a"', '"working on a"'], ['"question b"', '"working on b"']]);
 
     // The shared subject links both assistant messages, and nothing on the
     // transition says whose completion it is: the list shows neither session
