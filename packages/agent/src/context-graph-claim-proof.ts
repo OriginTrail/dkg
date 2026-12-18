@@ -142,6 +142,14 @@ export function provenOnChainIdsFor(
   return proven;
 }
 
+/** An explicit opt-out only refutes a binding that previously carried a name. */
+export function refutesOptedOutBinding(
+  row: { readonly onChainId?: string; readonly onChainHash?: string },
+  onChainId: string, previousNameHash?: string | null,
+): boolean {
+  return row.onChainId === onChainId && (previousNameHash != null || Boolean(row.onChainHash));
+}
+
 /**
  * Whether slot `onChainId`, committing `committedNameHash`, refutes the
  * binding of the row keyed `localId`. A slot that commits no name refutes

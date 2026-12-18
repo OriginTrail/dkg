@@ -32,7 +32,7 @@ import type {
 import { NO_NAME_COMMITMENT } from './context-graph-claim-proof.js';
 
 /**
- * Ids read per durable page (one checkpoint save per page). A page costs its
+ * Ids read per durable page (one save per ordinary page, plus write-ahead saves for new disputes). A page costs its
  * anchor and latest-id reads whatever its size, and where the chain adapter
  * aggregates, one more request per 32 ids. So a page is sized for a chain
  * with a few dozen Context Graphs to be one page. An id that cannot be read
@@ -110,7 +110,10 @@ export interface ContextGraphStorageDiscoveryOptions {
   readonly apply: (
     record: ContextGraphStorageDiscoveryRecord,
     ...source: [origin: 'checkpoint', anchor?: undefined]
-      | [origin: 'read', anchor: { blockHash: string; pending?: boolean; signal?: AbortSignal; saved?: ContextGraphStorageDiscoveryRecord }]
+      | [origin: 'read', anchor: {
+        blockHash: string; pending?: boolean; signal?: AbortSignal; saved?: ContextGraphStorageDiscoveryRecord;
+        requireProof(): Promise<void>;
+      }]
   ) => ContextGraphStorageDiscoveryApplyResult | Promise<ContextGraphStorageDiscoveryApplyResult>;
   readonly log?: (message: string) => void;
   readonly pageSize?: number;
@@ -369,8 +372,8 @@ export class ContextGraphStorageDiscovery {
     });
   }
 
-  needsProof(id: string): boolean {
-    return this.checkpoint?.pending.has(id) === true;
+  slotEvidence(id: string, blockHash: string) {
+    return { blockHash, pending: this.checkpoint?.pending.has(id), saved: this.checkpoint?.entries.get(id) };
   }
 
   /** Resolve a detached conflict through the same serialized proof and reset
@@ -398,6 +401,9 @@ export class ContextGraphStorageDiscovery {
     let changed = 0;
     let replaced = false;
     const saved = checkpoint.entries;
+    // Keep all proof obligations until the final page save. Installing a
+    // second marker must never clear an earlier one or advance the cursor.
+    let durable = checkpoint;
     const pending = new Set(checkpoint.pending);
     const entries = new Map(saved);
     let nextId = range.nextId;
@@ -408,6 +414,12 @@ export class ContextGraphStorageDiscovery {
       const result = await this.options.apply(record, 'read', {
         blockHash: range.anchorBlockHash, signal, saved: saved.get(record.contextGraphId),
         ...(pending.has(record.contextGraphId) && { pending: true }),
+        requireProof: async () => {
+          const id = record.contextGraphId;
+          if (durable.pending.has(id)) return;
+          // Persist the dispute even if the read is cancelled during the save.
+          durable = await this.commit({ ...durable, pending: new Set(durable.pending).add(id) });
+        },
       });
       if (result.isNew) discovered += 1;
       if (result.changed) changed += 1;
@@ -673,6 +685,21 @@ function settledOnChainContextGraphFacts(
   facts: ObservedOnChainContextGraphFacts,
 ): OnChainContextGraphFacts {
   return Object.freeze({ ...facts, publishAuthority: facts.publishAuthority ?? null });
+}
+
+/** Shared by detached lookups and serialized page admission. A pending
+ * dispute or competing block survives a byte-identical recreated slot. */
+export function storageSlotAdmission(
+  previous: ObservedOnChainContextGraphFacts | undefined,
+  incoming: ObservedOnChainContextGraphFacts,
+  anchor: { blockHash: string; saved?: ContextGraphStorageDiscoveryRecord; pending?: boolean },
+): 'pending' | 'conflict' | 'merge' {
+  const { saved, blockHash, pending } = anchor;
+  if (pending || (saved?.observedAtHash && saved.observedAtBlock === incoming.observedAtBlock
+    && saved.observedAtHash !== blockHash.toLowerCase())) return 'pending';
+  if ((previous && onChainContextGraphIdentityDiffers(previous, incoming))
+    || (saved && onChainContextGraphIdentityDiffers(onChainContextGraphFactsFromObservation(saved), incoming))) return 'conflict';
+  return 'merge';
 }
 
 /** True when two observations of one id disagree on a write-once field. */

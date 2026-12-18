@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { withKeyedLocks } from '@origintrail-official/dkg-publisher';
-import { refutesOnChainBinding } from './context-graph-claim-proof.js';
+import { refutesOnChainBinding, refutesOptedOutBinding } from './context-graph-claim-proof.js';
 import type { DKGAgent } from './dkg-agent.js';
 import type { ObservedOnChainContextGraphFacts, OnChainContextGraphFacts } from './context-graph-storage-discovery.js';
 import type { ContextGraphSub, ResolvedDKGAgentConfig, SelectedVmReconcileCursorRecord, SelectedVmReconcileCursorStore } from './dkg-agent-types.js';
@@ -98,7 +98,7 @@ export async function resetReplacedGraphProgress<T>({
       // The wire hash identifies the local graph. Only the numeric binding
       // belongs to the replaced slot and must be removed on a refutation.
       const refuted = incoming.nameHash == null
-        ? incoming.nameHash === null && (previous?.nameHash != null || Boolean(row.onChainHash))
+        ? incoming.nameHash === null && refutesOptedOutBinding(row, incoming.onChainId, previous?.nameHash)
         : refutesOnChainBinding(id, row, incoming.onChainId, incoming.nameHash, key => agent.isWireIdKeyedSubscription(key));
       const reset = { ...row, lastReconciledOrdinal: 0, ...(refuted && { onChainId: undefined }) };
       next.set(id, reset);

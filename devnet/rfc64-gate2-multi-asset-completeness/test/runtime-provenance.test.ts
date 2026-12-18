@@ -14,7 +14,7 @@ import {
   buildGate2RuntimeProvenanceV1,
   GATE2_RUNTIME_PACKAGE_CLOSURE,
 } from '../runtime-provenance.ts';
-import { launchPublicVm } from '../public-vm-launcher.ts';
+import { launchPublicVm } from '../gate2-launcher.ts';
 import { resolveGate2HarnessDataDirV1 } from '../two-agent-harness.ts';
 
 const SOURCE_COMMIT = 'b'.repeat(40);
@@ -162,6 +162,20 @@ test('direct run.ts execution fails closed without the clean-build launch receip
   );
 });
 
+test('direct public-vm.ts execution rejects without touching an existing artifact', t => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'gate2-direct-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const artifact = resolve(dir, 'prior.json');
+  writeFileSync(artifact, 'prior evidence');
+  const result = spawnSync(process.execPath, ['--import', 'tsx', resolve(import.meta.dirname, '../public-vm.ts')], {
+    cwd: resolve(import.meta.dirname, '../../..'), encoding: 'utf8', timeout: 30_000,
+    env: { ...process.env, DKG_RFC64_M2_PUBLIC_VM_ARTIFACT: artifact },
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /use launch-public-vm\.ts/u);
+  assert.equal(readFileSync(artifact, 'utf8'), 'prior evidence');
+});
+
 test('public launcher consumes the runtime receipt and publishes the scenario result', async (t) => {
   const root = mkdtempSync(resolve(tmpdir(), 'gate2-handoff-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -224,7 +238,7 @@ test('fresh Gate 2 entrypoints reject drift before loading either scenario', t =
   writeFileSync(resolve(root, 'package.json'), JSON.stringify({ type: 'module' }));
   // Use the real entrypoints and provenance check in a fresh module cache.
   // Only substitute the build dependencies and make scenario imports observable.
-  for (const file of ['launch-live.ts', 'launch-public-vm.ts', 'public-vm-launcher.ts']) {
+  for (const file of ['launch-live.ts', 'launch-public-vm.ts', 'gate2-launcher.ts']) {
     copyFileSync(resolve(source, file), resolve(root, file));
   }
   const runtime = pathToFileURL(resolve(source, 'runtime-provenance.ts')).href;
@@ -250,5 +264,17 @@ test('fresh Gate 2 entrypoints reject drift before loading either scenario', t =
     assert.equal(result.status, 1, output);
     assert.match(output, /HEAD changed during the clean runtime build/u);
     assert.doesNotMatch(output, /scenario loaded|manifest created/u);
+  }
+
+  writeFileSync(resolve(root, 'runtime-provenance.ts'),
+    "export function prepareGate2RuntimeLaunchReceiptV1() { return { sourceCommit: 'prepared' }; }");
+  for (const [launch, file] of [['launch-live.ts', 'run.ts'], ['launch-public-vm.ts', 'public-vm.ts']] as const) {
+    writeFileSync(resolve(root, file),
+      `export function execute(receipt) { console.log('${file}', receipt.sourceCommit); }`);
+    const result = spawnSync(process.execPath, ['--import', 'tsx', resolve(root, launch)], {
+      cwd: source, encoding: 'utf8', timeout: 30_000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), `${file} prepared`);
   }
 });

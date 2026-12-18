@@ -46,7 +46,7 @@ import {
 } from '../rfc64-runtime-process-evidence.mts';
 import {
   buildGate2RuntimeProvenanceV1,
-  consumeGate2RuntimeLaunchReceiptV1,
+  type Gate2RuntimeLaunchReceiptV1,
   type Gate2ExecutedRuntimeManifestV1,
 } from './runtime-provenance.ts';
 import {
@@ -101,8 +101,7 @@ const SUCCESSOR_ISSUED_AT = Object.freeze([
 const FORGED_ISSUED_AT = '1773900004000';
 const DELEGATION_EFFECTIVE_AT = '1773899999000';
 const DELEGATION_EXPIRES_AT = '1774000000000';
-async function execute(): Promise<void> {
-  const launchReceipt = consumeGate2RuntimeLaunchReceiptV1();
+export async function execute(launchReceipt: Readonly<Gate2RuntimeLaunchReceiptV1>): Promise<void> {
   const headBefore = assertGate2HarnessSourceStateV1(
     REPO_ROOT,
     launchReceipt.sourceCommit,
@@ -1213,4 +1212,6 @@ function requireCondition(condition: unknown, message: string): asserts conditio
   if (!condition) throw new Error(message);
 }
 
-await execute();
+if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
+  throw new Error('Gate 2 live harness requires its clean-build launcher; direct run.ts execution is forbidden');
+}

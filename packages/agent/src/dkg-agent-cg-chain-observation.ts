@@ -26,12 +26,14 @@ import {
   mergeOnChainContextGraphFacts,
   onChainContextGraphFactsFromObservation,
   onChainContextGraphIdentityDiffers,
+  storageSlotAdmission,
   sameOnChainContextGraphFacts,
   type ContextGraphStorageDiscoveryApplyResult,
   type ObservedOnChainContextGraphFacts,
   type OnChainContextGraphFacts,
   type OnChainContextGraphObservation,
 } from './context-graph-storage-discovery.js';
+import { refutesOptedOutBinding } from './context-graph-claim-proof.js';
 import { proveContextGraphReplacement } from './context-graph-replacement-proof.js';
 import { resetReplacedGraphProgress } from './vm-reconcile-cursor-reset.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
@@ -180,14 +182,10 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         // A failover may show a competing identity at any height. Both
         // memory and disk matter after a failed checkpoint save.
         const incoming = onChainContextGraphFactsFromObservation(record);
-        const saved = anchor?.saved && onChainContextGraphFactsFromObservation(anchor.saved);
-        // Different blocks at the same height can recreate identical rows,
-        // including the creation timestamp. A canonical proof is still required.
-        const competing = anchor?.saved?.observedAtHash && anchor.saved.observedAtBlock === record.observedAtBlock
-          && anchor.saved.observedAtHash !== record.observedAtHash;
-        const conflict = anchor?.pending || competing
-          || [previous, saved].some(prior => prior && onChainContextGraphIdentityDiffers(prior, incoming));
-        if (!anchor || !conflict) return this.applyObservedGraphFacts(incoming, options, 'merge');
+        if (!anchor || storageSlotAdmission(previous, incoming, anchor) === 'merge') {
+          return this.applyObservedGraphFacts(incoming, options, 'merge');
+        }
+        await anchor.requireProof();
         const checkpoint = await proveContextGraphReplacement(chain, record, anchor.blockHash, anchor.signal);
         if (checkpoint !== 'replace') return { isNew: false, changed: false, checkpoint };
         anchor.signal?.throwIfAborted();
@@ -272,7 +270,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     // legacy ontology claim that never carried a commitment.
     if (!replacedFork && incoming.nameHash === null) {
       for (const [localId, row] of this.subscribedContextGraphs) {
-        if (row.onChainId === incoming.onChainId && (previous?.nameHash != null || row.onChainHash)) {
+        if (refutesOptedOutBinding(row, incoming.onChainId, previous?.nameHash)) {
           this.unbindSubscriptionOnChainId(localId, 'chain');
         }
       }

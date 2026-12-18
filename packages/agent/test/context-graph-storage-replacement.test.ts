@@ -61,10 +61,14 @@ async function setup(selected = false, mode?: 'unsaved' | 'same-time' | 'read-on
   return { chain, id, node, page, retired, store, subscriptions, save, boot, cursor: () => cursor };
 }
 
-it.each(['createdAt', 'active', 'publishPolicy'] as const)('preserves checkpoint and cursor on a disputed %s', async field => {
+it.each(['createdAt', 'active', 'publishPolicy', 'owner', 'publishAuthority'] as const)('preserves checkpoint and cursor on a disputed %s', async field => {
   const { chain, node, page, store, retired, cursor } = await setup(true);
   const actual = page.entries[0]!;
-  const mismatch = { createdAt: retired.createdAt + 1, active: !actual.active, publishPolicy: actual.publishPolicy === 1 ? 0 : 1 };
+  const mismatch = {
+    createdAt: retired.createdAt + 1, active: !actual.active, publishPolicy: actual.publishPolicy === 1 ? 0 : 1,
+    owner: '0x' + 'cf'.repeat(20), publishAuthority: '0x' + 'bd'.repeat(20),
+  };
+  expect(mismatch[field]).not.toBe(actual[field]);
   vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValueOnce({ ...actual, [field]: mismatch[field] });
   const signal = new AbortController().signal;
   await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0, signal });
@@ -385,10 +389,26 @@ it('installs the saved zero in the active subscription on a same-identity fork',
   expect((await node.resolveVmReconcileTarget(id)).watermarkBefore).toBe(0);
 });
 
-it('retains a deferred competing hash past restart and a higher anchor', async () => {
+it.each(['deferred', 'timeout', 'reset failed', 'detached timeout'])(
+  'retains a competing hash past restart and a higher anchor (%s)', async failure => {
   const { node, chain, store, cursor, boot, retired } = await setup(true, 'same-time');
-  const pinned = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValueOnce(retired);
-  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  const pinned = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry');
+  if (failure === 'deferred') {
+    pinned.mockResolvedValueOnce(retired);
+    await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  } else {
+    if (failure === 'reset failed') {
+      const selected = Reflect.get(node, 'config').selectedVmReconcileCursorStore;
+      vi.spyOn(selected, 'saveSelectedVmReconcileCursor').mockRejectedValueOnce(new Error(failure));
+    } else {
+      pinned.mockRejectedValueOnce(new Error(failure));
+    }
+    if (failure === 'detached timeout') {
+      expect(await node.readContextGraphStorageIdDetached(retired.contextGraphId)).toMatchObject({ kind: 'unavailable' });
+    } else {
+      await expect(node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 })).rejects.toThrow(failure);
+    }
+  }
   expect(await store.load()).toMatchObject({ entries: [{ contextGraphId: retired.contextGraphId }], pending: [retired.contextGraphId] });
   expect(cursor().watermark).toBe(19);
   chain.advanceBlock();

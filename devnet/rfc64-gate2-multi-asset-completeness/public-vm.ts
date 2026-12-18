@@ -19,6 +19,10 @@ import {
   createGate2TwoAgentDataDirsV1,
 } from './two-agent-harness.ts';
 
+if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
+  throw new Error('Gate 2 requires its clean-build launcher, use launch-public-vm.ts');
+}
+
 const REPO_ROOT = resolve(import.meta.dirname, '../..');
 const DEFAULT_ARTIFACT = join(import.meta.dirname, 'artifacts/m2-public-vm-result.json');
 

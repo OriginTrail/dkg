@@ -30,7 +30,7 @@ import {
   type ResolveContextGraphOnChainIdOptions,
   type RetiredNumericContextGraphSubscription,
 } from './context-graph-on-chain-reference.js';
-import { disputedFacts, contextGraphStorageObservation, onChainContextGraphFactsFromObservation, onChainContextGraphIdentityDiffers } from './context-graph-storage-discovery.js';
+import { disputedFacts, contextGraphStorageObservation, onChainContextGraphFactsFromObservation, storageSlotAdmission } from './context-graph-storage-discovery.js';
 import { resolveRetainedContextGraphNumericBinding } from './context-graph-name-binding-target.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -346,15 +346,15 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
           : { kind: 'unavailable', detail: 'Context Graph changed while reading storage' };
       }
       const discovery = this.getContextGraphStorageDiscovery();
-      const pending = discovery?.needsProof(onChainId);
-      if (observation && (pending || (current
-        && onChainContextGraphIdentityDiffers(current, onChainContextGraphFactsFromObservation(observation))))) {
+      const admission = observation && storageSlotAdmission(current, onChainContextGraphFactsFromObservation(observation),
+        discovery?.slotEvidence(onChainId, range.anchorBlockHash) ?? { blockHash: range.anchorBlockHash });
+      if (admission && admission !== 'merge') {
         if (current !== previous && current?.observedAtBlock === range.anchorBlockNumber) {
           const detail = 'Conflicting Context Graph identities at the same block';
           if (current.active === null) disputedFacts.set(current, detail);
           return { kind: 'unavailable', identityConflict: true, detail };
         }
-        if (!pending && current && current.observedAtBlock > range.anchorBlockNumber) return current.active != null
+        if (admission !== 'pending' && current && current.observedAtBlock > range.anchorBlockNumber) return current.active != null
           ? { kind: 'entry' } : { kind: 'unavailable', detail: 'Newer Context Graph status is not known' };
         // Standalone SDK callers may never run the periodic scanner.
         // Queue this slot behind any in-flight pass and use its proof path.
