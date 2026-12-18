@@ -436,8 +436,6 @@ jobs:
         run: node scripts/ci/fetch-trusted-controller.mjs
       - name: Test repository scripts
         run: pnpm run test:scripts
-      - name: Exercise Gate 2 readiness against the restored CLI
-        run: pnpm --dir devnet/rfc64-gate2-multi-asset-completeness run test:integration
       - name: Test devnet evidence parsers and suite manifest
         run: pnpm test:devnet:manifest
       - name: Test share recovery evidence reducers
@@ -1095,6 +1093,10 @@ jobs:
         run: node scripts/ci/apply-ci-profile.mjs
       - name: "CLI tests (shard ${{ matrix.shard }}/${{ matrix.shards }})"
         run: node scripts/ci/run-vitest-lanes.mjs --job "$GITHUB_JOB" --row "$DKG_CI_ROW"
+      - name: Exercise Gate 2 readiness against the restored CLI
+        if: matrix.shard == 1
+        timeout-minutes: 3
+        run: pnpm --dir devnet/rfc64-gate2-multi-asset-completeness run test:integration
       - name: "Publisher pause/resume process-death durability (Oxigraph)"
         if: matrix.shard == 1
         timeout-minutes: 3

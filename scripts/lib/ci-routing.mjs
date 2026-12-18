@@ -717,7 +717,8 @@ export const SUPPORT_PATH_ROUTES = Object.freeze([
     // The CLI's harness-only `rfc64-gate2-adapter` command loads
     // adapter-process.ts, which imports the shared rfc64-runtime-* modules and
     // the CP2 batch planning; agent fixtures import the Gate 2 runtime hooks.
-    pattern: /^devnet\/(?:rfc64-gate2-multi-asset-completeness\/|rfc64-cp2-private-swm-vm-recovery\/|rfc64-runtime-[^/]+$)/,
+    // The live CLI handshake also loads the process registry and evidence helpers.
+    pattern: /^devnet\/(?:rfc64-gate2-multi-asset-completeness\/|rfc64-cp2-private-swm-vm-recovery\/|rfc64-persistence-lifecycle\/(?:process-lifecycle|evidence)\.ts$|rfc64-runtime-[^/]+$)/,
     lanes: ['tornado_agent', 'bura_cli'],
     reason: 'RFC-64 Gate 2 adapter (started by the CLI) and the modules it loads',
   },
