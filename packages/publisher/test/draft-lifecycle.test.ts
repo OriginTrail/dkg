@@ -222,6 +222,28 @@ describe('Working Memory Assertion Lifecycle', () => {
     publisher = await createPublisher();
   });
 
+  it('preserves the marker on failed pinned submit and serializes consumption before a later promotion', async () => {
+    const key = [CG_ID, ASSERTION_NAME, AGENT, 'sales'] as const;
+    await publisher.markSwmShareComplete(...key);
+    await publisher.markSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT);
+    await expect(publisher.withPinnedAssertionPublish(...key, async () => {
+      throw new Error('submission failed');
+    })).rejects.toThrow('submission failed');
+    expect(await publisher.hasSwmShareComplete(...key)).toBe(true);
+
+    let next!: Promise<void>;
+    const receipt = await publisher.withPinnedAssertionPublish(...key, async consume => {
+      next = publisher.markSwmShareComplete(...key);
+      await consume();
+      expect(await publisher.hasSwmShareComplete(...key)).toBe(false);
+      expect(await publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT)).toBe(true);
+      return 'confirmed';
+    });
+    expect(receipt).toBe('confirmed');
+    await next;
+    expect(await publisher.hasSwmShareComplete(...key)).toBe(true);
+  });
+
   it('uses one canonical write-lock domain per store', async () => {
     const isolatedStore = new OxigraphStore();
     const suppliedLocks = new Map<string, Promise<void>>();
