@@ -66,7 +66,6 @@ const CG_ABI = contractInterface('ContextGraphs');
 
 const CG_STORAGE_ABI = contractInterface('ContextGraphStorage');
 
-const TOKEN_ABI = contractInterface('Token');
 
 
 let uniqueCg = 0;
@@ -115,7 +114,7 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
     expect(cgAddr, 'ContextGraphs must be registered in the Hub').toBeTruthy();
     waiver = contractAt(state, 'ContextGraphWaiverStorage');
     params = contractAt(state, 'ParametersStorage');
-    token = new ethers.Contract(await state.token.getAddress(), TOKEN_ABI, state.provider);
+    token = state.token;
 
     const cgRead = new ethers.Contract(cgAddr, CG_ABI, state.provider);
     const cgStorageAddr: string = await cgRead.contextGraphStorage();

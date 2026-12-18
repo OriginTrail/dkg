@@ -2,8 +2,10 @@ import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { ethers } from 'ethers';
 import { expect, it, vi } from 'vitest';
-import { agentsClearedEvent, contractInterface, bulkRegistrationInterface } from './contracts.js';
-import { contractAt, publishViaCli, expectPublishSuccess, parsePublishResult, KaPublishCommandError, runKaPublishLifecycle } from './harness.js';
+import { contractInterface } from './contracts.js';
+import { agentsClearedEvent } from '../pr1384-preserve-agents-on-transfer/transfer-events.js';
+import { bulkRegistrationInterface } from '../pr1387-bulk-register-agents/registration.js';
+import { devnetHandles, contractAt, publishViaCli, expectPublishSuccess, parsePublishResult, KaPublishCommandError, runKaPublishLifecycle } from './harness.js';
 
 it('uses the shipped interfaces, including storage reverts forwarded by the logic contract', () => {
   for (const [name, method] of [
@@ -16,7 +18,10 @@ it('uses the shipped interfaces, including storage reverts forwarded by the logi
   ] as const) expect(contractInterface(name).getFunction(method)).toBeTruthy();
   const error = contractInterface('PublishingConvictionStorage').encodeErrorResult(
     'AgentAlreadyRegistered', ['0x' + '11'.repeat(20), 2n]);
-  expect(bulkRegistrationInterface().parseError(error)?.name).toBe('AgentAlreadyRegistered');
+  const bulk = bulkRegistrationInterface();
+  const data = bulk.encodeFunctionData('registerAgents', [2n, ['0x' + '11'.repeat(20)]]);
+  expect(bulk.decodeFunctionData('registerAgents', data)[0]).toBe(2n);
+  expect(bulk.parseError(error)?.name).toBe('AgentAlreadyRegistered');
 });
 
 it('parses unsuccessful output without asserting and retains explicit positive gates', () => {
@@ -66,12 +71,31 @@ vi.mock('node:child_process', async importOriginal => ({
 it('selects a tracked interface by default and respects explicit overrides', async () => {
   const provider = new ethers.JsonRpcProvider();
   const owner = '0x' + '11'.repeat(20);
-  const state = { provider, addrs: { ContextGraphWaiverStorage: owner } };
+  const state = { provider, addrs: {
+    ContextGraphWaiverStorage: owner, OtherResolvedContract: owner,
+    Token: owner, DKGPublishingConvictionNFT: owner, DKGKnowledgeAssets: owner,
+  } };
   try {
     const iface = contractAt(state, 'ContextGraphWaiverStorage').interface;
-    const event = iface.getEvent('RegistrationDepositWaived')!;
-    const log = iface.encodeEventLog(event, [1n, owner, 2n, 3n]);
-    expect(iface.parseLog(log)?.args.toArray()).toEqual([1n, owner, 2n, 3n]);
+    // Independent fixture from contracts/storage/ContextGraphWaiverStorage.sol.
+    const args = iface.parseLog({
+      topics: [ethers.id('RegistrationDepositWaived(uint256,address,uint256,uint256)'),
+        ethers.toBeHex(1, 32), ethers.zeroPadValue(owner, 32)],
+      data: ethers.AbiCoder.defaultAbiCoder().encode(['uint256', 'uint256'], [2n, 3n]),
+    })!.args;
+    expect([args.accountId, args.creator, args.newWaivedCount, args.quota]).toEqual([1n, owner, 2n, 3n]);
+    const { kas, token, nft } = devnetHandles(state);
+    for (const handle of [kas, token, nft]) expect(handle.runner).toBe(provider);
+    for (const method of ['getLatestMerkleRoot', 'getLatestMerkleRootAuthor'])
+      expect(kas.interface.getFunction(method)).toBeTruthy();
+    for (const method of ['approve', 'balanceOf', 'transfer'])
+      expect(token.interface.getFunction(method)).toBeTruthy();
+    for (const method of ['createAccount', 'ownerOf', 'transferFrom', 'registerAgent'])
+      expect(nft.interface.getFunction(method)).toBeTruthy();
+    const logic = contractInterface('PublishingConviction');
+    const log = logic.encodeEventLog(logic.getEvent('AccountCreated')!, [1n, owner, 5n, 2n, 3n, 4n]);
+    expect(logic.parseLog(log)?.args.accountId).toBe(1n);
+    expect(contractAt(state, 'OtherResolvedContract', ['function explicit()']).interface.getFunction('explicit')).toBeTruthy();
     const custom = contractAt(state, 'ContextGraphWaiverStorage', ['function custom()']);
     expect(custom.interface.getFunction('custom')).toBeTruthy();
     expect(custom.interface.getEvent('RegistrationDepositWaived')).toBeNull();

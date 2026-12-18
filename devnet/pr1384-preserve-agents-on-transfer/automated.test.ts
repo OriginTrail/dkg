@@ -47,14 +47,14 @@
  *
  * Preconditions: ./scripts/devnet.sh start 6
  */
-import { agentsClearedEvent, contractInterface } from '../_bootstrap/contracts.js';
+import { agentsClearedEvent } from './transfer-events.js';
+import { contractInterface } from '../_bootstrap/contracts.js';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { ethers } from 'ethers';
 import {
   detectDevnet,
   ensureAllIdentities,
   createFreshPca,
-  contractAt,
   setEth,
   nextNonce,
   type DevnetState,
@@ -112,7 +112,7 @@ describe('PR #1384 — PCA agents preserved across NFT transfer + clearAgents', 
 
     ctx.v = {
       state,
-      nft: contractAt(state, 'DKGPublishingConvictionNFT'),
+      nft: state.nft,
       logic: new ethers.Contract(logicAddr, LOGIC_ABI, state.provider),
     };
   }, 240_000);

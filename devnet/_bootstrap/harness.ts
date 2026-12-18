@@ -439,23 +439,14 @@ async function loadContractAddresses(
   return { hub, addrs };
 }
 
-const TOKEN_ABI = [
-  'function balanceOf(address) view returns (uint256)',
-  'function approve(address, uint256) returns (bool)',
-  'function transfer(address, uint256) returns (bool)',
-  'function getAddress() view returns (address)',
-];
-
-const NFT_ABI = [
-  'function createAccount(uint96, uint72) external returns (uint256)',
-  'function registerAgent(uint256, address) external',
-  'function agentToAccountId(address) view returns (uint256)',
-  'function ownerOf(uint256) view returns (address)',
-  'function windowSpent(uint256, uint40) view returns (uint96)',
-  'function getCurrentBillingWindow(uint256) view returns (uint40)',
-  'function settle(uint256) external',
-  'event AccountCreated(uint256 indexed accountId, address indexed owner, uint96 committedTRAC, uint16 discountBps, uint40 createdAtEpoch, uint40 expiresAtEpoch)',
-];
+type ContractState = Pick<DevnetState, 'addrs' | 'provider'>;
+export function devnetHandles(state: ContractState) {
+  return {
+    token: contractAt(state, 'Token'),
+    nft: contractAt(state, 'DKGPublishingConvictionNFT'),
+    kas: contractAt(state, 'DKGKnowledgeAssets'),
+  };
+}
 
 /** Probe hardhat + load the devnet state. Returns null if no devnet is up. */
 export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
@@ -493,22 +484,21 @@ export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
     provider,
     hub,
     addrs,
-    token: new ethers.Contract(addrs.Token, TOKEN_ABI, provider),
-    nft: new ethers.Contract(addrs.DKGPublishingConvictionNFT, NFT_ABI, provider),
-    kas: new ethers.Contract(addrs.DKGKnowledgeAssets, contractInterface('DKGKnowledgeAssets'), provider),
+    ...devnetHandles({ provider, addrs }),
     rss: new ethers.Contract(addrs.RandomSamplingStorage, rssAbi, provider),
     nodes,
   };
 }
 
 /** Select the tracked ABI by Hub name unless a suite needs a composite interface. */
-export function contractAt(
-  state: Pick<DevnetState, 'addrs' | 'provider'>,
-  name: TrackedContractName,
-  abi: ethers.Interface | ethers.InterfaceAbi = contractInterface(name),
+export function contractAt(state: ContractState, name: TrackedContractName): ethers.Contract;
+export function contractAt(state: ContractState, name: string, abi: ethers.Interface | ethers.InterfaceAbi): ethers.Contract;
+export function contractAt(state: ContractState, ...args:
+  [TrackedContractName] | [string, ethers.Interface | ethers.InterfaceAbi]
 ): ethers.Contract {
-  const addr = state.addrs[name];
-  if (!addr) throw new Error(`contract ${name} not resolved (not in Hub / not deployed)`);
+  const addr = state.addrs[args[0]];
+  if (!addr) throw new Error(`contract ${args[0]} not resolved (not in Hub / not deployed)`);
+  const abi = args.length === 1 ? contractInterface(args[0]) : args[1];
   return new ethers.Contract(addr, abi, state.provider);
 }
 
@@ -594,9 +584,7 @@ export async function createFreshPca(
   ).wait();
 
   let accountId = 0n;
-  const iface = new ethers.Interface([
-    'event AccountCreated(uint256 indexed accountId, address indexed owner, uint96 committedTRAC, uint16 discountBps, uint40 createdAtEpoch, uint40 expiresAtEpoch)',
-  ]);
+  const iface = contractInterface('PublishingConviction');
   for (const log of createReceipt?.logs ?? []) {
     try {
       const parsed = iface.parseLog(log);
