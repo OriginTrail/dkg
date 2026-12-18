@@ -6517,7 +6517,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       this.log.warn(ctx, `Skipping SWM recovery from ${remotePeerId.slice(-8)} (DKG_DURABLE_SYNC_ENABLED=0)`);
       return emptySwmRecoveryResult();
     }
-    return this.runContextGraphSyncWithBackpressure(
+    const result = await this.runContextGraphSyncWithBackpressure(
       ctx,
       contextGraphId,
       'swm_recovery',
@@ -6533,6 +6533,15 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }),
       { source: 'swm-recovery' },
     );
+    // Explicit recovery bypasses the sync runner's notification. Refresh
+    // connected readers without recording a new local write or pull.
+    if (result.insertedMetaQuads || result.insertedDataQuads || result.droppedDataTriples || result.replacedGraphs) {
+      this.eventBus?.emit(DKGEvent.MEMORY_GRAPH_REFRESH, {
+        contextGraphId, layers: ['swm'], operation: 'shared_memory_sync', source: 'sync',
+        counts: { triples: result.insertedDataQuads },
+      });
+    }
+    return result;
   }
 
   /**

@@ -168,6 +168,29 @@ describe('SharedMemoryHandler: second look at the agent gate for a signer the pr
     ]);
   });
 
+  it('credits exact live replay only after verifying the stored author, preserving evidence through a read error', async () => {
+    const handler = createHandler(freshGateOracle());
+    const wire = await writeBy(newMember, 'Replay');
+    expect(await handler.handle(wire, PEER_ID)).toMatchObject({ applied: true });
+    const before = verifiedPromotionEvidence(store, CONTEXT_GRAPH_ID);
+    expect(before).toHaveLength(1);
+    const query = store.query.bind(store);
+    let checks = 0;
+    const spy = vi.spyOn(store, 'query').mockImplementation(async (...args) => {
+      if (args[0].startsWith('ASK') && args[0].includes('prov#wasAttributedTo')) {
+        if (++checks === 2) throw new Error('metadata read offline');
+      }
+      return query(...args);
+    });
+    try {
+      for (let n = 0; n < 2; n++) {
+        expect(await handler.handle(wire, PEER_ID)).toMatchObject({ applied: true });
+        expect(verifiedPromotionEvidence(store, CONTEXT_GRAPH_ID)).toEqual(before);
+      }
+      expect(checks).toBe(2);
+    } finally { spy.mockRestore(); }
+  });
+
   it('answers a retryable rejection when the fresh gate authority is unavailable but can heal', async () => {
     const handler = createHandler(async () => ({
       kind: 'unavailable',

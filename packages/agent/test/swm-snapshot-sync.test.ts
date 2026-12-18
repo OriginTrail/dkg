@@ -11,6 +11,7 @@ import type {
   SyncPageFetchOptions,
   SyncPageResult,
 } from '../src/sync/requester/page-fetch.js';
+import { emptySwmRecoveryResult } from '../src/sync/shared-memory-completion.js';
 import { emptySharedMemorySyncResult } from '../src/sync/shared-memory-diagnostics.js';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
 import { readPeerPromotions } from '../src/rfc64/catalog-promotion-activity.js';
@@ -30,6 +31,24 @@ describe('SWM snapshot catch-up sync', () => {
       await agent.store.close().catch(() => {});
     }));
     await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  it('refreshes the explicit recovery graph once on metadata changes and never as a local write', async () => {
+    const node = await createAgent(await tempDataDir(), 'RecoveryEvents');
+    const events: unknown[] = [];
+    const writes: unknown[] = [];
+    node.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, data => { events.push(data); });
+    node.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, data => { writes.push(data); });
+    const agent = node as unknown as { createSwmTargetExecutorSessionV1: () => { recoverPrivateTarget: () => Promise<unknown> } };
+    let insertedMetaQuads = 1;
+    agent.createSwmTargetExecutorSessionV1 = () => ({
+      recoverPrivateTarget: async () => ({ ...emptySwmRecoveryResult(), insertedMetaQuads }),
+    });
+    await node.recoverContextGraphSwmFromPeer(REMOTE_PEER, CONTEXT_GRAPH);
+    insertedMetaQuads = 0;
+    await node.recoverContextGraphSwmFromPeer(REMOTE_PEER, CONTEXT_GRAPH);
+    expect(events).toEqual([expect.objectContaining({ contextGraphId: CONTEXT_GRAPH, layers: ['swm'], source: 'sync' })]);
+    expect(writes).toEqual([]);
   });
 
   it('announces a metadata-only pull once for the affected graph and ignores empty pulls', async () => {
