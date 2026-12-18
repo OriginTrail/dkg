@@ -12,6 +12,8 @@ export type PublishAuthorSelection =
   | { agentAddress?: never; callerAgentAddress?: string; selectedAuthorAgentAddress?: string };
 
 export type FinalizedAssertionVmPublishOptions = PublishAuthorSelection & {
+  /** EIP-712 digest returned by the originating finalize, checked before chain access. */
+  expectedAuthorDigest?: string;
   subGraphName?: string;
   operationCtx?: OperationContext;
   onPhase?: PhaseCallback;

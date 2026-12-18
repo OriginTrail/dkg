@@ -139,6 +139,7 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
       res.end(JSON.stringify({
         name: body.name,
         assertionUri: `did:dkg:context-graph:${body.contextGraphId}/assertion/0xAgent/${body.name}`,
+        ...(body.preSignedAuthorAttestation && { authorDigest: '0x' + '77'.repeat(32) }),
         status: body.alsoShareSwm ? 'swm-shared' : 'wm-sealed',
         written: Array.isArray(body.quads) ? body.quads.length : undefined,
         merkleRoot: `0x${'11'.repeat(32)}`,

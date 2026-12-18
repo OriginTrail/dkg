@@ -5,7 +5,7 @@ import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
-import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
+import { buildAuthorAttestationTypedData, contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
 import { validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
@@ -43,6 +43,17 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     }
     if (seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) {
       throw new LegacyKnowledgeAssetReadOnlyError();
+    }
+    if (opts?.expectedAuthorDigest !== undefined) {
+      if (seal.reservedKaId === undefined) throw new Error('Cannot verify the signed KA reservation');
+      const data = buildAuthorAttestationTypedData({
+        chainId: seal.chainId, kav10Address: seal.kav10Address, merkleRoot: seal.merkleRoot,
+        authorAddress: seal.authorAddress, reservedKaId: seal.reservedKaId, schemeVersion: seal.authorSchemeVersion,
+      });
+      if (ethers.TypedDataEncoder.hash(data.domain, data.types, data.message) !== opts.expectedAuthorDigest) {
+        throw Object.assign(new Error('Signed author digest changed since finalize. Refusing to publish replacement content.'),
+          { code: 'PUBLISH_INTENT_STALE' });
+      }
     }
     assertConfirmedCatalogSealAdmissionV1(catalogObligationRequired, seal);
     if (

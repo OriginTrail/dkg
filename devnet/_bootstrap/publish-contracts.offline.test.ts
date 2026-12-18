@@ -10,6 +10,7 @@ const node = { home: '/node1', apiPort: 9201 };
 const address = '0x' + '22'.repeat(20);
 const signature = { r: '0x' + '33'.repeat(32), vs: '0x' + '44'.repeat(32) };
 const signed = JSON.stringify({ address, reservedKaId: '42', signature });
+const authorDigest = '0x' + '77'.repeat(32);
 const ok = JSON.stringify({ status: 'Confirmed', kaId: '42' });
 
 it.each(['create', 'publish'])('preserves the failed %s command and skips subsequent steps', async step => {
@@ -34,6 +35,7 @@ function mockCli(stdout: string, fail?: string) {
     queueMicrotask(() => {
       const failed = argv[1] === fail;
       if (failed || argv[1] === 'publish') child.stdout.emit('data', stdout);
+      else child.stdout.emit('data', JSON.stringify({ authorDigest }));
       if (failed) child.stderr.emit('data', 'refused');
       child.emit('close', failed ? 2 : 0);
     });
@@ -72,8 +74,8 @@ it.each([undefined, 120_000, 240_000])('retains node, scope and timeout %s on bo
     expect(timer.mock.calls.map(call => call[1])).toEqual([timeoutMs ?? 60_000, timeoutMs ?? 60_000]);
   } finally { timer.mockRestore(); }
   expect(calls).toEqual([
-    ['ka', 'create', 'asset', '--context-graph-id', 'cg', '--input-file', 'fixture.nq', '--share', ...extra, '--pre-signed-author-attestation', signed],
-    ['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra, '--selected-author-agent-address', address, '--publish-epochs', '3', '--publisher-node-identity-id', '0', '--json'],
+    ['ka', 'create', 'asset', '--context-graph-id', 'cg', '--input-file', 'fixture.nq', '--share', ...extra, '--json', '--pre-signed-author-attestation', signed],
+    ['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra, '--selected-author-agent-address', address, '--publish-epochs', '3', '--publisher-node-identity-id', '0', '--expected-author-digest', authorDigest, '--json'],
   ]);
   for (const call of vi.mocked(spawn).mock.calls) {
     expect(call[2]).toMatchObject({ env: { DKG_HOME: target.home, DKG_API_PORT: String(target.apiPort) } });

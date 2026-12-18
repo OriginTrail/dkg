@@ -11,6 +11,7 @@ export function registerKnowledgeAssetDraftCommands(kaCmd: Command): void {
     kaCmd
       .command('create <name>')
       .description('Create a Knowledge Asset WM draft, optionally write/finalize/share in one call')
+      .option('--json', 'Print the creation result as JSON')
       .option('--no-finalize', 'Leave the WM draft editable when writing payload quads')
       .option('--share', 'After writing and finalizing payload quads, share the KA from WM to SWM')
       .option('--await-curator-ack', 'Require curator acknowledgement when --share is used'),
@@ -40,6 +41,7 @@ export function registerKnowledgeAssetDraftCommands(kaCmd: Command): void {
       };
       const result = await client.createKnowledgeAsset(contextGraphId, name, createOptions);
       if (opts.share === true) assertOneShotShareComplete(result, name, contextGraphId);
+      if (opts.json) return console.log(JSON.stringify(result));
       console.log('Knowledge asset create complete:');
       console.log(`  Name:           ${name}`);
       console.log(`  Context graph:  ${contextGraphId}`);

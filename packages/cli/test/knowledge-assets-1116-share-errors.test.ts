@@ -285,11 +285,13 @@ describe('knowledge asset share-errors', () => {
       promote, promoteAsync: promote,
     }, { resolveAgentByToken: (candidate?: string) => candidate === token ? caller : undefined },
     { requestToken: token, requestAgentAddress: caller });
-    expect((await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME,
+    const created = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME,
       quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"o"', graph: '' }], finalize: true,
       preSignedAuthorAttestation: { address: signedAuthor, reservedKaId: reservedKaId.toString(),
-        signature: { r: `0x${'01'.repeat(32)}`, vs: `0x${'02'.repeat(32)}` } },
-    })).status).toBe(201);
+        signature: { r: verb === 'swm/share' ? Array(32).fill(1) : `0x${'01'.repeat(32)}`, vs: `0x${'02'.repeat(32)}` } },
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.authorDigest).toBe(`0x${'12'.repeat(32)}`);
     expect(storedAuthor).toBe(caller);
     // Ordinary share and an explicit same-address selector must find that lane.
     expect((await post(verb, { contextGraphId: CG_ID })).status).toBe(200);

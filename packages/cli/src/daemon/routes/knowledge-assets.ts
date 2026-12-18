@@ -480,9 +480,16 @@ function resolveStandaloneVmPublishRequest(
   ctx: RequestContext,
   source: Record<string, unknown>,
   callerAgentAddress?: string,
+  synchronous = false,
 ): { options: NormalizedFinalizedPublishOptions; author: { callerAgentAddress?: string; selectedAuthorAgentAddress?: string } } | null {
   if (!validateFinalizedAssertionPublishShape(source, ctx.res)) return null;
   const raw = source.options;
+  const pin = source.expectedAuthorDigest;
+  if ((pin !== undefined && (!synchronous || typeof pin !== 'string' || !/^0x[0-9a-f]{64}$/.test(pin)))
+    || (raw && typeof raw === 'object' && 'expectedAuthorDigest' in raw)) {
+    jsonResponse(ctx.res, 400, { error: 'expectedAuthorDigest requires a top-level lowercase 32-byte hex digest on synchronous VM publish' });
+    return null;
+  }
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
     if (!validateFinalizedAssertionPublishShape(raw as Record<string, unknown>, ctx.res)) return null;
     // GH#1786 — the author selector is a TOP-LEVEL field. `parseHttpFinalizedPublishOptions`
@@ -889,6 +896,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           ...atomicAuthorLane,
         });
         result.merkleRoot = hex(seal.merkleRoot);
+        if (finalizeOptions?.preSignedAuthorAttestation) result.authorDigest = seal.eip712Digest;
         // Surface the sealed author so clients (and tests) can confirm custodial
         // attribution on the atomic create+finalize path, mirroring the dedicated
         // wm/finalize route's response.
@@ -1434,7 +1442,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       try {
         // Validate the request shape + normalize options BEFORE the publish (PR
         // #971): this is a standalone request, so a 400 here mutates nothing.
-        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress);
+        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress, true);
         if (request === null) return;
         const opts = request.options;
         // #1116: registration moved from seal-time to publish-time, but it must
@@ -1448,7 +1456,8 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // transparently register and retry (idempotent). All other errors
         // propagate to the precondition/500 mapping below unchanged.
         let pub: FinalizedPublishResult;
-        const publishStorageLane = request.author;
+        const publishStorageLane = { ...request.author, ...(parsed.expectedAuthorDigest === undefined
+          ? {} : { expectedAuthorDigest: String(parsed.expectedAuthorDigest) }) };
         try {
           pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, { subGraphName, ...opts, ...publishStorageLane });
         } catch (firstErr: any) {

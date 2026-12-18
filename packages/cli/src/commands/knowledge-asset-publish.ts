@@ -7,21 +7,32 @@ import { requiredContextGraphId, subGraphName, addContextGraphOption, addSubGrap
 import { assertPublishComplete } from './knowledge-asset-render.js';
 import { runAction } from './knowledge-asset-action.js';
 
+function publishCommand(command: Command) {
+  return addFinalizedPublishOptions(addSubGraphOption(addContextGraphOption(command
+    .option('--selected-author-agent-address <address>', 'Select the resident seal by author address')
+    .option('--json', 'Print JSON'),
+  )));
+}
+
+function publishRequest(opts: ActionOpts) {
+  const scope = subGraphName(opts);
+  return {
+    ...(scope ? { subGraphName: scope } : {}),
+    ...(opts.selectedAuthorAgentAddress === undefined ? {} : { selectedAuthorAgentAddress: String(opts.selectedAuthorAgentAddress) }),
+    ...parseFinalizedPublishOptions(opts),
+  };
+}
+
 export function registerKnowledgeAssetPublishCommands(kaCmd: Command): void {
-  addFinalizedPublishOptions(addSubGraphOption(addContextGraphOption(
-    kaCmd
-      .command('publish <name>')
-      .description('Publish an already finalized and fully shared Knowledge Asset from SWM to VM')
-      .option('--selected-author-agent-address <address>', 'Select the resident seal by author address')
-      .option('--json', 'Print JSON'),
-  )))
+  publishCommand(kaCmd.command('publish <name>')
+    .description('Publish an already finalized and fully shared Knowledge Asset from SWM to VM')
+    .option('--expected-author-digest <digest>', 'Require the EIP-712 digest returned by signed creation'))
     .action(async (name: string, opts: ActionOpts) => runAction(async () => {
       const contextGraphId = requiredContextGraphId(opts);
       const client = await ApiClient.connect();
       const result = await client.knowledgeAssetPublish(contextGraphId, name, {
-        ...(subGraphName(opts) ? { subGraphName: subGraphName(opts) } : {}),
-        ...(opts.selectedAuthorAgentAddress === undefined ? {} : { selectedAuthorAgentAddress: String(opts.selectedAuthorAgentAddress) }),
-        ...parseFinalizedPublishOptions(opts),
+        ...publishRequest(opts),
+        ...(opts.expectedAuthorDigest === undefined ? {} : { expectedAuthorDigest: String(opts.expectedAuthorDigest) }),
       });
       assertPublishComplete(result, name, contextGraphId);
       if (opts.json) {
@@ -36,21 +47,12 @@ export function registerKnowledgeAssetPublishCommands(kaCmd: Command): void {
       if (result.status) console.log(`  Status:  ${result.status}`);
     }));
 
-  addFinalizedPublishOptions(addSubGraphOption(addContextGraphOption(
-    kaCmd
-      .command('publish-async <name>')
-      .description('Enqueue VM publish for an already finalized and fully shared Knowledge Asset')
-      .option('--selected-author-agent-address <address>', 'Select the resident seal by author address')
-      .option('--json', 'Print JSON'),
-  )))
+  publishCommand(kaCmd.command('publish-async <name>')
+    .description('Enqueue VM publish for an already finalized and fully shared Knowledge Asset'))
     .action(async (name: string, opts: ActionOpts) => runAction(async () => {
       const contextGraphId = requiredContextGraphId(opts);
       const client = await ApiClient.connect();
-      const result = await client.knowledgeAssetPublishAsync(contextGraphId, name, {
-        ...(subGraphName(opts) ? { subGraphName: subGraphName(opts) } : {}),
-        ...(opts.selectedAuthorAgentAddress === undefined ? {} : { selectedAuthorAgentAddress: String(opts.selectedAuthorAgentAddress) }),
-        ...parseFinalizedPublishOptions(opts),
-      });
+      const result = await client.knowledgeAssetPublishAsync(contextGraphId, name, publishRequest(opts));
       if (opts.json) {
         console.log(JSON.stringify(result, null, 2));
         return;

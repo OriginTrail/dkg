@@ -381,70 +381,20 @@ type PreSignedAuthorAttestation = {
 };
 
 
+import { decodeAuthorAttestation } from '../../author-attestation-input.js';
+
 export function validatePreSignedAuthorAttestation(
   raw: unknown,
   res: ServerResponse,
 ): PreSignedAuthorAttestation | undefined {
-  if (raw == null || typeof raw !== 'object') {
-    jsonResponse(res, 400, {
-      error: '"preSignedAuthorAttestation" must be an object',
-    });
+  try {
+    const { address, reservedKaId, signature } = decodeAuthorAttestation(raw);
+    const bytes = (hex: string) => Uint8Array.from(Buffer.from(hex.slice(2), 'hex'));
+    return { address, reservedKaId: BigInt(reservedKaId), signature: { r: bytes(signature.r), vs: bytes(signature.vs) } };
+  } catch (error) {
+    jsonResponse(res, 400, { error: error instanceof Error ? error.message : 'Invalid author attestation' });
     return undefined;
   }
-  const obj = raw as Record<string, unknown>;
-  const address = typeof obj.address === 'string' ? obj.address : undefined;
-  const signature = obj.signature && typeof obj.signature === 'object'
-    ? (obj.signature as Record<string, unknown>)
-    : undefined;
-  if (!address || !/^0x[0-9a-fA-F]{40}$/.test(address) || !signature) {
-    jsonResponse(res, 400, {
-      error: '"preSignedAuthorAttestation" requires { address: 0x..., signature: { r, vs } }',
-    });
-    return undefined;
-  }
-  const decode = (label: string, val: unknown): Uint8Array | undefined => {
-    if (typeof val === 'string') {
-      const stripped = val.startsWith('0x') ? val.slice(2) : val;
-      if (stripped.length !== 64 || !/^[0-9a-fA-F]+$/.test(stripped)) return undefined;
-      return Uint8Array.from(Buffer.from(stripped, 'hex'));
-    }
-    if (Array.isArray(val) && val.length === 32 && val.every((b) => typeof b === 'number' && b >= 0 && b <= 255)) {
-      return Uint8Array.from(val as number[]);
-    }
-    void label;
-    return undefined;
-  };
-  const r = decode('r', signature.r);
-  const vs = decode('vs', signature.vs);
-  if (!r || !vs) {
-    jsonResponse(res, 400, {
-      error: '"preSignedAuthorAttestation.signature.r" and ".vs" must each be 32-byte hex strings or 32-element byte arrays',
-    });
-    return undefined;
-  }
-  // OT-RFC-43 Section F2 -- the AuthorAttestation digest binds the packed reservedKaId,
-  // so the caller MUST forward the exact id they signed over. It travels as a
-  // decimal string (uint256-safe over JSON); accept an integer number too.
-  const reservedKaId = decodeReservedKaId(obj.reservedKaId);
-  if (reservedKaId === undefined) {
-    jsonResponse(res, 400, {
-      error: '"preSignedAuthorAttestation.reservedKaId" must be the packed KA id the author signed over, as a non-negative decimal string (OT-RFC-43 Section F2)',
-    });
-    return undefined;
-  }
-  return { address, reservedKaId, signature: { r, vs } };
-}
-
-const MAX_UINT256 = (1n << 256n) - 1n;
-function decodeReservedKaId(val: unknown): bigint | undefined {
-  let s: string;
-  if (typeof val === 'string') s = val.trim();
-  else if (typeof val === 'number' && Number.isInteger(val) && val >= 0) s = String(val);
-  else return undefined;
-  if (!/^[0-9]+$/.test(s)) return undefined;
-  const n = BigInt(s);
-  if (n < 0n || n > MAX_UINT256) return undefined;
-  return n;
 }
 
 const swmCatchupPeerSelector = createSwmCatchupPeerSelector();

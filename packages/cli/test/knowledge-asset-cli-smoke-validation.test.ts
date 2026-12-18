@@ -179,6 +179,15 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     expect(() => parsePreSignedAuthorAttestation('')).toThrow(/attestation/);
   });
 
+  it.each(['create', 'finalize'])('rejects malformed explicit attestation before %s reaches the daemon', async command => {
+    calls = [];
+    const payload = command === 'create' ? ['--share', '--input-file', join(dkgHome, 'paper.nt')] : [];
+    await expect(runCli(['ka', command, 'paper', '-c', 'research', ...payload,
+      '--pre-signed-author-attestation', '{}'], testInvocation(dkgHome, smokeApiPort)))
+      .rejects.toMatchObject({ code: 1, stderr: expect.stringMatching(/attestation/i) });
+    expect(calls).toEqual([]);
+  });
+
   it('maps author attestation flags through CLI parsing and rejects conflicts', async () => {
     calls = [];
     const invocation = testInvocation(dkgHome, smokeApiPort);

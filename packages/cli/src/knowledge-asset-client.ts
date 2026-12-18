@@ -275,16 +275,13 @@ export class KnowledgeAssetClient {
     contextGraphId: string,
     name: string,
     options?: KnowledgeAssetPublishAuthorSelection
-      & KnowledgeAssetFinalizedPublishOptions,
+      & KnowledgeAssetFinalizedPublishOptions & { expectedAuthorDigest?: string },
   ): Promise<KnowledgeAssetPublishResponse> {
-    // GH#1786 — `selectedAuthorAgentAddress` is destructured out alongside
-    // `subGraphName` for two reasons: the daemon reads it at the TOP level of the
-    // body, and `finalizedPublishOptionsPayload` throws on any key outside its
-    // allowlist, so leaving it in would break every publish that supplies it.
-    const { subGraphName, selectedAuthorAgentAddress, ...finalizedOptions } = options ?? {};
+    const { subGraphName, selectedAuthorAgentAddress, expectedAuthorDigest, ...finalizedOptions } = options ?? {};
     const publishOptions = finalizedPublishOptionsPayload(finalizedOptions);
     return this.transport.post(`/api/knowledge-assets/${encodeURIComponent(name)}/vm/publish`, {
       contextGraphId,
+      ...(expectedAuthorDigest === undefined ? {} : { expectedAuthorDigest }),
       ...(subGraphName ? { subGraphName } : {}),
       // Presence, NOT truthiness: an explicitly empty/malformed selector must reach
       // the daemon so it is rejected 400, rather than being silently omitted here and

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { join } from 'node:path';
+import { runKaPublishLifecycle } from '../../../devnet/_bootstrap/ka-publish-lifecycle.js';
 import {
   openSmokeEnvironment,
   PRE_SIGNED_AUTHOR_ATTESTATION,
@@ -27,22 +28,46 @@ describe.sequential('knowledge-asset CLI smoke', () => {
 
   it('publishes the signed author’s seal when the same name also has a default seal', async () => {
     calls = [];
-    const { publishViaCli } = await import('../../../devnet/_bootstrap/harness.js');
-    const result = await publishViaCli({ home: dkgHome, apiPort: Number(smokeApiPort) },
-      'attested', join(dkgHome, 'paper.nt'), {
+    const invocation = testInvocation(dkgHome, smokeApiPort);
+    const result = await runKaPublishLifecycle(
+      async args => ({ ...await runPackagedCli(args, invocation), code: 0 }),
+      dkgHome, 'attested', join(dkgHome, 'paper.nt'), {
         kaName: 'paper', subGraphName: 'notes', preSignedAuthorAttestation: join(dkgHome, 'attestation.json'),
-      });
+      }, invocation.signal);
     expect(calls.find(call => call.url === '/api/knowledge-assets')?.body).toMatchObject({
       name: 'paper', contextGraphId: 'attested', subGraphName: 'notes', alsoShareSwm: true,
       preSignedAuthorAttestation: PRE_SIGNED_AUTHOR_ATTESTATION,
     });
     expect(calls.find(call => call.url.endsWith('/vm/publish'))?.body).toMatchObject({
+      expectedAuthorDigest: '0x' + '77'.repeat(32),
       contextGraphId: 'attested', subGraphName: 'notes', selectedAuthorAgentAddress: PRE_SIGNED_AUTHOR_ATTESTATION.address,
     });
     expect(result).toMatchObject({
       kaId: BigInt(PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId), status: 'confirmed', txHash: '0x' + 'ab'.repeat(32),
     });
   }, 60_000);
+
+  it('refuses signed publication when an older daemon omits the digest', async () => {
+    const steps: string[] = [];
+    const attempt = runKaPublishLifecycle(async args => {
+      steps.push(args[1]!);
+      return { code: 0, stdout: '{}', stderr: '' };
+    }, dkgHome, 'attested', 'paper.nt', { preSignedAuthorAttestation: 'attestation.json' });
+    await expect(attempt).rejects.toThrow('did not return an author digest');
+    expect(steps).toEqual(['create']);
+  });
+
+  it('never starts publish when the test finishes during create', async () => {
+    const lifetime = new AbortController();
+    const steps: string[] = [];
+    const attempt = runKaPublishLifecycle(async args => {
+      steps.push(args[1]!);
+      lifetime.abort(new Error('test finished'));
+      return { code: 0, stdout: '', stderr: '' };
+    }, dkgHome, 'attested', 'paper.nt', {}, lifetime.signal);
+    await expect(attempt).rejects.toThrow('test finished');
+    expect(steps).toEqual(['create']);
+  });
 
   afterAll(async () => {
     await smoke?.close();

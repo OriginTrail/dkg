@@ -58,17 +58,28 @@ describe('knowledge asset author-selection', () => {
         },
       }, { requestToken: selectorToken, requestAgentAddress: curatorAddress });
 
+      const expectedAuthorDigest = '0x' + 'ab'.repeat(32);
       const res = await post('vm/publish', {
         contextGraphId: CG_ID,
-        selectedAuthorAgentAddress: SELECTED,
+        selectedAuthorAgentAddress: SELECTED, expectedAuthorDigest,
       });
 
       expect(res.status).toBe(200);
       expect(seen).toHaveLength(2);
-      expect(seen[1]).toMatchObject({
-        selectedAuthorAgentAddress: SELECTED,
+      for (const attempt of seen) expect(attempt).toMatchObject({
+        selectedAuthorAgentAddress: SELECTED, expectedAuthorDigest,
         callerAgentAddress: curatorAddress,
       });
+    });
+
+    it('rejects invalid or nested digest pins before submission', async () => {
+      const publishFromFinalizedAssertion = vi.fn();
+      await startWith({}, { publishFromFinalizedAssertion });
+      for (const fields of [{ expectedAuthorDigest: null }, { expectedAuthorDigest: 'invalid' },
+        { options: { expectedAuthorDigest: '0x' + '12'.repeat(32) } }]) {
+        expect((await post('vm/publish', { contextGraphId: CG_ID, ...fields })).status).toBe(400);
+      }
+      expect(publishFromFinalizedAssertion).not.toHaveBeenCalled();
     });
 
     it('vm/publish-async forwards the selector and echoes the resolved author', async () => {

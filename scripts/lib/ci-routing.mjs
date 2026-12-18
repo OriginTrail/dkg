@@ -723,7 +723,7 @@ export const SUPPORT_PATH_ROUTES = Object.freeze([
   },
   {
     // The packaged KA lifecycle smoke test runs the shared two-command publisher.
-    pattern: /^devnet\/_bootstrap\/(?:harness|contracts|select-response)\.ts$/,
+    pattern: /^devnet\/_bootstrap\/ka-publish-lifecycle\.ts$/,
     lanes: ['tornado_agent', 'bura_cli'],
     reason: 'Devnet publisher and direct imports exercised by the packaged CLI smoke test',
   },
