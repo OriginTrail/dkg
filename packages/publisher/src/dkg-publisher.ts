@@ -22,7 +22,7 @@ import { assertExpectedKaSlotMatchesLifecycle, assertExpectedKaSlotMatchesAlloca
 import { assertKaSlotOwnershipAvailable, assertionAllocationLockKey } from './assertion-ka-slot-ownership.js';
 import { assertWorkingMemoryLifecycleMutable } from './working-memory-lifecycle.js';
 import { PublishedSnapshotRetirement } from './published-snapshot-retirement.js';
-import type { Quad, SharedMemoryGraphScope, TripleStore } from '@origintrail-official/dkg-storage';
+import type { AtomicWriteGuard, Quad, SharedMemoryGraphScope, TripleStore } from '@origintrail-official/dkg-storage';
 import type { AuthorSigner, ChainAdapter, OnChainPublishResult, AddBatchToContextGraphParams } from '@origintrail-official/dkg-chain';
 import { createWriteAheadHook } from './publisher-write-ahead.js';
 import { enrichEvmError } from '@origintrail-official/dkg-chain';
@@ -131,7 +131,7 @@ import {
 } from './knowledge-asset-swm-staging.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import { assertionSealArchive, readSealSnapshot, type SealSnapshot, clearSealsAtomically, planSealCopies, sealPredicates, writeSealArchive } from './assertion-seal-archive.js';
-import { activeSharedCopy, sharedSealOrder, selectSharedSeal, verifyDurableSharedSeal, verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
+import { activeSharedCopy, sharedSealOrder, selectSharedSeal, verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { displacedVmCopy, resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
 import type { DurableRootAtomicCompanionResolver, DurableRootCompanionAdmissionWait } from
@@ -6453,7 +6453,7 @@ export class DKGPublisher implements Publisher {
     loaded: { seal: AssertionSeal; subject: string; quads: Quad[] }, snapshot: SealSnapshot,
     layer: 'swm' | 'vm',
     subGraphName?: string,
-    clearActive = false,
+    clearActive = false, source: AtomicWriteGuard[] = [],
   ): Promise<void> {
     const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
     const active = clearActive ? { graph: contextGraphMetaUri(contextGraphId),
@@ -6464,12 +6464,14 @@ export class DKGPublisher implements Publisher {
     const copies = await planSealCopies(archive, loaded, layer, async () => {
       if (!snapshot.seals.some(row => archive.role(row.subject) === 'shared')) return;
       const lifecycle = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
-      return (await displacedVmCopy(input, archive, lifecycle, snapshot.seals))?.copy;
+      const displaced = await displacedVmCopy(input, archive, lifecycle, snapshot.seals);
+      if (displaced) source.push(...displaced.guards);
+      return displaced?.copy;
     });
     const shared = active && layer === 'vm' && await activeSharedCopy(input, archive, loaded);
     if (shared) copies.push(shared);
     if (!copies.length && !active) return;
-    await writeSealArchive(this.store, copies, snapshot, pattern => this.deleteStoreByPatternWithoutCount(pattern), active);
+    await writeSealArchive(this.store, copies, snapshot, pattern => this.deleteStoreByPatternWithoutCount(pattern), active, source);
   }
 
   // ── Working Memory Assertion Operations (spec §6) ───────────────────
@@ -7449,7 +7451,7 @@ export class DKGPublisher implements Publisher {
     opts?: {
       allocateKaNumber?: () => Promise<{ number: bigint; reservedUal: string }>;
       expectedKaNumber?: bigint;
-      lifecycle?: AssertionLifecycleRecord; pull?: { layer: 'vm'; root: string } | { layer: 'swm' };
+      lifecycle?: AssertionLifecycleRecord; reopening?: boolean;
       onDisposition?: (disposition: 'created' | 'sealed-noop') => void;
     },
   ): Promise<string> {
@@ -7468,8 +7470,7 @@ export class DKGPublisher implements Publisher {
         await this.store.insert(preserved);
       }
 
-      if (opts?.pull?.layer === 'vm') lifecycleQuads.push(draftVmBaseQuad(lifecycleSubject, metaGraph, opts.pull.root));
-      else if (!opts?.pull) {
+      if (!opts?.reopening) {
         // Ordinary recreate retains the verified preference only for the
         // same VM pointer. An explicit SWM pull always resets it.
         const bases = lifecycle.bindings.filter(row => row.p === DRAFT_VM_BASE);
@@ -7850,10 +7851,6 @@ export class DKGPublisher implements Publisher {
         store: this.store, contextGraphId, lifecycle, previous: copy, state, readPublic, readPrivate,
         graph, assertUnsealed: () => this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress),
         snapshot, next, archive,
-        verifyShared: (archived, operationId, readPublicQuads, captureHead) => verifyDurableSharedSeal({
-          store: this.store, graphManager: this.graphManager, contextGraphId, archived, operationId, lifecycle,
-          readPublicQuads, readPrivateQuads: readPrivate, captureHead,
-        }),
       });
       if (plan.kind === 'reuse') return { agentAddress };
       assertPublicDraftStore(this.store);
@@ -7887,7 +7884,6 @@ export class DKGPublisher implements Publisher {
       state: await this.inspectAssertionPromoteState(contextGraphId, name, agentAddress, subGraphName),
       snapshot,
       verifyRecovery: (mode, operationId) => this.verifyPullRecoverySeal(contextGraphId, name, agentAddress, mode, operationId, snapshot, subGraphName),
-      readPublicQuads: (graph) => this.assertionScopedQuads(graph),
       readPrivateQuads: (scope) => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName),
     }).catch(error => {
       if (opts?.recoverExact) rethrowDraftSourceFailure(error);
@@ -7923,7 +7919,7 @@ export class DKGPublisher implements Publisher {
 
     // Move the validated seal and clear the active subjects in a single
     // MODIFY, or finish every recovery copy before fallback deletion.
-    await this.archiveAssertionSeal(contextGraphId, name, agentAddress, selectedSeal, snapshot, sourceLayer, subGraphName, true);
+    await this.archiveAssertionSeal(contextGraphId, name, agentAddress, selectedSeal, snapshot, sourceLayer, subGraphName, true, source.guards);
 
     // The complete source has been validated. Only now is replace allowed to
     // remove a dirty public or private draft.
@@ -7937,7 +7933,7 @@ export class DKGPublisher implements Publisher {
       );
     }
     await this.assertionCreateUnlocked(contextGraphId, name, agentAddress, subGraphName, {
-      pull: sourceLayer === 'vm' ? { layer: 'vm', root: ethers.hexlify(selectedSeal.seal.merkleRoot) } : { layer: 'swm' },
+      reopening: true,
     });
     // The source was already canonicalized and seal-verified. Re-materialize it
     // through the internal exact-graph primitive: public assertionWrite rightly
@@ -7956,6 +7952,11 @@ export class DKGPublisher implements Publisher {
         subGraphName,
       );
     }
+    // An interrupted reseed must never advertise an established VM base.
+    if (sourceLayer === 'vm') await this.store.insert([draftVmBaseQuad(
+      assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName),
+      contextGraphMetaUri(contextGraphId), ethers.hexlify(selectedSeal.seal.merkleRoot),
+    )]);
     return {
       seeded: validated.normalizedPublicQuads.length + validated.normalizedPrivateQuads.length,
       seededPublic: validated.normalizedPublicQuads.length,

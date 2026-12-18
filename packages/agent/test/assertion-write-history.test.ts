@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Wallet, ZeroAddress } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { MemoryLayer } from '@origintrail-official/dkg-core';
@@ -24,6 +24,33 @@ async function startAgent(kaNumberAllocator = makeTestKaNumberAllocator()) {
 }
 
 describe('write activities in assertion history', () => {
+  it('recovers once with the stored spelling and never promotes a different wallet', async () => {
+    const { agent, address } = await startAgent();
+    const ops = agent.assertion;
+    const draftAuthor = address.toLowerCase();
+    const recovery = (author: string) => Object.assign(new Error('retry promotion'),
+      { code: 'KA_PROMOTE_RECOVERY_REQUIRED', draftAuthor: author });
+    const replace = vi.spyOn(ops, 'replacePublicDraft').mockRejectedValueOnce(recovery(draftAuthor))
+      .mockResolvedValueOnce({ agentAddress: draftAuthor }).mockRejectedValueOnce(recovery(ZeroAddress));
+    const promote = vi.spyOn(ops, 'promote').mockResolvedValue(undefined as never);
+    const getter = vi.spyOn(agent, 'assertion', 'get').mockReturnValue(ops);
+    try {
+      const previous = [{ subject: 'urn:test:offer', predicate: 'urn:test:price', object: '"1"', graph: '' }];
+      const next = [{ ...previous[0]!, object: '"2"' }];
+      const stage = () => ops.replaceAndPromotePublicDraft('graph', 'offer-a', next, previous);
+      await expect(stage()).resolves.toEqual({ agentAddress: draftAuthor });
+      expect(replace).toHaveBeenCalledTimes(2);
+      for (const n of [1, 2]) {
+        expect(promote).toHaveBeenNthCalledWith(n, 'graph', 'offer-a', { agentAddress: draftAuthor });
+        expect(replace).toHaveBeenNthCalledWith(n, 'graph', 'offer-a', next, previous);
+      }
+      await expect(stage()).rejects.toThrow('retry promotion');
+      expect(promote).toHaveBeenCalledTimes(2);
+    } finally {
+      getter.mockRestore();
+    }
+  });
+
   it('allocates once and replaces the entire public draft on the same asset', async () => {
     const allocator = makeTestKaNumberAllocator();
     const { agent, address } = await startAgent(allocator);

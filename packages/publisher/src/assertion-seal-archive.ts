@@ -96,23 +96,29 @@ export function sealDeleteScope({ graph, subject }: ArchiveCopy) {
   return { graph, subjects: [subject], predicates: sealPredicates };
 }
 
-async function commitSealChanges(store: TripleStore, changes: ArchiveCopy[], snapshot: SealSnapshot) {
+async function commitSealChanges(store: TripleStore, changes: ArchiveCopy[], snapshot: SealSnapshot, source: AtomicWriteGuard[] = []) {
   const expected = snapshot.guards.map(guard => {
     const change = changes.find(row => row.graph === guard.graph && row.subject === guard.subject);
     return change ? { ...guard, bindings: bindings(change.quads) } : guard;
   });
   const plan = renderScopedAtomicModify(changes.map(sealDeleteScope),
-    changes.filter(row => row.quads.length).map(row => row.quads), snapshot.guards);
-  await commitGuardedModify(store, plan, renderAtomicSnapshotAsk(expected), 'Assertion lifecycle or seals changed during archival');
+    changes.filter(row => row.quads.length).map(row => row.quads), [...snapshot.guards, ...source]);
+  await commitGuardedModify(store, plan, renderAtomicSnapshotAsk([...expected, ...source]), 'Assertion lifecycle or seals changed during archival');
 }
 
 export async function writeSealArchive(
   store: TripleStore, copies: ArchiveCopy[], snapshot: SealSnapshot,
   remove: (pattern: { graph: string; subject: string; predicate: string }) => Promise<unknown>,
   active?: { graph: string; subjects: string[] },
+  source: AtomicWriteGuard[] = [],
 ) {
   const changes = active ? [...copies, ...clearSlots(active.graph, active.subjects)] : copies;
-  if (supportsAtomicSparqlModify(store)) return commitSealChanges(store, changes, snapshot);
+  if (supportsAtomicSparqlModify(store)) return commitSealChanges(store, changes, snapshot, source);
+  if (source.length) {
+    // Sequential stores can only recheck immediately before the first write.
+    const check = await store.query(renderAtomicSnapshotAsk([...snapshot.guards, ...source]));
+    if (check.type !== 'boolean' || !check.value) throw new Error('Assertion lifecycle or seals changed during archival');
+  }
   // Preserve the predecessor before its slot is reused. Active rows clear last.
   for (const { graph, subject, quads } of changes) {
     for (const predicate of sealPredicates) await remove({ graph, subject, predicate });

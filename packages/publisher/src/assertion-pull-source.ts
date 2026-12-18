@@ -4,7 +4,8 @@ import {
   contextGraphAssertionUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri,
   isSwmMerkleExcludedQuad, type GraphKnowledgeAssetScope, type AssertionSeal,
 } from '@origintrail-official/dkg-core';
-import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
+import { ASSERTION_NAMED_GRAPH_PREFIX, readAssertionScopedSnapshot } from './assertion-scoped-graphs.js';
+import type { AtomicWriteGuard, Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { sharedSealOrder, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { assertionSealArchive, type SealSnapshot } from './assertion-seal-archive.js';
 import { draftRecoveryError, type ExactPullSource } from './assertion-draft-recovery.js';
@@ -30,21 +31,25 @@ interface PullSourceInput {
   state: AssertionPromoteState;
   snapshot: SealSnapshot;
   verifyRecovery: (mode: 'interrupted' | 'mutable' | 'successor', operationId?: string) => Promise<ResolvedAssertionSource | undefined>;
-  readPublicQuads: (graph: string) => Promise<Quad[]>;
   readPrivateQuads: (scope: GraphKnowledgeAssetScope) => Promise<Quad[]>;
 }
 
 export async function readExactAssertionLayer(
-  input: Pick<PullSourceInput, 'contextGraphId' | 'sourceLayer' | 'subGraphName' | 'readPublicQuads' | 'readPrivateQuads'>,
+  input: Pick<PullSourceInput, 'store' | 'contextGraphId' | 'sourceLayer' | 'subGraphName' | 'readPrivateQuads'>,
   seal: ResolvedAssertionSource['loadedSeal']['seal'], scope: GraphKnowledgeAssetScope,
 ){
   const { contextGraphId, sourceLayer, subGraphName } = input;
   const sourceGraph = knowledgeAssetLayerGraphUri(contextGraphId,
     sourceLayer === 'swm' ? MemoryLayer.SharedWorkingMemory : MemoryLayer.VerifiableMemory, scope, subGraphName);
-  const sourcePublic = (await input.readPublicQuads(sourceGraph)).filter(q => !isSwmMerkleExcludedQuad(q));
+  const { quads, stored } = await readAssertionScopedSnapshot(input.store, sourceGraph);
+  const guards: AtomicWriteGuard[] = [
+    { kind: 'graph', graph: sourceGraph, quads: stored },
+    { kind: 'empty-prefix', prefix: sourceGraph + ASSERTION_NAMED_GRAPH_PREFIX },
+  ];
+  const sourcePublic = quads.filter(q => !isSwmMerkleExcludedQuad(q));
   const sourcePrivate = await input.readPrivateQuads(scope);
   return {
-    sourceGraph, sourcePublic, privateCount: sourcePrivate.length,
+    guards, privateCount: sourcePrivate.length,
     validate() {
       if (!sourcePublic.length && !sourcePrivate.length) throw Object.assign(new Error(
         `No exact ${sourceLayer.toUpperCase()} content found for sealed KA ${scope.ual} assertion ${scope.assertionVersion}; WM draft was not modified.`,
@@ -71,7 +76,7 @@ export async function confirmedVmMatcher(store: TripleStore, contextGraphId: str
 // Before reusing the shared slot, preserve a confirmed predecessor stranded
 // there by a previous SWM pull. Never upgrade an unverified shared-only seal.
 export async function displacedVmCopy(
-  input: Pick<PullSourceInput, 'store' | 'contextGraphId' | 'subGraphName' | 'readPublicQuads' | 'readPrivateQuads'>,
+  input: Pick<PullSourceInput, 'store' | 'contextGraphId' | 'subGraphName' | 'readPrivateQuads'>,
   archive: ReturnType<typeof assertionSealArchive>, lifecycle: AssertionLifecycleRecord,
   candidates: ResolvedAssertionSource['loadedSeal'][],
 ) {
@@ -82,7 +87,7 @@ export async function displacedVmCopy(
   const scope = createGraphKnowledgeAssetScope(shared.seal.kaUal!, shared.seal.assertionVersion!);
   const layer = await readExactAssertionLayer({ ...input, sourceLayer: 'vm' }, shared.seal, scope);
   await layer.validate();
-  return { copy: archive.plan(shared, 'vm'), confirmation: confirmation.guard, graph: layer.sourceGraph, scope };
+  return { copy: archive.plan(shared, 'vm'), guards: [confirmation.guard, ...layer.guards] };
 }
 
 /** Normal and recovered pulls return the same complete, validated source. */
@@ -101,9 +106,11 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   // need not be the confirmed VM version in the independent archive.
   let candidates = recovery && sourceLayer === 'swm' ? [recovery.loadedSeal] : input.snapshot.seals;
   const shared = (item: ResolvedAssertionSource['loadedSeal']) => archive.role(item.subject) === 'shared';
+  let confirmationGuard: AtomicWriteGuard | undefined;
   if (sourceLayer === 'vm' && (recovery || candidates.some(shared))) {
     const lifecycle = decodeAssertionLifecycleRecord(input.snapshot.lifecycle.bindings, 'strict-reservation');
     const confirmation = await confirmedVmMatcher(input.store, contextGraphId, lifecycle);
+    confirmationGuard = confirmation?.guard;
     // Pin retries to the same confirmed identity used for an ordinary pull.
     // Without confirmation, only the pre-existing active/VM path is eligible.
     candidates = candidates.filter(item => confirmation ? confirmation.matches(item.seal) : !recovery && !shared(item));
@@ -126,6 +133,7 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
       `Cannot pull "${name}" from ${sourceLayer.toUpperCase()}: rootless mutation requires a finalized v2 assertion seal`,
     ), { code: 'UNSEALED_PULL_FROM_BLOCKED' });
   }
+  let guards: AtomicWriteGuard[] | undefined;
   let selectedSeal: ResolvedAssertionSource['loadedSeal'] | undefined;
   let selectedScope: GraphKnowledgeAssetScope | undefined;
   let validated: ResolvedAssertionSource['payload'] | undefined;
@@ -156,7 +164,9 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
 
     try {
       const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
-      const candidatePayload = await (await readExactAssertionLayer(input, seal, scope)).validate();
+      const layer = await readExactAssertionLayer(input, seal, scope);
+      const candidatePayload = await layer.validate();
+      if (confirmationGuard) guards = [confirmationGuard, ...layer.guards];
       selectedSeal = loadedSeal;
       selectedScope = scope;
       validated = candidatePayload;
@@ -185,5 +195,5 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
     );
   }
 
-  return { loadedSeal: selectedSeal, scope: selectedScope, payload: validated };
+  return { guards, loadedSeal: selectedSeal, scope: selectedScope, payload: validated };
 }

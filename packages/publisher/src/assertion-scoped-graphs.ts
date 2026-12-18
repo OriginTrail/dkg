@@ -55,6 +55,13 @@ export async function readAssertionScopedQuads(store: TripleStore, root: string,
   return quads;
 }
 
+/** Hydrated data and its physical comparison rows must come from the same read. */
+export async function readAssertionScopedSnapshot(store: TripleStore, root: string) {
+  const stored: Quad[] = [];
+  const quads = await readAssertionScopedQuads(store, root, stored);
+  return { quads, stored };
+}
+
 export async function assertionScopedHasQuads(
   store: TripleStore, root: string, mode: AssertionScopedGraphRootMode = 'if-present',
 ): Promise<boolean> {

@@ -244,8 +244,39 @@ describe('guarded seal archival and source recovery', () => {
     expect(await snapshot()).toEqual(before);
   });
 
-  it('rejects a delayed SWM retirement after the confirmed version advances', async () => {
-    const { store, renew, advance, snapshot } = await withSuccessor();
+  it.each(['version', 'payload'])('does not commit a shared seal pull across VM %s drift', async drift => {
+    const { store, vm, publisher, pull, snapshot, advance } = await confirmedVersion();
+    await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"unsaved"')]);
+    const apply = store.update.bind(store);
+    let before: Awaited<ReturnType<typeof snapshot>> | undefined;
+    vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      if (drift === 'version') await advance();
+      else await store.insert([q(ENTITY_3, SCHEMA, '"unexpected"', vm)]);
+      before = await snapshot();
+      return apply(...args);
+    });
+    await expect(pull()).rejects.toThrow(/changed during archival/);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('records VM preference only after reseeding succeeds and clears it on SWM reopen', async () => {
+    const { publisher, store, pull, pullShared } = await withSuccessor();
+    const hasBase = async () => {
+      const result = await store.query(`ASK { GRAPH <${contextGraphMetaUri(CG)}> {
+        <${assertionLifecycleUri(CG, AGENT, NAME)}> <${DKG}draftVmBase> ?root } }`);
+      return result.type === 'boolean' && result.value;
+    };
+    vi.spyOn(publisher as any, 'replaceExactKnowledgeAssetGraph').mockRejectedValueOnce(new Error('interrupted reseed'));
+    await expect(pull()).rejects.toThrow('interrupted reseed');
+    expect(await hasBase()).toBe(false);
+    await pull();
+    expect(await hasBase()).toBe(true);
+    await pullShared();
+    expect(await hasBase()).toBe(false);
+  });
+
+  it.each(['version', 'payload'])('rejects a delayed SWM retirement after VM %s changes', async drift => {
+    const { store, renew, advance, snapshot, vm } = await withSuccessor();
     const apply = store.update.bind(store);
     let delayed!: Parameters<typeof apply>;
     vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
@@ -253,7 +284,8 @@ describe('guarded seal archival and source recovery', () => {
       throw new Error('queued retirement');
     });
     await expect(renew()).rejects.toThrow('queued retirement');
-    await advance();
+    if (drift === 'version') await advance();
+    else await store.insert([q(ENTITY_3, SCHEMA, '"unexpected"', vm)]);
     const advanced = await snapshot();
     await apply(...delayed);
     expect(await snapshot()).toEqual(advanced);

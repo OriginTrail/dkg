@@ -22,23 +22,7 @@ import { readLocalAgentSubscriptionAdmission } from './context-graph-subscriptio
  * counts.
  */
 export async function publishOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[], previous?: OfferQuad[]): Promise<{ kaId: bigint }> {
-  let owner: { agentAddress: string } | undefined;
-  const stage = async () => {
-    owner = await agent.assertion.replacePublicDraft(contextGraphId, name, quads, previous);
-    await agent.assertion.promote(contextGraphId, name, owner);
-  };
-  try {
-    await stage();
-  } catch (err) {
-    const recovery = err as { code?: unknown; draftAuthor?: unknown } | null;
-    if (recovery?.code !== 'KA_PROMOTE_RECOVERY_REQUIRED') throw err;
-    const address = recovery.draftAuthor;
-    if (typeof address === 'string' && address.toLowerCase() === agent.getDefaultAgentAddress()?.toLowerCase()) {
-      owner = { agentAddress: address };
-    }
-    await agent.assertion.promote(contextGraphId, name, owner);
-    await stage();
-  }
+  const owner = await agent.assertion.replaceAndPromotePublicDraft(contextGraphId, name, quads, previous);
   const published = await agent.publishFromFinalizedAssertion(contextGraphId, name, owner);
   if (published.status !== 'confirmed') throw new Error(`${name} was not confirmed on chain (${published.status})`);
   return { kaId: published.kaId };

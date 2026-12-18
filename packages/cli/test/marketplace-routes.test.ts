@@ -573,12 +573,10 @@ describe('the Marketplace Context Graph at boot', () => {
 
   it("publishes an offer's asset once the graph admits the node, reopening and rewriting a sealed one whole, and finishes a catalog record", async () => {
     const quads = [{ subject: 'urn:test:offer', predicate: 'urn:test:p', object: '"1"', graph: '' }];
-    const steps: string[] = [];
     let status = 'confirmed';
     const node = {
       assertion: {
-        replacePublicDraft: vi.fn(async () => { steps.push('replace'); return { agentAddress: 'stored' }; }),
-        promote: vi.fn(async () => { steps.push('promote'); }),
+        replaceAndPromotePublicDraft: vi.fn(async () => ({ agentAddress: 'stored' })),
       },
       publishFromFinalizedAssertion: vi.fn(async () => ({ status, kaId: 42n })),
       recoverRfc64ConfirmedCatalogObligationV1: vi.fn(async () => undefined),
@@ -590,49 +588,18 @@ describe('the Marketplace Context Graph at boot', () => {
     await expect(assets.publish('offer-a', quads)).rejects.toMatchObject({ code: 'MARKETPLACE_NOT_ADMITTED' });
     admitted = true;
     expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
-    expect(steps).toEqual(['replace', 'promote']);
-    expect(node.assertion.promote).toHaveBeenLastCalledWith('graph', 'offer-a', { agentAddress: 'stored' });
     expect(node.publishFromFinalizedAssertion).toHaveBeenLastCalledWith('graph', 'offer-a', { agentAddress: 'stored' });
-    expect(node.assertion.replacePublicDraft).toHaveBeenLastCalledWith('graph', 'offer-a', quads, undefined);
+    expect(node.assertion.replaceAndPromotePublicDraft).toHaveBeenLastCalledWith('graph', 'offer-a', quads, undefined);
     const previous = [{ ...quads[0]!, object: '"0"' }];
     await assets.publish('offer-a', quads, previous);
-    expect(node.assertion.replacePublicDraft).toHaveBeenLastCalledWith('graph', 'offer-a', quads, previous);
+    expect(node.assertion.replaceAndPromotePublicDraft).toHaveBeenLastCalledWith('graph', 'offer-a', quads, previous);
     status = 'tentative';
     await expect(assets.publish('offer-a', quads)).rejects.toThrow(/not confirmed on chain \(tentative\)/);
     await assets.recover({ version: 1 });
     expect(node.recoverRfc64ConfirmedCatalogObligationV1).toHaveBeenCalledWith({ version: 1 });
-  });
 
-  it('finishes a promote an earlier publish left unfinished, then stages the offer anew and publishes it', async () => {
-    const quads = [{ subject: 'urn:test:offer', predicate: 'urn:test:p', object: '"2"', graph: '' }];
-    const steps: string[] = [];
-    // A promote that failed after its intent was kept: the draft is frozen until the promote runs again.
-    let unfinished = true;
-    const draftAuthor = '0x' + 'aB'.repeat(20);
-    const node = {
-      getDefaultAgentAddress: () => draftAuthor.toLowerCase(),
-      assertion: {
-        replacePublicDraft: vi.fn(async () => {
-          if (unfinished) throw Object.assign(new Error('Retry promote'), { code: 'KA_PROMOTE_RECOVERY_REQUIRED', draftAuthor });
-          steps.push('replace');
-          return { agentAddress: draftAuthor };
-        }),
-        promote: vi.fn(async () => {
-          steps.push(unfinished ? 'promote, finishing the one left' : 'promote');
-          unfinished = false;
-        }),
-      },
-      publishFromFinalizedAssertion: vi.fn(async () => ({ status: 'confirmed', kaId: 42n })),
-      recoverRfc64ConfirmedCatalogObligationV1: vi.fn(async () => undefined),
-    };
-    const assets = offerAssetsIn(node as unknown as DKGAgent, 'graph', () => true);
-    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
-    expect(steps).toEqual(['promote, finishing the one left', 'replace', 'promote']);
-    for (const n of [1, 2]) expect(node.assertion.promote).toHaveBeenNthCalledWith(n, 'graph', 'offer-a', { agentAddress: draftAuthor });
-    expect(node.publishFromFinalizedAssertion).toHaveBeenCalledWith('graph', 'offer-a', { agentAddress: draftAuthor });
-    expect(node.assertion.replacePublicDraft).toHaveBeenLastCalledWith('graph', 'offer-a', quads, undefined);
     // Any other error fails the publish as it is.
-    node.assertion.replacePublicDraft.mockRejectedValueOnce(Object.assign(new Error('store unavailable'), { code: 'STORE_UNAVAILABLE' }));
+    node.assertion.replaceAndPromotePublicDraft.mockRejectedValueOnce(Object.assign(new Error('store unavailable'), { code: 'STORE_UNAVAILABLE' }));
     await expect(assets.publish('offer-a', quads)).rejects.toThrow('store unavailable');
   });
 });

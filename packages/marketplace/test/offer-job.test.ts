@@ -383,6 +383,33 @@ describe('the offer job', () => {
     expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ problem: 'error', message: 'the graph is away' });
   });
 
+  it('renews from the exact pending signed offer after catalog recovery across restart', async () => {
+    const publish = vi.spyOn(assets, 'publish');
+    const seller = sellerWith([serviceOf(MODEL_A)]);
+    await seller.load();
+    await settle(seller);
+    const original = structuredClone(publish.mock.calls[0]![1]);
+    const batchId = assets.published[0]!.kaId;
+    assets.fail = () => Object.assign(new Error('pending'), {
+      code: 'CONFIRMED_CATALOG_OBLIGATION_PENDING', transaction: { batchId }, recoveryEvidence: EVIDENCE,
+    });
+    await seller.setNextPrice(A, 30n);
+    await settle(seller);
+    const pending = structuredClone(publish.mock.calls[1]![1]);
+    expect(pending).not.toEqual(original);
+    assets.fail = undefined;
+    const restarted = sellerWith([serviceOf(MODEL_A)]);
+    await restarted.load();
+    later(300);
+    await settle(restarted);
+    expect(assets.recovered).toEqual([EVIDENCE]);
+    expect(publish).toHaveBeenCalledTimes(2);
+    await restarted.setNextPrice(A, 40n);
+    await settle(restarted);
+    expect(publish).toHaveBeenCalledTimes(3);
+    expect(publish.mock.calls[2]![2]).toEqual(pending);
+  });
+
   it('keeps a publish confirmed while its catalog record was not, finishes it from its evidence, and never publishes it again', async () => {
     const seller = sellerWith();
     await seller.load();

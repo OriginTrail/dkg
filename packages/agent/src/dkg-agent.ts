@@ -3801,6 +3801,32 @@ export class DKGAgent extends DKGAgentBase {
         const { author, allocateKaNumber } = resolveAuthorAndAllocator(undefined);
         return agent.publisher.assertionReplacePublicDraft(contextGraphId, name, author, quads, previous, allocateKaNumber);
       },
+      /** Resume at most one interrupted promotion, then promote the requested draft as its stored owner. */
+      async replaceAndPromotePublicDraft(
+        contextGraphId: string, name: string,
+        quads: readonly import('@origintrail-official/dkg-storage').Quad[],
+        previous?: readonly import('@origintrail-official/dkg-storage').Quad[],
+      ): Promise<{ agentAddress: string }> {
+        const assertion = agent.assertion;
+        const replace = () => assertion.replacePublicDraft(contextGraphId, name, quads, previous);
+        let owner: { agentAddress: string } | undefined;
+        try {
+          owner = await replace();
+          await assertion.promote(contextGraphId, name, owner);
+          return owner;
+        } catch (error) {
+          if (!(error instanceof Error) || !('code' in error) || error.code !== 'KA_PROMOTE_RECOVERY_REQUIRED') throw error;
+          if (!owner) {
+            if (!('draftAuthor' in error) || typeof error.draftAuthor !== 'string'
+              || error.draftAuthor.toLowerCase() !== agentAddress.toLowerCase()) throw error;
+            owner = { agentAddress: error.draftAuthor };
+          }
+          await assertion.promote(contextGraphId, name, owner);
+        }
+        const staged = await replace();
+        await assertion.promote(contextGraphId, name, staged);
+        return staged;
+      },
       /** Re-open a sealed rootless KA from its exact SWM/VM graph. */
       async pullFrom(
         contextGraphId: string,

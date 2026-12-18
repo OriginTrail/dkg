@@ -6,16 +6,15 @@ import {
   knowledgeAssetLayerGraphUri, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type AtomicWriteGuard, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
-import { workspaceKnowledgeAssetHeadSubject } from './workspace-metadata-subjects.js';
+import { readWorkspaceHeadSnapshot } from './workspace-resolution.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { planSealCopies, type AssertionSealArchive, type SealSnapshot } from './assertion-seal-archive.js';
 import { decodeAssertionLifecycleRecord, readLifecycleBindings, matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { confirmedVmMatcher, displacedVmCopy, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
-import { ASSERTION_NAMED_GRAPH_PREFIX, assertionScopedHasQuads, readAssertionScopedQuads } from './assertion-scoped-graphs.js';
+import { ASSERTION_NAMED_GRAPH_PREFIX, assertionScopedHasQuads, readAssertionScopedSnapshot } from './assertion-scoped-graphs.js';
 import { draftReceipt, type SealTransition } from './assertion-public-draft-commit.js';
-import { sharedSealOrder, selectSharedSeal, survivingSealMatches, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
+import { verifyDurableSharedSeal, sharedSealOrder, selectSharedSeal, survivingSealMatches, validateGraphScopedPayloadAgainstSeal } from './assertion-seal-recovery.js';
 
-type LoadedSeal = ResolvedAssertionSource['loadedSeal'];
 
 export function validatePublicDraft(quads: readonly Quad[]): Quad[] {
   const next = quads.map(q => ({ ...q }));
@@ -66,8 +65,6 @@ interface DraftInput {
   graph: string;
   archive: AssertionSealArchive;
   assertUnsealed(): Promise<void>;
-  verifyShared(seal: LoadedSeal, operationId: string | undefined, readPublic: DraftInput['readPublic'],
-    captureHead: (rows: { p: string; o: string }[]) => void): Promise<ResolvedAssertionSource | undefined>;
   readPublic(graph: string): Promise<Quad[]>;
   readPrivate(scope: GraphKnowledgeAssetScope): Promise<Quad[]>;
 }
@@ -199,38 +196,33 @@ async function sharedTransition(
     // must still see the same workspace head and exact public payload.
     const swm = knowledgeAssetLayerGraphUri(input.contextGraphId, MemoryLayer.SharedWorkingMemory, scope);
     const manager = new GraphManager(input.store);
-    const graph = manager.sharedMemoryMetaUri(input.contextGraphId);
-    const subject = workspaceKnowledgeAssetHeadSubject(scope.ual);
-    let captured = false;
+    const workspace = await readWorkspaceHeadSnapshot({
+      store: input.store, graphManager: manager, contextGraphId: input.contextGraphId, kaUal: scope.ual,
+    });
     const guards: AtomicWriteGuard[] = [
+      workspace.guard,
       { kind: 'graph', graph: new PrivateContentStore(input.store, manager).knowledgeAssetPrivateGraphUri(input.contextGraphId, scope), quads: [] },
       { kind: 'empty-prefix', prefix: swm + ASSERTION_NAMED_GRAPH_PREFIX },
     ];
     // Verify the hydrated payload but compare the exact physical rows from
     // that same read, including any blob references, in the atomic UPDATE.
-    const stored: Quad[] = [];
-    const publicRows = await readAssertionScopedQuads(input.store, swm, stored);
-    const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined,
-      async graph => {
+    const { quads: publicRows, stored } = await readAssertionScopedSnapshot(input.store, swm);
+    const proof = await verifyDurableSharedSeal({
+      store: input.store, graphManager: manager, contextGraphId: input.contextGraphId, lifecycle: input.lifecycle,
+      archived: loaded, operationId: state.kind === 'swm-seal-unavailable' ? state.operationId : undefined,
+      workspace, readPrivateQuads: input.readPrivate, readPublicQuads: async graph => {
         if (graph !== swm) throw new Error('Cannot verify a different SWM projection');
         return publicRows;
-      }, bindings => {
-        captured = true;
-        guards.push({ kind: 'subject', graph, subject, bindings });
-      });
-    if (!captured) throw new Error('Cannot snapshot SWM head');
+      },
+    });
     if (proof) {
       const copies = await planSealCopies(archive, proof.loadedSeal, 'swm', async () => {
-        const payload: Quad[] = [];
         const displaced = await displacedVmCopy({
           store: input.store, contextGraphId: input.contextGraphId,
-          readPublicQuads: graph => readAssertionScopedQuads(input.store, graph, payload),
           readPrivateQuads: input.readPrivate,
         }, archive, input.lifecycle, input.snapshot.seals);
         if (!displaced?.copy) return;
-        guards.push(displaced.confirmation,
-          { kind: 'graph', graph: displaced.graph, quads: payload },
-          { kind: 'empty-prefix', prefix: displaced.graph + ASSERTION_NAMED_GRAPH_PREFIX });
+        guards.push(...displaced.guards);
         return displaced.copy;
       });
       guards.push({ kind: 'graph', graph: swm, quads: stored });
@@ -262,10 +254,8 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
   if (candidate) {
     const { loaded, role, scope } = candidate;
     const { seal } = loaded;
-    const stored: Quad[] = [];
     const layer = await readExactAssertionLayer({
-      contextGraphId, sourceLayer: 'vm',
-      readPublicQuads: graph => readAssertionScopedQuads(input.store, graph, stored), readPrivateQuads: input.readPrivate,
+      store: input.store, contextGraphId, sourceLayer: 'vm', readPrivateQuads: input.readPrivate,
     }, seal, scope);
     if (layer.privateCount) throw new Error('Expected a public-only source');
     const privateGraph = new PrivateContentStore(input.store, new GraphManager(input.store))
@@ -273,8 +263,7 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
     const guards: AtomicWriteGuard[] = [{ kind: 'graph', graph: privateGraph, quads: [] }];
     try {
       await layer.validate();
-      guards.push({ kind: 'graph', graph: layer.sourceGraph, quads: stored },
-        { kind: 'empty-prefix', prefix: layer.sourceGraph + ASSERTION_NAMED_GRAPH_PREFIX });
+      guards.push(...layer.guards);
     } catch (error) {
       // A shared-only proof needs live VM payload as well as exact confirmation.
       if (!previous || role === 'shared') throw error;

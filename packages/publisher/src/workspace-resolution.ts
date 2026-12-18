@@ -255,8 +255,6 @@ export interface ResolveKnowledgeAssetWorkspaceHeadParams {
   readonly contextGraphId: string;
   readonly kaUal: string;
   readonly subGraphName?: string;
-  /** Physical terms from the same acquisition, for guarded replacement. */
-  readonly captureHead?: (rows: { p: string; o: string }[]) => void;
   /** Store lane, source label and cancellation for the head read. */
   readonly queryOptions?: Parameters<TripleStore['query']>[1];
 }
@@ -600,6 +598,15 @@ export function isDecodableWorkspaceOperationRows(
 export async function resolveKnowledgeAssetWorkspaceHead(
   params: ResolveKnowledgeAssetWorkspaceHeadParams,
 ): Promise<KnowledgeAssetWorkspaceHead | undefined> {
+  return (await acquireWorkspaceHead(params, false)).head;
+}
+
+/** The comparison guard and the logical head describe one acquisition, including absence. */
+export function readWorkspaceHeadSnapshot(params: ResolveKnowledgeAssetWorkspaceHeadParams) {
+  return acquireWorkspaceHead(params, true);
+}
+
+async function acquireWorkspaceHead(params: ResolveKnowledgeAssetWorkspaceHeadParams, physical: boolean) {
   const scope = createGraphKnowledgeAssetScope(params.kaUal, 1);
   const subGraphName = normalizeOptionalSubGraphName(params.subGraphName);
   const metaGraph = params.graphManager.sharedMemoryMetaUri(params.contextGraphId, subGraphName);
@@ -614,13 +621,14 @@ export async function resolveKnowledgeAssetWorkspaceHead(
     `{ <${assertSafeIri(subject)}> ?p ?o . BIND(<${assertSafeIri(subject)}> AS ?s) } UNION ` +
     `{ <${assertSafeIri(subject)}> <${DKG}shareOperationId> ?id . ` +
     `?op <${DKG}shareOperationId> ?id ; ?p ?o . BIND(?op AS ?s) } } }`,
-    params.captureHead ? { ...queryOptions, includeStoredTerms: true } : queryOptions,
+    physical ? { ...queryOptions, includeStoredTerms: true } : queryOptions,
   );
   if (acquisition.type !== 'bindings') {
     throw new Error(`Unexpected graph-scoped SWM head query result for ${scope.ual}: ${acquisition.type}`);
   }
-  params.captureHead?.((acquisition.storedBindings ?? acquisition.bindings)
-    .filter(row => row.s === subject).map(({ p, o }) => ({ p, o })));
+  const guard = { kind: 'subject' as const, graph: metaGraph, subject,
+    bindings: physical ? (acquisition.storedBindings ?? acquisition.bindings)
+      .filter(row => row.s === subject).map(({ p, o }) => ({ p, o })) : [] };
   const rowsBySubject = new Map<string, { p?: string; o?: string }[]>();
   for (const binding of acquisition.bindings) {
     const rowSubject = binding['s'] ?? '';
@@ -628,17 +636,11 @@ export async function resolveKnowledgeAssetWorkspaceHead(
     rows.push({ p: binding['p'], o: binding['o'] });
     rowsBySubject.set(rowSubject, rows);
   }
-  // Phase 1 — the head subject's OWN rows. GH#2273: sync's bulk verified-meta
-  // write is a bare set-union with no per-subject delete, so a peer's head row
-  // for the same KA can land BESIDE the local one; a joined LIMIT-1 read over
-  // that state handed every consumer (gossip monotonicity, finalization,
-  // access decisions, the queued VM-publish preflight) an arbitrary answer
-  // that could change between calls. Reading the head rows first makes the
-  // exactly-one invariant primary for content identity and graph placement.
-  // Multiple operation ids are resolved only when all referenced operation
-  // subjects prove the same content and access envelope below.
+  // GH#2273: bulk sync unions local and peer metadata. Decode all head rows
+  // before choosing operations. LIMIT 1 can hide conflicting content or a
+  // different graph. Only operations with identical content and access may alias.
   const headBindings = rowsBySubject.get(subject) ?? [];
-  if (headBindings.length === 0) return undefined;
+  if (headBindings.length === 0) return { head: undefined, guard };
   // Phase 1 — decode + validate the head subject's rows. All predicates except
   // shareOperationId are fail-closed singletons.
   const decodedHead = decodeWorkspaceHeadRows({
@@ -695,7 +697,7 @@ export async function resolveKnowledgeAssetWorkspaceHead(
     toAlias(selected),
     ...orderedCandidates.slice(1).map(toAlias),
   ]);
-  return createKnowledgeAssetWorkspaceHead({
+  const head = createKnowledgeAssetWorkspaceHead({
     kaUal: decodedHead.scope.ual,
     assertionVersion: decodedHead.scope.assertionVersion,
     assertionGraph: decodedHead.assertionGraph,
@@ -707,6 +709,7 @@ export async function resolveKnowledgeAssetWorkspaceHead(
     publisherPeerId: decodedOperation.publisherIdentity,
     access,
   });
+  return { head, guard };
 }
 
 /** Resolve an inventory-ready SWM head with its canonical operation timestamp. */
