@@ -26,6 +26,14 @@ export interface UnscopedContextGraphReadCheckDependencies {
 
 const SCALAR_REGISTRATION_PREPARATION_CONCURRENCY = 32;
 
+// Bulk queries preserve the ordinary unavailable policy for an inactive slot.
+async function readForQuery(input: ContextGraphReadAuthorityInput): Promise<RegisteredContextGraphAuthority> {
+  const result = await input.getRegisteredAuthority();
+  return result.kind === 'inactive'
+    ? { kind: 'unavailable', onChainId: result.onChainId, reason: 'chain-access-policy-unknown' }
+    : result;
+}
+
 async function prepareScalarRegistrationRead(
   deps: UnscopedContextGraphReadCheckDependencies,
   ids: readonly string[],
@@ -43,7 +51,7 @@ async function prepareScalarRegistrationRead(
       signal.throwIfAborted();
       const input = deps.createReadAuthorityInput(id, signal);
       try {
-        authorities.set(id, await input.getRegisteredAuthority());
+        authorities.set(id, await readForQuery(input));
       } catch (error) {
         authorities.set(id, {
           kind: 'unavailable',
@@ -119,7 +127,7 @@ export async function prepareUnscopedContextGraphReadChecks(
     signal.throwIfAborted();
     readSignal.throwIfAborted();
     const input = deps.createReadAuthorityInput(id, readSignal);
-    const liveRegistration = input.getRegisteredAuthority;
+    const liveRegistration = () => readForQuery(input);
     const livePrivateMetadata = input.isPrivateLocalGraph;
     let metadataAbsenceEligible = false;
     const preparedInput: ContextGraphReadAuthorityInput = {

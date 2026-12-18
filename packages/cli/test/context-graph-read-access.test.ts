@@ -1,3 +1,5 @@
+import { handleRequest, type HandleRequestInput } from '../src/daemon/handle-request.js';
+import * as knowledge from '../src/daemon/routes/knowledge-assets.js';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import { EventEmitter } from 'node:events';
 import { answerReadAccess } from '../src/daemon/routes/context-graph-read-access.js';
@@ -174,6 +176,35 @@ describe('targeted Context Graph read precondition', () => {
     }
     expect(agent.listContextGraphs).toHaveBeenCalledTimes(20);
   });
+  it('stops dispatch after a disconnected read-access request', async () => {
+    const req = Object.assign(new EventEmitter(), {
+      method: 'GET', url: path, headers: { host: 'localhost' }, aborted: false,
+    });
+    const res = Object.assign(new EventEmitter(), {
+      writableEnded: false, destroyed: false, setHeader: vi.fn(), writeHead: vi.fn(), end: vi.fn(),
+    });
+    let started!: (signal: AbortSignal) => void;
+    const lookup = new Promise<AbortSignal>(resolve => { started = resolve; });
+    agent.resolveCallerReadEvidence.mockImplementationOnce((_id, _caller, signal) => {
+      started(signal);
+      return new Promise(() => {});
+    });
+    const next = vi.spyOn(knowledge, 'handleKnowledgeAssetsRoutes');
+    try {
+      const done = handleRequest({
+        req, res, agent: { ...agent, resolveAgentAddress: () => caller },
+        authentication: requestAuthentication({ kind: 'agent', token: 'agent', agentAddress: caller }),
+      } as unknown as HandleRequestInput);
+      const signal = await Promise.race([lookup, done.then(() => { throw new Error('No read started'); })]);
+      req.aborted = true;
+      req.emit('aborted');
+      await done;
+      expect(signal.aborted).toBe(true);
+      expect(next).not.toHaveBeenCalled();
+      expect(res.end).not.toHaveBeenCalled();
+    } finally { next.mockRestore(); }
+  });
+
   function directRequest() {
     const req = new EventEmitter();
     const res = Object.assign(new EventEmitter(), { setHeader: vi.fn(), writeHead: vi.fn(), end: vi.fn() });

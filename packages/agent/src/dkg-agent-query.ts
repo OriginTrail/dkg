@@ -1030,7 +1030,7 @@ export class QueryMethods extends DKGAgentBase {
             // bounded roster. A durable readiness commit is not self-correcting
             // and explicitly asks for live current-chain authority instead.
             freshness: opts.freshness ?? 'bounded',
-            ...(opts.requireCurrentRegistration ? { requireCurrentRegistration: true } : {}),
+            requireCurrentRegistration: opts.requireCurrentRegistration,
           },
         ),
       ),

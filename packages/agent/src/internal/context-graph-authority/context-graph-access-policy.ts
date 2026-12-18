@@ -82,8 +82,20 @@ export async function resolveLiveOnChainAccessPolicyState(
   dependencies: LiveOnChainAccessPolicyDependencies,
   onChainId: string,
   opCtx?: OperationContext,
-  options: { signal?: AbortSignal; reportInactive?: boolean } = {},
+  options: { signal?: AbortSignal } = {},
 ): Promise<LiveOnChainAccessPolicyState> {
+  const result = await observeLiveOnChainAccessPolicy(dependencies, onChainId, opCtx, options);
+  return result.kind === 'inactive' ? { kind: 'unavailable', reason: 'chain-access-policy-unknown' } : result;
+}
+
+export type LivePolicyObservation = LiveOnChainAccessPolicyState | { kind: 'inactive' };
+
+export async function observeLiveOnChainAccessPolicy(
+  dependencies: LiveOnChainAccessPolicyDependencies,
+  onChainId: string,
+  opCtx?: OperationContext,
+  options: { signal?: AbortSignal } = {},
+): Promise<LivePolicyObservation> {
   let numericId: bigint;
   try {
     numericId = BigInt(onChainId);
@@ -135,8 +147,7 @@ export async function resolveLiveOnChainAccessPolicyState(
     return { kind: 'unavailable', reason: 'chain-access-policy-timeout', detail };
   }
   if (live.value !== true) {
-    return { kind: 'unavailable', reason: 'chain-access-policy-unknown',
-      ...(options.reportInactive && live.value === false ? { inactive: true } : {}) };
+    return live.value === false ? { kind: 'inactive' } : { kind: 'unavailable', reason: 'chain-access-policy-unknown' };
   }
 
   // Never trust the cache for a security downgrade. Numeric ids can be reused
@@ -200,8 +211,8 @@ async function resolveFromLiveAuthority(
   numericId: bigint,
   onChainId: string,
   opCtx: OperationContext | undefined,
-  options: { signal?: AbortSignal; reportInactive?: boolean },
-): Promise<LiveOnChainAccessPolicyState | 'unsupported'> {
+  options: { signal?: AbortSignal },
+): Promise<LivePolicyObservation | 'unsupported'> {
   let read: BoundedPolicyRead<ContextGraphLiveAuthority | null>;
   try {
     read = await dependencies.runBoundedRead(
@@ -243,8 +254,8 @@ async function resolveFromLiveAuthority(
   }
   const authority = read.value;
   if (authority === null || authority.active !== true) {
-    return { kind: 'unavailable', reason: 'chain-access-policy-unknown',
-      ...(options.reportInactive && (authority === null || authority.active === false) ? { inactive: true } : {}) };
+    return authority === null || authority.active === false
+      ? { kind: 'inactive' } : { kind: 'unavailable', reason: 'chain-access-policy-unknown' };
   }
   const policy = authority.accessPolicy;
   if (policy === 0 || policy === 1) {

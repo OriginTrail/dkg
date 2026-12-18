@@ -4,24 +4,10 @@ import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
 import type { ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 import type { DKGAgent } from './dkg-agent.js';
 
-/** Keep exact subscriptions, creations and reserved partitions as local evidence.
- * A strict registration check also requires declarations from the metadata projection. */
-async function heldLocally(
-  agent: DKGAgent, id: string, checkGraphs: boolean, registered: boolean, signal?: AbortSignal,
-): Promise<boolean> {
-  if (agent.keepsContextGraphLocally(id)) return true;
-  const declared = registered
-    ? (await agent.getCgMeta(id, { signal })).declared
-    : await agent.contextGraphExists(id, { signal });
-  return declared || (checkGraphs && await holdsContextGraphGraphs(agent.store, id, signal));
-}
-
 /** How a caller wants a refusal: the answer for no data, or an access error. */
 export interface UnheldContextGraphReadOptions {
   accessDenied?: 'empty' | 'error';
   signal?: AbortSignal;
-  /** A caller precondition also needs local evidence for a registered grant. */
-  requireRegisteredHolding?: boolean;
 }
 
 /**
@@ -49,15 +35,15 @@ export async function denyUnheldContextGraphRead(
 ): Promise<ContextGraphReadAuthorityDecision> {
   const fallback = decision.outcome === 'allowed'
     && decision.source === 'legacy-local' && decision.reason === 'local-public';
-  const checkHoldings = fallback || (options.requireRegisteredHolding === true
-    && decision.outcome === 'allowed' && decision.source === 'registered-chain');
   const unanswered = decision.outcome === 'unavailable' && (
     decision.reason === 'finalized-name-absence-unaccepted'
     || (decision.reason === 'authority-circuit-open' && options.accessDenied !== 'error'));
   if (
-    (!checkHoldings && !unanswered)
+    (!fallback && !unanswered)
     || !validateContextGraphId(contextGraphId).valid
-    || await heldLocally(agent, contextGraphId, checkHoldings, checkHoldings && !fallback, options.signal)
+    || agent.keepsContextGraphLocally(contextGraphId)
+    || await agent.contextGraphExists(contextGraphId, { signal: options.signal })
+    || (fallback && await holdsContextGraphGraphs(agent.store, contextGraphId, options.signal))
   ) return decision;
   return { outcome: 'denied', grantScope: 'none', source: decision.source, reason: 'context-graph-not-held', metadataBootstrap: 'forbidden' };
 }

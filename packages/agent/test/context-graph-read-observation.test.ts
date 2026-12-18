@@ -10,24 +10,18 @@ import { checkCallerReadAccess, observeCallerReadAccess } from '../src/context-g
 const caller = '0x' + '22'.repeat(20);
 const id = 'read-observation';
 
-it('bypasses a bounded private roster without changing the default for ordinary reads', async () => {
-  const registered = vi.fn(async (_id: string, opts: { freshness: string }) => ({
-    kind: 'private', onChainId: 22n, participantAgents: opts.freshness === 'bounded' ? [caller] : [],
+it('uses live chain membership on both observations and leaves ordinary reads bounded', async () => {
+  const { api, check, live } = replica();
+  api.resolveContextGraphRegistrationBinding.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 22n });
+  let observations = 0;
+  live.mockImplementation(async (_id: bigint, options: { freshness: string }) => ({
+    active: true, accessPolicy: 1,
+    participantAgents: options.freshness === 'bounded' || ++observations === 1 ? [caller] : [],
   }));
-  const agent = {
-    config: {}, subscribedContextGraphs: new Map(),
-    resolveRegisteredContextGraphAuthority: registered,
-    resolveContextGraphReadAuthority: QueryMethods.prototype.resolveContextGraphReadAuthority,
-    resolveCallerReadEvidence: QueryMethods.prototype.resolveCallerReadEvidence,
-    isAgentAddressAllowed: QueryMethods.prototype.isAgentAddressAllowed,
-    getContextGraphAllowedPeers: async () => null,
-    keepsContextGraphLocally: () => true,
-  } as unknown as DKGAgent;
-  expect(await agent.resolveContextGraphReadAuthority(id, { callerAgentAddress: caller }))
-    .toMatchObject({ outcome: 'allowed' });
-  const signal = new AbortController().signal;
-  expect(await observeCallerReadAccess(agent, id, caller, signal)).toEqual({ outcome: 'refused' });
-  expect(registered.mock.calls.map(([, opts]) => opts.freshness)).toEqual(['bounded', 'live']);
+  const agent = api as unknown as DKGAgent;
+  expect(await agent.resolveContextGraphReadAuthority(id, { callerAgentAddress: caller })).toMatchObject({ outcome: 'allowed' });
+  expect(await check()).toEqual({ outcome: 'refused' });
+  expect(live.mock.calls.map(([, opts]) => opts.freshness)).toEqual(['bounded', 'live', 'live']);
 });
 
 it.each(['missing', 'different', 'stalled'])('attributes %s legacy policy evidence to local state', async mode => {
@@ -55,7 +49,12 @@ function replica() {
   const live = vi.fn().mockResolvedValue({ active: true, accessPolicy: 1, participantAgents: [caller] });
   const api = {
     config: {}, subscribedContextGraphs: new Map(),
-    chain: { resolveContextGraphIdByNameHash: lookup, getContextGraphLiveAuthority: live },
+    chain: {
+      resolveContextGraphIdByNameHash: vi.fn().mockResolvedValue(null),
+      resolveContextGraphIdsByNameHashes: vi.fn(async ([key]: string[]) => new Map([[key, await lookup()]])),
+      getContextGraphLiveAuthority: live,
+    },
+    resolveContextGraphReadAuthority: QueryMethods.prototype.resolveContextGraphReadAuthority,
     resolveContextGraphRegistrationBinding: vi.fn().mockResolvedValue({
       kind: 'unregistered', unregisteredEvidence: 'accepted-rfc64-finalized-absence',
     }),
@@ -80,6 +79,32 @@ function replica() {
   const check = (graph = id) => checkCallerReadAccess(agent, graph, caller, new AbortController().signal);
   return { api, check, lookup, live };
 }
+
+it('does not reuse a cached absence and checks the subscription commitment on each observation', async () => {
+  const { api, check, live } = replica();
+  const commitment = '0x' + 'ab'.repeat(32);
+  api.resolveContextGraphNameHashBindingTarget = vi.fn().mockReturnValue({
+    localId: id, subscription: { onChainHash: commitment }, nameHash: commitment,
+  });
+  const current = api.chain.resolveContextGraphIdsByNameHashes;
+  current.mockImplementation(async ([key]) => key === commitment ? new Map([[key, 22n]]) : new Map());
+  live.mockResolvedValue({ active: true, accessPolicy: 1, participantAgents: [] });
+  expect(await api.chain.resolveContextGraphIdByNameHash(commitment)).toBeNull();
+  expect(await check('alias')).toEqual({ outcome: 'refused' });
+  expect(api.chain.resolveContextGraphIdByNameHash).toHaveBeenCalledTimes(1);
+  expect(current).toHaveBeenCalledWith([commitment], expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  expect(live).toHaveBeenCalledTimes(1);
+});
+
+it('uses a fresh registration even when finalized absence alone cannot authorize fallback', async () => {
+  const { api, check, lookup } = replica();
+  api.resolveContextGraphRegistrationBinding.mockResolvedValue({
+    kind: 'unavailable', reason: 'finalized-name-absence-unaccepted', detailCode: 'no-accepted-authority',
+  });
+  expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
+  lookup.mockResolvedValue(37n);
+  expect(await check()).toMatchObject({ outcome: 'ok', authority: 'registered-chain', onChainId: 37n });
+});
 
 it('confirms finalized absence at the head and stops at the first current roster refusal', async () => {
   const { check, lookup, live } = replica();
@@ -110,7 +135,9 @@ it('requires a usable current lookup and propagates chain uncertainty', async ()
   lookup.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(0n);
   expect(await check()).toMatchObject({ outcome: 'unavailable' });
   expect(await check()).toMatchObject({ outcome: 'unavailable' });
-  Reflect.deleteProperty(api.chain, 'resolveContextGraphIdByNameHash');
+  api.chain.resolveContextGraphIdsByNameHashes.mockResolvedValueOnce(new Map());
+  expect(await check()).toMatchObject({ outcome: 'unavailable' });
+  Reflect.deleteProperty(api.chain, 'resolveContextGraphIdsByNameHashes');
   expect(await check()).toMatchObject({ outcome: 'unavailable' });
 });
 

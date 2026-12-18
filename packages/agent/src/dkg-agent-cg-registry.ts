@@ -145,7 +145,7 @@ import { finalizedTargetPlan, projectFinalizedTargets, peekFinalizedTargets } fr
 import { isRfc64AuthorityRpcCircuitOpenErrorV1 } from
   './rfc64/authority-rpc-circuit-breaker-v1.js';
 import {
-  finalizedContextGraphSnapshotMismatchV1,
+  finalizedContextGraphSnapshotMismatchV1, resolveFinalizedContextGraphNameBindingV1,
 } from './internal/context-graph-authority/finalized-context-graph-binding.js';
 import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
 
@@ -455,6 +455,43 @@ export type ContextGraphRegistrationBinding =
       /** Set where a `finalized-name-absence-unaccepted` producer classifies its `detail`. */
       detailCode?: ContextGraphFinalizedAbsenceDetailCode;
     };
+
+/**
+ * The ordinary binding result determines fallback eligibility. A strict read
+ * must also check for a new registration after a finalized miss. Only the
+ * request-scoped batch lookup promises independent negative evidence.
+ */
+export async function resolveReadRegistrationBinding(
+  agent: DKGAgent, chain: ChainAdapter, contextGraphId: string,
+  options: NonNullable<Parameters<DKGAgent['resolveContextGraphRegistrationBinding']>[1]>,
+  requireCurrent: boolean,
+): Promise<ContextGraphRegistrationBinding> {
+  const binding = await agent.resolveContextGraphRegistrationBinding(contextGraphId, options);
+  if (!requireCurrent || binding.kind === 'registered') return binding;
+  if (binding.kind === 'unavailable' && !(binding.reason === 'finalized-name-absence-unaccepted'
+    && binding.detailCode === 'no-accepted-authority')) return binding;
+  const lookup = chain.resolveContextGraphIdsByNameHashes;
+  const unavailable = { kind: 'unavailable', reason: 'chain-name-binding-unavailable' } as const;
+  if (!lookup) return unavailable;
+  try {
+    const { expectedNameHash } = resolveFinalizedContextGraphNameBindingV1(agent, contextGraphId, options.durableSubscriptionBinding);
+    const key = expectedNameHash.toLowerCase();
+    const result = await runBoundedOperation(
+      signal => lookup.call(chain, [key], { signal }), {
+        signal: options.signal, label: 'current Context Graph registration',
+        timeoutMs: options.registrationTimeoutMs ?? chainAuthorityReadBudgetsOf(agent).requestTimeoutMs,
+      },
+    );
+    if (!result.has(key)) return unavailable;
+    const current = result.get(key);
+    if (current === null) return binding;
+    if (typeof current !== 'bigint' || current <= 0n || current >= 1n << 256n) return unavailable;
+    return { kind: 'registered', onChainId: current, provenance: 'name-hash' };
+  } catch (error) {
+    options.signal?.throwIfAborted();
+    return { ...unavailable, dependency: contextGraphReadAuthorityDependencyOf(error) };
+  }
+}
 
 export type FinalizedContextGraphAuthorityTargetV1 =
   | Readonly<{

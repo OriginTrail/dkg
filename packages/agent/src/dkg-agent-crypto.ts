@@ -19,7 +19,7 @@ import { resolveWorkspaceAgentRecipients, isWorkspaceAgentEncryptionKeyMissingEr
 import { ethers } from 'ethers';
 import { resolveActivePublicContextGraphChainProof as resolveStrictActivePublicChainProof, type ActivePublicContextGraphChainProof } from './active-public-context-graph-chain-proof.js';
 import { resolveContextGraphAgentGateAuthorityDecision } from './internal/context-graph-authority/context-graph-agent-gate-authority.js';
-import { resolveLiveOnChainAccessPolicyState as resolveLiveAccessPolicyState, type LiveOnChainAccessPolicyState } from './internal/context-graph-authority/context-graph-access-policy.js';
+import { observeLiveOnChainAccessPolicy as resolveLiveAccessPolicyState, type LivePolicyObservation } from './internal/context-graph-authority/context-graph-access-policy.js';
 import { createContextGraphAuthorityError, createRecipientAuthorityChangedError, isContextGraphAuthorityUnavailableMarker, isRetryableContextGraphAuthorityUnavailableReason, type ContextGraphAgentGateAuthority } from './internal/context-graph-authority/context-graph-authority.js';
 import type { RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
 import { resolveSwmMemberRecoveryAuthorityDecision, resolveSwmRegisteredAuthorityDecision, resolveSwmTransportAuthorityDecision, type SwmRegisteredAuthorityReadOptions, type SwmTransportAuthority } from './internal/context-graph-authority/swm-transport-authority.js';
@@ -749,8 +749,8 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
   protected async resolveLiveOnChainAccessPolicyState(this: DKGAgent,
     onChainId: string,
     opCtx?: OperationContext,
-    options: { signal?: AbortSignal; freshness?: 'live' | 'bounded'; reportInactive?: boolean } = {},
-  ): Promise<LiveOnChainAccessPolicyState> {
+    options: { signal?: AbortSignal; freshness?: 'live' | 'bounded' } = {},
+  ): Promise<LivePolicyObservation> {
     const readLiveness = this.chain.isContextGraphActiveOnChain;
     const readAccessPolicy = this.chain.getContextGraphAccessPolicy;
     const readLiveAuthority = this.chain.getContextGraphLiveAuthority;

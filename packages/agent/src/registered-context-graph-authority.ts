@@ -46,8 +46,6 @@ export type LiveOnChainAccessPolicyUnavailableReason =
 export type LiveOnChainAccessPolicyUnavailable = {
   kind: 'unavailable';
   reason: LiveOnChainAccessPolicyUnavailableReason;
-  /** Conclusive negative liveness answer, only requested by the strict read precondition. */
-  inactive?: true;
   detail?: string;
   /** Set where the failed read's own error says which dependency could not answer. */
   dependency?: ContextGraphReadAuthorityDependency;

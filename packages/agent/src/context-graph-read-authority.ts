@@ -170,7 +170,7 @@ export interface ContextGraphReadAuthorityInput {
   isSystemContextGraph: boolean;
   getPeerId(): string;
   getAllowedPeers(): Promise<string[] | null>;
-  getRegisteredAuthority(): Promise<RegisteredContextGraphAuthority>;
+  getRegisteredAuthority(): Promise<RegisteredContextGraphAuthority | { kind: 'inactive'; onChainId: bigint }>;
   isAgentAllowed(agentAddress: string | undefined, roster: readonly string[]): boolean;
   hasLocalAgentInRoster(roster: readonly string[]): boolean;
   resolveRfc64PrivateRoster(): readonly string[] | null | undefined;
@@ -185,17 +185,27 @@ export interface ContextGraphReadAuthorityInput {
   getLocalIdentityId(): Promise<bigint>;
 }
 
-function allowedDecision(
-  fields: ContextGraphReadAuthorityDecisionFields & { grantScope: 'public' | 'caller' | 'node' },
-): SettledContextGraphReadAuthorityDecision {
-  return { ...fields, outcome: 'allowed' };
+type GrantFields = Omit<ContextGraphReadAuthorityDecisionFields, 'source' | 'onChainId'> &
+  { grantScope: 'public' | 'caller' | 'node' } & (
+    | { source: 'registered-chain'; onChainId: bigint; accessPolicy: 'public' | 'private' }
+    | { source: 'system' | 'rfc64-public'; accessPolicy: 'public' }
+    | { source: 'rfc64-private'; accessPolicy: 'private' }
+    | { source: 'legacy-local'; accessPolicy: 'public' | 'private' }
+  );
+
+function grant(fields: GrantFields) {
+  const { accessPolicy, ...decision } = fields;
+  const evidence: ContextGraphReadEvidence = fields.source === 'registered-chain'
+    ? { authority: fields.source, accessPolicy, onChainId: fields.onChainId }
+    : { authority: fields.source, accessPolicy, onChainId: null };
+  return { decision: { ...decision, outcome: 'allowed' as const }, evidence };
 }
 
 function deniedDecision(
   fields: Omit<ContextGraphReadAuthorityDecisionFields, 'metadataBootstrap'> & {
     metadataBootstrap?: ContextGraphReadAuthorityDecisionFields['metadataBootstrap'];
   },
-): SettledContextGraphReadAuthorityDecision {
+): Extract<SettledContextGraphReadAuthorityDecision, { outcome: 'denied' }> {
   return { ...fields, outcome: 'denied', grantScope: 'none', metadataBootstrap: fields.metadataBootstrap ?? 'forbidden' };
 }
 
@@ -255,13 +265,12 @@ async function resolveActiveContextGraphReadAuthority(
   input: ContextGraphReadAuthorityInput,
 ): Promise<ContextGraphReadAuthorityResolution> {
   if (input.isSystemContextGraph) {
-    return {
-      decision: allowedDecision({ source: 'system', reason: 'system-context-graph', metadataBootstrap: 'eligible', grantScope: 'public' }),
-      ...(input.includeReadEvidence ? { evidence: { authority: 'system', accessPolicy: 'public', onChainId: null } as const } : {}),
-    };
+    const system = grant({ source: 'system', accessPolicy: 'public', reason: 'system-context-graph',
+      metadataBootstrap: 'eligible', grantScope: 'public' });
+    return input.includeReadEvidence ? system : { decision: system.decision };
   }
 
-  let registeredAuthority: RegisteredContextGraphAuthority;
+  let registeredAuthority: Awaited<ReturnType<ContextGraphReadAuthorityInput['getRegisteredAuthority']>>;
   try {
     registeredAuthority = await readQueryAuthorityDependency(input.signal, () => input.getRegisteredAuthority());
   } catch (error) {
@@ -273,37 +282,24 @@ async function resolveActiveContextGraphReadAuthority(
       ),
     };
   }
-  if (input.includeReadEvidence && registeredAuthority.kind === 'unavailable'
-    && 'inactive' in registeredAuthority && registeredAuthority.inactive) {
+  if (registeredAuthority.kind === 'inactive') {
     return { decision: deniedDecision({ source: 'registered-chain', reason: 'inactive-or-absent',
       onChainId: registeredAuthority.onChainId }) };
   }
-  const authority = await resolveReadAuthorityFromRegistration(input, registeredAuthority);
-  let evidence: ContextGraphReadEvidence | undefined;
-  if (input.includeReadEvidence && authority.outcome === 'allowed') {
-    if (registeredAuthority.kind === 'public' || registeredAuthority.kind === 'private') {
-      evidence = { authority: 'registered-chain', accessPolicy: registeredAuthority.kind, onChainId: registeredAuthority.onChainId };
-    } else if (registeredAuthority.kind === 'unregistered' && authority.source !== 'registered-chain') {
-      // The only legacy public decision is the non-private branch below.
-      const accessPolicy = authority.source === 'rfc64-public' || authority.reason === 'local-public' ? 'public' : 'private';
-      evidence = { authority: authority.source, accessPolicy, onChainId: null };
-    }
-  }
+  const result = await resolveReadAuthorityFromRegistration(input, registeredAuthority);
+  if (!('decision' in result)) return { decision: result };
   return {
-    decision: authority,
-    ...(evidence ? { evidence } : {}),
-    ...(authority.outcome === 'allowed'
-      && registeredAuthority.kind === 'unregistered'
-      && registeredAuthority.unregisteredEvidence !== undefined
-      ? { registration: 'unregistered' as const }
-      : {}),
+    decision: result.decision,
+    ...(input.includeReadEvidence ? { evidence: result.evidence } : {}),
+    ...(registeredAuthority.kind === 'unregistered' && registeredAuthority.unregisteredEvidence !== undefined
+      ? { registration: 'unregistered' as const } : {}),
   };
 }
 
 async function resolveReadAuthorityFromRegistration(
   input: ContextGraphReadAuthorityInput,
   registeredAuthority: RegisteredContextGraphAuthority,
-): Promise<ContextGraphReadAuthorityDecision> {
+): Promise<ReturnType<typeof grant> | Exclude<ContextGraphReadAuthorityDecision, { outcome: 'allowed' }>> {
   if (registeredAuthority.kind === 'unavailable') {
     return unavailable(
       'registered-chain',
@@ -314,7 +310,7 @@ async function resolveReadAuthorityFromRegistration(
     );
   }
   if (registeredAuthority.kind === 'public') {
-    return allowedDecision({ source: 'registered-chain', reason: 'chain-public', onChainId: registeredAuthority.onChainId, metadataBootstrap: 'eligible', grantScope: 'public' });
+    return grant({ source: 'registered-chain', accessPolicy: 'public', reason: 'chain-public', onChainId: registeredAuthority.onChainId, metadataBootstrap: 'eligible', grantScope: 'public' });
   }
   if (registeredAuthority.kind === 'private') {
     const onChainAgents = registeredAuthority.participantAgents;
@@ -338,7 +334,7 @@ async function resolveReadAuthorityFromRegistration(
     if (allowedPeers !== null && !allowedPeers.includes(input.getPeerId())) {
       return deniedDecision({ source: 'registered-chain', reason: 'local-peer-not-allowed', onChainId: registeredAuthority.onChainId });
     }
-    return allowedDecision({ source: 'registered-chain', reason: 'chain-participant', onChainId: registeredAuthority.onChainId, metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node' });
+    return grant({ source: 'registered-chain', accessPolicy: 'private', reason: 'chain-participant', onChainId: registeredAuthority.onChainId, metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node' });
   }
 
   const approvedPrivateReplica = registeredAuthority.approvedPrivateReplicaAuthority;
@@ -353,11 +349,11 @@ async function resolveReadAuthorityFromRegistration(
       ?? input.rfc64LocalAgentAddress
       ?? input.defaultAgentAddress;
     return input.isAgentAllowed(effectiveCaller, rfc64Roster)
-      ? allowedDecision({ source: 'rfc64-private', reason: 'rfc64-participant', metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node' })
+      ? grant({ source: 'rfc64-private', accessPolicy: 'private', reason: 'rfc64-participant', metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node' })
       : deniedDecision({ source: 'rfc64-private', reason: 'agent-not-in-rfc64-roster' });
   }
   if (input.hasAcceptedRfc64PublicPolicy) {
-    return allowedDecision({ source: 'rfc64-public', reason: 'accepted-public-policy', metadataBootstrap: 'eligible', grantScope: 'public' });
+    return grant({ source: 'rfc64-public', accessPolicy: 'public', reason: 'accepted-public-policy', metadataBootstrap: 'eligible', grantScope: 'public' });
   }
 
   // A durable join approval may restore a minimal subscription row before its
@@ -374,7 +370,7 @@ async function resolveReadAuthorityFromRegistration(
   } catch (error) {
     return unavailable('legacy-local', 'local-access-policy-unavailable', contextGraphReadAuthorityDependencyOf(error));
   }
-  if (!isPrivate) return allowedDecision({ source: 'legacy-local', reason: 'local-public', metadataBootstrap: 'eligible', grantScope: 'public' });
+  if (!isPrivate) return grant({ source: 'legacy-local', accessPolicy: 'public', reason: 'local-public', metadataBootstrap: 'eligible', grantScope: 'public' });
 
   let allowedPeers: string[] | null;
   try {
@@ -397,12 +393,12 @@ async function resolveReadAuthorityFromRegistration(
 
   if (agentGateAddresses !== null && allowedPeers !== null) {
     return allowedPeers.includes(input.getPeerId()) && agentGateAllowed
-      ? allowedDecision({ source: 'legacy-local', reason: 'local-agent-and-peer-allowlist', metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node' })
+      ? grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'local-agent-and-peer-allowlist', metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node' })
       : deniedDecision({ source: 'legacy-local', reason: 'local-agent-or-peer-not-allowed' });
   }
   if (agentGateAddresses !== null) {
     return agentGateAllowed
-      ? allowedDecision({ source: 'legacy-local', reason: 'local-agent-allowlist', metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node' })
+      ? grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'local-agent-allowlist', metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node' })
       : deniedDecision({ source: 'legacy-local', reason: 'local-agent-not-allowed' });
   }
 
@@ -418,12 +414,12 @@ async function resolveReadAuthorityFromRegistration(
   }
   if ((!participants || participants.length === 0) && allowedPeers !== null) {
     return allowedPeers.includes(input.getPeerId())
-      ? allowedDecision({ source: 'legacy-local', reason: 'legacy-peer-allowlist', metadataBootstrap: 'eligible', grantScope: 'node' })
+      ? grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-peer-allowlist', metadataBootstrap: 'eligible', grantScope: 'node' })
       : deniedDecision({ source: 'legacy-local', reason: 'legacy-peer-not-allowed' });
   }
   if (!participants || participants.length === 0) {
     return input.allowSubscriptionFallback && input.hasLegacySubscription
-      ? allowedDecision({ source: 'legacy-local', reason: 'legacy-subscription', metadataBootstrap: 'eligible', grantScope: 'node' })
+      ? grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-subscription', metadataBootstrap: 'eligible', grantScope: 'node' })
       : deniedDecision({ source: 'legacy-local', reason: 'no-read-authority', metadataBootstrap: 'eligible' });
   }
   if (
@@ -432,7 +428,7 @@ async function resolveReadAuthorityFromRegistration(
       participant.toLowerCase() === input.callerAgentAddress!.toLowerCase()
     ))
   ) {
-    return allowedDecision({ source: 'legacy-local', reason: 'legacy-caller-participant', metadataBootstrap: 'eligible', grantScope: 'caller' });
+    return grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-caller-participant', metadataBootstrap: 'eligible', grantScope: 'caller' });
   }
   if (
     input.defaultAgentAddress
@@ -440,7 +436,7 @@ async function resolveReadAuthorityFromRegistration(
       participant.toLowerCase() === input.defaultAgentAddress!.toLowerCase()
     ))
   ) {
-    return allowedDecision({ source: 'legacy-local', reason: 'legacy-local-agent-participant', metadataBootstrap: 'eligible', grantScope: 'node' });
+    return grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-local-agent-participant', metadataBootstrap: 'eligible', grantScope: 'node' });
   }
 
   let localIdentityId = 0n;
@@ -451,17 +447,17 @@ async function resolveReadAuthorityFromRegistration(
     // positive participant or peer fact into a denial, but supplies no allow.
   }
   if (localIdentityId > 0n && participants.includes(String(localIdentityId))) {
-    return allowedDecision({ source: 'legacy-local', reason: 'legacy-local-identity-participant', metadataBootstrap: 'eligible', grantScope: 'node' });
+    return grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-local-identity-participant', metadataBootstrap: 'eligible', grantScope: 'node' });
   }
   if (allowedPeers?.includes(input.getPeerId())) {
-    return allowedDecision({ source: 'legacy-local', reason: 'legacy-peer-invitation', metadataBootstrap: 'eligible', grantScope: 'node' });
+    return grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-peer-invitation', metadataBootstrap: 'eligible', grantScope: 'node' });
   }
   if (
     localIdentityId === 0n
     && input.allowSubscriptionFallback
     && input.hasLegacySubscription
   ) {
-    return allowedDecision({ source: 'legacy-local', reason: 'legacy-edge-subscription', metadataBootstrap: 'eligible', grantScope: 'node' });
+    return grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-edge-subscription', metadataBootstrap: 'eligible', grantScope: 'node' });
   }
   return deniedDecision({ source: 'legacy-local', reason: 'legacy-participant-not-allowed' });
 }

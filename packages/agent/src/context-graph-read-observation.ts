@@ -7,6 +7,7 @@ import {
   type ContextGraphReadEvidence,
   type UnavailableContextGraphReadAuthorityDecision,
 } from './context-graph-read-authority.js';
+import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
 import { denyUnheldContextGraphRead } from './unheld-context-graph-read.js';
 
 type Grant = { outcome: 'ok' } & ContextGraphReadEvidence;
@@ -23,9 +24,10 @@ export async function observeCallerReadAccess(
   const resolved = await resolveWithinAbort(async () => {
     const { decision, evidence } = await agent.resolveCallerReadEvidence(id, caller, signal);
     signal.throwIfAborted();
-    const held = await denyUnheldContextGraphRead(agent, id, decision, {
-      accessDenied: 'error', requireRegisteredHolding: true, signal,
-    });
+    if (decision.outcome === 'allowed' && decision.source === 'registered-chain'
+      && !agent.keepsContextGraphLocally(id) && !(await agent.getCgMeta(id, { signal })).declared
+      && !await holdsContextGraphGraphs(agent.store, id, signal)) return { admission: { outcome: 'refused' as const }, evidence: undefined };
+    const held = await denyUnheldContextGraphRead(agent, id, decision, { accessDenied: 'error', signal });
     return { admission: admitContextGraphReadCaller(held, caller), evidence };
   }, signal).catch(() => null);
   if (!resolved || signal.aborted) return readObservationUnavailable();
