@@ -5,10 +5,6 @@
  * process for coverage of their full HTTP and output paths. Each suite owns
  * its DKG_HOME, stub daemon and request log.
  */
-import { ethers } from 'ethers';
-import { ConfirmedCatalogObligationErrorV1, parseConfirmedCatalogObligationRecoveryV1 } from '@origintrail-official/dkg-agent';
-import { buildAuthorAttestationTypedData, contextGraphAssertionUri, createOperationContext } from '@origintrail-official/dkg-core';
-import { confirmedCatalogObligationResponse } from '../src/daemon/routes/confirmed-catalog-obligation.js';
 import { onTestFinished, vi } from 'vitest';
 import { Command, CommanderError } from 'commander';
 import { createServer } from 'node:http';
@@ -18,6 +14,10 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { ethers } from 'ethers';
+import { ConfirmedCatalogObligationErrorV1, parseConfirmedCatalogObligationRecoveryV1 } from '@origintrail-official/dkg-agent';
+import { buildAuthorAttestationTypedData, contextGraphAssertionUri, createOperationContext } from '@origintrail-official/dkg-core';
+import { confirmedCatalogObligationResponse } from '../src/daemon/routes/confirmed-catalog-obligation.js';
 import { registerKnowledgeAssetCommand } from '../src/commands/knowledge-asset.js';
 
 const execFileAsync = promisify(execFile);
