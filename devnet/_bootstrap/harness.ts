@@ -337,13 +337,19 @@ export async function publishViaCli(
     publishArgs.push('--publisher-node-identity-id', String(options.publisherNodeIdentityId));
   }
   if (options.extraArgs) publishArgs.push(...options.extraArgs);
-  const result = await runKaPublishLifecycle((args) => runDkgCli(node, args), {
+  return runCheckedKaPublish((args) => runDkgCli(node, args), {
     kaName: `harness-pub-${Date.now().toString(36)}-${++publishSeq}`,
     contextGraphId: contextGraph,
     inputFile: filePath,
     publishArgs,
   });
-  return expectPublishSuccess(result);
+}
+
+export async function runCheckedKaPublish(
+  runCli: (args: string[]) => Promise<CliResult>,
+  options: KaLifecycleOptions,
+): Promise<SuccessfulPublish> {
+  return expectPublishSuccess(await runKaPublishLifecycle(runCli, options));
 }
 
 export function expectPublishSuccess(result: PublishResult): SuccessfulPublish {
@@ -398,14 +404,7 @@ async function loadContractAddresses(
   provider: ethers.JsonRpcProvider,
   hubAddress: string,
 ): Promise<{ hub: ethers.Contract; addrs: Record<string, string> }> {
-  const hub = new ethers.Contract(
-    hubAddress,
-    [
-      'function getContractAddress(string) view returns (address)',
-      'function getAssetStorageAddress(string) view returns (address)',
-    ],
-    provider,
-  );
+  const hub = new ethers.Contract(hubAddress, contractInterface('Hub'), provider);
   const get = (n: string) => hub.getContractAddress(n) as Promise<string>;
   const getAsset = (n: string) => hub.getAssetStorageAddress(n) as Promise<string>;
   const addrs: Record<string, string> = {
@@ -445,6 +444,7 @@ export function devnetHandles(state: ContractState) {
     token: contractAt(state, 'Token'),
     nft: contractAt(state, 'DKGPublishingConvictionNFT'),
     kas: contractAt(state, 'DKGKnowledgeAssets'),
+    rss: contractAt(state, 'RandomSamplingStorage'),
   };
 }
 
@@ -473,10 +473,6 @@ export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
   const provider = new ethers.JsonRpcProvider(RPC, { chainId: 31337, name: 'localhost' });
   const { hub, addrs } = await loadContractAddresses(provider, hubAddress);
 
-  const rssAbi = JSON.parse(
-    readFileSync(join(REPO_ROOT, 'packages/evm-module/abi/RandomSamplingStorage.json'), 'utf8'),
-  );
-
   const nodes: Record<number, DevnetNode> = {};
   for (let i = 1; i <= nodeCount; i++) nodes[i] = readNodeConfig(i);
 
@@ -485,7 +481,6 @@ export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
     hub,
     addrs,
     ...devnetHandles({ provider, addrs }),
-    rss: new ethers.Contract(addrs.RandomSamplingStorage, rssAbi, provider),
     nodes,
   };
 }
@@ -583,9 +578,13 @@ export async function createFreshPca(
     })
   ).wait();
 
+  return { accountId: createdAccountId(createReceipt?.logs ?? []), admin };
+}
+
+export function createdAccountId(logs: readonly { topics: readonly string[]; data: string }[]): bigint {
   let accountId = 0n;
   const iface = contractInterface('PublishingConviction');
-  for (const log of createReceipt?.logs ?? []) {
+  for (const log of logs) {
     try {
       const parsed = iface.parseLog(log);
       if (parsed?.name === 'AccountCreated') {
@@ -597,7 +596,7 @@ export async function createFreshPca(
     }
   }
   if (accountId === 0n) throw new Error('createFreshPca: AccountCreated not found');
-  return { accountId, admin };
+  return accountId;
 }
 
 export async function timeWarpSeconds(

@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 const load = createRequire(import.meta.url);
 export type TrackedContractName = 'ContextGraphWaiverStorage' | 'ParametersStorage' | 'ContextGraphs' |
   'ContextGraphStorage' | 'Token' | 'IdentityStorage' | 'DKGPublishingConvictionNFT' |
-  'PublishingConviction' | 'PublishingConvictionStorage' | 'DKGKnowledgeAssets' | 'Hub';
+  'PublishingConviction' | 'PublishingConvictionStorage' | 'DKGKnowledgeAssets' | 'Hub' | 'RandomSamplingStorage';
 
 /** Read the same tracked ABI JSON as the local contracts. No deployment or RPC needed. */
 export function contractInterface(name: TrackedContractName): ethers.Interface {

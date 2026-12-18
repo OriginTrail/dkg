@@ -127,13 +127,7 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
 
     // The Hub owner key must actually be the Hub owner, else the setter reverts.
     ownerWallet = new ethers.Wallet(HUB_OWNER_PK, state.provider);
-    const hubOwner: string = await (
-      new ethers.Contract(
-        state.addrs.Hub,
-        contractInterface('Hub'),
-        state.provider,
-      ).owner()
-    );
+    const hubOwner: string = await state.hub.owner();
     expect(
       hubOwner.toLowerCase(),
       'HUB_OWNER_PK must control the live Hub owner (else setter is unauthorized)',
