@@ -121,7 +121,7 @@ function localQueryScope(contextGraph: string | undefined, opts: LocalQueryFlags
     throw new Error('--sub-graph-name requires --assertion-name and a nonempty name');
   }
   if (opts.assertionName) {
-    const name = validateAssertionName(opts.assertionName);
+    const name = validateAssertionName(opts.assertionName, 'read');
     if (!name.valid) throw new Error('--assertion-name ' + name.reason);
   }
   if (opts.subGraphName) {

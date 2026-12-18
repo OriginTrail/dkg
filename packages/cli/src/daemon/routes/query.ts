@@ -539,7 +539,7 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
     const assertionName = parsed.assertionName === '' ? undefined : parsed.assertionName;
     if (assertionName !== undefined) {
       if (typeof assertionName !== 'string') return jsonResponse(res, 400, { error: 'assertionName must be a string' });
-      const validation = validateAssertionName(assertionName);
+      const validation = validateAssertionName(assertionName, 'read');
       if (!validation.valid) return jsonResponse(res, 400, { error: validation.reason });
     }
     const subGraphName = parsed.subGraphName;

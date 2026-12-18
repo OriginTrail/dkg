@@ -219,6 +219,27 @@ it.each(['legacy', 'numbered'])('keeps the exact %s draft without an assertionNa
   expect(result.bindings).toEqual([{ s: 'urn:exact' }]);
 });
 
+it('checks trust before the numbered peer-ID allocation and accepts long SDK names', async () => {
+  const { agent } = node();
+  Object.assign(agent, { queryEngine: new DKGQueryEngine(agent.store) });
+  const id = 'numbered-peer', name = 'legacy'.repeat(50);
+  await agent.store.insert([
+    { graph: contextGraphMetaUri(id), subject: assertionLifecycleUri(id, PEER, name),
+      predicate: 'http://dkg.io/ontology/kaId', object: '"17"' },
+    { graph: contextGraphLayerUri(id, MemoryLayer.WorkingMemory, PEER, 17),
+      subject: 'urn:peer-only', predicate: 'urn:title', object: '"peer"' },
+  ]);
+  const options = { contextGraphId: id, view: 'working-memory', callerAgentAddress: A, assertionName: name } as const;
+  await markCoreTrustedGraph(agent.store, id);
+  const reads = vi.spyOn(agent.store, 'query');
+  const allocations = () => reads.mock.calls.filter(([text]) => text.includes('/ontology/kaId>'));
+  await expect(agent.query(sparql, options)).rejects.toMatchObject({ code: 'CORE_CACHE_QUERY_TRUST_REQUIRED' });
+  expect(allocations()).toHaveLength(0);
+  const result = await agent.query(sparql, { ...options, chainEvidenceMode: 'core-cache' });
+  expect(result.bindings).toEqual([{ s: 'urn:peer-only' }]);
+  expect(allocations()).toHaveLength(1);
+});
+
 it('checks wallet authorization and snapshot trust before reading draft metadata', async () => {
   const { agent } = node();
   Object.assign(agent, { queryEngine: new DKGQueryEngine(agent.store) });

@@ -41,6 +41,9 @@ it('rejects ambiguous scope before I/O and preserves separate working and shared
     await run('agent-context', '--working-memory', '-q', 'ASK {}');
     expect(query).toHaveBeenCalledTimes(1);
     expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { view: 'working-memory' });
+    const longName = 'legacy'.repeat(50);
+    await run('agent-context', '--working-memory', '--assertion-name', longName, '-q', 'ASK {}');
+    expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { view: 'working-memory', useCallerWallet: true, assertionName: longName });
     await run('agent-context', '--working-memory', '--assertion-name', 'chat-turns', '-q', 'ASK {}');
     expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { view: 'working-memory', useCallerWallet: true, assertionName: 'chat-turns' });
     await run('agent-context', '--working-memory', '--assertion-name', 'draft', '--sub-graph-name', 'code', '-q', 'ASK {}');

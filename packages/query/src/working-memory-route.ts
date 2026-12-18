@@ -52,8 +52,12 @@ export async function resolveNamedDraft(
     // Consult the bounded inventory only when falling back, including
     // drafts whose only triples are in a scoped child graph.
     const legacy = contextGraphAssertionUri(graph, author, name, sub);
-    const held = await reads.listGraphsByPrefix(legacy);
-    if (held.some(g => g === legacy || g.startsWith(legacy + ASSERTION_NAMED_GRAPH_PREFIX))) return { storedAuthor: author };
+    const root = await reads.query(`ASK { GRAPH <${assertSafeIri(legacy)}> { ?s ?p ?o } }`);
+    if (root.type !== 'boolean') return corrupt();
+    const children = legacy + ASSERTION_NAMED_GRAPH_PREFIX;
+    if (root.value || (await reads.listGraphsByPrefix(children)).some(g => g.startsWith(children))) {
+      return { storedAuthor: author };
+    }
     if (rows.length > 1) return corrupt();
   } else if (rows[1]?.subject === exact) return corrupt();
   if (first.n == null) return { storedAuthor };

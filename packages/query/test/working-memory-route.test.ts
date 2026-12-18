@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { expect, it, onTestFinished } from 'vitest';
 import { BlazegraphNamespaceManager, BlazegraphStore, OxigraphStore,
@@ -38,6 +39,22 @@ it('resolves a unique historical spelling only within the same graph, subgraph a
     expect(await read()).toEqual({ storedAuthor: lower });
     await store.insert([{ graph, subject, predicate: ka, object: '"51"' }]);
     expect(await read()).toEqual({ storedAuthor: lower, kaNumber: 51n });
+    const sibling = contextGraphAssertionUri(id, wallet, name + '-backup', sub);
+    await store.insert([{ graph: sibling, subject: 'urn:sibling', predicate: 'urn:title', object: '"other"' }]);
+    const lane = createStoreReadLane(store, undefined);
+    const legacyRoot = contextGraphAssertionUri(id, wallet, name, sub);
+    const bounded = () => resolveNamedDraft({
+      query: lane.query,
+      listGraphsByPrefix(prefix) {
+        if (sibling.startsWith(prefix)) throw new Error('Sibling inventory would exceed the request limit');
+        return lane.listGraphsByPrefix(prefix);
+      },
+    }, id, wallet, name, sub);
+    expect(await bounded()).toEqual({ storedAuthor: lower, kaNumber: 51n });
+    const exact = { graph: legacyRoot, subject: 'urn:root', predicate: 'urn:title', object: '"ok"' };
+    await store.insert([exact]);
+    expect(await bounded()).toEqual({ storedAuthor: wallet });
+    await store.delete([exact]);
     const third = '0x' + 'AB'.repeat(20);
     await store.insert([{ ...storedName, subject: assertionLifecycleUri(id, third, name, sub) }]);
     await expect(read()).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
@@ -70,5 +87,37 @@ it('collapses equivalent KA literals before bounding conflicting allocations', a
     expect(await read()).toEqual({ storedAuthor: wallet, kaNumber: 7n });
     await store.insert([allocation('"8"')]);
     await expect(read()).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
+  } finally { await store.close(); }
+});
+
+it('runs the documented chat query and returns the latest stored reply and the original fallback', async () => {
+  const store = await openStore();
+  try {
+    const query = await readFile(new URL('../../../docs/use-dkg/working-memory/chat-working-memory.rq', import.meta.url), 'utf8');
+    const schema = 'http://schema.org/', dkg = 'http://dkg.io/ontology/';
+    const type = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
+    const rows: Array<{ graph: string; subject: string; predicate: string; object: string }> = [];
+    function add(subject: string, values: Record<string, string>) {
+      for (const [predicate, object] of Object.entries(values)) rows.push({ graph: '', subject, predicate, object });
+    }
+    for (const n of [1, 2]) {
+      const u = 'urn:user:' + n, a = 'urn:assistant:' + n;
+      const common = { [type]: schema + 'Message', [schema + 'isPartOf']: 'urn:session' };
+      add(u, { ...common, [schema + 'text']: JSON.stringify('q' + n), [schema + 'dateCreated']: JSON.stringify(String(n)) });
+      add(a, { ...common, [dkg + 'replyTo']: u, [schema + 'text']: JSON.stringify('initial' + n) });
+      add('urn:turn:' + n, { [type]: dkg + 'ChatTurn', [schema + 'isPartOf']: 'urn:session',
+        [dkg + 'hasUserMessage']: u, [dkg + 'hasAssistantMessage']: a });
+    }
+    for (const n of [1, 2]) {
+      add('urn:transition:' + n, { [type]: dkg + 'ChatTurnPersistenceTransition', [dkg + 'updatesTurn']: 'urn:turn:2',
+        [dkg + 'persistenceState']: '"stored"', [dkg + 'assistantReply']: JSON.stringify('final' + n),
+        [schema + 'dateCreated']: JSON.stringify(String(n)) });
+    }
+    await store.insert(rows);
+    const result = await store.query(query);
+    expect(result.type === 'bindings' && result.bindings).toEqual([
+      { turn: 'urn:turn:2', user: '"q2"', reply: '"final2"' },
+      { turn: 'urn:turn:1', user: '"q1"', reply: '"initial1"' },
+    ]);
   } finally { await store.close(); }
 });

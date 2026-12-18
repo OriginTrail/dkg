@@ -91,6 +91,8 @@ async function guideExample(example: 'operator' | 'agent', {
   return promisify(execFile)('sh', ['-c', wrapper + '\n. "$1"', 'sh', script], { cwd: root, env, timeout: 30_000 });
 }
 
+const sdkName = 'legacy'.repeat(50);
+
 async function seedPeerChat(home: string) {
   const legacy = createPersistTurnFixture(home, node => node.peerId);
   await legacy.start();
@@ -103,6 +105,10 @@ async function seedPeerChat(home: string) {
       allowedAgents: [agentAddress], callerAgentAddress: agentAddress });
     const payload = turn('openclaw:dkg-ui:' + randomUUID(), randomUUID(), { assistantReply: 'legacy reply' });
     expect((await legacy.persistTurn(payload)).status).toBe(200);
+    await agent.assertion.create('agent-context', sdkName, { agentAddress });
+    await agent.assertion.write('agent-context', sdkName, [
+      { subject: 'urn:sdk', predicate: 'urn:note', object: '"long name"', graph: '' },
+    ], { agentAddress });
     return { legacyPeer, walletToken };
   } finally {
     await legacy.stop();
@@ -130,6 +136,8 @@ it('preserves legacy named reads while the CLI selects the authenticated wallet 
     expect((await readChat(legacyPeer)).map(row => row.reply)).toEqual(['"legacy reply"']);
     const wallet = { base: migrated.base, token: walletToken };
     expect(walletToken.length).toBeGreaterThan(0);
+    expect(await select(wallet, 'agent-context', 'SELECT ?o WHERE { <urn:sdk> <urn:note> ?o }',
+      { view, assertionName: sdkName, useCallerWallet: true })).toEqual([{ o: '"long name"' }]);
     const replies = async (target: Scope) =>
       (await select(wallet, 'agent-context', documentedChatQuery, target)).map(row => row.reply);
     const history = await guideExample('operator', { token: migrated.token, owner: legacyPeer, target: migrated });
