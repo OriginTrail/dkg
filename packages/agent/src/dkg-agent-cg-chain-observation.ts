@@ -51,6 +51,16 @@ interface ObservationOptions {
 }
 
 export class ContextGraphChainObservationMethods extends DKGAgentBase {
+  // Subscription storage can be restored before the discovery checkpoint.
+  hasRefutedSubscription(this: DKGAgent, incoming: ObservedOnChainContextGraphFacts): boolean {
+    if (incoming.nameHash == null) return false;
+    const hash = incoming.nameHash;
+    for (const [id, row] of this.subscribedContextGraphs) {
+      if (refutesOnChainBinding(id, row, incoming.onChainId, hash, key => this.isWireIdKeyedSubscription(key))) return true;
+    }
+    return false;
+  }
+
   /**
    * Whether a ContextGraphNameRegistry is bound in the Hub. The registry is
    * archived and neither mainnet registers it, so its `NameClaimed` scans find
@@ -184,7 +194,8 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         // memory and disk matter after a failed checkpoint save.
         const incoming = onChainContextGraphFactsFromObservation(record);
         if (!anchor) return this.applyObservedGraphFacts(incoming, options, 'merge');
-        const admission = storageSlotAdmission(previous, incoming, anchor);
+        const admission = !previous && this.hasRefutedSubscription(incoming)
+          ? 'conflict' : storageSlotAdmission(previous, incoming, anchor);
         if (admission === 'merge') return this.applyObservedGraphFacts(incoming, options, 'merge');
         const unchanged = () => this.onChainContextGraphFacts.get(record.contextGraphId) === previous;
         const saved = anchor.saved;
@@ -211,6 +222,8 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         const continuity = admission === 'verify' && saved
           ? await compareSavedAnchor(chain, saved, record.observedAtBlock, anchor.blockHash, anchor.hashes, anchor.signal)
           : 'replaced';
+        if (continuity === 'unknown' && chain.readContextGraphBlockHash)
+          return { isNew: false, changed: false, checkpoint: 'retry' };
         if (continuity === 'unknown' || !unchanged()
           || (continuity === 'same' && saved && saved.observedAtBlock > record.observedAtBlock)) {
           return { isNew: false, changed: false, checkpoint: 'skip' };
@@ -284,8 +297,10 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
       // A live log is only a hint. A conflicting saved identity must go
       // through the same serialized, hash-pinned reset as a storage scan.
       this.chainPoller?.retireInitialContextGraph(incoming.onChainId, false);
-      if (previous && !this.workLifetime.closed && this.getContextGraphStorageDiscovery()) {
-        void this.workLifetime.track(this.readContextGraphStorageIdDetached(incoming.onChainId, this.workLifetime.signal));
+      if (!this.workLifetime.closed && this.getContextGraphStorageDiscovery()) {
+        // Share a physical read with SDK lookups. Only the wait is bounded
+        // here. The agent lifetime owns cancellation and drain of the read.
+        void this.readContextGraphStorageIdOnDemand(incoming.onChainId, { wait: 'background' });
       }
       return { isNew: false, changed: false };
     }

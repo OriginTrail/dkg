@@ -2039,7 +2039,13 @@ describe('DashboardDB — selected-only VM reconcile cursors', () => {
       updated_at: 300,
     });
 
-    expect(db.listSelectedVmCursorIds('evm:84532:hub=0xaaa', '298')).toEqual(['selected-public']);
+    db.upsertSelectedVmReconcileCursor({
+      deployment_id: 'evm:84532:hub=0xaaa', context_graph_id: 'selected-second', on_chain_context_graph_id: '298',
+      name_hash: `0x${'22'.repeat(32)}`, watermark: 12, updated_at: 301,
+    });
+    expect(db.listSelectedVmCursorIds('evm:84532:hub=0xaaa', '298').sort()).toEqual(['selected-public', 'selected-second']);
+    expect(db.listSelectedVmCursorIds('evm:84532:hub=0xaaa', '299')).toEqual(['selected-public']);
+    expect(db.listSelectedVmCursorIds('evm:84532:hub=0xbbb', '298')).toEqual(['selected-public']);
     expect(db.listSelectedVmCursorIds('evm:84532:hub=0xbbb', '299')).toEqual([]);
     expect(db.getSelectedVmReconcileCursor(
       'evm:84532:hub=0xaaa',

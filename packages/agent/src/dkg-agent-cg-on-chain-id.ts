@@ -360,7 +360,8 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
       const discovery = this.getContextGraphStorageDiscovery();
       const admission = observation && storageSlotAdmission(current, onChainContextGraphFactsFromObservation(observation),
         discovery?.slotEvidence(onChainId, range.anchorBlockHash) ?? { blockHash: range.anchorBlockHash });
-      if (admission && admission !== 'merge') {
+      if ((admission && admission !== 'merge')
+        || (!current && observation && this.hasRefutedSubscription(onChainContextGraphFactsFromObservation(observation)))) {
         if (current !== previous && current?.observedAtBlock === range.anchorBlockNumber) {
           const detail = 'Conflicting Context Graph identities at the same block';
           if (current.active === null) disputedFacts.set(current, detail);

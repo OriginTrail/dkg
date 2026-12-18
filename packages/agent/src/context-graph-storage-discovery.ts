@@ -91,7 +91,7 @@ export interface ContextGraphStorageDiscoveryApplyResult {
   /** Any recorded fact for the id changed. */
   readonly changed: boolean;
   /** Transient proof failure retries the page. An unsupported proof retries on the next refresh. */
-  readonly checkpoint?: 'defer' | 'retry-on-refresh' | 'replace' | 'verified' | 'retain' | 'skip' | 'merge';
+  readonly checkpoint?: 'defer' | 'retry-on-refresh' | 'replace' | 'verified' | 'retain' | 'retry' | 'skip' | 'merge';
 }
 
 /** Where an applied record came from: a chain read, or the durable checkpoint. */
@@ -441,7 +441,7 @@ export class ContextGraphStorageDiscovery {
       // obligation if the next read advances beyond the competing height.
       if (result.checkpoint === 'retry-on-refresh' || result.checkpoint === 'defer') pending.add(record.contextGraphId);
       if (result.checkpoint === 'retry-on-refresh') continue;
-      if (result.checkpoint === 'defer') {
+      if (result.checkpoint === 'defer' || result.checkpoint === 'retry') {
         // The cursor and its rows commit together. Retry the first
         // unproven identity even if the process restarts before refresh.
         nextId = BigInt(record.contextGraphId);

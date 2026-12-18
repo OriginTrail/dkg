@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { resetDormantBinding } from './context-graph-subscription-policy.js';
+import { fenceSubscriptionReset, resetDormantBinding } from './context-graph-subscription-policy.js';
 import { withKeyedLocks } from '@origintrail-official/dkg-publisher';
 import { refutesOnChainBinding, refutesOptedOutBinding } from './context-graph-claim-proof.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -93,6 +93,7 @@ export async function resetReplacedGraphProgress<T>({
         : refutesOnChainBinding(id, row, incoming.onChainId, incoming.nameHash, key => agent.isWireIdKeyedSubscription(key));
       const reset = { ...row, lastReconciledOrdinal: 0, ...(refuted && { onChainId: undefined }) };
       next.set(id, reset);
+      release.push(fenceSubscriptionReset(row, reset));
       const store = config.contextGraphSubscriptionStore;
       if (row.subscribed || row.coreHosted) {
         await agent.persistContextGraphSyncStateStrict(id, reset, 'VM reconcile cursor', valid);

@@ -17,6 +17,24 @@ export function isAdmittedContextGraphSubscription(
   return subscription?.subscribed === true || subscription?.coreHosted === true;
 }
 
+// A replacement writes multiple durable records before installing any live
+// row. Saves queued for an old subscription must not restore retired progress.
+// Key by the exact projection so a new binding never inherits its reset.
+const replacing = new WeakMap<ContextGraphSub, ContextGraphSub>();
+
+export function fenceSubscriptionReset(row: ContextGraphSub, reset: ContextGraphSub) {
+  replacing.set(row, reset);
+  return () => { if (replacing.get(row) === reset) replacing.delete(row); };
+}
+
+export function applySubscriptionReset(
+  row: ContextGraphSub | undefined, record: ContextGraphSubscriptionRecord,
+): ContextGraphSubscriptionRecord {
+  const reset = row && replacing.get(row);
+  if (!reset || record.onChainId !== row?.onChainId) return record;
+  return { ...record, onChainId: reset.onChainId, lastReconciledOrdinal: 0 };
+}
+
 // A dormant row describes activation, not durable membership. Only patch
 // an existing saved intent, in queue order with unsubscribe and rebind.
 export async function resetDormantBinding(

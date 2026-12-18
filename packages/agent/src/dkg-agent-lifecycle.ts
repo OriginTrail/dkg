@@ -494,6 +494,7 @@ import  {
 import {
   projectContextGraphSubscriptionPersistence,
   projectContextGraphSubscriptionPersistenceWithSavedHosting,
+  applySubscriptionReset,
   readPreservedContextGraphCoreHosting,
   isContextGraphSubscriptionPersistenceTargetCurrent,
   projectContextGraphJoinSubscriptionRecord,
@@ -8171,7 +8172,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         })))) return;
       if (persistence.action === 'delete') await store.delete(contextGraphId);
       else {
-        persisted = persistence.record;
+        persisted = applySubscriptionReset(sub, persistence.record);
         await store.save(persisted);
       }
       await this.retirePersistedContextGraphNamePredecessors(input, sub, generation, revision, persistence, options?.retiredNamePredecessor);
@@ -8281,8 +8282,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           `Context graph "${input.contextGraphId}" changed before its strict subscription snapshot (${input.operation}) was persisted`,
         ));
       }
-      await store.save(hostedRecord);
-      acknowledged = { ...hostedRecord };
+      acknowledged = applySubscriptionReset(expectedLiveSub, hostedRecord);
+      await store.save(acknowledged);
     });
     return acknowledged;
   }

@@ -808,3 +808,104 @@ it.each(['unsubscribe', 'rebind'])('queues a single dormant reset behind a concu
   if (action === 'unsubscribe') expect(subscriptions.has(id)).toBe(false);
   else expect(subscriptions.get(id)).toMatchObject({ onChainId: '77', lastReconciledOrdinal: 9 });
 });
+
+it('preserves a durable reset during ordinary saves between two subscription writes', async () => {
+  const { node, page, id, save, subscriptions, boot } = await setup();
+  const slot = page.entries[0]!.contextGraphId;
+  const bind = async (local: string) => {
+    const row = node.setContextGraphSubscription(local, { ...node.getSubscribedContextGraphs().get(id)!,
+      onChainId: slot, subscribed: true, lastReconciledOrdinal: 19 });
+    await node.persistDiscoveredContextGraphSubscriptionStrict(local, row);
+  };
+  await bind(id);
+  await bind('second');
+  const original = save.getMockImplementation()!;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let entered!: () => void;
+  const second = new Promise<void>(resolve => { entered = resolve; });
+  save.mockImplementation(async row => {
+    if (row.id === 'second' && row.lastReconciledOrdinal === 0) { entered(); await gate; }
+    await original(row);
+  });
+  const pass = node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  try {
+    await Promise.race([second, pass.then(() => { throw new Error('no second reset'); })]);
+    expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(0);
+    await node.persistContextGraphSubscriptionState(id);
+    expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(0);
+  } finally { release(); await pass; }
+  expect(subscriptions.get('second')).toMatchObject({ onChainId: slot, lastReconciledOrdinal: 0 });
+  const restored = await boot();
+  expect(restored.getSubscribedContextGraphs().get(id)?.lastReconciledOrdinal).toBe(0);
+});
+
+it('joins overlapping live hints and an SDK lookup when only a subscription survived', async () => {
+  const { node, id, page, chain, subscriptions, store, boot } = await setup();
+  await node.persistDiscoveredContextGraphSubscriptionStrict(id, node.getSubscribedContextGraphs().get(id)!);
+  await node.stop();
+  // This RPC serves no historical creation logs on restart. The first
+  // available event arrives after the saved subscriptions are installed.
+  await store.save(undefined);
+  Reflect.set(chain, 'events', []);
+  const restored = await boot();
+  const slot = page.entries[0]!.contextGraphId;
+  expect(restored.getSubscribedContextGraphs().get(id)?.onChainId).toBe(slot);
+  expect(Reflect.get(restored, 'onChainContextGraphFacts').has(slot)).toBe(false);
+  const nameHash = ethers.id('renamed');
+  Reflect.get(chain, 'contextGraphs').get(BigInt(slot)).nameHash = nameHash;
+  const reloaded = await chain.readContextGraphStorageRange({ fromId: BigInt(slot), maxIds: 1 });
+  // The default mock implements a canonical read by invoking range again.
+  // Keep the two RPC boundaries independent so we count only discovery reads.
+  const pin = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockImplementation(async (id, hash) =>
+    String(id) === slot && hash === reloaded.anchorBlockHash ? reloaded.entries[0] : undefined);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const read = vi.mocked(chain.readContextGraphStorageRange).mockClear().mockImplementation(async () => {
+    await gate;
+    return reloaded;
+  });
+  for (let i = 0; i < 3; i++) restored.applyOnChainContextGraphObservation({
+    ...reloaded.entries[0]!, observedAtBlock: reloaded.anchorBlockNumber,
+  }, { source: 'event' });
+  expect(read).toHaveBeenCalledOnce();
+  const lookup = restored.resolveContextGraphOnChainIdReference('#' + slot);
+  try {
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    expect(subscriptions.get(id)?.onChainId).toBe(slot);
+    expect(pin).not.toHaveBeenCalled();
+  } finally { release(); }
+  await expect(lookup).resolves.toMatchObject({ kind: 'resolved', contextGraphId: nameHash });
+  expect(read).toHaveBeenCalledOnce();
+  expect(pin).toHaveBeenCalledOnce();
+  expect(subscriptions.get(id)?.onChainId).toBeUndefined();
+});
+
+it('retries an unavailable historical hash before the generation interval expires', async () => {
+  const { node, chain, page, retired } = await setup(true);
+  const read = vi.mocked(chain.readContextGraphStorageRange).mockClear().mockResolvedValue({
+    ...page, entries: [retired], anchorBlockNumber: page.anchorBlockNumber + 2, anchorBlockHash: ethers.id('later'),
+  });
+  vi.spyOn(chain, 'readContextGraphBlockHash').mockRejectedValueOnce(new Error('RPC busy')).mockResolvedValue(page.anchorBlockHash);
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 60_000 });
+  expect(read).toHaveBeenCalledTimes(2);
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 60_000 });
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it('resets all saved local identities of exactly one deployment and slot', async () => {
+  const { node, chain, id, cursor } = await setup(true);
+  const config = Reflect.get(node, 'config');
+  const slot = cursor().onChainContextGraphId;
+  const rows = [cursor(), { ...cursor(), contextGraphId: 'second' }, { ...cursor(), deploymentId: 'other' },
+    { ...cursor(), onChainContextGraphId: '999' }];
+  const key = (row: SelectedVmReconcileCursorRecord) => JSON.stringify([row.deploymentId, row.onChainContextGraphId, row.contextGraphId]);
+  const saved = new Map(rows.map(row => [key(row), row.watermark]));
+  const list = vi.fn(async () => [id, 'second']);
+  config.selectedVmReconcileCursorStore = { listSelectedVmCursorIds: list,
+    saveSelectedVmReconcileCursor: async (row: SelectedVmReconcileCursorRecord) => { saved.set(key(row), row.watermark); } };
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(list).toHaveBeenCalledWith(chain.deploymentId, slot);
+  expect([...saved.values()]).toEqual([0, 0, 19, 19]);
+});
