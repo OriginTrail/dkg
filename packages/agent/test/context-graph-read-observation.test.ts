@@ -189,6 +189,21 @@ it('admits an explicit local graph without a chain, but a configured chain must 
   expect(await check()).toEqual({ outcome: 'refused' });
 });
 
+it('treats an unbound decimal as local only on a chainless node', async () => {
+  const { api, check, live } = replica();
+  api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
+  api.discovery.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 22n });
+  live.mockRejectedValue(new Error('chain unavailable'));
+  expect(await check('22')).toMatchObject({ outcome: 'unavailable' });
+  Object.assign(api, { chain: new NoChainAdapter() });
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  api.contextGraphExists.mockResolvedValue(false);
+  expect(await check('22')).toEqual({ outcome: 'refused' });
+  api.keepsContextGraphLocally.mockReturnValue(true);
+  api.contextGraphExists.mockResolvedValue(true);
+  expect(await check('22')).toEqual({ outcome: 'ok', authority: 'legacy-local', accessPolicy: 'public', onChainId: null });
+});
+
 it('requires local holdings even when the private RFC-64 roster admits the caller', async () => {
   const { api, check } = replica();
   api.keepsContextGraphLocally.mockReturnValue(false);

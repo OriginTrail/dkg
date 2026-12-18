@@ -457,9 +457,10 @@ export type ContextGraphRegistrationBinding =
     };
 
 type BindingOptions = NonNullable<Parameters<DKGAgent['resolveContextGraphRegistrationBinding']>[1]>;
+type RegistrationFallback = Exclude<ContextGraphRegistrationBinding, { kind: 'registered' }>;
 type RegistrationDiscovery = ContextGraphRegistrationBinding | {
   kind: 'finalized-absence';
-  fallback: ContextGraphRegistrationBinding;
+  fallback: RegistrationFallback;
 };
 
 /** Route once and keep the exact commitment across asynchronous discovery. */
@@ -482,7 +483,11 @@ export async function resolveRegistryBinding(
     const discovery = await discover(route);
     if (discovery.kind === 'unavailable') return discovery;
     const binding = discovery.kind === 'finalized-absence' ? discovery.fallback : discovery;
-    if (binding.kind === 'registered' && binding.provenance === 'numeric-id') return binding;
+    // Without a chain, a bare decimal is a local name. Possession and
+    // explicit local policy are still checked by the strict read path.
+    if (binding.kind === 'registered' && binding.provenance === 'numeric-id') {
+      return chain instanceof NoChainAdapter ? { kind: 'unregistered' } : binding;
+    }
     if (chain instanceof NoChainAdapter && binding.kind === 'unregistered') return binding;
     const key = expectedNameHash.toLowerCase();
     const budget = {
@@ -1117,11 +1122,11 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
      * peer gate on the typed result is what keeps SWM consumers from either
      * widening through merged metadata or rejecting a valid approved join.
      */
-    type ChangedBinding = { kind: 'binding-changed'; failure: ContextGraphRegistrationBinding };
+    type ChangedBinding = { kind: 'binding-changed'; failure: Extract<RegistrationFallback, { kind: 'unavailable' }> };
     const resolveApprovedPrivateReplicaUnregisteredBinding = async (
       source: 'legacy-current' | 'finalized-absence',
     ):
-      Promise<ContextGraphRegistrationBinding | ChangedBinding | null> => {
+      Promise<RegistrationFallback | ChangedBinding | null> => {
       if (options.allowApprovedPrivateReplicaFinalizedAbsence !== true) return null;
       const approved = this.localApprovedAgentByCG?.get(contextGraphId);
       if (approved === undefined) return null;
@@ -1353,7 +1358,6 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
           'registration-binding', contextGraphId, options.freshness ?? 'live',
           repairHints === undefined ? null : [durableBinding?.onChainId ?? null, durableBinding?.onChainHash ?? null],
         ]);
-        const coldResolution = finalizedAuthorityColdResolutionOf(this);
         // Eligible readers may use retained evidence during cooldown, but a
         // cache miss must defer; only normal circuit admission may reach RPC.
         const mayServeAcceptedUnregisteredProjection =
@@ -1362,9 +1366,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
             options.allowApprovedPrivateReplicaFinalizedAbsence === true
             && this.localApprovedAgentByCG?.has(contextGraphId) === true
           );
-        const resolution = await coldResolution.read(
-          flightKey,
-          (flightSignal) => this.rfc64AuthorityReadCoordinatorV1.runForeground(
+        const resolveTargets = (flightSignal: AbortSignal) => this.rfc64AuthorityReadCoordinatorV1.runForeground(
             flightSignal,
             (readSignal, evidence) => this.resolveFinalizedContextGraphAuthorityTargetsV1(
               [contextGraphId],
@@ -1386,13 +1388,17 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
                   { signal, ...(options.freshness === undefined ? {} : { freshness: options.freshness }) },
                 ) }
               : undefined,
-          ),
-          {
-            label: `resolveFinalizedContextGraphRegistrationBinding(${contextGraphId})`,
-            requestTimeoutMs: registrationResolutionTimeoutMs,
-            signal: options.signal,
-          },
-        );
+          );
+        const label = `resolveFinalizedContextGraphRegistrationBinding(${contextGraphId})`;
+        // A strict caller owns its work. Propagate cancellation through
+        // foreground admission rather than launching a detached cache warmup.
+        const resolution = options.confirmCurrent
+          ? await runBoundedOperation(resolveTargets, {
+              label, timeoutMs: registrationResolutionTimeoutMs, signal: options.signal,
+            })
+          : await finalizedAuthorityColdResolutionOf(this).read(flightKey, resolveTargets, {
+              label, requestTimeoutMs: registrationResolutionTimeoutMs, signal: options.signal,
+            });
         const finalizedBinding = await (async (): Promise<RegistrationDiscovery | null> => {
           // An older reader object without any finalized name capability is
           // an explicitly legacy adapter and may use the compatibility path.
@@ -1414,8 +1420,8 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
               && options.allowAcceptedRfc64FinalizedAbsence === true
             ) {
               return {
-                kind: 'unregistered',
-                unregisteredEvidence: 'accepted-rfc64-finalized-absence',
+                kind: 'finalized-absence',
+                fallback: { kind: 'unregistered', unregisteredEvidence: 'accepted-rfc64-finalized-absence' },
               };
             }
             // A locally approved private replica may use exact finalized name
@@ -1433,8 +1439,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
                 // A failed replica proof limits only unregistered fallback.
                 // A binding race still invalidates this route completely.
                 if (privateBinding.kind === 'binding-changed') return privateBinding.failure;
-                return privateBinding.kind === 'unavailable'
-                  ? { kind: 'finalized-absence', fallback: privateBinding } : privateBinding;
+                return { kind: 'finalized-absence', fallback: privateBinding };
               }
             }
             return {

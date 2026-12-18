@@ -37,8 +37,15 @@ describe('bounded Context Graph name-hash batch resolution', () => {
       fromBlock: 100, head, scanProviders: [{ provider, backendHead: head }],
     });
     const statesByNameHashes = vi.fn(() => new Map([[NAME_HASH, { contextGraphId: '42' }]]));
-    const peekProjection = vi.fn(async ({ project, scope }) => {
-      if (scope !== cachedScope) return { hit: false };
+    const anchorHash = `0x${'33'.repeat(32)}`;
+    const readAnchor = vi.fn<() => Promise<string | null>>().mockResolvedValue(anchorHash);
+    adapter.readProviderRetryingNull = readAnchor;
+    let retained = true;
+    const peekProjection = vi.fn(async ({ project, scope, validateAnchor }) => {
+      if (scope !== cachedScope || !retained) return { hit: false };
+      const validated = await validateAnchor({ finalized: { number: head - 2, hash: anchorHash } });
+      if (validated === false) retained = false;
+      if (validated !== true) return { hit: false };
       const projected = project({
         view: { statesByNameHashes }, finalized: { number: head - 2, hash: `0x${'33'.repeat(32)}` },
       });
@@ -48,7 +55,7 @@ describe('bounded Context Graph name-hash batch resolution', () => {
       deploymentId: { value: 'fixture-deployment' },
       contextGraphAuthorityIndex: { value: { peekProjection } },
     });
-    return { ...scenario, head, statesByNameHashes, peekProjection };
+    return { ...scenario, head, statesByNameHashes, peekProjection, readAnchor };
   }
 
   it('confirms a known name twice across a long history with one live page and slot check per observation', async () => {
@@ -62,6 +69,21 @@ describe('bounded Context Graph name-hash batch resolution', () => {
     expect(scenario.getNameHash).toHaveBeenCalledTimes(2);
     expect(scenario.peekProjection).toHaveBeenCalledTimes(2);
     expect(scenario.peekProjection).toHaveBeenCalledWith(expect.objectContaining({ scope: expectedScope }));
+  });
+
+  it('skips a retained projection on missing RPC evidence but invalidates it only on a fork', async () => {
+    const scenario = longHistory();
+    const current = () => scenario.adapter.resolveContextGraphIdsByNameHashes([NAME_HASH]);
+    scenario.readAnchor.mockResolvedValueOnce(null);
+    await expect(current()).rejects.toThrow(/budget/);
+    expect(scenario.queryEventLogsPage).not.toHaveBeenCalled();
+    expect((await current()).get(NAME_HASH)).toBe(42n);
+    expect(scenario.queryEventLogsPage.mock.calls.map(call => call.slice(2, 4))).toEqual([[20_000, 20_001]]);
+    scenario.readAnchor.mockResolvedValueOnce(OTHER_HASH);
+    await expect(current()).rejects.toThrow(/budget/);
+    await expect(current()).rejects.toThrow(/budget/);
+    expect(scenario.queryEventLogsPage).toHaveBeenCalledOnce();
+    expect(scenario.readAnchor).toHaveBeenCalledTimes(3);
   });
 
   it('rejects a second registration in the live suffix', async () => {

@@ -41,8 +41,12 @@ export async function retainedNamePrefix(
         },
       };
     },
-    validateAnchor: async ({ finalized }) =>
-      (await readHash(finalized.number))?.toLowerCase() === finalized.hash.toLowerCase(),
+    validateAnchor: async ({ finalized }) => {
+      const hash = await readHash(finalized.number);
+      // Unavailable evidence is a miss for this caller. Only a different
+      // canonical hash proves a fork and invalidates the shared projection.
+      return hash == null ? undefined : hash.toLowerCase() === finalized.hash.toLowerCase();
+    },
   });
   signal?.throwIfAborted();
   return result.hit ? result.value : undefined;

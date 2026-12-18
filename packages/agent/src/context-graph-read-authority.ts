@@ -193,11 +193,11 @@ export interface ContextGraphReadAuthorityInput {
 }
 
 type GrantFields = Omit<ContextGraphReadAuthorityDecisionFields, 'source' | 'onChainId'> &
-  { grantScope: 'public' | 'caller' | 'node' } & (
-    | { source: 'registered-chain'; onChainId: bigint; accessPolicy: 'public' | 'private' }
+  ({ grantScope: 'public'; accessPolicy: 'public' } | { grantScope: 'caller' | 'node'; accessPolicy: 'private' }) & (
+    | { source: 'registered-chain'; onChainId: bigint }
     | { source: 'system' | 'rfc64-public'; accessPolicy: 'public' }
     | { source: 'rfc64-private'; accessPolicy: 'private' }
-    | { source: 'legacy-local'; accessPolicy: 'public' | 'private' }
+    | { source: 'legacy-local' }
   );
 
 function grant(fields: GrantFields) {
