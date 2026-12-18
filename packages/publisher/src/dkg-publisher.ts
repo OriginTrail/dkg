@@ -131,7 +131,7 @@ import {
 } from './knowledge-asset-swm-staging.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import { assertionSealArchive, readSealSnapshot, type SealSnapshot, clearSealsAtomically, planSealCopies, sealPredicates, writeSealArchive } from './assertion-seal-archive.js';
-import { verifyDurableSharedSeal, verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
+import { selectSharedSeal, verifyDurableSharedSeal, verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { displacedVmCopy, resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
 import type { DurableRootAtomicCompanionResolver, DurableRootCompanionAdmissionWait } from
@@ -6789,17 +6789,13 @@ export class DKGPublisher implements Publisher {
   ): Promise<ResolvedAssertionSource | undefined> {
     const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
     const { seals } = snapshot;
-    for (const archived of seals) {
-      if (archive.role(archived.subject) === 'active') continue;
-      const proof = await verifyPullRecoverySeal({
+    return selectSharedSeal(seals.filter(seal => archive.role(seal.subject) !== 'active'), archived =>
+      verifyPullRecoverySeal({
         store: this.store, graphManager: this.graphManager, contextGraphId, subGraphName,
         operationId, archived, snapshot, mode,
         readPublicQuads: (graph) => this.assertionScopedQuads(graph),
         readPrivateQuads: (scope) => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName),
-      });
-      if (proof) return proof;
-    }
-    return undefined;
+      }));
   }
 
   private async hasDurableAssertionPromoteTail(
@@ -7594,7 +7590,9 @@ export class DKGPublisher implements Publisher {
         graph: metaGraph,
       });
     }
-    return { graphUri, metaGraph, lifecycleSubject, preserved, lifecycleQuads, kaNumber };
+    const term = [...preserved, ...lifecycleQuads].find(row => row.subject === lifecycleSubject && row.predicate === A2_DKG + 'reservedUal');
+    const reservation = term && kaNumber !== undefined ? { term, number: kaNumber, graph: graphUri } : undefined;
+    return { graphUri, metaGraph, lifecycleSubject, preserved, lifecycleQuads, kaNumber, reservation };
   }
 
   async assertionWrite(
@@ -7838,8 +7836,8 @@ export class DKGPublisher implements Publisher {
       if (plan.kind === 'reuse') return;
       await this.withWriteLocks([assertionAllocationLockKey(contextGraphId, agentAddress, undefined)], async () => {
         const draft = await this.prepareAssertionDraft(contextGraphId, name, agentAddress, undefined, { lifecycle, allocateKaNumber });
-        if (draft.kaNumber === undefined) throw new Error('Public draft replacement requires a KA allocator');
-        const replacement = prepareReplacement(draft, plan.digest, plan.transition, generateAssertionWrittenMetadata({
+        if (!draft.reservation) throw new Error('Public draft replacement requires a KA allocator and reservation');
+        const replacement = prepareReplacement({ ...draft, reservation: draft.reservation }, plan.digest, plan.transition, generateAssertionWrittenMetadata({
           contextGraphId, agentAddress, assertionName: name, assertionGraph: draft.graphUri,
           quadCount: next.length, timestamp: new Date(),
         }, { provenanceEvents: this.provenanceEvents }));

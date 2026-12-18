@@ -25,13 +25,13 @@ export type SealTransition =
   | { kind: 'vm' | 'shared'; root: string; copies: Awaited<ReturnType<typeof planSealCopies>> };
 
 type PreparedDraft = {
-  graphUri: string; metaGraph: string; lifecycleSubject: string; preserved: Quad[]; lifecycleQuads: Quad[];
+  reservation: { term: Quad; number: bigint; graph: string }; metaGraph: string; lifecycleSubject: string; preserved: Quad[]; lifecycleQuads: Quad[];
 };
 
 export function prepareReplacement(
   draft: PreparedDraft, digest: string, transition: SealTransition, written: Quad[],
 ) {
-  const { graphUri: graph, metaGraph: meta, lifecycleSubject: subject, preserved, lifecycleQuads } = draft;
+  const { reservation: { term: reservation, graph }, metaGraph: meta, lifecycleSubject: subject, preserved, lifecycleQuads } = draft;
   const metadata = [...lifecycleQuads, ...written, { subject, graph: meta, predicate: RECEIPT, object: digest },
     { subject: graph, predicate: DKG + 'memoryLayer', object: '"WM"', graph: meta }];
   if (transition.kind === 'vm') metadata.push(draftVmBaseQuad(subject, meta, transition.root));
@@ -42,7 +42,7 @@ export function prepareReplacement(
     replaced.add(SWM_SHARE_COMPLETE_PRED);
   }
   metadata.push(...preserved.filter(q => !replaced.has(q.predicate)));
-  return { graph, meta, subject, metadata, copies: 'copies' in transition ? transition.copies : [] };
+  return { graph, meta, subject, metadata, reservation, copies: 'copies' in transition ? transition.copies : [] };
 }
 
 /** Commit the complete plan once. Only active seals and the lifecycle
@@ -52,7 +52,7 @@ export async function commitPublicDraft(
   current: Quad[], privateGraph: string,
 ): Promise<void> {
   if (!supportsAtomicSparqlModify(store)) throw new Error('Store does not support atomic public draft replacement');
-  const { graph, meta, subject, metadata, copies } = replacement;
+  const { graph, meta, subject, metadata, copies, reservation } = replacement;
   const deletes: AtomicDeleteScope[] = [
     { graph }, { graph: meta, subjects: [subject] },
     { graph: meta, subjects: [graph], predicates: [DKG + 'memoryLayer'] },
@@ -68,8 +68,6 @@ export async function commitPublicDraft(
   }
   // Guard even absent and partially cleared seals. A delayed update may
   // otherwise erase the only proof of an interrupted finalization.
-  const reservation = metadata.find(row => row.subject === subject && row.predicate === DKG + 'reservedUal');
-  if (!reservation) throw new Error('Public draft requires a KA reservation');
   const plan = renderScopedAtomicModify(deletes, inserts, [
     // Promotion moves assertionGraph but retains the reservation.
     { kind: 'exclusive-reference', graph: meta, subject, predicate: reservation.predicate, target: reservation.object, ownerPredicate: DKG + 'kaId' },

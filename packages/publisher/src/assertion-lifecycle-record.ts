@@ -144,11 +144,13 @@ export function draftVmBaseQuad(subject: string, graph: string, root: string): Q
 }
 
 type PriorSource = { layer: 'local' } | { layer: 'vm' } |
-  { layer: 'swm'; retainedRoot?: string };
+  { layer: 'swm'; retainedRoot?: string; unknownBase?: boolean };
 
 export function priorSource({ phase, vm, swm, vmBase }: ReturnType<typeof publicDraftFacts>, mutable: boolean, hasRecord: boolean): PriorSource {
   if (phase === 'promoted') return { layer: 'swm' };
-  if (phase === 'created' && swm && swm !== vm && (!vm || vmBase !== vm)) return { layer: 'swm', retainedRoot: swm };
+  if (phase === 'created' && swm && swm !== vm && (!vm || vmBase !== vm)) {
+    return { layer: 'swm', retainedRoot: swm, unknownBase: mutable && !!vm && vmBase === undefined };
+  }
   if (!mutable) throw new Error('Offer source does not match the confirmed VM version and reservation');
   if (vm) return { layer: 'vm' };
   if (!hasRecord || phase === 'created' || phase === 'discarded') return { layer: 'local' };

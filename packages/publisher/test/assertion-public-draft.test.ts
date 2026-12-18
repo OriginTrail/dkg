@@ -293,6 +293,31 @@ describe('public offer draft replacement', () => {
     expect(await snapshot()).toEqual(before);
   });
 
+  it.each([false, true])('tries both same-version SWM seals and rejects two stale roots (%s)', async bothStale => {
+    const { publisher, store } = await makePublisher();
+    const shared = await seedShared(publisher, store);
+    await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"next"')]);
+    const graph = contextGraphPrivateUri(CG);
+    const original = contextGraphAssertionUri(CG, AGENT, NAME) + '/_recovery_seal';
+    const stale = async (slot: string, byte: string) => {
+      const field = ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT;
+      await store.update(`WITH <${graph}> DELETE { <${slot}> <${field}> ?o }
+        INSERT { <${slot}> <${field}> "${byte.repeat(32)}"^^<http://www.w3.org/2001/XMLSchema#hexBinary> }
+        WHERE { <${slot}> <${field}> ?o }`);
+    };
+    await store.update(`WITH <${graph}> INSERT { <${original}> ?p ?o } WHERE { <${original}/swm> ?p ?o }`);
+    await stale(original + '/swm', 'dd');
+    if (bothStale) await stale(original, 'cc');
+    const pull = publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
+    if (bothStale) {
+      await expect(pull).rejects.toThrow('Merkle mismatch');
+      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual([key(q(ENTITY_3, SCHEMA, '"next"'))]);
+    } else {
+      await expect(pull).resolves.toMatchObject({ assertionVersion: shared.assertionVersion, kaUal: shared.kaUal });
+      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(shared.publicQuads.map(key).sort());
+    }
+  });
+
   it.each([true, false])('reopens archived SWM after staging a successor, discard %s', async discard => {
     const { publisher, store } = await makePublisher();
     const first = await seedShared(publisher, store);
@@ -474,6 +499,37 @@ describe('public offer draft replacement', () => {
     }
     await Promise.all([replacement, append]);
     expect(new Set((await publisher.assertionQuery(CG, NAME, AGENT)).map(key))).toEqual(new Set([updated, extra].map(key)));
+  });
+
+  it('reopens a legacy VM draft with a stale SWM pointer only against confirmed payload', async () => {
+    const { publisher, store } = await makePublisher();
+    const first = await seedShared(publisher, store);
+    const scope = createGraphKnowledgeAssetScope(first.kaUal, first.assertionVersion);
+    const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, scope);
+    const lifecycle = assertionLifecycleUri(CG, AGENT, NAME);
+    const meta = contextGraphMetaUri(CG);
+    await store.insert([
+      ...first.publicQuads.map(row => ({ ...row, graph: vm })),
+      q(lifecycle, DKG + 'vmCurrentAssertion', JSON.stringify(first.merkleRoot.slice(2)), meta),
+      q(scope.ual, DKG + 'assertionVersion', `"${scope.assertionVersion}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta),
+      q(scope.ual, DKG + 'status', '"confirmed"', meta),
+    ]);
+    await publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' });
+    for (const field of ['draftVmBase', 'publicDraftDigest', 'swmCurrentAssertion']) {
+      await store.update(`DELETE WHERE { GRAPH <${meta}> { <${lifecycle}> <${DKG}${field}> ?o } }`);
+    }
+    await store.insert([q(lifecycle, DKG + 'swmCurrentAssertion', JSON.stringify('aa'.repeat(32)), meta)]);
+    const next = [q(ENTITY_3, SCHEMA, '"renewed"')];
+    const replace = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
+    const tamper = q(ENTITY_3, SCHEMA, '"changed"', vm);
+    await store.insert([tamper]);
+    await expect(replace()).rejects.toThrow('mismatch');
+    await store.delete([tamper]);
+    await replace();
+    const renewal = await finalizeRootlessAssertionForTest({
+      publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT, assertionVersion: 2,
+    });
+    expect(renewal.kaUal).toBe(first.kaUal);
   });
 
   it('accepts only a public copy matching the confirmed VM pointer, reservation and seal', async () => {

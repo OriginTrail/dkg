@@ -33,6 +33,27 @@ export interface ResolvedAssertionSource {
   payload: Awaited<ReturnType<typeof validateGraphScopedPayloadAgainstSeal>>;
 }
 
+class SealPayloadMismatch extends Error {}
+
+/** Only payload mismatch is candidate-specific. Read failures and malformed
+ * durable heads must still abort recovery immediately. */
+export async function selectSharedSeal<T, R>(
+  candidates: Iterable<T>, verify: (candidate: T) => Promise<R | undefined>,
+): Promise<R | undefined> {
+  let mismatch: SealPayloadMismatch | undefined;
+  for (const candidate of candidates) {
+    try {
+      const proof = await verify(candidate);
+      if (proof) return proof;
+    } catch (error) {
+      if (!(error instanceof SealPayloadMismatch)) throw error;
+      mismatch ??= error;
+    }
+  }
+  if (mismatch) throw mismatch;
+  return undefined;
+}
+
 /** Pull and offer replacement must prove the same interrupted clear. */
 export async function verifyPullRecoverySeal(input: PullRecoveryProof): Promise<ResolvedAssertionSource | undefined> {
   const { archived, snapshot } = input;
@@ -93,14 +114,14 @@ export async function validateGraphScopedPayloadAgainstSeal(
   assertNoKnowledgeAssetPayloadNamedGraphs(publicQuads, privateQuads);
   return validateSealedKnowledgeAssetPayload(seal, publicQuads, privateQuads, {
     countMismatch: (part, publicCount, privateCount) => part === 'public'
-      ? new Error(`Graph-scoped assertion triple-count mismatch: seal=${seal.publicTripleCount}, ${sourceLabel}=${publicCount}`)
-      : new Error(`Graph-scoped assertion private triple-count mismatch: seal=${seal.privateTripleCount}, private-store=${privateCount}`),
-    privateRootMismatch: root => new Error(
+      ? new SealPayloadMismatch(`Graph-scoped assertion triple-count mismatch: seal=${seal.publicTripleCount}, ${sourceLabel}=${publicCount}`)
+      : new SealPayloadMismatch(`Graph-scoped assertion private triple-count mismatch: seal=${seal.privateTripleCount}, private-store=${privateCount}`),
+    privateRootMismatch: root => new SealPayloadMismatch(
       `Graph-scoped assertion private Merkle mismatch: seal=${seal.privateMerkleRoot
         ? ethers.hexlify(seal.privateMerkleRoot)
         : '(none)'}, private-store=${root ? ethers.hexlify(root) : '(none)'}`,
     ),
-    rootMismatch: root => new Error(
+    rootMismatch: root => new SealPayloadMismatch(
       `Graph-scoped assertion Merkle mismatch: seal=${ethers.hexlify(seal.merkleRoot)}, `
       + `${sourceLabel}=${ethers.hexlify(root)}`,
     ),

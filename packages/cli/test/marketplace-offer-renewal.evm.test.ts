@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
+import { isSwmMerkleExcludedQuad, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
 import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -107,31 +107,24 @@ it('reopens the same named marketplace asset after successive confirmed updates'
     }
     // Healthy VM must win over an outdated seller cache.
     const result = await publishOfferAsset(agent, cg, name, quads, index === 1 ? quads : previous);
-    if (index === 1) {
-      expect(ids.has(result.kaId)).toBe(true);
-      const saved = await agent.assertion.history(cg, name);
-      expect(saved?.state).toBe('published');
-      const scope = createGraphKnowledgeAssetScope(saved!.reservedUal!, 2);
-      const vm = knowledgeAssetLayerGraphUri(cg, MemoryLayer.VerifiableMemory, scope);
-      const projection = await agent.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${vm}> { ?s ?p ?o } }`);
-      if (projection.type !== 'quads') throw new Error('Expected a VM projection');
-      expect(projection.quads).toEqual(expect.arrayContaining(
-        quads.map(({ subject, predicate, object }) => expect.objectContaining({ subject, predicate, object })),
-      ));
-    }
+    if (index > 0) expect(ids.has(result.kaId)).toBe(true);
+    const saved = await agent.assertion.history(cg, name);
+    expect(saved?.state).toBe('published');
+    const scope = createGraphKnowledgeAssetScope(saved!.reservedUal!, index + 1);
+    const vm = knowledgeAssetLayerGraphUri(cg, MemoryLayer.VerifiableMemory, scope);
+    const projection = await agent.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${vm}> { ?s ?p ?o } }`);
+    if (projection.type !== 'quads') throw new Error('Expected a VM projection');
+    const payload = projection.quads.filter(row => !isSwmMerkleExcludedQuad(row));
+    expect(payload).toHaveLength(quads.length);
+    expect(payload).toEqual(expect.arrayContaining(
+      quads.map(({ subject, predicate, object }) => expect.objectContaining({ subject, predicate, object })),
+    ));
     if (reservation) expect((await agent.assertion.history(cg, name))?.reservedUal).toBe(reservation);
     ids.add(result.kaId);
     previous = quads;
   }
   expect(ids.size).toBe(1);
   // The sealed but unpublished successor of version 3 did not consume 4.
-  const confirmed = await agent.assertion.history(cg, name);
-  const fourth = knowledgeAssetLayerGraphUri(cg, MemoryLayer.VerifiableMemory,
-    createGraphKnowledgeAssetScope(confirmed!.reservedUal!, 4));
-  const projection = await agent.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${fourth}> { ?s ?p ?o } }`);
-  if (projection.type !== 'quads') throw new Error('Expected a VM projection');
-  expect(projection.quads).toEqual(expect.arrayContaining(previous!.map(({ subject, predicate, object }) =>
-    expect.objectContaining({ subject, predicate, object }))));
   // The last step renews the term without changing price. Verify the real VM
   // projection now opens normally and the earlier price is gone.
   const opened = await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });

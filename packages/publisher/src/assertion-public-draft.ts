@@ -12,7 +12,7 @@ import { priorSource, matchesReservation, publicDraftFacts, type AssertionLifecy
 import { confirmedVmMatcher, displacedVmCopy, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
 import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
 import { draftReceipt, type SealTransition } from './assertion-public-draft-commit.js';
-import { survivingSealMatches, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
+import { selectSharedSeal, survivingSealMatches, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 
 type LoadedSeal = ResolvedAssertionSource['loadedSeal'];
 
@@ -58,9 +58,17 @@ function reopenState(input: DraftInput) {
   const { lifecycle, state } = input;
   const facts = publicDraftFacts(lifecycle);
   const { phase, receipt } = facts;
-  const source = priorSource(facts, state.kind === 'mutable', lifecycle.hasKaId || lifecycle.bindings.length > 0);
+  let source = priorSource(facts, state.kind === 'mutable', lifecycle.hasKaId || lifecycle.bindings.length > 0);
   const active = input.snapshot.seals.filter(candidate => input.snapshot.activeSubjects.includes(candidate.subject));
   const sealedDraft = active.length > 0 && phase === 'created' && state.kind === 'mutable';
+  // Pre-marker VM pulls left a stale SWM pointer but only a VM archive.
+  // Never bypass an available SWM seal or a newer draft receipt. The VM
+  // transition still requires the confirmed version, reservation and payload.
+  if (source.layer === 'swm' && source.unknownBase && !receipt && !sealedDraft) {
+    const seals = [...eligibleSeals(input)];
+    if (seals.some(({ role, root }) => role === 'original' && root === facts.vm)
+      && !seals.some(({ root }) => root === facts.swm)) source = { layer: 'vm' };
+  }
   return { source, active, sealedDraft, created: phase === 'created', receipt };
 }
 
@@ -113,14 +121,14 @@ async function sharedTransition(
 ): Promise<SealTransition> {
   const { state, archive } = input;
   const complete = input.lifecycle.bindings.some(row => row.p === SWM_SHARE_COMPLETE_PRED);
-  for (const { loaded, role, root, scope } of eligibleSeals(input)) {
+  const selected = await selectSharedSeal(eligibleSeals(input), async ({ loaded, role, root, scope }): Promise<SealTransition | undefined> => {
     if (state.kind === 'swm-seal-unavailable' && (role === 'active'
-      || !survivingSealMatches(input.snapshot, loaded, 'interrupted'))) continue;
-    if (sealedDraft && role === 'active') continue;
+      || !survivingSealMatches(input.snapshot, loaded, 'interrupted'))) return undefined;
+    if (sealedDraft && role === 'active') return undefined;
     // Discard clears the completion flag. Reopening still needs both the
     // retained pointer and a matching durable head, in either archive slot.
     const retained = role !== 'active' && state.kind === 'mutable' && retainedRoot === root;
-    if (!complete && !retained && !(sealedDraft && role === 'shared')) continue;
+    if (!complete && !retained && !(sealedDraft && role === 'shared')) return undefined;
     const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined);
     if (proof) {
       const copies = await planSealCopies(archive, proof.loadedSeal, 'swm', () => displacedVmCopy({
@@ -138,7 +146,9 @@ async function sharedTransition(
         if (wm.length && draftReceipt(wm) === receipt) return { kind: 'retire-shared' };
       }
     }
-  }
+    return undefined;
+  });
+  if (selected) return selected;
   if (state.kind === 'swm-seal-unavailable') throw state.error;
   throw new Error('Cannot verify the current SWM offer');
 }
