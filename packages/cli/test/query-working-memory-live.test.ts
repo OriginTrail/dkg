@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { isBindingTable } from '../src/query-bindings.js';
 import type { QueryOptions } from '../src/query-options.js';
 import { promisify } from 'node:util';
@@ -59,14 +59,19 @@ function read(who: DaemonClient, subject: string, scope: Scope) {
   return select(who, graph, `SELECT ?p ?o WHERE { <${subject}> ?p ?o }`, scope);
 }
 
-// Execute the actual fences. Record invocation without argv or credentials.
+const guide = readFileSync(resolve(import.meta.dirname, '../../../docs/use-dkg/publish-and-query.md'), 'utf8')
+  .split('## Read your Working Memory through SPARQL')[1].split('\n## ')[0];
+
+// Check the invocation readers copy before exercising each script.
 const called = 'guide-called-cli';
 async function guideExample(example: 'operator' | 'agent', token?: string) {
   const root = resolve(import.meta.dirname, '../../..');
   const script = join(root, 'docs/use-dkg/read-' + example + '-working-memory.sh');
   expect(existsSync(join(daemon.home, 'auth.token'))).toBe(true);
+  const invocation = (example === 'operator' ? '' : 'AGENT_TOKEN="$AGENT_TOKEN" ') + 'sh docs/use-dkg/read-' + example + '-working-memory.sh';
+  expect(guide).toContain('```sh\n' + invocation + '\n```');
   const env = { ...process.env, DKG_HOME: daemon.home, DKG_API_PORT: String(daemon.apiPort),
-    DKG_TEST_ENTRY: resolve(import.meta.dirname, '../dist/cli.js'), AGENT_TOKEN: token, DKG_AUTH_TOKEN: undefined };
+    DKG_TEST_ENTRY: resolve(import.meta.dirname, '../dist/cli.js'), AGENT_TOKEN: token, DKG_AUTH_TOKEN: example === 'operator' ? token : undefined };
   const wrapper = `dkg() { echo ${called} >&2; node "$DKG_TEST_ENTRY" "$@"; }`;
   return promisify(execFile)('sh', ['-c', wrapper + '\n. "$1"', 'sh', script], { cwd: root, env, timeout: 30_000 });
 }
@@ -93,7 +98,8 @@ it('reads a completed chat reply through HTTP and the built CLI file command', a
   const rows = (await select(daemon, 'agent-context', documentedChatQuery, active))
     .filter(row => row.user === JSON.stringify(userMessage));
   expect(rows.map(row => row.reply)).toEqual([JSON.stringify(assistantReply)]);
-  const { stdout, stderr } = await guideExample('operator');
+  const other = await register('operator-env-override');
+  const { stdout, stderr } = await guideExample('operator', other.token);
   expect(stderr).toContain(called);
   expect(stdout.split('\n').filter(line => line.includes(userMessage))).toEqual([expect.stringContaining(assistantReply)]);
 }, 45_000);
@@ -134,6 +140,9 @@ describe('registered agent drafts', () => {
   });
 
   it('prints the second agent’s draft through the real CLI client', async () => {
+    const payload = JSON.parse(guide.split('```json\n')[1].split('\n```')[0]);
+    const response = await post(bob, '/api/query', payload);
+    expect(response.result.bindings).toEqual([{ o: '"second"' }]);
     const { stdout, stderr } = await guideExample('agent', bob.token);
     expect(stderr).toContain(called);
     for (const blank of [undefined, '  \t ', '\u00a0\u2003\ufeff']) {

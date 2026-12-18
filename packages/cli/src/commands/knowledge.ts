@@ -96,15 +96,7 @@ import {
   runForegroundSupervisor,
 } from '../cli-supervisor.js';
 
-import { isBindingTable, type BindingRow } from '../query-bindings.js';
-
-function remoteBindings(raw: string): BindingRow[] | undefined {
-  try {
-    const rows: unknown = JSON.parse(raw);
-    if (isBindingTable(rows)) return rows;
-  } catch { /* Keep unknown response formats visible to the caller. */ }
-  return undefined;
-}
+import type { BindingRow } from '../query-bindings.js';
 
 function printBindings(bindings: readonly BindingRow[]) {
   if (bindings.length === 0) {
@@ -121,14 +113,22 @@ function printBindings(bindings: readonly BindingRow[]) {
   const keys = [...columns.keys()];
   // Bound padding without shortening any result. A late OPTIONAL literal
   // should not make every unbound row as wide as that literal.
-  const widths = [...columns.values()].map(width => Math.min(width, 64));
+  const widths = keys.map(key => Math.max(key.length, Math.min(columns.get(key)!, 64)));
 
   const header = keys.map((k, i) => k.padEnd(widths[i])).join('  ');
   console.log(header);
   console.log(widths.map((w: number) => '─'.repeat(w)).join('  '));
   for (const row of bindings) {
-    const line = keys.map((k, i) => (Object.hasOwn(row, k) ? stripQuotes(row[k]) : '').padEnd(widths[i])).join('  ');
-    console.log(line);
+    // Wrap only cells that have a following column. A long final value
+    // can stream intact without moving any other field.
+    const cells = keys.map((k, i) => {
+      const value = Object.hasOwn(row, k) ? stripQuotes(row[k]) : '';
+      // Keep UTF-16 pairs together at a wrap boundary.
+      return i === keys.length - 1 ? [value] : value.match(/.{1,64}/gsu) ?? [''];
+    });
+    for (let offset = 0; cells.some(cell => offset < cell.length); offset++) {
+      console.log(cells.map((cell, i) => (cell[offset] ?? '').padEnd(widths[i])).join('  '));
+    }
   }
   console.log(`\n${bindings.length} row(s)`);
 }
@@ -327,7 +327,7 @@ program
           console.log(uri);
         }
       } else if (response.bindings) {
-        const rows = remoteBindings(response.bindings);
+        const rows = response.bindingRows;
         if (rows) printBindings(rows);
         else console.log(response.bindings);
       } else {

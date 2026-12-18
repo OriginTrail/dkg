@@ -47,10 +47,11 @@ it.each(['query', 'query-remote'])('%s renders late bindings without inheriting 
   const value = 'z'.repeat(65_536);
   const bindings = [
     ...Array.from({ length: 63 }, () => ({ user: '"new"' })),
+    { user: JSON.stringify('x'.repeat(80)), turn: 'urn:long' },
     { user: '"old"', turn: 'urn:turn:42', constructor: JSON.stringify(value) },
   ];
   vi.spyOn(client, 'query').mockResolvedValue({ result: { type: 'bindings', bindings } });
-  vi.spyOn(client, 'queryRemote').mockResolvedValue({
+  vi.spyOn(client as unknown as { post(): Promise<unknown> }, 'post').mockResolvedValue({
     status: 'OK', operationId: 'test', truncated: false, resultCount: bindings.length, bindings: JSON.stringify(bindings),
   });
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -63,6 +64,9 @@ it.each(['query', 'query-remote'])('%s renders late bindings without inheriting 
     expect(lines).toContainEqual(expect.stringMatching(/^user\s+turn\s+constructor\s*$/));
     expect(lines).toContainEqual(expect.stringMatching(/^new\s+$/));
     expect(lines).toContainEqual(expect.stringMatching(/^old\s+urn:turn:42\s+z+$/));
+    const first = lines.find(line => line.startsWith('x'.repeat(64)))!;
+    expect(first.indexOf('urn:long')).toBe(lines.find(line => line.startsWith('user'))!.indexOf('turn'));
+    expect(lines.map(line => line.trim())).toContain('x'.repeat(16));
     expect(lines.join('\n')).toContain(value);
     expect(lines.join('\n').length).toBeLessThan(2 * value.length);
   } finally { vi.restoreAllMocks(); }
@@ -71,7 +75,7 @@ it.each(['query', 'query-remote'])('%s renders late bindings without inheriting 
 it.each(['[42]', '[null]', '[[]]', '[{"bad":42}]', '{}', 'plain text'])('preserves unrecognized remote data %s', async bindings => {
   const client = new ApiClient(9200, 'caller');
   vi.spyOn(ApiClient, 'connect').mockResolvedValue(client);
-  vi.spyOn(client, 'queryRemote').mockResolvedValue({
+  vi.spyOn(client as unknown as { post(): Promise<unknown> }, 'post').mockResolvedValue({
     status: 'OK', operationId: 'test', truncated: false, resultCount: 1, bindings,
   });
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});

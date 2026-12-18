@@ -99,3 +99,18 @@ it('returns the ten newest exchanges across sessions in descending publication o
   }
   expect(await read()).toEqual(expected.slice(0, 10));
 });
+
+it('keeps stored completion in its session when another session reuses the same turn ID', async () => {
+  const id = randomUUID();
+  const first = session();
+  const other = session();
+  for (const sid of [first, other]) {
+    const pending = turn(sid, id, { persistenceState: 'pending', assistantReply: 'waiting' });
+    expect((await fixture.persistTurn(pending)).status).toBe(200);
+  }
+  expect((await fixture.persistTurn(turn(first, id, { persistenceState: 'stored', assistantReply: 'finished' }))).status).toBe(200);
+  const rows = await read();
+  expect(rows).toHaveLength(2);
+  expect(rows.find(r => r.turn === scopedSubject(first, id))?.reply).toBe('"finished"');
+  expect(rows.find(r => r.turn === scopedSubject(other, id))?.reply).toBe('"waiting"');
+});
