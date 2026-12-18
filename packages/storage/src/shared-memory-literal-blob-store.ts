@@ -244,6 +244,9 @@ export class SharedMemoryLiteralBlobStore implements TripleStoreDecorator {
   }
 
   async query(sparql: string, options?: QueryOptions): Promise<QueryResult> {
+    // This graph-free VALUES table asks for the backend's lexical terms.
+    // There is no stored object to expand or blob placeholder to hydrate.
+    if (options?.source === 'publisher.normalizeDraftTerms') return this.inner.query(sparql, options);
     const rewritten = this.rewriteLargeLiteralConstants(sparql);
     if (!rewritten) {
       const result = await this.inner.query(sparql, options);

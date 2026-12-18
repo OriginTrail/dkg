@@ -283,7 +283,8 @@ async function storedDraftReceipt(store: TripleStore, next: Quad[]): Promise<str
   for (let start = 0; start < terms.length; start += 64) {
     const batch = terms.slice(start, start + 64);
     const rows = batch.map((term, i) => `(<urn:term:${i}> ${formatSparqlTerm(term, { position: 'object' })})`).join(' ');
-    const result = await store.query(`SELECT ?id ?value WHERE { VALUES (?id ?value) { ${rows} } }`);
+    const result = await store.query(`SELECT ?id ?value WHERE { VALUES (?id ?value) { ${rows} } }`,
+      { source: 'publisher.normalizeDraftTerms' });
     if (result.type !== 'bindings' || result.bindings.length !== batch.length) throw new Error('Cannot resolve stored offer terms');
     for (const [index, term] of batch.entries()) {
       const value = result.bindings.find(row => row.id === 'urn:term:' + index)?.value;

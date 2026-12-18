@@ -550,7 +550,7 @@ describe('rootless assertionPullFrom', () => {
       .toEqual(new Set(finalized.privateQuads.map(key)));
   });
 
-  it.each([false, true])('finishes an interrupted VM base insert only on an unchanged draft (edited=%s)', async edited => {
+  it.each(['unchanged', 'edited', 'unrelated'])('finishes an interrupted VM base insert only on the original draft (%s)', async mode => {
     const { publisher, store } = await makePublisher();
     const finalized = await seedShared(publisher, store, { publicQuads: [q(ENTITY_1, SCHEMA, '"first"')] });
     const scope = createGraphKnowledgeAssetScope(finalized.kaUal, finalized.assertionVersion);
@@ -565,7 +565,14 @@ describe('rootless assertionPullFrom', () => {
     const pull = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm');
     try { await expect(pull()).rejects.toThrow('marker unavailable'); }
     finally { broken.mockRestore(); }
-    if (edited) {
+    if (mode === 'unrelated') {
+      await store.deleteByPattern({ graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AGENT, NAME),
+        predicate: DKG + 'draftVmBasePending' });
+      const read = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+      const before = await read();
+      await expect(pull()).rejects.toMatchObject({ code: 'WM_DRAFT_CONFLICT' });
+      expect(await read()).toEqual(before);
+    } else if (mode === 'edited') {
       await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_2, SCHEMA, '"later"')]);
       await expect(pull()).rejects.toMatchObject({ code: 'WM_DRAFT_CONFLICT' });
       expect(await publisher.assertionQuery(CG, NAME, AGENT)).toContainEqual(expect.objectContaining({ subject: ENTITY_2 }));

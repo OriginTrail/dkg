@@ -576,9 +576,8 @@ describe('the Marketplace Context Graph at boot', () => {
     let status = 'confirmed';
     const node = {
       assertion: {
-        replaceAndPromotePublicDraft: vi.fn(async () => ({ agentAddress: 'stored' })),
+        publishPublicDraft: vi.fn(async () => ({ status, kaId: 42n })),
       },
-      publishFromFinalizedAssertion: vi.fn(async () => ({ status, kaId: 42n })),
       recoverRfc64ConfirmedCatalogObligationV1: vi.fn(async () => undefined),
     };
     let admitted = false;
@@ -588,18 +587,17 @@ describe('the Marketplace Context Graph at boot', () => {
     await expect(assets.publish('offer-a', quads)).rejects.toMatchObject({ code: 'MARKETPLACE_NOT_ADMITTED' });
     admitted = true;
     expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
-    expect(node.publishFromFinalizedAssertion).toHaveBeenLastCalledWith('graph', 'offer-a', { agentAddress: 'stored' });
-    expect(node.assertion.replaceAndPromotePublicDraft).toHaveBeenLastCalledWith('graph', 'offer-a', quads, undefined);
+    expect(node.assertion.publishPublicDraft).toHaveBeenLastCalledWith('graph', 'offer-a', quads, undefined);
     const previous = [{ ...quads[0]!, object: '"0"' }];
     await assets.publish('offer-a', quads, previous);
-    expect(node.assertion.replaceAndPromotePublicDraft).toHaveBeenLastCalledWith('graph', 'offer-a', quads, previous);
+    expect(node.assertion.publishPublicDraft).toHaveBeenLastCalledWith('graph', 'offer-a', quads, previous);
     status = 'tentative';
     await expect(assets.publish('offer-a', quads)).rejects.toThrow(/not confirmed on chain \(tentative\)/);
     await assets.recover({ version: 1 });
     expect(node.recoverRfc64ConfirmedCatalogObligationV1).toHaveBeenCalledWith({ version: 1 });
 
     // Any other error fails the publish as it is.
-    node.assertion.replaceAndPromotePublicDraft.mockRejectedValueOnce(Object.assign(new Error('store unavailable'), { code: 'STORE_UNAVAILABLE' }));
+    node.assertion.publishPublicDraft.mockRejectedValueOnce(Object.assign(new Error('store unavailable'), { code: 'STORE_UNAVAILABLE' }));
     await expect(assets.publish('offer-a', quads)).rejects.toThrow('store unavailable');
   });
 });

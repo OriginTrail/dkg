@@ -14,28 +14,6 @@ import { createAgent } from '../../agent/test/_helpers/memory-layers.js';
 import { offerAssetsIn, publishOfferAsset } from '../src/daemon/marketplace-context-graph.js';
 import { serviceOfferQuads, serviceIdOf } from '@origintrail-official/dkg-marketplace';
 
-it('holds the offer lock through VM confirmation across seller handles', async () => {
-  let release!: () => void;
-  const confirmed = new Promise<void>(resolve => { release = resolve; });
-  const events: string[] = [];
-  const agent = {
-    assertion: { replaceAndPromotePublicDraft: async () => { events.push('stage'); return { agentAddress: 'seller' }; } },
-    publishFromFinalizedAssertion: async () => {
-      events.push('submit');
-      await confirmed;
-      events.push('confirm');
-      return { status: 'confirmed', kaId: 1n };
-    },
-  } as unknown as Parameters<typeof publishOfferAsset>[0];
-  const first = publishOfferAsset(agent, 'market', 'offer', []);
-  await vi.waitFor(() => expect(events).toEqual(['stage', 'submit']));
-  const second = offerAssetsIn(agent, 'market', () => true).publish('offer', []);
-  await new Promise(resolve => setImmediate(resolve));
-  try { expect(events).toEqual(['stage', 'submit']); } finally { release(); }
-  await Promise.all([first, second]);
-  expect(events).toEqual(['stage', 'submit', 'confirm', 'stage', 'submit', 'confirm']);
-});
-
 // Same checksum-pinned native fixture as okf-subgraph-roundtrip. The normal
 // run covers embedded storage. Set DKG_TEST_OXIGRAPH_BINARY for managed HTTP.
 it('reopens the same named marketplace asset after successive confirmed updates', async ({ onTestFinished }) => {
@@ -330,15 +308,23 @@ it('recovers a claimed promotion and confirms overlapping offers in submission o
     committed.push(Number(JSON.parse(read.bindings[0]!.v)));
     return result;
   });
+  const ops = agent.assertion;
+  const replace = vi.spyOn(ops, 'replacePublicDraft');
+  const getter = vi.spyOn(agent, 'assertion', 'get').mockReturnValue(ops);
   try {
     const first = publishOfferAsset(agent, cg, name, offer(21));
     await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1), { timeout: 10000 });
+    const staged = replace.mock.calls.length;
     const later = offerAssetsIn(agent, cg, () => true).publish(name, offer(22), offer(21));
+    const direct = agent.assertion.replaceAndPromotePublicDraft(cg, name, offer(23), offer(22));
     await new Promise(resolve => setImmediate(resolve));
+    expect(staged).toBeGreaterThan(0);
+    expect(replace).toHaveBeenCalledTimes(staged);
     release();
-    const [one, two] = await Promise.all([first, later]);
+    const [one, two] = await Promise.all([first, later, direct]);
+    expect(replace).toHaveBeenCalledTimes(staged + 2);
     expect(two.kaId).toBe(one.kaId);
     expect(committed).toEqual([21, 22]);
     expect((await agent.assertion.history(cg, name))?.reservedUal).toBe(reserved);
-  } finally { release(); publish.mockRestore(); }
+  } finally { release(); publish.mockRestore(); getter.mockRestore(); replace.mockRestore(); }
 }, 60_000);

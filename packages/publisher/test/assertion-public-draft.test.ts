@@ -17,6 +17,34 @@ afterEach(async () => {
 
 
 describe('public offer draft replacement', () => {
+  it('rejects protocol-owned subjects without creating a lifecycle or reserving an ID', async () => {
+    const { publisher, store } = await makePublisher();
+    const read = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const before = await read();
+    const allocate = vi.fn(async () => ({ number: 7n, reservedUal: `did:dkg:31337/${AGENT}/7` }));
+    await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT,
+      [q('urn:dkg:file:abc', SCHEMA, '"forged"')], undefined, allocate)).rejects.toThrow(/reserved|protocol/i);
+    expect(allocate).not.toHaveBeenCalled();
+    expect(await read()).toEqual(before);
+  });
+
+  it('normalizes large typed literals on a fresh blob store and replays without reallocation', async () => {
+    const blobDir = await mkdtemp(join(tmpdir(), 'draft-typed-'));
+    const store = new SharedMemoryLiteralBlobStore(new OxigraphStore(), { blobDir, thresholdBytes: 100 });
+    try {
+      const publisher = new DKGPublisher({
+        store, chain: new NoChainAdapter(), eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair(),
+      });
+      const allocate = vi.fn(async () => ({ number: 7n, reservedUal: `did:dkg:31337/${AGENT}/7` }));
+      const object = JSON.stringify('v'.repeat(120)) + '^^<urn:test:offer>';
+      const write = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_1, SCHEMA, object)], undefined, allocate);
+      await write();
+      await write();
+      expect(allocate).toHaveBeenCalledTimes(1);
+      expect(await publisher.assertionQuery(CG, NAME, AGENT)).toMatchObject([{ object }]);
+    } finally { await store.close(); await rm(blobDir, { recursive: true, force: true }); }
+  });
+
   it('rejects both attempts to create an unreserved offer without an allocator before writing', async () => {
     const { publisher, store } = await makePublisher();
     const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');

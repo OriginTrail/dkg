@@ -7451,7 +7451,7 @@ export class DKGPublisher implements Publisher {
     opts?: {
       allocateKaNumber?: () => Promise<{ number: bigint; reservedUal: string }>;
       expectedKaNumber?: bigint;
-      lifecycle?: AssertionLifecycleRecord; reopening?: boolean;
+      lifecycle?: AssertionLifecycleRecord; reopening?: boolean; pendingVmBase?: Quad;
       onDisposition?: (disposition: 'created' | 'sealed-noop') => void;
     },
   ): Promise<string> {
@@ -7480,6 +7480,7 @@ export class DKGPublisher implements Publisher {
         }
       }
       await this.store.createGraph(graphUri);
+      if (opts?.pendingVmBase) lifecycleQuads.push(opts.pendingVmBase);
       await this.store.insert(lifecycleQuads);
 
       await this.store.insert([{
@@ -7912,12 +7913,19 @@ export class DKGPublisher implements Publisher {
     const hasDraft = publicDraftExists || privateDraft.length > 0;
     const vmBase = () => draftVmBaseQuad(assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName),
       contextGraphMetaUri(contextGraphId), ethers.hexlify(selectedSeal.seal.merkleRoot));
+    const pending = { ...vmBase(), predicate: DRAFT_VM_BASE + 'Pending' };
+    const finishBase = async () => {
+      await this.store.insert([vmBase()]);
+      await this.store.delete([pending]);
+    };
     if (hasDraft && (opts?.onConflict ?? 'reject') === 'reject') {
       // The final marker insert can fail after both partitions were written.
       // Finish only a verified, unchanged reopen. Never rewrite draft data.
       if (sourceLayer === 'vm') {
         const record = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
-        if (!record.bindings.some(row => row.p === DRAFT_VM_BASE)
+        const pendingRows = record.bindings.filter(row => row.p === pending.predicate);
+        if (pendingRows.length === 1 && pendingRows[0]!.o === pending.object
+          && !record.bindings.some(row => row.p === DRAFT_VM_BASE)
           && await this.wmGraphUri(contextGraphId, agentAddress, name, subGraphName) === wmGraph) {
           const evidence = await verifyExactAssertionDraft({ source, contextGraphId, name, agentAddress, subGraphName,
             fromLayer: sourceLayer, publicQuads: await this.assertionScopedQuads(wmGraph), privateQuads: privateDraft })
@@ -7927,7 +7935,7 @@ export class DKGPublisher implements Publisher {
             });
           if (evidence) {
             await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress, subGraphName);
-            await this.store.insert([vmBase()]);
+            await finishBase();
             return { seeded: evidence.publicTripleCount + evidence.privateTripleCount,
               seededPublic: evidence.publicTripleCount, seededPrivate: evidence.privateTripleCount,
               fromLayer: sourceLayer, contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
@@ -7957,7 +7965,7 @@ export class DKGPublisher implements Publisher {
       );
     }
     await this.assertionCreateUnlocked(contextGraphId, name, agentAddress, subGraphName, {
-      reopening: true,
+      reopening: true, ...(sourceLayer === 'vm' && { pendingVmBase: pending }),
     });
     // The source was already canonicalized and seal-verified. Re-materialize it
     // through the internal exact-graph primitive: public assertionWrite rightly
@@ -7977,7 +7985,7 @@ export class DKGPublisher implements Publisher {
       );
     }
     // An interrupted reseed must never advertise an established VM base.
-    if (sourceLayer === 'vm') await this.store.insert([vmBase()]);
+    if (sourceLayer === 'vm') await finishBase();
     return {
       seeded: validated.normalizedPublicQuads.length + validated.normalizedPrivateQuads.length,
       seededPublic: validated.normalizedPublicQuads.length,
