@@ -789,3 +789,22 @@ describe('historical Context Graph discovery through ContextGraphStorage enumera
       .toBe(true);
   }, 60_000);
 });
+
+it('refuses numeric resolution of a disputed event until discovery proves its successor', async () => {
+  const chain = new MockChainAdapter();
+  const agent = await startAgent(chain, createInMemoryContextGraphStorageDiscoveryStore());
+  const nameHash = cgHash('replacement-graph');
+  const { contextGraphId } = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
+  const id = String(contextGraphId);
+  agent.applyOnChainContextGraphObservation({
+    contextGraphId: id, nameHash: cgHash('retired-graph'), accessPolicy: 0, publishPolicy: 1,
+    owner: MOCK_DEFAULT_SIGNER, observedAtBlock: 0,
+  }, { source: 'event' });
+  const lookup = () => agent.resolveContextGraphOnChainIdReference('#' + id);
+  await expect(lookup()).resolves.toMatchObject({ kind: 'unavailable', onChainId: id });
+  const reads = vi.spyOn(chain, 'readContextGraphStorageRange');
+  await expect(lookup()).resolves.toMatchObject({ kind: 'unavailable', onChainId: id });
+  expect(reads).not.toHaveBeenCalled();
+  await agent.discoverContextGraphsFromStorage();
+  await expect(lookup()).resolves.toMatchObject({ kind: 'resolved', onChainId: id, nameHash });
+});

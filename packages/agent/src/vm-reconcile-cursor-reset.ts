@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { withKeyedLocks } from '@origintrail-official/dkg-publisher';
-import type { SelectedVmReconcileCursorRecord, SelectedVmReconcileCursorStore } from './dkg-agent-types.js';
+import type { DKGAgent } from './dkg-agent.js';
+import type { ObservedOnChainContextGraphFacts, OnChainContextGraphFacts } from './context-graph-storage-discovery.js';
+import type { ContextGraphSub, ResolvedDKGAgentConfig, SelectedVmReconcileCursorRecord, SelectedVmReconcileCursorStore } from './dkg-agent-types.js';
 
 // One generation per configured graph. A reader that overlaps any part
 // of replacement must retry, even if its old load completes after reset.
@@ -40,4 +42,56 @@ export async function saveSelectedCursor(
   await withKeyedLocks(locks, [key], async () => {
     if (current()) await store.saveSelectedVmReconcileCursor!(record);
   });
+}
+
+/** Hold the same guard across selected and subscription writes until
+ * discovery installs the new identity or abandons the checkpoint. */
+export async function resetReplacedGraphProgress({
+  agent, config, rows, deploymentId, incoming, previous, release, current,
+}: {
+  agent: DKGAgent;
+  config: ResolvedDKGAgentConfig;
+  rows: ReadonlyMap<string, ContextGraphSub>;
+  deploymentId?: string;
+  incoming: ObservedOnChainContextGraphFacts;
+  previous?: OnChainContextGraphFacts;
+  release: Array<() => void>;
+  current: () => boolean;
+}): Promise<boolean> {
+  const held = new Set<string>();
+  const retire = (id: string) => {
+    if (held.has(id)) return;
+    held.add(id);
+    release.push(beginCursorReset(agent, id));
+    agent.forceClearVmReconcileStateForContextGraph(id);
+  };
+  for (const id of Object.keys(config.rfc64CatalogExecutionPlan.selectedAuthority)) {
+    const nameHash = agent.contextGraphNameCommitment(id);
+    if (nameHash !== incoming.nameHash && nameHash !== previous?.nameHash) continue;
+    retire(id);
+    if (deploymentId) await saveSelectedCursor(config.selectedVmReconcileCursorStore, {
+      deploymentId, contextGraphId: id, onChainContextGraphId: incoming.onChainId, nameHash, watermark: 0,
+    }, current);
+    if (!current()) return false;
+  }
+  for (const [id, row] of rows) {
+    if (row.onChainId !== incoming.onChainId) continue;
+    retire(id);
+    const bound = () => current() && rows.get(id) === row;
+    const store = config.contextGraphSubscriptionStore;
+    if (row.subscribed || row.coreHosted) {
+      await agent.persistContextGraphSyncStateStrict(id, { ...row, lastReconciledOrdinal: 0 }, 'VM reconcile cursor', bound);
+    } else if (store) {
+      // Dormant rows retain their intent only in the store. Read inside
+      // the per-graph write queue so an unsubscribe cannot be resurrected.
+      await agent.enqueueContextGraphSubscriptionPersistWrite(id, async () => {
+        const saved = (await store.loadAll()).find(record => record.id === id);
+        if (bound() && saved?.onChainId === incoming.onChainId && (saved.subscribed || saved.coreHosted)) {
+          await store.save({ ...saved, lastReconciledOrdinal: 0 });
+        }
+      });
+    }
+    if (!bound()) return false;
+  }
+  return current();
 }

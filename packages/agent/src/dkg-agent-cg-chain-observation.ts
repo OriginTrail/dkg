@@ -32,7 +32,7 @@ import {
   type OnChainContextGraphObservation,
 } from './context-graph-storage-discovery.js';
 import { proveContextGraphReplacement } from './context-graph-replacement-proof.js';
-import { beginCursorReset, saveSelectedCursor } from './vm-reconcile-cursor-reset.js';
+import { resetReplacedGraphProgress } from './vm-reconcile-cursor-reset.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 
@@ -187,7 +187,10 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         const unchanged = () => this.onChainContextGraphFacts.get(record.contextGraphId) === previous;
         const release: Array<() => void> = [];
         try {
-          if (!unchanged() || !await this.resetReplacedGraphProgress(incoming, previous, release, anchor.signal) || !unchanged()) {
+          if (!unchanged() || !await resetReplacedGraphProgress({
+            agent: this, config: this.config, rows: this.subscribedContextGraphs, deploymentId: this.chain.deploymentId,
+            incoming, previous, release, current: () => !anchor.signal?.aborted && unchanged(),
+          }) || !unchanged()) {
             return { isNew: false, changed: false, checkpoint: 'defer' };
           }
           return this.applyObservedGraphFacts(incoming, options, 'replace');
@@ -214,35 +217,6 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     options: ObservationOptions,
   ): ContextGraphStorageDiscoveryApplyResult {
     return this.applyObservedGraphFacts(onChainContextGraphFactsFromObservation(observation), options, 'merge');
-  }
-
-  /** Finish both durable cursor resets before advancing discovery. A failed
-   * save leaves the prior checkpoint available for a complete replay. */
-  private async resetReplacedGraphProgress(
-    this: DKGAgent, incoming: ObservedOnChainContextGraphFacts, previous: OnChainContextGraphFacts | undefined,
-    release: Array<() => void>, signal?: AbortSignal,
-  ): Promise<boolean> {
-    const current = () => !signal?.aborted && this.onChainContextGraphFacts.get(incoming.onChainId) === previous;
-    for (const id of Object.keys(this.config.rfc64CatalogExecutionPlan.selectedAuthority)) {
-      const nameHash = this.contextGraphNameCommitment(id);
-      if (nameHash !== incoming.nameHash && nameHash !== previous?.nameHash) continue;
-      release.push(beginCursorReset(this, id));
-      this.forceClearVmReconcileStateForContextGraph(id);
-      const deploymentId = this.chain.deploymentId;
-      if (deploymentId) await saveSelectedCursor(this.config.selectedVmReconcileCursorStore, {
-        deploymentId, contextGraphId: id, onChainContextGraphId: incoming.onChainId, nameHash, watermark: 0,
-      }, current);
-      if (!current()) return false;
-    }
-    for (const [id, row] of this.subscribedContextGraphs) {
-      if (row.onChainId !== incoming.onChainId || (!row.subscribed && !row.coreHosted)) continue;
-      release.push(beginCursorReset(this, id));
-      this.forceClearVmReconcileStateForContextGraph(id);
-      const bound = () => current() && this.subscribedContextGraphs.get(id) === row;
-      await this.persistContextGraphSyncStateStrict(id, { ...row, lastReconciledOrdinal: 0 }, 'VM reconcile cursor', bound);
-      if (!bound()) return false;
-    }
-    return current();
   }
 
   private applyObservedGraphFacts(
@@ -273,11 +247,12 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
       // the canonical setter so in-flight work cannot advance the new row.
       for (const [id, row] of this.subscribedContextGraphs) {
         if (row.onChainId !== incoming.onChainId) continue;
-        // A proven storage replacement already invalidated the active cursor
-        // before saving zero. Event and inactive bindings still need eviction.
-        const persisted = replacedFork && (row.subscribed || row.coreHosted);
-        if (!persisted) this.forceClearVmReconcileStateForContextGraph(id);
-        this.setContextGraphSubscription(id, { ...row, lastReconciledOrdinal: 0 }, { persist: !persisted });
+        // An inactive projection can represent a saved subscription waiting
+        // for an activation slot. Never project that row as a deletion.
+        if (!replacedFork) this.forceClearVmReconcileStateForContextGraph(id);
+        this.setContextGraphSubscription(id, { ...row, lastReconciledOrdinal: 0 }, {
+          persist: !replacedFork && Boolean(row.subscribed || row.coreHosted),
+        });
       }
     }
     // The chain now says what this id commits: drop any binding it refutes
@@ -317,7 +292,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     const discard = replacedFork && previous && onChainContextGraphIdentityDiffers(previous, incoming);
     const changed = this.recordOnChainContextGraphFacts(discard ? undefined : previous, incoming);
     if (options.source === 'event') this.chainPoller?.recordAdmittedContextGraph(incoming, options.signal);
-    return { isNew: !knownBefore, changed, ...(replacedFork ? { checkpoint: 'replace' as const } : {}) };
+    return { isNew: !knownBefore, changed, checkpoint: decision };
   }
 
   /**

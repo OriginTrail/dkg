@@ -25,10 +25,11 @@ async function setup(selected = false) {
   let cursor: SelectedVmReconcileCursorRecord = {
     deploymentId: chain.deploymentId, contextGraphId: id, onChainContextGraphId: String(contextGraphId), nameHash, watermark: 19,
   };
-  const boot = async () => {
+  const boot = async (maxRehydratedContextGraphSubscriptions?: number) => {
     const node = await DKGAgent.create({
       name: 'Replacement' + agents.length, listenHost: '127.0.0.1', nodeRole: 'edge', chainAdapter: chain,
       rfc64CatalogActivation: { enabled: false }, contextGraphStorageDiscoveryStore: store,
+      maxRehydratedContextGraphSubscriptions,
       contextGraphSubscriptionStore: { save, loadAll: async () => [...subscriptions.values()],
         delete: async key => { subscriptions.delete(key); } },
       selectedVmReconcileCursorStore: {
@@ -51,7 +52,7 @@ async function setup(selected = false) {
     ...page, entries: [retired], anchorBlockNumber: page.anchorBlockNumber + 1,
   });
   await node.discoverContextGraphsFromStorage();
-  return { chain, id, node, page, retired, store, save, boot, cursor: () => cursor };
+  return { chain, id, node, page, retired, store, subscriptions, save, boot, cursor: () => cursor };
 }
 
 it('does not checkpoint a disputed timestamp supplied by a different backend', async () => {
@@ -259,4 +260,43 @@ it('blocks a subscription resolver and prior target while the zero save is pendi
   const restarted = await boot();
   expect(restarted.getSubscribedContextGraphs().get(id)?.lastReconciledOrdinal).toBe(0);
   expect((await restarted.resolveVmReconcileTarget(id)).watermarkBefore).toBe(0);
+});
+
+it('preserves a capped subscription while resetting its old watermark across recreation and restart', async () => {
+  const { chain, node, id, subscriptions, boot } = await setup();
+  const row = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
+  await node.persistDiscoveredContextGraphSubscriptionStrict(id, row);
+  const onChainHash = ethers.id('a-first');
+  const first = await chain.createOnChainContextGraph({ nameHash: onChainHash, accessPolicy: 0, publishPolicy: 1 });
+  node.subscribeToContextGraph('a-first');
+  const active = node.setContextGraphSubscription('a-first', {
+    ...node.getSubscribedContextGraphs().get('a-first')!, onChainId: String(first.contextGraphId), onChainHash,
+  });
+  await node.persistDiscoveredContextGraphSubscriptionStrict('a-first', active);
+  const capped = await boot(1);
+  expect(capped.getSubscribedContextGraphs().get(id)).toMatchObject({ subscribed: false, lastReconciledOrdinal: 19 });
+  const saved = subscriptions.get(id);
+  await capped.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(subscriptions.get(id)).toEqual({ ...saved, lastReconciledOrdinal: 0 });
+  expect(capped.getSubscribedContextGraphs().get(id)).toMatchObject({ subscribed: false, lastReconciledOrdinal: 0 });
+  const restarted = await boot();
+  expect(restarted.getSubscribedContextGraphs().get(id)).toMatchObject({ subscribed: true, lastReconciledOrdinal: 0 });
+});
+
+it('replays the subscription save after a partial reset of a selected and subscribed graph', async () => {
+  const { node, id, boot, save, subscriptions, cursor, store, page, retired } = await setup(true);
+  node.subscribeToContextGraph(id);
+  const row = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!,
+    onChainId: retired.contextGraphId, onChainHash: retired.nameHash!, lastReconciledOrdinal: 19 });
+  await node.persistDiscoveredContextGraphSubscriptionStrict(id, row);
+  save.mockRejectedValueOnce(new Error('second store offline'));
+  await expect(node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 })).rejects.toThrow('second store offline');
+  expect(cursor().watermark).toBe(0);
+  expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(19);
+  expect(await store.load()).toMatchObject({ entries: [{ createdAt: retired.createdAt }] });
+  const restarted = await boot();
+  await restarted.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(cursor().watermark).toBe(0);
+  expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(0);
+  expect(await store.load()).toMatchObject({ entries: [{ createdAt: page.entries[0]!.createdAt }] });
 });

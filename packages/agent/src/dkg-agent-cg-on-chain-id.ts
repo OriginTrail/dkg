@@ -41,8 +41,12 @@ const AS_GIVEN: ContextGraphIdAsGiven = Object.freeze({ kind: 'as-given' });
 type OnDemandStorageRead =
   | { readonly kind: 'entry' }
   | { readonly kind: 'absent'; readonly latestId: string }
-  | { readonly kind: 'unavailable'; readonly detail: string }
+  | { readonly kind: 'unavailable'; readonly detail: string; readonly identityConflict?: true }
   | { readonly kind: 'unsupported' };
+
+// Bind a dispute to the exact cached fact. A timeout on a second lookup
+// cannot revive it. Discovery replaces the object when it settles identity.
+const disputedFacts = new WeakMap<object, string>();
 
 /** In-flight ContextGraphStorage reads per agent, one per on-chain id. */
 const onChainIdReadFlights = new WeakMap<object, Map<string, Promise<OnDemandStorageRead>>>();
@@ -163,8 +167,13 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     // Discovery's facts answer offline. The live `ContextGraphCreated` event
     // alone does not say whether the graph is still active, so read then too.
     const known = this.onChainContextGraphFacts.get(onChainId);
+    const dispute = known && disputedFacts.get(known);
+    if (dispute) return { kind: 'unavailable', onChainId, detail: dispute };
     if (known === undefined || known.active === null) {
       const read = await this.readContextGraphStorageIdOnDemand(onChainId, options);
+      if (read.kind === 'unavailable' && read.identityConflict) {
+        return { kind: 'unavailable', onChainId, detail: read.detail };
+      }
       if (read.kind !== 'entry' && known === undefined) {
         // What the chain could not say, it cannot overrule.
         if (literalRow() !== undefined) return AS_GIVEN;
@@ -341,13 +350,17 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
       if (current && observation
         && onChainContextGraphIdentityDiffers(current, onChainContextGraphFactsFromObservation(observation))) {
         if (current.observedAtBlock === range.anchorBlockNumber) {
-          return { kind: 'unavailable', detail: 'Conflicting Context Graph identities at the same block' };
+          const detail = 'Conflicting Context Graph identities at the same block';
+          if (current.active === null) disputedFacts.set(current, detail);
+          return { kind: 'unavailable', identityConflict: true, detail };
         }
         if (current.observedAtBlock > range.anchorBlockNumber) return current.active != null
           ? { kind: 'entry' } : { kind: 'unavailable', detail: 'Newer Context Graph status is not known' };
         // Only discovery can prove a new identity and reset durable
         // progress. A detached read cannot install it ahead of that pass.
-        return { kind: 'unavailable', detail: 'Context Graph identity needs canonical refresh' };
+        const detail = 'Context Graph identity needs canonical refresh';
+        if (current.active === null) disputedFacts.set(current, detail);
+        return { kind: 'unavailable', identityConflict: true, detail };
       }
       if (!observation) {
         // Ids are sequential and never burned: above the latest id the graph
