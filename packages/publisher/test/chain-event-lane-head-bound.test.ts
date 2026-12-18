@@ -207,6 +207,58 @@ describe('chain event lane head bound', () => {
     ]);
   });
 
+  it.each(['NameClaimed', 'ContextGraphCreated'] as const)('dispatches %s but attests only creation', async type => {
+    const data = { contextGraphId: '14', accessPolicy: 0, nameHash: '0x' + 'AB'.repeat(32) };
+    const { adapter } = makeChain({ head: 50_000, events: [{ type, blockNumber: 49_998, data }] });
+    const seen: string[] = [];
+    const poller = new ChainEventPoller({
+      chain: adapter, publishHandler: makeHandler(), intervalMs: 60_000,
+      cursorPersistence: laneStore({ contextGraphDiscovery: 49_900 }).persistence,
+      onContextGraphCreated: async ({ contextGraphId, nameHash, signal }) => {
+        seen.push(contextGraphId);
+        poller.recordAdmittedContextGraph({ onChainId: contextGraphId, nameHash: nameHash ?? null, accessPolicy: 0 }, signal);
+      },
+    });
+    try {
+      await poller.start();
+      expect(await poller.initialContextGraphDiscovery()).toEqual({
+        completed: true, observations: type === 'NameClaimed' ? [] : [
+          { onChainId: '14', accessPolicy: 0, nameHash: data.nameHash.toLowerCase() },
+        ],
+      });
+      expect(seen).toEqual(['14']);
+    } finally { await poller.stop(); }
+  });
+
+  it('cannot resume a cancelled poll on the next generation after recovery initialization', async () => {
+    const { adapter, filters } = makeChain({ head: 50_000, events: [] });
+    const store = laneStore({ contextGraphDiscovery: 49_900 });
+    const handler = makeHandler();
+    let unblock!: () => void;
+    const pending = new Promise<void>(resolve => { unblock = resolve; });
+    let initializations = 0;
+    handler.initializePendingConfirmationRecovery = async () => {
+      // The poll begins after start's separate initialization.
+      if (++initializations === 2) await pending;
+    };
+    const poller = new ChainEventPoller({
+      chain: adapter, publishHandler: handler, intervalMs: 60_000,
+      cursorPersistence: store.persistence, onContextGraphCreated: async () => {},
+    });
+    try {
+      await poller.start();
+      const cancelled = poller.initialContextGraphDiscovery();
+      const stopping = poller.stop();
+      const restarting = poller.start();
+      unblock();
+      await Promise.all([stopping, restarting]);
+      expect(await cancelled).toEqual({ completed: false });
+      expect(await poller.initialContextGraphDiscovery()).toEqual({ completed: true, observations: [] });
+      expect(filters.filter(f => f.eventTypes?.includes('ContextGraphCreated'))).toHaveLength(1);
+      expect(store.saved.filter(x => x.lane === 'contextGraphDiscovery')).toEqual([{ lane: 'contextGraphDiscovery', block: 50_000 }]);
+    } finally { unblock(); await poller.stop(); }
+  });
+
   it.each(['complete', 'fail', 'stop'])('keeps startup discovery pending during initialization until %s', async outcome => {
     const { adapter } = makeChain({ head: () => 50_000, events: [] });
     const store = laneStore({ contextGraphDiscovery: 49_900 });

@@ -263,6 +263,7 @@ export class ChainEventPoller {
     try {
       this.publishHandler.resumePendingExpiry();
       await this.publishHandler.initializePendingConfirmationRecovery();
+      if (lifecycle.signal.aborted) return;
       await this.laneRunner.restoreCurrentlyActive(ctx);
     } catch (error) {
       if (this.pollLifecycle === lifecycle) {
@@ -286,18 +287,18 @@ export class ChainEventPoller {
       // 40k+ errors per file in `chain-event-poller-extra.test.ts`. The
       // chain is monotonic and the poll catches up via `MAX_RANGE`, so a
       // skipped tick is functionally identical to slightly longer cadence.
-      if (this.inFlightPoll) return;
-      this.inFlightPoll = this.poll().then(() => {})
+      if (this.inFlightPoll || lifecycle.signal.aborted) return;
+      this.inFlightPoll = this.poll(lifecycle.signal).then(() => {})
         .catch((err) => {
           const pollCtx = createOperationContext('system');
           this.log.error(pollCtx, `Poll failed: ${err instanceof Error ? err.message : String(err)}`);
         })
-        .finally(() => { this.inFlightPoll = null; });
+        .finally(() => { if (this.pollLifecycle === lifecycle) this.inFlightPoll = null; });
     }, this.intervalMs);
 
     // Run first poll immediately, and track it so `stop()` can await it.
     const attempt = this.collecting = { observations: new Map<string, InitialObservation>(), failed: false };
-    this.inFlightPoll = this.poll()
+    this.inFlightPoll = this.poll(lifecycle.signal)
       .then((completed): InitialDiscovery =>
         !lifecycle.signal.aborted && lifecycle === this.pollLifecycle && !attempt.failed
           && completed.has('contextGraphDiscovery')
@@ -347,6 +348,7 @@ export class ChainEventPoller {
       clearInterval(this.timer);
       this.timer = null;
     }
+    const lifecycle = this.pollLifecycle;
     this.running = false;
     if (!this.pollLifecycle.signal.aborted) {
       this.pollLifecycle.abort(new DOMException(
@@ -364,6 +366,7 @@ export class ChainEventPoller {
       try { await pending; } catch { /* already logged or swallowed */ }
     }
 
+    if (this.pollLifecycle !== lifecycle) return;
     await this.publishHandler.pausePendingExpiry();
     const ctx = createOperationContext('system');
     this.log.info(ctx, 'Chain event poller stopped');
@@ -449,11 +452,12 @@ export class ChainEventPoller {
     ];
   }
 
-  private async poll(): Promise<ReadonlySet<ChainEventPollerLane>> {
+  private async poll(signal = this.pollLifecycle.signal): Promise<ReadonlySet<ChainEventPollerLane>> {
     await this.publishHandler.initializePendingConfirmationRecovery();
+    signal.throwIfAborted();
     return withRpcRequestContext(
-      { requestClass: 'background', signal: this.pollLifecycle.signal },
-      () => this.laneRunner.poll(this.pollLifecycle.signal),
+      { requestClass: 'background', signal },
+      () => this.laneRunner.poll(signal),
     );
   }
 
@@ -506,7 +510,8 @@ export class ChainEventPoller {
     const creator = String(data['creator'] ?? data['owner'] ?? data['manager'] ?? '');
     const rawPolicy = data['accessPolicy'];
     const accessPolicy = Number(rawPolicy ?? 0);
-    const attempt = this.collecting;
+    signal?.throwIfAborted();
+    const attempt = event.type === 'ContextGraphCreated' ? this.collecting : undefined;
     const publishPolicy = data['publishPolicy'] == null ? undefined : Number(data['publishPolicy']);
     // OT-RFC-38 / LU-6 Phase B — surface the curator-committed wire id
     // verbatim. The EVM/mock adapters already normalise to a lowercase
@@ -542,7 +547,7 @@ export class ChainEventPoller {
       if (signal?.aborted) throw signal.reason;
       this.log.warn(ctx, `onContextGraphCreated callback failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      this.startupEvent = undefined;
+      if (attempt && this.collecting === attempt) this.startupEvent = undefined;
     }
   }
 

@@ -18,6 +18,14 @@ test('public and private receiver inputs round trip through canonical validation
   }
 });
 
+test('legacy single assets default to public and multi-asset inputs retain each entry', () => {
+  const base = { contextGraphId: wire.contextGraphId, onChainContextGraphId: wire.onChainContextGraphId, nameHash: wire.nameHash };
+  const decode = (input: object) => decodeLaunch('receiver', JSON.stringify({ ...base, ...input }), 'otp:20430');
+  assert.deepEqual(decode(mode.assets[0]), { ...wire, accessPolicy: 0 });
+  const assets = [mode.assets[0], { ...mode.assets[0], kaId: '2', assertionRoot: '0x' + '34'.repeat(32) }];
+  assert.deepEqual(decode({ accessPolicy: 1, assets }), { ...wire, assets });
+});
+
 test('only off launches choose a network and VM is receiver-only', () => {
   const vm = JSON.stringify(wire);
   assert.throws(() => decodeLaunch('author', vm), /receiver-only/);

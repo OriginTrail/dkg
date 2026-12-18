@@ -73,6 +73,9 @@ test('real adapter reports off despite inherited settings, and VM after loopback
     ].entries()) {
       const receiver = launchFixture('legacy-' + index, undefined, legacy);
       assert.equal((await receiver.waitForReady()).initialChainPoll, 'completed');
+      const result = await receiver.request('contextGraphOnChainIdReadback', 'legacy-read-' + index,
+        'operation-completed', { contextGraphId: mode.contextGraphId });
+      assert.equal(result.output, index === 0 ? mode.onChainContextGraphId : null);
       await receiver.stop('legacy-stop-' + index);
     }
     const duplicate = launchFixture('duplicate', 'duplicate');
