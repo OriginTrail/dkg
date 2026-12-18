@@ -114,7 +114,7 @@ function blankGraphGuard(graph: string, quads: readonly Quad[], index: number) {
     formatSparqlTerm(q.predicate, { position: 'predicate' }), term(q.object, 'object')].join(' ')));
   const target = 'GRAPH <' + assertSafeIri(graph) + '>';
   return ` FILTER EXISTS { ${target} { ${[...patterns].join(' . ')} } FILTER(${constraints.join(' && ')}) }
-    { SELECT (COUNT(*) AS ?size${index}) WHERE { ${target} { ?gs ?gp ?go } } }
+    { SELECT (COUNT(*) AS ?size${index}) WHERE { GRAPH <${assertSafeIri(graph)}> { ?gs ?gp ?go } } }
     FILTER(?size${index} = ${patterns.size})`;
 }
 

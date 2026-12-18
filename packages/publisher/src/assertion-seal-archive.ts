@@ -57,11 +57,9 @@ export async function readSealSnapshot(
   // One consistent read. A distinct template subject for each exact pair
   // preserves RDF terms (including torn rows) and scopes empty slots.
   const pairs = candidates.map(({ graph, subject }, i) =>
-    `(<${assertSafeIri(graph)}> <${assertSafeIri(subject)}> <urn:dkg:seal-slot:${i}>)`);
-  const read = await store.query(`CONSTRUCT { ?slot ?p ?o } WHERE {
-    VALUES (?g ?subject ?slot) { ${pairs.join(' ')} }
-    GRAPH ?g { ?subject ?p ?o }
-  }`);
+    `{ GRAPH <${assertSafeIri(graph)}> { <${assertSafeIri(subject)}> ?p ?o }
+       BIND(<urn:dkg:seal-slot:${i}> AS ?slot) }`);
+  const read = await store.query(`CONSTRUCT { ?slot ?p ?o } WHERE { ${pairs.join(' UNION ')} }`);
   if (read.type !== 'quads') throw new Error('Cannot verify assertion seal snapshot');
   for (const [i, { graph, subject }] of candidates.entries()) {
     const quads = read.quads.filter(q => q.subject === 'urn:dkg:seal-slot:' + i).map(q => ({ ...q, graph, subject }));
