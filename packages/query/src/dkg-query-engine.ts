@@ -48,7 +48,7 @@ import type {
 } from './query-engine.js';
 import {
   contextGraphDataUri, contextGraphLayerUri, MemoryLayer,
-  contextGraphSubGraphUri, contextGraphMetaUri, assertionLifecycleUri,
+  contextGraphSubGraphUri, contextGraphMetaUri,
   contextGraphPrivateUri, contextGraphSubGraphPrivateUri,
   assertSafeIri, escapeSparqlLiteral, validateSubGraphName,
   ASSERTION_NAMED_GRAPH_PREFIX,
@@ -92,6 +92,7 @@ import {
   type QueryStoreReadContext,
   type StoreReadLane,
 } from './query-store-read-context.js';
+import { resolveNamedDraft } from './working-memory-route.js';
 import { callerAbortReason, raceAgainstCallerAbort } from './caller-abort.js';
 import {
   assertNoMergedSemanticsWithoutView, isViewDatasetPlanCurrent, mergedViewDatasetPlan, planViewDataset,
@@ -114,6 +115,7 @@ interface ViewRoutingFacts {
   readonly fanOut: boolean;
   readonly subGraphs: Iterable<string>;
   readonly kaNumber?: bigint;
+  readonly storedAuthor?: string;
 }
 
 /** Carries a sample's merged plan into the engine's own read; private to this module, so no caller sets it. */
@@ -475,22 +477,10 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     const fanOut = !options.subGraphName && !options.verifiedGraph
       && !(view === 'working-memory' && options.assertionName);
     const subGraphs = fanOut ? await readRegisteredViewSubGraphs(contextGraphId, catalogReads.query) : [];
-    // Uniform layout (rc.17): a by-name working-memory read must target the per-KA
-    // graph `…/_working_memory/{addr}/{number}` the data was written to. Resolve the
-    // KA number from the `dkg:kaId` stamped on the lifecycle URN in `_meta` and pass
-    // it to resolveViewGraphs; without it the read falls back to the (empty) legacy
-    // name-keyed graph and returns nothing for newly created assertions.
-    let kaNumber: bigint | undefined;
-    if (view === 'working-memory' && options.assertionName && options.agentAddress) {
-      kaNumber = await this.resolveWorkingMemoryKaNumber(
-        contextGraphId,
-        options.agentAddress,
-        options.assertionName,
-        catalogReads,
-        options.subGraphName,
-      );
-    }
-    return { fanOut, subGraphs, kaNumber };
+    const draft = view === 'working-memory' && options.assertionName && options.agentAddress
+      ? await resolveNamedDraft(catalogReads, contextGraphId, options.agentAddress, options.assertionName, options.subGraphName)
+      : undefined;
+    return { fanOut, subGraphs, ...draft };
   }
 
   /**
@@ -502,12 +492,12 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     view: GetView,
     contextGraphId: string,
     options: QueryOptions,
-    { fanOut, subGraphs, kaNumber }: ViewRoutingFacts,
+    { fanOut, subGraphs, kaNumber, storedAuthor }: ViewRoutingFacts,
     reads: StoreReadLane,
     catalogReads: StoreReadLane,
   ): Promise<GraphCandidate[]> {
     const resolution = resolveViewGraphs(view, contextGraphId, {
-      agentAddress: options.agentAddress,
+      agentAddress: storedAuthor ?? options.agentAddress,
       agentAddressAliases: options.agentAddressAliases,
       verifiedGraph: options.verifiedGraph,
       assertionName: options.assertionName,
@@ -559,6 +549,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       for (const sub of subGraphs) {
         const subResolution = resolveViewGraphs(view, contextGraphId, {
           agentAddress: options.agentAddress,
+          agentAddressAliases: options.agentAddressAliases,
           subGraphName: sub,
         });
         await appendResolution(subResolution);
@@ -860,35 +851,6 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       }
     }
     return [...graphs];
-  }
-
-  /**
-   * Resolve a WM assertion's allocated KA number (`dkg:kaId`) off its lifecycle URN
-   * in `_meta`, for single-graph by-name reads under the uniform layout. Returns
-   * `undefined` for an unallocated draft (legacy name-keyed graph fallback). Mirrors
-   * the publisher's `resolveKaNumber`.
-   */
-  private async resolveWorkingMemoryKaNumber(
-    contextGraphId: string,
-    agentAddress: string,
-    assertionName: string,
-    reads: StoreReadLane,
-    subGraphName?: string,
-  ): Promise<bigint | undefined> {
-    // Mirror the writer (`assertionFinalize`): the `dkg:kaId` stamp lives in the
-    // ROOT `_meta` graph, but keyed by the SUB-GRAPH-AWARE lifecycle URN
-    // (`urn:dkg:assertion:{cg}:{sub}:{addr}:{name}`). Omitting the sub-graph
-    // segment here made every sub-graph by-name lookup miss (Codex on PR #1132).
-    const urn = assertionLifecycleUri(contextGraphId, agentAddress, assertionName, subGraphName);
-    const metaGraph = contextGraphMetaUri(contextGraphId);
-    const res = await reads.query(
-      `SELECT ?n WHERE { GRAPH <${metaGraph}> { <${urn}> <http://dkg.io/ontology/kaId> ?n } } LIMIT 1`,
-    );
-    if (res.type === 'bindings' && res.bindings.length > 0) {
-      const m = res.bindings[0]['n']?.match(/(\d+)/);
-      if (m) return BigInt(m[1]);
-    }
-    return undefined;
   }
 
   private async resolveScopedContentGraphDiscovery(

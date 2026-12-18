@@ -113,7 +113,6 @@ import {
 import { PrivateContentStore, createTripleStore, type TripleStore, type TripleStoreConfig, type Quad, type LargeLiteralStorageConfig } from '@origintrail-official/dkg-storage';
 import { EVMChainAdapter, NoChainAdapter, enrichEvmError, buildKnowledgeAssetUal, type EVMAdapterConfig, type ChainAdapter, type CreateContextGraphParams, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult, type TxResult, type V10PublishingConvictionAccountInfo } from '@origintrail-official/dkg-chain';
 import {
-  resolveAssertionReadAuthor,
   DKGPublisher, PublishHandler, SharedMemoryHandler, UpdateHandler, ChainEventPoller, AccessHandler, AccessClient,
   PublishJournal, StaleWriteError,
   ACKCollector, StorageACKHandler,
@@ -142,7 +141,7 @@ import {
 import { ethers } from 'ethers';
 import { join } from 'node:path';
 import {
-  DKGQueryEngine, QueryHandler, QUERY_CATALOG_MAX_RESPONSE_BYTES, readWithinCatalogLimit,
+  DKGQueryEngine, QueryHandler,
   validateReadOnlySparql,
   type QueryRequest, type QueryResponse, type QueryAccessConfig, type LookupType,
 } from '@origintrail-official/dkg-query';
@@ -604,14 +603,8 @@ export class QueryMethods extends DKGAgentBase {
     // when no wallet exists. Authenticated targets were selected above.
     const targetWmAddress =
       agentAddressStr ?? (opts.view === 'working-memory' ? (this.defaultAgentAddress ?? this.peerId) : undefined);
-    // Authorize before resolving the stored case-sensitive graph spelling.
-    const { contextGraphId: wmGraph, assertionName } = opts;
-    if (assertionName !== undefined && typeof assertionName !== 'string') throw new TypeError('assertionName must be a string');
-    const effectiveWmAddress = opts.view === 'working-memory' && wmGraph && assertionName && targetWmAddress
-      ? await readWithinCatalogLimit(() => resolveAssertionReadAuthor(this.store, wmGraph, targetWmAddress, assertionName, opts.subGraphName, {
-        preferExact: true, signal: opts.signal, priority: opts.priority,
-        maxResponseBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES, maxLiteralHydrationBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES,
-      })) : targetWmAddress;
+    if (opts.assertionName !== undefined && typeof opts.assertionName !== 'string') throw new TypeError('assertionName must be a string');
+    // Physical draft routing belongs to the engine, inside the snapshot-trust check.
     // PR #1107 review (🟡): the wallet address and the peerId are TWO graph
     // namespaces for the SAME identity (the node default agent) — legacy
     // drafts live under peerId, rc.17+ drafts under the EVM wallet. Whenever
@@ -620,7 +613,7 @@ export class QueryMethods extends DKGAgentBase {
     // only emitted when the target IS the default agent (per
     // `canonicaliseWmId`), so A-1 isolation is unaffected.
     const wmAddressAliases = opts.view === 'working-memory'
-      ? resolveWmIdentity(effectiveWmAddress).aliases : undefined;
+      ? resolveWmIdentity(targetWmAddress).aliases : undefined;
 
     const budget = publicQueryBudget(opts.maxResponseBytes);
     const execute = () => {
@@ -641,7 +634,7 @@ export class QueryMethods extends DKGAgentBase {
       ...budget,
       maxLiteralHydrationBytes: opts.maxLiteralHydrationBytes,
       view: opts.view, semantics: opts.semantics,
-      agentAddress: effectiveWmAddress,
+      agentAddress: targetWmAddress,
       agentAddressAliases: wmAddressAliases,
       verifiedGraph: opts.verifiedGraph,
       assertionName: opts.assertionName,

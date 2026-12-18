@@ -70,7 +70,9 @@ function namedCli(node: LiveDaemon, token: string, contextGraph: string, name: s
 }
 
 const called = 'guide-called-cli';
-async function guideExample(example: 'operator' | 'agent', token?: string, sparql = request.sparql, inherited?: string, owner?: string, target = daemon, subgraph?: string) {
+async function guideExample(example: 'operator' | 'agent', {
+  token, sparql = request.sparql, inherited, owner, target = daemon, subgraph,
+}: { token?: string; sparql?: string; inherited?: string; owner?: string; target?: LiveDaemon; subgraph?: string }) {
   const root = resolve(import.meta.dirname, '../../..');
   const script = join(root, 'docs/use-dkg/working-memory/read-' + example + '-working-memory.sh');
   expect(existsSync(join(target.home, 'auth.token'))).toBe(true);
@@ -122,7 +124,7 @@ it('preserves legacy named reads while the CLI selects the authenticated wallet 
     expect(walletToken.length).toBeGreaterThan(0);
     const replies = async (target: Scope) =>
       (await select(wallet, 'agent-context', documentedChatQuery, target)).map(row => row.reply);
-    const history = await guideExample('operator', migrated.token, undefined, undefined, legacyPeer, migrated);
+    const history = await guideExample('operator', { token: migrated.token, owner: legacyPeer, target: migrated });
     expect(history.stdout).toContain('legacy reply');
     expect(history.stdout).not.toContain('wallet reply');
     expect(await replies(scope)).toEqual(['"legacy reply"']);
@@ -132,6 +134,16 @@ it('preserves legacy named reads while the CLI selects the authenticated wallet 
     const { stdout } = await namedCli(migrated, walletToken, 'agent-context', 'chat-turns', documentedChatQuery);
     expect(stdout).toContain('wallet reply');
     expect(stdout).not.toContain('legacy reply');
+    await post(migrated, '/api/sub-graph/create', { contextGraphId: 'agent-context', subGraphName: 'code' });
+    await post(wallet, '/api/knowledge-assets', {
+      contextGraphId: 'agent-context', name: 'wallet-code', subGraphName: 'code', finalize: false,
+      quads: [{ subject: 'urn:wallet:code', predicate: 'urn:note', object: '"wallet nested"' }],
+    });
+    const all = await promisify(execFile)(process.execPath, [
+      resolve(import.meta.dirname, '../dist/cli.js'), 'query', 'agent-context', '--working-memory',
+      '-q', 'SELECT ?value WHERE { <urn:wallet:code> <urn:note> ?value }',
+    ], { env: { ...process.env, DKG_HOME: migrated.home, DKG_API_PORT: 'home', DKG_AUTH_TOKEN: walletToken }, timeout: 30_000 });
+    expect(all.stdout).toContain('wallet nested');
   } finally {
     await stopLiveDaemon(migrated);
   }
@@ -165,17 +177,17 @@ it('reads a completed chat reply through HTTP and the built CLI file command', a
     .filter(row => row.user === JSON.stringify(userMessage));
   expect(rows.map(row => row.reply)).toEqual([JSON.stringify(assistantReply)]);
   const other = await register('operator-env-override');
-  await expect(guideExample('operator', undefined, undefined, other.token))
+  await expect(guideExample('operator', { inherited: other.token }))
     .rejects.toMatchObject({ code: 1, stderr: expect.not.stringContaining(called) });
   // Both the inherited token and home token can authenticate. A bad
   // supplied token must fail, even when both fallbacks are present.
-  await expect(guideExample('operator', 'invalid-operator', undefined, daemon.token))
+  await expect(guideExample('operator', { token: 'invalid-operator', inherited: daemon.token }))
     .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining(called) });
-  const { stdout, stderr } = await guideExample('operator', daemon.token!, undefined, other.token);
+  const { stdout, stderr } = await guideExample('operator', { token: daemon.token, inherited: other.token });
   expect(stderr).toContain(called);
   expect(stdout).toContain(rows[0].turn);
   expect(stdout.split('\n').filter(line => line.includes(userMessage))).toEqual([expect.stringContaining(assistantReply)]);
-  const nested = await guideExample('operator', daemon.token, undefined, undefined, undefined, daemon, 'code');
+  const nested = await guideExample('operator', { token: daemon.token, subgraph: 'code' });
   expect(nested.stdout.split('\n').filter(line => line.includes(userMessage))).toEqual([expect.stringContaining('Nested only')]);
   expect(nested.stdout).not.toContain(assistantReply);
 }, 60_000);
@@ -243,10 +255,10 @@ describe('registered agent drafts', () => {
   it('prints the second agent’s draft through the real CLI client', async () => {
     const response = await post(bob, '/api/query', { ...request, contextGraphId: graph });
     expect(response.result.bindings).toEqual([{ s: second, p: 'urn:note', o: '"second"' }]);
-    const { stdout, stderr } = await guideExample('agent', bob.token, 'SELECT ?draftValue WHERE { <urn:note:second> <urn:note> ?draftValue }');
+    const { stdout, stderr } = await guideExample('agent', { token: bob.token, sparql: 'SELECT ?draftValue WHERE { <urn:note:second> <urn:note> ?draftValue }' });
     expect(stderr).toContain(called);
     for (const blank of [undefined, '  \t ', '\u00a0\u2003\ufeff']) {
-      const run = guideExample('agent', blank);
+      const run = guideExample('agent', { token: blank });
       await expect(run).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('Set AGENT_TOKEN') });
       await expect(run).rejects.toMatchObject({ stderr: expect.not.stringContaining(called) });
     }

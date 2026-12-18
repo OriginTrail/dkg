@@ -79,17 +79,11 @@ export async function readAssertionLifecycleCandidates(
   });
 }
 
-type AuthorReadOptions = Pick<import('@origintrail-official/dkg-storage').TripleStoreQueryOptions,
-  'signal' | 'priority' | 'maxResponseBytes' | 'maxLiteralHydrationBytes'> & { preferExact?: boolean };
-
 /** Resolve historical lifecycle spelling without changing stored subjects or mutation lanes. */
 export async function resolveAssertionReadAuthor(
   store: TripleStore, contextGraphId: string, author: string, name: string, subGraphName?: string,
-  options?: AuthorReadOptions,
 ): Promise<string> {
   if (!/^0x[0-9a-fA-F]{40}$/.test(author)) return author;
-  const { preferExact, ...read } = options ?? {};
-  read.signal?.throwIfAborted();
   const expected = assertSafeIri(assertionLifecycleUri(contextGraphId, author, name, subGraphName));
   const suffix = `:${name}`;
   const prefix = expected.slice(0, -author.length - suffix.length);
@@ -104,8 +98,7 @@ export async function resolveAssertionReadAuthor(
       FILTER(STRENDS(STR(?subject), "${escapeSparqlLiteral(suffix)}"))
       FILTER(LCASE(STR(?subject)) = "${escapeSparqlLiteral(expected.toLowerCase())}")
     }
-  } ORDER BY DESC(?subject = <${expected}>) LIMIT 2`, { ...read, source: 'publisher.assertion.read-author' });
-  read.signal?.throwIfAborted();
+  } LIMIT 2`, { source: 'publisher.assertion.read-author' });
   if (result.type !== 'bindings') throw corrupt();
   const authors = new Set<string>();
   for (const row of result.bindings) {
@@ -116,9 +109,7 @@ export async function resolveAssertionReadAuthor(
     if (storedAuthor.toLowerCase() !== author.toLowerCase()) throw corrupt();
     authors.add(storedAuthor);
   }
-  // An exact named read preserves the original case-sensitive draft. Mutations
-  // still require one unambiguous owner, even when a spelling matches exactly.
-  if (preferExact && authors.has(author)) return author;
+  // Publisher operations require one unambiguous lifecycle owner.
   if (authors.size > 1) throw corrupt();
   // An absent lifecycle retains the existing exact legacy-graph read behavior.
   return authors.values().next().value ?? author;
