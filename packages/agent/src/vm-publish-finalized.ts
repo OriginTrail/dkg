@@ -259,6 +259,11 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       ),
     });
 
+    // A signer can call back into a lifecycle mutation. Obtain its signature
+    // outside the pinned locks, then re-read the exact seal and head inside.
+    const preparedAttestation = pin !== undefined && operationPlan.kind === 'update'
+      ? await this._buildPrecomputedUpdateAttestationForSeal(packedKaId, seal, publisher)
+      : undefined;
     const revalidatePin = async (owner?: PinnedUpdateOwner) => {
       // Payload loading can race discard or another promotion. Recheck inside
       // the same store-scoped lane used by lifecycle writers before submitting.
@@ -288,7 +293,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       let result: PublishResult;
       if (operationPlan.kind === 'update') {
         result = await executeSealedKnowledgeAssetVmUpdate({
-          host: this, publisher, seal, packedKaId, contextGraphId,
+          host: this, publisher, seal, packedKaId, contextGraphId, preparedAttestation,
           publicQuads: canonicalSwmQuads, privateQuads: canonicalPrivateQuads,
           privateRoot: privateMerkleRoot, scope: graphScope,
           updateOptions: {

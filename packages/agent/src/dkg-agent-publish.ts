@@ -3361,8 +3361,12 @@ export class PublishMethods extends DKGAgentBase {
       });
     }
 
-    await commitFinalized(kaUal, authorAddress, assertionVersion.toString(), merkleRoot,
+    const commit = () => commitFinalized(kaUal, authorAddress, assertionVersion.toString(), merkleRoot,
       () => this.store.insert(sealQuads));
+    if (freshNumber !== undefined) {
+      await this.publisher.withAvailableAssertionSlot(
+        contextGraphId, name, authorAddress, opts?.subGraphName, freshNumber, commit);
+    } else await commit();
 
     return {
       ...(guard ? { guardedOutcome: 'sealed' as const } : {}),

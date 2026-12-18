@@ -1574,6 +1574,17 @@ export class DKGPublisher implements Publisher {
     return withKeyedLocks(this.writeLocks, keys, fn);
   }
 
+  /** Coordinate first-time finalize reservations with ordinary creation. */
+  withAvailableAssertionSlot<T>(
+    contextGraphId: string, name: string, author: string, subGraphName: string | undefined, number: bigint,
+    commit: () => Promise<T>,
+  ): Promise<T> {
+    return this.withWriteLocks([assertionAllocationLockKey(contextGraphId, author, subGraphName)], async () => {
+      await assertKaSlotOwnershipAvailable(this.store, contextGraphId, author, name, number, subGraphName);
+      return commit();
+    });
+  }
+
   /** Keep the validated local promotion stable through submission and consumption.
    * The callback must use the lock-owned clear operation to avoid re-entering the lane. */
   withPinnedAssertionPublish<T>(

@@ -71,6 +71,20 @@ describe('signed creation through pinned publication', () => {
       expect.objectContaining({ p: ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT }),
       expect.objectContaining({ p: 'http://dkg.io/ontology/kaId', o: expect.stringMatching(/^"7"/) }),
     ]) });
+    if (lane === 'signer') {
+      const opts = { agentAddress: wallet.address };
+      const signed = { ...opts, preSignedAuthorAttestation: {
+        address: wallet.address, reservedKaId,
+        signature: { r: ethers.getBytes(sig.r), vs: ethers.getBytes(sig.yParityAndS) },
+      } };
+      await agent.assertion.create(CG_ID, 'other-slot', opts);
+      await agent.assertion.write(CG_ID, 'other-slot', quads, opts);
+      const read = () => agent.store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+      const intact = await read();
+      await expect(agent.assertion.finalize(CG_ID, 'other-slot', signed)).rejects.toMatchObject({ code: 'KA_SLOT_ALREADY_CLAIMED' });
+      expect(await read()).toEqual(intact);
+      await expect(agent.assertion.finalize(CG_ID, ASSERTION_NAME, signed)).resolves.toMatchObject({ eip712Digest: result.body.eip712Digest });
+    }
     if (!useSigner) {
       expect(await agent.assertion.query(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address }))
         .toEqual([expect.objectContaining({ object: '"other"' })]);
@@ -192,6 +206,23 @@ describe('signed creation through pinned publication', () => {
         object: JSON.stringify(head.publicQuadsDigest) };
       const altered = { ...digest, object: JSON.stringify(workspacePublicQuadsDigest([{ ...quads[0]!, object: '"other"' }])) };
       const mint = vi.spyOn(chain, 'createKnowledgeAssets');
+      const locator = await agent.store.query(`SELECT ?g WHERE { GRAPH <${digest.graph}> {
+        <${digest.subject}> <http://dkg.io/ontology/publicSnapshotGraph> ?g } }`);
+      const graph = locator.type === 'bindings' && locator.bindings[0]?.g;
+      if (!graph) throw new Error('missing operation snapshot');
+      const damaged = { ...quads[0]!, object: '"damaged"', graph };
+      const stage = vi.spyOn(agent.publisher, 'stageKnowledgeAssetSharedWorkingMemoryV1');
+      await agent.store.insert([damaged]);
+      try {
+        expect((await resolveKnowledgeAssetWorkspaceHead(input))?.publicQuadsDigest).toBe(head.publicQuadsDigest);
+        const corrupt = await post('vm/publish-pinned', publish);
+        expect(corrupt.status).toBeGreaterThanOrEqual(400);
+        expect(stage).toHaveBeenCalledWith(expect.objectContaining({ reuseExistingOperation: 'verify-only' }));
+        expect(mint).not.toHaveBeenCalled();
+      } finally {
+        stage.mockRestore();
+        await agent.store.delete([damaged]);
+      }
       await agent.store.delete([digest]);
       await agent.store.insert([altered]);
       try {
@@ -382,6 +413,29 @@ describe('signed creation through pinned publication', () => {
       ...(named ? {} : { accessPolicy: 'allowList' as const, allowedPeers }) });
     const retry = { ...publish, expectedAuthorDigest: finalized.body.eip712Digest,
       expectedShareOperationId: promotion.shareOperationId };
+    if (named) {
+      const subject = contextGraphAssertionUri(CG_ID, spelling, ASSERTION_NAME, subGraphName);
+      const graph = contextGraphMetaUri(CG_ID);
+      const rows = await agent.store.query(`CONSTRUCT { <${subject}> ?p ?o } WHERE { GRAPH <${graph}> { <${subject}> ?p ?o } }`);
+      if (rows.type !== 'quads' || !rows.quads.length) throw new Error('missing update seal');
+      const prepare = agent._buildPrecomputedUpdateAttestationForSeal.bind(agent);
+      const signer = vi.spyOn(agent, '_buildPrecomputedUpdateAttestationForSeal').mockImplementationOnce(async (...args) => {
+        const attestation = await prepare(...args);
+        await agent.publisher.clearAssertionSeal(CG_ID, ASSERTION_NAME, spelling, subGraphName);
+        return attestation;
+      });
+      const send = vi.spyOn(agent, 'update');
+      try {
+        const stale = await post('vm/publish-pinned', retry);
+        expect(signer).toHaveBeenCalledOnce();
+        expect(stale).toMatchObject({ status: 409, body: { code: 'PUBLISH_INTENT_STALE' } });
+        expect(send).not.toHaveBeenCalled();
+      } finally {
+        signer.mockRestore();
+        send.mockRestore();
+        await agent.store.insert(rows.quads.map(row => ({ ...row, graph })));
+      }
+    }
     const ack = vi.fn(async () => { throw new Error('temporary ACK failure'); });
     const provider = vi.spyOn(agent, 'createV10UpdateACKProvider').mockReturnValueOnce(ack);
     const updates = vi.spyOn(agent, 'update');

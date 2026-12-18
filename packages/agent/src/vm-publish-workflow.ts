@@ -35,8 +35,9 @@ export async function executeSealedKnowledgeAssetVmUpdate(input: {
   privateRoot?: Uint8Array;
   scope: { ual: string; assertionVersion: string };
   updateOptions: SealedVmUpdateOptions;
+  preparedAttestation?: Awaited<ReturnType<SealedVmUpdateHost['_buildPrecomputedUpdateAttestationForSeal']>>;
 }): Promise<PublishResult> {
-  const precomputedUpdateAttestation = await input.host._buildPrecomputedUpdateAttestationForSeal(
+  const precomputedUpdateAttestation = input.preparedAttestation ?? await input.host._buildPrecomputedUpdateAttestationForSeal(
     input.packedKaId, input.seal, input.publisher,
   );
   return input.host.update(input.packedKaId, input.contextGraphId,
