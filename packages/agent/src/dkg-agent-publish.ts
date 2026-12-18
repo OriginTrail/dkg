@@ -43,7 +43,7 @@ import { signAuthorTypedDataCompact, type WorkspaceGossipSigner } from './extern
 import { externalAuthorSignerFor, heldAuthorSigner, registeredAgentAuthorSigner } from './author-signer.js';
 import { nodeHeldAuthorEnabled, nodeHeldDefaultAuthor, nodeHeldRosterSender } from './node-held-author.js';
 import { DKGPublisher, computeFlatKCRootV10 as computeFlatKCRoot, computePrivateRootV10 as computePrivateRoot, skolemizeKnowledgeAssetParts, assertNoKnowledgeAssetPayloadNamedGraphs, assertValidPrecomputedUpdateAttestation, isReservedSubject, canonicalPublishPayload, generatedPrivateCatalogTripleKeys, resolveKnowledgeAssetOperationPublicQuads, KnowledgeAssetOperationPublicSnapshotNotFoundError, TripleStoreAsyncLiftPublisher, type PublishOptions, type UpdateOptions, type PublishResult, type PhaseCallback, type CASCondition, KA_ID_PRED, RESERVED_UAL_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishRecoveryInput, createResolveCurrentWorkspaceGossipPayload, parseEncodedWorkspaceGossipPayload, type ConfirmWorkspaceGossipBeforeCommit, type EncodedWorkspaceGossipPayload, type PrepareWorkspaceGossip } from '@origintrail-official/dkg-publisher';
-import { pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
+import { readAssertionScopedQuads, pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { join } from 'node:path';
 
@@ -2638,12 +2638,7 @@ export class PublishMethods extends DKGAgentBase {
     },
   ): Promise<void> {
     const [publicDraft, privateDraft] = await Promise.all([
-      this.publisher.assertionQuery(
-        contextGraphId,
-        name,
-        agentAddress,
-        opts?.subGraphName,
-      ),
+      this.publisher.assertionQuery(contextGraphId, name, agentAddress, opts?.subGraphName, 'exact'),
       this.publisher.assertionQueryPrivate(
         contextGraphId,
         name,
@@ -2784,12 +2779,11 @@ export class PublishMethods extends DKGAgentBase {
     //    for a private CG is injected ONLY AFTER this validation (below), so a
     //    catalog-only assertion (zero user-authored quads) is correctly
     //    rejected here rather than slipping through on the catalog quad alone.
-    const rawQuads = await this.publisher.assertionQuery(
-      contextGraphId,
-      name,
-      agentAddress,
-      opts?.subGraphName,
-    );
+    // A signed reservation has already selected the exact lifecycle and
+    // graph. Generic address lookup can conflate two historical KA slots.
+    const rawQuads = opts?.preSignedAuthorAttestation || existingSeal
+      ? await readAssertionScopedQuads(this.store, sourceWmGraphUri)
+      : await this.publisher.assertionQuery(contextGraphId, name, agentAddress, opts?.subGraphName);
     let rawPrivateQuads = await this.publisher.assertionQueryPrivate(
       contextGraphId,
       name,

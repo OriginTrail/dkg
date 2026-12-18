@@ -221,6 +221,13 @@ describe('signed creation through pinned publication', () => {
       expect(competing.status, JSON.stringify(competing.body)).toBe(201);
       expect(competing.body.authorDigest).not.toBe(expectedAuthorDigest);
     }
+    const historical = wallet.address === wallet.address.toLowerCase()
+      ? '0x' + wallet.address.slice(2).toUpperCase() : wallet.address.toLowerCase();
+    if (scoped && !atomic) {
+      await agent.publisher.assertionCreate(CG_ID, ASSERTION_NAME, historical, subGraphName, {
+        allocateKaNumber: async () => ({ number: 17n, reservedUal: `did:dkg:mock:31337/${historical}/17` }),
+      });
+    }
     let expectedShareOperationId = created.body.shareOperationId;
     if (!atomic) {
       const conflict = await post('wm/finalize', { ...signed, preSignedAuthorAttestation: {
@@ -418,12 +425,19 @@ describe('signed creation through pinned publication', () => {
         await vi.waitFor(() => expect(mint).toHaveBeenCalledOnce());
         const second = post('vm/publish-pinned', publish);
         await vi.waitFor(() => expect(entered).toHaveBeenCalledTimes(2));
+        const marker = vi.spyOn(agent.publisher, 'hasSwmShareComplete');
+        const ordinary = agent.publishFromFinalizedAssertion(CG_ID, ASSERTION_NAME, { agentAddress: spelling, subGraphName })
+          .catch(error => error);
+        await vi.waitFor(() => expect(marker).toHaveBeenCalled());
+        marker.mockRestore();
         release();
         expect(await first).toMatchObject({ status: 200 });
+        expect(await ordinary).toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
         expect(await second).toMatchObject({ status: 409, body: { code: 'PUBLISH_INTENT_STALE' } });
         expect(mint).toHaveBeenCalledOnce();
       } finally { release(); entered.mockRestore(); mint.mockRestore(); }
     } else {
+      if (scoped && !atomic) vi.spyOn(agent, 'resolveFinalizedAssertionPublishAuthor').mockResolvedValueOnce(historical);
       const published = await post('vm/publish-pinned', publish);
       expect(published.status, JSON.stringify(published.body)).toBe(200);
     }

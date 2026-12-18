@@ -7798,9 +7798,11 @@ export class DKGPublisher implements Publisher {
     name: string,
     agentAddress: string,
     subGraphName?: string,
+    selection: 'resolve' | 'exact' = 'resolve',
   ): Promise<Quad[]> {
     DKGPublisher.validateOptionalSubGraph(subGraphName);
-    const storedAuthor = await resolveAssertionReadAuthor(this.store, contextGraphId, agentAddress, name, subGraphName);
+    const storedAuthor = selection === 'exact' ? agentAddress
+      : await resolveAssertionReadAuthor(this.store, contextGraphId, agentAddress, name, subGraphName);
     return this.assertionScopedQuads(await this.wmGraphUri(contextGraphId, storedAuthor, name, subGraphName));
   }
 

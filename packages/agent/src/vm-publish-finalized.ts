@@ -12,7 +12,7 @@ import { latestShareOperationId, matchesPromotedShare } from './vm-publish-workf
 import { sealedAttestation, sealedAuthorDigest } from './sealed-author-digest.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
-import { validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { readSignedFinalizeCandidates, validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 
@@ -47,7 +47,37 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
         clearSharedMemoryAfter, publisherOverride, ...decoded } as FinalizedAssertionVmPublishOptions;
     }
     const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
-    const agentAddress = await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
+    const metaGraph = contextGraphMetaUri(contextGraphId);
+
+    const readResidentSeal = async (assertionUri: string) => {
+      const result = await this.store.query(
+        `CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${metaGraph}> { <${assertionUri}> ?p ?o } }`,
+        { source: 'agent.vmPublish.seal' },
+      );
+      return parseAssertionSealQuads(result.type === 'quads' ? result.quads : [], assertionUri);
+    };
+    let agentAddress = await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
+    // Author selection establishes the wallet. A digest can disambiguate
+    // stored spellings of that wallet, never select a different wallet.
+    if (decoded && /^0x[0-9a-f]{40}$/i.test(agentAddress)) {
+      const lanes = await readSignedFinalizeCandidates(this.store, contextGraphId, agentAddress, name, opts?.subGraphName);
+      if (lanes.length > 1) {
+        const matches: typeof lanes = [];
+        for (const lane of lanes) {
+          const number = lane.record.number;
+          if (number === undefined || lane.phase === 'discarded' || lane.author.toLowerCase() !== agentAddress.toLowerCase()) continue;
+          const candidate = contextGraphAssertionUri(contextGraphId, lane.author, name, opts?.subGraphName);
+          const active = await readResidentSeal(candidate);
+          if (active && sealedAuthorDigest(active, (BigInt(agentAddress) << 96n) | number) === decoded.expectedAuthorDigest) {
+            matches.push(lane);
+          }
+        }
+        if (matches.length !== 1 || lanes.filter(lane => lane.record.number === matches[0]!.record.number).length !== 1) {
+          throw Object.assign(new Error('Cannot select a unique pinned reservation'), { code: 'PUBLISH_INTENT_STALE' });
+        }
+        agentAddress = matches[0]!.author;
+      }
+    }
     const publisher = opts?.publisherOverride ?? this.publisher;
     const assertionUri = contextGraphAssertionUri(
       contextGraphId,
@@ -55,16 +85,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       name,
       opts?.subGraphName,
     );
-    const metaGraph = contextGraphMetaUri(contextGraphId);
-
-    // 1. Read the seal from _meta.
-    const readSeal = async () => {
-      const result = await this.store.query(
-        `CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${metaGraph}> { <${assertionUri}> ?p ?o } }`,
-        { source: 'agent.vmPublish.seal' },
-      );
-      return parseAssertionSealQuads(result.type === 'quads' ? result.quads : [], assertionUri);
-    };
+    const readSeal = () => readResidentSeal(assertionUri);
     const seal = await readSeal();
     if (!seal) {
       throw new Error(
@@ -429,10 +450,19 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
 
       return result;
     };
-    const result = pin === undefined
-      ? await submit(() => publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName))
-      : await this.withPinnedVmPublishLocks(contextGraphId, packedKaId, publisher, name, agentAddress,
-          opts?.subGraphName, graphScope.ual, submit);
+    const ordinary = () => submit(() => publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName));
+    const result = pin !== undefined
+      ? await this.withPinnedVmPublishLocks(contextGraphId, packedKaId, publisher, name, agentAddress,
+          opts?.subGraphName, graphScope.ual, submit)
+      : operationPlan.kind === 'update' ? await ordinary()
+      : await withRootlessUpdateLock(contextGraphId, packedKaId, undefined, async () => {
+          // A pinned mint may have consumed this share while we waited.
+          if (!await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName)
+            || !isDeepStrictEqual(await readSeal(), seal)) {
+            throw Object.assign(new Error('The full share changed before mint'), { code: 'PUBLISH_INTENT_STALE' });
+          }
+          return ordinary();
+        });
 
     await afterConfirmedGraphScopedVmPublishV1(this, {
       status: result.status,
