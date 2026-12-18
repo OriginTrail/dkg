@@ -2991,6 +2991,27 @@ describe('approved member read while its own proof is disturbed', () => {
       .delete(CONTEXT_GRAPH_ID);
   });
 
+  it('refuses an expired delegation when the second live lookup finishes', async () => {
+    const { checkCallerReadAccess } = await import('../src/context-graph-read-observation.js');
+    const start = 2_000_000_000_000;
+    const fixture = await approvedBareNameReplicaFixture({
+      delegationIssuedAt: start - 1_000, delegationExpiresAt: start + 1,
+    });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    let reads = 0;
+    Object.assign(Reflect.get(fixture.receiver, 'chain'), {
+      resolveContextGraphIdsByNameHashes: async ([key]: string[]) => {
+        if (++reads === 2) clock.mockReturnValue(start + 1);
+        return new Map([[key, null]]);
+      },
+    });
+    try {
+      const result = await checkCallerReadAccess(fixture.receiver, CONTEXT_GRAPH_ID, fixture.memberAddress, new AbortController().signal);
+      expect(reads).toBe(2);
+      expect(result).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
+    } finally { clock.mockRestore(); }
+  });
+
   it('checks the live roster after a finalized miss even when replica evidence refuses fallback', async () => {
     const fixture = await approvedBareNameReplicaFixture({
       registrationStatus: 'registered', registeredMetaOnChainIds: ['106'],

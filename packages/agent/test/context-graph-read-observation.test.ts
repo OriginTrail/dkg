@@ -251,9 +251,9 @@ it('requires a usable current lookup and propagates chain uncertainty', async ()
 it('tests the endpoint holdings on a confirmed miss and preserves unrelated outages', async () => {
   const { api, check } = replica();
   api.keepsContextGraphLocally.mockReturnValue(false);
-  api.discovery.mockResolvedValue({ kind: 'finalized-absence', fallback: {
+  api.discovery.mockResolvedValue({ kind: 'absence', fallback: async () => ({
     kind: 'unavailable', reason: 'finalized-name-absence-unaccepted',
-  } });
+  }) });
   const graph = 'wallet/' + caller;
   api.contextGraphExists.mockResolvedValue(true); // ontology only
   expect(await check(graph)).toEqual({ outcome: 'refused' });
@@ -346,6 +346,30 @@ it.each([null, 12n])('withholds a positive finalized name when the current resul
   lookup.mockResolvedValueOnce(9n).mockResolvedValueOnce(changed);
   expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'chain-name-binding-unavailable' });
   expect(live).toHaveBeenCalledTimes(1);
+});
+
+it('observes revocation on a separate live roster read even after the first grant', async () => {
+  const { api, live } = replica();
+  api.discovery.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 9n });
+  live.mockResolvedValue({ active: true, accessPolicy: 1 });
+  const roster = vi.fn().mockResolvedValueOnce([caller]).mockResolvedValueOnce([]);
+  Object.assign(api.chain, { getContextGraphParticipantAgents: roster });
+  expect(await checkCallerReadAccess(api as never, '9', caller, new AbortController().signal)).toEqual({ outcome: 'refused' });
+  expect(roster).toHaveBeenCalledTimes(2);
+});
+
+it('distinguishes an unavailable legacy gate from a genuinely empty gate', async () => {
+  const { api, check } = replica();
+  api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
+  api.discovery.mockResolvedValue({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
+  const gate = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([]);
+  Object.assign(api, {
+    isPrivateContextGraph: async () => true, getExplicitAccessPolicy: async () => 'private',
+    getContextGraphAgentGateAddresses: gate,
+  });
+  expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'local-agent-authority-unavailable' });
+  expect(gate).toHaveBeenCalledWith(id, expect.objectContaining({ requireAvailable: true }));
+  expect(await check()).toEqual({ outcome: 'refused' });
 });
 
 it('aborts a queued fallback roster read and discards a late grant', async () => {

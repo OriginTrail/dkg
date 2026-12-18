@@ -88,13 +88,25 @@ describe('daemon admission control (real node, maxInFlightRequests=1)', () => {
     const registered = await postJson(d, '/api/agent/register', { name: 'read-cap-agent', framework: 'test' });
     expect(registered.status).toBeLessThan(300);
     const headers = { Authorization: `Bearer ${registered.body.authToken}` };
-    const url = `${d.base}/api/context-graph/read-cap-fixture/read-access`;
-    const results = await Promise.all(Array.from({ length: 50 }, async () => {
+    const url = `${d.base}/api/context-graph/${SYSTEM_CONTEXT_GRAPHS.ONTOLOGY}/read-access`;
+    const read = async () => {
       const response = await fetch(url, { headers });
       return { status: response.status, retryAfter: response.headers.get('retry-after'), body: await response.text() };
-    }));
+    };
+    const first = await read();
+    expect(first.status).toBe(200);
+    expect(JSON.parse(first.body)).toMatchObject({ canRead: true, authority: 'system' });
+    // System authority is synchronous. Overlap these reads with store-backed
+    // queries so even a fast daemon holds the single slot across I/O.
+    const [queries, results] = await Promise.all([
+      burst(d, 40), Promise.all(Array.from({ length: 50 }, read)),
+    ]);
+    expect(queries.some(r => r.status === 200)).toBe(true);
     expect(results).toContainEqual({ status: 503, retryAfter: '1', body: SHED_BODY });
-    expect(results.some(r => r.status === 401)).toBe(false);
+    expect(unexpected(results)).toEqual([]);
+    const followUp = await fetch(url, { headers });
+    expect(followUp.status).toBe(200);
+    expect(await followUp.json()).toMatchObject({ canRead: true });
   }, 60_000);
 
   it('sheds concurrent over-capacity requests with 503 + Retry-After, then recovers', async () => {

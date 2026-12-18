@@ -82,6 +82,7 @@ export type RegisteredContextGraphAuthorityUnavailable =
       dependency?: ContextGraphReadAuthorityDependency;
       /** Set by the producers of `finalized-name-absence-unaccepted` that classify their `detail`. */
       detailCode?: ContextGraphFinalizedAbsenceDetailCode;
+      requireLocalHoldings?: true;
     };
 
 /** Explicit non-applicability proof, separate from legacy read fallbacks. */

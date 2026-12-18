@@ -59,6 +59,7 @@ export type SettledContextGraphReadAuthorityDecision = ContextGraphReadAuthority
 export interface UnavailableContextGraphReadAuthorityDecision extends ContextGraphReadAuthorityDecisionFields {
   outcome: 'unavailable';
   dependency: ContextGraphReadAuthorityDependency;
+  requireLocalHoldings?: true;
   /** The registered authority's classified detail, where it names one; for diagnostics only. */
   detailCode?: ContextGraphFinalizedAbsenceDetailCode;
 }
@@ -234,6 +235,7 @@ export function unavailableContextGraphReadAuthorityDecision(
   dependency: ContextGraphReadAuthorityDependency,
   onChainId?: bigint,
   detailCode?: ContextGraphFinalizedAbsenceDetailCode,
+  requireLocalHoldings?: true,
 ): UnavailableContextGraphReadAuthorityDecision {
   return {
     outcome: 'unavailable',
@@ -243,6 +245,7 @@ export function unavailableContextGraphReadAuthorityDecision(
     ...(onChainId === undefined ? {} : { onChainId }),
     dependency,
     ...(detailCode === undefined ? {} : { detailCode }),
+    ...(requireLocalHoldings ? { requireLocalHoldings } : {}),
   };
 }
 
@@ -319,6 +322,7 @@ async function resolveReadAuthorityFromRegistration(
       registeredContextGraphAuthorityUnavailableDependency(registeredAuthority),
       registeredAuthority.onChainId,
       'detailCode' in registeredAuthority ? registeredAuthority.detailCode : undefined,
+      'requireLocalHoldings' in registeredAuthority ? registeredAuthority.requireLocalHoldings : undefined,
     );
   }
   if (registeredAuthority.kind === 'public') {

@@ -24,7 +24,7 @@ export async function observeCallerReadAccess(
     const grant = await agent.resolveCallerReadEvidence(id, caller, signal);
     signal.throwIfAborted();
     if (grant.outcome === 'unavailable') {
-      if (grant.reason === 'finalized-name-absence-unaccepted' && !await holdsReadAccessGraph(agent, id, signal)) {
+      if (grant.requireLocalHoldings && !await holdsReadAccessGraph(agent, id, signal)) {
         return { outcome: 'refused' as const };
       }
       return { outcome: 'unavailable' as const, decision: grant };
