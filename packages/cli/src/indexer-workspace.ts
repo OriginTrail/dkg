@@ -14,7 +14,7 @@ interface PkgInfo {
   deps: [string, unknown][];
 }
 
-export async function discoverWorkspace(repoRoot: string, roots: readonly string[]) {
+export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<string, ReadonlyMap<string, T>>) {
   const packages: PkgInfo[] = [];
 
   const workspaceYaml = join(repoRoot, 'pnpm-workspace.yaml');
@@ -87,11 +87,11 @@ export async function discoverWorkspace(repoRoot: string, roots: readonly string
     if (isExcluded(relative(root, directory))) return;
     if (pkgDir !== directory) aliases.set(pkgDir, directory);
     if (visited.has(directory)) return;
-    visited.add(directory);
     const pkg = manifest.value;
     const pkgPath = relative(root, directory) || '.';
     const name = typeof pkg.name === 'string' ? pkg.name.trim() : '';
     if (!name && pkgPath !== '.') return;
+    visited.add(directory);
     if (name) workspacePkgNames.add(name);
     const deps = Object.entries({ ...Object(pkg.dependencies), ...Object(pkg.devDependencies) });
     packages.push({ name, path: pkgPath, deps });
@@ -116,14 +116,14 @@ export async function discoverWorkspace(repoRoot: string, roots: readonly string
   }
 
   // Finish ownership and alias discovery before enumerating any files.
-  const scanRoots = new Map<string, string>();
+  const plan: { owner: string; start: string; direct: boolean; routes: ReadonlyMap<string, T> }[] = [];
   async function boundary(candidate: string, owner: string) {
     if (candidate === owner) return false;
     if (visited.has(candidate) || candidate === repoRoot) return true;
     const { kind } = await inspectManifest(candidate);
     return kind === 'package' || kind === 'invalid';
   }
-  async function prepareRoot(dir: string, route: string) {
+  async function prepareRoot(dir: string, route: string, routes: ReadonlyMap<string, T>) {
     const scanRoot = join(dir, route);
     if (!existsSync(scanRoot)) return;
     const canonical = await checkedPath(scanRoot);
@@ -134,10 +134,13 @@ export async function discoverWorkspace(repoRoot: string, roots: readonly string
         if (await boundary(parent, dir)) return;
       }
     }
-    scanRoots.set(scanRoot, canonical);
+    // The recursive repository walk covers physical roots. Checked
+    // aliases can still lead into a hidden directory that walk skips.
+    if (dir === repoRoot && route !== '.' && canonical === scanRoot) return;
+    plan.push({ owner: dir, start: canonical, direct: route === '.' && dir !== repoRoot, routes });
   }
   for (const pkg of packages) {
-    for (const route of roots) await prepareRoot(join(repoRoot, pkg.path), route);
+    for (const [route, routes] of roots) await prepareRoot(join(repoRoot, pkg.path), route, routes);
   }
 
   function canonicalTarget(file: string): string {
@@ -156,18 +159,20 @@ export async function discoverWorkspace(repoRoot: string, roots: readonly string
   }
   return {
     canonicalTarget,
-    async *scanPackage(dir: string, root: string, extensions: Pick<Set<string>, 'has'>) {
-      const canonical = scanRoots.get(join(dir, root));
-      if (!canonical) return;
-      // The recursive repository scan already covered physical roots. Only
-      // explicit checked aliases need a second entry into that tree.
-      if (dir === repoRoot && root !== '.' && canonical === join(dir, root)) return;
-      yield* walkFiles(canonical, extensions, async (candidate, entries) => {
-        // Workspace members also own direct entry points at package level.
-        if (root === '.' && dir !== repoRoot && candidate !== dir) return true;
-        if (candidate === dir || !entries.some(entry => entry.name === 'package.json')) return false;
-        return boundary(candidate, dir);
-      });
+    async *scanSources() {
+      const seen = new Set<string>();
+      for (const { start, owner, direct, routes } of plan) {
+        const files = walkFiles(start, routes, async (candidate, entries) => {
+          if (direct && candidate !== owner) return true;
+          if (candidate === owner || !entries.some(entry => entry.name === 'package.json')) return false;
+          return boundary(candidate, owner);
+        });
+        for await (const file of files) {
+          if (seen.has(file)) continue;
+          seen.add(file);
+          yield { file, owner, extractor: routes.get(extname(file))! };
+        }
+      }
     },
     packages: packages.map(({ deps, ...pkg }) => ({
       ...pkg,

@@ -88,7 +88,7 @@ function moduleBaseQuads(identity: SourceIdentity, lineCount: number): Quad[] {
 
 async function indexPackages(repoRoot: string) {
   const quads: Quad[] = [];
-  const { packages: selected, scanPackage, canonicalTarget } = await discoverWorkspace(repoRoot, [...PACKAGE_ROUTES.keys()]);
+  const { packages: selected, scanSources, canonicalTarget } = await discoverWorkspace(repoRoot, PACKAGE_ROUTES);
   // Root identity must survive adding a workspace member and must not
   // conflate unrelated checkouts with the same private package name.
   const key = checkoutKey(repoRoot, selected.find(pkg => pkg.path === '.')?.name);
@@ -112,7 +112,7 @@ async function indexPackages(repoRoot: string) {
     }
   }
 
-  return { packages, quads, scanPackage, canonicalTarget, prefix };
+  return { packages, quads, scanSources, canonicalTarget, prefix };
 }
 
 // ---------------------------------------------------------------------------
@@ -608,7 +608,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   const solidityAst = options.solidityAst ?? false;
 
   repoRoot = await realpath(repoRoot);
-  const { packages, quads: pkgQuads, scanPackage, canonicalTarget, prefix } = await indexPackages(repoRoot);
+  const { packages, quads: pkgQuads, scanSources, canonicalTarget, prefix } = await indexPackages(repoRoot);
   allQuads.push(...pkgQuads);
 
   // Discover every selected Solidity source before reading compiler output.
@@ -619,17 +619,17 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
     if (sources.has(file)) return;
     sources.set(file, { identity: sourceIdentity(repoRoot, file, owner), extractor });
   }
+  // Preserve the public package/language emission order across scan routes.
+  const grouped = new Map(packages.map(pkg => [pkg.dir,
+    new Map(CODE_EXTRACTORS.map(extractor => [extractor, [] as string[]] as const)),
+  ] as const));
+  for await (const { file, owner, extractor } of scanSources()) {
+    if (!file.endsWith('.d.ts')) grouped.get(owner)!.get(extractor)!.push(file);
+  }
   for (const pkg of packages) {
-    const groups = new Map(CODE_EXTRACTORS.map(extractor => [extractor, [] as string[]] as const));
-    for (const [root, routes] of PACKAGE_ROUTES) {
-      for await (const file of scanPackage(pkg.dir, root, routes)) {
-        if (file.endsWith('.d.ts')) continue;
-        const extractor = routes.get(extname(file));
-        const group = extractor && groups.get(extractor);
-        group?.push(file);
-      }
+    for (const [extractor, files] of grouped.get(pkg.dir)!) {
+      for (const file of files) register(file, pkg, extractor);
     }
-    for (const [extractor, files] of groups) for (const file of files) register(file, pkg, extractor);
   }
 
   // Include documents before resolving any import so their definition and

@@ -212,6 +212,7 @@ describe('indexSolidityBuildInfo', () => {
     Object.assign(token, { baseContracts: [{ baseName: { name: 'Child', referencedDeclaration: 110 } }] });
     const members = 'nodes' in token ? token.nodes! : [];
     const debit = members.find(n => n.id === 60)!;
+    Object.assign(debit, { parameters: { parameters: [{ typeDescriptions: { typeString: 'uint256' } }] } });
     // Only the parent's artifact has the nested function definition.
     Object.assign(token, { nodes: members.filter(n => n.id !== 60) });
     // The excluded source deliberately collides with Token's symbol IDs.
@@ -223,71 +224,105 @@ describe('indexSolidityBuildInfo', () => {
     return { info, ast, token, debit };
   }
 
-  it.each(['regex', 'parent', 'competing', 'competing-first', 'removed'])('keeps AST and fallback ownership disjoint with %s artifacts', async mode => {
-    const solidityAst = mode !== 'regex';
+  it('remaps IDs from a discarded alias in the same compilation to the selected overload', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-same-build-'));
+    try {
+      const nested = 'contracts/Child.sol';
+      const alias = 'contracts/alias/Child.sol';
+      const { info, ast, token, debit } = crossFileBuild(alias);
+      Object.assign(info.output.sources, {
+        [nested]: { ast: { ...ast, absolutePath: nested, nodes: [{ ...token, name: 'Child', id: 210,
+          baseContracts: [], nodes: [{ ...debit, id: 160 }] }] } },
+      });
+      await write(join(root, 'artifacts/build-info/input.json'), JSON.stringify(info));
+      const owner = { dir: root, packageId: 'pkg:own', prefix: '' };
+      const sources = new Map(['contracts/Token.sol', nested].map(path => {
+        const file = join(root, path);
+        return [file, sourceIdentity(root, file, owner)] as const;
+      }));
+      const { byFile } = await indexSolidityBuildInfo(root, [owner], sources,
+        path => path === join(root, alias) ? join(root, nested) : path);
+      const target = byFile.get(join(root, 'contracts/Token.sol'))!.find(q => q.predicate === pred('calls'))!.object;
+      expect(target).toBe('symbol:contracts/Child.sol/fn/_debit#160');
+      expect(byFile.get(join(root, nested))!.some(q => q.subject === target && q.object === typeOf('Function'))).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  async function nestedBuild(root: string, artifact: 'parent' | 'competing' | 'removed') {
+    const child = 'contracts/nested';
+    const source = 'contracts/Token.sol';
+    const nested = child + '/' + source;
+    const sibling = 'contracts/Sibling.sol';
+    await write(join(root, sibling), 'contract Sibling {}');
+    const unselected = 'contracts/ignore/contracts/Other.sol';
+    await write(join(root, 'package.json'), '{"name":"parent"}');
+    await write(join(root, 'pnpm-workspace.yaml'), "packages: ['.', 'contracts/nested']");
+    await write(join(root, child, 'package.json'), '{"name":"child"}');
+    await write(join(root, 'contracts/ignore/package.json'), '{"name":"ignore"}');
+    await write(join(root, source), 'contract Token {}');
+    await write(join(root, nested), 'contract Child {}');
+    await write(join(root, unselected), 'contract Other {}');
+    await write(join(root, 'contracts/Fresh.sol'), 'contract Fresh {}');
+    const { info, ast, token, debit } = crossFileBuild(nested, unselected);
+    for (const filename of ['a.json', 'b.json'])
+      await write(join(root, 'artifacts/build-info', filename), JSON.stringify(info));
+    if (artifact !== 'parent') {
+      const overload = { ...debit, id: 60, parameters: { parameters: [{ typeDescriptions: { typeString: 'address' } }] } };
+      const nodes = artifact === 'competing' ? [overload, { ...debit, id: 160 }] : [overload];
+      const own = { ...ast, absolutePath: source, nodes: [
+        { ...token, name: 'SiblingContract', id: 310, baseContracts: [], nodes: [{ ...debit, id: 260 }] },
+        { ...token, name: 'Child', id: 210, baseContracts: [], nodes },
+      ] };
+      await write(join(root, child, 'artifacts/build-info/own.json'), JSON.stringify({ output: { sources: { [source]: { ast: own } } } }));
+    }
+    const independent = buildInfoFixture();
+    Object.assign(independent.output, { sources: {
+      [sibling]: { ast: { ...ast, absolutePath: sibling, nodes: [
+        { ...token, id: 110, name: 'Sibling', baseContracts: [], nodes: [] },
+      ] } },
+    } });
+    await write(join(root, 'artifacts/build-info/c.json'), JSON.stringify(independent));
+    return { child, source, nested, sibling, unselected, info };
+  }
+
+  it.each([false, true])('ranks fresh compiler inputs with child first %s', async childFirst => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-compiler-order-'));
+    try {
+      const { child, source, nested, info } = await nestedBuild(root, 'competing');
+      const parentOwner = { dir: root, packageId: 'pkg:parent', prefix: '' };
+      const childOwner = { dir: join(root, child), packageId: 'pkg:child', prefix: '' };
+      const parentFile = join(root, source);
+      const childFile = join(root, nested);
+      const sources = new Map([[parentFile, sourceIdentity(root, parentFile, parentOwner)],
+        [childFile, sourceIdentity(root, childFile, childOwner)]]);
+      const order = childFirst ? [childOwner, parentOwner] : [parentOwner, childOwner];
+      const calls = async () => (await indexSolidityBuildInfo(root, order, sources)).byFile.get(parentFile)!
+        .filter(q => q.predicate === pred('calls')).map(q => q.object);
+      expect(await calls()).toEqual(['symbol:' + nested + '/fn/_debit#160']);
+      const file = join(root, child, 'artifacts/build-info/own.json');
+      const own = JSON.parse(await (await import('node:fs/promises')).readFile(file, 'utf8'));
+      const stale = { input: { sources: { [source]: { content: 'contract Stale {}' } } } };
+      await write(file, JSON.stringify({ ...own, ...stale }));
+      expect(await calls()).toEqual(['symbol:' + nested + '/fn/_debit#60']);
+      await write(file, JSON.stringify(own));
+      const verified = { ...info, input: { sources: { [nested]: { content: 'contract Child {}' } } } };
+      const parentBuild = join(root, 'artifacts/build-info/a.json');
+      await write(parentBuild, JSON.stringify(verified));
+      expect(await calls()).toEqual(['symbol:' + nested + '/fn/_debit#60']);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    { solidityAst: false, artifact: 'parent', contracts: 4, target: null },
+    { solidityAst: true, artifact: 'parent', contracts: 4, target: 60 },
+    { solidityAst: true, artifact: 'competing', contracts: 5, target: 160 },
+    { solidityAst: true, artifact: 'removed', contracts: 5, target: null },
+  ] as const)('keeps ownership with $artifact artifacts (AST $solidityAst)', async ({ solidityAst, artifact, contracts, target }) => {
     const root = await mkdtemp(join(tmpdir(), 'dkg-nested-ast-'));
     try {
-      const child = 'contracts/nested';
-      const source = 'contracts/Token.sol';
-      const nested = child + '/' + source;
-      const sibling = 'contracts/Sibling.sol';
-      await write(join(root, sibling), 'contract Sibling {}');
-      const unselected = 'contracts/ignore/contracts/Other.sol';
-      await write(join(root, 'package.json'), '{"name":"parent"}');
-      await write(join(root, 'pnpm-workspace.yaml'), mode === 'competing-first'
-        ? "packages: ['contracts/nested', '.']" : "packages: ['.', 'contracts/nested']");
-      await write(join(root, child, 'package.json'), '{"name":"child"}');
-      await write(join(root, 'contracts/ignore/package.json'), '{"name":"ignore"}');
-      await write(join(root, source), 'contract Token {}');
-      await write(join(root, nested), 'contract Child {}');
-      await write(join(root, unselected), 'contract Other {}');
-      await write(join(root, 'contracts/Fresh.sol'), 'contract Fresh {}');
-      const { info, ast, token, debit } = crossFileBuild(nested, unselected);
-      for (const filename of ['a.json', 'b.json'])
-        await write(join(root, 'artifacts/build-info', filename), JSON.stringify(info));
-      if (mode.startsWith('competing') || mode === 'removed') {
-        const overload = { ...debit, id: 60, parameters: { parameters: [{ typeDescriptions: { typeString: 'address' } }] } };
-        const nodes = mode.startsWith('competing') ? [overload, { ...debit, id: 160 }] : [overload];
-        const own = { ...ast, absolutePath: source, nodes: [
-          { ...token, name: 'SiblingContract', id: 310, baseContracts: [], nodes: [{ ...debit, id: 260 }] },
-          { ...token, name: 'Child', id: 210, baseContracts: [], nodes },
-        ] };
-        await write(join(root, child, 'artifacts/build-info/own.json'), JSON.stringify({ output: { sources: { [source]: { ast: own } } } }));
-      }
-      const independent = buildInfoFixture();
-      Object.assign(independent.output, { sources: {
-        [sibling]: { ast: { ...ast, absolutePath: sibling, nodes: [
-          { ...token, id: 110, name: 'Sibling', baseContracts: [], nodes: [] },
-        ] } },
-      } });
-      await write(join(root, 'artifacts/build-info/c.json'), JSON.stringify(independent));
-      // The workspace root is always discovered first. Exercise both actual
-      // build orders directly as well as the end-to-end workspace read.
-      if (mode.startsWith('competing')) {
-        const parentOwner = { dir: root, packageId: 'pkg:parent', prefix: '' };
-        const childOwner = { dir: join(root, child), packageId: 'pkg:child', prefix: '' };
-        const parentFile = join(root, source);
-        const childFile = join(root, nested);
-        const sources = new Map([[parentFile, sourceIdentity(root, parentFile, parentOwner)],
-          [childFile, sourceIdentity(root, childFile, childOwner)]]);
-        const order = mode === 'competing-first' ? [childOwner, parentOwner] : [parentOwner, childOwner];
-        const calls = async () => (await indexSolidityBuildInfo(root, order, sources)).byFile.get(parentFile)!
-          .filter(q => q.predicate === pred('calls')).map(q => q.object);
-        expect(await calls()).toEqual(['symbol:' + nested + '/fn/_debit#160']);
-        const file = join(root, child, 'artifacts/build-info/own.json');
-        const own = JSON.parse(await (await import('node:fs/promises')).readFile(file, 'utf8'));
-        const stale = { input: { sources: { [source]: { content: 'contract Stale {}' } } } };
-        await write(file, JSON.stringify({ ...own, ...stale }));
-        expect(await calls()).toEqual(['symbol:' + nested + '/fn/_debit#60']);
-        await write(file, JSON.stringify(own));
-        const verified = { ...info, input: { sources: { [nested]: { content: 'contract Child {}' } } } };
-        const parentBuild = join(root, 'artifacts/build-info/a.json');
-        await write(parentBuild, JSON.stringify(verified));
-        expect(await calls()).toEqual(['symbol:' + nested + '/fn/_debit#60']);
-        await write(parentBuild, JSON.stringify(info));
-      }
+      const { source, nested, sibling, unselected } = await nestedBuild(root, artifact);
       const result = await indexRepository(root, { solidityAst });
-      expect(result.contractCount).toBe(solidityAst && (mode.startsWith('competing') || mode === 'removed') ? 5 : 4);
+      expect(result.contractCount).toBe(contracts);
       expect(result.moduleCount).toBe(4);
       const owners = result.quads.filter(q => q.subject.startsWith('file:') && q.predicate === pred('containedIn'));
       const parent = result.quads.find(q => q.object === typeOf('Package') && q.subject !== 'pkg:child')!.subject;
@@ -299,9 +334,9 @@ describe('indexSolidityBuildInfo', () => {
       expect(result.quads.some(q => q.object === typeOf('StateVariable'))).toBe(solidityAst);
       if (solidityAst) {
         const targets = (relation: string) => result.quads.filter(q => q.predicate === pred(relation)).map(q => q.object);
-        const callee = 'symbol:' + nested + '/fn/_debit#' + (mode.startsWith('competing') ? 160 : 60);
+        const callee = 'symbol:' + nested + '/fn/_debit#' + (target ?? 60);
         expect(result.quads.filter(q => q.predicate === pred('calls')).map(q => [q.subject, q.object]))
-          .toEqual(mode === 'removed' ? [] : [['symbol:' + prefix + source + '/fn/transfer#50', callee]]);
+          .toEqual(target === null ? [] : [['symbol:' + prefix + source + '/fn/transfer#50', callee]]);
         expect(result.quads.filter(q => q.subject === callee && q.object === typeOf('Function'))).toHaveLength(1);
         expect(targets('inherits')).toEqual(['symbol:' + nested + '/contract/Child']);
         expect(targets('usesModifier')).toEqual(['symbol:' + prefix + source + '/modifier/onlyOwner#40']);

@@ -177,6 +177,7 @@ describe('indexRepository', () => {
   it('applies exclusions before scanning regardless of their position in an inline list', async () => {
     await write(join(repoRoot, 'packages/skip/package.json'), '{"name":"excluded"}');
     await write(join(repoRoot, 'packages/skip/src/only.ts'), 'export function hidden() {}');
+    await symlink(join(repoRoot, 'packages/skip'), join(repoRoot, 'packages/alias'), 'junction');
     for (const selectors of ["'packages/*', '!packages/skip'", "'!packages/s*', 'packages/*', 'packages/skip'"]) {
       await write(join(repoRoot, 'pnpm-workspace.yaml'), 'packages: [' + selectors + ']');
       const result = await indexRepository(repoRoot);
@@ -275,7 +276,7 @@ describe('indexRepository', () => {
   });
 
   it('keeps module scopes inside the selected package and separates an unnamed root from root', async () => {
-    await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['.', 'packages/app', 'packages/*']");
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['.', 'src', 'packages/app', 'packages/app/src', 'packages/*']");
     await write(join(repoRoot, 'package.json'), JSON.stringify({
       private: true, dependencies: { root: '^1', linked: 'workspace:*', external: '^2' },
     }));

@@ -173,14 +173,13 @@ interface Declaration {
 // Register the same URI the emitter will actually define. Stage references
 // separately until all selected definitions across compilations are known.
 function declareSymbol(
-  ctx: IndexContext, node: AstNode, contract: string, kind: string, name: string,
+  ctx: IndexContext, node: AstNode, contract: string, kind: string, name: string, types: readonly (string | null)[] = [],
 ) {
   if (!Number.isSafeInteger(node.id)) throw new Error('Missing declaration ID');
-  const { types, display } = decodeParameters(node.parameters as AstNode | undefined);
   const base = ctx.identity.symbolUri(name || '_', kind);
   const target = kind === 'contract' ? base : base + '#' + node.id;
   ctx.symbols.push({ id: node.id, kind, target, key: JSON.stringify([contract, kind, name, types]) });
-  return { target, display };
+  return { target };
 }
 
 function emitSourceQuads(ctx: IndexContext, src: SourceUnit, repoRelPath: string): void {
@@ -273,7 +272,8 @@ function emitStateVariableQuads(ctx: IndexContext, node: AstNode, cUri: string, 
 
 function emitEventQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, contract: string): void {
   const e = node as AstNode & { name?: string; parameters?: AstNode };
-  const { target: u, display: params } = declareSymbol(ctx, node, contract, 'event', e.name ?? '_');
+  const { types, display: params } = decodeParameters(e.parameters);
+  const { target: u } = declareSymbol(ctx, node, contract, 'event', e.name ?? '_', types);
   emit(ctx, t(ctx, u, RDF_TYPE_IRI, typeUri('Event')));
   if (e.name) emit(ctx, t(ctx, u, predUri('name'), literal(e.name)));
   emit(ctx, t(ctx, u, predUri('definedIn'), modUri));
@@ -287,7 +287,8 @@ function emitEventQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: 
 
 function emitErrorQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, contract: string): void {
   const e = node as AstNode & { name?: string; parameters?: AstNode };
-  const { target: u, display: params } = declareSymbol(ctx, node, contract, 'error', e.name ?? '_');
+  const { types, display: params } = decodeParameters(e.parameters);
+  const { target: u } = declareSymbol(ctx, node, contract, 'error', e.name ?? '_', types);
   emit(ctx, t(ctx, u, RDF_TYPE_IRI, typeUri('Error')));
   if (e.name) emit(ctx, t(ctx, u, predUri('name'), literal(e.name)));
   emit(ctx, t(ctx, u, predUri('definedIn'), modUri));
@@ -299,7 +300,8 @@ function emitErrorQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: 
 
 function emitModifierQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, contract: string): void {
   const m = node as AstNode & { name?: string; parameters?: AstNode; virtual?: boolean };
-  const { target: u, display: params } = declareSymbol(ctx, node, contract, 'modifier', m.name ?? '_');
+  const { types, display: params } = decodeParameters(m.parameters);
+  const { target: u } = declareSymbol(ctx, node, contract, 'modifier', m.name ?? '_', types);
   emit(ctx, t(ctx, u, RDF_TYPE_IRI, typeUri('Modifier')));
   if (m.name) emit(ctx, t(ctx, u, predUri('name'), literal(m.name)));
   emit(ctx, t(ctx, u, predUri('definedIn'), modUri));
@@ -320,7 +322,8 @@ function emitFunctionQuads(ctx: IndexContext, node: AstNode, cUri: string, modUr
   };
   const kind = f.kind ?? 'function';
   const name = f.name || kind;
-  const { target: u, display: params } = declareSymbol(ctx, node, contract, 'fn', name);
+  const { types, display: params } = decodeParameters(f.parameters);
+  const { target: u } = declareSymbol(ctx, node, contract, 'fn', name, types);
 
   emit(ctx, t(ctx, u, RDF_TYPE_IRI, typeUri('Function')));
   emit(ctx, t(ctx, u, predUri('name'), literal(name)));
@@ -385,19 +388,13 @@ function resolveFunctionCallTarget(expr: AstNode | undefined): number | null {
 // Public entry points
 // ---------------------------------------------------------------------------
 
-type LocalDeclaration = Declaration & { path: string };
+type LocalDeclaration = Declaration & { path: string; symbols: Declaration[]; verified: boolean };
 type StagedSource = IndexContext & { verified: boolean };
-type Candidate = StagedSource & {
+type Candidate = Omit<StagedSource, 'references'> & {
   pkgDir: string;
-  build: string;
-  declarations: ReadonlyMap<number, LocalDeclaration>;
+  links: (Omit<Reference, 'kind' | 'id'> & { ref?: LocalDeclaration })[];
   verifiedReferences: number;
 };
-
-function referenceTarget(declarations: ReadonlyMap<number, LocalDeclaration>, { kind, id }: Reference) {
-  const ref = id == null ? undefined : declarations.get(id);
-  return ref?.kind === kind ? ref : undefined;
-}
 
 function signatures(symbols: Declaration[]) {
   const targets = new Map<string, string | null>();
@@ -442,10 +439,21 @@ async function loadCompilation(
       continue;
     }
     // Publish declarations only after the entire source emitted successfully.
-    for (const symbol of ctx.symbols) declarations.set(symbol.id, { ...symbol, path });
+    for (const symbol of ctx.symbols) declarations.set(symbol.id, { ...symbol, path, symbols: ctx.symbols, verified: Boolean(input) });
     emitted.set(path, { ...ctx, verified: Boolean(input) });
   }
-  return { emitted, declarations, skipped };
+  // Resolve compiler-local IDs before dropping the compilation. An alias
+  // may replace the source that originally supplied a declaration.
+  const candidates = new Map<string, Candidate>();
+  for (const [path, { references, ...source }] of emitted) {
+    const links = references.map(({ kind, id, ...edge }) => {
+      const symbol = id == null ? undefined : declarations.get(id);
+      return { ...edge, ref: symbol?.kind === kind ? symbol : undefined };
+    });
+    const verifiedReferences = links.filter(({ ref }) => ref?.verified && ref.path !== path).length;
+    candidates.set(path, { ...source, pkgDir, links, verifiedReferences });
+  }
+  return { candidates, skipped };
 }
 
 /** Only complete sources compete. A parent compilation can still supply
@@ -474,22 +482,19 @@ export async function indexSolidityBuildInfo(
     }
     for (const file of entries.filter(f => f.endsWith('.json')).sort()) {
       try {
-        const { emitted, declarations, skipped } = await loadCompilation(repoRoot, pkg, join(buildInfoDir, file), sources, canonicalTarget, currentSource);
+        const { candidates, skipped } = await loadCompilation(repoRoot, pkg, join(buildInfoDir, file), sources, canonicalTarget, currentSource);
         skippedDependencyCount += skipped;
-        for (const [path, source] of emitted) {
+        for (const [path, source] of candidates) {
           const prior = selected.get(path);
           // Identical callers can have stale compiler inputs for their callees.
           // Prefer a current dependency over a dropped reference on an otherwise
           // equal build. Preserve owner precedence and deterministic first ties.
-          const verifiedReferences = source.references.filter(reference => {
-            const target = referenceTarget(declarations, reference);
-            return target && target.path !== path && emitted.get(target.path)?.verified;
-          }).length;
+          const { verifiedReferences } = source;
           const owner = source.identity.owner.dir;
           if (!prior || (source.verified && !prior.verified)
             || (source.verified === prior.verified && (owner === pkgDir && prior.pkgDir !== owner
               || (owner === pkgDir) === (owner === prior.pkgDir) && verifiedReferences > prior.verifiedReferences))) {
-            selected.set(path, { ...source, verifiedReferences, declarations, pkgDir, build: file });
+            selected.set(path, source);
           }
         }
       } catch (err) {
@@ -500,14 +505,12 @@ export async function indexSolidityBuildInfo(
 
   const byFile = new Map<string, Quad[]>();
   const targets = new Map([...selected].map(([path, source]) => [path, signatures(source.symbols)]));
-  for (const [path, { build, quads, references, declarations }] of selected) {
-    for (const reference of references) {
-      const { subject, relation, fallback } = reference;
-      const ref = referenceTarget(declarations, reference);
-      // IDs are definitive within a build. Across builds require a unique
-      // matching signature on the winning source.
+  for (const [path, { quads, links }] of selected) {
+    for (const { subject, relation, fallback, ref } of links) {
+      // Only the exact winning AST can use a local ID directly. Another
+      // alias in the very same compilation may use different IDs.
       const target = !ref ? undefined
-        : selected.get(ref.path)?.build === build ? ref.target
+        : selected.get(ref.path)?.symbols === ref.symbols ? ref.target
         : targets.get(ref.path)?.get(ref.key);
       const object = target ?? fallback;
       if (object) quads.push({ subject, predicate: predUri(relation), object, graph: DEFAULT_GRAPH });
