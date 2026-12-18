@@ -21,19 +21,24 @@ test('real adapter reports off despite inherited settings, and VM after loopback
   const networkKey = 'DKG_RFC64_GATE2_NETWORK_CHAIN_ID';
   const inheritedNetwork = process.env[networkKey];
   const inheritedScan = process.env.GATE2_TEST_SCAN;
-  function launchFixture(label: string, fault?: string, legacy?: object) {
+  function launchFixture(label: string, fault?: string, legacy?: object | 'none') {
     const finalizedMode = fault === 'missing-policy' ? { ...mode, accessPolicy: 0 as const } : mode;
-    const { preload, command, cwd, env } = gate2Launch({
+    const { preload, command, cwd, env: defaults } = gate2Launch({
       repoRoot, sourceCommit, runtimeManifestDigest, registry, role: 'receiver',
       dataDir: join(dir, label), finalizedMode,
     });
+    const env: NodeJS.ProcessEnv = { ...defaults };
     if (fault) {
       preload.push('--import', resolve(import.meta.dirname, 'failed-head.ts'));
       Object.assign(env, { GATE2_TEST_SCAN: fault });
     }
-    if (legacy) Object.assign(env, { [key]: JSON.stringify(legacy), [networkKey]: 'otp:20430' });
+    if (legacy === 'none') {
+      delete env[key];
+      env[networkKey] = 'none';
+    } else if (legacy) Object.assign(env, { [key]: JSON.stringify(legacy), [networkKey]: 'otp:20430' });
     const child = spawn(process.execPath, [...preload, ...command], { cwd, env, timeout: 45_000, killSignal: 'SIGKILL' });
-    return new Gate2AgentChild({ child, runtimeManifestDigest, expectedKind: 'vm', expectedChainId: 'otp:20430',
+    return new Gate2AgentChild({ child, runtimeManifestDigest, expectedKind: legacy === 'none' ? 'off' : 'vm',
+      expectedChainId: legacy === 'none' ? null : 'otp:20430',
       eventTimeoutMs: 40_000, registry, role: 'receiver' });
   }
   const registry = new ChildProcessRegistry();
@@ -65,6 +70,9 @@ test('real adapter reports off despite inherited settings, and VM after loopback
         ? mode.onChainContextGraphId : null, JSON.stringify(finalizedMode));
       await child.stop('stop-' + finalizedMode.kind);
     }
+    const chainless = launchFixture('legacy-none', undefined, 'none');
+    assert.equal((await chainless.waitForReady()).activeChainId, null);
+    await chainless.stop('stop-chainless');
     const { nameHash } = JSON.parse(finalizedEnvironment(mode)[key]);
     const base = { contextGraphId: mode.contextGraphId, onChainContextGraphId: mode.onChainContextGraphId, nameHash };
     for (const [index, legacy] of [

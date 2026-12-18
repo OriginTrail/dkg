@@ -120,6 +120,26 @@ it.each([false, true])('retains only events admitted during startup, matching du
   }
 });
 
+it('keeps a newer same-facts storage observation ahead of stale creation evidence', async () => {
+  const chain = new MockChainAdapter();
+  for (let block = 0; block < 100; block++) chain.advanceBlock();
+  const graph = await chain.createOnChainContextGraph({ nameHash: cgHash('stale'), accessPolicy: 0, publishPolicy: 1 });
+  const agent = await RealDKGAgent.create({
+    name: 'RepeatedStorage', listenHost: '127.0.0.1', nodeRole: 'edge', chainAdapter: chain,
+    rfc64CatalogActivation: { enabled: false },
+    contextGraphStorageDiscoveryStore: createInMemoryContextGraphStorageDiscoveryStore(),
+  });
+  agents.push(agent);
+  const facts = { contextGraphId: String(graph.contextGraphId), nameHash: cgHash('current'),
+    accessPolicy: 0 as const, publishPolicy: 1 as const, owner: MOCK_DEFAULT_SIGNER };
+  agent.applyOnChainContextGraphObservation({ ...facts, observedAtBlock: 80 }, { source: 'storage' });
+  expect(agent.applyOnChainContextGraphObservation({ ...facts, observedAtBlock: 200 }, { source: 'storage' }))
+    .toMatchObject({ changed: false });
+  await agent.start();
+  await agent.awaitInitialChainPoll();
+  expect(await agent.initialContextGraphDiscovery()).toEqual({ completed: true, observations: [] });
+});
+
 it('distinguishes live discovery from matching checkpoint facts after a failed head read', async () => {
   const chain = new MockChainAdapter();
   const nameHash = cgHash('expected-graph');

@@ -28,7 +28,8 @@ export function finalizedEnvironment(mode: FinalizedMode) {
 }
 
 export function expectedNetwork(mode: FinalizedMode) {
-  return mode.kind === 'vm' ? RFC64_GATE2_DEPLOYMENT.networkId : mode.networkChainId ?? null;
+  if (mode.kind === 'vm') return RFC64_GATE2_DEPLOYMENT.networkId;
+  return mode.networkChainId === 'none' ? null : mode.networkChainId ?? null;
 }
 
 /** Ready reports what actually started. Keep the legacy boolean consistent with the kind. */

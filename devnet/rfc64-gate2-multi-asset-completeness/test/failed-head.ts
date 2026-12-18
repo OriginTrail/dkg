@@ -15,7 +15,7 @@ if (fault === 'head') {
       if (fault === 'replaced' || fault === 'duplicate') {
         yield event;
         const data = fault === 'duplicate' ? event.data : { ...event.data, nameHash: '0x' + 'ab'.repeat(32) };
-        yield { ...event, data, logIndex: (event.logIndex ?? 0) + 1 };
+        yield { ...event, data };
         continue;
       }
       if (fault === 'tail') {

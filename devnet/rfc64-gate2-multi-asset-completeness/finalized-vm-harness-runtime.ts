@@ -154,7 +154,8 @@ export async function selectGate2Runtime(mode: CheckedFinalizedMode) {
       operationalKeys: [`0x${'12'.repeat(32)}`],
     },
     contextGraphSubscriptionStore: createHarnessSubscriptionStore(vm.contextGraphId),
-  } : network === null ? {} : { chainAdapter: new MockChainAdapter(network) };
+  } : mode.kind === 'off' && mode.networkChainId !== undefined
+    ? { chainAdapter: new MockChainAdapter(mode.networkChainId) } : {};
   return {
     agentOptions,
     async start(agent: DKGAgent) {

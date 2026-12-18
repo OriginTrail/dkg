@@ -366,7 +366,14 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     incoming: ObservedOnChainContextGraphFacts,
   ): boolean {
     const merged = mergeOnChainContextGraphFacts(previous, incoming);
-    if (sameOnChainContextGraphFacts(previous, merged)) return false;
+    // An unchanged refresh still fences older conflicting observations.
+    // Keep its block without invalidating a list whose visible facts are unchanged.
+    if (sameOnChainContextGraphFacts(previous, merged)) {
+      if (previous && merged.observedAtBlock > previous.observedAtBlock) {
+        this.onChainContextGraphFacts.set(incoming.onChainId, merged);
+      }
+      return false;
+    }
     this.onChainContextGraphFacts.set(incoming.onChainId, merged);
     this.invalidateListContextGraphsCache();
     return true;

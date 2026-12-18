@@ -316,9 +316,10 @@ describe('chain event lane head bound', () => {
     const poller = new ChainEventPoller({
       chain: adapter, publishHandler: makeHandler(), intervalMs: 60_000, clock: () => now,
       cursorPersistence: store.persistence,
-      onContextGraphCreated: async ({ contextGraphId }) => {
+      onContextGraphCreated: async ({ contextGraphId, signal }) => {
         seen.push(contextGraphId);
         if (contextGraphId === '15') throw new Error('callback failed');
+        poller.recordAdmittedContextGraph({ onChainId: contextGraphId, nameHash: null, accessPolicy: 0 }, signal);
       },
     });
     try {
