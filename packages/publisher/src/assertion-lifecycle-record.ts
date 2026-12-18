@@ -2,7 +2,7 @@
 import { ethers } from 'ethers';
 import { assertSafeIri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
-import type { TripleStore, TripleStoreQueryOptions } from '@origintrail-official/dkg-storage';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 export interface AssertionLifecycleRecord {
   readonly bindings: ReadonlyArray<Readonly<{ p: string; o: string }>>;
@@ -79,10 +79,13 @@ export async function readAssertionLifecycleCandidates(
   });
 }
 
+type AuthorReadOptions = Pick<import('@origintrail-official/dkg-storage').TripleStoreQueryOptions,
+  'signal' | 'priority' | 'maxResponseBytes' | 'maxLiteralHydrationBytes'> & { preferExact?: boolean };
+
 /** Resolve historical lifecycle spelling without changing stored subjects or mutation lanes. */
 export async function resolveAssertionReadAuthor(
   store: TripleStore, contextGraphId: string, author: string, name: string, subGraphName?: string,
-  options?: Pick<TripleStoreQueryOptions, 'signal' | 'priority' | 'maxResponseBytes' | 'maxLiteralHydrationBytes'> & { preferExact?: boolean },
+  options?: AuthorReadOptions,
 ): Promise<string> {
   if (!/^0x[0-9a-fA-F]{40}$/.test(author)) return author;
   const { preferExact, ...read } = options ?? {};
