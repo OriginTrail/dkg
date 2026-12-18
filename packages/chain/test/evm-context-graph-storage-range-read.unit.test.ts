@@ -8,6 +8,7 @@ import { MULTICALL3_ADDRESS } from '../src/evm-background-read-batching.js';
 import type { ReadOpts, RpcReadDescriptor } from '../src/rpc-failover-client.js';
 import { RpcRequestGovernorQueueFullError } from '../src/rpc-request-governor.js';
 import { withRpcRequestContext } from '../src/rpc-request-transport.js';
+import { makeClient } from './rpc-failover-test-helpers.js';
 import { minimalConfig } from './context-graph-registry-scan-fixture.js';
 import { MULTICALL3_RUNTIME_CODE } from './fixtures/multicall3-runtime-code.js';
 import {
@@ -160,6 +161,121 @@ describe('EVMChainAdapter.readContextGraphStorageRange in a background pass', ()
     const labels = () => requests.map(({ label }) => label);
     return { adapter, requests, labels, aggregates, blockTags, control };
   }
+
+  it('returns a known ancestor only under the same page anchor', async () => {
+    const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
+    const page = { height: 15, hash: ethers.id('incoming') };
+    const getBlock = vi.fn(async (height: number) =>
+      height === 15 ? { hash: page.hash } : height === 12 ? { hash: ethers.id('saved') } : null);
+    const send = vi.fn().mockResolvedValueOnce({ hash: ethers.id('saved') }).mockResolvedValueOnce({ hash: ethers.id('new-fork') });
+    const rpc = makeClient([{ getBlock, send }], ['https://first.example']);
+    Object.assign(adapter, { readTipProvider: rpc.read.bind(rpc) });
+    await expect(adapter.readContextGraphBlockHash(12, undefined, page)).resolves.toBe(ethers.id('saved'));
+    await expect(adapter.readContextGraphBlockHash(12, undefined, page)).resolves.toBeNull();
+    expect(send).toHaveBeenLastCalledWith('eth_getBlockByNumber', ['0xc', false]);
+    await expect(adapter.readContextGraphBlockHash(11, undefined, page)).resolves.toBeNull();
+    await expect(adapter.readContextGraphBlockHash(12, AbortSignal.abort(), page)).rejects.toThrow();
+  });
+
+  it.each(['absent', 'fork'])('repeats an inconclusive ancestry check on the next provider (%s)', async mode => {
+    const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
+    const saved = { hash: ethers.id('saved') };
+    const page = { height: 15, hash: ethers.id('incoming') };
+    const first = { getBlock: vi.fn().mockResolvedValueOnce(mode === 'absent' ? null : saved)
+      .mockResolvedValueOnce({ hash: ethers.id('other') }) };
+    const backup = { getBlock: vi.fn().mockResolvedValueOnce(saved).mockResolvedValueOnce(page),
+      send: vi.fn().mockResolvedValue(saved) };
+    const rpc = makeClient([first, backup], ['https://first.example', 'https://second.example']);
+    Object.assign(adapter, { readTipProvider: rpc.read.bind(rpc) });
+    await expect(adapter.readContextGraphBlockHash(12, undefined, page)).resolves.toBe(saved.hash);
+    expect(first.getBlock.mock.calls).toEqual(mode === 'absent' ? [[12]] : [[12], [15]]);
+    expect(backup.getBlock.mock.calls).toEqual([[12], [15]]);
+    expect(backup.send).toHaveBeenCalledWith('eth_getBlockByNumber', ['0xc', false]);
+  });
+
+  it('rejects a historical hash from a failover provider on a different page fork', async () => {
+    const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
+    const saved = ethers.id('saved');
+    const page = { height: 15, hash: ethers.id('incoming') };
+    const first = { getBlock: vi.fn().mockResolvedValueOnce({ hash: saved }).mockRejectedValueOnce(
+      Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' })) };
+    const backup = { getBlock: vi.fn().mockResolvedValueOnce({ hash: saved }).mockResolvedValueOnce({ hash: ethers.id('old') }) };
+    const rpc = makeClient([first, backup], ['https://first.example', 'https://second.example']);
+    Object.assign(adapter, { readTipProvider: rpc.read.bind(rpc) });
+    // A mixed empty/transport failure must preserve the RPC client's
+    // exhaustion signal. Neither endpoint proved the page's ancestry.
+    await expect(adapter.readContextGraphBlockHash(12, undefined, page))
+      .rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', exhaustionKind: 'mixed' });
+    for (const provider of [first, backup]) expect(provider.getBlock.mock.calls).toEqual([[12], [15]]);
+  });
+
+  it.each([true, false])('preserves a temporary proof failure with an unsupported peer (offline first: %s)', async offlineFirst => {
+    const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
+    const offline = { send: vi.fn().mockRejectedValue(Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' })) };
+    const unsupported = { send: vi.fn().mockRejectedValue({ response: { error: { code: -32602 } } }) };
+    const rpc = makeClient(offlineFirst ? [offline, unsupported] : [unsupported, offline],
+      ['https://first.example', 'https://second.example']);
+    Object.assign(adapter, { readTipProvider: rpc.read.bind(rpc) });
+    await expect(adapter.readCanonicalContextGraphStorageEntry(1n, ethers.id('canonical')))
+      .rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED' });
+    expect(offline.send).toHaveBeenCalled();
+    expect(unsupported.send).toHaveBeenCalled();
+  });
+
+  it('does not retry a decoded contract revert on the backup', async () => {
+    const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
+    const cause = Object.assign(new Error('execution reverted'), {
+      code: 'CALL_EXCEPTION', data: '0x12345678', revert: { name: 'InvalidGraph' },
+    });
+    const first = { send: vi.fn().mockRejectedValue(cause) };
+    const backup = { send: vi.fn() };
+    const rpc = makeClient([first, backup], ['https://first.example', 'https://second.example']);
+    Object.assign(adapter, { readTipProvider: rpc.read.bind(rpc) });
+    await expect(adapter.readCanonicalContextGraphStorageEntry(1n, ethers.id('canonical'))).rejects.toThrow(/reverted/);
+    expect(backup.send).not.toHaveBeenCalled();
+  });
+
+  it.each(['offline', 'unsupported', 'all unsupported', 'missing header'])('restarts both calls on the same canonical hash (%s)', async mode => {
+    const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
+    const blockHash = ethers.id('canonical');
+    const graph = graphsUpTo(1).get(1)!;
+    const provider = (createdAt: number) => ({
+      send: vi.fn().mockResolvedValueOnce(storageInterface.encodeFunctionResult('getContextGraph', tuple({ ...graph, createdAt }))),
+    });
+    const first = provider(12);
+    const unsupported = { response: { error: { code: -32602 } }, info: { name: 'wrapper' } };
+    const lag = Object.assign(new Error('header not found'), { code: 'CALL_EXCEPTION', data: null, revert: null });
+    first.send.mockRejectedValueOnce(mode === 'missing header' ? lag :
+      mode === 'offline' ? Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' }) : unsupported);
+    const backup = provider(13);
+    if (mode === 'all unsupported') backup.send.mockRejectedValueOnce(unsupported);
+    else backup.send.mockResolvedValueOnce(storageInterface.encodeFunctionResult('getNameHash', [nameHashFor(1)]));
+    const rpc = makeClient([first, backup], ['https://first.example', 'https://second.example']);
+    Object.assign(adapter, { readTipProvider: rpc.read.bind(rpc) });
+    const read = adapter.readCanonicalContextGraphStorageEntry(1n, blockHash);
+    if (mode === 'all unsupported') await expect(read).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_LIVE_AUTHORITY_UNSUPPORTED' });
+    else await expect(read).resolves.toMatchObject({ createdAt: 13, nameHash: nameHashFor(1) });
+    for (const node of [first, backup]) {
+      expect(node.send).toHaveBeenCalledTimes(2);
+      for (const [index, method] of ['getContextGraph', 'getNameHash'].entries()) {
+        expect(node.send).toHaveBeenNthCalledWith(index + 1, 'eth_call', [
+          { to: STORAGE, data: storageInterface.encodeFunctionData(method, [1n]) },
+          { blockHash, requireCanonical: true },
+        ]);
+      }
+    }
+  });
+
+  it.each([Object.assign(new Error('unsupported'), { code: 'UNSUPPORTED_OPERATION' }),
+    Object.assign(new Error('RPC rejected call'), { info: { error: { code: -32602 } } })])(
+    'normalizes unsupported canonical reads after provider selection (%s)', async error => {
+      const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
+      const read = () => adapter.readCanonicalContextGraphStorageEntry(1n, ethers.id('canonical'));
+      const timeout = new Error('transport timeout');
+      Object.assign(adapter, { readTipProvider: vi.fn().mockRejectedValueOnce(error).mockRejectedValueOnce(timeout) });
+      await expect(read()).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_LIVE_AUTHORITY_UNSUPPORTED', cause: error });
+      await expect(read()).rejects.toBe(timeout);
+    });
 
   it('reads 37 ids in four requests, after one bytecode check per process', async () => {
     const { adapter, requests, labels, aggregates, blockTags } = makeBackgroundAdapter({

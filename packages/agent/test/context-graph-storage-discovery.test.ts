@@ -55,6 +55,7 @@ function harness(
   options: {
     now?: () => number;
     apply?: (record: ContextGraphStorageDiscoveryRecord) => void;
+    deferId?: string;
     pageSize?: number | 'default';
   } = {},
 ) {
@@ -72,6 +73,9 @@ function harness(
       return readRange(fromId, maxIds, signal);
     },
     apply: (record, origin) => {
+      if (origin === 'read' && options.deferId === record.contextGraphId) {
+        return { isNew: false, changed: false, checkpoint: 'defer' };
+      }
       options.apply?.(record);
       (origin === 'checkpoint' ? restored : applied).push(record.contextGraphId);
       const isNew = !known.has(record.contextGraphId);
@@ -95,6 +99,23 @@ function harness(
 }
 
 describe('ContextGraphStorageDiscovery', () => {
+  it('resumes both cursors at the first deferred record across restarts', async () => {
+    const chain = await chainWith(3);
+    const store = new RecordingStore();
+    const first = harness(chain, store, { deferId: '2' });
+    expect(await first.discovery.discover()).toMatchObject({ nextId: 2n, complete: false });
+    const second = harness(chain, store);
+    expect(await second.discovery.discover()).toMatchObject({ nextId: 4n, complete: true });
+    expect(second.restored).toEqual(['1']);
+    expect(second.applied).toEqual(['2', '3']);
+    const refresh = harness(chain, store, { deferId: '2' });
+    expect(await refresh.discovery.refresh({ minimumIntervalMs: 0 })).toMatchObject({ complete: false });
+    expect(refresh.applied).toEqual(['1']);
+    const retry = harness(chain, store);
+    expect(await retry.discovery.refresh({ minimumIntervalMs: 0 })).toMatchObject({ complete: true });
+    expect(retry.applied).toEqual(['2', '3']);
+  });
+
   it('enumerates every id in durable pages on a fresh pass', async () => {
     const chain = await chainWith(40);
     const store = new RecordingStore();
@@ -605,4 +626,49 @@ describe('on-chain Context Graph facts', () => {
       publishPolicy: 'unknown',
     });
   });
+});
+
+it('remembers a historical hash retry across a restart mid-sweep', async () => {
+  const chain = await chainWith(2);
+  const store = createInMemoryContextGraphStorageDiscoveryStore();
+  const reads: bigint[] = [];
+  const open = (missing: boolean) => new ContextGraphStorageDiscovery({
+    store, readRange: (fromId, maxIds) => {
+      reads.push(fromId);
+      return chain.readContextGraphStorageRange({ fromId, maxIds });
+    },
+    apply: (row, origin) => ({ isNew: false, changed: false,
+      checkpoint: origin === 'read' && missing && row.contextGraphId === '1' ? 'retry' : 'merge' }),
+  });
+  await open(false).discover();
+  reads.length = 0;
+  await open(true).refresh({ minimumIntervalMs: 0, idBudget: 1 });
+  const resumed = open(false);
+  await resumed.refresh({ idBudget: 1 });
+  await resumed.refresh({ minimumIntervalMs: 60_000 });
+  await resumed.refresh({ minimumIntervalMs: 60_000 });
+  expect(reads).toEqual([1n, 2n, 1n]);
+});
+
+it('retains both proof obligations if the second slot interrupts a page', async () => {
+  const chain = await chainWith(2);
+  const store = createInMemoryContextGraphStorageDiscoveryStore();
+  const retry: string[] = [];
+  const open = (interrupt: boolean) => new ContextGraphStorageDiscovery({
+    store,
+    readRange: (fromId, maxIds) => chain.readContextGraphStorageRange({ fromId, maxIds }),
+    apply: async (record, ...[origin, anchor]) => {
+      if (origin === 'read') {
+        await anchor.requireProof();
+        if (interrupt && record.contextGraphId === '2') throw new Error('second lookup interrupted');
+        if (anchor.pending) retry.push(record.contextGraphId);
+      }
+      return { isNew: false, changed: true, checkpoint: 'replace' };
+    },
+  });
+  await expect(open(true).discover()).rejects.toThrow('second lookup interrupted');
+  expect(await store.load()).toMatchObject({ nextId: '1', entries: [], pending: ['1', '2'] });
+  await open(false).discover();
+  expect(retry).toEqual(['1', '2']);
+  expect(await store.load()).not.toHaveProperty('pending');
 });

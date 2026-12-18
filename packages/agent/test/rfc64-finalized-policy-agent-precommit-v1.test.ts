@@ -34,7 +34,7 @@ import {
 import {
   createFinalizedVmLoopbackRpcV1,
   type FinalizedVmLoopbackFixtureConfigV1,
-} from './support/rfc64-finalized-vm-loopback-fixture.js';
+} from '../test-support/rfc64-finalized-vm-loopback-fixture.js';
 
 const rpcHarness = createLoopbackJsonRpcTestHarness();
 

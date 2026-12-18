@@ -30,7 +30,7 @@ import {
   type ResolveContextGraphOnChainIdOptions,
   type RetiredNumericContextGraphSubscription,
 } from './context-graph-on-chain-reference.js';
-import { contextGraphStorageObservation } from './context-graph-storage-discovery.js';
+import { detachedAnchors, disputedFacts, contextGraphStorageObservation, onChainContextGraphFactsFromObservation, storageSlotAdmission } from './context-graph-storage-discovery.js';
 import { resolveRetainedContextGraphNumericBinding } from './context-graph-name-binding-target.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -41,7 +41,7 @@ const AS_GIVEN: ContextGraphIdAsGiven = Object.freeze({ kind: 'as-given' });
 type OnDemandStorageRead =
   | { readonly kind: 'entry' }
   | { readonly kind: 'absent'; readonly latestId: string }
-  | { readonly kind: 'unavailable'; readonly detail: string }
+  | { readonly kind: 'unavailable'; readonly detail: string; readonly identityConflict?: true }
   | { readonly kind: 'unsupported' };
 
 /** In-flight ContextGraphStorage reads per agent, one per on-chain id. */
@@ -96,7 +96,10 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     this: DKGAgent,
     onChainId: string,
   ): { contextGraphId: string; nameHash: string } | null {
-    const committed = normalizeContextGraphNameHash(this.onChainContextGraphFacts.get(onChainId)?.nameHash);
+    const nameHash = this.onChainContextGraphFacts.get(onChainId)?.nameHash;
+    // Observation unbinds refuted names. A legacy, locally held subscription
+    // can still serve status/unsubscribe without enabling a fresh chain bind.
+    const committed = normalizeContextGraphNameHash(nameHash);
     return resolveRetainedContextGraphNumericBinding(
       this.subscribedContextGraphs, this.wireIdToLocalCgId, onChainId, committed ?? undefined,
     );
@@ -156,12 +159,35 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     if (this.chain.chainId === 'none') return parsed.explicit ? { kind: 'unsupported', onChainId } : AS_GIVEN;
     // `#` is not a Context Graph id character: only a bare number can key a row.
     const literalRow = () => (parsed.explicit ? undefined : this.subscribedContextGraphs.get(onChainId));
+    // Only a binding to this slot could be a numeric alias. A dispute
+    // cannot override an independent, literal subscription key.
+    const direct = literalRow();
+    if (direct && direct.onChainId !== onChainId) return AS_GIVEN;
+
+    // A startup outage can hide a saved dispute even for a cached numeric alias.
+    const discovery = this.getContextGraphStorageDiscovery();
+    if (discovery && !discovery.checkpointLoaded) {
+      const budgets = chainAuthorityReadBudgetsOf(this);
+      try {
+        await runBoundedOperation(() => discovery.slotForkId(onChainId), {
+          signal: options.signal, label: 'Numeric graph checkpoint',
+          timeoutMs: options.wait === 'background' ? budgets.coldResolutionTimeoutMs : budgets.requestTimeoutMs,
+        });
+      } catch (error) {
+        return { kind: 'unavailable', onChainId, detail: error instanceof Error ? error.message : String(error) };
+      }
+      const current = literalRow();
+      if (current && current.onChainId !== onChainId) return AS_GIVEN;
+    }
 
     // Discovery's facts answer offline. The live `ContextGraphCreated` event
     // alone does not say whether the graph is still active, so read then too.
     const known = this.onChainContextGraphFacts.get(onChainId);
-    if (known === undefined || known.active === null) {
+    if (known === undefined || known.active === null || this.contextGraphStorageDiscovery?.hasPendingReplacement(onChainId)) {
       const read = await this.readContextGraphStorageIdOnDemand(onChainId, options);
+      if (read.kind === 'unavailable' && read.identityConflict) {
+        return { kind: 'unavailable', onChainId, detail: read.detail };
+      }
       if (read.kind !== 'entry' && known === undefined) {
         // What the chain could not say, it cannot overrule.
         if (literalRow() !== undefined) return AS_GIVEN;
@@ -170,7 +196,14 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
         return { kind: 'unavailable', onChainId, detail: read.detail };
       }
     }
+    if (this.contextGraphStorageDiscovery?.hasPendingReplacement(onChainId)) {
+      return { kind: 'unavailable', onChainId, detail: 'Context Graph replacement is pending' };
+    }
     const facts = this.onChainContextGraphFacts.get(onChainId);
+    // A matching storage read or a proven replacement installs fresh facts.
+    // A timeout or a stale reply cannot revive the disputed event in place.
+    const dispute = facts && disputedFacts.get(facts);
+    if (dispute) return { kind: 'unavailable', onChainId, detail: dispute };
     const nameHash = normalizeContextGraphNameHash(facts?.nameHash);
     const literal = literalRow();
     if (literal !== undefined && !this.isNumericContextGraphAlias(onChainId, literal, nameHash)) return AS_GIVEN;
@@ -278,7 +311,9 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     const flights = onChainIdReadFlightsOf(this);
     let flight = flights.get(onChainId);
     if (flight === undefined) {
-      const started: Promise<OnDemandStorageRead> = this.readContextGraphStorageIdDetached(onChainId)
+      const lifetime = this.workLifetime;
+      if (lifetime.closed) return { kind: 'unavailable', detail: 'Agent stopped' };
+      const started: Promise<OnDemandStorageRead> = lifetime.track(this.readContextGraphStorageIdDetached(onChainId, lifetime.signal))
         .finally(() => {
           if (flights.get(onChainId) === started) flights.delete(onChainId);
         });
@@ -311,28 +346,77 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
    * cold-resolution budget, like the detached finalized-authority flight
    * whose waiters are bounded separately. Never rejects.
    */
-  async readContextGraphStorageIdDetached(this: DKGAgent, onChainId: string): Promise<OnDemandStorageRead> {
+  async readContextGraphStorageIdDetached(this: DKGAgent, onChainId: string, lifetime?: AbortSignal): Promise<OnDemandStorageRead> {
     const read = this.chain.readContextGraphStorageRange!;
+    if (lifetime?.aborted) return { kind: 'unavailable', detail: 'Agent stopped' };
     try {
+      const track = <T>(run: Promise<T>) => lifetime ? this.workLifetime.track(run) : run;
+      const discovery = this.getContextGraphStorageDiscovery();
+      if (discovery && !discovery.checkpointLoaded) {
+        await runBoundedOperation(() => track(discovery.slotForkId(onChainId)), {
+          signal: lifetime, label: 'Detached graph checkpoint',
+          timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs,
+        });
+        lifetime?.throwIfAborted();
+      }
+      const previous = this.onChainContextGraphFacts.get(onChainId);
+      const fork = this.contextGraphForks.get(onChainId);
       const range: ContextGraphStorageRange = await runBoundedOperation(
-        (readSignal) => read.call(this.chain, { fromId: BigInt(onChainId), maxIds: 1, signal: readSignal }),
-        {
+        (readSignal) => track(read.call(this.chain, { fromId: BigInt(onChainId), maxIds: 1, signal: readSignal })),
+        { signal: lifetime,
           label: `readContextGraphStorageRange(#${onChainId})`,
           timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs,
         },
       );
+      lifetime?.throwIfAborted();
+      // Discovery may have proved a shorter canonical fork while this
+      // request was in flight. Its old height is no longer authoritative.
+      const current = this.onChainContextGraphFacts.get(onChainId);
       const entry = range.entries.find((candidate) => candidate.contextGraphId === onChainId);
-      if (entry === undefined) {
+      const observation = entry && contextGraphStorageObservation(entry, range.anchorBlockNumber);
+      // A proven fork invalidates every older flight, including one
+      // that agrees on the name but saw a different active status.
+      if (fork !== this.contextGraphForks.get(onChainId)
+        || (current !== previous && (!current || !observation))) {
+        return current?.active != null ? { kind: 'entry' }
+          : { kind: 'unavailable', detail: 'Context Graph changed while reading storage' };
+      }
+      const admission = observation && storageSlotAdmission(current, onChainContextGraphFactsFromObservation(observation),
+        discovery?.slotEvidence(onChainId, range.anchorBlockHash) ?? { blockHash: range.anchorBlockHash });
+      if ((admission && admission !== 'merge')
+        || (!current && observation && this.hasRefutedSubscription(onChainContextGraphFactsFromObservation(observation)))) {
+        if (current !== previous && current?.observedAtBlock === range.anchorBlockNumber) {
+          const detail = 'Conflicting Context Graph identities at the same block';
+          if (current.active === null) disputedFacts.set(current, detail);
+          return { kind: 'unavailable', identityConflict: true, detail };
+        }
+        if (current !== previous && current && current.observedAtBlock > range.anchorBlockNumber) return current.active != null
+          ? { kind: 'entry' } : { kind: 'unavailable', detail: 'Newer Context Graph status is not known' };
+        // Standalone SDK callers may never run the periodic scanner.
+        // Queue this slot behind any in-flight pass and use its proof path.
+        const detail = 'Context Graph identity needs canonical refresh';
+        if (current?.active === null) disputedFacts.set(current, detail);
+        if (discovery && await runBoundedOperation(
+          signal => track(discovery.reconcileSlot(range, onChainId,
+            () => this.onChainContextGraphFacts.get(onChainId) === current, signal)),
+          { signal: lifetime, label: 'Context Graph replacement', timeoutMs: chainAuthorityReadBudgetsOf(this).coldResolutionTimeoutMs },
+        )) return { kind: 'entry' };
+        return { kind: 'unavailable', identityConflict: true, detail };
+      }
+      if (!observation) {
         // Ids are sequential and never burned: above the latest id the graph
         // does not exist; at or below it the serving backend is behind.
         return range.latestId < BigInt(onChainId)
           ? { kind: 'absent', latestId: range.latestId.toString(10) }
           : { kind: 'unavailable', detail: `id ${onChainId} is not readable yet at block ${range.anchorBlockNumber}` };
       }
-      this.applyOnChainContextGraphObservation(
-        contextGraphStorageObservation(entry, range.anchorBlockNumber),
-        { source: 'storage' },
-      );
+      this.applyOnChainContextGraphObservation(observation, { source: 'storage' });
+      const installed = this.onChainContextGraphFacts.get(onChainId);
+      if (entry && installed && installed.observedAtBlock === range.anchorBlockNumber
+        && /^0x[0-9a-f]{64}$/i.test(range.anchorBlockHash)) {
+        detachedAnchors.set(installed, Object.freeze({ ...entry, observedAtBlock: range.anchorBlockNumber,
+          observedAtHash: range.anchorBlockHash.toLowerCase() }));
+      }
       return { kind: 'entry' };
     } catch (error) {
       return { kind: 'unavailable', detail: error instanceof Error ? error.message : String(error) };

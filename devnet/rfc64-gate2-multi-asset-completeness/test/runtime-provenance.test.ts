@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
 
 import {
   assertGate2ExecutedRuntimeMatchesBuildV1,
+  prepareGate2RuntimeLaunchReceiptV1,
   buildGate2ExecutedRuntimeManifestV1,
   buildGate2RuntimeManifestFromEntriesV1,
   buildGate2RuntimeProvenanceV1,
   GATE2_RUNTIME_PACKAGE_CLOSURE,
 } from '../runtime-provenance.ts';
+import { launchPublicVm } from '../gate2-launcher.ts';
 import { resolveGate2HarnessDataDirV1 } from '../two-agent-harness.ts';
 
 const SOURCE_COMMIT = 'b'.repeat(40);
@@ -55,7 +60,7 @@ test('release CLI profile binds the clean build, loaded entrypoint, and process 
   assert.equal(build.schemaVersion, 'dkg-rfc64-release-cli-runtime-manifest-v1');
   assert.equal(
     build.manifestDigest,
-    '0x3049d37d55239005f0fcfa577a571df697fc8ddc9e9f56c122622ae6258400eb',
+    '0x0661ed1bddccfc103fd93239f05d13c34fef68402f0c5f7c3c038469944761c3',
   );
   assert.deepEqual(build.build, {
     buildArgs: [
@@ -88,7 +93,7 @@ test('release CLI profile binds the clean build, loaded entrypoint, and process 
   assert.equal(provenance.schemaVersion, 'dkg-rfc64-gate2-runtime-provenance-v2');
   assert.equal(
     provenance.provenanceDigest,
-    '0xc84f08cd3dd6a39a890f56419f7f03f42ae2d496a8a0d656d22e16860e28a403',
+    '0xc2da50145a475c4d9adb9b24845419cce9d29d6e2cf2a0f239ea9295c4c5372b',
   );
 });
 
@@ -155,4 +160,119 @@ test('direct run.ts execution fails closed without the clean-build launch receip
     `${result.stdout}${result.stderr}`,
     /requires its clean-build launcher; direct run\.ts execution is forbidden/u,
   );
+});
+
+test('direct public-vm.ts execution rejects without touching an existing artifact', t => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'gate2-direct-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const artifact = resolve(dir, 'prior.json');
+  writeFileSync(artifact, 'prior evidence');
+  const result = spawnSync(process.execPath, ['--import', 'tsx', resolve(import.meta.dirname, '../public-vm.ts')], {
+    cwd: resolve(import.meta.dirname, '../../..'), encoding: 'utf8', timeout: 30_000,
+    env: { ...process.env, DKG_RFC64_M2_PUBLIC_VM_ARTIFACT: artifact },
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /use launch-public-vm\.ts/u);
+  assert.equal(readFileSync(artifact, 'utf8'), 'prior evidence');
+});
+
+test('a substituted build or VM scenario cannot publish a Gate 2 PASS', async t => {
+  const root = mkdtempSync(resolve(tmpdir(), 'gate2-handoff-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const artifact = resolve(root, 'handoff.json');
+  const manifest = buildGate2RuntimeManifestFromEntriesV1(SOURCE_COMMIT, FILES);
+  const previous = process.env.DKG_RFC64_M2_PUBLIC_VM_ARTIFACT;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DKG_RFC64_M2_PUBLIC_VM_ARTIFACT;
+    else process.env.DKG_RFC64_M2_PUBLIC_VM_ARTIFACT = previous;
+  });
+  process.env.DKG_RFC64_M2_PUBLIC_VM_ARTIFACT = artifact;
+  writeFileSync(artifact, 'prior evidence');
+  const build = t.mock.fn();
+  const runtime = { readHead: () => SOURCE_COMMIT, build, manifest: () => manifest };
+  const scenario = {
+    assertSource: () => SOURCE_COMMIT,
+    run: async () => ({
+      authorReady: { processId: 1, peerId: 'a' }, receiverReady: { processId: 2, peerId: 'b' },
+      numericId: '17', policyDigest: 'policy', successorDigest: 'head',
+      applied: { appliedInventoryDigest: 'inventory', inventoryRowCount: '1', currentCatalogHeadDigest: 'head' },
+      vmGraph: 'urn:public:17', vm: { tripleCount: 1, projectionNQuads: 'projection' }, metadata: [],
+    }),
+  };
+  // Exercise the runtime entry points as a plain JavaScript caller.
+  await assert.rejects(Reflect.apply(launchPublicVm, undefined, [runtime, scenario]), /clean-build launcher/);
+  assert.equal(build.mock.callCount(), 0);
+  const receipt = prepareGate2RuntimeLaunchReceiptV1('.', runtime);
+  const { execute } = await import('../public-vm.ts');
+  await assert.rejects(Reflect.apply(execute, undefined, [receipt, scenario]), /clean-build launcher/);
+  await assert.rejects(execute(receipt), /clean-build launcher/);
+  assert.equal(readFileSync(artifact, 'utf8'), 'prior evidence');
+});
+
+test('runtime preparation stops before creating a manifest on HEAD drift', () => {
+  function runtime() {
+    let head = SOURCE_COMMIT;
+    return {
+      readHead: () => head,
+      build: () => { head = 'c'.repeat(40); },
+      manifest: () => assert.fail('must not create a receipt'),
+    };
+  }
+  assert.throws(() => prepareGate2RuntimeLaunchReceiptV1('.', runtime()), /HEAD changed/);
+});
+
+test('fresh Gate 2 entrypoints reject drift before loading either scenario', t => {
+  const root = mkdtempSync(resolve(tmpdir(), 'gate2-drift-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = resolve(import.meta.dirname, '..');
+  writeFileSync(resolve(root, 'package.json'), JSON.stringify({ type: 'module' }));
+  // Use the real entrypoints and provenance check in a fresh module cache.
+  // Only substitute the build dependencies and make scenario imports observable.
+  for (const file of ['launch-live.ts', 'launch-public-vm.ts', 'gate2-launcher.ts']) {
+    copyFileSync(resolve(source, file), resolve(root, file));
+  }
+  const runtime = pathToFileURL(resolve(source, 'runtime-provenance.ts')).href;
+  writeFileSync(resolve(root, 'runtime-provenance.ts'), `
+    import { prepareGate2RuntimeLaunchReceiptV1 as prepare } from ${JSON.stringify(runtime)};
+    export function installGate2RuntimeLaunchReceiptV1() { throw new Error('early install'); }
+    export function prepareGate2RuntimeLaunchReceiptV1(root) {
+      let head = 'a'.repeat(40);
+      return prepare(root, {
+        readHead: () => head, build: () => { head = 'b'.repeat(40); },
+        manifest: () => { console.error('manifest created'); throw new Error('early manifest'); },
+      });
+    }
+  `);
+  for (const file of ['run.ts', 'public-vm.ts']) {
+    writeFileSync(resolve(root, file), "console.error('scenario loaded'); export function execute() {}");
+  }
+  for (const launch of ['launch-live.ts', 'launch-public-vm.ts']) {
+    const result = spawnSync(process.execPath, ['--import', 'tsx', resolve(root, launch)], {
+      cwd: source, encoding: 'utf8', timeout: 30_000,
+    });
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, 1, output);
+    assert.match(output, /HEAD changed during the clean runtime build/u);
+    assert.doesNotMatch(output, /scenario loaded|manifest created/u);
+  }
+
+  writeFileSync(resolve(root, 'runtime-provenance.ts'),
+    "export function prepareGate2RuntimeLaunchReceiptV1() { return { sourceCommit: 'prepared' }; }");
+  for (const [launch, file] of [['launch-live.ts', 'run.ts'], ['launch-public-vm.ts', 'public-vm.ts']] as const) {
+    writeFileSync(resolve(root, file),
+      file === 'public-vm.ts'
+        ? `import { consumePublicVmReceipt } from './gate2-launcher.ts';
+           import assert from 'node:assert/strict';
+           export function execute(receipt) {
+             consumePublicVmReceipt(receipt);
+             assert.throws(() => consumePublicVmReceipt(receipt), /clean-build launcher/);
+             console.log('${file}', receipt.sourceCommit);
+           }`
+        : `export function execute(receipt) { console.log('${file}', receipt.sourceCommit); }`);
+    const result = spawnSync(process.execPath, ['--import', 'tsx', resolve(root, launch)], {
+      cwd: source, encoding: 'utf8', timeout: 30_000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), `${file} prepared`);
+  }
 });

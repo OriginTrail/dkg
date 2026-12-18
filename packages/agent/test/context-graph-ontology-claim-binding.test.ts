@@ -579,6 +579,7 @@ describe('ontology Context Graph claims on a node that synced the ontology graph
 
     expect(row(agent, 'legacy-graph')).toMatchObject({ subscribed: true, onChainId: '35', lastReconciledOrdinal: 5 });
     expect(row(agent, 'legacy-graph')?.onChainHash).toBeUndefined();
+    expect(agent.lookupContextGraphOnChainIdReference('#35')).toMatchObject({ kind: 'held', contextGraphId: 'legacy-graph' });
     expect(row(agent, ethers.ZeroHash)).toBeUndefined();
     expect(info.mock.calls.some(([, message]) => String(message).startsWith('Cleared on-chain id'))).toBe(false);
   });

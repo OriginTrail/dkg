@@ -1,29 +1,20 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 
 import {
   ChildProcessRegistry,
   type ProcessExitEvidence,
   type TrackedChildProcess,
 } from '../rfc64-persistence-lifecycle/process-lifecycle.js';
-import { GATE2_AGENT_EVENT_PREFIX } from './model.js';
+import { assertFinalizedReady, type FinalizedMode } from './finalized-mode.ts';
+import { assertRuntimeProcessIdentityV1 } from '../rfc64-runtime-process-evidence.mts';
+import { GATE2_CAPABILITIES, GATE2_AGENT_EVENT_PREFIX, GATE2_ADAPTER_PROTOCOL_VERSION, GATE2_REAL_DKG_AGENT_ADAPTER_ID } from './model.js';
 
 const DEFAULT_EVENT_TIMEOUT_MS = 45_000;
 const MAX_CAPTURE_BYTES = 256 * 1024;
 const MAX_EVENT_LINE_BYTES = 1_000_000;
 
-export interface Gate2AgentEvent {
-  readonly event: string;
-  readonly requestId?: string;
-  readonly role: 'author' | 'receiver';
-  readonly [key: string]: unknown;
-}
-
-export interface Gate2AgentSpawnSpec {
-  readonly args: readonly string[];
-  readonly command: string;
-  readonly cwd: string;
-  readonly env: NodeJS.ProcessEnv;
-}
+import type { Gate2AgentEvent, Gate2ReadyEvent } from './model.js';
+export type { Gate2AgentEvent, Gate2ReadyEvent } from './model.js';
 
 export interface Gate2ProcessBoundaryEvidence {
   readonly event: Gate2AgentEvent;
@@ -34,7 +25,10 @@ export interface Gate2AgentChildOptions {
   readonly eventTimeoutMs?: number;
   readonly registry: ChildProcessRegistry;
   readonly role: 'author' | 'receiver';
-  readonly spawn: Gate2AgentSpawnSpec;
+  readonly child: ChildProcessWithoutNullStreams;
+  readonly expectedChainId: string | null;
+  readonly runtimeManifestDigest: string;
+  readonly expectedKind: FinalizedMode['kind'];
 }
 
 interface PendingEvent {
@@ -60,11 +54,7 @@ export class Gate2AgentChild {
     if (!Number.isSafeInteger(this.#eventTimeoutMs) || this.#eventTimeoutMs < 1) {
       throw new TypeError('eventTimeoutMs must be a positive safe integer');
     }
-    this.child = spawn(options.spawn.command, [...options.spawn.args], {
-      cwd: options.spawn.cwd,
-      env: options.spawn.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    this.child = options.child;
     this.tracked = options.registry.track(this.child);
     this.child.stdout.setEncoding('utf8');
     this.child.stderr.setEncoding('utf8');
@@ -86,12 +76,29 @@ export class Gate2AgentChild {
     return this.options.role;
   }
 
+  /** Observe protocol events after exit without depending on bounded log retention. */
+  sawEvent(name: string): boolean {
+    return this.#events.some(event => event.event === name);
+  }
+
   /** Bounded child output for a parent-side protocol assertion failure. */
   diagnosticTail(): string {
     return `stdout tail:\n${this.#stdout}\nstderr tail:\n${this.#stderr}`;
   }
 
-  waitFor(expectedEvent: string, requestId: string | null = null): Promise<Gate2AgentEvent> {
+  async waitFor(expectedEvent: string, requestId: string | null = null): Promise<Gate2AgentEvent> {
+    assertRequestEvent(expectedEvent);
+    return this.waitForEvent(expectedEvent, requestId);
+  }
+
+  async waitForReady(): Promise<Gate2ReadyEvent> {
+    const event = await this.waitForEvent('ready', null);
+    assertGate2HarnessReadyV1(event, this.role, this.options.runtimeManifestDigest, this.options.expectedKind);
+    exact(event.activeChainId, this.options.expectedChainId, 'ready active chain ID');
+    return event;
+  }
+
+  private waitForEvent(expectedEvent: string, requestId: string | null): Promise<Gate2AgentEvent> {
     const existing = this.#events.find((event) =>
       event.event === expectedEvent && (requestId === null || event.requestId === requestId));
     if (existing !== undefined) return Promise.resolve(existing);
@@ -120,6 +127,7 @@ export class Gate2AgentChild {
     expectedEvent: string,
     input?: unknown,
   ): Promise<Gate2AgentEvent> {
+    assertRequestEvent(expectedEvent);
     const payload = input === undefined
       ? { command, requestId }
       : { command, input, requestId };
@@ -127,7 +135,7 @@ export class Gate2AgentChild {
     if (Buffer.byteLength(line) > MAX_EVENT_LINE_BYTES) {
       throw new Error('Gate 2 adapter command exceeds the 1 MiB process-protocol bound');
     }
-    const event = this.waitFor(expectedEvent, requestId);
+    const event = this.waitForEvent(expectedEvent, requestId);
     try {
       await new Promise<void>((resolveWrite, rejectWrite) => {
         this.child.stdin.write(line, (error) => {
@@ -217,4 +225,46 @@ function appendBounded(previous: string, chunk: string): string {
   if (Buffer.byteLength(combined) <= MAX_CAPTURE_BYTES) return combined;
   const tail = Buffer.from(combined).subarray(-MAX_CAPTURE_BYTES).toString('utf8');
   return `[earlier output truncated]\n${tail}`;
+}
+
+export function assertGate2HarnessReadyV1(
+  event: Gate2AgentEvent,
+  expectedRole: Gate2AgentChildOptions['role'],
+  runtimeManifestDigest: string,
+  expectedKind: FinalizedMode['kind'],
+): asserts event is Gate2ReadyEvent {
+  exact(event.event, 'ready', 'ready event');
+  assertFinalizedReady(event, expectedKind);
+  const capabilities = event.capabilities;
+  if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)
+    || GATE2_CAPABILITIES.some(key => !Object.hasOwn(capabilities, key)
+      || typeof Reflect.get(capabilities, key) !== 'boolean')) {
+    throw new TypeError('Invalid ready capabilities');
+  }
+  if (event.activeChainId !== null) requiredString(event.activeChainId, 'active chain ID');
+  exact(event.role, expectedRole, 'ready role');
+  exact(event.adapterId, GATE2_REAL_DKG_AGENT_ADAPTER_ID, 'ready adapter');
+  exact(event.protocolVersion, GATE2_ADAPTER_PROTOCOL_VERSION, 'ready protocol');
+  exact(event.agentClass, 'DKGAgent', 'ready agent class');
+  exact(event.catalogServiceStarted, true, 'ready catalog service');
+  exact(event.startupRepair, null, 'ready startup repair');
+  exact(event.runtimeBuildManifestDigest, runtimeManifestDigest, 'ready runtime manifest');
+  assertRuntimeProcessIdentityV1(event.processIdentity, 'ready process identity');
+  exact(event.processId, event.processIdentity.pid, 'ready process ID');
+  requiredString(event.peerId, 'ready peer ID');
+  const multiaddr = requiredString(event.multiaddr, 'ready multiaddr');
+  if (!multiaddr.includes('/tcp/')) throw new Error('ready multiaddr is not TCP');
+}
+
+function requiredString(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.length === 0) throw new TypeError(`${label} is missing`);
+  return value;
+}
+
+function assertRequestEvent(event: string) {
+  if (event === 'ready') throw new Error('Use waitForReady() for the startup handshake');
+}
+
+function exact(actual: unknown, expected: unknown, label: string): void {
+  if (actual !== expected) throw new Error(`${label} differs from expected`);
 }

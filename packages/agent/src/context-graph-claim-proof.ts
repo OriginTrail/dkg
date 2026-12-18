@@ -40,7 +40,7 @@ export interface ProvenOnChainBinding {
 
 /** The slot facts this module reads: what each on-chain id commits. */
 export interface CommittedNameHashes {
-  get(onChainId: string): { readonly nameHash: string | null } | undefined;
+  get(onChainId: string): { readonly nameHash: string | null | undefined } | undefined;
   /** The on-chain ids whose committed name hash is `nameHash`. */
   onChainIdsCommitting(nameHash: string): Iterable<string>;
 }
@@ -59,7 +59,7 @@ export function committedNameHashOf(value: unknown): string | null {
  * hash, so the slots that commit one name are found without a scan. A slot
  * that commits no name is not indexed.
  */
-export class SlotFactsIndex<F extends { readonly nameHash: string | null }>
+export class SlotFactsIndex<F extends { readonly nameHash: string | null | undefined }>
   extends Map<string, F>
   implements CommittedNameHashes {
   private readonly byNameHash = new Map<string, Set<string>>();
@@ -142,6 +142,14 @@ export function provenOnChainIdsFor(
   return proven;
 }
 
+/** An explicit opt-out only refutes a binding that previously carried a name. */
+export function refutesOptedOutBinding(
+  row: { readonly onChainId?: string; readonly onChainHash?: string },
+  onChainId: string, previousNameHash?: string | null,
+): boolean {
+  return row.onChainId === onChainId && (previousNameHash != null || Boolean(row.onChainHash));
+}
+
 /**
  * Whether slot `onChainId`, committing `committedNameHash`, refutes the
  * binding of the row keyed `localId`. A slot that commits no name refutes
@@ -163,6 +171,16 @@ export function refutesOnChainBinding(
   if (localId.toLowerCase() === committed || isWireIdKeyedRow(localId)) return false;
   if (normalizeContextGraphNameHash(row.onChainHash) === committed) return false;
   return proveOnChainIdClaim(localId, onChainId, committed, isWireIdKeyedRow) === null;
+}
+
+/** An absent hash is no observation. A null hash is an explicit opt-out. */
+export function refutesObservedBinding(
+  id: string, row: { readonly onChainId?: string; readonly onChainHash?: string },
+  incoming: { readonly onChainId: string; readonly nameHash?: string | null },
+  previousNameHash: string | null | undefined, isWireId: IsWireIdKeyedRow,
+): boolean {
+  if (incoming.nameHash === null) return refutesOptedOutBinding(row, incoming.onChainId, previousNameHash);
+  return incoming.nameHash !== undefined && refutesOnChainBinding(id, row, incoming.onChainId, incoming.nameHash, isWireId);
 }
 
 /**

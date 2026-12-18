@@ -22,12 +22,12 @@ import {
 import {
   Gate2AgentChild,
   type Gate2AgentEvent,
+  type Gate2ReadyEvent,
 } from '../rfc64-gate2-multi-asset-completeness/agent-child.js';
 import {
   consumeGate2RuntimeLaunchReceiptV1,
 } from '../rfc64-gate2-multi-asset-completeness/runtime-provenance.ts';
 import {
-  assertGate2HarnessReadyV1,
   assertGate2HarnessSourceStateV1,
   connectGate2HarnessAgentsV1,
   createGate2TwoAgentDataDirsV1,
@@ -129,23 +129,23 @@ async function execute(): Promise<void> {
   let operationFailed = true;
   try {
     const author = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'author', dataDir: authorDataDir, registry, repoRoot: REPO_ROOT,
       runtimeManifestDigest: launch.manifest.manifestDigest, sourceCommit: head,
     });
     const receiver = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off' },
       role: 'receiver', dataDir: receiverDataDir, registry, repoRoot: REPO_ROOT,
       runtimeManifestDigest: launch.manifest.manifestDigest, sourceCommit: head,
     });
     const [authorReady, receiverReady] = await Promise.all([
-      author.waitFor('ready'),
-      receiver.waitFor('ready'),
+      author.waitForReady(),
+      receiver.waitForReady(),
     ]);
-    assertGate2HarnessReadyV1(authorReady, 'author', launch.manifest.manifestDigest);
-    assertGate2HarnessReadyV1(receiverReady, 'receiver', launch.manifest.manifestDigest);
     requireCp1Capabilities(authorReady, 'author');
     requireCp1Capabilities(receiverReady, 'receiver');
-    const authorPeerId = requiredString(authorReady.peerId, 'author peer ID');
-    const receiverPeerId = requiredString(receiverReady.peerId, 'receiver peer ID');
+    const authorPeerId = authorReady.peerId;
+    const receiverPeerId = receiverReady.peerId;
     if (authorPeerId === receiverPeerId) throw new Error('CP1 peer identities are not distinct');
     const authorPid = requiredPid(author.child.pid, 'author PID');
     const receiverPid = requiredPid(receiver.child.pid, 'receiver PID');
@@ -400,17 +400,17 @@ async function announceAndDrain(
 }
 
 function requireCp1Capabilities(
-  event: Gate2AgentEvent,
+  event: Gate2ReadyEvent,
   role: 'author' | 'receiver',
 ): void {
-  const capabilities = record(event.capabilities, `${role} capabilities`);
+  const { capabilities } = event;
   for (const capability of [
     'acceptPolicySnapshot',
     'announce',
     'exactInventoryReadback',
     'publishPolicyBoundExactSetSuccessor',
     'publishPolicyBoundGenesis',
-  ]) exact(capabilities[capability], true, `${role} capability ${capability}`);
+  ] as const) exact(capabilities[capability], true, `${role} capability ${capability}`);
 }
 
 async function authorSeal(kaNumber: bigint): Promise<CanonicalGraphScopedAuthorSealV1> {

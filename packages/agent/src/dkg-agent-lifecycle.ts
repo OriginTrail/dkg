@@ -494,6 +494,7 @@ import  {
 import {
   projectContextGraphSubscriptionPersistence,
   projectContextGraphSubscriptionPersistenceWithSavedHosting,
+  applySubscriptionReset,
   readPreservedContextGraphCoreHosting,
   isContextGraphSubscriptionPersistenceTargetCurrent,
   projectContextGraphJoinSubscriptionRecord,
@@ -2274,7 +2275,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         chain: this.chain,
         publishHandler,
         cursorPersistence: this.config.chainEventCursorStore,
-        onContextGraphCreated: async ({ contextGraphId, creator, accessPolicy, publishPolicy, nameHash, blockNumber, signal }) => {
+        onContextGraphCreated: async ({ contextGraphId, creator, accessPolicy, accessPolicyUnknown, publishPolicy, nameHash, blockNumber, signal }) => {
           signal?.throwIfAborted();
           this.log.info(ctx, `Discovered on-chain context graph ${contextGraphId.slice(0, 16)}… (block ${blockNumber}, creator ${creator.slice(0, 10)}…, policy ${accessPolicy}, publishPolicy ${publishPolicy ?? '?'}, nameHash ${nameHash ? nameHash.slice(0, 10) + '…' : '(opt-out)'})`);
           // The live tail and ContextGraphStorage enumeration share one path,
@@ -2282,9 +2283,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           this.applyOnChainContextGraphObservation({
             contextGraphId,
             owner: creator,
-            accessPolicy,
+            accessPolicy: accessPolicyUnknown ? null : accessPolicy,
             ...(publishPolicy === undefined ? {} : { publishPolicy }),
-            nameHash: nameHash ?? null,
+            nameHash,
             observedAtBlock: blockNumber,
           }, { source: 'event', ctx, ...(signal ? { signal } : {}) });
         },
@@ -8171,7 +8172,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         })))) return;
       if (persistence.action === 'delete') await store.delete(contextGraphId);
       else {
-        persisted = persistence.record;
+        persisted = applySubscriptionReset(sub, persistence.record);
         await store.save(persisted);
       }
       await this.retirePersistedContextGraphNamePredecessors(input, sub, generation, revision, persistence, options?.retiredNamePredecessor);
@@ -8281,8 +8282,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           `Context graph "${input.contextGraphId}" changed before its strict subscription snapshot (${input.operation}) was persisted`,
         ));
       }
-      await store.save(hostedRecord);
-      acknowledged = { ...hostedRecord };
+      acknowledged = applySubscriptionReset(expectedLiveSub, hostedRecord);
+      await store.save(acknowledged);
     });
     return acknowledged;
   }

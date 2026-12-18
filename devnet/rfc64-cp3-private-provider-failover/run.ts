@@ -38,7 +38,6 @@ import { canonicalDocument, type CanonicalValue } from
 import { consumeGate2RuntimeLaunchReceiptV1 } from
   '../rfc64-gate2-multi-asset-completeness/runtime-provenance.ts';
 import {
-  assertGate2HarnessReadyV1,
   assertGate2HarnessSourceStateV1,
   connectGate2HarnessAgentsV1,
   spawnGate2HarnessAgentV1,
@@ -110,7 +109,8 @@ async function execute(): Promise<void> {
         seal: await authorSeal(kaNumber),
       });
     }));
-    const finalizedVmConfigJson = JSON.stringify({
+    const finalizedMode = {
+      kind: 'vm',
       accessPolicy: 1,
       assets: assets.map(({ seal }) => ({
         assertionRoot: seal.assertionMerkleRoot,
@@ -119,18 +119,17 @@ async function execute(): Promise<void> {
         kaId: seal.reservedKaId,
       })),
       contextGraphId: CONTEXT_GRAPH_ID,
-      nameHash: ethers.keccak256(ethers.toUtf8Bytes(CONTEXT_GRAPH_ID)).toLowerCase(),
       onChainContextGraphId: ON_CHAIN_CONTEXT_GRAPH_ID,
-    });
+    } as const;
     const common = {
       eventTimeoutMs: PROCESS_EVENT_TIMEOUT_MS,
-      networkChainId: NETWORK_ID,
       registry,
       repoRoot: REPO_ROOT,
       runtimeManifestDigest: launch.manifest.manifestDigest,
       sourceCommit: head,
     } as const;
     const author = spawnGate2HarnessAgentV1({
+      finalizedMode: { kind: 'off', networkChainId: NETWORK_ID },
       ...common,
       role: 'author',
       catalogLocalAgentAddress: AUTHOR,
@@ -141,7 +140,7 @@ async function execute(): Promise<void> {
       role: 'receiver',
       catalogLocalAgentAddress: PROVIDER_A,
       dataDir: dataDirs.providerA,
-      finalizedVmConfigJson,
+      finalizedMode,
       masterKeyHex: '3c'.repeat(32),
       bundleServeDelayMs: PROVIDER_A_BUNDLE_DELAY_MS,
     });
@@ -150,7 +149,7 @@ async function execute(): Promise<void> {
       role: 'receiver',
       catalogLocalAgentAddress: PROVIDER_B,
       dataDir: dataDirs.providerB,
-      finalizedVmConfigJson,
+      finalizedMode,
       masterKeyHex: '4d'.repeat(32),
     });
     const receiver = spawnGate2HarnessAgentV1({
@@ -158,23 +157,18 @@ async function execute(): Promise<void> {
       role: 'receiver',
       catalogLocalAgentAddress: RECEIVER,
       dataDir: dataDirs.receiver,
-      finalizedVmConfigJson,
+      finalizedMode,
     });
     const [authorReady, providerAReady, providerBReady, receiverReady] = await Promise.all([
-      author.waitFor('ready'),
-      providerA.waitFor('ready'),
-      providerB.waitFor('ready'),
-      receiver.waitFor('ready'),
+      author.waitForReady(),
+      providerA.waitForReady(),
+      providerB.waitForReady(),
+      receiver.waitForReady(),
     ]);
-    assertGate2HarnessReadyV1(authorReady, 'author', launch.manifest.manifestDigest);
-    for (const ready of [providerAReady, providerBReady, receiverReady]) {
-      assertGate2HarnessReadyV1(ready, 'receiver', launch.manifest.manifestDigest);
-      exact(ready.finalizedVmRuntime, true, 'receiver finalized VM runtime');
-    }
-    const authorPeerId = requiredString(authorReady.peerId, 'author peer ID');
-    const providerAPeerId = requiredString(providerAReady.peerId, 'provider A peer ID');
-    const providerBPeerId = requiredString(providerBReady.peerId, 'provider B peer ID');
-    const receiverPeerId = requiredString(receiverReady.peerId, 'receiver peer ID');
+    const authorPeerId = authorReady.peerId;
+    const providerAPeerId = providerAReady.peerId;
+    const providerBPeerId = providerBReady.peerId;
+    const receiverPeerId = receiverReady.peerId;
     exact(new Set([authorPeerId, providerAPeerId, providerBPeerId, receiverPeerId]).size, 4,
       'distinct peer count');
 

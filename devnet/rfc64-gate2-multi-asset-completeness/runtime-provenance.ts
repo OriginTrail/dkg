@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { createHash } from 'node:crypto';
+import { readCleanRepositoryHead } from '../rfc64-persistence-lifecycle/evidence.js';
 
 import { canonicalize, type CanonicalValue } from '../rfc64-runtime-canonical.mts';
 import {
@@ -143,6 +144,19 @@ export function buildGate2RuntimeProvenanceV1(
       .update(canonicalize(payload as unknown as CanonicalValue))
       .digest('hex')}`,
   });
+}
+
+export function prepareGate2RuntimeLaunchReceiptV1(repoRoot: string, runtime = {
+  readHead: readCleanRepositoryHead, build: runGate2CleanRuntimeBuildV1, manifest: buildGate2RuntimeManifestV1,
+}): Readonly<Gate2RuntimeLaunchReceiptV1> {
+  const sourceCommit = runtime.readHead(repoRoot);
+  runtime.build(repoRoot);
+  if (runtime.readHead(repoRoot) !== sourceCommit) {
+    throw new Error('Gate 2 source HEAD changed during the clean runtime build');
+  }
+  const manifest = runtime.manifest(repoRoot, sourceCommit);
+  if (manifest.sourceCommit !== sourceCommit) throw new Error('Gate 2 runtime manifest source mismatch');
+  return Object.freeze({ manifest, sourceCommit });
 }
 
 export function installGate2RuntimeLaunchReceiptV1(
