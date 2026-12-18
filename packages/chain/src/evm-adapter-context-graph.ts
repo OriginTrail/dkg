@@ -1481,14 +1481,22 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
 
   async readCanonicalContextGraphStorageEntry(id: bigint, blockHash: string, signal?: AbortSignal) {
     await this.init();
+    // The failover client retains only the last cause. An unsupported
+    // endpoint must not turn a peer's transport failure into a permanent skip.
+    let temporaryFailure = false;
     try {
       return await this.readTipProvider('cgStorage.canonicalEntry', provider =>
         readCanonicalStorageEntry(this.requireContextGraphStorage(), provider, id, blockHash, signal),
       { signal, policy: 'securityGatePointRead',
-        isRetryable: error => unsupportedCanonicalRead(error) || isRpcEndpointFailoverEligible(error) });
+        isRetryable: error => {
+          if (unsupportedCanonicalRead(error)) return true;
+          if (!isRpcEndpointFailoverEligible(error)) return false;
+          temporaryFailure = true;
+          return true;
+        } });
     } catch (err) {
       signal?.throwIfAborted();
-      if (!unsupportedCanonicalRead(err)) throw err;
+      if (temporaryFailure || !unsupportedCanonicalRead(err)) throw err;
       throw new ContextGraphLiveAuthorityUnsupportedError(rpcErrorMessage(err), { cause: err });
     }
   }

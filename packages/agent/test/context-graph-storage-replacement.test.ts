@@ -517,13 +517,26 @@ it('preserves a saved binding and progress when an orphan creation log opts out'
   expect(subscriptions.get(id)).toMatchObject({ onChainId: retired.contextGraphId, lastReconciledOrdinal: 19 });
 });
 
-it.each(['same', 'missing', 'not final', 'replaced'])('checks the saved higher anchor before a shorter fenced refresh (%s)', async state => {
+it.each(['same', 'missing', 'not final', 'replaced'].flatMap(state => [false, true].map(pending => ({ state, pending }))))(
+  'checks the saved higher anchor before a shorter fenced refresh ($state, pending: $pending)', async ({ state, pending }) => {
   const canonical = state !== 'replaced';
   const { node, chain, subscriptions, store, id, page } = await setup(false, 'same-time');
   const refresh = () => node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
   await refresh();
   const row = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
   await node.persistDiscoveredContextGraphSubscriptionStrict(id, row);
+  if (pending) {
+    // A competing identity could not be proved. The next provider serves
+    // the original identity at a finalized height before its active flag changed.
+    vi.mocked(chain.readContextGraphStorageRange).mockResolvedValueOnce({
+      ...page, entries: [{ ...page.entries[0]!, createdAt: page.entries[0]!.createdAt + 1 }],
+      anchorBlockNumber: page.anchorBlockNumber + 1, anchorBlockHash: ethers.id('disputed'),
+    });
+    vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry')
+      .mockRejectedValueOnce(new ContextGraphLiveAuthorityUnsupportedError('pending'));
+    await refresh();
+    expect(await store.load()).toMatchObject({ pending: [page.entries[0]!.contextGraphId] });
+  }
   const lower = { ...page.entries[0]!, active: false };
   const anchorBlockHash = '0x' + 'cc'.repeat(32);
   vi.mocked(chain.readContextGraphStorageRange).mockResolvedValueOnce({

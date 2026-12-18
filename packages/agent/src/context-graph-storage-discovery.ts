@@ -720,10 +720,13 @@ export function storageSlotAdmission(
   const { saved, blockHash, pending } = anchor;
   const conflict = (previous && onChainContextGraphIdentityDiffers(previous, incoming))
     || (saved && onChainContextGraphIdentityDiffers(onChainContextGraphFactsFromObservation(saved), incoming));
-  // A disputed row may return on a later page of the original chain. The
-  // caller must still prove the saved hash against that page before reuse.
-  if (pending && !conflict && previous && saved?.observedAtHash && saved.observedAtBlock < incoming.observedAtBlock)
-    return 'verify';
+  // A finalized ancestor can have stale mutable facts. A pending dispute
+  // does not prove the saved higher anchor was replaced. Without a saved
+  // hash the caller must retain the higher row, just as for a matching hash.
+  if (pending && !conflict && saved) {
+    if (saved.observedAtBlock > incoming.observedAtBlock) return 'verify';
+    if (previous && saved.observedAtHash && saved.observedAtBlock < incoming.observedAtBlock) return 'verify';
+  }
   if (pending || (saved?.observedAtHash && saved.observedAtBlock === incoming.observedAtBlock
     && saved.observedAtHash !== blockHash.toLowerCase())) return 'pending';
   if (conflict) return 'conflict';

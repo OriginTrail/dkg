@@ -209,6 +209,19 @@ describe('EVMChainAdapter.readContextGraphStorageRange in a background pass', ()
     for (const provider of [first, backup]) expect(provider.getBlock.mock.calls).toEqual([[12], [15]]);
   });
 
+  it.each([true, false])('preserves a temporary proof failure with an unsupported peer (offline first: %s)', async offlineFirst => {
+    const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
+    const offline = { send: vi.fn().mockRejectedValue(Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' })) };
+    const unsupported = { send: vi.fn().mockRejectedValue({ response: { error: { code: -32602 } } }) };
+    const rpc = makeClient(offlineFirst ? [offline, unsupported] : [unsupported, offline],
+      ['https://first.example', 'https://second.example']);
+    Object.assign(adapter, { readTipProvider: rpc.read.bind(rpc) });
+    await expect(adapter.readCanonicalContextGraphStorageEntry(1n, ethers.id('canonical')))
+      .rejects.toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED' });
+    expect(offline.send).toHaveBeenCalled();
+    expect(unsupported.send).toHaveBeenCalled();
+  });
+
   it.each(['offline', 'unsupported', 'all unsupported'])('restarts both calls on the same canonical hash (%s)', async mode => {
     const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
     const blockHash = ethers.id('canonical');
