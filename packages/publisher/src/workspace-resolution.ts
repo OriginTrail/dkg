@@ -608,12 +608,13 @@ export async function resolveKnowledgeAssetWorkspaceHead(
   // subject's own rows plus the rows of every operation subject the head
   // references — so both phases below read one store snapshot and no head
   // swap between two reads can interleave a stale id with fresh metadata.
+  const queryOptions = params.queryOptions ?? { source: 'publisher.workspaceHead.acquire' };
   const acquisition = await params.store.query(
     `SELECT ?s ?p ?o WHERE { GRAPH <${assertSafeIri(metaGraph)}> { ` +
     `{ <${assertSafeIri(subject)}> ?p ?o . BIND(<${assertSafeIri(subject)}> AS ?s) } UNION ` +
     `{ <${assertSafeIri(subject)}> <${DKG}shareOperationId> ?id . ` +
     `?op <${DKG}shareOperationId> ?id ; ?p ?o . BIND(?op AS ?s) } } }`,
-    { ...(params.queryOptions ?? { source: 'publisher.workspaceHead.acquire' }), ...(params.captureHead && { includeStoredTerms: true }) },
+    params.captureHead ? { ...queryOptions, includeStoredTerms: true } : queryOptions,
   );
   if (acquisition.type !== 'bindings') {
     throw new Error(`Unexpected graph-scoped SWM head query result for ${scope.ual}: ${acquisition.type}`);
