@@ -2693,7 +2693,7 @@ export interface ChainAdapter extends MarketplaceCapability {
    */
   resolveContextGraphIdsByNameHashes?(
     nameHashes: readonly string[],
-    options?: ChainReadOptions & { /** Purpose of the fresh binding evidence. */ purpose?: 'caller-read' },
+    options?: ChainReadOptions & { /** Restart outstanding scalar reads of these names instead of rejecting them. */ supersededScalarReads?: 'restart' },
   ): Promise<ReadonlyMap<string, bigint | null>>;
 }
 

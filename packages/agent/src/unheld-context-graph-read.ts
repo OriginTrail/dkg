@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { validateContextGraphId } from '@origintrail-official/dkg-core';
-import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
+import { holdsContextGraphGraphs, holdsReadPartition } from './context-graph-held-graphs.js';
 import type { ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 import type { DKGAgent } from './dkg-agent.js';
 
@@ -54,12 +54,7 @@ export async function holdsReadAccessGraph(agent: DKGAgent, id: string, signal: 
   signal.throwIfAborted();
   return agent.keepsContextGraphLocally(id)
     || (await agent.getOwnCgMetaFacts(id, { signal })).declared
-    || await holdsContextGraphGraphs(agent.store, id, signal, async graph => {
-      // Old stores can contain independent roots like team/_archive. Only
-      // recognized partitions without a conflicting legacy root count.
-      const child = graph.slice('did:dkg:context-graph:'.length);
-      const suffix = child.slice(id.length + 1);
-      if (!/^_(?:meta|shared_memory_meta|(?:working|shared|verifiable)_memory(?:\/[^/]+){0,2})$/.test(suffix)) return false;
-      return !agent.keepsContextGraphLocally(child) && !(await agent.getOwnCgMetaFacts(child, { signal })).declared;
-    });
+    || await holdsContextGraphGraphs(agent.store, id, signal, graph =>
+      holdsReadPartition(id, graph, signal, async owner =>
+        agent.keepsContextGraphLocally(owner) || (await agent.getOwnCgMetaFacts(owner, { signal })).declared));
 }

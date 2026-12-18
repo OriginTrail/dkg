@@ -57,15 +57,29 @@ export async function observeCallerReadAccess(
   return { outcome: 'ok', ...evidence };
 }
 
+// Copy scalar fields before the first await. Subscription rows may change in
+// place, and an old slot may still have the same commitment and admit the caller.
+function localBinding(agent: DKGAgent, id: string) {
+  const target = agent.resolveContextGraphNameHashBindingTarget(id);
+  return target && {
+    localId: target.localId, nameHash: target.nameHash,
+    slot: target.subscription.onChainId, commitment: target.subscription.onChainHash,
+  };
+}
+
 /** Recheck under the same request budget. A refusal takes precedence over an earlier grant. */
 export async function checkCallerReadAccess(
   agent: DKGAgent, id: string, caller: string, signal: AbortSignal,
 ): Promise<Observation> {
+  const before = localBinding(agent, id);
   const first = await observeCallerReadAccess(agent, id, caller, signal);
   if (first.outcome !== 'ok') return first;
   const last = await observeCallerReadAccess(agent, id, caller, signal);
-  if (last.outcome === 'ok' && (first.accessPolicy !== last.accessPolicy
-    || first.authority !== last.authority || first.onChainId !== last.onChainId)) {
+  if (last.outcome !== 'ok') return last;
+  const after = localBinding(agent, id);
+  if (signal.aborted || before?.localId !== after?.localId || before?.nameHash !== after?.nameHash
+    || before?.slot !== after?.slot || before?.commitment !== after?.commitment
+    || first.accessPolicy !== last.accessPolicy || first.authority !== last.authority || first.onChainId !== last.onChainId) {
     return readObservationUnavailable();
   }
   return last;

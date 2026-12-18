@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import { isSafeIri } from '@origintrail-official/dkg-core';
+import {
+  contextGraphDataUri, contextGraphMetaUri, contextGraphPrivateUri, contextGraphSharedMemoryMetaUri,
+  contextGraphRulesUri, contextGraphCatalogUri, isSafeIri, MemoryLayer, memoryLayerSlug,
+} from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 /**
@@ -17,7 +20,7 @@ export async function holdsContextGraphGraphs(
   signal?: AbortSignal,
   acceptPartition?: (graph: string) => Promise<boolean>,
 ): Promise<boolean> {
-  const root = `did:dkg:context-graph:${contextGraphId}`;
+  const root = contextGraphDataUri(contextGraphId);
   if (!isSafeIri(root)) return false;
   if (await store.hasGraph(root, { signal })) return true;
   const prefix = `${root}/_`;
@@ -30,4 +33,32 @@ export async function holdsContextGraphGraphs(
     if (graph.startsWith(prefix) && await acceptPartition(graph)) return true;
   }
   return false;
+}
+
+/** Legacy stores may have independent roots even inside a reserved partition.
+ * Check each possible owner, including the partition itself, before counting it. */
+export async function holdsReadPartition(
+  id: string, graph: string, signal: AbortSignal, isLocalRoot: (id: string) => Promise<boolean>,
+): Promise<boolean> {
+  const prefix = contextGraphDataUri(id) + '/';
+  if (!graph.startsWith(prefix)) return false;
+  const path = graph.slice(prefix.length).split('/');
+  const [layer, identity, number] = path;
+  const vm = memoryLayerSlug(MemoryLayer.VerifiableMemory);
+  const swm = memoryLayerSlug(MemoryLayer.SharedWorkingMemory);
+  const known = [contextGraphMetaUri(id), contextGraphPrivateUri(id), contextGraphSharedMemoryMetaUri(id),
+    contextGraphRulesUri(id), contextGraphCatalogUri(id)];
+  if (!known.includes(graph)) {
+    if (![vm, swm, memoryLayerSlug(MemoryLayer.WorkingMemory)].includes(layer)) return false;
+    if (path.length > 3 || path.includes('') || (layer === swm && identity === 'staging')) return false;
+    // A bare bucket, a legacy one-segment graph (including its metadata), or a per-KA graph.
+    if (path.length === 3 && number !== '_meta' && !/^\d+$/.test(number)) return false;
+  }
+  let owner = id;
+  for (const segment of path) {
+    signal.throwIfAborted();
+    owner += '/' + segment;
+    if (await isLocalRoot(owner)) return false;
+  }
+  return true;
 }

@@ -1,15 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+import { resolveCallerMetadataGate } from './internal/context-graph-authority/context-graph-agent-gate-authority.js';
 import { executeUnscopedQuery } from './unscoped-query-consistency.js';
 import type { AgentQueryOptions } from './agent-query-options.js';
 import { queryWithPublicSnapshotTrust } from './public-snapshot-evidence.js';
-// SPDX-License-Identifier: Apache-2.0
-
-/**
- * Query / read-path subsystem extracted from dkg-agent.ts as a mixin holder:
- * local + remote SPARQL query execution, private-graph read authorization,
- * and entity/triple lookup helpers. 1:1 move; methods take `this: DKGAgent`
- * so cross-calls resolve against the composed class.
- */
-
+// Query execution and read authorization mixin. Cross-calls use the composed DKGAgent.
 import { sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed } from './swm-read-admission.js';
 import { deniedResult } from './query-denied-result.js';
 import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
@@ -794,15 +788,20 @@ export class QueryMethods extends DKGAgentBase {
   /** The application precondition needs evidence, not only the scoped read decision. */
   async resolveCallerReadEvidence(this: DKGAgent, id: string, callerAgentAddress: string, signal: AbortSignal): Promise<NativeReadOutcome> {
     return withRpcUsageSite(CG_AUTH_RPC_SITES.readAuthority, () => {
-      const { registration, ...input } = QueryMethods.prototype.createReadSources.call(this, id, {
+      const sources = () => QueryMethods.prototype.createReadSources.call(this, id, {
         callerAgentAddress, signal, allowSubscriptionFallback: false,
       }, chainAuthorityReadBudgetsOf(this).requestTimeoutMs);
+      const { registration, ...input } = sources();
+      const getRegisteredAuthority = () => withRpcUsageSite(CG_AUTH_RPC_SITES.readRegistered,
+        () => this.resolveCurrentRegisteredAuthority(id, registration()));
       return resolveNativeReadOutcome({
-        ...input, callerOnly: true,
-        getLocalAgentGate: () => withRpcUsageSite(CG_AUTH_RPC_SITES.readLocalGate,
-          () => this.getContextGraphAgentGateAddresses(id, { signal, requireAvailable: true, requireLocalGate: true })),
-        getRegisteredAuthority: () => withRpcUsageSite(CG_AUTH_RPC_SITES.readRegistered,
-          () => this.resolveCurrentRegisteredAuthority(id, registration())),
+        ...input, callerOnly: true, getRegisteredAuthority,
+        getLocalAgentGate: () => withRpcUsageSite(CG_AUTH_RPC_SITES.readLocalGate, () => resolveCallerMetadataGate({
+          contextGraphId: id, getRegisteredAuthority, sources,
+          readRosterRevision: () => this.contextGraphMetaProjection.peerGateRevision.read(id),
+          getLegacyMeta: () => this.getCgMeta(id, { signal }),
+          getSubscriptionAgents: () => this.subscribedContextGraphs.get(id)?.participantAgents ?? [],
+        })),
       });
     });
   }

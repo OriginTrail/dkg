@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { ethers } from 'ethers';
+import type { ContextGraphReadAuthorityInput } from '../../context-graph-read-authority.js';
+import type { DKGAgent } from '../../dkg-agent.js';
 
 import type {
   ContextGraphAgentGateAuthority,
@@ -65,18 +67,31 @@ function conclusiveTransportGate(
 export async function resolveContextGraphAgentGateAuthorityDecision(
   input: ContextGraphAgentGateAuthorityInput,
 ): Promise<ContextGraphAgentGateAuthority> {
+  return resolveLegacyMetadataGate({
+    ...input,
+    checkAuthority: async () => conclusiveTransportGate(await input.getTransportAuthority()),
+  });
+}
+
+/** null means local metadata is still eligible. A newer authority wins on
+ * either side of the store read, even when the roster revision is stable. */
+export async function resolveLegacyMetadataGate(
+  input: Omit<ContextGraphAgentGateAuthorityInput, 'getTransportAuthority'> & {
+    checkAuthority(): Promise<ContextGraphAgentGateAuthority | null>;
+  },
+): Promise<ContextGraphAgentGateAuthority> {
   // A concurrent write to this graph's roster can invalidate a legacy roster
   // while its store read is in flight. Re-read the entire decision a bounded
   // number of times so a burst of roster changes does not strand SWM publishing.
   // Never return a roster captured before the final revision check.
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const conclusiveGate = conclusiveTransportGate(await input.getTransportAuthority());
+    const conclusiveGate = await input.checkAuthority();
     if (conclusiveGate !== null) return conclusiveGate;
 
     const rosterRevision = input.readRosterRevision();
     const meta = await input.getLegacyMeta();
     // A private policy or registration can activate during the store read.
-    const currentConclusiveGate = conclusiveTransportGate(await input.getTransportAuthority());
+    const currentConclusiveGate = await input.checkAuthority();
     if (currentConclusiveGate !== null) return currentConclusiveGate;
     if (input.readRosterRevision() !== rosterRevision) continue;
 
@@ -109,4 +124,29 @@ export async function resolveContextGraphAgentGateAuthorityDecision(
     'local-existence-unavailable',
     `Context graph "${input.contextGraphId}" metadata authority changed while resolving its agent gate`,
   );
+}
+
+/** Only entered after a strict legacy decision. Revalidate after the metadata
+ * read and on retries without consulting transport authority. */
+export async function resolveCallerMetadataGate(
+  input: Omit<ContextGraphAgentGateAuthorityInput, 'getTransportAuthority'> & {
+    getRegisteredAuthority(): ReturnType<DKGAgent['resolveCurrentRegisteredAuthority']>;
+    sources(): Pick<ContextGraphReadAuthorityInput, 'resolveRfc64PrivateRoster' | 'hasAcceptedRfc64PublicPolicy' | 'isPendingMetadata'>;
+  },
+): Promise<string[] | null> {
+  let initial = true;
+  const gate = await resolveLegacyMetadataGate({
+    ...input,
+    checkAuthority: async () => {
+      if (initial) { initial = false; return null; }
+      const current = await input.getRegisteredAuthority();
+      const local = input.sources();
+      if (current.kind === 'unregistered' && !current.approvedPrivateReplicaAuthority
+        && local.resolveRfc64PrivateRoster() === undefined && !local.hasAcceptedRfc64PublicPolicy
+        && !local.isPendingMetadata) return null;
+      return { kind: 'unavailable', reason: 'local-existence-unavailable' };
+    },
+  });
+  if (gate.kind === 'unavailable') throw new Error('Legacy read gate unavailable');
+  return gate.kind === 'available' ? gate.agentAddresses : null;
 }

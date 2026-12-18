@@ -24,6 +24,7 @@ describe('EVM adapter: one-read live context graph authority', () => {
     const { adapter } = fixture();
     const hash = '0x' + 'ab'.repeat(32);
     const blockHash = '0x' + 'cd'.repeat(32);
+    const nextBlock = '0x' + 'ef'.repeat(32);
     const abi = new ethers.Interface([
       'function getNameHash(uint256) view returns (bytes32)',
       'function getContextGraph(uint256) view returns (address owner, address[] participantAgents, uint256 metadataBatchId, bool active, uint256 createdAt, uint8 accessPolicy, uint8 publishPolicy, address publishAuthority, uint256 publishAuthorityAccountId)',
@@ -32,16 +33,23 @@ describe('EVM adapter: one-read live context graph authority', () => {
     const send = vi.fn()
       .mockResolvedValueOnce(abi.encodeFunctionResult('getNameHash', [hash]))
       .mockResolvedValueOnce(abi.encodeFunctionResult('getContextGraph', [OTHER, [MEMBER], 0, true, 1, 1, 0, OTHER, 0]))
+      .mockResolvedValueOnce(abi.encodeFunctionResult('getNameHash', [hash]))
+      .mockResolvedValueOnce(abi.encodeFunctionResult('getContextGraph', [OTHER, [], 0, true, 1, 1, 0, OTHER, 0]))
       .mockResolvedValueOnce(abi.encodeFunctionResult('getNameHash', [blockHash]));
-    adapter.readTipProvider = (_label: string, fn: (provider: unknown) => unknown) => fn({ getBlock: async () => ({ hash: blockHash }), send });
+    const getBlock = vi.fn().mockResolvedValueOnce({ hash: blockHash }).mockResolvedValue({ hash: nextBlock });
+    adapter.readTipProvider = (_label: string, fn: (provider: unknown) => unknown) => fn({ getBlock, send });
     await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).resolves
       .toEqual({ ...AUTHORITY, participantAgents: [ethers.getAddress(MEMBER)] });
-    for (const [i, method] of ['getNameHash', 'getContextGraph'].entries()) {
-      expect(send.mock.calls[i]).toEqual(['eth_call', [{ to: await adapter.contracts.contextGraphStorage.getAddress(),
-        data: abi.encodeFunctionData(method, [7n]) }, { blockHash, requireCanonical: true }]]);
+    await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).resolves
+      .toEqual({ ...AUTHORITY, participantAgents: [] });
+    for (const [observation, pinned] of [blockHash, nextBlock].entries()) {
+      for (const [i, method] of ['getNameHash', 'getContextGraph'].entries()) {
+        expect(send.mock.calls[observation * 2 + i]).toEqual(['eth_call', [{ to: await adapter.contracts.contextGraphStorage.getAddress(),
+          data: abi.encodeFunctionData(method, [7n]) }, { blockHash: pinned, requireCanonical: true }]]);
+      }
     }
     await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).rejects.toThrow('name changed');
-    expect(send).toHaveBeenCalledTimes(3);
+    expect(send).toHaveBeenCalledTimes(5);
   });
 
   it('restarts both canonical reads on the backup after a primary roster failure', async () => {

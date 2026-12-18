@@ -19,7 +19,7 @@ describe('targeted Context Graph read precondition', () => {
   const legacy = { ...allowed, source: 'legacy-local', onChainId: undefined };
   const refused = { ...decision, outcome: 'denied', grantScope: 'none' };
   const agent = {
-    getOwnCgMetaFacts: vi.fn(),
+    getOwnCgMetaFacts: vi.fn(), resolveContextGraphNameHashBindingTarget: () => null,
     resolveCallerReadEvidence:vi.fn(), keepsContextGraphLocally:vi.fn().mockReturnValue(true),
     store: { hasGraph: vi.fn(), listGraphsByPrefix: vi.fn() },
     contextGraphExists: vi.fn(), getExplicitAccessPolicy: vi.fn(),

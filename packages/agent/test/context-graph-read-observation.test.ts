@@ -56,6 +56,8 @@ function replica() {
   const live = vi.fn().mockResolvedValue({ active: true, accessPolicy: 1, participantAgents: [caller] });
   const api = {
     config: {}, subscribedContextGraphs: new Map(),
+    contextGraphMetaProjection: { peerGateRevision: { read: () => 1 } },
+    getCgMeta: async () => ({ allowedAgents: [], participantAgents: [], revokedAgents: [] }),
     chain: {
       resolveContextGraphIdByNameHash: vi.fn().mockResolvedValue(null),
       resolveContextGraphIdsByNameHashes: vi.fn(async ([key]: string[]) => new Map([[key, await lookup()]])),
@@ -103,22 +105,27 @@ it('requires same-block authority for named graphs even if separate reads would 
   expect(await check('22')).toMatchObject({ outcome: 'ok', onChainId: 22n });
 });
 
-it.each(['private-roster', 'plaintext', 'approved-private-replica'])('withholds a legacy grant when the second gate observes %s', async kind => {
+it.each(['registered', 'rfc64', 'approved-private-replica'])('withholds a legacy grant when the second metadata read activates %s', async kind => {
   const { api, check } = replica();
   api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
   api.discovery.mockResolvedValue({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
-  const transport = vi.fn().mockResolvedValue({ kind, participantAgents: [caller] });
-  for (let i = 0; i < 3; i++) transport.mockResolvedValueOnce({ kind: 'legacy-unregistered' });
+  let reads = 0;
+  const transport = vi.fn();
   Object.assign(api, {
     isPrivateContextGraph: async () => true, getExplicitAccessPolicy: async () => 'private',
-    getContextGraphAgentGateAddresses: WorkspaceCryptoMethods.prototype.getContextGraphAgentGateAddresses,
-    resolveContextGraphAgentGateAuthority: Reflect.get(WorkspaceCryptoMethods.prototype, 'resolveContextGraphAgentGateAuthority'),
     resolveSwmTransportAuthority: transport,
-    contextGraphMetaProjection: { peerGateRevision: { read: () => 1 } },
-    getCgMeta: async () => ({ allowedAgents: [caller], participantAgents: [], revokedAgents: [] }),
+    getCgMeta: async () => {
+      if (++reads === 2) {
+        if (kind === 'registered') api.discovery.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 9n });
+        else if (kind === 'rfc64') api.resolveRfc64PrivateReadRosterV1.mockReturnValue([caller]);
+        else api.discovery.mockResolvedValue({ kind: 'unregistered', approvedPrivateReplicaAuthority: { memberAddresses: [caller] } });
+      }
+      return { allowedAgents: [caller], participantAgents: [], revokedAgents: [] };
+    },
   });
   expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'local-agent-authority-unavailable' });
-  expect(transport).toHaveBeenCalledTimes(4);
+  expect(reads).toBe(2);
+  expect(transport).not.toHaveBeenCalled();
 });
 
 it('never falls back to an unrelated live roster after a named snapshot fails', async () => {
@@ -448,6 +455,46 @@ it('reports exact private and public evidence and ignores declarations outside g
   expect(await check()).toMatchObject({ outcome: 'ok' });
 });
 
+it('rejects a same-commitment rebind during the last roster read', async () => {
+  const { api, check, live } = replica();
+  const nameHash = api.contextGraphNameCommitment(id);
+  const subscription = { onChainId: '22', onChainHash: nameHash, subscribed: true };
+  Object.assign(api, { resolveContextGraphNameHashBindingTarget: () => ({ localId: id, subscription, nameHash }) });
+  Object.assign(api.chain, { getContextGraphNameHash: async () => nameHash });
+  api.discovery.mockResolvedValue({ kind: 'registered', provenance: 'authoritative', onChainId: 22n });
+  const grant = { active: true, accessPolicy: 1, participantAgents: [caller] };
+  let finish!: () => void;
+  live.mockResolvedValueOnce(grant).mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(grant); }));
+  const pending = check();
+  await vi.waitFor(() => expect(live).toHaveBeenCalledTimes(2));
+  subscription.onChainId = '33';
+  finish();
+  expect(await pending).toMatchObject({ outcome: 'unavailable' });
+});
+
+it.each(['_private', '_shared_memory_meta', '_shared_memory/peer/2', '_verifiable_memory/v1/_meta'])(
+  'checks all legacy owner prefixes for %s and forwards the request signal', async path => {
+    const { api } = replica();
+    const signal = new AbortController().signal;
+    const graph = contextGraphDataUri(id) + '/' + path;
+    const child = id + '/' + path.split('/')[0];
+    const check = () => checkCallerReadAccess(api as never, id, caller, signal);
+    api.store.listGraphsByPrefix.mockResolvedValue([graph]);
+    api.keepsContextGraphLocally.mockImplementation(owner => owner === child);
+    expect(await check()).toEqual({ outcome: 'refused' });
+    api.keepsContextGraphLocally.mockReturnValue(false);
+    api.getOwnCgMetaFacts.mockImplementation(async owner => ({ declared: owner === child }));
+    expect(await check()).toEqual({ outcome: 'refused' });
+    api.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
+    expect(await check()).toMatchObject({ outcome: 'ok' });
+    expect(api.store.listGraphsByPrefix).toHaveBeenCalledWith(contextGraphDataUri(id) + '/_', { signal });
+    expect(api.getOwnCgMetaFacts).toHaveBeenCalledWith(id + '/' + path, { signal });
+    api.store.listGraphsByPrefix.mockResolvedValue([contextGraphDataUri(id) + '/_shared_memory/_meta']);
+    api.keepsContextGraphLocally.mockImplementation(owner => owner === id + '/_shared_memory');
+    expect(await check()).toEqual({ outcome: 'refused' });
+  },
+);
+
 it.each([null, 12n])('withholds a positive finalized name when the current result becomes %s', async changed => {
   const { api, check, lookup, live } = replica();
   api.discovery.mockResolvedValue({ kind: 'registered', provenance: 'name-hash', onChainId: 9n });
@@ -470,13 +517,13 @@ it('distinguishes an unavailable legacy gate from a genuinely empty gate', async
   const { api, check } = replica();
   api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
   api.discovery.mockResolvedValue({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
-  const gate = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([]);
+  const gate = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ allowedAgents: [], participantAgents: [], revokedAgents: [] });
   Object.assign(api, {
     isPrivateContextGraph: async () => true, getExplicitAccessPolicy: async () => 'private',
-    getContextGraphAgentGateAddresses: gate,
+    getCgMeta: gate, getPrivateContextGraphParticipants: async () => [],
   });
   expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'local-agent-authority-unavailable' });
-  expect(gate).toHaveBeenCalledWith(id, expect.objectContaining({ requireAvailable: true }));
+  expect(gate).toHaveBeenCalledWith(id, expect.objectContaining({ signal: expect.any(AbortSignal) }));
   expect(await check()).toEqual({ outcome: 'refused' });
 });
 
