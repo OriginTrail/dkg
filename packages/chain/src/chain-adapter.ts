@@ -2591,10 +2591,10 @@ export interface ChainAdapter extends MarketplaceCapability {
     contextGraphId: bigint, options?: ContextGraphLiveAuthorityReadOptions,
   ): Promise<ContextGraphLiveAuthority | null>;
 
+  /** Numeric slots require no name commitment. Pin their full authority to the freshest validated head. */
+  getNumericContextGraphLiveAuthority?(contextGraphId: bigint, options?: ChainReadOptions): Promise<ContextGraphLiveAuthority>;
   /** Strict named reads. The name and full live authority must match at one canonical block. */
-  getNamedContextGraphLiveAuthority?(
-    contextGraphId: bigint, expectedNameHash: string, options?: ChainReadOptions,
-  ): Promise<ContextGraphLiveAuthority>;
+  getNamedContextGraphLiveAuthority?(contextGraphId: bigint, expectedNameHash: string, options?: ChainReadOptions): Promise<ContextGraphLiveAuthority>;
 
   /**
    * On-chain publish policy for `contextGraphId`. Read from

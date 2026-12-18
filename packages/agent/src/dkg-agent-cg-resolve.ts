@@ -1144,11 +1144,12 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     const registration = await this.resolveContextGraphRegistrationBinding(contextGraphId, {
       ...registrationOptions(options), confirmCurrent: true,
     });
-    return ContextGraphResolveMethods.prototype.resolveBoundReadPolicy.call(this, contextGraphId, registration, options);
+    return ContextGraphResolveMethods.prototype.resolveBoundReadPolicy.call(this, contextGraphId, registration, options, true);
   }
 
   private async resolveBoundReadPolicy(
     this: DKGAgent, contextGraphId: string, registration: ContextGraphRegistrationBinding, options: RegisteredReadOptions,
+    strict = false,
   ): Promise<RegisteredReadResult> {
     // Preserve source-qualified non-applicability alongside the legacy read
     // fallback; kind='unregistered' alone is deliberately not a VM exemption.
@@ -1196,10 +1197,14 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
         if (name && !namedRead) {
           return { kind: 'unavailable', onChainId, reason: 'chain-access-policy-unknown' };
         }
-        if (name && namedRead) {
+        const numericRead = !name && strict && this.chain.getNumericContextGraphLiveAuthority;
+        const pinned = name && namedRead
+          ? (signal: AbortSignal) => namedRead.call(this.chain, onChainId, name, { signal })
+          : numericRead && ((signal: AbortSignal) => numericRead.call(this.chain, onChainId, { signal }));
+        if (pinned) {
           const facts = await runBoundedOperation(
-            signal => namedRead.call(this.chain, onChainId, name, { signal }),
-            { signal: options.signal, label: 'named Context Graph authority',
+            pinned,
+            { signal: options.signal, label: 'pinned Context Graph authority',
               timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs },
           );
           accessPolicyState = normalizeLiveAuthority(facts);

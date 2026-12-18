@@ -119,6 +119,65 @@ describe('EVM adapter: one-read live context graph authority', () => {
     }
   });
 
+  it.each(['wrong-chain', 'cancel', 'numeric'] as const)('checks live authority transport for %s', async mode => {
+    const { abi, hash } = namedProviders();
+    const harness = createLoopbackJsonRpcTestHarness();
+    let held = false, disconnected = false;
+    const start = (primary: boolean) => harness.start((request, response) => {
+      const reply = (value: unknown) => sendJsonRpcResult(response, request, value);
+      const invalid = !primary && mode === 'wrong-chain';
+      if (request.method === 'eth_chainId') return reply(invalid ? '0x1' : '0x7a69');
+      const newer = !primary && mode !== 'cancel';
+      if (request.method === 'eth_getBlockByNumber') return reply({
+        hash: '0x' + (newer ? 'bb' : 'aa').repeat(32), number: newer ? '0x65' : '0x64',
+        parentHash: ethers.ZeroHash, timestamp: '0x1', nonce: '0x0000000000000000', difficulty: '0x0',
+        gasLimit: '0x1c9c380', gasUsed: '0x0', miner: ethers.ZeroAddress, extraData: '0x',
+        transactions: [], baseFeePerGas: '0x1',
+      });
+      if (request.method !== 'eth_call') return reply('0x');
+      const [call] = request.params as [{ data: string }];
+      if (call.data === abi.encodeFunctionData('getNameHash', [7n])) return reply(abi.encodeFunctionResult('getNameHash', [hash]));
+      if (primary && mode === 'cancel') {
+        held = true;
+        response.once('close', () => { disconnected = !response.writableEnded; });
+        return;
+      }
+      return reply(abi.encodeFunctionResult('getContextGraph', [OTHER, primary ? [MEMBER] : [], 0, true, 1, 1, 0, OTHER, 0]));
+    });
+    const primary = await start(true), backup = await start(false);
+    const adapter: any = new EVMChainAdapter({ ...minimalConfig(), rpcUrl: primary.url,
+      rpcUrls: [primary.url, backup.url], staticNetwork: true });
+    try {
+      adapter.initialized = true;
+      adapter.init = vi.fn(async () => {});
+      adapter.contracts = { contextGraphStorage: new ethers.Contract(OTHER, abi, adapter.provider) };
+      const calls = (rpc: typeof primary) => rpc.calls.filter(call => call.method === 'eth_call');
+      if (mode === 'numeric') {
+        await expect(adapter.getNumericContextGraphLiveAuthority(7n)).resolves.toMatchObject({ participantAgents: [] });
+        expect(calls(primary)).toHaveLength(0);
+        expect(calls(backup).map(call => call.params[1])).toEqual([{ blockHash: '0x' + 'bb'.repeat(32), requireCanonical: true }]);
+        return;
+      }
+      const controller = new AbortController();
+      const read = adapter.getNamedContextGraphLiveAuthority(7n, hash, { signal: controller.signal });
+      if (mode === 'cancel') {
+        const rejected = expect(read).rejects.toThrow('caller left');
+        await vi.waitFor(() => expect(held).toBe(true));
+        controller.abort(new Error('caller left'));
+        await rejected;
+        await vi.waitFor(() => expect(disconnected).toBe(true), { timeout: 750 });
+      } else {
+        await expect(read).resolves.toMatchObject({ participantAgents: [ethers.getAddress(MEMBER)] });
+        expect(backup.calls.map(call => call.method)).toContain('eth_chainId');
+        expect(backup.calls.map(call => call.method)).not.toContain('eth_getBlockByNumber');
+      }
+      expect(calls(backup)).toHaveLength(0);
+    } finally {
+      adapter.destroy();
+      await harness.stopAll();
+    }
+  });
+
   it('does not accept a lagging primary grant after another endpoint observes removal', async () => {
     const { adapter, primary, backup, hash, abi } = namedProviders();
     const roster = (members: string[]) => abi.encodeFunctionResult('getContextGraph', [OTHER, members, 0, true, 1, 1, 0, OTHER, 0]);

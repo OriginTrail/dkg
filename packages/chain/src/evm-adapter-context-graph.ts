@@ -607,11 +607,20 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
   async getNamedContextGraphLiveAuthority(
     id: bigint, expectedNameHash: string, options: ChainReadOptions = {},
   ): Promise<ContextGraphLiveAuthority> {
+    return this.readPinnedLiveAuthority(id, expectedNameHash, options);
+  }
+
+  async getNumericContextGraphLiveAuthority(id: bigint, options: ChainReadOptions = {}) {
+    return this.readPinnedLiveAuthority(id, undefined, options);
+  }
+
+  private async readPinnedLiveAuthority(id: bigint, expectedNameHash: string | undefined, options: ChainReadOptions) {
     await this.init();
     const storage = this.requireContextGraphStorage();
     const to = await storage.getAddress();
     const eligible = this.providers.length > 1
-      ? await currentAuthorityHeads(this.providers, options.signal) : undefined;
+      ? await currentAuthorityHeads(this.providers, provider => this.validatedRpcEndpoint(provider).providerForRequest(), options.signal)
+      : undefined;
     const authority = await this.readTipProvider('cgStorage.namedLiveAuthority', async provider => {
       options.signal?.throwIfAborted();
       const head = eligible ? eligible.get(provider) : await provider.getBlock('latest');
@@ -626,9 +635,11 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
         options.signal?.throwIfAborted();
         return storage.interface.decodeFunctionResult(method, raw);
       };
-      const [name] = await read('getNameHash');
-      if (name === ethers.ZeroHash || name.toLowerCase() !== expectedNameHash.toLowerCase()) {
-        throw new Error('Context Graph name changed at the live authority block');
+      if (expectedNameHash !== undefined) {
+        const [name] = await read('getNameHash');
+        if (name === ethers.ZeroHash || name.toLowerCase() !== expectedNameHash.toLowerCase()) {
+          throw new Error('Context Graph name changed at the live authority block');
+        }
       }
       return decodeContextGraphLiveAuthority(await read('getContextGraph'), id);
     }, { signal: options.signal, policy: 'securityGatePointRead', isEmptyResult: value => value === null });
@@ -1620,12 +1631,14 @@ function decodeContextGraphLiveAuthority(
 
 /** Observe the pool once per decision. A failed roster read may retry the
  * same canonical head, never a lower head where a revocation is absent. */
-async function currentAuthorityHeads(providers: readonly JsonRpcProvider[], signal?: AbortSignal) {
+async function currentAuthorityHeads(
+  providers: readonly JsonRpcProvider[], validate: (provider: JsonRpcProvider) => Promise<JsonRpcProvider>, signal?: AbortSignal,
+) {
   signal?.throwIfAborted();
   const candidates = new Map<JsonRpcProvider, { number: number; hash: string }>();
   await withRpcRequestContext({ signal }, () => Promise.all(providers.map(async provider => {
     const head = await withRpcRequestTimeout(RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS,
-      'Named authority head', () => provider.getBlock('latest')).catch(() => null);
+      'Context Graph authority head', async () => (await validate(provider)).getBlock('latest')).catch(() => null);
     if (head?.hash && ethers.isHexString(head.hash, 32) && Number.isSafeInteger(head.number) && head.number >= 0) {
       candidates.set(provider, { number: head.number, hash: head.hash });
     }

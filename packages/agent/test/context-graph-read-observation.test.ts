@@ -282,6 +282,17 @@ it('never substitutes a same-name registration for a local draft', async () => {
   expect(await check()).toMatchObject({ outcome: 'ok', onChainId: 33n, accessPolicy: 'private' });
 });
 
+it('refuses a revoked numeric caller even if the ordinary primary would grant', async () => {
+  const { api, check, live } = replica();
+  api.discovery.mockResolvedValue({ kind: 'registered', onChainId: 22n, provenance: 'numeric-id' });
+  live.mockResolvedValue({ active: true, accessPolicy: 1, participantAgents: [caller] });
+  const strict = vi.fn().mockResolvedValue({ active: true, accessPolicy: 1, participantAgents: [] });
+  Object.assign(api.chain, { getNumericContextGraphLiveAuthority: strict });
+  expect(await check()).toMatchObject({ outcome: 'refused' });
+  expect(strict).toHaveBeenCalledWith(22n, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  expect(live).not.toHaveBeenCalled();
+});
+
 it('uses the separate participant read for a numeric binding', async () => {
   const { api, check, live } = replica();
   api.discovery.mockResolvedValue({ kind: 'registered', onChainId: 22n, provenance: 'numeric-id' });
