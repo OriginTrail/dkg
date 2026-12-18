@@ -30,7 +30,7 @@ import {
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { ethers } from 'ethers';
-import { parse as parseYaml } from 'yaml';
+import { parsePreSignedAuthorAttestation } from '../../packages/cli/src/structured-input.js';
 import { contractInterface, findReceiptEvent, type TrackedContractName } from './contracts.js';
 import { AUTHORITY_CODE, askWithAuthorityRetry } from '../../scripts/lib/qa/authority-retry.mjs';
 import { selectBindings, type SparqlBindingCell } from './select-response.js';
@@ -234,7 +234,7 @@ export function runDkgCli(
     let stderr = '';
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
-      rejectResult(new Error(`dkg CLI timeout after ${timeoutMs}ms: ${args.join(' ')}`));
+      rejectResult(new Error(`dkg CLI timeout after ${timeoutMs}ms: ${args.slice(0, 2).join(' ')}`));
     }, timeoutMs);
     child.stdout?.on('data', (d) => {
       stdout += d.toString();
@@ -254,8 +254,8 @@ export function runDkgCli(
 }
 
 export interface PublishResult {
-  status: string;
-  kaId?: bigint;
+  status: typeof PUBLISH_OK[number];
+  kaId: bigint;
   txHash?: string;
   raw: string;
 }
@@ -287,32 +287,14 @@ export class KaPublishCommandError extends Error implements CliResult {
 
 const PUBLISH_OK = ['confirmed', 'finalized', 'tentative'] as const;
 
-export interface SuccessfulPublish extends PublishResult {
-  status: typeof PUBLISH_OK[number];
-  kaId: bigint;
-}
 let publishSeq = 0;
-
-// Match the CLI's inline JSON or structured file convention. Null would silently
-// select the default author, so check the explicit value before creating any KA.
-function checkAttestation(raw: string): void {
-  if (typeof raw !== 'string' || !raw.trim()) throw new Error('Empty author attestation');
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    const content = readFileSync(resolve(REPO_ROOT, raw), 'utf8');
-    value = raw.endsWith('.json') ? JSON.parse(content) : parseYaml(content);
-  }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected an author attestation object');
-}
 
 export async function publishViaCli(
   node: Pick<DevnetNode, 'home' | 'apiPort'>,
   contextGraphId: string,
   inputFile: string,
   opts: KaPublishOptions = {},
-): Promise<SuccessfulPublish> {
+): Promise<PublishResult> {
   if ('extraArgs' in opts || 'createArgs' in opts || 'publishArgs' in opts) throw new Error('Use typed options for graph scope');
   if (opts.subGraphName !== undefined && !opts.subGraphName.trim()) throw new Error('Empty subgraph name');
   const kaName = opts.kaName ?? `harness-pub-${Date.now().toString(36)}-${++publishSeq}`;
@@ -320,9 +302,10 @@ export async function publishViaCli(
   const runCli = (args: string[]) => runDkgCli(node, args, opts.timeoutMs);
   const scope = opts.subGraphName === undefined ? [] : ['--sub-graph-name', opts.subGraphName];
   const { preSignedAuthorAttestation, publisherNodeIdentityId, publishEpochs } = opts;
-  if (preSignedAuthorAttestation !== undefined) checkAttestation(preSignedAuthorAttestation);
-  const createArgs = preSignedAuthorAttestation === undefined ? [] : ['--pre-signed-author-attestation', preSignedAuthorAttestation];
+  const attestation = parsePreSignedAuthorAttestation(preSignedAuthorAttestation, REPO_ROOT);
+  const createArgs = attestation ? ['--pre-signed-author-attestation', JSON.stringify(attestation)] : [];
   const publishArgs = [
+    ...(attestation ? ['--selected-author-agent-address', attestation.address] : []),
     ...(publishEpochs === undefined ? [] : ['--publish-epochs', String(publishEpochs)]),
     ...(publisherNodeIdentityId === undefined ? [] : ['--publisher-node-identity-id', String(publisherNodeIdentityId)]),
   ];
@@ -340,13 +323,17 @@ export async function publishViaCli(
     ...scope, ...publishArgs, '--json',
   ]);
   if (published.code !== 0) throw new KaPublishCommandError('publish', kaName, published);
-  return expectPublishSuccess(published.stdout);
+  const result = expectPublishSuccess(published.stdout);
+  if (attestation && result.kaId !== BigInt(attestation.reservedKaId)) {
+    throw new Error(`ka publish returned a different KA than the signed reservation\n${result.raw}`);
+  }
+  return result;
 }
 
-function expectPublishSuccess(raw: string): SuccessfulPublish {
+function expectPublishSuccess(raw: string): PublishResult {
   const response = parseLastJsonBlock(raw, 'ka publish');
   const id = response?.kaId;
-  const result: PublishResult = {
+  const result = {
     status: typeof response?.status === 'string' ? response.status.toLowerCase() : 'unknown',
     kaId: typeof id === 'string' && /^\d+$/.test(id) ? BigInt(id)
       : typeof id === 'number' && Number.isSafeInteger(id) ? BigInt(id) : undefined,
@@ -412,10 +399,11 @@ const BOOTSTRAP = {
   ParametersStorage: 'hub',
   IdentityStorage: 'hub',
   ProfileStorage: 'hub',
-  ContextGraphs: 'optional',
-  ContextGraphWaiverStorage: 'optional',
-} as const satisfies Partial<Record<TrackedContractName, 'configured' | 'asset' | 'hub' | 'optional'>>;
+  ContextGraphs: 'hub',
+  ContextGraphWaiverStorage: 'hub',
+} as const satisfies Partial<Record<TrackedContractName, 'configured' | 'asset' | 'hub'>>;
 type CachedContractName = keyof typeof BOOTSTRAP;
+const OPTIONAL_CONTRACTS = new Set<CachedContractName>(['ContextGraphs', 'ContextGraphWaiverStorage']);
 
 async function registryAddress(hub: ethers.Contract, name: string, registry: 'asset' | 'hub'): Promise<string> {
   const address = registry === 'asset' ? await hub.getAssetStorageAddress(name) : await hub.getContractAddress(name);
@@ -444,9 +432,9 @@ export async function loadContractAddresses(
       continue;
     }
     try {
-      addrs[name] = await registryAddress(hub, name, source === 'optional' ? 'hub' : source);
+      addrs[name] = await registryAddress(hub, name, source);
     } catch (err) {
-      if (source !== 'optional') throw err;
+      if (!OPTIONAL_CONTRACTS.has(name)) throw err;
     }
   }
   return { hub, addrs };

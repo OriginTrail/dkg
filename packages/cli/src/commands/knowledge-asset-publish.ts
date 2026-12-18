@@ -12,6 +12,7 @@ export function registerKnowledgeAssetPublishCommands(kaCmd: Command): void {
     kaCmd
       .command('publish <name>')
       .description('Publish an already finalized and fully shared Knowledge Asset from SWM to VM')
+      .option('--selected-author-agent-address <address>', 'Select the resident seal by author address')
       .option('--json', 'Print JSON'),
   )))
     .action(async (name: string, opts: ActionOpts) => runAction(async () => {
@@ -19,6 +20,7 @@ export function registerKnowledgeAssetPublishCommands(kaCmd: Command): void {
       const client = await ApiClient.connect();
       const result = await client.knowledgeAssetPublish(contextGraphId, name, {
         ...(subGraphName(opts) ? { subGraphName: subGraphName(opts) } : {}),
+        ...(opts.selectedAuthorAgentAddress === undefined ? {} : { selectedAuthorAgentAddress: String(opts.selectedAuthorAgentAddress) }),
         ...parseFinalizedPublishOptions(opts),
       });
       assertPublishComplete(result, name, contextGraphId);
@@ -38,6 +40,7 @@ export function registerKnowledgeAssetPublishCommands(kaCmd: Command): void {
     kaCmd
       .command('publish-async <name>')
       .description('Enqueue VM publish for an already finalized and fully shared Knowledge Asset')
+      .option('--selected-author-agent-address <address>', 'Select the resident seal by author address')
       .option('--json', 'Print JSON'),
   )))
     .action(async (name: string, opts: ActionOpts) => runAction(async () => {
@@ -45,6 +48,7 @@ export function registerKnowledgeAssetPublishCommands(kaCmd: Command): void {
       const client = await ApiClient.connect();
       const result = await client.knowledgeAssetPublishAsync(contextGraphId, name, {
         ...(subGraphName(opts) ? { subGraphName: subGraphName(opts) } : {}),
+        ...(opts.selectedAuthorAgentAddress === undefined ? {} : { selectedAuthorAgentAddress: String(opts.selectedAuthorAgentAddress) }),
         ...parseFinalizedPublishOptions(opts),
       });
       if (opts.json) {

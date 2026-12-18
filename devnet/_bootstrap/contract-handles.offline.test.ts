@@ -83,7 +83,9 @@ it('routes asset storage and ordinary contracts to the correct Hub registry', as
   const rss = '0x' + '55'.repeat(20);
   const configured = '0x' + '33'.repeat(20);
   const calls: string[] = [];
+  const destinations: string[] = [];
   vi.spyOn(provider, 'call').mockImplementation(async tx => {
+    destinations.push(String(tx.to));
     const parsed = hub.parseTransaction({ data: String(tx.data) })!;
     const key = parsed.name + '/' + parsed.args[0];
     calls.push(key);
@@ -100,6 +102,12 @@ it('routes asset storage and ordinary contracts to the correct Hub registry', as
   try {
     const { addrs } = await loadContractAddresses(provider, configured);
     expect(addrs.Hub).toBe(configured);
+    expect(new Set(destinations)).toEqual(new Set([configured]));
+    const required = ['DKGPublishingConvictionNFT', 'Token', 'EpochStorageV8', 'Chronos', 'RandomSamplingStorage',
+      'StakingV10', 'ParametersStorage', 'IdentityStorage', 'ProfileStorage'];
+    expect(calls.slice().sort()).toEqual(['getAssetStorageAddress/DKGKnowledgeAssets',
+      ...[...required, 'ContextGraphs', 'ContextGraphWaiverStorage'].map(name => 'getContractAddress/' + name)].sort());
+    expect(Object.keys(addrs).sort()).toEqual(['Hub', 'DKGKnowledgeAssets', ...required].sort());
     expect(calls).not.toContain('getContractAddress/Hub');
     expect(addrs).not.toHaveProperty('ContextGraphs');
     const handles = devnetHandles({ addrs, provider });
@@ -131,6 +139,7 @@ it('resolves PCA logic only on demand and preserves the RPC failure', async () =
   const requiredFailure = new Error('transfer RPC offline');
   const lookups: string[] = [];
   vi.spyOn(provider, 'call').mockImplementation(async tx => {
+    expect(tx.to).toBe(configured);
     const parsed = hubAbi.parseTransaction({ data: String(tx.data) })!;
     if (parsed.args[0] === 'PublishingConviction') {
       lookups.push(`${parsed.name}/${parsed.args[0]}`);

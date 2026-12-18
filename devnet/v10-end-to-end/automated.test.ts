@@ -64,7 +64,7 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
-import { publishViaCli as checkedPublish } from '../_bootstrap/harness.js';
+import { publishViaCli } from '../_bootstrap/harness.js';
 
 const REPO_ROOT = resolve(__dirname, '../..');
 const RPC = 'http://127.0.0.1:8545';
@@ -177,22 +177,6 @@ async function ensureIdentity(node: DevnetNode): Promise<bigint> {
     await new Promise((r) => setTimeout(r, 1000));
   }
   throw new Error(`node${node.num} did not register identity within 30s`);
-}
-
-
-let publishSeq = 0;
-
-async function publishViaCli(
-  node: DevnetNode,
-  contextGraph: string,
-  filePath: string,
-  options: { publisherNodeIdentityId?: bigint } = {},
-) {
-  return checkedPublish(node, contextGraph, filePath, {
-    kaName: `cli-pub-${Date.now().toString(36)}-${++publishSeq}`,
-    publisherNodeIdentityId: options.publisherNodeIdentityId,
-  });
-
 }
 
 async function loadContractAddresses(

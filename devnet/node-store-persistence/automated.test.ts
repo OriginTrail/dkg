@@ -184,7 +184,7 @@ async function publishRegistrationEvent(result: PublishResult): Promise<Expected
 
   // ContextGraphStorage is an asset storage of the Hub, not a Hub contract.
   const contextGraphStorage = (await state.hub.getAssetStorageAddress('ContextGraphStorage')) as string;
-  const kaTopic = ethers.zeroPadValue(ethers.toBeHex(result.kaId!), 32).toLowerCase();
+  const kaTopic = ethers.zeroPadValue(ethers.toBeHex(result.kaId), 32).toLowerCase();
   const registrations = receipt.logs.filter((log) => log.address.toLowerCase() === contextGraphStorage.toLowerCase()
     && log.topics[0]?.toLowerCase() === KA_REGISTERED_TOPIC0
     && log.topics[2]?.toLowerCase() === kaTopic);

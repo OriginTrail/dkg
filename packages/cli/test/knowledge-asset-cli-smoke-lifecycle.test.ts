@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { join } from 'node:path';
 import {
   openSmokeEnvironment,
+  PRE_SIGNED_AUTHOR_ATTESTATION,
   runCli as runPackagedCli,
   runCliInProcess as runCli,
   testInvocation,
@@ -23,6 +24,25 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     smoke = await openSmokeEnvironment((call) => { calls.push(call); });
     ({ dkgHome, port: smokeApiPort } = smoke);
   });
+
+  it('publishes the signed author’s seal when the same name also has a default seal', async () => {
+    calls = [];
+    const { publishViaCli } = await import('../../../devnet/_bootstrap/harness.js');
+    const result = await publishViaCli({ home: dkgHome, apiPort: Number(smokeApiPort) },
+      'attested', join(dkgHome, 'paper.nt'), {
+        kaName: 'paper', subGraphName: 'notes', preSignedAuthorAttestation: join(dkgHome, 'attestation.json'),
+      });
+    expect(calls.find(call => call.url === '/api/knowledge-assets')?.body).toMatchObject({
+      name: 'paper', contextGraphId: 'attested', subGraphName: 'notes', alsoShareSwm: true,
+      preSignedAuthorAttestation: PRE_SIGNED_AUTHOR_ATTESTATION,
+    });
+    expect(calls.find(call => call.url.endsWith('/vm/publish'))?.body).toMatchObject({
+      contextGraphId: 'attested', subGraphName: 'notes', selectedAuthorAgentAddress: PRE_SIGNED_AUTHOR_ATTESTATION.address,
+    });
+    expect(result).toMatchObject({
+      kaId: BigInt(PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId), status: 'confirmed', txHash: '0x' + 'ab'.repeat(32),
+    });
+  }, 60_000);
 
   afterAll(async () => {
     await smoke?.close();
@@ -64,7 +84,8 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     const shared = await runCli(['ka', 'share', 'paper', '-c', 'research', '--await-curator-ack'], invocation);
     expect(shared.stdout).toContain('Next:');
     await runCli(['ka', 'publish', 'paper', '-c', 'research', '--publish-epochs', '3', '--publisher-node-identity-id', '7'], invocation);
-    await runCli(['ka', 'publish-async', 'paper', '-c', 'research', '--publish-epochs', '4', '--json'], invocation);
+    await runCli(['ka', 'publish-async', 'paper', '-c', 'research', '--publish-epochs', '4',
+      '--selected-author-agent-address', PRE_SIGNED_AUTHOR_ATTESTATION.address, '--json'], invocation);
     await runCli(['ka', 'pull-from', 'paper', '-c', 'research', '--layer', 'swm', '--on-conflict', 'replace', '--json'], invocation);
     await runCli(['ka', 'discard', 'paper', '-c', 'research'], invocation);
     await runCli(['ka', 'query', 'paper', '-c', 'research'], invocation);
@@ -99,6 +120,8 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     });
     expect(calls.find((call) => call.url === '/api/knowledge-assets/paper/vm/publish')?.body.options)
       .not.toHaveProperty('clearSharedMemoryAfter');
+    expect(calls.find(call => call.url.endsWith('/vm/publish-async'))?.body.selectedAuthorAgentAddress)
+      .toBe(PRE_SIGNED_AUTHOR_ATTESTATION.address);
     expect(calls.find((call) => call.url === '/api/knowledge-assets/paper/vm/publish-async')?.body.options).toMatchObject({
       publishEpochs: 4,
     });

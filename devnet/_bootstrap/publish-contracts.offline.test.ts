@@ -7,6 +7,9 @@ import { join } from 'node:path';
 import { publishViaCli, KaPublishCommandError } from './harness.js';
 
 const node = { home: '/node1', apiPort: 9201 };
+const address = '0x' + '22'.repeat(20);
+const signature = { r: '0x' + '33'.repeat(32), vs: '0x' + '44'.repeat(32) };
+const signed = JSON.stringify({ address, reservedKaId: '42', signature });
 const ok = JSON.stringify({ status: 'Confirmed', kaId: '42' });
 
 it.each(['create', 'publish'])('preserves the failed %s command and skips subsequent steps', async step => {
@@ -60,7 +63,6 @@ it.each([undefined, 120_000, 240_000])('retains node, scope and timeout %s on bo
   const calls = mockCli(ok);
   const extra = ['--sub-graph-name', 'notes'];
   const target = timeoutMs ? { home: '/node2', apiPort: 9202 } : node;
-  const signed = '{"signature":"0xab"}';
   const timer = vi.spyOn(globalThis, 'setTimeout');
   try {
     await publishViaCli(target, 'cg', 'fixture.nq', {
@@ -71,16 +73,27 @@ it.each([undefined, 120_000, 240_000])('retains node, scope and timeout %s on bo
   } finally { timer.mockRestore(); }
   expect(calls).toEqual([
     ['ka', 'create', 'asset', '--context-graph-id', 'cg', '--input-file', 'fixture.nq', '--share', ...extra, '--pre-signed-author-attestation', signed],
-    ['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra, '--publish-epochs', '3', '--publisher-node-identity-id', '0', '--json'],
+    ['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra, '--selected-author-agent-address', address, '--publish-epochs', '3', '--publisher-node-identity-id', '0', '--json'],
   ]);
   for (const call of vi.mocked(spawn).mock.calls) {
     expect(call[2]).toMatchObject({ env: { DKG_HOME: target.home, DKG_API_PORT: String(target.apiPort) } });
   }
 });
 
-it.each(['', '   ', 'null', ' null ', 'false', '[]'])('rejects explicit attestation %j before staging', async preSignedAuthorAttestation => {
+it.each(['', '   ', 'null', ' null ', 'false', '[]', '{}', '{"address":"bad"}'])('rejects explicit attestation %j before staging', async preSignedAuthorAttestation => {
   const calls = mockCli(ok);
   await expect(publishViaCli(node, 'cg', 'file', { preSignedAuthorAttestation })).rejects.toThrow(/attestation/);
+  expect(calls).toEqual([]);
+});
+
+it.each([
+  { reservedKaId: (1n << 256n).toString(), signature },
+  { reservedKaId: 1.5, signature },
+  { reservedKaId: '42', signature: { ...signature, vs: '0x00' } },
+])('rejects malformed reservations and signatures before create', async fields => {
+  const calls = mockCli(ok);
+  await expect(publishViaCli(node, 'cg', 'file', { preSignedAuthorAttestation: JSON.stringify({ address, ...fields }) }))
+    .rejects.toThrow(/attestation/);
   expect(calls).toEqual([]);
 });
 
@@ -93,12 +106,31 @@ it.each(['json', 'yaml'])('checks the supplied %s attestation file before stagin
     const publish = () => publishViaCli(node, 'cg', 'file', { preSignedAuthorAttestation: file });
     await expect(publish()).rejects.toThrow(/attestation/);
     expect(calls).toEqual([]);
-    writeFileSync(file, extension === 'json' ? '{"signature":"0xab"}' : 'signature: "0xab"');
+    writeFileSync(file, extension === 'json' ? signed
+      : `address: "${address}"\nreservedKaId: "42"\nsignature: ${JSON.stringify(signature)}`);
     await publish();
-    expect(calls[0]!.slice(-2)).toEqual(['--pre-signed-author-attestation', file]);
+    expect(calls[0]!.slice(-2)).toEqual(['--pre-signed-author-attestation', signed]);
+    expect(calls[1]).toContain(address);
     expect(calls[1]).not.toContain(file);
     for (const args of calls) expect(args).not.toContain('--sub-graph-name');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('keeps a unique generated name across each create and publish pair without author flags', async () => {
+  const calls = mockCli(ok);
+  await Promise.all([1, 2].map(() => publishViaCli(node, 'cg', 'file', { publisherNodeIdentityId: 7n })));
+  const names = calls.filter(args => args[1] === 'create').map(args => args[2]);
+  expect(new Set(names).size).toBe(2);
+  expect(calls.filter(args => args[1] === 'publish')).toEqual(names.map(name => [
+    'ka', 'publish', name, '--context-graph-id', 'cg', '--publisher-node-identity-id', '7', '--json',
+  ]));
+  expect(calls.flat()).not.toContain('--pre-signed-author-attestation');
+});
+
+it('rejects a successful response for another reservation', async () => {
+  mockCli(JSON.stringify({ status: 'confirmed', kaId: '43' }));
+  await expect(publishViaCli(node, 'cg', 'file', { preSignedAuthorAttestation: signed }))
+    .rejects.toThrow(/different KA/);
 });
 
 it.each(['', '  '])('refuses empty subgraph %j before either command', async subGraphName => {

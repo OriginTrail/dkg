@@ -154,6 +154,14 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
     if (method === 'POST' && lifecycle) {
       const body = await readJsonBody(req);
       record({ method, url, body });
+      if (lifecycle[1] === 'vm/publish' && body.contextGraphId === 'attested') {
+        // Both the default author and the signed author have a ready seal named paper.
+        const kaId = body.selectedAuthorAgentAddress === PRE_SIGNED_AUTHOR_ATTESTATION.address
+          ? PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId : '42';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ kaId, ual: 'did:dkg:ka:' + kaId, txHash: '0x' + 'ab'.repeat(32), status: 'confirmed' }));
+        return;
+      }
       const isSharePartial = lifecycle[1] === 'swm/share' && body.contextGraphId === 'partial-share';
       const isPublishPartial = lifecycle[1] === 'vm/publish' && body.contextGraphId === 'partial-binding';
       if (lifecycle[1] === 'vm/publish' && body.contextGraphId === 'pending-obligation') {

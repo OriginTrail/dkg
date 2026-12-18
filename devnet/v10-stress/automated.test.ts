@@ -59,7 +59,7 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
-import { publishViaCli as checkedPublish } from '../_bootstrap/harness';
+import { publishViaCli } from '../_bootstrap/harness';
 
 // ───────────────────────────── constants ─────────────────────────────────
 const REPO_ROOT = resolve(__dirname, '../..');
@@ -223,21 +223,6 @@ async function ensureIdentity(node: DevnetNode, timeoutS = 60): Promise<bigint> 
     await new Promise((r) => setTimeout(r, 1000));
   }
   throw new Error(`node${node.num} did not register identity within ${timeoutS}s`);
-}
-
-
-let cliPublishSeq = 0;
-
-async function publishViaCli(
-  node: DevnetNode,
-  contextGraph: string,
-  filePath: string,
-  options: { publisherNodeIdentityId?: bigint } = {},
-) {
-  return checkedPublish(node, contextGraph, filePath, {
-    kaName: `stress-pub-${Date.now().toString(36)}-${++cliPublishSeq}`,
-    publisherNodeIdentityId: options.publisherNodeIdentityId,
-  });
 }
 
 // ───────────────────────── storm retry policy ─────────────────────────────
