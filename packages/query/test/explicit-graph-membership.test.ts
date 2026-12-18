@@ -372,7 +372,11 @@ describe('the membership check never changes an answer', () => {
     await expect(engine.query(`SELECT ?s WHERE { GRAPH <${wm(AGENT, 7)}> { ?s <urn:p> ?o } }`,
       { contextGraphId: id, view: 'working-memory', agentAddress: AGENT, assertionName: 'numbered' }))
       .rejects.toThrow('outside the allowed graph set');
-    expect([count('ontology/kaId'), count('ontology#ContextGraph')]).toEqual([1, 2]);
+    // A miss checks the bound subject then historical aliases once each.
+    // Explicit membership and execution share the same resolution.
+    const allocationReads = sent.filter(sparql => sparql.includes('ontology/kaId'));
+    expect(allocationReads.map(sparql => sparql.includes('LCASE'))).toEqual([false, true]);
+    expect(count('ontology#ContextGraph')).toBe(2);
     expect(engine.explicitGraphMembershipCounts()).toMatchObject({ checked: 2, disagreed: 0, failed: 0 });
   });
 

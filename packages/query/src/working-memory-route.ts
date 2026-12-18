@@ -21,33 +21,36 @@ export async function resolveNamedDraft(
   const suffix = ':' + name;
   const prefix = exact.slice(0, -author.length - suffix.length);
   const isWallet = /^0x[0-9a-fA-F]{40}$/.test(author);
-  // Peer IDs are case-sensitive. Only accept historical case variants of
-  // this exact wallet, never a differing graph, subgraph or assertion name.
-  // Keep the two alias branches flat for Blazegraph's UNION planner.
-  const scope = `
-      FILTER(STRSTARTS(STR(?subject), "${escapeSparqlLiteral(prefix)}"))
-      FILTER(STRENDS(STR(?subject), "${escapeSparqlLiteral(suffix)}"))
-      FILTER(LCASE(STR(?subject)) = "${escapeSparqlLiteral(exact.toLowerCase())}")
-    `;
-  const alternate = isWallet ? `UNION {
-      ?subject <http://dkg.io/ontology/kaId> ?raw .
-      ${scope}
-    } UNION {
-      ?subject <http://dkg.io/ontology/assertionName> "${escapeSparqlLiteral(name)}" .
-      FILTER NOT EXISTS { ?subject <http://dkg.io/ontology/kaId> ?allocation }
-      ${scope}
-    }` : '';
   // Collapse equivalent literal encodings before LIMIT. Keep a malformed
   // allocation visible even when the same subject has a valid number too.
-  const result = await reads.query(`SELECT DISTINCT ?subject
+  const lookup = (pattern: string) => reads.query(`SELECT DISTINCT ?subject
     (IF(isLiteral(?raw) && REGEX(STR(?raw), "^[+]?[0-9]+$"),
         REPLACE(STR(?raw), "^[+]?0*([0-9])", "$1"), "invalid") AS ?n) WHERE {
-    GRAPH <${meta}> {
-      { <${exact}> <http://dkg.io/ontology/kaId> ?raw . BIND(<${exact}> AS ?subject) }
-      ${alternate}
-    }
+    GRAPH <${meta}> { ${pattern} }
   } ORDER BY DESC(?subject = <${exact}>) LIMIT 2`);
+  // A bound lifecycle subject uses the store index. Do not inspect
+  // unrelated allocations when the exact numbered draft is present.
+  let result = await lookup(`<${exact}> <http://dkg.io/ontology/kaId> ?raw . BIND(<${exact}> AS ?subject)`);
   if (result.type !== 'bindings') return corrupt();
+  if (!result.bindings.length && isWallet) {
+    // Peer IDs are case-sensitive. Only accept historical case variants of
+    // this exact wallet, never a differing graph, subgraph or assertion name.
+    // Keep the two alias branches flat for Blazegraph's UNION planner.
+    const scope = `
+        FILTER(STRSTARTS(STR(?subject), "${escapeSparqlLiteral(prefix)}"))
+        FILTER(STRENDS(STR(?subject), "${escapeSparqlLiteral(suffix)}"))
+        FILTER(LCASE(STR(?subject)) = "${escapeSparqlLiteral(exact.toLowerCase())}")
+      `;
+    result = await lookup(`{
+        ?subject <http://dkg.io/ontology/kaId> ?raw .
+        ${scope}
+      } UNION {
+        ?subject <http://dkg.io/ontology/assertionName> "${escapeSparqlLiteral(name)}" .
+        FILTER NOT EXISTS { ?subject <http://dkg.io/ontology/kaId> ?allocation }
+        ${scope}
+      }`);
+    if (result.type !== 'bindings') return corrupt();
+  }
   const rows = result.bindings;
   if (!rows.length) return { storedAuthor: author };
   const first = rows[0]!;

@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/dkg-agent.js';
-import { contextGraphAssertionUri, assertionLifecycleUri, contextGraphMetaUri, contextGraphLayerUri, MemoryLayer } from '@origintrail-official/dkg-core';
+import { contextGraphAssertionUri, assertionLifecycleUri, contextGraphMetaUri, contextGraphLayerUri, contextGraphLayerUriCandidates, MemoryLayer } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine, QUERY_CATALOG_MAX_RESPONSE_BYTES, type QueryOptions } from '@origintrail-official/dkg-query';
 import { markCoreTrustedGraph } from '../src/public-snapshot-evidence.js';
 
@@ -178,7 +178,8 @@ it('prefers an exact named wallet draft and requires an unambiguous fallback', a
     await agent.store.insert([
       { graph, subject, predicate: 'http://dkg.io/ontology/assertionName', object: '"notes"' },
       { graph, subject, predicate: 'http://dkg.io/ontology/kaId', object: `"${number}"` },
-      { graph: contextGraphLayerUri(id, MemoryLayer.WorkingMemory, author, number),
+      // Historical numbered rows may exist only under the stored spelling.
+      { graph: contextGraphLayerUriCandidates(id, MemoryLayer.WorkingMemory, author, number).at(-1)!,
         subject: 'urn:draft:' + number, predicate: 'urn:title', object: '"draft"' },
     ]);
   };
@@ -188,7 +189,18 @@ it('prefers an exact named wallet draft and requires an unambiguous fallback', a
   await seed(A, 1);
   const reads = vi.spyOn(agent.store, 'query');
   expect((await read(alternate)).bindings).toEqual([{ s: 'urn:draft:1' }]);
-  expect(reads.mock.calls.filter(([text]) => text.includes('/ontology/kaId>'))).toHaveLength(1);
+  const lookups = () => reads.mock.calls.map(([text]) => text).filter(text => text.includes('/ontology/kaId>'));
+  expect(lookups()).toHaveLength(2);
+  expect(lookups()[1]).toContain('LCASE');
+  await agent.store.insert(Array.from({ length: 1000 }, (_, n) => ({
+    graph: contextGraphMetaUri(id), subject: assertionLifecycleUri(id, A, 'other-' + n),
+    predicate: 'http://dkg.io/ontology/kaId', object: JSON.stringify(String(n + 20)),
+  })));
+  reads.mockClear();
+  expect((await read(A)).bindings).toEqual([{ s: 'urn:draft:1' }]);
+  expect(lookups()).toHaveLength(1);
+  expect(lookups()[0]).toContain('<' + assertionLifecycleUri(id, A, 'notes') + '>');
+  expect(lookups()[0]).not.toContain('LCASE');
   await seed(lower, 2);
   const third = '0xa' + A.slice(3);
   await seed(third, 3);
