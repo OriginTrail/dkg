@@ -372,6 +372,10 @@ export class ContextGraphStorageDiscovery {
     });
   }
 
+  hasPendingReplacement(id: string): boolean {
+    return this.checkpoint?.pending.has(id) === true;
+  }
+
   slotEvidence(id: string, blockHash: string) {
     return { blockHash, pending: this.checkpoint?.pending.has(id), saved: this.checkpoint?.entries.get(id) };
   }

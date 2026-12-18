@@ -142,7 +142,7 @@ it.each([false, true, 'opt-out', 'zero', 'recreated', 'between'] as const)('reta
   }
 });
 
-it.each([undefined, null, ethers.ZeroHash])('decodes the live name commitment %s through the poller', async value => {
+it.each([undefined, null, ethers.ZeroHash])('does not retire a verified binding on a conflicting live commitment %s', async value => {
   const chain = new MockChainAdapter();
   const nameHash = cgHash('preserved');
   const graph = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
@@ -168,10 +168,10 @@ it.each([undefined, null, ethers.ZeroHash])('decodes the live name commitment %s
   await agent.start();
   await agent.awaitInitialChainPoll();
   const rows = chainRows(await agent.listContextGraphs({ callerAgentAddress: null }));
-  expect(rows.map(row => row.id)).toEqual(value === undefined ? [nameHash] : []);
-  expect(await agent.initialContextGraphDiscovery()).toMatchObject({
-    completed: true, observations: value === undefined ? [] : [{ onChainId: contextGraphId, nameHash: null }],
-  });
+  // Storage still commits the original hash. Neither the retained binding
+  // nor the initial-discovery list may adopt an orphaned opt-out.
+  expect(rows.map(row => row.id)).toEqual([nameHash]);
+  expect(await agent.initialContextGraphDiscovery()).toMatchObject({ completed: true, observations: [] });
 });
 
 it('keeps a newer same-facts storage observation ahead of stale creation evidence', async () => {

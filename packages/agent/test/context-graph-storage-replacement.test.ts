@@ -85,7 +85,9 @@ it('retries the subscription reset after a failed save and restart', async () =>
   save.mockRejectedValueOnce(new Error('cursor unavailable'));
   await expect(node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 })).rejects.toThrow('cursor unavailable');
   expect(await store.load()).toMatchObject({ entries: [{ createdAt: retired.createdAt }] });
+  await expect(node.resolveVmReconcileTarget(id)).rejects.toThrow();
   const restarted = await boot();
+  await expect(restarted.resolveVmReconcileTarget(id)).rejects.toThrow();
   await restarted.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
   expect(restarted.getSubscribedContextGraphs().get(id)?.lastReconciledOrdinal).toBe(0);
   expect(save).toHaveBeenCalledWith(expect.objectContaining({ id, lastReconciledOrdinal: 0 }));
@@ -243,14 +245,19 @@ it.each([1, 2])('defers an unproven replacement at the same or a higher height (
 });
 
 it('retries a selected-only reset after save failure across restart', async () => {
-  const { node, boot, store, cursor, page, retired } = await setup(true);
+  const { node, id, boot, store, cursor, page, retired } = await setup(true);
   const selected = Reflect.get(node, 'config').selectedVmReconcileCursorStore;
   vi.spyOn(selected, 'saveSelectedVmReconcileCursor').mockRejectedValueOnce(new Error('reset offline'));
   await expect(node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 })).rejects.toThrow('reset offline');
   expect(cursor().watermark).toBe(19);
   expect(await store.load()).toMatchObject({ entries: [{ createdAt: retired.createdAt }] });
+  vi.spyOn(node, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
+  await expect(node.resolveSelectedVmReconcileTarget(id, () => true)).rejects.toThrow();
   const restarted = await boot();
+  vi.spyOn(restarted, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
+  await expect(restarted.resolveSelectedVmReconcileTarget(id, () => true)).rejects.toThrow();
   await restarted.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect((await restarted.resolveSelectedVmReconcileTarget(id, () => true)).watermarkBefore).toBe(0);
   expect(cursor().watermark).toBe(0);
   expect(await store.load()).toMatchObject({ entries: [{ createdAt: page.entries[0]!.createdAt, forkFenced: true }] });
 });
@@ -317,6 +324,7 @@ it.each([false, true, 'event', 'same-name event'] as const)('preserves capped su
       contextGraphId: saved.onChainId!, nameHash: null, observedAtBlock: 1000, accessPolicy: 0, publishPolicy: 1,
     }, { source: 'event' });
   } else await capped.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  if (typeof mode === 'string') await vi.waitFor(() => expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(0));
   await capped.enqueueContextGraphSubscriptionPersistWrite(id, async () => {});
   expect(subscriptions.get(id)).toEqual({ ...saved, lastReconciledOrdinal: 0, ...(optOut && { onChainId: undefined }) });
   if (optOut) expect(capped.getSubscribedContextGraphs().get(id)?.onChainId).toBeUndefined();
@@ -413,11 +421,25 @@ it.each(['deferred', 'timeout', 'reset failed', 'detached timeout'])(
     if (failure === 'reset failed') {
       const selected = Reflect.get(node, 'config').selectedVmReconcileCursorStore;
       vi.spyOn(selected, 'saveSelectedVmReconcileCursor').mockRejectedValueOnce(new Error(failure));
-    } else {
+    } else if (failure === 'timeout') {
       pinned.mockRejectedValueOnce(new Error(failure));
     }
     if (failure === 'detached timeout') {
+      const budgets = Reflect.get(node, 'chainAuthorityReadBudgets');
+      Reflect.set(node, 'chainAuthorityReadBudgets', { ...budgets, coldResolutionTimeoutMs: 100 });
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const read = chain.readCanonicalContextGraphStorageEntry.bind(chain);
+      const exact = await read(BigInt(retired.contextGraphId), (await chain.readContextGraphStorageRange({
+        fromId: BigInt(retired.contextGraphId), maxIds: 1,
+      })).anchorBlockHash);
+      pinned.mockClear().mockImplementationOnce(async () => { await gate; return exact; });
       expect(await node.readContextGraphStorageIdDetached(retired.contextGraphId)).toMatchObject({ kind: 'unavailable' });
+      expect(pinned.mock.calls[0]?.[2]?.aborted).toBe(true);
+      const before = await store.load();
+      release();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(await store.load()).toEqual(before);
     } else {
       await expect(node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 })).rejects.toThrow(failure);
     }
@@ -479,4 +501,64 @@ it('proves a stable lower detached conflict before serving a cached entry', asyn
   expect(pinned).toHaveBeenCalledWith(BigInt(retired.contextGraphId), page.anchorBlockHash, expect.any(AbortSignal));
   expect(cursor().watermark).toBe(0);
   expect(await store.load()).toMatchObject({ entries: [{ createdAt: page.entries[0]!.createdAt, forkFenced: true }] });
+});
+
+it('preserves a saved binding and progress when an orphan creation log opts out', async () => {
+  const { node, chain, subscriptions, id, retired, page } = await setup();
+  const row = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
+  await node.persistDiscoveredContextGraphSubscriptionStrict(id, row);
+  const read = vi.mocked(chain.readContextGraphStorageRange);
+  read.mockClear().mockResolvedValueOnce({ ...page, entries: [retired], anchorBlockNumber: page.anchorBlockNumber + 1 });
+  node.applyOnChainContextGraphObservation({ ...retired, nameHash: null, observedAtBlock: 1000 }, { source: 'event' });
+  expect(node.getSubscribedContextGraphs().get(id)).toMatchObject({ onChainId: retired.contextGraphId, lastReconciledOrdinal: 19 });
+  await vi.waitFor(() => expect(read).toHaveBeenCalled());
+  await node.enqueueContextGraphSubscriptionPersistWrite(id, async () => {});
+  expect(subscriptions.get(id)).toMatchObject({ onChainId: retired.contextGraphId, lastReconciledOrdinal: 19 });
+});
+
+it.each([true, false])('checks the saved higher anchor before applying a shorter fenced refresh (canonical %s)', async canonical => {
+  const { node, chain, subscriptions, store, id, page } = await setup(false, 'same-time');
+  const refresh = () => node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  await refresh();
+  const row = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
+  await node.persistDiscoveredContextGraphSubscriptionStrict(id, row);
+  const lower = { ...page.entries[0]!, active: false };
+  const anchorBlockHash = '0x' + 'cc'.repeat(32);
+  vi.mocked(chain.readContextGraphStorageRange).mockResolvedValueOnce({
+    ...page, entries: [lower], anchorBlockHash, anchorBlockNumber: page.anchorBlockNumber - 1,
+  });
+  vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValueOnce(lower);
+  vi.spyOn(chain, 'isReceiptBlockFinalAndCanonical').mockImplementation(async ({ blockHash }) => blockHash === anchorBlockHash || canonical);
+  await refresh();
+  expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(canonical ? 19 : 0);
+  expect(Reflect.get(node, 'onChainContextGraphFacts').get(lower.contextGraphId).active).toBe(canonical);
+  expect(await store.load()).toMatchObject({ entries: [{
+    active: canonical, observedAtBlock: page.anchorBlockNumber - (canonical ? 0 : 1),
+  }] });
+});
+
+it('zeros both selected cursor keys on a canonical change of graph name', async () => {
+  const { node, chain, id, page, boot, cursor } = await setup(true);
+  const incoming = 'incoming';
+  const nameHash = ethers.id(incoming);
+  const rows = new Map([cursor(), { ...cursor(), contextGraphId: incoming, nameHash, watermark: 23 }]
+    .map(row => [row.contextGraphId, row] as const));
+  function configure(agent: DKGAgent) {
+    const config = Reflect.get(agent, 'config');
+    config.rfc64CatalogExecutionPlan = { ...config.rfc64CatalogExecutionPlan,
+      selectedAuthority: { [id]: 'public', [incoming]: 'public' } };
+    config.selectedVmReconcileCursorStore = {
+      loadSelectedVmReconcileCursor: async (_deployment: string, key: string) => rows.get(key),
+      saveSelectedVmReconcileCursor: async (row: SelectedVmReconcileCursorRecord) => { rows.set(row.contextGraphId, row); },
+    };
+    vi.spyOn(agent, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
+  }
+  configure(node);
+  Reflect.get(chain, 'contextGraphs').get(BigInt(page.entries[0]!.contextGraphId)).nameHash = nameHash;
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(rows.get(id)).toMatchObject({ watermark: 0, nameHash: ethers.id(id) });
+  expect(rows.get(incoming)).toMatchObject({ watermark: 0, nameHash });
+  const restarted = await boot();
+  configure(restarted);
+  expect((await restarted.resolveSelectedVmReconcileTarget(incoming, () => true)).watermarkBefore).toBe(0);
 });

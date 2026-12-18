@@ -4732,7 +4732,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
       binding = current;
     }
-    if (!isCurrent()) throw new VmReconcileQueueClosedError();
+    if (!isCurrent() || this.contextGraphStorageDiscovery?.hasPendingReplacement(binding.onChainId)) throw new VmReconcileQueueClosedError();
     let cursor = this.reconcileCursors.get(localCgId);
     if (!cursor) {
       cursor = createCursorState(
@@ -4916,6 +4916,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       };
       this.selectedVmReconcileCursors.set(localCgId, selectedState);
     }
+    if (this.contextGraphStorageDiscovery?.hasPendingReplacement(onChainId)) throw new VmReconcileQueueClosedError();
     return {
       kind: 'rfc64-selected',
       deploymentId,
@@ -4937,7 +4938,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     expectedCursor: CursorState = target.cursor,
   ): boolean {
     if (
-      this.vmReconcileRotationClosed || cursorResetPending(this, localCgId)
+      this.vmReconcileRotationClosed || cursorResetPending(this, localCgId) || this.contextGraphStorageDiscovery?.hasPendingReplacement(target.onChainId)
       || this.workLifetime.generation !== lifecycleGeneration
     ) return false;
     if (target.kind === 'rfc64-selected') {

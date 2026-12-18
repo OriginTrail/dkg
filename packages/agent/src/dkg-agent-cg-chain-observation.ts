@@ -33,7 +33,7 @@ import {
   type OnChainContextGraphFacts,
   type OnChainContextGraphObservation,
 } from './context-graph-storage-discovery.js';
-import { refutesOptedOutBinding } from './context-graph-claim-proof.js';
+import { refutesOnChainBinding, refutesOptedOutBinding } from './context-graph-claim-proof.js';
 import { proveContextGraphReplacement } from './context-graph-replacement-proof.js';
 import { resetDormantBinding, resetReplacedGraphProgress } from './vm-reconcile-cursor-reset.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
@@ -190,9 +190,19 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         anchor.signal?.throwIfAborted();
         const unchanged = () => this.onChainContextGraphFacts.get(record.contextGraphId) === previous;
         if (admission === 'verify') {
-          // Revalidate a mutable update without retiring progress again.
           if (checkpoint !== 'replace' || !unchanged()) return { isNew: false, changed: false, checkpoint: 'skip' };
-          return { ...this.applyObservedGraphFacts(incoming, options, 'merge'), checkpoint: 'verified' };
+          const saved = anchor.saved;
+          if (!saved?.observedAtHash || saved.observedAtBlock <= record.observedAtBlock) {
+            return { ...this.applyObservedGraphFacts(incoming, options, 'merge'), checkpoint: 'verified' };
+          }
+          // A lagging endpoint can still prove an older row. Check the
+          // higher finalized anchor before retiring its progress.
+          const current = await chain.isReceiptBlockFinalAndCanonical!({
+            blockNumber: saved.observedAtBlock, blockHash: saved.observedAtHash,
+          }, { signal: anchor.signal });
+          anchor.signal?.throwIfAborted();
+          if (current || !unchanged()) return { isNew: false, changed: false, checkpoint: 'skip' };
+          await anchor.requireProof();
         }
         if (checkpoint !== 'replace') return { isNew: false, changed: false, checkpoint };
         if (!unchanged()) return { isNew: false, changed: false, checkpoint: 'defer' };
@@ -238,6 +248,17 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     if (options.source === 'event' && this.contextGraphForks.has(incoming.onChainId)) {
       // Creation logs can omit the timestamp and share the replacement's
       // name and access policy. They cannot authenticate a fork transition.
+      return { isNew: false, changed: false };
+    }
+    if (options.source === 'event' && ((previous && onChainContextGraphIdentityDiffers(previous, incoming))
+      || [...this.subscribedContextGraphs].some(([id, row]) => incoming.nameHash === null
+        ? refutesOptedOutBinding(row, incoming.onChainId, previous?.nameHash)
+        : incoming.nameHash !== undefined && refutesOnChainBinding(id, row, incoming.onChainId,
+          incoming.nameHash, key => this.isWireIdKeyedSubscription(key))))) {
+      // A live log is only a hint. A conflicting saved identity must go
+      // through the same serialized, hash-pinned reset as a storage scan.
+      this.chainPoller?.retireInitialContextGraph(incoming.onChainId, false);
+      if (previous && this.getContextGraphStorageDiscovery()) void this.readContextGraphStorageIdDetached(incoming.onChainId);
       return { isNew: false, changed: false };
     }
     if (!this.admitOnChainContextGraphIdentity(previous, incoming, ctx, replacedFork)) {
