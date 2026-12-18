@@ -211,8 +211,13 @@ describe('chain event lane head bound', () => {
     const { adapter } = makeChain({ head: () => 50_000, events: [] });
     const store = laneStore({ contextGraphDiscovery: 49_900 });
     const handler = makeHandler();
-    const entered = Promise.withResolvers<void>();
-    const resume = Promise.withResolvers<void>();
+    function gate() {
+      let resolve!: () => void;
+      const promise = new Promise<void>(done => { resolve = done; });
+      return { promise, resolve };
+    }
+    const entered = gate();
+    const resume = gate();
     if (outcome === 'fail') {
       handler.initializePendingConfirmationRecovery = async () => {
         entered.resolve();
