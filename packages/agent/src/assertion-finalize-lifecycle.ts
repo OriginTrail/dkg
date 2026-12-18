@@ -77,18 +77,14 @@ export async function resolveSignedFinalizeAuthor(
   if (!signed || (options?.agentAddress && lane.toLowerCase() !== signed.address.toLowerCase())) return lane;
   const scope = options?.subGraphName;
   const lanes = await readSignedFinalizeCandidates(store, contextGraphId, signed.address, name, scope, lane);
+  // Historical address spellings can have distinct reservations for
+  // this name. Only a second claim on the signed slot is ambiguous.
   const owners = lanes.filter(candidate => candidate.author.toLowerCase() === signed.address.toLowerCase());
-  if (owners.length > 1) throw Object.assign(new Error('Ambiguous signed reservation'), { code: 'KA_WM_LIFECYCLE_CORRUPT' });
-  const owner = owners[0];
-  // A retained KA number alone cannot revive a discarded signer draft.
-  if (!owner || owner.phase === 'discarded') return lane;
-  if (owner.record.number === undefined) {
-    // First signed finalize supplies the reservation. Prefer the caller's
-    // existing draft, and only redirect to a uniquely open signer draft.
-    const open = owner.phase === 'created';
-    const competing = lanes.some(candidate => candidate !== owner && candidate.phase !== 'discarded');
-    return open && !competing ? owner.author : lane;
-  }
-  const packed = (BigInt(owner.author) << 96n) | owner.record.number;
-  return packed === signed.reservedKaId ? owner.author : lane;
+  const matching = owners.filter(({ record }) => record.number !== undefined
+    && ((BigInt(signed.address) << 96n) | record.number) === signed.reservedKaId);
+  if (matching.length > 1) throw Object.assign(new Error('Ambiguous signed reservation'), { code: 'KA_WM_LIFECYCLE_CORRUPT' });
+  if (matching.length) return matching[0]!.phase === 'discarded' ? lane : matching[0]!.author;
+  // For a first reservation, only infer an unnumbered, uniquely open draft.
+  const open = owners.find(owner => owner.phase === 'created' && owner.record.number === undefined);
+  return open && !lanes.some(candidate => candidate !== open && candidate.phase !== 'discarded') ? open.author : lane;
 }

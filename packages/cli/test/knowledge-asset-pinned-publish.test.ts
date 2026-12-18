@@ -104,19 +104,30 @@ describe('signed creation through pinned publication', () => {
       expect.objectContaining({ p: ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT }),
       expect.objectContaining({ p: 'http://dkg.io/ontology/kaId', o: expect.stringMatching(/^"7"/) }),
     ]) });
-    if (lane === 'signer') {
+    if (lane === 'signer' || lane === 'default') {
       const opts = { agentAddress: wallet.address };
       const signed = { ...opts, preSignedAuthorAttestation: {
         address: wallet.address, reservedKaId,
         signature: { r: ethers.getBytes(sig.r), vs: ethers.getBytes(sig.yParityAndS) },
       } };
       await agent.assertion.create(CG_ID, 'other-slot', opts);
-      await agent.assertion.write(CG_ID, 'other-slot', quads, opts);
+      const competing = [{ ...quads[0]!, object: '"competing"' }];
+      await agent.assertion.write(CG_ID, 'other-slot', competing, opts);
+      const rival = buildAuthorAttestationTypedData({
+        chainId: await chain.getEvmChainId(), kav10Address: await chain.getKnowledgeAssetsLifecycleAddress(),
+        authorAddress: wallet.address, reservedKaId, schemeVersion: 1, merkleRoot: computeFlatKCRootV10(competing, []),
+      });
+      const otherSig = ethers.Signature.from(await wallet.signTypedData(rival.domain, rival.types, rival.message));
+      const competitor = { ...opts, preSignedAuthorAttestation: {
+        address: wallet.address, reservedKaId,
+        signature: { r: ethers.getBytes(otherSig.r), vs: ethers.getBytes(otherSig.yParityAndS) },
+      } };
       const read = () => agent.store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
       const intact = await read();
-      await expect(agent.assertion.finalize(CG_ID, 'other-slot', signed)).rejects.toMatchObject({ code: 'KA_SLOT_ALREADY_CLAIMED' });
+      await expect(agent.assertion.finalize(CG_ID, 'other-slot', competitor)).rejects.toMatchObject({ code: 'KA_SLOT_ALREADY_CLAIMED' });
       expect(await read()).toEqual(intact);
-      await expect(agent.assertion.finalize(CG_ID, ASSERTION_NAME, signed)).resolves.toMatchObject({ eip712Digest: result.body.eip712Digest });
+      if (lane === 'signer') await expect(agent.assertion.finalize(CG_ID, ASSERTION_NAME, signed))
+        .resolves.toMatchObject({ eip712Digest: result.body.eip712Digest });
     }
     if (!useSigner) {
       expect(await agent.assertion.query(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address }))

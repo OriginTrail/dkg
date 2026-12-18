@@ -11,6 +11,7 @@ import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { computeFlatKCRootV10, FileWorkspacePublicSnapshotStore } from '@origintrail-official/dkg-publisher';
 import { createEVMAdapter, getSharedContext, createProvider, takeSnapshot, revertSnapshot, HARDHAT_KEYS } from '../../chain/test/evm-test-context.js';
 import { mintTokens } from '../../chain/test/hardhat-harness.js';
+import { externalAttestation } from '../../agent/test/_helpers/external-attestation.js';
 import { makeTestKaNumberAllocator } from '../../agent/test/_helpers/ka-allocator.js';
 import { installHardhatACKProvider } from '../../agent/test/_helpers/v10-acks.js';
 import type { Rfc64FinalizedPrivatePlacementRepairStoreV1 } from '../../agent/src/rfc64/finalized-private-placement-repair-store-v1.js';
@@ -247,7 +248,9 @@ describe('confirmed catalog obligation across synchronous HTTP', () => {
         chainId: await f.chain.getEvmChainId(), kav10Address: await f.chain.getKnowledgeAssetsLifecycleAddress(),
         authorAddress: signer.address, reservedKaId, schemeVersion: 1, merkleRoot,
       });
-      const sig = ethers.Signature.from(await signer.signTypedData(typed.domain, typed.types, typed.message));
+      const digest = ethers.TypedDataEncoder.hash(typed.domain, typed.types, typed.message);
+      const sig = externalAttestation(digest, signer.privateKey);
+      expect(sig.r).not.toBe(signer.signingKey.sign(digest).r);
       const created = await f.post('/api/knowledge-assets', { contextGraphId: f.cg, name: f.name, quads, alsoShareSwm: true,
         preSignedAuthorAttestation: { address: signer.address, reservedKaId: reservedKaId.toString(),
           signature: { r: sig.r, vs: sig.yParityAndS } } });
@@ -262,6 +265,9 @@ describe('confirmed catalog obligation across synchronous HTTP', () => {
       expect(published.status, JSON.stringify(published.body)).toBe(207);
       const result = await f.chain.resolveCanonicalFinalizationReceipt!(published.body.recovery.transactionHash);
       if (result.status !== 'confirmed') throw new Error('missing external publication receipt');
+      const mined = await createProvider().getTransaction(published.body.recovery.transactionHash);
+      expect(mined?.data).toContain(sig.r.slice(2));
+      expect(mined?.data).toContain(sig.yParityAndS.slice(2));
       expect(result.receipt.authorAddress?.toLowerCase()).toBe(signer.address.toLowerCase());
       expect(result.receipt.publisherAddress.toLowerCase()).toBe(f.curatorAddress.toLowerCase());
       expect(result.receipt.kaId).toBe(reservedKaId);

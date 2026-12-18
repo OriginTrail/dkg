@@ -479,11 +479,11 @@ it.each([undefined, 'notes'])('resolves only the signed reservation in the exact
   const upper = '0x' + 'AB'.repeat(20);
   const address = upper.toLowerCase();
   const reservedKaId = (BigInt(address) << 96n) | 7n;
-  const seed = async (author: string) => {
+  const seed = async (author: string, number = 7) => {
     const subject = assertionLifecycleUri(CG, author, NAME, subGraphName);
     const graph = contextGraphMetaUri(CG);
     await store.insert([
-      { subject, graph, predicate: KA_ID_PRED, object: '"7"^^<http://www.w3.org/2001/XMLSchema#integer>' },
+      { subject, graph, predicate: KA_ID_PRED, object: `"${number}"^^<http://www.w3.org/2001/XMLSchema#integer>` },
       { subject, graph, predicate: 'http://dkg.io/ontology/assertionName', object: JSON.stringify(NAME) },
     ]);
   };
@@ -514,6 +514,13 @@ it.each([undefined, 'notes'])('resolves only the signed reservation in the exact
   await store.delete([discarded]);
   await store.insert([{ ...discarded, object: '"finalized"' }]);
   expect(await select(reservedKaId)).toBe(upper);
+  await seed(address, 8);
+  expect(await select(reservedKaId, upper)).toBe(upper);
+  expect(await select(reservedKaId + 1n, address)).toBe(address);
+  expect(await select(reservedKaId)).toBe(upper);
+  expect(await select(reservedKaId + 1n)).toBe(address);
+  await store.deleteByPattern({ graph, subject, predicate: KA_ID_PRED });
   await seed(address);
+  await expect(select(reservedKaId, upper)).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
   await expect(select(reservedKaId)).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
 });

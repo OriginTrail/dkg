@@ -1525,11 +1525,12 @@ export class DKGPublisher implements Publisher {
 
   /** Coordinate first-time finalize reservations with ordinary creation. */
   withAvailableAssertionSlot<T>(
-    contextGraphId: string, name: string, author: string, subGraphName: string | undefined, number: bigint,
+    contextGraphId: string, lifecycleSubject: string, author: string, subGraphName: string | undefined, number: bigint,
     commit: () => Promise<T>,
   ): Promise<T> {
     return this.withWriteLocks([assertionAllocationLockKey(contextGraphId, author, subGraphName)], async () => {
-      await assertKaSlotOwnershipAvailable(this.store, contextGraphId, author, name, number, subGraphName);
+      const reservedUal = `did:dkg:${this.chain.chainId}/${author.toLowerCase()}/${number}`;
+      await assertKaSlotOwnershipAvailable(this.store, contextGraphId, author, lifecycleSubject, number, reservedUal, subGraphName);
       return commit();
     });
   }
@@ -7583,7 +7584,8 @@ export class DKGPublisher implements Publisher {
 
     assertExpectedKaSlotMatchesAllocation(opts?.expectedKaNumber, kaNumber);
     if (kaNumber !== undefined) {
-      await assertKaSlotOwnershipAvailable(this.store, contextGraphId, agentAddress, name, kaNumber, subGraphName);
+      await assertKaSlotOwnershipAvailable(this.store, contextGraphId, agentAddress, lifecycleSubject, kaNumber,
+        reservedUal ?? lifecycle.reservedUal ?? `did:dkg:${this.chain.chainId}/${agentAddress.toLowerCase()}/${kaNumber}`, subGraphName);
     }
 
     const staleEvents = await readAssertionLifecycleSubjects(this.store, metaGraph, lifecycleSubject);

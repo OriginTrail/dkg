@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createServer } from 'node:http';
+import { ApiClient } from '../src/api-client.js';
 import { KnowledgeAssetClient } from '../src/knowledge-asset-client.js';
 import { createVmUpdateAuthorCheck } from '../src/knowledge-asset-vm-admission.js';
 import { PUBLISH_PRICING_POLICY_UPDATE_UNSUPPORTED_CODE } from '@origintrail-official/dkg-publisher';
@@ -71,6 +73,28 @@ describe('knowledge asset author-selection', () => {
         selectedAuthorAgentAddress: SELECTED, expectedAuthorDigest, expectedShareOperationId: 'share-1',
         callerAgentAddress: curatorAddress,
       });
+    });
+
+    it('does not retry an HTTP 404 from pinned publish as an ordinary publish', async () => {
+      const paths: string[] = [];
+      const server = createServer((req, res) => {
+        paths.push(req.url!);
+        req.resume();
+        res.writeHead(req.url?.endsWith('/vm/publish-pinned') ? 404 : 200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unknown verb' }));
+      });
+      await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+      try {
+        const address = server.address();
+        if (!address || typeof address === 'string') throw new Error('missing loopback port');
+        const client = new ApiClient(address.port, 'test-token');
+        await expect(client.knowledgeAssetPublish(CG_ID, ASSERTION_NAME, {
+          expectedAuthorDigest: '0x' + 'ab'.repeat(32), expectedShareOperationId: 'share-1',
+        })).rejects.toMatchObject({ httpStatus: 404 });
+        expect(paths).toEqual([`/api/knowledge-assets/${encodeURIComponent(ASSERTION_NAME)}/vm/publish-pinned`]);
+      } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
     });
 
     it('never falls back to the legacy daemon publish verb when pinned', async () => {

@@ -3363,9 +3363,9 @@ export class PublishMethods extends DKGAgentBase {
 
     const commit = () => commitFinalized(kaUal, authorAddress, assertionVersion.toString(), merkleRoot,
       () => this.store.insert(sealQuads));
-    if (freshNumber !== undefined) {
+    if (freshNumber !== undefined || preSigned) {
       await this.publisher.withAvailableAssertionSlot(
-        contextGraphId, name, authorAddress, opts?.subGraphName, freshNumber, commit);
+        contextGraphId, lifecycleUri, authorAddress, opts?.subGraphName, kaNumber, commit);
     } else await commit();
 
     return {
