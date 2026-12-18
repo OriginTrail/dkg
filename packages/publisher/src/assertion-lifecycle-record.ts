@@ -2,7 +2,7 @@
 import { ethers } from 'ethers';
 import { assertSafeIri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
-import type { TripleStore } from '@origintrail-official/dkg-storage';
+import type { TripleStore, TripleStoreQueryOptions } from '@origintrail-official/dkg-storage';
 
 export interface AssertionLifecycleRecord {
   readonly bindings: ReadonlyArray<Readonly<{ p: string; o: string }>>;
@@ -82,8 +82,11 @@ export async function readAssertionLifecycleCandidates(
 /** Resolve historical lifecycle spelling without changing stored subjects or mutation lanes. */
 export async function resolveAssertionReadAuthor(
   store: TripleStore, contextGraphId: string, author: string, name: string, subGraphName?: string,
+  options?: Pick<TripleStoreQueryOptions, 'signal' | 'priority' | 'maxResponseBytes' | 'maxLiteralHydrationBytes'> & { preferExact?: boolean },
 ): Promise<string> {
   if (!/^0x[0-9a-fA-F]{40}$/.test(author)) return author;
+  const { preferExact, ...read } = options ?? {};
+  read.signal?.throwIfAborted();
   const expected = assertSafeIri(assertionLifecycleUri(contextGraphId, author, name, subGraphName));
   const suffix = `:${name}`;
   const prefix = expected.slice(0, -author.length - suffix.length);
@@ -98,7 +101,8 @@ export async function resolveAssertionReadAuthor(
       FILTER(STRENDS(STR(?subject), "${escapeSparqlLiteral(suffix)}"))
       FILTER(LCASE(STR(?subject)) = "${escapeSparqlLiteral(expected.toLowerCase())}")
     }
-  }`, { source: 'publisher.assertion.read-author' });
+  } ORDER BY DESC(?subject = <${expected}>) LIMIT 2`, { ...read, source: 'publisher.assertion.read-author' });
+  read.signal?.throwIfAborted();
   if (result.type !== 'bindings') throw corrupt();
   const authors = new Set<string>();
   for (const row of result.bindings) {
@@ -109,6 +113,9 @@ export async function resolveAssertionReadAuthor(
     if (storedAuthor.toLowerCase() !== author.toLowerCase()) throw corrupt();
     authors.add(storedAuthor);
   }
+  // An exact named read preserves the original case-sensitive draft. Mutations
+  // still require one unambiguous owner, even when a spelling matches exactly.
+  if (preferExact && authors.has(author)) return author;
   if (authors.size > 1) throw corrupt();
   // An absent lifecycle retains the existing exact legacy-graph read behavior.
   return authors.values().next().value ?? author;

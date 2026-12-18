@@ -2,7 +2,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/dkg-agent.js';
-import { DKGQueryEngine, type QueryOptions } from '@origintrail-official/dkg-query';
+import { assertionLifecycleUri, contextGraphMetaUri, contextGraphLayerUri, MemoryLayer } from '@origintrail-official/dkg-core';
+import { DKGQueryEngine, QUERY_CATALOG_MAX_RESPONSE_BYTES, type QueryOptions } from '@origintrail-official/dkg-query';
 import { markCoreTrustedGraph } from '../src/public-snapshot-evidence.js';
 
 const stores: OxigraphStore[] = [];
@@ -164,4 +165,51 @@ it('rechecks caller authority after the first statistics batch before reading th
   expect(stats.some(row => row.graph === graphs[8])).toBe(false);
   expect(authority.mock.calls.length).toBeGreaterThanOrEqual(3);
   expect(reads.mock.calls.filter(([sparql]) => sparql.includes('COUNT(DISTINCT ?s)'))).toHaveLength(1);
+});
+
+it('prefers an exact named wallet draft and requires an unambiguous fallback', async () => {
+  const { agent } = node();
+  Object.assign(agent, { queryEngine: new DKGQueryEngine(agent.store) });
+  const id = 'named-drafts';
+  const lower = A.toLowerCase(), alternate = '0x' + A.slice(2).toUpperCase();
+  const seed = async (author: string, number: number) => {
+    const graph = contextGraphMetaUri(id);
+    const subject = assertionLifecycleUri(id, author, 'notes');
+    await agent.store.insert([
+      { graph, subject, predicate: 'http://dkg.io/ontology/assertionName', object: '"notes"' },
+      { graph, subject, predicate: 'http://dkg.io/ontology/kaId', object: `"${number}"` },
+      { graph: contextGraphLayerUri(id, MemoryLayer.WorkingMemory, author, number),
+        subject: 'urn:draft:' + number, predicate: 'urn:title', object: '"draft"' },
+    ]);
+  };
+  const read = (agentAddress: string) => agent.query(sparql, {
+    contextGraphId: id, view: 'working-memory', callerAgentAddress: A, agentAddress, assertionName: 'notes',
+  });
+  await seed(A, 1);
+  expect((await read(alternate)).bindings).toEqual([{ s: 'urn:draft:1' }]);
+  await seed(lower, 2);
+  expect((await read(A)).bindings).toEqual([{ s: 'urn:draft:1' }]);
+  expect((await read(lower)).bindings).toEqual([{ s: 'urn:draft:2' }]);
+  await expect(read(alternate)).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
+});
+
+it('keeps named wallet resolution on the bounded request lane and cancels before execution', async () => {
+  const { agent, query } = node();
+  const controller = new AbortController();
+  const original = agent.store.query.bind(agent.store);
+  let entered!: () => void;
+  const start = new Promise<void>(resolve => { entered = resolve; });
+  const reads = vi.spyOn(agent.store, 'query').mockImplementation(async (sparql, options) => {
+    if (options?.source !== 'publisher.assertion.read-author') return original(sparql, options);
+    entered();
+    return new Promise((_, reject) => options.signal?.addEventListener('abort', () => reject(options.signal?.reason), { once: true }));
+  });
+  const result = agent.query(sparql, { contextGraphId: 'named-drafts', view: 'working-memory', agentAddress: A,
+    assertionName: 'notes', callerAgentAddress: A, priority: 'background', signal: controller.signal });
+  await start;
+  expect(reads.mock.calls.at(-1)?.[1]).toMatchObject({ signal: controller.signal, priority: 'background',
+    maxResponseBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES, maxLiteralHydrationBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES });
+  controller.abort(new Error('cancelled named read'));
+  await expect(result).rejects.toBe(controller.signal.reason);
+  expect(query).not.toHaveBeenCalled();
 });

@@ -1,8 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-import { writeFile } from 'node:fs/promises';
-import { contextGraphAssertionUri } from '@origintrail-official/dkg-core';
-import { DKGAgent } from '@origintrail-official/dkg-agent';
-import { quadsToNQuads, readExactGraph } from '@origintrail-official/dkg-storage';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
@@ -92,19 +88,12 @@ async function seedPeerChat(home: string) {
     const { agent } = legacy;
     const legacyPeer = agent.peerId;
     // Register after writer setup but before its first turn. The writer keeps its startup identity.
-    const { authToken: walletToken } = await agent.registerAgent('wallet-owner', { framework: 'test' });
+    const { authToken: walletToken, agentAddress } = await agent.registerAgent('wallet-owner', { framework: 'test' });
+    await agent.createContextGraph({ id: 'agent-context', name: 'Chat', private: true,
+      allowedAgents: [agentAddress], callerAgentAddress: agentAddress });
     const payload = turn('openclaw:dkg-ui:' + randomUUID(), randomUUID(), { assistantReply: 'legacy reply' });
     expect((await legacy.persistTurn(payload)).status).toBe(200);
-    const chat = await agent.assertion.query('agent-context', 'chat-turns', { agentAddress: legacyPeer });
-    const graph = contextGraphAssertionUri('agent-context', legacyPeer, 'chat-turns');
-    const registry = DKGAgent.AGENT_SYSTEM_GRAPH;
-    const agents = await readExactGraph(agent.store, registry, {
-      expectedQuadCount: await agent.store.countQuads(registry), outputGraph: registry,
-    });
-    expect(agents.length).toBeGreaterThan(0);
-    const snapshot = quadsToNQuads([...agents, ...chat.map(quad => ({ ...quad, graph }))]);
-    expect(snapshot).toContain('legacy reply');
-    return { legacyPeer, walletToken, snapshot };
+    return { legacyPeer, walletToken };
   } finally {
     await legacy.stop();
   }
@@ -117,15 +106,13 @@ it('preserves legacy named reads while the CLI selects the authenticated wallet 
     extraConfig: { chain: { type: 'mock' } },
     env: { DKG_AUTH_TOKEN: undefined, DKG_SKIP_CHAIN_RESET_WIPE: '1' },
     async prepareHome(home) {
-      const seed = await seedPeerChat(home);
-      ({ legacyPeer, walletToken } = seed);
-      await writeFile(join(home, 'store.nq'), seed.snapshot + '\n');
+      ({ legacyPeer, walletToken } = await seedPeerChat(home));
     },
   });
 
   try {
     expect((await getJson(migrated, '/api/status')).body.peerId).toBe(legacyPeer);
-    // The first wallet-owned turn initializes the local agent-context graph.
+    // The daemon reopens the same store and now writes under the startup wallet.
     await post(migrated, PERSIST_TURN, turn('openclaw:dkg-ui:' + randomUUID(), randomUUID(), { assistantReply: 'wallet reply' }));
     const scope = { view, assertionName: 'chat-turns' } as const;
     const readChat = (agentAddress?: string) => select(migrated, 'agent-context', documentedChatQuery, { ...scope, agentAddress });
@@ -228,6 +215,8 @@ describe('registered agent drafts', () => {
       quads: [{ subject: first, predicate: 'urn:note', object: '"nested"' }],
     });
     const scope = { view, assertionName: 'first' } as const;
+    expect((await postJson(alice, '/api/query', { sparql: 'ASK { ?s ?p ?o }', contextGraphId: graph,
+      view, assertionName: 7 })).status).toBe(400);
     for (const agentAddress of [alice.agentAddress.toLowerCase(), '0x' + alice.agentAddress.slice(2).toUpperCase()]) {
       expect(await read(alice, first, { ...scope, agentAddress })).toEqual([{ p: 'urn:note', o: '"first"' }]);
       expect(await read(daemon, first, { ...scope, subGraphName, agentAddress })).toEqual([{ p: 'urn:note', o: '"nested"' }]);

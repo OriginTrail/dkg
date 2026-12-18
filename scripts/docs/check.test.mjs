@@ -18,6 +18,7 @@ function fixture(t) {
     writeFileSync(join(root, path), content);
   };
   const read = path => readFileSync(join(root, path), 'utf8');
+  write('packages/cli/turbo.json', readFileSync(new URL('../../packages/cli/turbo.json', import.meta.url), 'utf8'));
   write('scripts/docs/check.mjs', '');
   copyFileSync(new URL('./check.mjs', import.meta.url), join(root, 'scripts/docs/check.mjs'));
   write('scripts/docs/capabilities.json', JSON.stringify([{
@@ -126,4 +127,13 @@ test('guide examples use resolved paths and must all be linked', t => {
   const missing = f.run();
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /missing example link to .*chat-working-memory/);
+  f.write(guide, links.join('\n'));
+  const config = JSON.parse(f.read('packages/cli/turbo.json'));
+  const extra = '$TURBO_ROOT$/docs/use-dkg/working-memory/extra.rq';
+  config.tasks.test.inputs.push(extra);
+  f.write('packages/cli/turbo.json', JSON.stringify(config));
+  assert.match(f.run().stderr, /test and coverage examples differ/);
+  config.tasks['test:coverage'].inputs.push(extra);
+  f.write('packages/cli/turbo.json', JSON.stringify(config));
+  assert.match(f.run().stderr, /missing example link to .*extra.rq/);
 });

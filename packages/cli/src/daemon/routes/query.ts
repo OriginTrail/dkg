@@ -536,6 +536,9 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
     const agentAddress = parsed.agentAddress;
     const verifiedGraph = parsed.verifiedGraph;
     const assertionName = parsed.assertionName;
+    if (assertionName !== undefined && typeof assertionName !== 'string') {
+      return jsonResponse(res, 400, { error: 'assertionName must be a string' });
+    }
     const subGraphName = parsed.subGraphName;
     // P-13: accept `minTrust` as a string ("SelfAttested"|"Endorsed"|
     // "PartiallyVerified"|"ConsensusVerified") or the matching integer

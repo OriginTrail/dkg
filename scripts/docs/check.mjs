@@ -15,14 +15,25 @@ const posix = path => path.split('\\').join('/');
 const linksUnpublishedPage = (page, rel) =>
   !page.startsWith('docs/archive/') && /^docs\/.+\.md$/.test(posix(rel)) && !pages.includes(posix(rel));
 
-const requiredExamples = new Map([
-  ['docs/use-dkg/publish-and-query.md', [
-    'docs/use-dkg/working-memory/chat-working-memory.rq',
-    'docs/use-dkg/working-memory/read-agent-working-memory.json',
-    'docs/use-dkg/working-memory/read-agent-working-memory.sh',
-    'docs/use-dkg/working-memory/read-operator-working-memory.sh',
-  ]],
-]);
+const cliTasks = JSON.parse(read('packages/cli/turbo.json')).tasks;
+function exampleInputs(task, directory) {
+  const prefix = '$TURBO_ROOT$/' + directory;
+  return cliTasks[task].inputs.filter(input => input.startsWith(prefix))
+    .map(input => input.slice('$TURBO_ROOT$/'.length)).sort();
+}
+const requiredExamples = new Map();
+for (const [guide, directory] of [
+  ['docs/use-dkg/publish-and-query.md', 'docs/use-dkg/working-memory/'],
+]) {
+  const examples = exampleInputs('test', directory);
+  if (!examples.length || examples.some(path => /[*?{}[\]]/.test(path))) {
+    failures.push(guide + ' requires exact CLI test inputs under ' + directory);
+  }
+  if (JSON.stringify(examples) !== JSON.stringify(exampleInputs('test:coverage', directory))) {
+    failures.push(guide + ' CLI test and coverage examples differ');
+  }
+  requiredExamples.set(guide, examples);
+}
 
 // Check only the published corpus, not deliberately unpublished engineering archives.
 function validateLinks() {

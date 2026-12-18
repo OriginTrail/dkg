@@ -142,7 +142,7 @@ import {
 import { ethers } from 'ethers';
 import { join } from 'node:path';
 import {
-  DKGQueryEngine, QueryHandler,
+  DKGQueryEngine, QueryHandler, QUERY_CATALOG_MAX_RESPONSE_BYTES, readWithinCatalogLimit,
   validateReadOnlySparql,
   type QueryRequest, type QueryResponse, type QueryAccessConfig, type LookupType,
 } from '@origintrail-official/dkg-query';
@@ -604,11 +604,14 @@ export class QueryMethods extends DKGAgentBase {
     // when no wallet exists. Authenticated targets were selected above.
     const targetWmAddress =
       agentAddressStr ?? (opts.view === 'working-memory' ? (this.defaultAgentAddress ?? this.peerId) : undefined);
-    // Resolve the stored spelling only after authorizing the exact identity.
-    // Named graph IRIs are case-sensitive even for equivalent wallet addresses.
-    const effectiveWmAddress = opts.view === 'working-memory' && opts.contextGraphId && opts.assertionName && targetWmAddress
-      ? await resolveAssertionReadAuthor(this.store, opts.contextGraphId, targetWmAddress, opts.assertionName, opts.subGraphName)
-      : targetWmAddress;
+    // Authorize before resolving the stored case-sensitive graph spelling.
+    const { contextGraphId: wmGraph, assertionName } = opts;
+    if (assertionName !== undefined && typeof assertionName !== 'string') throw new TypeError('assertionName must be a string');
+    const effectiveWmAddress = opts.view === 'working-memory' && wmGraph && assertionName && targetWmAddress
+      ? await readWithinCatalogLimit(() => resolveAssertionReadAuthor(this.store, wmGraph, targetWmAddress, assertionName, opts.subGraphName, {
+        preferExact: true, signal: opts.signal, priority: opts.priority,
+        maxResponseBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES, maxLiteralHydrationBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES,
+      })) : targetWmAddress;
     // PR #1107 review (🟡): the wallet address and the peerId are TWO graph
     // namespaces for the SAME identity (the node default agent) — legacy
     // drafts live under peerId, rc.17+ drafts under the EVM wallet. Whenever
