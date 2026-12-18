@@ -583,6 +583,38 @@ describe('indexSolidityBuildInfo', () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
+  it('keeps function IDs and cross-file targets stable when equivalent non-owner packages swap order', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-build-tie-'));
+    const pkg = (name: string) => ({ dir: join(root, name), packageId: 'pkg:' + name, prefix: '' });
+    const [alpha, beta, owner] = [pkg('alpha'), pkg('beta'), pkg('owner')] as const;
+    const caller = 'contracts/Token.sol';
+    const callee = 'contracts/Child.sol';
+    try {
+      const sources = new Map([caller, callee].map(path => {
+        const file = join(owner.dir, path);
+        return [file, sourceIdentity(root, file, owner)] as const;
+      }));
+      await write(join(owner.dir, caller), 'contract Token {}');
+      await write(join(owner.dir, callee), 'contract Child {}');
+      const { info } = crossFileBuild(callee);
+      const input = { sources: { [caller]: { content: 'contract Token {}' }, [callee]: { content: 'contract Child {}' } } };
+      for (const compiler of [alpha, beta]) {
+        const offset = compiler === alpha ? 0 : 1000;
+        await write(join(compiler.dir, 'artifacts/build-info/a.json'), JSON.stringify({ input, output: info.output },
+          (key, value) => key === 'id' || key === 'referencedDeclaration' ? value + offset : value));
+        await symlink(join(owner.dir, 'contracts'), join(compiler.dir, 'contracts'), 'junction');
+      }
+      const canonical = (file: string) => file.replace(alpha.dir, owner.dir).replace(beta.dir, owner.dir);
+      for (const packages of [[alpha, beta, owner], [beta, alpha, owner]]) {
+        const { byFile } = await indexSolidityBuildInfo(root, packages, sources, canonical);
+        const target = 'symbol:owner/contracts/Child.sol/fn/_debit#60';
+        expect(byFile.get(join(owner.dir, caller))!.filter(q => q.predicate === pred('calls'))
+          .map(q => [q.subject, q.object])).toEqual([['symbol:owner/contracts/Token.sol/fn/transfer#50', target]]);
+        expect(byFile.get(join(owner.dir, callee))!.some(q => q.subject === target)).toBe(true);
+      }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it.each([true, false])('keeps verified parent edges over stale owner dependencies (owner first %s)', async first => {
     const root = await mkdtemp(join(tmpdir(), 'dkg-stale-owner-'));
     try {

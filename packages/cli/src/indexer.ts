@@ -611,26 +611,23 @@ const CONTENT_EXTRACTOR: LanguageExtractor = {
   indexFile: indexContentFile,
 };
 
-export async function indexRepository(repoRoot: string, options: IndexOptions = {}): Promise<IndexResult> {
-  const allQuads: Quad[] = [];
-  let moduleCount = 0;
-  let functionCount = 0;
-  let classCount = 0;
-  let contractCount = 0;
-  const includeContent = options.includeContent ?? false;
-  const solidityAst = options.solidityAst ?? false;
-
-  repoRoot = await realpath(repoRoot);
-  const { packages, quads: pkgQuads, discovered, canonicalTarget, prefix, legacyRootIds } = await indexPackages(repoRoot, options);
-  allQuads.push(...pkgQuads);
-
+/** Bind definitions and edges under one repository namespace before extraction.
+ * Compiler inputs require a selected Solidity file. Import targets can also
+ * refer to an unindexed file in its owning package or the document namespace. */
+async function createSourceRegistry(
+  repoRoot: string, workspace: Awaited<ReturnType<typeof indexPackages>>, includeContent: boolean,
+) {
+  const { packages, discovered, canonicalTarget, prefix, legacyRootIds } = workspace;
   // Discover every selected Solidity source before reading compiler output.
   // A compiler unit can reference a selected sibling owned by another package.
   type Source = { identity: SourceIdentity; extractor: LanguageExtractor };
   const sources = new Map<string, Source>();
-  function register(file: string, owner: SourceOwner, extractor: LanguageExtractor, route?: string, legacyPath = route) {
+  function identity(file: string, owner: SourceOwner, declaredPath = file, legacyPath = declaredPath) {
+    return sourceIdentity(repoRoot, file, owner, legacyRootIds ? legacyPath : file, declaredPath);
+  }
+  function register(file: string, owner: SourceOwner, extractor: LanguageExtractor, declaredPath?: string, legacyPath?: string) {
     if (sources.has(file)) return;
-    sources.set(file, { identity: sourceIdentity(repoRoot, file, owner, legacyRootIds ? legacyPath : undefined, route ?? file), extractor });
+    sources.set(file, { identity: identity(file, owner, declaredPath, legacyPath), extractor });
   }
   // Preserve the public package/language emission order across scan routes.
   const grouped = new Map(packages.map(pkg => [pkg.dir,
@@ -656,19 +653,6 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
     }
   }
 
-  let compiled = new Map<string, Quad[]>();
-  if (solidityAst) {
-    const { indexSolidityBuildInfo } = await import('./indexer-solidity-ast.js');
-    // Compiler inputs and import edges use the same canonical registry.
-    // Compiler input must be selected Solidity and gets no fallback ID.
-    compiled = (await indexSolidityBuildInfo(repoRoot, packages, {
-      get(path) {
-        const source = sources.get(path);
-        return source?.extractor.id === 'solidity' ? source.identity : undefined;
-      },
-    }, canonicalTarget)).byFile;
-  }
-
   const owners = new Map(packages.map(pkg => [pkg.dir, pkg]));
   function resolveTarget(file: string) {
     const path = canonicalTarget(file);
@@ -679,17 +663,47 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
     if (!CONTENT_EXTRACTOR.extensions.has(extname(path))) {
       for (let dir = dirname(path); dir !== dirname(dir); dir = dirname(dir)) {
         const owner = owners.get(dir);
-        if (owner) return sourceIdentity(repoRoot, path, owner).moduleUri;
+        if (owner) return identity(path, owner).moduleUri;
         if (dir === repoRoot) break;
       }
     }
-    return sourceIdentity(repoRoot, path, documents).moduleUri;
+    return identity(path, documents).moduleUri;
   }
 
-  for (const { identity, extractor } of sources.values()) {
+  return {
+    sources: sources.values(), resolveTarget, canonicalTarget,
+    solidity: {
+      get(path: string) {
+        const source = sources.get(path);
+        return source?.extractor.id === 'solidity' ? source.identity : undefined;
+      },
+    },
+  };
+}
+
+export async function indexRepository(repoRoot: string, options: IndexOptions = {}): Promise<IndexResult> {
+  const allQuads: Quad[] = [];
+  let moduleCount = 0;
+  let functionCount = 0;
+  let classCount = 0;
+  let contractCount = 0;
+  const solidityAst = options.solidityAst ?? false;
+
+  repoRoot = await realpath(repoRoot);
+  const workspace = await indexPackages(repoRoot, options);
+  const { packages } = workspace;
+  allQuads.push(...workspace.quads);
+  const registry = await createSourceRegistry(repoRoot, workspace, options.includeContent ?? false);
+  let compiled = new Map<string, Quad[]>();
+  if (solidityAst) {
+    const { indexSolidityBuildInfo } = await import('./indexer-solidity-ast.js');
+    compiled = (await indexSolidityBuildInfo(repoRoot, packages, registry.solidity, registry.canonicalTarget)).byFile;
+  }
+
+  for (const { identity, extractor } of registry.sources) {
     const file = identity.filePath;
     try {
-      const quads = compiled.get(file) ?? await extractor.indexFile(identity, resolveTarget);
+      const quads = compiled.get(file) ?? await extractor.indexFile(identity, registry.resolveTarget);
       allQuads.push(...quads);
       moduleCount++;
       functionCount += quads.filter(q => q.object === uri(`${DEVGRAPH}Function`)).length;

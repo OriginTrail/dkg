@@ -403,6 +403,7 @@ type LocalDeclaration = Declaration & { path: string; sourceId: symbol; verified
 type StagedSource = IndexContext & { sourceId: symbol; verified: boolean };
 type Candidate = Omit<StagedSource, 'references'> & {
   pkgDir: string;
+  artifact: string;
   links: (Omit<Reference, 'kind' | 'id'> & { ref?: LocalDeclaration })[];
   verifiedReferences: number;
   staleInputs: boolean;
@@ -410,7 +411,7 @@ type Candidate = Omit<StagedSource, 'references'> & {
 
 /** Rank whole builds separately from compiler-local alias selection.
  * Prefer a consistent input snapshot before counting verified edges.
- * Owner provenance breaks ties, then deterministic artifact traversal. */
+ * Owner provenance breaks ties, then the repository-relative build path. */
 function preferBuild(candidate: Candidate, prior: Candidate) {
   if (candidate.verified !== prior.verified) return candidate.verified;
   if (candidate.staleInputs !== prior.staleInputs) return !candidate.staleInputs;
@@ -418,7 +419,8 @@ function preferBuild(candidate: Candidate, prior: Candidate) {
     return candidate.verifiedReferences > prior.verifiedReferences;
   }
   const owner = candidate.identity.owner.dir;
-  return candidate.pkgDir === owner && prior.pkgDir !== owner;
+  if ((candidate.pkgDir === owner) !== (prior.pkgDir === owner)) return candidate.pkgDir === owner;
+  return candidate.artifact < prior.artifact;
 }
 
 function signatures(symbols: Declaration[]) {
@@ -483,13 +485,14 @@ async function loadCompilation(
   // Resolve compiler-local IDs before dropping the compilation. An alias
   // may replace the source that originally supplied a declaration.
   const candidates = new Map<string, Candidate>();
+  const artifact = relative(repoRoot, file).replace(/\\/g, '/');
   for (const [path, { references, ...source }] of emitted) {
     const links = references.map(({ kind, id, ...edge }) => {
       const symbol = id == null ? undefined : declarations.get(id);
       return { ...edge, ref: symbol?.kind === kind ? symbol : undefined };
     });
     const verifiedReferences = links.filter(({ ref }) => ref?.verified && ref.path !== path).length;
-    candidates.set(path, { ...source, pkgDir, links, verifiedReferences, staleInputs });
+    candidates.set(path, { ...source, pkgDir, artifact, links, verifiedReferences, staleInputs });
   }
   return { candidates, skipped };
 }
