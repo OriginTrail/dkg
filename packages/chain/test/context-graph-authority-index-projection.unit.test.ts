@@ -19,6 +19,7 @@ import {
 import type {
   RawContextGraphAuthorityIndexEvent as ContextGraphAuthorityIndexEvent,
 } from '../src/context-graph-authority-index-reducer.js';
+import { retainedNamePrefix } from '../src/evm-context-graph-name-hash-history.js';
 import { MemoryAuthorityIndexStore } from './helpers/context-graph-authority-index.js';
 
 const OWNER = `0x${'11'.repeat(20)}`;
@@ -1199,6 +1200,20 @@ describe('peekProjection', () => {
     expect(peeked).toEqual({ hit: false });
     expect(h.reads.refreshes).toBe(0);
     expect(h.physicalReads()).toBe(0);
+  });
+
+  it('retains provisional name history across missing evidence and evicts it on a confirmed fork', async () => {
+    const h = makeHarness({ holdback: 2 });
+    await h.read();
+    const source = { index: h.index, deploymentId: 'evm:31337:0xhub' };
+    const lookup = (read: (number: number) => Promise<string | null>) =>
+      retainedNamePrefix(source, '0xstorage', NAME_9, read);
+    const canonical = async (n: number) => '0x' + n.toString(16).padStart(64, '0');
+    expect(await lookup(async () => null)).toBeUndefined();
+    expect(await lookup(canonical)).toMatchObject({ id: 9n });
+    expect(await lookup(async () => ZERO_HASH)).toBeUndefined();
+    expect(await lookup(canonical)).toBeUndefined();
+    expect(h.reads.refreshes).toBe(1);
   });
 
   it('serves a retained projection without any physical read', async () => {

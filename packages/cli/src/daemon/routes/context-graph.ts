@@ -1,6 +1,7 @@
 import { handlePublicSnapshotJob } from './public-snapshot-job.js';
 import { handlePublicCheckpointJob } from './public-checkpoint-job.js';
 import { hasNodeOperatorReadAccess, requireContextGraphReadAuthority } from './context-graph-read-authority.js';
+import { answerReadAccess } from './context-graph-read-access.js';
 import { parseContextGraphListQuery } from './context-graph-list-query.js';
 // daemon/routes/context-graph.ts
 //
@@ -1154,6 +1155,9 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       return jsonResponse(res, 400, { error: msg });
     }
   }
+
+  const readAccess = path.match(/^\/api\/context-graph\/([^/]+)\/read-access$/);
+  if (req.method === 'GET' && readAccess) return answerReadAccess(ctx, readAccess[1]!);
 
   // GET /api/context-graph/{id}/authority — targeted owner/operator diagnostics.
   // Monitoring needs the current policy before and after each write. Do not

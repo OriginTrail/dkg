@@ -9,6 +9,7 @@ import type { RpcEndpoint } from './validated-rpc-endpoint.js';
 
 import { Contract, ethers, type JsonRpcProvider } from 'ethers';
 
+import { collectNameHistory, retainedNamePrefix, type NameHistorySource } from './evm-context-graph-name-hash-history.js';
 import { CG_REGISTRY_MAX_SCAN_PAGES } from './evm-adapter-constants.js';
 import { activeRpcRequestAbortSignal, withRpcRequestContext, withRpcRequestTimeout } from './rpc-request-transport.js';
 import { isContractViewRetryable } from './rpc-failover-client.js';
@@ -79,6 +80,7 @@ export interface EvmContextGraphNameHashFenceDependencies {
     readonly number: number;
     readonly hash: string | null;
   } | null>;
+  readonly retainedIndex?: () => NameHistorySource | undefined;
   readonly readAnchorHash: (blockNumber: number) => Promise<string | null>;
   readonly scanPageSize: () => number;
   readonly resolveContractDeployBlock: (
@@ -637,7 +639,17 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     activeRpcRequestAbortSignal()?.throwIfAborted();
     const scopeToken = await this.captureScopeToken();
     const scan = await this.prepareHistoricalScan();
-    const { fromBlock, head, pageSize } = scan;
+    const { head, pageSize } = scan;
+    const prefix = nameHashFilter === null && normalizedNameHashes.length === 1
+      ? await retainedNamePrefix(
+        this.dependencies.retainedIndex?.(), scopeToken.scope.storageAddress,
+        normalizedNameHashes[0]!, this.dependencies.readAnchorHash,
+      )
+      : undefined;
+    if (prefix && (!Number.isSafeInteger(prefix.head) || prefix.head < scan.fromBlock || prefix.head > head)) {
+      throw new Error('resolveContextGraphIdByNameHash: indexed anchor outside current scan');
+    }
+    const fromBlock = prefix ? prefix.head + 1 : scan.fromBlock;
     const pages = fromBlock > head
       ? 0
       : Math.ceil((head - fromBlock + 1) / pageSize);
@@ -677,42 +689,14 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     const assertScanCurrent = async (): Promise<void> => {
       activeRpcRequestAbortSignal()?.throwIfAborted();
       await this.assertScopeCurrent(scopeToken, 'historical scan');
+      if (prefix) await this.assertHistoricalHeadCurrent(prefix, usedProviders);
       await this.assertHistoricalHeadCurrent(headAnchor, usedProviders);
     };
 
-    const idsByHash = new Map(normalizedNameHashes.map((name) => [name, new Set<bigint>()]));
-    let preferred: JsonRpcProvider | undefined;
-    // Bulk reads one complete creation inventory. The page count is determined
-    // by registry history, not by the number of hypothetical KA-path owners.
-    // Single-name callers retain their existing exact-topic scan.
-    for (let lo = fromBlock; lo <= head; lo += pageSize) {
-      activeRpcRequestAbortSignal()?.throwIfAborted();
-      const hi = Math.min(lo + pageSize - 1, head);
-      const page = await anchoredScan.readContextGraphCreatedPage(nameHashFilter, lo, hi, preferred);
-      activeRpcRequestAbortSignal()?.throwIfAborted();
-      preferred = page.provider;
-      usedProviders.add(page.provider);
-      for (const { id, nameHash } of page.bindings) {
-        if (id <= 0n || id > scannedRegistryHighWater || (nameHashFilter !== null && nameHash !== nameHashFilter)) {
-          throw new Error(
-            `resolveContextGraphIdByNameHash: invalid Context Graph id or name binding ${id.toString()} for ${nameHash}`,
-          );
-        }
-        idsByHash.get(nameHash)?.add(id);
-      }
-    }
-
-    await assertScanCurrent();
-    const bindings = new Map<string, bigint | null>();
-    for (const [nameHash, ids] of idsByHash) {
-      if (ids.size > 1) {
-        throw new Error(
-          `resolveContextGraphIdByNameHash: ambiguous ${nameHash}; ` +
-          `ContextGraphCreated committed it to ${ids.size} numeric ids`,
-        );
-      }
-      bindings.set(nameHash, ids.values().next().value ?? null);
-    }
+    const bindings = await collectNameHistory(
+      normalizedNameHashes, nameHashFilter, anchoredScan, scannedRegistryHighWater,
+      fromBlock, pageSize, usedProviders, assertScanCurrent, prefix,
+    );
 
     // Share provider coverage across positive verifications in a bulk request.
     const verification = normalizedNameHashes.length > 1 && [...bindings.values()].some((id) => id !== null)

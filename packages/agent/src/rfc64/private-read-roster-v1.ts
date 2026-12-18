@@ -3,6 +3,31 @@
 import { assertNetworkIdV1, assertContextGraphIdV1, type NetworkIdV1, type ContextGraphIdV1, type ContextGraphPolicyV1 } from '@origintrail-official/dkg-core';
 import type { Rfc64PublicCatalogServiceV1 } from './public-catalog-service-v1.js';
 
+type Accepted = NonNullable<ReturnType<Rfc64PublicCatalogServiceV1['acceptedPolicySnapshot']>>;
+const generations = new WeakMap<readonly string[], Accepted>();
+
+function memberAddresses(accepted: Accepted) {
+  if (accepted.roster === null) return null;
+  const members = Object.freeze(accepted.roster.members.map(({ agentAddress }) => agentAddress));
+  generations.set(members, accepted);
+  return members;
+}
+
+/** The service wraps snapshots afresh. The immutable policy and roster
+ * references identify the accepted generation across that wrapper. */
+export function privateRosterGuard(members: readonly string[], read: () => readonly string[] | null | undefined) {
+  const accepted = generations.get(members);
+  const prior = [...members];
+  return () => {
+    const live = read();
+    if (!live) return false;
+    const current = generations.get(live);
+    if (accepted || current) return !!accepted && !!current && current.policy === accepted.policy
+      && current.roster === accepted.roster && current.policyDigest === accepted.policyDigest;
+    return live.length === prior.length && live.every((address, index) => address === prior[index]);
+  };
+}
+
 /** Accepted private roster resolution preserves fail-closed configured selections and live join proof. */
 export function resolveRfc64PrivateReadRoster(input: {
   readonly activeNetworkId: string | undefined;
@@ -41,10 +66,7 @@ export function resolveRfc64PrivateReadRoster(input: {
           if (input.isJoinDerived(contextGraphId) === true) {
             return undefined;
           }
-          if (current.roster === null) return null;
-          return Object.freeze(
-            current.roster.members.map(({ agentAddress }) => agentAddress),
-          );
+          return memberAddresses(current);
         }
       }
     }
@@ -72,7 +94,7 @@ export function resolveRfc64PrivateReadRoster(input: {
         && current.policy.accessPolicy === 1
         && current.roster !== null
       ) {
-        return Object.freeze(current.roster.members.map(({ agentAddress }) => agentAddress));
+        return memberAddresses(current);
       }
     }
     return null;

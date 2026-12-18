@@ -11,6 +11,31 @@ import {
 import { finalizedAuthorityColdResolutionOf } from '../src/finalized-authority-cold-resolution.js';
 
 describe('Context Graph registration resolution deadlines', () => {
+  it('cancels the cooperative cold name read when a strict caller disconnects', async () => {
+    const fixture = selectedFixture();
+    const caller = new AbortController();
+    let started!: (signal: AbortSignal) => void;
+    const reading = new Promise<AbortSignal>(resolve => { started = resolve; });
+    const lookup = vi.fn((_name, opts) => new Promise<bigint>((_resolve, reject) => {
+      started(opts.signal);
+      opts.signal.addEventListener('abort', () => reject(opts.signal.reason), { once: true });
+    }));
+    Object.assign(fixture.agent.chain, {
+      contextGraphAuthorityIndexRevisionReader: { resolveFinalizedContextGraphIdByNameHash: lookup },
+    });
+    const pending = fixture.agent.resolveContextGraphRegistrationBinding(LOCAL_ID, {
+      confirmCurrent: true, signal: caller.signal, registrationTimeoutMs: CHAIN_POLICY_READ_TIMEOUT_MS,
+    });
+    const operation = await reading;
+    expect(operation.aborted).toBe(false);
+    caller.abort(new Error('client disconnected'));
+    await expect(pending).resolves.toMatchObject({
+      kind: 'unavailable', reason: 'chain-name-binding-unavailable', detail: 'client disconnected',
+    });
+    expect(operation.aborted).toBe(true);
+    expect(lookup).toHaveBeenCalledOnce();
+  });
+
   it.each(['ordinary', 'repair'] as const)('separates %s flights whose graph IDs or repair hints contain delimiters', async (mode) => {
     const fixture = selectedFixture();
     fixture.agent.subscribedContextGraphs.clear();

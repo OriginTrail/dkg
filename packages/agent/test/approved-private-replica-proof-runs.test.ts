@@ -52,8 +52,8 @@ function replica() {
   const agent = {
     peerId: 'local-peer',
     listLocalAgents: () => [{ agentAddress: MEMBER }],
-    readRequesterJoinRequestState: async () => {
-      await read('request');
+    readRequesterJoinRequestState: async (_id: string, _agent: string, signal?: AbortSignal) => {
+      await read('request', signal);
       return state.request;
     },
     getOwnCgMetaFacts: async (_id: string, options: { signal?: AbortSignal }) => {
@@ -65,8 +65,8 @@ function replica() {
         allowedPeers: [],
       };
     },
-    readLocalContextGraphRegistrationStatus: async () => {
-      await read('registration');
+    readLocalContextGraphRegistrationStatus: async (_id: string, signal?: AbortSignal) => {
+      await read('registration', signal);
       return state.registration;
     },
     store: {
@@ -366,6 +366,22 @@ describe('approved member proof runs under the caller signal', () => {
     await expect(node.resolve({ signal: controller.signal }))
       .rejects.toMatchObject({ name: 'AbortError', message: 'caller stopped' });
     expect(node.reads.request).toBe(0);
+  });
+
+  it.each([['request', 1], ['request', 2], ['registration', 1], ['registration', 2]] as const)(
+    'passes cancellation into %s read %i', async (kind, position) => {
+    const node = replica();
+    const controller = new AbortController();
+    if (position === 2) node.during[kind].push(() => {});
+    let received: AbortSignal | undefined;
+    node.during[kind].push(signal => {
+      received = signal;
+      controller.abort(new Error('caller stopped'));
+      return node.hang();
+    });
+    await expect(node.resolve({ signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(received?.aborted).toBe(true);
+    expect(node.reads[kind]).toBe(position);
   });
 
   it('ends with the abort when the caller stops during a run', async () => {

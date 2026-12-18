@@ -428,7 +428,7 @@ export async function handleRequest(input: HandleRequestInput): Promise<void> {
   if (res.writableEnded) return;
 
   await handleContextGraphRoutes(ctx);
-  if (res.writableEnded) return;
+  if (res.writableEnded || req.aborted || res.destroyed) return;
 
   await handleKnowledgeAssetsRoutes(ctx);
   if (res.writableEnded) return;

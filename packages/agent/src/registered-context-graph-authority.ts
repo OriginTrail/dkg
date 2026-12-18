@@ -82,6 +82,7 @@ export type RegisteredContextGraphAuthorityUnavailable =
       dependency?: ContextGraphReadAuthorityDependency;
       /** Set by the producers of `finalized-name-absence-unaccepted` that classify their `detail`. */
       detailCode?: ContextGraphFinalizedAbsenceDetailCode;
+      confirmedRegistrationAbsence?: true;
     };
 
 /** Explicit non-applicability proof, separate from legacy read fallbacks. */
@@ -91,6 +92,10 @@ export type ContextGraphUnregisteredEvidence =
   | 'approved-private-replica-finalized-absence';
 
 /** Stable public contract for registered Context Graph authority state. */
+export type RegisteredAuthorityBlock = NonNullable<
+  import('@origintrail-official/dkg-chain').ContextGraphLiveAuthority['authorityBlock']
+>;
+
 export type RegisteredContextGraphAuthority =
   | {
       kind: 'unregistered';
@@ -99,8 +104,8 @@ export type RegisteredContextGraphAuthority =
       /** Current participant-only authority for an approved private replica. */
       approvedPrivateReplicaAuthority?: ApprovedPrivateReplicaAuthority;
     }
-  | { kind: 'public'; onChainId: bigint }
-  | { kind: 'private'; onChainId: bigint; participantAgents: string[] }
+  | { kind: 'public'; onChainId: bigint; authorityBlock?: RegisteredAuthorityBlock }
+  | { kind: 'private'; onChainId: bigint; participantAgents: string[]; authorityBlock?: RegisteredAuthorityBlock }
   | RegisteredContextGraphAuthorityUnavailable;
 
 /**

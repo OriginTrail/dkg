@@ -583,6 +583,13 @@ describe('approved private bare-name replica authorization', () => {
       source: 'rfc64-private',
       reason: 'rfc64-participant',
     });
+    const { checkCallerReadAccess } = await import('../src/context-graph-read-observation.js');
+    Object.assign(Reflect.get(fixture.receiver, 'chain'), {
+      resolveContextGraphIdsByNameHashes: async ([key]: string[]) => new Map([[key, null]]),
+    });
+    expect(await checkCallerReadAccess(
+      fixture.receiver, CONTEXT_GRAPH_ID, fixture.memberAddress, new AbortController().signal,
+    )).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
     // The compatibility read fallback is allowed even though authenticated
     // metadata says registered. It is NOT evidence that VM is inapplicable.
     const bootstrap = await fixture.receiver.resolveContextGraphSubscriptionBootstrapAuthority(
@@ -2989,6 +2996,106 @@ describe('approved member read while its own proof is disturbed', () => {
     expect(logged()).toEqual([]);
     (Reflect.get(fixture.receiver, 'contextGraphRegistrationsInFlight') as Set<string>)
       .delete(CONTEXT_GRAPH_ID);
+  });
+
+  it('refuses an expired delegation when the second live lookup finishes', async () => {
+    const { checkCallerReadAccess } = await import('../src/context-graph-read-observation.js');
+    const start = 2_000_000_000_000;
+    const fixture = await approvedBareNameReplicaFixture({
+      delegationIssuedAt: start - 1_000, delegationExpiresAt: start + 1,
+    });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    let reads = 0;
+    Object.assign(Reflect.get(fixture.receiver, 'chain'), {
+      resolveContextGraphIdsByNameHashes: async ([key]: string[]) => {
+        if (++reads === 2) clock.mockReturnValue(start + 1);
+        return new Map([[key, null]]);
+      },
+    });
+    try {
+      const result = await checkCallerReadAccess(fixture.receiver, CONTEXT_GRAPH_ID, fixture.memberAddress, new AbortController().signal);
+      expect(reads).toBe(2);
+      expect(result).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
+    } finally { clock.mockRestore(); }
+  });
+
+  it('rechecks delegation expiry after the second holdings lookup', async () => {
+    const { checkCallerReadAccess } = await import('../src/context-graph-read-observation.js');
+    const start = 2_000_000_000_000;
+    const { receiver, memberAddress } = await approvedBareNameReplicaFixture({
+      delegationIssuedAt: start - 1_000, delegationExpiresAt: start + 1,
+    });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const live = vi.fn(async ([key]: string[]) => new Map([[key, null]]));
+    Object.assign(Reflect.get(receiver, 'chain'), {
+      resolveContextGraphIdsByNameHashes: live,
+    });
+    vi.spyOn(receiver, 'keepsContextGraphLocally').mockReturnValue(false);
+    const read = receiver.getOwnCgMetaFacts.bind(receiver);
+    let grants = 0;
+    const resolve = receiver.resolveCallerReadEvidence.bind(receiver);
+    vi.spyOn(receiver, 'resolveCallerReadEvidence').mockImplementation(async (...args) => {
+      const evidence = await resolve(...args);
+      if (evidence.outcome === 'allowed') grants++;
+      return evidence;
+    });
+    let expiredDuringSecondHoldings = false;
+    vi.spyOn(receiver, 'getOwnCgMetaFacts').mockImplementation(async (...args) => {
+      const facts = await read(...args);
+      if (grants === 2) {
+        expiredDuringSecondHoldings = true;
+        clock.mockReturnValue(start + 1);
+      }
+      return { ...facts, declared: true };
+    });
+    try {
+      const result = await checkCallerReadAccess(receiver, CONTEXT_GRAPH_ID, memberAddress, new AbortController().signal);
+      expect(live).toHaveBeenCalledTimes(2);
+      expect(expiredDuringSecondHoldings).toBe(true);
+      expect(result).toMatchObject({ outcome: 'unavailable', reason: 'replica-delegation-expired' });
+    } finally { clock.mockRestore(); }
+  });
+
+  it('withholds a grant when registration starts during the live reverse lookup', async () => {
+    const { receiver, memberAddress } = await approvedBareNameReplicaFixture();
+    const live = vi.fn();
+    const pending = Reflect.get(receiver, 'contextGraphRegistrationsInFlight') as Set<string>;
+    const lookup = vi.fn(async ([key]: string[]) => {
+      pending.add(CONTEXT_GRAPH_ID);
+      return new Map([[key, 106n]]);
+    });
+    Object.assign(Reflect.get(receiver, 'chain'), {
+      resolveContextGraphIdsByNameHashes: lookup, getNamedContextGraphLiveAuthority: live,
+    });
+    try {
+      await expect(receiver.resolveCallerReadEvidence(CONTEXT_GRAPH_ID, memberAddress, new AbortController().signal))
+        .resolves.toMatchObject({ outcome: 'unavailable', detailCode: 'replica-binding-changed' });
+      expect(lookup).toHaveBeenCalledOnce();
+      expect(live).not.toHaveBeenCalled();
+    } finally { pending.delete(CONTEXT_GRAPH_ID); }
+  });
+
+  it('checks the live roster after a finalized miss even when replica evidence refuses fallback', async () => {
+    const fixture = await approvedBareNameReplicaFixture({
+      registrationStatus: 'registered', registeredMetaOnChainIds: ['106'],
+    });
+    const live = vi.fn().mockResolvedValue({
+      active: true, accessPolicy: 1, participantAgents: [fixture.memberAddress],
+    });
+    let current: bigint | null = null;
+    const lookup = vi.fn(async ([key]: string[]) => new Map([[key, current]]));
+    Object.assign(Reflect.get(fixture.receiver, 'chain'), {
+      resolveContextGraphIdsByNameHashes: lookup, getNamedContextGraphLiveAuthority: live,
+    });
+    const observe = () => fixture.receiver.resolveCallerReadEvidence(
+      CONTEXT_GRAPH_ID, fixture.memberAddress, new AbortController().signal,
+    );
+    await expect(observe()).resolves.toMatchObject({ ...REFUSED, detailCode: 'replica-registered-metadata' });
+    expect(live).not.toHaveBeenCalled();
+    current = 106n;
+    await expect(observe()).resolves.toMatchObject({ outcome: 'allowed', source: 'registered-chain', grantScope: 'caller' });
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(live.mock.calls[0][0]).toBe(106n);
   });
 
   it('keeps the refusal when a proof read fails, and names it', async () => {

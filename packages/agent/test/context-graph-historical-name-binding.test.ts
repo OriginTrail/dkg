@@ -662,7 +662,7 @@ describe('cold current-state Context Graph name binding', () => {
       LOCAL_ID,
     )).resolves.toEqual([participant]);
     expect(fixture.resolveContextGraphIdByNameHash).toHaveBeenCalledTimes(1);
-    expect(getParticipants).toHaveBeenCalledWith(42n);
+    expect(getParticipants).toHaveBeenCalledWith(42n, { signal: expect.any(AbortSignal) });
 
     fixture.agent.onChainParticipantAgentsCache.clear();
     fixture.resolveContextGraphIdByNameHash.mockRejectedValueOnce(
