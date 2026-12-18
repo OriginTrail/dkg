@@ -7374,25 +7374,24 @@ export class DKGPublisher implements Publisher {
     this.log.info(ctx, `Completed published SWM metadata cleanup for ${rootEntities.length} root(s)`);
   }
 
-  async clearRemainingSharedMemory(
-    contextGraphId: string,
-    subGraphName: string | undefined,
-    ctx: OperationContext,
-  ): Promise<void> {
+  clearRemainingSharedMemory(contextGraphId: string, subGraphName: string | undefined, ctx: OperationContext): Promise<void> {
+    const scope = this.graphManager.sharedMemoryUri(contextGraphId, subGraphName);
+    return withSwmScopeClear(this.writeLocks, scope, () => this.clearRemainingSharedMemoryUnlocked(contextGraphId, subGraphName, ctx));
+  }
+
+  private async clearRemainingSharedMemoryUnlocked(contextGraphId: string, subGraphName: string | undefined, ctx: OperationContext) {
     const swmGraph = this.graphManager.sharedMemoryUri(contextGraphId, subGraphName);
-    return withSwmScopeClear(this.writeLocks, swmGraph, async () => {
-      const swmMetaGraph = this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName);
-      const swmOwnershipKey = subGraphName ? `${contextGraphId}\0${subGraphName}` : contextGraphId;
-      let remainingCount = 0;
-      for (const graph of await this.swmGraphsUnder(swmGraph)) {
-        remainingCount += await this.store.deleteByPattern({ graph });
-      }
-      const remainingMetaCount = await this.store.deleteByPattern({ graph: swmMetaGraph });
-      if (remainingCount > 0 || remainingMetaCount > 0) {
-        this.log.info(ctx, `Cleared remaining SWM content: ${remainingCount} triples, ${remainingMetaCount} meta`);
-      }
-      this.sharedMemoryOwnedEntities.delete(swmOwnershipKey);
-    });
+    const swmMetaGraph = this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName);
+    const swmOwnershipKey = subGraphName ? `${contextGraphId}\0${subGraphName}` : contextGraphId;
+    let remainingCount = 0;
+    for (const graph of await this.swmGraphsUnder(swmGraph)) {
+      remainingCount += await this.store.deleteByPattern({ graph });
+    }
+    const remainingMetaCount = await this.store.deleteByPattern({ graph: swmMetaGraph });
+    if (remainingCount > 0 || remainingMetaCount > 0) {
+      this.log.info(ctx, `Cleared remaining SWM content: ${remainingCount} triples, ${remainingMetaCount} meta`);
+    }
+    this.sharedMemoryOwnedEntities.delete(swmOwnershipKey);
   }
 
   /**
