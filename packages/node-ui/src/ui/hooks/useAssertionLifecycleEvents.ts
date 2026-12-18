@@ -42,6 +42,7 @@ export type AssertionLifecycleKind = 'created' | 'promoted';
 export interface AssertionLifecycleEvent {
   /** Stable per-event identifier (`prov:Activity` URI). */
   eventUri: string;
+  shareOperationId?: string;
   /** Event class: which lifecycle transition this row represents. */
   kind: AssertionLifecycleKind;
   /** The assertion entity URI the event was generated for. */
@@ -127,7 +128,7 @@ export function buildLifecycleEventsQuery(cgId: string): string {
   //     count when present (old rows), else the subject-side one.
   return `PREFIX dkg: <${DKG}>
 PREFIX prov: <http://www.w3.org/ns/prov#>
-SELECT ?event ?type ?assertion ?name ?agent ?ts ?subGraphName ?assertionGraph (COUNT(DISTINCT ?root) AS ?entityCount) (COUNT(DISTINCT ?subjRoot) AS ?subjectEntityCount) WHERE {
+SELECT ?event ?type ?assertion ?name ?agent ?ts ?subGraphName ?assertionGraph (MIN(STR(?share)) AS ?shareOperationId) (COUNT(DISTINCT ?share) AS ?shareCount) (COUNT(DISTINCT ?root) AS ?entityCount) (COUNT(DISTINCT ?subjRoot) AS ?subjectEntityCount) WHERE {
   GRAPH <${metaGraph}> {
     ?event a ?type ;
            prov:startedAtTime ?ts .
@@ -141,6 +142,7 @@ SELECT ?event ?type ?assertion ?name ?agent ?ts ?subGraphName ?assertionGraph (C
     BIND(COALESCE(?agentAssoc, ?agentAttr) AS ?agent)
     OPTIONAL { ?assertion dkg:subGraphName ?subGraphName }
     OPTIONAL { ?assertion dkg:assertionGraph ?assertionGraph }
+    OPTIONAL { ?event dkg:shareOperationId ?share }
     OPTIONAL { ?event dkg:rootEntity ?root }
     OPTIONAL { ?assertion dkg:rootEntity ?subjRoot }
   }
@@ -216,6 +218,7 @@ function parseLifecycleEvents(rows: Record<string, unknown>[], contextGraphId: s
     }
     out.push({
       eventUri,
+      ...(kind === 'promoted' && bv(row.shareCount) === '1' && { shareOperationId: bv(row.shareOperationId) }),
       kind,
       assertionUri,
       assertionName: assertionName ?? '',

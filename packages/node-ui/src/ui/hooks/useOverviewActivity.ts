@@ -1,4 +1,4 @@
-import { assertionFeedEvent } from './activity-event.js';
+import { assertionFeedEvent, mergeActivity } from './activity-event.js';
 import { useAssertionLifecycleEvents } from './useAssertionLifecycleEvents.js';
 import { usePeerPromotions } from './usePeerPromotions.js';
 
@@ -10,7 +10,7 @@ export function useOverviewActivity(contextGraphId: string, active: boolean) {
   const refresh = () => { if (active) { local.refresh(); peer.refresh(); } };
   return {
     refresh,
-    events: active ? [...local.events.map(assertionFeedEvent), ...(peer.data ?? [])] : undefined,
+    events: active ? mergeActivity(local.events.map(assertionFeedEvent), peer.data ?? []) : undefined,
     error: active ? local.error ?? peer.error : null,
   };
 }

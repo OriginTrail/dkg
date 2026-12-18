@@ -13,6 +13,7 @@ import { admitScopedSharedMemoryRead, type ScopedSharedMemoryReader } from '../s
 
 export interface PeerPromotion {
   eventUri: string;
+  shareOperationId?: string;
   subjectUri: string;
   agentUri: string;
   publishedAt: string;
@@ -49,7 +50,7 @@ export function peerPromotionQuery(peer: string, keys?: readonly (readonly [stri
   const prefixes = `PREFIX dkg: <http://dkg.io/ontology/>
 PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`;
-  const display = keys ? 'DISTINCT' : `?op (MIN(?date) AS ?ts)
+  const display = keys ? 'DISTINCT' : `?op (MIN(?date) AS ?ts) (MIN(STR(?share)) AS ?shareOperationId) (COUNT(DISTINCT ?share) AS ?shareCount)
     (MIN(?name) AS ?subGraph) (MIN(STR(?asset)) AS ?subject)
     (COUNT(DISTINCT ?ka) AS ?kaCount) (COUNT(DISTINCT ?v) AS ?versionCount) (MIN(?author) AS ?agent)`;
   const grouped = `SELECT ${display}
@@ -65,6 +66,7 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`;
       }
       FILTER(!REGEX(STR(?op), ":storage-ack-[^:]+$"))
     }
+    OPTIONAL { ?op dkg:shareOperationId ?share }
     ?op dkg:publishedAt ?rawDate ; prov:wasAttributedTo ?author ; ?relation ?asset .
     FILTER(?relation IN (dkg:kaUal, dkg:rootEntity))
     BIND(xsd:dateTime(STR(?rawDate)) AS ?date)
@@ -152,7 +154,9 @@ export async function readPeerPromotionPage(
     if (!term(row.subGraph) && term(row.kaCount) === '1' && term(row.versionCount) === '1') {
       published.add(identity(term(row.ual), term(row.version)));
     }
-    events.set(eventUri, { eventUri, subjectUri, agentUri, publishedAt, kind: 'promoted', subGraph: term(row.subGraph) || undefined });
+    const shareOperationId = term(row.shareCount) === '1' ? term(row.shareOperationId) : undefined;
+    events.set(eventUri, { eventUri, subjectUri, agentUri, publishedAt, kind: 'promoted',
+      ...(shareOperationId && { shareOperationId }), subGraph: term(row.subGraph) || undefined });
   }
   if (persistence) {
     signal?.throwIfAborted();

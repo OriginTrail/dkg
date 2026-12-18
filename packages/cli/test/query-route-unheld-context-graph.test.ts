@@ -347,6 +347,13 @@ it('authorizes private SWM refreshes per connected agent, failing closed on erro
     expect(outsider.write.mock.calls.flat()).toEqual([connected, 'barrier']);
     expect(unavailable.write.mock.calls.flat()).toEqual([connected, 'barrier']);
   });
+  // Keep the same credential, socket and graphStreamGuard after revocation.
+  check.mockResolvedValue(false);
+  registry.broadcastGraph(LOCAL_PRIVATE_CG, 'revoked refresh', ['swm']);
+  registry.broadcast('after revocation');
+  await vi.waitFor(() => expect(owner.write).toHaveBeenCalledWith('after revocation'));
+  expect(check).toHaveBeenCalledTimes(4);
+  expect(owner.write.mock.calls.flat()).toEqual([connected, 'swm refresh', 'barrier', 'after revocation']);
   registry.closeAll();
 });
 

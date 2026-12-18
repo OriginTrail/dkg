@@ -742,7 +742,7 @@ describe('ProjectView entity detail navigation', () => {
     }
   });
 
-  it.each([{ status: 429, retryAfterMs: 8_000 }, { status: 503 }, { name: 'TimeoutError' }])('retains mixed activity and retries after %o without another change', async failure => {
+  it.each([{ status: 429, retryAfterMs: 8_000 }, { status: 503 }, { name: 'TimeoutError' }, { name: 'NetworkError' }])('retains mixed activity and retries after %o without another change', async failure => {
     const previous = useAgentsStore.getState().nodeStatus;
     const read = vi.spyOn(peerApi, 'peerPromotions');
     const row = (eventUri: string) => ({ eventUri, agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',

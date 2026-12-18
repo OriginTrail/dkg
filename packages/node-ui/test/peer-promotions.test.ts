@@ -1,3 +1,4 @@
+import { mergeActivity, type FeedEvent } from '../src/ui/hooks/activity-event.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { peerPromotions } from '../src/ui/peer-promotions.js';
 import { buildLifecycleActivityRows } from '../src/ui/hooks/useProjectActivity.js';
@@ -50,4 +51,20 @@ it('exposes the server retry delay for rate-limited feeds', async () => {
     status: 429, headers: { 'Retry-After': '8' },
   })));
   await expect(peerPromotions('cg')).rejects.toMatchObject({ status: 429, retryAfterMs: 8_000 });
+});
+
+it('deduplicates relayed shares by operation and scope without collapsing an asset history', () => {
+  const local: FeedEvent = { eventUri: 'urn:event', subjectUri: 'urn:assertion', kind: 'promoted',
+    publishedAt: '2026-01-01T00:00:00Z', agentUri: 'urn:author', shareOperationId: 'operation-1' };
+  const peer = { ...local, eventUri: 'urn:remote', subjectUri: 'urn:asset' };
+  const next = { ...peer, eventUri: 'urn:next', shareOperationId: 'operation-2' };
+  const other = { ...peer, subGraph: 'other' };
+  const legacy = { ...peer, shareOperationId: undefined };
+  expect(mergeActivity([local], [peer, next, other, legacy])).toEqual([local, next, other, legacy]);
+});
+
+it('distinguishes a failed POST from a caller cancellation', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')));
+  await expect(peerPromotions('cg')).rejects.toMatchObject({ name: 'NetworkError' });
+  await expect(peerPromotions('cg', AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' });
 });

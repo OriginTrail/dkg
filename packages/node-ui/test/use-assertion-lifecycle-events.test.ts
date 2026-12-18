@@ -207,18 +207,19 @@ describe('useAssertionLifecycleEvents — bindings parse', () => {
         entityCount: 0,
       }),
       // Promoted with a real bundle count.
-      row({
+      { shareCount: '1', shareOperationId: 'op-1', ...row({
         event: 'urn:evt:promote-1', kind: 'promoted',
         assertion: 'urn:assert:doc-1', name: 'doc-1',
         agent: 'did:dkg:agent:bob', ts: '2026-05-22T10:00:00Z',
         entityCount: 12,
-      }),
+      }) },
     ]);
     await flush();
     const created = latest!.events.find(e => e.kind === 'created');
     const promoted = latest!.events.find(e => e.kind === 'promoted');
     expect(created?.entityCount).toBeUndefined();
     expect(promoted?.entityCount).toBe(12);
+    expect(promoted?.shareOperationId).toBe('op-1');
   });
 
   // PR #839 sweep 1 — `subGraph` derivation across the historical

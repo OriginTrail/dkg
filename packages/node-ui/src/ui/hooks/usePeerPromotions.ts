@@ -14,7 +14,7 @@ export function usePeerPromotions(contextGraphId: string | undefined, active = t
   // outcome for this graph, never a superseded request or a prior scope.
   const { refreshIfIdle, data, failure } = result;
   const retry = failure
-    ? (failure.status === 429 || failure.status === 503 || failure.name === 'TimeoutError') && failure
+    ? (failure.status === 429 || failure.status === 503 || failure.name === 'TimeoutError' || failure.name === 'NetworkError') && failure
     : data?.retryable && data;
   const delay = Math.min(2_147_483_647, Math.max(1_000, failure?.retryAfterMs ?? 5_000));
   useEffect(() => {
