@@ -10,7 +10,7 @@ import type { AssertionSealArchive } from './assertion-seal-archive.js';
 import { matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { confirmedVmMatcher, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
 import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
-import { draftDigest, type SealTransition } from './assertion-public-draft-commit.js';
+import { draftReceipt, type SealTransition } from './assertion-public-draft-commit.js';
 import { survivingSealMatches, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 
 type LoadedSeal = ResolvedAssertionSource['loadedSeal'];
@@ -82,7 +82,8 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
   const { contextGraphId, lifecycle } = input;
   const { source, active, sealedDraft, created, receipt } = reopenState(input);
   if (await assertionScopedHasQuads(input.store, input.graph, 'named-only')) throw new Error('Cannot replace a draft with named graphs');
-  let current: Quad[] | undefined;
+  let current: Promise<Quad[]> | undefined;
+  const workingMemory = () => current ??= input.readPublic(input.graph);
   for (const { seal } of active) {
     if (seal.privateTripleCount !== 0 || seal.privateMerkleRoot) throw new Error('Cannot replace a private draft');
     if (!seal.kaUal || !seal.assertionVersion || seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION)
@@ -92,17 +93,16 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
     if ((await input.readPrivate(scope)).length) throw new Error('Cannot replace a private draft');
     if (sealedDraft) {
       const graph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.WorkingMemory, scope);
-      current = await input.readPublic(graph);
-      await validateGraphScopedPayloadAgainstSeal(seal, current, [], 'sealed-wm');
+      if (graph !== input.graph) throw unconfirmed();
+      await validateGraphScopedPayloadAgainstSeal(seal, await workingMemory(), [], 'sealed-wm');
     }
   }
-  const transition = source.layer === 'swm' ? await sharedTransition(input, source.retainedRoot, sealedDraft, receipt)
+  const transition = source.layer === 'swm' ? await sharedTransition(input, source.retainedRoot, sealedDraft, workingMemory, receipt)
     : source.layer === 'vm' ? await confirmedTransition(input) : {};
   if (source.layer === 'local' && !sealedDraft) await input.assertUnsealed();
-  const digest = JSON.stringify(draftDigest(input.next));
+  const digest = draftReceipt(input.next);
   if (created && (sealedDraft || receipt === digest)) {
-    current ??= await input.readPublic(input.graph);
-    if (JSON.stringify(draftDigest(current)) === digest) return { kind: 'reuse' };
+    if (draftReceipt(await workingMemory()) === digest) return { kind: 'reuse' };
   }
   return { kind: 'replace', digest, transition };
 }
@@ -121,7 +121,7 @@ function* eligibleSeals(input: DraftInput) {
 }
 
 async function sharedTransition(
-  input: DraftInput, retainedRoot: string | undefined, sealedDraft: boolean, receipt?: string,
+  input: DraftInput, retainedRoot: string | undefined, sealedDraft: boolean, workingMemory: () => Promise<Quad[]>, receipt?: string,
 ): Promise<SealTransition> {
   const { state, archive } = input;
   const complete = await input.shareComplete();
@@ -140,8 +140,8 @@ async function sharedTransition(
     if (retained && receipt) {
       const swm = knowledgeAssetLayerGraphUri(input.contextGraphId, MemoryLayer.SharedWorkingMemory, scope);
       if (!await assertionScopedHasQuads(input.store, swm) && !(await input.readPrivate(scope)).length) {
-        const wm = await input.readPublic(input.graph);
-        if (wm.length && JSON.stringify(draftDigest(wm)) === receipt) return { sharedRoot: null };
+        const wm = await workingMemory();
+        if (wm.length && draftReceipt(wm) === receipt) return { sharedRoot: null };
       }
     }
   }

@@ -52,8 +52,13 @@ it('persists the first public draft and reservation in one transaction on Blazeg
     return result.quads.map(key);
   };
   const commit = store.update.bind(store);
-  const updates = vi.spyOn(store, 'update').mockRejectedValueOnce(new Error('rejected before commit'));
-  await expect(stage()).rejects.toThrow('rejected before commit');
+  let delayed!: Parameters<typeof commit>;
+  const updates = vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+    delayed = args;
+    throw new Error('rejected before commit');
+  });
+  await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"late"')], undefined, allocate))
+    .rejects.toThrow('rejected before commit');
   expect((await lifecycle()).bindings).toHaveLength(0);
   expect(await read()).toEqual([]);
   expect(allocate).toHaveBeenCalledOnce();
@@ -68,6 +73,7 @@ it('persists the first public draft and reservation in one transaction on Blazeg
   await stage();
   expect(allocate).toHaveBeenCalledOnce();
   expect(updates).toHaveBeenCalledTimes(2);
+  await commit(...delayed);
   expect(await lifecycle()).toMatchObject(reservation);
   expect(await read()).toEqual(payload.map(key));
 });

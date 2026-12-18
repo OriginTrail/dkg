@@ -24,6 +24,37 @@ describe('public offer draft replacement', () => {
     }
   });
 
+  it.each(['absent', 'existing'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
+    const { publisher, store } = await makePublisher();
+    const replace = (n: number, value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT,
+      [q(ENTITY_1, SCHEMA, JSON.stringify(value))], undefined,
+      async () => ({ number: BigInt(n), reservedUal: `did:dkg:31337/${AGENT}/${n}` }));
+    if (initial === 'existing') await replace(6, 'old');
+    const apply = store.update.bind(store);
+    let delayed!: Parameters<typeof apply>;
+    vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      delayed = args;
+      throw new Error('timeout');
+    });
+    await expect(replace(7, 'stale')).rejects.toThrow('timeout');
+    await replace(8, 'winner');
+    const seal = await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT });
+    expect(seal.kaUal).toBe(`did:dkg:31337/${AGENT}/${initial === 'absent' ? 8 : 6}`);
+    expect(seal.publicQuads.map(key)).toEqual([key(q(ENTITY_1, SCHEMA, '"winner"'))]);
+    const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const before = await snapshot();
+    await apply(...delayed);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('detects a conditional no-op even when the transport succeeds', async () => {
+    const { publisher, store } = await makePublisher();
+    await seedShared(publisher, store);
+    vi.spyOn(store, 'update').mockResolvedValueOnce(undefined);
+    await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"new"')]))
+      .rejects.toThrow('lifecycle changed');
+  });
+
   it('keeps the signer-owned WM graph when the lifecycle belongs to a peer', async () => {
     const { publisher, store } = await makePublisher();
     const peer = '12D3KooWLegacyAuthor';

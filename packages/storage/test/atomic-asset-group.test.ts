@@ -190,3 +190,28 @@ it('renders a scoped single MODIFY and tracks insert-only and delete-only graphs
     expect(() => renderScopedAtomicModify([], insert)).toThrow(/requires/);
   } finally { await store.close(); }
 });
+
+it('gates both deletes and inserts on the exact metadata subject, including absence', async () => {
+  const store = new OxigraphStore();
+  const graph = 'urn:meta';
+  const subject = 'urn:asset:1';
+  const version = { p: 'urn:version', o: '"2"' };
+  const extra = { p: 'urn:state', o: 'urn:ready' };
+  const apply = (bindings: typeof version[], value: string) => {
+    const plan = renderScopedAtomicModify([{ graph: 'urn:data:1' }], [asset(1, value).graphQuads],
+      { graph, subject, bindings })!;
+    return store.update(plan.update);
+  };
+  const read = () => store.query('SELECT ?o WHERE { GRAPH <urn:data:1> { ?s ?p ?o } }');
+  try {
+    await store.insert([unrelated]);
+    await apply([], 'first');
+    await store.insert([version, extra].map(({ p, o }) => ({ graph, subject, predicate: p, object: o })));
+    await apply([], 'late');
+    await apply([version], 'extra fact');
+    await apply([version, extra, { p: 'urn:missing', o: '"expected"' }], 'missing fact');
+    expect(await read()).toMatchObject({ bindings: [{ o: '"first"' }] });
+    await apply([extra, version], 'winner');
+    expect(await read()).toMatchObject({ bindings: [{ o: '"winner"' }] });
+  } finally { await store.close(); }
+});

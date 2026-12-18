@@ -47,6 +47,7 @@ export interface AtomicDeleteScope {
 export function renderScopedAtomicModify(
   deletes: readonly AtomicDeleteScope[],
   inserts: readonly (readonly Quad[])[],
+  expected?: { graph: string; subject: string; bindings: readonly { p: string; o: string }[] },
 ) {
   function values(name: string, terms: readonly string[] | undefined) {
     if (!terms) return '';
@@ -69,8 +70,23 @@ export function renderScopedAtomicModify(
     assertQuadLiteralsMutf8Safe(quads, { label: 'atomic replacement' });
     return formatGraphBlock(assertSafeIri(graph), quads);
   });
+  // Compare the exact subject inside the same MODIFY, including absence.
+  // Match every expected fact and reject any extra predicate/object pair.
+  let guard = '';
+  if (expected) {
+    const graph = assertSafeIri(expected.graph);
+    const subject = assertSafeIri(expected.subject);
+    const pairs = expected.bindings.map(({ p, o }) => [
+      formatSparqlTerm(p, { position: 'predicate' }), formatSparqlTerm(o, { position: 'object' }),
+    ] as const);
+    if (pairs.length) {
+      guard = `GRAPH <${graph}> { ${pairs.map(([p, o]) => `<${subject}> ${p} ${o} .`).join(' ')} }`;
+    }
+    const extras = pairs.length ? `MINUS { VALUES (?priorP ?priorO) { ${pairs.map(([p, o]) => `(${p} ${o})`).join(' ')} } }` : '';
+    guard += ` FILTER NOT EXISTS { GRAPH <${graph}> { <${subject}> ?priorP ?priorO } ${extras} }`;
+  }
   const update = `DELETE { ${scopes.map(s => s.pattern).join(' ')} } INSERT { ${blocks.join(' ')} }
-    WHERE { { BIND(1 AS ?seed) } UNION { ${scopes.map(s => s.where).join(' } UNION { ')} } }`;
+    WHERE { ${guard} { { BIND(1 AS ?seed) } UNION { ${scopes.map(s => s.where).join(' } UNION { ')} } } }`;
   if (Buffer.byteLength(update) > ATOMIC_ASSET_GROUP_MAX_UPDATE_BYTES) return null;
   // A DELETE mutates its destination even without an INSERT for that graph.
   const writtenGraphs = [...new Set([...deletes.map(d => d.graph), ...writes.map(w => w.graph)])];

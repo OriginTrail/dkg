@@ -7856,7 +7856,7 @@ export class DKGPublisher implements Publisher {
           contextGraphId, agentAddress, assertionName: name, assertionGraph: draft.graphUri,
           quadCount: next.length, timestamp: new Date(),
         }, { provenanceEvents: this.provenanceEvents }));
-        await commitPublicDraft(this.store, replacement, next, activeSubjects);
+        await commitPublicDraft(this.store, replacement, next, activeSubjects, lifecycle);
       });
     });
   }

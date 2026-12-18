@@ -81,7 +81,7 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
   let candidates = recovery ? [recovery.loadedSeal] : await input.loadSeals();
   const shared = (item: ResolvedAssertionSource['loadedSeal']) => archive.role(item.subject) === 'shared';
-  if (sourceLayer === 'vm' && !recovery && candidates.some(shared)) {
+  if (sourceLayer === 'vm' && candidates.some(shared)) {
     const lifecycle = await readAssertionLifecycleRecord(input.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
     const matches = await confirmedVmMatcher(input.store, contextGraphId, lifecycle);
     // Pin retries to the same confirmed identity used for an ordinary pull.
@@ -131,11 +131,6 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
     try {
       const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
       const candidatePayload = await (await readExactAssertionLayer(input, seal, scope)).validate();
-      if (sourceLayer === 'vm' && recovery && shared(loadedSeal)) {
-        const lifecycle = await readAssertionLifecycleRecord(input.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
-        if (!(await confirmedVmMatcher(input.store, contextGraphId, lifecycle))?.(seal))
-          throw new Error('Shared seal does not match the confirmed VM version and reservation');
-      }
       selectedSeal = loadedSeal;
       selectedScope = scope;
       validated = candidatePayload;

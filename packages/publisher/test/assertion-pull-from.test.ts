@@ -162,6 +162,12 @@ describe('rootless assertionPullFrom', () => {
     const finalized = await seedShared(publisher, store);
     await interruptClear(publisher, store, 4);
     const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(finalized.kaUal, 1));
+    const meta = contextGraphMetaUri(CG);
+    const confirmed = (n: number) => q(finalized.kaUal, DKG + 'assertionVersion', `"${n}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta);
+    await store.insert([
+      q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(finalized.merkleRoot.slice(2)), meta),
+      q(finalized.kaUal, DKG + 'status', '"confirmed"', meta), confirmed(1),
+    ]);
     await store.insert(finalized.publicQuads.map((quad) => ({ ...quad,
       object: '"Different same-count VM payload"', graph: assertionScopedGraphUri(vm, quad.graph) })));
     await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'vm')).rejects.toThrow('Merkle mismatch');
@@ -169,6 +175,23 @@ describe('rootless assertionPullFrom', () => {
     const reads = vi.spyOn(store, 'query');
     await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).resolves.toMatchObject({ seededPublic: 2 });
     expect(reads.mock.calls.filter(([query]) => query.includes('CONSTRUCT') && query.includes(`GRAPH <${sourceGraph}>`))).toHaveLength(1);
+  });
+
+  it.each([1, 2])('checks confirmed VM version %i after interrupted SWM clear', async version => {
+    const { publisher, store } = await makePublisher();
+    const source = await seedShared(publisher, store);
+    await interruptClear(publisher, store, 4);
+    const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(source.kaUal, 1));
+    const meta = contextGraphMetaUri(CG);
+    await store.insert([
+      ...source.publicQuads.map(row => ({ ...row, graph: assertionScopedGraphUri(vm, row.graph) })),
+      q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(source.merkleRoot.slice(2)), meta),
+      q(source.kaUal, DKG + 'status', '"confirmed"', meta),
+      q(source.kaUal, DKG + 'assertionVersion', `"${version}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta),
+    ]);
+    const pull = publisher.assertionPullFrom(CG, NAME, AGENT, 'vm');
+    if (version === 1) await expect(pull).resolves.toMatchObject({ assertionVersion: '1' });
+    else await expect(pull).rejects.toMatchObject({ code: 'UNSEALED_PULL_FROM_BLOCKED' });
   });
 
   it('refuses a coherent newer SWM head with the same content and a consumed lifecycle pointer (#3332)', async () => {
@@ -558,30 +581,41 @@ describe('rootless assertionPullFrom', () => {
       .toEqual(new Set(finalized.privateQuads.map(key)));
   });
 
-  it('retries the confirmed VM version while an older shared archive and both VM payloads survive', async () => {
+  it.each(['confirmed v2', 'pull v1', 'reject v2 retry'])('pins VM selection with competing live payloads: %s', async action => {
     const { publisher, store } = await makePublisher();
     const v1 = await seedShared(publisher, store);
     await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
-    await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"added"')]);
+    // VM is keyed by KA, not version. Keep identical bytes so either seal
+    // validates against the same graph and only confirmation selects it.
+    if (action === 'confirmed v2') await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"added"')]);
     const finalized = await finalizeRootlessAssertionForTest({
       publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT, assertionVersion: 2,
     });
     const v2 = { ...finalized, merkleRoot: `0x${Buffer.from(computeFlatKCRootV10(finalized.publicQuads, [])).toString('hex')}` };
-    expect(v2.merkleRoot).not.toBe(v1.merkleRoot);
+    expect(v2.merkleRoot === v1.merkleRoot).toBe(action !== 'confirmed v2');
     const meta = contextGraphMetaUri(CG);
-    for (const source of [v1, v2]) {
-      const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory,
-        createGraphKnowledgeAssetScope(source.kaUal, source.assertionVersion));
-      await store.insert(source.publicQuads.map(row => ({ ...row, graph })));
-    }
+    const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory,
+      createGraphKnowledgeAssetScope(v2.kaUal, v2.assertionVersion));
+    await store.insert(v2.publicQuads.map(row => ({ ...row, graph })));
+    const confirmed = action === 'confirmed v2' ? v2 : v1;
     await store.insert([
-      q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(v2.merkleRoot.slice(2)), meta),
+      q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(confirmed.merkleRoot.slice(2)), meta),
       q(v2.kaUal, DKG + 'status', '"confirmed"', meta),
-      q(v2.kaUal, DKG + 'assertionVersion', '"2"^^<http://www.w3.org/2001/XMLSchema#integer>', meta),
+      q(v2.kaUal, DKG + 'assertionVersion', `"${confirmed.assertionVersion}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta),
     ]);
+    const retry = (recoverExact: typeof v2) => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { recoverExact });
+    if (action === 'reject v2 retry') {
+      await expect(retry(v2)).rejects.toMatchObject({ code: 'WM_RECOVERY_SOURCE_UNAVAILABLE' });
+      return;
+    }
+    if (action === 'pull v1') {
+      await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' }))
+        .resolves.toMatchObject({ assertionVersion: '1', merkleRoot: v1.merkleRoot });
+      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(v1.publicQuads.map(key).sort());
+      return;
+    }
     const pulled = await publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' });
     expect(pulled).toMatchObject({ assertionVersion: '2', merkleRoot: v2.merkleRoot });
-    const retry = (recoverExact: typeof v2) => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { recoverExact });
     await expect(retry(v2)).resolves.toMatchObject({ assertionVersion: '2', recovered: true });
     await expect(retry(v1)).rejects.toMatchObject({ code: 'WM_RECOVERY_SOURCE_UNAVAILABLE' });
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(v2.publicQuads.map(key).sort());
