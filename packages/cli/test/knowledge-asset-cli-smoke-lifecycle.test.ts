@@ -133,9 +133,9 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     const invoke = async (args: string[]) => {
       calls.push(args);
       lifetime.abort(new Error('paused'));
-      return { code: 0, stdout: JSON.stringify({ authorDigest, shareOperationId: 'op-1' }), stderr: '' };
+      return { code: 0, stdout: JSON.stringify({ contextGraphId: 'attested', authorDigest, shareOperationId: 'op-1' }), stderr: '' };
     };
-    const failure = await runKaPublishLifecycle(invoke, dkgHome, 'attested', 'paper.nt', {
+    const failure = await runKaPublishLifecycle(invoke, dkgHome, 'did:dkg:context-graph:attested', 'paper.nt', {
       subGraphName: 'notes', preSignedAuthorAttestation: 'attestation.json',
     }, lifetime.signal).catch((error: unknown) => error);
     if (!(failure instanceof KaPublishCommandError) || !failure.intent) throw failure;
@@ -167,9 +167,20 @@ describe.sequential('knowledge-asset CLI smoke', () => {
       contextGraphId: intent.contextGraphId, assertionCoordinate: intent.kaName, subGraphName: intent.subGraphName } };
     await expect(resumeKaPublish(async () => ({ ...failed, stdout: JSON.stringify(receipt) }), intent))
       .rejects.toMatchObject({ intent, outcome: 'confirmed', receipt });
-    const other = { ...receipt, recovery: { ...receipt.recovery, seal: PENDING_OBLIGATION.recovery.seal } };
-    await expect(resumeKaPublish(async () => ({ ...failed, stdout: JSON.stringify(other) }), intent))
-      .rejects.toMatchObject({ intent, outcome: 'unknown', receipt: undefined });
+    const { recovery } = receipt;
+    for (const mismatch of [
+      { contextGraphId: 'different' }, { assertionCoordinate: 'different' }, { subGraphName: 'different' },
+      { transactionHash: '0x' + 'de'.repeat(32) }, { blockNumber: receipt.blockNumber + 1 },
+      { seal: { ...recovery.seal, reservedKaId: String(intent.reservedKaId + 1n) } },
+      { seal: { ...recovery.seal, authorAddress: '0x' + 'de'.repeat(20) } },
+    ]) {
+      const other = { ...receipt, recovery: { ...recovery, ...mismatch } };
+      const result = await resumeKaPublish(async () => ({ ...failed, stdout: JSON.stringify(other) }), intent)
+        .catch((error: unknown) => error);
+      if (!(result instanceof KaPublishCommandError)) throw new Error('Expected a failed publication');
+      expect(result.intent).toBe(intent);
+      expect(result).toMatchObject({ outcome: 'unknown', receipt: undefined });
+    }
     await expect(resumeKaPublish(async () => ({ ...failed, stdout: JSON.stringify({ ...receipt, txHash: '' }) }), intent))
       .rejects.toMatchObject({ intent, outcome: 'unknown', receipt: undefined });
     const timeout = new Error('timeout');

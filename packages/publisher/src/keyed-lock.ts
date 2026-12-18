@@ -1,3 +1,27 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// This context can only forbid re-entry. It never grants lock ownership.
+// A callback can run on an adapter task outside the submitting call tree,
+// so capture its dependencies when creating the write-ahead hook.
+interface HeldKeys {
+  locks: Writers;
+  keys: readonly string[];
+  active: boolean;
+}
+const held = new AsyncLocalStorage<readonly HeldKeys[]>();
+const awaitingCallback = new AsyncLocalStorage<readonly HeldKeys[]>();
+
+async function trackKeys<T>(locks: Writers, keys: readonly string[], run: () => Promise<T>) {
+  const entry = { locks, keys, active: true };
+  try { return await held.run([...(held.getStore() ?? []), entry], run); }
+  finally { entry.active = false; }
+}
+
+export function guardWriteAheadCallback() {
+  const waiting = [...(awaitingCallback.getStore() ?? []), ...(held.getStore() ?? [])];
+  return <T>(run: () => T): T => awaitingCallback.run(waiting, run);
+}
+
 /**
  * Gate-based multi-key lock — the single canonical implementation of this concurrency
  * idiom in the publisher package. The `withWriteLocks` methods in `dkg-publisher.ts`
@@ -23,13 +47,19 @@ export async function withKeyedLocks<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   const uniqueKeys = [...new Set(keys)].sort();
+  if (awaitingCallback.getStore()?.some(entry =>
+    entry.active && entry.locks === lockMap && entry.keys.some(key => uniqueKeys.includes(key)))) {
+    throw Object.assign(new Error('Write-ahead callback cannot wait for its own publication lock'), {
+      code: 'PUBLISH_CALLBACK_LOCK_CONFLICT',
+    });
+  }
   const predecessor = Promise.all(uniqueKeys.map((k) => lockMap.get(k) ?? Promise.resolve()));
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });
   for (const k of uniqueKeys) lockMap.set(k, gate);
   await predecessor;
   try {
-    return await fn();
+    return await trackKeys(lockMap, uniqueKeys, fn);
   } finally {
     release();
     for (const k of uniqueKeys) {
@@ -131,7 +161,8 @@ export async function withPinnedSwmScope<T>(locks: Writers, scope: string, publi
     pending.add(finished);
     return pending;
   });
-  try { return await publish(); }
+  // Cleanup waits on this scope even after the admission gate was released.
+  try { return await trackKeys(locks, ['swm-clear:' + scope], publish); }
   finally {
     pins.delete(finished);
     if (!pins.size) scopes.delete(scope);

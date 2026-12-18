@@ -1,3 +1,4 @@
+import { guardWriteAheadCallback } from './keyed-lock.js';
 import type { PreBroadcastSignal, ReplacementBroadcastSignal } from '@origintrail-official/dkg-chain';
 import type { PhaseCallback, PreBroadcastRecord } from './publisher.js';
 
@@ -46,9 +47,10 @@ export function createWriteAheadHook(hooks: {
   onBeforeReplacementBroadcast?: (signal: ReplacementBroadcastSignal) => Promise<void>;
 } {
   const { onPhase, onBeforeBroadcast, operationKind } = hooks;
+  const callback = guardWriteAheadCallback();
   let wroteAhead = false;
   const emitPhase = async (phase: string, status: 'start' | 'end') => {
-    await (onPhase?.(phase, status) as unknown as Promise<void> | void);
+    await callback(() => onPhase?.(phase, status));
   };
   return {
     didWriteAhead: () => wroteAhead,
@@ -67,7 +69,7 @@ export function createWriteAheadHook(hooks: {
       await emitPhase(phase, 'end');
       await emitPhase('chain:writeahead', 'start');
       // The DURABLE boundary is LAST, so nothing fallible runs between it and the send.
-      await onBeforeBroadcast?.({ ...signal, operationKind });
+      await callback(() => onBeforeBroadcast?.({ ...signal, operationKind }));
     },
     ...(onBeforeBroadcast === undefined
       ? {

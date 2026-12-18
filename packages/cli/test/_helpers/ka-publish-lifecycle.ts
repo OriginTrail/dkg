@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import type { ConfirmedCatalogObligationPendingResponseV1 } from '../../src/knowledge-asset-publish-response.js';
 import { decodePublishPin } from '../../../core/src/finalized-publish-pin.js';
 import { parsePreSignedAuthorAttestation } from '../../src/structured-input.js';
 
@@ -68,13 +69,10 @@ export interface KaPublishIntent extends PublishScope {
 }
 type Created = (PublishScope & { kind: 'unsigned' }) | KaPublishIntent;
 
-interface PendingCatalogReceipt extends Record<string, unknown> {
-  status: 'confirmed';
-  code: 'CONFIRMED_CATALOG_OBLIGATION_PENDING';
-  catalogObligationPending: true;
-  txHash: string;
-  blockNumber: number;
-}
+// Only promise the fields validated at the subprocess boundary. Keep the
+// full recovery object, including any additional daemon fields, on the error.
+type PendingCatalogReceipt = Record<string, unknown> & Pick<ConfirmedCatalogObligationPendingResponseV1,
+  'status' | 'code' | 'catalogObligationPending' | 'txHash' | 'blockNumber'>;
 
 function pendingReceipt(stdout: string, intent?: KaPublishIntent): PendingCatalogReceipt | undefined {
   let response;
@@ -185,7 +183,10 @@ async function stage(
     if (!pin)
       throw new KaPublishCommandError('create', kaName, created, undefined, 'not-submitted', new Error('Missing share operation ID'));
     return Object.freeze({
-      ...target, kind: 'signed', shareOperationId: pin.expectedShareOperationId, author: attestation.address, digest: pin.expectedAuthorDigest,
+      ...target,
+      contextGraphId: typeof response.contextGraphId === 'string' && response.contextGraphId.length > 0
+        ? response.contextGraphId : contextGraphId,
+      kind: 'signed', shareOperationId: pin.expectedShareOperationId, author: attestation.address, digest: pin.expectedAuthorDigest,
       reservedKaId: BigInt(attestation.reservedKaId),
     });
   }

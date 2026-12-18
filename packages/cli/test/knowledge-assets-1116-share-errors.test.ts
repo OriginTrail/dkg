@@ -153,6 +153,31 @@ describe('knowledge asset share-errors', () => {
     if (kind !== 'terminal') expect(body).toMatchObject({ created: true, partial: true, failedPhase: 'swm-share' });
   });
 
+  it('returns the signed seal and resolved graph from a one-shot 503 before share admission', async () => {
+    const author = '0x' + 'ab'.repeat(20);
+    const digest = '0x' + '12'.repeat(32);
+    const reservedKaId = (BigInt(author) << 96n) | 27n;
+    const assertion: Record<string, unknown> = {
+      history: async () => null, create: async () => 'did:dkg:assertion:signed', write: async () => {},
+      finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: author, eip712Digest: digest,
+        assertionVersion: '3', kaUal: 'did:dkg:evm:31337/' + author + '/27' }),
+    };
+    await startWith(assertion);
+    assertion.prepareDurableShare = async () => {
+      throw new StoreOperationTimeoutError({ backend: 'blazegraph', operation: 'insert', outcome: 'indeterminate', storeOperation: 'insert' });
+    };
+    const response = await postRoot({
+      contextGraphId: 'did:dkg:context-graph:' + CG_ID, name: 'signed', finalize: true, alsoShareSwm: true,
+      quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"o"', graph: '' }],
+      preSignedAuthorAttestation: { address: author, reservedKaId: reservedKaId.toString(),
+        signature: { r: '0x' + '01'.repeat(32), vs: '0x' + '02'.repeat(32) } },
+    });
+    expect(response.status, JSON.stringify(response.body)).toBe(503);
+    expect(response.body).toMatchObject({ created: true, partial: true, failedPhase: 'swm-share',
+      contextGraphId: CG_ID, authorDigest: digest, authorAddress: author,
+      kaUal: 'did:dkg:evm:31337/' + author + '/27', assertionVersion: '3' });
+  });
+
   it('preserves retryable share metadata in a one-shot 207 without repeating creation', async () => {
     let vmCalls = 0;
     const create = vi.fn(async () => 'did:dkg:assertion:retryable-share');

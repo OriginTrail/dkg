@@ -910,7 +910,10 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           ...atomicAuthorLane,
         });
         result.merkleRoot = hex(seal.merkleRoot);
-        if (finalizeOptions?.preSignedAuthorAttestation) result.authorDigest = seal.eip712Digest;
+        if (finalizeOptions?.preSignedAuthorAttestation) {
+          result.contextGraphId = resolvedContextGraphId;
+          result.authorDigest = seal.eip712Digest;
+        }
         // Surface the sealed author so clients (and tests) can confirm custodial
         // attribution on the atomic create+finalize path, mirroring the dedicated
         // wm/finalize route's response.

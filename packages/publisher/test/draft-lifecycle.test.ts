@@ -1,3 +1,4 @@
+import { createWriteAheadHook } from '../src/publisher-write-ahead.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   GraphManager,
@@ -222,6 +223,29 @@ describe('Working Memory Assertion Lifecycle', () => {
     publisher = await createPublisher();
   });
 
+  it('rejects a same-asset write awaited by the write-ahead phase before broadcast', async () => {
+    await publisher.assertionCreate(CG_ID, ASSERTION_NAME, AGENT);
+    const durable = vi.fn();
+    const broadcast = vi.fn();
+    const submit = publisher.withPinnedAssertionPublish(CG_ID, ASSERTION_NAME, AGENT, undefined, 'urn:asset:7', async () => {
+      const hook = createWriteAheadHook({
+        operationKind: 'create', onBeforeBroadcast: durable,
+        onPhase: async (phase, status) => {
+          if (phase === 'chain:writeahead' && status === 'start') {
+            await Promise.resolve();
+            await publisher.assertionDiscard(CG_ID, ASSERTION_NAME, AGENT);
+          }
+        },
+      });
+      await hook.emitWriteAheadStart({ txHash: '0x' + 'ab'.repeat(32) });
+      broadcast();
+    });
+    await expect(submit).rejects.toMatchObject({ code: 'PUBLISH_CALLBACK_LOCK_CONFLICT' });
+    expect(durable).not.toHaveBeenCalled();
+    expect(broadcast).not.toHaveBeenCalled();
+    await publisher.assertionDiscard(CG_ID, ASSERTION_NAME, AGENT);
+  });
+
   it('defers graph-wide SWM cleanup until the pinned ACK and submission complete', async () => {
     const graph = new GraphManager(store).sharedMemoryUri(CG_ID, 'sales');
     await store.insert([{ graph, subject: 'urn:pinned', predicate: 'urn:title', object: '"offer"' }]);
@@ -238,13 +262,17 @@ describe('Working Memory Assertion Lifecycle', () => {
     });
     await waiting;
     const cleanup = clear('sales').then(() => order.push('cleared'));
+    const second = publisher.withPinnedAssertionPublish(CG_ID, 'second', AGENT, 'sales', 'urn:asset:8', async () => {
+      expect(await store.countQuads(graph)).toBe(0);
+      order.push('second');
+    });
     try {
       await clear('other');
       expect(order).toEqual([]);
       expect(await store.countQuads(graph)).toBe(1);
     } finally { release(); }
-    await Promise.all([pin, cleanup]);
-    expect(order).toEqual(['submitted', 'cleared']);
+    await Promise.all([pin, cleanup, second]);
+    expect(order).toEqual(['submitted', 'cleared', 'second']);
     expect(await store.countQuads(graph)).toBe(0);
   });
 
