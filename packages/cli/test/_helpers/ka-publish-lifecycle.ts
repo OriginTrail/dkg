@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
-import { buildAuthorAttestationTypedData, assertCanonicalGraphScopedAuthorSealV1 } from '@origintrail-official/dkg-core';
+import { buildAuthorAttestationTypedData } from '../../../core/src/crypto/ack.js';
+import { assertCanonicalGraphScopedAuthorSealV1 } from '../../../core/src/canonical-author-seal-payload.js';
 import type { ConfirmedCatalogObligationPendingResponseV1 } from '../../src/knowledge-asset-publish-response.js';
 import { decodePublishPin } from '../../../core/src/finalized-publish-pin.js';
 import { parsePreSignedAuthorAttestation } from '../../src/structured-input.js';

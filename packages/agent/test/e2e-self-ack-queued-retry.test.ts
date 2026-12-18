@@ -208,9 +208,22 @@ describe('E2E: queued VM publish retries after a round with a local self-ACK mis
       ], scope);
       const seal = await publisherCore.assertion.finalize(contextGraphId, name, scope);
       const share = await publisherCore.assertion.promote(contextGraphId, name, { ...scope, ...policy });
-      const published = await publisherCore.publishFromFinalizedAssertion(contextGraphId, name, {
+      const publish = () => publisherCore.publishFromFinalizedAssertion(contextGraphId, name, {
         ...scope, expectedAuthorDigest: seal.eip712Digest, expectedShareOperationId: share.shareOperationId,
       });
+      if (!subGraphName && version === 2) {
+        const request = await publisherCore.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name);
+        const before = await readPublisherHead(request);
+        expect(before?.shareOperationIds).toContain(share.shareOperationId);
+        expect(before?.access.accessPolicy).toBe('allowList');
+        const hold = holdCoreC();
+        try {
+          await expect(publish()).rejects.toThrow(/storage_ack_insufficient.*2\/3/);
+        } finally { hold.mockRestore(); }
+        await expect.poll(() => selfAckedVersions(request.kaUal!), { timeout: 20_000 }).toContain(String(version));
+        expect(await readPublisherHead(request)).toEqual(before);
+      }
+      const published = await publish();
       expect(published.status).toBe('confirmed');
       if (!subGraphName && version === 1) {
         expect(published.accessPolicy).toBe('allowList');

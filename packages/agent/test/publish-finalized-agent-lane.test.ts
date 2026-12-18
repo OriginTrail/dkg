@@ -501,6 +501,14 @@ it.each([undefined, 'notes'])('resolves only the signed reservation in the exact
   expect(await select(reservedKaId + 1n)).toBe(DEFAULT_AGENT);
   expect(await select(reservedKaId, DEFAULT_AGENT)).toBe(DEFAULT_AGENT);
   expect(await select(reservedKaId, address)).toBe(upper);
+  const state = 'http://dkg.io/ontology/state';
+  const open = { subject: assertionLifecycleUri(CG, DEFAULT_AGENT, NAME, subGraphName), graph, predicate: state, object: '"created"' };
+  const discarded = { ...open, subject: assertionLifecycleUri(CG, upper, NAME, subGraphName), object: '"discarded"' };
+  await store.insert([open, discarded]);
+  expect(await select(reservedKaId)).toBe(DEFAULT_AGENT);
+  await store.delete([discarded]);
+  await store.insert([{ ...discarded, object: '"finalized"' }]);
+  expect(await select(reservedKaId)).toBe(upper);
   await seed(address);
   await expect(select(reservedKaId)).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
 });

@@ -80,7 +80,8 @@ export async function resolveSignedFinalizeAuthor(
   const owners = lanes.filter(candidate => candidate.author.toLowerCase() === signed.address.toLowerCase());
   if (owners.length > 1) throw Object.assign(new Error('Ambiguous signed reservation'), { code: 'KA_WM_LIFECYCLE_CORRUPT' });
   const owner = owners[0];
-  if (!owner) return lane;
+  // A retained KA number alone cannot revive a discarded signer draft.
+  if (!owner || owner.phase === 'discarded') return lane;
   if (owner.record.number === undefined) {
     // First signed finalize supplies the reservation. Prefer the caller's
     // existing draft, and only redirect to a uniquely open signer draft.
