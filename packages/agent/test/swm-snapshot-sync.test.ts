@@ -33,7 +33,7 @@ describe('SWM snapshot catch-up sync', () => {
   it('announces a metadata-only pull once for the affected graph and ignores empty pulls', async () => {
     const node = await createAgent(await tempDataDir(), 'SnapshotEvents');
     const events: unknown[] = [];
-    node.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, data => { events.push(data); });
+    node.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, data => { events.push(data); });
     const agent = node as unknown as {
       canUseSharedMemoryForContextGraph: () => Promise<boolean>;
       createSwmTargetExecutorSessionV1: () => { syncPublicTarget: () => Promise<unknown> };
@@ -47,7 +47,7 @@ describe('SWM snapshot catch-up sync', () => {
     });
     await node.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH]);
     expect(events).toEqual([expect.objectContaining({
-      contextGraphId: CONTEXT_GRAPH, layers: ['swm'], operation: 'shared_memory_sync', source: 'sync', refreshOnly: true,
+      contextGraphId: CONTEXT_GRAPH, layers: ['swm'], operation: 'shared_memory_sync', source: 'sync',
     })]);
     insertedMetaTriples = 0;
     await node.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH]);

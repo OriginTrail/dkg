@@ -1,3 +1,4 @@
+import { readCatalogSeal } from '../src/rfc64/catalog-seal-read-v1.js';
 import { readPeerPromotions } from '../src/rfc64/catalog-promotion-activity.js';
 import { contextGraphSharedMemoryMetaUri, toAgentDid } from '@origintrail-official/dkg-core';
 import { Rfc64PublicCatalogReceiverV1 } from '../src/rfc64/public-catalog-receiver-v1.js';
@@ -649,8 +650,15 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
       const controls = fixture.receiverPersistence.controlObjects;
       const getVerifiedObjectByDigest = vi.fn(controls.getVerifiedObjectByDigest.bind(controls));
       const persistence = { ...fixture.receiverPersistence, controlObjects: { ...controls, getVerifiedObjectByDigest } };
+      let access: 'allowed' | 'pending' | 'denied' = 'allowed';
       const read = () => readPeerPromotions({
-        store, peerId: '12D3local', canReadContextGraph: async () => true, listLocalAgents: () => [],
+        store, peerId: '12D3local', listLocalAgents: () => [],
+      resolveContextGraphReadAuthority: async () => ({
+        outcome: 'allowed', source: 'rfc64-public', reason: 'accepted-public-policy', grantScope: 'public', metadataBootstrap: 'eligible',
+      }),
+      resolveSharedMemoryReadAdmission: async () => access === 'pending'
+        ? { outcome: 'pending', source: 'catalog-authority' } : { outcome: access },
+      assertSharedMemoryQueryReadinessV1: () => {},
         query: (sparql, opts) => engine.query(sparql, opts as never),
       }, persistence, CONTEXT_GRAPH_ID);
       // Simulate a transient failure on the first read of an already applied
@@ -660,6 +668,18 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
       const events = await read();
       expect(events).toEqual([expect.objectContaining({ agentUri: toAgentDid(AUTHOR), subjectUri: UAL,
         publishedAt: '2026-07-19T12:34:56.789Z', kind: 'promoted' })]);
+      const scope = deriveAuthorCatalogScopeFromHeadV1(fixture.successor.head.payload);
+      const changedDigest = { ...fixture.rowBundle.row, sealDigest: ('0x' + '00'.repeat(32)) as never };
+      expect(await readCatalogSeal(store, scope, changedDigest)).toBeNull();
+      const headDigest = fixture.receiverPersistence.inventory.readAppliedCatalogHeadsSnapshotV1().heads[0].currentCatalogHeadDigest;
+      expect(getVerifiedObjectByDigest.mock.calls.filter(([input]) => input.objectDigest === headDigest)).toHaveLength(2);
+      for (const withheld of ['pending', 'denied'] as const) {
+        access = withheld;
+        await expect(read()).resolves.toEqual([]);
+      }
+      access = 'allowed';
+      getVerifiedObjectByDigest.mockRejectedValueOnce(new Error('delegation unavailable after head verification'));
+      await expect(read()).resolves.toEqual([]);
       await fixture.synchronize();
       expect(await read()).toEqual(events);
       const graph = contextGraphSharedMemoryMetaUri(CONTEXT_GRAPH_ID);

@@ -1,5 +1,15 @@
 import type { Server, ServerResponse } from 'node:http';
 
+import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import { admitContextGraphReadCaller } from '@origintrail-official/dkg-agent/dist/context-graph-read-authority.js';
+
+export function graphStreamGuard(agent: DKGAgent, callerAgentAddress?: string) {
+  return async (id: string) => {
+    const decision = await agent.resolveContextGraphReadAuthority(id, { callerAgentAddress });
+    return admitContextGraphReadCaller(decision, callerAgentAddress).outcome === 'admitted';
+  };
+}
+
 /** HTTP-layer owner for the daemon's permanent SSE response state. */
 export interface DaemonSseRegistry {
   readonly size: number;

@@ -813,8 +813,8 @@ describe('recent shared-memory pull runtime (#3251)', () => {
       agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { contextGraphId: GRAPH, layers: ['vm'] });
       agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { layers: ['swm'] });
       agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, null);
-      agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, {
-        contextGraphId: GRAPH, layers: ['swm'], operation: 'metadata_refresh', source: 'sync', refreshOnly: true,
+      agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_REFRESH, {
+        contextGraphId: GRAPH, layers: ['swm'], operation: 'metadata_refresh', source: 'sync',
       });
       clock += INTERVAL;
       expect(await runtime.tick()).toBe(0);

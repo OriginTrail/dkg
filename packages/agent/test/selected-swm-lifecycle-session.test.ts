@@ -105,7 +105,7 @@ describe('selected RFC-64 SWM lifecycle retained sessions', () => {
 
     const eventBus = new TypedEventBus();
     const events: unknown[] = [];
-    eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, event => { events.push(event); });
+    eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, event => { events.push(event); });
     // Preserve the real admission and continuation plan. The fixture's
     // snapshot lane times out, so model one independent metadata insertion
     // reported by the executor only on the continuation.
@@ -133,7 +133,7 @@ describe('selected RFC-64 SWM lifecycle retained sessions', () => {
       );
 
       expect(events).toEqual([expect.objectContaining({
-        contextGraphId: publicCg, layers: ['swm'], source: 'sync', refreshOnly: true,
+        contextGraphId: publicCg, layers: ['swm'], source: 'sync',
       })]);
       expect(summary.continuationPasses).toBe(1);
       expect(summary.metadataContinuationYields).toBe(1);

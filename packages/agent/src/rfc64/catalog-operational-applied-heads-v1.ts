@@ -10,7 +10,7 @@ import {
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 
 import { mapWithConcurrency } from '../map-with-concurrency.js';
-import type { Rfc64ControlObjectOperationsV1 } from './control-object-store-v1.js';
+import type { Rfc64ControlObjectOperationsV1, StoredVerifiedControlObjectV1 } from './control-object-store-v1.js';
 import type {
   AppliedCatalogHeadSnapshotV1,
   AppliedCatalogHeadsSnapshotV1,
@@ -22,6 +22,7 @@ export const RFC64_OPERATIONAL_STATUS_HEAD_READ_CONCURRENCY_V1 = 8;
 
 export interface Rfc64OperationalAppliedHeadV1 {
   readonly snapshot: AppliedCatalogHeadSnapshotV1;
+  readonly verifiedHead: StoredVerifiedControlObjectV1;
   readonly issuedAt: TimestampMsV1;
   readonly contextGraphId: string;
   readonly scopeKey: string;
@@ -93,6 +94,7 @@ async function readRfc64OperationalAppliedHeadProjectionV1(
   }
   const payload = stored.envelope.payload;
   return Object.freeze({
+    verifiedHead: stored,
     issuedAt: payload.issuedAt,
     contextGraphId: payload.contextGraphId,
     scope: Object.freeze(deriveAuthorCatalogScopeFromHeadV1(payload)),

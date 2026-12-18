@@ -299,7 +299,7 @@ import {
 import {
   closeDaemonHttpServer,
   createDaemonDetachedResponseRegistry,
-  createDaemonSseRegistry,
+  createDaemonSseRegistry, graphStreamGuard,
 } from './http-lifecycle.js';
 import {
   type MarkItDownTarget,
@@ -3204,7 +3204,7 @@ async function runDaemonInnerWithStartupOwnership(
     }
   });
 
-  agent.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, (data: any) => {
+  const forwardGraphChange = (data: any) => {
     try {
       const layers = Array.isArray(data?.layers)
         ? data.layers.filter((layer: unknown): layer is MemoryGraphLayer =>
@@ -3226,7 +3226,9 @@ async function runDaemonInnerWithStartupOwnership(
     } catch {
       /* never crash */
     }
-  });
+  };
+  agent.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, forwardGraphChange);
+  agent.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, forwardGraphChange);
 
   // Chat-memory tool context + manager are built as one unit so the
   // assertion the migration policy may upgrade is by construction the
@@ -3536,7 +3538,7 @@ async function runDaemonInnerWithStartupOwnership(
         });
         res.write(`event: connected\ndata: {}\n\n`);
         const callerAgentAddress = authenticatedAgentAddress(authentication);
-        sseClients.add(res, id => agent.canReadContextGraph(id, { callerAgentAddress }));
+        sseClients.add(res, graphStreamGuard(agent, callerAgentAddress));
         const heartbeat = setInterval(() => {
           try { res.write(`: heartbeat\n\n`); } catch { /* closed */ }
         }, 30_000);

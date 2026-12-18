@@ -3,11 +3,8 @@
 import {
   DEFAULT_CG_SHARED_PROJECTION_VERIFICATION_LIMITS_V1,
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
-  computeCanonicalGraphScopedAuthorSealDigestV1,
   computeKaProjectionDigestV1,
   contextGraphWorkspaceGraphUri,
-  decodeCanonicalGraphScopedAuthorSealRenderedRowsV1,
-  deriveCanonicalGraphScopedAuthorSealPlacementV1,
   encodeCanonicalCgSharedPublicRootProjectionV1,
   type AuthorCatalogRowV1,
   type AuthorCatalogScopeV1,
@@ -26,6 +23,7 @@ import {
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
 
+import { catalogSealLocation, readExactSealSubjectRowsV1, verifiedSealPayload } from './catalog-seal-read-v1.js';
 import { unpackKnowledgeAssetId } from '../ka-identity.js';
 import { failRfc64PublicCatalogNativeV1 as fail } from
   './public-catalog-native-errors-v1.js';
@@ -34,7 +32,7 @@ const MAX_TRANSITION_JOURNAL_ENTRIES_V1 = MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 * 2;
 const MAX_TRANSITION_GRAPH_QUADS_V1 =
   DEFAULT_CG_SHARED_PROJECTION_VERIFICATION_LIMITS_V1.maxPublicTriples;
 const MAX_TRANSITION_GRAPH_NQUADS_BYTES_V1 = 256 * 1024 * 1024;
-const MAX_TRANSITION_SEAL_SUBJECT_ROWS_V1 = 15;
+
 
 export interface Rfc64CatalogOwnedRowRemovalV1 {
   readonly kaId: KaIdV1;
@@ -62,24 +60,10 @@ export function planRfc64CatalogOwnedRowRemovalV1(
   scope: Readonly<AuthorCatalogScopeV1>,
   row: Readonly<AuthorCatalogRowV1>,
 ): Readonly<Rfc64CatalogOwnedRowRemovalV1> {
-  const placement = deriveCanonicalGraphScopedAuthorSealPlacementV1({
-    contextGraphId: scope.contextGraphId,
-    subGraphName: scope.subGraphName,
-    authorAddress: scope.authorAddress,
-    assertionCoordinate: row.assertionCoordinate,
-  });
-  const sealCoordinate = Object.freeze({
-    contextGraphId: scope.contextGraphId,
-    subGraphName: scope.subGraphName,
-    authorAddress: scope.authorAddress,
-    assertionCoordinate: row.assertionCoordinate,
-  });
   return Object.freeze({
     kaId: row.kaId,
     swmGraph: deriveRfc64PublicSwmGraphV1(scope.contextGraphId, row.kaId),
-    sealMetaGraph: placement.metaGraph,
-    sealSubject: placement.subject,
-    sealCoordinate,
+    ...catalogSealLocation(scope, row),
     projectionDigest: row.projectionDigest,
     sealDigest: row.sealDigest,
   });
@@ -252,12 +236,7 @@ function semanticPreimageBelongsToCatalogRowV1(
       })),
     );
     if (computeKaProjectionDigestV1(projectionBytes) !== removal.projectionDigest) return false;
-    const decoded = decodeCanonicalGraphScopedAuthorSealRenderedRowsV1(
-      preimage.sealQuads,
-      removal.sealCoordinate,
-    );
-    return computeCanonicalGraphScopedAuthorSealDigestV1(decoded.payload)
-      === removal.sealDigest;
+    return verifiedSealPayload(preimage.sealQuads, removal) !== null;
   } catch {
     // Missing, malformed, or later-written content is not owned by the stale
     // applied catalog row and must survive authority relinquishment.
@@ -297,28 +276,6 @@ async function assertExactSemanticTransitionPreimageV1(
     canonicalQuadSetV1(graphQuads) !== canonicalQuadSetV1(preimage.graphQuads)
     || canonicalQuadSetV1(sealQuads) !== canonicalQuadSetV1(preimage.sealQuads)
   ) throw new Error('semantic transition rollback post-read differs from its exact preimage');
-}
-
-export async function readExactSealSubjectRowsV1(
-  store: TripleStore,
-  metaGraph: string,
-  subject: string,
-  source: string,
-): Promise<readonly Readonly<Quad>[]> {
-  const result = await store.query(
-    `SELECT ?p ?o WHERE { GRAPH <${metaGraph}> { <${subject}> ?p ?o } } `
-      + `ORDER BY ?p ?o LIMIT ${MAX_TRANSITION_SEAL_SUBJECT_ROWS_V1 + 1}`,
-    { source, maxResponseBytes: 64 * 1024 },
-  );
-  if (result.type !== 'bindings' || result.bindings.length > MAX_TRANSITION_SEAL_SUBJECT_ROWS_V1) {
-    throw new Error('exact transition seal subject exceeds its bounded row contract');
-  }
-  return Object.freeze(result.bindings.map((row) => {
-    if (typeof row.p !== 'string' || typeof row.o !== 'string') {
-      throw new Error('exact transition seal subject row is incomplete');
-    }
-    return Object.freeze({ subject, predicate: row.p, object: row.o, graph: metaGraph });
-  }));
 }
 
 function canonicalQuadSetV1(quads: readonly Readonly<Quad>[]): string {

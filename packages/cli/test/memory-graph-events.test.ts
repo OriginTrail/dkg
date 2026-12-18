@@ -278,3 +278,39 @@ describe('memory_graph_changed -- real daemon SSE emissions', () => {
     expect(res.body).toMatchObject({ quadsConsidered: 1, ok: false });
   });
 });
+
+it('delivers private shared-memory events only to an authorized agent stream', async () => {
+  const daemon = await startLiveDaemon({ extraConfig: { chain: { type: 'mock' } } });
+  const streams: EventStream[] = [];
+  try {
+    async function actor(name: string) {
+      const registered = await postJson(daemon, '/api/agent/register', { name, framework: 'test' });
+      expect(registered.status).toBe(200);
+      const client = { ...daemon, token: String(registered.body.authToken) };
+      const stream = await openEventStream(client);
+      streams.push(stream);
+      return { client, stream, address: registered.body.agentAddress };
+    }
+    const owner = await actor('feed-owner');
+    const outsider = await actor('feed-outsider');
+    const id = 'private-feed';
+    const created = await postJson(owner.client, '/api/context-graph/create', {
+      id, name: id, accessPolicy: 1, allowedAgents: [owner.address],
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(200);
+    const write = await postJson(owner.client, '/api/knowledge-assets/draft/wm/write', { contextGraphId: id, quads: QUADS });
+    expect(write.status, JSON.stringify(write.body)).toBe(200);
+    const share = await postJson(owner.client, '/api/knowledge-assets/draft/swm/share', { contextGraphId: id });
+    expect(share.status, JSON.stringify(share.body)).toBe(200);
+    const frame = (f: { event: string; data: any }) => f.event === 'memory_graph_changed' && f.data?.contextGraphId === id;
+    await owner.stream.waitFor(f => frame(f) && f.data.layers.includes('swm'));
+    const sentinel = 'outsider-feed';
+    await postJson(outsider.client, '/api/context-graph/create', { id: sentinel, name: sentinel });
+    await postJson(outsider.client, '/api/knowledge-assets', { contextGraphId: sentinel, name: 'barrier' });
+    await outsider.stream.waitFor(f => f.event === 'memory_graph_changed' && f.data?.contextGraphId === sentinel);
+    expect(outsider.stream.events.some(frame)).toBe(false);
+  } finally {
+    for (const stream of streams) stream.close();
+    await stopLiveDaemon(daemon);
+  }
+}, 90_000);

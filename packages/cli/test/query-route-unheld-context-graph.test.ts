@@ -1,4 +1,4 @@
-import { createDaemonSseRegistry } from '../src/daemon/http-lifecycle.js';
+import { createDaemonSseRegistry, graphStreamGuard } from '../src/daemon/http-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
  * The daemon's query routes, through a real agent on a mock chain, for an
@@ -176,6 +176,10 @@ it.each(['selected', 'all'])('keeps Overview promotions scoped to the literal gr
   const dkg = 'http://dkg.io/ontology/';
   for (const graphId of [id, 'other']) {
     await agent.createContextGraph({ id: graphId, name: graphId, callerAgentAddress: OWNER, accessPolicy: 1, allowedAgents: [OWNER] });
+    await agent.store.insert([{
+      graph: contextGraphDataGraphUri(graphId), subject: graphId === id ? 'urn:chosen' : 'urn:neighbor',
+      predicate: 'urn:scope', object: 'urn:probe',
+    }]);
     const graph = `did:dkg:context-graph:${graphId}/_shared_memory_meta`;
     for (const op of ['first', 'second', 'storage-ack-123', 'catalog']) {
       const catalog = op === 'catalog';
@@ -189,6 +193,11 @@ it.each(['selected', 'all'])('keeps Overview promotions scoped to the literal gr
       ]);
     }
   }
+  const scoped = await post('/api/query', id, {
+    literalContextGraphId: true, sparql: 'SELECT ?s WHERE { ?s <urn:scope> <urn:probe> }',
+  });
+  expect(scoped.status, scoped.body).toBe(200);
+  expect(JSON.parse(scoped.body).result.bindings).toEqual([{ s: 'urn:chosen' }]);
   const read = await post('/api/query/peer-promotions', id, {});
   expect(read.status, read.body).toBe(200);
   const events = JSON.parse(read.body).events;
@@ -204,14 +213,23 @@ it.each(['selected', 'all'])('keeps Overview promotions scoped to the literal gr
   expect(JSON.parse(ordinary.body).result.bindings).toEqual([]);
 });
 
+it('keeps a node-scoped SSE grant exclusive to the operator', async () => {
+  const agent = await fixture('local-fallback');
+  vi.spyOn(agent, 'resolveContextGraphReadAuthority').mockResolvedValue({
+    outcome: 'allowed', reason: 'legacy-subscription', source: 'legacy-local', grantScope: 'node', metadataBootstrap: 'eligible',
+  });
+  expect(await graphStreamGuard(agent)(LOCAL_PRIVATE_CG)).toBe(true);
+  expect(await graphStreamGuard(agent, OWNER)(LOCAL_PRIVATE_CG)).toBe(false);
+});
+
 it('authorizes private SWM refreshes per connected agent, failing closed on errors', async () => {
   const agent = await fixture('local-fallback');
   const registry = createDaemonSseRegistry();
   const owner = { write: vi.fn() };
   const outsider = { write: vi.fn() };
   const unavailable = { write: vi.fn() };
-  registry.add(owner as never, id => agent.canReadContextGraph(id, { callerAgentAddress: OWNER }));
-  registry.add(outsider as never, id => agent.canReadContextGraph(id, { callerAgentAddress: OUTSIDER }));
+  registry.add(owner as never, graphStreamGuard(agent, OWNER));
+  registry.add(outsider as never, graphStreamGuard(agent, OUTSIDER));
   registry.add(unavailable as never, async () => { throw new Error('authority unavailable'); });
   await registry.broadcastGraph(LOCAL_PRIVATE_CG, 'swm refresh');
   expect(owner.write).toHaveBeenCalledWith('swm refresh');

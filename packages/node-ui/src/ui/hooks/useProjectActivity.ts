@@ -439,6 +439,11 @@ export function buildLifecycleActivityRows(
 // joined rows" inconsistency. Omit it from the joiner-facing
 // options; callers who need a real cross-source filter should
 // surface a follow-up.
+export interface ProjectActivityEventsResult {
+  items: ActivityItem[];
+  hasMore: boolean;
+}
+
 export interface UseProjectActivityEventsOptions extends Omit<UseProjectActivityOptions, 'excludeEvents'> {
   /** When present, replace entity-derived additions with the graph's timeline. */
   lifecycleEvents?: ReadonlyArray<FeedEvent>;

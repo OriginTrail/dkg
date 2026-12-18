@@ -238,6 +238,7 @@ async function loadUncachedOperationalAppliedHeads(
       const payload = stored.envelope.payload;
       return Object.freeze({
         snapshot,
+        verifiedHead: stored,
         issuedAt: payload.issuedAt,
         contextGraphId: payload.contextGraphId,
         scope: deriveAuthorCatalogScopeFromHeadV1(payload),

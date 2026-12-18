@@ -4902,8 +4902,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     return stored.envelope.objectDigest as Digest32V1;
   }
 
-  readPeerPromotions(this: DKGAgent, id: string, callerAgentAddress?: string) {
-    return readPeerPromotions(this, this.rfc64PersistenceV1, id, callerAgentAddress);
+  readPeerPromotions(this: DKGAgent, id: string, callerAgentAddress?: string, signal?: AbortSignal) {
+    return readPeerPromotions(this, this.rfc64PersistenceV1, id, callerAgentAddress, signal);
   }
 
   /** Read the exact durable applied-head record; returns null while dormant/missing. */

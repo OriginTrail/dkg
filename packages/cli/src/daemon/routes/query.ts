@@ -513,8 +513,16 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
     if (typeof contextGraphId !== 'string' || !contextGraphId.trim()) {
       return jsonResponse(res, 400, { error: 'A context graph ID is required' });
     }
-    const events = await agent.readPeerPromotions(contextGraphId, authenticatedAgentAddress(authentication));
-    return jsonResponse(res, 200, { events });
+    const lifecycle = createApiQueryRequestLifecycle(req, res);
+    try {
+      const events = await agent.readPeerPromotions(contextGraphId, authenticatedAgentAddress(authentication), lifecycle.signal);
+      if (!lifecycle.signal.aborted) return jsonResponse(res, 200, { events });
+    } catch (error) {
+      if (!lifecycle.signal.aborted) throw error;
+    } finally {
+      lifecycle.dispose();
+    }
+    return;
   }
 
   // POST /api/query  { sparql: "...", contextGraphId?: "...", graphSuffix?: "_shared_memory", includeWorkspace?: bool }
