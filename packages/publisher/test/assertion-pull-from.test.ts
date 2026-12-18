@@ -581,7 +581,7 @@ describe('rootless assertionPullFrom', () => {
     expect(draft.some((quad) => quad.subject.includes('decoy'))).toBe(false);
   });
 
-  it.each(['discard', 'interrupted SWM clear'])('recovers confirmed VM v1 after v2 %s', async action => {
+  it.each(['discard', 'interrupted SWM clear', 'lost VM archive readback'])('recovers confirmed VM v1 after v2 %s', async action => {
     const { publisher, store } = await makePublisher();
     const v1 = await seedShared(publisher, store, {
       publicQuads: [q(ENTITY_1, SCHEMA, '"Confirmed version one"')],
@@ -637,7 +637,19 @@ describe('rootless assertionPullFrom', () => {
         q(v1.kaUal, DKG + 'assertionVersion', '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', metaGraph),
       ]);
       await publisher.assertionPromote(CG, NAME, AGENT);
-      await interruptClear(publisher, store, 4);
+      if (action === 'lost VM archive readback') {
+        const apply = store.update.bind(store);
+        vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+          await apply(...args);
+          vi.spyOn(store, 'query').mockRejectedValueOnce(new Error('archive readback failed'));
+        });
+        await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'vm'))
+          .rejects.toMatchObject({ code: 'ASSERTION_WRITE_UNCONFIRMED' });
+        const shared = await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+        expect(String(shared.assertionVersion)).toBe('2');
+        expect(new Set((await publisher.assertionQuery(CG, NAME, AGENT)).map(key))).toEqual(new Set(v2.publicQuads.map(key)));
+        await publisher.assertionDiscard(CG, NAME, AGENT);
+      } else await interruptClear(publisher, store, 4);
     }
     const reopened = await publisher.assertionPullFrom(CG, NAME, AGENT, 'vm');
 

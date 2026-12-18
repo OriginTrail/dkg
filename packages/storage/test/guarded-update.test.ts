@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it, vi } from 'vitest';
-import { executeGuardedModify, OxigraphStore, renderScopedAtomicModify, type TripleStore } from '../src/index.js';
+import { executeGuardedModify, OxigraphStore, SparqlHttpStore, renderScopedAtomicModify, type TripleStore } from '../src/index.js';
 
 const graph = 'urn:prior';
 const q = (subject: string, object: string) => ({ graph, subject, predicate: 'urn:p', object });
@@ -34,4 +34,50 @@ it('retries replica reads without replaying the mutation and distinguishes faile
   expect(await run()).toEqual({ kind: 'unconfirmed' });
   expect(await run()).toMatchObject({ kind: 'unconfirmed', cause: new Error('read failed') });
   expect(await run({} as TripleStore)).toEqual({ kind: 'unavailable' });
+});
+
+it('keeps one guarded MODIFY for empty and populated destinations', async () => {
+  const store = new OxigraphStore();
+  try {
+    const other = 'urn:other';
+    const a = q('urn:first', '"a"');
+    const b = { ...q('urn:second', '"b"'), graph: other };
+    const plan = renderScopedAtomicModify([{ graph }, { graph: other }], [[a], [b]],
+      [{ kind: 'graph', graph: 'urn:guard', quads: [] }])!;
+    expect(new Set(plan.writtenGraphs)).toEqual(new Set([graph, other]));
+    expect(plan.update.match(/INSERT \{/g)).toHaveLength(1);
+    expect(plan.update.match(/DELETE \{/g)).toHaveLength(1);
+    const check = 'ASK { GRAPH <urn:prior> { <urn:first> <urn:p> "a" } GRAPH <urn:other> { <urn:second> <urn:p> "b" } }';
+    expect(await executeGuardedModify(store, plan, check)).toEqual({ kind: 'committed' });
+    const old = q('urn:s', '"old"');
+    await store.insert([old, { ...old, graph: other }]);
+    expect(await executeGuardedModify(store, plan, check)).toEqual({ kind: 'committed' });
+    for (const uri of [graph, other]) expect(await store.countQuads(uri)).toBe(1);
+    await store.delete([a]);
+    await store.insert([old, { ...old, graph: 'urn:guard' }]);
+    expect(await executeGuardedModify(store, plan, check)).toEqual({ kind: 'conflict' });
+    expect(await store.countQuads(graph)).toBe(1);
+  } finally { await store.close(); }
+});
+
+it.each(['atomic-update', 'atomic-readback'] as const)('reads back %s without resending a guarded write', async consistencyProfile => {
+  const calls: string[] = [];
+  let reads = 0;
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    const body = String(init?.body);
+    calls.push(body);
+    if (String(url).endsWith('/update')) return new Response(null, { status: 204 });
+    return Response.json({ head: {}, boolean: ++reads === 2 });
+  });
+  const store = new SparqlHttpStore({ queryEndpoint: 'http://localhost/query', updateEndpoint: 'http://localhost/update', consistencyProfile });
+  try {
+    const plan = renderScopedAtomicModify([{ graph }], [[q('urn:s', '"new"')]])!;
+    const ask = 'ASK { GRAPH <urn:prior> { <urn:s> <urn:p> "new" } }';
+    const immediate = consistencyProfile === 'atomic-readback';
+    expect(await executeGuardedModify(store, plan, ask)).toEqual({ kind: immediate ? 'conflict' : 'committed' });
+    expect(calls).toEqual(immediate ? [plan.update, ask] : [plan.update, ask, ask]);
+  } finally {
+    fetch.mockRestore();
+    await store.close();
+  }
 });

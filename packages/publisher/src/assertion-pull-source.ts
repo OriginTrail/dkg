@@ -44,7 +44,7 @@ export async function readExactAssertionLayer(
   const sourcePublic = (await input.readPublicQuads(sourceGraph)).filter(q => !isSwmMerkleExcludedQuad(q));
   const sourcePrivate = await input.readPrivateQuads(scope);
   return {
-    privateCount: sourcePrivate.length,
+    sourceGraph, sourcePublic, privateCount: sourcePrivate.length,
     validate() {
       if (!sourcePublic.length && !sourcePrivate.length) throw Object.assign(new Error(
         `No exact ${sourceLayer.toUpperCase()} content found for sealed KA ${scope.ual} assertion ${scope.assertionVersion}; WM draft was not modified.`,

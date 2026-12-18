@@ -131,7 +131,7 @@ import {
 } from './knowledge-asset-swm-staging.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import { assertionSealArchive, readSealSnapshot, type SealSnapshot, clearSealsAtomically, planSealCopies, sealPredicates, writeSealArchive } from './assertion-seal-archive.js';
-import { sharedSealOrder, selectSharedSeal, verifyDurableSharedSeal, verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
+import { activeSharedCopy, sharedSealOrder, selectSharedSeal, verifyDurableSharedSeal, verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { displacedVmCopy, resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
 import type { DurableRootAtomicCompanionResolver, DurableRootCompanionAdmissionWait } from
@@ -6458,16 +6458,16 @@ export class DKGPublisher implements Publisher {
     const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
     const active = clearActive ? { graph: contextGraphMetaUri(contextGraphId),
       subjects: snapshot.activeSubjects } : undefined;
+    const input = { store: this.store, graphManager: this.graphManager, contextGraphId, subGraphName, snapshot,
+      readPublicQuads: (graph: string) => this.assertionScopedQuads(graph),
+      readPrivateQuads: (scope: GraphKnowledgeAssetScope) => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName) };
     const copies = await planSealCopies(archive, loaded, layer, async () => {
-      const { seals } = snapshot;
-      if (!seals.some(row => archive.role(row.subject) === 'shared')) return;
+      if (!snapshot.seals.some(row => archive.role(row.subject) === 'shared')) return;
       const lifecycle = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
-      return displacedVmCopy({
-        store: this.store, contextGraphId, subGraphName,
-        readPublicQuads: graph => this.assertionScopedQuads(graph),
-        readPrivateQuads: scope => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName),
-      }, archive, lifecycle, seals);
+      return displacedVmCopy(input, archive, lifecycle, snapshot.seals);
     });
+    const shared = active && layer === 'vm' && await activeSharedCopy(input, archive, loaded);
+    if (shared) copies.push(shared);
     if (!copies.length && !active) return;
     await writeSealArchive(this.store, copies, snapshot, pattern => this.deleteStoreByPatternWithoutCount(pattern), active);
   }

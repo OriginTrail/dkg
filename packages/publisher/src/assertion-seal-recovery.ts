@@ -12,7 +12,7 @@ import { assertNoKnowledgeAssetPayloadNamedGraphs } from './knowledge-asset-grap
 import { skolemizeKnowledgeAssetParts } from './auto-partition.js';
 import { computePrivateRootV10 as computePrivateRoot, computeFlatKCRootV10 as computeFlatKCRoot } from './merkle.js';
 
-import type { SealSnapshot } from './assertion-seal-archive.js';
+import type { AssertionSealArchive, SealSnapshot } from './assertion-seal-archive.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 
 interface PullRecoveryProof {
@@ -91,6 +91,21 @@ export function survivingSealMatches(
 function activeCoversFields(snapshot: SealSnapshot, archived: ResolvedAssertionSource['loadedSeal']) {
   const terms = new Set(archived.quads.map(quad => JSON.stringify([quad.predicate, quad.object])));
   return snapshot.activeFields.every(row => terms.has(JSON.stringify([row.p, row.o])));
+}
+
+// A VM pull may clear the only seal of a newer unpublished promotion.
+// Validate that promotion against the live head before archiving it
+// alongside the independently selected VM version.
+export async function activeSharedCopy(
+  input: Omit<PullRecoveryProof, 'mode' | 'archived' | 'operationId'>,
+  archive: AssertionSealArchive, selected: ResolvedAssertionSource['loadedSeal'],
+) {
+  const active = sharedSealOrder(input.snapshot).active.filter(row => row.subject !== selected.subject);
+  if (!active.length) return;
+  const lifecycle = decodeAssertionLifecycleRecord(input.snapshot.lifecycle.bindings, 'strict-reservation');
+  const proof = await selectSharedSeal(active, archived =>
+    verifyDurableSharedSeal({ ...input, archived, lifecycle, operationId: undefined }));
+  return proof && archive.plan(proof.loadedSeal, 'swm');
 }
 
 export async function verifyDurableSharedSeal(input: Omit<PullRecoveryProof, 'snapshot' | 'mode'> & {

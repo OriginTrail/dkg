@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
 import {
-  GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertSafeIri, assertSafeRdfTerm, isSafeIri,
+  GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertSafeIri, assertSafeRdfTerm, formatSparqlTerm, isSafeIri,
   contextGraphAssertionUri, createGraphKnowledgeAssetScope,
   knowledgeAssetLayerGraphUri, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
@@ -241,28 +241,32 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
       contextGraphId, sourceLayer: 'vm', readPublicQuads: input.readPublic, readPrivateQuads: input.readPrivate,
     }, seal, scope);
     if (layer.privateCount) throw new Error('Expected a public-only source');
+    const privateGraph = new PrivateContentStore(input.store, new GraphManager(input.store))
+      .knowledgeAssetPrivateGraphUri(contextGraphId, scope);
+    const guards: AtomicWriteGuard[] = [{ kind: 'graph', graph: privateGraph, quads: [] }];
     try {
       await layer.validate();
+      guards.push({ kind: 'graph', graph: layer.sourceGraph,
+        quads: layer.sourcePublic.map(q => ({ ...q, graph: layer.sourceGraph })) });
     } catch (error) {
       // A shared-only proof needs live VM payload as well as exact confirmation.
       if (!previous || role === 'shared') throw error;
       await validateGraphScopedPayloadAgainstSeal(seal, previous, [], 'local-vm-copy');
     }
-    return { kind: 'vm', guard: confirmation.guard, copies: await planSealCopies(input.archive, loaded, 'vm', async () => undefined), root: ethers.hexlify(seal.merkleRoot) };
+    return { kind: 'vm', guards, guard: confirmation.guard, copies: await planSealCopies(input.archive, loaded, 'vm', async () => undefined), root: ethers.hexlify(seal.merkleRoot) };
   }
   throw unconfirmed();
 }
 
-// Ask this backend how it represents numeric terms before committing.
+// Ask this backend how it represents typed terms before committing.
 // Lexical stores keep their exact spelling and no JS number conversion occurs.
 async function storedDraftReceipt(store: TripleStore, next: Quad[]): Promise<string> {
-  const numeric = /^"[+0-9.eE-]+"\^\^<http:\/\/www\.w3\.org\/2001\/XMLSchema#(?:integer|decimal|float|double)>$/;
-  const terms = [...new Set(next.map(q => q.object).filter(term => numeric.test(term)))];
+  const terms = [...new Set(next.map(q => q.object).filter(term => term.startsWith('"') && term.includes('"^^<')))];
   if (!terms.length) return draftReceipt(next);
   const normalized = new Map<string, string>();
   for (let start = 0; start < terms.length; start += 64) {
     const batch = terms.slice(start, start + 64);
-    const rows = batch.map((term, i) => `(<urn:term:${i}> ${term})`).join(' ');
+    const rows = batch.map((term, i) => `(<urn:term:${i}> ${formatSparqlTerm(term, { position: 'object' })})`).join(' ');
     const result = await store.query(`SELECT ?id ?value WHERE { VALUES (?id ?value) { ${rows} } }`);
     if (result.type !== 'bindings' || result.bindings.length !== batch.length) throw new Error('Cannot resolve stored offer terms');
     for (const [index, term] of batch.entries()) {

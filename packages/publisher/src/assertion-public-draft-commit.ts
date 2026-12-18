@@ -33,7 +33,7 @@ export type SealTransition =
   | { kind: 'keep' }
   | { kind: 'retire-shared'; guards: AtomicWriteGuard[] }
   | { kind: 'shared'; guards: AtomicWriteGuard[]; root: string; copies: Awaited<ReturnType<typeof planSealCopies>> }
-  | { kind: 'vm'; root: string; copies: Awaited<ReturnType<typeof planSealCopies>>; guard: SealSnapshot['lifecycle'] };
+  | { kind: 'vm'; guards: AtomicWriteGuard[]; root: string; copies: Awaited<ReturnType<typeof planSealCopies>>; guard: SealSnapshot['lifecycle'] };
 
 type PreparedDraft = {
   reservation: { term: Quad; number: bigint; graph: string }; metaGraph: string; lifecycleSubject: string; preserved: Quad[]; lifecycleQuads: Quad[];

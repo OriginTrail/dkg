@@ -406,12 +406,12 @@ describe('public offer draft replacement', () => {
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toContain(key(next[1]!));
   });
 
-  it.each(['public', 'private', 'head'])('rejects a delayed retirement if the SWM %s partition changes', async part => {
+  it.each(['public', 'private', 'head', 'live'])('rejects a delayed replacement if the SWM %s partition changes', async part => {
     const { publisher, store } = await makePublisher();
     const first = await seedShared(publisher, store);
     const stage = (value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, JSON.stringify(value))]);
     await stage('first');
-    await store.dropGraph(first.sharedGraphUri);
+    if (part !== 'live') await store.dropGraph(first.sharedGraphUri);
     const apply = store.update.bind(store);
     let delayed!: Parameters<typeof apply>;
     vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
@@ -420,7 +420,9 @@ describe('public offer draft replacement', () => {
     });
     await expect(stage('next')).rejects.toThrow('delayed retirement');
     const manager = new GraphManager(store);
-    if (part === 'public') {
+    if (part === 'live') {
+      await store.insert([q(ENTITY_2, SCHEMA, '"later"', first.sharedGraphUri)]);
+    } else if (part === 'public') {
       await store.insert(first.publicQuads.map(row => ({ ...row, graph: first.sharedGraphUri })));
     } else if (part === 'private') {
       await new PrivateContentStore(store, manager).replaceKnowledgeAssetPrivateTriples(
@@ -434,10 +436,10 @@ describe('public offer draft replacement', () => {
     expect(await snapshot()).toEqual(restored);
   });
 
-  it('accepts the exact numeric receipt after SWM retirement and rejects a changed WM graph', async () => {
+  it.each(['integer', 'int'])('accepts the exact %s receipt after SWM retirement and rejects a changed WM graph', async datatype => {
     const { publisher, store } = await makePublisher();
     const first = await seedShared(publisher, store);
-    const payload = [q(ENTITY_3, SCHEMA, '"007"^^<http://www.w3.org/2001/XMLSchema#integer>')];
+    const payload = [q(ENTITY_3, SCHEMA, `"007"^^<http://www.w3.org/2001/XMLSchema#${datatype}>`)];
     const retry = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, payload);
     await retry();
     await store.dropGraph(first.sharedGraphUri);
@@ -516,11 +518,12 @@ describe('public offer draft replacement', () => {
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(first.publicQuads.map(key).sort());
   });
 
-  it.each(['same', 'language', 'integer', 'different', 'appended'])('recovers a lost commit reply with a %s payload and stable history', async retry => {
+  it.each(['same', 'language', 'integer', 'int', 'different', 'appended'])('recovers a lost commit reply with a %s payload and stable history', async retry => {
     const { publisher, store } = await makePublisher();
     const first = await seedShared(publisher, store);
     const integer = '"007"^^<http://www.w3.org/2001/XMLSchema#integer>';
-    const payload = [q(ENTITY_3, SCHEMA, retry === 'integer' ? integer : retry === 'language' ? '"replacement"@EN-gb'
+    const numeric = retry === 'integer' || retry === 'int';
+    const payload = [q(ENTITY_3, SCHEMA, numeric ? integer.replace('#integer', '#' + retry) : retry === 'language' ? '"replacement"@EN-gb'
       : '"replacement"^^<http://www.w3.org/2001/XMLSchema#string>')];
     const events = async () => {
       const rows = await store.query(`SELECT ?event ?type WHERE {
@@ -553,8 +556,8 @@ describe('public offer draft replacement', () => {
     }
     const beforeRetry = await events();
     const next = [q(ENTITY_3, SCHEMA, retry === 'different' ? '"another"' : retry === 'language' ? '"replacement"@en-gb' : '"replacement"')];
-    if (retry === 'integer') next[0]!.object = integer.replace('007', '7');
-    await restarted.assertionReplacePublicDraft(CG, NAME, AGENT, retry === 'integer' ? payload : next);
+    if (numeric) next[0]!.object = integer.replace('007', '7');
+    await restarted.assertionReplacePublicDraft(CG, NAME, AGENT, numeric ? payload : next);
     expect(atomic).toHaveBeenCalledTimes(retry === 'different' ? 2 : 1);
     const after = await events();
     expect(after).toEqual(expect.arrayContaining(committed));
@@ -790,6 +793,26 @@ describe('public offer draft replacement', () => {
     await unchanged();
     await store.delete([next]);
     await store.insert([current]);
+    // Commit the real delayed update after a validated live source changes.
+    await store.dropGraph(vm);
+    const live = vmPublicCopy.map(row => ({ ...row, graph: vm }));
+    await store.insert(live);
+    const write = store.update.bind(store);
+    let pending!: Parameters<typeof write>;
+    vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      pending = args;
+      throw new Error('held live VM write');
+    });
+    await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, replacement)).rejects.toThrow('held live VM write');
+    await store.dropGraph(vm);
+    await write(...pending);
+    await unchanged();
+    await store.insert(live);
+    const privateGraph = new PrivateContentStore(store, new GraphManager(store)).knowledgeAssetPrivateGraphUri(CG, scope);
+    await store.insert([q(ENTITY_2, SCHEMA, '"later"', privateGraph)]);
+    await write(...pending);
+    await unchanged();
+    await store.dropGraph(privateGraph);
     await store.dropGraph(vm);
     await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, replacement))
       .rejects.toMatchObject({ code: 'PULL_FROM_EMPTY_SOURCE' });
