@@ -89,7 +89,7 @@ function replica() {
     contextGraphExists: vi.fn().mockResolvedValue(true),
     getOwnCgMetaFacts: vi.fn().mockResolvedValue({ declared: false }),
     store: { hasGraph: vi.fn().mockResolvedValue(false), listGraphsByPrefix: vi.fn().mockResolvedValue([]),
-      query: vi.fn().mockResolvedValue({ type: 'boolean', value: false }) },
+      query: vi.fn().mockResolvedValue({ type: 'bindings', bindings: [] }) },
   };
   const agent = api as unknown as DKGAgent;
   api.resolveContextGraphRegistrationBinding.mockImplementation((graph, options) =>
@@ -377,7 +377,9 @@ it('tests the endpoint holdings on a confirmed miss and preserves unrelated outa
   expect(await check(graph)).toEqual({ outcome: 'refused' }); // could be the wallet graph's subgraph
   api.store.listGraphsByPrefix.mockResolvedValue([`did:dkg:context-graph:${id}/_working_memory/foo`]);
   expect(await check(id)).toEqual({ outcome: 'refused' });
-  api.store.query.mockResolvedValue({ type: 'boolean', value: true });
+  const partition = contextGraphDataUri(id) + '/_working_memory/foo';
+  api.store.query.mockResolvedValue({ type: 'bindings', bindings: [{ partition }] });
+  api.store.hasGraph.mockImplementation(async graph => graph === partition);
   expect(await check(id)).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
   expect(api.contextGraphExists).not.toHaveBeenCalled();
   api.store.listGraphsByPrefix.mockResolvedValue([]);
@@ -462,7 +464,9 @@ it('reports exact private and public evidence and ignores declarations outside g
   expect(await check()).toEqual({ outcome: 'refused' });
   api.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
   expect(await check()).toEqual({ outcome: 'refused' });
-  api.store.query.mockResolvedValue({ type: 'boolean', value: true });
+  const partition = contextGraphDataUri(id) + '/_meta';
+  api.store.query.mockResolvedValue({ type: 'bindings', bindings: [{ partition }] });
+  api.store.hasGraph.mockImplementation(async graph => graph === partition);
   expect(await check()).toMatchObject({ outcome: 'ok' });
 });
 
@@ -489,7 +493,8 @@ it.each(['_private', '_shared_memory_meta', '_shared_memory/peer/2', '_verifiabl
     const signal = new AbortController().signal;
     const graph = contextGraphDataUri(id) + '/' + path;
     const check = () => checkCallerReadAccess(api as never, id, caller, signal);
-    api.store.listGraphsByPrefix.mockResolvedValue([graph]);
+    api.store.hasGraph.mockImplementation(async uri => uri !== contextGraphDataUri(id));
+    api.store.query.mockResolvedValue({ type: 'bindings', bindings: [{ partition: graph }] });
     let child = id;
     for (const segment of path.split('/')) {
       child += '/' + segment;
@@ -500,12 +505,15 @@ it.each(['_private', '_shared_memory_meta', '_shared_memory/peer/2', '_verifiabl
       expect(await check()).toEqual({ outcome: 'refused' });
       api.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
     }
+    api.store.query.mockResolvedValue({ type: 'bindings', bindings: [] });
     expect(await check()).toEqual({ outcome: 'refused' });
-    api.store.query.mockResolvedValue({ type: 'boolean', value: true });
+    api.store.query.mockResolvedValue({ type: 'bindings', bindings: [{ partition: graph }] });
     expect(await check()).toMatchObject({ outcome: 'ok' });
-    expect(api.store.listGraphsByPrefix).toHaveBeenCalledWith(contextGraphDataUri(id) + '/', { signal });
+    expect(api.store.listGraphsByPrefix).not.toHaveBeenCalled();
+    expect(api.store.hasGraph).toHaveBeenCalledWith(graph, { signal });
+    expect(api.store.query).toHaveBeenCalledWith(expect.stringContaining('SELECT DISTINCT ?partition'), { signal });
     expect(api.getOwnCgMetaFacts).toHaveBeenCalledWith(id + '/' + path, { signal });
-    api.store.listGraphsByPrefix.mockResolvedValue([contextGraphDataUri(id) + '/_shared_memory/_meta']);
+    api.store.query.mockResolvedValue({ type: 'bindings', bindings: [{ partition: contextGraphDataUri(id) + '/_shared_memory/_meta' }] });
     api.keepsContextGraphLocally.mockImplementation(owner => owner === id + '/_shared_memory');
     expect(await check()).toEqual({ outcome: 'refused' });
   },

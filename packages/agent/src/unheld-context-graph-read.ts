@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { contextGraphDataUri, contextGraphStorageOwnerCandidates, validateContextGraphId } from '@origintrail-official/dkg-core';
-import { holdsContextGraphGraphs, holdsReadPartition } from './context-graph-held-graphs.js';
+import { holdsContextGraphGraphs, holdsLinkedReadGraph } from './context-graph-held-graphs.js';
 import type { ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 import type { DKGAgent } from './dkg-agent.js';
 
@@ -61,6 +61,5 @@ export async function holdsReadAccessGraph(agent: DKGAgent, id: string, signal: 
   const allowRoot = owners?.length === 1 && owners[0] === id;
   const isLocal = async (owner: string) => agent.keepsContextGraphLocally(owner)
     || (await agent.getOwnCgMetaFacts(owner, { signal })).declared;
-  return holdsContextGraphGraphs(agent.store, id, signal,
-    graph => holdsReadPartition(id, graph, signal, isLocal, agent.store), allowRoot);
+  return holdsLinkedReadGraph(agent.store, id, signal, isLocal, allowRoot);
 }

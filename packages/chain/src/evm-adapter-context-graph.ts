@@ -9,6 +9,8 @@
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
 
+import { RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS } from './evm-adapter-constants.js';
+import { withRpcRequestContext, withRpcRequestTimeout } from './rpc-request-transport.js';
 import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import {
   EVMChainAdapterBase,
@@ -608,9 +610,11 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     await this.init();
     const storage = this.requireContextGraphStorage();
     const to = await storage.getAddress();
+    const eligible = this.providers.length > 1
+      ? await currentAuthorityHeads(this.providers, options.signal) : undefined;
     const authority = await this.readTipProvider('cgStorage.namedLiveAuthority', async provider => {
       options.signal?.throwIfAborted();
-      const head = await provider.getBlock('latest');
+      const head = eligible ? eligible.get(provider) : await provider.getBlock('latest');
       // A missing head is endpoint-local. Let the same budget cover a fresh
       // anchor and both pinned calls on the next provider.
       if (!head?.hash || !ethers.isHexString(head.hash, 32)) return null;
@@ -1612,4 +1616,27 @@ function decodeContextGraphLiveAuthority(
     accessPolicy: policy,
     participantAgents: Object.freeze(agents.map((value) => String(value))),
   });
+}
+
+/** Observe the pool once per decision. A failed roster read may retry the
+ * same canonical head, never a lower head where a revocation is absent. */
+async function currentAuthorityHeads(providers: readonly JsonRpcProvider[], signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const candidates = new Map<JsonRpcProvider, { number: number; hash: string }>();
+  await withRpcRequestContext({ signal }, () => Promise.all(providers.map(async provider => {
+    const head = await withRpcRequestTimeout(RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS,
+      'Named authority head', () => provider.getBlock('latest')).catch(() => null);
+    if (head?.hash && ethers.isHexString(head.hash, 32) && Number.isSafeInteger(head.number) && head.number >= 0) {
+      candidates.set(provider, { number: head.number, hash: head.hash });
+    }
+  })));
+  signal?.throwIfAborted();
+  const highest = Math.max(...Array.from(candidates.values(), head => head.number));
+  const hashes = new Set<string>();
+  for (const [provider, head] of candidates) {
+    if (head.number < highest) candidates.delete(provider);
+    else hashes.add(head.hash.toLowerCase());
+  }
+  if (hashes.size > 1) throw new Error('Conflicting live authority blocks');
+  return candidates;
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  contextGraphDataUri, contextGraphMetaUri, contextGraphPrivateUri, contextGraphSharedMemoryMetaUri,
+  contextGraphStorageOwnerCandidates, contextGraphDataUri, contextGraphMetaUri, contextGraphPrivateUri, contextGraphSharedMemoryMetaUri,
   contextGraphRulesUri, contextGraphCatalogUri, isSafeIri, assertSafeIri, validateSubGraphName, MemoryLayer, memoryLayerSlug,
 } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
@@ -18,31 +18,48 @@ export async function holdsContextGraphGraphs(
   store: Pick<TripleStore, 'hasGraph' | 'listGraphs' | 'listGraphsByPrefix'>,
   contextGraphId: string,
   signal?: AbortSignal,
-  acceptPartition?: (graph: string) => Promise<boolean>,
-  allowRoot = true,
 ): Promise<boolean> {
   const root = contextGraphDataUri(contextGraphId);
   if (!isSafeIri(root)) return false;
-  if (allowRoot && await store.hasGraph(root, { signal })) return true;
-  // Strict callers can also prove a named subgraph partition using a
-  // lifecycle pointer in this parent's metadata. Legacy reads stay narrow.
-  const prefix = acceptPartition ? `${root}/` : `${root}/_`;
+  if (await store.hasGraph(root, { signal })) return true;
+  const prefix = `${root}/_`;
   const graphs = store.listGraphsByPrefix
     ? await store.listGraphsByPrefix(prefix, { signal })
     : (await store.listGraphs({ signal })).filter((graph) => graph.startsWith(prefix));
-  if (!acceptPartition) return graphs.length > 0;
-  for (const graph of graphs) {
-    signal?.throwIfAborted();
-    if (graph.startsWith(prefix) && await acceptPartition(graph)) return true;
+  return graphs.length > 0;
+}
+
+/** Strict endpoint holdings start with the parent's explicit pointers.
+ * Never enumerate unrelated graph names to infer possession. */
+export async function holdsLinkedReadGraph(
+  store: Pick<TripleStore, 'query' | 'hasGraph'>, id: string, signal: AbortSignal,
+  isLocalRoot: (id: string) => Promise<boolean>, allowRoot: boolean,
+): Promise<boolean> {
+  const root = contextGraphDataUri(id);
+  if (!isSafeIri(root)) return false;
+  if (allowRoot && await store.hasGraph(root, { signal })) return true;
+  signal.throwIfAborted();
+  const evidence = await store.query(`SELECT DISTINCT ?partition WHERE {
+    GRAPH <${assertSafeIri(contextGraphMetaUri(id))}> {
+      { ?lifecycle <http://dkg.io/ontology/assertionGraph> ?partition }
+      UNION { ?partition <http://dkg.io/ontology/memoryLayer> ?layer }
+      FILTER(isIRI(?partition))
+    }
+  }`, { signal });
+  if (evidence.type !== 'bindings') throw new Error('Partition ownership unavailable');
+  for (const { partition } of evidence.bindings) {
+    signal.throwIfAborted();
+    if (partition && isSafeIri(partition) && contextGraphStorageOwnerCandidates(partition)?.includes(id)
+      && await holdsReadPartition(id, partition, signal, isLocalRoot)
+      && await store.hasGraph(partition, { signal })) return true;
   }
   return false;
 }
 
 /** Legacy stores may have independent roots even inside a reserved partition.
  * Check each possible owner, including the partition itself, before counting it. */
-export async function holdsReadPartition(
+async function holdsReadPartition(
   id: string, graph: string, signal: AbortSignal, isLocalRoot: (id: string) => Promise<boolean>,
-  store: Pick<TripleStore, 'query'>,
 ): Promise<boolean> {
   const prefix = contextGraphDataUri(id) + '/';
   if (!graph.startsWith(prefix)) return false;
@@ -66,14 +83,6 @@ export async function holdsReadPartition(
     owner += '/' + segment;
     if (await isLocalRoot(owner)) return false;
   }
-  // An undeclared legacy root and a partition can share the very same
-  // URI. Require an explicit link from the requested graph's metadata.
   signal.throwIfAborted();
-  if (!isSafeIri(graph)) return false;
-  const evidence = await store.query(`ASK { GRAPH <${assertSafeIri(contextGraphMetaUri(id))}> {
-    { ?lifecycle <http://dkg.io/ontology/assertionGraph> <${assertSafeIri(graph)}> }
-    UNION { <${graph}> <http://dkg.io/ontology/memoryLayer> ?layer }
-  } }`, { signal });
-  if (evidence.type !== 'boolean') throw new Error('Partition ownership unavailable');
-  return evidence.value;
+  return true;
 }

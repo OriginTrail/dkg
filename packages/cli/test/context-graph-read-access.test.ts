@@ -23,13 +23,14 @@ describe('targeted Context Graph read precondition', () => {
     getOwnCgMetaFacts: vi.fn(), resolveContextGraphNameHashBindingTarget: () => null,
     isContextGraphRegistrationInFlight: () => false,
     resolveCallerReadEvidence:vi.fn(), keepsContextGraphLocally:vi.fn().mockReturnValue(true),
-    store: { hasGraph: vi.fn(), listGraphsByPrefix: vi.fn() },
+    store: { hasGraph: vi.fn(), listGraphsByPrefix: vi.fn(), query: vi.fn() },
     contextGraphExists: vi.fn(), getExplicitAccessPolicy: vi.fn(),
     getContextGraphCurator: vi.fn(), getContextGraphOnChainId: vi.fn(),
     getContextGraphAllowedAgents: vi.fn(), listContextGraphs: vi.fn(),
   };
   beforeEach(async () => {
     vi.resetAllMocks();
+    agent.store.query.mockResolvedValue({ type: 'bindings', bindings: [] });
     agent.resolveCallerReadEvidence.mockResolvedValue(allowed);
     agent.keepsContextGraphLocally.mockReturnValue(true);
     agent.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
@@ -135,6 +136,19 @@ describe('targeted Context Graph read precondition', () => {
     expect((await request('agent', '/api/context-graph/simple/read-access')).status).toBe(200);
     expect(agent.store.hasGraph).toHaveBeenCalledTimes(2);
   });
+  it('conceals a registered graph whose only local holding disappears between observations', async () => {
+    agent.keepsContextGraphLocally.mockReturnValue(false);
+    agent.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
+    agent.store.hasGraph.mockResolvedValueOnce(true).mockResolvedValue(false);
+    agent.store.listGraphsByPrefix.mockResolvedValue([]);
+    const target = '/api/context-graph/simple/read-access';
+    const lost = await request('agent', target);
+    expect(agent.store.hasGraph).toHaveBeenCalledTimes(2);
+    expect(lost.status).toBe(403);
+    agent.resolveCallerReadEvidence.mockResolvedValue(refused);
+    expect(await request('agent', target)).toEqual(lost);
+  });
+
   it('retries when the final legacy gate changed during the last policy read', async () => {
     const current = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
     agent.resolveCallerReadEvidence.mockResolvedValue({ ...legacy, legacyGateCurrent: current });

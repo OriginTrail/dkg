@@ -8,7 +8,7 @@ import { CONTEXT_GRAPH_AUTHORITY_FUNNEL_RPC_CONSUMER } from
   '../src/context-graph-authority-rpc-sites.js';
 import { makeClient } from './rpc-failover-test-helpers.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
-import { startLoopbackRpc } from './loopback-rpc-harness.js';
+import { createLoopbackJsonRpcTestHarness, sendJsonRpcResult, startLoopbackRpc } from './loopback-rpc-harness.js';
 import { fixture, minimalConfig } from './context-graph-name-hash-reverse-resolution.fixtures.js';
 
 const MEMBER = '0x00000000000000000000000000000000000000a1';
@@ -63,17 +63,85 @@ describe('EVM adapter: one-read live context graph authority', () => {
     ]);
     adapter.contracts.contextGraphStorage.interface = abi;
     const provider = (byte: string) => ({
-      getBlock: vi.fn<() => Promise<{ hash: string } | null>>().mockResolvedValue({ hash: '0x' + byte.repeat(32) }),
+      getBlock: vi.fn<() => Promise<{ hash: string; number?: number } | null>>().mockResolvedValue({ hash: '0x' + byte.repeat(32), number: 100 }),
       send: vi.fn().mockResolvedValueOnce(abi.encodeFunctionResult('getNameHash', [hash])),
     });
-    const primary = provider('11');
+    const primary = provider('22');
     const backup = provider('22');
     const rpc = makeClient([primary, backup], ['https://primary.example', 'https://backup.example']);
+    adapter.providers = [primary, backup];
     adapter.readTipProvider = rpc.read.bind(rpc);
     return { adapter, primary, backup, hash, abi };
   }
 
-  it('cancels the named roster read without starting a backup request', async () => {
+  it('withholds authority when the highest heads disagree at one height', async () => {
+    const { adapter, primary, backup, hash } = namedProviders();
+    primary.getBlock.mockResolvedValue({ hash: '0x' + '11'.repeat(32), number: 100 });
+    await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).rejects.toThrow('Conflicting live authority');
+    expect(primary.send).not.toHaveBeenCalled();
+    expect(backup.send).not.toHaveBeenCalled();
+  });
+
+  it('fetches a fresh head between consecutive named observations on a real JSON-RPC provider', async () => {
+    const { hash, abi } = namedProviders();
+    const blocks = ['0x' + 'aa'.repeat(32), '0x' + 'bb'.repeat(32)];
+    let current = 0;
+    const harness = createLoopbackJsonRpcTestHarness();
+    const rpc = await harness.start((request, response) => {
+      const reply = (result: unknown) => sendJsonRpcResult(response, request, result);
+      if (request.method === 'eth_chainId') return reply('0x7a69');
+      if (request.method === 'eth_getBlockByNumber') return reply({
+        hash: blocks[current], number: ethers.toQuantity(100 + current), parentHash: ethers.ZeroHash,
+        timestamp: '0x1', nonce: '0x0000000000000000', difficulty: '0x0', gasLimit: '0x1c9c380',
+        gasUsed: '0x0', miner: ethers.ZeroAddress, extraData: '0x', transactions: [], baseFeePerGas: '0x1',
+      });
+      if (request.method !== 'eth_call') return reply('0x');
+      const [call, anchor] = request.params as [{ data: string }, { blockHash: string }];
+      if (call.data === abi.encodeFunctionData('getNameHash', [7n])) return reply(abi.encodeFunctionResult('getNameHash', [hash]));
+      current = 1;
+      return reply(abi.encodeFunctionResult('getContextGraph', [OTHER, anchor.blockHash === blocks[0] ? [MEMBER] : [], 0, true, 1, 1, 0, OTHER, 0]));
+    });
+    const adapter: any = new EVMChainAdapter({ ...minimalConfig(), rpcUrl: rpc.url, staticNetwork: true });
+    try {
+      adapter.initialized = true;
+      adapter.init = vi.fn(async () => {});
+      adapter.contracts = { contextGraphStorage: new ethers.Contract(OTHER, abi, adapter.provider) };
+      const observe = () => adapter.getNamedContextGraphLiveAuthority(7n, hash);
+      await expect(observe()).resolves.toMatchObject({ participantAgents: [ethers.getAddress(MEMBER)] });
+      await expect(observe()).resolves.toMatchObject({ participantAgents: [] });
+      expect(rpc.calls.filter(call => call.method === 'eth_getBlockByNumber')).toHaveLength(2);
+      expect(rpc.calls.filter(call => call.method === 'eth_call').map(call => call.params[1])).toEqual(
+        blocks.flatMap(blockHash => Array(2).fill({ blockHash, requireCanonical: true })),
+      );
+    } finally {
+      adapter.destroy();
+      await harness.stopAll();
+    }
+  });
+
+  it('does not accept a lagging primary grant after another endpoint observes removal', async () => {
+    const { adapter, primary, backup, hash, abi } = namedProviders();
+    const roster = (members: string[]) => abi.encodeFunctionResult('getContextGraph', [OTHER, members, 0, true, 1, 1, 0, OTHER, 0]);
+    primary.send.mockResolvedValueOnce(roster([MEMBER]));
+    backup.getBlock.mockResolvedValue({ hash: '0x' + '33'.repeat(32), number: 101 });
+    backup.send.mockResolvedValueOnce(roster([]));
+    await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).resolves.toMatchObject({ participantAgents: [] });
+    expect(primary.send).not.toHaveBeenCalled();
+    expect(backup.send.mock.calls.map(([, [, anchor]]) => anchor)).toEqual(
+      Array(2).fill({ blockHash: '0x' + '33'.repeat(32), requireCanonical: true }),
+    );
+  });
+
+  it('does not fall back below the latest known height if the freshest roster is unavailable', async () => {
+    const { adapter, primary, backup, hash, abi } = namedProviders();
+    primary.getBlock.mockResolvedValue({ hash: '0x' + '11'.repeat(32), number: 101 });
+    primary.send.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' }));
+    backup.send.mockResolvedValueOnce(abi.encodeFunctionResult('getContextGraph', [OTHER, [MEMBER], 0, true, 1, 1, 0, OTHER, 0]));
+    await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).rejects.toThrow();
+    expect(backup.send).not.toHaveBeenCalled();
+  });
+
+  it('cancels the named roster read without starting a backup roster request', async () => {
     const { adapter, primary, backup, hash } = namedProviders();
     const controller = new AbortController();
     let started!: () => void;
@@ -83,7 +151,6 @@ describe('EVM adapter: one-read live context graph authority', () => {
     await pending;
     controller.abort(new Error('caller left'));
     await expect(result).rejects.toThrow('caller left');
-    expect(backup.getBlock).not.toHaveBeenCalled();
     expect(backup.send).not.toHaveBeenCalled();
   });
 
@@ -139,7 +206,7 @@ describe('EVM adapter: one-read live context graph authority', () => {
     primary.send.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' }));
     backup.send.mockResolvedValueOnce(abi.encodeFunctionResult('getContextGraph', [OTHER, [MEMBER], 0, true, 1, 1, 0, OTHER, 0]));
     await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).resolves.toMatchObject({ active: true, accessPolicy: 1 });
-    for (const [node, byte] of [[primary, '11'], [backup, '22']] as const) {
+    for (const [node, byte] of [[primary, '22'], [backup, '22']] as const) {
       expect(node.getBlock).toHaveBeenCalledWith('latest');
       expect(node.send.mock.calls.map(([, [call, anchor]]) => [call.data, anchor])).toEqual(
         ['getNameHash', 'getContextGraph'].map(method => [
