@@ -188,10 +188,12 @@ test('public launcher consumes the runtime receipt and publishes the scenario re
   });
   process.env.DKG_RFC64_M2_PUBLIC_VM_ARTIFACT = artifact;
   const build = t.mock.fn();
-  await launchPublicVm({
+  let observed = SOURCE_COMMIT;
+  const launch = (drift: boolean) => launchPublicVm({
     readHead: () => SOURCE_COMMIT, build, manifest: () => manifest,
   }, {
     assertSource: (_, head, receipt) => {
+      if (observed !== head) throw new Error('source changed during scenario');
       assert.equal(receipt, manifest);
       assert.equal(head, SOURCE_COMMIT);
       return head;
@@ -201,6 +203,7 @@ test('public launcher consumes the runtime receipt and publishes the scenario re
       assert.equal(receipt, manifest);
       assert.equal(head, SOURCE_COMMIT);
       assert.notEqual(dirs.author, dirs.receiver);
+      if (drift) observed = 'f'.repeat(40);
       return {
         authorReady: { processId: 1, peerId: 'a' }, receiverReady: { processId: 2, peerId: 'b' },
         numericId: '17', policyDigest: 'policy', successorDigest: 'head',
@@ -209,6 +212,7 @@ test('public launcher consumes the runtime receipt and publishes the scenario re
       };
     },
   });
+  await launch(false);
   assert.equal(build.mock.callCount(), 1);
   const proof = JSON.parse(readFileSync(artifact, 'utf8'));
   assert.equal(proof.runtimeBuildManifestDigest, manifest.manifestDigest);
@@ -216,6 +220,9 @@ test('public launcher consumes the runtime receipt and publishes the scenario re
   assert.equal(proof.catalog.headDigest, 'head');
   assert.equal(proof.verifiableMemory.graph, 'urn:public:17');
   assert.equal(proof.verifiableMemory.exactProjection, 'projection');
+  writeFileSync(artifact, 'prior evidence');
+  await assert.rejects(launch(true), /source changed during scenario/u);
+  assert.equal(readFileSync(artifact, 'utf8'), 'prior evidence');
 });
 
 test('both Gate 2 launch paths stop before manifest or scenario loading on HEAD drift', async () => {

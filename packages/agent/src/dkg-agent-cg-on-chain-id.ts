@@ -176,6 +176,9 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
         return { kind: 'unavailable', onChainId, detail: read.detail };
       }
     }
+    if (this.contextGraphStorageDiscovery?.hasPendingReplacement(onChainId)) {
+      return { kind: 'unavailable', onChainId, detail: 'Context Graph replacement is pending' };
+    }
     const facts = this.onChainContextGraphFacts.get(onChainId);
     // A matching storage read or a proven replacement installs fresh facts.
     // A timeout or a stale reply cannot revive the disputed event in place.

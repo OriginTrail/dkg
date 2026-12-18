@@ -442,7 +442,7 @@ export class ContextGraphStorageDiscovery {
         break;
       }
       if (result.checkpoint === 'skip') continue;
-      if (result.checkpoint === 'replace') pending.delete(record.contextGraphId);
+      if (result.checkpoint === 'replace' || result.checkpoint === 'verified') pending.delete(record.contextGraphId);
       if (result.checkpoint === 'replace' || result.checkpoint === 'verified') admitted = true;
       const existing = entries.get(record.contextGraphId);
       if (result.checkpoint === 'replace' || !existing || existing.observedAtBlock <= record.observedAtBlock) {
@@ -722,8 +722,8 @@ export function onChainContextGraphIdentityDiffers(
 }
 
 export function sameOnChainContextGraphFacts(
-  a: OnChainContextGraphFacts | undefined,
-  b: OnChainContextGraphFacts,
+  a: ObservedOnChainContextGraphFacts | undefined,
+  b: ObservedOnChainContextGraphFacts,
 ): boolean {
   return a !== undefined
     && a.nameHash === b.nameHash

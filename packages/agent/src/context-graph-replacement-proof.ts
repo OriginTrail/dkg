@@ -41,7 +41,9 @@ export async function compareSavedAnchor(
   hashes: Map<number, Promise<string | null>>, signal?: AbortSignal,
 ): Promise<'same' | 'replaced' | 'unknown'> {
   if (!saved.observedAtHash || saved.observedAtBlock === height) return 'same';
-  if (!chain.readContextGraphBlockHash) return 'unknown';
+  // A range-only adapter may still advance undisputed ordinary facts.
+  // A formerly proven fork must never lose its proof requirement.
+  if (!chain.readContextGraphBlockHash) return saved.forkFenced ? 'unknown' : 'same';
   const blockNumber = saved.observedAtBlock;
   let read = hashes.get(blockNumber);
   if (!read) {

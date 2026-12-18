@@ -620,3 +620,50 @@ it('drains delayed live conflict reads and discards their results during shutdow
   expect(await store.load()).toEqual(before);
   expect(Reflect.get(node, 'onChainContextGraphFacts').get(retired.contextGraphId).createdAt).toBe(retired.createdAt);
 });
+
+it('refreshes a legacy range-only adapter without letting a renamed slot through', async () => {
+  const { node, chain, page, store } = await setup(true, 'same-time');
+  const refresh = () => node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  Object.assign(chain, { readContextGraphBlockHash: undefined, readCanonicalContextGraphStorageEntry: undefined });
+  const read = vi.mocked(chain.readContextGraphStorageRange);
+  const active = { ...page.entries[0]!, active: false };
+  read.mockResolvedValueOnce({ ...page, entries: [active], anchorBlockNumber: page.anchorBlockNumber + 1 });
+  await refresh();
+  expect(await store.load()).toMatchObject({ entries: [{ active: false, observedAtBlock: page.anchorBlockNumber + 1 }] });
+  read.mockResolvedValueOnce({ ...page, entries: [{ ...active, nameHash: ethers.id('different') }],
+    anchorBlockHash: ethers.id('later'), anchorBlockNumber: page.anchorBlockNumber + 2 });
+  await refresh();
+  expect(await store.load()).toMatchObject({ entries: [{ nameHash: active.nameHash }], pending: [active.contextGraphId] });
+});
+
+it('clears a rejected fork on a confirmed exact return without resetting a healthy watermark', async () => {
+  const { node, chain, page, store, cursor, retired } = await setup(true);
+  const refresh = () => node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  const unsupported = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry')
+    .mockRejectedValue(new ContextGraphLiveAuthorityUnsupportedError('no canonical selector'));
+  await refresh();
+  expect(await store.load()).toMatchObject({ pending: [retired.contextGraphId] });
+  vi.mocked(chain.readContextGraphStorageRange).mockResolvedValueOnce({
+    ...page, entries: [retired], anchorBlockNumber: page.anchorBlockNumber + 1,
+  });
+  await refresh();
+  expect(await store.load()).not.toHaveProperty('pending');
+  expect(unsupported).toHaveBeenCalledTimes(1);
+  expect(cursor().watermark).toBe(19);
+});
+
+it('keeps numeric resolution unavailable during a failed rename reset, without changing local lookup', async () => {
+  const { node, chain, page, id, save } = await setup();
+  const slot = page.entries[0]!.contextGraphId;
+  const ref = '#' + slot;
+  const nameHash = ethers.id('renamed');
+  const before = node.lookupContextGraphOnChainIdReference(ref);
+  expect(node.getSubscribedContextGraphs().has(id)).toBe(true);
+  Reflect.get(chain, 'contextGraphs').get(BigInt(slot)).nameHash = nameHash;
+  save.mockRejectedValueOnce(new Error('pause rename'));
+  await expect(node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 })).rejects.toThrow('pause rename');
+  expect(await node.resolveContextGraphOnChainIdReference(ref)).toMatchObject({ kind: 'unavailable' });
+  expect(node.lookupContextGraphOnChainIdReference(ref)).toEqual(before);
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(await node.resolveContextGraphOnChainIdReference(ref)).toMatchObject({ kind: 'resolved', contextGraphId: nameHash });
+});

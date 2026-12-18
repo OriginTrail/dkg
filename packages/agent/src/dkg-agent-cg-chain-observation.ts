@@ -187,6 +187,19 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         if (admission === 'merge') return this.applyObservedGraphFacts(incoming, options, 'merge');
         const unchanged = () => this.onChainContextGraphFacts.get(record.contextGraphId) === previous;
         const saved = anchor.saved;
+        // A rejected competing row may be followed by the exact original
+        // at its saved canonical block. Preserve its progress without
+        // requiring the unsupported pinned lookup that rejected the fork.
+        if (anchor.pending && saved?.observedAtHash && record.observedAtHash === saved.observedAtHash
+          && record.observedAtBlock === saved.observedAtBlock
+          && previous && sameOnChainContextGraphFacts(previous, incoming)
+          && sameOnChainContextGraphFacts(onChainContextGraphFactsFromObservation(saved), incoming)
+          && await chain.isReceiptBlockFinalAndCanonical?.({
+            blockNumber: saved.observedAtBlock, blockHash: saved.observedAtHash,
+          }, { signal: anchor.signal })) {
+          anchor.signal?.throwIfAborted();
+          if (unchanged()) return { isNew: false, changed: false, checkpoint: 'verified' };
+        }
         const continuity = admission === 'verify' && saved
           ? await compareSavedAnchor(chain, saved, record.observedAtBlock, anchor.hashes, anchor.signal)
           : 'replaced';
