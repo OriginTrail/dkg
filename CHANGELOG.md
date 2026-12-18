@@ -105,6 +105,44 @@ token and keys after a store reset.
   anyone could buy it. The node still starts serving a service after a
   restart, and a price change of a listed service still takes effect from
   the next epoch. (#4253)
+- The marketplace contracts can take the protocol treasury fee on
+  purchases, and the marketplace settings move to `ParametersStorage`. A
+  network on the contracts 10.2.1 shipped (`ServiceSubscriptions` 1.4.0,
+  `PublishingConviction` 10.4.0, `ParametersStorage` 10.0.4) deploys these
+  together with `ServiceSubscriptions` 1.6.0 (#4267). (#4219)
+  - `ParametersStorage` 10.1.0 holds λ (`lambdaBps`), the batch bounds
+    (`maxItemsPerBatch`, `maxGroupsPerBatch`),
+    `maxBudgetsPerSubscription`, `subscriptionLeadEpochs` and
+    `baseServiceCapPerWindow`, each set by the Hub owner or a multisig
+    owner. `QueryInferenceStorage` 1.1.0, `ServiceSubscriptionsStorage`
+    1.3.0 and `ServiceSpendingStorage` 1.1.0 drop their own getters and
+    setters for these, except the two views nodes read,
+    `QueryInferenceStorage.batchState()` and
+    `ServiceSubscriptionsStorage.maxBudgetsPerSubscription()`, which keep
+    their signatures and answer from `ParametersStorage`. The deploy
+    redeploys `ParametersStorage` and initializes again every contract
+    that keeps its address. A value `deployments/parameters.json` does not
+    list for the network takes the new default, and the default ACK quorum
+    (`minimumRequiredSignatures`) is now 2 instead of 3.
+  - `ServiceSubscriptions` 1.5.0, `ServiceSubscriptionsWallet` 1.1.0 and
+    `PublishingConviction` 10.5.0 pay `protocolTreasuryFee` (300 bps by
+    default) of each funding and top-up to the treasury while
+    `ParametersStorage.protocolTreasury` is set, and emit
+    `SubscriptionFeePaid`. While no treasury is set, the fee is 0. An
+    account that `PublishingConviction` 10.0.8 or 10.1.0 scheduled in full
+    pays the fee only on what its top-up buffer pays, and once the
+    treasury's share may hold part of that account's base, its service
+    spends come from that buffer instead of its base.
+    `ServiceSubscriptions` adds `convictionStakingStorage()` and the wallet
+    adds `parametersStorage()`.
+  - Step 000 of the deploy refuses a run that would leave
+    `ServiceSubscriptions` 1.5.0 or later beside a `PublishingConviction`
+    older than 10.5.0, or the reverse, and a run that would leave these
+    builds beside a `ParametersStorage` older than 10.1.0.
+  - A 10.2.2 node lets a Conviction Account buy while a treasury is set
+    once these builds are registered. A 10.2.1 node refuses every account
+    purchase while a treasury is set, so set one only after the nodes that
+    buy from accounts run 10.2.2.
 - `ServiceSubscriptions` 1.6.0 first checks whether consent to a buyer
   grant was signed with the party's own key, and only then asks an address
   with code for an ERC-1271 answer. An account that delegates to code
@@ -168,10 +206,13 @@ token and keys after a store reset.
   times as long as the last save took, 50 ms to 5 s, instead of 50 ms; in
   a local test with 100,000 quads and 50 write bursts it saved once
   instead of six times, with 394 ms of CPU instead of 1,780 ms. A normal
-  stop still saves everything, but a crash or power loss can now lose
-  writes not yet saved, such as Working Memory edits, from up to about 5 s
-  plus one save, where it was about 50 ms. `store.options.flushDelayMs`
-  still sets a fixed delay instead. (#3960)
+  stop still saves everything, but a crash or power loss can lose the
+  newest writes, such as Working Memory edits, over a longer window. A
+  write is in the file once a save that starts after it ends: a write
+  that comes while a save runs waits for that save, then for the delay,
+  then for the next save. Where saves take 3 s, a crash can lose writes up
+  to about 11 s old. `store.options.flushDelayMs` still sets a fixed delay
+  instead. (#3960)
 - A read-graph build that fails now says where, at the end of its
   warning: the step, the batch (its member graphs, the triples counted
   for it, which window of a large member graph, which send of the
