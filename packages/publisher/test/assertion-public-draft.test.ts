@@ -1,7 +1,7 @@
 import { CG, AGENT, NAME, SCHEMA, DKG, ENTITY_1, ENTITY_2, ENTITY_3, makePublisher, q, key, seedDirtyDraft, seedShared, cleanupPullFixtures } from './_helpers/assertion-pull.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
-import { MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, contextGraphPrivateUri, createGraphKnowledgeAssetScope, generateEd25519Keypair, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
+import { ASSERTION_SEAL_PREDICATES, MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, contextGraphPrivateUri, createGraphKnowledgeAssetScope, generateEd25519Keypair, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { DKGPublisher, assertionScopedGraphUri } from '../src/index.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 
@@ -12,6 +12,17 @@ afterEach(async () => {
 
 
 describe('public offer draft replacement', () => {
+  it('rejects both attempts to create an unreserved offer without an allocator before writing', async () => {
+    const { publisher, store } = await makePublisher();
+    const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const before = await snapshot();
+    for (let i = 0; i < 2; i++) {
+      await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_1, SCHEMA, '"new"')]))
+        .rejects.toThrow('requires a KA allocator');
+      expect(await snapshot()).toEqual(before);
+    }
+  });
+
   it('keeps both draft partitions when a public edit encounters private content', async () => {
     const { publisher, store } = await makePublisher();
     await seedShared(publisher, store);
@@ -26,9 +37,14 @@ describe('public offer draft replacement', () => {
 
   it('preserves a shared offer and existing WM on bad terms or an atomic store rejection', async () => {
     const { publisher, store } = await makePublisher();
-    await seedShared(publisher, store);
+    const prior = await seedShared(publisher, store);
+    const archive = contextGraphAssertionUri(CG, AGENT, NAME) + '/_recovery_seal/swm';
+    const readArchive = () => store.query(`SELECT ?p ?o WHERE {
+      GRAPH <${contextGraphPrivateUri(CG)}> { <${archive}> ?p ?o }
+    } ORDER BY ?p ?o`);
     await seedDirtyDraft(publisher, store, [q(ENTITY_1, SCHEMA, '"unsaved"')]);
     const snapshot = async () => [
+      await readArchive(),
       (await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort(),
       await store.query(`SELECT ?s ?p ?o WHERE {
         GRAPH <${contextGraphMetaUri(CG)}> { ?s ?p ?o }
@@ -42,6 +58,10 @@ describe('public offer draft replacement', () => {
     await expect(replace(SCHEMA)).rejects.toThrow('write refused');
     expect(await snapshot()).toEqual(before);
     await replace(SCHEMA);
+    expect(await readArchive()).toMatchObject({ type: 'bindings', bindings: expect.arrayContaining([{
+      p: ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT,
+      o: `"${prior.merkleRoot.slice(2)}"^^<http://www.w3.org/2001/XMLSchema#hexBinary>`,
+    }]) });
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual([key(q(ENTITY_3, SCHEMA, '"new"'))]);
   });
 
@@ -272,6 +292,13 @@ describe('public offer draft replacement', () => {
     expect(await snapshot()).toEqual(before);
     await store.delete([tentative]);
     await store.insert([confirmed]);
+    await store.delete([current]);
+    await expect(replace()).rejects.toThrow('confirmed VM');
+    const untyped = { ...current, object: JSON.stringify(String(scope.assertionVersion)) };
+    await store.insert([untyped]);
+    await expect(replace()).rejects.toThrow('confirmed VM');
+    await store.delete([untyped]);
+    await store.insert([current]);
     await expect(replace(wrong)).rejects.toThrow('Merkle mismatch');
     await expect(replace(vmPublicCopy.slice(1))).rejects.toThrow('triple-count mismatch');
     const other = { ...pointer, object: `"${'0'.repeat(64)}"` };

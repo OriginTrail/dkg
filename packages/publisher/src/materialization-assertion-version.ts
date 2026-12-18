@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { assertSafeIri } from '@origintrail-official/dkg-core';
+import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
+import { assertSafeIri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
 import type { TripleStore, QueryOptions } from '@origintrail-official/dkg-storage';
 
 const ASSERTION_VERSION = 'http://dkg.io/ontology/assertionVersion';
@@ -48,4 +49,23 @@ export async function readCurrentAssertionVersion(
     if (latest === undefined || version > latest) latest = version;
   }
   return latest;
+}
+
+/** Editing requires a single confirmed integer version. Materialization's
+ * permissive legacy maximum would let ambiguous evidence authorize an edit. */
+export async function readConfirmedAssertionVersion(
+  store: TripleStore, contextGraphId: string, ual: string,
+): Promise<string | undefined> {
+  const result = await store.query(`SELECT ?status ?version WHERE {
+    GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> {
+      <${assertSafeIri(ual)}> <http://dkg.io/ontology/status> ?status ;
+        <${ASSERTION_VERSION}> ?version .
+    }
+  }`);
+  if (result.type !== 'bindings' || result.bindings.length !== 1) return undefined;
+  const row = result.bindings[0];
+  if (row?.status !== '"confirmed"' || typeof row.version !== 'string') return undefined;
+  const version = parseRdfLiteralTerm(row.version);
+  if (version?.kind !== 'typed' || version.datatype !== 'http://www.w3.org/2001/XMLSchema#integer') return undefined;
+  return version.value;
 }

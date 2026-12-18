@@ -33,10 +33,19 @@ export interface ResolvedAssertionSource {
   payload: Awaited<ReturnType<typeof validateGraphScopedPayloadAgainstSeal>>;
 }
 
-/** Only a pull recovering a partial clear needs the active-seal subset check. */
+/** Pull and offer replacement must prove the same interrupted clear. */
 export async function verifyPullRecoverySeal(input: PullRecoveryProof): Promise<ResolvedAssertionSource | undefined> {
-  const { archived, activeSubjects, store, contextGraphId } = input;
-  if (!archived || !input.shareComplete) return undefined;
+  const { archived, store, contextGraphId, activeSubjects } = input;
+  if (!archived || !input.shareComplete || !await survivingSealMatches(store, contextGraphId, activeSubjects, archived)) return undefined;
+  const lifecycle = await readAssertionLifecycleRecord(
+    store, contextGraphId, input.agentAddress, input.name, input.subGraphName, 'strict-reservation',
+  );
+  return verifyDurableSharedSeal({ ...input, lifecycle });
+}
+
+export async function survivingSealMatches(
+  store: TripleStore, contextGraphId: string, activeSubjects: readonly string[], archived: ResolvedAssertionSource['loadedSeal'],
+): Promise<boolean> {
   // A partial clear can only REMOVE fields. Conflicting surviving fields may
   // belong to a newer finalized draft and must never authorize its replacement.
   const predicates = new Set<string>(Object.values(ASSERTION_SEAL_PREDICATES));
@@ -48,12 +57,9 @@ export async function verifyPullRecoverySeal(input: PullRecoveryProof): Promise<
       }`,
     );
     if (result.type !== 'quads' || result.quads.some((quad) => predicates.has(quad.predicate)
-      && !archivedTerms.has(JSON.stringify([quad.predicate, quad.object])))) return undefined;
+      && !archivedTerms.has(JSON.stringify([quad.predicate, quad.object])))) return false;
   }
-  const lifecycle = await readAssertionLifecycleRecord(
-    store, contextGraphId, input.agentAddress, input.name, input.subGraphName, 'strict-reservation',
-  );
-  return verifyDurableSharedSeal({ ...input, lifecycle });
+  return true;
 }
 
 export async function verifyDurableSharedSeal(input: Omit<PullRecoveryProof,

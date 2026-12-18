@@ -5,12 +5,20 @@ import {
   parseContextGraphAssertionUri,
 } from '../src/constants.js';
 import {
+  assertionSealArchiveSubjects,
   assertionScopedGraphParentUri,
   assertionScopedGraphUri,
 } from '../src/assertion-scoped-graphs.js';
 
 const PEER_ID = '12D3KooWLegacyPeer';
 const EVM_ADDRESS = '0x0000000000000000000000000000000000000001';
+
+it.each([undefined, 'reports'])('keeps both archive slots scoped to the exact assertion in %s', subgraph => {
+  const assertion = contextGraphAssertionUri('cg', PEER_ID, 'asset', subgraph);
+  expect(assertionSealArchiveSubjects(assertion)).toEqual({
+    original: assertion + '/_recovery_seal', shared: assertion + '/_recovery_seal/swm',
+  });
+});
 
 describe('historical assertion storage inverse', () => {
   it.each([undefined, 'reports'])('retains peer-ID placement with subgraph %s', (subGraphName) => {

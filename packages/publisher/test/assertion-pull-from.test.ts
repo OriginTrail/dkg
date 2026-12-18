@@ -192,6 +192,31 @@ describe('rootless assertionPullFrom', () => {
     expect(await store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o')).toEqual(before);
   });
 
+  it.each([false, true])('checks surviving seal fields before replacing interrupted SWM, conflict %s', async conflict => {
+    const { publisher, store } = await makePublisher();
+    await seedShared(publisher, store);
+    await interruptClear(publisher, store, 4);
+    const subject = contextGraphAssertionUri(CG, AGENT, NAME);
+    const graph = contextGraphMetaUri(CG);
+    const predicate = ASSERTION_SEAL_PREDICATES.AUTHOR_SCHEME_VERSION;
+    const original = subject + '/_recovery_seal';
+    await store.update(`WITH <${contextGraphPrivateUri(CG)}>
+      INSERT { <${original}> ?p ?o } WHERE { <${original}/swm> ?p ?o }`);
+    const next = [q(ENTITY_3, SCHEMA, '"Replacement"')];
+    const replace = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
+    if (conflict) {
+      await store.deleteByPattern({ graph, subject, predicate });
+      await store.insert([q(subject, predicate, '"2"^^<http://www.w3.org/2001/XMLSchema#integer>', graph)]);
+      const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+      const before = await snapshot();
+      await expect(replace()).rejects.toMatchObject({ code: 'KA_PROMOTE_RECOVERY_REQUIRED' });
+      expect(await snapshot()).toEqual(before);
+    } else {
+      await replace();
+      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(next.map(key));
+    }
+  });
+
   it('recovers when the completed lifecycle operation pointer was consumed (#3332)', async () => {
     const { publisher, store } = await makePublisher();
     await seedShared(publisher, store);
@@ -520,14 +545,23 @@ describe('rootless assertionPullFrom', () => {
     const stale = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory,
       createGraphKnowledgeAssetScope(prior.kaUal, prior.assertionVersion));
     await store.insert(prior.publicQuads.map(q => ({ ...q, graph: stale })));
-    const before = await publisher.assertionQuery(CG, NAME, AGENT);
+    const original = contextGraphAssertionUri(CG, AGENT, NAME) + '/_recovery_seal';
+    await store.update(`WITH <${contextGraphPrivateUri(CG)}>
+      DELETE { <${original}/swm> ?p ?o } INSERT { <${original}> ?p ?o } WHERE { <${original}/swm> ?p ?o }`);
     const meta = contextGraphMetaUri(CG);
+    const version = (n: bigint) => q(prior.kaUal, DKG + 'assertionVersion', `"${n}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta);
+    const current = BigInt(prior.assertionVersion);
     await store.insert([
       q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(prior.merkleRoot.slice(2)), meta),
       q(prior.kaUal, DKG + 'status', '"confirmed"', meta),
-      q(prior.kaUal, DKG + 'assertionVersion', `"${BigInt(prior.assertionVersion) + 1n}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta),
+      version(current),
     ]);
     const next = [q(ENTITY_3, SCHEMA, '"New"')];
+    await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
+    const before = await publisher.assertionQuery(CG, NAME, AGENT);
+    expect(before.map(key)).toEqual(next.map(key));
+    await store.delete([version(current)]);
+    await store.insert([version(current + 1n)]);
     await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next)).rejects.toThrow('confirmed VM');
     await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next, prior.publicQuads)).rejects.toThrow('confirmed VM');
     expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual(before);

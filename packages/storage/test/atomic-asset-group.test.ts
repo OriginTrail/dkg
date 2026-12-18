@@ -160,7 +160,13 @@ it.each(['oxigraph','blazegraph','sparql-http'] as const)('rejects invalid group
 it('renders a scoped single MODIFY and tracks insert-only and delete-only graphs', async () => {
   const store = new OxigraphStore();
   try {
-    const insert = [{ graph: 'urn:data:1', quads: asset(1, 'new').graphQuads }];
+    const quads = asset(1, 'new').graphQuads;
+    const insert = [quads];
+    for (const graph of ['', 'urn:other']) {
+      const mismatch = { ...quads[0]!, graph };
+      expect(() => renderScopedAtomicModify([{ graph: 'urn:meta' }], [[...quads, mismatch]])).toThrow(/one named graph/);
+    }
+    expect(() => renderScopedAtomicModify([{ graph: 'urn:meta' }], [[{ ...quads[0]!, graph: '' }]])).toThrow(/one named graph/);
     const plan = renderScopedAtomicModify([
       { graph: 'urn:meta', subjects: ['urn:asset:1'], predicates: ['urn:version'] },
     ], insert)!;
@@ -177,7 +183,7 @@ it('renders a scoped single MODIFY and tracks insert-only and delete-only graphs
     const result = await store.query(destinations);
     if (result.type !== 'bindings') throw new Error('Expected bindings');
     expect(result.bindings).toHaveLength(4);
-    expect(result.bindings).toEqual(expect.arrayContaining([...survivors, ...insert[0]!.quads].map(
+    expect(result.bindings).toEqual(expect.arrayContaining([...survivors, ...quads].map(
       ({ graph: g, subject: s, predicate: p, object: o }) => ({ g, s, p, o }),
     )));
     expect(() => renderScopedAtomicModify([{ graph: 'urn:meta', subjects: [] }], insert)).toThrow(/selector/);

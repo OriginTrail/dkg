@@ -2,17 +2,17 @@
 import { ethers } from 'ethers';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertSafeIri, assertSafeRdfTerm, isSafeIri,
-  contextGraphMetaUri, createGraphKnowledgeAssetScope,
+  createGraphKnowledgeAssetScope,
   knowledgeAssetLayerGraphUri, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
-import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
+import { readConfirmedAssertionVersion } from './materialization-assertion-version.js';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import type { AssertionSealArchive } from './assertion-seal-archive.js';
 import { matchesReservation, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
 import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
 import { draftDigest, RECEIPT, type SealTransition } from './assertion-public-draft-commit.js';
-import { validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
+import { survivingSealMatches, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
 const DKG = 'http://dkg.io/ontology/';
@@ -44,6 +44,7 @@ interface DraftInput {
   next: Quad[];
   graph: string;
   archive: AssertionSealArchive;
+  assertUnsealed(): Promise<void>;
   shareComplete(): Promise<boolean>;
   verifyShared(seal: LoadedSeal, operationId: string | undefined): Promise<ResolvedAssertionSource | undefined>;
   readPublic(graph: string): Promise<Quad[]>;
@@ -54,26 +55,10 @@ function unconfirmed() {
   return new Error('Offer source does not match the confirmed VM version and reservation');
 }
 
-async function confirmedVersion({ store, contextGraphId, lifecycle }: DraftInput): Promise<string> {
-  if (!lifecycle.reservedUal) throw unconfirmed();
-  const result = await store.query(`SELECT ?status ?version WHERE {
-    GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> {
-      <${assertSafeIri(lifecycle.reservedUal)}> <http://dkg.io/ontology/status> ?status ;
-        <http://dkg.io/ontology/assertionVersion> ?version .
-    }
-  }`);
-  if (result.type !== 'bindings' || result.bindings.length !== 1) throw unconfirmed();
-  const row = result.bindings[0];
-  if (row?.status !== '"confirmed"' || typeof row.version !== 'string') throw unconfirmed();
-  const version = parseRdfLiteralTerm(row.version);
-  if (version?.kind !== 'typed' || version.datatype !== 'http://www.w3.org/2001/XMLSchema#integer') throw unconfirmed();
-  return version.value;
-}
-
 type PriorSource = { layer: 'local' } | { layer: 'vm'; root: string } |
   { layer: 'swm'; retainedRoot?: string };
 type DraftPlan = { kind: 'reuse' } |
-  { kind: 'replace'; digest: string; transition: SealTransition; requireUnsealed: boolean };
+  { kind: 'replace'; digest: string; transition: SealTransition };
 
 function priorSource(phase: string | undefined, vm: string | undefined, swm: string | undefined, input: DraftInput): PriorSource {
   if (phase === '"promoted"') return { layer: 'swm' };
@@ -84,10 +69,8 @@ function priorSource(phase: string | undefined, vm: string | undefined, swm: str
   throw unconfirmed();
 }
 
-/** Run under the lifecycle lock. Validate every applicable layer before
- * comparing a sealed successor or a committed receipt with actual WM. */
-export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
-  const { contextGraphId, lifecycle, state } = input;
+function reopenState(input: DraftInput) {
+  const { lifecycle, state } = input;
   function single(predicate: string) {
     const rows = lifecycle.bindings.filter(row => row.p === predicate);
     if (rows.length > 1) throw unconfirmed();
@@ -99,6 +82,14 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
   const source = priorSource(phase, vm, swm, input);
   const active = input.seals.filter(candidate => input.activeSubjects.includes(candidate.subject));
   const sealedDraft = active.length > 0 && phase === '"created"' && state.kind === 'mutable';
+  return { source, active, sealedDraft, created: phase === '"created"', receipt: single(RECEIPT) };
+}
+
+/** Validate every applicable layer under the lifecycle lock before comparing
+ * a sealed successor or a committed receipt with actual WM. */
+export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
+  const { contextGraphId, lifecycle } = input;
+  const { source, active, sealedDraft, created, receipt } = reopenState(input);
   if (await assertionScopedHasQuads(input.store, input.graph, 'named-only')) throw new Error('Cannot replace a draft with named graphs');
   let current: Quad[] | undefined;
   for (const { seal } of active) {
@@ -116,13 +107,13 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
   }
   const transition = source.layer === 'swm' ? await sharedTransition(input, source.retainedRoot, sealedDraft)
     : source.layer === 'vm' ? await confirmedTransition(input, source.root) : {};
-  const requireUnsealed = source.layer === 'local' && !sealedDraft;
+  if (source.layer === 'local' && !sealedDraft) await input.assertUnsealed();
   const digest = JSON.stringify(draftDigest(input.next));
-  if (phase === '"created"' && (sealedDraft || single(RECEIPT) === digest)) {
+  if (created && (sealedDraft || receipt === digest)) {
     current ??= await input.readPublic(input.graph);
     if (JSON.stringify(draftDigest(current)) === digest) return { kind: 'reuse' };
   }
-  return { kind: 'replace', digest, transition, requireUnsealed };
+  return { kind: 'replace', digest, transition };
 }
 
 function* eligibleSeals(input: DraftInput) {
@@ -142,6 +133,8 @@ async function sharedTransition(input: DraftInput, retainedRoot: string | undefi
   const { state, archive } = input;
   const complete = await input.shareComplete();
   for (const { loaded, role, root } of eligibleSeals(input)) {
+    if (state.kind === 'swm-seal-unavailable' && (!complete || role === 'active'
+      || !await survivingSealMatches(input.store, input.contextGraphId, input.activeSubjects, loaded))) continue;
     if (sealedDraft && role === 'active') continue;
     // Discard clears the completion flag. Reopening still needs both the
     // retained pointer and a matching durable head, in either archive slot.
@@ -156,7 +149,10 @@ async function sharedTransition(input: DraftInput, retainedRoot: string | undefi
 
 async function confirmedTransition(input: DraftInput, expectedRoot: string): Promise<SealTransition> {
   const { contextGraphId, previous } = input;
-  const version = await confirmedVersion(input);
+  const ual = input.lifecycle.reservedUal;
+  if (!ual) throw unconfirmed();
+  const version = await readConfirmedAssertionVersion(input.store, contextGraphId, ual);
+  if (!version) throw unconfirmed();
   for (const { loaded, role, root, scope } of eligibleSeals(input)) {
     if (role === 'shared' || root !== expectedRoot || String(scope.assertionVersion) !== version) continue;
     const { seal } = loaded;

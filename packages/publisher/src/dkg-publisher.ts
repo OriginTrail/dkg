@@ -6435,12 +6435,12 @@ export class DKGPublisher implements Publisher {
     contextGraphId: string,
     name: string,
     agentAddress: string,
-    subGraphName?: string, layer: 'swm' | 'vm' = 'vm',
+    subGraphName?: string, layer: 'swm' | 'vm' = 'vm', subjects?: string[],
   ): Promise<Array<{ seal: AssertionSeal; subject: string; quads: Quad[] }>> {
     const metaGraph = contextGraphMetaUri(contextGraphId);
     const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
     const candidates: Array<{ subject: string; graph: string }> = [
-      ...(await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName))
+      ...(subjects ?? await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName))
         .map((subject) => ({ subject, graph: metaGraph })),
       ...archive.candidates(layer),
     ];
@@ -7612,7 +7612,7 @@ export class DKGPublisher implements Publisher {
         graph: metaGraph,
       });
     }
-    return { graphUri, metaGraph, lifecycleSubject, preserved, lifecycleQuads };
+    return { graphUri, metaGraph, lifecycleSubject, preserved, lifecycleQuads, kaNumber };
   }
 
   async assertionWrite(
@@ -7838,14 +7838,15 @@ export class DKGPublisher implements Publisher {
       const lifecycle = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, undefined, 'strict-reservation');
       if ((await this.privateStore.getKnowledgeAssetPrivateDraftTriples(contextGraphId, agentAddress, name)).length)
         throw new Error('Cannot replace a private draft with a public offer');
-      const activeSubjects = await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress);
+      const graph = this.wmGraphUriFromLifecycle(contextGraphId, agentAddress, name, undefined, lifecycle);
+      const activeSubjects = await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, undefined, graph);
       const archive = assertionSealArchive(contextGraphId, name, agentAddress);
       const readPublic = (graph: string) => this.assertionScopedQuads(graph);
       const readPrivate = (scope: GraphKnowledgeAssetScope) => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope);
       const plan = await planPublicDraft({
         store: this.store, contextGraphId, lifecycle, previous: copy, state, readPublic, readPrivate,
-        graph: this.wmGraphUriFromLifecycle(contextGraphId, agentAddress, name, undefined, lifecycle),
-        seals: await this.loadAssertionSeals(contextGraphId, name, agentAddress, undefined, 'swm'), next, activeSubjects,
+        graph, assertUnsealed: () => this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress),
+        seals: await this.loadAssertionSeals(contextGraphId, name, agentAddress, undefined, 'swm', activeSubjects), next, activeSubjects,
         archive,
         shareComplete: () => this.hasSwmShareComplete(contextGraphId, name, agentAddress),
         verifyShared: (archived, operationId) => verifyDurableSharedSeal({
@@ -7854,9 +7855,9 @@ export class DKGPublisher implements Publisher {
         }),
       });
       if (plan.kind === 'reuse') return;
-      if (plan.requireUnsealed) await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress);
       await this.withWriteLocks([assertionAllocationLockKey(contextGraphId, agentAddress, undefined)], async () => {
         const draft = await this.prepareAssertionDraft(contextGraphId, name, agentAddress, undefined, { lifecycle, allocateKaNumber });
+        if (draft.kaNumber === undefined) throw new Error('Public draft replacement requires a KA allocator');
         await commitPublicDraft(this.store, draft, next, plan.digest, activeSubjects, plan.transition, generateAssertionWrittenMetadata({
           contextGraphId, agentAddress, assertionName: name, assertionGraph: draft.graphUri,
           quadCount: next.length, timestamp: new Date(),

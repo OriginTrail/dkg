@@ -6,6 +6,7 @@ import {
   assertSafeIri,
   canonicalGraphScopedAuthorSealFromAssertionSealV1,
   computeCanonicalGraphScopedAuthorSealDigestV1,
+  assertionSealArchiveSubjects,
   contextGraphAssertionUri,
   contextGraphMetaUri,
   contextGraphPrivateUri,
@@ -98,8 +99,9 @@ async function resolveArchivedSeal<T extends { seal: AssertionSeal }>(
   params: ResolveDurableGraphScopedAuthorSealCandidateParamsV1, parse: SealParser<T>,
 ): Promise<T | undefined> {
   const assertionUris = assertionUriSpellingsV1(params);
-  const slots = ['/_recovery_seal/swm', '/_recovery_seal'];
-  const subjects = slots.flatMap(slot => assertionUris.map(uri => `<${assertSafeIri(uri + slot)}>`));
+  const archives = assertionUris.map(uri => ({ uri, ...assertionSealArchiveSubjects(uri) }));
+  const slots = ['shared', 'original'] as const;
+  const subjects = slots.flatMap(slot => archives.map(archive => `<${assertSafeIri(archive[slot])}>`));
   const recoveryGraph = params.subGraphName === undefined
     ? contextGraphPrivateUri(params.contextGraphId)
     : contextGraphSubGraphPrivateUri(params.contextGraphId, params.subGraphName);
@@ -113,9 +115,10 @@ async function resolveArchivedSeal<T extends { seal: AssertionSeal }>(
   for (const slot of slots) {
     // Never combine fields from two slots, or disambiguate conflicting owner
     // spellings within a slot by choosing whichever happens to match.
-    const candidates = assertionUris.flatMap(assertionUri => {
+    const candidates = archives.flatMap(archive => {
+      const assertionUri = archive.uri;
       const candidate = parse(
-        sealQuads.filter(quad => quad.subject === assertionUri + slot)
+        sealQuads.filter(quad => quad.subject === archive[slot])
           .map(quad => ({ ...quad, subject: assertionUri })),
         assertionUri,
       );

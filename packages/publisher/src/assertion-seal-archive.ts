@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  ASSERTION_SEAL_PREDICATES, contextGraphAssertionUri, contextGraphPrivateUri, contextGraphSubGraphPrivateUri,
+  ASSERTION_SEAL_PREDICATES, assertionSealArchiveSubjects, contextGraphAssertionUri, contextGraphPrivateUri, contextGraphSubGraphPrivateUri,
 } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
 
@@ -12,8 +12,9 @@ const fields = new Set<string>(sealPredicates);
 export function assertionSealArchive(contextGraphId: string, name: string, agentAddress: string, subGraphName?: string) {
   const graph = subGraphName
     ? contextGraphSubGraphPrivateUri(contextGraphId, subGraphName) : contextGraphPrivateUri(contextGraphId);
-  const original = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName) + '/_recovery_seal';
-  const shared = original + '/swm';
+  const { original, shared } = assertionSealArchiveSubjects(
+    contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName),
+  );
   function role(subject: string) {
     return subject === shared ? 'shared' : subject === original ? 'original' : 'active';
   }

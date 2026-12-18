@@ -39,7 +39,7 @@ export async function commitPublicDraft(
     { graph }, { graph: meta, subjects: [subject] },
     { graph: meta, subjects: activeSubjects, predicates: sealPredicates },
   ];
-  const inserts = [{ graph, quads: next }, { graph: meta, quads: metadata }];
+  const inserts = [next.map(q => ({ ...q, graph })), metadata];
   if (sharedRoot !== undefined) {
     const previous = metadata.findIndex(q => q.subject === subject && q.predicate === SWM_CURRENT_ASSERTION_PRED);
     if (previous >= 0) metadata.splice(previous, 1);
@@ -47,7 +47,7 @@ export async function commitPublicDraft(
   }
   if (copy) {
     deletes.push(copy.delete);
-    inserts.push(copy.insert);
+    inserts.push(copy.insert.quads);
   }
   const plan = renderScopedAtomicModify(deletes, inserts);
   if (!plan) throw new Error('Public draft transaction too large');

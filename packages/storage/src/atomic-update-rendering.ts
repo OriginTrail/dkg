@@ -46,7 +46,7 @@ export interface AtomicDeleteScope {
  * its own branch. The seed solution inserts even on the first write. */
 export function renderScopedAtomicModify(
   deletes: readonly AtomicDeleteScope[],
-  inserts: readonly { graph: string; quads: readonly Quad[] }[],
+  inserts: readonly (readonly Quad[])[],
 ) {
   function values(name: string, terms: readonly string[] | undefined) {
     if (!terms) return '';
@@ -59,7 +59,11 @@ export function renderScopedAtomicModify(
     const pattern = `GRAPH <${assertSafeIri(graph)}> { ${s} ${p} ?o${index} }`;
     return { pattern, where: values(s, subjects) + values(p, predicates) + pattern };
   });
-  const writes = inserts.filter(group => group.quads.length);
+  const writes = inserts.filter(group => group.length).map(quads => {
+    const graph = quads[0]!.graph;
+    if (!graph || quads.some(q => q.graph !== graph)) throw new Error('Expected one named graph per atomic insert group');
+    return { graph, quads };
+  });
   if (!scopes.length || !writes.length) throw new Error('Atomic replacement requires deletes and inserts');
   const blocks = writes.map(({ graph, quads }) => {
     assertQuadLiteralsMutf8Safe(quads, { label: 'atomic replacement' });
