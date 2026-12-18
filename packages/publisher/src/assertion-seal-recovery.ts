@@ -36,7 +36,7 @@ export interface ResolvedAssertionSource {
 /** Pull and offer replacement must prove the same interrupted clear. */
 export async function verifyPullRecoverySeal(input: PullRecoveryProof): Promise<ResolvedAssertionSource | undefined> {
   const { archived, store, contextGraphId, activeSubjects } = input;
-  if (!archived || !input.shareComplete || !await survivingSealMatches(store, contextGraphId, activeSubjects, archived)) return undefined;
+  if (!archived || !await survivingSealMatches(store, contextGraphId, activeSubjects, archived, input.shareComplete)) return undefined;
   const lifecycle = await readAssertionLifecycleRecord(
     store, contextGraphId, input.agentAddress, input.name, input.subGraphName, 'strict-reservation',
   );
@@ -44,8 +44,9 @@ export async function verifyPullRecoverySeal(input: PullRecoveryProof): Promise<
 }
 
 export async function survivingSealMatches(
-  store: TripleStore, contextGraphId: string, activeSubjects: readonly string[], archived: ResolvedAssertionSource['loadedSeal'],
+  store: TripleStore, contextGraphId: string, activeSubjects: readonly string[], archived: ResolvedAssertionSource['loadedSeal'], complete: boolean,
 ): Promise<boolean> {
+  if (!complete) return false;
   // A partial clear can only REMOVE fields. Conflicting surviving fields may
   // belong to a newer finalized draft and must never authorize its replacement.
   const predicates = new Set<string>(Object.values(ASSERTION_SEAL_PREDICATES));

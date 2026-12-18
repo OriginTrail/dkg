@@ -126,9 +126,15 @@ async function resolveArchivedSeal<T extends { seal: AssertionSeal }>(
     });
     if (candidates.length > 1) throw new Error('durable assertion has ambiguous archived author seal subjects');
     const candidate = candidates[0];
-    if (candidate && (params.sealDigest === undefined || sealDigestOf(candidate.seal) === params.sealDigest)) {
-      matches.push(candidate);
+    if (!candidate) continue;
+    if (params.sealDigest !== undefined) {
+      // A legacy seal may parse without the reserved ID required for a V1
+      // digest. It cannot prove this request or disqualify the other slot.
+      try {
+        if (sealDigestOf(candidate.seal) !== params.sealDigest) continue;
+      } catch { continue; }
     }
+    matches.push(candidate);
   }
   if (matches.length > 1 && params.sealDigest === undefined) {
     throw new Error('durable assertion needs an exact digest to select between archive slots');

@@ -1883,6 +1883,8 @@ WHERE  { GRAPH <${metaGraph}> { OPTIONAL { <${lifecycleUri}> <${pred}> ?old } } 
 }
 
 export interface AssertionCreatedMeta {
+  /** Already-resolved WM location when a legacy peer owns a signer-backed reservation. */
+  assertionGraph?: string;
   contextGraphId: string;
   agentAddress: string;
   assertionName: string;
@@ -1914,9 +1916,9 @@ export function generateAssertionCreatedMetadata(meta: AssertionCreatedMeta, opt
   // Uniform layout: the assertionGraph pointer must name the SAME per-KA WM graph the
   // data is written to (else _meta-driven discovery/promote follows an empty name-keyed
   // graph). Number-keyed once the KA has an identity (D1), else legacy name-keyed.
-  const graphUri = meta.kaNumber !== undefined
+  const graphUri = meta.assertionGraph ?? (meta.kaNumber !== undefined
     ? contextGraphLayerUri(meta.contextGraphId, MemoryLayer.WorkingMemory, meta.agentAddress, meta.kaNumber, meta.subGraphName)
-    : contextGraphAssertionUri(meta.contextGraphId, meta.agentAddress, meta.assertionName, meta.subGraphName);
+    : contextGraphAssertionUri(meta.contextGraphId, meta.agentAddress, meta.assertionName, meta.subGraphName));
   const agentUri = agentDid(meta.agentAddress);
   const eventUri = `${subject}/event/${nextEventId()}`;
 

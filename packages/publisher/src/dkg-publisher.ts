@@ -130,7 +130,7 @@ import {
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
-import { assertionSealArchive, sealPredicates } from './assertion-seal-archive.js';
+import { assertionSealArchive, provesConfirmedVersion, sealPredicates, writeSealArchive } from './assertion-seal-archive.js';
 import { verifyDurableSharedSeal, verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
@@ -6456,14 +6456,15 @@ export class DKGPublisher implements Publisher {
         }`,
       );
       const quads = result.type === 'quads' ? result.quads : [];
-      try {
-        const seal = parseAssertionSealQuads(quads, subject);
-        if (seal) loaded.push({ seal, subject, quads });
-      } catch {
-        // A complete recovery archive may coexist with a torn active-seal
-        // deletion after a crash. Ignore only the unusable candidate; the
-        // source payload is still verified against whichever complete seal wins.
-      }
+      let seal: AssertionSeal | null | undefined;
+      try { seal = parseAssertionSealQuads(quads, subject); }
+      catch { continue; } // Torn active clear. The exact payload is still checked below.
+      if (!seal) continue;
+      if (layer === 'vm' && archive.role(subject) === 'shared') {
+        if (await provesConfirmedVersion(this.store, contextGraphId, agentAddress, name, subGraphName, seal)) {
+          loaded.unshift({ seal, subject, quads });
+        }
+      } else loaded.push({ seal, subject, quads });
     }
     return loaded;
   }
@@ -6479,10 +6480,7 @@ export class DKGPublisher implements Publisher {
   ): Promise<Quad[]> {
     const plan = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName).plan(loaded, layer);
     if (!plan) return loaded.quads;
-    for (const predicate of plan.delete.predicates) {
-      await this.deleteStoreByPatternWithoutCount({ graph: plan.delete.graph, subject: plan.delete.subjects[0], predicate });
-    }
-    await this.store.insert(plan.insert.quads);
+    await writeSealArchive(this.store, plan, pattern => this.deleteStoreByPatternWithoutCount(pattern));
     return plan.insert.quads;
   }
 
@@ -7592,10 +7590,10 @@ export class DKGPublisher implements Publisher {
 
     // Uniform layout: WM data lives in the per-KA graph keyed by {number} once the KA
     // has an identity (D1). Now that the number is known, build + create that graph.
-    const graphUri = kaNumber !== undefined
-      ? contextGraphLayerUri(contextGraphId, MemoryLayer.WorkingMemory, agentAddress, kaNumber, subGraphName)
-      : contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
+    const graphUri = this.wmGraphUriFromLifecycle(contextGraphId, agentAddress, name, subGraphName,
+      hasPreservedKaId ? lifecycle : { ...lifecycle, number: kaNumber, reservedUal });
     const lifecycleQuads = generateAssertionCreatedMetadata({
+      assertionGraph: graphUri,
       contextGraphId,
       agentAddress,
       assertionName: name,

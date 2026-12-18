@@ -2,6 +2,7 @@
 import { ethers } from 'ethers';
 import { type GraphKnowledgeAssetScope, assertSafeIri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
+import { SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 export interface AssertionLifecycleRecord {
@@ -9,6 +10,22 @@ export interface AssertionLifecycleRecord {
   readonly hasKaId: boolean;
   readonly number?: bigint;
   readonly reservedUal?: string;
+}
+
+export const PUBLIC_DRAFT_RECEIPT = 'http://dkg.io/ontology/publicDraftDigest';
+
+/** Read a single exact value for each fact used in a replacement decision. */
+export function publicDraftFacts(record: AssertionLifecycleRecord) {
+  function single(predicate: string) {
+    const rows = record.bindings.filter(row => row.p === predicate);
+    if (rows.length > 1) throw new Error('Offer source does not match the confirmed VM version and reservation');
+    return rows[0]?.o;
+  }
+  const raw = single('http://dkg.io/ontology/state');
+  const phase = raw === '"created"' ? 'created' : raw === '"promoted"' ? 'promoted'
+    : raw === '"discarded"' ? 'discarded' : 'other';
+  return { phase, vm: single(VM_CURRENT_ASSERTION_PRED), swm: single(SWM_CURRENT_ASSERTION_PRED),
+    receipt: single(PUBLIC_DRAFT_RECEIPT) } as const;
 }
 
 export function matchesReservation(record: AssertionLifecycleRecord, scope: GraphKnowledgeAssetScope): boolean {

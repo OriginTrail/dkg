@@ -8,14 +8,12 @@ import {
 import { readConfirmedAssertionVersion } from './materialization-assertion-version.js';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import type { AssertionSealArchive } from './assertion-seal-archive.js';
-import { matchesReservation, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
 import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
-import { draftDigest, RECEIPT, type SealTransition } from './assertion-public-draft-commit.js';
+import { draftDigest, type SealTransition } from './assertion-public-draft-commit.js';
 import { survivingSealMatches, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
-import { SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
-const DKG = 'http://dkg.io/ontology/';
 type LoadedSeal = ResolvedAssertionSource['loadedSeal'];
 
 export function validatePublicDraft(quads: readonly Quad[]): Quad[] {
@@ -60,29 +58,23 @@ type PriorSource = { layer: 'local' } | { layer: 'vm'; root: string } |
 type DraftPlan = { kind: 'reuse' } |
   { kind: 'replace'; digest: string; transition: SealTransition };
 
-function priorSource(phase: string | undefined, vm: string | undefined, swm: string | undefined, input: DraftInput): PriorSource {
-  if (phase === '"promoted"') return { layer: 'swm' };
-  if (phase === '"created"' && swm && swm !== vm) return { layer: 'swm', retainedRoot: swm };
+function priorSource({ phase, vm, swm }: ReturnType<typeof publicDraftFacts>, input: DraftInput): PriorSource {
+  if (phase === 'promoted') return { layer: 'swm' };
+  if (phase === 'created' && swm && swm !== vm) return { layer: 'swm', retainedRoot: swm };
   if (input.state.kind !== 'mutable') throw unconfirmed();
   if (vm) return { layer: 'vm', root: vm };
-  if (!input.lifecycle.bindings.length || phase === '"created"' || phase === '"discarded"') return { layer: 'local' };
+  if (!input.lifecycle.bindings.length || phase === 'created' || phase === 'discarded') return { layer: 'local' };
   throw unconfirmed();
 }
 
 function reopenState(input: DraftInput) {
   const { lifecycle, state } = input;
-  function single(predicate: string) {
-    const rows = lifecycle.bindings.filter(row => row.p === predicate);
-    if (rows.length > 1) throw unconfirmed();
-    return rows[0]?.o;
-  }
-  const phase = single(DKG + 'state');
-  const vm = single(VM_CURRENT_ASSERTION_PRED);
-  const swm = single(SWM_CURRENT_ASSERTION_PRED);
-  const source = priorSource(phase, vm, swm, input);
+  const facts = publicDraftFacts(lifecycle);
+  const { phase, receipt } = facts;
+  const source = priorSource(facts, input);
   const active = input.seals.filter(candidate => input.activeSubjects.includes(candidate.subject));
-  const sealedDraft = active.length > 0 && phase === '"created"' && state.kind === 'mutable';
-  return { source, active, sealedDraft, created: phase === '"created"', receipt: single(RECEIPT) };
+  const sealedDraft = active.length > 0 && phase === 'created' && state.kind === 'mutable';
+  return { source, active, sealedDraft, created: phase === 'created', receipt };
 }
 
 /** Validate every applicable layer under the lifecycle lock before comparing
@@ -133,15 +125,15 @@ async function sharedTransition(input: DraftInput, retainedRoot: string | undefi
   const { state, archive } = input;
   const complete = await input.shareComplete();
   for (const { loaded, role, root } of eligibleSeals(input)) {
-    if (state.kind === 'swm-seal-unavailable' && (!complete || role === 'active'
-      || !await survivingSealMatches(input.store, input.contextGraphId, input.activeSubjects, loaded))) continue;
+    if (state.kind === 'swm-seal-unavailable' && (role === 'active'
+      || !await survivingSealMatches(input.store, input.contextGraphId, input.activeSubjects, loaded, complete))) continue;
     if (sealedDraft && role === 'active') continue;
     // Discard clears the completion flag. Reopening still needs both the
     // retained pointer and a matching durable head, in either archive slot.
     const retained = role !== 'active' && state.kind === 'mutable' && retainedRoot === root;
     if (!complete && !retained && !(sealedDraft && role === 'shared')) continue;
     const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined);
-    if (proof) return { copy: archive.plan(proof.loadedSeal, 'swm'), sharedRoot: root };
+    if (proof) return { copy: archive.plan(proof.loadedSeal, 'swm'), sharedRoot: ethers.hexlify(loaded.seal.merkleRoot) };
   }
   if (state.kind === 'swm-seal-unavailable') throw state.error;
   throw new Error('Cannot verify the current SWM offer');
@@ -154,7 +146,7 @@ async function confirmedTransition(input: DraftInput, expectedRoot: string): Pro
   const version = await readConfirmedAssertionVersion(input.store, contextGraphId, ual);
   if (!version) throw unconfirmed();
   for (const { loaded, role, root, scope } of eligibleSeals(input)) {
-    if (role === 'shared' || root !== expectedRoot || String(scope.assertionVersion) !== version) continue;
+    if (root !== expectedRoot || String(scope.assertionVersion) !== version) continue;
     const { seal } = loaded;
     const layer = await readExactAssertionLayer({
       contextGraphId, sourceLayer: 'vm', readPublicQuads: input.readPublic, readPrivateQuads: input.readPrivate,
@@ -163,7 +155,8 @@ async function confirmedTransition(input: DraftInput, expectedRoot: string): Pro
     try {
       await layer.validate();
     } catch (error) {
-      if (!previous) throw error;
+      // A shared-only proof needs live VM payload as well as exact confirmation.
+      if (!previous || role === 'shared') throw error;
       await validateGraphScopedPayloadAgainstSeal(seal, previous, [], 'local-vm-copy');
     }
     return { copy: input.archive.plan(loaded, 'vm') };

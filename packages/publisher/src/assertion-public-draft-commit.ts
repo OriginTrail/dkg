@@ -6,10 +6,11 @@ import {
   type Quad, type TripleStore,
 } from '@origintrail-official/dkg-storage';
 import { sealPredicates, type AssertionSealArchive } from './assertion-seal-archive.js';
-import { SWM_CURRENT_ASSERTION_PRED } from './metadata.js';
+import { PUBLIC_DRAFT_RECEIPT as RECEIPT } from './assertion-lifecycle-record.js';
+import { assertionLayerPointerQuad, SWM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
 const DKG = 'http://dkg.io/ontology/';
-export const RECEIPT = DKG + 'publicDraftDigest';
+
 
 export function draftDigest(rows: Quad[]) {
   const terms = rows.map(q => JSON.stringify([q.subject, q.predicate, canonicalizeRdfObjectTerm(q.object)]));
@@ -43,7 +44,7 @@ export async function commitPublicDraft(
   if (sharedRoot !== undefined) {
     const previous = metadata.findIndex(q => q.subject === subject && q.predicate === SWM_CURRENT_ASSERTION_PRED);
     if (previous >= 0) metadata.splice(previous, 1);
-    metadata.push({ subject, predicate: SWM_CURRENT_ASSERTION_PRED, graph: meta, object: sharedRoot });
+    metadata.push(assertionLayerPointerQuad(subject, SWM_CURRENT_ASSERTION_PRED, sharedRoot, meta));
   }
   if (copy) {
     deletes.push(copy.delete);

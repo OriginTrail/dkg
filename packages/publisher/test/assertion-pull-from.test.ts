@@ -227,10 +227,30 @@ describe('rootless assertionPullFrom', () => {
     await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).resolves.toMatchObject({ seededPublic: 2 });
   });
 
+  it('keeps the old archive, unrelated fields and active seal when atomic archival fails', async () => {
+    const { publisher, store } = await makePublisher();
+    await seedShared(publisher, store);
+    const graph = contextGraphPrivateUri(CG);
+    const archive = contextGraphAssertionUri(CG, AGENT, NAME) + '/_recovery_seal/swm';
+    const note = q(archive, 'urn:note', '"keep"', graph);
+    await store.insert([note, q(archive, ASSERTION_SEAL_PREDICATES.AUTHOR_SCHEME_VERSION, '"2"', graph)]);
+    const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const before = await snapshot();
+    const update = vi.spyOn(store, 'update').mockRejectedValueOnce(new Error('archive update rejected'));
+    await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).rejects.toThrow('archive update rejected');
+    expect(update.mock.calls[0][0]).toContain(archive);
+    expect(await snapshot()).toEqual(before);
+    update.mockRestore();
+    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    expect(await store.query(`ASK { GRAPH <${graph}> { <${archive}> <urn:note> "keep" } }`)).toMatchObject({ value: true });
+  });
+
   it.each(['delete', 'insert'])('retries failed archive replacement at %s without clearing the active seal (#3332)', async (stage) => {
     const { publisher, store } = await makePublisher();
     await seedShared(publisher, store);
     const archive = `${contextGraphAssertionUri(CG, AGENT, NAME)}/_recovery_seal/swm`;
+    // Force the compatibility path for stores without atomic MODIFY.
+    Object.defineProperty(store, 'atomicSparqlModify', { configurable: true, value: false });
     const originalDelete = store.deleteByPatternWithoutCount.bind(store);
     const originalInsert = store.insert.bind(store);
     const fault = stage === 'delete'
@@ -536,6 +556,26 @@ describe('rootless assertionPullFrom', () => {
     expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual([]);
     expect(new Set((await publisher.assertionQueryPrivate(CG, NAME, AGENT)).map(key)))
       .toEqual(new Set(finalized.privateQuads.map(key)));
+  });
+
+  it.each(['pull', 'renew'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {
+    const { publisher, store } = await makePublisher();
+    const prior = await seedShared(publisher, store);
+    const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory,
+      createGraphKnowledgeAssetScope(prior.kaUal, prior.assertionVersion));
+    const meta = contextGraphMetaUri(CG);
+    await store.insert([
+      ...prior.publicQuads.map(row => ({ ...row, graph: vm })),
+      q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(prior.merkleRoot.slice(2)), meta),
+      q(prior.kaUal, DKG + 'status', '"confirmed"', meta),
+      q(prior.kaUal, DKG + 'assertionVersion', `"${prior.assertionVersion}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta),
+    ]);
+    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    const next = [q(ENTITY_3, SCHEMA, '"renewed"')];
+    if (action === 'pull') await publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' });
+    else await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
+    expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort())
+      .toEqual((action === 'pull' ? prior.publicQuads : next).map(key).sort());
   });
 
   it('cannot reopen an archived seal when the same root is confirmed at a newer version', async () => {

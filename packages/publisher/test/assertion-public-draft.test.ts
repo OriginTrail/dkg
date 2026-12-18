@@ -23,6 +23,41 @@ describe('public offer draft replacement', () => {
     }
   });
 
+  it('keeps the signer-owned WM graph when the lifecycle belongs to a peer', async () => {
+    const { publisher, store } = await makePublisher();
+    const peer = '12D3KooWLegacyAuthor';
+    const reservedUal = `did:dkg:31337/${AGENT}/42`;
+    const scope = createGraphKnowledgeAssetScope(reservedUal, 1);
+    const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.WorkingMemory, scope);
+    await publisher.assertionCreate(CG, NAME, peer, undefined, {
+      allocateKaNumber: async () => ({ number: 42n, reservedUal }),
+    });
+    await store.insert([q(ENTITY_1, SCHEMA, '"old"', graph)]);
+    const next = [q(ENTITY_2, SCHEMA, '"new"')];
+    await publisher.assertionReplacePublicDraft(CG, NAME, peer, next);
+    expect(await publisher.wmGraphUri(CG, peer, NAME)).toBe(graph);
+    expect((await publisher.assertionQuery(CG, NAME, peer)).map(key)).toEqual(next.map(key));
+    expect(await store.query(`SELECT ?g WHERE { GRAPH <${contextGraphMetaUri(CG)}> {
+      <${assertionLifecycleUri(CG, peer, NAME)}> <${DKG}assertionGraph> ?g
+    } }`)).toMatchObject({ bindings: [{ g: graph }] });
+  });
+
+  it('rejects an altered sealed WM successor even with a valid SWM source', async () => {
+    const { publisher, store } = await makePublisher();
+    await seedShared(publisher, store);
+    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    await finalizeRootlessAssertionForTest({
+      publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT, assertionVersion: 2,
+    });
+    const graph = await publisher.wmGraphUri(CG, AGENT, NAME);
+    await store.insert([q(ENTITY_3, SCHEMA, '"damaged"', graph)]);
+    const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const before = await snapshot();
+    await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_2, SCHEMA, '"new"')]))
+      .rejects.toThrow(/triple-count mismatch/);
+    expect(await snapshot()).toEqual(before);
+  });
+
   it('keeps both draft partitions when a public edit encounters private content', async () => {
     const { publisher, store } = await makePublisher();
     await seedShared(publisher, store);

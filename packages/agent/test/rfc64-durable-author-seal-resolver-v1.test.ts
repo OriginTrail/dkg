@@ -1,5 +1,5 @@
 import {
-  GRAPH_KA_CONTENT_SCOPE_VERSION,
+  ASSERTION_SEAL_PREDICATES, GRAPH_KA_CONTENT_SCOPE_VERSION,
   canonicalGraphScopedAuthorSealFromAssertionSealV1,
   computeCanonicalGraphScopedAuthorSealDigestV1,
   buildAssertionSealQuads,
@@ -201,5 +201,26 @@ it('selects either coexisting archive by exact digest and refuses an unqualified
     await expect(resolveArchivedGraphScopedAuthorSealCandidateV1(params)).rejects.toThrow(/exact digest/);
     await expect(resolveArchivedGraphScopedAuthorSealCandidateV1({ ...params, sealDigest: `0x${'ff'.repeat(32)}` }))
       .resolves.toBeUndefined();
+  } finally { await store.close(); }
+});
+
+it.each(['', '/swm'])('recovers the exact digest beside an unconvertible slot %s', async badSlot => {
+  const store = new OxigraphStore();
+  try {
+    const good = sealQuads(LOWERCASE_AUTHOR);
+    const other = sealQuads(LOWERCASE_AUTHOR, 2n).filter(q => q.predicate !== ASSERTION_SEAL_PREDICATES.RESERVED_KA_ID);
+    expect((await resolve(other))!.seal.reservedKaId).toBeUndefined();
+    const { seal } = (await resolve(good))!;
+    const sealDigest = computeCanonicalGraphScopedAuthorSealDigestV1(canonicalGraphScopedAuthorSealFromAssertionSealV1(seal));
+    const params = { store, contextGraphId: CONTEXT_GRAPH_ID, agentAddress: LOWERCASE_AUTHOR,
+      assertionCoordinate: ASSERTION_COORDINATE, source: 'test.owed.legacy', sealDigest };
+    const archive = (rows: Quad[], suffix: string) => rows.map(q => ({
+      ...q, graph: contextGraphPrivateUri(CONTEXT_GRAPH_ID), subject: q.subject + '/_recovery_seal' + suffix,
+    }));
+    const slot = badSlot ? '' : '/swm';
+    await store.insert([...archive(good, slot), ...archive(other, badSlot)]);
+    expect((await resolveArchivedGraphScopedAuthorSealCandidateV1(params))?.seal).toEqual(seal);
+    await store.insert(archive(sealQuads(CHECKSUMMED_AUTHOR, 2n), slot));
+    await expect(resolveArchivedGraphScopedAuthorSealCandidateV1(params)).rejects.toThrow(/ambiguous archived/);
   } finally { await store.close(); }
 });
