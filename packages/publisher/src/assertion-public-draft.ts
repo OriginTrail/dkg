@@ -8,7 +8,7 @@ import {
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import type { AssertionSealArchive } from './assertion-seal-archive.js';
 import { matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
-import { confirmedVmMatcher, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
+import { confirmedVmMatcher, displacedVmCopy, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
 import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
 import { draftReceipt, type SealTransition } from './assertion-public-draft-commit.js';
 import { survivingSealMatches, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
@@ -134,7 +134,14 @@ async function sharedTransition(
     const retained = role !== 'active' && state.kind === 'mutable' && retainedRoot === root;
     if (!complete && !retained && !(sealedDraft && role === 'shared')) continue;
     const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined);
-    if (proof) return { kind: 'shared', copy: archive.plan(proof.loadedSeal, 'swm'), root: ethers.hexlify(loaded.seal.merkleRoot) };
+    if (proof) {
+      const copy = archive.plan(proof.loadedSeal, 'swm');
+      const preserve = copy && await displacedVmCopy({
+        store: input.store, contextGraphId: input.contextGraphId,
+        readPublicQuads: input.readPublic, readPrivateQuads: input.readPrivate,
+      }, archive, input.lifecycle, input.seals);
+      return { kind: 'shared', copy, preserve, root: ethers.hexlify(loaded.seal.merkleRoot) };
+    }
     // Only a committed draft may outlive its prior SWM projection. Never
     // treat a partial, changed or private projection as retired.
     if (retained && receipt) {

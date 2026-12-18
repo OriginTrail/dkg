@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
-import { PrivateContentStore, GraphManager } from '@origintrail-official/dkg-storage';
+import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { OXIGRAPH_VERSION } from '../src/daemon/oxigraph-binary.js';
+import { startManagedOxigraph } from '../src/daemon/oxigraph-managed.js';
+import { freePort } from './fixtures/oxigraph-server-real-fixture.js';
+import { createTripleStore, PrivateContentStore, GraphManager } from '@origintrail-official/dkg-storage';
 import { expect, it, vi } from 'vitest';
 // Avoid loading a second copy of the agent via the daemon readiness timer.
 vi.mock('../src/daemon/context-graph-readiness-repeat.js', () => ({ CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS: [] }));
@@ -8,8 +14,28 @@ import { createAgent } from '../../agent/test/_helpers/memory-layers.js';
 import { offerAssetsIn, publishOfferAsset } from '../src/daemon/marketplace-context-graph.js';
 import { serviceOfferQuads, serviceIdOf } from '@origintrail-official/dkg-marketplace';
 
-it('reopens the same named marketplace asset after successive confirmed updates', async () => {
-  const agent = await createAgent('RenewOffers');
+// Same checksum-pinned native fixture as okf-subgraph-roundtrip. The normal
+// run covers embedded storage. Set DKG_TEST_OXIGRAPH_BINARY for managed HTTP.
+it('reopens the same named marketplace asset after successive confirmed updates', async ({ onTestFinished }) => {
+  let managed: Awaited<ReturnType<typeof startManagedOxigraph>>;
+  const binary = process.env.DKG_TEST_OXIGRAPH_BINARY;
+  if (binary) {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-offer-native-'));
+    onTestFinished(async () => {
+      await managed?.handle.stop();
+      await rm(root, { recursive: true, force: true });
+    });
+    const cacheDir = join(root, 'native-cache');
+    await mkdir(cacheDir);
+    await copyFile(binary, join(cacheDir, `oxigraph-v${OXIGRAPH_VERSION}${process.platform === 'win32' ? '.exe' : ''}`));
+    managed = await startManagedOxigraph({
+      config: { store: { backend: 'oxigraph-server', options: {
+        port: await freePort(), cacheDir, location: join(root, 'native-data'),
+      } } }, dataDir: root, log: () => {},
+    });
+    if (!managed) throw new Error('native managed store did not start');
+  }
+  const agent = await createAgent('RenewOffers', managed ? { store: await createTripleStore(managed.storeConfig) } : {});
   const cg = 'offers-renewal';
   await agent.createContextGraph({ id: cg, name: 'Offer renewal' });
   await agent.registerContextGraph(cg);

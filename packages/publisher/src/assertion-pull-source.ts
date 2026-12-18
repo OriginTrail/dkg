@@ -67,6 +67,22 @@ export async function confirmedVmMatcher(store: TripleStore, contextGraphId: str
     && matchesReservation(lifecycle, createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion));
 }
 
+// Before reusing the shared slot, preserve a confirmed predecessor stranded
+// there by a previous SWM pull. Never upgrade an unverified shared-only seal.
+export async function displacedVmCopy(
+  input: Pick<PullSourceInput, 'store' | 'contextGraphId' | 'subGraphName' | 'readPublicQuads' | 'readPrivateQuads'>,
+  archive: ReturnType<typeof assertionSealArchive>, lifecycle: AssertionLifecycleRecord,
+  candidates: ResolvedAssertionSource['loadedSeal'][],
+) {
+  const shared = candidates.find(row => archive.role(row.subject) === 'shared');
+  if (!shared) return;
+  const matches = await confirmedVmMatcher(input.store, input.contextGraphId, lifecycle);
+  if (!matches?.(shared.seal) || candidates.some(row => archive.role(row.subject) === 'original' && matches(row.seal))) return;
+  const scope = createGraphKnowledgeAssetScope(shared.seal.kaUal!, shared.seal.assertionVersion!);
+  await (await readExactAssertionLayer({ ...input, sourceLayer: 'vm' }, shared.seal, scope)).validate();
+  return archive.plan(shared, 'vm');
+}
+
 /** Normal and recovered pulls return the same complete, validated source. */
 export async function resolveAssertionPullSource(input: PullSourceInput): Promise<ResolvedAssertionSource> {
   const { contextGraphId, name, agentAddress, subGraphName, sourceLayer, state } = input;

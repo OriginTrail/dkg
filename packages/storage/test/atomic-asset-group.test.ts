@@ -237,7 +237,10 @@ it('checks payload changes independently of the lifecycle subject in a scoped MO
     await replace([]);
     await replace(current);
     expect(await read()).toMatchObject({ bindings: [{ o: '"after"' }, { o: '"before"' }] });
+    await store.delete(append);
     await replace([...current, ...append]);
+    expect(await read()).toMatchObject({ bindings: [{ o: '"before"' }] });
+    await replace(current);
     expect(await read()).toMatchObject({ bindings: [{ o: '"winner"' }] });
   } finally { await store.close(); }
 });

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from 'node:crypto';
+import { ASSERTION_NAMED_GRAPH_PREFIX } from './assertion-scoped-graphs.js';
 import { ethers } from 'ethers';
 import { canonicalizeRdfObjectTerm } from '@origintrail-official/dkg-rdf-utils';
 import {
@@ -22,7 +23,7 @@ export function draftReceipt(rows: Quad[]) {
 type ArchiveCopy = ReturnType<AssertionSealArchive['plan']>;
 export type SealTransition =
   | { kind: 'keep' | 'retire-shared' }
-  | { kind: 'vm' | 'shared'; root: string; copy: ArchiveCopy };
+  | { kind: 'vm' | 'shared'; root: string; copy: ArchiveCopy; preserve?: ArchiveCopy };
 
 export function draftVmBaseQuad(subject: string, graph: string, root: string): Quad {
   return { subject, graph, predicate: DRAFT_VM_BASE, object: JSON.stringify(ethers.hexlify(root).slice(2)) };
@@ -46,17 +47,17 @@ export function prepareReplacement(
     replaced.add(SWM_SHARE_COMPLETE_PRED);
   }
   metadata.push(...preserved.filter(q => !replaced.has(q.predicate)));
-  return { graph, meta, subject, metadata, copy: 'copy' in transition ? transition.copy : undefined };
+  return { graph, meta, subject, metadata, copies: 'copy' in transition ? [transition.preserve, transition.copy] : [] };
 }
 
 /** Commit the complete plan once. Only active seals and the lifecycle
  * subject are cleared, so retries preserve previously committed events. */
 export async function commitPublicDraft(
   store: TripleStore, replacement: ReturnType<typeof prepareReplacement>, next: Quad[], activeSubjects: string[],
-  expected: AssertionLifecycleRecord, current: Quad[],
+  expected: AssertionLifecycleRecord, current: Quad[], privateGraph: string,
 ): Promise<void> {
   if (!supportsAtomicSparqlModify(store)) throw new Error('Store does not support atomic public draft replacement');
-  const { graph, meta, subject, metadata, copy } = replacement;
+  const { graph, meta, subject, metadata, copies } = replacement;
   const deletes: AtomicDeleteScope[] = [
     { graph }, { graph: meta, subjects: [subject] },
     { graph: meta, subjects: [graph], predicates: [DKG + 'memoryLayer'] },
@@ -66,11 +67,15 @@ export async function commitPublicDraft(
   // transport response alone cannot distinguish a conditional no-op.
   const marker = { subject, graph: meta, predicate: DKG + 'publicDraftCommit', object: JSON.stringify(randomUUID()) };
   const inserts = [next.map(q => ({ ...q, graph })), [...metadata, marker]];
-  if (copy) {
+  for (const copy of copies) {
+    if (!copy) continue;
     deletes.push(copy.delete);
     inserts.push(copy.insert.quads);
   }
-  const plan = renderScopedAtomicModify(deletes, inserts, { graph: meta, subject, bindings: expected.bindings, payload: { graph, quads: current } });
+  const plan = renderScopedAtomicModify(deletes, inserts, {
+    graph: meta, subject, bindings: expected.bindings,
+    payload: { graph, quads: current, emptyGraph: privateGraph, emptyPrefix: graph + ASSERTION_NAMED_GRAPH_PREFIX },
+  });
   if (!plan) throw new Error('Public draft transaction too large');
   if (!await tryUpdateWithTouchedGraphs(store, plan.update, plan.writtenGraphs, { writtenGraphs: plan.writtenGraphs }))
     throw new Error('Store does not support atomic public draft replacement');

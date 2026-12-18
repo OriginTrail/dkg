@@ -51,6 +51,8 @@ function legacySeal(rootEntities: string[]): Quad[] {
 describe('rootless assertionPullFrom', () => {
   const sealPredicates = Object.values(ASSERTION_SEAL_PREDICATES);
   async function interruptClear(publisher: DKGPublisher, store: TripleStore, boundary: number) {
+    const capability = Object.getOwnPropertyDescriptor(store, 'atomicSparqlModify');
+    Object.defineProperty(store, 'atomicSparqlModify', { configurable: true, value: false });
     const original = store.deleteByPatternWithoutCount!.bind(store);
     const subjects = new Set([contextGraphAssertionUri(CG, AGENT, NAME), await publisher.wmGraphUri(CG, AGENT, NAME)]);
     let deleted = 0;
@@ -65,8 +67,13 @@ describe('rootless assertionPullFrom', () => {
       }
       return original(pattern, options);
     });
-    await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).rejects.toThrow('injected active-seal clear failure');
-    fault.mockRestore();
+    try {
+      await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).rejects.toThrow('injected active-seal clear failure');
+    } finally {
+      fault.mockRestore();
+      if (capability) Object.defineProperty(store, 'atomicSparqlModify', capability);
+      else Reflect.deleteProperty(store, 'atomicSparqlModify');
+    }
   }
 
   it('checks the exact source pin even through partial-seal recovery (#3350)', async () => {
@@ -262,6 +269,8 @@ describe('rootless assertionPullFrom', () => {
     const update = vi.spyOn(store, 'update').mockRejectedValueOnce(new Error('archive update rejected'));
     await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).rejects.toThrow('archive update rejected');
     expect(update.mock.calls[0][0]).toContain(archive);
+    expect(update.mock.calls[0][0]).toContain('<' + contextGraphAssertionUri(CG, AGENT, NAME) + '>');
+    expect(update).toHaveBeenCalledOnce();
     expect(await snapshot()).toEqual(before);
     update.mockRestore();
     await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
@@ -621,7 +630,7 @@ describe('rootless assertionPullFrom', () => {
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(v2.publicQuads.map(key).sort());
   });
 
-  it.each(['pull', 'renew', 'both-archived', 'shared-only', 'stale-shared'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {
+  it.each(['pull', 'renew', 'both-archived', 'shared-only', 'stale-shared', 'swm-pull', 'swm-renew', 'swm-fallback'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {
     const { publisher, store } = await makePublisher();
     const prior = await seedShared(publisher, store);
     const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory,
@@ -636,6 +645,18 @@ describe('rootless assertionPullFrom', () => {
     await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
     const next = [q(ENTITY_3, SCHEMA, '"renewed"')];
     const pull = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' });
+    if (action.startsWith('swm-')) {
+      await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"unpublished"')]);
+      await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME,
+        agentAddress: AGENT, assertionVersion: 2 });
+      await publisher.assertionPromote(CG, NAME, AGENT);
+      if (action === 'swm-fallback') Object.defineProperty(store, 'atomicSparqlModify', { configurable: true, value: false });
+      if (action === 'swm-renew') await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
+      else await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
+      expect(await pull()).toMatchObject({ kaUal: prior.kaUal, assertionVersion: prior.assertionVersion });
+      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(prior.publicQuads.map(key).sort());
+      return;
+    }
     if (action === 'stale-shared') {
       const version = (n: bigint) => q(prior.kaUal, DKG + 'assertionVersion', `"${n}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta);
       const current = BigInt(prior.assertionVersion);

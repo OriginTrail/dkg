@@ -133,7 +133,7 @@ import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js
 import { assertionSealArchive, clearSealsAtomically, sealPredicates, writeSealArchive } from './assertion-seal-archive.js';
 import { verifyDurableSharedSeal, verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
-import { resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
+import { displacedVmCopy, resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
 import type { DurableRootAtomicCompanionResolver, DurableRootCompanionAdmissionWait } from
   './durable-root-atomic-companion.js';
 import { ethers } from 'ethers';
@@ -6475,11 +6475,27 @@ export class DKGPublisher implements Publisher {
     loaded: { seal: AssertionSeal; subject: string; quads: Quad[] },
     layer: 'swm' | 'vm',
     subGraphName?: string,
-  ): Promise<Quad[]> {
-    const plan = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName).plan(loaded, layer);
-    if (!plan) return loaded.quads;
-    await writeSealArchive(this.store, plan, pattern => this.deleteStoreByPatternWithoutCount(pattern));
-    return plan.insert.quads;
+    clearActive = false,
+  ): Promise<void> {
+    const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
+    const copy = archive.plan(loaded, layer);
+    const active = clearActive ? { graph: contextGraphMetaUri(contextGraphId),
+      subjects: await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName) } : undefined;
+    if (!copy && !active) return;
+    const copies = copy ? [copy] : [];
+    if (copy && layer === 'swm') {
+      const seals = await this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName, layer, []);
+      if (seals.some(row => archive.role(row.subject) === 'shared')) {
+        const lifecycle = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
+        const preserve = await displacedVmCopy({
+          store: this.store, contextGraphId, subGraphName,
+          readPublicQuads: graph => this.assertionScopedQuads(graph),
+          readPrivateQuads: scope => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName),
+        }, archive, lifecycle, seals);
+        if (preserve) copies.unshift(preserve);
+      }
+    }
+    await writeSealArchive(this.store, copies, pattern => this.deleteStoreByPatternWithoutCount(pattern), active);
   }
 
   // ── Working Memory Assertion Operations (spec §6) ───────────────────
@@ -7859,7 +7875,8 @@ export class DKGPublisher implements Publisher {
           contextGraphId, agentAddress, assertionName: name, assertionGraph: draft.graphUri,
           quadCount: next.length, timestamp: new Date(),
         }, { provenanceEvents: this.provenanceEvents }));
-        await commitPublicDraft(this.store, replacement, next, activeSubjects, lifecycle, plan.current);
+        await commitPublicDraft(this.store, replacement, next, activeSubjects, lifecycle, plan.current,
+          this.privateStore.knowledgeAssetPrivateDraftGraphUri(contextGraphId, agentAddress, name));
       });
     });
   }
@@ -7912,19 +7929,9 @@ export class DKGPublisher implements Publisher {
       );
     }
 
-    // Archive the verified recovery commitment before unlocking the active
-    // draft seal. Finalization must see no active seal so a sanctioned edit can
-    // create the next assertion version, while pull/discard recovery can still
-    // verify the last durable SWM/VM copy after a crash.
-    await this.archiveAssertionSeal(
-      contextGraphId,
-      name,
-      agentAddress,
-      selectedSeal,
-      sourceLayer,
-      subGraphName,
-    );
-    await this.clearActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName);
+    // Move the validated seal and clear the active subjects in a single
+    // MODIFY, or finish every recovery copy before fallback deletion.
+    await this.archiveAssertionSeal(contextGraphId, name, agentAddress, selectedSeal, sourceLayer, subGraphName, true);
 
     // The complete source has been validated. Only now is replace allowed to
     // remove a dirty public or private draft.

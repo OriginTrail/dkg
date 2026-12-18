@@ -24,7 +24,7 @@ describe('public offer draft replacement', () => {
     }
   });
 
-  it.each(['absent', 'existing', 'append'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
+  it.each(['absent', 'existing', 'append', 'private', 'named'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
     const { publisher, store } = await makePublisher();
     const replace = (n: number, value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT,
       [q(ENTITY_1, SCHEMA, JSON.stringify(value))], undefined,
@@ -37,6 +37,18 @@ describe('public offer draft replacement', () => {
       throw new Error('timeout');
     });
     await expect(replace(7, 'stale')).rejects.toThrow('timeout');
+    if (initial === 'private' || initial === 'named') {
+      const root = await publisher.wmGraphUri(CG, AGENT, NAME);
+      const child = assertionScopedGraphUri(root, 'urn:child');
+      if (initial === 'private') await publisher.assertionWritePrivate(CG, NAME, AGENT, [q(ENTITY_2, SCHEMA, '"secret"')]);
+      else await store.insert([q(ENTITY_2, SCHEMA, '"child"', child)]);
+      const state = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+      const before = await state();
+      await apply(...delayed);
+      expect(await state()).toEqual(before);
+      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toContain(key(q(ENTITY_1, SCHEMA, '"old"')));
+      return;
+    }
     if (initial === 'append') {
       const appended = q(ENTITY_2, SCHEMA, '"appended"');
       await publisher.assertionWrite(CG, NAME, AGENT, [appended]);
@@ -182,21 +194,26 @@ describe('public offer draft replacement', () => {
     expect(await snapshot()).toEqual(before);
   });
 
-  it.each(['private residue', 'modified WM'])('refuses a retired SWM retry with %s', async residue => {
+  it.each(['private residue', 'modified WM', 'partial public'])('refuses a retired SWM retry with %s', async residue => {
     const { publisher, store } = await makePublisher();
-    const first = await seedShared(publisher, store);
-    const stage = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"next"')]);
+    const first = await seedShared(publisher, store, { publicQuads: [
+      q(ENTITY_1, SCHEMA, '"first"'), q(ENTITY_2, SCHEMA, '"second"'),
+    ] });
+    const stage = (value = 'next') => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, JSON.stringify(value))]);
     await stage();
-    await store.dropGraph(first.sharedGraphUri);
+    if (residue === 'partial public') {
+      await store.delete([{ ...first.publicQuads[0]!, graph: first.sharedGraphUri }]);
+      expect(await store.query(`ASK { GRAPH <${first.sharedGraphUri}> { <${ENTITY_2}> <${SCHEMA}> "second" } }`)).toMatchObject({ value: true });
+    } else await store.dropGraph(first.sharedGraphUri);
     if (residue === 'private residue') {
       await new PrivateContentStore(store, new GraphManager(store)).replaceKnowledgeAssetPrivateTriples(
         CG, createGraphKnowledgeAssetScope(first.kaUal, first.assertionVersion), [q(ENTITY_2, SCHEMA, '"private"')]);
-    } else {
+    } else if (residue === 'modified WM') {
       await seedDirtyDraft(publisher, store, [q(ENTITY_1, SCHEMA, '"changed"')]);
     }
     const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
     const before = await snapshot();
-    await expect(stage()).rejects.toThrow(/Cannot verify the current SWM offer/);
+    await expect(stage('retry')).rejects.toThrow(/Cannot verify the current SWM offer/);
     expect(await snapshot()).toEqual(before);
   });
 

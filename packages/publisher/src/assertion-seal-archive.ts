@@ -34,19 +34,31 @@ export function assertionSealArchive(contextGraphId: string, name: string, agent
 export type AssertionSealArchive = ReturnType<typeof assertionSealArchive>;
 
 export async function writeSealArchive(
-  store: TripleStore, copy: NonNullable<ReturnType<AssertionSealArchive['plan']>>,
+  store: TripleStore, copies: NonNullable<ReturnType<AssertionSealArchive['plan']>>[],
   remove: (pattern: { graph: string; subject: string; predicate: string }) => Promise<unknown>,
+  active?: { graph: string; subjects: string[] },
 ) {
-  const { graph, subjects, predicates } = copy.delete;
   if (supportsAtomicSparqlModify(store)) {
-    const plan = renderScopedAtomicModify([copy.delete], [copy.insert.quads]);
+    const deletes = copies.map(copy => copy.delete);
+    if (active) deletes.push({ ...active, predicates: sealPredicates });
+    const plan = renderScopedAtomicModify(deletes, copies.map(copy => copy.insert.quads));
     if (!plan || !await tryUpdateWithTouchedGraphs(store, plan.update, plan.writtenGraphs, { writtenGraphs: plan.writtenGraphs })) {
       throw new Error('Atomic seal archive update unavailable');
     }
     return;
   }
-  for (const predicate of predicates) await remove({ graph, subject: subjects[0]!, predicate });
-  await store.insert(copy.insert.quads);
+  // On fallback stores the predecessor copy must finish before overwriting
+  // its slot, and the active rows must survive until every copy succeeds.
+  for (const copy of copies) {
+    const { graph, subjects, predicates } = copy.delete;
+    for (const predicate of predicates) await remove({ graph, subject: subjects[0]!, predicate });
+    await store.insert(copy.insert.quads);
+  }
+  if (active) {
+    for (const subject of active.subjects) {
+      for (const predicate of sealPredicates) await remove({ graph: active.graph, subject, predicate });
+    }
+  }
 }
 
 export async function clearSealsAtomically(
