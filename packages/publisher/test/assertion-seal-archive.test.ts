@@ -183,7 +183,7 @@ describe('guarded seal archival and source recovery', () => {
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(v2.publicQuads.map(key).sort());
   });
 
-  it.each(['pull', 'renew', 'both-archived', 'shared-only', 'stale-shared', 'swm-pull', 'swm-renew', 'swm-recreate', 'swm-fallback', 'swm-copy-failed', 'swm-missing-vm'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {
+  it.each(['pull', 'renew', 'both-archived', 'shared-only', 'stale-shared', 'swm-pull', 'swm-renew', 'swm-recreate', 'swm-fallback', 'swm-copy-failed', 'swm-missing-vm', 'swm-advance', 'swm-dangling', 'unpublished'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {
     const { publisher, store } = await makePublisher();
     const prior = await seedShared(publisher, store);
     const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory,
@@ -199,11 +199,47 @@ describe('guarded seal archival and source recovery', () => {
     await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
     const next = [q(ENTITY_3, SCHEMA, '"renewed"')];
     const pull = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' });
-    if (action.startsWith('swm-')) {
+    if (action.startsWith('swm-') || action === 'unpublished') {
       await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"unpublished"')]);
       const newer = await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME,
         agentAddress: AGENT, assertionVersion: 2 });
+      if (action === 'unpublished' || action === 'swm-dangling') {
+        if (action === 'swm-dangling') await publisher.assertionPromote(CG, NAME, AGENT);
+        const workspace = 'did:dkg:context-graph:' + CG + '/_shared_memory_meta';
+        const head = prior.kaUal + '#dkg-swm-head';
+        await store.deleteByPattern({ graph: workspace, subject: head, predicate: DKG + 'shareOperationId' });
+        await store.insert([q(head, DKG + 'shareOperationId', '"dangling"', workspace)]);
+        if (action === 'swm-dangling') {
+          const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+          const before = await snapshot();
+          await expect(pull()).rejects.toThrow('unfinished promote');
+          expect(await snapshot()).toEqual(before);
+          return;
+        }
+        await pull();
+        expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(prior.publicQuads.map(key).sort());
+        return;
+      }
       await publisher.assertionPromote(CG, NAME, AGENT);
+      if (action === 'swm-advance') {
+        const apply = store.update.bind(store);
+        let delayed!: Parameters<typeof apply>;
+        vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+          delayed = args;
+          throw new Error('queued retirement');
+        });
+        await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next)).rejects.toThrow('queued retirement');
+        const version = (number: bigint) => q(prior.kaUal, DKG + 'assertionVersion',
+          `"${number}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta);
+        const current = BigInt(prior.assertionVersion);
+        await store.delete([version(current)]);
+        await store.insert([version(current + 1n)]);
+        const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+        const advanced = await snapshot();
+        await apply(...delayed);
+        expect(await snapshot()).toEqual(advanced);
+        return;
+      }
       if (action === 'swm-missing-vm') {
         await store.dropGraph(vm);
         const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');

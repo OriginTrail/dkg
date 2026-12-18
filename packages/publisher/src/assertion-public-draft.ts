@@ -220,10 +220,19 @@ async function sharedTransition(
       });
     if (!captured) throw new Error('Cannot snapshot SWM head');
     if (proof) {
-      const copies = await planSealCopies(archive, proof.loadedSeal, 'swm', () => displacedVmCopy({
-        store: input.store, contextGraphId: input.contextGraphId,
-        readPublicQuads: input.readPublic, readPrivateQuads: input.readPrivate,
-      }, archive, input.lifecycle, input.snapshot.seals));
+      const copies = await planSealCopies(archive, proof.loadedSeal, 'swm', async () => {
+        const payload: Quad[] = [];
+        const displaced = await displacedVmCopy({
+          store: input.store, contextGraphId: input.contextGraphId,
+          readPublicQuads: graph => readAssertionScopedQuads(input.store, graph, payload),
+          readPrivateQuads: input.readPrivate,
+        }, archive, input.lifecycle, input.snapshot.seals);
+        if (!displaced?.copy) return;
+        guards.push(displaced.confirmation,
+          { kind: 'graph', graph: displaced.graph, quads: payload },
+          { kind: 'empty-prefix', prefix: displaced.graph + ASSERTION_NAMED_GRAPH_PREFIX });
+        return displaced.copy;
+      });
       guards.push({ kind: 'graph', graph: swm, quads: stored });
       return { kind: 'shared', guards, copies, root: ethers.hexlify(loaded.seal.merkleRoot) };
     }
@@ -264,7 +273,8 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
     const guards: AtomicWriteGuard[] = [{ kind: 'graph', graph: privateGraph, quads: [] }];
     try {
       await layer.validate();
-      guards.push({ kind: 'graph', graph: layer.sourceGraph, quads: stored });
+      guards.push({ kind: 'graph', graph: layer.sourceGraph, quads: stored },
+        { kind: 'empty-prefix', prefix: layer.sourceGraph + ASSERTION_NAMED_GRAPH_PREFIX });
     } catch (error) {
       // A shared-only proof needs live VM payload as well as exact confirmation.
       if (!previous || role === 'shared') throw error;

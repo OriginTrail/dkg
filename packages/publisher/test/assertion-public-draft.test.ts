@@ -868,6 +868,12 @@ describe('public offer draft replacement', () => {
       throw new Error('held live VM write');
     });
     await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, replacement)).rejects.toThrow('held live VM write');
+    const child = assertionScopedGraphUri(vm, 'urn:late');
+    await store.insert([q(ENTITY_2, SCHEMA, '"late"', child)]);
+    const withChild = await snapshot();
+    await write(...pending);
+    expect(await snapshot()).toEqual(withChild);
+    await store.dropGraph(child);
     await store.dropGraph(vm);
     await write(...pending);
     await unchanged();

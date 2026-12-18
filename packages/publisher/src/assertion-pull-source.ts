@@ -80,8 +80,9 @@ export async function displacedVmCopy(
   const confirmation = await confirmedVmMatcher(input.store, input.contextGraphId, lifecycle);
   if (!confirmation?.matches(shared.seal) || candidates.some(row => archive.role(row.subject) === 'original' && confirmation.matches(row.seal))) return;
   const scope = createGraphKnowledgeAssetScope(shared.seal.kaUal!, shared.seal.assertionVersion!);
-  await (await readExactAssertionLayer({ ...input, sourceLayer: 'vm' }, shared.seal, scope)).validate();
-  return archive.plan(shared, 'vm');
+  const layer = await readExactAssertionLayer({ ...input, sourceLayer: 'vm' }, shared.seal, scope);
+  await layer.validate();
+  return { copy: archive.plan(shared, 'vm'), confirmation: confirmation.guard, graph: layer.sourceGraph, scope };
 }
 
 /** Normal and recovered pulls return the same complete, validated source. */

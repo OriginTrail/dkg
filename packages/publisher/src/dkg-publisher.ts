@@ -6464,7 +6464,7 @@ export class DKGPublisher implements Publisher {
     const copies = await planSealCopies(archive, loaded, layer, async () => {
       if (!snapshot.seals.some(row => archive.role(row.subject) === 'shared')) return;
       const lifecycle = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
-      return displacedVmCopy(input, archive, lifecycle, snapshot.seals);
+      return (await displacedVmCopy(input, archive, lifecycle, snapshot.seals))?.copy;
     });
     const shared = active && layer === 'vm' && await activeSharedCopy(input, archive, loaded);
     if (shared) copies.push(shared);

@@ -1,12 +1,12 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ethers } from 'ethers';
 import {
-  GRAPH_KA_CONTENT_SCOPE_VERSION, createGraphKnowledgeAssetScope, isSwmMerkleExcludedQuad,
+  GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, createGraphKnowledgeAssetScope, isSwmMerkleExcludedQuad, knowledgeAssetLayerGraphUri,
   type AssertionSeal, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
 import type { GraphManager, Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { decodeAssertionLifecycleRecord, matchesReservation, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
-import { resolveKnowledgeAssetWorkspaceHead, type ResolveKnowledgeAssetWorkspaceHeadParams } from './workspace-resolution.js';
+import { isKnowledgeAssetWorkspaceHeadCorruptError, resolveKnowledgeAssetWorkspaceHead, type ResolveKnowledgeAssetWorkspaceHeadParams } from './workspace-resolution.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 import { assertNoKnowledgeAssetPayloadNamedGraphs } from './knowledge-asset-graph-policy.js';
 import { skolemizeKnowledgeAssetParts } from './auto-partition.js';
@@ -107,9 +107,31 @@ export async function activeSharedCopy(
   // a different root. The SWM slot can still prove the original promotion.
   const shared = input.snapshot.seals.filter(row => archive.role(row.subject) === 'shared'
     && active.some(({ seal }) => seal.kaUal === row.seal.kaUal && seal.assertionVersion === row.seal.assertionVersion));
-  const proof = await selectSharedSeal([...active, ...shared], archived =>
-    verifyDurableSharedSeal({ ...input, archived, lifecycle, operationId: undefined }));
-  return proof && archive.plan(proof.loadedSeal, 'swm');
+  try {
+    const proof = await selectSharedSeal([...active, ...shared], archived =>
+      verifyDurableSharedSeal({ ...input, archived, lifecycle, operationId: undefined }));
+    return proof && archive.plan(proof.loadedSeal, 'swm');
+  } catch (error) {
+    if (!isKnowledgeAssetWorkspaceHeadCorruptError(error)) throw error;
+    // A previous promotion's completion marker can survive re-finalization.
+    // Only ignore a dangling head if no active seal owns the physical SWM
+    // payload. Store failures and a matching live projection still fail closed.
+    for (const { seal } of active) {
+      if (!seal.kaUal || !seal.assertionVersion) throw error;
+      const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
+      const graph = knowledgeAssetLayerGraphUri(input.contextGraphId, MemoryLayer.SharedWorkingMemory, scope, input.subGraphName);
+      const rows = (await input.readPublicQuads(graph)).filter(row => !isSwmMerkleExcludedQuad(row));
+      const privateRows = await input.readPrivateQuads(scope);
+      if (!rows.length && !privateRows.length) continue;
+      try { await validateGraphScopedPayloadAgainstSeal(seal, rows, privateRows, 'swm-recovery'); }
+      catch (failure) {
+        if (failure instanceof SealPayloadMismatch) continue;
+        throw failure;
+      }
+      throw error;
+    }
+    return undefined;
+  }
 }
 
 export async function verifyDurableSharedSeal(input: Omit<PullRecoveryProof, 'snapshot' | 'mode'> & {
