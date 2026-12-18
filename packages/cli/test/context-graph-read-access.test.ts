@@ -135,6 +135,14 @@ describe('targeted Context Graph read precondition', () => {
     expect((await request('agent', target)).status).toBe(403);
     expect(await request('agent', target)).toMatchObject({ status: 503, body: { retryable: true } });
   });
+  it('rejects a source-only change with matching private policy and no numeric registration', async () => {
+    const rfc64 = { ...legacy, source: 'rfc64-private', reason: 'private-roster' };
+    agent.resolveCallerReadEvidence.mockResolvedValueOnce(rfc64).mockResolvedValueOnce(rfc64);
+    expect((await request('agent')).status).toBe(200);
+    agent.resolveCallerReadEvidence.mockResolvedValueOnce(rfc64).mockResolvedValueOnce(legacy);
+    expect(await request('agent')).toMatchObject({ status: 503, body: { retryable: true } });
+    expect(agent.getExplicitAccessPolicy).toHaveBeenCalledTimes(1);
+  });
   it('withholds a grant if policy, authority source or registration evidence changes', async () => {
     for (const changed of [
       { ...allowed, accessPolicy: 'public' },
