@@ -31,7 +31,8 @@ import { DKGEvent, Logger, createOperationContext, sha256, encodeWorkspacePublis
 import { GraphManager, deleteByPatternWithoutCount, PrivateContentStore, loadSharedMemoryQuadsForScope, loadSelectedSharedMemoryQuads, resolveSharedMemoryScopeGraphs, tryReplaceGraphAndSubjectAtomically, tryReplaceGraphAtomically } from '@origintrail-official/dkg-storage';
 import { bestEffortNotify } from './best-effort-notify.js';
 import { pickPublishLifecycleHooks } from './publish-lifecycle-hooks.js';
-import { DEFAULT_PUBLISH_EPOCHS, MAX_PUBLISH_EPOCHS, type Publisher, type BasePublicationOptions, type InitialPublishOptions, type PublishOptions, type UpdateOptions, type PublishLifecycleHooks, type PublishResult, type KAManifestEntry, type V10CoreNodeACK, type V10ACKProviderParams, type V10ACKProviderObject, type LegacyV10ACKProvider } from './publisher.js';
+import { invokeV10ACKProvider } from './invoke-v10-ack-provider.js';
+import { DEFAULT_PUBLISH_EPOCHS, MAX_PUBLISH_EPOCHS, type Publisher, type BasePublicationOptions, type InitialPublishOptions, type PublishOptions, type UpdateOptions, type PublishLifecycleHooks, type PublishResult, type KAManifestEntry, type V10CoreNodeACK } from './publisher.js';
 import {
   assertPublicationPricingPolicyApplicable,
   formatPublicationPricingPolicyRequirement,
@@ -510,54 +511,6 @@ function resolvePublishEpochsOverride(value: number | undefined): number | undef
     throw new Error(`publishEpochs must be a positive uint32 integer, got ${String(value)}`);
   }
   return value;
-}
-
-function isLegacyV10ACKProvider(
-  provider: NonNullable<PublishOptions['v10ACKProvider']>,
-): provider is LegacyV10ACKProvider {
-  return provider.length > 1;
-}
-
-async function invokeV10ACKProvider(
-  provider: NonNullable<PublishOptions['v10ACKProvider']>,
-  params: V10ACKProviderParams,
-): Promise<V10CoreNodeACK[]> {
-  if (!isLegacyV10ACKProvider(provider)) {
-    return (provider as V10ACKProviderObject)(params);
-  }
-
-  if (params.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION) {
-    throw new Error(
-      'Graph-scoped V10 ACK collection requires object-form v10ACKProvider ' +
-      'so the complete content and access envelopes reach ACK replicas.',
-    );
-  }
-
-  if (params.ackMode.kind === 'folded-private') {
-    throw new Error(
-      'Folded-private V10 ACK collection requires object-form v10ACKProvider ' +
-      'so privateMerkleRoots reach the ACK collector.',
-    );
-  }
-
-  const catalogCommitment = params.ackMode.kind === 'curated-catalog'
-    ? params.ackMode.catalogCommitment
-    : undefined;
-  return provider(
-    params.merkleRoot,
-    params.contextGraphId,
-    params.kaCount,
-    params.rootEntities,
-    params.publicByteSize,
-    params.stagingQuads,
-    params.epochs,
-    params.tokenAmount,
-    params.swmGraphId,
-    params.subGraphName,
-    params.merkleLeafCount,
-    params.ackMode.kind === 'curated-catalog' ? true : undefined,
-    catalogCommitment,
-  );
 }
 
 function publisherAddressFromUal(ual: string | undefined): string | undefined {
