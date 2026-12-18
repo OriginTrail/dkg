@@ -41,10 +41,12 @@ describe('indexRepository', () => {
     const result = await indexRepository(repoRoot);
     expect(result.packageCount).toBe(1);
     expect(result.moduleCount).toBe(2);
-    expect(result.quads.some(q => q.subject === 'pkg:' + expected)).toBe(true);
+    const owner = result.quads.find(q => q.object.endsWith('#Package'))!.subject;
+    if (expected === './') expect(owner).toMatch(/^pkg:\.\/[0-9a-f]{64}$/);
+    else expect(owner).toBe('pkg:' + expected);
     for (const file of ['index.ts', 'src/index.ts']) {
       expect(result.quads).toContainEqual(expect.objectContaining({
-        subject: 'file:' + file, predicate: 'https://ontology.dkg.io/devgraph#containedIn', object: 'pkg:' + expected,
+        subject: 'file:' + file, predicate: 'https://ontology.dkg.io/devgraph#containedIn', object: owner,
       }));
     }
   });
@@ -102,11 +104,49 @@ describe('indexRepository', () => {
     expect(packageCount).toBe(2);
     const edges = (subject: string, suffix: string) => quads
       .filter(q => q.subject === subject && q.predicate.endsWith('#' + suffix)).map(q => q.object);
-    expect(edges('file:src/entry.js', 'containedIn')).toEqual(['pkg:./']);
+    const owner = quads.find(q => q.object.endsWith('#Package') && q.subject !== 'pkg:root')!.subject;
+    expect(edges('file:src/entry.js', 'containedIn')).toEqual([owner]);
     expect(edges('file:packages/app/src/main.ts', 'containedIn')).toEqual(['pkg:root']);
     expect(edges('file:packages/app/src/separate/no.ts', 'containedIn')).toEqual([]);
-    expect(edges('pkg:./', 'dependsOn')).toEqual(['pkg:root', 'pkg:linked']);
+    expect(edges(owner, 'dependsOn')).toEqual(['pkg:root', 'pkg:linked']);
     expect(edges('pkg:root', 'dependsOn')).toEqual([]);
+  });
+
+  it('gives the same unnamed root one owner in either alias order and distinguishes other repositories', async () => {
+    const sibling = await mkdtemp(join(dirname(repoRoot), 'dkg-unnamed-'));
+    try {
+      for (const dir of [repoRoot, sibling]) {
+        await write(join(dir, 'package.json'), '{"private":true,"dependencies":{"linked":"workspace:*"}}');
+        await write(join(dir, 'entry.ts'), 'export const x = 1;');
+      }
+      await symlink(repoRoot, join(repoRoot, 'alias'), 'junction');
+      const owners = [];
+      for (const selectors of ["'alias', '.'", "'.', 'alias'"]) {
+        await write(join(repoRoot, 'pnpm-workspace.yaml'), 'packages: [' + selectors + ']');
+        const result = await indexRepository(repoRoot);
+        expect(result.packageCount).toBe(1);
+        const owner = result.quads.find(q => q.object.endsWith('#Package'))!.subject;
+        owners.push(owner);
+        expect(result.quads.filter(q => q.subject === 'file:entry.ts' && q.predicate.endsWith('#containedIn'))
+          .map(q => q.object)).toEqual([owner]);
+        expect(result.quads.some(q => q.subject === owner && q.object === 'pkg:linked')).toBe(true);
+      }
+      expect(owners[0]).toBe(owners[1]);
+      const other = await indexRepository(sibling);
+      expect(other.quads.find(q => q.object.endsWith('#Package'))!.subject).not.toBe(owners[0]);
+    } finally { await rm(sibling, { recursive: true, force: true }); }
+  });
+
+  it.each(['.', 'nested'])('rejects a manifest symlink escaping the repository when selecting %s', async selector => {
+    const sibling = await mkdtemp(join(dirname(repoRoot), 'dkg-manifest-'));
+    try {
+      await write(join(repoRoot, 'package.json'), '{"name":"root"}');
+      await write(join(repoRoot, 'nested/file.ts'), 'export const x = 1');
+      await write(join(sibling, 'package.json'), '{"name":"outside"}');
+      await symlink(join(sibling, 'package.json'), join(repoRoot, 'nested/package.json'), 'file');
+      await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['" + selector + "']");
+      await expect(indexRepository(repoRoot)).rejects.toThrow('package selectors');
+    } finally { await rm(sibling, { recursive: true, force: true }); }
   });
 
   it.each(['outside', 'outside/*'])('checks the real path of selector %s', async selector => {

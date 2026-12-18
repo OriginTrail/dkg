@@ -157,7 +157,7 @@ function predUri(p: string): string { return `${DEVGRAPH_NS}${p}`; }
 function filePathFromAbsolute(ctx: IndexContext, absolutePath: string): string | null {
   // Hardhat's `absolutePath` is relative to the Hardhat root (= pkgDir).
   // Skip anything outside `contracts/` — that's dependency code (OZ, solady…).
-  if (!absolutePath.startsWith('contracts/') || absolutePath.split('/').some(part => part === '..' || part === '.')
+  if (typeof absolutePath !== 'string' || !absolutePath.startsWith('contracts/') || absolutePath.split('/').some(part => !part || part === '..' || part === '.')
     || absolutePath.includes('\\')) return null;
   const full = join(ctx.pkgDir, absolutePath);
   return relative(ctx.repoRoot, full).replace(/\\/g, '/');
@@ -221,7 +221,7 @@ function emitSourceQuads(ctx: IndexContext, src: SourceUnit, repoRelPath: string
 
   emit(ctx, t(ctx, modUri, RDF_TYPE_IRI, typeUri('CodeModule')));
   emit(ctx, t(ctx, modUri, predUri('path'), literal(repoRelPath)));
-  emit(ctx, t(ctx, modUri, predUri('containedIn'), uri(packageUri(ctx.pkgName))));
+  emit(ctx, t(ctx, modUri, predUri('containedIn'), uri(packageUri(ctx.pkgName, ctx.repoRoot))));
   if (src.license) emit(ctx, t(ctx, modUri, predUri('license'), literal(src.license)));
   if (solcVersion) emit(ctx, t(ctx, modUri, predUri('solidityVersion'), literal(solcVersion)));
 
@@ -453,6 +453,7 @@ export interface SolidityAstIndexResult {
 
 export async function indexSolidityBuildInfo(
   repoRoot: string, pkgDir: string, pkgName: string, ownedFiles?: ReadonlySet<string>,
+  selectedFiles = ownedFiles,
 ): Promise<SolidityAstIndexResult> {
   const ctx: IndexContext = {
     repoRoot, pkgDir, pkgName,
@@ -475,7 +476,7 @@ export async function indexSolidityBuildInfo(
   // Pass 1: register all symbol ids from all build-infos so call-graph can
   // resolve targets even if the caller and callee were compiled in different
   // build-info files.
-  const processed: Array<{ src: SourceUnit; repoRel: string }> = [];
+  const processed = new Map<string, { src: SourceUnit; repoRel: string }>();
   for (const file of files) {
     const raw = await readFile(join(buildInfoDir, file), 'utf-8');
     let info: BuildInfo;
@@ -489,22 +490,26 @@ export async function indexSolidityBuildInfo(
       const ast = entry?.ast;
       if (!ast || ast.nodeType !== 'SourceUnit') continue;
       const repoRel = filePathFromAbsolute(ctx, ast.absolutePath);
-      if (!repoRel || (ownedFiles && !ownedFiles.has(join(pkgDir, ast.absolutePath)))) {
+      if (!repoRel || ast.absolutePath !== sourcePath) {
+        result.skippedDependencyCount++;
+        continue;
+      }
+      const path = join(pkgDir, ast.absolutePath);
+      if (selectedFiles && !selectedFiles.has(path)) {
         result.skippedDependencyCount++;
         continue;
       }
       registerSymbols(ctx, ast, repoRel);
-      processed.push({ src: ast, repoRel });
+      if ((!ownedFiles || ownedFiles.has(path)) && !processed.has(path)) {
+        processed.set(path, { src: ast, repoRel });
+      }
     }
   }
 
-  // Pass 2: emit quads, using the id map built in pass 1.
-  const seenSources = new Set<string>();
-  for (const { src, repoRel } of processed) {
-    if (seenSources.has(repoRel)) continue; // a source may appear in multiple build-infos
-    seenSources.add(repoRel);
+  // Pass 2: only this package's sources consume fallback candidates.
+  for (const [path, { src, repoRel }] of processed) {
     emitSourceQuads(ctx, src, repoRel);
-    result.handledFiles.push(join(pkgDir, src.absolutePath));
+    result.handledFiles.push(path);
     result.sourceCount++;
   }
 

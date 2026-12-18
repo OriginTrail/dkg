@@ -212,10 +212,16 @@ describe('indexSolidityBuildInfo', () => {
       await write(join(root, 'contracts/Fresh.sol'), 'contract Fresh {}');
       const info = buildInfoFixture();
       const ast = info.output.sources[source].ast;
-      Object.assign(info.output.sources, ...[nested, unselected].map(absolutePath => ({
-        [absolutePath]: { ast: { ...ast, absolutePath } },
-      })));
-      await write(join(root, 'artifacts/build-info/fixture.json'), JSON.stringify(info));
+      const token = ast.nodes.find(n => n.nodeType === 'ContractDefinition')!;
+      Object.assign(token, { baseContracts: [{ baseName: { name: 'Child', referencedDeclaration: 110 } }] });
+      // The excluded source deliberately collides with Token's symbol IDs.
+      Object.assign(info.output.sources, {
+        [nested]: { ast: { ...ast, absolutePath: nested, nodes: [{ ...token, name: 'Child',
+          id: 110, baseContracts: [], nodes: [] }] } },
+        [unselected]: { ast: { ...ast, absolutePath: unselected } },
+      });
+      for (const filename of ['a.json', 'b.json'])
+        await write(join(root, 'artifacts/build-info', filename), JSON.stringify(info));
       const result = await indexRepository(root, { solidityAst });
       expect(result.contractCount).toBe(3);
       expect(result.moduleCount).toBe(3);
@@ -224,8 +230,33 @@ describe('indexSolidityBuildInfo', () => {
         ['file:contracts/Fresh.sol', 'pkg:parent'], ['file:' + source, 'pkg:parent'], ['file:' + nested, 'pkg:child'],
       ]);
       expect(result.quads.some(q => q.object === typeOf('StateVariable'))).toBe(solidityAst);
+      if (solidityAst) {
+        const targets = (relation: string) => result.quads.filter(q => q.predicate === pred(relation)).map(q => q.object);
+        expect(targets('inherits')).toEqual(['symbol:' + nested + '/contract/Child']);
+        expect(targets('usesModifier')).toEqual(['symbol:' + source + '/modifier/onlyOwner#40']);
+        expect(JSON.stringify(result.quads)).not.toContain(unselected);
+      }
     } finally { await rm(root, { recursive: true, force: true }); }
   });
+
+  it.each(['contracts/../contracts/Token.sol', 'contracts/./Token.sol', 'contracts/dir\\Token.sol'])(
+    'rejects compiler path %s without consuming the real Solidity source', async absolutePath => {
+      const root = await mkdtemp(join(tmpdir(), 'dkg-path-ast-'));
+      try {
+        await write(join(root, 'package.json'), '{"name":"owner"}');
+        await write(join(root, 'contracts/Token.sol'), 'contract FallbackOnly {}');
+        const info = buildInfoFixture();
+        const ast = info.output.sources['contracts/Token.sol'].ast;
+        Object.assign(info.output, { sources: { [absolutePath]: { ast: { ...ast, absolutePath } } } });
+        await write(join(root, 'artifacts/build-info/source.json'), JSON.stringify(info));
+        const result = await indexRepository(root, { solidityAst: true });
+        expect(result.moduleCount).toBe(1);
+        expect(result.quads.filter(q => q.object === typeOf('Contract')).map(q => q.subject))
+          .toEqual(['symbol:contracts/Token.sol/contract/FallbackOnly']);
+        expect(result.quads.some(q => q.object === typeOf('StateVariable'))).toBe(false);
+      } finally { await rm(root, { recursive: true, force: true }); }
+    },
+  );
 
   it('skips the regex Solidity pass when --solidityAst is set on indexRepository', async () => {
     // Full `indexRepository` with a pnpm workspace and a matching package so
