@@ -438,7 +438,7 @@ export const PATH_TRIGGERS = Object.freeze([
   },
   // Documents that tests read and assert on.
   {
-    patterns: [/^docs\/use-dkg\/publish-and-query\.md$/],
+    patterns: [/^docs\/use-dkg\/(?:publish-and-query\.md|chat-working-memory\.rq)$/],
     lanes: ['bura_cli'],
     evmScopes: [],
     reason: 'CLI and real-store chat tests execute the Working Memory example in the guide',

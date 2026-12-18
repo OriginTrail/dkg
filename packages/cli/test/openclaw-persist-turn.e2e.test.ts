@@ -81,6 +81,8 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
     const first = await persistTurn(turn(sessionId, turnId));
 
     expect(first).toEqual({ status: 200, body: { ok: true, turnId } });
+    expect((await select(documentedChatQuery)).filter(row => row.turn === scopedSubject(sessionId, turnId))
+      .map(row => row.reply)).toEqual([JSON.stringify(ASSISTANT_TEXT)]);
     expect(await footprint(sessionId, turnId)).toEqual(ONE_STORED_TURN);
     const session = await memoryManager.getSession(sessionId);
     expect(session?.messages.map((message) => [message.author, message.text])).toEqual([
@@ -191,6 +193,8 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
     expect(stored.body).toEqual({ ok: true, transitioned: true, turnId });
     expect(resend.body).toEqual({ ok: true, duplicate: true, turnId });
     expect(await footprint(sessionId, turnId)).toEqual(completedByTransition('pending', 'the final answer'));
+    expect((await select(documentedChatQuery)).filter(row => row.turn === scopedSubject(sessionId, turnId))
+      .map(row => row.reply)).toEqual(['"the final answer"']);
     expect(await memoryManager.getChatTurnPersistenceState(sessionId, turnId)).toBe('stored');
     const session = await memoryManager.getSession(sessionId);
     expect(session?.messages).toHaveLength(2);
@@ -645,6 +649,23 @@ describe('turns stored under the legacy turn subject, against the real store', (
     expect((await single(sessionB)).map((message) => message.text)).toContain('final answer b');
   });
 
+  it('keeps each original reply when two pairs share a turn within one session', async () => {
+    const session = newSessionId();
+    const id = newTurnId();
+    for (const label of ['a', 'b']) {
+      await writeLegacyTurn(session, id, { persistenceState: 'pending', userText: 'q ' + label, assistantText: 'original ' + label });
+    }
+    await writeStoredTransition(legacySubject(id), id, 'ambiguous completion');
+    const rows = (await select(documentedChatQuery)).filter(row => row.turn === legacySubject(id));
+    expect(rows.map(row => [row.user, row.reply]).sort()).toEqual([['"q a"', '"original a"'], ['"q b"', '"original b"']]);
+  });
+
+  it('includes a replyTo exchange without a turn subject', async () => {
+    await memoryManager.storeChatExchange(newSessionId(), 'no-id question', 'no-id answer');
+    const rows = (await select(documentedChatQuery)).filter(row => row.user === '"no-id question"');
+    expect(rows.map(row => [row.turn, row.reply])).toEqual([[undefined, '"no-id answer"']]);
+  });
+
   it('a completion on a legacy subject that two sessions share is not listed as either session\'s reply', async () => {
     const [sessionA, sessionB] = [newSessionId(), newSessionId()];
     const turnId = newTurnId();
@@ -856,6 +877,11 @@ describe('chat history routes over a turn that completes by transition, against 
       for (const write of index % 2 === 0 ? [newer, older] : [older, newer]) await write();
     }
 
+    const documented = await select(documentedChatQuery);
+    for (const { index, turnId } of turns) {
+      expect(documented.filter(row => row.turn === scopedSubject(sessionId, turnId)).map(row => row.reply))
+        .toEqual([JSON.stringify(`newer completion ${index}`)]);
+    }
     // The list query orders a message's transitions by their own timestamp,
     // so the newer completion wins for every turn.
     expect(await listed(sessionId)).toEqual(

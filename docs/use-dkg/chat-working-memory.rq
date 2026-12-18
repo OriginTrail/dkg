@@ -1,0 +1,23 @@
+PREFIX dkg: <http://dkg.io/ontology/>
+PREFIX schema: <http://schema.org/>
+SELECT ?turn ?user (COALESCE(?final, ?original) AS ?reply) WHERE {
+  ?u a schema:Message ; schema:isPartOf ?session ; schema:text ?user ; schema:dateCreated ?when .
+  ?a a schema:Message ; schema:isPartOf ?session ; dkg:replyTo ?u ; schema:text ?original .
+  OPTIONAL {
+    ?turn a dkg:ChatTurn ; schema:isPartOf ?session ;
+      dkg:hasUserMessage ?u ; dkg:hasAssistantMessage ?a .
+    OPTIONAL {
+      ?turn schema:isPartOf ?session ; dkg:hasUserMessage ?u ; dkg:hasAssistantMessage ?a .
+      FILTER NOT EXISTS { ?turn schema:isPartOf ?other . FILTER(?other != ?session) }
+      FILTER NOT EXISTS { ?turn dkg:hasUserMessage ?otherU . FILTER(?otherU != ?u) }
+      FILTER NOT EXISTS { ?turn dkg:hasAssistantMessage ?otherA . FILTER(?otherA != ?a) }
+      ?transition a dkg:ChatTurnPersistenceTransition ; dkg:updatesTurn ?turn ;
+        dkg:persistenceState "stored" ; dkg:assistantReply ?final ; schema:dateCreated ?at .
+      FILTER NOT EXISTS {
+        ?newer a dkg:ChatTurnPersistenceTransition ; dkg:updatesTurn ?turn ;
+          dkg:persistenceState "stored" ; dkg:assistantReply ?text ; schema:dateCreated ?later .
+        FILTER(?later > ?at || (?later = ?at && STR(?newer) > STR(?transition)))
+      }
+    }
+  }
+} ORDER BY DESC(?when) ?u ?a LIMIT 10

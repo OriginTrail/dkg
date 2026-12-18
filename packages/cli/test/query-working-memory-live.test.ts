@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { postJson, startLiveDaemon, stopLiveDaemon, type DaemonClient, type LiveDaemon } from './helpers/live-daemon.js';
-import { documentedChatQuery } from './_helpers/documented-chat-query.js';
+import { chatQueryPath, documentedChatQuery } from './_helpers/documented-chat-query.js';
 const PERSIST_TURN = '/api/openclaw-channel/persist-turn';
 
 const graph = 'read-drafts';
@@ -49,37 +49,25 @@ async function read(who: DaemonClient, subject: string, scope: Record<string, un
   return body.result.bindings;
 }
 
-it.each(['stored', 'pending', 'failed'])('runs the documented chat query with a %s turn', async state => {
+it('reads a completed chat reply through HTTP and the built CLI file command', async () => {
   const sessionId = 'openclaw:dkg-ui:' + randomUUID();
   const turnId = randomUUID();
   const userMessage = 'Question-' + turnId;
-  const payload = { sessionId, turnId, userMessage, assistantReply: 'Final-' + turnId, persistenceState: 'stored' };
-  const check = async (expected: string) => {
-    const { result } = await post(daemon, '/api/query', { contextGraphId: 'agent-context', view, sparql: documentedChatQuery });
-    const rows = result.bindings.filter((row: { user: string }) => row.user === JSON.stringify(userMessage));
-    expect(rows.map((row: { reply: string }) => row.reply)).toEqual([JSON.stringify(expected)]);
-  };
-  if (state !== 'stored') {
-    await post(daemon, PERSIST_TURN, { ...payload, assistantReply: 'Working on it', persistenceState: 'pending' });
-    if (state === 'failed') {
-      const failed = await post(daemon, PERSIST_TURN, { ...payload, assistantReply: 'Timed out',
-        persistenceState: 'failed', failureReason: 'provider timed out' });
-      expect(failed.transitioned).toBe(true);
-      await check('Working on it');
-    }
-  }
-  const saved = await post(daemon, PERSIST_TURN, payload);
-  if (state !== 'stored') expect(saved.transitioned).toBe(true);
-  await check(payload.assistantReply);
-  if (state === 'failed') {
-    const { stdout } = await promisify(execFile)(process.execPath, [
-      resolve(import.meta.dirname, '../dist/cli.js'), 'query', 'agent-context', '--working-memory', '-q', documentedChatQuery,
-    ], {
-      env: { ...process.env, DKG_HOME: daemon.home, DKG_API_PORT: String(daemon.apiPort), DKG_AUTH_TOKEN: daemon.token },
-      timeout: 30_000,
-    });
-    expect(stdout.split('\n').filter(line => line.includes(userMessage))).toEqual([expect.stringContaining(payload.assistantReply)]);
-  }
+  const assistantReply = 'Final-' + turnId;
+  const payload = { sessionId, turnId, userMessage };
+  await post(daemon, PERSIST_TURN, { ...payload, assistantReply: 'Working on it', persistenceState: 'pending' });
+  const saved = await post(daemon, PERSIST_TURN, { ...payload, assistantReply, persistenceState: 'stored' });
+  expect(saved.transitioned).toBe(true);
+  const { result } = await post(daemon, '/api/query', { contextGraphId: 'agent-context', view, sparql: documentedChatQuery });
+  const rows = result.bindings.filter((row: { user: string }) => row.user === JSON.stringify(userMessage));
+  expect(rows.map((row: { reply: string }) => row.reply)).toEqual([JSON.stringify(assistantReply)]);
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    resolve(import.meta.dirname, '../dist/cli.js'), 'query', 'agent-context', '--working-memory', '--file', chatQueryPath,
+  ], {
+    env: { ...process.env, DKG_HOME: daemon.home, DKG_API_PORT: String(daemon.apiPort), DKG_AUTH_TOKEN: daemon.token },
+    timeout: 30_000,
+  });
+  expect(stdout.split('\n').filter(line => line.includes(userMessage))).toEqual([expect.stringContaining(assistantReply)]);
 }, 45_000);
 
 describe('registered agent drafts', () => {

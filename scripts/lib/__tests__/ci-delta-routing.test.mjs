@@ -511,6 +511,9 @@ test('a document a test reads is a CI input; other documentation stays docs-only
     assert.deepEqual(selectedLanes(plan), [lane], filePath);
     assert.deepEqual(plan.evmScopes, [], filePath);
   }
+  for (const example of ['publish-and-query.md', 'chat-working-memory.rq']) {
+    assert.equal(pullRequestPlan([change('docs/use-dkg/' + example)]).lanes.bura_cli, true, example);
+  }
   // A claimed file that is not documentation keeps its package rule too.
   const skill = pullRequestPlan([change('packages/cli/skills/dkg-node/SKILL.md')]);
   assert.equal(skill.lanes.bura_cli, true);
