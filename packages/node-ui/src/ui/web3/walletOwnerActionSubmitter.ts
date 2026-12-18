@@ -235,6 +235,7 @@ async function writePcaContract(
   deps: WalletOwnerActionSubmitterDeps,
   request:
     | { functionName: 'createAccount'; args: readonly [bigint, bigint] }
+    | { functionName: 'setPrimaryNode'; args: readonly [bigint, bigint] }
     | { functionName: 'topUp'; args: readonly [bigint, bigint] }
     | { functionName: 'registerAgent'; args: readonly [bigint, Address] }
     | { functionName: 'deregisterAgent'; args: readonly [bigint, Address] },
@@ -243,13 +244,17 @@ async function writePcaContract(
     ctx,
     ctx.runtimeDeps,
     connectionPolicy,
-    walletClient => walletClient.writeContract({
-      account: ctx.account,
-      chain: ctx.chain,
-      address: ctx.nft,
-      abi: publishingConvictionNftAbi,
-      ...request,
-    }),
+    walletClient => {
+      const call = { account: ctx.account, chain: ctx.chain, address: ctx.nft, abi: publishingConvictionNftAbi };
+      // Narrow each ABI tuple before viem infers the contract arguments.
+      switch (request.functionName) {
+        case 'registerAgent': return walletClient.writeContract({ ...call, ...request });
+        case 'deregisterAgent': return walletClient.writeContract({ ...call, ...request });
+        case 'setPrimaryNode': return walletClient.writeContract({ ...call, ...request });
+        case 'createAccount': return walletClient.writeContract({ ...call, ...request });
+        case 'topUp': return walletClient.writeContract({ ...call, ...request });
+      }
+    },
     'action',
     {
       signing: () => deps.onProgress?.({ step: 'action', state: 'active' }),
@@ -328,6 +333,15 @@ export function walletOwnerActionSubmitter(
         txHash: receipt.transactionHash ?? hash,
         blockNumber: blockNumberOf(receipt),
       };
+    },
+
+    async setPrimaryNode(accountId, node) {
+      const id = parseAccountId(accountId);
+      const primaryNode = parsePositivePrimaryNode(node);
+      const { hash, receipt } = await writePcaContract(loadContext(deps), deps, {
+        functionName: 'setPrimaryNode', args: [id, primaryNode],
+      });
+      return { accountId, primaryNode: primaryNode.toString(), txHash: receipt.transactionHash ?? hash, blockNumber: blockNumberOf(receipt) };
     },
 
     async topUp(accountId, tokens): Promise<PcaTopUpResult> {

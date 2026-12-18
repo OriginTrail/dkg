@@ -824,7 +824,7 @@ export class ApiClient {
     primaryNode?: string;
     probedKey?: { key: string; registered: boolean; adapterSupported?: boolean; error?: string };
   }> {
-    const qs = probeKey ? `?key=${encodeURIComponent(probeKey)}` : '';
+    const qs = probeKey ? `?extended=1&key=${encodeURIComponent(probeKey)}` : '?extended=1';
     return this.get(`/api/pca/${encodeURIComponent(accountId)}${qs}`);
   }
 

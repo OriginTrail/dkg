@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => {
     fetchPca: vi.fn(),
     fetchWalletsBalances: vi.fn(),
     pcaAddAgent: vi.fn(),
+    pcaSetPrimaryNode: vi.fn(),
     pcaRemoveAgent: vi.fn(),
     pcaTopUp: vi.fn(),
     pcaSettle: vi.fn(),

@@ -1765,3 +1765,28 @@ describe('daemon /api/pca/:id — owned flag is primary-signer-scoped (#1370 HIG
     else expect(body.rpcUrls).toEqual(['/api/pca/rpc']);
   });
 });
+
+describe('changing a PCA primary node', () => {
+  it('retains all 72 bits and returns the receipt', async () => {
+    const node = ((1n << 72n) - 1n).toString();
+    const { res, done } = runCtx('POST', '/api/pca/7/primary-node', {
+      async setPublishingConvictionPrimaryNode(accountId: bigint, selected: bigint) {
+        expect([accountId, selected]).toEqual([7n, BigInt(node)]);
+        return { hash: '0xabc', blockNumber: 3 };
+      },
+    }, { node });
+    await done;
+    expect(JSON.parse(res.body)).toEqual({ accountId: '7', primaryNode: node, txHash: '0xabc', blockNumber: 3 });
+  });
+  it.each([
+    ['NotAccountOwner', 403], ['PrimaryNodeUnchanged', 409], ['PrimaryNodeChangeRateLimited', 409],
+    ['PrimaryNodeNotInShardingTable', 400], ['ZeroPrimaryNode', 400],
+  ] as const)('maps %s to %i', async (reason, status) => {
+    const { res, done } = runCtx('POST', '/api/pca/7/primary-node', {
+      async setPublishingConvictionPrimaryNode() { throw new Error(reason); },
+    }, { node: '42' });
+    await done;
+    expect(res.statusCode).toBe(status);
+    expect(JSON.parse(res.body).error).toContain(reason);
+  });
+});

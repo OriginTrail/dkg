@@ -104,3 +104,18 @@ The same flow is available through `POST /api/context-graph/register` with `publ
 | `GET /api/pca/:id`                   | Read account info.   |
 
 These routes require a configured chain adapter with V10 PCA support. Nodes without that surface return feature-unavailable responses instead of pretending the account does not exist.
+
+### Change the primary node
+
+The PCA owner can direct future publishing rewards to a different staked Core Node once per epoch.
+In the PCA detail view, enter its numeric identity ID under **Change primary node**. Check the
+connected wallet and network before signing. When the node's wallet owns the PCA, the CLI also works.
+
+```sh
+dkg pca info <accountId>
+dkg pca set-primary-node <accountId> <identityId>
+dkg pca info <accountId>
+```
+
+Use a positive node identity ID, distinct from the current one. If confirmation is interrupted,
+check the current primary node and transaction receipt before submitting again.

@@ -50,6 +50,13 @@ export const publishingConvictionNftAbi = [
   },
   {
     type: 'function',
+    name: 'setPrimaryNode',
+    stateMutability: 'nonpayable',
+    inputs: [{ name: 'accountId', type: 'uint256' }, { name: 'newNode', type: 'uint72' }],
+    outputs: [],
+  },
+  {
+    type: 'function',
     name: 'deregisterAgent',
     stateMutability: 'nonpayable',
     inputs: [

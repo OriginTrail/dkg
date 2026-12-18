@@ -20,6 +20,7 @@ import {
 import { RetryButton } from '../../components/ds/RetryButton.js';
 import { healthForSnapshot } from '../../pca/health.js';
 import { StatStrip } from '../../components/ContextGraphPrimitives.js';
+import { PrimaryNodeSection } from './PrimaryNodeSection.js';
 import { FundingSection } from './FundingSection.js';
 import { PublishingWalletsSection } from './PublishingWalletsSection.js';
 import { LifecycleSection } from './LifecycleSection.js';
@@ -138,7 +139,7 @@ function DetailBody({
       approveActive: 'Confirm on your device (1 of 2): approve TRAC',
       approveReady: 'Allowance ready — continue to the owner action',
       actionActive: (v) =>
-        v === 'remove' ? 'Confirm on your device: remove wallet' : 'Confirm on your device (2 of 2): top up',
+        v === 'primary' ? 'Confirm the primary node change on your device' : v === 'remove' ? 'Confirm on your device: remove wallet' : 'Confirm on your device (2 of 2): top up',
       submitted: 'Waiting for on-chain confirmation',
       confirmed: 'Transaction confirmed on-chain',
       failed: 'Wallet transaction failed',
@@ -241,6 +242,8 @@ function DetailBody({
         />
       </div>
 
+      <PrimaryNodeSection key={accountId} accountId={accountId} current={snapshot.primaryNode} access={access}
+        owner={owner} deviceProgress={deviceProgress} refresh={refresh} explorer={explorer} ownerTitle={ownerTitle} />
       <FundingSection
         accountId={accountId}
         snapshot={snapshot}

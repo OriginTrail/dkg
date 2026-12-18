@@ -171,7 +171,7 @@ export function FundingSection({
   );
 }
 
-function ActionFeedback({
+export function ActionFeedback({
   state,
   explorer,
   onRecheck,

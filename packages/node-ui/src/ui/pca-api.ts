@@ -497,3 +497,8 @@ export function describePcaError(
   }
   return { code: 'Unknown', status, message: raw };
 }
+
+export const pcaSetPrimaryNode = (accountId: string, node: string) =>
+  post<{ accountId: string; primaryNode: string; txHash: string; blockNumber?: number }>(
+    `/api/pca/${encodeURIComponent(accountId)}/primary-node`, { node },
+  );

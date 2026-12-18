@@ -1014,10 +1014,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
       fullySwept: false,
     };
     if (opts?.extended) {
-      // GAP-4/5 stubs — mock doesn't model RFC-51 per-node allocation
-      // (primaryNode 0n) or per-epoch decay; current-epoch headroom is the
-      // nominal base allowance + top-up buffer.
-      info.primaryNode = 0n;
+      info.primaryNode = acct.primaryNode;
       info.lastPrimaryNodeChangeEpoch = 0;
       info.currentEpoch = acct.createdAtEpoch;
       info.remainingAllowance = baseEpochAllowance + acct.topUpBuffer;
@@ -1298,6 +1295,9 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
 
   async setPublishingConvictionPrimaryNode(accountId: bigint, primaryNode: bigint): Promise<TxResult> {
     const acct = this.requireConvictionOwner(accountId);
+    if (primaryNode === 0n) throw new Error('ZeroPrimaryNode');
+    if (primaryNode < 0n || primaryNode >= (1n << 72n)) throw new RangeError('primaryNode must fit uint72');
+    if (primaryNode === acct.primaryNode) throw new Error('PrimaryNodeUnchanged');
     acct.primaryNode = primaryNode;
     return this.txResult(true);
   }

@@ -118,11 +118,7 @@ export function classifyPcaRevert(msg: string): { status: number; error: string 
   if (/\bAgentCapReached\b/.test(msg)) return { status: 409, error: 'AgentCapReached' };
   if (/\bAccountExpired\b/.test(msg)) return { status: 409, error: 'AccountExpired' };
   if (/\bAccountAlreadyFullySettled\b/.test(msg)) return { status: 409, error: 'AccountAlreadyFullySettled' };
-  // OT-RFC-51 primary-node reverts. `PrimaryNodeNotInShardingTable` is reachable
-  // from POST /api/pca (createAccount validates a non-zero node against the
-  // sharding table) → a bad-but-well-formed node id is a 400, not a 500. The
-  // rest are setPrimaryNode-only (re-designation, not yet wired via the daemon)
-  // but classified here so they map cleanly the moment that route lands.
+  // Primary node validation applies to creation and reassignment.
   if (/\bPrimaryNodeNotInShardingTable\b/.test(msg)) return { status: 400, error: 'PrimaryNodeNotInShardingTable' };
   if (/\bZeroPrimaryNode\b/.test(msg)) return { status: 400, error: 'ZeroPrimaryNode' };
   if (/\bPrimaryNodeUnchanged\b/.test(msg)) return { status: 409, error: 'PrimaryNodeUnchanged' };
@@ -172,9 +168,7 @@ function parseAccountId(idStr: string): bigint | null {
 // OT-RFC-51: a PCA's committed TRAC funds the publishing factor P(t) of ONE
 // node (`primaryNode`), seeded per-epoch over the lock. The value is that
 // node's identityId (uint72). `0` is the contract's "no designated node"
-// sentinel — but the daemon does not expose `setPrimaryNode`, so a PCA created
-// here with node 0 would be permanently inert (it funds nobody and cannot be
-// re-pointed). We therefore REQUIRE an explicit, non-zero node at creation.
+// sentinel. Both creation and reassignment require a positive identity.
 export function parsePrimaryNode(raw: unknown): bigint | { error: string } {
   if (typeof raw === 'number') {
     // A uint72 identityId can exceed Number.MAX_SAFE_INTEGER. By the time we
