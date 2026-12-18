@@ -24,6 +24,12 @@ function validateLinks() {
       ...[...text.matchAll(/\]\((?:<([^>]+)>|([^\s)]+))(?:\s+"[^"]*")?\)/g)].map(m => m[1] || m[2]),
       ...[...text.matchAll(/(?:href|src)="([^"]+)"/g)].map(m => m[1]),
     ];
+    if (page === 'docs/use-dkg/publish-and-query.md') {
+      for (const example of ['chat-working-memory.rq', 'read-agent-working-memory.json',
+        'read-agent-working-memory.sh', 'read-operator-working-memory.sh']) {
+        if (!targets.includes('./' + example)) failures.push(`${page}: missing working memory example link to ${example}`);
+      }
+    }
     for (const target of targets) {
       if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|#|\/)/i.test(target)) continue;
       let path;

@@ -102,10 +102,10 @@ The restart-readiness fix is currently source-only; check the installed release 
 
 ## Read your Working Memory through SPARQL
 
-The daemon saves chat turns in the default agent’s Working Memory. The [operator example](./read-operator-working-memory.sh) runs the [chat query](./chat-working-memory.rq) with the local node operator token and omits `agentAddress`. Run it from the repository root to read up to ten recent exchanges for the current default identity. The command uses `--assertion-name chat-turns` so a migration backup in another draft cannot duplicate a reply. Omit `--assertion-name` to search across the caller’s drafts.
+The daemon saves chat turns in the default agent’s Working Memory. The [operator example](./read-operator-working-memory.sh) runs the [chat query](./chat-working-memory.rq) with the local node operator token and omits `agentAddress`. Set `DKG_API_PORT` and `DKG_OPERATOR_TOKEN` for the same daemon. The script overrides any inherited `DKG_AUTH_TOKEN`. Run it from the repository root to read up to ten recent exchanges for the current default identity. The command uses `--assertion-name chat-turns` so a migration backup in another draft cannot duplicate a reply. A named read targets the graph root by default. Add `--sub-graph-name code` to read the same name in the registered `code` subgraph. Omit both filters to search across the caller’s drafts.
 
 ```sh
-sh docs/use-dkg/read-operator-working-memory.sh
+DKG_API_PORT="$DKG_API_PORT" DKG_OPERATOR_TOKEN="$DKG_OPERATOR_TOKEN" sh docs/use-dkg/read-operator-working-memory.sh
 ```
 
 The query pairs each reply with its question using `replyTo` within the same session. It uses the latest stored completion only when the turn has one session and one message pair. Pending or failed updates, ambiguous legacy turns, and exchanges without a turn ID retain the original reply. For an exchange without a turn subject, `turn` is unbound.

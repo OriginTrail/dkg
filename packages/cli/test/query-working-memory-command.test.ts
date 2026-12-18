@@ -28,12 +28,15 @@ it('rejects ambiguous scope before I/O and preserves separate working and shared
     }
     await expect(run('agent-context', '--assertion-name', 'chat-turns', '-q', 'ASK {}')).rejects.toThrow('invalid arguments');
     await expect(run('agent-context', '--working-memory', '--assertion-name', ' ', '-q', 'ASK {}')).rejects.toThrow('invalid arguments');
+    await expect(run('agent-context', '--working-memory', '--sub-graph-name', 'code', '-q', 'ASK {}')).rejects.toThrow('invalid arguments');
     expect(connect).not.toHaveBeenCalled();
     await run('agent-context', '--working-memory', '-q', 'ASK {}');
     expect(query).toHaveBeenCalledTimes(1);
     expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { view: 'working-memory' });
     await run('agent-context', '--working-memory', '--assertion-name', 'chat-turns', '-q', 'ASK {}');
     expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { view: 'working-memory', assertionName: 'chat-turns' });
+    await run('agent-context', '--working-memory', '--assertion-name', 'draft', '--sub-graph-name', 'code', '-q', 'ASK {}');
+    expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { view: 'working-memory', assertionName: 'draft', subGraphName: 'code' });
     await run('agent-context', '-q', 'ASK {}');
     expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { includeSharedMemory: false });
     await run('agent-context', '--include-shared-memory', '-q', 'ASK {}');
@@ -45,13 +48,14 @@ it.each(['query', 'query-remote'])('%s renders late bindings without inheriting 
   const client = new ApiClient(9200, 'caller');
   vi.spyOn(ApiClient, 'connect').mockResolvedValue(client);
   const value = 'z'.repeat(65_536);
+  const iri = 'urn:dkg:chat:turn:' + 'session-'.repeat(8) + 'turn-id';
   const bindings = [
     ...Array.from({ length: 63 }, () => ({ user: '"new"' })),
-    { user: JSON.stringify('x'.repeat(80)), turn: 'urn:long' },
+    { user: JSON.stringify('x'.repeat(80)), turn: iri },
     { user: '"old"', turn: 'urn:turn:42', constructor: JSON.stringify(value) },
   ];
   vi.spyOn(client, 'query').mockResolvedValue({ result: { type: 'bindings', bindings } });
-  vi.spyOn(client as unknown as { post(): Promise<unknown> }, 'post').mockResolvedValue({
+  vi.spyOn(client, 'queryRemote').mockResolvedValue({
     status: 'OK', operationId: 'test', truncated: false, resultCount: bindings.length, bindings: JSON.stringify(bindings),
   });
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -65,15 +69,15 @@ it.each(['query', 'query-remote'])('%s renders late bindings without inheriting 
     expect(lines).toContainEqual(expect.stringMatching(/^new\s+$/));
     expect(lines).toContainEqual(expect.stringMatching(/^old\s+urn:turn:42\s+z+$/));
     const first = lines.find(line => line.startsWith('x'.repeat(64)))!;
-    expect(first.indexOf('urn:long')).toBe(lines.find(line => line.startsWith('user'))!.indexOf('turn'));
-    expect(lines.map(line => line.trim())).toContain('x'.repeat(16));
+    expect(first.indexOf(iri)).toBe(lines.find(line => line.startsWith('user'))!.indexOf('turn'));
+    expect(first).toContain('x'.repeat(80));
     expect(lines.join('\n')).toContain(value);
     expect(lines.join('\n').length).toBeLessThan(2 * value.length);
     log.mockClear();
     const wide = [{ reply: JSON.stringify(value) },
       Object.fromEntries(Array.from({ length: 64 }, (_, i) => ['extra' + i, 'urn:extra:' + i]))];
     vi.mocked(client.query).mockResolvedValue({ result: { type: 'bindings', bindings: wide } });
-    vi.mocked(client as unknown as { post(): Promise<unknown> }).post.mockResolvedValue({
+    vi.mocked(client.queryRemote).mockResolvedValue({
       status: 'OK', operationId: 'test', truncated: false, resultCount: 2, bindings: JSON.stringify(wide),
     });
     await program.parseAsync(['node', 'dkg', command, ...target, '-q', 'SELECT * WHERE {}']);
@@ -87,7 +91,7 @@ it.each(['query', 'query-remote'])('%s renders late bindings without inheriting 
 it.each(['[42]', '[null]', '[[]]', '[{"bad":42}]', '{}', 'plain text'])('preserves unrecognized remote data %s', async bindings => {
   const client = new ApiClient(9200, 'caller');
   vi.spyOn(ApiClient, 'connect').mockResolvedValue(client);
-  vi.spyOn(client as unknown as { post(): Promise<unknown> }, 'post').mockResolvedValue({
+  vi.spyOn(client, 'queryRemote').mockResolvedValue({
     status: 'OK', operationId: 'test', truncated: false, resultCount: 1, bindings,
   });
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});

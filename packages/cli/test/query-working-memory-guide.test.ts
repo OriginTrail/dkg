@@ -39,6 +39,10 @@ it('shows one original reply until recovery, then the latest stored completion',
   await writeStoredTransition(subject, id, 'newest', new Date(now + 120_000));
   await writeStoredTransition(subject, id, 'older', new Date(now + 60_000));
   await single('newest');
+  const tied = new Date(now + 180_000);
+  await writeStoredTransition(subject, id, 'chosen', tied, 'b');
+  await writeStoredTransition(subject, id, 'other', tied, 'a');
+  await single('chosen');
 });
 
 it('includes direct stored turns and replyTo exchanges without a turn subject', async () => {

@@ -82,9 +82,9 @@ export function createLegacyChatTurnWriter(
    * test gets two `stored` transitions on one turn (the durable-turn owner never
    * writes a second one).
    */
-  async function writeStoredTransition(turnSubject: string, turnId: string, assistantReply: string, at = new Date()): Promise<void> {
+  async function writeStoredTransition(turnSubject: string, turnId: string, assistantReply: string, at = new Date(), key = randomUUID().slice(0, 8)): Promise<void> {
     const { agent, agentAddress } = parts();
-    const transition = `${CHAT}turn-transition:legacy-${randomUUID().slice(0, 8)}`;
+    const transition = `${CHAT}turn-transition:legacy-${key}`;
     await agent.assertion.write(AGENT_CONTEXT_GRAPH, CHAT_TURNS_ASSERTION, [
       quad(transition, RDF_TYPE_IRI, `${DKG}ChatTurnPersistenceTransition`),
       quad(transition, `${DKG}updatesTurn`, turnSubject),

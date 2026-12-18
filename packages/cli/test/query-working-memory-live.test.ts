@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+import { writeFile } from 'node:fs/promises';
+import { contextGraphAssertionUri } from '@origintrail-official/dkg-core';
+import { quadsToNQuads } from '@origintrail-official/dkg-storage';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
@@ -7,7 +10,8 @@ import { isBindingTable } from '../src/query-bindings.js';
 import type { QueryOptions } from '../src/query-options.js';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { postJson, startLiveDaemon, stopLiveDaemon, type DaemonClient, type LiveDaemon } from './helpers/live-daemon.js';
+import { createPersistTurnFixture, turn } from './_helpers/persist-turn-fixture.js';
+import { getJson, postJson, startLiveDaemon, stopLiveDaemon, type DaemonClient, type LiveDaemon } from './helpers/live-daemon.js';
 import { documentedChatQuery } from './_helpers/documented-chat-query.js';
 const PERSIST_TURN = '/api/openclaw-channel/persist-turn';
 
@@ -39,14 +43,41 @@ async function write(who: DaemonClient, name: string, subject: string, finalize 
   expect(result.status).toBe(finalize ? 'wm-sealed' : 'draft-open');
 }
 
+let legacyPeer: string;
 beforeAll(async () => {
-  daemon = await startLiveDaemon({ extraConfig: { chain: { type: 'mock' } }, env: { DKG_AUTH_TOKEN: undefined } });
+  daemon = await startLiveDaemon({
+    extraConfig: { chain: { type: 'mock' } }, // Reopen the same mock deployment without the first-boot network reset.
+    env: { DKG_AUTH_TOKEN: undefined, DKG_SKIP_CHAIN_RESET_WIPE: '1' },
+    async prepareHome(home) {
+      const legacy = createPersistTurnFixture(home);
+      let snapshot: string;
+      await legacy.start();
+      try {
+        legacyPeer = legacy.agent.peerId;
+        const payload = turn('openclaw:dkg-ui:' + randomUUID(), randomUUID(), { assistantReply: 'legacy reply' });
+        expect((await legacy.persistTurn(payload)).status).toBe(200);
+        const chat = await legacy.agent.assertion.query('agent-context', 'chat-turns', { agentAddress: legacyPeer });
+        const graph = contextGraphAssertionUri('agent-context', legacyPeer, 'chat-turns');
+        snapshot = quadsToNQuads(chat.map(quad => ({ ...quad, graph })));
+        expect(snapshot).toContain('legacy reply');
+        // On restart the first registered agent becomes the default wallet.
+        await legacy.agent.registerAgent('wallet-owner', { framework: 'test' });
+      } finally {
+        await legacy.stop();
+      }
+      // Import the name-keyed chat and agent registry into a clean graph.
+      const path = join(home, 'store.nq');
+      const registry = readFileSync(path, 'utf8').split('\n').filter(line => line.endsWith(' <did:dkg:system/agents> .'));
+      expect(registry.length).toBeGreaterThan(0);
+      await writeFile(path, [...registry, snapshot, ''].join('\n'));
+    },
+  });
 }, 90_000);
 afterAll(async () => {
   await stopLiveDaemon(daemon);
 });
 
-type Scope = Pick<QueryOptions, 'view' | 'assertionName' | 'agentAddress' | 'includeSharedMemory'> & { includeWorkspace?: boolean };
+type Scope = Pick<QueryOptions, 'view' | 'subGraphName' | 'assertionName' | 'agentAddress' | 'includeSharedMemory'> & { includeWorkspace?: boolean };
 
 async function select(who: DaemonClient, contextGraphId: string, sparql: string, scope: Scope) {
   const body = await post(who, '/api/query', { sparql, contextGraphId, ...scope });
@@ -60,19 +91,28 @@ function read(who: DaemonClient, subject: string, scope: Scope) {
 }
 
 const examples = resolve(import.meta.dirname, '../../../docs/use-dkg');
-const guide = readFileSync(join(examples, 'publish-and-query.md'), 'utf8');
 const request = JSON.parse(readFileSync(join(examples, 'read-agent-working-memory.json'), 'utf8'));
 const called = 'guide-called-cli';
-async function guideExample(example: 'operator' | 'agent', token?: string) {
+async function guideExample(example: 'operator' | 'agent', token?: string, sparql = request.sparql, inherited?: string) {
   const root = resolve(import.meta.dirname, '../../..');
   const script = join(root, 'docs/use-dkg/read-' + example + '-working-memory.sh');
   expect(existsSync(join(daemon.home, 'auth.token'))).toBe(true);
-  expect(guide).toContain('./read-' + example + '-working-memory.sh');
-  const env = { ...process.env, CONTEXT_GRAPH: graph, SPARQL: request.sparql, DKG_HOME: daemon.home, DKG_API_PORT: String(daemon.apiPort),
-    DKG_TEST_ENTRY: resolve(import.meta.dirname, '../dist/cli.js'), AGENT_TOKEN: token, DKG_AUTH_TOKEN: example === 'operator' ? token : undefined };
+  const env = { ...process.env, CONTEXT_GRAPH: graph, SPARQL: sparql, DKG_HOME: daemon.home, DKG_API_PORT: String(daemon.apiPort),
+    DKG_TEST_ENTRY: resolve(import.meta.dirname, '../dist/cli.js'), AGENT_TOKEN: example === 'agent' ? token : undefined,
+    DKG_OPERATOR_TOKEN: example === 'operator' ? token : undefined, DKG_AUTH_TOKEN: inherited };
   const wrapper = `dkg() { echo ${called} >&2; node "$DKG_TEST_ENTRY" "$@"; }`;
   return promisify(execFile)('sh', ['-c', wrapper + '\n. "$1"', 'sh', script], { cwd: root, env, timeout: 30_000 });
 }
+
+it('reads peer-owned chat with an explicit operator request after the wallet takes over', async () => {
+  expect((await getJson(daemon, '/api/status')).body.peerId).toBe(legacyPeer);
+  // The first wallet-owned turn initializes the local agent-context graph.
+  await post(daemon, PERSIST_TURN, turn('openclaw:dkg-ui:' + randomUUID(), randomUUID(), { assistantReply: 'wallet reply' }));
+  const scope = { view, assertionName: 'chat-turns' } as const;
+  const readChat = (agentAddress?: string) => select(daemon, 'agent-context', documentedChatQuery, { ...scope, agentAddress });
+  expect((await readChat()).map(row => row.reply)).toEqual(['"wallet reply"']);
+  expect((await readChat(legacyPeer)).map(row => row.reply)).toEqual(['"legacy reply"']);
+});
 
 it('reads a completed chat reply through HTTP and the built CLI file command', async () => {
   const sessionId = 'openclaw:dkg-ui:' + randomUUID();
@@ -97,8 +137,11 @@ it('reads a completed chat reply through HTTP and the built CLI file command', a
     .filter(row => row.user === JSON.stringify(userMessage));
   expect(rows.map(row => row.reply)).toEqual([JSON.stringify(assistantReply)]);
   const other = await register('operator-env-override');
-  const { stdout, stderr } = await guideExample('operator', other.token);
+  await expect(guideExample('operator', undefined, undefined, other.token))
+    .rejects.toMatchObject({ code: 1, stderr: expect.not.stringContaining(called) });
+  const { stdout, stderr } = await guideExample('operator', daemon.token!, undefined, other.token);
   expect(stderr).toContain(called);
+  expect(stdout).toContain(rows[0].turn);
   expect(stdout.split('\n').filter(line => line.includes(userMessage))).toEqual([expect.stringContaining(assistantReply)]);
 }, 45_000);
 
@@ -127,6 +170,18 @@ describe('registered agent drafts', () => {
     expect((await postJson({ base: daemon.base, token: 'unregistered' }, '/api/query', {})).status).toBe(401);
   });
 
+  it('selects the named draft in the specified subgraph independently of its root namesake', async () => {
+    const subGraphName = 'code';
+    await post(alice, '/api/sub-graph/create', { contextGraphId: graph, subGraphName });
+    await post(alice, '/api/knowledge-assets', {
+      contextGraphId: graph, subGraphName, name: 'first', finalize: false,
+      quads: [{ subject: first, predicate: 'urn:note', object: '"nested"' }],
+    });
+    const scope = { view, assertionName: 'first' } as const;
+    expect(await read(alice, first, scope)).toEqual([{ p: 'urn:note', o: '"first"' }]);
+    expect(await read(alice, first, { ...scope, subGraphName })).toEqual([{ p: 'urn:note', o: '"nested"' }]);
+  });
+
   it('keeps shared-memory aliases separate from drafts', async () => {
     await write(alice, 'shared', shared, true);
     await post(alice, '/api/knowledge-assets/shared/swm/share', { contextGraphId: graph });
@@ -138,17 +193,17 @@ describe('registered agent drafts', () => {
   });
 
   it('prints the second agent’s draft through the real CLI client', async () => {
-    expect(guide).toContain('./read-agent-working-memory.json');
     const response = await post(bob, '/api/query', { ...request, contextGraphId: graph });
     expect(response.result.bindings).toEqual([{ s: second, p: 'urn:note', o: '"second"' }]);
-    const { stdout, stderr } = await guideExample('agent', bob.token);
+    const { stdout, stderr } = await guideExample('agent', bob.token, 'SELECT ?draftValue WHERE { <urn:note:second> <urn:note> ?draftValue }');
     expect(stderr).toContain(called);
     for (const blank of [undefined, '  \t ', '\u00a0\u2003\ufeff']) {
       const run = guideExample('agent', blank);
       await expect(run).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('Set AGENT_TOKEN') });
       await expect(run).rejects.toMatchObject({ stderr: expect.not.stringContaining(called) });
     }
-    expect(stdout).toMatch(/urn:note:second\s+urn:note\s+second/);
+    expect(stdout).toContain('draftValue');
+    expect(stdout).toMatch(/^second\s*$/m);
     expect(stdout).toContain('1 row(s)');
   }, 45_000);
 });

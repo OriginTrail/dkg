@@ -73,7 +73,6 @@ import {
   publishEntityBatches,
   formatPublisherJobOutput,
   formatPublisherJobValue,
-  stripQuotes,
   formatQuadObject,
   sleep,
   stopDaemonIfRunning,
@@ -96,48 +95,11 @@ import {
   runForegroundSupervisor,
 } from '../cli-supervisor.js';
 
-import { remoteBindings, type BindingRow } from '../query-bindings.js';
+import { remoteBindings } from '../query-bindings.js';
+import { formatBindings } from '../query-output.js';
 
-function bindingLayout(bindings: readonly BindingRow[]) {
-  const widths = new Map<string, number>();
-  for (const row of bindings) {
-    for (const [key, value] of Object.entries(row)) {
-      widths.set(key, Math.max(widths.get(key) ?? key.length, Math.min(stripQuotes(value).length, 64)));
-    }
-  }
-  return Array.from(widths, ([key, width]) => ({ key, width }));
-}
-
-function printBindings(bindings: readonly BindingRow[]) {
-  if (!bindings.length) {
-    console.log('No results.');
-    return;
-  }
-  const columns = bindingLayout(bindings);
-  // Avoid quadratic padding for wide, sparse tables. One JSON object per
-  // row keeps names with values and requires no unbound-cell allocation.
-  if (columns.reduce((n, col) => n + col.width + 2, 0) > 240) {
-    for (const row of bindings) console.log(JSON.stringify(row));
-  } else {
-    console.log(columns.map(({ key, width }) => key.padEnd(width)).join('  '));
-    console.log(columns.map(({ width }) => '─'.repeat(width)).join('  '));
-    for (const row of bindings) {
-      const cells = columns.map(({ key }, i) => {
-        const value = Object.hasOwn(row, key) ? stripQuotes(row[key]) : '';
-        return i === columns.length - 1 ? [value] : value.match(/.{1,64}/gsu) ?? [''];
-      });
-      for (let offset = 0; ; offset++) {
-        let last = cells.length - 1;
-        while (last >= 0 && offset >= cells[last].length) last--;
-        if (last < 0) break;
-        console.log(cells.slice(0, last + 1).map((cell, i) => {
-          const value = cell[offset] ?? '';
-          return offset && i === last ? value : value.padEnd(columns[i].width);
-        }).join('  '));
-      }
-    }
-  }
-  console.log(`\n${bindings.length} row(s)`);
+function printBindings(bindings: Parameters<typeof formatBindings>[0]) {
+  for (const line of formatBindings(bindings)) console.log(line);
 }
 
 export function registerKnowledgeCommands(program: Command): void {
@@ -222,7 +184,8 @@ program
   .description('Run a SPARQL query against a context graph (or all)')
   .option('-q, --sparql <query>', 'SPARQL query string')
   .option('-f, --file <path>', 'File containing SPARQL query')
-  .option('--assertion-name <name>', 'Limit --working-memory to one assertion, such as chat-turns')
+  .option('--assertion-name <name>', 'Limit --working-memory to one assertion in the graph root or selected sub-graph')
+  .option('--sub-graph-name <name>', 'Select the registered sub-graph for --assertion-name')
   .addOption(new Option('--working-memory', 'Read the authenticated agent’s drafts in a single context graph')
     .conflicts('includeSharedMemory'))
   .option('--include-shared-memory', 'Include shared (unpublished) memory in the query - use for data promoted through the KA lifecycle before on-chain registration')
@@ -230,6 +193,9 @@ program
     try {
       if (opts.assertionName !== undefined && (!opts.workingMemory || !opts.assertionName.trim())) {
         throw new Error('--assertion-name requires --working-memory and a nonempty name');
+      }
+      if (opts.subGraphName !== undefined && (!opts.assertionName || !opts.subGraphName.trim())) {
+        throw new Error('--sub-graph-name requires --assertion-name and a nonempty name');
       }
       if (opts.workingMemory && (!contextGraph || contextGraph === 'all')) {
         throw new Error('--working-memory requires one context graph');
@@ -247,7 +213,11 @@ program
       }
 
       const { result } = await client.query(sparql, contextGraph, opts.workingMemory
-        ? { view: 'working-memory', ...(opts.assertionName ? { assertionName: opts.assertionName } : {}) }
+        ? {
+          view: 'working-memory',
+          ...(opts.assertionName ? { assertionName: opts.assertionName } : {}),
+          ...(opts.subGraphName ? { subGraphName: opts.subGraphName } : {}),
+        }
         : { includeSharedMemory: Boolean(opts.includeSharedMemory) });
 
       if (result?.type === 'bindings' && result.bindings) {

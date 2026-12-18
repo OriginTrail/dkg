@@ -512,7 +512,7 @@ test('a document a test reads is a CI input; other documentation stays docs-only
     assert.deepEqual(plan.evmScopes, [], filePath);
   }
   for (const example of [
-    'publish-and-query.md', 'chat-working-memory.rq', 'read-agent-working-memory.json', 'read-agent-working-memory.sh', 'read-operator-working-memory.sh',
+    'chat-working-memory.rq', 'read-agent-working-memory.json', 'read-agent-working-memory.sh', 'read-operator-working-memory.sh',
   ]) {
     const plan = pullRequestPlan([change('docs/use-dkg/' + example)]);
     assert.equal(plan.mode, 'delta', example);
@@ -522,7 +522,7 @@ test('a document a test reads is a CI input; other documentation stays docs-only
   const skill = pullRequestPlan([change('packages/cli/skills/dkg-node/SKILL.md')]);
   assert.equal(skill.lanes.bura_cli, true);
   assert.equal(skill.lanes.kosava_supporting, true);
-  for (const filePath of ['CHANGELOG.md', 'packages/agent/README.md', 'packages/query/CHANGELOG.md', 'docs/ci-delta-policy.md']) {
+  for (const filePath of ['CHANGELOG.md', 'packages/agent/README.md', 'packages/query/CHANGELOG.md', 'docs/ci-delta-policy.md', 'docs/use-dkg/publish-and-query.md']) {
     assert.equal(pullRequestPlan([change(filePath)]).mode, 'docs-only', filePath);
   }
 });
