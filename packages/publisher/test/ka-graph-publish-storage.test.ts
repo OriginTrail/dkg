@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
 import {
-  GRAPH_KA_CONTENT_SCOPE_VERSION,
+  DKGEvent, GRAPH_KA_CONTENT_SCOPE_VERSION,
   MemoryLayer,
   TypedEventBus,
   createOperationContext, contextGraphMetaUri,
@@ -28,13 +28,15 @@ function quad(subject: string, predicate: string, object: string): Quad {
 describe('graph-scoped KA publish storage', () => {
   let store: OxigraphStore;
   let publisher: DKGPublisher;
+  let eventBus: TypedEventBus;
 
   beforeEach(async () => {
     store = new OxigraphStore();
+    eventBus = new TypedEventBus();
     publisher = new DKGPublisher({
       store,
       chain: new NoChainAdapter(),
-      eventBus: new TypedEventBus(),
+      eventBus,
       keypair: await generateEd25519Keypair(),
     });
   });
@@ -156,6 +158,8 @@ describe('graph-scoped KA publish storage', () => {
       { graph: swmMetaGraph, subject: unrelatedOperation, predicate: 'http://dkg.io/ontology/shareOperationId', object: '"unrelated"' },
     ]);
 
+    const refresh = vi.fn();
+    eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, refresh);
     await publisher.clearPublishedKnowledgeAssetSwm(
       CONTEXT_GRAPH,
       {
@@ -166,6 +170,7 @@ describe('graph-scoped KA publish storage', () => {
       createOperationContext('test'),
       UAL,
     );
+    expect(refresh).not.toHaveBeenCalled();
 
     expect(await store.countQuads(swmGraph)).toBe(0);
     await expect(store.query(`ASK { GRAPH <${swmMetaGraph}> { <${head}> ?p ?o } }`))

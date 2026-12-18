@@ -32,7 +32,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { DKGAgent } from '../src/index.js';
 import type { ActivePublicContextGraphChainProof } from '../src/active-public-context-graph-chain-proof.js';
-import { holdsAuthoritativePublicDefinitionV1 } from '../src/context-graph-meta-confirmation.js';
+import { holdsAuthoritativePublicDefinitionV1, resolveContextGraphMetadataConfirmationV1 } from '../src/context-graph-meta-confirmation.js';
 import { isPublicMetaDurabilityPending } from '../src/context-graph-public-meta-repair.js';
 import { Rfc64MetaBootstrapMethods } from '../src/dkg-agent-rfc64-meta-bootstrap.js';
 
@@ -426,6 +426,10 @@ describe('RFC-64 metadata bootstrap: the definition from the chain when no peer 
       expect(lastInfo(harness.log)).toContain('(install failed (mutation-or-durability): disk full)');
       // Visible in memory, but not durable: it does not count as held.
       expect(isPublicMetaDurabilityPending(store, contextGraphId)).toBe(true);
+      await expect(resolveContextGraphMetadataConfirmationV1({
+        store, chain: {} as never, peerId: SERVING_PEER_ID, subscriptions: new Map(), localApprovedAgentByContextGraph: new Map(),
+        isPrivateContextGraph: async () => false, resolveActivePublicChainProof: async () => PUBLIC_ON_CHAIN,
+      }, contextGraphId)).resolves.toEqual({ outcome: 'unconfirmed', reason: 'pending-durability' });
       expect(harness.refreshMetaSyncedFlags).not.toHaveBeenCalled();
 
       await expect(bootstrap(harness.agent, registeredProof)).resolves.toBe('already-confirmed');

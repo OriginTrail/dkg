@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { contextGraphWorkspaceGraphUri, contextGraphWorkspaceMetaGraphUri, type OperationContext } from '@origintrail-official/dkg-core';
+import { createOperationContext, DKGEvent, contextGraphWorkspaceGraphUri, contextGraphWorkspaceMetaGraphUri, type OperationContext } from '@origintrail-official/dkg-core';
 import { FileWorkspacePublicSnapshotStore, serializeWorkspacePublicSnapshotQuads, TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publisher';
 import { withLegacyRawLiftTestSeeder } from '../../publisher/test/_helpers/legacy-raw-lift.js';
 import type { Quad } from '@origintrail-official/dkg-storage';
@@ -11,6 +11,10 @@ import type {
   SyncPageFetchOptions,
   SyncPageResult,
 } from '../src/sync/requester/page-fetch.js';
+import { emptySwmRecoveryResult } from '../src/sync/shared-memory-completion.js';
+import { emptySharedMemorySyncResult } from '../src/sync/shared-memory-diagnostics.js';
+import { DKGQueryEngine } from '@origintrail-official/dkg-query';
+import { readPeerPromotions } from '../src/rfc64/catalog-promotion-activity.js';
 import { DKGAgent } from '../src/index.js';
 
 const CONTEXT_GRAPH = 'swm-snapshot-sync';
@@ -27,6 +31,115 @@ describe('SWM snapshot catch-up sync', () => {
       await agent.store.close().catch(() => {});
     }));
     await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  it('refreshes the explicit recovery graph once on metadata changes and never as a local write', async () => {
+    const node = await createAgent(await tempDataDir(), 'RecoveryEvents');
+    const events: unknown[] = [];
+    const writes: unknown[] = [];
+    node.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, data => { events.push(data); });
+    node.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, data => { writes.push(data); });
+    const agent = node as unknown as { createSwmTargetExecutorSessionV1: () => { recoverPrivateTarget: () => Promise<unknown> } };
+    let insertedMetaQuads = 1;
+    agent.createSwmTargetExecutorSessionV1 = () => ({
+      recoverPrivateTarget: async () => ({ ...emptySwmRecoveryResult(), insertedMetaQuads }),
+    });
+    await node.recoverContextGraphSwmFromPeer(REMOTE_PEER, CONTEXT_GRAPH);
+    insertedMetaQuads = 0;
+    await node.recoverContextGraphSwmFromPeer(REMOTE_PEER, CONTEXT_GRAPH);
+    expect(events).toEqual([expect.objectContaining({ contextGraphId: CONTEXT_GRAPH, layers: ['swm'], source: 'sync' })]);
+    expect(writes).toEqual([]);
+  });
+
+  it('announces a metadata-only pull once for the affected graph and ignores empty pulls', async () => {
+    const node = await createAgent(await tempDataDir(), 'SnapshotEvents');
+    const events: unknown[] = [];
+    node.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, data => { events.push(data); });
+    const agent = node as unknown as {
+      canUseSharedMemoryForContextGraph: () => Promise<boolean>;
+      createSwmTargetExecutorSessionV1: () => { syncPublicTarget: () => Promise<unknown> };
+    };
+    agent.canUseSharedMemoryForContextGraph = async () => true;
+    let insertedMetaTriples = 2;
+    agent.createSwmTargetExecutorSessionV1 = () => ({
+      syncPublicTarget: async () => ({
+        ...emptySharedMemorySyncResult(), insertedMetaTriples, insertedTriples: insertedMetaTriples,
+      }),
+    });
+    await node.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH]);
+    expect(events).toEqual([expect.objectContaining({
+      contextGraphId: CONTEXT_GRAPH, layers: ['swm'], operation: 'shared_memory_sync', source: 'sync',
+    })]);
+    insertedMetaTriples = 0;
+    await node.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH]);
+    expect(events).toHaveLength(1);
+    const writes: unknown[] = [];
+    node.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, event => { writes.push(event); });
+    const address = '0x' + '1'.repeat(40);
+    const kaUal = `did:dkg:otp:20430/${address}/1`;
+    const graph = contextGraphWorkspaceMetaGraphUri(CONTEXT_GRAPH);
+    const op = 'urn:remote:retire';
+    const dkg = 'http://dkg.io/ontology/';
+    const row = (predicate: string, object: string, subject = op) => ({ subject, graph, predicate, object });
+    await node.store.insert([
+      row('http://www.w3.org/1999/02/22-rdf-syntax-ns#type', dkg + 'WorkspaceOperation'),
+      row('http://www.w3.org/ns/prov#wasAttributedTo', 'urn:remote:author'),
+      row(dkg + 'shareOperationId', '"retire"', kaUal + '#dkg-swm-head'),
+      row(dkg + 'shareOperationId', '"retire"'), row(dkg + 'kaUal', kaUal),
+      row(dkg + 'publisherPeerId', JSON.stringify(REMOTE_PEER)),
+      row(dkg + 'publishedAt', '"2026-01-01T00:00:00Z"'),
+    ]);
+    const feed = () => readFeed(node);
+    expect((await feed()).map(event => event.eventUri)).toEqual([op]);
+    let refreshed: ReturnType<typeof feed> | undefined;
+    node.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, event => {
+      if (event.operation === 'finalized_twin_retired') refreshed = feed();
+    });
+    agent.createSwmTargetExecutorSessionV1 = () => ({
+      syncPublicTarget: async () => {
+        await node.retireFinalizedSwmTwinCandidate({
+          contextGraphId: CONTEXT_GRAPH, agentAddress: address, kaNumber: 1n,
+          kaUal, swmGraph: contextGraphWorkspaceGraphUri(CONTEXT_GRAPH),
+        }, createOperationContext('sync'));
+        return emptySharedMemorySyncResult();
+      },
+    });
+    await node.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH]);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({ contextGraphId: CONTEXT_GRAPH, layers: ['swm'], operation: 'finalized_twin_retired' });
+    expect(await refreshed).toEqual([]);
+    expect(writes).toEqual([]);
+  });
+
+  it('announces a metadata-only delta after the feed can read it, once', async () => {
+    const home = await tempDataDir();
+    const source = await createAgent(home, 'MetaSource');
+    const target = await createAgent(await tempDataDir(), 'MetaTarget');
+    const snapshots = new FileWorkspacePublicSnapshotStore(join(home, 'swm-public-snapshots'), undefined, TEST_SNAPSHOT_STORAGE);
+    await source.publisher.writeToWorkspace(CONTEXT_GRAPH, [
+      { subject: ENTITY, predicate: 'http://schema.org/name', object: '"Existing"', graph: '' },
+    ], { publisherPeerId: REMOTE_PEER });
+    const graph = contextGraphWorkspaceGraphUri(CONTEXT_GRAPH);
+    const data = await selectGraphQuads(source, graph);
+    expect(data.length).toBeGreaterThan(0);
+    await target.store.insert(data);
+    expect(await readFeed(target)).toEqual([]);
+    installSharedMemorySyncMock(target, source, snapshots, { metadataOnly: true });
+    const reads: ReturnType<typeof readFeed>[] = [];
+    const counts: unknown[] = [];
+    const writes: unknown[] = [];
+    target.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, event => { writes.push(event); });
+    target.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, event => {
+      if (event.operation !== 'shared_memory_sync') return;
+      counts.push(event.counts);
+      reads.push(readFeed(target));
+    });
+    expect(await target.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH])).toBeGreaterThan(0);
+    expect(counts).toEqual([{ triples: 0 }]);
+    expect(await reads[0]).toMatchObject([{ subjectUri: ENTITY, kind: 'promoted' }]);
+    expect(await target.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH])).toBe(0);
+    expect(reads).toHaveLength(1);
+    expect(writes).toEqual([]);
   });
 
   it('syncs disk public snapshots before inserting publicSnapshotRef metadata', async () => {
@@ -175,11 +288,24 @@ describe('SWM snapshot catch-up sync', () => {
   }
 });
 
+function readFeed(node: DKGAgent) {
+  const engine = new DKGQueryEngine(node.store);
+  return readPeerPromotions({
+    store: node.store, peerId: '12D3own',
+    resolveContextGraphReadAuthority: async () => ({
+      outcome: 'allowed', source: 'rfc64-public', reason: 'accepted-public-policy', grantScope: 'public', metadataBootstrap: 'eligible',
+    }),
+    resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }),
+    assertSharedMemoryQueryReadinessV1: () => {},
+    query: (sparql, opts) => engine.query(sparql, opts as never),
+  }, null, CONTEXT_GRAPH);
+}
+
 function installSharedMemorySyncMock(
   target: DKGAgent,
   source: DKGAgent,
   sourceSnapshots: FileWorkspacePublicSnapshotStore,
-  options: { omitSnapshots?: boolean } = {},
+  options: { omitSnapshots?: boolean; metadataOnly?: boolean } = {},
 ): void {
   (target as unknown as { canUseSharedMemoryForContextGraph: () => Promise<boolean> }).canUseSharedMemoryForContextGraph = async () => true;
   (target as unknown as {
@@ -200,12 +326,20 @@ function installSharedMemorySyncMock(
       quads = options.omitSnapshots || !snapshotRef
         ? []
         : (await sourceSnapshots.getSnapshot(snapshotRef)) ?? [];
-    } else {
+    } else if (phase !== 'data' || !options.metadataOnly) {
       quads = await selectGraphQuads(source, graphUri || (
         phase === 'meta'
           ? contextGraphWorkspaceMetaGraphUri(contextGraphId)
           : contextGraphWorkspaceGraphUri(contextGraphId)
       ));
+    }
+    // Simulate a peer sending only the rows missing from this receiver.
+    // The normal requester still verifies and writes the metadata.
+    if (phase === 'meta' && options.metadataOnly) {
+      const existing = await selectGraphQuads(target, graphUri || contextGraphWorkspaceMetaGraphUri(contextGraphId));
+      const key = ({ subject, predicate, object }: Quad) => JSON.stringify([subject, predicate, object]);
+      const held = new Set(existing.map(key));
+      quads = quads.filter(row => !held.has(key(row)));
     }
     return {
       quads,

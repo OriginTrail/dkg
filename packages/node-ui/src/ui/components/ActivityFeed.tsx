@@ -21,9 +21,8 @@ import {
   bucketActivity,
   relativeTime,
   type ActivityItem,
-  type PromotionAttribution as ActivityFeedEvent,
 } from '../hooks/useProjectActivity.js';
-import type { AssertionLifecycleEvent } from '../hooks/useAssertionLifecycleEvents.js';
+import type { FeedEvent } from '../hooks/activity-event.js';
 import { useAgentsContext } from '../hooks/useAgents.js';
 import { useProjectProfileContext } from '../hooks/useProjectProfile.js';
 import { AgentChip } from './AgentChip.js';
@@ -55,26 +54,8 @@ export interface ActivityFeedProps {
    * feed sets this to false.
    */
   includeUndated?: boolean;
-  /**
-   * N6 part 2 — when supplied, SWM promotion events are interleaved
-   * into the feed as `'promoted'` rows. The Overview wires this to
-   * `useSwmAttributions(...).events` (raw per-operation event log)
-   * so re-promotions surface as distinct rows. AgentProfileView omits
-   * this (the per-agent typed-activity slice doesn't want promotion
-   * noise). Codex Code2 (PR #656) — switched from the deduped
-   * `attributions` map to the raw event list.
-   */
-  swmEvents?: ReadonlyArray<ActivityFeedEvent>;
-  /**
-   * N6 polish (task #23) — bundle-keyed lifecycle events from
-   * `useAssertionLifecycleEvents`. When supplied, this is the
-   * authoritative source for `'added'` (from `dkg:AssertionCreated`)
-   * and `'promoted'` (from `dkg:AssertionPromoted`) rows. The
-   * entity-list `dcterms:created` rows and `swmEvents` promotions
-   * are suppressed so we don't render the same transition twice.
-   * AgentProfileView omits this; it stays on `swmEvents` for now.
-   */
-  lifecycleEvents?: ReadonlyArray<AssertionLifecycleEvent>;
+  /** Overview supplies the graph timeline. Agent profiles derive activity from entities. */
+  lifecycleEvents?: ReadonlyArray<FeedEvent>;
   /**
    * PR #694 Comment 8 — when set, the lifecycle SPARQL failed for
    * the current context graph. Surface a quiet inline error indicator
@@ -111,7 +92,6 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
   subGraph,
   limit,
   includeUndated = true,
-  swmEvents,
   lifecycleEvents,
   lifecycleError,
   title,
@@ -120,14 +100,8 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
   emptyHint,
   className = '',
 }) => {
-  // useProjectActivityEvents reduces to plain useProjectActivity when
-  // both swmEvents and lifecycleEvents are undefined, so existing
-  // callers (AgentProfileView) get identical behaviour without
-  // passing the new props. Returns `{ items, hasMore }` — `hasMore`
-  // is the pre-slice honest signal for the title saturation badge
-  // (PR #694 Comment 13).
   const { items, hasMore } = useProjectActivityEvents(entities, {
-    agentUri, typeIri, subGraph, limit, includeUndated, swmEvents, lifecycleEvents,
+    agentUri, typeIri, subGraph, limit, includeUndated, lifecycleEvents,
   });
   const buckets = React.useMemo(() => bucketActivity(items), [items]);
   const agents = useAgentsContext();
@@ -339,7 +313,7 @@ function ActivityRow({
         </span>
       )}
       <span className="v10-activity-feed-time" title={item.at ? formatDateTime(item.at) : 'no timestamp'}>
-        {relativeTime(item.at)}
+        {item.timeSource === 'finalized' ? 'Finalized ' : ''}{relativeTime(item.at)}
       </span>
     </>
   );

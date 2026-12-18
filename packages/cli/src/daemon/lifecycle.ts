@@ -233,7 +233,7 @@ import { daemonCpuProfiles } from './cpu-profile.js';
 import { daemonReadGraphRequests } from './routes/read-graphs.js';
 import { observeShareConnections } from './share-connection-timing.js';
 import { beginAsyncAdmissionTrace } from './async-admission-trace.js';
-import { authenticateHttpRequest, canAdministerNode, loadTokens } from '../auth.js';
+import { authenticateHttpRequest, authenticatedAgentAddress, canAdministerNode, loadTokens } from '../auth.js';
 import { isKnownAgentKeySigner, normalizeOperatorAgentAddresses } from '../agent-http-auth.js';
 import { answerRequestOriginRules } from './request-origin-guard.js';
 import { SqliteAgentHttpNonceStore } from '../agent-http-nonce-store.js';
@@ -301,6 +301,8 @@ import {
   createDaemonDetachedResponseRegistry,
   createDaemonSseRegistry,
 } from './http-lifecycle.js';
+import { broadcastMemoryChange } from './http-lifecycle.js';
+import { graphStreamGuard, streamCredentialGuard } from './graph-stream-guard.js';
 import {
   type MarkItDownTarget,
   manifestRepoRoot,
@@ -3082,11 +3084,7 @@ async function runDaemonInnerWithStartupOwnership(
     sseClients.broadcast(msg);
   }
   function emitMemoryGraphChanged(event: MemoryGraphChangedEvent) {
-    if (!event.contextGraphId) return;
-    sseBroadcast("memory_graph_changed", {
-      ...event,
-      timestamp: new Date().toISOString(),
-    });
+    broadcastMemoryChange(sseClients, event);
   }
   // A5: single generic `notification` SSE refresh for the bell pane. Fired
   // once per scoped notification write (join_* + assertion_activity) so the
@@ -3206,7 +3204,7 @@ async function runDaemonInnerWithStartupOwnership(
     }
   });
 
-  agent.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, (data: any) => {
+  const forwardGraphChange = (data: any) => {
     try {
       const layers = Array.isArray(data?.layers)
         ? data.layers.filter((layer: unknown): layer is MemoryGraphLayer =>
@@ -3228,7 +3226,9 @@ async function runDaemonInnerWithStartupOwnership(
     } catch {
       /* never crash */
     }
-  });
+  };
+  agent.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, forwardGraphChange);
+  agent.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, forwardGraphChange);
 
   // Chat-memory tool context + manager are built as one unit so the
   // assertion the migration policy may upgrade is by construction the
@@ -3536,12 +3536,9 @@ async function runDaemonInnerWithStartupOwnership(
           "Connection": "keep-alive",
           ...corsHeaders(resolveCorsOrigin(req, corsAllowed)),
         });
-        res.write(`event: connected\ndata: {}\n\n`);
-        sseClients.add(res);
-        const heartbeat = setInterval(() => {
-          try { res.write(`: heartbeat\n\n`); } catch { /* closed */ }
-        }, 30_000);
-        req.on("close", () => { sseClients.delete(res); clearInterval(heartbeat); });
+        const callerAgentAddress = authenticatedAgentAddress(authentication);
+        sseClients.add(res, graphStreamGuard(agent, callerAgentAddress),
+          streamCredentialGuard(authentication, validTokens, agent, operatorAgentAddresses));
         return;
       }
 

@@ -198,6 +198,43 @@ describe('Context Graph shared empty/stat patterns', () => {
     await unmount();
   });
 
+  it.each([0, 1])('preserves the correct scoped promotion row after removing its sibling (keep %i)', async keep => {
+    const rows = ['sales', 'engineering'].map(subGraph => ({
+      subGraph, eventUri: 'urn:op', subjectUri: 'urn:ka', agentUri: 'did:dkg:agent:b',
+      kind: 'promoted' as const, publishedAt: '2026-01-01T00:00:00Z',
+    }));
+    const feed = (lifecycleEvents: typeof rows) => React.createElement(ActivityFeed, {
+      entities: [], onSelectEntity: vi.fn(), lifecycleEvents,
+    });
+    const { container, root, unmount } = await render(feed(rows));
+    try {
+      const current = () => Array.from(container.querySelectorAll('.v10-activity-feed-row'));
+      const initial = current();
+      expect(initial).toHaveLength(2);
+      await act(async () => { root.render(feed([rows[keep]!])); });
+      expect(current()).toHaveLength(1);
+      expect(current()[0]).toBe(initial[keep]);
+    } finally { await unmount(); }
+  });
+
+  it('labels the finalization estimate only on catalog promotion rows', async () => {
+    const op = { agentUri: 'did:dkg:agent:b', kind: 'promoted' as const, publishedAt: '2026-01-01T00:00:00Z' };
+    const { container, unmount } = await render(React.createElement(ActivityFeed, {
+      entities: [], onSelectEntity: vi.fn(), lifecycleEvents: [
+        { ...op, eventUri: 'urn:catalog', subjectUri: 'urn:ka', timeSource: 'finalized' },
+        { ...op, eventUri: 'urn:legacy', subjectUri: 'urn:root', unverified: true },
+      ],
+    }));
+    const times = Array.from(container.querySelectorAll('.v10-activity-feed-time'), el => el.textContent);
+    expect(times).toHaveLength(2);
+    expect(times[0]).toBe('Finalized ' + times[1]);
+    const rows = container.querySelectorAll('.v10-activity-feed-row');
+    expect(rows[0].querySelector('.v10-activity-feed-author')).not.toBeNull();
+    expect(rows[1].textContent).toContain('(unverified)');
+    expect(rows[1].querySelector('.v10-activity-feed-author')).toBeNull();
+    await unmount();
+  });
+
   // PR #694 Comment 8 — when the lifecycle SPARQL errors, the feed
   // must render a distinguishable indicator instead of degrading to
   // a normal empty state. The Comment 3 catch-side fix made
@@ -299,8 +336,8 @@ describe('Context Graph shared empty/stat patterns', () => {
       events.push({
         eventUri: `urn:evt:promote-${i}`,
         kind: 'promoted' as const,
-        assertionUri: `urn:assert:doc-${i}`,
-        assertionName: `doc-${i}`,
+        subjectUri: `urn:assert:doc-${i}`,
+        label: `doc-${i}`,
         agentUri: 'did:dkg:agent:bob',
         publishedAt: `2026-05-${String((i % 28) + 1).padStart(2, '0')}T10:00:00Z`,
       });
@@ -328,8 +365,8 @@ describe('Context Graph shared empty/stat patterns', () => {
       events.push({
         eventUri: `urn:evt:promote-${i}`,
         kind: 'promoted' as const,
-        assertionUri: `urn:assert:doc-${i}`,
-        assertionName: `doc-${i}`,
+        subjectUri: `urn:assert:doc-${i}`,
+        label: `doc-${i}`,
         agentUri: 'did:dkg:agent:bob',
         publishedAt: `2026-05-${String((i % 28) + 1).padStart(2, '0')}T10:00:00Z`,
       });
@@ -353,8 +390,8 @@ describe('Context Graph shared empty/stat patterns', () => {
       events.push({
         eventUri: `urn:evt:promote-${i}`,
         kind: 'promoted' as const,
-        assertionUri: `urn:assert:doc-${i}`,
-        assertionName: `doc-${i}`,
+        subjectUri: `urn:assert:doc-${i}`,
+        label: `doc-${i}`,
         agentUri: 'did:dkg:agent:bob',
         publishedAt: `2026-05-${String((i % 28) + 1).padStart(2, '0')}T10:00:00Z`,
       });
@@ -434,24 +471,24 @@ describe('Context Graph shared empty/stat patterns', () => {
       {
         eventUri: 'urn:evt:promote-1',
         kind: 'promoted' as const,
-        assertionUri: 'urn:assert:doc-1',
-        assertionName: 'doc-1',
+        subjectUri: 'urn:assert:doc-1',
+        label: 'doc-1',
         agentUri: 'did:dkg:agent:alice',
         publishedAt: '2026-05-25T10:00:00Z',
       },
       {
         eventUri: 'urn:evt:promote-2',
         kind: 'promoted' as const,
-        assertionUri: 'urn:assert:doc-2',
-        assertionName: 'doc-2',
+        subjectUri: 'urn:assert:doc-2',
+        label: 'doc-2',
         agentUri: 'did:dkg:agent:bob',
         publishedAt: '2026-05-26T10:00:00Z',
       },
       {
         eventUri: 'urn:evt:promote-3',
         kind: 'promoted' as const,
-        assertionUri: 'urn:assert:doc-3',
-        assertionName: 'doc-3',
+        subjectUri: 'urn:assert:doc-3',
+        label: 'doc-3',
         agentUri: 'did:dkg:agent:carol',
         publishedAt: '2026-05-27T10:00:00Z',
       },

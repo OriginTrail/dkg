@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 
 import React, { act } from 'react';
+import { OxigraphStore } from '../../storage/src/adapters/oxigraph.js';
+import { assertionFeedEvent, mergeActivity } from '../src/ui/hooks/activity-event.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import {
@@ -82,12 +84,14 @@ describe('useAssertionLifecycleEvents — bindings parse', () => {
   let root: Root;
   let container: HTMLDivElement;
   let originalFetch: typeof globalThis.fetch | undefined;
+  let typed: boolean;
   let pending: Map<string, { resolve: (rows: any[]) => void }>;
 
   beforeEach(() => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
+    typed = false;
     pending = new Map();
     originalFetch = globalThis.fetch;
     globalThis.fetch = vi.fn(async (_url: any, init?: any) => {
@@ -100,7 +104,7 @@ describe('useAssertionLifecycleEvents — bindings parse', () => {
       return {
         ok: true,
         status: 200,
-        json: async () => ({ result: { bindings: rows } }),
+        json: async () => typed ? { results: { type: 'bindings', bindings: rows } } : { result: { bindings: rows } },
       } as any;
     }) as any;
   });
@@ -150,7 +154,8 @@ describe('useAssertionLifecycleEvents — bindings parse', () => {
     };
   }
 
-  it('discriminates created vs promoted via rdf:type and exposes both kinds in one stream', async () => {
+  it.each([true, false])('discriminates created vs promoted via rdf:type (typed envelope %s)', async useTyped => {
+    typed = useTyped;
     let latest: AssertionLifecycleEventsResult | null = null;
     function Probe({ id }: { id: string }) {
       latest = useAssertionLifecycleEvents(id);
@@ -183,6 +188,40 @@ describe('useAssertionLifecycleEvents — bindings parse', () => {
     expect(byKind.get('promoted')?.agentUri).toBe('did:dkg:agent:bob');
   });
 
+  it('deduplicates only the relayed share returned by the stored lifecycle query', async () => {
+    const store = new OxigraphStore();
+    const graph = 'did:dkg:context-graph:cg-A/_meta';
+    const dkg = 'http://dkg.io/ontology/';
+    const prov = 'http://www.w3.org/ns/prov#';
+    const q = (subject: string, predicate: string, object: string) => ({ graph, subject, predicate, object });
+    try {
+      await store.insert([
+        q('urn:asset', dkg + 'assertionName', '"spec"'),
+        q('urn:asset', prov + 'wasAttributedTo', 'did:dkg:agent:bob'),
+        q('urn:share', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', dkg + 'AssertionPromoted'),
+        q('urn:share', prov + 'used', 'urn:asset'),
+        q('urn:share', prov + 'startedAtTime', '"2026-05-22T10:00:00Z"'),
+        q('urn:share', dkg + 'shareOperationId', '"op-1"'),
+      ]);
+      const result = await store.query(buildLifecycleEventsQuery('cg-A'));
+      if (result.type !== 'bindings') throw new Error('Expected lifecycle bindings');
+      let latest: AssertionLifecycleEventsResult | null = null;
+      function Probe() {
+        latest = useAssertionLifecycleEvents('cg-A');
+        return null;
+      }
+      await act(async () => { root.render(React.createElement(Probe)); });
+      await flush();
+      pending.get('cg-A')!.resolve(result.bindings);
+      await flush();
+      const local = latest!.events.map(assertionFeedEvent);
+      expect(local).toMatchObject([{ kind: 'promoted', shareOperationId: 'op-1' }]);
+      const relay = { ...local[0], eventUri: 'urn:relay' };
+      const next = { ...relay, eventUri: 'urn:next', shareOperationId: 'op-2' };
+      expect(mergeActivity(local, [relay, next])).toEqual([local[0], next]);
+    } finally { await store.close(); }
+  });
+
   it('populates entityCount on promoted rows; leaves it undefined on created rows', async () => {
     let latest: AssertionLifecycleEventsResult | null = null;
     function Probe({ id }: { id: string }) {
@@ -204,18 +243,19 @@ describe('useAssertionLifecycleEvents — bindings parse', () => {
         entityCount: 0,
       }),
       // Promoted with a real bundle count.
-      row({
+      { shareCount: '1', shareOperationId: 'op-1', ...row({
         event: 'urn:evt:promote-1', kind: 'promoted',
         assertion: 'urn:assert:doc-1', name: 'doc-1',
         agent: 'did:dkg:agent:bob', ts: '2026-05-22T10:00:00Z',
         entityCount: 12,
-      }),
+      }) },
     ]);
     await flush();
     const created = latest!.events.find(e => e.kind === 'created');
     const promoted = latest!.events.find(e => e.kind === 'promoted');
     expect(created?.entityCount).toBeUndefined();
     expect(promoted?.entityCount).toBe(12);
+    expect(promoted?.shareOperationId).toBe('op-1');
   });
 
   // PR #839 sweep 1 — `subGraph` derivation across the historical

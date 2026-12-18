@@ -138,8 +138,11 @@ async function fixture() {
     listLocalAgents: () => [executor, foreignExecutor].map((agentAddress) => ({ agentAddress })),
     getCustodialAgentPrivateKey: (address: string) => [executor, foreignExecutor].includes(address) ? callerKey : undefined,
     assertContextGraphOwner: vi.fn(async (cg: string, identity: string) => { if (cg !== graph || identity !== owner) throw new Error('not owner'); }),
+    isLocalFirstUnregisteredContextGraph: vi.fn(async () => false),
     canReadContextGraph: vi.fn(async (_cg: string, opts: any) => allowed(opts.callerAgentAddress)),
-    resolveContextGraphReadAuthority: vi.fn(async (_cg: string, opts: any) => ({ outcome: allowed(opts.callerAgentAddress) ? 'allowed' : 'denied' })),
+    resolveContextGraphReadAuthority: vi.fn(async (_cg: string, opts: any) => allowed(opts.callerAgentAddress)
+      ? { outcome: 'allowed', grantScope: 'caller', source: 'legacy-local', reason: 'local-agent-allowlist', metadataBootstrap: 'eligible' }
+      : { outcome: 'denied', grantScope: 'none', source: 'legacy-local', reason: 'no-read-authority', metadataBootstrap: 'forbidden' }),
     canUseSharedMemoryForContextGraph: vi.fn(async () => true),
     resolveSharedMemoryReadAdmission: vi.fn(async (_cg: string, opts: any) => ({
       outcome: allowed(opts.callerAgentAddress) ? 'allowed' : 'denied',

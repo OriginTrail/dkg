@@ -45,6 +45,13 @@ describe('useFetch visibility-pause (BUG-007 path B)', () => {
     Object.defineProperty(document, 'hidden', { value: false, configurable: true });
   });
 
+  it('calls an options-taking loader with no arguments', async () => {
+    const fetcher = vi.fn(async (options?: { offset?: number }) => options?.offset ?? 0);
+    mount({ fetcher, intervalMs: 0 });
+    await flush();
+    expect(fetcher.mock.calls).toEqual([[]]);
+  });
+
   afterEach(() => {
     while (mountedRoots.length > 0) {
       const root = mountedRoots.pop()!;

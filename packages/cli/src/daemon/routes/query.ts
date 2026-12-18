@@ -508,6 +508,33 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
   } = ctx;
 
 
+  if (req.method === 'POST' && path === '/api/query/peer-promotions') {
+    const body: unknown = JSON.parse(await readBody(req));
+    const contextGraphId = body && typeof body === 'object' && 'contextGraphId' in body ? body.contextGraphId : undefined;
+    if (typeof contextGraphId !== 'string' || !contextGraphId.trim()) {
+      return jsonResponse(res, 400, { error: 'A context graph ID is required' });
+    }
+    const mode = body && typeof body === 'object' && 'chainEvidenceMode' in body ? body.chainEvidenceMode : undefined;
+    if (mode !== undefined && !isPublicSnapshotMode(mode)) {
+      return jsonResponse(res, 400, { error: 'Invalid chainEvidenceMode' });
+    }
+    const lifecycle = createApiQueryRequestLifecycle(req, res);
+    try {
+      const page = await agent.readPeerPromotionPage(contextGraphId, authenticatedAgentAddress(authentication), lifecycle.signal, mode);
+      if (!lifecycle.signal.aborted) return jsonResponse(res, 200, page);
+    } catch (error) {
+      if (lifecycle.signal.aborted || respondIfContextGraphReadAuthorityUnavailable(res, error)) return;
+      if ((error as { code?: unknown } | null)?.code === 'CATALOG_HEAD_UNAVAILABLE') {
+        return jsonResponse(res, 503, { code: 'CATALOG_HEAD_UNAVAILABLE', retryable: true });
+      }
+      if (respondToQueryFailure(res, error)) return;
+      throw error;
+    } finally {
+      lifecycle.dispose();
+    }
+    return;
+  }
+
   // POST /api/query  { sparql: "...", contextGraphId?: "...", graphSuffix?: "_shared_memory", includeWorkspace?: bool }
   if (req.method === "POST" && path === "/api/query") {
     const serverT0 = Date.now();
@@ -521,7 +548,9 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
     // unrelated authority RPC finishing first. The existing unscoped agent
     // path owns dataset privacy (including private-CG exclusion), so normalize
     // only this exact compatibility sentinel at the route boundary.
-    const contextGraphId = parsed.contextGraphId === 'all'
+    // A selected graph may itself be named "all". Explicit literal mode
+    // keeps graph authorization and partition selection on that exact ID.
+    const contextGraphId = parsed.contextGraphId === 'all' && parsed.literalContextGraphId !== true
       ? undefined
       : parsed.contextGraphId;
     if (parsed.chainEvidenceMode !== undefined && !isPublicSnapshotMode(parsed.chainEvidenceMode)) {

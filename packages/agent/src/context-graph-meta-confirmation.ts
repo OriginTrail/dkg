@@ -59,7 +59,8 @@ export interface ContextGraphMetadataConfirmationDependencies {
 }
 
 export type ContextGraphMetadataConfirmation =
-  | { readonly outcome: 'confirmed' | 'unconfirmed' }
+  | { readonly outcome: 'confirmed' }
+  | { readonly outcome: 'unconfirmed'; readonly reason?: 'pending-durability' }
   | { readonly outcome: 'unavailable'; readonly source: 'chain-proof';
       readonly proof: Extract<ActivePublicContextGraphChainProof, { state: 'unknown' }> };
 
@@ -101,7 +102,7 @@ async function resolveMetadataConfirmation(
     return { outcome: 'confirmed' };
   }
   if (isPublicMetaDurabilityPending(dependencies.store, contextGraphId)) {
-    return { outcome: 'unconfirmed' };
+    return { outcome: 'unconfirmed', reason: 'pending-durability' };
   }
 
   if (input.purpose === 'approved-member') {

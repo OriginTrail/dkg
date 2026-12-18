@@ -1,5 +1,5 @@
 import { withScopedPublicSnapshotTrust } from '../public-snapshot-evidence.js';
-import { assertSharedMemoryQueryReadiness, sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed, type SwmReadAdmission } from '../swm-read-admission.js';
+import { assertSharedMemoryQueryReadiness, admitScopedSharedMemoryRead, type SwmReadAdmission } from '../swm-read-admission.js';
 import { resolveCallerDraftAccess } from '../working-memory-identity.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -79,15 +79,11 @@ export class ContextGraphPartitionQueryMethods extends DKGAgentBase {
       draftAccess: resolveCallerDraftAccess({ defaultAgentAddress: this.defaultAgentAddress, peerId: this.peerId }, options.callerAgentAddress) }, async (admission, read) => {
       options.signal?.throwIfAborted();
       const authority = await authorityFor();
-      if (authority.outcome === 'unavailable') throw new ContextGraphReadAuthorityUnavailableError(contextGraphId, authority);
-      if (admitContextGraphReadCaller(authority, options.callerAgentAddress).outcome !== 'admitted') return [];
       if (admission === 'shared-memory') {
-        const shared = await this.resolveSharedMemoryReadAdmission(contextGraphId, {
-          callerAgentAddress: options.callerAgentAddress, readAuthority: authority, signal: options.signal,
-        });
-        this.assertSharedMemoryQueryReadinessV1(contextGraphId, shared, authority, options.callerAgentAddress);
-        if (shared.outcome === 'unavailable' && !sharedMemoryAdmissionFailsClosed(shared)) throw sharedMemoryAdmissionError(contextGraphId, shared);
-        if (shared.outcome !== 'allowed') return [];
+        if (!await admitScopedSharedMemoryRead(this, contextGraphId, authority, options.callerAgentAddress, options.signal)) return [];
+      } else {
+        if (authority.outcome === 'unavailable') throw new ContextGraphReadAuthorityUnavailableError(contextGraphId, authority);
+        if (admitContextGraphReadCaller(authority, options.callerAgentAddress).outcome !== 'admitted') return [];
       }
       return withScopedPublicSnapshotTrust(this.store, contextGraphId, options.chainEvidenceMode, read, options);
     });

@@ -32,6 +32,9 @@
 //     internal argument the live HTTP surface does not expose (the write's
 //     outcome is asserted instead).
 
+import { writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { join } from 'node:path';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import {
   startLiveDaemon,
@@ -51,7 +54,10 @@ describe('memory_graph_changed -- real daemon SSE emissions', () => {
   let cgCounter = 0;
 
   beforeAll(async () => {
-    daemon = await startLiveDaemon({ authEnabled: false });
+    const fixture = new URL('./helpers/peer-refresh-preload.mjs', import.meta.url);
+    daemon = await startLiveDaemon({ authEnabled: false, env: {
+      NODE_OPTIONS: [process.env.NODE_OPTIONS, '--import=' + fixture.href].filter(Boolean).join(' '),
+    } });
     stream = await openEventStream(daemon);
   }, 90_000);
 
@@ -91,6 +97,19 @@ describe('memory_graph_changed -- real daemon SSE emissions', () => {
     await stream.waitFor(isFrame(cg, 'assertion_created'), 8000);
     expect(stream.events.some(isFrame(cg, operation))).toBe(false);
   }
+
+  it('forwards a background peer refresh to the open stream and exposes the new operation', async () => {
+    const contextGraphId = await freshCg();
+    const read = async () => {
+      const response = await postJson(daemon, '/api/query/peer-promotions', { contextGraphId });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      return response.body.events;
+    };
+    expect(await read()).toEqual([]);
+    const frame = await stream.waitFor(isFrame(contextGraphId, 'catalog_promotion'), 8000);
+    expect(frame.data.layers).toEqual(['swm']);
+    expect(await read()).toMatchObject([{ eventUri: 'urn:share:background', subjectUri: 'urn:asset:background' }]);
+  });
 
   it('emits an assertion_created refresh on POST /api/knowledge-assets (create)', async () => {
     const cg = await freshCg();
@@ -278,3 +297,67 @@ describe('memory_graph_changed -- real daemon SSE emissions', () => {
     expect(res.body).toMatchObject({ quadsConsidered: 1, ok: false });
   });
 });
+
+it('delivers private shared-memory events only to an authorized agent stream', async () => {
+  const daemon = await startLiveDaemon({ extraConfig: { chain: { type: 'mock' } } });
+  const streams: EventStream[] = [];
+  try {
+    async function actor(name: string) {
+      const registered = await postJson(daemon, '/api/agent/register', { name, framework: 'test' });
+      expect(registered.status).toBe(200);
+      const client = { ...daemon, token: String(registered.body.authToken) };
+      const stream = await openEventStream(client);
+      streams.push(stream);
+      return { client, stream, address: registered.body.agentAddress };
+    }
+    const owner = await actor('feed-owner');
+    const outsider = await actor('feed-outsider');
+    const id = 'private-feed';
+    const created = await postJson(owner.client, '/api/context-graph/create', {
+      id, name: id, accessPolicy: 1, allowedAgents: [owner.address],
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(200);
+    const write = await postJson(owner.client, '/api/knowledge-assets/draft/wm/write', { contextGraphId: id, quads: QUADS });
+    expect(write.status, JSON.stringify(write.body)).toBe(200);
+    const share = await postJson(owner.client, '/api/knowledge-assets/draft/swm/share', { contextGraphId: id });
+    expect(share.status, JSON.stringify(share.body)).toBe(200);
+    const frame = (f: { event: string; data: any }) => f.event === 'memory_graph_changed' && f.data?.contextGraphId === id;
+    await owner.stream.waitFor(f => frame(f) && f.data.layers.includes('swm'));
+    // The registry serializes graph checks per registration. Receiving
+    // this later frame proves the outsider's private check has finished.
+    const sentinel = 'outsider-feed';
+    await postJson(outsider.client, '/api/context-graph/create', { id: sentinel, name: sentinel });
+    await postJson(outsider.client, '/api/knowledge-assets', { contextGraphId: sentinel, name: 'barrier' });
+    await outsider.stream.waitFor(f => f.event === 'memory_graph_changed' && f.data?.contextGraphId === sentinel);
+    expect(outsider.stream.events.some(frame)).toBe(false);
+  } finally {
+    for (const stream of streams) stream.close();
+    await stopLiveDaemon(daemon);
+  }
+}, 90_000);
+
+it('closes the EventSource query-token stream on operator token rotation', async () => {
+  const node = await startLiveDaemon({ env: { DKG_AUTH_TOKEN: undefined }, extraConfig: { chain: { type: 'mock' } } });
+  let stream: EventStream | undefined;
+  try {
+    expect(node.token).toBeTruthy();
+    stream = await openEventStream(node, 'query');
+    const id = 'browser-events';
+    expect((await postJson(node, '/api/context-graph/create', { id, name: id })).status).toBeLessThan(300);
+    const draft = (name: string) => postJson(node, '/api/knowledge-assets', { contextGraphId: id, name });
+    expect((await draft('before')).status).toBeLessThan(300);
+    const frame = (f: { event: string; data: any }) => f.event === 'memory_graph_changed' && f.data.contextGraphId === id;
+    await stream.waitFor(frame);
+    const count = stream.events.filter(frame).length;
+    const rotated = randomBytes(32).toString('hex');
+    await writeFile(join(node.home, 'auth.token'), rotated + '\n');
+    expect((await postJson(node, '/api/query', {})).status).toBe(401);
+    node.token = rotated;
+    expect((await draft('after')).status).toBeLessThan(300);
+    await stream.closed;
+    expect(stream.events.filter(frame)).toHaveLength(count);
+  } finally {
+    stream?.close();
+    await stopLiveDaemon(node);
+  }
+}, 60_000);

@@ -7869,6 +7869,13 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
     })).toBeNull();
     await connectBothWays(provider, cold);
 
+    const observed: Array<Promise<Awaited<ReturnType<typeof cold.readPeerPromotions>> | Error>> = [];
+    const catalogEvents: unknown[] = [];
+    cold.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, event => {
+      if (event.operation !== 'catalog_promotion') return;
+      catalogEvents.push({ ...event, layers: [...event.layers] });
+      observed.push(cold.readPeerPromotions(event.contextGraphId).catch(error => new Error(String(error))));
+    });
     const synchronized = await cold.synchronizeRfc64PublicCatalogFromProviderV1({
       remotePeerId: provider.peerId,
       scope: {
@@ -7900,6 +7907,11 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       removedRowCount: 0,
       appliedHeadStatus: 'applied',
     });
+    expect(catalogEvents).toMatchObject([{ contextGraphId: CONTEXT_GRAPH_ID, layers: ['swm'], source: 'sync' }]);
+    expect(observed).toHaveLength(1);
+    await expect(observed[0]).resolves.toEqual([expect.objectContaining({
+      kind: 'promoted', subjectUri: (await authorSeal(7n)).kaUal, timeSource: 'finalized',
+    })]);
     const coldReceiverStats = cold.rfc64PublicCatalogStatsV1()?.receiver;
     expect(coldReceiverStats).toMatchObject({
       applied: 1,

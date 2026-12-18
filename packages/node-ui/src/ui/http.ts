@@ -18,7 +18,7 @@ export function authHeaders(): Record<string, string> {
 export class HttpError extends Error {
   status: number;
   body?: unknown;
-  constructor(status: number, message?: string, body?: unknown) {
+  constructor(status: number, message?: string, body?: unknown, readonly retryAfterMs?: number) {
     super(message ?? `HTTP ${status}`);
     this.status = status;
     this.body = body;
@@ -144,8 +144,9 @@ export async function getWithTimeout<T>(path: string, timeoutMs: number): Promis
   return res.json() as Promise<T>;
 }
 
-export async function post<T>(path: string, body: unknown): Promise<T> {
+export async function post<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
+    ...(signal ? { signal } : {}),
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify(body),
@@ -218,7 +219,7 @@ export async function fetchBoundedJson(
   else init.signal?.addEventListener('abort', cancel, { once: true });
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   const timer = limits.timeoutMs === null ? undefined : setTimeout(() => {
-    controller.abort(new Error(`Request timed out after ${Math.round(limits.timeoutMs! / 1000)}s`));
+    controller.abort(Object.assign(new Error(`Request timed out after ${Math.round(limits.timeoutMs! / 1000)}s`), { name: 'TimeoutError' }));
   }, limits.timeoutMs);
   const guard = async <T,>(work: () => Promise<T>): Promise<T> => {
     const result = await resolveWithinAbort(async () => ({ value: await work() }), controller.signal);
