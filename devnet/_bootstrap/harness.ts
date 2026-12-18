@@ -271,8 +271,11 @@ export function makeNquadsFile(
 
 // ───────────────────────────── chain ─────────────────────────────
 
-type RequiredContract = 'Hub' | 'DKGKnowledgeAssets' | 'DKGPublishingConvictionNFT' | 'Token'
-  | 'EpochStorageV8' | 'Chronos' | 'RandomSamplingStorage' | 'StakingV10' | 'ParametersStorage' | 'IdentityStorage' | 'ProfileStorage';
+const REQUIRED_HUB_CONTRACTS = [
+  'DKGPublishingConvictionNFT', 'Token', 'EpochStorageV8', 'Chronos', 'RandomSamplingStorage',
+  'StakingV10', 'ParametersStorage', 'IdentityStorage', 'ProfileStorage',
+] as const satisfies readonly TrackedContractName[];
+type RequiredContract = 'Hub' | 'DKGKnowledgeAssets' | typeof REQUIRED_HUB_CONTRACTS[number];
 const OPTIONAL_CONTRACTS = ['ContextGraphs', 'ContextGraphWaiverStorage'] as const satisfies readonly TrackedContractName[];
 export type ContractAddresses = Record<RequiredContract, string>
   & Partial<Record<typeof OPTIONAL_CONTRACTS[number], string>>;
@@ -296,20 +299,11 @@ export async function loadContractAddresses(
   hubAddress: string,
 ): Promise<{ hub: ethers.Contract; addrs: ContractAddresses }> {
   const hub = new ethers.Contract(hubAddress, contractInterface('Hub'), provider);
-  const required = (name: Exclude<RequiredContract, 'Hub' | 'DKGKnowledgeAssets'>) => registryAddress(hub, name, 'hub');
-  const addrs: ContractAddresses = {
+  const addrs = {
     Hub: hubAddress,
     DKGKnowledgeAssets: await registryAddress(hub, 'DKGKnowledgeAssets', 'asset'),
-    DKGPublishingConvictionNFT: await required('DKGPublishingConvictionNFT'),
-    Token: await required('Token'),
-    EpochStorageV8: await required('EpochStorageV8'),
-    Chronos: await required('Chronos'),
-    RandomSamplingStorage: await required('RandomSamplingStorage'),
-    StakingV10: await required('StakingV10'),
-    ParametersStorage: await required('ParametersStorage'),
-    IdentityStorage: await required('IdentityStorage'),
-    ProfileStorage: await required('ProfileStorage'),
-  };
+  } as ContractAddresses;
+  for (const name of REQUIRED_HUB_CONTRACTS) addrs[name] = await registryAddress(hub, name, 'hub');
   for (const name of OPTIONAL_CONTRACTS) {
     try { addrs[name] = await registryAddress(hub, name, 'hub'); }
     catch { /* Optional deployments may be absent from this Hub. */ }

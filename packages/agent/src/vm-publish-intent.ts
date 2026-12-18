@@ -372,7 +372,7 @@ export class VmPublishIntentMethods extends DKGAgentBase {
       (liveHead?.access.allowedPeers ?? []).map((peerId) => peerId.trim()).filter(Boolean),
     )].sort();
     if (
-      !matchesPromotedShare(liveHead, request.assertionVersion, liveShareOperationId, request.shareOperationId)
+      !matchesPromotedShare(liveHead, request.assertionVersion, liveShareOperationId, request.shareOperationId.trim())
       || liveHead.access.accessPolicy !== request.accessPolicy
       || JSON.stringify(liveAllowedPeers) !== JSON.stringify(queuedAllowedPeers)
     ) {

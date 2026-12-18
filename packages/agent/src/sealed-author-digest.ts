@@ -23,3 +23,18 @@ export function sealedAuthorDigest(seal: AssertionSeal, reservedKaId: bigint) {
     authorAddress: seal.authorAddress, reservedKaId, schemeVersion: seal.authorSchemeVersion,
   }).digest;
 }
+
+/** A retry never replaces the stored signature. A different EOA signature
+ * must recover the original signer over the stored commitment. Contract
+ * accounts require their original attestation without an ERC-1271 proof. */
+export async function verifiesSealRetry(
+  stored: ReturnType<typeof sealedAttestation>, supplied: ReturnType<typeof sealedAttestation>['signature'],
+  digest: string, chain: { hasContractCode?(address: string): Promise<boolean> },
+): Promise<boolean> {
+  const r = ethers.hexlify(supplied.r), yParityAndS = ethers.hexlify(supplied.vs);
+  if (r === ethers.hexlify(stored.signature.r) && yParityAndS === ethers.hexlify(stored.signature.vs)) return true;
+  if (await chain.hasContractCode?.(stored.authorAddress)) return false;
+  try {
+    return ethers.recoverAddress(digest, { r, yParityAndS }).toLowerCase() === stored.authorAddress.toLowerCase();
+  } catch { return false; }
+}

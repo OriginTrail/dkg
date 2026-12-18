@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { withRootlessUpdateLock, INTERNAL_PINNED_UPDATE, INTERNAL_QUEUED_UPDATE_OPERATION, type PinnedUpdateOwner } from './internal/vm-update-markers.js';
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
@@ -48,12 +49,14 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     const metaGraph = contextGraphMetaUri(contextGraphId);
 
     // 1. Read the seal from _meta.
-    const metaResult = await this.store.query(
-      `CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${metaGraph}> { <${assertionUri}> ?p ?o } }`,
-      { source: 'agent.vmPublish.seal' },
-    );
-    const metaQuads = metaResult.type === 'quads' ? metaResult.quads : [];
-    const seal = parseAssertionSealQuads(metaQuads, assertionUri);
+    const readSeal = async () => {
+      const result = await this.store.query(
+        `CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${metaGraph}> { <${assertionUri}> ?p ?o } }`,
+        { source: 'agent.vmPublish.seal' },
+      );
+      return parseAssertionSealQuads(result.type === 'quads' ? result.quads : [], assertionUri);
+    };
+    const seal = await readSeal();
     if (!seal) {
       throw new Error(
         `publishFromFinalizedAssertion: assertion <${assertionUri}> is not finalized. ` +
@@ -252,6 +255,10 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       // the same store-scoped lane used by lifecycle writers before submitting.
       const pinned = pin !== undefined ? await checkPin(await readHead()) : undefined;
       if (pinned) {
+        const active = await readSeal();
+        if (!active || !isDeepStrictEqual(active, seal) || sealedAuthorDigest(active, packedKaId) !== decoded?.expectedAuthorDigest) {
+          throw Object.assign(new Error('The active seal changed during preparation.'), { code: 'PUBLISH_INTENT_STALE' });
+        }
         if (!await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName)) {
           throw Object.assign(new Error('The full share was retired during preparation.'), { code: 'PUBLISH_INTENT_STALE' });
         }

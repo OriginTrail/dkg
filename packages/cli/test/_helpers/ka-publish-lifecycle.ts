@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { decodePublishPin } from '@origintrail-official/dkg-agent/dist/finalized-publish-pin.js';
 import { parsePreSignedAuthorAttestation } from '../../src/structured-input.js';
 
 export interface CliResult {
@@ -148,13 +149,14 @@ async function stage(
       throw new KaPublishCommandError('create', kaName, created, undefined, 'not-submitted', error);
     }
     const { authorDigest, shareOperationId } = response;
-    if (typeof authorDigest !== 'string' || !/^0x[0-9a-f]{64}$/.test(authorDigest))
+    const pin = decodePublishPin({ expectedAuthorDigest: authorDigest, expectedShareOperationId: shareOperationId });
+    if (!pin && typeof shareOperationId === 'string' && shareOperationId.trim())
       throw new KaPublishCommandError('create', kaName, created, undefined, 'not-submitted',
         new Error('Signed create did not return an author digest. Refusing to publish.'));
-    if (typeof shareOperationId !== 'string' || !shareOperationId.trim())
+    if (!pin)
       throw new KaPublishCommandError('create', kaName, created, undefined, 'not-submitted', new Error('Missing share operation ID'));
     return Object.freeze({
-      ...target, kind: 'signed', shareOperationId, author: attestation.address, digest: authorDigest,
+      ...target, kind: 'signed', shareOperationId: pin.expectedShareOperationId, author: attestation.address, digest: pin.expectedAuthorDigest,
       reservedKaId: BigInt(attestation.reservedKaId),
     });
   }
@@ -165,8 +167,8 @@ async function stage(
 export async function resumeKaPublish(
   runCli: (args: string[]) => Promise<CliResult>, intent: KaPublishIntent,
 ): Promise<PublishResult> {
-  if (intent?.kind !== 'signed' || !intent.author || !intent.shareOperationId?.trim() || typeof intent.reservedKaId !== 'bigint'
-    || !/^0x[0-9a-f]{64}$/.test(intent.digest)) throw new Error('A signed reservation is required to resume publication');
+  if (intent?.kind !== 'signed' || !intent.author || typeof intent.reservedKaId !== 'bigint'
+    || !decodePublishPin({ expectedAuthorDigest: intent.digest, expectedShareOperationId: intent.shareOperationId })) throw new Error('A signed reservation is required to resume publication');
   return submit(runCli, intent);
 }
 

@@ -70,7 +70,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
   it.each(['partial-create', 'failed-share'])('keeps the signed seal after %s and makes no publish request', async kaName => {
     calls = [];
     const invocation = testInvocation(dkgHome, smokeApiPort);
-    const attempt = prepareKaPublish(args => runPackagedStep(args, invocation), dkgHome,
+    const attempt = runKaPublishLifecycle(args => runPackagedStep(args, invocation), dkgHome,
       'attested', join(dkgHome, 'paper.nt'), {
         kaName, preSignedAuthorAttestation: join(dkgHome, 'attestation.json'),
       });

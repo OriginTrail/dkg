@@ -11,8 +11,8 @@ import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME } from './_help
 
 describe('signed creation through pinned publication', () => {
   const { startWith, postRoot, post } = createKnowledgeAssetRouteHarness();
-  it.each([[true, true, true], [true, true, false], [true, false, false], [false, true, false], [false, false, false]])(
-    'keeps the signed commitment (agent token %s, atomic share %s, named %s)', async (scoped, atomic, named) => {
+  it.each([[true, true, true], [true, true, false], [true, false, false], [false, true, false], [false, false, false], [true, true, false, true]])(
+    'keeps the signed commitment (agent token %s, atomic share %s, named %s, retire %s)', async (scoped, atomic, named, retireSeal = false) => {
     // Each request sequence owns its chain state, including the publisher's grant.
     const operator = ethers.Wallet.createRandom();
     const chain = new MockChainAdapter('mock:31337', operator.address);
@@ -163,6 +163,18 @@ describe('signed creation through pinned publication', () => {
       object: JSON.stringify(expectedShareOperationId), graph: graphManager.sharedMemoryMetaUri(CG_ID, subGraphName) };
     const loader = agent as unknown as { _loadSelectedSWMQuads(...args: unknown[]): Promise<unknown> };
     const load = loader._loadSelectedSWMQuads.bind(loader);
+    if (retireSeal) {
+      const clearing = vi.spyOn(loader, '_loadSelectedSWMQuads').mockImplementationOnce(async (...args) => {
+        const data = await load(...args);
+        await agent.publisher.clearAssertionSeal(CG_ID, ASSERTION_NAME, spelling, subGraphName);
+        return data;
+      });
+      const response = await post('vm/publish-pinned', publish);
+      expect(clearing).toHaveBeenCalledOnce();
+      expect(response).toMatchObject({ status: 409, body: { code: 'PUBLISH_INTENT_STALE' } });
+      expect(submit).not.toHaveBeenCalled();
+      return;
+    }
     const duringLoad = vi.spyOn(loader, '_loadSelectedSWMQuads').mockImplementationOnce(async (...args) => {
       const data = await load(...args);
       await withKeyedLocks(agent.publisher.writeLocks, [key], async () => { await agent.store.delete([pinnedRow]); });

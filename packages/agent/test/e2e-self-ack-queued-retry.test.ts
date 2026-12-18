@@ -217,6 +217,16 @@ describe('E2E: queued VM publish retries after a round with a local self-ACK mis
         expect([...(published.allowedPeers ?? [])].sort()).toEqual(allowedPeers);
       }
       expect(await selfAckedVersions(published.ual)).toContain(String(version));
+      if (!subGraphName) {
+        await expect.poll(async () => {
+          const result = await coreB.store.query(`SELECT ?policy ?peer WHERE { GRAPH <${contextGraphMetaUri(contextGraphId)}> {
+            <${published.ual}> <http://dkg.io/ontology/status> "confirmed" ;
+              <http://dkg.io/ontology/assertionVersion> "${version}"^^<http://www.w3.org/2001/XMLSchema#integer> ;
+              <http://dkg.io/ontology/accessPolicy> ?policy ; <http://dkg.io/ontology/allowedPeer> ?peer .
+          } }`);
+          return result.type === 'bindings' ? result.bindings.map(row => [row.policy, row.peer]).sort() : [];
+        }, { timeout: 12_000, interval: 300 }).toEqual(allowedPeers.map(peer => ['"allowList"', JSON.stringify(peer)]));
+      }
       if (version === 1) {
         for (const node of [coreB, coreC]) {
           await expect.poll(async () => {

@@ -129,7 +129,7 @@ export class KnowledgeAssetClient {
     name: string,
     options?: KnowledgeAssetCreateOptions,
   ): Promise<KnowledgeAssetCreateResponse> {
-    if (hasOwnKey(options, 'expectedAuthorDigest') || hasOwnKey(options, 'expectedShareOperationId') || hasOwnKey(options?.alsoPublishVm, 'expectedAuthorDigest') || hasOwnKey(options?.alsoPublishVm, 'expectedShareOperationId')) {
+    if (decodePublishPin(options) !== undefined || (typeof options?.alsoPublishVm === 'object' && decodePublishPin(options.alsoPublishVm ?? undefined) !== undefined)) {
       throw new Error('expectedAuthorDigest requires standalone synchronous VM publish');
     }
     assertExclusiveAuthorFields(options ?? {});
@@ -307,7 +307,7 @@ export class KnowledgeAssetClient {
     options?: KnowledgeAssetPublishAuthorSelection
       & KnowledgeAssetFinalizedPublishOptions,
   ): Promise<KnowledgeAssetPublishAsyncResponse> {
-    if (hasOwnKey(options, 'expectedAuthorDigest') || hasOwnKey(options, 'expectedShareOperationId')) {
+    if (decodePublishPin(options) !== undefined) {
       throw new Error('expectedAuthorDigest requires standalone synchronous VM publish');
     }
     const { subGraphName, selectedAuthorAgentAddress, ...finalizedOptions } = options ?? {};

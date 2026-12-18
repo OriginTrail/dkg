@@ -71,6 +71,12 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const incompleteProjection = await agent.assertion.history(CG_ID, name);
     expect(incompleteProjection?.swmCurrentAssertion).toBeUndefined();
     expect(incompleteProjection?.currentShareOperationId).toBe(intent.shareOperationId);
+    await expect(agent.preflightQueuedKnowledgeAssetVmPublishExecution({
+      ...intent, shareOperationId: ' ' + intent.shareOperationId + ' ',
+    })).resolves.toEqual({ action: 'execute' });
+    await expect(agent.preflightQueuedKnowledgeAssetVmPublishExecution({
+      ...intent, shareOperationId: intent.shareOperationId + '-other',
+    })).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
 
     await expect(agent.preflightQueuedKnowledgeAssetVmPublishExecution(intent))
       .resolves.toEqual({ action: 'execute' });

@@ -27,6 +27,7 @@ import {
 import { GraphManager, OxigraphStore, PrivateContentStore, type Quad } from '@origintrail-official/dkg-storage';
 import { DKGPublisher, computeFlatKCRootV10, computeStructuredKCRootV10, computePrivateRootV10, assertionLifecycleWriteLockKey, readAssertionLifecycleCandidates } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
+import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { DKGAgent } from '../src/dkg-agent.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
@@ -252,6 +253,18 @@ describe('GH#2958 finalize numbers a draft of a published KA from the confirmed 
     const retry = await agent.assertion.finalize(CG, NAME, { preSignedAuthorAttestation });
     expect(retry.eip712Digest).toMatch(/^0x[0-9a-f]{64}$/);
     expect(retry.eip712Digest).toBe(sealC.eip712Digest);
+    const bytes = secp256k1.sign(ethers.getBytes(retry.eip712Digest), ethers.getBytes(WALLET.privateKey), {
+      format: 'recovered', prehash: false, extraEntropy: true,
+    });
+    const vs = bytes.slice(33);
+    vs[0] = vs[0]! | (bytes[0]! << 7);
+    const alternate = { r: bytes.slice(1, 33), vs };
+    expect(alternate.r).not.toEqual(signature.r);
+    const resigned = await agent.assertion.finalize(CG, NAME, {
+      preSignedAuthorAttestation: { ...preSignedAuthorAttestation, signature: alternate },
+    });
+    expect(resigned.eip712Digest).toBe(sealC.eip712Digest);
+    expect(resigned.authorAttestationR).toEqual(sealC.authorAttestationR);
     for (const change of [
       { reservedKaId: sealA.reservedKaId + 1n },
       { signature: { ...signature, r: new Uint8Array(32) } },
