@@ -1,3 +1,8 @@
+// @vitest-environment happy-dom
+
+import { PrefixManager, StyleEngine, type GraphNode } from '@origintrail-official/dkg-graph-viz';
+import { buildLayerGraphOptions } from '../src/ui/views/project/helpers.js';
+import { graphPalette } from '../src/ui/graph-palette.js';
 import { describe, expect, it } from 'vitest';
 import { buildAgentColorMap } from '../src/ui/hooks/useSwmAttributions.js';
 import { agentColorForUri, agentHexForUri } from '../src/ui/hooks/useAgents.js';
@@ -48,5 +53,23 @@ describe('SWM graph agent tint = agent chip colour', () => {
 
   it('deduplicates repeated agents', () => {
     expect(buildAgentColorMap([AGENTS[0]!, AGENTS[0]!, AGENTS[1]!]).size).toBe(2);
+  });
+});
+
+describe.each(['dark', 'light'] as const)('SWM canvas colours in %s mode', (theme) => {
+  it('renders a distinct root and reference with the real graph style resolver', () => {
+    const palette = graphPalette(theme);
+    const root = { id: 'urn:root', types: ['https://schema.org/Thing'] } as GraphNode;
+    const reference = { id: 'urn:reference', types: [] } as unknown as GraphNode;
+    const color = agentHexForUri(AGENTS[0]!);
+    const style = buildLayerGraphOptions('swm', palette, { [root.id]: color }).style;
+    const engine = new StyleEngine(style, new PrefixManager());
+    expect(engine.getNodeColor(root)).toBe(color);
+    expect(engine.getNodeColor(reference)).toBe(palette.neutral.node);
+    expect(engine.getNodeColor(root)).not.toBe(engine.getNodeColor(reference));
+    // Pin the two swatches together as a visual regression fixture.
+    expect(`<svg><circle cx="12" cy="12" r="10" fill="${engine.getNodeColor(root)}"/><circle cx="36" cy="12" r="10" fill="${engine.getNodeColor(reference)}"/></svg>`).toMatchSnapshot();
+    engine.setStyle(buildLayerGraphOptions('swm', palette).style);
+    expect(engine.getNodeColor(root)).toBe(palette.neutral.node);
   });
 });
