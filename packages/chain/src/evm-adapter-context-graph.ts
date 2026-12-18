@@ -39,6 +39,7 @@ import {
 import { readAdaptiveEvmLogRange } from './evm-log-range.js';
 import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 import { isRetryableRpcError, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
+import { isContextGraphStorageEnumerationReadRetryable } from './evm-context-graph-storage-enumeration.js';
 import { isContextGraphAuthorityIndexRetryableError } from './context-graph-authority-index.js';
 import { markContextGraphRegistrationNotSubmitted } from
   './context-graph-registration-error.js';
@@ -1490,7 +1491,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       { signal, policy: 'securityGatePointRead',
         isRetryable: error => {
           if (unsupportedCanonicalRead(error)) return true;
-          if (!isRpcEndpointFailoverEligible(error)) return false;
+          if (!isContextGraphStorageEnumerationReadRetryable(error) && !isRpcEndpointFailoverEligible(error)) return false;
           temporaryFailure = true;
           return true;
         } });

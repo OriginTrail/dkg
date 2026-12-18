@@ -260,7 +260,15 @@ test('fresh Gate 2 entrypoints reject drift before loading either scenario', t =
     "export function prepareGate2RuntimeLaunchReceiptV1() { return { sourceCommit: 'prepared' }; }");
   for (const [launch, file] of [['launch-live.ts', 'run.ts'], ['launch-public-vm.ts', 'public-vm.ts']] as const) {
     writeFileSync(resolve(root, file),
-      `export function execute(receipt) { console.log('${file}', receipt.sourceCommit); }`);
+      file === 'public-vm.ts'
+        ? `import { consumePublicVmReceipt } from './gate2-launcher.ts';
+           import assert from 'node:assert/strict';
+           export function execute(receipt) {
+             consumePublicVmReceipt(receipt);
+             assert.throws(() => consumePublicVmReceipt(receipt), /clean-build launcher/);
+             console.log('${file}', receipt.sourceCommit);
+           }`
+        : `export function execute(receipt) { console.log('${file}', receipt.sourceCommit); }`);
     const result = spawnSync(process.execPath, ['--import', 'tsx', resolve(root, launch)], {
       cwd: source, encoding: 'utf8', timeout: 30_000,
     });

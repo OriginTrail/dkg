@@ -545,7 +545,7 @@ export interface OnChainContextGraphObservation {
   /** Positive decimal ContextGraphStorage id. */
   readonly contextGraphId: string;
   readonly owner?: string | null;
-  readonly accessPolicy: number;
+  readonly accessPolicy: number | null;
   readonly publishPolicy?: number | null;
   /**
    * Storage reads only: null when the read found no authority. Omitted when

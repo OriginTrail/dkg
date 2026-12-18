@@ -174,6 +174,36 @@ it.each([undefined, null, ethers.ZeroHash])('does not retire a verified binding 
   expect(await agent.initialContextGraphDiscovery()).toMatchObject({ completed: true, observations: [] });
 });
 
+it('fills an omitted event policy from a private range without starting a fork dispute', async () => {
+  const chain = new MockChainAdapter();
+  const graph = await chain.createOnChainContextGraph({ nameHash: cgHash('legacy-policy'), accessPolicy: 1, publishPolicy: 1 });
+  const id = String(graph.contextGraphId);
+  const listen = chain.listenForEvents.bind(chain);
+  chain.listenForEvents = async function* (filter) {
+    for await (const event of listen(filter)) {
+      if (event.type !== 'ContextGraphCreated') { yield event; continue; }
+      const data = { ...event.data };
+      delete data.accessPolicy;
+      yield { ...event, data };
+    }
+  };
+  Object.assign(chain, { readCanonicalContextGraphStorageEntry: undefined, readContextGraphBlockHash: undefined });
+  const store = createInMemoryContextGraphStorageDiscoveryStore();
+  const agent = await RealDKGAgent.create({
+    name: 'LegacyPolicy', listenHost: '127.0.0.1', nodeRole: 'edge', chainAdapter: chain,
+    rfc64CatalogActivation: { enabled: false }, contextGraphStorageDiscoveryStore: store,
+  });
+  agents.push(agent);
+  await agent.start();
+  await agent.awaitInitialChainPoll();
+  const facts = () => Reflect.get(agent, 'onChainContextGraphFacts').get(id);
+  expect(facts()).toMatchObject({ accessPolicy: null });
+  chain.advanceBlock();
+  await agent.discoverContextGraphsFromStorage();
+  expect(facts()).toMatchObject({ accessPolicy: 1 });
+  expect(await store.load()).not.toHaveProperty('pending');
+});
+
 it('keeps a newer same-facts storage observation ahead of stale creation evidence', async () => {
   const chain = new MockChainAdapter();
   for (let block = 0; block < 100; block++) chain.advanceBlock();

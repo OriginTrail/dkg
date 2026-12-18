@@ -35,6 +35,7 @@ async function setup(selected = false, mode?: 'unsaved' | 'same-time' | 'read-on
         delete: async key => { subscriptions.delete(key); } },
       selectedVmReconcileCursorStore: {
         loadSelectedVmReconcileCursor: async () => cursor,
+        ...(mode === 'read-only' && { listSelectedVmCursorIds: async () => [id] }),
         saveSelectedVmReconcileCursor: mode === 'read-only' ? undefined : async row => { cursor = row; },
       },
     });
@@ -483,6 +484,8 @@ it('reconciles a pre-existing conflicting event at equal height via a detached p
 
 it('never restores non-resettable selected progress after a replacement', async () => {
   const { node, cursor, boot, id } = await setup(true, 'read-only');
+  vi.spyOn(node, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
+  expect((await node.resolveSelectedVmReconcileTarget(id, () => true)).watermarkBefore).toBe(19);
   await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
   expect(cursor().watermark).toBe(19);
   for (const agent of [node, await boot()]) {

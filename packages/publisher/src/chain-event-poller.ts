@@ -30,6 +30,8 @@ export type OnContextGraphCreated = (info: {
   contextGraphId: string;
   creator: string;
   accessPolicy: number;
+  /** The numeric callback value is a legacy fallback, not an observed policy. */
+  accessPolicyUnknown?: true;
   publishPolicy?: number;
   /**
    * OT-RFC-38 / LU-6 Phase B — curator-committed wire id (the
@@ -558,13 +560,14 @@ export class ChainEventPoller {
 
     // The discovery lane dispatches serially. Preserve the historical
     // callback default, but never attest a defaulted or coerced policy.
-    if (attempt) this.startupEvent = { id: contextGraphId, signal,
-      validPolicy: rawPolicy === 0 || rawPolicy === 1 || rawPolicy === 0n || rawPolicy === 1n };
+    const validPolicy = rawPolicy === 0 || rawPolicy === 1 || rawPolicy === 0n || rawPolicy === 1n;
+    if (attempt) this.startupEvent = { id: contextGraphId, signal, validPolicy };
     try {
       await this.onContextGraphCreated({
         contextGraphId,
         creator,
         accessPolicy,
+        ...(!validPolicy && { accessPolicyUnknown: true as const }),
         publishPolicy,
         nameHash,
         blockNumber: event.blockNumber,

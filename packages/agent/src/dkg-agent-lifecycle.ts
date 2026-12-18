@@ -2275,7 +2275,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         chain: this.chain,
         publishHandler,
         cursorPersistence: this.config.chainEventCursorStore,
-        onContextGraphCreated: async ({ contextGraphId, creator, accessPolicy, publishPolicy, nameHash, blockNumber, signal }) => {
+        onContextGraphCreated: async ({ contextGraphId, creator, accessPolicy, accessPolicyUnknown, publishPolicy, nameHash, blockNumber, signal }) => {
           signal?.throwIfAborted();
           this.log.info(ctx, `Discovered on-chain context graph ${contextGraphId.slice(0, 16)}… (block ${blockNumber}, creator ${creator.slice(0, 10)}…, policy ${accessPolicy}, publishPolicy ${publishPolicy ?? '?'}, nameHash ${nameHash ? nameHash.slice(0, 10) + '…' : '(opt-out)'})`);
           // The live tail and ContextGraphStorage enumeration share one path,
@@ -2283,7 +2283,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           this.applyOnChainContextGraphObservation({
             contextGraphId,
             owner: creator,
-            accessPolicy,
+            accessPolicy: accessPolicyUnknown ? null : accessPolicy,
             ...(publishPolicy === undefined ? {} : { publishPolicy }),
             nameHash,
             observedAtBlock: blockNumber,

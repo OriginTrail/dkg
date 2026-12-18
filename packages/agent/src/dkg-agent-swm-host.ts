@@ -4878,7 +4878,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
     const deploymentId = requireVmReconcileDeploymentId(this.chain.deploymentId);
     const onChainId = resolved.toString();
-    const forkId = this.config.selectedVmReconcileCursorStore?.listSelectedVmCursorIds
+    const forkId = this.config.selectedVmReconcileCursorStore?.listSelectedVmCursorIds && this.config.selectedVmReconcileCursorStore.saveSelectedVmReconcileCursor
       ? undefined : this.contextGraphStorageDiscovery?.slotForkId(onChainId);
     let selectedState = this.selectedVmReconcileCursors.get(localCgId);
     if (

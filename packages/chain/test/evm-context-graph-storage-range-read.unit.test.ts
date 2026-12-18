@@ -222,7 +222,20 @@ describe('EVMChainAdapter.readContextGraphStorageRange in a background pass', ()
     expect(unsupported.send).toHaveBeenCalled();
   });
 
-  it.each(['offline', 'unsupported', 'all unsupported'])('restarts both calls on the same canonical hash (%s)', async mode => {
+  it('does not retry a decoded contract revert on the backup', async () => {
+    const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
+    const cause = Object.assign(new Error('execution reverted'), {
+      code: 'CALL_EXCEPTION', data: '0x12345678', revert: { name: 'InvalidGraph' },
+    });
+    const first = { send: vi.fn().mockRejectedValue(cause) };
+    const backup = { send: vi.fn() };
+    const rpc = makeClient([first, backup], ['https://first.example', 'https://second.example']);
+    Object.assign(adapter, { readTipProvider: rpc.read.bind(rpc) });
+    await expect(adapter.readCanonicalContextGraphStorageEntry(1n, ethers.id('canonical'))).rejects.toThrow(/reverted/);
+    expect(backup.send).not.toHaveBeenCalled();
+  });
+
+  it.each(['offline', 'unsupported', 'all unsupported', 'missing header'])('restarts both calls on the same canonical hash (%s)', async mode => {
     const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
     const blockHash = ethers.id('canonical');
     const graph = graphsUpTo(1).get(1)!;
@@ -231,7 +244,9 @@ describe('EVMChainAdapter.readContextGraphStorageRange in a background pass', ()
     });
     const first = provider(12);
     const unsupported = { response: { error: { code: -32602 } }, info: { name: 'wrapper' } };
-    first.send.mockRejectedValueOnce(mode === 'offline' ? Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' }) : unsupported);
+    const lag = Object.assign(new Error('header not found'), { code: 'CALL_EXCEPTION', data: null, revert: null });
+    first.send.mockRejectedValueOnce(mode === 'missing header' ? lag :
+      mode === 'offline' ? Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' }) : unsupported);
     const backup = provider(13);
     if (mode === 'all unsupported') backup.send.mockRejectedValueOnce(unsupported);
     else backup.send.mockResolvedValueOnce(storageInterface.encodeFunctionResult('getNameHash', [nameHashFor(1)]));
