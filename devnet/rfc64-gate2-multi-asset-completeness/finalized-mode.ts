@@ -1,5 +1,5 @@
 import { plainRecord, plainArray, requiredString, requiredDigest } from './wire-values.ts';
-import { assertContextGraphIdV1, assertCanonicalEvmAddress, type Digest32V1, type EvmAddressV1 } from '@origintrail-official/dkg-core';
+import { assertNetworkIdV1, assertContextGraphIdV1, assertCanonicalEvmAddress, type Digest32V1, type EvmAddressV1 } from '@origintrail-official/dkg-core';
 
 export const RFC64_GATE2_DEPLOYMENT = Object.freeze({
   networkId: 'otp:20430',
@@ -7,7 +7,7 @@ export const RFC64_GATE2_DEPLOYMENT = Object.freeze({
   assertedAtKav10Address: '0x4444444444444444444444444444444444444444',
 });
 
-export type FinalizedMode<Digest extends string = string, Address extends string = string> = { kind: 'off' } | {
+export type FinalizedMode<Digest extends string = string, Address extends string = string> = { kind: 'off'; networkChainId?: string } | {
   kind: 'vm';
   accessPolicy: 0 | 1;
   contextGraphId: string;
@@ -28,12 +28,13 @@ export function finalizedEnvironment(mode: FinalizedMode) {
 
 /** Ready reports what actually started. Keep the legacy boolean consistent with the kind. */
 export function finalizedReady(kind: FinalizedMode['kind']) {
-  return { finalizedRuntimeKind: kind, finalizedVmRuntime: kind === 'vm' };
+  return kind === 'vm'
+    ? { finalizedRuntimeKind: 'vm', finalizedVmRuntime: true, initialChainPoll: 'completed' } as const
+    : { finalizedRuntimeKind: 'off', finalizedVmRuntime: false, initialChainPoll: 'off' } as const;
 }
 
 export function assertFinalizedReady(event: Record<string, unknown>, expected: FinalizedMode['kind']) {
-  const { finalizedRuntimeKind, finalizedVmRuntime } = finalizedReady(expected);
-  if (event.finalizedRuntimeKind !== finalizedRuntimeKind || event.finalizedVmRuntime !== finalizedVmRuntime) {
+  if (Object.entries(finalizedReady(expected)).some(([key, value]) => event[key] !== value)) {
     throw new Error(`Expected finalized runtime ${expected} in adapter ready event`);
   }
 }
@@ -41,11 +42,30 @@ export function assertFinalizedReady(event: Record<string, unknown>, expected: F
 export type CheckedFinalizedMode = FinalizedMode<Digest32V1, EvmAddressV1>;
 export type CheckedVmMode = Extract<CheckedFinalizedMode, { kind: 'vm' }>;
 
+export function decodeLaunch(role: string | undefined, input: string | undefined, legacyNetwork?: string) {
+  const mode = parseFinalizedMode(input);
+  if (mode.kind === 'vm' && role !== 'receiver') throw new Error('finalized VM harness runtime is receiver-only');
+  if (legacyNetwork === undefined) return mode;
+  assertNetworkIdV1(legacyNetwork);
+  if (mode.kind === 'vm') {
+    if (legacyNetwork !== RFC64_GATE2_DEPLOYMENT.networkId) throw new Error('VM network differs from its deployment');
+    return mode;
+  }
+  if (mode.networkChainId !== undefined && mode.networkChainId !== legacyNetwork) throw new Error('Conflicting mock networks');
+  return { kind: 'off' as const, networkChainId: legacyNetwork };
+}
+
 export function parseFinalizedMode(input: string | undefined): CheckedFinalizedMode {
   if (input === undefined) return { kind: 'off' } as const;
   if (Buffer.byteLength(input) > 1_000_000) throw new TypeError('Oversized finalized runtime mode');
   const parsed = plainRecord(JSON.parse(input), 'finalized runtime mode');
-  if (parsed.kind === 'off' && Object.keys(parsed).length === 1) return { kind: 'off' } as const;
+  if (parsed.kind === 'off' && Object.keys(parsed).every(key => key === 'kind' || key === 'networkChainId')) {
+    if (parsed.networkChainId === undefined) return { kind: 'off' };
+    const networkChainId = requiredString(parsed.networkChainId, 'networkChainId');
+    assertNetworkIdV1(networkChainId);
+    return { kind: 'off', networkChainId };
+  }
+  if ('networkChainId' in parsed) throw new TypeError('VM network is pinned by the deployment');
   if (parsed.kind !== 'vm') throw new TypeError('Expected an explicit finalized runtime mode');
 
   const contextGraphId = requiredString(parsed.contextGraphId, 'finalizedVm.contextGraphId');

@@ -104,13 +104,12 @@ async function execute(): Promise<void> {
   let operationFailed = true;
   try {
     const author = spawnGate2HarnessAgentV1({
-      finalizedMode: { kind: 'off' },
+      finalizedMode: { kind: 'off', networkChainId: NETWORK_ID },
       role: 'author',
       allowBulkCatalogPredecessor: true,
       catalogLocalAgentAddress: AUTHOR,
       dataDir: dataDirs.author,
       eventTimeoutMs: PROCESS_EVENT_TIMEOUT_MS,
-      networkChainId: NETWORK_ID,
       registry,
       repoRoot: REPO_ROOT,
       runtimeManifestDigest: launch.manifest.manifestDigest,

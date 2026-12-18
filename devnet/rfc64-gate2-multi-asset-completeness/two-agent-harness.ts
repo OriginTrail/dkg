@@ -1,4 +1,4 @@
-import { RFC64_GATE2_DEPLOYMENT, finalizedEnvironment, type FinalizedMode } from './finalized-mode.ts';
+import { finalizedEnvironment, type FinalizedMode } from './finalized-mode.ts';
 import { mkdtempSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -77,8 +77,8 @@ export function spawnGate2HarnessAgentV1(input: {
   readonly runtimeManifestDigest: string;
   readonly sourceCommit: string;
  } & (
-  | { readonly finalizedMode: Extract<FinalizedMode, { kind: 'off' }>; readonly networkChainId?: string }
-  | { readonly finalizedMode: Extract<FinalizedMode, { kind: 'vm' }>; readonly networkChainId?: never }
+  | { readonly role: Gate2HarnessAgentRoleV1; readonly finalizedMode: Extract<FinalizedMode, { kind: 'off' }> }
+  | { readonly role: 'receiver'; readonly finalizedMode: FinalizedMode }
 )): Gate2AgentChild {
   const masterKeyHex = input.masterKeyHex ?? ROLE_MASTER_KEYS[input.role];
   if (!/^[0-9a-f]{64}$/u.test(masterKeyHex)) {
@@ -97,7 +97,6 @@ export function spawnGate2HarnessAgentV1(input: {
   const childEnv = { ...process.env };
   delete childEnv.NODE_OPTIONS;
   delete childEnv.DKG_RFC64_GATE2_NETWORK_CHAIN_ID;
-  const network = input.finalizedMode.kind === 'vm' ? RFC64_GATE2_DEPLOYMENT.networkId : input.networkChainId;
   delete childEnv.NODE_PATH;
   delete childEnv.TSX_TSCONFIG_PATH;
   const hostIdentity = childEnv.DKG_RFC64_RUNTIME_HOST_IDENTITY ?? hostname();
@@ -147,9 +146,6 @@ export function spawnGate2HarnessAgentV1(input: {
               DKG_RFC64_GATE2_CATALOG_LOCAL_AGENT_ADDRESS:
                 input.catalogLocalAgentAddress,
             }),
-        ...(network === undefined
-          ? {}
-          : { DKG_RFC64_GATE2_NETWORK_CHAIN_ID: network }),
         ...finalizedEnvironment(input.finalizedMode),
         NODE_ENV: 'production',
       },

@@ -2614,8 +2614,16 @@ export class DKGAgent extends DKGAgentBase {
   }
 
   /** Wait for the chain scan launched during `start()` through a stable public boundary. */
-  async awaitInitialChainPoll(): Promise<void> {
+  async awaitInitialChainPoll(expected?: { onChainContextGraphId: string; nameHash: string; accessPolicy: number }): Promise<void> {
     await this.chainPoller?.waitForCurrentPoll();
+    if (expected) {
+      // A settled poll alone does not mean discovery ran. Never use a live
+      // lookup or a subscription as proof of an observed chain event.
+      const facts = this.onChainContextGraphFacts.get(expected.onChainContextGraphId);
+      if (!this.chainPoller || facts?.nameHash !== expected.nameHash || facts.accessPolicy !== expected.accessPolicy) {
+        throw new Error('Initial chain poll did not discover the expected Context Graph');
+      }
+    }
   }
 
   /** End admission waits synchronously before the daemon drains HTTP or SDK stop drains work. */

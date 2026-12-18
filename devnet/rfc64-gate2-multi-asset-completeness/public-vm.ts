@@ -105,10 +105,9 @@ async function execute(): Promise<void> {
   let primaryFailure: unknown;
   try {
     const author = spawnGate2HarnessAgentV1({
-      finalizedMode: { kind: 'off' },
+      finalizedMode: { kind: 'off', networkChainId: NETWORK_ID },
       role: 'author',
       dataDir: dataDirs.author,
-      networkChainId: NETWORK_ID,
       registry: children,
       repoRoot: REPO_ROOT,
       runtimeManifestDigest: launchReceipt.manifest.manifestDigest,

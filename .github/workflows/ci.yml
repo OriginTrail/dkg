@@ -436,6 +436,8 @@ jobs:
         run: node scripts/ci/fetch-trusted-controller.mjs
       - name: Test repository scripts
         run: pnpm run test:scripts
+      - name: Exercise Gate 2 readiness against the restored CLI
+        run: pnpm --dir devnet/rfc64-gate2-multi-asset-completeness run test:integration
       - name: Test devnet evidence parsers and suite manifest
         run: pnpm test:devnet:manifest
       - name: Test share recovery evidence reducers

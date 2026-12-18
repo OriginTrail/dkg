@@ -239,7 +239,6 @@ export function assertGate2HarnessReadyV1(
 ): asserts event is Gate2ReadyEvent {
   exact(event.event, 'ready', 'ready event');
   assertFinalizedReady(event, expectedKind);
-  exact(event.initialChainPoll, expectedKind === 'vm' ? 'completed' : 'off', 'ready initial poll');
   exact(event.role, expectedRole, 'ready role');
   exact(event.adapterId, GATE2_REAL_DKG_AGENT_ADAPTER_ID, 'ready adapter');
   exact(event.protocolVersion, GATE2_ADAPTER_PROTOCOL_VERSION, 'ready protocol');

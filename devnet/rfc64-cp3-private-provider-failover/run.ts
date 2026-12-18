@@ -130,8 +130,7 @@ async function execute(): Promise<void> {
       sourceCommit: head,
     } as const;
     const author = spawnGate2HarnessAgentV1({
-      finalizedMode: { kind: 'off' },
-      networkChainId: NETWORK_ID,
+      finalizedMode: { kind: 'off', networkChainId: NETWORK_ID },
       ...common,
       role: 'author',
       catalogLocalAgentAddress: AUTHOR,

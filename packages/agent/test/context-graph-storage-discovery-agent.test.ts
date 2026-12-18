@@ -90,6 +90,41 @@ afterEach(async () => {
   while (agents.length > 0) await agents.pop()!.stop().catch(() => {});
 });
 
+it('does not treat a failed first chain head read as discovery', async () => {
+  const chain = new MockChainAdapter();
+  const nameHash = cgHash('missed-graph');
+  const graph = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
+  const getBlockNumber = vi.fn(async () => { throw new Error('chain head unavailable'); });
+  Object.assign(chain, { getBlockNumber });
+  const agent = await RealDKGAgent.create({
+    name: 'FailedHead', listenHost: '127.0.0.1', nodeRole: 'edge', chainAdapter: chain,
+    rfc64CatalogActivation: { enabled: false },
+  });
+  agents.push(agent);
+  await agent.start();
+  await expect(agent.awaitInitialChainPoll({
+    onChainContextGraphId: String(graph.contextGraphId), nameHash, accessPolicy: 0,
+  })).rejects.toThrow('did not discover');
+  expect(getBlockNumber).toHaveBeenCalled();
+});
+
+it('requires the configured graph to be discovered before reporting poll readiness', async () => {
+  const chain = new MockChainAdapter();
+  const nameHash = cgHash('expected-graph');
+  const graph = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
+  const expected = { onChainContextGraphId: String(graph.contextGraphId), nameHash, accessPolicy: 0 };
+  const agent = await RealDKGAgent.create({
+    name: 'PollingBarrier', listenHost: '127.0.0.1', nodeRole: 'edge', chainAdapter: chain,
+    rfc64CatalogActivation: { enabled: false },
+  });
+  agents.push(agent);
+  await expect(agent.awaitInitialChainPoll(expected)).rejects.toThrow('did not discover');
+  await agent.start();
+  await expect(agent.awaitInitialChainPoll(expected)).resolves.toBeUndefined();
+  await expect(agent.awaitInitialChainPoll({ ...expected, accessPolicy: 1 })).rejects.toThrow('did not discover');
+  await expect(agent.awaitInitialChainPoll({ ...expected, nameHash: cgHash('other') })).rejects.toThrow('did not discover');
+});
+
 describe('historical Context Graph discovery through ContextGraphStorage enumeration', () => {
   it('lets a fresh node list every graph that already exists on chain, with readable facts', async () => {
     const chain = await chainWithHistory();

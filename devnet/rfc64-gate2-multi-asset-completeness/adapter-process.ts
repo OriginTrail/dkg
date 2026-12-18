@@ -1,6 +1,6 @@
 import type { Gate2ReadyPayload } from './model.js';
 import { plainRecord, plainArray, requiredString, requiredDigest } from './wire-values.ts';
-import { finalizedReady, parseFinalizedMode } from './finalized-mode.ts';
+import { finalizedReady, decodeLaunch } from './finalized-mode.ts';
 import { mkdir, open, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
@@ -146,30 +146,16 @@ async function ensureDeterministicAgentKey(): Promise<void> {
 
 async function boot(): Promise<void> {
   await ensureDeterministicAgentKey();
-  const mode = parseFinalizedMode(finalizedVmConfigInput);
-  if (mode.kind === 'vm' && role !== 'receiver') {
-    throw new Error('finalized VM harness runtime is receiver-only');
-  }
-  if (networkChainIdInput !== undefined) {
-    assertNetworkIdV1(networkChainIdInput);
-  }
+  const mode = decodeLaunch(role, finalizedVmConfigInput, networkChainIdInput);
   const localCatalogAgentAddress = localCatalogAgentAddressInput === undefined
     ? null
     : canonicalNonZeroEvmAddress(
         localCatalogAgentAddressInput,
         'DKG_RFC64_GATE2_CATALOG_LOCAL_AGENT_ADDRESS',
       );
-  if (
-    mode.kind === 'vm'
-    && networkChainIdInput !== RFC64_GATE2_DEPLOYMENT.networkId
-  ) {
-    throw new Error('finalized VM harness network chain id differs from its deployment');
-  }
-  if (mode.kind === 'vm') {
-    finalizedVmRuntime = await startFinalizedVmHarnessRuntimeV1(mode);
-  }
-  const networkChainAdapter = finalizedVmRuntime?.chainAdapter
-    ?? (networkChainIdInput === undefined ? undefined : new MockChainAdapter(networkChainIdInput));
+  if (mode.kind === 'vm') finalizedVmRuntime = await startFinalizedVmHarnessRuntimeV1(mode);
+  const networkChainAdapter = mode.kind === 'off' && mode.networkChainId !== undefined
+    ? new MockChainAdapter(mode.networkChainId) : finalizedVmRuntime?.chainAdapter;
   const created = await DKGAgent.create({
     name: `RFC64Gate2${role}`,
     dataDir,
@@ -210,8 +196,7 @@ async function boot(): Promise<void> {
   }
   agent = created;
   await created.start();
-  const initialChainPoll = finalizedVmRuntime === undefined
-    ? 'off' : await created.awaitInitialChainPoll().then(() => 'completed' as const);
+  if (mode.kind === 'vm') await created.awaitInitialChainPoll(mode);
   const tcp = created.multiaddrs.find((address) => address.includes('/tcp/'));
   if (tcp === undefined) throw new Error('real DKGAgent exposed no TCP multiaddr');
   emit({
@@ -220,7 +205,6 @@ async function boot(): Promise<void> {
     capabilities: inspectGate2ProductCapabilities(created),
     catalogServiceStarted: created.rfc64PublicCatalogStatsV1()?.started === true,
     event: 'ready',
-    initialChainPoll,
     multiaddr: tcp,
     peerId: created.peerId,
     protocolVersion: GATE2_ADAPTER_PROTOCOL_VERSION,
