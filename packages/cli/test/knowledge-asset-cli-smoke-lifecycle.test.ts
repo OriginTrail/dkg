@@ -64,6 +64,8 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     expect(failure.code).toBe(1);
     expect(failure.intent).toBeUndefined();
     expect(JSON.parse(failure.stdout)).toEqual(PENDING_OBLIGATION);
+    expect(failure.outcome).toBe('confirmed');
+    expect(failure.receipt).toEqual(PENDING_OBLIGATION);
     expect(failure.stderr).toContain('observation');
   }, 60_000);
 
@@ -97,7 +99,8 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     expect(commands).toEqual([]);
   });
 
-  it.each(['null', '{"authorDigest":', '[]', '{}', JSON.stringify({ authorDigest: '0x' + 'ca'.repeat(32) })])('retains an incomplete signed response %s', async stdout => {
+  it.each(['null', '{"authorDigest":', '[]', '{}', JSON.stringify({ shareOperationId: 'legacy' }),
+    JSON.stringify({ authorDigest: '0x' + 'ca'.repeat(32) })])('retains an incomplete signed response %s', async stdout => {
     const steps: string[] = [];
     const attempt = runKaPublishLifecycle(async args => {
       steps.push(args[1]!);
@@ -144,6 +147,12 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     if (!(error instanceof KaPublishCommandError)) throw error;
     expect(error.intent).toBe(intent);
     expect(error).toMatchObject({ ...failed, step: 'publish', outcome: 'unknown' });
+    const receipt = { ...PENDING_OBLIGATION, recovery: { ...PENDING_OBLIGATION.recovery,
+      contextGraphId: intent.contextGraphId, assertionCoordinate: intent.kaName, subGraphName: intent.subGraphName } };
+    await expect(resumeKaPublish(async () => ({ ...failed, stdout: JSON.stringify(receipt) }), intent))
+      .rejects.toMatchObject({ intent, outcome: 'confirmed', receipt });
+    await expect(resumeKaPublish(async () => ({ ...failed, stdout: JSON.stringify({ ...receipt, txHash: '' }) }), intent))
+      .rejects.toMatchObject({ intent, outcome: 'unknown', receipt: undefined });
     const timeout = new Error('timeout');
     await expect(resumeKaPublish(async () => { throw timeout; }, intent)).rejects.toMatchObject({
       intent, outcome: 'unknown', cause: timeout,

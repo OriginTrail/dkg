@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { assertCanonicalDigest } from '@origintrail-official/dkg-core';
+import { assertCanonicalDigest } from './sync-wire-scalars.js';
 
 export type PublicationPin = { readonly expectedAuthorDigest: string; readonly expectedShareOperationId: string };
 export type FinalizedPublishPin = PublicationPin

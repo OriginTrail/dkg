@@ -1,4 +1,4 @@
-import { decodePublishPin } from '@origintrail-official/dkg-agent/dist/finalized-publish-pin.js';
+import { decodePublishPin } from '@origintrail-official/dkg-core';
 import type { Command } from 'commander';
 import { ApiClient } from '../api-client.js';
 import type { ActionOpts } from '../cli-helpers.js';

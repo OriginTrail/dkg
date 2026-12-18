@@ -1,4 +1,4 @@
-import { decodePublishPin, type PublicationPin } from '@origintrail-official/dkg-agent/dist/finalized-publish-pin.js';
+import { decodePublishPin, type PublicationPin } from '@origintrail-official/dkg-core';
 import { CG_NOT_REGISTERED_CODE, PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
 import { admitKnowledgeAssetVmPublish, type KnowledgeAssetVmAdmissionOptions } from '../../knowledge-asset-vm-admission.js';
 import { admitShareWhileConnected } from '../share-admission-lifetime.js';

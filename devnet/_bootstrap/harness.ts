@@ -299,11 +299,19 @@ export async function loadContractAddresses(
   hubAddress: string,
 ): Promise<{ hub: ethers.Contract; addrs: ContractAddresses }> {
   const hub = new ethers.Contract(hubAddress, contractInterface('Hub'), provider);
-  const addrs = {
+  const addrs: ContractAddresses = {
     Hub: hubAddress,
     DKGKnowledgeAssets: await registryAddress(hub, 'DKGKnowledgeAssets', 'asset'),
-  } as ContractAddresses;
-  for (const name of REQUIRED_HUB_CONTRACTS) addrs[name] = await registryAddress(hub, name, 'hub');
+    DKGPublishingConvictionNFT: await registryAddress(hub, 'DKGPublishingConvictionNFT', 'hub'),
+    Token: await registryAddress(hub, 'Token', 'hub'),
+    EpochStorageV8: await registryAddress(hub, 'EpochStorageV8', 'hub'),
+    Chronos: await registryAddress(hub, 'Chronos', 'hub'),
+    RandomSamplingStorage: await registryAddress(hub, 'RandomSamplingStorage', 'hub'),
+    StakingV10: await registryAddress(hub, 'StakingV10', 'hub'),
+    ParametersStorage: await registryAddress(hub, 'ParametersStorage', 'hub'),
+    IdentityStorage: await registryAddress(hub, 'IdentityStorage', 'hub'),
+    ProfileStorage: await registryAddress(hub, 'ProfileStorage', 'hub'),
+  };
   for (const name of OPTIONAL_CONTRACTS) {
     try { addrs[name] = await registryAddress(hub, name, 'hub'); }
     catch { /* Optional deployments may be absent from this Hub. */ }
@@ -313,7 +321,8 @@ export async function loadContractAddresses(
 
 // Suites can also bind a subset or an explicitly resolved external contract.
 type ContractState = Pick<DevnetState, 'provider'> & { addrs: Record<string, string | undefined> };
-export function devnetHandles(state: ContractState) {
+type HandleAddresses = Pick<ContractAddresses, 'Token' | 'DKGPublishingConvictionNFT' | 'DKGKnowledgeAssets' | 'RandomSamplingStorage'>;
+export function devnetHandles(state: Pick<DevnetState, 'provider'> & { addrs: HandleAddresses }) {
   return {
     token: contractAt(state, 'Token'),
     nft: contractAt(state, 'DKGPublishingConvictionNFT'),
@@ -427,7 +436,7 @@ export async function fundTrac(
 
 export interface FreshPca {
   accountId: bigint;
-  admin: ethers.Wallet;
+  admin: ethers.HDNodeWallet;
 }
 
 /**

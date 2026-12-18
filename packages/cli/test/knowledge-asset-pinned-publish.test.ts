@@ -11,8 +11,8 @@ import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME } from './_help
 
 describe('signed creation through pinned publication', () => {
   const { startWith, postRoot, post } = createKnowledgeAssetRouteHarness();
-  it.each([[true, true, true], [true, true, false], [true, false, false], [false, true, false], [false, false, false], [true, true, false, true]])(
-    'keeps the signed commitment (agent token %s, atomic share %s, named %s, retire %s)', async (scoped, atomic, named, retireSeal = false) => {
+  it.each([[true, true, true], [true, true, false], [true, false, false], [false, true, false], [false, false, false], [true, true, false, true], [true, true, true, false, true]])(
+    'keeps the signed commitment (agent token %s, atomic share %s, named %s, retire %s, accessors %s)', async (scoped, atomic, named, retireSeal = false, accessors = false) => {
     // Each request sequence owns its chain state, including the publisher's grant.
     const operator = ethers.Wallet.createRandom();
     const chain = new MockChainAdapter('mock:31337', operator.address);
@@ -207,9 +207,36 @@ describe('signed creation through pinned publication', () => {
       held.push(agent.publisher.writeLocks.has(key));
       return recordSubmission(...args);
     });
-    const published = await post('vm/publish-pinned', publish);
+    if (accessors) {
+      let author = spelling;
+      let graph = subGraphName;
+      class PublishSelection {
+        get agentAddress() { return author; }
+        get subGraphName() { return graph; }
+        get expectedAuthorDigest() { return publish.expectedAuthorDigest; }
+        get expectedShareOperationId() { return publish.expectedShareOperationId; }
+        clearSharedMemoryAfter = true;
+      }
+      const resolve = agent.resolveFinalizedAssertionPublishAuthor.bind(agent);
+      let resume!: () => void;
+      const gate = new Promise<void>(ready => { resume = ready; });
+      const paused = vi.spyOn(agent, 'resolveFinalizedAssertionPublishAuthor').mockImplementationOnce(async (...args) => {
+        await gate;
+        return resolve(...args);
+      });
+      const pending = agent.publishFromFinalizedAssertion(CG_ID, ASSERTION_NAME, new PublishSelection());
+      try {
+        expect(paused).toHaveBeenCalledOnce();
+        author = operator.address;
+        graph = undefined;
+      } finally { resume(); paused.mockRestore(); }
+      await expect(pending).resolves.toMatchObject({ status: 'confirmed' });
+      expect(submit.mock.calls[0][2]?.subGraphName).toBe('notes');
+    } else {
+      const published = await post('vm/publish-pinned', publish);
+      expect(published.status, JSON.stringify(published.body)).toBe(200);
+    }
     expect(held).toEqual([true]);
-    expect(published.status, JSON.stringify(published.body)).toBe(200);
     expect(submit).toHaveBeenCalledOnce();
     expect(await agent.publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, spelling, subGraphName)).toBe(false);
     expect(await resolveKnowledgeAssetWorkspaceHead(input)).toBeFalsy();

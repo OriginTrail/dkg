@@ -5,7 +5,7 @@ import { PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
 import type { DKGAgent } from './dkg-agent.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
-import { decodePublishPin } from './finalized-publish-pin.js';
+import { decodePublishPin } from '@origintrail-official/dkg-core';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { latestShareOperationId, matchesPromotedShare } from './vm-publish-workflow-helpers.js';
@@ -36,7 +36,16 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       throw Object.assign(new Error('Expected a signed author digest and share operation ID'), { code: 'PUBLISH_INTENT_STALE' });
     }
     // Caller-owned options may be changed while author resolution is pending.
-    if (opts) opts = decoded ? { ...opts, ...decoded } : { ...opts };
+    // Read the public fields once, including inherited accessors. Keep conflicting
+    // selectors from untyped callers intact for the author resolver to reject.
+    if (opts) {
+      const { agentAddress, callerAgentAddress, selectedAuthorAgentAddress, subGraphName,
+        operationCtx, onPhase, publisherNodeIdentityIdOverride, publishEpochs, pricingPolicy,
+        clearSharedMemoryAfter, publisherOverride } = opts;
+      opts = { agentAddress, callerAgentAddress, selectedAuthorAgentAddress, subGraphName,
+        operationCtx, onPhase, publisherNodeIdentityIdOverride, publishEpochs, pricingPolicy,
+        clearSharedMemoryAfter, publisherOverride, ...decoded } as FinalizedAssertionVmPublishOptions;
+    }
     const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
     const agentAddress = await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
     const publisher = opts?.publisherOverride ?? this.publisher;

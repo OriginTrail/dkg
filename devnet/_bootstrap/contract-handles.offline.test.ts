@@ -36,6 +36,9 @@ it('selects a tracked interface by default and respects explicit overrides', asy
       data: ethers.AbiCoder.defaultAbiCoder().encode(['uint256', 'uint256'], [2n, 3n]),
     })!.args;
     expect([args.accountId, args.creator, args.newWaivedCount, args.quota]).toEqual([1n, owner, 2n, 3n]);
+    // @ts-expect-error All four primary handles need an address, even for partial fixtures.
+    expect(() => devnetHandles({ provider, addrs: { Token: owner, DKGPublishingConvictionNFT: owner, DKGKnowledgeAssets: owner } }))
+      .toThrow('contract RandomSamplingStorage not resolved');
     const { kas, token, nft, rss } = devnetHandles(state);
     // Independently encode DKGKnowledgeAssets.sol's (uint256) -> bytes32 call.
     const selector = ethers.id('getLatestMerkleRoot(uint256)').slice(0, 10);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { decodePublishPin } from '@origintrail-official/dkg-agent/dist/finalized-publish-pin.js';
+import { decodePublishPin } from '../../../core/src/finalized-publish-pin.js';
 import { parsePreSignedAuthorAttestation } from '../../src/structured-input.js';
 
 export interface CliResult {
@@ -68,6 +68,25 @@ export interface KaPublishIntent extends PublishScope {
 }
 type Created = (PublishScope & { kind: 'unsigned' }) | KaPublishIntent;
 
+interface PendingCatalogReceipt extends Record<string, unknown> {
+  status: 'confirmed';
+  code: 'CONFIRMED_CATALOG_OBLIGATION_PENDING';
+  catalogObligationPending: true;
+  txHash: string;
+  blockNumber: number;
+}
+
+function pendingReceipt(stdout: string): PendingCatalogReceipt | undefined {
+  let response;
+  try { response = parseLastJsonBlock(stdout); }
+  catch { return undefined; }
+  if (response?.status !== 'confirmed' || response.code !== 'CONFIRMED_CATALOG_OBLIGATION_PENDING'
+    || response.catalogObligationPending !== true || typeof response.txHash !== 'string'
+    || !/^0x[0-9a-f]{64}$/i.test(response.txHash) || typeof response.blockNumber !== 'number'
+    || !Number.isSafeInteger(response.blockNumber) || response.blockNumber < 0) return undefined;
+  return response as PendingCatalogReceipt;
+}
+
 export class KaPublishCommandError extends Error implements CliResult {
   readonly code: number;
   readonly stdout: string;
@@ -76,8 +95,9 @@ export class KaPublishCommandError extends Error implements CliResult {
   constructor(
     readonly step: 'create' | 'publish', kaName: string, result: CliResult,
     readonly intent?: KaPublishIntent,
-    readonly outcome: 'not-submitted' | 'unknown' = 'unknown',
+    readonly outcome: 'not-submitted' | 'unknown' | 'confirmed' = 'unknown',
     cause?: unknown,
+    readonly receipt?: PendingCatalogReceipt,
   ) {
     const command = step === 'create' ? 'create --share' : 'publish';
     const detail = cause instanceof Error ? `: ${cause.message}` : '';
@@ -195,7 +215,10 @@ async function submit(runCli: (args: string[]) => Promise<CliResult>, scope: Cre
   } catch (cause) {
     throw new KaPublishCommandError('publish', kaName, published, intent, 'unknown', cause);
   }
-  throw new KaPublishCommandError('publish', kaName, published, intent);
+  // The transaction is final even though recording the catalog obligation failed.
+  // Keep the complete observation payload so callers can recover without republishing.
+  const receipt = pendingReceipt(published.stdout);
+  throw new KaPublishCommandError('publish', kaName, published, intent, receipt ? 'confirmed' : 'unknown', undefined, receipt);
 }
 
 function expectPublishSuccess(raw: string): PublishResult {
