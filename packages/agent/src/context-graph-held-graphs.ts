@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
   contextGraphDataUri, contextGraphMetaUri, contextGraphPrivateUri, contextGraphSharedMemoryMetaUri,
-  contextGraphRulesUri, contextGraphCatalogUri, isSafeIri, assertSafeIri, MemoryLayer, memoryLayerSlug,
+  contextGraphRulesUri, contextGraphCatalogUri, isSafeIri, assertSafeIri, validateSubGraphName, MemoryLayer, memoryLayerSlug,
 } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
@@ -23,7 +23,9 @@ export async function holdsContextGraphGraphs(
   const root = contextGraphDataUri(contextGraphId);
   if (!isSafeIri(root)) return false;
   if (await store.hasGraph(root, { signal })) return true;
-  const prefix = `${root}/_`;
+  // Strict callers can also prove a named subgraph partition using a
+  // lifecycle pointer in this parent's metadata. Legacy reads stay narrow.
+  const prefix = acceptPartition ? `${root}/` : `${root}/_`;
   const graphs = store.listGraphsByPrefix
     ? await store.listGraphsByPrefix(prefix, { signal })
     : (await store.listGraphs({ signal })).filter((graph) => graph.startsWith(prefix));
@@ -44,16 +46,18 @@ export async function holdsReadPartition(
   const prefix = contextGraphDataUri(id) + '/';
   if (!graph.startsWith(prefix)) return false;
   const path = graph.slice(prefix.length).split('/');
-  const [layer, identity, number] = path;
+  const named = path.length === 4 && validateSubGraphName(path[0]).valid;
+  const partition = named ? path.slice(1) : path;
+  const [layer, identity, number] = partition;
   const vm = memoryLayerSlug(MemoryLayer.VerifiableMemory);
   const swm = memoryLayerSlug(MemoryLayer.SharedWorkingMemory);
   const known = [contextGraphMetaUri(id), contextGraphPrivateUri(id), contextGraphSharedMemoryMetaUri(id),
     contextGraphRulesUri(id), contextGraphCatalogUri(id)];
   if (!known.includes(graph)) {
     if (![vm, swm, memoryLayerSlug(MemoryLayer.WorkingMemory)].includes(layer)) return false;
-    if (path.length > 3 || path.includes('') || (layer === swm && identity === 'staging')) return false;
+    if (partition.length > 3 || partition.includes('') || (layer === swm && identity === 'staging')) return false;
     // A bare bucket, a legacy one-segment graph (including its metadata), or a per-KA graph.
-    if (path.length === 3 && number !== '_meta' && !/^\d+$/.test(number)) return false;
+    if (partition.length === 3 && (named || number !== '_meta') && !/^\d+$/.test(number)) return false;
   }
   let owner = id;
   for (const segment of path) {

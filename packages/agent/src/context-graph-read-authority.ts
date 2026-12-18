@@ -9,6 +9,7 @@
  * the distinction between an authoritative denial and unavailable authority.
  */
 
+import { privateRosterGuard } from './rfc64/private-read-roster-v1.js';
 import { resolveWithinAbort } from '@origintrail-official/dkg-core';
 import { readQueryAuthorityDependency } from './query-authority-dependency.js';
 import { CONTEXT_GRAPH_AUTHORITY_RPC_SITES, withRpcUsageSite } from '@origintrail-official/dkg-chain';
@@ -197,7 +198,7 @@ type GrantFields = Omit<ContextGraphReadAuthorityDecisionFields, 'source' | 'onC
   ({ grantScope: 'public'; accessPolicy: 'public' } | { grantScope: 'caller' | 'node'; accessPolicy: 'private' }) & (
     | { source: 'registered-chain'; onChainId: bigint }
     | { source: 'system' | 'rfc64-public'; accessPolicy: 'public' }
-    | { source: 'rfc64-private'; accessPolicy: 'private'; replicaExpiry?: number | null }
+    | { source: 'rfc64-private'; accessPolicy: 'private'; replicaExpiry?: number | null; rosterCurrent?: () => boolean }
     | { source: 'legacy-local'; legacyGateCurrent?: () => boolean }
   );
 
@@ -221,7 +222,9 @@ export function capturePrivateReadGate(
     && meta.readContextGraphAuthorityFactsRevision?.(id) === revision;
   return (result: NativeReadOutcome): NativeReadOutcome => {
     if (result.outcome !== 'allowed' || result.accessPolicy !== 'private') return result;
-    return { ...result, privateGateCurrent: result.source === 'registered-chain' ? peerCurrent : replicaCurrent };
+    const gate = result.source === 'registered-chain' ? peerCurrent : replicaCurrent;
+    const roster = result.source === 'rfc64-private' ? result.rosterCurrent : undefined;
+    return { ...result, privateGateCurrent: roster ? () => gate() && roster() : gate };
   };
 }
 
@@ -397,6 +400,8 @@ async function resolveReadAuthorityFromRegistration(
     return input.isAgentAllowed(effectiveCaller, rfc64Roster)
       ? grant({ source: 'rfc64-private', accessPolicy: 'private', reason: 'rfc64-participant',
         metadataBootstrap: 'eligible', grantScope: input.callerAgentAddress ? 'caller' : 'node',
+        ...(input.callerOnly && !approvedPrivateReplica
+          ? { rosterCurrent: privateRosterGuard(rfc64Roster, () => input.resolveRfc64PrivateRoster()) } : {}),
         // A proof missing its deadline cannot be extended across more I/O.
         ...(approvedPrivateReplica ? { replicaExpiry: replicaExpiry === undefined ? 0 : replicaExpiry } : {}),
       })

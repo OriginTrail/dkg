@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it, vi } from 'vitest';
 import { DKG_ONTOLOGY, SYSTEM_CONTEXT_GRAPHS, contextGraphDataGraphUri, contextGraphDataUri, contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
+import { generateAssertionCreatedMetadata } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ContextGraphMetaProjection } from '../src/context-graph-meta-projection.js';
 import { ContextGraphMethods } from '../../chain/src/evm-adapter-context-graph.js';
@@ -502,7 +503,7 @@ it.each(['_private', '_shared_memory_meta', '_shared_memory/peer/2', '_verifiabl
     expect(await check()).toEqual({ outcome: 'refused' });
     api.store.query.mockResolvedValue({ type: 'boolean', value: true });
     expect(await check()).toMatchObject({ outcome: 'ok' });
-    expect(api.store.listGraphsByPrefix).toHaveBeenCalledWith(contextGraphDataUri(id) + '/_', { signal });
+    expect(api.store.listGraphsByPrefix).toHaveBeenCalledWith(contextGraphDataUri(id) + '/', { signal });
     expect(api.getOwnCgMetaFacts).toHaveBeenCalledWith(id + '/' + path, { signal });
     api.store.listGraphsByPrefix.mockResolvedValue([contextGraphDataUri(id) + '/_shared_memory/_meta']);
     api.keepsContextGraphLocally.mockImplementation(owner => owner === id + '/_shared_memory');
@@ -833,4 +834,61 @@ it.each(['peer', 'approval', 'metadata'])('rejects a private grant invalidated d
   else revision++;
   resume();
   expect(await pending).toMatchObject({ outcome: 'unavailable', reason: 'private-read-authority-changed', dependency: 'local-state' });
+});
+
+it('withholds an RFC-64 grant revoked while the final holdings lookup runs', async () => {
+  const { api, check, lookup } = replica();
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  let changed = false;
+  api.getOwnCgMetaFacts.mockImplementation(async () => {
+    if (lookup.mock.calls.length === 2) {
+      api.resolveRfc64PrivateReadRosterV1.mockReturnValue([]);
+      changed = true;
+    }
+    return { declared: true };
+  });
+  const result = await check();
+  expect(lookup).toHaveBeenCalledTimes(2);
+  expect(changed).toBe(true);
+  expect(result).toMatchObject({ outcome: 'unavailable', reason: 'private-read-authority-changed' });
+});
+
+it.each([undefined, 'tasks'])('credits a publisher lifecycle pointer only in the parent metadata (%s)', async subGraphName => {
+  const { api, check } = replica();
+  const store = new OxigraphStore();
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  Object.assign(api, { store });
+  try {
+    const pointer = generateAssertionCreatedMetadata({
+      contextGraphId: id, assertionName: 'notes', agentAddress: caller, subGraphName,
+      kaNumber: 1n, timestamp: new Date(0),
+    }).find(row => row.predicate === 'http://dkg.io/ontology/assertionGraph')!;
+    expect(pointer.object).toContain('/_working_memory/');
+    await store.insert([{ graph: pointer.object, subject: 'urn:note', predicate: 'urn:label', object: '"test"' },
+      { ...pointer, graph: contextGraphDataUri('other') + '/_meta' }]);
+    expect(await check()).toEqual({ outcome: 'refused' });
+    await store.insert([pointer]);
+    expect(await check()).toMatchObject({ outcome: 'ok', authority: 'rfc64-private' });
+    if (subGraphName) {
+      api.getOwnCgMetaFacts.mockImplementation(async key => ({ declared: key === id + '/' + subGraphName }));
+      expect(await check()).toEqual({ outcome: 'refused' });
+    }
+  } finally { await store.close(); }
+});
+
+it('withholds a read when an accepted RFC-64 generation changes even with the same members', async () => {
+  const { api, check, lookup } = replica();
+  const policy = { accessPolicy: 1 };
+  let roster = { members: [{ agentAddress: caller }] };
+  Object.assign(api, {
+    config: { networkIdentity: { chainId: 'otp:20430' } },
+    resolveRfc64PrivateReadRosterV1: QueryMethods.prototype.resolveRfc64PrivateReadRosterV1,
+    rfc64PublicCatalogServiceV1: { acceptedPolicySnapshot: () => ({ policy, roster, policyDigest: 'same-policy' }) },
+  });
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  api.getOwnCgMetaFacts.mockImplementation(async () => {
+    if (lookup.mock.calls.length === 2) roster = { members: [...roster.members] };
+    return { declared: true };
+  });
+  expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'private-read-authority-changed' });
 });

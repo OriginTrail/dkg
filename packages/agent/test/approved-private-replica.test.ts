@@ -3019,20 +3019,32 @@ describe('approved member read while its own proof is disturbed', () => {
       delegationIssuedAt: start - 1_000, delegationExpiresAt: start + 1,
     });
     const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const live = vi.fn(async ([key]: string[]) => new Map([[key, null]]));
     Object.assign(Reflect.get(receiver, 'chain'), {
-      resolveContextGraphIdsByNameHashes: async ([key]: string[]) => new Map([[key, null]]),
+      resolveContextGraphIdsByNameHashes: live,
     });
     vi.spyOn(receiver, 'keepsContextGraphLocally').mockReturnValue(false);
     const read = receiver.getOwnCgMetaFacts.bind(receiver);
-    let calls = 0;
+    let grants = 0;
+    const resolve = receiver.resolveCallerReadEvidence.bind(receiver);
+    vi.spyOn(receiver, 'resolveCallerReadEvidence').mockImplementation(async (...args) => {
+      const evidence = await resolve(...args);
+      if (evidence.outcome === 'allowed') grants++;
+      return evidence;
+    });
+    let expiredDuringSecondHoldings = false;
     vi.spyOn(receiver, 'getOwnCgMetaFacts').mockImplementation(async (...args) => {
       const facts = await read(...args);
-      if (++calls === 2) clock.mockReturnValue(start + 1);
+      if (grants === 2) {
+        expiredDuringSecondHoldings = true;
+        clock.mockReturnValue(start + 1);
+      }
       return { ...facts, declared: true };
     });
     try {
       const result = await checkCallerReadAccess(receiver, CONTEXT_GRAPH_ID, memberAddress, new AbortController().signal);
-      expect(calls).toBe(2);
+      expect(live).toHaveBeenCalledTimes(2);
+      expect(expiredDuringSecondHoldings).toBe(true);
       expect(result).toMatchObject({ outcome: 'unavailable', reason: 'replica-delegation-expired' });
     } finally { clock.mockRestore(); }
   });
