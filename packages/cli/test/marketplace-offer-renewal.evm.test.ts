@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
+import { PrivateContentStore, GraphManager } from '@origintrail-official/dkg-storage';
 import { expect, it, vi } from 'vitest';
 // Avoid loading a second copy of the agent via the daemon readiness timer.
 vi.mock('../src/daemon/context-graph-readiness-repeat.js', () => ({ CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS: [] }));
@@ -15,6 +16,7 @@ it('reopens the same named marketplace asset after successive confirmed updates'
   const model = 'urn:test:renew';
   const serviceId = serviceIdOf(model);
   const name = `offer-${serviceId}`;
+  const archive = () => agent.store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } FILTER(CONTAINS(STR(?s), "_recovery_seal")) } ORDER BY ?g ?s ?p ?o');
   const ids = new Set<bigint>();
   let previous: ReturnType<typeof serviceOfferQuads> | undefined;
   for (let index = 0; index < 4; index++) {
@@ -52,6 +54,18 @@ it('reopens the same named marketplace asset after successive confirmed updates'
       }
       const scope = createGraphKnowledgeAssetScope(history!.reservedUal!, index);
       const vm = knowledgeAssetLayerGraphUri(cg, MemoryLayer.VerifiableMemory, scope);
+      if (index === 3) {
+        const privateStore = new PrivateContentStore(agent.store, new GraphManager(agent.store));
+        const before = await archive();
+        const draft = await agent.assertion.query(cg, name);
+        await privateStore.replaceKnowledgeAssetPrivateTriples(cg, scope, [{
+          subject: 'urn:private', predicate: 'urn:secret', object: '"unexpected"', graph: '',
+        }]);
+        await expect(publishOfferAsset(agent, cg, name, quads, previous)).rejects.toThrow('public-only');
+        expect(await archive()).toEqual(before);
+        expect(await agent.assertion.query(cg, name)).toEqual(draft);
+        await privateStore.replaceKnowledgeAssetPrivateTriples(cg, scope, []);
+      }
       // Simulate a local projection that has drifted since the last receipt.
       await agent.store.dropGraph(vm);
       if (index === 2) {
@@ -65,7 +79,20 @@ it('reopens the same named marketplace asset after successive confirmed updates'
       await expect(publishOfferAsset(agent, cg, name, quads, quads)).rejects.toThrow('Merkle mismatch');
       expect(await agent.assertion.query(cg, name)).toEqual(before);
     }
-    const result = await publishOfferAsset(agent, cg, name, quads, previous);
+    // Healthy VM must win over an outdated seller cache.
+    const result = await publishOfferAsset(agent, cg, name, quads, index === 1 ? quads : previous);
+    if (index === 1) {
+      expect(ids.has(result.kaId)).toBe(true);
+      const saved = await agent.assertion.history(cg, name);
+      expect(saved?.state).toBe('published');
+      const scope = createGraphKnowledgeAssetScope(saved!.reservedUal!, 2);
+      const vm = knowledgeAssetLayerGraphUri(cg, MemoryLayer.VerifiableMemory, scope);
+      const projection = await agent.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${vm}> { ?s ?p ?o } }`);
+      if (projection.type !== 'quads') throw new Error('Expected a VM projection');
+      expect(projection.quads).toEqual(expect.arrayContaining(
+        quads.map(({ subject, predicate, object }) => expect.objectContaining({ subject, predicate, object })),
+      ));
+    }
     if (reservation) expect((await agent.assertion.history(cg, name))?.reservedUal).toBe(reservation);
     ids.add(result.kaId);
     previous = quads;
@@ -83,8 +110,18 @@ it('reopens the same named marketplace asset after successive confirmed updates'
   // the retry again after staging from SWM, before it can promote.
   const update = previous!.map(q => q.predicate.endsWith('#pricePerUnit') ? { ...q, object: '"20"' } : q);
   await agent.assertion.replacePublicDraft(cg, name, update, previous);
-  await agent.assertion.promote(cg, name);
+  const priorPointer = (await agent.assertion.history(cg, name))?.swmCurrentAssertion;
+  const originalStamp = agent._stampPointerIfDivergedFromVm.bind(agent);
+  const stamp = vi.spyOn(agent, '_stampPointerIfDivergedFromVm');
+  stamp.mockImplementation(async (...args) => {
+    if (args[1].endsWith('swmCurrentAssertion')) throw new Error('SWM pointer write failed');
+    return originalStamp(...args);
+  });
+  await expect(agent.assertion.promote(cg, name)).rejects.toThrow(/post-commit step failed/);
+  expect(stamp.mock.calls.some(args => args[1].endsWith('swmCurrentAssertion'))).toBe(true);
+  stamp.mockRestore();
   expect((await agent.assertion.history(cg, name))?.state).toBe('promoted');
+  expect((await agent.assertion.history(cg, name))?.swmCurrentAssertion).toBe(priorPointer);
   await agent.assertion.replacePublicDraft(cg, name, update, previous);
   expect((await agent.assertion.history(cg, name))?.state).toBe('created');
   const renewed = update.map(q => q.predicate.endsWith('#pricePerUnit') ? { ...q, object: '"21"' } : q);
@@ -97,7 +134,6 @@ it('reopens the same named marketplace asset after successive confirmed updates'
   expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(renewed));
   await agent.assertion.replacePublicDraft(cg, name, update, renewed);
   await agent.assertion.promote(cg, name);
-  const archive = () => agent.store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } FILTER(CONTAINS(STR(?s), "_recovery_seal")) } ORDER BY ?g ?s ?p ?o');
   const before = await archive();
   const fail = vi.spyOn(agent.store, 'update').mockRejectedValueOnce(new Error('rejected transaction'));
   await expect(agent.assertion.replacePublicDraft(cg, name, renewed, renewed)).rejects.toThrow('rejected transaction');

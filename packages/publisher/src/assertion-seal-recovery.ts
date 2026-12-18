@@ -33,10 +33,6 @@ export interface ResolvedAssertionSource {
   payload: Awaited<ReturnType<typeof validateGraphScopedPayloadAgainstSeal>>;
 }
 
-export function sharedSealSubject(recoverySubject: string) {
-  return recoverySubject + '/swm';
-}
-
 /** Only a pull recovering a partial clear needs the active-seal subset check. */
 export async function verifyPullRecoverySeal(input: PullRecoveryProof): Promise<ResolvedAssertionSource | undefined> {
   const { archived, activeSubjects, store, contextGraphId } = input;

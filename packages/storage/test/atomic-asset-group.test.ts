@@ -1,3 +1,4 @@
+import { renderScopedAtomicModify } from '../src/atomic-update-rendering.js';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
@@ -154,4 +155,25 @@ it.each(['oxigraph','blazegraph','sparql-http'] as const)('rejects invalid group
     expect(fetcher).not.toHaveBeenCalled();
     if (backend === 'oxigraph') expect(await store.countQuads()).toBe(0);
   } finally { await store.close(); vi.unstubAllGlobals(); }
+});
+
+it('renders a scoped single MODIFY and tracks insert-only and delete-only graphs', async () => {
+  const store = new OxigraphStore();
+  try {
+    const insert = [{ graph: 'urn:data:1', quads: asset(1, 'new').graphQuads }];
+    const plan = renderScopedAtomicModify([
+      { graph: 'urn:meta', subjects: ['urn:asset:1'], predicates: ['urn:version'] },
+    ], insert)!;
+    expect(plan.graphs).toEqual(['urn:meta', 'urn:data:1']);
+    expect(plan.writtenGraphs).toEqual(['urn:data:1']);
+    await store.update(plan.update);
+    expect(await store.query(destinations)).toMatchObject({ bindings: [{ o: '"new"' }] });
+    await store.insert([unrelated, ...asset(1, 'old').metadataQuads]);
+    await store.update(plan.update);
+    const result = await store.query(destinations);
+    if (result.type !== 'bindings') throw new Error('Expected bindings');
+    expect(result.bindings.map(row => row.o).sort()).toEqual(['"new"', '"retained"']);
+    expect(() => renderScopedAtomicModify([{ graph: 'urn:meta', subjects: [] }], insert)).toThrow(/selector/);
+    expect(() => renderScopedAtomicModify([], insert)).toThrow(/requires/);
+  } finally { await store.close(); }
 });

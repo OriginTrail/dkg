@@ -7,6 +7,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
+import type { AssertionSealArchive } from './assertion-seal-archive.js';
 import { matchesReservation, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
 import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
@@ -42,7 +43,7 @@ interface DraftInput {
   activeSubjects: string[];
   next: Quad[];
   graph: string;
-  sharedArchive: string;
+  archive: AssertionSealArchive;
   shareComplete(): Promise<boolean>;
   verifyShared(seal: LoadedSeal, operationId: string | undefined): Promise<ResolvedAssertionSource | undefined>;
   readPublic(graph: string): Promise<Quad[]>;
@@ -104,7 +105,7 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
   }
   const local = !shared && !vm && state.kind === 'mutable'
     && (!lifecycle.bindings.length || phase === '"created"' || phase === '"discarded"');
-  const source = local ? undefined : await verifySource(input, shared, sealedDraft, shared ? swm : vm);
+  const source = local ? undefined : await verifySource(input, shared, sealedDraft, phase === '"created"', shared ? swm : vm);
   const requireUnsealed = local && !sealedDraft;
   const digest = JSON.stringify(draftDigest(input.next));
   if (phase === '"created"' && (sealedDraft || single(RECEIPT) === digest)) {
@@ -114,24 +115,28 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
   return { kind: 'replace', digest, source, requireUnsealed };
 }
 
-async function verifySource(input: DraftInput, shared: boolean, sealedDraft: boolean, expectedRoot?: string): Promise<Source> {
+async function verifySource(input: DraftInput, shared: boolean, sealedDraft: boolean, reopened: boolean, expectedRoot?: string): Promise<Source> {
   const { contextGraphId, lifecycle, state, previous } = input;
   if (!shared && (!expectedRoot || state.kind !== 'mutable')) throw unconfirmed();
   const version = shared ? undefined : await confirmedVersion(input);
   for (const loaded of input.seals) {
-    if (!shared && loaded.subject === input.sharedArchive) continue;
+    const role = input.archive.role(loaded.subject);
+    if (!shared && role === 'shared') continue;
     const { seal } = loaded;
     if (!seal.kaUal || !seal.assertionVersion || seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
       || seal.kaUal !== lifecycle.reservedUal || seal.privateTripleCount !== 0
-      || (expectedRoot && JSON.stringify(ethers.hexlify(seal.merkleRoot).slice(2)) !== expectedRoot)) continue;
+      || (!shared && JSON.stringify(ethers.hexlify(seal.merkleRoot).slice(2)) !== expectedRoot)) continue;
     const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
     if (!matchesReservation(lifecycle, scope)) continue;
     if (shared) {
       if (sealedDraft && input.activeSubjects.includes(loaded.subject)) continue;
-      // A successor can clear the previous completion bit before its own
-      // intent exists. Only accept the archived predecessor after checking
-      // that sealed successor above and proving the durable SWM head below.
-      if (!(sealedDraft && loaded.subject === input.sharedArchive) && !await input.shareComplete()) continue;
+      // The SWM pointer is stamped after commit. A completed promotion
+      // must be proved against the durable head even if that stamp failed.
+      // A recreated legacy draft lost its completion marker. Only accept
+      // its original archive with a matching retained pointer and no intent.
+      const legacy = reopened && role === 'original' && state.kind === 'mutable'
+        && expectedRoot === JSON.stringify(ethers.hexlify(seal.merkleRoot).slice(2));
+      if (!(sealedDraft && role === 'shared') && !legacy && !await input.shareComplete()) continue;
       const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined);
       if (proof) return { loaded: proof.loadedSeal, shared };
       continue;

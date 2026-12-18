@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { formatSparqlTerm } from '@origintrail-official/dkg-core';
+import { assertSafeIri, assertQuadLiteralsMutf8Safe, formatSparqlTerm } from '@origintrail-official/dkg-core';
 import type { Quad } from './triple-store.js';
 import { ATOMIC_ASSET_GROUP_MAX_UPDATE_BYTES } from './atomic-asset-limits.js';
 
@@ -33,4 +33,41 @@ export function formatGraphBlock(graphUri: string, quads: readonly Quad[]): stri
     + `${formatSparqlTerm(quad.predicate, { position: 'predicate' })} `
     + `${formatSparqlTerm(quad.object, { position: 'object' })} .`).join('\n');
   return `  GRAPH <${graphUri}> {\n${triples}\n  }`;
+}
+
+export interface AtomicDeleteScope {
+  graph: string;
+  /** Omission selects all. Empty selectors are rejected, never widened. */
+  subjects?: readonly string[];
+  predicates?: readonly string[];
+}
+
+/** One SPARQL MODIFY. Independent variables keep each deletion confined to
+ * its own branch. The seed solution inserts even on the first write. */
+export function renderScopedAtomicModify(
+  deletes: readonly AtomicDeleteScope[],
+  inserts: readonly { graph: string; quads: readonly Quad[] }[],
+) {
+  function values(name: string, terms: readonly string[] | undefined) {
+    if (!terms) return '';
+    if (!terms.length) throw new Error('Empty atomic delete selector');
+    return `VALUES ${name} { ${terms.map(term => '<' + assertSafeIri(term) + '>').join(' ')} } `;
+  }
+  const scopes = deletes.map(({ graph, subjects, predicates }, index) => {
+    const s = '?s' + index;
+    const p = '?p' + index;
+    const pattern = `GRAPH <${assertSafeIri(graph)}> { ${s} ${p} ?o${index} }`;
+    return { pattern, where: values(s, subjects) + values(p, predicates) + pattern };
+  });
+  const writes = inserts.filter(group => group.quads.length);
+  if (!scopes.length || !writes.length) throw new Error('Atomic replacement requires deletes and inserts');
+  const blocks = writes.map(({ graph, quads }) => {
+    assertQuadLiteralsMutf8Safe(quads, { label: 'atomic replacement' });
+    return formatGraphBlock(assertSafeIri(graph), quads);
+  });
+  const update = `DELETE { ${scopes.map(s => s.pattern).join(' ')} } INSERT { ${blocks.join(' ')} }
+    WHERE { { BIND(1 AS ?seed) } UNION { ${scopes.map(s => s.where).join(' } UNION { ')} } }`;
+  if (Buffer.byteLength(update) > ATOMIC_ASSET_GROUP_MAX_UPDATE_BYTES) return null;
+  const writtenGraphs = [...new Set(writes.map(w => w.graph))];
+  return { update, writtenGraphs, graphs: [...new Set([...deletes.map(d => d.graph), ...writtenGraphs])] };
 }
