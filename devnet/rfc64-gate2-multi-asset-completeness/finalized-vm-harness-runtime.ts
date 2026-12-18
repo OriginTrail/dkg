@@ -1,7 +1,7 @@
 import type { DKGAgent, ContextGraphSubscriptionRecord, ContextGraphSubscriptionStore } from '@origintrail-official/dkg-agent';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGEvent } from '@origintrail-official/dkg-core';
-import { finalizedReady, type CheckedFinalizedMode } from './finalized-mode.ts';
+import { expectedNetwork, finalizedReady, type CheckedFinalizedMode } from './finalized-mode.ts';
 import { RFC64_GATE2_DEPLOYMENT } from './finalized-mode.ts';
 export { RFC64_GATE2_DEPLOYMENT };
 import type { CheckedVmMode } from './finalized-mode.ts';
@@ -145,49 +145,42 @@ async function closeServer(server: Server): Promise<void> {
 
 /** Keep the selected adapter, its startup barrier and cleanup together. */
 export async function selectGate2Runtime(mode: CheckedFinalizedMode) {
-  if (mode.kind === 'off') {
-    const network = mode.networkChainId ?? null;
-    return {
-      agentOptions: network === null ? {} : { chainAdapter: new MockChainAdapter(network) },
-      async start(agent: DKGAgent) {
-        await agent.start();
-        if (agent.activeChainId !== network) throw new Error('Agent started on the wrong network');
-        return { ...finalizedReady('off'), activeChainId: agent.activeChainId };
-      },
-      async close() {},
-    };
-  }
-  const vm = await startFinalizedVmHarnessRuntimeV1(mode);
-  return {
-    agentOptions: {
-      chainAdapter: vm.chainAdapter,
-      chainConfig: {
-        rpcUrl: vm.rpcUrl,
-        hubAddress: '0x3333333333333333333333333333333333333333',
-        operationalKeys: [`0x${'12'.repeat(32)}`],
-      },
-      contextGraphSubscriptionStore: createHarnessSubscriptionStore(vm.contextGraphId),
+  const network = expectedNetwork(mode);
+  const vm = mode.kind === 'vm' ? await startFinalizedVmHarnessRuntimeV1(mode) : undefined;
+  const agentOptions = vm ? {
+    chainAdapter: vm.chainAdapter,
+    chainConfig: {
+      rpcUrl: vm.rpcUrl,
+      hubAddress: '0x3333333333333333333333333333333333333333',
+      operationalKeys: [`0x${'12'.repeat(32)}`],
     },
+    contextGraphSubscriptionStore: createHarnessSubscriptionStore(vm.contextGraphId),
+  } : network === null ? {} : { chainAdapter: new MockChainAdapter(network) };
+  return {
+    agentOptions,
     async start(agent: DKGAgent) {
       let discovered = false;
       const observe = (value: unknown) => {
         const event = plainRecord(value, 'Context Graph chain event');
-        if (event.onChainId === mode.onChainContextGraphId) {
+        if (mode.kind === 'vm' && event.onChainId === mode.onChainContextGraphId) {
           discovered = event.nameHash === mode.nameHash && event.accessPolicy === mode.accessPolicy;
         }
       };
-      agent.eventBus.on(DKGEvent.CONTEXT_GRAPH_CHAIN_EVENT, observe);
+      if (vm) agent.eventBus.on(DKGEvent.CONTEXT_GRAPH_CHAIN_EVENT, observe);
       try {
         await agent.start();
-        await agent.awaitInitialChainPoll();
-        if (!discovered) throw new Error('Initial chain poll did not discover the expected Context Graph');
-        if (agent.activeChainId !== RFC64_GATE2_DEPLOYMENT.networkId) throw new Error('VM network mismatch');
-        return { ...finalizedReady('vm'), activeChainId: agent.activeChainId };
+        if (agent.activeChainId !== network) throw new Error('Agent started on the wrong network');
+        if (vm) {
+          await agent.awaitInitialChainPoll();
+          if (!agent.initialContextGraphScanCompleted) throw new Error('Initial chain discovery scan failed');
+          if (!discovered) throw new Error('Initial chain poll did not discover the expected Context Graph');
+        }
+        return { ...finalizedReady(mode.kind), activeChainId: agent.activeChainId };
       } finally {
-        agent.eventBus.off(DKGEvent.CONTEXT_GRAPH_CHAIN_EVENT, observe);
+        if (vm) agent.eventBus.off(DKGEvent.CONTEXT_GRAPH_CHAIN_EVENT, observe);
       }
     },
-    close: () => vm.close(),
+    async close() { await vm?.close(); },
   };
 }
 

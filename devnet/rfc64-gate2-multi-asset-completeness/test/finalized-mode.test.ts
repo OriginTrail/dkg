@@ -1,3 +1,4 @@
+import { id } from 'ethers';
 import { spawn } from 'node:child_process';
 import { Gate2AgentChild } from '../agent-child.ts';
 import { test } from 'node:test';
@@ -7,31 +8,34 @@ import { GATE2_CAPABILITIES, GATE2_ADAPTER_PROTOCOL_VERSION, GATE2_REAL_DKG_AGEN
 import { ChildProcessRegistry } from '../../rfc64-persistence-lifecycle/process-lifecycle.js';
 import { mode } from './finalized-fixture.ts';
 
+const wire = { ...mode, nameHash: id(mode.contextGraphId) };
+
 test('public and private receiver inputs round trip through canonical validation', () => {
   for (const accessPolicy of [0, 1] as const) {
     const { kind, ...config } = { ...mode, accessPolicy };
     const env = finalizedEnvironment({ kind, ...config });
-    assert.deepEqual(parseFinalizedMode(env.DKG_RFC64_GATE2_FINALIZED_VM_CONFIG), { kind, ...config });
+    assert.deepEqual(parseFinalizedMode(env.DKG_RFC64_GATE2_FINALIZED_VM_CONFIG), { ...wire, accessPolicy });
   }
 });
 
 test('only off launches choose a network and VM is receiver-only', () => {
-  const vm = JSON.stringify(mode);
+  const vm = JSON.stringify(wire);
   assert.throws(() => decodeLaunch('author', vm), /receiver-only/);
   assert.throws(() => decodeLaunch('receiver', vm, 'otp:1'), /deployment/);
-  assert.throws(() => decodeLaunch('receiver', JSON.stringify({ ...mode, networkChainId: 'otp:1' })), /pinned/);
-  assert.deepEqual(decodeLaunch('receiver', vm, 'otp:20430'), mode);
+  assert.throws(() => decodeLaunch('receiver', JSON.stringify({ ...wire, networkChainId: 'otp:1' })), /pinned/);
+  assert.deepEqual(decodeLaunch('receiver', vm, 'otp:20430'), wire);
   assert.deepEqual(decodeLaunch('author', undefined, 'otp:1'), { kind: 'off', networkChainId: 'otp:1' });
   assert.throws(() => decodeLaunch('author', JSON.stringify({ kind: 'off', networkChainId: 'otp:1' }), 'otp:2'));
 });
 
 test('rejects ambiguous, malformed and oversized inputs', () => {
-  for (const input of [{}, { ...mode, kind: 'off' }, { ...mode, assets: [] },
-    { ...mode, accessPolicy: undefined }, { ...mode, kind: 'unknown' },
-    { ...mode, contextGraphId: 'wrong-name' },
-    { ...mode, nameHash: mode.nameHash.toUpperCase() },
-    { ...mode, assets: Array(1025).fill(mode.assets[0]) },
-    { ...mode, assets: [{ ...mode.assets[0], authorAddress: '0x' + '00'.repeat(20) }] }]) {
+  for (const input of [{}, { ...wire, kind: 'off' }, { ...wire, assets: [] },
+    { ...wire, accessPolicy: undefined }, { ...wire, kind: 'unknown' },
+    { ...wire, contextGraphId: 'wrong-name' },
+    { ...wire, nameHash: wire.nameHash.toUpperCase() },
+    { ...wire, nameHash: id('forged') },
+    { ...wire, assets: Array(1025).fill(mode.assets[0]) },
+    { ...wire, assets: [{ ...mode.assets[0], authorAddress: '0x' + '00'.repeat(20) }] }]) {
     assert.throws(() => parseFinalizedMode(JSON.stringify(input)));
   }
   const atLimit = JSON.stringify({ kind: 'off' }).padEnd(1_000_000);

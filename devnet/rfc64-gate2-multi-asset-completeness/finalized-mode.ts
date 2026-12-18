@@ -12,7 +12,6 @@ export type FinalizedMode<Digest extends string = string, Address extends string
   kind: 'vm';
   accessPolicy: 0 | 1;
   contextGraphId: string;
-  nameHash: Digest;
   onChainContextGraphId: string;
   assets: readonly {
     assertionRoot: Digest;
@@ -24,7 +23,12 @@ export type FinalizedMode<Digest extends string = string, Address extends string
 
 /** Always override the parent environment, including ordinary non-VM launches. */
 export function finalizedEnvironment(mode: FinalizedMode) {
-  return { DKG_RFC64_GATE2_FINALIZED_VM_CONFIG: JSON.stringify(mode) };
+  const wire = mode.kind === 'vm' ? { ...mode, nameHash: id(mode.contextGraphId) } : mode;
+  return { DKG_RFC64_GATE2_FINALIZED_VM_CONFIG: JSON.stringify(wire) };
+}
+
+export function expectedNetwork(mode: FinalizedMode) {
+  return mode.kind === 'vm' ? RFC64_GATE2_DEPLOYMENT.networkId : mode.networkChainId ?? null;
 }
 
 /** Ready reports what actually started. Keep the legacy boolean consistent with the kind. */
@@ -40,8 +44,8 @@ export function assertFinalizedReady(event: Record<string, unknown>, expected: F
   }
 }
 
-export type CheckedFinalizedMode = FinalizedMode<Digest32V1, EvmAddressV1>;
-export type CheckedVmMode = Extract<CheckedFinalizedMode, { kind: 'vm' }>;
+export type CheckedVmMode = Extract<FinalizedMode<Digest32V1, EvmAddressV1>, { kind: 'vm' }> & { nameHash: Digest32V1 };
+export type CheckedFinalizedMode = Extract<FinalizedMode, { kind: 'off' }> | CheckedVmMode;
 
 export function decodeLaunch(role: string | undefined, input: string | undefined, legacyNetwork?: string) {
   const mode = parseFinalizedMode(input);

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { RFC64_GATE2_DEPLOYMENT, finalizedEnvironment, type FinalizedMode } from './finalized-mode.ts';
+import { expectedNetwork, finalizedEnvironment, type FinalizedMode } from './finalized-mode.ts';
 import { mkdtempSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -63,7 +63,7 @@ export function assertGate2HarnessSourceStateV1(
   return head;
 }
 
-export function spawnGate2HarnessAgentV1(input: {
+type LaunchInput = {
   /** Permit the CP2 scale fixture to stage one test-only bulk predecessor. */
   readonly allowBulkCatalogPredecessor?: boolean;
   readonly catalogLocalAgentAddress?: string;
@@ -80,7 +80,9 @@ export function spawnGate2HarnessAgentV1(input: {
  } & (
   | { readonly role: Gate2HarnessAgentRoleV1; readonly finalizedMode: Extract<FinalizedMode, { kind: 'off' }> }
   | { readonly role: 'receiver'; readonly finalizedMode: FinalizedMode }
-)): Gate2AgentChild {
+);
+
+export function gate2Launch(input: LaunchInput) {
   const masterKeyHex = input.masterKeyHex ?? ROLE_MASTER_KEYS[input.role];
   if (!/^[0-9a-f]{64}$/u.test(masterKeyHex)) {
     throw new TypeError('harness agent masterKeyHex must be 32 lowercase hex bytes');
@@ -104,12 +106,9 @@ export function spawnGate2HarnessAgentV1(input: {
   if (hostIdentity.length === 0) {
     throw new Error('runtime host identity is unavailable; set DKG_RFC64_RUNTIME_HOST_IDENTITY');
   }
-  const { role, runtimeManifestDigest, finalizedMode: { kind } } = input;
-  const eventTimeoutMs = input.eventTimeoutMs ?? PROCESS_TIMEOUT_MS;
-  if (!Number.isSafeInteger(eventTimeoutMs) || eventTimeoutMs < 1) throw new TypeError('Invalid eventTimeoutMs');
-  const child = spawn(process.execPath, [
-    '--import', 'tsx', '--import', RUNTIME_LOAD_HOOK, CLI_ENTRY, 'rfc64-gate2-adapter', input.role,
-  ], {
+  return {
+    preload: ['--import', 'tsx', '--import', RUNTIME_LOAD_HOOK],
+    command: [CLI_ENTRY, 'rfc64-gate2-adapter', input.role],
     cwd: input.repoRoot,
     env: {
       ...childEnv,
@@ -139,12 +138,18 @@ export function spawnGate2HarnessAgentV1(input: {
       ...finalizedEnvironment(input.finalizedMode),
       NODE_ENV: 'production',
     },
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
+  };
+}
+
+export function spawnGate2HarnessAgentV1(input: LaunchInput): Gate2AgentChild {
+  const { role, runtimeManifestDigest, finalizedMode: { kind } } = input;
+  const eventTimeoutMs = input.eventTimeoutMs ?? PROCESS_TIMEOUT_MS;
+  if (!Number.isSafeInteger(eventTimeoutMs) || eventTimeoutMs < 1) throw new TypeError('Invalid eventTimeoutMs');
+  const { preload, command, cwd, env } = gate2Launch(input);
+  const child = spawn(process.execPath, [...preload, ...command], { cwd, env });
   return new Gate2AgentChild({
     child, runtimeManifestDigest, expectedKind: kind, eventTimeoutMs, registry: input.registry, role,
-    expectedChainId: input.finalizedMode.kind === 'vm'
-      ? RFC64_GATE2_DEPLOYMENT.networkId : input.finalizedMode.networkChainId ?? null,
+    expectedChainId: expectedNetwork(input.finalizedMode),
   });
 }
 

@@ -6,7 +6,7 @@ import { buildGate2RuntimeManifestV1 } from '../runtime-provenance.ts';
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { finalizedEnvironment } from '../finalized-mode.ts';
-import { spawnGate2HarnessAgentV1 } from '../two-agent-harness.ts';
+import { gate2Launch, spawnGate2HarnessAgentV1 } from '../two-agent-harness.ts';
 import { ChildProcessRegistry } from '../../rfc64-persistence-lifecycle/process-lifecycle.js';
 import { mode } from './finalized-fixture.ts';
 
@@ -46,34 +46,25 @@ test('real adapter reports off despite inherited settings, and VM after loopback
         ? mode.onChainContextGraphId : null, JSON.stringify(finalizedMode));
       await child.stop('stop-' + finalizedMode.kind);
     }
-    // The adapter still has its graph for direct lookups. Only the chain
-    // head read fails, so a lookup or subscription cannot certify the scan.
-    const failed = spawn(process.execPath, [
-      '--import', 'tsx', '--import', resolve(import.meta.dirname, '../runtime-load-hook.ts'),
-      '--import', resolve(import.meta.dirname, 'failed-head.ts'),
-      resolve(repoRoot, 'packages/cli/dist/cli.js'), 'rfc64-gate2-adapter', 'receiver',
-    ], {
-      cwd: repoRoot,
-      env: {
-        ...finalizedEnvironment(mode),
-        PATH: process.env.PATH,
-        NODE_ENV: 'production',
-        DKG_RFC64_GATE2_ADAPTER_DATA_DIR: join(dir, 'failed-head'),
-        DKG_RFC64_GATE2_AGENT_MASTER_KEY_HEX: '2b'.repeat(32),
-        DKG_RFC64_GATE2_RUNTIME_MANIFEST_DIGEST: runtimeManifestDigest,
-        DKG_RFC64_GATE2_RUNTIME_SOURCE_COMMIT: sourceCommit,
-        DKG_RFC64_RUNTIME_HOST_IDENTITY: 'failed-head-host',
-      },
-      timeout: 45_000,
-    });
-    const tracked = registry.track(failed);
-    let stdout = '';
-    let stderr = '';
-    failed.stdout.on('data', chunk => { stdout += chunk; });
-    failed.stderr.on('data', chunk => { stderr += chunk; });
-    await tracked.closed;
-    assert.match(stdout, /"event":"boot-failed".*Initial chain poll did not discover/, stderr);
-    assert.doesNotMatch(stdout, /"event":"ready"/);
+    for (const fault of ['head', 'tail', 'id', 'hash', 'policy']) {
+      const launch = gate2Launch({
+        repoRoot, sourceCommit, runtimeManifestDigest, registry, role: 'receiver',
+        dataDir: join(dir, fault), finalizedMode: mode,
+      });
+      const failed = spawn(process.execPath, [
+        ...launch.preload, '--import', resolve(import.meta.dirname, 'failed-head.ts'), ...launch.command,
+      ], { cwd: launch.cwd, env: { ...launch.env, GATE2_TEST_SCAN: fault }, timeout: 45_000 });
+      const tracked = registry.track(failed);
+      let stdout = '';
+      let stderr = '';
+      failed.stdout.on('data', chunk => { stdout += chunk; });
+      failed.stderr.on('data', chunk => { stderr += chunk; });
+      await tracked.closed;
+      assert.match(stdout, fault === 'head' || fault === 'tail'
+        ? /"event":"boot-failed".*discovery scan failed/
+        : /"event":"boot-failed".*Initial chain poll did not discover/, fault + ': ' + stderr);
+      assert.doesNotMatch(stdout, /"event":"ready"/);
+    }
   } finally {
     if (inheritedNetwork === undefined) delete process.env[networkKey];
     else process.env[networkKey] = inheritedNetwork;

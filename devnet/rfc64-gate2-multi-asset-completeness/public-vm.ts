@@ -119,7 +119,6 @@ async function execute(): Promise<void> {
       assets: [{ assertionRoot: ASSERTION_ROOT, assertionVersion: ASSERTION_VERSION,
         authorAddress: AUTHOR_ADDRESS, kaId: KA_ID }],
       contextGraphId: CONTEXT_GRAPH_ID,
-      nameHash: ethers.keccak256(ethers.toUtf8Bytes(CONTEXT_GRAPH_ID)).toLowerCase(),
       onChainContextGraphId: ON_CHAIN_CONTEXT_GRAPH_ID,
     } as const;
     const receiver = spawnGate2HarnessAgentV1({

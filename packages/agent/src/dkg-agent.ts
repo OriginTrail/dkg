@@ -2618,6 +2618,11 @@ export class DKGAgent extends DKGAgentBase {
     await this.chainPoller?.waitForCurrentPoll();
   }
 
+  /** True only for a successfully completed startup discovery range, never for later retries. */
+  get initialContextGraphScanCompleted(): boolean {
+    return this.chainPoller?.completedInitialScan('contextGraphDiscovery') ?? false;
+  }
+
   /** Identity of the active chain adapter, or null when running chainless. */
   get activeChainId(): string | null {
     return this.chain.chainId === 'none' ? null : this.chain.chainId;

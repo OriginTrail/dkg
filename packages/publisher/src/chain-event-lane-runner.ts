@@ -73,6 +73,8 @@ interface ChainEventPollerLaneScanResult {
   lane: ChainEventPollerLaneRuntime;
   blockNumber: number;
   advanced: boolean;
+  /** Fully iterated and validated this range, independent of cursor resets. */
+  scanned?: boolean;
   caughtUp?: boolean;
   lease?: EventScanHorizonLease;
   stateBefore?: ChainEventPollerLaneState;
@@ -134,7 +136,7 @@ export class ChainEventLaneRunner {
     return this.scanFailures.storeBusyScans(lane);
   }
 
-  async poll(signal?: AbortSignal): Promise<void> {
+  async poll(signal?: AbortSignal, completed?: Set<ChainEventPollerLane>): Promise<void> {
     signal?.throwIfAborted();
     const ctx = createOperationContext('publish');
     const activeLanes = this.activeLaneSpecs();
@@ -174,6 +176,7 @@ export class ChainEventLaneRunner {
         // lane's scan or validation can outlast this index revision.
         await this.persistLaneScanResult(result, now, ctx, signal);
         await this.reportCaughtUp(result, now, ctx, signal);
+        if (result.scanned) completed?.add(result.lane.spec.name);
       } else {
         scanResults.push(result);
       }
@@ -181,7 +184,10 @@ export class ChainEventLaneRunner {
     signal?.throwIfAborted();
     const currentResults = await this.revalidateScanResults(scanResults, now, ctx, signal);
     await this.persistAggregateScanResults(currentResults, activeLanes, now, ctx, signal);
-    for (const result of currentResults) await this.reportCaughtUp(result, now, ctx, signal);
+    for (const result of currentResults) {
+      await this.reportCaughtUp(result, now, ctx, signal);
+      if (result.scanned) completed?.add(result.lane.spec.name);
+    }
   }
 
   private async reportCaughtUp(result: ChainEventPollerLaneScanResult, now: number, ctx: OperationContext, signal?: AbortSignal): Promise<void> {
@@ -554,6 +560,7 @@ export class ChainEventLaneRunner {
       // A reset cursor is saved even when its range then fails, so a restart
       // does not reload the one past the chain.
       advanced: advanced || reset,
+      scanned: advanced,
       caughtUp: advanced && caughtUp,
       ...(advanced && lease !== undefined ? { lease, stateBefore } : {}),
     };
@@ -650,6 +657,7 @@ export class ChainEventLaneRunner {
     ctx: OperationContext,
     phase: string,
   ): ChainEventPollerLaneScanResult {
+    result.scanned = false;
     this.restoreLaneState(result.lane.state, stateBefore);
     this.replayedEvents.delete(result.lane.spec.name);
     this.applyLaneSchedule(result.lane, { kind: 'failure', now });

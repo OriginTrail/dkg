@@ -110,13 +110,17 @@ it('distinguishes live discovery from matching checkpoint facts after a failed h
   const first = await boot();
   expect(first.activeChainId).toBe(chain.chainId);
   expect(live).toHaveBeenCalledWith({ onChainId: String(graph.contextGraphId), nameHash, accessPolicy: 0 });
+  expect(first.initialContextGraphScanCompleted).toBe(true);
+  live.mockClear();
   await first.discoverContextGraphsFromStorage();
+  expect(live).not.toHaveBeenCalled();
   await first.stop();
   agents.pop();
   live.mockClear();
   const getBlockNumber = vi.fn(async () => { throw new Error('chain head unavailable'); });
   Object.assign(chain, { getBlockNumber });
   const restarted = await boot();
+  expect(restarted.initialContextGraphScanCompleted).toBe(false);
   expect(getBlockNumber).toHaveBeenCalled();
   expect(chainRows(await restarted.listContextGraphs({ callerAgentAddress: null })))
     .toContainEqual(expect.objectContaining({ onChain: expect.objectContaining({ id: String(graph.contextGraphId) }) }));

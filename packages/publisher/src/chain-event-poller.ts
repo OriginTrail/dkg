@@ -179,6 +179,12 @@ export class ChainEventPoller {
    * the catch handler we attach) BEFORE the chain goes away.
    */
   private inFlightPoll: Promise<void> | null = null;
+  private initialScans: ReadonlySet<ChainEventPollerLane> = new Set();
+
+  /** A dispatched event alone does not certify the remainder of the scan. */
+  completedInitialScan(lane: ChainEventPollerLane): boolean {
+    return this.initialScans.has(lane);
+  }
 
   /**
    * Max blocks one lane scans per poll: the page the lane cursor advances by
@@ -228,6 +234,7 @@ export class ChainEventPoller {
       this.pollLifecycle = new AbortController();
     }
     const lifecycle = this.pollLifecycle;
+    this.initialScans = new Set();
     this.publishHandler.resumePendingExpiry();
     this.running = true;
 
@@ -269,7 +276,11 @@ export class ChainEventPoller {
     }, this.intervalMs);
 
     // Run first poll immediately, and track it so `stop()` can await it.
-    this.inFlightPoll = this.poll()
+    const completed = new Set<ChainEventPollerLane>();
+    this.inFlightPoll = this.poll(completed)
+      .then(() => {
+        if (!lifecycle.signal.aborted && lifecycle === this.pollLifecycle) this.initialScans = completed;
+      })
       .catch(() => {})
       .finally(() => { this.inFlightPoll = null; });
   }
@@ -409,11 +420,11 @@ export class ChainEventPoller {
     ];
   }
 
-  private async poll(): Promise<void> {
+  private async poll(completed?: Set<ChainEventPollerLane>): Promise<void> {
     await this.publishHandler.initializePendingConfirmationRecovery();
     await withRpcRequestContext(
       { requestClass: 'background', signal: this.pollLifecycle.signal },
-      () => this.laneRunner.poll(this.pollLifecycle.signal),
+      () => this.laneRunner.poll(this.pollLifecycle.signal, completed),
     );
   }
 

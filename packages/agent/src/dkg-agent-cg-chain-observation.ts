@@ -216,21 +216,19 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     this.seenOnChainIds.add(incoming.onChainId);
     if (options.source !== 'checkpoint') {
       this.seedOnChainContextGraphPolicyCaches(incoming);
-      if (options.source === 'event') {
-        this.eventBus.emit(DKGEvent.CONTEXT_GRAPH_CHAIN_EVENT, {
-          onChainId: incoming.onChainId, nameHash: incoming.nameHash, accessPolicy: incoming.accessPolicy,
-        });
-      }
       // Nudged once per graph: by the live event, or by the enumeration pass
       // that first finds it.
       if (options.source === 'event' || !knownBefore) {
         this.nudgeOnChainContextGraphHostMode(incoming, localId, ctx, options.signal);
       }
     }
-    return {
-      isNew: !knownBefore,
-      changed: this.recordOnChainContextGraphFacts(previous, incoming),
-    };
+    const changed = this.recordOnChainContextGraphFacts(previous, incoming);
+    if (options.source === 'event') {
+      this.eventBus.emit(DKGEvent.CONTEXT_GRAPH_CHAIN_EVENT, {
+        onChainId: incoming.onChainId, nameHash: incoming.nameHash, accessPolicy: incoming.accessPolicy,
+      });
+    }
+    return { isNew: !knownBefore, changed };
   }
 
   /**
