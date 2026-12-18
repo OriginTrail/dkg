@@ -1822,12 +1822,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     options: ContextGraphLiveAuthorityReadOptions = {},
   ): Promise<ContextGraphLiveAuthority | null> {
     options.signal?.throwIfAborted();
-    // The mock has no burned state. Probe liveness before policy and fetch
-    // the roster only for private graphs. Keep the original point-read arity
-    // when no signal is supplied so callers can observe the same arguments.
-    // Shared reads supply a signal so timed-out callers can detach.
-    // Probes should match the ID independently of those options.
-    // An inactive graph returns an explicit inactive result.
+    // Probe liveness first and preserve point-read arity for callers without a signal.
     const readOptions = options.signal === undefined ? undefined : { signal: options.signal };
     const live = await (readOptions === undefined
       ? this.isContextGraphActiveOnChain(contextGraphId)
@@ -1841,6 +1836,11 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     return { active: true, accessPolicy, participantAgents };
   }
 
+  async getNumericContextGraphLiveAuthority(id: bigint, options: ChainReadOptions = {}) {
+    const facts = await this.getContextGraphLiveAuthority(id, options);
+    if (!facts) throw new Error('Missing live authority block');
+    return facts;
+  }
   /** Read the name and authority from a single in-memory state, without yielding. */
   async getNamedContextGraphLiveAuthority(
     contextGraphId: bigint, expectedNameHash: string, options: ChainReadOptions = {},

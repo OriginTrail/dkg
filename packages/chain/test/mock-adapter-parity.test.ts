@@ -72,6 +72,8 @@ const NO_CHAIN_METHODS = collectMethodNames(NoChainAdapter);
 // ChainAdapter API. Keeping this boundary explicit prevents production method
 // shape from being chosen merely to evade the runtime parity audit.
 const EVM_INTERNAL_METHODS = new Set<string>([
+  // Private transport shared by named and numeric live reads. Both public APIs are mirrored.
+  'readPinnedLiveAuthority',
   'readContractView',
   'getContextGraphNameHashResolver',
   // Shared protected transport dispatcher behind the two public browser-wallet
