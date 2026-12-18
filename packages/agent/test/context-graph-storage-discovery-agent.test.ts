@@ -111,6 +111,13 @@ it.each([false, true])('retains only events admitted during startup, matching du
   expect(await agent.initialContextGraphDiscovery()).toEqual(expected);
   agent.applyOnChainContextGraphObservation({ ...observation, observedAtBlock: 201 }, { source: 'storage' });
   expect(await agent.initialContextGraphDiscovery()).toEqual(expected);
+  if (duplicate) {
+    // Only storage sees the replacement. The startup collector still holds the original event.
+    agent.applyOnChainContextGraphObservation({
+      ...observation, nameHash: cgHash('replacement'), observedAtBlock: 202,
+    }, { source: 'storage' });
+    expect(await agent.initialContextGraphDiscovery()).toEqual({ completed: true, observations: [] });
+  }
 });
 
 it('distinguishes live discovery from matching checkpoint facts after a failed head read', async () => {
