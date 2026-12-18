@@ -24,12 +24,12 @@ describe('public offer draft replacement', () => {
     }
   });
 
-  it.each(['absent', 'existing', 'append', 'private', 'named', 'unstamped'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
+  it.each(['absent', 'competing', 'existing', 'append', 'private', 'named', 'unstamped'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
     const { publisher, store } = await makePublisher();
     const replace = (n: number, value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT,
       [q(ENTITY_1, SCHEMA, JSON.stringify(value))], undefined,
       async () => ({ number: BigInt(n), reservedUal: `did:dkg:31337/${AGENT}/${n}` }));
-    if (initial !== 'absent') await replace(6, 'old');
+    if (initial !== 'absent' && initial !== 'competing') await replace(6, 'old');
     const apply = store.update.bind(store);
     let delayed!: Parameters<typeof apply>;
     vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
@@ -37,6 +37,17 @@ describe('public offer draft replacement', () => {
       throw new Error('timeout');
     });
     await expect(replace(7, 'stale')).rejects.toThrow('timeout');
+    if (initial === 'competing') {
+      await publisher.assertionCreate(CG, 'other-offer', AGENT, undefined, {
+        allocateKaNumber: async () => ({ number: 7n, reservedUal: `did:dkg:31337/${AGENT}/7` }),
+      });
+      const state = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+      const before = await state();
+      await apply(...delayed);
+      expect(await state()).toEqual(before);
+      expect(await publisher.assertionQuery(CG, 'other-offer', AGENT)).toEqual([]);
+      return;
+    }
     if (initial === 'private' || initial === 'named') {
       const root = await publisher.wmGraphUri(CG, AGENT, NAME);
       const child = assertionScopedGraphUri(root, 'urn:child');

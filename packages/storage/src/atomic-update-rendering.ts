@@ -46,6 +46,7 @@ export type AtomicWriteGuard =
   | { kind: 'subject'; graph: string; subject: string; bindings: readonly { p: string; o: string }[];
       predicates?: readonly string[] }
   | { kind: 'graph'; graph: string; quads: readonly Quad[] }
+  | { kind: 'exclusive-reference'; graph: string; subject: string; predicate: string; target: string; ownerPredicate: string }
   | { kind: 'empty-prefix'; prefix: string };
 
 /** One SPARQL MODIFY. Independent variables keep each deletion confined to
@@ -95,6 +96,15 @@ function renderConditions(guards: readonly AtomicWriteGuard[]) {
     return ` ${required} FILTER NOT EXISTS { ${selector}${target}{ ${subject}${variables} } ${difference} }`;
   }
   return guards.map((condition, index) => {
+    if (condition.kind === 'exclusive-reference') {
+      const owner = '?owner' + index;
+      const { graph, subject, predicate, target } = condition;
+      return ` FILTER NOT EXISTS { GRAPH <${assertSafeIri(graph)}> {
+        ${owner} <${assertSafeIri(predicate)}> <${assertSafeIri(target)}> ;
+          <${assertSafeIri(condition.ownerPredicate)}> ?ownerValue${index} .
+        FILTER(${owner} != <${assertSafeIri(subject)}>)
+      } }`;
+    }
     if (condition.kind === 'empty-prefix') {
       const prefix = JSON.stringify(assertSafeIri(condition.prefix));
       return ` FILTER NOT EXISTS { GRAPH ?child { ?cs ?cp ?co } FILTER(STRSTARTS(STR(?child), ${prefix})) }`;

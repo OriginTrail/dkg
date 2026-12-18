@@ -106,6 +106,13 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
     // Without confirmation, only the pre-existing active/VM path is eligible.
     candidates = candidates.filter(item => matches ? matches(item.seal) : !recovery && !shared(item));
   }
+  // Neither archive slot is intrinsically newer. When no active seal
+  // remains, require the durable SWM head to select between them first.
+  if (input.recoverExact && sourceLayer === 'swm' && candidates.length > 1
+    && candidates.every(item => archive.role(item.subject) !== 'active')) {
+    const current = await input.verifyRecovery(undefined);
+    candidates = current ? [current.loadedSeal] : [];
+  }
   // An opt-in retry is pinned to the current candidate. Never fall back to an
   // archived older source merely because a newer active seal has no SWM copy.
   if (input.recoverExact && (candidates[0]?.seal.kaUal !== input.recoverExact.kaUal

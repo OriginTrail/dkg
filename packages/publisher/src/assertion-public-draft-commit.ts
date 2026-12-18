@@ -70,6 +70,9 @@ export async function commitPublicDraft(
   // otherwise erase the only proof of an interrupted finalization.
   const plan = renderScopedAtomicModify(deletes, inserts, [
     ...snapshot.guards,
+    // Even an empty reservation owns the KA's WM graph. Check the inverse
+    // link inside the MODIFY, after the allocator lock may have expired.
+    { kind: 'exclusive-reference', graph: meta, subject, predicate: DKG + 'assertionGraph', target: graph, ownerPredicate: DKG + 'kaId' },
     { kind: 'graph', graph, quads: current },
     { kind: 'graph', graph: privateGraph, quads: [] },
     { kind: 'empty-prefix', prefix: graph + ASSERTION_NAMED_GRAPH_PREFIX },
