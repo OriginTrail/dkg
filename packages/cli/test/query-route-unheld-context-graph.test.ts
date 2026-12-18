@@ -258,7 +258,11 @@ it('retires an open stream when the accepted file token rotates during graph aut
   }
 });
 
-it.each([true, false])('rechecks finalized access before retrying a private SWM frame, allowed %s', async allowed => {
+it.each([
+  { denyAt: 0, reads: 3, allowed: true },
+  { denyAt: 2, reads: 2, allowed: false },
+  { denyAt: 3, reads: 3, allowed: false },
+])('rechecks finalized access before retrying a private SWM frame, deny at read $denyAt', async ({ denyAt, reads, allowed }) => {
   const registry = createDaemonSseRegistry();
   const agent = await fixture('local-fallback');
   let finalized = 0;
@@ -269,7 +273,7 @@ it.each([true, false])('rechecks finalized access before retrying a private SWM 
       if (++finalized === 1) return {
         outcome: 'unavailable', source: 'legacy-local', reason: 'read-failed', dependency: 'local-state',
       } as never;
-      if (!allowed) return { outcome: 'denied', grantScope: 'none', source: 'registered-chain' } as never;
+      if (finalized === denyAt) return { outcome: 'denied', grantScope: 'none', source: 'registered-chain' } as never;
     }
     return { outcome: 'allowed', grantScope: 'public', source: 'registered-chain' } as never;
   });
@@ -285,10 +289,10 @@ it.each([true, false])('rechecks finalized access before retrying a private SWM 
     expect(client.write.mock.calls.flat()).toEqual([connected, 'published', 'other promotion', 'barrier']);
     expect(client.end).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(finalized).toBe(2);
+    expect(finalized).toBe(reads);
     expect(client.write.mock.calls.flat().includes('private promotion')).toBe(allowed);
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(finalized).toBe(2);
+    expect(finalized).toBe(reads);
   } finally {
     registry.closeAll();
     vi.useRealTimers();
