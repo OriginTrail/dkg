@@ -74,12 +74,8 @@ export async function requestLongMutation<T>(
   const timer = setTimeout(() => controller.abort(), LONG_MUTATION_TIMEOUT_MS);
   try {
     const res = await fetch(`${BASE}${path}`, { ...init, signal: controller.signal });
-    if (!res.ok) {
-      const errBody = await res.json().catch(() => ({}));
-      const msg = (errBody as { error?: string })?.error ?? `HTTP ${res.status}`;
-      throw new HttpError(res.status, msg, errBody);
-    }
-    return (await res.json()) as T;
+    // Await the body inside the deadline and its abort handler.
+    return await readJson<T>(res);
   } catch (error) {
     if (controller.signal.aborted && !(error instanceof HttpError)) {
       throw new OutcomeUnknownError(outcomeUnknownMessage);
@@ -98,8 +94,7 @@ export function postLongMutation<T>(path: string, body: unknown, outcomeUnknownM
   }, outcomeUnknownMessage);
 }
 
-export async function get<T>(path: string): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, { headers: authHeaders() });
+async function readJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
     const msg = (errBody as { error?: string })?.error ?? `HTTP ${res.status}`;
@@ -108,20 +103,12 @@ export async function get<T>(path: string): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-// GET that parses the daemon's `{ error, code }` body into the HttpError (like
-// `post`/`delJson`). The legacy `get` above throws a bodyless HttpError, but PCA
-// reads need the body to tell a CAPABILITY 503 (feature unavailable) from a
-// TRANSPORT 503/504 (transient RPC outage, `code: 'RPC_*'`) — see
-// `isPcaFeatureUnavailable` / `describePcaError`.
-export async function getJson<T>(path: string): Promise<T> {
+export async function get<T>(path: string): Promise<T> {
   const res = await fetch(`${BASE}${path}`, { headers: authHeaders() });
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    const msg = (errBody as { error?: string })?.error ?? `HTTP ${res.status}`;
-    throw new HttpError(res.status, msg, errBody);
-  }
-  return res.json() as Promise<T>;
+  return readJson<T>(res);
 }
+
+export const getJson = get;
 
 /** Authenticated GET whose deadline also bounds body decoding and non-cooperative IO. */
 export async function getBoundedJson<T>(path: string, timeoutMs = 10_000): Promise<T> {
@@ -136,12 +123,7 @@ export async function getBoundedJson<T>(path: string, timeoutMs = 10_000): Promi
 
 export async function getWithTimeout<T>(path: string, timeoutMs: number): Promise<T> {
   const res = await fetchWithTimeout(`${BASE}${path}`, { headers: authHeaders() }, timeoutMs);
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    const msg = (errBody as { error?: string })?.error ?? `HTTP ${res.status}`;
-    throw new HttpError(res.status, msg, errBody);
-  }
-  return res.json() as Promise<T>;
+  return readJson<T>(res);
 }
 
 export async function post<T>(path: string, body: unknown): Promise<T> {
@@ -150,12 +132,7 @@ export async function post<T>(path: string, body: unknown): Promise<T> {
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify(body),
   });
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    const msg = (errBody as { error?: string })?.error ?? `HTTP ${res.status}`;
-    throw new HttpError(res.status, msg, errBody);
-  }
-  return res.json() as Promise<T>;
+  return readJson<T>(res);
 }
 
 export async function put<T>(path: string, body: unknown): Promise<T> {
@@ -174,29 +151,10 @@ export async function put<T>(path: string, body: unknown): Promise<T> {
 
 export async function del<T>(path: string): Promise<T> {
   const res = await fetch(`${BASE}${path}`, { method: 'DELETE', headers: authHeaders() });
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    const msg = (errBody as { error?: string })?.error ?? `HTTP ${res.status}`;
-    throw new HttpError(res.status, msg, errBody);
-  }
-  return res.json() as Promise<T>;
+  return readJson<T>(res);
 }
 
-// DELETE variant that parses the daemon's `{ error }` body into an `HttpError`
-// (status + body), mirroring `post`. The legacy `del` above predates the
-// HttpError-aware error path and throws a bare `Error`, so callers that need to
-// branch on the status/code (e.g. the PCA deregister flow mapping 403/409 via
-// `describePcaError`) route through this instead. Both are kept so existing
-// `del` callers keep their current contract.
-export async function delJson<T>(path: string): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, { method: 'DELETE', headers: authHeaders() });
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    const msg = (errBody as { error?: string })?.error ?? `HTTP ${res.status}`;
-    throw new HttpError(res.status, msg, errBody);
-  }
-  return res.json() as Promise<T>;
-}
+export const delJson = del;
 
 /** Read JSON within one deadline covering headers and the complete body. */
 export async function fetchBoundedJson(
