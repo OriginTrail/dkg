@@ -243,7 +243,7 @@ it.each([true, false])('replays a saved opt-out with a restored commitment %s', 
   expect(row?.lastReconciledOrdinal).toBe(committed ? 0 : 20);
 });
 
-it.each([true, false])('admits a later inactive storage response after a concurrent refresh (matching %s)', async matching => {
+it.each([true, false])('only applies a later detached status to a matching identity after concurrent refresh (matching %s)', async matching => {
   const chain = new MockChainAdapter();
   const agent = await startAgent(chain, createInMemoryContextGraphStorageDiscoveryStore());
   const nameHash = cgHash('newer-lookup');
@@ -253,9 +253,10 @@ it.each([true, false])('admits a later inactive storage response after a concurr
     agent.applyOnChainContextGraphObservation({ ...range.entries[0], nameHash: matching ? nameHash : cgHash('previous'), active: true, observedAtBlock: 120 }, { source: 'storage' });
     return { ...range, anchorBlockNumber: 121, entries: [{ ...range.entries[0], active: false }] };
   });
-  expect(await agent.readContextGraphStorageIdDetached(String(contextGraphId))).toEqual({ kind: 'entry' });
+  const result = await agent.readContextGraphStorageIdDetached(String(contextGraphId));
+  expect(result.kind).toBe(matching ? 'entry' : 'unavailable');
   const rows = chainRows(await agent.listContextGraphs({ callerAgentAddress: null }));
-  expect(rows.find(row => row.onChain?.id === String(contextGraphId))?.onChain?.active).toBe(false);
+  expect(rows.find(row => row.onChain?.id === String(contextGraphId))?.onChain?.active).toBe(!matching);
 });
 
 it('fills in active status when a matching creation races the detached storage lookup', async () => {
@@ -355,7 +356,11 @@ it.each([true, false])('rejects delayed snapshots across a shorter fork (same id
   const store = createInMemoryContextGraphStorageDiscoveryStore();
   const agent = await startAgent(chain, store);
   const fork = { ...record.entries[0], nameHash: cgHash('retired'), accessPolicy: 0 as const };
-  const higher = { ...record, entries: [fork], anchorBlockNumber: record.anchorBlockNumber + 1 };
+  // The initially taller fork was itself canonical before the reorg.
+  const higher = { ...record, entries: [fork], anchorBlockNumber: record.anchorBlockNumber + 1, anchorBlockHash: ethers.id('prior') };
+  vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValueOnce(fork);
+  vi.spyOn(chain, 'getContextGraphAuthoritySnapshot').mockResolvedValueOnce({ ...authority, nameHash: fork.nameHash, accessPolicy: fork.accessPolicy });
+  vi.spyOn(chain, 'isReceiptBlockFinalAndCanonical').mockResolvedValueOnce(true);
   const read = vi.spyOn(chain, 'readContextGraphStorageRange').mockResolvedValueOnce(higher);
   await agent.discoverContextGraphsFromStorage();
   expect(await store.load()).toMatchObject({ entries: [{ nameHash: fork.nameHash, observedAtBlock: higher.anchorBlockNumber }] });

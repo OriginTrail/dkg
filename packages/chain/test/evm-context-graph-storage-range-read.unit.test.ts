@@ -162,7 +162,7 @@ describe('EVMChainAdapter.readContextGraphStorageRange in a background pass', ()
     return { adapter, requests, labels, aggregates, blockTags, control };
   }
 
-  it('restarts both disputed slot calls on the same canonical hash after failover', async () => {
+  it.each(['offline', 'unsupported', 'all unsupported'])('restarts both calls on the same canonical hash (%s)', async mode => {
     const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
     const blockHash = ethers.id('canonical');
     const graph = graphsUpTo(1).get(1)!;
@@ -170,14 +170,16 @@ describe('EVMChainAdapter.readContextGraphStorageRange in a background pass', ()
       send: vi.fn().mockResolvedValueOnce(storageInterface.encodeFunctionResult('getContextGraph', tuple({ ...graph, createdAt }))),
     });
     const first = provider(12);
-    first.send.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' }));
+    const unsupported = { response: { error: { code: -32602 } }, info: { name: 'wrapper' } };
+    first.send.mockRejectedValueOnce(mode === 'offline' ? Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' }) : unsupported);
     const backup = provider(13);
-    backup.send.mockResolvedValueOnce(storageInterface.encodeFunctionResult('getNameHash', [nameHashFor(1)]));
+    if (mode === 'all unsupported') backup.send.mockRejectedValueOnce(unsupported);
+    else backup.send.mockResolvedValueOnce(storageInterface.encodeFunctionResult('getNameHash', [nameHashFor(1)]));
     const rpc = makeClient([first, backup], ['https://first.example', 'https://second.example']);
     Object.assign(adapter, { readTipProvider: rpc.read.bind(rpc) });
-    await expect(adapter.readCanonicalContextGraphStorageEntry(1n, blockHash)).resolves.toMatchObject({
-      createdAt: 13, nameHash: nameHashFor(1),
-    });
+    const read = adapter.readCanonicalContextGraphStorageEntry(1n, blockHash);
+    if (mode === 'all unsupported') await expect(read).rejects.toMatchObject({ code: 'CONTEXT_GRAPH_LIVE_AUTHORITY_UNSUPPORTED' });
+    else await expect(read).resolves.toMatchObject({ createdAt: 13, nameHash: nameHashFor(1) });
     for (const node of [first, backup]) {
       expect(node.send).toHaveBeenCalledTimes(2);
       for (const [index, method] of ['getContextGraph', 'getNameHash'].entries()) {

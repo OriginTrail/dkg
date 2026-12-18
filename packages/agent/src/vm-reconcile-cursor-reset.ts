@@ -6,7 +6,7 @@ import type { SelectedVmReconcileCursorRecord, SelectedVmReconcileCursorStore } 
 // of replacement must retry, even if its old load completes after reset.
 const resets = new WeakMap<object, Map<string, { active: boolean }>>();
 
-export function beginSelectedReset(agent: object, id: string): () => void {
+export function beginCursorReset(agent: object, id: string): () => void {
   let byGraph = resets.get(agent);
   if (!byGraph) resets.set(agent, byGraph = new Map());
   const generation = { active: true };
@@ -14,7 +14,11 @@ export function beginSelectedReset(agent: object, id: string): () => void {
   return () => { generation.active = false; };
 }
 
-export function selectedCursorGuard(agent: object, id: string, current: () => boolean): () => boolean {
+export function cursorResetPending(agent: object, id: string): boolean {
+  return resets.get(agent)?.get(id)?.active === true;
+}
+
+export function cursorResolutionGuard(agent: object, id: string, current: () => boolean): () => boolean {
   const generation = resets.get(agent)?.get(id);
   const available = !generation?.active;
   return () => available && resets.get(agent)?.get(id) === generation && current();

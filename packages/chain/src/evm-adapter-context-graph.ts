@@ -19,7 +19,7 @@ import {
 import {
   isTooLowAllowanceError,
 } from './evm-adapter-errors.js';
-import { errorCode as rpcErrorCode, errorMessage as rpcErrorMessage } from './evm-adapter-errors.js';
+import { errorCode as rpcErrorCode, errorMessage as rpcErrorMessage, unsupportedCanonicalRead } from './evm-adapter-errors.js';
 import {
   ContextGraphLiveAuthorityUnsupportedError,
   type ContextGraphLiveAuthority,
@@ -55,7 +55,7 @@ import type {
   ContextGraphStorageRangeOptions,
 } from './chain-adapter.js';
 import { buildPublicContextGraphRegistryScanPlan, buildCursorContextGraphRegistryScanPlan, CONTEXT_GRAPH_REGISTRY_LIVE_SCAN_POLICY, type ContextGraphRegistryLiveScanPlan, type ContextGraphRegistryRepairScanPlan } from './context-graph-registry-scan-policy.js';
-import { readCanonicalStorageEntry, readEvmContextGraphStorageRange, unsupportedCanonicalRead } from './evm-context-graph-storage-range-read.js';
+import { readCanonicalStorageEntry, readEvmContextGraphStorageRange } from './evm-context-graph-storage-range-read.js';
 
 type ContextGraphAuthorityMutation = 'addParticipantAgent' | 'removeParticipantAgent';
 
@@ -1465,7 +1465,8 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     try {
       return await this.readTipProvider('cgStorage.canonicalEntry', provider =>
         readCanonicalStorageEntry(this.requireContextGraphStorage(), provider, id, blockHash, signal),
-      { signal, policy: 'securityGatePointRead' });
+      { signal, policy: 'securityGatePointRead',
+        isRetryable: error => unsupportedCanonicalRead(error) || isRpcEndpointFailoverEligible(error) });
     } catch (err) {
       signal?.throwIfAborted();
       if (!unsupportedCanonicalRead(err)) throw err;

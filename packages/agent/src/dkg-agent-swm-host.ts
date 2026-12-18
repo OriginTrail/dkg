@@ -1,4 +1,4 @@
-import { saveSelectedCursor, selectedCursorGuard } from './selected-vm-cursor.js';
+import { saveSelectedCursor, cursorResolutionGuard, cursorResetPending } from './vm-reconcile-cursor-reset.js';
 import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -4572,13 +4572,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
   async resolveVmReconcileTarget(
     this: DKGAgent,
     localCgId: string,
-    isCurrent: () => boolean = () => true,
+    currentPass: () => boolean = () => true,
     signal?: AbortSignal,
   ): Promise<VmReconcileTarget> {
+    const isCurrent = cursorResolutionGuard(this, localCgId, currentPass);
+    if (cursorResetPending(this, localCgId)) throw new VmReconcileQueueClosedError();
     // System bootstrap/control graphs never have a ContextGraphStorage id.
-    // Keep this guard at the canonical execution boundary as well as in sweep
-    // selection so manual/live callers cannot turn them into historical
-    // reverse-name scans.
     if ((Object.values(SYSTEM_CONTEXT_GRAPHS) as string[]).includes(localCgId)) {
       throw new ContextGraphNotFoundError(localCgId);
     }
@@ -4734,6 +4733,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
       binding = current;
     }
+    if (!isCurrent()) throw new VmReconcileQueueClosedError();
     let cursor = this.reconcileCursors.get(localCgId);
     if (!cursor) {
       cursor = createCursorState(
@@ -4836,7 +4836,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     current: () => boolean,
     signal?: AbortSignal,
   ): Promise<VmReconcileSelectedTarget> {
-    const isCurrent = selectedCursorGuard(this, localCgId, current);
+    const isCurrent = cursorResolutionGuard(this, localCgId, current);
     if (!isCurrent()) throw new VmReconcileQueueClosedError();
     const nameHash = this.contextGraphNameCommitment(localCgId);
     let resolved: bigint | null = null;
@@ -4938,7 +4938,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     expectedCursor: CursorState = target.cursor,
   ): boolean {
     if (
-      this.vmReconcileRotationClosed
+      this.vmReconcileRotationClosed || cursorResetPending(this, localCgId)
       || this.workLifetime.generation !== lifecycleGeneration
     ) return false;
     if (target.kind === 'rfc64-selected') {

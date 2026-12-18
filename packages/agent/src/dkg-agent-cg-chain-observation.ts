@@ -32,7 +32,7 @@ import {
   type OnChainContextGraphObservation,
 } from './context-graph-storage-discovery.js';
 import { proveContextGraphReplacement } from './context-graph-replacement-proof.js';
-import { beginSelectedReset, saveSelectedCursor } from './selected-vm-cursor.js';
+import { beginCursorReset, saveSelectedCursor } from './vm-reconcile-cursor-reset.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 
@@ -175,30 +175,22 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         const options = { source, ctx, signal: anchor?.signal } as const;
         if (origin === 'checkpoint' && record.forkFenced) this.contextGraphForks.set(record.contextGraphId, Symbol());
         const previous = this.onChainContextGraphFacts.get(record.contextGraphId);
-        // A retired fork can be taller than its replacement. Once fenced,
-        // every identity change needs the same canonical proof, including
-        // when a failed checkpoint write left memory ahead of disk.
+        // A failover may show a competing identity at any height. Both
+        // memory and disk matter after a failed checkpoint save.
         const incoming = onChainContextGraphFactsFromObservation(record);
-        const fenced = this.contextGraphForks.has(record.contextGraphId) || anchor?.saved?.forkFenced;
-        const disputed = (prior?: ObservedOnChainContextGraphFacts) => prior !== undefined
-          && (fenced || record.observedAtBlock < prior.observedAtBlock) && onChainContextGraphIdentityDiffers(prior, incoming);
         const saved = anchor?.saved && onChainContextGraphFactsFromObservation(anchor.saved);
-        const replace = !!anchor && (disputed(previous) || disputed(saved));
-        if (anchor && replace) {
-          const checkpoint = await proveContextGraphReplacement(chain, record, anchor.blockHash, anchor.signal);
-          if (checkpoint !== 'replace') return { isNew: false, changed: false, checkpoint };
-          anchor.signal?.throwIfAborted();
-        }
-        if (!anchor || (!replace && (!previous || !onChainContextGraphIdentityDiffers(previous, incoming)))) {
-          return this.applyObservedGraphFacts(incoming, options, 'merge');
-        }
+        const conflict = [previous, saved].some(prior => prior && onChainContextGraphIdentityDiffers(prior, incoming));
+        if (!anchor || !conflict) return this.applyObservedGraphFacts(incoming, options, 'merge');
+        const checkpoint = await proveContextGraphReplacement(chain, record, anchor.blockHash, anchor.signal);
+        if (checkpoint !== 'replace') return { isNew: false, changed: false, checkpoint };
+        anchor.signal?.throwIfAborted();
         const unchanged = () => this.onChainContextGraphFacts.get(record.contextGraphId) === previous;
         const release: Array<() => void> = [];
         try {
           if (!unchanged() || !await this.resetReplacedGraphProgress(incoming, previous, release, anchor.signal) || !unchanged()) {
             return { isNew: false, changed: false, checkpoint: 'defer' };
           }
-          return this.applyObservedGraphFacts(incoming, options, replace ? 'replace' : 'merge');
+          return this.applyObservedGraphFacts(incoming, options, 'replace');
         } finally {
           for (const end of release) end();
         }
@@ -234,7 +226,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     for (const id of Object.keys(this.config.rfc64CatalogExecutionPlan.selectedAuthority)) {
       const nameHash = this.contextGraphNameCommitment(id);
       if (nameHash !== incoming.nameHash && nameHash !== previous?.nameHash) continue;
-      release.push(beginSelectedReset(this, id));
+      release.push(beginCursorReset(this, id));
       this.forceClearVmReconcileStateForContextGraph(id);
       const deploymentId = this.chain.deploymentId;
       if (deploymentId) await saveSelectedCursor(this.config.selectedVmReconcileCursorStore, {
@@ -244,6 +236,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     }
     for (const [id, row] of this.subscribedContextGraphs) {
       if (row.onChainId !== incoming.onChainId || (!row.subscribed && !row.coreHosted)) continue;
+      release.push(beginCursorReset(this, id));
       this.forceClearVmReconcileStateForContextGraph(id);
       const bound = () => current() && this.subscribedContextGraphs.get(id) === row;
       await this.persistContextGraphSyncStateStrict(id, { ...row, lastReconciledOrdinal: 0 }, 'VM reconcile cursor', bound);
@@ -280,8 +273,11 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
       // the canonical setter so in-flight work cannot advance the new row.
       for (const [id, row] of this.subscribedContextGraphs) {
         if (row.onChainId !== incoming.onChainId) continue;
-        this.forceClearVmReconcileStateForContextGraph(id);
-        this.setContextGraphSubscription(id, { ...row, lastReconciledOrdinal: 0 });
+        // A proven storage replacement already invalidated the active cursor
+        // before saving zero. Event and inactive bindings still need eviction.
+        const persisted = replacedFork && (row.subscribed || row.coreHosted);
+        if (!persisted) this.forceClearVmReconcileStateForContextGraph(id);
+        this.setContextGraphSubscription(id, { ...row, lastReconciledOrdinal: 0 }, { persist: !persisted });
       }
     }
     // The chain now says what this id commits: drop any binding it refutes

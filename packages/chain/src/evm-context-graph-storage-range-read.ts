@@ -160,16 +160,3 @@ export async function readCanonicalStorageEntry(
   };
   return decodeContextGraphStorageEntryV1(id, await read('getContextGraph'), (await read('getNameHash'))[0]);
 }
-
-export function unsupportedCanonicalRead(error: unknown): boolean {
-  const seen = new Set<unknown>();
-  for (let cause = error; cause && typeof cause === 'object' && !seen.has(cause);) {
-    seen.add(cause);
-    const e = cause as { code?: unknown; cause?: unknown; error?: unknown; info?: { error?: unknown }; message?: unknown };
-    if (e.code === 'UNSUPPORTED_OPERATION' || e.code === 'CONTEXT_GRAPH_LIVE_AUTHORITY_UNSUPPORTED'
-      || e.code === -32601 || e.code === -32602) return true;
-    if (typeof e.message === 'string' && /(?:EIP-?1898|block.?hash|canonical (?:read|call)).*(?:unsupported|not supported)|(?:unsupported|does not support).*(?:EIP-?1898|block.?hash|canonical (?:read|call))/i.test(e.message)) return true;
-    cause = e.info?.error ?? e.error ?? e.cause;
-  }
-  return false;
-}

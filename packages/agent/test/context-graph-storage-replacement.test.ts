@@ -207,3 +207,56 @@ it.each(['load', 'reset'])('rejects an overlapping resolver paused in %s', async
   expect(Reflect.get(node, 'selectedVmReconcileCursors').has(id)).toBe(false);
   expect((await resolve()).watermarkBefore).toBe(0);
 });
+
+it.each([1, 2])('defers an unproven replacement at the same or a higher height (+%s)', async delta => {
+  const { chain, node, id, page, store, retired, save } = await setup();
+  const prior = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
+  await node.persistDiscoveredContextGraphSubscriptionStrict(id, prior);
+  const before = await store.load();
+  const pinned = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValueOnce(retired);
+  vi.mocked(chain.readContextGraphStorageRange).mockResolvedValueOnce({ ...page, anchorBlockNumber: page.anchorBlockNumber + delta });
+  save.mockClear();
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  vi.mocked(chain.readContextGraphStorageRange).mockResolvedValueOnce({ ...page, anchorBlockNumber: page.anchorBlockNumber + delta });
+  expect(await node.readContextGraphStorageIdDetached(retired.contextGraphId)).toMatchObject({ kind: 'unavailable' });
+  expect(Reflect.get(node, 'onChainContextGraphFacts').get(retired.contextGraphId)).toMatchObject({ createdAt: retired.createdAt });
+  expect(pinned).toHaveBeenCalledOnce();
+  expect(save).not.toHaveBeenCalled();
+  expect(node.getSubscribedContextGraphs().get(id)).toMatchObject({ onChainId: prior.onChainId, lastReconciledOrdinal: 19 });
+  expect((await store.load())?.entries).toEqual(before?.entries);
+});
+
+it('retries a selected-only reset after save failure across restart', async () => {
+  const { node, boot, store, cursor, page, retired } = await setup(true);
+  const selected = Reflect.get(node, 'config').selectedVmReconcileCursorStore;
+  vi.spyOn(selected, 'saveSelectedVmReconcileCursor').mockRejectedValueOnce(new Error('reset offline'));
+  await expect(node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 })).rejects.toThrow('reset offline');
+  expect(cursor().watermark).toBe(19);
+  expect(await store.load()).toMatchObject({ entries: [{ createdAt: retired.createdAt }] });
+  const restarted = await boot();
+  await restarted.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(cursor().watermark).toBe(0);
+  expect(await store.load()).toMatchObject({ entries: [{ createdAt: page.entries[0]!.createdAt, forkFenced: true }] });
+});
+
+it('blocks a subscription resolver and prior target while the zero save is pending', async () => {
+  const { node, id, boot, save } = await setup();
+  const sub = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
+  await node.persistDiscoveredContextGraphSubscriptionStrict(id, sub);
+  const target = await node.resolveVmReconcileTarget(id);
+  let release!: () => void, entered!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const persist = save.getMockImplementation()!;
+  save.mockClear().mockImplementationOnce(async row => { entered(); await barrier; await persist(row); });
+  const reset = node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  await Promise.race([started, reset.then(() => { throw new Error('missing reset'); })]);
+  try {
+    await expect(node.resolveVmReconcileTarget(id)).rejects.toMatchObject({ name: 'VmReconcileQueueClosedError' });
+    await node.persistVmReconcileWatermark(id, 26, target);
+  } finally { release(); await reset; }
+  expect(save.mock.calls.map(([row]) => row.lastReconciledOrdinal)).toEqual([0]);
+  const restarted = await boot();
+  expect(restarted.getSubscribedContextGraphs().get(id)?.lastReconciledOrdinal).toBe(0);
+  expect((await restarted.resolveVmReconcileTarget(id)).watermarkBefore).toBe(0);
+});

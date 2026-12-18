@@ -58,6 +58,15 @@ function* wrappedRpcErrorRecords(err: unknown): Generator<Record<string, unknown
   }
 }
 
+export function unsupportedCanonicalRead(error: unknown): boolean {
+  for (const e of wrappedRpcErrorRecords(error)) {
+    if (e.code === 'UNSUPPORTED_OPERATION' || e.code === 'CONTEXT_GRAPH_LIVE_AUTHORITY_UNSUPPORTED'
+      || e.code === -32601 || e.code === -32602) return true;
+    if (typeof e.message === 'string' && /(?:EIP-?1898|block.?hash|canonical (?:read|call)).*(?:unsupported|not supported)|(?:unsupported|does not support).*(?:EIP-?1898|block.?hash|canonical (?:read|call))/i.test(e.message)) return true;
+  }
+  return false;
+}
+
 /**
  * True when `err`, or an error it wraps anywhere in the wrapper graph the
  * selectors here walk, is a failure of an external signer. Such a failure is

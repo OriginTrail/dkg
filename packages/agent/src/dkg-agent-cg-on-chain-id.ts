@@ -338,13 +338,16 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
         return current?.active != null ? { kind: 'entry' }
           : { kind: 'unavailable', detail: 'Context Graph changed while reading storage' };
       }
-      if (current && current !== previous && observation
+      if (current && observation
         && onChainContextGraphIdentityDiffers(current, onChainContextGraphFactsFromObservation(observation))) {
         if (current.observedAtBlock === range.anchorBlockNumber) {
           return { kind: 'unavailable', detail: 'Conflicting Context Graph identities at the same block' };
         }
         if (current.observedAtBlock > range.anchorBlockNumber) return current.active != null
           ? { kind: 'entry' } : { kind: 'unavailable', detail: 'Newer Context Graph status is not known' };
+        // Only discovery can prove a new identity and reset durable
+        // progress. A detached read cannot install it ahead of that pass.
+        return { kind: 'unavailable', detail: 'Context Graph identity needs canonical refresh' };
       }
       if (!observation) {
         // Ids are sequential and never burned: above the latest id the graph
