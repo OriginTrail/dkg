@@ -97,7 +97,7 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
       await validateGraphScopedPayloadAgainstSeal(seal, current, [], 'sealed-wm');
     }
   }
-  const transition = source.layer === 'swm' ? await sharedTransition(input, source.retainedRoot, sealedDraft)
+  const transition = source.layer === 'swm' ? await sharedTransition(input, source.retainedRoot, sealedDraft, receipt)
     : source.layer === 'vm' ? await confirmedTransition(input, source.root) : {};
   if (source.layer === 'local' && !sealedDraft) await input.assertUnsealed();
   const digest = JSON.stringify(draftDigest(input.next));
@@ -121,10 +121,12 @@ function* eligibleSeals(input: DraftInput) {
   }
 }
 
-async function sharedTransition(input: DraftInput, retainedRoot: string | undefined, sealedDraft: boolean): Promise<SealTransition> {
+async function sharedTransition(
+  input: DraftInput, retainedRoot: string | undefined, sealedDraft: boolean, receipt?: string,
+): Promise<SealTransition> {
   const { state, archive } = input;
   const complete = await input.shareComplete();
-  for (const { loaded, role, root } of eligibleSeals(input)) {
+  for (const { loaded, role, root, scope } of eligibleSeals(input)) {
     if (state.kind === 'swm-seal-unavailable' && (role === 'active'
       || !await survivingSealMatches(input.store, input.contextGraphId, input.activeSubjects, loaded, complete))) continue;
     if (sealedDraft && role === 'active') continue;
@@ -134,6 +136,15 @@ async function sharedTransition(input: DraftInput, retainedRoot: string | undefi
     if (!complete && !retained && !(sealedDraft && role === 'shared')) continue;
     const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined);
     if (proof) return { copy: archive.plan(proof.loadedSeal, 'swm'), sharedRoot: ethers.hexlify(loaded.seal.merkleRoot) };
+    // Only a committed draft may outlive its prior SWM projection. Never
+    // treat a partial, changed or private projection as retired.
+    if (retained && receipt) {
+      const swm = knowledgeAssetLayerGraphUri(input.contextGraphId, MemoryLayer.SharedWorkingMemory, scope);
+      if (!await assertionScopedHasQuads(input.store, swm) && !(await input.readPrivate(scope)).length) {
+        const wm = await input.readPublic(input.graph);
+        if (wm.length && JSON.stringify(draftDigest(wm)) === receipt) return { sharedRoot: null };
+      }
+    }
   }
   if (state.kind === 'swm-seal-unavailable') throw state.error;
   throw new Error('Cannot verify the current SWM offer');
@@ -145,8 +156,13 @@ async function confirmedTransition(input: DraftInput, expectedRoot: string): Pro
   if (!ual) throw unconfirmed();
   const version = await readConfirmedAssertionVersion(input.store, contextGraphId, ual);
   if (!version) throw unconfirmed();
-  for (const { loaded, role, root, scope } of eligibleSeals(input)) {
-    if (root !== expectedRoot || String(scope.assertionVersion) !== version) continue;
+  const matching = [...eligibleSeals(input)].filter(({ root, scope }) =>
+    root === expectedRoot && String(scope.assertionVersion) === version);
+  // A shared-only proof cannot authenticate a cached VM projection. Prefer
+  // the matching active or VM seal if both survived interrupted cleanup.
+  const candidate = matching.find(({ role }) => role !== 'shared') ?? matching[0];
+  if (candidate) {
+    const { loaded, role, scope } = candidate;
     const { seal } = loaded;
     const layer = await readExactAssertionLayer({
       contextGraphId, sourceLayer: 'vm', readPublicQuads: input.readPublic, readPrivateQuads: input.readPrivate,

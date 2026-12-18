@@ -6,6 +6,7 @@ import {
   type Quad, type TripleStore,
 } from '@origintrail-official/dkg-storage';
 import { sealPredicates, type AssertionSealArchive } from './assertion-seal-archive.js';
+import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { PUBLIC_DRAFT_RECEIPT as RECEIPT } from './assertion-lifecycle-record.js';
 import { assertionLayerPointerQuad, SWM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
@@ -19,33 +20,42 @@ export function draftDigest(rows: Quad[]) {
 
 export interface SealTransition {
   copy?: ReturnType<AssertionSealArchive['plan']>;
-  sharedRoot?: string;
+  /** Missing keeps the pointer. Null retires it and its completion marker. */
+  sharedRoot?: string | null;
 }
 
-/** One DELETE/INSERT transaction, including generated event identities and the
- * seal transition. Keep the confirmed VM archive separate from SWM retries.
- * No other writer's metadata or unrelated predicates are deleted. */
+type PreparedDraft = {
+  graphUri: string; metaGraph: string; lifecycleSubject: string; preserved: Quad[]; lifecycleQuads: Quad[];
+};
+
+export function prepareReplacement(
+  draft: PreparedDraft, digest: string, { copy, sharedRoot }: SealTransition, written: Quad[],
+) {
+  const { graphUri: graph, metaGraph: meta, lifecycleSubject: subject, preserved, lifecycleQuads } = draft;
+  const metadata = [...lifecycleQuads, ...written, { subject, graph: meta, predicate: RECEIPT, object: digest },
+    { subject: graph, predicate: DKG + 'memoryLayer', object: '"WM"', graph: meta }];
+  if (sharedRoot) metadata.push(assertionLayerPointerQuad(subject, SWM_CURRENT_ASSERTION_PRED, sharedRoot, meta));
+  const replaced = new Set(metadata.filter(row => row.subject === subject).map(row => row.predicate));
+  if (sharedRoot === null) {
+    replaced.add(SWM_CURRENT_ASSERTION_PRED);
+    replaced.add(SWM_SHARE_COMPLETE_PRED);
+  }
+  metadata.push(...preserved.filter(q => !replaced.has(q.predicate)));
+  return { graph, meta, subject, metadata, copy };
+}
+
+/** Commit the complete plan once. Only active seals and the lifecycle
+ * subject are cleared, so retries preserve previously committed events. */
 export async function commitPublicDraft(
-  store: TripleStore,
-  draft: { graphUri: string; metaGraph: string; lifecycleSubject: string; preserved: Quad[]; lifecycleQuads: Quad[] },
-  next: Quad[], digest: string, activeSubjects: string[], transition: SealTransition, written: Quad[],
+  store: TripleStore, replacement: ReturnType<typeof prepareReplacement>, next: Quad[], activeSubjects: string[],
 ): Promise<void> {
   if (!supportsAtomicSparqlModify(store)) throw new Error('Store does not support atomic public draft replacement');
-  const { graphUri: graph, metaGraph: meta, lifecycleSubject: subject, preserved, lifecycleQuads } = draft;
-  const { copy, sharedRoot } = transition;
-  const metadata = [...lifecycleQuads, ...written, { subject, graph: meta, predicate: RECEIPT, object: digest },
-    { subject: graph, predicate: DKG + 'memoryLayer', object: '"WM"', graph: meta },
-    ...preserved.filter(q => !lifecycleQuads.some(row => row.subject === subject && row.predicate === q.predicate))];
+  const { graph, meta, subject, metadata, copy } = replacement;
   const deletes: AtomicDeleteScope[] = [
     { graph }, { graph: meta, subjects: [subject] },
     { graph: meta, subjects: activeSubjects, predicates: sealPredicates },
   ];
   const inserts = [next.map(q => ({ ...q, graph })), metadata];
-  if (sharedRoot !== undefined) {
-    const previous = metadata.findIndex(q => q.subject === subject && q.predicate === SWM_CURRENT_ASSERTION_PRED);
-    if (previous >= 0) metadata.splice(previous, 1);
-    metadata.push(assertionLayerPointerQuad(subject, SWM_CURRENT_ASSERTION_PRED, sharedRoot, meta));
-  }
   if (copy) {
     deletes.push(copy.delete);
     inserts.push(copy.insert.quads);

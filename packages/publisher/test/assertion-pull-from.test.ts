@@ -558,7 +558,7 @@ describe('rootless assertionPullFrom', () => {
       .toEqual(new Set(finalized.privateQuads.map(key)));
   });
 
-  it.each(['pull', 'renew'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {
+  it.each(['pull', 'renew', 'both-archived', 'shared-only', 'stale-shared'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {
     const { publisher, store } = await makePublisher();
     const prior = await seedShared(publisher, store);
     const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory,
@@ -572,7 +572,26 @@ describe('rootless assertionPullFrom', () => {
     ]);
     await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
     const next = [q(ENTITY_3, SCHEMA, '"renewed"')];
-    if (action === 'pull') await publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' });
+    const pull = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' });
+    if (action === 'stale-shared') {
+      const version = (n: bigint) => q(prior.kaUal, DKG + 'assertionVersion', `"${n}"^^<http://www.w3.org/2001/XMLSchema#integer>`, meta);
+      const current = BigInt(prior.assertionVersion);
+      await store.delete([version(current)]);
+      await store.insert([version(current + 1n)]);
+      await expect(pull()).rejects.toThrow(/seal/i);
+      expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(prior.publicQuads.map(key).sort());
+      return;
+    }
+    if (action === 'both-archived') await pull();
+    if (action === 'both-archived' || action === 'shared-only') {
+      await store.dropGraph(vm);
+      const renew = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next, prior.publicQuads);
+      if (action === 'shared-only') {
+        await expect(renew()).rejects.toThrow(/No exact VM/);
+        return;
+      }
+      await renew();
+    } else if (action === 'pull') await pull();
     else await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort())
       .toEqual((action === 'pull' ? prior.publicQuads : next).map(key).sort());

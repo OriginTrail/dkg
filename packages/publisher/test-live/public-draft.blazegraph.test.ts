@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { readAssertionLifecycleRecord } from '../src/assertion-lifecycle-record.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { BlazegraphStore, blazegraphNamespaceApiUrlFromSparqlEndpoint } from '@origintrail-official/dkg-storage';
 import {
@@ -31,4 +32,20 @@ it('replaces a public draft and replays a lost commit reply on Blazegraph', asyn
   expect(updates).toHaveBeenCalledTimes(1);
   await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
   expect(await read()).toEqual(first.publicQuads.map(key).sort());
+});
+
+it('persists the first public draft and reservation in one transaction on Blazegraph', async () => {
+  const endpoint = process.env.BLAZEGRAPH_TEST_URL;
+  if (!endpoint) throw new Error('BLAZEGRAPH_TEST_URL is required');
+  const { publisher, store } = await makePublisher(blazegraphNamespaceApiUrlFromSparqlEndpoint(endpoint));
+  const reservation = { number: 7n, reservedUal: `did:dkg:31337/${AGENT}/7` };
+  const allocate = vi.fn(async () => reservation);
+  const updates = vi.spyOn(store, 'update');
+  const payload = [q(ENTITY_3, SCHEMA, '"first"')];
+  await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, payload, undefined, allocate);
+  expect(allocate).toHaveBeenCalledOnce();
+  expect(updates).toHaveBeenCalledOnce();
+  expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(payload.map(key));
+  expect(await readAssertionLifecycleRecord(store, CG, AGENT, NAME, undefined, 'strict-reservation'))
+    .toMatchObject(reservation);
 });

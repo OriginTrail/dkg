@@ -2,12 +2,16 @@ import { ethers } from 'ethers';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, LegacyKnowledgeAssetReadOnlyError,
   contextGraphAssertionUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri,
-  isSwmMerkleExcludedQuad, type GraphKnowledgeAssetScope,
+  isSwmMerkleExcludedQuad, type GraphKnowledgeAssetScope, type AssertionSeal,
 } from '@origintrail-official/dkg-core';
-import type { Quad } from '@origintrail-official/dkg-storage';
+import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { assertionSealArchive } from './assertion-seal-archive.js';
 import { draftRecoveryError, type ExactPullSource } from './assertion-draft-recovery.js';
+
+import { readConfirmedAssertionVersion } from './materialization-assertion-version.js';
+import { matchesReservation, readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
 /** Read-only lifecycle inspection; caller policy decides whether recovery is allowed. */
 export type AssertionPromoteState = { kind: 'mutable' } | {
@@ -16,6 +20,7 @@ export type AssertionPromoteState = { kind: 'mutable' } | {
 } | { kind: 'swm-seal-unavailable'; error: unknown; operationId: string | undefined };
 
 interface PullSourceInput {
+  store: TripleStore;
   contextGraphId: string;
   name: string;
   agentAddress: string;
@@ -49,6 +54,19 @@ export async function readExactAssertionLayer(
   };
 }
 
+/** If cleanup failed after publication, the only seal for the confirmed VM
+ * version may be in the shared slot. The caller still checks the VM payload. */
+async function provesConfirmedVersion(
+  store: TripleStore, contextGraphId: string, author: string, name: string, subGraphName: string | undefined, seal: AssertionSeal,
+) {
+  if (!seal.kaUal || !seal.assertionVersion) return false;
+  const lifecycle = await readAssertionLifecycleRecord(store, contextGraphId, author, name, subGraphName, 'strict-reservation');
+  if (!matchesReservation(lifecycle, createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion))) return false;
+  const roots = lifecycle.bindings.filter(row => row.p === VM_CURRENT_ASSERTION_PRED);
+  return roots.length === 1 && roots[0]!.o === JSON.stringify(ethers.hexlify(seal.merkleRoot).slice(2))
+    && await readConfirmedAssertionVersion(store, contextGraphId, seal.kaUal) === String(seal.assertionVersion);
+}
+
 /** Normal and recovered pulls return the same complete, validated source. */
 export async function resolveAssertionPullSource(input: PullSourceInput): Promise<ResolvedAssertionSource> {
   const { contextGraphId, name, agentAddress, subGraphName, sourceLayer, state } = input;
@@ -60,7 +78,13 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
     if (sourceLayer === 'swm' && !input.recoverExact) return recovery;
   }
   const sealSubject = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
+  const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
   const candidates = recovery ? [recovery.loadedSeal] : await input.loadSeals();
+  if (sourceLayer === 'vm') {
+    // A shared copy can be the sole survivor of a confirmed publish. Give
+    // it first consideration, then require VM content and confirmation.
+    candidates.sort((a, b) => Number(archive.role(b.subject) === 'shared') - Number(archive.role(a.subject) === 'shared'));
+  }
   // An opt-in retry is pinned to the current candidate. Never fall back to an
   // archived older source merely because a newer active seal has no SWM copy.
   if (input.recoverExact && (candidates[0]?.seal.kaUal !== input.recoverExact.kaUal
@@ -77,7 +101,6 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   let selectedSeal: ResolvedAssertionSource['loadedSeal'] | undefined;
   let selectedScope: GraphKnowledgeAssetScope | undefined;
   let validated: ResolvedAssertionSource['payload'] | undefined;
-  const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
   let sharedError: unknown;
   let candidateError: unknown;
   let sawLegacySeal = false;
@@ -105,6 +128,10 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
     try {
       const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
       const candidatePayload = await (await readExactAssertionLayer(input, seal, scope)).validate();
+      if (sourceLayer === 'vm' && archive.role(loadedSeal.subject) === 'shared'
+        && !await provesConfirmedVersion(input.store, contextGraphId, agentAddress, name, subGraphName, seal)) {
+        throw new Error('Shared seal does not match the confirmed VM version and reservation');
+      }
       selectedSeal = loadedSeal;
       selectedScope = scope;
       validated = candidatePayload;

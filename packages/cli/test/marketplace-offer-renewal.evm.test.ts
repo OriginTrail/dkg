@@ -98,6 +98,14 @@ it('reopens the same named marketplace asset after successive confirmed updates'
     previous = quads;
   }
   expect(ids.size).toBe(1);
+  // The sealed but unpublished successor of version 3 did not consume 4.
+  const confirmed = await agent.assertion.history(cg, name);
+  const fourth = knowledgeAssetLayerGraphUri(cg, MemoryLayer.VerifiableMemory,
+    createGraphKnowledgeAssetScope(confirmed!.reservedUal!, 4));
+  const projection = await agent.store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${fourth}> { ?s ?p ?o } }`);
+  if (projection.type !== 'quads') throw new Error('Expected a VM projection');
+  expect(projection.quads).toEqual(expect.arrayContaining(previous!.map(({ subject, predicate, object }) =>
+    expect.objectContaining({ subject, predicate, object }))));
   // The last step renews the term without changing price. Verify the real VM
   // projection now opens normally and the earlier price is gone.
   await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
@@ -150,7 +158,7 @@ it('reopens the same named marketplace asset after successive confirmed updates'
   expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(renewed));
 }, 120_000);
 
-it.each(['signer', 'pre-intent'])('recovers the latest seller signature after a %s failure', async failure => {
+it.each(['signer', 'pre-intent', 'retired-swm'])('recovers the latest seller signature after a %s failure', async failure => {
   const { Seller } = await import('@origintrail-official/dkg-marketplace');
   const { MockChainAdapter, marketplaceChainOf } = await import('@origintrail-official/dkg-chain');
   const { Wallet } = await import('ethers');
@@ -199,6 +207,11 @@ it.each(['signer', 'pre-intent'])('recovers the latest seller signature after a 
       await seller.offers!.run();
       expect(encoding).toHaveBeenCalledOnce();
       expect((await agent.assertion.history(cg, name))?.state).toBe('created');
+      if (failure === 'retired-swm') {
+        const swm = knowledgeAssetLayerGraphUri(cg, MemoryLayer.SharedWorkingMemory,
+          createGraphKnowledgeAssetScope(first!.reservedUal!, 1));
+        await agent.store.dropGraph(swm);
+      }
     }
     now += 60;
     await seller.offers!.run();

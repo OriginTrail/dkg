@@ -14,7 +14,7 @@ export type { PublisherAssertionPromoteOptions } from './assertion-promote-types
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
 import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
-import { commitPublicDraft } from './assertion-public-draft-commit.js';
+import { commitPublicDraft, prepareReplacement } from './assertion-public-draft-commit.js';
 import { planPublicDraft, validatePublicDraft } from './assertion-public-draft.js';
 import { readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readAssertionLifecycleSubjects } from './assertion-lifecycle-subjects.js';
@@ -130,7 +130,7 @@ import {
   type StagedKnowledgeAssetSharedWorkingMemoryV1,
 } from './knowledge-asset-swm-staging.js';
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
-import { assertionSealArchive, provesConfirmedVersion, sealPredicates, writeSealArchive } from './assertion-seal-archive.js';
+import { assertionSealArchive, sealPredicates, writeSealArchive } from './assertion-seal-archive.js';
 import { verifyDurableSharedSeal, verifyPullRecoverySeal, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { snapshotAssertionPullOptions, verifyExactAssertionDraft, draftRecoveryError, rethrowDraftSourceFailure, rethrowDraftVerificationFailure, type AssertionPullFromOptions, type AssertionPullFromResult } from './assertion-draft-recovery.js';
 import { resolveAssertionPullSource, type AssertionPromoteState } from './assertion-pull-source.js';
@@ -6460,11 +6460,7 @@ export class DKGPublisher implements Publisher {
       try { seal = parseAssertionSealQuads(quads, subject); }
       catch { continue; } // Torn active clear. The exact payload is still checked below.
       if (!seal) continue;
-      if (layer === 'vm' && archive.role(subject) === 'shared') {
-        if (await provesConfirmedVersion(this.store, contextGraphId, agentAddress, name, subGraphName, seal)) {
-          loaded.unshift({ seal, subject, quads });
-        }
-      } else loaded.push({ seal, subject, quads });
+      loaded.push({ seal, subject, quads });
     }
     return loaded;
   }
@@ -7856,10 +7852,11 @@ export class DKGPublisher implements Publisher {
       await this.withWriteLocks([assertionAllocationLockKey(contextGraphId, agentAddress, undefined)], async () => {
         const draft = await this.prepareAssertionDraft(contextGraphId, name, agentAddress, undefined, { lifecycle, allocateKaNumber });
         if (draft.kaNumber === undefined) throw new Error('Public draft replacement requires a KA allocator');
-        await commitPublicDraft(this.store, draft, next, plan.digest, activeSubjects, plan.transition, generateAssertionWrittenMetadata({
+        const replacement = prepareReplacement(draft, plan.digest, plan.transition, generateAssertionWrittenMetadata({
           contextGraphId, agentAddress, assertionName: name, assertionGraph: draft.graphUri,
           quadCount: next.length, timestamp: new Date(),
         }, { provenanceEvents: this.provenanceEvents }));
+        await commitPublicDraft(this.store, replacement, next, activeSubjects);
       });
     });
   }
@@ -7874,7 +7871,7 @@ export class DKGPublisher implements Publisher {
     const subGraphName = opts?.subGraphName;
     await this.ensureSubGraphRegistered(contextGraphId, subGraphName);
     const source = await resolveAssertionPullSource({
-      contextGraphId, name, agentAddress, subGraphName, sourceLayer, recoverExact: opts?.recoverExact,
+      store: this.store, contextGraphId, name, agentAddress, subGraphName, sourceLayer, recoverExact: opts?.recoverExact,
       state: await this.inspectAssertionPromoteState(contextGraphId, name, agentAddress, subGraphName),
       loadSeals: () => this.loadAssertionSeals(contextGraphId, name, agentAddress, subGraphName, sourceLayer),
       verifyRecovery: (operationId) => this.verifyPullRecoverySeal(contextGraphId, name, agentAddress, operationId, subGraphName),
