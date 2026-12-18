@@ -49,10 +49,10 @@ export function prepareReplacement(
   if (transition.kind === 'vm') metadata.push(draftVmBaseQuad(subject, meta, transition.root));
   if (transition.kind === 'shared') metadata.push(assertionLayerPointerQuad(subject, SWM_CURRENT_ASSERTION_PRED, transition.root, meta));
   const replaced = new Set(metadata.filter(row => row.subject === subject).map(row => row.predicate));
-  if (transition.kind === 'retire-shared') {
-    replaced.add(SWM_CURRENT_ASSERTION_PRED);
-    replaced.add(SWM_SHARE_COMPLETE_PRED);
-  }
+  // The archive and SWM pointer describe the previous version. A newly
+  // staged version must complete its own share, even for identical RDF.
+  replaced.add(SWM_SHARE_COMPLETE_PRED);
+  if (transition.kind === 'retire-shared') replaced.add(SWM_CURRENT_ASSERTION_PRED);
   metadata.push(...preserved.filter(q => !replaced.has(q.predicate)));
   return { graph, meta, subject, metadata, reservation, confirmation: transition.kind === 'vm' ? transition.guard : undefined,
     sourceGuards: transition.guards,

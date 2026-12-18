@@ -200,7 +200,7 @@ async function sharedTransition(
       store: input.store, graphManager: manager, contextGraphId: input.contextGraphId, kaUal: scope.ual,
     });
     const guards: AtomicWriteGuard[] = [
-      workspace.guard,
+      ...workspace.guards,
       { kind: 'graph', graph: new PrivateContentStore(input.store, manager).knowledgeAssetPrivateGraphUri(input.contextGraphId, scope), quads: [] },
       { kind: 'empty-prefix', prefix: swm + ASSERTION_NAMED_GRAPH_PREFIX },
     ];

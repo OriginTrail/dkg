@@ -30,9 +30,20 @@ describe('write activities in assertion history', () => {
     const draftAuthor = address.toLowerCase();
     const recovery = (author: string) => Object.assign(new Error('retry promotion'),
       { code: 'KA_PROMOTE_RECOVERY_REQUIRED', draftAuthor: author });
-    const replace = vi.spyOn(ops, 'replacePublicDraft').mockRejectedValueOnce(recovery(draftAuthor))
-      .mockResolvedValueOnce({ agentAddress: draftAuthor }).mockRejectedValueOnce(recovery(ZeroAddress));
-    const promote = vi.spyOn(ops, 'promote').mockResolvedValue(undefined as never);
+    const calls: string[] = [];
+    let blocked = true;
+    let owner = draftAuthor;
+    const replace = vi.spyOn(ops, 'replacePublicDraft').mockImplementation(async (_cg, _name, rows) => {
+      calls.push(blocked ? 'blocked' : 'staged ' + rows[0]!.object);
+      if (blocked) throw recovery(owner);
+      return { agentAddress: owner };
+    });
+    const promote = vi.spyOn(ops, 'promote').mockImplementation(async (_cg, _name, opts) => {
+      expect(opts?.agentAddress).toBe(draftAuthor);
+      calls.push(blocked ? 'recovered' : 'promoted');
+      blocked = false;
+      return undefined as never;
+    });
     const getter = vi.spyOn(agent, 'assertion', 'get').mockReturnValue(ops);
     try {
       const previous = [{ subject: 'urn:test:offer', predicate: 'urn:test:price', object: '"1"', graph: '' }];
@@ -44,11 +55,37 @@ describe('write activities in assertion history', () => {
         expect(promote).toHaveBeenNthCalledWith(n, 'graph', 'offer-a', { agentAddress: draftAuthor });
         expect(replace).toHaveBeenNthCalledWith(n, 'graph', 'offer-a', next, previous);
       }
+      expect(calls).toEqual(['blocked', 'recovered', 'staged "2"', 'promoted']);
+      blocked = true;
+      owner = ZeroAddress;
       await expect(stage()).rejects.toThrow('retry promotion');
       expect(promote).toHaveBeenCalledTimes(2);
+      owner = draftAuthor;
+      blocked = false;
+      promote.mockRejectedValueOnce(recovery(owner)).mockRejectedValueOnce(recovery(owner));
+      await expect(stage()).rejects.toThrow('retry promotion');
+      expect(promote).toHaveBeenCalledTimes(4);
+      expect(replace).toHaveBeenCalledTimes(4);
     } finally {
       getter.mockRestore();
     }
+  });
+
+  it('reserves a peer-owned first listing in the publisher signer lane and reuses the KA', async () => {
+    const allocator = makeTestKaNumberAllocator();
+    const { agent, address } = await startAgent(allocator);
+    const cg = 'peer-offer';
+    await agent.createContextGraph({ id: cg, name: cg });
+    Reflect.set(agent, 'defaultAgentAddress', undefined);
+    const quad = { subject: 'urn:test:offer', predicate: 'urn:test:price', object: '"41"', graph: '' };
+    const before = allocator.peekKaId(address);
+    const stage = agent.assertion;
+    expect(await stage.replacePublicDraft(cg, 'offer', [quad])).toEqual({ agentAddress: agent.peerId });
+    const ual = (await stage.history(cg, 'offer'))?.reservedUal;
+    expect(ual?.toLowerCase()).toContain(address.toLowerCase());
+    await stage.replacePublicDraft(cg, 'offer', [{ ...quad, object: '"42"' }], [quad]);
+    expect((await stage.history(cg, 'offer'))?.reservedUal).toBe(ual);
+    expect(allocator.peekKaId(address)).toBe(before + 1n);
   });
 
   it('allocates once and replaces the entire public draft on the same asset', async () => {

@@ -3798,8 +3798,11 @@ export class DKGAgent extends DKGAgentBase {
         quads: readonly import('@origintrail-official/dkg-storage').Quad[],
         previous?: readonly import('@origintrail-official/dkg-storage').Quad[],
       ) {
-        const { author, allocateKaNumber } = resolveAuthorAndAllocator(undefined);
-        return agent.publisher.assertionReplacePublicDraft(contextGraphId, name, author, quads, previous, allocateKaNumber);
+        // Keep the local lifecycle under its peer ID. Its KA reservation
+        // belongs to the same signer the publisher uses at finalization.
+        const signer = agentAddress === agent.peerId ? await agent.publisher.publisherFallbackAuthorAddress() : agentAddress;
+        const { allocateKaNumber } = resolveAuthorAndAllocator(signer);
+        return agent.publisher.assertionReplacePublicDraft(contextGraphId, name, agentAddress, quads, previous, allocateKaNumber);
       },
       /** Resume at most one interrupted promotion, then promote the requested draft as its stored owner. */
       async replaceAndPromotePublicDraft(
@@ -3818,7 +3821,8 @@ export class DKGAgent extends DKGAgentBase {
           if (!(error instanceof Error) || !('code' in error) || error.code !== 'KA_PROMOTE_RECOVERY_REQUIRED') throw error;
           if (!owner) {
             if (!('draftAuthor' in error) || typeof error.draftAuthor !== 'string'
-              || error.draftAuthor.toLowerCase() !== agentAddress.toLowerCase()) throw error;
+              || (isAllocatableKaAuthorV1(agentAddress) ? error.draftAuthor.toLowerCase() !== agentAddress.toLowerCase()
+                : error.draftAuthor !== agentAddress)) throw error;
             owner = { agentAddress: error.draftAuthor };
           }
           await assertion.promote(contextGraphId, name, owner);

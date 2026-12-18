@@ -626,9 +626,10 @@ async function acquireWorkspaceHead(params: ResolveKnowledgeAssetWorkspaceHeadPa
   if (acquisition.type !== 'bindings') {
     throw new Error(`Unexpected graph-scoped SWM head query result for ${scope.ual}: ${acquisition.type}`);
   }
-  const guard = { kind: 'subject' as const, graph: metaGraph, subject,
-    bindings: physical ? (acquisition.storedBindings ?? acquisition.bindings)
-      .filter(row => row.s === subject).map(({ p, o }) => ({ p, o })) : [] };
+  const guard = (subject: string) => ({ kind: 'subject' as const, graph: metaGraph, subject,
+    bindings: (acquisition.storedBindings ?? acquisition.bindings)
+      .filter(row => row.s === subject).map(({ p, o }) => ({ p, o })) });
+  const guards = physical ? [guard(subject)] : [];
   const rowsBySubject = new Map<string, { p?: string; o?: string }[]>();
   for (const binding of acquisition.bindings) {
     const rowSubject = binding['s'] ?? '';
@@ -640,7 +641,7 @@ async function acquireWorkspaceHead(params: ResolveKnowledgeAssetWorkspaceHeadPa
   // before choosing operations. LIMIT 1 can hide conflicting content or a
   // different graph. Only operations with identical content and access may alias.
   const headBindings = rowsBySubject.get(subject) ?? [];
-  if (headBindings.length === 0) return { head: undefined, guard };
+  if (headBindings.length === 0) return { head: undefined, guards };
   // Phase 1 — decode + validate the head subject's rows. All predicates except
   // shareOperationId are fail-closed singletons.
   const decodedHead = decodeWorkspaceHeadRows({
@@ -655,6 +656,7 @@ async function acquireWorkspaceHead(params: ResolveKnowledgeAssetWorkspaceHeadPa
   // candidate remains corruption.
   const candidates = decodedHead.shareOperationIds.map((shareOperationId) => {
     const operationSubject = workspaceOperationSubject(params.contextGraphId, shareOperationId);
+    if (physical) guards.push(guard(operationSubject));
     const operationRows = rowsBySubject.get(operationSubject) ?? [];
     if (operationRows.length === 0) {
       throw new KnowledgeAssetWorkspaceHeadCorruptError(
@@ -709,7 +711,7 @@ async function acquireWorkspaceHead(params: ResolveKnowledgeAssetWorkspaceHeadPa
     publisherPeerId: decodedOperation.publisherIdentity,
     access,
   });
-  return { head, guard };
+  return { head, guards };
 }
 
 /** Resolve an inventory-ready SWM head with its canonical operation timestamp. */

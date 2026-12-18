@@ -454,12 +454,28 @@ describe('public offer draft replacement', () => {
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toContain(key(next[1]!));
   });
 
-  it.each(['public', 'private', 'head', 'live', 'named'])('rejects a delayed replacement if the SWM %s partition changes', async part => {
+  it('requires a new completed share even when a replacement has the same RDF', async () => {
+    const { publisher, store } = await makePublisher();
+    const first = await seedShared(publisher, store);
+    const eligible = () => publisher.hasSwmShareComplete(CG, NAME, AGENT);
+    expect(await eligible()).toBe(true);
+    await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, first.publicQuads);
+    expect(await eligible()).toBe(false);
+    const next = await finalizeRootlessAssertionForTest({
+      publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT, assertionVersion: 2,
+    });
+    expect(next.kaUal).toBe(first.kaUal);
+    expect(await eligible()).toBe(false);
+    await publisher.assertionPromote(CG, NAME, AGENT);
+    expect(await eligible()).toBe(true);
+  });
+
+  it.each(['public', 'private', 'head', 'live', 'named', 'operation', 'removed'])('rejects a delayed replacement if the SWM %s partition changes', async part => {
     const { publisher, store } = await makePublisher();
     const first = await seedShared(publisher, store);
     const stage = (value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, JSON.stringify(value))]);
     await stage('first');
-    if (part !== 'live') await store.dropGraph(first.sharedGraphUri);
+    if (!['live', 'operation', 'removed'].includes(part)) await store.dropGraph(first.sharedGraphUri);
     const apply = store.update.bind(store);
     let delayed!: Parameters<typeof apply>;
     vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
@@ -468,7 +484,15 @@ describe('public offer draft replacement', () => {
     });
     await expect(stage('next')).rejects.toThrow('delayed retirement');
     const manager = new GraphManager(store);
-    if (part === 'live') {
+    if (part === 'operation' || part === 'removed') {
+      const graph = manager.sharedMemoryMetaUri(CG);
+      const result = await store.query(`SELECT ?op WHERE { GRAPH <${graph}> {
+        ?op a <${DKG}WorkspaceOperation> ; <${DKG}kaUal> <${first.kaUal}> } }`);
+      const op = result.type === 'bindings' && result.bindings[0]?.op;
+      if (!op) throw new Error('missing live share operation');
+      if (part === 'removed') await store.deleteByPattern({ graph, subject: op });
+      else await store.insert([q(op, DKG + 'publisherPeerId', '"other-peer"', graph)]);
+    } else if (part === 'live') {
       await store.insert([q(ENTITY_2, SCHEMA, '"later"', first.sharedGraphUri)]);
     } else if (part === 'named') {
       const child = assertionScopedGraphUri(first.sharedGraphUri, 'urn:restored');
