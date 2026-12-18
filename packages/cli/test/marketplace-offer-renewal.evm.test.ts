@@ -156,6 +156,16 @@ it('reopens the same named marketplace asset after successive confirmed updates'
   expect(await archive()).toEqual(before);
   await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
   expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(renewed));
+  // Pull VM directly over an unpublished promotion, with no matching
+  // shared archive for that promotion. Its pointer must not select WM's source.
+  const pending = update.map(q => q.predicate.endsWith('#pricePerUnit') ? { ...q, object: '"22"' } : q);
+  await agent.assertion.replacePublicDraft(cg, name, pending, renewed);
+  await agent.assertion.promote(cg, name);
+  await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
+  expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(renewed));
+  await agent.assertion.replacePublicDraft(cg, name, update, renewed);
+  await agent.assertion.replacePublicDraft(cg, name, update, renewed);
+  expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(update));
 }, 120_000);
 
 it.each(['signer', 'pre-intent', 'retired-swm'])('recovers the latest seller signature after a %s failure', async failure => {

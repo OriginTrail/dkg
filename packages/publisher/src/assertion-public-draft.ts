@@ -57,9 +57,9 @@ type PriorSource = { layer: 'local' } | { layer: 'vm' } |
 type DraftPlan = { kind: 'reuse' } |
   { kind: 'replace'; digest: string; transition: SealTransition };
 
-function priorSource({ phase, vm, swm }: ReturnType<typeof publicDraftFacts>, input: DraftInput): PriorSource {
+function priorSource({ phase, vm, swm, vmBase }: ReturnType<typeof publicDraftFacts>, input: DraftInput): PriorSource {
   if (phase === 'promoted') return { layer: 'swm' };
-  if (phase === 'created' && swm && swm !== vm) return { layer: 'swm', retainedRoot: swm };
+  if (phase === 'created' && swm && swm !== vm && (!vm || vmBase !== vm)) return { layer: 'swm', retainedRoot: swm };
   if (input.state.kind !== 'mutable') throw unconfirmed();
   if (vm) return { layer: 'vm' };
   if (!input.lifecycle.bindings.length || phase === 'created' || phase === 'discarded') return { layer: 'local' };
@@ -171,7 +171,7 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
       if (!previous || role === 'shared') throw error;
       await validateGraphScopedPayloadAgainstSeal(seal, previous, [], 'local-vm-copy');
     }
-    return { copy: input.archive.plan(loaded, 'vm') };
+    return { copy: input.archive.plan(loaded, 'vm'), vmBase: candidate.root };
   }
   throw unconfirmed();
 }

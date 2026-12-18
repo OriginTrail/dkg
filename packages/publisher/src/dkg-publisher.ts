@@ -16,7 +16,7 @@ import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, type Promo
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
 import { commitPublicDraft, prepareReplacement } from './assertion-public-draft-commit.js';
 import { planPublicDraft, validatePublicDraft } from './assertion-public-draft.js';
-import { readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { DRAFT_VM_BASE, readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readAssertionLifecycleSubjects } from './assertion-lifecycle-subjects.js';
 import { assertExpectedKaSlotMatchesLifecycle, assertExpectedKaSlotMatchesAllocation } from './assertion-reserved-slot.js';
 import { assertKaSlotOwnershipAvailable, assertionAllocationLockKey } from './assertion-ka-slot-ownership.js';
@@ -7467,7 +7467,7 @@ export class DKGPublisher implements Publisher {
     opts?: {
       allocateKaNumber?: () => Promise<{ number: bigint; reservedUal: string }>;
       expectedKaNumber?: bigint;
-      lifecycle?: AssertionLifecycleRecord;
+      lifecycle?: AssertionLifecycleRecord; vmBase?: string;
       onDisposition?: (disposition: 'created' | 'sealed-noop') => void;
     },
   ): Promise<string> {
@@ -7486,6 +7486,7 @@ export class DKGPublisher implements Publisher {
         await this.store.insert(preserved);
       }
 
+      if (opts?.vmBase) lifecycleQuads.push({ graph: metaGraph, subject: lifecycleSubject, predicate: DRAFT_VM_BASE, object: opts.vmBase });
       await this.store.createGraph(graphUri);
       await this.store.insert(lifecycleQuads);
 
@@ -7934,7 +7935,9 @@ export class DKGPublisher implements Publisher {
         subGraphName,
       );
     }
-    await this.assertionCreateUnlocked(contextGraphId, name, agentAddress, subGraphName);
+    await this.assertionCreateUnlocked(contextGraphId, name, agentAddress, subGraphName, {
+      vmBase: sourceLayer === 'vm' ? JSON.stringify(ethers.hexlify(selectedSeal.seal.merkleRoot).slice(2)) : undefined,
+    });
     // The source was already canonicalized and seal-verified. Re-materialize it
     // through the internal exact-graph primitive: public assertionWrite rightly
     // rejects protocol-owned c14n skolem IRIs as user input.

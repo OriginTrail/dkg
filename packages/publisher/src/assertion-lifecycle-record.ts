@@ -12,6 +12,9 @@ export interface AssertionLifecycleRecord {
   readonly reservedUal?: string;
 }
 
+// Source preference only. The current VM root, version, reservation, signature
+// and payload must still verify independently before a draft can be replaced.
+export const DRAFT_VM_BASE = 'http://dkg.io/ontology/draftVmBase';
 export const PUBLIC_DRAFT_RECEIPT = 'http://dkg.io/ontology/publicDraftDigest';
 
 /** Read a single exact value for each fact used in a replacement decision. */
@@ -25,7 +28,7 @@ export function publicDraftFacts(record: AssertionLifecycleRecord) {
   const phase = raw === '"created"' ? 'created' : raw === '"promoted"' ? 'promoted'
     : raw === '"discarded"' ? 'discarded' : 'other';
   return { phase, vm: single(VM_CURRENT_ASSERTION_PRED), swm: single(SWM_CURRENT_ASSERTION_PRED),
-    receipt: single(PUBLIC_DRAFT_RECEIPT) } as const;
+    receipt: single(PUBLIC_DRAFT_RECEIPT), vmBase: single(DRAFT_VM_BASE) } as const;
 }
 
 export function matchesReservation(record: AssertionLifecycleRecord, scope: GraphKnowledgeAssetScope): boolean {

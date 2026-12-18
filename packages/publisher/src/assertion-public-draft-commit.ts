@@ -8,7 +8,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import { sealPredicates, type AssertionSealArchive } from './assertion-seal-archive.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
-import { PUBLIC_DRAFT_RECEIPT as RECEIPT, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { DRAFT_VM_BASE, PUBLIC_DRAFT_RECEIPT as RECEIPT, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { assertionLayerPointerQuad, SWM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
 const DKG = 'http://dkg.io/ontology/';
@@ -23,6 +23,7 @@ export interface SealTransition {
   copy?: ReturnType<AssertionSealArchive['plan']>;
   /** Missing keeps the pointer. Null retires it and its completion marker. */
   sharedRoot?: string | null;
+  vmBase?: string;
 }
 
 type PreparedDraft = {
@@ -30,11 +31,12 @@ type PreparedDraft = {
 };
 
 export function prepareReplacement(
-  draft: PreparedDraft, digest: string, { copy, sharedRoot }: SealTransition, written: Quad[],
+  draft: PreparedDraft, digest: string, { copy, sharedRoot, vmBase }: SealTransition, written: Quad[],
 ) {
   const { graphUri: graph, metaGraph: meta, lifecycleSubject: subject, preserved, lifecycleQuads } = draft;
   const metadata = [...lifecycleQuads, ...written, { subject, graph: meta, predicate: RECEIPT, object: digest },
     { subject: graph, predicate: DKG + 'memoryLayer', object: '"WM"', graph: meta }];
+  if (vmBase) metadata.push({ subject, graph: meta, predicate: DRAFT_VM_BASE, object: vmBase });
   if (sharedRoot) metadata.push(assertionLayerPointerQuad(subject, SWM_CURRENT_ASSERTION_PRED, sharedRoot, meta));
   const replaced = new Set(metadata.filter(row => row.subject === subject).map(row => row.predicate));
   if (sharedRoot === null) {
