@@ -7293,6 +7293,12 @@ export class DKGPublisher implements Publisher {
         subject: assertSafeIri(operationSubject),
       });
     }
+    // Shared by immediate and queued publishes, including exact-only cleanup.
+    if (operationSubjects.length) {
+      this.eventBus.emit(DKGEvent.MEMORY_GRAPH_REFRESH, {
+        contextGraphId, subGraphName, layers: ['swm'], operation: 'refresh', source: 'publish',
+      });
+    }
     this.log.info(
       ctx,
       `Cleared graph-scoped KA SWM ${scope.identity.agentAddress}/${scope.identity.kaNumber.toString()} ` +

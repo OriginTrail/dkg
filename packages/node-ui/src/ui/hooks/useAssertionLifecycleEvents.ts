@@ -31,7 +31,7 @@
  */
 
 import { useEffect, useState } from 'react';
-import { useFetch } from '../hooks.js';
+import { useAbortableFetch } from '../hooks.js';
 import { authHeaders } from '../api.js';
 import { normalizeQueryExecutionResponse } from '../query-api.js';
 import { fetchBoundedJson } from '../http.js';
@@ -263,7 +263,7 @@ export function useAssertionLifecycleEvents(
   const [previous, setPrevious] = useState(contextGraphId);
   useEffect(() => { if (contextGraphId) setPrevious(contextGraphId); }, [contextGraphId]);
   const scope = contextGraphId ?? previous;
-  const { data, loading, error, refresh } = useFetch(
+  const { data, loading, error, refresh } = useAbortableFetch(
     signal => readLifecycleEvents(contextGraphId!, signal), [contextGraphId], 0,
     { enabled: enabled && Boolean(contextGraphId), scope, retention: 'scope' },
   );

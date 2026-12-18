@@ -10,7 +10,7 @@ import * as seals from '../src/rfc64/catalog-seal-read-v1.js';
 import { readPeerPromotionPage, readPeerPromotions, peerPromotionQuery, withCatalogRefresh } from '../src/rfc64/catalog-promotion-activity.js';
 
 it('rejects unusable local identities and arbitrary SPARQL', () => {
-  for (const peer of ['bad"', 'unknown', '']) expect(() => peerPromotionQuery(peer)).toThrow();
+  for (const peer of ['bad"', 'unknown', '']) expect(() => peerPromotionQuery(peer, 'scope')).toThrow();
 });
 
 it('requires finalized scoped admission before reading any catalog and honors a later query denial', async () => {
@@ -100,6 +100,26 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     const updated = await loadFeed();
     expect(updated[0]).toMatchObject({ subjectUri: 'urn:ka:40', eventUri: 'urn:dkg:catalog-promotion:successor' });
     expect(updated.slice(1, 3)).toEqual(events.slice(0, 2));
+    // A peer can reuse an operation URI in a distinct registered metadata graph.
+    const plan = root + '/plan/_shared_memory_meta';
+    await store.insert([
+      { graph: root + '/_meta', subject: 'urn:plan', predicate: type, object: dkg + 'SubGraph' },
+      { graph: root + '/_meta', subject: 'urn:plan', predicate: 'http://schema.org/name', object: '"plan"' },
+      ...op(39, '12D3remote', plan).map(row => ({
+        ...row, predicate: row.predicate.replace('rootEntity', 'entity'),
+        object: row.predicate.endsWith('rootEntity') ? row.object + ':plan'
+          : row.predicate.endsWith('wasAttributedTo') ? 'urn:author:plan'
+          : row.predicate.endsWith('publishedAt') ? JSON.stringify(time(44))
+          : row.object,
+      })),
+      { graph: root + '/notes/_shared_memory_meta', subject: 'urn:op:39', predicate: dkg + 'entity', object: 'urn:0' },
+    ]);
+    const shared = (await loadFeed()).filter(row => row.eventUri === 'urn:op:39');
+    expect(shared).toMatchObject([
+      { subGraph: 'plan', agentUri: 'urn:author:plan', subjectUri: 'urn:a:plan' },
+      { subGraph: 'notes', agentUri: toAgentDid('0x' + '55'.repeat(20)), subjectUri: 'urn:0' },
+    ]);
+    expect(shared.map(row => new Date(row.publishedAt).toISOString())).toEqual([time(44), time(39)]);
     const trust = Object.assign(new Error('trust changed during older-share lookup'), { code: 'CORE_CACHE_QUERY_TRUST_REQUIRED' });
     catalog.mockRejectedValueOnce(trust);
     await expect(loadFeed()).rejects.toBe(trust);
@@ -115,7 +135,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
         : row.predicate === dkg + 'assertionVersion' ? JSON.stringify(String(1 + n % 12))
           : row.predicate.endsWith('wasAttributedTo') ? 'urn:author:' + n : row.object,
     }))).flat());
-    const matches = await store.query(peerPromotionQuery('12D3own', [['urn:ka:0', '1']]));
+    const matches = await store.query(peerPromotionQuery('12D3own', contextGraphId, [['urn:ka:0', '1']]));
     expect(matches).toMatchObject({ type: 'bindings', bindings: [{ ual: '"urn:ka:0"', version: '"1"' }] });
     // Two distinct workspace operations remain, neither redated by replay.
     expect(events.slice(0, 2).map(e => new Date(e.publishedAt).toISOString())).toEqual([time(41), time(40)]);

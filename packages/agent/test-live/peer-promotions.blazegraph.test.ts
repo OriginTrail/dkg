@@ -18,7 +18,7 @@ it('ranks workspace promotions and finds an older shared KA outside the feed win
   const dkg = 'http://dkg.io/ontology/';
   const engine = new DKGQueryEngine(store);
   const id = (n: number) => 'urn:' + contextGraphId + ':' + n;
-  const read = (keys?: [string, string][]) => engine.query(peerPromotionQuery('12D3own', keys), {
+  const read = (keys?: [string, string][]) => engine.query(peerPromotionQuery('12D3own', contextGraphId, keys), {
     contextGraphId, includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
   });
   try {

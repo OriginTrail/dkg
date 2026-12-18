@@ -26,6 +26,13 @@ function markReloadedFor401(): boolean {
 
 /** Fetch on mount or an interval. A scope may be a string or a stable opaque request identity. */
 export function useFetch<T>(
+  fetcher: () => Promise<T>, deps: unknown[] = [], intervalMs = 0,
+  options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean } = {},
+) {
+  return useRead(() => fetcher(), deps, intervalMs, options);
+}
+
+export function useAbortableFetch<T>(
   fetcher: (signal: AbortSignal) => Promise<T>, deps: unknown[] = [], intervalMs = 0,
   options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean } = {},
 ) {
@@ -38,7 +45,7 @@ export function useViewFetch<A extends ViewParam[], T>(
   options: { scope?: ViewParam; enabled?: boolean } = {},
 ) {
   const view = request.bind(params, options.scope);
-  return useRead(view.load, params, intervalMs, { enabled: options.enabled, view });
+  return useRead(() => view.load(), params, intervalMs, { enabled: options.enabled, view });
 }
 
 type ReadFailure = { message: string; status?: number; name?: string; retryAfterMs?: number };
@@ -97,6 +104,8 @@ function useRead<T>(
             : 'API token required — enter it at the top of the page.' });
           return;
         }
+        // A refresh queued during the failed request must also respect backoff.
+        if (err?.retryAfterMs != null && (err.status === 429 || err.status === 503)) dirty.current = false;
         setError({ scope, message: err?.message ?? 'Request failed', status: err?.status, name: err?.name, retryAfterMs: err?.retryAfterMs });
       }
     } finally {

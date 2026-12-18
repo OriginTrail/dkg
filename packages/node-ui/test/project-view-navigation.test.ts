@@ -760,6 +760,10 @@ describe('ProjectView entity detail navigation', () => {
       expect(read).toHaveBeenCalledTimes(2);
       expect(query('open-activity-entity').dataset.events).toBe('urn:workspace,urn:catalog');
       const wait = failure.retryAfterMs ?? 5_000;
+      if (failure.retryAfterMs) {
+        notifyChange('cg-test', 'swm');
+        notifyChange('cg-test', 'swm');
+      }
       await act(async () => { await vi.advanceTimersByTimeAsync(wait - 1); });
       expect(read).toHaveBeenCalledTimes(2);
       await act(async () => { await vi.advanceTimersByTimeAsync(1); });

@@ -1,12 +1,12 @@
 import { useEffect, useRef } from 'react';
 import { isMemoryGraphEventRelevant, MEMORY_GRAPH_REFRESH_DEBOUNCE_MS, useNodeEvents } from './useNodeEvents.js';
-import { useFetch } from '../hooks.js';
+import { useAbortableFetch } from '../hooks.js';
 import { peerPromotions } from '../peer-promotions.js';
 import { useAgentsStore } from '../stores/agents.js';
 
 export function usePeerPromotions(contextGraphId: string | undefined, active = true) {
   const peer = useAgentsStore(s => s.nodeStatus?.peerId);
-  const result = useFetch(
+  const result = useAbortableFetch(
     signal => peerPromotions(contextGraphId!, signal), [contextGraphId, peer], 0,
     { enabled: active && Boolean(contextGraphId && peer), scope: JSON.stringify([contextGraphId, peer]), retention: 'scope' },
   );
@@ -22,9 +22,11 @@ export function usePeerPromotions(contextGraphId: string | undefined, active = t
     const timer = setTimeout(refreshIfIdle, delay);
     return () => clearTimeout(timer);
   }, [retry, delay, active, contextGraphId, peer, refreshIfIdle]);
+  // The scheduled retry observes all changes up through its deadline.
+  const coolingDown = Boolean(retry && failure?.retryAfterMs != null);
   const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
   useNodeEvents(event => {
-    if (!active || !contextGraphId || !peer || pending.current !== null) return;
+    if (!active || !contextGraphId || !peer || coolingDown || pending.current !== null) return;
     if (event.type !== 'connected' && (event.type !== 'memory_graph_changed'
       || !isMemoryGraphEventRelevant(event.data, contextGraphId, ['swm']))) return;
     pending.current = setTimeout(() => {
@@ -35,6 +37,6 @@ export function usePeerPromotions(contextGraphId: string | undefined, active = t
   useEffect(() => () => {
     if (pending.current !== null) clearTimeout(pending.current);
     pending.current = null;
-  }, [contextGraphId, peer, active]);
+  }, [contextGraphId, peer, active, coolingDown]);
   return { ...result, data: data?.events ?? null };
 }

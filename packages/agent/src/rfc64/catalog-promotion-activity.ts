@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  DKGEvent, QueryAccessDeniedError, toAgentDid, type AuthorCatalogScopeV1,
+  contextGraphDataUri, contextGraphSharedMemoryMetaUri, DKGEvent, QueryAccessDeniedError, toAgentDid, type AuthorCatalogScopeV1,
 } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { DKGAgent } from '../dkg-agent.js';
@@ -45,13 +45,13 @@ export async function withCatalogRefresh<T>(
   return result;
 }
 
-export function peerPromotionQuery(peer: string, keys?: readonly (readonly [string, string])[], window: 40 | 41 = 40) {
+export function peerPromotionQuery(peer: string, contextGraphId: string, keys?: readonly (readonly [string, string])[], window: 40 | 41 = 40) {
   if (!/^[a-zA-Z0-9]+$/.test(peer) || peer.toLowerCase() === 'unknown') throw new Error('Invalid local peer ID');
   const prefixes = `PREFIX dkg: <http://dkg.io/ontology/>
 PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`;
-  const display = keys ? 'DISTINCT' : `?op (MIN(?date) AS ?ts) (MIN(STR(?share)) AS ?shareOperationId) (COUNT(DISTINCT ?share) AS ?shareCount)
-    (MIN(?name) AS ?subGraph) (MIN(STR(?asset)) AS ?subject)
+  const display = keys ? 'DISTINCT' : `?g ?op (MIN(?date) AS ?ts) (MIN(STR(?share)) AS ?shareOperationId) (COUNT(DISTINCT ?share) AS ?shareCount)
+    (MIN(STR(?asset)) AS ?subject)
     (COUNT(DISTINCT ?ka) AS ?kaCount) (COUNT(DISTINCT ?v) AS ?versionCount) (MIN(?author) AS ?agent)`;
   const grouped = `SELECT ${display}
     (MIN(STR(?ka)) AS ?ual) (MIN(STR(?v)) AS ?version) WHERE {
@@ -68,21 +68,21 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`;
     }
     OPTIONAL { ?op dkg:shareOperationId ?share }
     ?op dkg:publishedAt ?rawDate ; prov:wasAttributedTo ?author ; ?relation ?asset .
-    FILTER(?relation IN (dkg:kaUal, dkg:rootEntity))
+    FILTER(?relation IN (dkg:kaUal, dkg:rootEntity, dkg:entity))
     BIND(xsd:dateTime(STR(?rawDate)) AS ?date)
     FILTER(BOUND(?date))
-    OPTIONAL { ?op dkg:subGraphName ?name }
     OPTIONAL { ?op dkg:kaUal ?ka ; dkg:assertionVersion ?v }
   }
-  FILTER(STRENDS(STR(?g), "/_shared_memory_meta"))
- } GROUP BY ?op`;
-  if (!keys) return `${prefixes}\n${grouped} ORDER BY DESC(?ts) ?op LIMIT ${window}`;
+  ${keys ? `FILTER(STR(?g) = ${JSON.stringify(contextGraphSharedMemoryMetaUri(contextGraphId))})`
+    : 'FILTER(STRENDS(STR(?g), "/_shared_memory_meta"))'}
+ } GROUP BY ?g ?op`;
+  if (!keys) return `${prefixes}\n${grouped} ORDER BY DESC(?ts) ?op ?g LIMIT ${window}`;
   // Filter after grouping so a second version cannot be hidden by the
   // lookup. Project only the pair, regardless of author or share count.
   const pairs = keys.map(([ual, version]) =>
     `(MIN(STR(?ka)) = ${JSON.stringify(ual)} && MIN(STR(?v)) = ${JSON.stringify(version)})`);
   return `${prefixes}\n${grouped}
-HAVING (COUNT(?name) = 0 && COUNT(DISTINCT ?ka) = 1 && COUNT(DISTINCT ?v) = 1
+HAVING (COUNT(DISTINCT ?ka) = 1 && COUNT(DISTINCT ?v) = 1
   && (${pairs.join(' || ') || 'false'}))`;
 }
 
@@ -129,7 +129,7 @@ export async function readPeerPromotionPage(
   const admitted = () => admitPromotionRead(agent, contextGraphId, callerAgentAddress, signal);
   if (!contextGraphId || !await admitted()) return { events: [] };
   let unknown = false;
-  const workspace = (keys?: readonly (readonly [string, string])[]) => agent.query(peerPromotionQuery(agent.peerId, keys, window), {
+  const workspace = (keys?: readonly (readonly [string, string])[]) => agent.query(peerPromotionQuery(agent.peerId, contextGraphId, keys, window), {
     [feedAdmission]: true, ...(chainEvidenceMode && { chainEvidenceMode }), contextGraphId, callerAgentAddress, signal, accessDenied: 'error', priority: 'background', source: 'api.query', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
   }).catch(error => {
     if (error instanceof QueryAccessDeniedError) return null;
@@ -151,12 +151,17 @@ export async function readPeerPromotionPage(
     const agentUri = term(row.agent);
     const publishedAt = term(row.ts);
     if (!eventUri || !subjectUri || !agentUri || !Number.isFinite(Date.parse(publishedAt))) continue;
-    if (!term(row.subGraph) && term(row.kaCount) === '1' && term(row.versionCount) === '1') {
+    // Scope comes from the registered metadata partition, including legacy
+    // operations without a subGraphName or with an inconsistent label.
+    const graph = term(row.g);
+    const subGraph = graph && graph !== contextGraphSharedMemoryMetaUri(contextGraphId)
+      ? graph.slice(contextGraphDataUri(contextGraphId).length + 1, -'/_shared_memory_meta'.length) : undefined;
+    if (!subGraph && term(row.kaCount) === '1' && term(row.versionCount) === '1') {
       published.add(identity(term(row.ual), term(row.version)));
     }
     const shareOperationId = term(row.shareCount) === '1' ? term(row.shareOperationId) : undefined;
-    events.set(eventUri, { eventUri, subjectUri, agentUri, publishedAt, kind: 'promoted',
-      ...(shareOperationId && { shareOperationId }), subGraph: term(row.subGraph) || undefined });
+    events.set(JSON.stringify([graph, eventUri]), { eventUri, subjectUri, agentUri, publishedAt, kind: 'promoted',
+      ...(shareOperationId && { shareOperationId }), subGraph });
   }
   if (persistence) {
     signal?.throwIfAborted();
@@ -203,6 +208,7 @@ export async function readPeerPromotionPage(
     if (!events.size) throw Object.assign(new Error('Applied catalog head unavailable'), { code: 'CATALOG_HEAD_UNAVAILABLE' });
   }
   const rows = [...events.values()].sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt)
-    || a.eventUri.localeCompare(b.eventUri)).slice(0, window);
+    || a.eventUri.localeCompare(b.eventUri)
+    || (a.subGraph ?? '').localeCompare(b.subGraph ?? '')).slice(0, window);
   return unknown ? { events: rows, retryable: true } : { events: rows };
 }

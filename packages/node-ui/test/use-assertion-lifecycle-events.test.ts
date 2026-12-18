@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 
 import React, { act } from 'react';
+import { OxigraphStore } from '../../storage/src/adapters/oxigraph.js';
+import { assertionFeedEvent, mergeActivity } from '../src/ui/hooks/activity-event.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import {
@@ -184,6 +186,40 @@ describe('useAssertionLifecycleEvents — bindings parse', () => {
     expect(byKind.get('created')?.assertionName).toBe('doc-1');
     expect(byKind.get('created')?.agentUri).toBe('did:dkg:agent:alice');
     expect(byKind.get('promoted')?.agentUri).toBe('did:dkg:agent:bob');
+  });
+
+  it('deduplicates only the relayed share returned by the stored lifecycle query', async () => {
+    const store = new OxigraphStore();
+    const graph = 'did:dkg:context-graph:cg-A/_meta';
+    const dkg = 'http://dkg.io/ontology/';
+    const prov = 'http://www.w3.org/ns/prov#';
+    const q = (subject: string, predicate: string, object: string) => ({ graph, subject, predicate, object });
+    try {
+      await store.insert([
+        q('urn:asset', dkg + 'assertionName', '"spec"'),
+        q('urn:asset', prov + 'wasAttributedTo', 'did:dkg:agent:bob'),
+        q('urn:share', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', dkg + 'AssertionPromoted'),
+        q('urn:share', prov + 'used', 'urn:asset'),
+        q('urn:share', prov + 'startedAtTime', '"2026-05-22T10:00:00Z"'),
+        q('urn:share', dkg + 'shareOperationId', '"op-1"'),
+      ]);
+      const result = await store.query(buildLifecycleEventsQuery('cg-A'));
+      if (result.type !== 'bindings') throw new Error('Expected lifecycle bindings');
+      let latest: AssertionLifecycleEventsResult | null = null;
+      function Probe() {
+        latest = useAssertionLifecycleEvents('cg-A');
+        return null;
+      }
+      await act(async () => { root.render(React.createElement(Probe)); });
+      await flush();
+      pending.get('cg-A')!.resolve(result.bindings);
+      await flush();
+      const local = latest!.events.map(assertionFeedEvent);
+      expect(local).toMatchObject([{ kind: 'promoted', shareOperationId: 'op-1' }]);
+      const relay = { ...local[0], eventUri: 'urn:relay' };
+      const next = { ...relay, eventUri: 'urn:next', shareOperationId: 'op-2' };
+      expect(mergeActivity(local, [relay, next])).toEqual([local[0], next]);
+    } finally { await store.close(); }
   });
 
   it('populates entityCount on promoted rows; leaves it undefined on created rows', async () => {
