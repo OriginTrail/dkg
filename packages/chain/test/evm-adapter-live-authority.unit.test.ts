@@ -8,7 +8,7 @@ import { CONTEXT_GRAPH_AUTHORITY_FUNNEL_RPC_CONSUMER } from
   '../src/context-graph-authority-rpc-sites.js';
 import { makeClient } from './rpc-failover-test-helpers.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
-import { createLoopbackJsonRpcTestHarness, sendJsonRpcResult, startLoopbackRpc } from './loopback-rpc-harness.js';
+import { createLoopbackJsonRpcTestHarness, sendJsonRpcError, sendJsonRpcResult, startLoopbackRpc } from './loopback-rpc-harness.js';
 import { fixture, minimalConfig } from './context-graph-name-hash-reverse-resolution.fixtures.js';
 
 const MEMBER = '0x00000000000000000000000000000000000000a1';
@@ -134,7 +134,7 @@ describe('EVM adapter: one-read live context graph authority', () => {
     else expect(primary.send).toHaveBeenCalledWith('eth_call', [expect.anything(), { blockHash: '0x' + '22'.repeat(32), requireCanonical: true }]);
   });
 
-  it.each(['dynamic-wrong', 'wrong-chain', 'cancel', 'numeric'] as const)('checks live authority transport for %s', async mode => {
+  it.each(['dynamic-wrong', 'wrong-chain', 'cancel', 'numeric', 'numeric-missing', 'numeric-error'] as const)('checks live authority transport for %s', async mode => {
     const { abi, hash } = namedProviders();
     const harness = createLoopbackJsonRpcTestHarness();
     let held = false, disconnected = false;
@@ -152,6 +152,9 @@ describe('EVM adapter: one-read live context graph authority', () => {
       if (request.method !== 'eth_call') return reply('0x');
       const [call] = request.params as [{ data: string }];
       if (call.data === abi.encodeFunctionData('getNameHash', [7n])) return reply(abi.encodeFunctionResult('getNameHash', [hash]));
+      if (mode === 'numeric-missing') return sendJsonRpcError(response, request, 3, 'execution reverted',
+        NONEXISTENT.encodeErrorResult('ERC721NonexistentToken', [7n]));
+      if (mode === 'numeric-error') return sendJsonRpcError(response, request, -32000, 'upstream error');
       if (primary && mode === 'cancel') {
         held = true;
         response.once('close', () => { disconnected = !response.writableEnded; });
@@ -167,8 +170,11 @@ describe('EVM adapter: one-read live context graph authority', () => {
       adapter.init = vi.fn(async () => {});
       adapter.contracts = { contextGraphStorage: new ethers.Contract(OTHER, abi, adapter.provider) };
       const calls = (rpc: typeof primary) => rpc.calls.filter(call => call.method === 'eth_call');
-      if (mode === 'numeric') {
-        await expect(adapter.getNumericContextGraphLiveAuthority(7n)).resolves.toMatchObject({ participantAgents: [] });
+      if (mode.startsWith('numeric')) {
+        const read = adapter.getNumericContextGraphLiveAuthority(7n);
+        if (mode === 'numeric-missing') await expect(read).resolves.toMatchObject({ active: false });
+        else if (mode === 'numeric-error') await expect(read).rejects.toThrow();
+        else await expect(read).resolves.toMatchObject({ participantAgents: [] });
         expect(calls(primary)).toHaveLength(0);
         expect(calls(backup).map(call => call.params[1])).toEqual([{ blockHash: '0x' + 'bb'.repeat(32), requireCanonical: true }]);
         return;
