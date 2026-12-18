@@ -300,7 +300,7 @@ async function resolveStrictSealV1(
   // archived and the active subject is empty or carries the next version. The identity names
   // the seal by digest, so the archived copy is taken only when it is that seal.
   const archived = checkStrictSealV1(
-    await resolveArchivedGraphScopedAuthorSealCandidateV1(sealQuery),
+    await resolveArchivedGraphScopedAuthorSealCandidateV1({ ...sealQuery, sealDigest: identity.sealDigest }),
     params,
     identity,
   );

@@ -6,6 +6,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
+import { assertionSealArchive } from './assertion-seal-archive.js';
 import { draftRecoveryError, type ExactPullSource } from './assertion-draft-recovery.js';
 
 /** Read-only lifecycle inspection; caller policy decides whether recovery is allowed. */
@@ -76,6 +77,8 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   let selectedSeal: ResolvedAssertionSource['loadedSeal'] | undefined;
   let selectedScope: GraphKnowledgeAssetScope | undefined;
   let validated: ResolvedAssertionSource['payload'] | undefined;
+  const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
+  let sharedError: unknown;
   let candidateError: unknown;
   let sawLegacySeal = false;
 
@@ -107,11 +110,15 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
       validated = candidatePayload;
       break;
     } catch (error) {
+      // A VM fallback with no SWM payload must not mask why the actual
+      // shared copy failed validation.
+      if (sourceLayer === 'swm' && archive.role(loadedSeal.subject) === 'shared') sharedError = error;
       candidateError = error;
     }
   }
 
   if (!selectedSeal || !selectedScope || !validated) {
+    if (sharedError) throw sharedError;
     if (candidateError) throw candidateError;
     if (sawLegacySeal) throw new LegacyKnowledgeAssetReadOnlyError();
     throw Object.assign(

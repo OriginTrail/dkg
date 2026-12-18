@@ -78,20 +78,16 @@ async function resolveDurableSeal<T extends { seal: AssertionSeal }>(
   }
   const active = candidates[0];
   if (params.sealDigest === undefined) return active;
-  const matches = (candidate: T | undefined) => candidate !== undefined
-    && computeCanonicalGraphScopedAuthorSealDigestV1(canonicalGraphScopedAuthorSealFromAssertionSealV1(candidate.seal)) === params.sealDigest;
-  if (matches(active)) return active;
-  const archived = await resolveArchivedSeal(params, parse);
-  return matches(archived) ? archived : undefined;
+  if (active && sealDigestOf(active.seal) === params.sealDigest) return active;
+  return resolveArchivedSeal(params, parse);
 }
 
-/**
- * The seal that re-opening an assertion for editing archived. The publisher's pull-from copies the
- * last finalized seal to `<assertion>/_recovery_seal` in the context graph's private partition
- * before it clears the active one, and a later finalize writes the next version's seal to the
- * active subject. Work that still names the archived version by its exact seal digest, such as a
- * catalog placement owed for a confirmed publication, reads it here. The caller compares the
- * candidate with that digest; this function only locates and parses it.
+function sealDigestOf(seal: AssertionSeal): string {
+  return computeCanonicalGraphScopedAuthorSealDigestV1(canonicalGraphScopedAuthorSealFromAssertionSealV1(seal));
+}
+
+/** Reopening may leave both VM (or legacy SWM) and SWM archives.
+ * An owed operation identifies its exact version by seal digest.
  */
 export async function resolveArchivedGraphScopedAuthorSealCandidateV1(
   params: ResolveDurableGraphScopedAuthorSealCandidateParamsV1,
@@ -102,30 +98,39 @@ async function resolveArchivedSeal<T extends { seal: AssertionSeal }>(
   params: ResolveDurableGraphScopedAuthorSealCandidateParamsV1, parse: SealParser<T>,
 ): Promise<T | undefined> {
   const assertionUris = assertionUriSpellingsV1(params);
-  const archiveOf = (assertionUri: string): string => `${assertionUri}/_recovery_seal`;
+  const slots = ['/_recovery_seal/swm', '/_recovery_seal'];
+  const subjects = slots.flatMap(slot => assertionUris.map(uri => `<${assertSafeIri(uri + slot)}>`));
   const recoveryGraph = params.subGraphName === undefined
     ? contextGraphPrivateUri(params.contextGraphId)
     : contextGraphSubGraphPrivateUri(params.contextGraphId, params.subGraphName);
-  // sparql-scan-allow: R4 -- exact private partition graph and at most two exact archive IRIs are bound by VALUES
+  // sparql-scan-allow: R4 -- exact private partition graph and at most four exact archive IRIs are bound by VALUES
   const sealResult = await params.store.query(
-    `CONSTRUCT { ?archive ?p ?o } WHERE { GRAPH <${assertSafeIri(recoveryGraph)}> { VALUES ?archive { ${assertionUris.map((assertionUri) => `<${assertSafeIri(archiveOf(assertionUri))}>`).join(' ')} } ?archive ?p ?o } }`,
+    `CONSTRUCT { ?archive ?p ?o } WHERE { GRAPH <${assertSafeIri(recoveryGraph)}> { VALUES ?archive { ${subjects.join(' ')} } ?archive ?p ?o } }`,
     { source: params.source, signal: params.signal },
   );
   const sealQuads = sealResult.type === 'quads' ? sealResult.quads : [];
-  const candidates = assertionUris.flatMap((assertionUri) => {
-    // The archive keeps the seal's predicates under its own subject; the seal itself is the assertion's.
-    const candidate = parse(
-      sealQuads
-        .filter((quad) => quad.subject === archiveOf(assertionUri))
-        .map((quad) => ({ ...quad, subject: assertionUri })),
-      assertionUri,
-    );
-    return candidate === undefined ? [] : [candidate];
-  });
-  if (candidates.length > 1) {
-    throw new Error('durable assertion has ambiguous archived author seal subjects');
+  const matches: T[] = [];
+  for (const slot of slots) {
+    // Never combine fields from two slots, or disambiguate conflicting owner
+    // spellings within a slot by choosing whichever happens to match.
+    const candidates = assertionUris.flatMap(assertionUri => {
+      const candidate = parse(
+        sealQuads.filter(quad => quad.subject === assertionUri + slot)
+          .map(quad => ({ ...quad, subject: assertionUri })),
+        assertionUri,
+      );
+      return candidate === undefined ? [] : [candidate];
+    });
+    if (candidates.length > 1) throw new Error('durable assertion has ambiguous archived author seal subjects');
+    const candidate = candidates[0];
+    if (candidate && (params.sealDigest === undefined || sealDigestOf(candidate.seal) === params.sealDigest)) {
+      matches.push(candidate);
+    }
   }
-  return candidates[0];
+  if (matches.length > 1 && params.sealDigest === undefined) {
+    throw new Error('durable assertion needs an exact digest to select between archive slots');
+  }
+  return matches[0];
 }
 
 /** EVM owners have two equivalent spellings; peer-ID lifecycle owners are case-sensitive. */

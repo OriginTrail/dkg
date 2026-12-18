@@ -179,3 +179,27 @@ it('selects the owed archived digest over a newer active seal and refuses an unk
     expect(await resolveDurableGraphScopedAuthorSealCandidateV1({ ...params, sealDigest: `0x${'fe'.repeat(32)}` })).toBeUndefined();
   } finally { await store.close(); }
 });
+
+it('selects either coexisting archive by exact digest and refuses an unqualified choice', async () => {
+  const store = new OxigraphStore();
+  try {
+    const params = { store, contextGraphId: CONTEXT_GRAPH_ID, agentAddress: LOWERCASE_AUTHOR,
+      assertionCoordinate: ASSERTION_COORDINATE, source: 'test.owed.coexisting' };
+    const original = sealQuads(LOWERCASE_AUTHOR);
+    const shared = sealQuads(LOWERCASE_AUTHOR, 2n);
+    for (const [rows, suffix] of [[original, ''], [shared, '/swm']] as const) {
+      await store.insert(rows.map(quad => ({
+        ...quad, graph: contextGraphPrivateUri(CONTEXT_GRAPH_ID), subject: `${quad.subject}/_recovery_seal${suffix}`,
+      })));
+    }
+    for (const rows of [original, shared]) {
+      const { seal } = (await resolve(rows))!;
+      const sealDigest = computeCanonicalGraphScopedAuthorSealDigestV1(canonicalGraphScopedAuthorSealFromAssertionSealV1(seal));
+      expect((await resolveArchivedGraphScopedAuthorSealCandidateV1({ ...params, sealDigest }))?.seal).toEqual(seal);
+      expect((await resolveDurableGraphScopedAuthorSealCandidateV1({ ...params, sealDigest }))?.seal).toEqual(seal);
+    }
+    await expect(resolveArchivedGraphScopedAuthorSealCandidateV1(params)).rejects.toThrow(/exact digest/);
+    await expect(resolveArchivedGraphScopedAuthorSealCandidateV1({ ...params, sealDigest: `0x${'ff'.repeat(32)}` }))
+      .resolves.toBeUndefined();
+  } finally { await store.close(); }
+});
