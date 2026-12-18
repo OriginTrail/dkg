@@ -108,14 +108,27 @@ function privateSnapshot() {
   } };
 }
 
+export const singleVmScenarios = {
+  public: {
+    accessPolicy: 0, numericId: ON_CHAIN_CONTEXT_GRAPH_ID,
+    snapshot: () => ({ policy: POLICY, policyDigest: `0x${'cd'.repeat(32)}`, roster: null }),
+  },
+  private: {
+    accessPolicy: 1, numericId: null, snapshot: privateSnapshot,
+    identities: { author: AUTHOR_ADDRESS, receiver: RECEIVER },
+  },
+} as const;
+
 export async function runSingleVm(
   children: ChildProcessRegistry, dataDirs: { author: string; receiver: string },
-  headBefore: string, manifest: Gate2RuntimeManifestV1, privateGraph = false,
+  headBefore: string, manifest: Gate2RuntimeManifestV1, scenario: keyof typeof singleVmScenarios = 'public',
 ) {
+  const config = singleVmScenarios[scenario];
+  const identities = 'identities' in config ? config.identities : undefined;
   const author = spawnGate2HarnessAgentV1({
     finalizedMode: { kind: 'off', networkChainId: NETWORK_ID },
     role: 'author',
-    ...(privateGraph && { catalogLocalAgentAddress: AUTHOR_ADDRESS }),
+    ...(identities && { catalogLocalAgentAddress: identities.author }),
     dataDir: dataDirs.author,
     registry: children,
     repoRoot: REPO_ROOT,
@@ -124,7 +137,7 @@ export async function runSingleVm(
   });
   const finalizedMode = {
     kind: 'vm',
-    accessPolicy: privateGraph ? 1 : 0,
+    accessPolicy: config.accessPolicy,
     assets: [{ assertionRoot: ASSERTION_ROOT, assertionVersion: ASSERTION_VERSION,
       authorAddress: AUTHOR_ADDRESS, kaId: KA_ID }],
     contextGraphId: CONTEXT_GRAPH_ID,
@@ -132,7 +145,7 @@ export async function runSingleVm(
   } as const;
   const receiver = spawnGate2HarnessAgentV1({
     role: 'receiver',
-    ...(privateGraph && { catalogLocalAgentAddress: RECEIVER }),
+    ...(identities && { catalogLocalAgentAddress: identities.receiver }),
     dataDir: dataDirs.receiver,
     finalizedMode,
     registry: children,
@@ -153,22 +166,22 @@ export async function runSingleVm(
   );
   await connectGate2HarnessAgentsV1(author, receiver, authorReady, receiverReady, 'm2-public-vm');
 
-  const snapshot = privateGraph ? privateSnapshot() : {
-    policy: POLICY, policyDigest: `0x${'cd'.repeat(32)}`, roster: null,
-  };
+  const snapshot = config.snapshot();
   const { policyDigest } = snapshot;
-  if (privateGraph) {
-    await author.request('bindCatalogPeerAgent', 'bind-receiver', 'operation-completed',
-      { peerId: receiverReady.peerId, agentAddress: RECEIVER });
-    await receiver.request('bindCatalogPeerAgent', 'bind-author', 'operation-completed',
-      { peerId: authorReady.peerId, agentAddress: AUTHOR_ADDRESS });
+  if (identities) {
+    await Promise.all([
+      author.request('bindCatalogPeerAgent', 'bind-receiver', 'operation-completed',
+        { peerId: receiverReady.peerId, agentAddress: identities.receiver }),
+      receiver.request('bindCatalogPeerAgent', 'bind-author', 'operation-completed',
+        { peerId: authorReady.peerId, agentAddress: identities.author }),
+    ]);
   }
-  for (const [child, role] of [[author, 'author'], [receiver, 'receiver']] as const) {
+  await Promise.all(([[author, 'author'], [receiver, 'receiver']] as const).map(async ([child, role]) => {
     const response = await child.request(
       'acceptPolicySnapshot', role + '-finalized-policy-v1', 'operation-completed', snapshot,
     );
     exact(outputRecord(response, role + ' policy').policyDigest, policyDigest, role + ' policy');
-  }
+  }));
 
   const scope = Object.freeze({
     networkId: NETWORK_ID,
@@ -270,7 +283,7 @@ export async function runSingleVm(
     { contextGraphId: CONTEXT_GRAPH_ID },
   );
   // A private subscription never installs the open graph's local numeric binding.
-  exact(numericId.output, privateGraph ? null : ON_CHAIN_CONTEXT_GRAPH_ID, 'local numeric graph binding');
+  exact(numericId.output, config.numericId, 'local numeric graph binding');
 
   const vmGraph = contextGraphLayerUri(
     CONTEXT_GRAPH_ID,

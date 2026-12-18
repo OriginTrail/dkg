@@ -6,7 +6,7 @@ import { buildGate2RuntimeManifestV1 } from '../runtime-provenance.ts';
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { finalizedEnvironment } from '../finalized-mode.ts';
-import { spawnGate2Process, spawnGate2HarnessAgentV1 } from '../two-agent-harness.ts';
+import { spawnGate2HarnessAgentV1 } from '../two-agent-harness.ts';
 import { ChildProcessRegistry } from '../../rfc64-persistence-lifecycle/process-lifecycle.js';
 import { runSingleVm } from '../public-vm.ts';
 import { mode } from './finalized-fixture.ts';
@@ -48,22 +48,18 @@ test('real adapter reports off despite inherited settings, and VM after loopback
       await child.stop('stop-' + finalizedMode.kind);
     }
     for (const fault of ['head', 'tail', 'id', 'hash', 'policy', 'missing-policy']) {
-      const failed = spawnGate2Process({
+      const failed = spawnGate2HarnessAgentV1({
         repoRoot, sourceCommit, runtimeManifestDigest, registry, role: 'receiver',
         dataDir: join(dir, fault), finalizedMode: fault === 'missing-policy' ? { ...mode, accessPolicy: 0 } : mode,
       }, {
         preload: resolve(import.meta.dirname, 'failed-head.ts'), env: { GATE2_TEST_SCAN: fault }, timeoutMs: 45_000,
       });
-      const tracked = registry.track(failed);
-      let stdout = '';
-      let stderr = '';
-      failed.stdout.on('data', chunk => { stdout += chunk; });
-      failed.stderr.on('data', chunk => { stderr += chunk; });
-      await tracked.closed;
-      assert.match(stdout, fault === 'head' || fault === 'tail'
-        ? /"event":"boot-failed".*discovery scan failed/
-        : /"event":"boot-failed".*Initial chain poll did not discover/, fault + ': ' + stderr);
-      assert.doesNotMatch(stdout, /"event":"ready"/);
+      await assert.rejects(failed.waitForReady(), fault === 'head' || fault === 'tail'
+        ? /boot-failed.*discovery scan failed/
+        : /boot-failed.*Initial chain poll did not discover/);
+      await failed.tracked.closed;
+      assert.equal(failed.sawEvent('boot-failed'), true, failed.diagnosticTail());
+      assert.equal(failed.sawEvent('ready'), false, failed.diagnosticTail());
     }
   } finally {
     if (inheritedNetwork === undefined) delete process.env[networkKey];
@@ -83,7 +79,7 @@ test('the release CLI materializes one private finalized VM asset and applies th
   try {
     const result = await runSingleVm(registry, {
       author: join(dir, 'author'), receiver: join(dir, 'receiver'),
-    }, source, manifest, true);
+    }, source, manifest, 'private');
     assert.equal(result.vm.tripleCount, 2);
     assert.equal(result.applied.inventoryRowCount, '1');
     assert.equal(result.applied.currentCatalogHeadDigest, result.successorDigest);

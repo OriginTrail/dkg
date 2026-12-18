@@ -76,6 +76,11 @@ export class Gate2AgentChild {
     return this.options.role;
   }
 
+  /** Observe protocol events after exit without depending on bounded log retention. */
+  sawEvent(name: string): boolean {
+    return this.#events.some(event => event.event === name);
+  }
+
   /** Bounded child output for a parent-side protocol assertion failure. */
   diagnosticTail(): string {
     return `stdout tail:\n${this.#stdout}\nstderr tail:\n${this.#stderr}`;
