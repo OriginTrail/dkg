@@ -520,10 +520,8 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
     }
     const lifecycle = createApiQueryRequestLifecycle(req, res);
     try {
-      let partial = false;
-      const events = await agent.readPeerPromotions(contextGraphId, authenticatedAgentAddress(authentication),
-        lifecycle.signal, { chainEvidenceMode: mode, onPartial: () => { partial = true; } });
-      if (!lifecycle.signal.aborted) return jsonResponse(res, 200, partial ? { events, retryable: true } : { events });
+      const page = await agent.readPeerPromotionPage(contextGraphId, authenticatedAgentAddress(authentication), lifecycle.signal, mode);
+      if (!lifecycle.signal.aborted) return jsonResponse(res, 200, page);
     } catch (error) {
       if (lifecycle.signal.aborted || respondIfContextGraphReadAuthorityUnavailable(res, error)) return;
       if ((error as { code?: unknown } | null)?.code === 'CATALOG_HEAD_UNAVAILABLE') {

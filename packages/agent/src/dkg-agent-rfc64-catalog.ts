@@ -1,4 +1,4 @@
-import { admitPromotionRead, readPeerPromotions, withCatalogRefresh } from './rfc64/catalog-promotion-activity.js';
+import { admitPromotionRead, readPeerPromotionPage, readPeerPromotions, withCatalogRefresh } from './rfc64/catalog-promotion-activity.js';
 import type { Rfc64CatalogSelectionV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 export type { Rfc64CatalogSelectionV1, Rfc64CatalogConnectionReplayStatusV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 import { selectCatalogReplayGraphsV1, resolveCatalogReplayRolesV1, type CatalogReplayRolesV1 } from './rfc64/catalog-replay-selection-v1.js';
@@ -4887,8 +4887,11 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     return admitPromotionRead(this, id, callerAgentAddress, signal);
   }
 
-  readPeerPromotions(this: DKGAgent, id: string, callerAgentAddress?: string, signal?: AbortSignal, page?: { onPartial: () => void; chainEvidenceMode?: 'core-cache' | 'rpc-only' }) {
-    return readPeerPromotions(this, this.rfc64PersistenceV1, id, callerAgentAddress, signal, 'complete', page);
+  readPeerPromotions(this: DKGAgent, id: string, callerAgentAddress?: string, signal?: AbortSignal) {
+    return readPeerPromotions(this, this.rfc64PersistenceV1, id, callerAgentAddress, signal, 'complete');
+  }
+  readPeerPromotionPage(this: DKGAgent, id: string, caller: string | undefined, signal: AbortSignal, chainEvidenceMode?: 'core-cache' | 'rpc-only') {
+    return readPeerPromotionPage(this, this.rfc64PersistenceV1, id, caller, signal, { window: 41, completeness: 'complete', allowUnknownScope: true, chainEvidenceMode });
   }
 
   /** Read the exact durable applied-head record; returns null while dormant/missing. */

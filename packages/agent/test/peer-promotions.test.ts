@@ -1,3 +1,4 @@
+import { markCoreTrustedGraph } from '../src/public-snapshot-evidence.js';
 import { QueryAccessDeniedError, toAgentDid } from '@origintrail-official/dkg-core';
 import * as live from '../src/rfc64/catalog-live-seals-v1.js';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
@@ -6,7 +7,7 @@ import { expect, it, vi } from 'vitest';
 import * as heads from '../src/rfc64/catalog-operational-applied-heads-v1.js';
 import * as catalogs from '../src/rfc64/applied-catalog-authority-transition-v1.js';
 import * as seals from '../src/rfc64/catalog-seal-read-v1.js';
-import { readPeerPromotions, peerPromotionQuery, withCatalogRefresh } from '../src/rfc64/catalog-promotion-activity.js';
+import { readPeerPromotionPage, readPeerPromotions, peerPromotionQuery, withCatalogRefresh } from '../src/rfc64/catalog-promotion-activity.js';
 
 it('rejects unusable local identities and arbitrary SPARQL', () => {
   for (const peer of ['bad"', 'unknown', '']) expect(() => peerPromotionQuery(peer)).toThrow();
@@ -14,7 +15,7 @@ it('rejects unusable local identities and arbitrary SPARQL', () => {
 
 it('requires finalized scoped admission before reading any catalog and honors a later query denial', async () => {
   const caller = '0x' + '12'.repeat(20);
-  const catalog = vi.spyOn(live, 'readRemoteCatalogSealsV1').mockResolvedValue([]);
+  const catalog = vi.spyOn(live, 'readRemoteCatalogSealsV1').mockResolvedValue({ rows: [], unknownScope: false });
   const query = vi.fn(async () => { throw new QueryAccessDeniedError(); });
   let denyFinalized = true;
   const authority = vi.fn(async (_id, opts) =>
@@ -71,13 +72,13 @@ it('keeps the newest 40 distinct operations at their share times without duplica
       ...op(46, '12D3remote', root + '/unregistered/_shared_memory_meta'),
       ...op(48, '12D3remote', root + '/_meta'),
     ]);
-    const catalog = vi.spyOn(live, 'readRemoteCatalogSealsV1').mockImplementation(async (_p, _s, _id, _signal, eligible) => eligible!([{
+    const catalog = vi.spyOn(live, 'readRemoteCatalogSealsV1').mockImplementation(async (_p, _s, _id, _signal, eligible) => ({ unknownScope: false, rows: await eligible!([{
       row: { sealDigest: 'too-old' }, scope: { authorAddress },
       payload: { kaUal: 'urn:ka:0', assertionVersion: '1', assertionFinalizedAt: time(50) },
     }, {
       row: { sealDigest: 'replayed' }, scope: { authorAddress },
       payload: { kaUal: 'urn:ka:40', assertionVersion: '1', assertionFinalizedAt: time(49) },
-    }] as never));
+    }] as never) }));
     const loadFeed = () => readPeerPromotions({
       store, peerId: '12D3own', keepsContextGraphLocally: () => true, contextGraphExists: async () => true,
       resolveContextGraphReadAuthority: async () => ({
@@ -91,15 +92,31 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     expect(catalog).toHaveBeenCalledOnce();
     // Ensure lookup errors cannot masquerade as successful deduplication
     // via the feed's partial-success fallback.
-    await expect(catalog.mock.results[0]!.value).resolves.toEqual([]);
-    catalog.mockImplementationOnce(async (_p, _s, _id, _signal, eligible) => eligible!([{
+    await expect(catalog.mock.results[0]!.value).resolves.toMatchObject({ rows: [] });
+    catalog.mockImplementationOnce(async (_p, _s, _id, _signal, eligible) => ({ unknownScope: false, rows: await eligible!([{
       row: { sealDigest: 'successor' }, scope: { authorAddress },
       payload: { kaUal: 'urn:ka:40', assertionVersion: '2', assertionFinalizedAt: time(49) },
-    }] as never));
+    }] as never) }));
     const updated = await loadFeed();
     expect(updated[0]).toMatchObject({ subjectUri: 'urn:ka:40', eventUri: 'urn:dkg:catalog-promotion:successor' });
     expect(updated.slice(1, 3)).toEqual(events.slice(0, 2));
+    const trust = Object.assign(new Error('trust changed during older-share lookup'), { code: 'CORE_CACHE_QUERY_TRUST_REQUIRED' });
+    catalog.mockRejectedValueOnce(trust);
+    await expect(loadFeed()).rejects.toBe(trust);
+    catalog.mockImplementationOnce(async () => {
+      await markCoreTrustedGraph(store, contextGraphId);
+      return { rows: [], unknownScope: false };
+    });
+    await expect(loadFeed()).rejects.toMatchObject({ code: 'CORE_CACHE_QUERY_TRUST_REQUIRED' });
     catalog.mockRestore();
+    // A lookup for one old version stays bounded across shares and authors.
+    await store.insert(Array.from({ length: 48 }, (_, n) => op(100 + n).map(row => ({
+      ...row, object: row.predicate === dkg + 'kaUal' ? 'urn:ka:0'
+        : row.predicate === dkg + 'assertionVersion' ? JSON.stringify(String(1 + n % 12))
+          : row.predicate.endsWith('wasAttributedTo') ? 'urn:author:' + n : row.object,
+    }))).flat());
+    const matches = await store.query(peerPromotionQuery('12D3own', [['urn:ka:0', '1']]));
+    expect(matches).toMatchObject({ type: 'bindings', bindings: [{ ual: '"urn:ka:0"', version: '"1"' }] });
     // Two distinct workspace operations remain, neither redated by replay.
     expect(events.slice(0, 2).map(e => new Date(e.publishedAt).toISOString())).toEqual([time(41), time(40)]);
     expect(events.map(e => [e.eventUri, e.subjectUri])).toEqual(Array.from({ length: 40 }, (_, i) => {
@@ -180,7 +197,7 @@ it('isolates graph heads and retries inventory and bucket failures without a new
     snapshot: { authorAddress }, verifiedHead: {},
   }));
   const reader = {
-    peerId: '12D3own', store: {}, query: async () => ({ bindings: [] }),
+    peerId: '12D3own', store: { query: async () => ({ type: 'bindings', bindings: [] }) }, query: async () => ({ bindings: [] }),
     resolveContextGraphReadAuthority: async (id: string) => ({
       outcome: id === 'allowed' ? 'allowed' : 'denied', grantScope: 'caller', source: 'registered',
     }),
@@ -214,18 +231,19 @@ it('isolates graph heads and retries inventory and bucket failures without a new
     await expect(observe()).rejects.toThrow('local inventory offline');
     const expected = ['urn:dkg:catalog-promotion:allowed'];
     expect(await observe()).toEqual(expected);
-    const onPartial = vi.fn();
-    const page = () => readPeerPromotions(reader as never, persistence as never,
-      'allowed', authorAddress, undefined, 'complete', { onPartial });
+    const page = () => readPeerPromotionPage(reader as never, persistence as never,
+      'allowed', authorAddress, undefined, { window: 41, completeness: 'complete', allowUnknownScope: true });
     inventory.mockResolvedValueOnce({ heads: [fixtures[0]], failedGraphs: [undefined] } as never);
-    expect((await page()).map(event => event.eventUri)).toEqual(expected);
-    expect(onPartial).toHaveBeenCalledTimes(1);
+    const partialPage = await page();
+    expect(partialPage.events.map(event => event.eventUri)).toEqual(expected);
+    expect(partialPage.retryable).toBe(true);
     inventory.mockResolvedValueOnce({ heads: [], failedGraphs: [undefined] } as never);
     await expect(page()).rejects.toMatchObject({ code: 'CATALOG_HEAD_UNAVAILABLE' });
     inventory.mockResolvedValueOnce({ heads: fixtures, failedGraphs: ['allowed'] } as never);
     await expect(page()).rejects.toMatchObject({ code: 'CATALOG_HEAD_UNAVAILABLE' });
-    expect((await page()).map(event => event.eventUri)).toEqual(expected);
-    expect(onPartial).toHaveBeenCalledTimes(1);
+    const completePage = await page();
+    expect(completePage.events.map(event => event.eventUri)).toEqual(expected);
+    expect(completePage.retryable).toBe(undefined);
     expect(await observe('other')).toEqual([]);
     inventory.mockRejectedValueOnce(new Error('inventory failed'));
     await expect(observe()).rejects.toThrow('inventory failed');
@@ -261,7 +279,7 @@ it('revalidates just the newest live window across large unchanged author catalo
       requests.filter(({ row }) => !retired.has(row.sealDigest)).map(({ scope, row }) => ({
         row, scope, payload: { assertionVersion: '1', kaUal: 'urn:ka:' + row.sealDigest, assertionFinalizedAt: new Date(Number(row.sealDigest)).toISOString() },
       })) as never);
-    const observe = () => live.readRemoteCatalogSealsV1(persistence as never, {} as never, 'scope');
+    const observe = () => live.readRemoteCatalogSealsV1(persistence as never, {} as never, 'scope').then(page => page.rows);
     const staged = vi.spyOn(persistence.inventory, 'isStagedCatalogHeadV1').mockReturnValue(true);
     expect(await observe()).toEqual([]);
     expect(read).not.toHaveBeenCalled();
@@ -299,14 +317,14 @@ it('revalidates just the newest live window across large unchanged author catalo
       version: '1', kaCount: '1', versionCount: '1',
     }));
     const reader = {
-      peerId: '12D3self', query: async () => ({ bindings }),
+      peerId: '12D3self', store: { query: async () => ({ type: 'bindings', bindings: [] }) }, query: async () => ({ bindings }),
       resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', source: 'registered', grantScope: 'public' }),
       resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }),
       assertSharedMemoryQueryReadinessV1: () => {},
     };
     const feed = (signal?: AbortSignal) => readPeerPromotions(reader as never, persistence as never, 'scope', undefined, signal);
-    expect(await readPeerPromotions(reader as never, persistence as never, 'scope',
-      undefined, undefined, 'complete', { onPartial: vi.fn() })).toHaveLength(41);
+    expect((await readPeerPromotionPage(reader as never, persistence as never, 'scope',
+      undefined, undefined, { window: 41, completeness: 'complete', allowUnknownScope: true })).events).toHaveLength(41);
     const replay = await feed();
     expect(replay).toHaveLength(40);
     expect(replay.slice(0, 39).map(event => event.publishedAt)).toEqual(bindings.slice(0, 39).reverse().map(row => row.ts));

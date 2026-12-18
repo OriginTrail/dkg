@@ -18,7 +18,7 @@ export async function readRemoteCatalogSealsV1(
   persistence: Rfc64PersistenceV1, store: TripleStore, contextGraphId: string, signal?: AbortSignal,
   eligible: (batch: VerifiedSeal[]) => Promise<VerifiedSeal[]> = async batch => batch,
   completeness: 'partial' | 'complete' = 'partial',
-  window = 40, onUnknownScope?: () => void,
+  window = 40, allowUnknownScope = false,
 ) {
   const { heads, failedGraphs } = await loadAppliedHeadSnapshot(persistence);
   const finalizedAt = ordering.get(persistence) ?? new Map<string, number>();
@@ -27,8 +27,7 @@ export async function readRemoteCatalogSealsV1(
   // failure must not attribute a head to an unrelated graph. Let the feed
   // explicitly signal a partial page and retry without losing readable rows.
   const unknown = failedGraphs.includes(undefined);
-  if (unknown) onUnknownScope?.();
-  let bucketFailure: unknown = failedGraphs.includes(contextGraphId) || (unknown && !onUnknownScope)
+  let bucketFailure: unknown = failedGraphs.includes(contextGraphId) || (unknown && !allowUnknownScope)
     ? Object.assign(new Error('Applied catalog head unavailable'), { code: 'CATALOG_HEAD_UNAVAILABLE' })
     : undefined;
   const requests = await mapWithConcurrency(heads.filter(({ scope }) =>
@@ -104,5 +103,5 @@ export async function readRemoteCatalogSealsV1(
       Date.parse(tail.payload.assertionFinalizedAt), tail.row.sealDigest) >= 0) break;
   }
   if (failure !== undefined && (completeness === 'complete' || !retained.length)) throw failure;
-  return retained;
+  return { rows: retained, unknownScope: unknown };
 }

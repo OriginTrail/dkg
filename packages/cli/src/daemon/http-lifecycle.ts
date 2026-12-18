@@ -140,10 +140,9 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
       responses.set(response, registration);
       response.once?.('close', registration.close);
       registration.heartbeat = setInterval(() => {
-        // Application frames already keep the connection alive. Never
-        // bypass the ordered queue while waiting for a guard or drain.
-        if (registration.frames.length) return;
-        enqueue(response, registration, ': heartbeat\n\n');
+        // Traffic replaces a keepalive, but must not starve a deferred
+        // refresh. Retry at the tail behind any guard or outstanding drain.
+        if (!registration.frames.length) enqueue(response, registration, ': heartbeat\n\n');
         for (const [key, { id, message, layers }] of registration.pending) {
           if (registration.frames.length >= 128 || registration.lifetime.signal.aborted) break;
           registration.pending.delete(key);

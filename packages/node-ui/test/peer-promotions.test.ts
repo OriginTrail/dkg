@@ -26,7 +26,9 @@ it('expires a stalled response and forwards a change of scope', async () => {
   vi.useFakeTimers();
   const fetch = vi.fn(async () => ({ ok: true, json: () => new Promise(() => {}) }));
   vi.stubGlobal('fetch', fetch);
-  const stalled = expect(peerPromotions('cg')).rejects.toThrow('Request timed out after 10s');
+  const stalled = expect(peerPromotions('cg')).rejects.toMatchObject({
+    name: 'TimeoutError', message: 'Request timed out after 10s',
+  });
   await vi.advanceTimersByTimeAsync(10_000);
   await stalled;
   const next = new AbortController();

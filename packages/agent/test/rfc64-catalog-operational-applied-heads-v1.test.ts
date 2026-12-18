@@ -286,7 +286,7 @@ const ALL_OBJECTS = [HEAD_A1, HEAD_A2, HEAD_B1, HEAD_C1];
 
 it('distinguishes a failed applied head from an empty scope without changing status reads', async () => {
   const fixture = createStorageFixture([HEAD_A1]);
-  const read = (graph: string) => readRemoteCatalogSealsV1(fixture.storage as never, {} as never, graph);
+  const read = (graph: string) => readRemoteCatalogSealsV1(fixture.storage as never, {} as never, graph).then(page => page.rows);
   const graph = HEAD_A1.payload.contextGraphId;
   fixture.fault(HEAD_A1.objectDigest, 'missing');
   await expect(read(graph)).rejects.toMatchObject({ code: 'CATALOG_HEAD_UNAVAILABLE' });

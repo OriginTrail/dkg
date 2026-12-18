@@ -188,9 +188,9 @@ it.each(['selected', 'all'])('keeps Overview promotions scoped to the literal gr
       predicate: 'urn:scope', object: 'urn:probe',
     }]);
     const graph = `did:dkg:context-graph:${graphId}/_shared_memory_meta`;
-    for (const op of ['first', 'second', 'storage-ack-123', 'catalog']) {
+    for (const op of ['first', 'second', 'storage-ack-123', 'catalog', 'reserved']) {
       const catalog = op === 'catalog';
-      const subject = catalog ? 'urn:dkg:catalog-promotion:' + graphId : 'urn:dkg:share:' + graphId + ':' + op;
+      const subject = catalog || op === 'reserved' ? 'urn:dkg:catalog-promotion:' + graphId + ':' + op : 'urn:dkg:share:' + graphId + ':' + op;
       const q = (predicate: string, object: string) => ({ graph, subject, predicate, object });
       await agent.store.insert([
         q('http://www.w3.org/1999/02/22-rdf-syntax-ns#type', dkg + (catalog ? 'CatalogPromotion' : 'WorkspaceOperation')),
@@ -293,6 +293,26 @@ it.each([true, false])('rechecks finalized access before retrying a private SWM 
     registry.closeAll();
     vi.useRealTimers();
   }
+});
+
+it('retries pending SWM behind unrelated traffic even on a busy heartbeat', async () => {
+  vi.useFakeTimers();
+  const registry = createDaemonSseRegistry();
+  const client = Object.assign(new EventEmitter(), { write: vi.fn(() => true), end: vi.fn() });
+  const guard = vi.fn().mockResolvedValueOnce('retry').mockResolvedValueOnce(true);
+  try {
+    registry.add(client as never, guard);
+    registry.broadcastGraph('private', 'retry me', ['swm']);
+    await vi.advanceTimersByTimeAsync(0);
+    client.write.mockReturnValueOnce(false);
+    registry.broadcast('unrelated');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(guard).toHaveBeenCalledOnce();
+    client.emit('drain');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(guard).toHaveBeenCalledTimes(2);
+    expect(client.write.mock.calls.flat()).toEqual([connected, 'unrelated', 'retry me']);
+  } finally { registry.closeAll(); vi.useRealTimers(); }
 });
 
 it('rechecks private access on the same stream after revocation', async () => {
@@ -469,7 +489,7 @@ it('closes a backlogged registration without writing any queued private frames',
 it('distinguishes invalid scope, authority outage, and a failed promotion read', async () => {
   const agent = await fixture('local-fallback');
   const post = await startRoutes(agent, OWNER);
-  const read = vi.spyOn(agent, 'readPeerPromotions');
+  const read = vi.spyOn(agent, 'readPeerPromotionPage');
   expect((await post('/api/query/peer-promotions', ' ', {})).status).toBe(400);
   expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, null)).status).toBe(400);
   expect(read).not.toHaveBeenCalled();
@@ -480,9 +500,8 @@ it('distinguishes invalid scope, authority outage, and a failed promotion read',
   expect(declined.status).toBe(409);
   expect(JSON.parse(declined.body).code).toBe('CORE_CACHE_QUERY_TRUST_REQUIRED');
   read.mockImplementationOnce(async (_id, _caller, _signal, page) => {
-    expect(page?.chainEvidenceMode).toBe('core-cache');
-    page!.onPartial();
-    return [{ eventUri: 'urn:partial' } as never];
+    expect(page).toBe('core-cache');
+    return { events: [{ eventUri: 'urn:partial' } as never], retryable: true };
   });
   const partial = await post(endpoint, LOCAL_PRIVATE_CG, { chainEvidenceMode: 'core-cache' });
   expect(partial.status).toBe(200);
