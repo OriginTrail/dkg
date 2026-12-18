@@ -434,13 +434,16 @@ describe('indexRepository', () => {
   it('retains legacy logical source paths, imports and regex Solidity fragments', async () => {
     await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['.']");
     await write(join(repoRoot, 'package.json'), '{"name":"app"}');
-    await write(join(repoRoot, 'shared/source/tool.ts'), "import '../index'; export function tool() {}");
+    await write(join(repoRoot, 'shared/source/tool.ts'), "import '../index'; import './theme.css'; export function tool() {}");
+    await write(join(repoRoot, 'shared/source/theme.css'), '.title {}');
     await write(join(repoRoot, 'index.ts'), "import './src/tool';");
     await symlink(join(repoRoot, 'shared/source'), join(repoRoot, 'src'), 'junction');
     await write(join(repoRoot, 'contracts/a#b.sol'), 'contract Token {}');
     const { quads } = await indexRepository(repoRoot, { legacyRootIds: true });
     expect(quads.some(q => q.subject === 'file:index.ts' && q.object === 'file:src/tool.ts')).toBe(true);
     expect(quads.some(q => q.subject === 'symbol:src/tool.ts/fn/tool')).toBe(true);
+    const imports = quads.filter(q => q.subject === 'file:src/tool.ts' && q.predicate.endsWith('#imports'));
+    expect(imports.map(q => q.object).sort()).toEqual(['file:index.ts', 'file:src/theme.css']);
     expect(quads.some(q => q.subject === 'file:shared/source/tool.ts')).toBe(false);
     expect(quads.some(q => q.subject === 'file:src/tool.ts' && q.object === 'file:index.ts')).toBe(true);
     expect(quads.some(q => q.subject === 'file:contracts/a#b.sol')).toBe(true);

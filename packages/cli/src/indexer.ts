@@ -658,16 +658,17 @@ async function createSourceRegistry(
     const path = canonicalTarget(file);
     const registered = sources.get(path);
     if (registered) return registered.identity.moduleUri;
-    // A target outside the scan routes still has one physical owner even
-    // when root and member packages both import it.
+    // Unregistered targets have no emitted ID to bind to. Resolve the
+    // owner physically, retaining the import spelling for legacy IDs.
+    const fallback = (owner: SourceOwner) => identity(path, owner, file).moduleUri;
     if (!CONTENT_EXTRACTOR.extensions.has(extname(path))) {
       for (let dir = dirname(path); dir !== dirname(dir); dir = dirname(dir)) {
         const owner = owners.get(dir);
-        if (owner) return identity(path, owner).moduleUri;
+        if (owner) return fallback(owner);
         if (dir === repoRoot) break;
       }
     }
-    return identity(path, documents).moduleUri;
+    return fallback(documents);
   }
 
   return {
