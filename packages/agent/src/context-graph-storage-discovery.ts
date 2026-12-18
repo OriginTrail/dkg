@@ -154,6 +154,9 @@ export class ContextGraphStorageDiscovery {
   private readonly now: () => number;
   /** The checkpoint's records have been applied in this process. */
   private restored = false;
+  // Keep the current sweep moving even if an RPC has pruned an older block.
+  // Only the refresh frontier retries early, never the discovery cursor.
+  private retryRefresh = false;
 
   constructor(private readonly options: ContextGraphStorageDiscoveryOptions) {
     const pageSize = options.pageSize ?? CONTEXT_GRAPH_STORAGE_DISCOVERY_PAGE_SIZE;
@@ -343,7 +346,7 @@ export class ContextGraphStorageDiscovery {
       checkpoint = bound.checkpoint;
       const readCount = Number(range.nextId - fromId);
       if (readCount <= 0) break;
-      const applied = await this.applyRange(range, checkpoint, signal);
+      const applied = await this.applyRange(range, checkpoint, signal, true);
       discovered += applied.discovered;
       changed += applied.changed;
       checkpoint = await this.commit({
@@ -360,8 +363,9 @@ export class ContextGraphStorageDiscovery {
       checkpoint = await this.commit({
         ...checkpoint,
         refreshNextId: null,
-        lastRefreshAt: this.now(),
+        lastRefreshAt: this.retryRefresh ? null : this.now(),
       }, signal);
+      this.retryRefresh = false;
     }
     return Object.freeze({
       discovered,
@@ -407,6 +411,7 @@ export class ContextGraphStorageDiscovery {
     range: ContextGraphStorageRange,
     checkpoint: CheckpointV1,
     signal?: AbortSignal,
+    refreshing = false,
   ) {
     let discovered = 0;
     let changed = 0;
@@ -441,6 +446,10 @@ export class ContextGraphStorageDiscovery {
       // obligation if the next read advances beyond the competing height.
       if (result.checkpoint === 'retry-on-refresh' || result.checkpoint === 'defer') pending.add(record.contextGraphId);
       if (result.checkpoint === 'retry-on-refresh') continue;
+      if (refreshing && result.checkpoint === 'retry') {
+        this.retryRefresh = true;
+        continue;
+      }
       if (result.checkpoint === 'defer' || result.checkpoint === 'retry') {
         // The cursor and its rows commit together. Retry the first
         // unproven identity even if the process restarts before refresh.

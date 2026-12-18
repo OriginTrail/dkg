@@ -809,7 +809,7 @@ it.each(['unsubscribe', 'rebind'])('queues a single dormant reset behind a concu
   else expect(subscriptions.get(id)).toMatchObject({ onChainId: '77', lastReconciledOrdinal: 9 });
 });
 
-it('preserves a durable reset during ordinary saves between two subscription writes', async () => {
+it.each(['ordinary', 'strict'])('preserves a durable reset during %s saves between two subscription writes', async mode => {
   const { node, page, id, save, subscriptions, boot } = await setup();
   const slot = page.entries[0]!.contextGraphId;
   const bind = async (local: string) => {
@@ -832,7 +832,8 @@ it('preserves a durable reset during ordinary saves between two subscription wri
   try {
     await Promise.race([second, pass.then(() => { throw new Error('no second reset'); })]);
     expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(0);
-    await node.persistContextGraphSubscriptionState(id);
+    if (mode === 'strict') await node.persistDiscoveredContextGraphSubscriptionStrict(id, node.getSubscribedContextGraphs().get(id)!);
+    else await node.persistContextGraphSubscriptionState(id);
     expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(0);
   } finally { release(); await pass; }
   expect(subscriptions.get('second')).toMatchObject({ onChainId: slot, lastReconciledOrdinal: 0 });
@@ -879,6 +880,48 @@ it('joins overlapping live hints and an SDK lookup when only a subscription surv
   expect(read).toHaveBeenCalledOnce();
   expect(pin).toHaveBeenCalledOnce();
   expect(subscriptions.get(id)?.onChainId).toBeUndefined();
+});
+
+it('refreshes later rows even when the first historical block is unavailable', async () => {
+  const { node, chain, page, retired, store } = await setup(true);
+  const next = { ...page.entries[0]!, contextGraphId: '2', nameHash: ethers.id('later') };
+  const read = vi.mocked(chain.readContextGraphStorageRange).mockClear().mockResolvedValue({
+    ...page, entries: [retired, next], latestId: 2n, nextId: 3n,
+    anchorBlockNumber: page.anchorBlockNumber + 2, anchorBlockHash: ethers.id('later-block'),
+  });
+  const proof = vi.spyOn(chain, 'readContextGraphBlockHash').mockRejectedValue(new Error('pruned'));
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(await store.load()).toMatchObject({ entries: [
+    { observedAtBlock: page.anchorBlockNumber + 1 }, { contextGraphId: '2', nameHash: next.nameHash },
+  ] });
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 60_000 });
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(proof).toHaveBeenCalledTimes(2);
+});
+
+it.each(['unproved', 'proved', 'legacy'])('checks a cold opt-out before unbinding a saved subscription (%s)', async mode => {
+  const { node, id, page, chain, subscriptions, store, boot } = await setup();
+  const row = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!,
+    onChainHash: mode === 'legacy' ? undefined : ethers.id(id), lastReconciledOrdinal: 19 });
+  await node.persistDiscoveredContextGraphSubscriptionStrict(id, row);
+  await node.stop();
+  await store.save(undefined);
+  Reflect.set(chain, 'events', []);
+  const restored = await boot();
+  const slot = page.entries[0]!.contextGraphId;
+  expect(Reflect.get(restored, 'onChainContextGraphFacts').has(slot)).toBe(false);
+  // An admitted opt-out needs both the pinned row and the authority view.
+  if (mode === 'proved') Reflect.get(chain, 'contextGraphs').get(BigInt(slot)).nameHash = ethers.ZeroHash;
+  const entry = { ...page.entries[0]!, nameHash: null };
+  vi.mocked(chain.readContextGraphStorageRange).mockResolvedValue({ ...page, entries: [entry] });
+  const pin = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValue(
+    mode === 'proved' ? entry : page.entries[0]);
+  await restored.discoverContextGraphsFromStorage();
+  expect(pin).toHaveBeenCalledTimes(mode === 'legacy' ? 0 : 1);
+  const expected = mode === 'proved' ? undefined : slot;
+  expect(subscriptions.get(id)?.onChainId).toBe(expected);
+  expect(restored.getSubscribedContextGraphs().get(id)?.onChainId).toBe(expected);
+  expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(mode === 'proved' ? 0 : 19);
 });
 
 it('retries an unavailable historical hash before the generation interval expires', async () => {

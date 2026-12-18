@@ -33,7 +33,7 @@ import {
   type OnChainContextGraphFacts,
   type OnChainContextGraphObservation,
 } from './context-graph-storage-discovery.js';
-import { refutesOnChainBinding, refutesOptedOutBinding } from './context-graph-claim-proof.js';
+import { refutesObservedBinding } from './context-graph-claim-proof.js';
 import { compareSavedAnchor, proveContextGraphReplacement } from './context-graph-replacement-proof.js';
 import { resetObservedSubscription } from './context-graph-subscription-policy.js';
 import { resetReplacedGraphProgress } from './vm-reconcile-cursor-reset.js';
@@ -53,10 +53,9 @@ interface ObservationOptions {
 export class ContextGraphChainObservationMethods extends DKGAgentBase {
   // Subscription storage can be restored before the discovery checkpoint.
   hasRefutedSubscription(this: DKGAgent, incoming: ObservedOnChainContextGraphFacts): boolean {
-    if (incoming.nameHash == null) return false;
-    const hash = incoming.nameHash;
+    const previous = this.onChainContextGraphFacts.get(incoming.onChainId);
     for (const [id, row] of this.subscribedContextGraphs) {
-      if (refutesOnChainBinding(id, row, incoming.onChainId, hash, key => this.isWireIdKeyedSubscription(key))) return true;
+      if (refutesObservedBinding(id, row, incoming, previous?.nameHash, key => this.isWireIdKeyedSubscription(key))) return true;
     }
     return false;
   }
@@ -288,10 +287,8 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
       // name and access policy. They cannot authenticate a fork transition.
       return { isNew: false, changed: false };
     }
-    const refuted = (id: string, row: ContextGraphSub) => incoming.nameHash === null
-      ? refutesOptedOutBinding(row, incoming.onChainId, previous?.nameHash)
-      : incoming.nameHash !== undefined && refutesOnChainBinding(id, row, incoming.onChainId,
-        incoming.nameHash, key => this.isWireIdKeyedSubscription(key));
+    const refuted = (id: string, row: ContextGraphSub) =>
+      refutesObservedBinding(id, row, incoming, previous?.nameHash, key => this.isWireIdKeyedSubscription(key));
     if (options.source === 'event' && ((previous && onChainContextGraphIdentityDiffers(previous, incoming))
       || [...this.subscribedContextGraphs].some(([id, row]) => refuted(id, row)))) {
       // A live log is only a hint. A conflicting saved identity must go
@@ -338,7 +335,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     // legacy ontology claim that never carried a commitment.
     if (!replacedFork && incoming.nameHash === null) {
       for (const [localId, row] of this.subscribedContextGraphs) {
-        if (refutesOptedOutBinding(row, incoming.onChainId, previous?.nameHash)) {
+        if (refuted(localId, row)) {
           this.unbindSubscriptionOnChainId(localId, 'chain');
         }
       }

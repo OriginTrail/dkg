@@ -173,6 +173,16 @@ export function refutesOnChainBinding(
   return proveOnChainIdClaim(localId, onChainId, committed, isWireIdKeyedRow) === null;
 }
 
+/** An absent hash is no observation. A null hash is an explicit opt-out. */
+export function refutesObservedBinding(
+  id: string, row: { readonly onChainId?: string; readonly onChainHash?: string },
+  incoming: { readonly onChainId: string; readonly nameHash?: string | null },
+  previousNameHash: string | null | undefined, isWireId: IsWireIdKeyedRow,
+): boolean {
+  if (incoming.nameHash === null) return refutesOptedOutBinding(row, incoming.onChainId, previousNameHash);
+  return incoming.nameHash !== undefined && refutesOnChainBinding(id, row, incoming.onChainId, incoming.nameHash, isWireId);
+}
+
 /**
  * Whether the row keyed `localId` is the slot's name-hash row that never
  * recorded its hash: keyed by exactly the committed hash, bound to the slot,

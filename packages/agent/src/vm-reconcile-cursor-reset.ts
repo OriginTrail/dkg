@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { fenceSubscriptionReset, resetDormantBinding } from './context-graph-subscription-policy.js';
 import { withKeyedLocks } from '@origintrail-official/dkg-publisher';
-import { refutesOnChainBinding, refutesOptedOutBinding } from './context-graph-claim-proof.js';
+import { refutesObservedBinding } from './context-graph-claim-proof.js';
 import type { DKGAgent } from './dkg-agent.js';
 import type { ObservedOnChainContextGraphFacts, OnChainContextGraphFacts } from './context-graph-storage-discovery.js';
 import type { ContextGraphSub, ResolvedDKGAgentConfig, SelectedVmReconcileCursorRecord, SelectedVmReconcileCursorStore } from './dkg-agent-types.js';
@@ -88,9 +88,7 @@ export async function resetReplacedGraphProgress<T>({
     for (const [id, row] of subscriptions) {
       // The wire hash identifies the local graph. Only the numeric binding
       // belongs to the replaced slot and must be removed on a refutation.
-      const refuted = incoming.nameHash == null
-        ? incoming.nameHash === null && refutesOptedOutBinding(row, incoming.onChainId, previous?.nameHash)
-        : refutesOnChainBinding(id, row, incoming.onChainId, incoming.nameHash, key => agent.isWireIdKeyedSubscription(key));
+      const refuted = refutesObservedBinding(id, row, incoming, previous?.nameHash, key => agent.isWireIdKeyedSubscription(key));
       const reset = { ...row, lastReconciledOrdinal: 0, ...(refuted && { onChainId: undefined }) };
       next.set(id, reset);
       release.push(fenceSubscriptionReset(row, reset));
