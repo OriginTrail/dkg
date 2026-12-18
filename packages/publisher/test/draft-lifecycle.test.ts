@@ -7,7 +7,7 @@ import {
   type Quad,
 } from '@origintrail-official/dkg-storage';
 import {
-  DKG_GOSSIP_MAX_MESSAGE_BYTES,
+  DKG_GOSSIP_MAX_MESSAGE_BYTES, createOperationContext,
   TypedEventBus,
   generateEd25519Keypair,
   contextGraphAssertionUri,
@@ -220,6 +220,32 @@ describe('Working Memory Assertion Lifecycle', () => {
   beforeEach(async () => {
     store = new OxigraphStore();
     publisher = await createPublisher();
+  });
+
+  it('defers graph-wide SWM cleanup until the pinned ACK and submission complete', async () => {
+    const graph = new GraphManager(store).sharedMemoryUri(CG_ID, 'sales');
+    await store.insert([{ graph, subject: 'urn:pinned', predicate: 'urn:title', object: '"offer"' }]);
+    const clear = (scope: string) => publisher.clearRemainingSharedMemory(CG_ID, scope, createOperationContext('publishFromSWM'));
+    let release!: () => void, admitted!: () => void;
+    const ack = new Promise<void>(resolve => { release = resolve; });
+    const waiting = new Promise<void>(resolve => { admitted = resolve; });
+    const order: string[] = [];
+    const pin = publisher.withPinnedAssertionPublish(CG_ID, ASSERTION_NAME, AGENT, 'sales', 'urn:asset:7', async () => {
+      admitted();
+      await ack;
+      expect(await store.countQuads(graph)).toBe(1);
+      order.push('submitted');
+    });
+    await waiting;
+    const cleanup = clear('sales').then(() => order.push('cleared'));
+    try {
+      await clear('other');
+      expect(order).toEqual([]);
+      expect(await store.countQuads(graph)).toBe(1);
+    } finally { release(); }
+    await Promise.all([pin, cleanup]);
+    expect(order).toEqual(['submitted', 'cleared']);
+    expect(await store.countQuads(graph)).toBe(0);
   });
 
   it('preserves the marker on failed pinned submit and serializes consumption before a later promotion', async () => {

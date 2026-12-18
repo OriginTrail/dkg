@@ -163,10 +163,13 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     if (!(error instanceof KaPublishCommandError)) throw error;
     expect(error.intent).toBe(intent);
     expect(error).toMatchObject({ ...failed, step: 'publish', outcome: 'unknown' });
-    const receipt = { ...PENDING_OBLIGATION, recovery: { ...PENDING_OBLIGATION.recovery,
+    const receipt = { ...SIGNED_PENDING_OBLIGATION, recovery: { ...SIGNED_PENDING_OBLIGATION.recovery,
       contextGraphId: intent.contextGraphId, assertionCoordinate: intent.kaName, subGraphName: intent.subGraphName } };
     await expect(resumeKaPublish(async () => ({ ...failed, stdout: JSON.stringify(receipt) }), intent))
       .rejects.toMatchObject({ intent, outcome: 'confirmed', receipt });
+    const other = { ...receipt, recovery: { ...receipt.recovery, seal: PENDING_OBLIGATION.recovery.seal } };
+    await expect(resumeKaPublish(async () => ({ ...failed, stdout: JSON.stringify(other) }), intent))
+      .rejects.toMatchObject({ intent, outcome: 'unknown', receipt: undefined });
     await expect(resumeKaPublish(async () => ({ ...failed, stdout: JSON.stringify({ ...receipt, txHash: '' }) }), intent))
       .rejects.toMatchObject({ intent, outcome: 'unknown', receipt: undefined });
     const timeout = new Error('timeout');

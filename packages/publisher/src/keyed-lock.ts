@@ -114,3 +114,34 @@ export function withSwmPublishStepLock<T>(
   lane.tail = result.then(() => {}, () => {});
   return result;
 }
+
+// Admission and destructive cleanup share a short gate. Separate assets in
+// one scope may submit concurrently. A clear waits for all admitted pins,
+// including their remaining ACK writes, and queues new pins behind itself.
+const activePins = new WeakMap<Writers, Map<string, Set<Promise<void>>>>();
+
+export async function withPinnedSwmScope<T>(locks: Writers, scope: string, publish: () => Promise<T>) {
+  let release!: () => void;
+  const finished = new Promise<void>(resolve => { release = resolve; });
+  let scopes = activePins.get(locks);
+  if (!scopes) activePins.set(locks, scopes = new Map());
+  const pins = await withKeyedLocks(locks, ['swm-clear:' + scope], async () => {
+    let pending = scopes.get(scope);
+    if (!pending) scopes.set(scope, pending = new Set());
+    pending.add(finished);
+    return pending;
+  });
+  try { return await publish(); }
+  finally {
+    pins.delete(finished);
+    if (!pins.size) scopes.delete(scope);
+    release();
+  }
+}
+
+export function withSwmScopeClear(locks: Writers, scope: string, clear: () => Promise<void>) {
+  return withKeyedLocks(locks, ['swm-clear:' + scope], async () => {
+    await Promise.all(activePins.get(locks)?.get(scope) ?? []);
+    await clear();
+  });
+}

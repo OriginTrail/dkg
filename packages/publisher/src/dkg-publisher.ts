@@ -43,7 +43,7 @@ import { skolemizeByEntity, skolemizeKnowledgeAsset, skolemizeKnowledgeAssetPart
 import { rejectUserAuthoredProtocolMetadata } from './protocol-metadata.js';
 import { assertNoKnowledgeAssetPayloadNamedGraphs } from './knowledge-asset-graph-policy.js';
 import type { PreparedSwmObservation } from './ordinary-swm-observation.js';
-import { swmKaWriteLockKey, withKeyedLocks, withPinnedSwmLock, withSwmPublishStepLock } from './keyed-lock.js';
+import { swmKaWriteLockKey, withKeyedLocks, withPinnedSwmLock, withPinnedSwmScope, withSwmScopeClear, withSwmPublishStepLock } from './keyed-lock.js';
 import { tagPromoteStep } from './promote-step-tag.js';
 import {
   classifyExactSwmGraphReplaceFailure,
@@ -1583,8 +1583,9 @@ export class DKGPublisher implements Publisher {
     // Promotion takes the named lifecycle lock before the per-KA writer
     // lock. Keep that order and fence gossip and synchronization as well.
     return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName,
-      () => withPinnedSwmLock(this.writeLocks, swmKaWriteLockKey(contextGraphId, subGraphName, kaUal),
-        owner => submit(() => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName), owner)));
+      () => withPinnedSwmScope(this.writeLocks, this.graphManager.sharedMemoryUri(contextGraphId, subGraphName),
+        () => withPinnedSwmLock(this.writeLocks, swmKaWriteLockKey(contextGraphId, subGraphName, kaUal),
+          owner => submit(() => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName), owner))));
   }
 
   private withAssertionLifecycleWriteLock<T>(
@@ -7379,17 +7380,19 @@ export class DKGPublisher implements Publisher {
     ctx: OperationContext,
   ): Promise<void> {
     const swmGraph = this.graphManager.sharedMemoryUri(contextGraphId, subGraphName);
-    const swmMetaGraph = this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName);
-    const swmOwnershipKey = subGraphName ? `${contextGraphId}\0${subGraphName}` : contextGraphId;
-    let remainingCount = 0;
-    for (const graph of await this.swmGraphsUnder(swmGraph)) {
-      remainingCount += await this.store.deleteByPattern({ graph });
-    }
-    const remainingMetaCount = await this.store.deleteByPattern({ graph: swmMetaGraph });
-    if (remainingCount > 0 || remainingMetaCount > 0) {
-      this.log.info(ctx, `Cleared remaining SWM content: ${remainingCount} triples, ${remainingMetaCount} meta`);
-    }
-    this.sharedMemoryOwnedEntities.delete(swmOwnershipKey);
+    return withSwmScopeClear(this.writeLocks, swmGraph, async () => {
+      const swmMetaGraph = this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName);
+      const swmOwnershipKey = subGraphName ? `${contextGraphId}\0${subGraphName}` : contextGraphId;
+      let remainingCount = 0;
+      for (const graph of await this.swmGraphsUnder(swmGraph)) {
+        remainingCount += await this.store.deleteByPattern({ graph });
+      }
+      const remainingMetaCount = await this.store.deleteByPattern({ graph: swmMetaGraph });
+      if (remainingCount > 0 || remainingMetaCount > 0) {
+        this.log.info(ctx, `Cleared remaining SWM content: ${remainingCount} triples, ${remainingMetaCount} meta`);
+      }
+      this.sharedMemoryOwnedEntities.delete(swmOwnershipKey);
+    });
   }
 
   /**

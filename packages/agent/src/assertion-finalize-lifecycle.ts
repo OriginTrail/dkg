@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ASSERTION_SEAL_PREDICATES, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError } from '@origintrail-official/dkg-core';
 import { resolveAssertionReadAuthor, readAssertionLifecycleCandidates, KA_ID_PRED, RESERVED_UAL_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { parseFinalizeGuard } from './finalize-guard.js';
 import type { PublicFinalizeOptions } from './assertion-finalize-types.js';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
@@ -56,7 +57,8 @@ export function snapshotFinalizeOptions(options: PublicFinalizeOptions = {}): Pu
     preSignedAuthorAttestation: signed } = options;
   const copy = (bytes: Uint8Array) => bytes instanceof Uint8Array ? new Uint8Array(bytes) : bytes;
   return {
-    agentAddress, subGraphName, guard, authorAgentAddress, authorSignTypedData, schemeVersion,
+    agentAddress, subGraphName, authorAgentAddress, authorSignTypedData, schemeVersion,
+    guard: guard === undefined ? undefined : parseFinalizeGuard(guard),
     preSignedAuthorAttestation: signed && {
       address: signed.address, reservedKaId: signed.reservedKaId,
       signature: { r: copy(signed.signature.r), vs: copy(signed.signature.vs) },

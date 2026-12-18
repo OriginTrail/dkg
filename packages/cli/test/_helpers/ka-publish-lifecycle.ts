@@ -76,7 +76,7 @@ interface PendingCatalogReceipt extends Record<string, unknown> {
   blockNumber: number;
 }
 
-function pendingReceipt(stdout: string): PendingCatalogReceipt | undefined {
+function pendingReceipt(stdout: string, intent?: KaPublishIntent): PendingCatalogReceipt | undefined {
   let response;
   try { response = parseLastJsonBlock(stdout); }
   catch { return undefined; }
@@ -84,6 +84,15 @@ function pendingReceipt(stdout: string): PendingCatalogReceipt | undefined {
     || response.catalogObligationPending !== true || typeof response.txHash !== 'string'
     || !/^0x[0-9a-f]{64}$/i.test(response.txHash) || typeof response.blockNumber !== 'number'
     || !Number.isSafeInteger(response.blockNumber) || response.blockNumber < 0) return undefined;
+  if (intent) {
+    const recovery = response.recovery;
+    const seal = recovery?.seal;
+    if (recovery?.contextGraphId !== intent.contextGraphId || recovery.assertionCoordinate !== intent.kaName
+      || (recovery.subGraphName ?? undefined) !== intent.subGraphName
+      || recovery.transactionHash !== response.txHash || recovery.blockNumber !== response.blockNumber
+      || seal?.reservedKaId !== String(intent.reservedKaId) || typeof seal.authorAddress !== 'string'
+      || seal.authorAddress.toLowerCase() !== intent.author.toLowerCase()) return undefined;
+  }
   return response as PendingCatalogReceipt;
 }
 
@@ -217,7 +226,7 @@ async function submit(runCli: (args: string[]) => Promise<CliResult>, scope: Cre
   }
   // The transaction is final even though recording the catalog obligation failed.
   // Keep the complete observation payload so callers can recover without republishing.
-  const receipt = pendingReceipt(published.stdout);
+  const receipt = pendingReceipt(published.stdout, intent);
   throw new KaPublishCommandError('publish', kaName, published, intent, receipt ? 'confirmed' : 'unknown', undefined, receipt);
 }
 
