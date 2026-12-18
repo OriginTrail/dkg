@@ -172,10 +172,21 @@ describe('targeted Context Graph read precondition', () => {
         const start=performance.now();
         const reply=await request('agent',target);
         times.push(performance.now()-start);
-        if (target===path) {
-          if (reply.status===503) failures++;
-          else expect(reply.body.accessPolicy).toBe('private');
-        } else expect(reply.body.contextGraphs[0]).toEqual(incomplete);
+        if (target === path && i === 10) {
+          expect(reply).toMatchObject({ status: 503, body: { retryable: true } });
+          failures++;
+          continue;
+        }
+        expect(reply.status).toBe(200);
+        if (target === path) {
+          expect(reply.body).toEqual({
+            contextGraphId: graphId, callerAgentAddress: caller, canRead: true, onChainId: '22',
+            accessPolicy: 'private', authority: 'registered-chain', elapsedMs: expect.any(Number),
+          });
+        } else {
+          expect(reply.body.contextGraphs).toHaveLength(1001);
+          expect(reply.body.contextGraphs[0]).toEqual(incomplete);
+        }
       }
       times.sort((a,b)=>a-b);
       console.log(JSON.stringify({mode:target===path?'exact':'discovery',samples:times.length,
@@ -227,6 +238,25 @@ describe('targeted Context Graph read precondition', () => {
     } as any, encodeURIComponent(graphId));
     return { req, res, done };
   }
+  it('rejects a late second grant before the delayed timeout callback runs', async () => {
+    vi.useFakeTimers();
+    try {
+      let signal!: AbortSignal;
+      agent.resolveCallerReadEvidence.mockResolvedValueOnce(allowed)
+        .mockImplementationOnce(async (_id, _caller, observed) => {
+          signal = observed;
+          vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 5001);
+          return allowed;
+        });
+      const { res, done } = directRequest();
+      await done;
+      expect(agent.resolveCallerReadEvidence).toHaveBeenCalledTimes(2);
+      expect(signal.aborted).toBe(false);
+      expect(res.writeHead).toHaveBeenCalledWith(503, expect.anything());
+      expect(JSON.parse(res.end.mock.calls[0][0])).toMatchObject({ retryable: true });
+    } finally { vi.restoreAllMocks(); vi.useRealTimers(); }
+  });
+
   it('shares one deadline across both reads and ignores a late second grant', async () => {
     vi.useFakeTimers();
     try {

@@ -252,14 +252,21 @@ async function resolveFromLiveAuthority(
     );
     return { kind: 'unavailable', reason: 'chain-access-policy-timeout', detail };
   }
-  const authority = read.value;
+  const state = normalizeLiveAuthority(read.value);
+  if (state.kind === 'available') dependencies.cacheAccessPolicy(onChainId, state.accessPolicy);
+  return state;
+}
+
+/** Normalize anchored and numeric tuples identically. Cache and fallback policy belong to the reader. */
+export function normalizeLiveAuthority(
+  authority: ContextGraphLiveAuthority | null,
+): LiveOnChainAccessPolicyState | { kind: 'inactive' } {
   if (authority === null || authority.active !== true) {
     return authority === null || authority.active === false
       ? { kind: 'inactive' } : { kind: 'unavailable', reason: 'chain-access-policy-unknown' };
   }
   const policy = authority.accessPolicy;
   if (policy === 0 || policy === 1) {
-    dependencies.cacheAccessPolicy(onChainId, policy);
     // The roster travels only with a PRIVATE policy - a public graph has no
     // roster consumer. It is passed through untouched: the resolver owns roster
     // validation, and a malformed roster must stay the TERMINAL

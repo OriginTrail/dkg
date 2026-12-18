@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ContextGraphLiveAuthorityUnsupportedError } from '../src/chain-adapter.js';
 import { CONTEXT_GRAPH_AUTHORITY_FUNNEL_RPC_CONSUMER } from
   '../src/context-graph-authority-rpc-sites.js';
+import { makeClient } from './rpc-failover-test-helpers.js';
 import { fixture } from './context-graph-name-hash-reverse-resolution.fixtures.js';
 
 const MEMBER = '0x00000000000000000000000000000000000000a1';
@@ -41,6 +42,35 @@ describe('EVM adapter: one-read live context graph authority', () => {
     }
     await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).rejects.toThrow('name changed');
     expect(send).toHaveBeenCalledTimes(3);
+  });
+
+  it('restarts both canonical reads on the backup after a primary roster failure', async () => {
+    const { adapter } = fixture();
+    const hash = '0x' + 'ab'.repeat(32);
+    const abi = new ethers.Interface([
+      'function getNameHash(uint256) view returns (bytes32)',
+      'function getContextGraph(uint256) view returns (address owner, address[] participantAgents, uint256 metadataBatchId, bool active, uint256 createdAt, uint8 accessPolicy, uint8 publishPolicy, address publishAuthority, uint256 publishAuthorityAccountId)',
+    ]);
+    adapter.contracts.contextGraphStorage.interface = abi;
+    const provider = (byte: string) => ({
+      getBlock: vi.fn(async () => ({ hash: '0x' + byte.repeat(32) })),
+      send: vi.fn().mockResolvedValueOnce(abi.encodeFunctionResult('getNameHash', [hash])),
+    });
+    const primary = provider('11');
+    const backup = provider('22');
+    primary.send.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' }));
+    backup.send.mockResolvedValueOnce(abi.encodeFunctionResult('getContextGraph', [OTHER, [MEMBER], 0, true, 1, 1, 0, OTHER, 0]));
+    const rpc = makeClient([primary, backup], ['https://primary.example', 'https://backup.example']);
+    adapter.readTipProvider = rpc.read.bind(rpc);
+    await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).resolves.toMatchObject({ active: true, accessPolicy: 1 });
+    for (const [node, byte] of [[primary, '11'], [backup, '22']] as const) {
+      expect(node.getBlock).toHaveBeenCalledWith('latest');
+      expect(node.send.mock.calls.map(([, [call, anchor]]) => [call.data, anchor])).toEqual(
+        ['getNameHash', 'getContextGraph'].map(method => [
+          abi.encodeFunctionData(method, [7n]), { blockHash: '0x' + byte.repeat(32), requireCanonical: true },
+        ]),
+      );
+    }
   });
 
   it('cancels queued participant reads before the storage contract can be called', async () => {

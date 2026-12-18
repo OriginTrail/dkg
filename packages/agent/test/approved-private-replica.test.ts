@@ -3046,7 +3046,7 @@ describe('approved member read while its own proof is disturbed', () => {
       return new Map([[key, 106n]]);
     });
     Object.assign(Reflect.get(receiver, 'chain'), {
-      resolveContextGraphIdsByNameHashes: lookup, getContextGraphLiveAuthority: live,
+      resolveContextGraphIdsByNameHashes: lookup, getNamedContextGraphLiveAuthority: live,
     });
     try {
       await expect(receiver.resolveCallerReadEvidence(CONTEXT_GRAPH_ID, memberAddress, new AbortController().signal))
@@ -3066,7 +3066,7 @@ describe('approved member read while its own proof is disturbed', () => {
     let current: bigint | null = null;
     const lookup = vi.fn(async ([key]: string[]) => new Map([[key, current]]));
     Object.assign(Reflect.get(fixture.receiver, 'chain'), {
-      resolveContextGraphIdsByNameHashes: lookup, getContextGraphLiveAuthority: live,
+      resolveContextGraphIdsByNameHashes: lookup, getNamedContextGraphLiveAuthority: live,
     });
     const observe = () => fixture.receiver.resolveCallerReadEvidence(
       CONTEXT_GRAPH_ID, fixture.memberAddress, new AbortController().signal,

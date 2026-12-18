@@ -273,7 +273,8 @@ export async function resolveContextGraphReadAuthorityResolution(
 ): Promise<ContextGraphReadAuthorityResolution> {
   const result = await resolveNativeReadOutcome(input);
   if (result.outcome !== 'allowed') return { decision: result };
-  const { accessPolicy: _policy, registration, ...decision } = result;
+  const { accessPolicy: _policy, registration, replicaExpiry: _expiry, ...decision } =
+    { replicaExpiry: undefined, ...result };
   return registration ? { decision, registration } : { decision };
 }
 

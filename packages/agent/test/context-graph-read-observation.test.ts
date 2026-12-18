@@ -58,6 +58,7 @@ function replica() {
       resolveContextGraphIdByNameHash: vi.fn().mockResolvedValue(null),
       resolveContextGraphIdsByNameHashes: vi.fn(async ([key]: string[]) => new Map([[key, await lookup()]])),
       getContextGraphLiveAuthority: live,
+      getNamedContextGraphLiveAuthority: vi.fn((_slot: bigint, _hash: string, opts: unknown) => live(_slot, opts)),
     },
     resolveContextGraphReadAuthority: QueryMethods.prototype.resolveContextGraphReadAuthority,
     resolveContextGraphRegistrationBinding: vi.fn(),
@@ -89,6 +90,35 @@ function replica() {
   return { api, check, lookup, live };
 }
 
+it('requires same-block authority for named graphs even if separate reads would grant', async () => {
+  const { api, check, live, lookup } = replica();
+  api.contextGraphNameCommitment = () => NAME_HASH;
+  lookup.mockResolvedValue(22n);
+  Reflect.deleteProperty(api.chain, 'getNamedContextGraphLiveAuthority');
+  expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'chain-access-policy-unknown' });
+  expect(live).not.toHaveBeenCalled();
+  api.discovery.mockResolvedValue({ kind: 'registered', provenance: 'numeric-id', onChainId: 22n });
+  expect(await check('22')).toMatchObject({ outcome: 'ok', onChainId: 22n });
+});
+
+it.each(['private-roster', 'plaintext'])('withholds a legacy grant when the second gate observes %s', async kind => {
+  const { api, check } = replica();
+  api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
+  api.discovery.mockResolvedValue({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
+  const transport = vi.fn().mockResolvedValue({ kind, participantAgents: [caller] });
+  for (let i = 0; i < 3; i++) transport.mockResolvedValueOnce({ kind: 'legacy-unregistered' });
+  Object.assign(api, {
+    isPrivateContextGraph: async () => true, getExplicitAccessPolicy: async () => 'private',
+    getContextGraphAgentGateAddresses: WorkspaceCryptoMethods.prototype.getContextGraphAgentGateAddresses,
+    resolveContextGraphAgentGateAuthority: Reflect.get(WorkspaceCryptoMethods.prototype, 'resolveContextGraphAgentGateAuthority'),
+    resolveSwmTransportAuthority: transport,
+    contextGraphMetaProjection: { peerGateRevision: { read: () => 1 } },
+    getCgMeta: async () => ({ allowedAgents: [caller], participantAgents: [], revokedAgents: [] }),
+  });
+  expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'local-agent-authority-unavailable' });
+  expect(transport).toHaveBeenCalledTimes(4);
+});
+
 it('never falls back to an unrelated live roster after a named snapshot fails', async () => {
   const { api, check, live, lookup } = replica();
   api.contextGraphNameCommitment = () => NAME_HASH;
@@ -98,6 +128,11 @@ it('never falls back to an unrelated live roster after a named snapshot fails', 
   Object.assign(api.chain, { getNamedContextGraphLiveAuthority: named });
   expect(await check()).toMatchObject({ outcome: 'unavailable' });
   expect(named).toHaveBeenCalledWith(22n, NAME_HASH.toLowerCase(), expect.anything());
+  named.mockResolvedValueOnce({ active: true, accessPolicy: 1 });
+  expect(await check()).toMatchObject({ outcome: 'unavailable' });
+  named.mockResolvedValueOnce({ active: true, accessPolicy: 0, participantAgents: [] })
+    .mockResolvedValueOnce({ active: true, accessPolicy: 0, participantAgents: [] });
+  expect(await check()).toMatchObject({ outcome: 'ok', accessPolicy: 'public' });
   expect(await check()).toMatchObject({ outcome: 'ok', authority: 'registered-chain', onChainId: 22n });
   expect(live).not.toHaveBeenCalled();
 });
@@ -159,7 +194,7 @@ it('confirms an inactive finalized name at its current slot before classifying l
   lookup.mockResolvedValue(37n);
   live.mockResolvedValueOnce({ active: false, accessPolicy: 1, participantAgents: [] });
   expect(await check(LOCAL_ID)).toEqual({ outcome: 'refused' });
-  expect(live).toHaveBeenCalledWith(37n, expect.objectContaining({ freshness: 'live' }));
+  expect(api.chain.getNamedContextGraphLiveAuthority).toHaveBeenCalledWith(37n, NAME_HASH.toLowerCase(), expect.objectContaining({ signal: expect.any(AbortSignal) }));
   live.mockRejectedValueOnce(new Error('probe unanswered'));
   expect(await check(LOCAL_ID)).toMatchObject({ outcome: 'unavailable' });
   expect(live).toHaveBeenCalledTimes(2);

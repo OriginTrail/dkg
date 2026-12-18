@@ -110,6 +110,19 @@ describe('bulk evidence invalidates conflicting scalar name-hash evidence', () =
     expect(source.invalidate).not.toHaveBeenCalled();
   });
 
+  it('restarts concurrent scalar waiters on fresh read-access evidence without returning stale misses', async () => {
+    const { source, resolver, scalar } = cacheFixture();
+    const stale = deferred<bigint | null>();
+    source.resolve.mockImplementationOnce(() => stale.promise).mockImplementationOnce(() => stale.promise)
+      .mockResolvedValue(66n);
+    const pending = Promise.all(requestClasses.map(requestClass => scalar(NAME_HASH, requestClass)));
+    await vi.waitFor(() => expect(source.resolve).toHaveBeenCalledTimes(2));
+    expect((await resolver.resolveMany([NAME_HASH], undefined, true)).get(NAME_HASH)).toBe(66n);
+    stale.resolve(null);
+    await expect(pending).resolves.toEqual([66n, 66n]);
+    expect(source.resolve).toHaveBeenCalledTimes(4);
+  });
+
   it('rejects late scalar misses even when both physical loaders ignore cancellation', async () => {
     const { source, resolver, scalar } = cacheFixture();
     const stale = deferred<bigint | null>();

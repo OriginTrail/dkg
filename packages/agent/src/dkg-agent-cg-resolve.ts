@@ -50,7 +50,7 @@ import { finalizedAuthorityColdResolutionOf } from './finalized-authority-cold-r
 import type { ContextGraphRegistrationBinding } from './dkg-agent-cg-registry.js';
 import { runBoundedOperation } from './bounded-operation.js';
 import type { ContextGraphAuthorityReadMode, RegisteredContextGraphAuthority } from './registered-context-graph-authority.js';
-import type { LiveOnChainAccessPolicyState } from './internal/context-graph-authority/context-graph-access-policy.js';
+import { normalizeLiveAuthority, type LiveOnChainAccessPolicyState } from './internal/context-graph-authority/context-graph-access-policy.js';
 import { resolveFinalizedOnChainAccessPolicyState } from './internal/context-graph-authority/finalized-context-graph-access-policy.js';
 import { resolveFinalizedContextGraphNameBindingV1 } from './internal/context-graph-authority/finalized-context-graph-binding.js';
 /** Outcome of one bounded finalized authority snapshot read for a numeric id. */
@@ -1193,18 +1193,21 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
       try {
         const name = registration.liveNameHash;
         const namedRead = name && this.chain.getNamedContextGraphLiveAuthority;
+        if (name && !namedRead) {
+          return { kind: 'unavailable', onChainId, reason: 'chain-access-policy-unknown' };
+        }
         if (name && namedRead) {
           const facts = await runBoundedOperation(
             signal => namedRead.call(this.chain, onChainId, name, { signal }),
             { signal: options.signal, label: 'named Context Graph authority',
               timeoutMs: chainAuthorityReadBudgetsOf(this).requestTimeoutMs },
           );
-          if (facts.active === false) return { kind: 'inactive', onChainId };
-          if (facts.active !== true || (facts.accessPolicy !== 0 && facts.accessPolicy !== 1)
-            || !Array.isArray(facts.participantAgents)) {
+          accessPolicyState = normalizeLiveAuthority(facts);
+          // A separate roster call could describe a different fork.
+          if (accessPolicyState.kind === 'available' && accessPolicyState.accessPolicy === 1
+            && !Array.isArray(accessPolicyState.participantAgents)) {
             return { kind: 'unavailable', onChainId, reason: 'chain-access-policy-unknown' };
           }
-          accessPolicyState = { kind: 'available', accessPolicy: facts.accessPolicy, participantAgents: facts.participantAgents };
         } else {
           accessPolicyState = await this.resolveLiveOnChainAccessPolicyState(
             onChainId.toString(), createOperationContext('system'),

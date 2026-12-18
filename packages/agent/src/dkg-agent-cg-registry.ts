@@ -514,7 +514,7 @@ export async function resolveRegistryBinding(
     }
     const lookup = chain.resolveContextGraphIdsByNameHashes;
     if (!lookup) return unavailable;
-    const result = await runBoundedOperation(signal => lookup.call(chain, [key], { signal }), budget);
+    const result = await runBoundedOperation(signal => lookup.call(chain, [key], { signal, retryConcurrentScalars: true }), budget);
     const { registeredNames } = await validateRegistrationBatch([key], result, options.signal);
     const current = registeredNames.get(key);
     if (binding.kind === 'registered') return current === binding.onChainId ? { ...binding, liveNameHash: key } : unavailable;

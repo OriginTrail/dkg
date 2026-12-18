@@ -800,7 +800,7 @@ export class QueryMethods extends DKGAgentBase {
       return resolveNativeReadOutcome({
         ...input, callerOnly: true,
         getLocalAgentGate: () => withRpcUsageSite(CG_AUTH_RPC_SITES.readLocalGate,
-          () => this.getContextGraphAgentGateAddresses(id, { signal, requireAvailable: true })),
+          () => this.getContextGraphAgentGateAddresses(id, { signal, requireAvailable: true, requireLocalGate: true })),
         getRegisteredAuthority: () => withRpcUsageSite(CG_AUTH_RPC_SITES.readRegistered,
           () => this.resolveCurrentRegisteredAuthority(id, registration())),
       });

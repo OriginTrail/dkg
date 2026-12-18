@@ -413,14 +413,19 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
   protected async resolveContextGraphAgentGateAuthority(
     this: DKGAgent,
     contextGraphId: string,
-    options: { signal?: AbortSignal } = {},
+    options: { requireLocalGate?: boolean; signal?: AbortSignal } = {},
   ): Promise<ContextGraphAgentGateAuthority> {
     return withRpcUsageSite(CG_AUTH_RPC_SITES.gate, () => resolveContextGraphAgentGateAuthorityDecision({
       contextGraphId,
-      getTransportAuthority: () => this.resolveSwmTransportAuthority(
-        contextGraphId,
-        { signal: options.signal },
-      ),
+      getTransportAuthority: async () => {
+        const authority = await this.resolveSwmTransportAuthority(contextGraphId, { signal: options.signal });
+        // Strict legacy observations cannot attribute a newly authoritative
+        // grant to the local roster. Check both sides of the metadata read.
+        if (options.requireLocalGate && (authority.kind === 'private-roster' || authority.kind === 'plaintext')) {
+          throw new Error('Graph authority changed during legacy access check');
+        }
+        return authority;
+      },
       readRosterRevision: () => this.contextGraphMetaProjection.peerGateRevision.read(contextGraphId),
       getLegacyMeta: () => this.getCgMeta(contextGraphId, { signal: options.signal }),
       getSubscriptionAgents: () => (
@@ -433,7 +438,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
   async getContextGraphAgentGateAddresses(
     this: DKGAgent,
     contextGraphId: string,
-    options: { signal?: AbortSignal; requireAvailable?: boolean } = {},
+    options: { requireLocalGate?: boolean; signal?: AbortSignal; requireAvailable?: boolean } = {},
   ): Promise<string[] | null> {
     const authority = await this.resolveContextGraphAgentGateAuthority(contextGraphId, options);
     if (authority.kind === 'ungated') return null;
