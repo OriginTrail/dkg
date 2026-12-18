@@ -8,6 +8,7 @@ import {
 } from '../src/sync/backpressure.js';
 import { VmReconcileSchedulingRuntime } from '../src/vm-reconcile-dispatcher.js';
 import { createVmRecoveryHostHarness } from './_helpers/vm-recovery-host.js';
+import { establishCleanAbsenceBackoff } from './_helpers/vm-recovery-rotation.js';
 
 const preferred = '12D3KooWLocalAdmissionACore';
 const fallback = '12D3KooWLocalAdmissionZCore';
@@ -125,7 +126,7 @@ describe('VM recovery under node-local admission pressure', () => {
       expect(persist).not.toHaveBeenCalled();
       expect(runtime.snapshot()).toMatchObject({ active: 0, queued: 0 });
       expect(getSyncBackpressureSnapshot()).toMatchObject({ inflight: 1, queued: 0, limit: 1, queueLimit: 0 });
-      for (const record of h.internals.vmReconcileRotationState.values()) {
+      for (const record of h.internals.vmReconcileRotationPolicy.inspection.values()) {
         expect([...record.attemptedPeerIds]).toEqual([]);
         expect([...record.cleanAbsentPeerIds]).toEqual([]);
         expect(record.phase).toBe('collecting');
@@ -228,7 +229,7 @@ describe('VM recovery under node-local admission pressure', () => {
       const result = await h.run();
       expect(result.localAdmissionDeferred).not.toBe(true);
       expect(result.attemptedOrdinals).toEqual([0]);
-      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+      const record = h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[0]!))!;
       expect([...record.attemptedPeerIds]).toEqual([preferred]);
       expect([...record.cleanAbsentPeerIds]).toEqual(disposition === 'clean-absent' ? [preferred] : []);
     } finally { await h.agent.stop(); }
@@ -246,7 +247,7 @@ describe('VM recovery under node-local admission pressure', () => {
     try {
       const result = await h.run();
       expect(result).toMatchObject({ localAdmissionDeferred: true, attemptedOrdinals: [] });
-      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+      const record = h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[0]!))!;
       expect(record.attemptedPeerIds.size).toBe(0);
       expect(record.lastAttemptedPeerId).toBeUndefined();
       expect(record.failures).toBe(0);
@@ -256,7 +257,7 @@ describe('VM recovery under node-local admission pressure', () => {
   it('retains an admitted attempt with zero diagnostic progress', async () => {
     const h = await harness(1);
     h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (_peer, _cg, _uals, options) => {
-      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+      const record = h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[0]!))!;
       expect(record.attemptedPeerIds.size).toBe(0);
       options?.onWorkStarted?.();
       expect([...record.attemptedPeerIds]).toEqual([preferred]);
@@ -266,7 +267,7 @@ describe('VM recovery under node-local admission pressure', () => {
       const result = await h.run();
       expect(result.localAdmissionDeferred).not.toBe(true);
       expect(result.attemptedOrdinals).toEqual([0]);
-      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+      const record = h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[0]!))!;
       expect([...record.attemptedPeerIds]).toEqual([preferred]);
       expect(record.cleanAbsentPeerIds.size).toBe(0);
     } finally { await h.agent.stop(); }
@@ -276,39 +277,33 @@ describe('VM recovery under node-local admission pressure', () => {
     const h = await harness(1);
     let replacement: unknown;
     h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async () => {
-      const key = h.internals.vmReconcileRotationSlotKey(h.targets[0]!);
-      const old = h.internals.vmReconcileRotationState.get(key)!;
-      const newer = { ...old, attemptedPeerIds: new Set([fallback]),
-        cleanAbsentPeerIds: new Set([fallback]), lastAttemptedPeerId: fallback,
-        collectionDeadlineAt: old.collectionDeadlineAt + 100, failures: 7 };
-      h.internals.vmReconcileRotationState.set(key, newer);
-      replacement = newer;
+      const policy = h.internals.vmReconcileRotationPolicy;
+      policy.forget(h.targets[0]!);
+      replacement = establishCleanAbsenceBackoff(policy, h.targets[0]!, [preferred, fallback]);
       return { admission: 'local-admission-deferred', disposition: 'incomplete', result: emptyResult() };
     };
     try {
       const result = await h.run();
       expect(result.localAdmissionDeferred).toBe(true);
-      const current = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+      const current = h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[0]!))!;
       expect(current).toBe(replacement);
-      expect([...current.attemptedPeerIds]).toEqual([fallback]);
-      expect([...current.cleanAbsentPeerIds]).toEqual([fallback]);
+      expect([...current.attemptedPeerIds]).toEqual([preferred, fallback]);
+      expect([...current.cleanAbsentPeerIds]).toEqual([preferred, fallback]);
       expect(current.lastAttemptedPeerId).toBe(fallback);
-      expect(current.failures).toBe(7);
+      expect(current).toMatchObject({ phase: 'backoff', backoffKind: 'clean-absence', failures: 1 });
     } finally { await h.agent.stop(); }
   });
 
   it('does not install an attempt over another marker when local admission defers', async () => {
     const h = await harness(1);
     h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async () => {
-      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
-      record.lastAttemptedPeerId = fallback;
-      record.collectionDeadlineAt += 100;
-      record.attemptedPeerIds.add(fallback);
+      const record = h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[0]!))!;
+      h.internals.vmReconcileRotationPolicy.recordAttempt(h.targets[0]!, fallback, record);
       return { admission: 'local-admission-deferred', disposition: 'incomplete', result: emptyResult() };
     };
     try {
       await h.run();
-      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+      const record = h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[0]!))!;
       expect(record.lastAttemptedPeerId).toBe(fallback);
       expect([...record.attemptedPeerIds]).toEqual([fallback]);
     } finally { await h.agent.stop(); }
@@ -344,7 +339,7 @@ describe('VM recovery under node-local admission pressure', () => {
       const result = await h.run();
       expect(result.localAdmissionDeferred).toBe(true);
       expect(exact).not.toHaveBeenCalled();
-      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+      const record = h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[0]!))!;
       expect([...record.attemptedPeerIds]).toEqual([]);
       expect(internals.vmReconcileExactFilterUnsupported(preferred)).toBe(true);
     } finally { await h.agent.stop(); }
@@ -356,13 +351,13 @@ describe('VM recovery under node-local admission pressure', () => {
     let admittedDeadline: number | undefined;
     internals.syncExactKnowledgeAssetsFromPeerDetailed = async (_peer: string, _cg: string, _uals: string[], options: { onWorkStarted: () => void }) => {
       options.onWorkStarted();
-      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+      const record = h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[0]!))!;
       expect([...record.attemptedPeerIds]).toEqual([preferred]);
       admittedDeadline = record.collectionDeadlineAt;
       return { admission: 'work-started', disposition: 'incomplete', responderCapability: 'legacy-filter-unsupported', result: emptyResult() };
     };
     internals.runLegacyDurableSyncDetailed = async () => {
-      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+      const record = h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[0]!))!;
       expect(record.lastAttemptedPeerId).toBe(preferred);
       expect(record.collectionDeadlineAt).toBe(admittedDeadline);
       return { admission: 'local-admission-deferred', result: emptyResult() };
@@ -371,7 +366,7 @@ describe('VM recovery under node-local admission pressure', () => {
       const result = await h.run();
       expect(result.localAdmissionDeferred).not.toBe(true);
       expect(result.attemptedOrdinals).toEqual([0]);
-      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+      const record = h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[0]!))!;
       expect([...record.attemptedPeerIds]).toEqual([preferred]);
     } finally { await h.agent.stop(); }
   });

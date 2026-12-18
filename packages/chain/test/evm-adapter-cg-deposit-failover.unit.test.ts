@@ -61,7 +61,6 @@ describe('createOnChainContextGraph — TooLowAllowance recovery uses the failov
     a.initialized = true;
     a.init = async () => { a.initialized = true; };
     // Isolate the failover read from the chainId preflight (not under test).
-    a.ensureConfiguredStaticChainIdValidated = async () => {};
 
     const p0 = {}; const p1 = {};
     a.providers = [p0, p1]; // two endpoints so readContract can fail over

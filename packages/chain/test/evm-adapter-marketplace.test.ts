@@ -290,6 +290,9 @@ describe('the marketplace mixin on Hardhat', () => {
     expect(await seller.getShardingTableNodeId(sellerId)).toMatch(/^0x[0-9a-f]+$/);
     expect(await seller.getShardingTableNodeId(9_999n)).toBeNull();
     // Its gate: a profile, and a stake at least the minimum, which put it in the table.
+    expect(await seller.getNodeName(0n)).toBe('');
+    expect(await seller.getNodeName(9_999n)).toBe('');
+    expect(await seller.getNodeName(sellerId)).not.toBe('');
     expect(await seller.profileExists(sellerId)).toBe(true);
     expect(await seller.profileExists(9_999n)).toBe(false);
     expect(await seller.getNodeStake(sellerId)).toBeGreaterThanOrEqual(await seller.getMinimumStake());

@@ -269,7 +269,7 @@ function ActivityRow({
       // separate rows. Hidden when missing (legacy WorkspaceOperation
       // fallback rows) or zero.
       return item.entityCount != null && item.entityCount > 0
-        ? `Promoted to Shared Working Memory · ${item.entityCount} ${item.entityCount === 1 ? 'entity' : 'entities'}`
+        ? `Promoted ${item.entityCount} ${item.entityCount === 1 ? 'entity' : 'entities'} to Shared Working Memory`
         : 'Promoted to Shared Working Memory';
     }
     if (item.event === 'published') return 'Published to Verifiable Memory';
@@ -297,7 +297,7 @@ function ActivityRow({
   // itself and the status would read confusingly next to "Promoted to …".
   const status = isTyped ? findStatus(item.entity) : null;
   // Event-aware tooltip — promote/publish rows read better as
-  // "Promoted to Shared Working Memory · Foo" than just "Foo".
+  // "Promoted 3 entities to Shared Working Memory" than just "Foo".
   const tooltip = (() => {
     const parts: string[] = [];
     if (item.event !== 'typed') parts.push(typeLabel);

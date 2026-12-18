@@ -202,7 +202,7 @@ describe('AsyncAdmissionUsage publisher queue', () => {
   function usageWithWallets(wallets: string[]): AsyncAdmissionUsage {
     const usage = new AsyncAdmissionUsage();
     usage.setLiftWallets(wallets);
-    for (const wallet of wallets) usage.liftWalletObserved(wallet, false, 0);
+    for (const wallet of wallets) usage.beginLiftWalletObservation(wallet)(false, 0);
     return usage;
   }
 
@@ -244,7 +244,7 @@ describe('AsyncAdmissionUsage publisher queue', () => {
   it('seeds a wallet from a lock read and frees it on delete', () => {
     const usage = new AsyncAdmissionUsage();
     usage.setLiftWallets(['a']);
-    usage.liftWalletObserved('a', true, 100);
+    usage.beginLiftWalletObservation('a')(true, 100);
     usage.recordLiftClaim(150, 160);
     expect(usage.take().liftPickupWorkerFree.n).toBe(0);
     usage.liftWalletFree('a', 200);
@@ -285,10 +285,10 @@ describe('AsyncAdmissionUsage publisher queue', () => {
     const usage = new AsyncAdmissionUsage();
     const recorded = await captureMetrics(() => {
       usage.setLiftWallets(['a', 'b']);
-      usage.liftWalletObserved('a', false, 0);
+      usage.beginLiftWalletObservation('a')(false, 0);
       usage.recordLiftClaim(100, 350); // a free: worker_free=true
       usage.recordLiftClaim(-5, 0); // unknown
-      usage.liftWalletObserved('b', true, 10);
+      usage.beginLiftWalletObservation('b')(true, 10);
       usage.liftWalletBusy('a', 20);
       usage.recordLiftClaim(30, 40); // both busy
       usage.recordLiftFinish('finalized', 1_000, 3_500);
@@ -334,7 +334,7 @@ describe('AsyncAdmissionUsage windows and counters', () => {
   it('drains every window on take but keeps the counters and the gauges', () => {
     const usage = new AsyncAdmissionUsage();
     usage.setLiftWallets(['a']);
-    usage.liftWalletObserved('a', false, 0);
+    usage.beginLiftWalletObservation('a')(false, 0);
     usage.recordHttpOutcome(outcome());
     usage.recordLiftClaim(1, 2);
     usage.recordLiftFinish('finalized', 1, 2);

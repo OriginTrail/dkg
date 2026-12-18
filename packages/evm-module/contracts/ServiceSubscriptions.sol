@@ -16,11 +16,10 @@ import {PublishingConvictionStorage} from "./storage/PublishingConvictionStorage
 import {ServiceSubscriptionsStorage} from "./storage/ServiceSubscriptionsStorage.sol";
 import {QueryInferenceStorage} from "./storage/QueryInferenceStorage.sol";
 import {PublishingConviction} from "./PublishingConviction.sol";
+import {ConsentLib} from "./libraries/ConsentLib.sol";
 import {SubscriptionLib} from "./libraries/SubscriptionLib.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
-import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
-import {ECDSA} from "solady/src/utils/ECDSA.sol";
 
 /**
  * @title ServiceSubscriptions
@@ -77,9 +76,10 @@ import {ECDSA} from "solady/src/utils/ECDSA.sol";
  *     Token, and accepts no ETH. A funding needs `PublishingConviction`
  *     10.2.0 or later, whose `coverServiceCost` books nothing to the staker
  *     pool, and a funding from an account scheduled in full needs 10.4.0 or
- *     later: 10.2.0 refuses its spends. This build (1.5.0) needs 10.5.0 or
- *     later, whose `coverServiceCost` runs while a treasury is set; 10.4.0
- *     added the `serviceBaseRemaining` that `currentWindowAllowance` reads.
+ *     later: 10.2.0 refuses its spends. This build (1.6.0) needs 10.5.0 or
+ *     later, as 1.5.0 does, whose `coverServiceCost` runs while a treasury is
+ *     set; 10.4.0 added the `serviceBaseRemaining` that
+ *     `currentWindowAllowance` reads.
  *
  * Gates:
  *   - Only the current NFT owner switches service spending, removes buyers,
@@ -97,8 +97,10 @@ import {ECDSA} from "solady/src/utils/ECDSA.sol";
  *     subscriptions open until its own expiry.
  *   - A grant needs the consent of both the owner and the buyer over one
  *     EIP-712 digest that carries the account's current nonce. A party consents
- *     by sending the transaction, or by a signature: ERC-1271 for an address
- *     with code, ECDSA with a low `s` for an EOA.
+ *     by sending the transaction, or by a signature (`ConsentLib`): its own
+ *     key's ECDSA signature with a low `s`, which an EOA gives whether or not
+ *     it delegates to code under EIP-7702 (1.6.0), or else, for an address
+ *     with code, its ERC-1271 answer.
  *   - Only the buyer funds and tops up, as `msg.sender`, within the grant's one
  *     limit, the most a subscription may cost, its top-ups included, as stored
  *     at that block. Both service classes are allowed. A publishing agent
@@ -195,7 +197,15 @@ contract ServiceSubscriptions is
     //           budgets per subscription and how many epochs ahead a
     //           subscription may be funded for (`subscriptionLeadEpochs`, 1 as
     //           before) are read from `ParametersStorage` (10.1.0 or later).
-    string private constant _VERSION = "1.5.0";
+    //   1.6.0 — consent by signature (`addBuyer`) tries the party's own key's
+    //           ECDSA signature before it asks an address with code for
+    //           ERC-1271, so an EOA that delegates to code under EIP-7702
+    //           consents with its key's signature as any EOA does, also where
+    //           that code answers no ERC-1271; until 1.5.0 every address with
+    //           code was asked for ERC-1271 alone. The verification moved to
+    //           `ConsentLib`. The interface, the storage and every other rule
+    //           are unchanged.
+    string private constant _VERSION = "1.6.0";
 
     uint256 public constant BPS_DENOMINATOR = 10_000;
 
@@ -206,12 +216,6 @@ contract ServiceSubscriptions is
     bytes32 private constant _EIP712_VERSION_HASH = keccak256(bytes("1"));
     bytes32 public constant BUYER_GRANT_TYPEHASH =
         keccak256("BuyerGrant(uint256 accountId,address buyer,uint96 maxCostPerEpoch,uint40 expiresAt,uint64 nonce)");
-    /// @dev `bytes4(keccak256("isValidSignature(bytes32,bytes)"))`.
-    bytes4 private constant _ERC1271_MAGIC_VALUE = 0x1626ba7e;
-    /// @dev floor(secp256k1n / 2). An EOA signature with a larger `s` is the
-    ///      malleated twin of a low-`s` one and is refused; solady's recovery
-    ///      does not check this itself.
-    uint256 private constant _SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0;
 
     // ============================================================
     //                          Inputs
@@ -931,48 +935,16 @@ contract ServiceSubscriptions is
     }
 
     /**
-     * @dev Consent of `party` to `digest`, in exactly one of two ways: by
-     *      sending the transaction, with an empty signature, or by signing.
-     *      An address with code answers ERC-1271 in a staticcall, and a revert
-     *      or any other answer than the magic value is a bad signature. An EOA
-     *      signature, 65 bytes `(r, s, v)` or 64 bytes `(r, vs)`, must recover
-     *      to `party` with a low `s`.
+     * @dev Consent of `party` to `digest` (`ConsentLib.consentOf`): by sending
+     *      the transaction, with an empty signature, or by a signature that
+     *      verifies. Reverts `ConsentMissing` with neither, and
+     *      `InvalidConsentSignature` for a signature that does not verify or
+     *      that the party sends along with its own transaction.
      */
     function _requireConsent(address party, bytes32 digest, bytes calldata signature) internal view {
-        if (msg.sender == party) {
-            if (signature.length != 0) revert InvalidConsentSignature(party);
-            return;
-        }
-        if (signature.length == 0) revert ConsentMissing(party);
-        bool valid = party.code.length != 0
-            ? _isValidERC1271Signature(party, digest, signature)
-            : _isValidEOASignature(party, digest, signature);
-        if (!valid) revert InvalidConsentSignature(party);
-    }
-
-    function _isValidERC1271Signature(
-        address party,
-        bytes32 digest,
-        bytes calldata signature
-    ) internal view returns (bool) {
-        (bool success, bytes memory result) = party.staticcall(
-            abi.encodeCall(IERC1271.isValidSignature, (digest, signature))
-        );
-        return success && result.length >= 32 && abi.decode(result, (bytes32)) == bytes32(_ERC1271_MAGIC_VALUE);
-    }
-
-    function _isValidEOASignature(address party, bytes32 digest, bytes calldata signature) internal view returns (bool) {
-        uint256 s;
-        if (signature.length == 65) {
-            s = uint256(bytes32(signature[32:64]));
-        } else if (signature.length == 64) {
-            s = uint256(bytes32(signature[32:64])) & ((uint256(1) << 255) - 1);
-        } else {
-            return false;
-        }
-        if (s > _SECP256K1_HALF_N) return false;
-        address recovered = ECDSA.tryRecoverCalldata(digest, signature);
-        return recovered != address(0) && recovered == party;
+        ConsentLib.Consent consent = ConsentLib.consentOf(party, msg.sender, digest, signature);
+        if (consent == ConsentLib.Consent.Missing) revert ConsentMissing(party);
+        if (consent == ConsentLib.Consent.Invalid) revert InvalidConsentSignature(party);
     }
 
     function _requireOwner(uint256 accountId) internal view {

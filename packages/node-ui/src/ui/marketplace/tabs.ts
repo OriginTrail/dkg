@@ -1,38 +1,35 @@
-// The marketplace section's centre tabs and their deep-link paths. Overview is
-// the section's own page, at its root; Plans and Operate hold sub-pages
-// (subpages.ts), which are tabs inside the page rather than centre tabs.
-
-export const MARKETPLACE_TABS = {
-  overview: { id: 'marketplace', label: 'NS Marketplace', path: '/marketplace' },
-  browse: { id: 'marketplace-browse', label: 'Browse', path: '/marketplace/browse' },
-  plans: { id: 'marketplace-plans', label: 'Plans', path: '/marketplace/plans' },
-  access: { id: 'marketplace-access', label: 'Access', path: '/marketplace/access' },
-  operate: { id: 'marketplace-operate', label: 'Operate', path: '/marketplace/operate' },
+// The marketplace section's pages and their deep-link paths. Every page opens
+// in one centre tab, "NS Marketplace" (MARKETPLACE_TAB): the sidebar rows and
+// in-page links go to the page's address, and the address alone decides the
+// page shown (lib/tabLocations remembers the last one for the tab). Overview is the section's own page, at its root;
+// Browse, Plans and Operate hold sub-pages (subpages.ts), tabs inside the page.
+export const MARKETPLACE_PAGES = {
+  overview: { label: 'NS Marketplace', path: '/marketplace' },
+  browse: { label: 'Browse', path: '/marketplace/browse' },
+  plans: { label: 'Plans', path: '/marketplace/plans' },
+  access: { label: 'API keys', path: '/marketplace/access' },
+  operate: { label: 'Operate', path: '/marketplace/operate' },
 } as const;
 
-export const MARKETPLACE_TAB_IDS: readonly string[] = Object.values(MARKETPLACE_TABS).map((t) => t.id);
+export type MarketplacePage = keyof typeof MARKETPLACE_PAGES;
+const PAGES = Object.keys(MARKETPLACE_PAGES) as MarketplacePage[];
 
-/** The section stays off unless enabled: opening any page with `?marketplace` turns it on in this browser. */
-export const MARKETPLACE_FLAG_KEY = 'dkg-marketplace-enabled';
+/** The one centre tab every marketplace page opens in. */
+export const MARKETPLACE_TAB = { id: 'marketplace', label: 'NS Marketplace' } as const;
 
 /**
- * Turn the section on for good when the page was opened with `?marketplace`.
- * The app calls this once as it starts, before anything renders or routes;
- * a later page without the query keeps what an earlier one turned on.
+ * What a screen reader hears for the tab and the sidebar section. They show the short name where
+ * space is tight; this gives both, as Overview's first line does.
  */
-export function activateMarketplaceFromUrl(search: string = window.location.search): void {
-  try {
-    if (new URLSearchParams(search).has('marketplace')) localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
-  } catch {
-    // Storage unavailable: the section stays off.
-  }
+export const MARKETPLACE_NAME = 'NeuroSymbolic Marketplace (NS Marketplace)';
+
+/** The page a path stands for, or null when it isn't a marketplace path. */
+export function marketplacePageAt(pathname: string): MarketplacePage | null {
+  const path = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+  return PAGES.find((k) => MARKETPLACE_PAGES[k].path === path) ?? null;
 }
 
-/** Whether the section is on in this browser: a read alone, for rendering and routing. */
-export function marketplaceEnabled(): boolean {
-  try {
-    return localStorage.getItem(MARKETPLACE_FLAG_KEY) === '1';
-  } catch {
-    return false;
-  }
+/** The page the marketplace tab shows: the page the address names while the tab is active, or null. The address is the one source. */
+export function marketplacePageShown(activeTabId: string, pathname: string): MarketplacePage | null {
+  return activeTabId === MARKETPLACE_TAB.id ? marketplacePageAt(pathname) ?? 'overview' : null;
 }

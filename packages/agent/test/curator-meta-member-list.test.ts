@@ -18,7 +18,7 @@ import {
   type EvmAddressV1,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
-import { OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { ChangelogStore, OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { hasActiveApprovedMemberDelegation } from '../src/context-graph-member-proof.js';
 import { resolveApprovedMemberAcceptanceDecision } from '../src/internal/context-graph-authority/approved-member-acceptance.js';
@@ -31,7 +31,7 @@ import {
 import {
   isMemberListQuad,
   memberListOf,
-  readLocalMemberListRootRows,
+  hasLocalMemberList,
   snapshotNamesCurator,
   withoutMemberList,
 } from '../src/curator-meta-member-list.js';
@@ -168,9 +168,39 @@ async function metaRows(store: TripleStore): Promise<Quad[]> {
   return result.bindings.map((row) => ({ subject: row['s']!, predicate: row['p']!, object: row['o']!, graph: metaGraph }));
 }
 
+it('refreshes IRI references and literal descriptions naming reserved graphs through an enabled changelog and records the mutation', async () => {
+  const raw = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST]);
+  const store = new ChangelogStore(raw);
+  const description = rootRow('https://schema.org/description', literal('See <urn:dkg:changelog> and <urn:dkg:graph-sync-index>; "quoted" 日本語'));
+  const link = rootRow('https://schema.org/relatedLink', 'urn:dkg:changelog');
+  const agent = refreshAgent(store, [...served(OWNER), description, link]);
+  await expect(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED)).resolves.toBe(true);
+  const rows = await metaRows(raw);
+  expect(rows).toContainEqual(description);
+  expect(rows).toContainEqual(link);
+  expect(await store.headSeq()).toBeGreaterThan(0);
+  await expect(store.update('INSERT DATA { GRAPH <urn:dkg:changelog> { <urn:s> <urn:p> "bad" } }')).rejects.toThrow(/reserved/i);
+});
+
 const key = (quad: Quad) => `${quad.subject} ${quad.predicate} ${quad.object}`;
 const keysOf = (rows: readonly Quad[]) => [...new Set(rows.map(key))].sort();
 const projectionOf = async (store: TripleStore) => keysOf(await metaRows(store));
+
+it.each(['"42"^^<integer>', '"42"^^<https://example.org/%zz>'])(
+  'rejects a public snapshot with invalid datatype %s before mutation', async object => {
+    const raw = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST]);
+    const before = await projectionOf(raw);
+    const store = new ChangelogStore(raw);
+    const update = vi.spyOn(raw, 'update');
+    const replace = vi.spyOn(store, 'replaceSubjectProjection');
+    const agent = refreshAgent(store, [...served(OWNER), rootRow('urn:extension', object)]);
+    await expect(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED)).resolves.toBe(false);
+    expect(replace).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(await projectionOf(raw)).toEqual(before);
+    expect(await store.headSeq()).toBe(0);
+  },
+);
 
 describe.each(['subject replacement', 'staged update'] as const)('a node\'s member list through the %s', (path) => {
   it.each([DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT, DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT])('replaces timestamp-only remnants (%s) with a usable delegation', async predicate => {
@@ -375,8 +405,19 @@ describe('the member list rows of a graph', () => {
     expect(snapshotNamesCurator(contextGraphId, served(), OWNER)).toBe(false);
   });
 
-  it('are not read from a store that answers without bindings', async () => {
-    const store = { query: async () => ({ type: 'boolean', value: true }) } as unknown as TripleStore;
-    await expect(readLocalMemberListRootRows(store, metaGraph, root)).rejects.toThrow('control-plane bindings');
+  it('uses an existence check and ignores a lone local revocation', async () => {
+    const store = await holding([...HELD_DEFINITION, LOCAL_REVOCATION]);
+    const query = vi.spyOn(store, 'query');
+    expect(await hasLocalMemberList(store, metaGraph, root)).toBe(false);
+    expect(query.mock.calls[0][0].trim()).toMatch(/^ASK\b/);
+    await store.insert([...HELD_MEMBER_LIST]);
+    expect(await hasLocalMemberList(store, metaGraph, root)).toBe(true);
   });
+
+  it.each([{ type: 'bindings', bindings: [] }, { type: 'boolean', value: 'false' }])(
+    'rejects an unexpected member-list response before choosing a replacement', async response => {
+      const store = { query: async () => response } as unknown as TripleStore;
+      await expect(hasLocalMemberList(store, metaGraph, root)).rejects.toThrow('boolean member-list result');
+    },
+  );
 });

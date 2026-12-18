@@ -15,7 +15,7 @@ import {
 } from '../src/index.js';
 // Internal recovery policy — imported directly from the module, deliberately not re-exported
 // from the package barrel (kept off the public API surface).
-import { isDefinitivePreAcceptanceSendFailure } from '../src/async-lift-publish-result.js';
+import { isDefinitivePreAcceptanceSendFailure } from '../src/async-lift-pre-acceptance.js';
 import {
   DEFAULT_JOURNAL_GRAPH_URI,
   JOURNAL_SEQ,
@@ -459,125 +459,52 @@ describe('async lift publisher broadcast durability', () => {
     expect((await publisher.getStatus(jobId))?.status).toBe('failed');
   });
 
-  // #1867 SAFETY (throw-safe classifier) — a pathological, non-stringifiable thrown value
-  // (null-prototype object → String() TypeError) thrown AFTER the durable-broadcast record
-  // must NOT let the classifier throw: that would skip the ambiguous-recovery branch and
-  // strand the job off the recovery track. An unstringifiable error is classified
-  // non-definitive → the job stays 'broadcast' on the recovery track, never terminates,
-  // never resends.
-  it('keeps a non-stringifiable thrown value on the recovery track (throw-safe classifier)', async () => {
-    const publisher = createPublisher(store, {
-      knowledgeAssetVmPublishHandler: firesBroadcastThenThrows(Object.create(null) as unknown),
-    });
-
-    await stageShareSnapshot(store);
-    const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
-    const processed = await publisher.processNext('wallet-1');
-
-    expect(processed?.status).toBe('broadcast');
-    expect(processed?.status).not.toBe('failed');
-    expect(processed?.broadcast?.txHash).toBe(TX_HASH);
-    expect(await publisher.recover()).toBe(0);
-    expect((await publisher.getStatus(jobId))?.status).toBe('broadcast');
-  });
-
-  // #1867 SAFETY (throw-safe classifier — #1918 round-5 🔴) — inspecting the thrown value must
-  // be guarded for MORE than String(): a throwing `code` accessor (or a Proxy) makes the very
-  // first property read throw. Thrown AFTER the durable-broadcast record, that would escape the
-  // catch before it can return the persisted broadcast job, stranding the job off recovery. The
-  // classifier must treat such a value as non-definitive → the job stays 'broadcast'.
-  it('keeps a value with a throwing "code" accessor on the recovery track (throw-safe classifier)', async () => {
-    const throwingCode = Object.defineProperty(new Error('rpc timeout'), 'code', {
-      get() {
-        throw new Error('code getter failed');
-      },
-    });
-    const publisher = createPublisher(store, {
-      knowledgeAssetVmPublishHandler: firesBroadcastThenThrows(throwingCode),
-    });
-
-    await stageShareSnapshot(store);
-    const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
-    const processed = await publisher.processNext('wallet-1');
-
-    expect(processed?.status).toBe('broadcast');
-    expect(processed?.status).not.toBe('failed');
-    expect(processed?.broadcast?.txHash).toBe(TX_HASH);
-    expect(await publisher.recover()).toBe(0);
-    expect((await publisher.getStatus(jobId))?.status).toBe('broadcast');
-  });
-
-  // #1867 (#1918 round-6 🔴) — a mined-then-reverted tx whose revert string happens to contain
-  // "insufficient funds" is NOT a pre-acceptance reject. A revert is post-mempool by definition
-  // (the tx was accepted and mined), so it must stay on the recovery track like every other
-  // revert (see the plain-revert case in the safety matrix below) — never taken by the
-  // pre-acceptance shortcut. This keeps the whitelist strictly to node-level pre-send rejects;
-  // go-ethereum's `insufficient funds for gas * price + value` contains no "revert", so the
-  // genuine pre-acceptance case (next test) is unaffected.
-  it('keeps a revert message that contains "insufficient funds" on the recovery track (revert is post-mempool)', async () => {
-    const publisher = createPublisher(store, {
-      knowledgeAssetVmPublishHandler: firesBroadcastThenThrows(
-        new Error('execution reverted: insufficient funds'),
-      ),
-    });
-
-    await stageShareSnapshot(store);
-    const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
-    const processed = await publisher.processNext('wallet-1');
-
-    expect(processed?.status).toBe('broadcast');
-    expect(processed?.status).not.toBe('failed');
-    expect(processed?.broadcast?.txHash).toBe(TX_HASH);
-    expect(await publisher.recover()).toBe(0);
-    expect((await publisher.getStatus(jobId))?.status).toBe('broadcast');
-  });
-
-  // The genuine node-level pre-send reject (contains no "revert") still fails at once.
-  it('still fails a node-level "insufficient funds for gas" pre-send reject at once', async () => {
-    const publisher = createPublisher(store, {
-      knowledgeAssetVmPublishHandler: firesBroadcastThenThrows(
-        new Error('insufficient funds for gas * price + value'),
-      ),
-    });
-
-    await stageShareSnapshot(store);
-    await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
-    const processed = await publisher.processNext('wallet-1');
-
-    expect(processed?.status).toBe('failed');
-    expect(processed?.failure?.code).toBe('insufficient_funds');
-  });
-
-  // #1867 SAFETY INVARIANT (double-submit guard) — every AMBIGUOUS post-write-ahead error
-  // (one that could correspond to a tx already in the mempool or mined) MUST stay on the
-  // recovery early-return: left as 'broadcast', never terminated, never resent. If a future
-  // change broadens the whitelist to any of these, these cases fail loudly. Reverts here
-  // deliberately do NOT contain "insufficient funds" (that collision is the locked edge above).
+  // Every ambiguous post-write-ahead failure stays broadcast, even when inspecting it is unsafe.
+  const opaqueFailures: Array<[string, () => unknown, 'rpc_unavailable' | 'tx_submit_timeout']> = [
+    ['a non-stringifiable value', () => Object.create(null), 'rpc_unavailable'],
+    ['a throwing code accessor', () => Object.defineProperty(new Error('rpc timeout'), 'code', {
+      get() { throw new Error('code getter failed'); },
+    }), 'tx_submit_timeout'],
+    ['a throwing proxy', () => new Proxy(Object.create(null), { get() { throw new Error('property read failed'); } }), 'rpc_unavailable'],
+  ];
   it.each([
-    ['a plain RPC timeout', 'ETIMEDOUT: request timed out'],
-    ['a broadcast whose outcome is unknown', 'V10 publish broadcast failed on all configured RPC endpoints for tx 0xabc: This operation was aborted'],
-    ['a nonce race', 'nonce too low'],
-    ['a replacement-underpriced reject', 'replacement transaction underpriced'],
-    ['an already-known tx', 'already known'],
-    ['a plain on-chain revert', 'execution reverted: KnowledgeCollection: not authorized'],
-    ['an opaque executor error', 'stop after the durable write-ahead'],
-  ])('keeps %s on the recovery track (stays broadcast, no resend)', async (_label, message) => {
-    const publisher = createPublisher(store, {
-      knowledgeAssetVmPublishHandler: firesBroadcastThenThrows(new Error(message)),
-    });
-
+    ...opaqueFailures.map(([label, failure]): [string, () => unknown] => [label, failure]),
+    ...[
+      ['a plain RPC timeout', 'ETIMEDOUT: request timed out'],
+      ['a broadcast whose outcome is unknown', 'V10 publish broadcast failed on all configured RPC endpoints for tx 0xabc: This operation was aborted'],
+      ['a nonce race', 'nonce too low'],
+      ['a replacement-underpriced reject', 'replacement transaction underpriced'],
+      ['an already-known tx', 'already known'],
+      ['a plain on-chain revert', 'execution reverted: KnowledgeCollection: not authorized'],
+      ['a revert mentioning insufficient funds', 'execution reverted: insufficient funds'],
+      ['an opaque executor error', 'stop after the durable write-ahead'],
+    ].map(([label, message]): [string, () => unknown] => [label, () => new Error(message)]),
+  ])('keeps %s on the recovery track (stays broadcast, no resend)', async (_label, failure) => {
+    const publisher = createPublisher(store, { knowledgeAssetVmPublishHandler: firesBroadcastThenThrows(failure()) });
     await stageShareSnapshot(store);
     const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
     const processed = await publisher.processNext('wallet-1');
-
-    // Left on the recovery track: the durable 'broadcast' is preserved, NOT terminated.
     expect(processed?.status).toBe('broadcast');
     expect(processed?.status).not.toBe('failed');
     expect(processed?.broadcast?.txHash).toBe(TX_HASH);
-    // Without a chain recovery resolver, recover() cannot resolve it and must not resend
-    // (recover() returns 0 recovered work here; the job stays 'broadcast').
     expect(await publisher.recover()).toBe(0);
     expect((await publisher.getStatus(jobId))?.status).toBe('broadcast');
+  });
+
+  // The same errors BEFORE write-ahead must reach the real failure mapper and persist safely.
+  it.each(opaqueFailures)('records %s before dispatch without throwing from the failure mapper', async (_label, failure, code) => {
+    const publisher = createPublisher(store, { knowledgeAssetVmPublishHandler: {
+      execute: async () => { throw failure(); },
+    } });
+    await stageShareSnapshot(store);
+    const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+    const processed = await publisher.processNext('wallet-1');
+    expect(processed).toMatchObject({ status: 'failed', failure: { code, failedFromState: 'broadcast' } });
+    expect(processed?.broadcast).toBeUndefined();
+    const persisted = await publisher.getStatus(jobId);
+    expect(persisted).toMatchObject({ status: 'failed', failure: processed?.failure });
+    expect(persisted?.broadcast).toBeUndefined();
+    expect(await publisher.recover()).toBe(0);
   });
 
   // Pure classifier contract for the conservative whitelist — locks the exact boundary
@@ -647,7 +574,7 @@ describe('async lift publisher broadcast durability', () => {
   // the wire, had no listener. A daemon that died anywhere in the send window left the job at
   // 'validated' with nothing on disk naming the transaction: recover() reset it to 'accepted'
   // and the next attempt published the same content under a fresh hash while the first was
-  // still in flight. It now runs through the SAME `createPreSendBroadcastRecorder` KA VM
+  // still in flight. It now runs through the SAME write-ahead execution owner KA VM
   // publish has used since #1864 — one implementation, not a second copy.
   //
   // Fail-before: with the recorder unwired (the executor handed `prepared.publishOptions`

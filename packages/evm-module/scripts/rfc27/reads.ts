@@ -44,17 +44,78 @@ export type ClaimPreview = { total: bigint; per: EpochReward[] };
 /** A position's delegator key in RandomSamplingStorage. */
 export const delegatorKey = (tokenId: bigint): string => ethers.zeroPadValue(ethers.toBeHex(tokenId), 32);
 
+/**
+ * A position's boost as `StakingV10._claim` applies it: its multiplier, the
+ * second its lock expires, and the epoch that second falls in. A tier-0
+ * position has none: its expiry is 0, and it earns at its raw stake.
+ */
+export type Boost = { multiplier18: bigint; expiryTimestamp: bigint; expiryEpoch: bigint };
+
+/** The boost position `tokenId` holds now. */
+export async function boostOf(c: Contracts, tokenId: bigint): Promise<Boost> {
+  const p = await c.css.getPosition(tokenId);
+  const expiryTimestamp = BigInt(p.expiryTimestamp);
+  return {
+    multiplier18: BigInt(p.multiplier18),
+    expiryTimestamp,
+    expiryEpoch: expiryTimestamp === 0n ? 0n : await c.chronos.epochAtTimestamp(expiryTimestamp),
+  };
+}
+
+/**
+ * What a position's score in an epoch grows by since it last settled there:
+ * the node's score per stake now (`cur`) and at that settlement (`last`), and,
+ * in the epoch the position's lock expires, at the second before it
+ * (`beforeExpiry`; 0 in every other epoch).
+ */
+export type ScoreSpan = { epoch: bigint; cur: bigint; last: bigint; beforeExpiry: bigint };
+
+/**
+ * The score a position of raw stake `raw` and boost `boost` earns over `s`, as
+ * `StakingV10._delegatorIncrementForEpoch` integrates it: at raw ×
+ * multiplier18 / 1e18 in an epoch before the one its lock expires in, at raw
+ * after it, and in that epoch at the boosted rate up to the second before the
+ * expiry and at raw after it. A tier-0 position earns at raw throughout.
+ */
+export function scoreIncrement(s: ScoreSpan, raw: bigint, boost: Boost): bigint {
+  if (s.cur <= s.last) return 0n;
+  const boosted = (raw * boost.multiplier18) / SCALE18;
+  if (boost.expiryTimestamp === 0n) return (raw * (s.cur - s.last)) / SCALE18;
+  if (s.epoch < boost.expiryEpoch) return (boosted * (s.cur - s.last)) / SCALE18;
+  if (s.epoch > boost.expiryEpoch || boosted === raw || s.beforeExpiry <= s.last) {
+    return (raw * (s.cur - s.last)) / SCALE18;
+  }
+  return (boosted * (s.beforeExpiry - s.last)) / SCALE18 + (raw * (s.cur - s.beforeExpiry)) / SCALE18;
+}
+
+/**
+ * The node's score per stake in `epoch` at the second before `boost`'s lock
+ * expires, where `epoch` is the one it expires in; else 0.
+ */
+async function beforeExpiryIn(c: Contracts, node: bigint, epoch: bigint, boost: Boost): Promise<bigint> {
+  if (boost.expiryTimestamp === 0n || epoch !== boost.expiryEpoch) return 0n;
+  return c.rss.findScorePerStakeAt(node, epoch, boost.expiryTimestamp - 1n);
+}
+
 /** What a claim reads of one epoch: the score-per-stake inputs of the position, the node's score, the net. */
-type EpochInputs = { epoch: bigint; cur: bigint; settled: bigint; last: bigint; nodeScore: bigint; net: bigint };
+type EpochInputs = ScoreSpan & { settled: bigint; nodeScore: bigint; net: bigint };
 
 /** Each epoch's inputs from views; `nets` overrides StakingKPI's net, by epoch, with nets read earlier. */
-async function inputsOf(c: Contracts, tokenId: bigint, node: bigint, from: bigint, to: bigint, nets?: ReadonlyMap<bigint, bigint>): Promise<EpochInputs[]> {
+async function inputsOf(
+  c: Contracts,
+  tokenId: bigint,
+  node: bigint,
+  from: bigint,
+  to: bigint,
+  boost: Boost,
+  nets?: ReadonlyMap<bigint, bigint>,
+): Promise<EpochInputs[]> {
   const key = delegatorKey(tokenId);
   const out: EpochInputs[] = [];
   for (let e = from; e <= to; e++) {
     const cur = await c.rss.getEpochLastScorePerStake(node, e);
     if (cur === 0n) {
-      out.push({ epoch: e, cur, settled: 0n, last: 0n, nodeScore: 0n, net: 0n });
+      out.push({ epoch: e, cur, settled: 0n, last: 0n, beforeExpiry: 0n, nodeScore: 0n, net: 0n });
       continue;
     }
     out.push({
@@ -62,6 +123,7 @@ async function inputsOf(c: Contracts, tokenId: bigint, node: bigint, from: bigin
       cur,
       settled: await c.rss.getEpochNodeDelegatorScore(e, node, key),
       last: await c.rss.getDelegatorLastSettledNodeEpochScorePerStake(e, node, key),
+      beforeExpiry: await beforeExpiryIn(c, node, e, boost),
       nodeScore: await c.rss.getNodeEpochScore(e, node),
       net: nets?.get(e) ?? (await c.kpi.getNetNodeRewards(node, e)),
     });
@@ -70,20 +132,21 @@ async function inputsOf(c: Contracts, tokenId: bigint, node: bigint, from: bigin
 }
 
 /**
- * An epoch's reward to a tier-0 position of raw stake `raw`, as
- * `StakingV10._claim` computes it: its settled score plus raw × the score
- * per stake since it last settled, times the node's net over its score.
+ * An epoch's reward to a position of raw stake `raw` and boost `boost`, as
+ * `StakingV10._claim` computes it: its settled score plus what it earned since
+ * it last settled (`scoreIncrement`), times the node's net over its score.
  */
-const rewardIn = (x: EpochInputs, raw: bigint): EpochReward => {
+const rewardIn = (x: EpochInputs, raw: bigint, boost: Boost): EpochReward => {
   if (x.cur === 0n) return { epoch: x.epoch, scored: false, score: 0n, nodeScore: 0n, net: 0n, reward: 0n };
-  const score = x.settled + (x.cur > x.last ? (raw * (x.cur - x.last)) / SCALE18 : 0n);
+  const score = x.settled + scoreIncrement(x, raw, boost);
   const reward = x.nodeScore === 0n || score === 0n ? 0n : (score * x.net) / x.nodeScore;
   return { epoch: x.epoch, scored: true, score, nodeScore: x.nodeScore, net: x.net, reward };
 };
 
 /**
- * What one claim pays tier-0 position `tokenId`, of raw stake `raw`, on
- * `node` for epochs from..to, with StakingKPI's nets, or `nets` read earlier.
+ * What one claim pays position `tokenId`, of raw stake `raw`, on `node` for
+ * epochs from..to, at the boost it holds now (`boostOf`: a lock's multiplier
+ * until it expires), with StakingKPI's nets, or `nets` read earlier.
  */
 export async function claimPreview(
   c: Contracts,
@@ -94,17 +157,20 @@ export async function claimPreview(
   raw: bigint,
   nets?: ReadonlyMap<bigint, bigint>,
 ): Promise<ClaimPreview> {
-  const per = (await inputsOf(c, tokenId, node, from, to, nets)).map((x) => rewardIn(x, raw));
+  const boost = await boostOf(c, tokenId);
+  const per = (await inputsOf(c, tokenId, node, from, to, boost, nets)).map((x) => rewardIn(x, raw, boost));
   return { total: per.reduce((a, r) => a + r.reward, 0n), per };
 }
 
-/** The score tier-0 position `tokenId` holds so far in `epoch` on `node`. */
+/** The score position `tokenId`, of raw stake `raw`, holds so far in `epoch` on `node`, at the boost it holds now. */
 export async function positionScore(c: Contracts, tokenId: bigint, node: bigint, epoch: bigint, raw: bigint): Promise<bigint> {
   const key = delegatorKey(tokenId);
+  const boost = await boostOf(c, tokenId);
   const cur = await c.rss.getEpochLastScorePerStake(node, epoch);
   const settled = await c.rss.getEpochNodeDelegatorScore(epoch, node, key);
   const last = await c.rss.getDelegatorLastSettledNodeEpochScorePerStake(epoch, node, key);
-  return settled + (cur > last ? (raw * (cur - last)) / SCALE18 : 0n);
+  const beforeExpiry = await beforeExpiryIn(c, node, epoch, boost);
+  return settled + scoreIncrement({ epoch, cur, last, beforeExpiry }, raw, boost);
 }
 
 /** StakingKPI's net of `node` in each epoch from..to, and whether a claim has split the epoch yet. */

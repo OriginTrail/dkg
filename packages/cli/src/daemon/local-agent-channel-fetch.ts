@@ -36,7 +36,7 @@ function localAgentChannelDispatcher(deadlineMs: number): Dispatcher {
     const undici = requireUndici('undici') as typeof import('undici');
     const timeoutMs = localAgentChannelDispatcherTimeoutMs(deadlineMs);
     dispatcher = new undici.Agent({ headersTimeout: timeoutMs, bodyTimeout: timeoutMs })
-      .compose(refuseBrotliResponses as unknown as Dispatcher.DispatcherComposeInterceptor);
+      .compose(refuseBrotliResponses);
     dispatchers.set(deadlineMs, dispatcher);
   }
   return dispatcher;

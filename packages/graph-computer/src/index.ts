@@ -113,6 +113,22 @@ class Programs {
     return value.map(approval);
   }
 
+  /** Live keyset page; filters are part of the cursor scope. Exact pins use getApproval. */
+  async listApprovalsPage(input: { graphId: string; limit?: number; cursor?: string; search?: string; excludeProgramPrefixes?: string[] }, options: RequestOptions = {}): Promise<{ items: Approval[]; nextCursor: string | null }> {
+    const params = new URLSearchParams({ contextGraphId: graph(input.graphId), page: 'true' });
+    if (input.limit !== undefined) {
+      if (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 256) throw new TypeError('Page size must be between 1 and 256');
+      params.set('limit', String(input.limit));
+    }
+    if (input.cursor !== undefined) params.set('cursor', input.cursor);
+    if (input.search !== undefined) params.set('search', input.search);
+    for (const prefix of input.excludeProgramPrefixes ?? []) params.append('excludeProgramPrefix', iri(prefix));
+    const value = await this.transport.request(BINDINGS + '?' + params, { ...options, retry: true });
+    if (!isRecord(value) || !Array.isArray(value.items) || value.items.length > (input.limit ?? 50)
+      || (value.nextCursor !== null && typeof value.nextCursor !== 'string')) invalidResponse();
+    return { items: value.items.map(approval), nextCursor: value.nextCursor as string | null };
+  }
+
   async revoke(input: RevisionedOperation, options: RequestOptions = {}): Promise<Approval> {
     const payload = { ...operation(input), expectedRevision: revision(input.expectedRevision) };
     return approval(await this.transport.request(BINDINGS, { ...options, method: 'DELETE', body: () => payload }));

@@ -49,8 +49,6 @@ function recoveryTarget(
   overrides: Partial<OrdinalRecoveryTarget> = {},
 ): OrdinalRecoveryTarget {
   return {
-    localCgId: 'cg',
-    onChainCgId: '1',
     ordinal,
     ual: `did:dkg:base:84532/0x0000000000000000000000000000000000000001/${ordinal}`,
     merkleRoot: `0x${ordinal.toString(16).padStart(64, '0')}`,

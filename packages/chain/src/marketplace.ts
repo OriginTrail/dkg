@@ -347,6 +347,8 @@ export interface MarketplaceWriteOptions {
  */
 export interface MarketplaceChain {
   getMarketplaceContracts(): Promise<MarketplaceContracts>;
+  /** Candidates for legacy receipts, newest evidence first within each landing block. */
+  marketplaceDomainHistory?(landingBlocks: readonly number[]): AsyncIterable<MarketplaceDomain>;
   getEpochTimes(): Promise<EpochTimes>;
 
   // ServiceSubscriptions: an account's owner.
@@ -440,6 +442,7 @@ export interface MarketplaceChain {
   getShardingTableNodeId(identityId: bigint): Promise<string | null>;
   getNodeEpochScore(epoch: number, identityId: bigint): Promise<bigint>;
   // A node's Core Node gate: ProfileStorage, ConvictionStakingStorage and ParametersStorage.
+  getNodeName(identityId: bigint): Promise<string>;
   profileExists(identityId: bigint): Promise<boolean>;
   /** The node's V10 stake, the one the sharding table admits it by. */
   getNodeStake(identityId: bigint): Promise<bigint>;

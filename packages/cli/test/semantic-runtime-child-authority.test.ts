@@ -7,8 +7,8 @@
  * decides nothing itself. Then the Graph Computer's check on it: why a tree is
  * refused, and in which order its checks are made.
  */
-import { describe, expect, it } from 'vitest';
-import type { SemanticProgramBinding } from '@origintrail-official/dkg-semantic-runtime';
+import { describe, expect, it, vi } from 'vitest';
+import { SemanticRuntimeStore, type SemanticRuntimeConfig, type SemanticProgramBinding } from '@origintrail-official/dkg-semantic-runtime';
 import {
   MAX_PROGRAM_COMPOSITION_DEPTH,
   assertChildApprovalsAuthorized,
@@ -16,6 +16,7 @@ import {
   type PinnedChild,
   type ReachedPin,
 } from '../src/semantic-runtime-child-authority.js';
+import { SemanticProgramConfiguration } from '../src/semantic-runtime-configuration.js';
 import { programBindingDigest } from '../src/semantic-runtime-program-bindings.js';
 
 const CALLER = '0x1111111111111111111111111111111111111111';
@@ -130,6 +131,25 @@ describe("the Graph Computer's check of a caller's approval tree", () => {
     // Addresses match whatever their case.
     expect(check(root, [root, child, grandchild], CALLER.toUpperCase().replace('0X', '0x'))).not.toThrow();
     expect(check(approval('alone'), [])).not.toThrow();
+  });
+
+  it('checks managed children through the index and observes revocation without scanning the catalog', () => {
+    const grandchild = approval('grandchild');
+    const child = approval('child', [grandchild]);
+    const root = approval('root', [child]);
+    const config: SemanticRuntimeConfig = { programBindings: [root, child, grandchild] };
+    const store = new SemanticRuntimeStore(':memory:');
+    try {
+      const manager = new SemanticProgramConfiguration(store, config);
+      const scan = vi.spyOn(config.programBindings!, 'find').mockImplementation(() => { throw new Error('catalog scan'); });
+      try {
+        expect(() => assertChildApprovalsAuthorized(root, config, CALLER)).not.toThrow();
+        manager.write('binding', GRAPH, grandchild.operationIri, { ...grandchild, enabled: false }, 0, CALLER);
+        expect(() => assertChildApprovalsAuthorized(root, config, CALLER))
+          .toThrow(expect.objectContaining({ code: 'PROGRAM_CHILD_FORBIDDEN' }));
+        expect(scan).not.toHaveBeenCalled();
+      } finally { scan.mockRestore(); }
+    } finally { store.close(); }
   });
 
   // A child two levels down, pinned as `over` approves it, and approved now as `now` has it.
