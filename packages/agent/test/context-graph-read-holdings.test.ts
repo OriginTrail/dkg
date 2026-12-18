@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it } from 'vitest';
-import { DKG_ONTOLOGY, SYSTEM_CONTEXT_GRAPHS, contextGraphDataGraphUri, contextGraphDataUri, contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
+import { contextGraphAssertionUri, assertionScopedGraphUri, DKG_ONTOLOGY, SYSTEM_CONTEXT_GRAPHS, contextGraphDataGraphUri, contextGraphDataUri, contextGraphMetaGraphUri } from '@origintrail-official/dkg-core';
 import { generateAssertionCreatedMetadata } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ContextGraphMetaProjection } from '../src/context-graph-meta-projection.js';
@@ -253,6 +253,29 @@ it('requires a wallet graph to own its partition independently of its parent', a
     expect(await check(wallet)).toEqual({ outcome: 'refused' });
     await store.insert([pointer]);
     expect(await check(wallet)).toMatchObject({ outcome: 'ok', authority: 'rfc64-private' });
+  } finally { await store.close(); }
+});
+
+it.each([undefined, 'tasks'])('requires exact ownership of linked legacy assertions and named children (%s)', async sub => {
+  const { api, check } = replica();
+  const store = new OxigraphStore();
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  Object.assign(api, { store });
+  const base = contextGraphAssertionUri(id, caller, 'notes', sub);
+  try {
+    for (const graph of [base, assertionScopedGraphUri(base, 'urn:child')]) {
+      const rows = [
+        { graph, subject: 'urn:note', predicate: 'urn:label', object: '"legacy"' },
+        { graph: contextGraphDataUri(id) + '/_meta', subject: 'urn:lifecycle',
+          predicate: 'http://dkg.io/ontology/assertionGraph', object: graph },
+      ];
+      api.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
+      await store.insert(rows);
+      expect(await check()).toMatchObject({ outcome: 'ok', authority: 'rfc64-private' });
+      api.getOwnCgMetaFacts.mockImplementation(async key => ({ declared: contextGraphDataUri(key) === graph }));
+      expect(await check()).toEqual({ outcome: 'refused' });
+      await store.delete(rows);
+    }
   } finally { await store.close(); }
 });
 

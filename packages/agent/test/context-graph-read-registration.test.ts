@@ -63,6 +63,12 @@ it('does not reuse a cached absence and checks the subscription commitment on ea
   expect(api.chain.resolveContextGraphIdByNameHash).toHaveBeenCalledTimes(1);
   expect(current).toHaveBeenCalledWith([commitment], expect.objectContaining({ signal: expect.any(AbortSignal) }));
   expect(live).toHaveBeenCalledTimes(1);
+  current.mockClear();
+  const named = api.chain.getNamedContextGraphLiveAuthority.mockClear();
+  live.mockResolvedValue({ active: true, accessPolicy: 1, participantAgents: [caller] });
+  expect(await check('alias')).toMatchObject({ outcome: 'ok', authority: 'registered-chain' });
+  expect(current.mock.calls.map(([hashes]) => hashes)).toEqual([[commitment], [commitment]]);
+  expect(named.mock.calls.map(([slot, hash]) => [slot, hash])).toEqual([[22n, commitment], [22n, commitment]]);
 });
 
 it('uses a fresh registration even when finalized absence alone cannot authorize fallback', async () => {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  contextGraphStorageOwnerCandidates, contextGraphDataUri, contextGraphMetaUri, contextGraphPrivateUri, contextGraphSharedMemoryMetaUri,
-  contextGraphRulesUri, contextGraphCatalogUri, isSafeIri, assertSafeIri, validateSubGraphName, MemoryLayer, memoryLayerSlug,
+  contextGraphStorageOwnerCandidates, contextGraphDataUri, contextGraphMetaUri, isContextGraphReadPartition,
+  isSafeIri, assertSafeIri,
 } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
@@ -64,19 +64,7 @@ async function holdsReadPartition(
   const prefix = contextGraphDataUri(id) + '/';
   if (!graph.startsWith(prefix)) return false;
   const path = graph.slice(prefix.length).split('/');
-  const named = path.length >= 2 && path.length <= 4 && validateSubGraphName(path[0]).valid;
-  const partition = named ? path.slice(1) : path;
-  const [layer, identity, number] = partition;
-  const vm = memoryLayerSlug(MemoryLayer.VerifiableMemory);
-  const swm = memoryLayerSlug(MemoryLayer.SharedWorkingMemory);
-  const known = [contextGraphMetaUri(id), contextGraphPrivateUri(id), contextGraphSharedMemoryMetaUri(id),
-    contextGraphRulesUri(id), contextGraphCatalogUri(id)];
-  if (!known.includes(graph)) {
-    if (![vm, swm, memoryLayerSlug(MemoryLayer.WorkingMemory)].includes(layer)) return false;
-    if (partition.length > 3 || partition.includes('') || (layer === swm && identity === 'staging')) return false;
-    // A bare bucket, a legacy one-segment graph (including its metadata), or a per-KA graph.
-    if (partition.length === 3 && (named || number !== '_meta') && !/^\d+$/.test(number)) return false;
-  }
+  if (!isContextGraphReadPartition(id, graph)) return false;
   let owner = id;
   for (const segment of path) {
     signal.throwIfAborted();
