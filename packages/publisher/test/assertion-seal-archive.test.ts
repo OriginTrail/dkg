@@ -363,6 +363,29 @@ describe('guarded seal archival and source recovery', () => {
     await roundTrip();
   });
 
+  it.each(['absent', 'partial', 'tentative'])('keeps the predecessor if VM confirmation arrives during archival (%s)', async state => {
+    const { store, prior, pullShared, snapshot, roundTrip } = await withSuccessor();
+    const graph = contextGraphMetaUri(CG);
+    const status = q(prior.kaUal, DKG + 'status', '"confirmed"', graph);
+    const facts = [status, q(prior.kaUal, DKG + 'merkleRoot', JSON.stringify(prior.merkleRoot.slice(2)), graph),
+      q(prior.kaUal, DKG + 'assertionVersion', `"${prior.assertionVersion}"^^<http://www.w3.org/2001/XMLSchema#integer>`, graph)];
+    const pending = { ...status, object: '"tentative"' };
+    await store.delete(state === 'absent' ? facts : [status]);
+    if (state === 'tentative') await store.insert([pending]);
+    const update = store.update.bind(store);
+    let before: Awaited<ReturnType<typeof snapshot>> | undefined;
+    vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      if (state === 'tentative') await store.delete([pending]);
+      await store.insert(facts);
+      before = await snapshot();
+      return update(...args);
+    });
+    await expect(pullShared()).rejects.toThrow(/changed during archival/);
+    expect(await snapshot()).toEqual(before);
+    await pullShared();
+    await roundTrip();
+  });
+
   it('round-trips both layers after renewing a shared successor', async () => {
     const { renew, roundTrip } = await withSuccessor();
     await renew();

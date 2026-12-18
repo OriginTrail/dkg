@@ -51,31 +51,36 @@ export async function readCurrentAssertionVersion(
   return latest;
 }
 
-/** Editing requires a single confirmed integer version. Materialization's
- * permissive legacy maximum would let ambiguous evidence authorize an edit. */
-export async function readConfirmedAssertionVersion(
+// Keep the observation and its guard inseparable. Even an empty or partial
+// observation must block an archive change if a confirmation arrives later.
+export async function readVmConfirmationSnapshot(
   store: TripleStore, contextGraphId: string, ual: string,
-): Promise<{ version: string; root: string; guard: Extract<AtomicWriteGuard, { kind: 'subject' }> } | undefined> {
-  const result = await store.query(`SELECT ?status ?version ?root WHERE {
-    GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> {
-      <${assertSafeIri(ual)}> <http://dkg.io/ontology/status> ?status ;
-        <${ASSERTION_VERSION}> ?version ;
-        <http://dkg.io/ontology/merkleRoot> ?root .
+) {
+  const graph = contextGraphMetaUri(contextGraphId);
+  const status = 'http://dkg.io/ontology/status';
+  const root = 'http://dkg.io/ontology/merkleRoot';
+  const predicates = [status, ASSERTION_VERSION, root];
+  const result = await store.query(`SELECT ?p ?o WHERE {
+    GRAPH <${assertSafeIri(graph)}> {
+      VALUES ?p { <${status}> <${ASSERTION_VERSION}> <${root}> }
+      <${assertSafeIri(ual)}> ?p ?o .
     }
   }`);
-  if (result.type !== 'bindings' || result.bindings.length !== 1) return undefined;
-  const row = result.bindings[0];
-  if (row?.status !== '"confirmed"' || typeof row.version !== 'string') return undefined;
-  const version = parseRdfLiteralTerm(row.version);
-  if (version?.kind !== 'typed' || version.datatype !== 'http://www.w3.org/2001/XMLSchema#integer') return undefined;
-  if (typeof row.root !== 'string' || !/^"[0-9a-f]{64}"$/.test(row.root)) return undefined;
-  const bindings = [
-    { p: 'http://dkg.io/ontology/status', o: row.status },
-    { p: ASSERTION_VERSION, o: row.version },
-    { p: 'http://dkg.io/ontology/merkleRoot', o: row.root },
-  ];
-  return { version: version.value, root: row.root,
-    guard: { kind: 'subject', graph: contextGraphMetaUri(contextGraphId), subject: ual,
-      predicates: bindings.map(term => term.p), bindings },
+  if (result.type !== 'bindings') throw new Error('Cannot verify VM confirmation metadata');
+  const bindings = result.bindings.map(({ p, o }) => {
+    if (typeof p !== 'string' || typeof o !== 'string') throw new Error('Incomplete VM confirmation metadata');
+    return { p, o };
+  });
+  const guard: Extract<AtomicWriteGuard, { kind: 'subject' }> = { kind: 'subject', graph, subject: ual, predicates, bindings };
+  const single = (key: string) => {
+    const matches = bindings.filter(row => row.p === key);
+    return matches.length === 1 ? matches[0]!.o : undefined;
   };
+  const raw = single(ASSERTION_VERSION);
+  const version = raw && parseRdfLiteralTerm(raw);
+  const hash = single(root);
+  const confirmed = single(status) === '"confirmed"' && version && version.kind === 'typed'
+    && version.datatype === 'http://www.w3.org/2001/XMLSchema#integer' && hash && /^"[0-9a-f]{64}"$/.test(hash)
+    ? { version: version.value, root: hash } : undefined;
+  return { confirmed, guard };
 }

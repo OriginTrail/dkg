@@ -10,7 +10,7 @@ import { privateSourceGuard, sharedSealOrder, validateGraphScopedPayloadAgainstS
 import { assertionSealArchive, type SealSnapshot } from './assertion-seal-archive.js';
 import { draftRecoveryError, type ExactPullSource } from './assertion-draft-recovery.js';
 
-import { readConfirmedAssertionVersion } from './materialization-assertion-version.js';
+import { readVmConfirmationSnapshot } from './materialization-assertion-version.js';
 import { matchesReservation, decodeAssertionLifecycleRecord, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
@@ -63,17 +63,22 @@ export async function readExactAssertionLayer(
 // Read once under the lifecycle lock. A root alone does not identify a
 // version and a matching payload alone cannot elevate shared evidence to VM.
 export async function confirmedVmMatcher(store: TripleStore, contextGraphId: string, lifecycle: AssertionLifecycleRecord) {
+  if (!lifecycle.reservedUal) return undefined;
+  return matchVmSnapshot(lifecycle, await readVmConfirmationSnapshot(store, contextGraphId, lifecycle.reservedUal));
+}
+
+function matchVmSnapshot(lifecycle: AssertionLifecycleRecord, snapshot: Awaited<ReturnType<typeof readVmConfirmationSnapshot>>) {
   const roots = lifecycle.bindings.filter(row => row.p === VM_CURRENT_ASSERTION_PRED);
   // A remote curator can confirm the KA without stamping this node's
   // local lifecycle. A present local pointer must still agree.
   if (!lifecycle.reservedUal || roots.length > 1) return undefined;
-  const confirmed = await readConfirmedAssertionVersion(store, contextGraphId, lifecycle.reservedUal);
+  const { confirmed } = snapshot;
   if (!confirmed || (roots.length && roots[0]!.o !== confirmed.root)) return undefined;
   const matches = (seal: AssertionSeal) => seal.kaUal === lifecycle.reservedUal && !!seal.kaUal
     && !!seal.assertionVersion && String(seal.assertionVersion) === confirmed.version
     && confirmed.root === JSON.stringify(ethers.hexlify(seal.merkleRoot).slice(2))
     && matchesReservation(lifecycle, createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion));
-  return { matches, guard: confirmed.guard };
+  return { matches, guard: snapshot.guard };
 }
 
 // Before reusing the shared slot, preserve a confirmed predecessor stranded
@@ -84,9 +89,12 @@ export async function displacedVmCopy(
   candidates: ResolvedAssertionSource['loadedSeal'][],
 ) {
   const shared = candidates.find(row => archive.role(row.subject) === 'shared');
-  if (!shared) return;
-  const confirmation = await confirmedVmMatcher(input.store, input.contextGraphId, lifecycle);
-  if (!confirmation?.matches(shared.seal) || candidates.some(row => archive.role(row.subject) === 'original' && confirmation.matches(row.seal))) return;
+  if (!shared?.seal.kaUal) return;
+  const snapshot = await readVmConfirmationSnapshot(input.store, input.contextGraphId, shared.seal.kaUal);
+  const confirmation = matchVmSnapshot(lifecycle, snapshot);
+  if (!confirmation?.matches(shared.seal) || candidates.some(row => archive.role(row.subject) === 'original' && confirmation.matches(row.seal))) {
+    return { copy: undefined, guards: [snapshot.guard] };
+  }
   const scope = createGraphKnowledgeAssetScope(shared.seal.kaUal!, shared.seal.assertionVersion!);
   const layer = await readExactAssertionLayer({ ...input, sourceLayer: 'vm' }, shared.seal, scope);
   await layer.validate();
