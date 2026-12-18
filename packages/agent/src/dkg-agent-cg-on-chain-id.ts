@@ -97,7 +97,8 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     onChainId: string,
   ): { contextGraphId: string; nameHash: string } | null {
     const nameHash = this.onChainContextGraphFacts.get(onChainId)?.nameHash;
-    if (nameHash === null) return null; // A confirmed opt-out overrides retained claims.
+    // Observation unbinds refuted names. A legacy, locally held subscription
+    // can still serve status/unsubscribe without enabling a fresh chain bind.
     const committed = normalizeContextGraphNameHash(nameHash);
     return resolveRetainedContextGraphNumericBinding(
       this.subscribedContextGraphs, this.wireIdToLocalCgId, onChainId, committed ?? undefined,
@@ -330,12 +331,20 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
       const current = this.onChainContextGraphFacts.get(onChainId);
       const entry = range.entries.find((candidate) => candidate.contextGraphId === onChainId);
       const observation = entry && contextGraphStorageObservation(entry, range.anchorBlockNumber);
-      // A concurrent compatible refresh may be older than this response.
-      // Only a proven fork invalidates a compatible flight regardless of height.
-      if (fork !== this.contextGraphForks.get(onChainId) || (current !== previous && (!current || !observation
-        || onChainContextGraphIdentityDiffers(current, onChainContextGraphFactsFromObservation(observation))))) {
+      // A proven fork invalidates every older flight, including one
+      // that agrees on the name but saw a different active status.
+      if (fork !== this.contextGraphForks.get(onChainId)
+        || (current !== previous && (!current || !observation))) {
         return current?.active != null ? { kind: 'entry' }
           : { kind: 'unavailable', detail: 'Context Graph changed while reading storage' };
+      }
+      if (current && current !== previous && observation
+        && onChainContextGraphIdentityDiffers(current, onChainContextGraphFactsFromObservation(observation))) {
+        if (current.observedAtBlock === range.anchorBlockNumber) {
+          return { kind: 'unavailable', detail: 'Conflicting Context Graph identities at the same block' };
+        }
+        if (current.observedAtBlock > range.anchorBlockNumber) return current.active != null
+          ? { kind: 'entry' } : { kind: 'unavailable', detail: 'Newer Context Graph status is not known' };
       }
       if (!observation) {
         // Ids are sequential and never burned: above the latest id the graph

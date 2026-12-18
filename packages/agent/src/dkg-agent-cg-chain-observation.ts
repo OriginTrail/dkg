@@ -180,13 +180,16 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         const saved = anchor?.saved && onChainContextGraphFactsFromObservation(anchor.saved);
         if (anchor && (supersedes(previous) || supersedes(saved))) {
           const signal = anchor.signal;
-          const proof = await chain.getContextGraphAuthoritySnapshot?.(BigInt(record.contextGraphId), { signal });
+          if (!chain.getContextGraphAuthoritySnapshot || !chain.isReceiptBlockFinalAndCanonical) {
+            return { isNew: false, changed: false, checkpoint: 'retry-on-refresh' };
+          }
+          const proof = await chain.getContextGraphAuthoritySnapshot(BigInt(record.contextGraphId), { signal });
           const name = record.nameHash ?? '0x' + '0'.repeat(64);
           if (!proof || proof.contextGraphId !== record.contextGraphId || proof.nameHash.toLowerCase() !== name.toLowerCase()
             // sourceBlockNumber identifies the last authority change.
             // Finality and freshness belong to the storage page's anchor.
             || proof.accessPolicy !== record.accessPolicy
-            || !await chain.isReceiptBlockFinalAndCanonical?.({
+            || !await chain.isReceiptBlockFinalAndCanonical({
               blockNumber: record.observedAtBlock, blockHash: anchor.blockHash,
             }, { signal })) return { isNew: false, changed: false, checkpoint: 'defer' };
           signal?.throwIfAborted();

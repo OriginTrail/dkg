@@ -193,14 +193,14 @@ it('drops the numeric association on explicit opt-out without removing a local s
   expect(agent.getSubscribedContextGraphs().get(id)).toMatchObject({ subscribed: true, onChainId: undefined });
 });
 
-it('admits a later inactive storage response after a matching active refresh', async () => {
+it.each([true, false])('admits a later inactive storage response after a concurrent refresh (matching %s)', async matching => {
   const chain = new MockChainAdapter();
   const agent = await startAgent(chain, createInMemoryContextGraphStorageDiscoveryStore());
   const nameHash = cgHash('newer-lookup');
   const { contextGraphId } = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
   const range = await chain.readContextGraphStorageRange({ fromId: contextGraphId, maxIds: 1 });
   vi.spyOn(chain, 'readContextGraphStorageRange').mockImplementationOnce(async () => {
-    agent.applyOnChainContextGraphObservation({ ...range.entries[0], active: true, observedAtBlock: 120 }, { source: 'storage' });
+    agent.applyOnChainContextGraphObservation({ ...range.entries[0], nameHash: matching ? nameHash : cgHash('previous'), active: true, observedAtBlock: 120 }, { source: 'storage' });
     return { ...range, anchorBlockNumber: 121, entries: [{ ...range.entries[0], active: false }] };
   });
   expect(await agent.readContextGraphStorageIdDetached(String(contextGraphId))).toEqual({ kind: 'entry' });
@@ -226,7 +226,30 @@ it('fills in active status when a matching creation races the detached storage l
   expect(rows.find(row => row.onChain?.id === String(contextGraphId))?.onChain?.active).toBe(true);
 });
 
-it('accepts a confirmed shorter fork after a no-op refresh and rejects delayed snapshots', async () => {
+it('skips unprovable replacements without blocking later IDs and revisits them on refresh', async () => {
+  const chain = new MockChainAdapter();
+  const first = cgHash('unproven');
+  const second = cgHash('independent');
+  const store = createInMemoryContextGraphStorageDiscoveryStore();
+  const agent = await startAgent(chain, store);
+  const { contextGraphId } = await chain.createOnChainContextGraph({ nameHash: first, accessPolicy: 0, publishPolicy: 1 });
+  const other = await chain.createOnChainContextGraph({ nameHash: second, accessPolicy: 0, publishPolicy: 1 });
+  const range = await chain.readContextGraphStorageRange({ fromId: contextGraphId, maxIds: 2 });
+  agent.applyOnChainContextGraphObservation({ ...range.entries[0], nameHash: cgHash('old'),
+    observedAtBlock: range.anchorBlockNumber + 1 }, { source: 'storage' });
+  const proof = chain.getContextGraphAuthoritySnapshot;
+  Object.defineProperty(chain, 'getContextGraphAuthoritySnapshot', { configurable: true, value: undefined });
+  await agent.discoverContextGraphsFromStorage();
+  expect(await store.load()).toMatchObject({ entries: [{ nameHash: second, active: true }] });
+  chain.getContextGraph(other.contextGraphId)!.active = false;
+  await agent.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(await store.load()).toMatchObject({ entries: [{ nameHash: second, active: false }] });
+  Object.defineProperty(chain, 'getContextGraphAuthoritySnapshot', { value: proof });
+  await agent.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect((await store.load())?.entries.map(entry => entry.nameHash).sort()).toEqual([first, second].sort());
+});
+
+it.each([true, false])('rejects delayed snapshots across a shorter fork (same identity %s)', async same => {
   const chain = new MockChainAdapter();
   for (let n = 0; n < 107; n++) chain.advanceBlock();
   const nameHash = cgHash('canonical');
@@ -259,7 +282,7 @@ it('accepts a confirmed shorter fork after a no-op refresh and rejects delayed s
 
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
-  read.mockImplementationOnce(async () => { await held; return { ...higher, anchorBlockNumber: higher.anchorBlockNumber + 2 }; });
+  read.mockImplementationOnce(async () => { await held; return { ...higher, entries: same ? [{ ...record.entries[0], active: false }] : higher.entries, anchorBlockNumber: higher.anchorBlockNumber + 2 }; });
   const delayed = agent.readContextGraphStorageIdDetached(String(contextGraphId));
   await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(4));
   vi.spyOn(store, 'save').mockRejectedValueOnce(new Error('interrupted save'));
@@ -269,6 +292,8 @@ it('accepts a confirmed shorter fork after a no-op refresh and rejects delayed s
   expect(await onChain(agent)).toEqual([[nameHash, 'private']]);
   release();
   await delayed;
+  const rows = chainRows(await agent.listContextGraphs({ callerAgentAddress: null }));
+  expect(rows.find(row => row.onChain?.id === String(contextGraphId))?.onChain?.active).toBe(true);
   expect(agent.applyOnChainContextGraphObservation({ ...fork, observedAtBlock: higher.anchorBlockNumber },
     { source: 'event' }).changed).toBe(false);
   expect(await onChain(agent)).toEqual([[nameHash, 'private']]);

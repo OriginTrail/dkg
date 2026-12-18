@@ -89,8 +89,8 @@ export interface ContextGraphStorageDiscoveryApplyResult {
   readonly isNew: boolean;
   /** Any recorded fact for the id changed. */
   readonly changed: boolean;
-  /** A deferred proof stops the page. The default merges by height. */
-  readonly checkpoint?: 'defer' | 'replace' | 'merge';
+  /** Transient proof failure retries the page. An unsupported proof retries on the next refresh. */
+  readonly checkpoint?: 'defer' | 'retry-on-refresh' | 'replace' | 'merge';
 }
 
 /** Where an applied record came from: a chain read, or the durable checkpoint. */
@@ -403,6 +403,9 @@ export class ContextGraphStorageDiscovery {
       });
       if (result.isNew) discovered += 1;
       if (result.changed) changed += 1;
+      // A refresh enumerates every ID below nextId, including holes. Keep
+      // the old row (if any) for comparison without blocking unrelated IDs.
+      if (result.checkpoint === 'retry-on-refresh') continue;
       if (result.checkpoint === 'defer') {
         // The cursor and its rows commit together. Retry the first
         // unproven identity even if the process restarts before refresh.
