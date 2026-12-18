@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { renderAtomicSnapshotAsk, executeGuardedModify, OxigraphStore, SparqlHttpStore, renderScopedAtomicModify, type TripleStore } from '../src/index.js';
 
@@ -116,4 +119,37 @@ it.each(['atomic-update', 'atomic-readback'] as const)('reads back %s without re
     fetch.mockRestore();
     await store.close();
   }
+});
+
+it('makes a guarded draft and its reservation recoverable before returning', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'guarded-snapshot-'));
+  const path = join(dir, 'data.nq');
+  const writer = new OxigraphStore(path, { flushDelayMs: 5000 });
+  try {
+    const reservation = { ...q('urn:slot', '"7"'), graph: 'urn:meta' };
+    const plan = renderScopedAtomicModify([{ graph }, { graph: reservation.graph }],
+      [[q('urn:offer', '"new"')], [reservation]])!;
+    const ask = 'ASK { GRAPH <urn:prior> { <urn:offer> <urn:p> "new" } GRAPH <urn:meta> { <urn:slot> <urn:p> "7" } }';
+    expect(await executeGuardedModify(writer, plan, ask)).toEqual({ kind: 'committed' });
+    // A clean close would flush pending data and mask a missing persistence barrier.
+    const reader = new OxigraphStore(path, { readOnly: true });
+    try {
+      expect(await reader.query(ask)).toMatchObject({ value: true });
+    } finally { await reader.close(); }
+  } finally {
+    await writer.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('reports a failed snapshot as unconfirmed without repeating the mutation', async () => {
+  const cause = new Error('snapshot failed');
+  const update = vi.fn();
+  const query = vi.fn().mockResolvedValue({ type: 'boolean', value: true });
+  const flush = vi.fn().mockRejectedValue(cause);
+  const store = { update, query, flush, atomicSparqlModify: true } as unknown as TripleStore;
+  const result = await executeGuardedModify(store, { update: 'update', writtenGraphs: [graph] }, 'ASK {}');
+  expect(result).toEqual({ kind: 'unconfirmed', cause });
+  expect(flush).toHaveBeenCalledOnce();
+  expect(update).toHaveBeenCalledOnce();
 });

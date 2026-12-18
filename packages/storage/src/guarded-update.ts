@@ -18,7 +18,11 @@ export async function executeGuardedModify(
     try {
       const result = await store.query(check);
       if (result.type !== 'boolean') return { kind: 'unconfirmed' };
-      if (result.value) return { kind: 'committed' };
+      if (result.value) {
+        // A local ASK can see the mutation before the next durable snapshot.
+        await store.flush?.();
+        return { kind: 'committed' };
+      }
       if (owner.atomicSparqlReadback) return { kind: 'conflict' };
     } catch (cause) {
       return { kind: 'unconfirmed', cause };

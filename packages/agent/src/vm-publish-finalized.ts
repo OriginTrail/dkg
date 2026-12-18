@@ -10,11 +10,20 @@ import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '
 import { validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
+import { withOfferPublication } from './internal/offer-publication.js';
 
 export class FinalizedVmPublishMethods extends DKGAgentBase {
   async publishFromFinalizedAssertion(this: DKGAgent,
     contextGraphId: string,
     name: string,
+    opts?: FinalizedAssertionVmPublishOptions,
+    publication?: symbol,
+  ): Promise<PublishResult & { assertionUri: string; seal: AssertionSeal }> {
+    return withOfferPublication(this.store, contextGraphId, name, { direct: true, owner: publication }, () =>
+      FinalizedVmPublishMethods.submit.call(this, contextGraphId, name, opts));
+  }
+
+  private static async submit(this: DKGAgent, contextGraphId: string, name: string,
     opts?: FinalizedAssertionVmPublishOptions,
   ): Promise<PublishResult & { assertionUri: string; seal: AssertionSeal }> {
     const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });

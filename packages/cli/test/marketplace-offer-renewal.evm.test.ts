@@ -338,6 +338,11 @@ it.each(['wallet', 'peer'])('recovers a claimed promotion and confirms overlappi
     const first = publishOfferAsset(agent, cg, name, offer(21));
     await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1), { timeout: 10000 });
     expect(append).toBeDefined();
+    // The daemon can submit this same promoted share directly while the
+    // seller is paused. It must not consume the seller's confirmation.
+    const selected = publish.mock.calls[0]![2]!;
+    await expect(submit(cg, name, { agentAddress: selected.agentAddress }))
+      .rejects.toMatchObject({ code: 'ASSERTION_PUBLICATION_IN_PROGRESS' });
     expect(finished).toEqual([]);
     const staged = replace.mock.calls.length;
     const replacement = agent.assertion.replacePublicDraft(cg, name, offer(22), offer(21));

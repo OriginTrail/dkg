@@ -570,6 +570,7 @@ import { ContextGraphMethods } from './dkg-agent-context-graph.js';
 import { ContextGraphNameResolutionMethods } from './dkg-agent-cg-name-resolution.js';
 import { ContextGraphOnChainIdMethods } from './dkg-agent-cg-on-chain-id.js';
 import { ImportedArtifactMethods } from './imported-artifact.js';
+import { withOfferPublication } from './internal/offer-publication.js';
 // Public surface re-exported so external consumers that import directly
 // from `./dkg-agent.js` keep working. The new file `dkg-agent-types.ts`
 // is the canonical home; `packages/agent/src/index.ts` re-exports from
@@ -3738,7 +3739,8 @@ export class DKGAgent extends DKGAgentBase {
       const next = quads.map(row => ({ ...row }));
       const prior = previous?.map(row => ({ ...row }));
       return agent.publisher.withDraftPublication(contextGraphId, name, undefined, publication =>
-        operation(publication, contextGraphId, name, next, prior));
+        withOfferPublication(agent.store, contextGraphId, name, { seller: publication }, () =>
+          operation(publication, contextGraphId, name, next, prior)));
     }
     return {
       async create(
@@ -3842,9 +3844,9 @@ export class DKGAgent extends DKGAgentBase {
         return withOffer(contextGraphId, name, quads, previous, promoteDraft);
       },
       publishPublicDraft(contextGraphId: string, name: string, quads: OfferRows, previous?: OfferRows) {
-        return withOffer(contextGraphId, name, quads, previous, async (...args) => {
-          const owner = await promoteDraft(...args);
-          return agent.publishFromFinalizedAssertion(contextGraphId, name, owner);
+        return withOffer(contextGraphId, name, quads, previous, async (publication, cg, draft, next, prior) => {
+          const owner = await promoteDraft(publication, cg, draft, next, prior);
+          return agent.publishFromFinalizedAssertion(contextGraphId, name, owner, publication);
         });
       },
       /** Re-open a sealed rootless KA from its exact SWM/VM graph. */
