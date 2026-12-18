@@ -1,5 +1,5 @@
 import { executeUnscopedQuery } from './unscoped-query-consistency.js';
-import type { AgentQueryOptions } from './agent-query-options.js';
+import { feedAdmission, type AgentQueryOptions } from './agent-query-options.js';
 import { queryWithPublicSnapshotTrust } from './public-snapshot-evidence.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -536,7 +536,7 @@ export class QueryMethods extends DKGAgentBase {
 
     if (opts.contextGraphId && targetsSharedMemory) {
       if (!await admitScopedSharedMemoryRead(this, opts.contextGraphId, scopedReadAuthority,
-        callerAgentAddressStr, opts.signal, opts.accessDenied === 'error')) {
+        callerAgentAddressStr, opts.signal, opts[feedAdmission] ? 'feed' : opts.accessDenied === 'error')) {
         this.log.info(ctx, `Shared memory query denied for unauthorized or unconfirmed context graph "${opts.contextGraphId}"`);
         return deniedResult(sparql, opts.accessDenied);
       }

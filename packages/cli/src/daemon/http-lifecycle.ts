@@ -22,7 +22,6 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
     frames: Frame[];
     close: () => void;
     heartbeat?: ReturnType<typeof setInterval>;
-    releaseDrain?: () => void;
   };
   const responses = new Map<ServerResponse, Registration>();
   function retire(response: ServerResponse, registration: Registration, end = false) {
@@ -31,7 +30,6 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
     registration.lifetime.abort();
     response.off?.('close', registration.close);
     clearInterval(registration.heartbeat);
-    registration.releaseDrain?.();
     registration.frames.length = 0;
     if (end) {
       try { response.end(); } catch { /* already closed */ }
@@ -53,10 +51,10 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
             await new Promise<void>(resolve => {
               const release = () => {
                 response.off('drain', release);
-                registration.releaseDrain = undefined;
+                registration.lifetime.signal.removeEventListener('abort', release);
                 resolve();
               };
-              registration.releaseDrain = release;
+              registration.lifetime.signal.addEventListener('abort', release, { once: true });
               response.once('drain', release);
             });
           }

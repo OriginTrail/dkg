@@ -6,7 +6,10 @@ import type {
   ViewQuerySemantics,
 } from "@origintrail-official/dkg-core";
 import type { PublicSnapshotMode } from "./public-snapshot-evidence.js";
+// Local composition only. Cannot be supplied in a JSON query.
+export const feedAdmission = Symbol('feedAdmission');
 export interface AgentQueryOptions {
+  [feedAdmission]?: true;
   contextGraphId?: string;
   accessDenied?: "empty" | "error";
   /** Require routing to preserve every selected graph. */

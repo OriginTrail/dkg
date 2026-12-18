@@ -6,7 +6,9 @@ import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { DKGAgent } from '../dkg-agent.js';
 import type { Rfc64PersistenceV1 } from './persistence-v1.js';
 import { readRemoteCatalogSealsV1 } from './catalog-live-seals-v1.js';
-import { SharedMemoryAdmissionUnavailable, admitScopedSharedMemoryRead, type ScopedSharedMemoryReader } from '../swm-read-admission.js';
+import { denyUnheldContextGraphRead } from '../unheld-context-graph-read.js';
+import { feedAdmission } from '../agent-query-options.js';
+import { admitScopedSharedMemoryRead, type ScopedSharedMemoryReader } from '../swm-read-admission.js';
 
 export interface PeerPromotion {
   eventUri: string;
@@ -63,7 +65,7 @@ function term(value: unknown): string {
   return value.replace(/^<(.+)>$/, '$1');
 }
 
-type Reader = Pick<DKGAgent, 'peerId' | 'store'> & ScopedSharedMemoryReader & {
+type Reader = Pick<DKGAgent, 'peerId'> & Parameters<typeof denyUnheldContextGraphRead>[0] & ScopedSharedMemoryReader & {
   query: OmitThisParameter<DKGAgent['query']>;
   resolveContextGraphReadAuthority: OmitThisParameter<DKGAgent['resolveContextGraphReadAuthority']>;
 };
@@ -74,23 +76,20 @@ type Reader = Pick<DKGAgent, 'peerId' | 'store'> & ScopedSharedMemoryReader & {
 export async function readPeerPromotions(
   agent: Reader, persistence: Rfc64PersistenceV1 | null | undefined, contextGraphId: string, callerAgentAddress?: string, signal?: AbortSignal,
 ): Promise<PeerPromotion[]> {
-  function authorityFailure(error: unknown): never {
-    if (error instanceof SharedMemoryAdmissionUnavailable) throw error.authority;
-    throw error;
-  }
   const admitted = async () => {
     signal?.throwIfAborted();
     const authority = await agent.resolveContextGraphReadAuthority(contextGraphId, {
       callerAgentAddress, signal, allowSubscriptionFallback: false, authorityReadMode: 'finalized-index',
     });
-    return admitScopedSharedMemoryRead(agent, contextGraphId, authority, callerAgentAddress, signal, true).catch(authorityFailure);
+    const scoped = await denyUnheldContextGraphRead(agent, contextGraphId, authority, { signal, accessDenied: 'error' });
+    return admitScopedSharedMemoryRead(agent, contextGraphId, scoped, callerAgentAddress, signal, 'feed');
   };
   if (!contextGraphId || !await admitted()) return [];
   const result = await agent.query(peerPromotionQuery(agent.peerId), {
-    contextGraphId, callerAgentAddress, signal, accessDenied: 'error', priority: 'background', source: 'api.query', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
+    [feedAdmission]: true, contextGraphId, callerAgentAddress, signal, accessDenied: 'error', priority: 'background', source: 'api.query', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
   }).catch(error => {
     if (error instanceof QueryAccessDeniedError) return null;
-    return authorityFailure(error);
+    throw error;
   });
   // An authoritative denial is distinct from an allowed but empty workspace.
   if (!result) return [];
@@ -113,7 +112,11 @@ export async function readPeerPromotions(
   if (persistence) {
     signal?.throwIfAborted();
     const candidates = await readRemoteCatalogSealsV1(persistence, agent.store, contextGraphId, signal,
-      ({ scope, payload }) => !published.has(identity(toAgentDid(scope.authorAddress), payload.kaUal, String(payload.assertionVersion))));
+      ({ scope, payload }) => !published.has(identity(toAgentDid(scope.authorAddress), payload.kaUal, String(payload.assertionVersion)))).catch(error => {
+        signal?.throwIfAborted();
+        if (!events.size) throw error;
+        return [];
+      });
     for (const { scope, row, payload } of candidates) {
       const agentUri = toAgentDid(scope.authorAddress);
       if (published.has(identity(agentUri, payload.kaUal, String(payload.assertionVersion)))) continue;

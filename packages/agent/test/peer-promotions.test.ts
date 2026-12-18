@@ -76,7 +76,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
       payload: { kaUal: 'urn:ka:40', assertionVersion: '1', assertionFinalizedAt: time(49) },
     }] as never);
     const events = await readPeerPromotions({
-      store, peerId: '12D3own',
+      store, peerId: '12D3own', keepsContextGraphLocally: () => true, contextGraphExists: async () => true,
       resolveContextGraphReadAuthority: async () => ({
         outcome: 'allowed', source: 'rfc64-public', reason: 'accepted-public-policy', grantScope: 'public', metadataBootstrap: 'eligible',
       }),
@@ -131,7 +131,7 @@ it('keeps healthy and legacy rows and only filters matching local inventory seal
     });
     const seal = vi.spyOn(seals, 'readCatalogSeals').mockImplementation(async (_store, requests) =>
       requests.filter(({ row }) => Number(row.sealDigest) !== 42).map(({ scope, row }) => ({
-        row, scope, payload: { kaUal: 'urn:ka:' + row.sealDigest, assertionFinalizedAt: time(Number(row.sealDigest)) },
+        row, scope, payload: { assertionVersion: '1', kaUal: 'urn:ka:' + row.sealDigest, assertionFinalizedAt: time(Number(row.sealDigest)) },
       })) as never);
     const events = await observe();
     expect(events.map(event => event.subjectUri)).toEqual([
@@ -222,7 +222,7 @@ it('revalidates just the newest live window across large unchanged author catalo
     const retired = new Set<string>();
     const read = vi.spyOn(seals, 'readCatalogSeals').mockImplementation(async (_store, requests) =>
       requests.filter(({ row }) => !retired.has(row.sealDigest)).map(({ scope, row }) => ({
-        row, scope, payload: { kaUal: 'urn:ka:' + row.sealDigest, assertionFinalizedAt: new Date(Number(row.sealDigest)).toISOString() },
+        row, scope, payload: { assertionVersion: '1', kaUal: 'urn:ka:' + row.sealDigest, assertionFinalizedAt: new Date(Number(row.sealDigest)).toISOString() },
       })) as never);
     const observe = () => live.readRemoteCatalogSealsV1(persistence as never, {} as never, 'scope');
     const staged = vi.spyOn(persistence.inventory, 'isStagedCatalogHeadV1').mockReturnValue(true);
@@ -256,6 +256,31 @@ it('revalidates just the newest live window across large unchanged author catalo
     expect(read.mock.calls[0][1]).toHaveLength(48);
     expect(window.slice(0, 40).map(entry => entry.row.sealDigest)).toEqual(
       Array.from({ length: 40 }, (_, i) => String(1534 - i)));
+    const bindings = window.map(({ scope, payload }, i) => ({
+      op: 'urn:op:' + i, ts: new Date(i === 39 ? 1 : 2000 + i).toISOString(),
+      agent: toAgentDid(scope.authorAddress), subject: payload.kaUal, ual: payload.kaUal,
+      version: '1', kaCount: '1', versionCount: '1',
+    }));
+    const reader = {
+      peerId: '12D3self', query: async () => ({ bindings }),
+      resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', source: 'registered', grantScope: 'public' }),
+      resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }),
+      assertSharedMemoryQueryReadinessV1: () => {},
+    };
+    const feed = (signal?: AbortSignal) => readPeerPromotions(reader as never, persistence as never, 'scope', undefined, signal);
+    const replay = await feed();
+    expect(replay).toHaveLength(40);
+    expect(replay.slice(0, 39).map(event => event.publishedAt)).toEqual(bindings.slice(0, 39).reverse().map(row => row.ts));
+    expect(replay[39]).toMatchObject({ subjectUri: 'urn:ka:1494', timeSource: 'finalized' });
+    read.mockRejectedValueOnce(new Error('first window offline'));
+    const partial = await feed();
+    expect(partial[0].eventUri).toBe('urn:op:38');
+    expect(partial[39].subjectUri).toBe('urn:ka:1488');
+    const controller = new AbortController();
+    read.mockImplementationOnce(async () => { controller.abort(new Error('cancelled')); throw controller.signal.reason; });
+    await expect(feed(controller.signal)).rejects.toThrow('cancelled');
+    read.mockRejectedValue(new Error('catalog offline'));
+    expect((await feed()).map(row => row.eventUri)).toEqual(replay.slice(0, 39).map(row => row.eventUri).concat('urn:op:39'));
   } finally { vi.restoreAllMocks(); }
 });
 

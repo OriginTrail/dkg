@@ -1,21 +1,36 @@
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { peerPromotions } from '../src/ui/peer-promotions.js';
-import { post } from '../src/ui/http.js';
 import { buildLifecycleActivityRows } from '../src/ui/hooks/useProjectActivity.js';
 
-vi.mock('../src/ui/http.js', () => ({ post: vi.fn() }));
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 it('renders typed remote promotions without constructing a browser query', async () => {
   const op = { eventUri: 'urn:op', agentUri: 'did:dkg:agent:b', kind: 'promoted', publishedAt: '2026-01-01T00:00:00Z' };
-  vi.mocked(post).mockResolvedValueOnce({ events: [
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json({ events: [
     { ...op, subjectUri: 'urn:ka', subGraph: 'sales', timeSource: 'finalized' },
     { ...op, eventUri: 'urn:legacy', subjectUri: 'urn:root' },
-  ] });
+  ] }));
+  vi.stubGlobal('fetch', fetch);
   const { signal } = new AbortController();
   const peer = await peerPromotions('cg', signal);
-  expect(post).toHaveBeenCalledWith('/api/query/peer-promotions', { contextGraphId: 'cg' }, signal);
+  expect(fetch).toHaveBeenCalledWith('/api/query/peer-promotions', expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ contextGraphId: 'cg' }), signal: expect.any(AbortSignal),
+  }));
   expect(buildLifecycleActivityRows(peer)).toMatchObject([
     { authorUri: 'did:dkg:agent:b', entity: { uri: 'urn:ka' }, subGraph: 'sales', event: 'promoted', timeSource: 'finalized' },
     { entity: { uri: 'urn:root' }, event: 'promoted' },
   ]);
+});
+
+it('expires a stalled response and forwards a change of scope', async () => {
+  vi.useFakeTimers();
+  const fetch = vi.fn(async () => ({ ok: true, json: () => new Promise(() => {}) }));
+  vi.stubGlobal('fetch', fetch);
+  const stalled = expect(peerPromotions('cg')).rejects.toThrow('Request timed out after 10s');
+  await vi.advanceTimersByTimeAsync(10_000);
+  await stalled;
+  const next = new AbortController();
+  const reading = peerPromotions('next', next.signal);
+  next.abort(new Error('graph changed'));
+  await expect(reading).rejects.toThrow('graph changed');
 });

@@ -60,16 +60,14 @@ export async function readRemoteCatalogSealsV1(
     Date.parse(b.payload.assertionFinalizedAt) - Date.parse(a.payload.assertionFinalizedAt)
       || a.row.sealDigest.localeCompare(b.row.sealDigest);
   const known = new Set<string>();
-  let offset = 0;
-  while (offset < candidates.length) {
-    const unseen = rank(candidates[offset]!.row) === Infinity;
-    let end = offset + 48;
-    if (unseen) {
-      end = offset + 1;
-      while (end < candidates.length && rank(candidates[end]!.row) === Infinity) end++;
-      end = Math.max(end, offset + 48);
-    }
-    const batch = await readCatalogSeals(store, candidates.slice(offset, end), signal);
+  let failure = bucketFailure;
+  // Discover every unseen seal first, then revalidate the known suffix in
+  // descending time order. Both phases share the same bounded read window.
+  for (let offset = 0; offset < candidates.length; offset += 48) {
+    const batch = await readCatalogSeals(store, candidates.slice(offset, offset + 48), signal).catch(error => {
+      failure = error ?? new Error('Catalog seal read failed');
+      return [];
+    });
     signal?.throwIfAborted();
     for (const entry of batch) {
       const time = Date.parse(entry.payload.assertionFinalizedAt);
@@ -85,10 +83,10 @@ export async function readRemoteCatalogSealsV1(
         found.delete(last.row.sealDigest);
       }
     }
-    offset = end;
     // Unseen candidates can all be older than the known rows. Only stop
     // after 40 eligible *known* rows, or after exhausting the known suffix.
     if (known.size >= 40) break;
   }
+  if (!found.size && failure !== undefined) throw failure;
   return [...found.values()].sort(newest);
 }

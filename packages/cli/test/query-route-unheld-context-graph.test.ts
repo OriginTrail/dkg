@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKG_ONTOLOGY, contextGraphDataGraphUri } from '@origintrail-official/dkg-core';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { handleQueryRoutes } from '../src/daemon/routes/query.js';
 import { handleBoundedQueryRoutes } from '../src/daemon/routes/bounded-query.js';
@@ -47,6 +47,7 @@ const REQUESTS: ReadonlyArray<readonly [string, string, Record<string, unknown>]
   ['a SELECT on /api/query/bounded', '/api/query/bounded', { version: 1, maxRows: 10, sparql: SELECT }],
   ['a SERVICE clause on /api/query/bounded', '/api/query/bounded',
     { version: 1, maxRows: 10, sparql: 'SELECT ?s WHERE { SERVICE <http://example.org/sparql> { ?s ?p ?o } }' }],
+  ['peer promotions', '/api/query/peer-promotions', {}],
   ['a catalog read', '/api/profile/query-catalog/read', {}],
   ['a generated view', '/api/genui/render', { entityUri: MARKER, libraryPrompt: 'components' }],
   ['a memory search', '/api/memory/search', { query: 'marker' }],
@@ -351,6 +352,15 @@ it('distinguishes invalid scope, authority outage, and a failed promotion read',
   } as never);
   expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).status).toBe(503);
   const swm = vi.spyOn(agent, 'resolveSharedMemoryReadAdmission');
+  const busy = { outcome: 'unavailable', source: 'legacy-membership',
+    error: new StoreSchedulerBusyError('queue_wait_timeout', 'background', 'api.query') } as const;
+  swm.mockResolvedValueOnce(busy).mockResolvedValueOnce(busy);
+  expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).status).toBe(503);
+  const strict = await post('/api/query/bounded', LOCAL_PRIVATE_CG, { ...REQUESTS[7][2], view: 'shared-working-memory' });
+  expect(strict.status, strict.body).toBe(503);
+  expect(strict.body).toContain('STORE_SCHEDULER_BUSY');
+  expect(strict.body).toContain('not_started');
+  expect(strict.headers.some(([name]) => name === 'retry-after')).toBe(true);
   swm.mockResolvedValueOnce({ outcome: 'unavailable', source: 'confirmed-metadata',
     confirmation: { outcome: 'unavailable', source: 'chain-proof' } } as never);
   const unavailable = await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {});

@@ -33,6 +33,7 @@
 import { useEffect, useState } from 'react';
 import { useFetch } from '../hooks.js';
 import { authHeaders } from '../api.js';
+import { normalizeQueryExecutionResponse } from '../query-api.js';
 import { fetchBoundedJson } from '../http.js';
 import { subGraphFromAssertionGraphUri } from '../lib/sub-graph-uri.js';
 
@@ -165,8 +166,7 @@ function kindForType(typeUri: string | undefined): AssertionLifecycleKind | null
   return null;
 }
 
-function parseLifecycleEvents(data: { result?: { bindings?: any[] } }, contextGraphId: string) {
-  const rows: any[] = data?.result?.bindings ?? [];
+function parseLifecycleEvents(rows: Record<string, unknown>[], contextGraphId: string) {
   const out: AssertionLifecycleEvent[] = [];
   for (const row of rows) {
     const eventUri = bv(row.event);
@@ -230,17 +230,19 @@ function parseLifecycleEvents(data: { result?: { bindings?: any[] } }, contextGr
 async function readLifecycleEvents(contextGraphId: string, signal: AbortSignal) {
   signal.throwIfAborted();
   try {
+    const sparql = buildLifecycleEventsQuery(contextGraphId);
     const { body } = await fetchBoundedJson('/api/query', {
       method: 'POST', signal,
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ sparql: buildLifecycleEventsQuery(contextGraphId), literalContextGraphId: true, contextGraphId }),
+      body: JSON.stringify({ sparql, literalContextGraphId: true, contextGraphId }),
     }, {
       timeoutMs: QUERY_TIMEOUT_MS, maxResponseBytes: null,
       onResponse: response => {
         if (!response.ok) throw new Error(`SPARQL query failed: ${response.status}`);
       },
     });
-    return parseLifecycleEvents(body, contextGraphId);
+    const { result } = normalizeQueryExecutionResponse(body, sparql);
+    return parseLifecycleEvents(result.type === 'bindings' ? result.bindings : [], contextGraphId);
   } catch (error) {
     if (!signal.aborted && error instanceof Error && error.message.startsWith('Request timed out after ')) {
       throw new Error(`Assertion-lifecycle query timed out after ${Math.round(QUERY_TIMEOUT_MS / 1000)}s`);

@@ -82,12 +82,14 @@ describe('useAssertionLifecycleEvents — bindings parse', () => {
   let root: Root;
   let container: HTMLDivElement;
   let originalFetch: typeof globalThis.fetch | undefined;
+  let typed: boolean;
   let pending: Map<string, { resolve: (rows: any[]) => void }>;
 
   beforeEach(() => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
+    typed = false;
     pending = new Map();
     originalFetch = globalThis.fetch;
     globalThis.fetch = vi.fn(async (_url: any, init?: any) => {
@@ -100,7 +102,7 @@ describe('useAssertionLifecycleEvents — bindings parse', () => {
       return {
         ok: true,
         status: 200,
-        json: async () => ({ result: { bindings: rows } }),
+        json: async () => typed ? { results: { type: 'bindings', bindings: rows } } : { result: { bindings: rows } },
       } as any;
     }) as any;
   });
@@ -150,7 +152,8 @@ describe('useAssertionLifecycleEvents — bindings parse', () => {
     };
   }
 
-  it('discriminates created vs promoted via rdf:type and exposes both kinds in one stream', async () => {
+  it.each([true, false])('discriminates created vs promoted via rdf:type (typed envelope %s)', async useTyped => {
+    typed = useTyped;
     let latest: AssertionLifecycleEventsResult | null = null;
     function Probe({ id }: { id: string }) {
       latest = useAssertionLifecycleEvents(id);

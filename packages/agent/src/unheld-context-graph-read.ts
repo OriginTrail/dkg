@@ -28,7 +28,10 @@ export interface UnheldContextGraphReadOptions {
  * here, so its answer cannot depend on the reads made for it.
  */
 export async function denyUnheldContextGraphRead(
-  agent: DKGAgent,
+  agent: Pick<DKGAgent, 'store'> & {
+    keepsContextGraphLocally: OmitThisParameter<DKGAgent['keepsContextGraphLocally']>;
+    contextGraphExists: OmitThisParameter<DKGAgent['contextGraphExists']>;
+  },
   contextGraphId: string,
   decision: ContextGraphReadAuthorityDecision,
   options: UnheldContextGraphReadOptions = {},

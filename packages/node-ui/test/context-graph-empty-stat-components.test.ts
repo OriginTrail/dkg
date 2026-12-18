@@ -198,6 +198,20 @@ describe('Context Graph shared empty/stat patterns', () => {
     await unmount();
   });
 
+  it('labels the finalization estimate only on catalog promotion rows', async () => {
+    const op = { agentUri: 'did:dkg:agent:b', kind: 'promoted' as const, publishedAt: '2026-01-01T00:00:00Z' };
+    const { container, unmount } = await render(React.createElement(ActivityFeed, {
+      entities: [], onSelectEntity: vi.fn(), lifecycleEvents: [
+        { ...op, eventUri: 'urn:catalog', subjectUri: 'urn:ka', timeSource: 'finalized' },
+        { ...op, eventUri: 'urn:legacy', subjectUri: 'urn:root' },
+      ],
+    }));
+    const times = Array.from(container.querySelectorAll('.v10-activity-feed-time'), el => el.textContent);
+    expect(times).toHaveLength(2);
+    expect(times[0]).toBe('Finalized ' + times[1]);
+    await unmount();
+  });
+
   // PR #694 Comment 8 — when the lifecycle SPARQL errors, the feed
   // must render a distinguishable indicator instead of degrading to
   // a normal empty state. The Comment 3 catch-side fix made
