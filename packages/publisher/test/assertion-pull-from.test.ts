@@ -241,7 +241,7 @@ describe('rootless assertionPullFrom', () => {
       await store.insert([q(subject, predicate, '"2"^^<http://www.w3.org/2001/XMLSchema#integer>', graph)]);
       const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
       const before = await snapshot();
-      await expect(replace()).rejects.toMatchObject({ code: 'KA_PROMOTE_RECOVERY_REQUIRED' });
+      await expect(replace()).rejects.toMatchObject({ code: 'KA_PROMOTE_RECOVERY_REQUIRED', draftAuthor: AGENT });
       expect(await snapshot()).toEqual(before);
     } else {
       await replace();

@@ -2021,9 +2021,10 @@ export function generateAssertionPromotedMetadata(meta: AssertionPromotedMeta, o
   // re-point to the SWM-layer graph so the _meta index locates SWM data correctly.
   // rc.17a: the shared bucket (contextGraphSharedMemoryUri); rc.17b flips this target
   // to the per-KA SWM graph. Without this re-stamp the index follows a stale WM pointer.
-  const wmGraphUri = meta.resolvedGraphs?.wm ?? assertionWorkingGraph(
+  const historicalWm = assertionWorkingGraph(
     meta.contextGraphId, meta.agentAddress, meta.assertionName, meta.kaNumber, meta.subGraphName,
   );
+  const wmGraphUri = meta.resolvedGraphs?.wm ?? historicalWm;
   const swmGraphUri = meta.resolvedGraphs?.swm ?? (meta.kaNumber !== undefined
     ? contextGraphLayerUri(
         meta.contextGraphId,
@@ -2038,6 +2039,7 @@ export function generateAssertionPromotedMetadata(meta: AssertionPromotedMeta, o
     assertionStateQuad(subject, 'created', metaGraph),
     assertionLayerQuad(subject, MemoryLayer.WorkingMemory, metaGraph),
     mq(subject, `${DKG}assertionGraph`, wmGraphUri, metaGraph),
+    ...(historicalWm === wmGraphUri ? [] : [mq(subject, `${DKG}assertionGraph`, historicalWm, metaGraph)]),
   ];
   const ins: Quad[] = [
     // Update assertion entity (mutable fields)

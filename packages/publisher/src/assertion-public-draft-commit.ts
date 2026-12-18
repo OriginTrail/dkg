@@ -4,7 +4,7 @@ import { ASSERTION_NAMED_GRAPH_PREFIX } from './assertion-scoped-graphs.js';
 import { ethers } from 'ethers';
 import { canonicalizeRdfObjectTerm } from '@origintrail-official/dkg-rdf-utils';
 import {
-  renderScopedAtomicModify, type AtomicDeleteScope, supportsAtomicSparqlModify,
+  renderScopedAtomicModify, type AtomicDeleteScope, type AtomicWriteGuard, supportsAtomicSparqlModify,
   type Quad, type TripleStore,
 } from '@origintrail-official/dkg-storage';
 import { commitGuardedModify, sealPredicates, type SealSnapshot, type planSealCopies } from './assertion-seal-archive.js';
@@ -30,8 +30,9 @@ export function draftReceipt(rows: Quad[]) {
 }
 
 export type SealTransition =
-  | { kind: 'keep' | 'retire-shared' }
-  | { kind: 'shared'; root: string; copies: Awaited<ReturnType<typeof planSealCopies>> }
+  | { kind: 'keep' }
+  | { kind: 'retire-shared'; guards: AtomicWriteGuard[] }
+  | { kind: 'shared'; guards: AtomicWriteGuard[]; root: string; copies: Awaited<ReturnType<typeof planSealCopies>> }
   | { kind: 'vm'; root: string; copies: Awaited<ReturnType<typeof planSealCopies>>; guard: SealSnapshot['lifecycle'] };
 
 type PreparedDraft = {
@@ -54,6 +55,7 @@ export function prepareReplacement(
   }
   metadata.push(...preserved.filter(q => !replaced.has(q.predicate)));
   return { graph, meta, subject, metadata, reservation, confirmation: transition.kind === 'vm' ? transition.guard : undefined,
+    sourceGuards: 'guards' in transition ? transition.guards : [],
     copies: 'copies' in transition ? transition.copies : [] };
 }
 
@@ -88,6 +90,7 @@ export async function commitPublicDraft(
     // Promotion moves assertionGraph but retains the reservation.
     { kind: 'exclusive-reference', graph: meta, subject, predicate: reservation.predicate, target: reservation.object, ownerPredicate: DKG + 'kaId' },
     ...snapshot.guards,
+    ...replacement.sourceGuards,
     ...(replacement.confirmation ? [replacement.confirmation] : []),
     // Even an empty reservation owns the KA's WM graph. Check the inverse
     // link inside the MODIFY, after the allocator lock may have expired.

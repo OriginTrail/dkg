@@ -608,11 +608,14 @@ describe('the Marketplace Context Graph at boot', () => {
     const steps: string[] = [];
     // A promote that failed after its intent was kept: the draft is frozen until the promote runs again.
     let unfinished = true;
+    const draftAuthor = '0x' + 'aB'.repeat(20);
     const node = {
+      getDefaultAgentAddress: () => draftAuthor.toLowerCase(),
       assertion: {
         replacePublicDraft: vi.fn(async () => {
-          if (unfinished) throw Object.assign(new Error('Retry promote'), { code: 'KA_PROMOTE_RECOVERY_REQUIRED' });
+          if (unfinished) throw Object.assign(new Error('Retry promote'), { code: 'KA_PROMOTE_RECOVERY_REQUIRED', draftAuthor });
           steps.push('replace');
+          return { agentAddress: draftAuthor };
         }),
         promote: vi.fn(async () => {
           steps.push(unfinished ? 'promote, finishing the one left' : 'promote');
@@ -625,6 +628,8 @@ describe('the Marketplace Context Graph at boot', () => {
     const assets = offerAssetsIn(node as unknown as DKGAgent, 'graph', () => true);
     expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
     expect(steps).toEqual(['promote, finishing the one left', 'replace', 'promote']);
+    for (const n of [1, 2]) expect(node.assertion.promote).toHaveBeenNthCalledWith(n, 'graph', 'offer-a', { agentAddress: draftAuthor });
+    expect(node.publishFromFinalizedAssertion).toHaveBeenCalledWith('graph', 'offer-a', { agentAddress: draftAuthor });
     expect(node.assertion.replacePublicDraft).toHaveBeenLastCalledWith('graph', 'offer-a', quads, undefined);
     // Any other error fails the publish as it is.
     node.assertion.replacePublicDraft.mockRejectedValueOnce(Object.assign(new Error('store unavailable'), { code: 'STORE_UNAVAILABLE' }));

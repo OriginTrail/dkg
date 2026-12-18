@@ -5,12 +5,13 @@ import {
   contextGraphAssertionUri, createGraphKnowledgeAssetScope,
   knowledgeAssetLayerGraphUri, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
-import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, PrivateContentStore, type AtomicWriteGuard, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { workspaceKnowledgeAssetHeadSubject } from './workspace-metadata-subjects.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { planSealCopies, type AssertionSealArchive, type SealSnapshot } from './assertion-seal-archive.js';
 import { decodeAssertionLifecycleRecord, readLifecycleBindings, matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { confirmedVmMatcher, displacedVmCopy, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
-import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
+import { ASSERTION_NAMED_GRAPH_PREFIX, assertionScopedHasQuads } from './assertion-scoped-graphs.js';
 import { draftReceipt, type SealTransition } from './assertion-public-draft-commit.js';
 import { sharedSealOrder, selectSharedSeal, survivingSealMatches, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 
@@ -65,7 +66,7 @@ interface DraftInput {
   graph: string;
   archive: AssertionSealArchive;
   assertUnsealed(): Promise<void>;
-  verifyShared(seal: LoadedSeal, operationId: string | undefined): Promise<ResolvedAssertionSource | undefined>;
+  verifyShared(seal: LoadedSeal, operationId: string | undefined, readPublic: DraftInput['readPublic']): Promise<ResolvedAssertionSource | undefined>;
   readPublic(graph: string): Promise<Quad[]>;
   readPrivate(scope: GraphKnowledgeAssetScope): Promise<Quad[]>;
 }
@@ -183,20 +184,39 @@ async function sharedTransition(
     // retained pointer and a matching durable head, in either archive slot.
     const retained = role !== 'active' && state.kind === 'mutable' && retainedRoot === root;
     if (!complete && !retained && !(sealedDraft && role === 'shared')) return undefined;
-    const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined);
+    // Snapshot the physical partitions before verification. A delayed MODIFY
+    // must still see the same workspace head and exact public payload.
+    const swm = knowledgeAssetLayerGraphUri(input.contextGraphId, MemoryLayer.SharedWorkingMemory, scope);
+    const manager = new GraphManager(input.store);
+    const graph = manager.sharedMemoryMetaUri(input.contextGraphId);
+    const subject = workspaceKnowledgeAssetHeadSubject(scope.ual);
+    const head = await input.store.query(`SELECT ?p ?o WHERE { GRAPH <${assertSafeIri(graph)}> { <${assertSafeIri(subject)}> ?p ?o } }`);
+    if (head.type !== 'bindings') throw new Error('Cannot snapshot SWM head');
+    const guards: AtomicWriteGuard[] = [
+      { kind: 'subject', graph, subject, bindings: head.bindings.map(({ p, o }) => ({ p, o })) },
+      { kind: 'graph', graph: new PrivateContentStore(input.store, manager).knowledgeAssetPrivateGraphUri(input.contextGraphId, scope), quads: [] },
+      { kind: 'empty-prefix', prefix: swm + ASSERTION_NAMED_GRAPH_PREFIX },
+    ];
+    const publicRows = await input.readPublic(swm);
+    const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined,
+      async graph => {
+        if (graph !== swm) throw new Error('Cannot verify a different SWM projection');
+        return publicRows;
+      });
     if (proof) {
       const copies = await planSealCopies(archive, proof.loadedSeal, 'swm', () => displacedVmCopy({
         store: input.store, contextGraphId: input.contextGraphId,
         readPublicQuads: input.readPublic, readPrivateQuads: input.readPrivate,
       }, archive, input.lifecycle, input.snapshot.seals));
-      return { kind: 'shared', copies, root: ethers.hexlify(loaded.seal.merkleRoot) };
+      guards.push({ kind: 'graph', graph: swm, quads: publicRows.map(q => ({ ...q, graph: swm })) });
+      return { kind: 'shared', guards, copies, root: ethers.hexlify(loaded.seal.merkleRoot) };
     }
     // Only a committed draft may outlive its prior SWM projection. Never
     // treat a partial, changed or private projection as retired.
     if (retained && receipt) {
-      const swm = knowledgeAssetLayerGraphUri(input.contextGraphId, MemoryLayer.SharedWorkingMemory, scope);
-      if (!await assertionScopedHasQuads(input.store, swm) && !(await input.readPrivate(scope)).length) {
-        if (await matches()) return { kind: 'retire-shared' };
+      if (!publicRows.length && !await assertionScopedHasQuads(input.store, swm) && !(await input.readPrivate(scope)).length) {
+        guards.push({ kind: 'graph', graph: swm, quads: [] });
+        if (await matches()) return { kind: 'retire-shared', guards };
       }
     }
     return undefined;

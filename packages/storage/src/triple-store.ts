@@ -404,11 +404,15 @@ export function findTripleStoreCapability<T>(
 }
 
 /** Discover backend atomicity, but retain the outer mutation and persistence boundaries. */
-export function supportsAtomicSparqlModify(store: TripleStore): boolean {
+export function atomicModifyOwner(store: TripleStore): TripleStore | undefined {
   const owner = findTripleStoreCapability(store, (candidate): candidate is TripleStore =>
     typeof candidate === 'object' && candidate !== null
     && (candidate as Partial<TripleStore>).atomicSparqlModify === true);
-  return !!owner && typeof store.update === 'function' && (!owner.flush || typeof store.flush === 'function');
+  return owner && typeof store.update === 'function' && (!owner.flush || typeof store.flush === 'function') ? owner : undefined;
+}
+
+export function supportsAtomicSparqlModify(store: TripleStore): boolean {
+  return atomicModifyOwner(store) !== undefined;
 }
 
 /** Keep the outer decorator path, discovering only the backend's lifetime owner. */

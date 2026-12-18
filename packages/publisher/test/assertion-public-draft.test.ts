@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
 import { ASSERTION_SEAL_PREDICATES, MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, contextGraphPrivateUri, createGraphKnowledgeAssetScope, generateEd25519Keypair, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
+import { assertionWorkingGraph } from '../src/metadata.js';
 import { DKGPublisher, assertionScopedGraphUri } from '../src/index.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 
@@ -287,6 +288,10 @@ describe('public offer draft replacement', () => {
     expect(await pointers()).toMatchObject({ bindings: [{ g: graph }] });
     await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, agentAddress: peer,
       signerAddress: AGENT, name: NAME, assertionVersion: 1 });
+    // A pre-upgrade writer used the peer identifier for this graph pointer.
+    const oldGraph = assertionWorkingGraph(CG, peer, NAME, 42n);
+    expect(oldGraph).not.toEqual(graph);
+    await store.insert([q(assertionLifecycleUri(CG, peer, NAME), DKG + 'assertionGraph', oldGraph, contextGraphMetaUri(CG))]);
     await publisher.assertionPromote(CG, NAME, peer);
     const shared = knowledgeAssetLayerGraphUri(CG, MemoryLayer.SharedWorkingMemory, scope);
     expect(await pointers()).toMatchObject({ bindings: [{ g: shared }] });
@@ -399,6 +404,34 @@ describe('public offer draft replacement', () => {
     const next = [...payload, q(ENTITY_2, SCHEMA, '"revised"')];
     await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toContain(key(next[1]!));
+  });
+
+  it.each(['public', 'private', 'head'])('rejects a delayed retirement if the SWM %s partition changes', async part => {
+    const { publisher, store } = await makePublisher();
+    const first = await seedShared(publisher, store);
+    const stage = (value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, JSON.stringify(value))]);
+    await stage('first');
+    await store.dropGraph(first.sharedGraphUri);
+    const apply = store.update.bind(store);
+    let delayed!: Parameters<typeof apply>;
+    vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      delayed = args;
+      throw new Error('delayed retirement');
+    });
+    await expect(stage('next')).rejects.toThrow('delayed retirement');
+    const manager = new GraphManager(store);
+    if (part === 'public') {
+      await store.insert(first.publicQuads.map(row => ({ ...row, graph: first.sharedGraphUri })));
+    } else if (part === 'private') {
+      await new PrivateContentStore(store, manager).replaceKnowledgeAssetPrivateTriples(
+        CG, createGraphKnowledgeAssetScope(first.kaUal, first.assertionVersion), [q(ENTITY_2, SCHEMA, '"private"')]);
+    } else {
+      await store.insert([q(first.kaUal + '#dkg-swm-head', DKG + 'shareOperationId', '"new-head"', manager.sharedMemoryMetaUri(CG))]);
+    }
+    const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const restored = await snapshot();
+    await apply(...delayed);
+    expect(await snapshot()).toEqual(restored);
   });
 
   it('accepts the exact numeric receipt after SWM retirement and rejects a changed WM graph', async () => {

@@ -7830,12 +7830,12 @@ export class DKGPublisher implements Publisher {
       // the private guard and every subsequent operation on this offer.
       const agentAddress = await resolveAssertionReadAuthor(this.store, contextGraphId, requestedAuthor, name);
       const state = await this.inspectAssertionPromoteState(contextGraphId, name, agentAddress);
-      if (state.kind === 'blocked') {
+      // Both immediate rejection and a failed archived-seal proof can need promotion recovery.
+      if (state.kind === 'blocked' || state.kind === 'swm-seal-unavailable') {
         const error = state.error;
-        if (error instanceof Error && 'code' in error && error.code === 'KA_PROMOTE_RECOVERY_REQUIRED') {
-          throw Object.assign(new Error(error.message, { cause: error }), { code: error.code, draftAuthor: agentAddress });
-        }
-        throw error;
+        if (error instanceof Error && 'code' in error && error.code === 'KA_PROMOTE_RECOVERY_REQUIRED')
+          state.error = Object.assign(new Error(error.message, { cause: error }), error, { code: error.code, draftAuthor: agentAddress });
+        if (state.kind === 'blocked') throw state.error;
       }
       const lifecycle = await readPublicDraftLifecycle(this.store, contextGraphId, agentAddress, name);
       if ((await this.privateStore.getKnowledgeAssetPrivateDraftTriples(contextGraphId, agentAddress, name)).length)
@@ -7850,9 +7850,9 @@ export class DKGPublisher implements Publisher {
         store: this.store, contextGraphId, lifecycle, previous: copy, state, readPublic, readPrivate,
         graph, assertUnsealed: () => this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress),
         snapshot, next, archive,
-        verifyShared: (archived, operationId) => verifyDurableSharedSeal({
+        verifyShared: (archived, operationId, readPublicQuads) => verifyDurableSharedSeal({
           store: this.store, graphManager: this.graphManager, contextGraphId, archived, operationId, lifecycle,
-          readPublicQuads: readPublic, readPrivateQuads: readPrivate,
+          readPublicQuads, readPrivateQuads: readPrivate,
         }),
       });
       if (plan.kind === 'reuse') return { agentAddress };
