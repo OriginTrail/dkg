@@ -5,11 +5,10 @@ import {
   createGraphKnowledgeAssetScope,
   knowledgeAssetLayerGraphUri, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
-import { readConfirmedAssertionVersion } from './materialization-assertion-version.js';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import type { AssertionSealArchive } from './assertion-seal-archive.js';
 import { matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
-import { readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
+import { confirmedVmMatcher, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
 import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
 import { draftDigest, type SealTransition } from './assertion-public-draft-commit.js';
 import { survivingSealMatches, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
@@ -53,7 +52,7 @@ function unconfirmed() {
   return new Error('Offer source does not match the confirmed VM version and reservation');
 }
 
-type PriorSource = { layer: 'local' } | { layer: 'vm'; root: string } |
+type PriorSource = { layer: 'local' } | { layer: 'vm' } |
   { layer: 'swm'; retainedRoot?: string };
 type DraftPlan = { kind: 'reuse' } |
   { kind: 'replace'; digest: string; transition: SealTransition };
@@ -62,7 +61,7 @@ function priorSource({ phase, vm, swm }: ReturnType<typeof publicDraftFacts>, in
   if (phase === 'promoted') return { layer: 'swm' };
   if (phase === 'created' && swm && swm !== vm) return { layer: 'swm', retainedRoot: swm };
   if (input.state.kind !== 'mutable') throw unconfirmed();
-  if (vm) return { layer: 'vm', root: vm };
+  if (vm) return { layer: 'vm' };
   if (!input.lifecycle.bindings.length || phase === 'created' || phase === 'discarded') return { layer: 'local' };
   throw unconfirmed();
 }
@@ -98,7 +97,7 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
     }
   }
   const transition = source.layer === 'swm' ? await sharedTransition(input, source.retainedRoot, sealedDraft, receipt)
-    : source.layer === 'vm' ? await confirmedTransition(input, source.root) : {};
+    : source.layer === 'vm' ? await confirmedTransition(input) : {};
   if (source.layer === 'local' && !sealedDraft) await input.assertUnsealed();
   const digest = JSON.stringify(draftDigest(input.next));
   if (created && (sealedDraft || receipt === digest)) {
@@ -150,14 +149,11 @@ async function sharedTransition(
   throw new Error('Cannot verify the current SWM offer');
 }
 
-async function confirmedTransition(input: DraftInput, expectedRoot: string): Promise<SealTransition> {
+async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
   const { contextGraphId, previous } = input;
-  const ual = input.lifecycle.reservedUal;
-  if (!ual) throw unconfirmed();
-  const version = await readConfirmedAssertionVersion(input.store, contextGraphId, ual);
-  if (!version) throw unconfirmed();
-  const matching = [...eligibleSeals(input)].filter(({ root, scope }) =>
-    root === expectedRoot && String(scope.assertionVersion) === version);
+  const matches = await confirmedVmMatcher(input.store, contextGraphId, input.lifecycle);
+  if (!matches) throw unconfirmed();
+  const matching = [...eligibleSeals(input)].filter(({ loaded }) => matches(loaded.seal));
   // A shared-only proof cannot authenticate a cached VM projection. Prefer
   // the matching active or VM seal if both survived interrupted cleanup.
   const candidate = matching.find(({ role }) => role !== 'shared') ?? matching[0];

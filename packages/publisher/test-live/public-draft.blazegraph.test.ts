@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { readAssertionLifecycleRecord } from '../src/assertion-lifecycle-record.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { BlazegraphStore, blazegraphNamespaceApiUrlFromSparqlEndpoint } from '@origintrail-official/dkg-storage';
@@ -40,12 +41,33 @@ it('persists the first public draft and reservation in one transaction on Blazeg
   const { publisher, store } = await makePublisher(blazegraphNamespaceApiUrlFromSparqlEndpoint(endpoint));
   const reservation = { number: 7n, reservedUal: `did:dkg:31337/${AGENT}/7` };
   const allocate = vi.fn(async () => reservation);
-  const updates = vi.spyOn(store, 'update');
   const payload = [q(ENTITY_3, SCHEMA, '"first"')];
-  await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, payload, undefined, allocate);
+  const stage = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, payload, undefined, allocate);
+  const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.WorkingMemory,
+    createGraphKnowledgeAssetScope(reservation.reservedUal, '1'));
+  const lifecycle = () => readAssertionLifecycleRecord(store, CG, AGENT, NAME, undefined, 'strict-reservation');
+  const read = async () => {
+    const result = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${graph}> { ?s ?p ?o } }`);
+    if (result.type !== 'quads') throw new Error('Expected physical WM triples');
+    return result.quads.map(key);
+  };
+  const commit = store.update.bind(store);
+  const updates = vi.spyOn(store, 'update').mockRejectedValueOnce(new Error('rejected before commit'));
+  await expect(stage()).rejects.toThrow('rejected before commit');
+  expect((await lifecycle()).bindings).toHaveLength(0);
+  expect(await read()).toEqual([]);
   expect(allocate).toHaveBeenCalledOnce();
-  expect(updates).toHaveBeenCalledOnce();
-  expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(payload.map(key));
-  expect(await readAssertionLifecycleRecord(store, CG, AGENT, NAME, undefined, 'strict-reservation'))
-    .toMatchObject(reservation);
+  allocate.mockClear();
+  updates.mockImplementationOnce(async (...args) => {
+    await commit(...args);
+    throw new Error('lost first commit reply');
+  });
+  await expect(stage()).rejects.toThrow('lost first commit reply');
+  expect(await lifecycle()).toMatchObject(reservation);
+  expect(await read()).toEqual(payload.map(key));
+  await stage();
+  expect(allocate).toHaveBeenCalledOnce();
+  expect(updates).toHaveBeenCalledTimes(2);
+  expect(await lifecycle()).toMatchObject(reservation);
+  expect(await read()).toEqual(payload.map(key));
 });

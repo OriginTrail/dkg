@@ -18,7 +18,7 @@ import {
   knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
-import { DKGPublisher, TripleStoreAsyncPromoteQueue, assertionScopedGraphUri } from '../src/index.js';
+import { computeFlatKCRootV10, DKGPublisher, TripleStoreAsyncPromoteQueue, assertionScopedGraphUri } from '../src/index.js';
 import { resolveKnowledgeAssetWorkspaceHead, storeKnowledgeAssetWorkspaceHead, storeKnowledgeAssetOperationPublicQuads } from '../src/workspace-resolution.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 
@@ -556,6 +556,35 @@ describe('rootless assertionPullFrom', () => {
     expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual([]);
     expect(new Set((await publisher.assertionQueryPrivate(CG, NAME, AGENT)).map(key)))
       .toEqual(new Set(finalized.privateQuads.map(key)));
+  });
+
+  it('retries the confirmed VM version while an older shared archive and both VM payloads survive', async () => {
+    const { publisher, store } = await makePublisher();
+    const v1 = await seedShared(publisher, store);
+    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"added"')]);
+    const finalized = await finalizeRootlessAssertionForTest({
+      publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT, assertionVersion: 2,
+    });
+    const v2 = { ...finalized, merkleRoot: `0x${Buffer.from(computeFlatKCRootV10(finalized.publicQuads, [])).toString('hex')}` };
+    expect(v2.merkleRoot).not.toBe(v1.merkleRoot);
+    const meta = contextGraphMetaUri(CG);
+    for (const source of [v1, v2]) {
+      const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory,
+        createGraphKnowledgeAssetScope(source.kaUal, source.assertionVersion));
+      await store.insert(source.publicQuads.map(row => ({ ...row, graph })));
+    }
+    await store.insert([
+      q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(v2.merkleRoot.slice(2)), meta),
+      q(v2.kaUal, DKG + 'status', '"confirmed"', meta),
+      q(v2.kaUal, DKG + 'assertionVersion', '"2"^^<http://www.w3.org/2001/XMLSchema#integer>', meta),
+    ]);
+    const pulled = await publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' });
+    expect(pulled).toMatchObject({ assertionVersion: '2', merkleRoot: v2.merkleRoot });
+    const retry = (recoverExact: typeof v2) => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { recoverExact });
+    await expect(retry(v2)).resolves.toMatchObject({ assertionVersion: '2', recovered: true });
+    await expect(retry(v1)).rejects.toMatchObject({ code: 'WM_RECOVERY_SOURCE_UNAVAILABLE' });
+    expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(v2.publicQuads.map(key).sort());
   });
 
   it.each(['pull', 'renew', 'both-archived', 'shared-only', 'stale-shared'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {

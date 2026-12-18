@@ -53,6 +53,7 @@ export async function commitPublicDraft(
   const { graph, meta, subject, metadata, copy } = replacement;
   const deletes: AtomicDeleteScope[] = [
     { graph }, { graph: meta, subjects: [subject] },
+    { graph: meta, subjects: [graph], predicates: [DKG + 'memoryLayer'] },
     { graph: meta, subjects: activeSubjects, predicates: sealPredicates },
   ];
   const inserts = [next.map(q => ({ ...q, graph })), metadata];

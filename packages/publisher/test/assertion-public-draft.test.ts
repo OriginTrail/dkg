@@ -1,5 +1,6 @@
 import { CG, AGENT, NAME, SCHEMA, DKG, ENTITY_1, ENTITY_2, ENTITY_3, makePublisher, q, key, seedDirtyDraft, seedShared, cleanupPullFixtures } from './_helpers/assertion-pull.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
 import { ASSERTION_SEAL_PREDICATES, MemoryLayer, TypedEventBus, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, contextGraphPrivateUri, createGraphKnowledgeAssetScope, generateEd25519Keypair, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { DKGPublisher, assertionScopedGraphUri } from '../src/index.js';
@@ -113,6 +114,24 @@ describe('public offer draft replacement', () => {
     const before = await snapshot();
     await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"new"')]))
       .rejects.toThrow('private draft');
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it.each(['private residue', 'modified WM'])('refuses a retired SWM retry with %s', async residue => {
+    const { publisher, store } = await makePublisher();
+    const first = await seedShared(publisher, store);
+    const stage = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"next"')]);
+    await stage();
+    await store.dropGraph(first.sharedGraphUri);
+    if (residue === 'private residue') {
+      await new PrivateContentStore(store, new GraphManager(store)).replaceKnowledgeAssetPrivateTriples(
+        CG, createGraphKnowledgeAssetScope(first.kaUal, first.assertionVersion), [q(ENTITY_2, SCHEMA, '"private"')]);
+    } else {
+      await seedDirtyDraft(publisher, store, [q(ENTITY_1, SCHEMA, '"changed"')]);
+    }
+    const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const before = await snapshot();
+    await expect(stage()).rejects.toThrow(/Cannot verify the current SWM offer/);
     expect(await snapshot()).toEqual(before);
   });
 
@@ -363,7 +382,13 @@ describe('public offer draft replacement', () => {
       .rejects.toMatchObject({ code: 'PULL_FROM_EMPTY_SOURCE' });
     await expect(replace(wrong)).rejects.toThrow('Merkle mismatch');
     await unchanged();
+    const wm = await publisher.wmGraphUri(CG, AGENT, NAME);
+    const note = q(wm, 'urn:note', '"retained"', meta);
+    await store.insert([q(wm, DKG + 'memoryLayer', '"VM"', meta), note]);
     await replace();
+    expect(await store.query(`SELECT ?layer WHERE { GRAPH <${meta}> { <${wm}> <${DKG}memoryLayer> ?layer } }`))
+      .toMatchObject({ bindings: [{ layer: '"WM"' }] });
+    expect(await store.query(`ASK { GRAPH <${meta}> { <${wm}> <urn:note> "retained" } }`)).toMatchObject({ value: true });
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(replacement.map(key));
   });
 });
