@@ -1273,6 +1273,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       ctx,
       candidate.kaUal,
     );
+    // A pull can remove the entire local twin without inserting a single
+    // triple. Invalidate only after cleanup succeeds, outside activity tracking.
+    this.eventBus?.emit(DKGEvent.MEMORY_GRAPH_REFRESH, {
+      contextGraphId: candidate.contextGraphId, layers: ['swm'], operation: 'finalized_twin_retired', source: 'sync',
+    });
   }
 
   async runContextGraphSyncWithBackpressure<T>(this: DKGAgent,
