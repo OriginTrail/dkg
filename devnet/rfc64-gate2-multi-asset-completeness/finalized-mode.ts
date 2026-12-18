@@ -1,3 +1,4 @@
+import { id } from 'ethers';
 import { plainRecord, plainArray, requiredString, requiredDigest } from './wire-values.ts';
 import { assertNetworkIdV1, assertContextGraphIdV1, assertCanonicalEvmAddress, type Digest32V1, type EvmAddressV1 } from '@origintrail-official/dkg-core';
 
@@ -72,6 +73,7 @@ export function parseFinalizedMode(input: string | undefined): CheckedFinalizedM
   assertContextGraphIdV1(contextGraphId);
   const accessPolicy = canonicalAccessPolicy(parsed.accessPolicy, 'finalizedVm.accessPolicy');
   const nameHash = requiredDigest(parsed.nameHash, 'finalizedVm.nameHash');
+  if (id(contextGraphId) !== nameHash) throw new TypeError('nameHash does not commit to contextGraphId');
   const assetsInput = plainArray(parsed.assets, 'finalizedVm.assets');
   if (assetsInput.length === 0) {
     throw new TypeError('finalizedVm.assets must not be empty');

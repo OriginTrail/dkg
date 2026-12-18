@@ -73,8 +73,24 @@ export interface Gate2AgentEvent {
   readonly [key: string]: unknown;
 }
 
+export const GATE2_CAPABILITIES = [
+  'acceptPolicySnapshot',
+  'acceptOpenPolicy',
+  'announce',
+  'appliedHeadReadback',
+  'exactInventoryReadback',
+  'publishExactSetSuccessor',
+  'publishGenesis',
+  'publishPolicyBoundExactSetSuccessor',
+  'publishPolicyBoundGenesis',
+  'synchronizeCatalogProviders',
+  'terminalFailureReadback',
+] as const;
+export type Gate2Capabilities = Readonly<Record<typeof GATE2_CAPABILITIES[number], boolean>>;
+
 export type Gate2ReadyPayload = ReturnType<typeof finalizedReady> & {
-  readonly capabilities: unknown;
+  readonly capabilities: Gate2Capabilities;
+  readonly activeChainId: string | null;
   readonly processId: number;
   readonly event: 'ready';
   readonly adapterId: typeof GATE2_REAL_DKG_AGENT_ADAPTER_ID;

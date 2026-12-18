@@ -33,6 +33,7 @@ import {
 import {
   Gate2AgentChild,
   type Gate2AgentEvent,
+  type Gate2ReadyEvent,
 } from '../rfc64-gate2-multi-asset-completeness/agent-child.js';
 import {
   consumeGate2RuntimeLaunchReceiptV1,
@@ -447,15 +448,15 @@ function stagedHead(value: Record<string, unknown>, label: string): Record<strin
   };
 }
 
-function requireCapabilities(event: Gate2AgentEvent, role: string): void {
-  const capabilities = record(event.capabilities, `${role} capabilities`);
+function requireCapabilities(event: Gate2ReadyEvent, role: string): void {
+  const { capabilities } = event;
   for (const name of [
     'acceptPolicySnapshot',
     'announce',
     'exactInventoryReadback',
     'publishPolicyBoundExactSetSuccessor',
     'publishPolicyBoundGenesis',
-  ]) exact(capabilities[name], true, `${role} capability ${name}`);
+  ] as const) exact(capabilities[name], true, `${role} capability ${name}`);
 }
 
 function output(event: Gate2AgentEvent, label: string): Record<string, unknown> {

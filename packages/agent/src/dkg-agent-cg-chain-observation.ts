@@ -12,6 +12,7 @@
  */
 
 import {
+  DKGEvent,
   SUBSCRIPTION_SOURCES,
   createOperationContext,
   type OperationContext,
@@ -215,6 +216,11 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     this.seenOnChainIds.add(incoming.onChainId);
     if (options.source !== 'checkpoint') {
       this.seedOnChainContextGraphPolicyCaches(incoming);
+      if (options.source === 'event') {
+        this.eventBus.emit(DKGEvent.CONTEXT_GRAPH_CHAIN_EVENT, {
+          onChainId: incoming.onChainId, nameHash: incoming.nameHash, accessPolicy: incoming.accessPolicy,
+        });
+      }
       // Nudged once per graph: by the live event, or by the enumeration pass
       // that first finds it.
       if (options.source === 'event' || !knownBefore) {

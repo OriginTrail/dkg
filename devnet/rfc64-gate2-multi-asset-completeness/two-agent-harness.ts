@@ -1,4 +1,5 @@
-import { finalizedEnvironment, type FinalizedMode } from './finalized-mode.ts';
+import { spawn } from 'node:child_process';
+import { RFC64_GATE2_DEPLOYMENT, finalizedEnvironment, type FinalizedMode } from './finalized-mode.ts';
 import { mkdtempSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -104,52 +105,46 @@ export function spawnGate2HarnessAgentV1(input: {
     throw new Error('runtime host identity is unavailable; set DKG_RFC64_RUNTIME_HOST_IDENTITY');
   }
   const { role, runtimeManifestDigest, finalizedMode: { kind } } = input;
-  return new Gate2AgentChild({
-    runtimeManifestDigest, expectedKind: kind,
-    eventTimeoutMs: input.eventTimeoutMs ?? PROCESS_TIMEOUT_MS,
-    registry: input.registry,
-    role,
-    spawn: {
-      command: process.execPath,
-      args: [
-        '--import',
-        'tsx',
-        '--import',
-        RUNTIME_LOAD_HOOK,
-        CLI_ENTRY,
-        'rfc64-gate2-adapter',
-        input.role,
-      ],
-      cwd: input.repoRoot,
-      env: {
-        ...childEnv,
-        DKG_RFC64_GATE2_ADAPTER_DATA_DIR: resolveGate2HarnessDataDirV1(
-          input.repoRoot,
-          input.dataDir,
-        ),
-        DKG_RFC64_GATE2_AGENT_MASTER_KEY_HEX: masterKeyHex,
-        DKG_RFC64_GATE2_RUNTIME_MANIFEST_DIGEST: input.runtimeManifestDigest,
-        DKG_RFC64_GATE2_RUNTIME_SOURCE_COMMIT: input.sourceCommit,
-        DKG_RFC64_RUNTIME_HOST_IDENTITY: hostIdentity,
-        ...(input.allowBulkCatalogPredecessor === true
-          ? { DKG_RFC64_GATE2_ALLOW_BULK_CATALOG_PREDECESSOR: '1' }
-          : {}),
-        ...(input.bundleServeDelayMs === undefined
-          ? {}
-          : {
-              DKG_RFC64_GATE2_BUNDLE_SERVE_DELAY_MS:
-                String(input.bundleServeDelayMs),
-            }),
-        ...(input.catalogLocalAgentAddress === undefined
-          ? {}
-          : {
-              DKG_RFC64_GATE2_CATALOG_LOCAL_AGENT_ADDRESS:
-                input.catalogLocalAgentAddress,
-            }),
-        ...finalizedEnvironment(input.finalizedMode),
-        NODE_ENV: 'production',
-      },
+  const eventTimeoutMs = input.eventTimeoutMs ?? PROCESS_TIMEOUT_MS;
+  if (!Number.isSafeInteger(eventTimeoutMs) || eventTimeoutMs < 1) throw new TypeError('Invalid eventTimeoutMs');
+  const child = spawn(process.execPath, [
+    '--import', 'tsx', '--import', RUNTIME_LOAD_HOOK, CLI_ENTRY, 'rfc64-gate2-adapter', input.role,
+  ], {
+    cwd: input.repoRoot,
+    env: {
+      ...childEnv,
+      DKG_RFC64_GATE2_ADAPTER_DATA_DIR: resolveGate2HarnessDataDirV1(
+        input.repoRoot,
+        input.dataDir,
+      ),
+      DKG_RFC64_GATE2_AGENT_MASTER_KEY_HEX: masterKeyHex,
+      DKG_RFC64_GATE2_RUNTIME_MANIFEST_DIGEST: input.runtimeManifestDigest,
+      DKG_RFC64_GATE2_RUNTIME_SOURCE_COMMIT: input.sourceCommit,
+      DKG_RFC64_RUNTIME_HOST_IDENTITY: hostIdentity,
+      ...(input.allowBulkCatalogPredecessor === true
+        ? { DKG_RFC64_GATE2_ALLOW_BULK_CATALOG_PREDECESSOR: '1' }
+        : {}),
+      ...(input.bundleServeDelayMs === undefined
+        ? {}
+        : {
+            DKG_RFC64_GATE2_BUNDLE_SERVE_DELAY_MS:
+              String(input.bundleServeDelayMs),
+          }),
+      ...(input.catalogLocalAgentAddress === undefined
+        ? {}
+        : {
+            DKG_RFC64_GATE2_CATALOG_LOCAL_AGENT_ADDRESS:
+              input.catalogLocalAgentAddress,
+          }),
+      ...finalizedEnvironment(input.finalizedMode),
+      NODE_ENV: 'production',
     },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  return new Gate2AgentChild({
+    child, runtimeManifestDigest, expectedKind: kind, eventTimeoutMs, registry: input.registry, role,
+    expectedChainId: input.finalizedMode.kind === 'vm'
+      ? RFC64_GATE2_DEPLOYMENT.networkId : input.finalizedMode.networkChainId ?? null,
   });
 }
 

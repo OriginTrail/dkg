@@ -1,8 +1,9 @@
+import { spawn } from 'node:child_process';
 import { Gate2AgentChild } from '../agent-child.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { decodeLaunch, parseFinalizedMode, finalizedReady, finalizedEnvironment, type FinalizedMode } from '../finalized-mode.ts';
-import { GATE2_ADAPTER_PROTOCOL_VERSION, GATE2_REAL_DKG_AGENT_ADAPTER_ID, GATE2_AGENT_EVENT_PREFIX } from '../model.js';
+import { GATE2_CAPABILITIES, GATE2_ADAPTER_PROTOCOL_VERSION, GATE2_REAL_DKG_AGENT_ADAPTER_ID, GATE2_AGENT_EVENT_PREFIX } from '../model.js';
 import { ChildProcessRegistry } from '../../rfc64-persistence-lifecycle/process-lifecycle.js';
 import { mode } from './finalized-fixture.ts';
 
@@ -27,6 +28,7 @@ test('only off launches choose a network and VM is receiver-only', () => {
 test('rejects ambiguous, malformed and oversized inputs', () => {
   for (const input of [{}, { ...mode, kind: 'off' }, { ...mode, assets: [] },
     { ...mode, accessPolicy: undefined }, { ...mode, kind: 'unknown' },
+    { ...mode, contextGraphId: 'wrong-name' },
     { ...mode, nameHash: mode.nameHash.toUpperCase() },
     { ...mode, assets: Array(1025).fill(mode.assets[0]) },
     { ...mode, assets: [{ ...mode.assets[0], authorAddress: '0x' + '00'.repeat(20) }] }]) {
@@ -40,8 +42,11 @@ test('rejects ambiguous, malformed and oversized inputs', () => {
 test('validates buffered and pending child startup handshakes', async () => {
   const registry = new ChildProcessRegistry();
   try {
+    const capabilities = Object.fromEntries(GATE2_CAPABILITIES.map(key => [key, true]));
     async function ready(finalizedMode: FinalizedMode, change: Record<string, unknown> = {}, buffered = false) {
+      const activeChainId = finalizedMode.kind === 'vm' ? 'otp:20430' : finalizedMode.networkChainId ?? null;
       const event = {
+        capabilities, activeChainId,
         event: 'ready', role: 'receiver', runtimeBuildManifestDigest: 'manifest',
         processId: 101,
         adapterId: GATE2_REAL_DKG_AGENT_ADAPTER_ID, protocolVersion: GATE2_ADAPTER_PROTOCOL_VERSION,
@@ -52,10 +57,8 @@ test('validates buffered and pending child startup handshakes', async () => {
       const child = new Gate2AgentChild({
         registry, role: 'receiver', runtimeManifestDigest: 'manifest',
         expectedKind: finalizedMode.kind, eventTimeoutMs: 5000,
-        spawn: {
-          command: process.execPath, cwd: process.cwd(), env: process.env,
-          args: ['-e', `console.log(${JSON.stringify(GATE2_AGENT_EVENT_PREFIX + JSON.stringify(event))})`],
-        },
+        expectedChainId: activeChainId,
+        child: spawn(process.execPath, ['-e', `console.log(${JSON.stringify(GATE2_AGENT_EVENT_PREFIX + JSON.stringify(event))})`]),
       });
       if (buffered) await child.tracked.closed;
       return child.waitForReady();
@@ -63,7 +66,13 @@ test('validates buffered and pending child startup handshakes', async () => {
     for (const buffered of [false, true]) {
       assert.equal((await ready({ kind: 'off' }, {}, buffered)).finalizedRuntimeKind, 'off');
       assert.equal((await ready(mode, {}, buffered)).finalizedRuntimeKind, 'vm');
+      const partial = await ready(mode, { capabilities: { ...capabilities, announce: false } }, buffered);
+      assert.equal(partial.capabilities.announce, false);
       for (const [change, error] of [
+        [{ capabilities: undefined }, /Invalid ready capabilities/],
+        [{ capabilities: { ...capabilities, publishGenesis: 'yes' } }, /Invalid ready capabilities/],
+        [{ capabilities: { ...capabilities, publishGenesis: undefined } }, /Invalid ready capabilities/],
+        [{ activeChainId: null }, /active chain ID/],
         [{ finalizedRuntimeKind: undefined }, /Expected finalized runtime vm in adapter ready event/],
         [{ finalizedRuntimeKind: 'off' }, /Expected finalized runtime vm in adapter ready event/],
         [{ finalizedVmRuntime: false }, /Expected finalized runtime vm in adapter ready event/],

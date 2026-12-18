@@ -22,6 +22,7 @@ import {
 import {
   Gate2AgentChild,
   type Gate2AgentEvent,
+  type Gate2ReadyEvent,
 } from '../rfc64-gate2-multi-asset-completeness/agent-child.js';
 import {
   consumeGate2RuntimeLaunchReceiptV1,
@@ -399,17 +400,17 @@ async function announceAndDrain(
 }
 
 function requireCp1Capabilities(
-  event: Gate2AgentEvent,
+  event: Gate2ReadyEvent,
   role: 'author' | 'receiver',
 ): void {
-  const capabilities = record(event.capabilities, `${role} capabilities`);
+  const { capabilities } = event;
   for (const capability of [
     'acceptPolicySnapshot',
     'announce',
     'exactInventoryReadback',
     'publishPolicyBoundExactSetSuccessor',
     'publishPolicyBoundGenesis',
-  ]) exact(capabilities[capability], true, `${role} capability ${capability}`);
+  ] as const) exact(capabilities[capability], true, `${role} capability ${capability}`);
 }
 
 async function authorSeal(kaNumber: bigint): Promise<CanonicalGraphScopedAuthorSealV1> {

@@ -1076,8 +1076,7 @@ function stagedHeadRef(output: Record<string, unknown>, label: string): Record<s
   };
 }
 
-function assertGate2ProductCapabilities(value: unknown, role: string): void {
-  const capabilities = outputRecordValue({ capabilities: value }, 'capabilities', role);
+function assertGate2ProductCapabilities(capabilities: Gate2ReadyEvent['capabilities'], role: string): void {
   for (const name of [
     'acceptOpenPolicy',
     'announce',
@@ -1086,7 +1085,7 @@ function assertGate2ProductCapabilities(value: unknown, role: string): void {
     'publishExactSetSuccessor',
     'publishGenesis',
     'terminalFailureReadback',
-  ]) {
+  ] as const) {
     exact(capabilities[name], true, `${role} capability ${name}`);
   }
 }

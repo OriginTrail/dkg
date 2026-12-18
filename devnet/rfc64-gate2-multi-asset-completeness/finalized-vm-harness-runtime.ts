@@ -1,3 +1,7 @@
+import type { DKGAgent, ContextGraphSubscriptionRecord, ContextGraphSubscriptionStore } from '@origintrail-official/dkg-agent';
+import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { DKGEvent } from '@origintrail-official/dkg-core';
+import { finalizedReady, type CheckedFinalizedMode } from './finalized-mode.ts';
 import { RFC64_GATE2_DEPLOYMENT } from './finalized-mode.ts';
 export { RFC64_GATE2_DEPLOYMENT };
 import type { CheckedVmMode } from './finalized-mode.ts';
@@ -137,4 +141,73 @@ async function closeServer(server: Server): Promise<void> {
     server.close((error) => error ? rejectClose(error) : resolveClose());
     server.closeIdleConnections();
   });
+}
+
+/** Keep the selected adapter, its startup barrier and cleanup together. */
+export async function selectGate2Runtime(mode: CheckedFinalizedMode) {
+  if (mode.kind === 'off') {
+    const network = mode.networkChainId ?? null;
+    return {
+      agentOptions: network === null ? {} : { chainAdapter: new MockChainAdapter(network) },
+      async start(agent: DKGAgent) {
+        await agent.start();
+        if (agent.activeChainId !== network) throw new Error('Agent started on the wrong network');
+        return { ...finalizedReady('off'), activeChainId: agent.activeChainId };
+      },
+      async close() {},
+    };
+  }
+  const vm = await startFinalizedVmHarnessRuntimeV1(mode);
+  return {
+    agentOptions: {
+      chainAdapter: vm.chainAdapter,
+      chainConfig: {
+        rpcUrl: vm.rpcUrl,
+        hubAddress: '0x3333333333333333333333333333333333333333',
+        operationalKeys: [`0x${'12'.repeat(32)}`],
+      },
+      contextGraphSubscriptionStore: createHarnessSubscriptionStore(vm.contextGraphId),
+    },
+    async start(agent: DKGAgent) {
+      let discovered = false;
+      const observe = (value: unknown) => {
+        const event = plainRecord(value, 'Context Graph chain event');
+        if (event.onChainId === mode.onChainContextGraphId) {
+          discovered = event.nameHash === mode.nameHash && event.accessPolicy === mode.accessPolicy;
+        }
+      };
+      agent.eventBus.on(DKGEvent.CONTEXT_GRAPH_CHAIN_EVENT, observe);
+      try {
+        await agent.start();
+        await agent.awaitInitialChainPoll();
+        if (!discovered) throw new Error('Initial chain poll did not discover the expected Context Graph');
+        if (agent.activeChainId !== RFC64_GATE2_DEPLOYMENT.networkId) throw new Error('VM network mismatch');
+        return { ...finalizedReady('vm'), activeChainId: agent.activeChainId };
+      } finally {
+        agent.eventBus.off(DKGEvent.CONTEXT_GRAPH_CHAIN_EVENT, observe);
+      }
+    },
+    close: () => vm.close(),
+  };
+}
+
+/** Model an already-durable subscription through the production restore boundary. */
+function createHarnessSubscriptionStore(
+  contextGraphId: string,
+): ContextGraphSubscriptionStore {
+  const records = new Map<string, ContextGraphSubscriptionRecord>([[contextGraphId, {
+    id: contextGraphId,
+    subscribed: true,
+    synced: false,
+    syncScoped: true,
+  }]]);
+  return {
+    loadAll: async () => [...records.values()].map((record) => ({ ...record })),
+    load: async (id) => {
+      const record = records.get(id);
+      return record === undefined ? null : { ...record };
+    },
+    save: async (record) => { records.set(record.id, { ...record }); },
+    delete: async (id) => { records.delete(id); },
+  };
 }
