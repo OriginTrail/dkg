@@ -35,6 +35,7 @@ import {
 import { proveContextGraphReplacement } from './context-graph-replacement-proof.js';
 import { resetReplacedGraphProgress } from './vm-reconcile-cursor-reset.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
+import type { ContextGraphSub } from './dkg-agent-types.js';
 import type { DKGAgent } from './dkg-agent.js';
 
 /** Where an on-chain observation came from. */
@@ -195,7 +196,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         return await resetReplacedGraphProgress({
           agent: this, config: this.config, rows: this.subscribedContextGraphs, deploymentId: this.chain.deploymentId,
           incoming, previous, current: () => !anchor.signal?.aborted && unchanged(),
-          install: () => this.applyObservedGraphFacts(incoming, options, 'replace'),
+          install: resets => this.applyObservedGraphFacts(incoming, options, resets),
         }) ?? { isNew: false, changed: false, checkpoint: 'defer' };
       },
       log: (message) => this.log.warn(ctx, message),
@@ -223,12 +224,12 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     this: DKGAgent,
     incoming: ObservedOnChainContextGraphFacts,
     options: ObservationOptions,
-    decision: 'merge' | 'replace',
+    decision: 'merge' | ReadonlyMap<string, ContextGraphSub>,
   ): ContextGraphStorageDiscoveryApplyResult {
     options.signal?.throwIfAborted();
     const ctx = options.ctx ?? createOperationContext('system');
     const previous = this.onChainContextGraphFacts.get(incoming.onChainId);
-    const replacedFork = decision === 'replace';
+    const replacedFork = decision !== 'merge';
     // A buffered creation event from a retired fork can have a higher
     // height than its canonical replacement. Only storage can supersede it.
     if (options.source === 'event' && this.contextGraphForks.has(incoming.onChainId)) {
@@ -239,8 +240,16 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     if (!this.admitOnChainContextGraphIdentity(previous, incoming, ctx, replacedFork)) {
       return { isNew: false, changed: false };
     }
-    if (replacedFork) this.contextGraphForks.set(incoming.onChainId, Symbol());
-    if (previous && onChainContextGraphIdentityDiffers(previous, incoming)) {
+    if (replacedFork) {
+      this.contextGraphForks.set(incoming.onChainId, Symbol());
+      this.chainPoller?.retireInitialContextGraph(incoming.onChainId, false);
+      // Install the exact saved reset even when identical creation fields
+      // on a competing block would make a normal observation a no-op.
+      for (const [id, reset] of decision) {
+        // Admission may just have retired the old hash-only placeholder.
+        if (this.subscribedContextGraphs.has(id)) this.setContextGraphSubscription(id, reset, { persist: false });
+      }
+    } else if (previous && onChainContextGraphIdentityDiffers(previous, incoming)) {
       this.chainPoller?.retireInitialContextGraph(incoming.onChainId, options.source === 'event');
       // Even an unchanged numeric id and commitment can name a new
       // creation. Retire old cursor objects and persist the reset through
@@ -249,9 +258,9 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         if (row.onChainId !== incoming.onChainId) continue;
         // An inactive projection can represent a saved subscription waiting
         // for an activation slot. Never project that row as a deletion.
-        if (!replacedFork) this.forceClearVmReconcileStateForContextGraph(id);
+        this.forceClearVmReconcileStateForContextGraph(id);
         this.setContextGraphSubscription(id, { ...row, lastReconciledOrdinal: 0 }, {
-          persist: !replacedFork && Boolean(row.subscribed || row.coreHosted),
+          persist: Boolean(row.subscribed || row.coreHosted),
         });
       }
     }
@@ -261,14 +270,14 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     // repair a subscription keyed by this hash that never recorded it.
     // An opt-out supersedes a known name. By itself it cannot refute a
     // legacy ontology claim that never carried a commitment.
-    if (incoming.nameHash === null) {
+    if (!replacedFork && incoming.nameHash === null) {
       for (const [localId, row] of this.subscribedContextGraphs) {
         if (row.onChainId === incoming.onChainId && (previous?.nameHash != null || row.onChainHash)) {
-          this.unbindSubscriptionOnChainId(localId, replacedFork ? 'saved' : 'chain');
+          this.unbindSubscriptionOnChainId(localId, 'chain');
         }
       }
     } else if (incoming.nameHash != null) {
-      const cleared = this.clearRefutedOnChainContextGraphBindings(incoming.onChainId, incoming.nameHash, !replacedFork);
+      const cleared = replacedFork ? [] : this.clearRefutedOnChainContextGraphBindings(incoming.onChainId, incoming.nameHash);
       if (cleared.length > 0) {
         this.log.info(
           ctx,
@@ -289,10 +298,9 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         this.nudgeOnChainContextGraphHostMode(incoming, localId, ctx, options.signal);
       }
     }
-    const discard = replacedFork && previous && onChainContextGraphIdentityDiffers(previous, incoming);
-    const changed = this.recordOnChainContextGraphFacts(discard ? undefined : previous, incoming);
+    const changed = this.recordOnChainContextGraphFacts(replacedFork ? undefined : previous, incoming);
     if (options.source === 'event') this.chainPoller?.recordAdmittedContextGraph(incoming, options.signal);
-    return { isNew: !knownBefore, changed, checkpoint: decision };
+    return { isNew: !knownBefore, changed, checkpoint: replacedFork ? 'replace' : 'merge' };
   }
 
   /**

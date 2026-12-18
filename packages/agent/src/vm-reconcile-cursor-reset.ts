@@ -71,16 +71,21 @@ export async function resetReplacedGraphProgress<T>({
   deploymentId?: string;
   incoming: ObservedOnChainContextGraphFacts;
   previous?: OnChainContextGraphFacts;
-  install: () => T;
+  install: (resets: ReadonlyMap<string, ContextGraphSub>) => T;
   current: () => boolean;
 }): Promise<T | undefined> {
   const selected = Object.keys(config.rfc64CatalogExecutionPlan.selectedAuthority)
     .map(id => ({ id, nameHash: agent.contextGraphNameCommitment(id) }))
     .filter(({ nameHash }) => nameHash === incoming.nameHash || nameHash === previous?.nameHash);
-  const subscriptions = [...rows].filter(([, row]) => row.onChainId === incoming.onChainId);
-  const targets = new Set([...selected.map(({ id }) => id), ...subscriptions.map(([id]) => id)]);
+  const subscriptions = new Map([...rows].filter(([, row]) => row.onChainId === incoming.onChainId));
+  const next = new Map<string, ContextGraphSub>();
+  const targets = new Set([...selected.map(({ id }) => id), ...subscriptions.keys()]);
   const release = [...targets].map(id => beginCursorReset(agent, id));
-  const valid = () => current() && subscriptions.every(([id, row]) => rows.get(id) === row);
+  const valid = () => {
+    if (!current()) return false;
+    for (const [id, row] of subscriptions) if (rows.get(id) !== row) return false;
+    return true;
+  };
   try {
     for (const id of targets) agent.forceClearVmReconcileStateForContextGraph(id);
     if (deploymentId) for (const { id, nameHash } of selected) {
@@ -95,17 +100,22 @@ export async function resetReplacedGraphProgress<T>({
       const refuted = incoming.nameHash == null
         ? incoming.nameHash === null && (previous?.nameHash != null || Boolean(row.onChainHash))
         : refutesOnChainBinding(id, row, incoming.onChainId, incoming.nameHash, key => agent.isWireIdKeyedSubscription(key));
-      const reset = { lastReconciledOrdinal: 0, ...(refuted && { onChainId: undefined }) };
+      const reset = { ...row, lastReconciledOrdinal: 0, ...(refuted && { onChainId: undefined }) };
+      next.set(id, reset);
       const store = config.contextGraphSubscriptionStore;
       if (row.subscribed || row.coreHosted) {
-        await agent.persistContextGraphSyncStateStrict(id, { ...row, ...reset }, 'VM reconcile cursor', valid);
+        await agent.persistContextGraphSyncStateStrict(id, reset, 'VM reconcile cursor', valid);
       } else if (store) {
         await resetDormantBinding(agent, store, id, incoming.onChainId, refuted, valid);
       }
       if (!valid()) return undefined;
     }
     if (!valid()) return undefined;
-    return install();
+    // A newly bound subscription must participate in the persisted reset too.
+    for (const [id, row] of rows) {
+      if (row.onChainId === incoming.onChainId && !subscriptions.has(id)) return undefined;
+    }
+    return install(next);
   } finally {
     for (const end of release) end();
   }

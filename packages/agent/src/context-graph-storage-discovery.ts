@@ -413,8 +413,9 @@ export class ContextGraphStorageDiscovery {
       if (result.changed) changed += 1;
       // A refresh enumerates every ID below nextId, including holes. Keep
       // the old row (if any) for comparison without blocking unrelated IDs.
-      if ((result.checkpoint === 'retry-on-refresh' || result.checkpoint === 'defer')
-        && !saved.has(record.contextGraphId)) pending.add(record.contextGraphId);
+      // Even an accepted row can have a disputed anchor. Retain that
+      // obligation if the next read advances beyond the competing height.
+      if (result.checkpoint === 'retry-on-refresh' || result.checkpoint === 'defer') pending.add(record.contextGraphId);
       if (result.checkpoint === 'retry-on-refresh') continue;
       if (result.checkpoint === 'defer') {
         // The cursor and its rows commit together. Retry the first

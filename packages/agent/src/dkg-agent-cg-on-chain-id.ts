@@ -349,7 +349,7 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
       const pending = discovery?.needsProof(onChainId);
       if (observation && (pending || (current
         && onChainContextGraphIdentityDiffers(current, onChainContextGraphFactsFromObservation(observation))))) {
-        if (!pending && current?.observedAtBlock === range.anchorBlockNumber) {
+        if (current !== previous && current?.observedAtBlock === range.anchorBlockNumber) {
           const detail = 'Conflicting Context Graph identities at the same block';
           if (current.active === null) disputedFacts.set(current, detail);
           return { kind: 'unavailable', identityConflict: true, detail };

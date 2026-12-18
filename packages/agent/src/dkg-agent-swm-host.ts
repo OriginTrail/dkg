@@ -2718,12 +2718,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
   }
 
   /** Drop a refuted binding. Only confirmed replacement has already saved the reset. */
-  unbindSubscriptionOnChainId(this: DKGAgent, localCgId: string, mode: 'explicit' | 'chain' | 'saved' = 'explicit'): void {
+  unbindSubscriptionOnChainId(this: DKGAgent, localCgId: string, mode: 'explicit' | 'chain' = 'explicit'): void {
     const sub = this.subscribedContextGraphs.get(localCgId);
     if (sub === undefined) return;
     this.forceClearVmReconcileStateForContextGraph(localCgId);
     const dormant = mode === 'chain' && !sub.subscribed && !sub.coreHosted;
-    this.setContextGraphSubscription(localCgId, { ...sub, onChainId: undefined, lastReconciledOrdinal: 0 }, { persist: mode !== 'saved' && !dormant });
+    this.setContextGraphSubscription(localCgId, { ...sub, onChainId: undefined, lastReconciledOrdinal: 0 }, { persist: !dormant });
     if (dormant) {
       void resetDormantBinding(this, this.config.contextGraphSubscriptionStore, localCgId, sub.onChainId, true)
         .catch(error => this.log.warn(createOperationContext('system'), 'Failed to reset dormant subscription ' + localCgId + ': ' + String(error)));

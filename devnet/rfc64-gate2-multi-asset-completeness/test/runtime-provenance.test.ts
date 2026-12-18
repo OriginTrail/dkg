@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
@@ -214,4 +215,40 @@ test('both Gate 2 launch paths stop before manifest or scenario loading on HEAD 
   }
   assert.throws(() => prepareGate2RuntimeLaunchReceiptV1('.', runtime()), /HEAD changed/);
   await assert.rejects(launchPublicVm(runtime()), /HEAD changed/);
+});
+
+test('fresh Gate 2 entrypoints reject drift before loading either scenario', t => {
+  const root = mkdtempSync(resolve(tmpdir(), 'gate2-drift-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = resolve(import.meta.dirname, '..');
+  writeFileSync(resolve(root, 'package.json'), JSON.stringify({ type: 'module' }));
+  // Use the real entrypoints and provenance check in a fresh module cache.
+  // Only substitute the build dependencies and make scenario imports observable.
+  for (const file of ['launch-live.ts', 'launch-public-vm.ts', 'public-vm-launcher.ts']) {
+    copyFileSync(resolve(source, file), resolve(root, file));
+  }
+  const runtime = pathToFileURL(resolve(source, 'runtime-provenance.ts')).href;
+  writeFileSync(resolve(root, 'runtime-provenance.ts'), `
+    import { prepareGate2RuntimeLaunchReceiptV1 as prepare } from ${JSON.stringify(runtime)};
+    export function installGate2RuntimeLaunchReceiptV1() { throw new Error('early install'); }
+    export function prepareGate2RuntimeLaunchReceiptV1(root) {
+      let head = 'a'.repeat(40);
+      return prepare(root, {
+        readHead: () => head, build: () => { head = 'b'.repeat(40); },
+        manifest: () => { console.error('manifest created'); throw new Error('early manifest'); },
+      });
+    }
+  `);
+  for (const file of ['run.ts', 'public-vm.ts']) {
+    writeFileSync(resolve(root, file), "console.error('scenario loaded'); export function execute() {}");
+  }
+  for (const launch of ['launch-live.ts', 'launch-public-vm.ts']) {
+    const result = spawnSync(process.execPath, ['--import', 'tsx', resolve(root, launch)], {
+      cwd: source, encoding: 'utf8', timeout: 30_000,
+    });
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, 1, output);
+    assert.match(output, /HEAD changed during the clean runtime build/u);
+    assert.doesNotMatch(output, /scenario loaded|manifest created/u);
+  }
 });

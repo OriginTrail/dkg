@@ -230,7 +230,8 @@ it.each([1, 2])('defers an unproven replacement at the same or a higher height (
   vi.mocked(chain.readContextGraphStorageRange).mockResolvedValueOnce({ ...page, anchorBlockNumber: page.anchorBlockNumber + delta });
   expect(await node.readContextGraphStorageIdDetached(retired.contextGraphId)).toMatchObject({ kind: 'unavailable' });
   expect(Reflect.get(node, 'onChainContextGraphFacts').get(retired.contextGraphId)).toMatchObject({ createdAt: retired.createdAt });
-  expect(pinned).toHaveBeenCalledTimes(delta);
+  // The detached read must also prove a stable equal-height dispute.
+  expect(pinned).toHaveBeenCalledTimes(2);
   expect(save).not.toHaveBeenCalled();
   expect(node.getSubscribedContextGraphs().get(id)).toMatchObject({ onChainId: prior.onChainId, lastReconciledOrdinal: 19 });
   expect((await store.load())?.entries).toEqual(before?.entries);
@@ -361,10 +362,50 @@ it('uses canonical proof for a different anchor at identical height and creation
 });
 
 it('recovers a newer proven slot in a detached SDK read without moving the discovery cursor', async () => {
-  const { node, cursor, retired, store } = await setup(true, 'unsaved');
+  const { node, cursor, retired, store, boot, page } = await setup(true, 'unsaved');
   expect(await node.readContextGraphStorageIdDetached(retired.contextGraphId)).toMatchObject({ kind: 'entry' });
   expect(cursor().watermark).toBe(0);
   expect(await store.load()).toMatchObject({ nextId: '1', entries: [{ forkFenced: true }] });
+  const restarted = await boot();
+  const facts = () => Reflect.get(restarted, 'onChainContextGraphFacts').get(retired.contextGraphId);
+  const expected = { createdAt: page.entries[0]!.createdAt };
+  expect(facts()).toMatchObject(expected);
+  restarted.applyOnChainContextGraphObservation({ ...retired, observedAtBlock: page.anchorBlockNumber + 1 }, { source: 'event' });
+  expect(facts()).toMatchObject(expected);
+});
+
+it('installs the saved zero in the active subscription on a same-identity fork', async () => {
+  const { node, id, subscriptions } = await setup(false, 'same-time');
+  const sub = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
+  await node.persistDiscoveredContextGraphSubscriptionStrict(id, sub);
+  expect((await node.resolveVmReconcileTarget(id)).watermarkBefore).toBe(19);
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(subscriptions.get(id)?.lastReconciledOrdinal).toBe(0);
+  expect(node.getSubscribedContextGraphs().get(id)?.lastReconciledOrdinal).toBe(0);
+  expect((await node.resolveVmReconcileTarget(id)).watermarkBefore).toBe(0);
+});
+
+it('retains a deferred competing hash past restart and a higher anchor', async () => {
+  const { node, chain, store, cursor, boot, retired } = await setup(true, 'same-time');
+  const pinned = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry').mockResolvedValueOnce(retired);
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(await store.load()).toMatchObject({ entries: [{ contextGraphId: retired.contextGraphId }], pending: [retired.contextGraphId] });
+  expect(cursor().watermark).toBe(19);
+  chain.advanceBlock();
+  const restarted = await boot();
+  await restarted.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(pinned).toHaveBeenCalledTimes(2);
+  expect(cursor().watermark).toBe(0);
+  expect(await store.load()).not.toHaveProperty('pending');
+});
+
+it('reconciles a pre-existing conflicting event at equal height via a detached proof', async () => {
+  const { node, chain, page, retired, cursor } = await setup(true, 'unsaved');
+  node.applyOnChainContextGraphObservation({ ...retired, observedAtBlock: page.anchorBlockNumber }, { source: 'event' });
+  const pinned = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry');
+  expect(await node.readContextGraphStorageIdDetached(retired.contextGraphId)).toMatchObject({ kind: 'entry' });
+  expect(pinned).toHaveBeenCalledOnce();
+  expect(cursor().watermark).toBe(0);
 });
 
 it('never restores non-resettable selected progress after a replacement', async () => {
