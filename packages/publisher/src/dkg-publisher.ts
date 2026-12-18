@@ -7451,7 +7451,7 @@ export class DKGPublisher implements Publisher {
     opts?: {
       allocateKaNumber?: () => Promise<{ number: bigint; reservedUal: string }>;
       expectedKaNumber?: bigint;
-      lifecycle?: AssertionLifecycleRecord; vmBase?: string;
+      lifecycle?: AssertionLifecycleRecord; pull?: { layer: 'vm'; root: string } | { layer: 'swm' };
       onDisposition?: (disposition: 'created' | 'sealed-noop') => void;
     },
   ): Promise<string> {
@@ -7470,8 +7470,8 @@ export class DKGPublisher implements Publisher {
         await this.store.insert(preserved);
       }
 
-      if (opts?.vmBase) lifecycleQuads.push(draftVmBaseQuad(lifecycleSubject, metaGraph, opts.vmBase));
-      else if (!opts || !('vmBase' in opts)) {
+      if (opts?.pull?.layer === 'vm') lifecycleQuads.push(draftVmBaseQuad(lifecycleSubject, metaGraph, opts.pull.root));
+      else if (!opts?.pull) {
         // Ordinary recreate retains the verified preference only for the
         // same VM pointer. An explicit SWM pull always resets it.
         const bases = lifecycle.bindings.filter(row => row.p === DRAFT_VM_BASE);
@@ -7830,7 +7830,7 @@ export class DKGPublisher implements Publisher {
     await this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, undefined, async () => {
       const state = await this.inspectAssertionPromoteState(contextGraphId, name, agentAddress);
       if (state.kind === 'blocked') throw state.error;
-      const lifecycle = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, undefined, 'strict-reservation');
+      const lifecycle = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, undefined, 'offer');
       if ((await this.privateStore.getKnowledgeAssetPrivateDraftTriples(contextGraphId, agentAddress, name)).length)
         throw new Error('Cannot replace a private draft with a public offer');
       const graph = this.wmGraphUriFromLifecycle(contextGraphId, agentAddress, name, undefined, lifecycle);
@@ -7857,7 +7857,8 @@ export class DKGPublisher implements Publisher {
           quadCount: next.length, timestamp: new Date(),
         }, { provenanceEvents: this.provenanceEvents }));
         await commitPublicDraft(this.store, replacement, next, snapshot, plan.current,
-          this.privateStore.knowledgeAssetPrivateDraftGraphUri(contextGraphId, agentAddress, name));
+          this.privateStore.knowledgeAssetPrivateDraftGraphUri(contextGraphId, agentAddress, name),
+          !lifecycle.hasKaId && lifecycle.bindings.length ? graph : undefined);
       });
     });
   }
@@ -7927,7 +7928,7 @@ export class DKGPublisher implements Publisher {
       );
     }
     await this.assertionCreateUnlocked(contextGraphId, name, agentAddress, subGraphName, {
-      vmBase: sourceLayer === 'vm' ? ethers.hexlify(selectedSeal.seal.merkleRoot) : undefined,
+      pull: sourceLayer === 'vm' ? { layer: 'vm', root: ethers.hexlify(selectedSeal.seal.merkleRoot) } : { layer: 'swm' },
     });
     // The source was already canonicalized and seal-verified. Re-materialize it
     // through the internal exact-graph primitive: public assertionWrite rightly

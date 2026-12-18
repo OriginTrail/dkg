@@ -157,6 +157,40 @@ describe('public offer draft replacement', () => {
       .toEqual([...payload, first, second].map(key).sort());
   });
 
+  it('waits for the same commit marker on a lagging replica without restaging', async () => {
+    const { publisher, store } = await makePublisher();
+    await seedShared(publisher, store);
+    Object.defineProperty(store, 'atomicSparqlReadback', { value: false });
+    const read = store.query.bind(store);
+    const update = vi.spyOn(store, 'update');
+    const checks: string[] = [];
+    vi.spyOn(store, 'query').mockImplementation((query, options) => {
+      if (query.startsWith('ASK') && query.includes('publicDraftCommit')) {
+        checks.push(query);
+        if (checks.length === 1) return Promise.resolve({ type: 'boolean', value: false });
+      }
+      return read(query, options);
+    });
+    const next = [q(ENTITY_3, SCHEMA, '"new"')];
+    await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
+    expect(checks).toEqual([checks[0], checks[0]]);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(next.map(key));
+  });
+
+  it('allocates once when replacing an unreserved name-keyed public draft', async () => {
+    const { publisher, store } = await makePublisher();
+    const old = await publisher.assertionCreate(CG, NAME, AGENT);
+    await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_1, SCHEMA, '"old"')]);
+    const allocate = vi.fn(async () => ({ number: 7n, reservedUal: `did:dkg:31337/${AGENT}/7` }));
+    const next = [q(ENTITY_3, SCHEMA, '"new"')];
+    await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next, undefined, allocate);
+    await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next, undefined, allocate);
+    expect(allocate).toHaveBeenCalledTimes(1);
+    expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(next.map(key));
+    expect(await store.countQuads(old)).toBe(0);
+  });
+
   it('reports an unconfirmed write when a lagging endpoint misses a committed marker', async () => {
     const { publisher, store } = await makePublisher();
     await seedShared(publisher, store);

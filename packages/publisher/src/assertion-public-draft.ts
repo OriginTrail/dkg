@@ -114,7 +114,7 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
   if (created && (sealedDraft || receipt === digest)) {
     if (draftReceipt(await workingMemory()) === digest) return { kind: 'reuse' };
   }
-  return { kind: 'replace', digest, transition, current: lifecycle.hasKaId ? await workingMemory() : [] };
+  return { kind: 'replace', digest, transition, current: lifecycle.hasKaId || lifecycle.bindings.length ? await workingMemory() : [] };
 }
 
 function* eligibleSeals(input: DraftInput) {

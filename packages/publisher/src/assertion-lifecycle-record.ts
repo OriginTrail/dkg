@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
-import { type GraphKnowledgeAssetScope, assertSafeIri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
+import { contextGraphAssertionUri, type GraphKnowledgeAssetScope, assertSafeIri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import { SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
@@ -40,14 +40,27 @@ export function matchesReservation(record: AssertionLifecycleRecord, scope: Grap
  * legacy reads retain their historical permissive numeric-literal policy. */
 export async function readAssertionLifecycleRecord(
   store: TripleStore, contextGraphId: string, author: string, name: string,
-  subGraphName?: string, policy: 'legacy' | 'strict-reservation' = 'legacy',
+  subGraphName?: string, policy: 'legacy' | 'strict-reservation' | 'offer' = 'legacy',
 ): Promise<AssertionLifecycleRecord> {
   const lifecycle = assertSafeIri(assertionLifecycleUri(contextGraphId, author, name, subGraphName));
   const result = await store.query(`SELECT ?p ?o WHERE { GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> { <${lifecycle}> ?p ?o } }`);
   const corrupt = () => Object.assign(new Error('Cannot verify the existing lifecycle KA reservation'), { code: 'KA_WM_LIFECYCLE_CORRUPT' });
-  if (result.type !== 'bindings' && policy === 'strict-reservation') throw corrupt();
+  if (result.type !== 'bindings' && policy !== 'legacy') throw corrupt();
   const bindings = result.type === 'bindings' ? result.bindings.filter((r): r is { p: string; o: string } => typeof r.p === 'string' && typeof r.o === 'string') : [];
-  if (result.type === 'bindings' && policy === 'strict-reservation' && bindings.length !== result.bindings.length) throw corrupt();
+  if (result.type === 'bindings' && policy !== 'legacy' && bindings.length !== result.bindings.length) throw corrupt();
+  if (policy === 'offer') {
+    const field = (key: string) => bindings.filter(row => row.p === 'http://dkg.io/ontology/' + key);
+    const legacy = contextGraphAssertionUri(contextGraphId, author, name, subGraphName);
+    // Only a pristine, name-keyed WM lifecycle can predate allocation.
+    // Missing identity on a numbered or previously shared draft is corruption.
+    if (field('state').length === 1 && field('state')[0]?.o === '"created"'
+      && field('assertionGraph').length === 1 && field('assertionGraph')[0]?.o === legacy
+      && !['kaId', 'reservedUal', 'assertionVersion', 'swmCurrentAssertion', 'vmCurrentAssertion',
+        'wmCurrentAssertion', 'publicDraftCommit'].some(key => field(key).length)) {
+      return decodeAssertionLifecycleRecord(bindings);
+    }
+    return decodeAssertionLifecycleRecord(bindings, 'strict-reservation');
+  }
   return decodeAssertionLifecycleRecord(bindings, policy);
 }
 

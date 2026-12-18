@@ -54,7 +54,7 @@ export function prepareReplacement(
  * subject are cleared, so retries preserve previously committed events. */
 export async function commitPublicDraft(
   store: TripleStore, replacement: ReturnType<typeof prepareReplacement>, next: Quad[], snapshot: SealSnapshot,
-  current: Quad[], privateGraph: string,
+  current: Quad[], privateGraph: string, unreservedGraph?: string,
 ): Promise<void> {
   if (!supportsAtomicSparqlModify(store)) throw new Error('Store does not support atomic public draft replacement');
   const { graph, meta, subject, metadata, copies, reservation } = replacement;
@@ -66,6 +66,10 @@ export async function commitPublicDraft(
   // Even an identical replacement gets a fresh generation. A successful
   // transport response alone cannot distinguish a conditional no-op.
   const marker = { subject, graph: meta, predicate: DKG + 'publicDraftCommit', object: JSON.stringify(randomUUID()) };
+  if (unreservedGraph) {
+    deletes.push({ graph: unreservedGraph },
+      { graph: meta, subjects: [unreservedGraph], predicates: [DKG + 'memoryLayer'] });
+  }
   const inserts = [next.map(q => ({ ...q, graph })), [...metadata, marker]];
   for (const copy of copies) {
     deletes.push(copy.delete);
@@ -80,7 +84,11 @@ export async function commitPublicDraft(
     // Even an empty reservation owns the KA's WM graph. Check the inverse
     // link inside the MODIFY, after the allocator lock may have expired.
     { kind: 'exclusive-reference', graph: meta, subject, predicate: DKG + 'assertionGraph', target: graph, ownerPredicate: DKG + 'kaId' },
-    { kind: 'graph', graph, quads: current },
+    { kind: 'graph', graph, quads: unreservedGraph ? [] : current },
+    ...(unreservedGraph ? [
+      { kind: 'graph' as const, graph: unreservedGraph, quads: current },
+      { kind: 'empty-prefix' as const, prefix: unreservedGraph + ASSERTION_NAMED_GRAPH_PREFIX },
+    ] : []),
     { kind: 'graph', graph: privateGraph, quads: [] },
     { kind: 'empty-prefix', prefix: graph + ASSERTION_NAMED_GRAPH_PREFIX },
   ]);

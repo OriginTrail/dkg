@@ -11,6 +11,7 @@ import { draftRecoveryError, type ExactPullSource } from './assertion-draft-reco
 
 import { readConfirmedAssertionVersion } from './materialization-assertion-version.js';
 import { matchesReservation, decodeAssertionLifecycleRecord, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { isDeepStrictEqual } from 'node:util';
 import { VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
 /** Read-only lifecycle inspection; caller policy decides whether recovery is allowed. */
@@ -110,8 +111,14 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   // remains, require the durable SWM head to select between them first.
   if (sourceLayer === 'swm' && candidates.length > 1
     && candidates.every(item => archive.role(item.subject) !== 'active')) {
-    const current = await input.verifyRecovery('mutable');
-    candidates = current ? [current.loadedSeal] : [];
+    // An upgraded legacy store can have the identical parsed seal in
+    // both archive slots. Only conflicting evidence needs a workspace head.
+    if (candidates.every(item => isDeepStrictEqual(item.seal, candidates[0]!.seal))) {
+      candidates = candidates.slice(0, 1);
+    } else {
+      const current = await input.verifyRecovery('mutable');
+      candidates = current ? [current.loadedSeal] : [];
+    }
   }
   // An opt-in retry is pinned to the current candidate. Never fall back to an
   // archived older source merely because a newer active seal has no SWM copy.

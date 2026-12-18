@@ -11,7 +11,25 @@ afterEach(async () => {
 
 
 describe('guarded seal archival and source recovery', () => {
-  it.each(['archive', 'finalization'])('a late archive MODIFY cannot clear a newer %s', async change => {
+  it('reopens an equivalent legacy archive twice without needing a workspace head', async () => {
+    const { publisher, store } = await makePublisher();
+    await seedShared(publisher, store);
+    const reopen = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
+    await reopen();
+    const archive = contextGraphAssertionUri(CG, AGENT, NAME) + '/_recovery_seal';
+    const graph = contextGraphPrivateUri(CG);
+    const rows = await store.query(`CONSTRUCT { <${archive}/swm> ?p ?o } WHERE { GRAPH <${graph}> { <${archive}/swm> ?p ?o } }`);
+    if (rows.type !== 'quads' || !rows.quads.length) throw new Error('missing archived seal');
+    await store.insert(rows.quads.map(row => ({ ...row, subject: archive, graph })));
+    await store.deleteByPattern({ graph, subject: archive + '/swm' });
+    const resolution = await import('../src/workspace-resolution.js');
+    const head = vi.spyOn(resolution, 'resolveKnowledgeAssetWorkspaceHead').mockResolvedValue(undefined);
+    await reopen();
+    await reopen();
+    expect(head).not.toHaveBeenCalled();
+  });
+
+  it.each(['archive', 'active', 'finalization'])('a late archive MODIFY cannot clear a newer %s', async change => {
     const { publisher, store } = await makePublisher();
     await seedShared(publisher, store);
     const apply = store.update.bind(store);
@@ -22,9 +40,17 @@ describe('guarded seal archival and source recovery', () => {
     });
     const reopen = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
     await expect(reopen()).rejects.toThrow('archive timed out');
-    if (change === 'archive') {
-      const archive = contextGraphAssertionUri(CG, AGENT, NAME) + '/_recovery_seal/swm';
-      await store.insert([q(archive, ASSERTION_SEAL_PREDICATES.AUTHOR_SCHEME_VERSION, '"2"', contextGraphPrivateUri(CG))]);
+    if (change !== 'finalization') {
+      if (change === 'active') {
+        const graph = contextGraphMetaUri(CG);
+        const predicate = ASSERTION_SEAL_PREDICATES.AUTHOR_SCHEME_VERSION;
+        const rows = await store.query(`SELECT ?s WHERE { GRAPH <${graph}> { ?s <${predicate}> ?v } }`);
+        if (rows.type !== 'bindings' || !rows.bindings[0]?.s) throw new Error('missing active seal');
+        await store.insert([q(rows.bindings[0].s, predicate, '"973"', graph)]);
+      } else {
+        const archive = contextGraphAssertionUri(CG, AGENT, NAME) + '/_recovery_seal/swm';
+        await store.insert([q(archive, ASSERTION_SEAL_PREDICATES.AUTHOR_SCHEME_VERSION, '"2"', contextGraphPrivateUri(CG))]);
+      }
       const all = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
       const unchanged = await all();
       await apply(...delayed);

@@ -127,11 +127,16 @@ export async function commitGuardedModify(
   const unconfirmed = (cause?: unknown) => Object.assign(new Error(
     'Cannot confirm the guarded write. Read back the draft and seals before retrying.', { cause },
   ), { code: 'ASSERTION_WRITE_UNCONFIRMED' });
-  const result = await store.query(check).catch(cause => { throw unconfirmed(cause); });
-  if (result.type !== 'boolean') throw unconfirmed();
-  if (result.value) return;
-  if (!owner?.atomicSparqlReadback) throw unconfirmed();
-  throw new Error(conflict);
+  // A replica can trail an acknowledged update. Only repeat the read of
+  // this exact commit, never the guarded mutation or the signed payload.
+  for (const delay of [0, 100, 300, 700, 1000]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    const result = await store.query(check).catch(cause => { throw unconfirmed(cause); });
+    if (result.type !== 'boolean') throw unconfirmed();
+    if (result.value) return;
+    if (owner?.atomicSparqlReadback) throw new Error(conflict);
+  }
+  throw unconfirmed();
 }
 
 export async function clearSealsAtomically(
