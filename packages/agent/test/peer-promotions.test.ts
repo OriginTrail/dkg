@@ -43,9 +43,14 @@ it('credits a live signed share but requires matching gossip after trusted repla
   const wire = encodeGossipEnvelope({ version: GOSSIP_ENVELOPE_VERSION, type, contextGraphId, agentAddress: signer.address,
     timestamp, signature: ethers.getBytes(signature), payload });
   receipts.mockImplementation(actual.verifiedPromotionEvidence as never);
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const home = await mkdtemp(join(tmpdir(), 'peer-receipt-'));
   const receive = async (replayFirst: boolean) => {
-    const store = new OxigraphStore();
-    const engine = new DKGQueryEngine(store);
+    const path = join(home, String(replayFirst) + '.nq');
+    let store = new OxigraphStore(path);
+    let engine = new DKGQueryEngine(store);
     const loadFeed = () => readPeerPromotions({
       store, peerId: '12D3own', keepsContextGraphLocally: () => true, contextGraphExists: async () => true,
       resolveContextGraphReadAuthority: async () => ({
@@ -84,11 +89,33 @@ it('credits a live signed share but requires matching gossip after trusted repla
       await store.insert([row]);
       expect(await loadFeed()).toMatchObject([{ agentUri: toAgentDid(signer.address), shareOperationId }]);
     }
+    if (replayFirst) {
+      // Use the publisher's real bounded cache without sending 4096
+      // unrelated encrypted messages through the handler.
+      const { rememberVerifiedPromotion } = await import('../../publisher/dist/verified-promotion.js');
+      const [receipt] = actual.verifiedPromotionEvidence(store, contextGraphId);
+      expect(receipt?.shareOperationId).toBe(shareOperationId);
+      for (let i = 0; i < 4096; i++) {
+        rememberVerifiedPromotion(store, { ...receipt!, shareOperationId: 'other-' + i });
+      }
+    } else {
+      await store.close();
+      store = new OxigraphStore(path);
+      engine = new DKGQueryEngine(store);
+    }
+    expect(actual.verifiedPromotionEvidence(store, contextGraphId).some(item => item.shareOperationId === shareOperationId)).toBe(false);
+    const [downgraded] = await loadFeed();
+    expect(downgraded).toMatchObject({ eventUri: subject, agentUri: '', unverified: true });
+    expect(downgraded!.shareOperationId).toBeUndefined();
+    await store.close();
   };
   try {
     await receive(false);
     await receive(true);
-  } finally { receipts.mockReset(); }
+  } finally {
+    receipts.mockReset();
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
 it('rejects unusable local identities and arbitrary SPARQL', () => {
@@ -163,7 +190,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
       row: { sealDigest: 'replayed' }, scope: { authorAddress },
       payload: { kaUal: 'urn:ka:40', assertionVersion: '1', assertionFinalizedAt: time(49) },
     }] as never) }));
-    const loadFeed = () => readPeerPromotions({
+    const reader: Parameters<typeof readPeerPromotions>[0] = {
       store, peerId: '12D3own', keepsContextGraphLocally: () => true, contextGraphExists: async () => true,
       resolveContextGraphReadAuthority: async () => ({
         outcome: 'allowed', source: 'rfc64-public', reason: 'accepted-public-policy', grantScope: 'public', metadataBootstrap: 'eligible',
@@ -171,11 +198,13 @@ it('keeps the newest 40 distinct operations at their share times without duplica
       resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }),
       assertSharedMemoryQueryReadinessV1: () => {},
       query: (sparql, opts) => engine.query(sparql, opts as never),
-    }, {} as never, contextGraphId);
-    const signed = [0, 40, 41].map(n => ({
+    };
+    const loadFeed = () => readPeerPromotions(reader, {} as never, contextGraphId);
+    const signedRow = (n: number) => ({
       contextGraphId, operation: 'urn:op:' + n, shareOperationId: 'share-' + n, author: '0x' + '55'.repeat(20),
       time: Date.parse(time(n)), publisherPeerId: '12D3remote', ual: 'urn:ka:' + Math.min(n, 40), version: '1',
-    }));
+    });
+    const signed = [0, 40, 41].map(signedRow);
     receipts.mockReturnValue(signed);
     const events = await loadFeed();
     expect(catalog).toHaveBeenCalledOnce();
@@ -193,8 +222,11 @@ it('keeps the newest 40 distinct operations at their share times without duplica
       'urn:dkg:catalog-promotion:too-old', 'urn:dkg:catalog-promotion:replayed',
     ]);
     expect(pulled[1]!.agentUri).toBe(toAgentDid(authorAddress));
-    expect(pulled[2]).toMatchObject({ agentUri: '', unverified: true });
-    expect(pulled[2]!.shareOperationId).toBeUndefined();
+    for (const [index, n] of [[2, 41], [3, 40]] as const) {
+      expect(pulled[index]).toMatchObject({ eventUri: 'urn:op:' + n, subjectUri: 'urn:ka:40', agentUri: '', unverified: true });
+      expect(new Date(pulled[index]!.publishedAt).toISOString()).toBe(time(n));
+      expect(pulled[index]!.shareOperationId).toBeUndefined();
+    }
     receipts.mockReturnValueOnce([]);
     catalog.mockImplementationOnce(async (_p, _s, _id, _signal, eligible) => ({ unknownScope: false, ...await eligible!([{
       row: { sealDigest: 'below-window' }, scope: { authorAddress },
@@ -202,7 +234,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     }] as never) }));
     const filled = await loadFeed();
     expect(filled).toHaveLength(40);
-    expect(filled.slice(-2).map(row => row.eventUri)).toEqual(['urn:op:1', 'urn:op:0']);
+    expect(filled.slice(-2).map(row => row.eventUri)).toEqual(['urn:op:3', 'urn:op:2']);
     catalog.mockImplementationOnce(async (_p, _s, _id, _signal, eligible) => ({ unknownScope: false, ...await eligible!([{
       row: { sealDigest: 'successor' }, scope: { authorAddress },
       payload: { kaUal: 'urn:ka:40', assertionVersion: '2', assertionFinalizedAt: time(49) },
@@ -210,6 +242,22 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     const updated = await loadFeed();
     expect(updated[0]).toMatchObject({ subjectUri: 'urn:ka:40', eventUri: 'urn:dkg:catalog-promotion:successor' });
     expect(updated.slice(1, 3)).toEqual(events.slice(0, 2));
+    // All 48 seals refer to genuine shares outside the endpoint's 41-row
+    // window. None should resurface at the more recent finalization time.
+    const older = Array.from({ length: 48 }, (_, i) => -1 - i);
+    await store.insert(older.flatMap(n => op(n)));
+    receipts.mockReturnValueOnce(older.map(signedRow));
+    catalog.mockImplementationOnce(async (_p, _s, _id, _signal, eligible) => ({
+      unknownScope: false, ...await eligible!(older.map(n => ({
+        row: { sealDigest: 'older-' + n }, scope: { authorAddress },
+        payload: { kaUal: 'urn:ka:' + n, assertionVersion: '1', assertionFinalizedAt: time(55) },
+      })) as never),
+    }));
+    const reconciled = await readPeerPromotionPage(reader, {} as never, contextGraphId, undefined, undefined,
+      { window: 41, allowUnknownScope: false, completeness: 'complete' });
+    expect(reconciled.events).toHaveLength(41);
+    expect(reconciled.events.every(row => row.eventUri.startsWith('urn:op:'))).toBe(true);
+    await expect(catalog.mock.results.at(-1)!.value).resolves.toMatchObject({ rows: [] });
     // A peer can reuse an operation URI in a distinct registered metadata graph.
     const plan = root + '/plan/_shared_memory_meta';
     await store.insert([

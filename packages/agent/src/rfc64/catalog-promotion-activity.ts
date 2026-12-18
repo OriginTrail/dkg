@@ -47,9 +47,7 @@ export async function withCatalogRefresh<T>(
   return result;
 }
 
-type CatalogPairs = readonly (readonly [string, string])[];
-
-export function peerPromotionQuery(peer: string, contextGraphId: string, operations?: readonly string[], window: 40 | 41 = 40, exclude?: CatalogPairs) {
+export function peerPromotionQuery(peer: string, contextGraphId: string, operations?: readonly string[], window: 40 | 41 = 40) {
   if (!/^[a-zA-Z0-9]+$/.test(peer) || peer.toLowerCase() === 'unknown') throw new Error('Invalid local peer ID');
   const prefixes = `PREFIX dkg: <http://dkg.io/ontology/>
 PREFIX prov: <http://www.w3.org/ns/prov#>
@@ -81,12 +79,7 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`;
   ${operations ? `FILTER(STR(?g) = ${JSON.stringify(contextGraphSharedMemoryMetaUri(contextGraphId))} && STR(?op) IN (${operations.map(op => JSON.stringify(op)).join(', ') || '""'}))`
     : 'FILTER(STRENDS(STR(?g), "/_shared_memory_meta"))'}
  } GROUP BY ?g ?op`;
-  // Apply exclusions after grouping so that an ambiguous operation or a
-  // named partition never inherits a root catalog entry's identity.
-  const omit = exclude?.length ? `HAVING (STR(?g) != ${JSON.stringify(contextGraphSharedMemoryMetaUri(contextGraphId))}
-    || COUNT(DISTINCT ?ka) != 1 || COUNT(DISTINCT ?v) != 1 || !(${exclude.map(([ual, version]) =>
-      `(MIN(STR(?ka)) = ${JSON.stringify(ual)} && MIN(STR(?v)) = ${JSON.stringify(version)})`).join(' || ')}))` : '';
-  return `${prefixes}\n${grouped} ${omit} ORDER BY DESC(?ts) ?op ?g LIMIT ${window}`;
+  return `${prefixes}\n${grouped} ORDER BY DESC(?ts) ?op ?g LIMIT ${window}`;
 }
 
 function term(value: unknown): string {
@@ -132,7 +125,7 @@ export async function readPeerPromotionPage(
   const admitted = () => admitPromotionRead(agent, contextGraphId, callerAgentAddress, signal);
   if (!contextGraphId || !await admitted()) return { events: [] };
   let unknown = false;
-  const workspace = (operations?: readonly string[], exclude?: CatalogPairs) => agent.query(peerPromotionQuery(agent.peerId, contextGraphId, operations, window, exclude), {
+  const workspace = (operations?: readonly string[]) => agent.query(peerPromotionQuery(agent.peerId, contextGraphId, operations, window), {
     [feedAdmission]: true, ...(chainEvidenceMode && { chainEvidenceMode }), contextGraphId, callerAgentAddress, signal, accessDenied: 'error', priority: 'background', source: 'api.query', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
   }).catch(error => {
     if (error instanceof QueryAccessDeniedError) return null;
@@ -146,7 +139,6 @@ export async function readPeerPromotionPage(
   // absent assertion, never collapse distinct operations of the same KA.
   const published = new Set<string>();
   const receipts = verifiedPromotionEvidence(agent.store, contextGraphId);
-  const workspaceKeys = new Map<string, string>();
   // UALs already identify the author. A workspace operation may have
   // been relayed by a different signer from the catalog seal's writer.
   const identity = (ual: string, version: string) => JSON.stringify([ual, version]);
@@ -169,16 +161,13 @@ export async function readPeerPromotionPage(
       && item.subGraphName === subGraph && item.ual === ual && item.version === version && item.ual === subjectUri
       && item.publisherPeerId === term(row.publisher) && item.publisherPeerId !== agent.peerId
       && item.time === Date.parse(publishedAt) && toAgentDid(item.author) === agentUri);
-    return { eventUri, subjectUri, publishedAt, subGraph, agentUri, shareOperationId, key, ual, version, single, receipt };
+    return { eventUri, subjectUri, publishedAt, subGraph, agentUri, shareOperationId, key, ual, version, receipt };
   };
   const addWorkspace = (row: Record<string, unknown>) => {
     const item = inspect(row);
     if (!item) return;
-    const { eventUri, subjectUri, publishedAt, subGraph, agentUri, shareOperationId, key, ual, version, single, receipt } = item;
-    if (!subGraph && single) {
-      if (receipt) published.add(identity(ual, version));
-      else workspaceKeys.set(key, identity(ual, version));
-    }
+    const { eventUri, subjectUri, publishedAt, subGraph, agentUri, shareOperationId, key, ual, version, receipt } = item;
+    if (receipt && !subGraph) published.add(identity(ual, version));
     events.set(key, { eventUri, subjectUri, publishedAt, kind: 'promoted', subGraph,
       ...(receipt ? { agentUri, shareOperationId } : { agentUri: '', unverified: true as const }) });
   };
@@ -195,14 +184,18 @@ export async function readPeerPromotionPage(
         if (!unmatched.length || (result.bindings?.length ?? 0) < window) return { rows: unmatched };
         // One operation per candidate keeps the read bounded. A stale
         // receipt for a removed operation cannot validate a different one.
-        const operations = unmatched.flatMap(entry => byPair.get(key(entry)) ?? []);
-        if (!operations.length) return { rows: unmatched };
-        const matches = await workspace(operations);
-        if (!matches) return { denied: true, rows: [] };
+        const operations = [...new Set(unmatched.flatMap(entry => byPair.get(key(entry)) ?? []))];
         const older = new Set<string>();
-        for (const row of matches.bindings ?? []) {
-          const item = inspect(row);
-          if (item?.receipt && !item.subGraph) older.add(identity(item.ual, item.version));
+        // A seal batch can exceed the display window. Each query is scoped
+        // to one graph and returns at most one group per requested operation.
+        for (let start = 0; start < operations.length; start += window) {
+          signal?.throwIfAborted();
+          const matches = await workspace(operations.slice(start, start + window));
+          if (!matches) return { denied: true, rows: [] };
+          for (const row of matches.bindings ?? []) {
+            const item = inspect(row);
+            if (item?.receipt && !item.subGraph) older.add(identity(item.ual, item.version));
+          }
         }
         return { rows: unmatched.filter(entry => !older.has(key(entry))) };
       }, window).catch((error): Awaited<ReturnType<typeof readRemoteCatalogSealsV1>> => ({
@@ -220,27 +213,14 @@ export async function readPeerPromotionPage(
       if (!events.size && !catalog.rows.length) throw failure;
     }
     unknown = catalog.unknownScope;
-    const replacements: [string, string][] = [];
-    let displaced = false;
     for (const { scope, row, payload } of catalog.rows) {
       const agentUri = toAgentDid(scope.authorAddress);
       if (published.has(identity(payload.kaUal, String(payload.assertionVersion)))) continue;
-      replacements.push([payload.kaUal, String(payload.assertionVersion)]);
-      for (const [event, pair] of workspaceKeys) {
-        if (pair === identity(payload.kaUal, String(payload.assertionVersion)) && events.delete(event)) displaced = true;
-      }
       const eventUri = 'urn:dkg:catalog-promotion:' + row.sealDigest;
       // A successor reissues the whole head. Never re-date older assets to
       // its issuance time or to the time the receiver happened to replay it.
       events.set(eventUri, { eventUri, kind: 'promoted', agentUri,
         subjectUri: payload.kaUal, publishedAt: payload.assertionFinalizedAt, timeSource: 'finalized' });
-    }
-    // A seal can displace multiple anonymous shares and rank below all
-    // of them. Refill once, with the same admission, scope and page cap.
-    if (displaced && (result.bindings?.length ?? 0) === window) {
-      const fill = await workspace(undefined, replacements);
-      if (!fill) return { events: [] };
-      for (const row of fill.bindings ?? []) addWorkspace(row);
     }
   }
   signal?.throwIfAborted();

@@ -108,6 +108,8 @@ describe('SWM snapshot catch-up sync', () => {
     installSharedMemorySyncMock(target, source, snapshots, { metadataOnly: true });
     const reads: ReturnType<typeof readFeed>[] = [];
     const counts: unknown[] = [];
+    const writes: unknown[] = [];
+    target.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, event => { writes.push(event); });
     target.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, event => {
       if (event.operation !== 'shared_memory_sync') return;
       counts.push(event.counts);
@@ -118,6 +120,7 @@ describe('SWM snapshot catch-up sync', () => {
     expect(await reads[0]).toMatchObject([{ subjectUri: ENTITY, kind: 'promoted' }]);
     expect(await target.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH])).toBe(0);
     expect(reads).toHaveLength(1);
+    expect(writes).toEqual([]);
   });
 
   it('syncs disk public snapshots before inserting publicSnapshotRef metadata', async () => {
