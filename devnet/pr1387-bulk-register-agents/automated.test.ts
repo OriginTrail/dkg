@@ -45,7 +45,7 @@ import {
   detectDevnet,
   ensureAllIdentities,
   createFreshPca,
-  contractAt,
+  requiredHubContract,
   setEth,
   nextNonce,
   type DevnetState,
@@ -60,6 +60,7 @@ const randomAgents = (n: number): string[] =>
   Array.from({ length: n }, () => ethers.Wallet.createRandom().address);
 
 let state: DevnetState;
+let logic: ethers.Contract;
 
 beforeAll(async () => {
   const detected = await detectDevnet(6);
@@ -69,6 +70,7 @@ beforeAll(async () => {
     );
   }
   state = detected;
+  logic = await requiredHubContract(state, 'PublishingConviction');
   await ensureAllIdentities(state, 4);
 }, 240_000);
 
@@ -77,7 +79,7 @@ describe('PR #1387 — bulk registerAgents on PublishingConviction', () => {
     const pca = await createFreshPca(state);
     expect(pca.accountId).toBeGreaterThan(0n);
 
-    const pc = contractAt(state, 'PublishingConviction').connect(
+    const pc = logic.connect(
       pca.admin,
     ) as ethers.Contract;
 
@@ -109,7 +111,7 @@ describe('PR #1387 — bulk registerAgents on PublishingConviction', () => {
   it('duplicate-in-batch reverts the WHOLE tx — no partial agent survives (atomicity)', async () => {
     const pca = await createFreshPca(state);
 
-    const pc = contractAt(state, 'PublishingConviction').connect(
+    const pc = logic.connect(
       pca.admin,
     ) as ethers.Contract;
 
@@ -152,10 +154,7 @@ describe('PR #1387 — bulk registerAgents on PublishingConviction', () => {
     const stranger = ethers.Wallet.createRandom().connect(state.provider);
     await setEth(state, stranger.address, '100');
 
-    const pcAsStranger = contractAt(
-      state,
-      'PublishingConviction',
-    ).connect(stranger) as ethers.Contract;
+    const pcAsStranger = logic.connect(stranger) as ethers.Contract;
 
     const [agent] = randomAgents(1);
 

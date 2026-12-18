@@ -20,11 +20,8 @@ const oxigraphCacheTest = resolve(import.meta.dirname, 'oxigraph-cache.test.ts')
 export default defineConfig({
   test: {
     include: [
-      resolve(import.meta.dirname, 'publish-contracts.test.ts'),
-      resolve(import.meta.dirname, 'contract-handles.test.ts'),
-      resolve(import.meta.dirname, '../pr1366-pca-deposit-waiver/waiver-receipts.test.ts'),
-      resolve(import.meta.dirname, '../pr1384-preserve-agents-on-transfer/transfer-events.test.ts'),
-      resolve(import.meta.dirname, '../pr1387-bulk-register-agents/registration.test.ts'), suiteManifestTest, harnessJsonTest, harnessQueryTest, selectResponseTest, queryNodeTest, ...nodeLifecycleTests, resolve(import.meta.dirname, 'host-store-stats-evidence.test.ts'), oxigraphCacheTest],
+      resolve(import.meta.dirname, '../*/*.offline.test.ts').replace(/\\/g, '/'),
+      suiteManifestTest, harnessJsonTest, harnessQueryTest, selectResponseTest, queryNodeTest, ...nodeLifecycleTests, resolve(import.meta.dirname, 'host-store-stats-evidence.test.ts'), oxigraphCacheTest],
     globals: false,
   },
   resolve: {

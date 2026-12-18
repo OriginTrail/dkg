@@ -80,7 +80,7 @@ it('routes asset storage and ordinary contracts to the correct Hub registry', as
   }
   const assets = '0x' + '11'.repeat(20);
   const token = '0x' + '22'.repeat(20);
-  const conviction = '0x' + '77'.repeat(20);
+  const epoch = '0x' + '77'.repeat(20);
   const nft = '0x' + '44'.repeat(20);
   const rss = '0x' + '55'.repeat(20);
   const configured = '0x' + '33'.repeat(20);
@@ -90,7 +90,7 @@ it('routes asset storage and ordinary contracts to the correct Hub registry', as
     const key = parsed.name + '/' + parsed.args[0];
     calls.push(key);
     if (key === 'getContractAddress/ContextGraphWaiverStorage') throw new Error('optional contract not deployed');
-    if (key === 'getContractAddress/PublishingConviction') return ethers.zeroPadValue(conviction, 32);
+    if (key === 'getContractAddress/EpochStorageV8') return ethers.zeroPadValue(epoch, 32);
     const address = key === 'getAssetStorageAddress/DKGKnowledgeAssets' ? assets
       : key === 'getContractAddress/Token' ? token
       : key === 'getContractAddress/DKGPublishingConvictionNFT' ? nft
@@ -111,7 +111,9 @@ it('routes asset storage and ordinary contracts to the correct Hub registry', as
     expect(await handles.kas.getAddress()).toBe(assets);
     expect(addrs.DKGKnowledgeAssets).toBe(assets);
     expect(addrs.Token).toBe(token);
-    expect(addrs.PublishingConviction).toBe(conviction);
+    expect(addrs.EpochStorageV8).toBe(epoch);
+    expect(calls).not.toContain('getContractAddress/PublishingConviction');
+    expect(calls).not.toContain('getContractAddress/PublishingConvictionStorage');
     expect(calls).toContain('getContractAddress/ContextGraphWaiverStorage');
     expect(addrs).not.toHaveProperty('ContextGraphWaiverStorage');
     expect(calls).toContain('getContractAddress/Token');
@@ -123,7 +125,7 @@ it('routes asset storage and ordinary contracts to the correct Hub registry', as
   } finally { provider.destroy(); }
 });
 
-it('retries the transfer deployment as required and preserves the RPC failure', async () => {
+it('resolves PCA logic only on demand and preserves the RPC failure', async () => {
   const provider = new ethers.JsonRpcProvider();
   const configured = '0x' + '33'.repeat(20);
   const address = '0x' + '77'.repeat(20);
@@ -133,8 +135,7 @@ it('retries the transfer deployment as required and preserves the RPC failure', 
   vi.spyOn(provider, 'call').mockImplementation(async tx => {
     const parsed = hubAbi.parseTransaction({ data: String(tx.data) })!;
     if (parsed.args[0] === 'PublishingConviction') {
-      if (++lookups === 1) throw new Error('transient bootstrap failure');
-      if (lookups > 2) throw requiredFailure;
+      if (++lookups > 1) throw requiredFailure;
     }
     return ethers.zeroPadValue(address, 32);
   });
@@ -145,7 +146,7 @@ it('retries the transfer deployment as required and preserves the RPC failure', 
     expect(await logic.getAddress()).toBe(address);
     expect(logic.interface.getFunction('registerAgents')).toBeTruthy();
     await expect(requiredHubContract({ hub, provider }, 'PublishingConviction')).rejects.toBe(requiredFailure);
-    expect(lookups).toBe(3);
+    expect(lookups).toBe(2);
   } finally { provider.destroy(); }
 });
 

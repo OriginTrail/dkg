@@ -291,6 +291,8 @@ export async function runKaPublishLifecycle(
   opts: KaLifecycleOptions,
 ): Promise<PublishResult> {
   if ('createArgs' in opts || 'publishArgs' in opts) throw new Error('Use typed lifecycle options for graph scope');
+  if (opts.subGraphName !== undefined && !opts.subGraphName.trim()) throw new Error('Empty subgraph name');
+  if (/[\r\n]/.test(opts.kaName)) throw new Error('Asset name must be a single line');
   const scope = opts.subGraphName === undefined ? [] : ['--sub-graph-name', opts.subGraphName];
   const { kaName, contextGraphId, inputFile, preSignedAuthorAttestation, publisherNodeIdentityId, publishEpochs } = opts;
   const createArgs = preSignedAuthorAttestation === undefined ? [] : ['--pre-signed-author-attestation', preSignedAuthorAttestation];
@@ -316,9 +318,9 @@ export async function runKaPublishLifecycle(
 }
 
 export function parsePublishResult(stdout: string): PublishResult {
-  const status = (/Status:\s*(\w+)/i.exec(stdout)?.[1] ?? 'unknown').toLowerCase();
-  const kaMatch = /K[AC] ID:\s*(\d+)/i.exec(stdout);
-  const txMatch = /Tx hash:\s*(0x[0-9a-fA-F]+)/i.exec(stdout);
+  const status = (/^[ \t]*Status:[ \t]*(\w+)[ \t]*$/im.exec(stdout)?.[1] ?? 'unknown').toLowerCase();
+  const kaMatch = /^[ \t]*K[AC] ID:[ \t]*(\d+)[ \t]*$/im.exec(stdout);
+  const txMatch = /^[ \t]*Tx hash:[ \t]*(0x[0-9a-fA-F]+)[ \t]*$/im.exec(stdout);
   return {
     status,
     kaId: kaMatch ? BigInt(kaMatch[1]!) : undefined,
@@ -340,11 +342,10 @@ export async function publishViaCli(
   contextGraph: string,
   filePath: string,
   options: Omit<KaLifecycleOptions, 'kaName' | 'contextGraphId' | 'inputFile'> & { kaName?: string; timeoutMs?: number } = {},
-  run: typeof runDkgCli = runDkgCli,
 ): Promise<SuccessfulPublish> {
   // Reject obsolete argument arrays from JavaScript callers before staging.
   if ('extraArgs' in options) throw new Error('Use typed publish options for graph scope');
-  return expectPublishSuccess(await runKaPublishLifecycle(args => run(node, args, options.timeoutMs), {
+  return expectPublishSuccess(await runKaPublishLifecycle(args => runDkgCli(node, args, options.timeoutMs), {
     kaName: options.kaName ?? `harness-pub-${Date.now().toString(36)}-${++publishSeq}`,
     contextGraphId: contextGraph,
     inputFile: filePath,
@@ -426,7 +427,7 @@ export async function loadContractAddresses(
   const addrs: Record<string, string> = {};
   for (const name of Object.keys(CONTRACTS) as TrackedContractName[]) {
     const entry = CONTRACTS[name];
-    if (entry.source === 'facade') continue;
+    if (entry.source === 'facade' || entry.source === 'abi' || 'onDemand' in entry) continue;
     if (entry.source === 'configured') {
       addrs[name] = hubAddress;
       continue;

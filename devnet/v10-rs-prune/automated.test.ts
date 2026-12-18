@@ -32,11 +32,10 @@
  * Tuning: DKG_RS_PRUNE_FLOOD (default 8) — number of 1-epoch KAs to flood.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
-import { spawn } from 'node:child_process';
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
-import { publishViaCli as checkedPublish } from '../_bootstrap/harness.js';
+import { publishViaCli as checkedPublish, runDkgCli } from '../_bootstrap/harness.js';
 
 // ───────────────────────────── constants ─────────────────────────────────
 const REPO_ROOT = resolve(__dirname, '../..');
@@ -110,30 +109,6 @@ async function ensureIdentity(node: DevnetNode, timeoutS = 60): Promise<void> {
   throw new Error(`node${node.num} did not register an identity within ${timeoutS}s`);
 }
 
-function runDkgCli(node: DevnetNode, args: string[], timeoutMs = 90_000): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise((res, rej) => {
-    const child = spawn(process.execPath, [join(REPO_ROOT, 'packages/cli/dist/cli.js'), ...args], {
-      cwd: REPO_ROOT,
-      env: { ...process.env, DKG_NO_BLUE_GREEN: '1', DKG_HOME: node.home, DKG_API_PORT: String(node.apiPort) },
-    });
-    let stdout = '';
-    let stderr = '';
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      rej(new Error(`dkg CLI timeout after ${timeoutMs}ms: ${args.join(' ')}`));
-    }, timeoutMs);
-    child.stdout?.on('data', (d) => (stdout += d.toString()));
-    child.stderr?.on('data', (d) => (stderr += d.toString()));
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      res({ code: code ?? -1, stdout, stderr });
-    });
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      rej(err);
-    });
-  });
-}
 
 async function publish(node: DevnetNode, cg: string, name: string, epochs: number): Promise<bigint> {
   const dir = join(__dirname, 'turns');
@@ -146,8 +121,8 @@ async function publish(node: DevnetNode, cg: string, name: string, epochs: numbe
       `<${subject}> <https://schema.org/description> "rs-prune devnet scenario" <did:dkg:context-graph:${cg}> .\n`,
   );
   const result = await checkedPublish(node, cg, file, {
-    kaName: name, publishEpochs: epochs,
-  }, (_, args) => runDkgCli(node, args));
+    kaName: name, publishEpochs: epochs, timeoutMs: 90_000,
+  });
   return result.kaId;
 }
 
@@ -202,7 +177,7 @@ describe('V10 RS prune keeper — flood → expire → prune → reconciler-safe
     // The retired one-shot `dkg publish` auto-created its context graph; the
     // #1410 `ka` lifecycle requires an existing, ON-CHAIN-registered CG (the
     // flood publishes to VM). Create + register it once up front.
-    const cgCreate = await runDkgCli(state.node, ['context-graph', 'create', state.cgName, '--name', state.cgName]);
+    const cgCreate = await runDkgCli(state.node, ['context-graph', 'create', state.cgName, '--name', state.cgName], 90_000);
     if (cgCreate.code !== 0) {
       throw new Error(`context-graph create failed (exit ${cgCreate.code})\nstdout: ${cgCreate.stdout}\nstderr: ${cgCreate.stderr}`);
     }

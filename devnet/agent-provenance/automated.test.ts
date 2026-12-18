@@ -40,7 +40,6 @@
  * gap is filed as a follow-up task in the DKG.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
-import { spawn } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
@@ -311,45 +310,6 @@ async function ensureIdentity(node: DevnetNode): Promise<bigint> {
   throw new Error(`node${node.num} did not register identity within 30s`);
 }
 
-interface CliResult {
-  code: number;
-  stdout: string;
-  stderr: string;
-}
-
-function runDkgCli(node: DevnetNode, args: string[], timeoutMs = 60_000): Promise<CliResult> {
-  return new Promise((resolveResult, rejectResult) => {
-    const child = spawn(
-      process.execPath,
-      [join(REPO_ROOT, 'packages/cli/dist/cli.js'), ...args],
-      {
-        cwd: REPO_ROOT,
-        env: {
-          ...process.env,
-          DKG_NO_BLUE_GREEN: '1',
-          DKG_HOME: node.home,
-          DKG_API_PORT: String(node.apiPort),
-        },
-      },
-    );
-    let stdout = '';
-    let stderr = '';
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      rejectResult(new Error(`dkg CLI timeout after ${timeoutMs}ms: ${args.join(' ')}`));
-    }, timeoutMs);
-    child.stdout?.on('data', (d) => { stdout += d.toString(); });
-    child.stderr?.on('data', (d) => { stderr += d.toString(); });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolveResult({ code: code ?? -1, stdout, stderr });
-    });
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      rejectResult(err);
-    });
-  });
-}
 
 /** Run `dkg ka create --share` + `dkg ka publish` and return the parsed { kaId, status, txHash }
  *  (status lowercased — every caller here compares via .toLowerCase()). */
@@ -364,7 +324,7 @@ async function publishViaCli(
   return checkedPublish(node, contextGraph, filePath, {
     kaName: `cli-pub-${Date.now().toString(36)}-${++publishSeq}`,
     publisherNodeIdentityId: options.publisherNodeIdentityId,
-  }, (_, args) => runDkgCli(node, args));
+  });
 }
 
 async function loadContractAddresses(provider: ethers.JsonRpcProvider, hubAddress: string) {

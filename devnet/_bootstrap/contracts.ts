@@ -16,13 +16,13 @@ export const CONTRACTS = {
   ProfileStorage: { source: 'hub' },
   ContextGraphs: { source: 'hub', optional: true },
   ContextGraphWaiverStorage: { source: 'hub', optional: true },
-  PublishingConviction: { source: 'hub', optional: true },
-  PublishingConvictionStorage: { source: 'hub', optional: true },
+  PublishingConviction: { source: 'hub', onDemand: true },
+  PublishingConvictionStorage: { source: 'abi' },
   ContextGraphStorage: { source: 'facade' },
 } as const;
 export type TrackedContractName = keyof typeof CONTRACTS;
 export type HubContractName = {
-  [K in TrackedContractName]: typeof CONTRACTS[K]['source'] extends 'facade' ? never : K
+  [K in TrackedContractName]: typeof CONTRACTS[K]['source'] extends 'facade' | 'abi' ? never : K
 }[TrackedContractName];
 
 /** Read the same tracked ABI JSON as the local contracts. No deployment or RPC needed. */
