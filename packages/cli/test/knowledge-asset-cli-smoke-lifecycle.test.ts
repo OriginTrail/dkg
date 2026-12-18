@@ -1,4 +1,4 @@
-import { recipient, recovery } from './_helpers/missing-share-recipient.js';
+import { missingRecipient } from './_helpers/missing-share-recipient.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { join } from 'node:path';
 import {
@@ -41,7 +41,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     const result = await runCli(['ka', 'share', 'paper', '-c', 'missing-recipient'], testInvocation(dkgHome, smokeApiPort))
       .catch((failure: { code: number; stderr: string }) => failure);
     expect(result).toMatchObject({ code: 1 });
-    for (const guidance of [recipient, recovery]) expect(result.stderr.split(guidance)).toHaveLength(2);
+    expect(result.stderr.trim()).toBe(missingRecipient);
     expect(calls.some(c => c.method === 'POST' && c.url === '/api/knowledge-assets/paper/swm/share')).toBe(true);
   });
 

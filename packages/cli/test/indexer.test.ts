@@ -13,6 +13,33 @@ async function write(path: string, content: string): Promise<void> {
 describe('indexRepository', () => {
   let repoRoot = '';
 
+  it('uses the target owner when root and member import one file outside scan routes', async () => {
+    await write(join(repoRoot, 'package.json'), '{"name":"root"}');
+    await write(join(repoRoot, 'src/main.ts'), "import '../packages/app/test/helper';");
+    await write(join(repoRoot, 'packages/app/src/main.ts'), "import '../test/helper';");
+    await write(join(repoRoot, 'packages/app/test/helper.ts'), 'export const helper = true;');
+    const { quads } = await indexRepository(repoRoot);
+    const imports = quads.filter(row => row.predicate.endsWith('#imports') && row.object.endsWith('test/helper.ts'));
+    expect(imports.map(row => row.object)).toEqual(Array(2).fill('file:packages/app/test/helper.ts'));
+  });
+
+  it('preserves unprefixed documents without a root manifest in compatibility mode', async () => {
+    await write(join(repoRoot, 'README.md'), '# Root');
+    const { quads } = await indexRepository(repoRoot, { legacyRootIds: true, includeContent: true });
+    expect(quads.some(row => row.subject === 'file:README.md' && row.object.endsWith('#Document'))).toBe(true);
+  });
+
+  it('skips a file-backed selector match while discovering its directory sibling', async () => {
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['packages/*/*']");
+    await write(join(repoRoot, 'fixture.txt'), 'plain file');
+    await symlink(join(repoRoot, 'fixture.txt'), join(repoRoot, 'packages/file'), 'file');
+    await write(join(repoRoot, 'packages/team/valid/package.json'), '{"name":"valid"}');
+    await write(join(repoRoot, 'packages/team/valid/src/mod.ts'), 'export const ok = true;');
+    const { quads } = await indexRepository(repoRoot);
+    expect(quads.some(row => row.subject === 'file:packages/team/valid/src/mod.ts'
+      && row.predicate.endsWith('#containedIn') && row.object === 'pkg:valid')).toBe(true);
+  });
+
   it('separates named repositories indexed successively at the same mount point', async () => {
     await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['.']");
     await write(join(repoRoot, 'src/index.ts'), "import './data.json';");

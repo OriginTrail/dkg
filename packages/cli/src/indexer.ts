@@ -100,10 +100,9 @@ function resolveIndexNamespace(repoRoot: string, name: string | undefined, optio
   if (repositoryId !== undefined && (!repositoryId.trim() || legacyRootIds)) {
     throw new Error('Provide a nonempty --repository-id without --legacy-root-ids');
   }
-  if (legacyRootIds && !name) throw new Error('--legacy-root-ids requires a named root package');
   const key = repositoryId === undefined ? checkoutKey(repoRoot, name)
     : './' + createHash('sha256').update(JSON.stringify(['repository', repositoryId.trim()])).digest('hex');
-  const rootId = legacyRootIds ? packageUri(name!, repoRoot) : 'pkg:' + key;
+  const rootId = legacyRootIds && name ? packageUri(name, repoRoot) : 'pkg:' + key;
   const prefix = legacyRootIds ? '' : key + '/';
   return { rootId, prefix, legacyRootIds };
 }
@@ -544,7 +543,7 @@ export interface IndexResult {
 export interface IndexOptions {
   /** Stable, caller-chosen root namespace across checkouts. */
   repositoryId?: string;
-  /** Reproduce pre-namespace root references for an existing named workspace. */
+  /** Reproduce pre-namespace root references and document IDs in a dedicated workspace. */
   legacyRootIds?: boolean;
   includeContent?: boolean;
   /**
@@ -673,17 +672,27 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
     compiled = (await indexSolidityBuildInfo(repoRoot, packages, solidity, canonicalTarget)).byFile;
   }
 
-  function resolveTarget(file: string, owner: SourceOwner) {
+  const owners = new Map(packages.map(pkg => [pkg.dir, pkg]));
+  function resolveTarget(file: string) {
     const path = canonicalTarget(file);
     const registered = sources.get(path);
     if (registered) return registered.identity.moduleUri;
-    return sourceIdentity(repoRoot, path, CONTENT_EXTRACTOR.extensions.has(extname(path)) ? documents : owner).moduleUri;
+    // A target outside the scan routes still has one physical owner even
+    // when root and member packages both import it.
+    if (!CONTENT_EXTRACTOR.extensions.has(extname(path))) {
+      for (let dir = dirname(path); dir !== dirname(dir); dir = dirname(dir)) {
+        const owner = owners.get(dir);
+        if (owner) return sourceIdentity(repoRoot, path, owner).moduleUri;
+        if (dir === repoRoot) break;
+      }
+    }
+    return sourceIdentity(repoRoot, path, documents).moduleUri;
   }
 
   for (const { identity, extractor } of sources.values()) {
     const file = identity.filePath;
     try {
-      const quads = compiled.get(file) ?? await extractor.indexFile(identity, target => resolveTarget(target, identity.owner));
+      const quads = compiled.get(file) ?? await extractor.indexFile(identity, resolveTarget);
       allQuads.push(...quads);
       moduleCount++;
       functionCount += quads.filter(q => q.object === uri(`${DEVGRAPH}Function`)).length;

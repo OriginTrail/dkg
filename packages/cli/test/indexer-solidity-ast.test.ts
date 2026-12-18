@@ -204,6 +204,25 @@ describe('indexSolidityBuildInfo', () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
+  it('links compiled Solidity in a checked nested contracts directory alias', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'nested-solidity-'));
+    try {
+      const pkg = join(root, 'packages/token');
+      await write(join(root, 'pnpm-workspace.yaml'), "packages: ['packages/*']");
+      await write(join(pkg, 'package.json'), '{"name":"token"}');
+      await write(join(pkg, 'shared/Token.sol'), 'contract Token {}');
+      await mkdir(join(pkg, 'contracts'));
+      await symlink(join(pkg, 'shared'), join(pkg, 'contracts/shared'), 'junction');
+      await symlink(join(pkg, 'contracts'), join(pkg, 'shared/back'), 'junction');
+      const build = JSON.stringify(buildInfoFixture()).replaceAll('contracts/Token.sol', 'contracts/shared/Token.sol');
+      await write(join(pkg, 'artifacts/build-info/alias.json'), build);
+      const { quads } = await indexRepository(root, { solidityAst: true });
+      expect(quads.filter(row => row.object === typeOf('Contract')).map(row => row.subject))
+        .toEqual([expect.stringContaining('packages/token/shared/Token.sol')]);
+      expect(quads.some(row => row.object === typeOf('Event'))).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it('emits Contract / Function / Event / Error / Modifier / StateVariable nodes', async () => {
     const result = await loadSelected(repoRoot, pkgDir);
 

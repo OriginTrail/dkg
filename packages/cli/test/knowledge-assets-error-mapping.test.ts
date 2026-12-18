@@ -1,4 +1,4 @@
-import { missingRecipient, recipient, recovery } from './_helpers/missing-share-recipient.js';
+import { missingRecipient, recipient } from './_helpers/missing-share-recipient.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WorkspaceAgentEncryptionKeyMissingError, createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
 import { USER_AUTHORED_TRUST_LEVEL_CODE, UserAuthoredTrustLevelError } from '@origintrail-official/dkg-core';
@@ -449,7 +449,7 @@ describe('knowledge-assets mutation error mapping', () => {
       if (mode === 'missing-key') {
         const { error } = JSON.parse(record.body);
         expect(record.status).toBe(500);
-        for (const text of [recipient, recovery]) expect(error.split(text)).toHaveLength(2);
+        expect(error).toBe(missingRecipient);
         return;
       }
       expect(record.status).toBe(503);
