@@ -77,6 +77,10 @@ describe('internal reads leave the caller budget', () => {
   it('charges the exact child-only legacy draft once even with a different wallet spelling', async () => {
     const inner = new OxigraphStore();
     const { store, slices } = recordingStore(inner);
+    const charges: number[] = [];
+    class ChildBudget extends QueryMaterializationBudget {
+      override consumeBytes(value: number): void { charges.push(value); super.consumeBytes(value); }
+    }
     const draft = 'notes';
     const other = AGENT.slice(0, -2) + 'A1';
     const root = contextGraphAssertionUri(ID, AGENT, draft);
@@ -88,10 +92,11 @@ describe('internal reads leave the caller budget', () => {
       ]);
       const result = await new DKGQueryEngine(store).query(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name }`, {
         view: 'working-memory', contextGraphId: ID, assertionName: draft, agentAddress: AGENT,
-        materializationBudget: new QueryMaterializationBudget(bytes([child]) + 128),
+        materializationBudget: new ChildBudget(bytes([child]) + 128),
       });
       expect(result.bindings).toEqual([{ s: 'urn:exact', name: '"ok"' }]);
       expect(slices.filter(charge => charge === bytes([child]))).toHaveLength(1);
+      expect(charges.filter(charge => charge === bytes([child]))).toHaveLength(1);
     } finally { await inner.close(); }
   });
 

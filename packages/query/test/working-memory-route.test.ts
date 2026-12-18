@@ -81,6 +81,23 @@ it('rejects malformed KA numbers on the exact lifecycle', async () => {
   } finally { await store.close(); }
 });
 
+it('requires an unambiguous wallet alias even when a numbered lane lacks assertionName', async () => {
+  const store = await openStore();
+  const exact = assertionLifecycleUri(id, wallet, name, sub);
+  const legacy = assertionLifecycleUri(id, lower, name, sub);
+  const resolve = (author: string) => resolveNamedDraft(createStoreReadLane(store, undefined), id, author, name, sub);
+  try {
+    await store.insert([
+      { graph, subject: exact, predicate: ka, object: '"52"' },
+      { graph, subject: legacy, predicate: ka, object: '"51"' },
+      { graph, subject: exact, predicate: 'http://dkg.io/ontology/assertionName', object: JSON.stringify(name) },
+    ]);
+    expect(await resolve(wallet)).toEqual({ storedAuthor: wallet, kaNumber: 52n });
+    expect(await resolve(lower)).toEqual({ storedAuthor: lower, kaNumber: 51n });
+    await expect(resolve('0x' + 'AB'.repeat(20))).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
+  } finally { await store.close(); }
+});
+
 it('collapses equivalent KA literals before bounding conflicting allocations', async () => {
   const store = await openStore();
   try {

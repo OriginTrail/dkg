@@ -23,12 +23,19 @@ export async function resolveNamedDraft(
   const isWallet = /^0x[0-9a-fA-F]{40}$/.test(author);
   // Peer IDs are case-sensitive. Only accept historical case variants of
   // this exact wallet, never a differing graph, subgraph or assertion name.
-  const alternate = isWallet ? `UNION {
-      ?subject <http://dkg.io/ontology/assertionName> "${escapeSparqlLiteral(name)}" .
+  // Keep the two alias branches flat for Blazegraph's UNION planner.
+  const scope = `
       FILTER(STRSTARTS(STR(?subject), "${escapeSparqlLiteral(prefix)}"))
       FILTER(STRENDS(STR(?subject), "${escapeSparqlLiteral(suffix)}"))
       FILTER(LCASE(STR(?subject)) = "${escapeSparqlLiteral(exact.toLowerCase())}")
-      OPTIONAL { ?subject <http://dkg.io/ontology/kaId> ?raw }
+    `;
+  const alternate = isWallet ? `UNION {
+      ?subject <http://dkg.io/ontology/kaId> ?raw .
+      ${scope}
+    } UNION {
+      ?subject <http://dkg.io/ontology/assertionName> "${escapeSparqlLiteral(name)}" .
+      FILTER NOT EXISTS { ?subject <http://dkg.io/ontology/kaId> ?allocation }
+      ${scope}
     }` : '';
   // Collapse equivalent literal encodings before LIMIT. Keep a malformed
   // allocation visible even when the same subject has a valid number too.
