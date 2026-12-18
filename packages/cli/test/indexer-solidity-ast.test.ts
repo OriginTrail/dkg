@@ -443,8 +443,14 @@ describe('indexSolidityBuildInfo', () => {
       await write(join(root, 'package.json'), '{"name":"root"}');
       await write(join(root, source), JSON.parse(info).input.sources[source].content);
       await write(join(root, 'artifacts/build-info/build.json'), info);
-      const { quads } = await indexRepository(root, { solidityAst: true });
-      expect(quads.some(q => q.subject.endsWith('/fn/initialize#8683'))).toBe(true);
+      const { Command } = await import('commander');
+      const { registerIndexCommand } = await import('../src/commands/index-command.js');
+      const command = new Command();
+      registerIndexCommand(command);
+      const out = join(root, 'out.json');
+      await command.parseAsync(['index', root, '--solidity-ast', '--output', out], { from: 'user' });
+      const quads = JSON.parse(await readFile(out, 'utf8')) as Awaited<ReturnType<typeof indexRepository>>['quads'];
+      expect(quads.some(q => q.subject.endsWith('/fn/initialize#8683') && q.object === typeOf('Function'))).toBe(true);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
@@ -597,11 +603,14 @@ describe('indexSolidityBuildInfo', () => {
           [prefix + key, { ast: { ...ast, absolutePath: prefix + key } }]));
         const input = { sources: { [prefix + caller]: { content: 'contract Token {}' },
           [prefix + callee]: { content: owner === parent ? 'contract Child {}' : 'contract Old {}' } } };
-        await write(join(owner.dir, 'artifacts/build-info/a.json'), JSON.stringify({ input, output: { sources: output } }));
+        const offset = owner === parent ? 0 : 1000;
+        await write(join(owner.dir, 'artifacts/build-info/a.json'), JSON.stringify({ input, output: { sources: output } },
+          (key, value) => key === 'id' || key === 'referencedDeclaration' ? value + offset : value));
       }
       const result = await indexSolidityBuildInfo(root, first ? [child, parent] : [parent, child], sources);
       const target = 'symbol:contracts/child/contracts/Child.sol/fn/_debit#60';
-      expect(result.byFile.get(join(child.dir, caller))!.filter(q => q.predicate === pred('calls')).map(q => q.object)).toEqual([target]);
+      expect(result.byFile.get(join(child.dir, caller))!.filter(q => q.predicate === pred('calls'))
+        .map(q => [q.subject, q.object])).toEqual([['symbol:contracts/child/contracts/Token.sol/fn/transfer#50', target]]);
       expect(result.byFile.get(join(child.dir, callee))!.some(q => q.subject === target)).toBe(true);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
@@ -618,11 +627,16 @@ describe('indexSolidityBuildInfo', () => {
       for (const file of [stale, 'm']) {
         const sources = { [caller]: { content: 'contract Token {}' },
           [callee]: { content: file === stale ? 'contract Old {}' : 'contract Child {}' } };
-        await write(join(root, 'artifacts/build-info', file + '.json'), JSON.stringify({ ...info, input: { sources } }));
+        const offset = file === stale ? 1000 : 0;
+        await write(join(root, 'artifacts/build-info', file + '.json'), JSON.stringify({ ...info, input: { sources } },
+          (key, value) => key === 'id' || key === 'referencedDeclaration' ? value + offset : value));
       }
       const { quads } = await indexRepository(root, { solidityAst: true });
-      expect(quads.filter(q => q.predicate === pred('calls')).map(q => q.object))
-        .toEqual(['symbol:' + quads.find(q => q.object === typeOf('Package'))!.subject.slice(4) + '/contracts/Child.sol/fn/_debit#60']);
+      const prefix = 'symbol:' + quads.find(q => q.object === typeOf('Package'))!.subject.slice(4);
+      const target = prefix + '/contracts/Child.sol/fn/_debit#60';
+      expect(quads.filter(q => q.predicate === pred('calls')).map(q => [q.subject, q.object]))
+        .toEqual([[prefix + '/contracts/Token.sol/fn/transfer#50', target]]);
+      expect(quads.some(q => q.subject === target && q.object === typeOf('Function'))).toBe(true);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
