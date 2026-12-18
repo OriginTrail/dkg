@@ -667,8 +667,8 @@ describe('ProjectView entity detail navigation', () => {
     const read = vi.spyOn(peerApi, 'peerPromotions');
     const row = { eventUri: 'urn:peer:op', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z', subjectUri: 'urn:ka', kind: 'promoted' as const };
     try {
-      read.mockResolvedValueOnce([])
-        .mockResolvedValue([row]);
+      read.mockResolvedValueOnce({ events: [], retryable: false })
+        .mockResolvedValue({ events: [row], retryable: false });
       await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
       await flush();
       expect(query('open-activity-entity').dataset.events).toBe('');
@@ -690,8 +690,8 @@ describe('ProjectView entity detail navigation', () => {
     const peerReads = () => read.mock.calls.length;
     const row = { eventUri: 'urn:peer:op', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z', subjectUri: 'urn:ka', kind: 'promoted' as const };
     try {
-      read.mockResolvedValueOnce([])
-        .mockResolvedValue([row]);
+      read.mockResolvedValueOnce({ events: [], retryable: false })
+        .mockResolvedValue({ events: [row], retryable: false });
       await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
       await flush();
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -717,10 +717,10 @@ describe('ProjectView entity detail navigation', () => {
     const read = vi.spyOn(peerApi, 'peerPromotions');
     const reconnect = () => ViewEvents.current.dispatchEvent(new MessageEvent('connected', { data: '{}' }));
     try {
-      read.mockResolvedValueOnce([]).mockResolvedValue([{
+      read.mockResolvedValueOnce({ events: [], retryable: false }).mockResolvedValue({ events: [{
         eventUri: 'urn:missed', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
         subjectUri: 'urn:ka', kind: 'promoted',
-      }]);
+      }], retryable: false });
       await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
       await flush();
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -748,13 +748,10 @@ describe('ProjectView entity detail navigation', () => {
     const row = (eventUri: string) => ({ eventUri, agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
       subjectUri: 'urn:ka', kind: 'promoted' as const });
     try {
-      read.mockResolvedValueOnce([row('urn:workspace'), row('urn:catalog')])
+      read.mockResolvedValueOnce({ events: [row('urn:workspace'), row('urn:catalog')], retryable: false })
         .mockRejectedValueOnce(Object.assign(new Error('catalog unavailable'), failure))
-        .mockImplementationOnce(async (_id, _signal, partial) => {
-          partial?.();
-          return [row('urn:workspace')];
-        })
-        .mockResolvedValue([row('urn:recovered')]);
+        .mockResolvedValueOnce({ events: [row('urn:workspace')], retryable: true })
+        .mockResolvedValue({ events: [row('urn:recovered')], retryable: false });
       await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
       await flush();
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -788,8 +785,8 @@ describe('ProjectView entity detail navigation', () => {
       await act(async () => { root.render(React.createElement(ProjectView, { key: 'peer-switch', contextGraphId: 'cg-test' })); });
       await flush();
       let finish!: () => void;
-      read.mockResolvedValueOnce([old]).mockImplementationOnce(() => new Promise(resolve => {
-        finish = () => resolve([old]);
+      read.mockResolvedValueOnce({ events: [old], retryable: false }).mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ events: [old], retryable: false });
       })).mockImplementation(() => new Promise(() => {}));
       await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
       await flush();
@@ -814,8 +811,8 @@ describe('ProjectView entity detail navigation', () => {
     try {
       let first!: () => void;
       let expire!: () => void;
-      read.mockImplementationOnce(() => new Promise(resolve => { first = () => resolve([row]); }))
-        .mockImplementationOnce(() => new Promise(resolve => { expire = () => resolve([]); }))
+      read.mockImplementationOnce(() => new Promise(resolve => { first = () => resolve({ events: [row], retryable: false }); }))
+        .mockImplementationOnce(() => new Promise(resolve => { expire = () => resolve({ events: [], retryable: false }); }))
         .mockImplementation(() => new Promise(() => {}));
       await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
       await flush();
@@ -855,7 +852,7 @@ describe('ProjectView entity detail navigation', () => {
       vi.mocked(fetch).mockImplementation(async () => Response.json({ result: { bindings: [local] } }));
       let release!: () => void;
       const pending = new Promise<void>(resolve => { release = resolve; });
-      read.mockImplementation(async () => { await pending; return [peer]; });
+      read.mockImplementation(async () => { await pending; return { events: [peer], retryable: false }; });
       await act(async () => {
         useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never });
         root.render(React.createElement(ProjectView, { key: 'both', contextGraphId: 'cg-test' }));
@@ -865,6 +862,10 @@ describe('ProjectView entity detail navigation', () => {
       await act(async () => { release(); });
       await flush();
       expect(query('open-activity-entity').dataset.rows).toBe('ka,Draft');
+      vi.mocked(fetch).mockImplementation(async () => Response.json({ result: { bindings: [{ ...local, name: '"Updated"' }] } }));
+      await click('refresh-graph');
+      await flush();
+      expect(query('open-activity-entity').dataset.rows).toBe('ka,Updated');
     } finally {
       read.mockRestore();
       await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });

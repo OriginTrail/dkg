@@ -7371,6 +7371,11 @@ export class DKGPublisher implements Publisher {
       this.log.info(ctx, `Cleared remaining SWM content: ${remainingCount} triples, ${remainingMetaCount} meta`);
     }
     this.sharedMemoryOwnedEntities.delete(swmOwnershipKey);
+    if (remainingCount > 0 || remainingMetaCount > 0) {
+      this.eventBus.emit(DKGEvent.MEMORY_GRAPH_REFRESH, {
+        contextGraphId, subGraphName, layers: ['swm'], operation: 'refresh', source: 'publish',
+      });
+    }
   }
 
   /**

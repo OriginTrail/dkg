@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { isMemoryGraphEventRelevant, MEMORY_GRAPH_REFRESH_DEBOUNCE_MS, useNodeEvents } from './useNodeEvents.js';
 import { useFetch } from '../hooks.js';
 import { peerPromotions } from '../peer-promotions.js';
@@ -6,28 +6,19 @@ import { useAgentsStore } from '../stores/agents.js';
 
 export function usePeerPromotions(contextGraphId: string | undefined, active = true) {
   const peer = useAgentsStore(s => s.nodeStatus?.peerId);
-  const [retry, setRetry] = useState<AbortSignal | null>(null);
   const result = useFetch(
-    async signal => {
-      try {
-        let partial = false;
-        const events = await peerPromotions(contextGraphId!, signal, () => { partial = true; });
-        if (!signal.aborted) setRetry(partial ? signal : null);
-        return events;
-      } catch (error) {
-        const failure = error as { status?: number; name?: string } | null;
-        if (!signal.aborted) setRetry(failure?.status === 503 || failure?.name === 'TimeoutError' ? signal : null);
-        throw error;
-      }
-    }, [contextGraphId, peer], 0,
+    signal => peerPromotions(contextGraphId!, signal), [contextGraphId, peer], 0,
     { enabled: active && Boolean(contextGraphId && peer), scope: JSON.stringify([contextGraphId, peer]), retention: 'scope' },
   );
-  // An incomplete catalog can recover without another graph event. Keep the
-  // last complete result in this scope and avoid overlapping refreshes.
-  const { refreshIfIdle } = result;
+  // A settled failure retains the prior page. Only retry the latest
+  // outcome for this graph, never a superseded request or a prior scope.
+  const { refreshIfIdle, data, failure } = result;
+  const retry = failure
+    ? (failure.status === 503 || failure.name === 'TimeoutError') && failure
+    : data?.retryable && data;
   useEffect(() => {
-    if (!active || !contextGraphId || !peer || !retry || retry.aborted) return;
-    const timer = setTimeout(() => { if (!retry.aborted) refreshIfIdle(); }, 5_000);
+    if (!active || !contextGraphId || !peer || !retry) return;
+    const timer = setTimeout(refreshIfIdle, 5_000);
     return () => clearTimeout(timer);
   }, [retry, active, contextGraphId, peer, refreshIfIdle]);
   const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -44,5 +35,5 @@ export function usePeerPromotions(contextGraphId: string | undefined, active = t
     if (pending.current !== null) clearTimeout(pending.current);
     pending.current = null;
   }, [contextGraphId, peer, active]);
-  return result;
+  return { ...result, data: data?.events ?? null };
 }

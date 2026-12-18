@@ -368,21 +368,48 @@ it('times out a stalled frame guard and retries it after unrelated notifications
   } finally { registry.closeAll(); vi.useRealTimers(); }
 });
 
-it('keeps independently readable VM and WM invalidations during shared admission outages', async () => {
+it('refreshes only readable local drafts without exposing private fields or VM activity', async () => {
+  const agent = await fixture('local-fallback');
+  vi.spyOn(agent, 'resolveContextGraphReadAuthority').mockResolvedValue({
+    outcome: 'denied', source: 'legacy-local', reason: 'no-read-authority', grantScope: 'none', metadataBootstrap: 'eligible',
+  });
+  vi.spyOn(agent, 'isLocalFirstUnregisteredContextGraph').mockResolvedValue(true);
+  vi.spyOn(agent, 'getSubscribedContextGraphs').mockReturnValue(new Map());
+  const registry = createDaemonSseRegistry();
+  const client = { write: vi.fn() };
+  try {
+    registry.add(client as never, graphStreamGuard(agent, OWNER));
+    broadcastMemoryChange(registry, { contextGraphId: LOCAL_PRIVATE_CG, layers: ['vm', 'wm'],
+      subGraphName: 'secret', operation: 'write', counts: { triples: 42 } });
+    registry.broadcastGraph(LOCAL_PRIVATE_CG, 'private VM', ['vm']);
+    registry.broadcast('barrier');
+    await vi.waitFor(() => expect(client.write).toHaveBeenCalledWith('barrier'));
+    const frames = client.write.mock.calls.flat();
+    expect(frames).toEqual([connected, expect.any(String), 'barrier']);
+    expect(JSON.parse(frames[1].split('data: ')[1])).toEqual({
+      contextGraphId: LOCAL_PRIVATE_CG, layers: ['wm'], operation: 'refresh', timestamp: expect.any(String),
+    });
+  } finally { registry.closeAll(); }
+});
+
+it.each([true, false])('delivers only authorized VM and WM invalidations during shared admission outages (%s)', async allowed => {
   const registry = createDaemonSseRegistry();
   const client = { write: vi.fn() };
   const layers = vi.fn(async (_id: string, _signal: AbortSignal, selection?: readonly string[]) =>
-    selection?.includes('swm') ? 'retry' as const : true);
+    selection?.includes('swm') ? 'retry' as const : allowed);
   registry.add(client as never, layers);
   broadcastMemoryChange(registry, { contextGraphId: LOCAL_PRIVATE_CG, layers: ['vm', 'swm', 'wm'],
     subGraphName: 'secret', operation: 'private-operation', counts: { triples: 42 } });
   registry.broadcast('barrier');
   await vi.waitFor(() => expect(client.write).toHaveBeenCalledWith('barrier'));
   expect(layers).toHaveBeenCalledTimes(2);
-  const message = client.write.mock.calls[1]![0] as string;
-  const data = JSON.parse(message.split('data: ')[1]!);
-  expect(data).toEqual({ contextGraphId: LOCAL_PRIVATE_CG, layers: ['vm', 'wm'], operation: 'refresh', timestamp: expect.any(String) });
+  const frames = client.write.mock.calls.flat();
   registry.closeAll();
+  expect(frames).toEqual(allowed ? [connected, expect.any(String), 'barrier'] : [connected, 'barrier']);
+  if (allowed) {
+    const data = JSON.parse(frames[1].split('data: ')[1]);
+    expect(data).toEqual({ contextGraphId: LOCAL_PRIVATE_CG, layers: ['vm', 'wm'], operation: 'refresh', timestamp: expect.any(String) });
+  }
 });
 
 it('orders scoped checks per registration, including disconnects while a guard is pending', async () => {

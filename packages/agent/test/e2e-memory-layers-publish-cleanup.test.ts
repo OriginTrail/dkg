@@ -5,7 +5,7 @@ import { TripleStoreAsyncLiftPublisher } from '@origintrail-official/dkg-publish
 import {
   contextGraphMetaUri,
   contextGraphLayerUri,
-  createOperationContext,
+  createOperationContext, DKGEvent, toAgentDid, contextGraphSharedMemoryMetaUri,
   MemoryLayer,
 } from '@origintrail-official/dkg-core';
 import {
@@ -136,6 +136,23 @@ describe('rootless graph-scoped KA lifecycle', () => {
     ]);
     await shareReady(agent, retainedName);
 
+    // A peer operation in the same workspace remains visible until
+    // family-wide cleanup, independently of this publisher's own KA.
+    const op = 'urn:op:queued-peer';
+    const dkg = 'http://dkg.io/ontology/';
+    const graph = contextGraphSharedMemoryMetaUri(CG_ID);
+    const fact = (predicate: string, object: string) => ({ subject: op, graph, predicate, object });
+    await agent.store.insert([
+      fact('http://www.w3.org/1999/02/22-rdf-syntax-ns#type', dkg + 'WorkspaceOperation'),
+      fact('http://www.w3.org/ns/prov#wasAttributedTo', toAgentDid('0x' + '55'.repeat(20))),
+      fact(dkg + 'publisherPeerId', '"12D3remote"'),
+      fact(dkg + 'publishedAt', JSON.stringify(new Date().toISOString()) + '^^<http://www.w3.org/2001/XMLSchema#dateTime>'),
+      fact(dkg + 'kaUal', 'urn:ka:peer'), fact(dkg + 'assertionVersion', '"1"^^<http://www.w3.org/2001/XMLSchema#integer>'),
+    ]);
+    const visible = async () => (await agent.readPeerPromotions(CG_ID)).some(event => event.eventUri === op);
+    expect(await visible()).toBe(true);
+    const refreshed = vi.fn();
+    agent.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, refreshed);
     const intent = await agent.resolveFinalizedAssertionVmPublishIntent(CG_ID, publishedName, {
       clearSharedMemoryAfter: true,
     });
@@ -150,6 +167,9 @@ describe('rootless graph-scoped KA lifecycle', () => {
     const { processed } = await processIntent(asyncPublisher, intent);
     expect(processed?.status).toBe('finalized');
 
+    expect(await visible()).toBe(false);
+    expect(refreshed.mock.calls.some(([event]) => event.contextGraphId === CG_ID
+      && event.source === 'publish' && event.layers.includes('swm'))).toBe(true);
     await expectSharedNames(agent, publishedRoot, 0);
 
     await expectSharedNames(agent, retainedRoot, 0);

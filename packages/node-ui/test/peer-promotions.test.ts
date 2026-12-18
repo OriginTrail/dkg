@@ -16,7 +16,7 @@ it('renders typed remote promotions without constructing a browser query', async
   expect(fetch).toHaveBeenCalledWith('/api/query/peer-promotions', expect.objectContaining({
     method: 'POST', body: JSON.stringify({ contextGraphId: 'cg' }), signal: expect.any(AbortSignal),
   }));
-  expect(buildLifecycleActivityRows(peer)).toMatchObject([
+  expect(buildLifecycleActivityRows(peer.events)).toMatchObject([
     { authorUri: 'did:dkg:agent:b', entity: { uri: 'urn:ka' }, subGraph: 'sales', event: 'promoted', timeSource: 'finalized' },
     { entity: { uri: 'urn:root' }, event: 'promoted' },
   ]);
@@ -41,8 +41,6 @@ it('keeps readable events and the overflow row while requesting another partial-
   const events = Array.from({ length: 41 }, (_, i) => ({ eventUri: 'urn:op:' + i }));
   vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ events, retryable: true }))
     .mockResolvedValueOnce(Response.json({ events: events.slice(0, 40) })));
-  const onPartial = vi.fn();
-  expect(await peerPromotions('cg', undefined, onPartial)).toHaveLength(41);
-  expect(await peerPromotions('cg', undefined, onPartial)).toHaveLength(40);
-  expect(onPartial).toHaveBeenCalledTimes(1);
+  expect(await peerPromotions('cg')).toEqual({ events, retryable: true });
+  expect(await peerPromotions('cg')).toEqual({ events: events.slice(0, 40), retryable: false });
 });

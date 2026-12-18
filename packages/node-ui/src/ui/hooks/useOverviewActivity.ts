@@ -7,7 +7,7 @@ import { usePeerPromotions } from './usePeerPromotions.js';
 export function useOverviewActivity(contextGraphId: string, active: boolean) {
   const local = useAssertionLifecycleEvents(contextGraphId, active);
   const peer = usePeerPromotions(contextGraphId, active);
-  const refresh = () => { if (active) peer.refresh(); };
+  const refresh = () => { if (active) { local.refresh(); peer.refresh(); } };
   return {
     refresh,
     events: active ? [...local.events.map(assertionFeedEvent), ...(peer.data ?? [])] : undefined,

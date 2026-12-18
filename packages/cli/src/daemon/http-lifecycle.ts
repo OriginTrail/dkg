@@ -3,7 +3,7 @@ import type { Server, ServerResponse } from 'node:http';
 
 import { resolveWithinAbort } from '@origintrail-official/dkg-core';
 
-type GraphGuard = (id: string, signal: AbortSignal, layers?: readonly string[]) => Promise<boolean | 'retry'>;
+type GraphGuard = (id: string, signal: AbortSignal, layers?: readonly string[]) => Promise<boolean | 'retry' | 'wm-refresh'>;
 
 type GraphFrame = { id: string; message: string; retryKey: string; layers?: readonly string[]; fallback?: GraphFrame };
 function graphFrame(id: string, message: string, layers?: readonly string[]): GraphFrame {
@@ -62,7 +62,8 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
     const { frames, canRead } = registration;
     while (frames.length) {
       const frame = frames[0]!;
-      const { id, message, retryKey } = frame;
+      const { id, retryKey } = frame;
+      let message = frame.message;
       let allowed = id === undefined;
       if (id !== undefined && canRead) {
         const { signal } = registration.lifetime;
@@ -88,6 +89,12 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
             } else registration.pending.delete(retryKey);
           }
           allowed = result === true;
+          if (result === 'wm-refresh' && frame.layers?.includes('wm')) {
+            // A local draft grant covers no peer, operation, counts or other layers.
+            const data = { contextGraphId: id, layers: ['wm'], operation: 'refresh', timestamp: new Date().toISOString() };
+            message = 'event: memory_graph_changed\ndata: ' + JSON.stringify(data) + '\n\n';
+            allowed = true;
+          }
         } finally { clearTimeout(timer); }
       }
       if (responses.get(response) !== registration) return;

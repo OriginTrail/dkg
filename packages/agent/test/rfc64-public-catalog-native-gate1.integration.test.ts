@@ -727,6 +727,7 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
       expect(next.catalogHeadDigest).toBe(fixture.multiAssetSuccessor.head.objectDigest);
       expect(next.catalogHeadDigest).not.toBe(fixture.successor.head.objectDigest);
       const advanced = await read();
+      expect(advanced.map(event => event.subjectUri).sort()).toEqual([UAL, SECOND_UAL].sort());
       expect(advanced.filter(event => event.subjectUri === UAL)).toEqual(events);
       expect(await store.query(`ASK { GRAPH <${graph}> { ?op a <http://dkg.io/ontology/CatalogPromotion> } }`))
         .toMatchObject({ value: false });

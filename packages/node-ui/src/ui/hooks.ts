@@ -41,12 +41,14 @@ export function useViewFetch<A extends ViewParam[], T>(
   return useRead(view.load, params, intervalMs, { enabled: options.enabled, view });
 }
 
+type ReadFailure = { message: string; status?: number; name?: string };
+
 function useRead<T>(
   fetcher: (signal: AbortSignal) => Promise<T>,
   deps: unknown[] = [],
   intervalMs = 0,
   options: { scope?: unknown; retention?: 'keep' | 'scope'; enabled?: boolean; view?: ViewRead<T> } = {},
-): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; refresh: () => void; refreshIfIdle: () => void; invalidate: () => void } {
+): { data: T | null; loading: boolean; refreshing: boolean; error: string | null; failure: ReadFailure | null; refresh: () => void; refreshIfIdle: () => void; invalidate: () => void } {
   const { enabled = true, view } = options;
   const session = view ? viewSession() : undefined;
   const key = view?.key;
@@ -55,7 +57,7 @@ function useRead<T>(
   const retention = view ? 'scope' : options.retention ?? 'keep';
   const [data, setData] = useState<{ scope?: unknown; value: T } | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<{ scope?: unknown; message: string } | null>(null);
+  const [error, setError] = useState<ReadFailure & { scope?: unknown } | null>(null);
   const startedScope = useRef(scope);
   const request = useRef<AbortController | null>(null);
   const dirty = useRef(false);
@@ -95,7 +97,7 @@ function useRead<T>(
             : 'API token required — enter it at the top of the page.' });
           return;
         }
-        setError({ scope, message: err.message });
+        setError({ scope, message: err?.message ?? 'Request failed', status: err?.status, name: err?.name });
       }
     } finally {
       if (request.current === controller) {
@@ -152,6 +154,7 @@ function useRead<T>(
     data: own ? data?.value ?? null : cached,
     loading: pending && cached === null,
     refreshing: cached !== null,
+    failure: retention === 'scope' && error?.scope !== scope ? null : error,
     error: retention === 'scope' && error?.scope !== scope ? null : error?.message ?? null,
     refresh: load,
     refreshIfIdle: useCallback(() => { void load(false); }, [load]),
