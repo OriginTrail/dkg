@@ -38,9 +38,15 @@ export function literal(s: string): string { return `"${s.replace(/\\/g, '\\\\')
 export function intLiteral(n: number): string { return `"${n}"^^<http://www.w3.org/2001/XMLSchema#integer>`; }
 export function boolLiteral(b: boolean): string { return `"${b}"^^<http://www.w3.org/2001/XMLSchema#boolean>`; }
 
-export function moduleUri(repoRoot: string, filePath: string): string {
+export interface SourceOwner {
+  dir: string;
+  packageId: string;
+  prefix: string;
+}
+
+export function moduleUri(repoRoot: string, filePath: string, prefix = ''): string {
   const rel = relative(repoRoot, filePath).replace(/\\/g, '/');
-  return `file:${rel}`;
+  return `file:${prefix}${rel}`;
 }
 
 export function packageUri(name: string, repoRoot: string): string {
@@ -49,19 +55,19 @@ export function packageUri(name: string, repoRoot: string): string {
   return `pkg:${name.replace(/[^a-zA-Z0-9@/_-]/g, '_')}`;
 }
 
-export function symbolUri(repoRoot: string, filePath: string, name: string, kind: string): string {
+export function symbolUri(repoRoot: string, filePath: string, name: string, kind: string, prefix = ''): string {
   const rel = relative(repoRoot, filePath).replace(/\\/g, '/');
-  return `symbol:${rel}/${kind}/${encodeURIComponent(name)}`;
+  return `symbol:${prefix}${rel}/${kind}/${encodeURIComponent(name)}`;
 }
 
-function moduleBaseQuads(repoRoot: string, filePath: string, pkgName: string, lineCount: number): Quad[] {
+function moduleBaseQuads(repoRoot: string, filePath: string, owner: SourceOwner, lineCount: number): Quad[] {
   const graph = 'did:dkg:context-graph:dev-coordination';
-  const modUri = uri(moduleUri(repoRoot, filePath));
+  const modUri = uri(moduleUri(repoRoot, filePath, owner.prefix));
   return [
     { subject: modUri, predicate: uri(RDF_TYPE), object: uri(`${DEVGRAPH}CodeModule`), graph },
     { subject: modUri, predicate: uri(`${DEVGRAPH}path`), object: literal(relative(repoRoot, filePath)), graph },
     { subject: modUri, predicate: uri(`${DEVGRAPH}lineCount`), object: intLiteral(lineCount), graph },
-    { subject: modUri, predicate: uri(`${DEVGRAPH}containedIn`), object: uri(packageUri(pkgName, repoRoot)), graph },
+    { subject: modUri, predicate: uri(`${DEVGRAPH}containedIn`), object: uri(owner.packageId), graph },
   ];
 }
 
@@ -71,20 +77,28 @@ function moduleBaseQuads(repoRoot: string, filePath: string, pkgName: string, li
 
 async function indexPackages(repoRoot: string) {
   const quads: Quad[] = [];
-  const { packages, boundary } = await discoverWorkspace(repoRoot);
+  const { packages: selected, boundary, checkScanRoot } = await discoverWorkspace(repoRoot);
+  // Standalone repositories can share every source path in the same graph.
+  // Scope both ends of file and symbol links without exposing local paths.
+  const rootId = packageUri('', repoRoot);
+  const prefix = selected.length === 1 && selected[0].path === '.' ? rootId.slice(4) + '/' : '';
+  const packages = selected.map(pkg => ({
+    ...pkg, dir: join(repoRoot, pkg.path), packageId: pkg.name ? packageUri(pkg.name, repoRoot) : rootId, prefix,
+  }));
+  const ids = new Map(packages.map(pkg => [pkg.name, pkg.packageId]));
   const graph = 'did:dkg:context-graph:dev-coordination';
   for (const pkg of packages) {
-    const subj = uri(packageUri(pkg.name, repoRoot));
+    const subj = pkg.packageId;
     quads.push({ subject: subj, predicate: uri(RDF_TYPE), object: uri(`${DEVGRAPH}Package`), graph });
     quads.push({ subject: subj, predicate: uri(`${DEVGRAPH}name`), object: literal(pkg.name || 'root'), graph });
     quads.push({ subject: subj, predicate: uri(`${DEVGRAPH}path`), object: literal(pkg.path), graph });
 
     for (const depName of pkg.dependencies) {
-      quads.push({ subject: subj, predicate: uri(`${DEVGRAPH}dependsOn`), object: uri(packageUri(depName, repoRoot)), graph });
+      quads.push({ subject: subj, predicate: uri(`${DEVGRAPH}dependsOn`), object: ids.get(depName) ?? packageUri(depName, repoRoot), graph });
     }
   }
 
-  return { packages, quads, boundary };
+  return { packages, quads, boundary, checkScanRoot, prefix };
 }
 
 // ---------------------------------------------------------------------------
@@ -92,15 +106,15 @@ async function indexPackages(repoRoot: string) {
 // ---------------------------------------------------------------------------
 
 async function indexTypeScriptFile(
-  repoRoot: string, filePath: string, pkgName: string,
+  repoRoot: string, filePath: string, owner: SourceOwner,
 ): Promise<Quad[]> {
   const quads: Quad[] = [];
   const graph = 'did:dkg:context-graph:dev-coordination';
-  const modUri = uri(moduleUri(repoRoot, filePath));
+  const modUri = uri(moduleUri(repoRoot, filePath, owner.prefix));
 
   const source = await readFile(filePath, 'utf-8');
   const lineCount = source.split('\n').length;
-  quads.push(...moduleBaseQuads(repoRoot, filePath, pkgName, lineCount));
+  quads.push(...moduleBaseQuads(repoRoot, filePath, owner, lineCount));
 
   const sourceFile = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true);
 
@@ -110,7 +124,7 @@ async function indexTypeScriptFile(
       const importPath = stmt.moduleSpecifier.text;
       if (importPath.startsWith('.')) {
         const resolved = resolveRelativeImport(filePath, importPath);
-        const targetUri = uri(moduleUri(repoRoot, resolved));
+        const targetUri = uri(moduleUri(repoRoot, resolved, owner.prefix));
         quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}imports`), object: targetUri, graph });
       }
     }
@@ -125,7 +139,7 @@ async function indexTypeScriptFile(
 
     if (ts.isFunctionDeclaration(stmt) && stmt.name) {
       const name = stmt.name.text;
-      const symUri = uri(symbolUri(repoRoot, filePath, name, 'fn'));
+      const symUri = uri(symbolUri(repoRoot, filePath, name, 'fn', owner.prefix));
       const sig = extractFunctionSignature(stmt, source);
 
       quads.push({ subject: symUri, predicate: uri(RDF_TYPE), object: uri(`${DEVGRAPH}Function`), graph });
@@ -145,7 +159,7 @@ async function indexTypeScriptFile(
 
     if (ts.isClassDeclaration(stmt) && stmt.name) {
       const className = stmt.name.text;
-      const classUri = uri(symbolUri(repoRoot, filePath, className, 'class'));
+      const classUri = uri(symbolUri(repoRoot, filePath, className, 'class', owner.prefix));
 
       quads.push({ subject: classUri, predicate: uri(RDF_TYPE), object: uri(`${DEVGRAPH}Class`), graph });
       quads.push({ subject: classUri, predicate: uri(`${DEVGRAPH}name`), object: literal(className), graph });
@@ -167,7 +181,7 @@ async function indexTypeScriptFile(
       for (const member of stmt.members) {
         if (ts.isMethodDeclaration(member) && member.name) {
           const methodName = member.name.getText(sourceFile);
-          const methodUri = uri(symbolUri(repoRoot, filePath, `${className}.${methodName}`, 'fn'));
+          const methodUri = uri(symbolUri(repoRoot, filePath, `${className}.${methodName}`, 'fn', owner.prefix));
           const methodSig = extractMethodSignature(member, sourceFile);
 
           quads.push({ subject: methodUri, predicate: uri(RDF_TYPE), object: uri(`${DEVGRAPH}Function`), graph });
@@ -197,15 +211,15 @@ async function indexTypeScriptFile(
 }
 
 async function indexJavaScriptFile(
-  repoRoot: string, filePath: string, pkgName: string,
+  repoRoot: string, filePath: string, owner: SourceOwner,
 ): Promise<Quad[]> {
   const graph = 'did:dkg:context-graph:dev-coordination';
   const quads: Quad[] = [];
-  const modUri = uri(moduleUri(repoRoot, filePath));
+  const modUri = uri(moduleUri(repoRoot, filePath, owner.prefix));
 
   const source = await readFile(filePath, 'utf-8');
   const lineCount = source.split('\n').length;
-  quads.push(...moduleBaseQuads(repoRoot, filePath, pkgName, lineCount));
+  quads.push(...moduleBaseQuads(repoRoot, filePath, owner, lineCount));
 
   const kind = filePath.endsWith('.jsx') ? ts.ScriptKind.JSX : ts.ScriptKind.JS;
   const sourceFile = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true, kind);
@@ -215,7 +229,7 @@ async function indexJavaScriptFile(
       const importPath = stmt.moduleSpecifier.text;
       if (importPath.startsWith('.')) {
         const resolved = resolveRelativeImportWithExt(filePath, importPath, '.js');
-        const targetUri = uri(moduleUri(repoRoot, resolved));
+        const targetUri = uri(moduleUri(repoRoot, resolved, owner.prefix));
         quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}imports`), object: targetUri, graph });
       }
     }
@@ -229,7 +243,7 @@ async function indexJavaScriptFile(
 
     if (ts.isFunctionDeclaration(stmt) && stmt.name) {
       const name = stmt.name.text;
-      const fnUri = uri(symbolUri(repoRoot, filePath, name, 'fn'));
+      const fnUri = uri(symbolUri(repoRoot, filePath, name, 'fn', owner.prefix));
       const sig = extractFunctionSignature(stmt, source);
       quads.push({ subject: fnUri, predicate: uri(RDF_TYPE), object: uri(`${DEVGRAPH}Function`), graph });
       quads.push({ subject: fnUri, predicate: uri(`${DEVGRAPH}name`), object: literal(name), graph });
@@ -239,7 +253,7 @@ async function indexJavaScriptFile(
 
     if (ts.isClassDeclaration(stmt) && stmt.name) {
       const className = stmt.name.text;
-      const classUri = uri(symbolUri(repoRoot, filePath, className, 'class'));
+      const classUri = uri(symbolUri(repoRoot, filePath, className, 'class', owner.prefix));
       quads.push({ subject: classUri, predicate: uri(RDF_TYPE), object: uri(`${DEVGRAPH}Class`), graph });
       quads.push({ subject: classUri, predicate: uri(`${DEVGRAPH}name`), object: literal(className), graph });
       quads.push({ subject: classUri, predicate: uri(`${DEVGRAPH}definedIn`), object: modUri, graph });
@@ -262,15 +276,15 @@ async function indexJavaScriptFile(
 }
 
 async function indexPythonFile(
-  repoRoot: string, filePath: string, pkgName: string,
+  repoRoot: string, filePath: string, owner: SourceOwner,
 ): Promise<Quad[]> {
   const graph = 'did:dkg:context-graph:dev-coordination';
   const quads: Quad[] = [];
-  const modUri = uri(moduleUri(repoRoot, filePath));
+  const modUri = uri(moduleUri(repoRoot, filePath, owner.prefix));
 
   const source = await readFile(filePath, 'utf-8');
   const lineCount = source.split('\n').length;
-  quads.push(...moduleBaseQuads(repoRoot, filePath, pkgName, lineCount));
+  quads.push(...moduleBaseQuads(repoRoot, filePath, owner, lineCount));
 
   const importRe = /^\s*(?:from\s+([.\w]+)\s+import|import\s+([.\w]+))/gm;
   let match: RegExpExecArray | null;
@@ -285,7 +299,7 @@ async function indexPythonFile(
       for (let d = 0; d < depth; d++) baseDir = dirname(baseDir);
       const modulePath = moduleName ? moduleName.replace(/\./g, '/') + '.py' : '__init__.py';
       const resolved = join(baseDir, modulePath);
-      quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}imports`), object: uri(moduleUri(repoRoot, resolved)), graph });
+      quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}imports`), object: uri(moduleUri(repoRoot, resolved, owner.prefix)), graph });
     } else {
       quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}imports`), object: literal(importPath), graph });
     }
@@ -295,7 +309,7 @@ async function indexPythonFile(
   while ((match = classRe.exec(source))) {
     const className = match[1];
     const bases = (match[2] ?? '').split(',').map(s => s.trim()).filter(Boolean);
-    const classUri = uri(symbolUri(repoRoot, filePath, className, 'class'));
+    const classUri = uri(symbolUri(repoRoot, filePath, className, 'class', owner.prefix));
     quads.push({ subject: classUri, predicate: uri(RDF_TYPE), object: uri(`${DEVGRAPH}Class`), graph });
     quads.push({ subject: classUri, predicate: uri(`${DEVGRAPH}name`), object: literal(className), graph });
     quads.push({ subject: classUri, predicate: uri(`${DEVGRAPH}definedIn`), object: modUri, graph });
@@ -309,7 +323,7 @@ async function indexPythonFile(
     const fnName = match[1];
     const params = (match[2] ?? '').trim();
     const ret = (match[3] ?? '').trim();
-    const fnUri = uri(symbolUri(repoRoot, filePath, fnName, 'fn'));
+    const fnUri = uri(symbolUri(repoRoot, filePath, fnName, 'fn', owner.prefix));
 
     quads.push({ subject: fnUri, predicate: uri(RDF_TYPE), object: uri(`${DEVGRAPH}Function`), graph });
     quads.push({ subject: fnUri, predicate: uri(`${DEVGRAPH}name`), object: literal(fnName), graph });
@@ -340,14 +354,14 @@ async function indexPythonFile(
 }
 
 async function indexContentFile(
-  repoRoot: string, filePath: string, pkgName: string,
+  repoRoot: string, filePath: string, owner: SourceOwner,
 ): Promise<Quad[]> {
   const graph = 'did:dkg:context-graph:dev-coordination';
   const source = await readFile(filePath, 'utf-8');
   const lineCount = source.split('\n').length;
   const wordCount = source.trim().length ? source.trim().split(/\s+/).length : 0;
-  const modUri = uri(moduleUri(repoRoot, filePath));
-  const quads: Quad[] = moduleBaseQuads(repoRoot, filePath, pkgName, lineCount);
+  const modUri = uri(moduleUri(repoRoot, filePath, owner.prefix));
+  const quads: Quad[] = moduleBaseQuads(repoRoot, filePath, owner, lineCount);
 
   quads.push({ subject: modUri, predicate: uri(RDF_TYPE), object: uri(`${DEVGRAPH}Document`), graph });
   quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}wordCount`), object: intLiteral(wordCount), graph });
@@ -418,14 +432,14 @@ function extractMethodSignature(node: ts.MethodDeclaration, sourceFile: ts.Sourc
 // Solidity file indexing
 // ---------------------------------------------------------------------------
 
-async function indexSolidityFile(repoRoot: string, filePath: string, pkgName: string): Promise<Quad[]> {
+async function indexSolidityFile(repoRoot: string, filePath: string, owner: SourceOwner): Promise<Quad[]> {
   const quads: Quad[] = [];
   const graph = 'did:dkg:context-graph:dev-coordination';
-  const modUri = uri(moduleUri(repoRoot, filePath));
+  const modUri = uri(moduleUri(repoRoot, filePath, owner.prefix));
 
   const source = await readFile(filePath, 'utf-8');
   const lineCount = source.split('\n').length;
-  quads.push(...moduleBaseQuads(repoRoot, filePath, pkgName, lineCount));
+  quads.push(...moduleBaseQuads(repoRoot, filePath, owner, lineCount));
 
   // Imports
   const importRe = /import\s+.*?from\s+["'](.+?)["']/g;
@@ -434,7 +448,7 @@ async function indexSolidityFile(repoRoot: string, filePath: string, pkgName: st
     const importPath = match[1];
     if (importPath.startsWith('.')) {
       const resolved = join(dirname(filePath), importPath);
-      quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}imports`), object: uri(moduleUri(repoRoot, resolved)), graph });
+      quads.push({ subject: modUri, predicate: uri(`${DEVGRAPH}imports`), object: uri(moduleUri(repoRoot, resolved, owner.prefix)), graph });
     }
   }
 
@@ -443,7 +457,7 @@ async function indexSolidityFile(repoRoot: string, filePath: string, pkgName: st
   while ((match = contractRe.exec(source))) {
     const contractName = match[1];
     const parents = match[2]?.split(',').map(s => s.trim()).filter(Boolean) ?? [];
-    const contractUri = uri(symbolUri(repoRoot, filePath, contractName, 'contract'));
+    const contractUri = uri(symbolUri(repoRoot, filePath, contractName, 'contract', owner.prefix));
 
     quads.push({ subject: contractUri, predicate: uri(RDF_TYPE), object: uri(`${DEVGRAPH}Contract`), graph });
     quads.push({ subject: contractUri, predicate: uri(`${DEVGRAPH}name`), object: literal(contractName), graph });
@@ -460,7 +474,7 @@ async function indexSolidityFile(repoRoot: string, filePath: string, pkgName: st
     const funcName = match[1];
     const params = match[2]?.trim() || '';
     const returns = match[3]?.trim() || '';
-    const funcUri = uri(symbolUri(repoRoot, filePath, funcName, 'fn'));
+    const funcUri = uri(symbolUri(repoRoot, filePath, funcName, 'fn', owner.prefix));
 
     quads.push({ subject: funcUri, predicate: uri(RDF_TYPE), object: uri(`${DEVGRAPH}Function`), graph });
     quads.push({ subject: funcUri, predicate: uri(`${DEVGRAPH}name`), object: literal(funcName), graph });
@@ -477,7 +491,7 @@ async function indexSolidityFile(repoRoot: string, filePath: string, pkgName: st
     const linesBefore = source.slice(0, match.index);
     const contractMatch = [...linesBefore.matchAll(/contract\s+(\w+)/g)].pop();
     if (contractMatch) {
-      const contractUri = uri(symbolUri(repoRoot, filePath, contractMatch[1], 'contract'));
+      const contractUri = uri(symbolUri(repoRoot, filePath, contractMatch[1], 'contract', owner.prefix));
       quads.push({ subject: contractUri, predicate: uri(`${DEVGRAPH}emitsEvent`), object: literal(eventName), graph });
     }
   }
@@ -490,11 +504,10 @@ async function indexSolidityFile(repoRoot: string, filePath: string, pkgName: st
 // ---------------------------------------------------------------------------
 
 async function* walkFiles(
-  dir: string, extensions: Pick<Set<string>, 'has'>, boundary?: (dir: string) => Promise<boolean>,
+  dir: string, extensions: Pick<Set<string>, 'has'>, boundary?: (dir: string, hasManifest: boolean) => Promise<boolean>,
 ): AsyncGenerator<string> {
   // Only declared packages own code. Never absorb a nested package's files
   // into its parent even if it was omitted from the workspace selectors.
-  if (await boundary?.(dir)) return;
   const skipDirs = new Set(['node_modules', 'dist', '.git', 'artifacts', 'cache', 'typechain-types', 'deployments']);
 
   let entries;
@@ -504,6 +517,7 @@ async function* walkFiles(
     return;
   }
 
+  if (await boundary?.(dir, entries.some(entry => entry.name === 'package.json'))) return;
   for (const entry of entries) {
     if (entry.name.startsWith('.')) continue;
     const full = join(dir, entry.name);
@@ -554,7 +568,7 @@ interface LanguageExtractor {
   id: string;
   roots: string[];
   extensions: Set<string>;
-  indexFile: (repoRoot: string, filePath: string, pkgName: string) => Promise<Quad[]>;
+  indexFile: (repoRoot: string, filePath: string, owner: SourceOwner) => Promise<Quad[]>;
 }
 
 const CODE_EXTRACTORS: LanguageExtractor[] = [
@@ -616,60 +630,41 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   const solidityAst = options.solidityAst ?? false;
 
   repoRoot = await realpath(repoRoot);
-  const { packages, quads: pkgQuads, boundary } = await indexPackages(repoRoot);
+  const { packages, quads: pkgQuads, boundary, checkScanRoot, prefix } = await indexPackages(repoRoot);
   allQuads.push(...pkgQuads);
 
   // Discover every selected Solidity source before reading compiler output.
   // A compiler unit can reference a selected sibling owned by another package.
-  const owners = new Map<string, { name: string; dir: string }>();
+  const owners = new Map<string, SourceOwner>();
   const scans = [];
   for (const pkg of packages) {
-    const pkgDir = join(repoRoot, pkg.path);
-    const owner = { name: pkg.name, dir: pkgDir };
+    const pkgDir = pkg.dir;
     const files = new Map(CODE_EXTRACTORS.map(extractor => [extractor, new Set<string>()] as const));
-    const nested = (dir: string) => dir === pkgDir ? Promise.resolve(false) : boundary(dir);
+    const nested = (dir: string, manifest: boolean) => dir === pkgDir ? Promise.resolve(false) : boundary(dir, manifest);
     for (const [root, routes] of pkg.path === '.' ? ROOT_ROUTES : PACKAGE_ROUTES) {
-      for await (const file of walkFiles(join(pkgDir, root), routes, nested)) {
+      const scanRoot = join(pkgDir, root);
+      if (!await checkScanRoot(scanRoot)) continue;
+      for await (const file of walkFiles(scanRoot, routes, nested)) {
         if (file.endsWith('.d.ts')) continue;
         const extractor = routes.get(extname(file))!;
         files.get(extractor)!.add(file);
-        if (extractor.id === 'solidity') owners.set(file, owner);
+        if (extractor.id === 'solidity') owners.set(file, pkg);
       }
     }
-    scans.push({ pkg, pkgDir, files });
+    scans.push({ pkg, files });
   }
 
-  // A parent compilation may be the only AST for a selected nested module.
-  // Prefer the owning package's output and consume each path in its own scan.
-  const compiled = new Map<string, Quad[]>();
+  let compiled = new Map<string, Quad[]>();
   if (solidityAst) {
     const { indexSolidityBuildInfo } = await import('./indexer-solidity-ast.js');
-    for (const { pkgDir, pkg } of scans) {
-      try {
-        const { byFile } = await indexSolidityBuildInfo(repoRoot, pkgDir, pkg.name, owners);
-        for (const [path, rows] of byFile) {
-          if (!compiled.has(path) || owners.get(path)?.dir === pkgDir) compiled.set(path, rows);
-        }
-      } catch (err) {
-        process.stderr.write(`Warning [solidity-ast]: could not index ${pkg.name}: ${err}\n`);
-      }
-    }
-    // Different compiler runs may assign different IDs to one declaration.
-    // Do not publish a compiler-local reference absent from the selected output.
-    const definitions = new Set<string>();
-    for (const rows of compiled.values()) {
-      for (const q of rows) if (q.predicate === RDF_TYPE) definitions.add(q.subject);
-    }
-    for (const [path, rows] of compiled) {
-      compiled.set(path, rows.filter(q => !q.object.startsWith('symbol:') || definitions.has(q.object)));
-    }
+    compiled = (await indexSolidityBuildInfo(repoRoot, packages, owners)).byFile;
   }
 
   for (const { pkg, files } of scans) {
     for (const [extractor, paths] of files) {
       for (const file of paths) {
         try {
-          const quads = compiled.get(file) ?? await extractor.indexFile(repoRoot, file, pkg.name);
+          const quads = compiled.get(file) ?? await extractor.indexFile(repoRoot, file, pkg);
           allQuads.push(...quads);
           moduleCount++;
           functionCount += quads.filter(q => q.object === uri(`${DEVGRAPH}Function`)).length;
@@ -685,7 +680,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   if (includeContent) {
     for await (const file of walkFiles(repoRoot, CONTENT_EXTRACTOR.extensions)) {
       try {
-        const quads = await CONTENT_EXTRACTOR.indexFile(repoRoot, file, 'repo');
+        const quads = await CONTENT_EXTRACTOR.indexFile(repoRoot, file, { dir: repoRoot, packageId: 'pkg:repo', prefix });
         allQuads.push(...quads);
         moduleCount++;
       } catch (err) {

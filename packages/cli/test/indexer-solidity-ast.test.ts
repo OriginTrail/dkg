@@ -145,20 +145,19 @@ describe('indexSolidityBuildInfo', () => {
   });
 
   it('emits Contract / Function / Event / Error / Modifier / StateVariable nodes', async () => {
-    const result = await indexSolidityBuildInfo(repoRoot, pkgDir, '@acme/contracts');
+    const result = await indexSolidityBuildInfo(repoRoot, [{ dir: pkgDir, packageId: 'pkg:@acme/contracts', prefix: '' }]);
 
-    expect(result.sourceCount).toBe(1);                // only contracts/Token.sol
-    expect(result.skippedDependencyCount).toBe(1);     // @openzeppelin/… skipped
-    expect(result.contractCount).toBe(1);
-    expect(result.functionCount).toBe(2);              // transfer + _debit
-    expect(result.eventCount).toBe(1);                 // Transfer
-    expect(result.errorCount).toBe(1);                 // NotOwner
-    expect(result.modifierCount).toBe(1);              // onlyOwner
-    expect(result.stateVariableCount).toBe(2);         // totalSupply + CAP
+    expect(result.byFile.size).toBe(1);
+    expect(result.skippedDependencyCount).toBe(1);
+    const quads = [...result.byFile.values()].flat();
+    for (const [kind, count] of Object.entries({
+      Contract: 1, Function: 2, Event: 1, Error: 1, Modifier: 1, StateVariable: 2,
+    })) expect(quads.filter(q => q.object === typeOf(kind))).toHaveLength(count);
   });
 
   it('attaches visibility, stateMutability, docstring, constant flag', async () => {
-    const { quads } = await indexSolidityBuildInfo(repoRoot, pkgDir, '@acme/contracts');
+    const { byFile } = await indexSolidityBuildInfo(repoRoot, [{ dir: pkgDir, packageId: 'pkg:@acme/contracts', prefix: '' }]);
+    const quads = [...byFile.values()].flat();
 
     const hasQuad = (p: string, expectedSubstring: string): boolean =>
       quads.some(q => q.predicate === p && q.object.includes(expectedSubstring));
@@ -173,7 +172,8 @@ describe('indexSolidityBuildInfo', () => {
   });
 
   it('resolves usesModifier, calls, and emits as cross-URI references', async () => {
-    const { quads } = await indexSolidityBuildInfo(repoRoot, pkgDir, '@acme/contracts');
+    const { byFile } = await indexSolidityBuildInfo(repoRoot, [{ dir: pkgDir, packageId: 'pkg:@acme/contracts', prefix: '' }]);
+    const quads = [...byFile.values()].flat();
 
     const modifierQuads  = quads.filter(q => q.predicate === pred('usesModifier'));
     const callQuads      = quads.filter(q => q.predicate === pred('calls'));
@@ -188,14 +188,16 @@ describe('indexSolidityBuildInfo', () => {
   });
 
   it('keeps the legacy emitsEvent string on the Contract for back-compat', async () => {
-    const { quads } = await indexSolidityBuildInfo(repoRoot, pkgDir, '@acme/contracts');
+    const { byFile } = await indexSolidityBuildInfo(repoRoot, [{ dir: pkgDir, packageId: 'pkg:@acme/contracts', prefix: '' }]);
+    const quads = [...byFile.values()].flat();
     const legacyEmit = quads.find(
       q => q.predicate === pred('emitsEvent') && q.object === '"Transfer"',
     );
     expect(legacyEmit).toBeDefined();
   });
 
-  it.each([false, true])('keeps AST and fallback ownership disjoint with solidityAst=%s', async solidityAst => {
+  it.each(['regex', 'parent', 'competing', 'removed'])('keeps AST and fallback ownership disjoint with %s artifacts', async mode => {
+    const solidityAst = mode !== 'regex';
     const root = await mkdtemp(join(tmpdir(), 'dkg-nested-ast-'));
     try {
       const child = 'contracts/nested';
@@ -228,6 +230,12 @@ describe('indexSolidityBuildInfo', () => {
       });
       for (const filename of ['a.json', 'b.json'])
         await write(join(root, 'artifacts/build-info', filename), JSON.stringify(info));
+      if (mode === 'competing' || mode === 'removed') {
+        const overload = { ...debit, id: 60, parameters: { parameters: [{ typeDescriptions: { typeString: 'address' } }] } };
+        const nodes = mode === 'competing' ? [overload, { ...debit, id: 160 }] : [overload];
+        const own = { ...ast, absolutePath: source, nodes: [{ ...token, name: 'Child', id: 210, baseContracts: [], nodes }] };
+        await write(join(root, child, 'artifacts/build-info/own.json'), JSON.stringify({ output: { sources: { [source]: { ast: own } } } }));
+      }
       const independent = buildInfoFixture();
       Object.assign(independent.output, { sources: {
         [sibling]: { ast: { ...ast, absolutePath: sibling, nodes: [
@@ -245,8 +253,8 @@ describe('indexSolidityBuildInfo', () => {
       expect(result.quads.some(q => q.object === typeOf('StateVariable'))).toBe(solidityAst);
       if (solidityAst) {
         const targets = (relation: string) => result.quads.filter(q => q.predicate === pred(relation)).map(q => q.object);
-        const callee = 'symbol:' + nested + '/fn/_debit#60';
-        expect(targets('calls')).toEqual([callee]);
+        const callee = 'symbol:' + nested + '/fn/_debit#' + (mode === 'competing' ? 160 : 60);
+        expect(targets('calls')).toEqual(mode === 'removed' ? [] : [callee]);
         expect(result.quads.filter(q => q.subject === callee && q.object === typeOf('Function'))).toHaveLength(1);
         expect(targets('inherits')).toEqual(['symbol:' + nested + '/contract/Child']);
         expect(targets('usesModifier')).toEqual(['symbol:' + source + '/modifier/onlyOwner#40']);
@@ -255,7 +263,7 @@ describe('indexSolidityBuildInfo', () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
-  it.each(['contracts/../contracts/Token.sol', 'contracts/./Token.sol', 'contracts/dir\\Token.sol'])(
+  it.each(['contracts/Mismatched.sol', 'contracts/../contracts/Token.sol', 'contracts/./Token.sol', 'contracts/dir\\Token.sol'])(
     'rejects compiler path %s without consuming the real Solidity source', async absolutePath => {
       const root = await mkdtemp(join(tmpdir(), 'dkg-path-ast-'));
       try {
@@ -263,16 +271,38 @@ describe('indexSolidityBuildInfo', () => {
         await write(join(root, 'contracts/Token.sol'), 'contract FallbackOnly {}');
         const info = buildInfoFixture();
         const ast = info.output.sources['contracts/Token.sol'].ast;
-        Object.assign(info.output, { sources: { [absolutePath]: { ast: { ...ast, absolutePath } } } });
+        const key = absolutePath === 'contracts/Mismatched.sol' ? absolutePath : 'contracts/Token.sol';
+        const path = absolutePath === 'contracts/Mismatched.sol' ? ast.absolutePath : absolutePath;
+        Object.assign(info.output, { sources: { [key]: { ast: { ...ast, absolutePath: path } } } });
         await write(join(root, 'artifacts/build-info/source.json'), JSON.stringify(info));
         const result = await indexRepository(root, { solidityAst: true });
         expect(result.moduleCount).toBe(1);
         expect(result.quads.filter(q => q.object === typeOf('Contract')).map(q => q.subject))
-          .toEqual(['symbol:contracts/Token.sol/contract/FallbackOnly']);
+          .toEqual([expect.stringMatching(/^symbol:\.\/[0-9a-f]{64}\/contracts\/Token.sol\/contract\/FallbackOnly$/)]);
         expect(result.quads.some(q => q.object === typeOf('StateVariable'))).toBe(false);
       } finally { await rm(root, { recursive: true, force: true }); }
     },
   );
+
+  it('scopes standalone AST references and regex definitions to the same owner without exposing local paths', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-index-root-'));
+    try {
+      await write(join(root, 'package.json'), '{"private":true}');
+      await write(join(root, 'contracts/Token.sol'), 'contract Token {}');
+      await write(join(root, 'artifacts/build-info/fixture.json'), JSON.stringify(buildInfoFixture()));
+      for (const solidityAst of [true, false]) {
+        const { quads } = await indexRepository(root, { solidityAst });
+        const owner = quads.find(q => q.object === typeOf('Package'))!.subject;
+        const path = owner.slice(4) + '/contracts/Token.sol';
+        expect(quads.filter(q => q.subject === 'file:' + path && q.predicate === pred('containedIn')).map(q => q.object)).toEqual([owner]);
+        expect(quads.some(q => q.subject === 'symbol:' + path + '/contract/Token')).toBe(true);
+        if (solidityAst) {
+          expect(quads.filter(q => q.predicate === pred('calls')).map(q => q.object)).toEqual(['symbol:' + path + '/fn/_debit#60']);
+        }
+        expect(JSON.stringify(quads)).not.toContain(root);
+      }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
 
   it('rejects backslashes even when no selected source filter is present', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dkg-path-ast-direct-'));
@@ -282,9 +312,9 @@ describe('indexSolidityBuildInfo', () => {
       const absolutePath = 'contracts/dir\\Token.sol';
       Object.assign(info.output.sources, { [absolutePath]: { ast: { ...ast, absolutePath } } });
       await write(join(root, 'artifacts/build-info/test.json'), JSON.stringify(info));
-      const result = await indexSolidityBuildInfo(root, root, 'parent');
-      expect(result.handledFiles).toEqual([join(root, 'contracts/Token.sol')]);
-      expect(result.contractCount).toBe(1);
+      const result = await indexSolidityBuildInfo(root, [{ dir: root, packageId: 'pkg:parent', prefix: '' }]);
+      expect([...result.byFile.keys()]).toEqual([join(root, 'contracts/Token.sol')]);
+      expect([...result.byFile.values()].flat().filter(q => q.object === typeOf('Contract'))).toHaveLength(1);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 

@@ -33,7 +33,7 @@ import {
   Quad,
   DEVGRAPH_NS, RDF_TYPE_IRI, DEFAULT_GRAPH,
   uri, literal, intLiteral, boolLiteral,
-  moduleUri, packageUri,
+  moduleUri, type SourceOwner,
 } from './indexer.js';
 
 // ---------------------------------------------------------------------------
@@ -135,7 +135,7 @@ function extractPragmaVersion(sourceUnit: SourceUnit): string | null {
 interface IndexContext {
   repoRoot: string;
   pkgDir: string;       // e.g. /abs/packages/evm-module
-  pkgName: string;
+  owner: SourceOwner;
   quads: Quad[];
   /** Map AST node id → canonical symbol URI, built in pass 1 for call-graph. */
   idToUri: Map<number, string>;
@@ -154,7 +154,7 @@ function t(ctx: IndexContext, subject: string, predicate: string, object: string
 function typeUri(cls: string): string { return `${DEVGRAPH_NS}${cls}`; }
 function predUri(p: string): string { return `${DEVGRAPH_NS}${p}`; }
 
-function filePathFromAbsolute(ctx: IndexContext, absolutePath: string): string | null {
+function filePathFromAbsolute(ctx: Pick<IndexContext, 'repoRoot' | 'pkgDir'>, absolutePath: string): string | null {
   // Hardhat's `absolutePath` is relative to the Hardhat root (= pkgDir).
   // Skip anything outside `contracts/` — that's dependency code (OZ, solady…).
   if (typeof absolutePath !== 'string' || !absolutePath.startsWith('contracts/') || absolutePath.split('/').some(part => !part || part === '..' || part === '.')
@@ -163,65 +163,48 @@ function filePathFromAbsolute(ctx: IndexContext, absolutePath: string): string |
   return relative(ctx.repoRoot, full).replace(/\\/g, '/');
 }
 
-// ---- Pass 1: register every top-level symbol's astId → URI ----
+// Solc numbers declarations independently per compilation. A named member's
+// input types distinguish overloads without depending on parameter names.
+interface Declaration {
+  id: number;
+  key: string;
+  kind: string;
+  target: string;
+}
 
-function registerSymbols(ctx: IndexContext, src: SourceUnit, repoRelPath: string): void {
+function declarations(src: SourceUnit, path: string): Declaration[] {
+  const result: Declaration[] = [];
+  const kinds: Record<string, string> = {
+    FunctionDefinition: 'fn', EventDefinition: 'event', ErrorDefinition: 'error',
+    ModifierDefinition: 'modifier', VariableDeclaration: 'var',
+  };
   for (const node of src.nodes) {
     if (node.nodeType !== 'ContractDefinition') continue;
     const contract = node as AstNode & { name: string; nodes: AstNode[] };
-    const cUri = contractUri(repoRelPath, contract.name);
-    ctx.idToUri.set(contract.id, cUri);
-    ctx.idToKind.set(contract.id, 'contract');
-
+    result.push({ id: contract.id, key: JSON.stringify([contract.name]), kind: 'contract',
+      target: contractUri(path, contract.name) });
     for (const member of contract.nodes) {
-      const m = member as AstNode & { name?: string };
-      switch (m.nodeType) {
-        case 'FunctionDefinition': {
-          const kind = (m as { kind?: string }).kind ?? 'function';
-          const name = m.name || kind; // constructor / receive / fallback carry empty names
-          const u = astSymbolUri(repoRelPath, 'fn', name, m.id);
-          ctx.idToUri.set(m.id, u);
-          ctx.idToKind.set(m.id, 'fn');
-          break;
-        }
-        case 'EventDefinition': {
-          const u = astSymbolUri(repoRelPath, 'event', m.name ?? '_', m.id);
-          ctx.idToUri.set(m.id, u);
-          ctx.idToKind.set(m.id, 'event');
-          break;
-        }
-        case 'ErrorDefinition': {
-          const u = astSymbolUri(repoRelPath, 'error', m.name ?? '_', m.id);
-          ctx.idToUri.set(m.id, u);
-          ctx.idToKind.set(m.id, 'error');
-          break;
-        }
-        case 'ModifierDefinition': {
-          const u = astSymbolUri(repoRelPath, 'modifier', m.name ?? '_', m.id);
-          ctx.idToUri.set(m.id, u);
-          ctx.idToKind.set(m.id, 'modifier');
-          break;
-        }
-        case 'VariableDeclaration': {
-          const u = astSymbolUri(repoRelPath, 'var', m.name ?? '_', m.id);
-          ctx.idToUri.set(m.id, u);
-          ctx.idToKind.set(m.id, 'var');
-          break;
-        }
-      }
+      const kind = kinds[member.nodeType];
+      if (!kind) continue;
+      const name = String(member.name || (kind === 'fn' ? member.kind ?? 'function' : '_'));
+      const parameters = (member.parameters as { parameters?: AstNode[] } | undefined)?.parameters ?? [];
+      const types = parameters.map(p => typeString(p) ?? (p.typeName as { name?: string })?.name ?? null);
+      result.push({ id: member.id, kind, target: astSymbolUri(path, kind, name, member.id),
+        key: JSON.stringify([contract.name, kind, name, types]) });
     }
   }
+  return result;
 }
 
 // ---- Pass 2: emit quads (uses idToUri for cross-references) ----
 
 function emitSourceQuads(ctx: IndexContext, src: SourceUnit, repoRelPath: string): void {
-  const modUri = uri(moduleUri(ctx.repoRoot, join(ctx.pkgDir, src.absolutePath)));
+  const modUri = uri(moduleUri(ctx.repoRoot, join(ctx.pkgDir, src.absolutePath), ctx.owner.prefix));
   const solcVersion = extractPragmaVersion(src);
 
   emit(ctx, t(ctx, modUri, RDF_TYPE_IRI, typeUri('CodeModule')));
   emit(ctx, t(ctx, modUri, predUri('path'), literal(repoRelPath)));
-  emit(ctx, t(ctx, modUri, predUri('containedIn'), uri(packageUri(ctx.pkgName, ctx.repoRoot))));
+  emit(ctx, t(ctx, modUri, predUri('containedIn'), ctx.owner.packageId));
   if (src.license) emit(ctx, t(ctx, modUri, predUri('license'), literal(src.license)));
   if (solcVersion) emit(ctx, t(ctx, modUri, predUri('solidityVersion'), literal(solcVersion)));
 
@@ -232,7 +215,7 @@ function emitSourceQuads(ctx: IndexContext, src: SourceUnit, repoRelPath: string
       baseContracts?: Array<{ baseName?: { name?: string; referencedDeclaration?: number } }>;
       contractKind?: string; abstract?: boolean;
       linearizedBaseContracts?: number[];
-    }, modUri, repoRelPath, solcVersion);
+    }, modUri, ctx.owner.prefix + repoRelPath, solcVersion);
   }
 }
 
@@ -438,81 +421,95 @@ function resolveFunctionCallTarget(expr: AstNode | undefined): number | null {
 // Public entry points
 // ---------------------------------------------------------------------------
 
-export interface SolidityAstIndexResult {
-  quads: Quad[];
-  contractCount: number;
-  functionCount: number;
-  eventCount: number;
-  errorCount: number;
-  modifierCount: number;
-  stateVariableCount: number;
-  sourceCount: number;
-  handledFiles: string[];
-  byFile: Map<string, Quad[]>;
-  skippedDependencyCount: number;
+interface Compilation {
+  pkgDir: string;
+  symbols: Map<string, Declaration[]>;
 }
 
+interface Candidate {
+  compilation: Compilation;
+  src: SourceUnit;
+  repoRel: string;
+  owner: SourceOwner;
+}
+
+function resolveReferences(compilation: Compilation, selected: Map<string, Candidate>) {
+  const idToUri = new Map<number, string>();
+  const idToKind = new Map<number, string>();
+  for (const [path, symbols] of compilation.symbols) {
+    const winner = selected.get(path)?.compilation;
+    if (!winner) continue;
+    const targets = new Map<string, string | null>();
+    for (const symbol of winner.symbols.get(path) ?? []) {
+      targets.set(symbol.key, targets.has(symbol.key) ? null : symbol.target);
+    }
+    for (const symbol of symbols) {
+      // Within one compilation the ID is definitive. Across runs never
+      // guess when a declaration disappeared or its signature is ambiguous.
+      const target = winner === compilation ? symbol.target : targets.get(symbol.key);
+      if (!target) continue;
+      idToUri.set(symbol.id, target);
+      idToKind.set(symbol.id, symbol.kind);
+    }
+  }
+  return { idToUri, idToKind };
+}
+
+/** Collect candidates first. Only the selected source emits definitions.
+ * A parent compilation can still supply missing nested build output. */
 export async function indexSolidityBuildInfo(
-  repoRoot: string, pkgDir: string, pkgName: string,
-  owners?: ReadonlyMap<string, { name: string; dir: string }>,
-): Promise<SolidityAstIndexResult> {
-  const result: SolidityAstIndexResult = {
-    quads: [], byFile: new Map(),
-    contractCount: 0, functionCount: 0, eventCount: 0,
-    errorCount: 0, modifierCount: 0, stateVariableCount: 0,
-    sourceCount: 0, skippedDependencyCount: 0, handledFiles: [],
-  };
-
-  const buildInfoDir = join(pkgDir, 'artifacts', 'build-info');
-  if (!existsSync(buildInfoDir)) return result;
-
-  const entries = await readdir(buildInfoDir);
-  const files = entries.filter(f => f.endsWith('.json')).sort();
-  for (const file of files) {
-    // Only declarations from this compilation share an AST ID namespace.
-    const ctx: IndexContext = { repoRoot, pkgDir, pkgName, quads: [], idToUri: new Map(), idToKind: new Map() };
-    const sources = new Map<string, { src: SourceUnit; repoRel: string; owner: string }>();
-    const raw = await readFile(join(buildInfoDir, file), 'utf-8');
-    let info: BuildInfo;
-    try { info = JSON.parse(raw) as BuildInfo; }
+  repoRoot: string, packages: readonly SourceOwner[], owners?: ReadonlyMap<string, SourceOwner>,
+) {
+  const selected = new Map<string, Candidate>();
+  let skippedDependencyCount = 0;
+  for (const pkg of packages) {
+    const pkgDir = pkg.dir;
+    const buildInfoDir = join(pkgDir, 'artifacts', 'build-info');
+    if (!existsSync(buildInfoDir)) continue;
+    let entries: string[];
+    try { entries = await readdir(buildInfoDir); }
     catch (err) {
-      process.stderr.write(`Warning [solidity-ast]: could not parse ${file}: ${err}\n`);
+      process.stderr.write(`Warning [solidity-ast]: could not list ${buildInfoDir}: ${err}\n`);
       continue;
     }
-    for (const sourcePath of Object.keys(info.output?.sources ?? {})) {
-      const entry = info.output.sources[sourcePath];
-      const ast = entry?.ast;
-      if (!ast || ast.nodeType !== 'SourceUnit') continue;
-      const repoRel = filePathFromAbsolute(ctx, ast.absolutePath);
-      if (!repoRel || ast.absolutePath !== sourcePath) {
-        result.skippedDependencyCount++;
-        continue;
+    for (const file of entries.filter(f => f.endsWith('.json')).sort()) {
+      const compilation: Compilation = { pkgDir, symbols: new Map() };
+      try {
+        const info = JSON.parse(await readFile(join(buildInfoDir, file), 'utf-8')) as BuildInfo;
+        for (const [sourcePath, entry] of Object.entries(info.output?.sources ?? {})) {
+          const src = entry?.ast;
+          if (src?.nodeType !== 'SourceUnit') continue;
+          const repoRel = filePathFromAbsolute({ repoRoot, pkgDir }, src.absolutePath);
+          if (!repoRel || src.absolutePath !== sourcePath) {
+            skippedDependencyCount++;
+            continue;
+          }
+          const path = join(pkgDir, sourcePath);
+          const owner = owners ? owners.get(path) : pkg;
+          if (!owner) {
+            skippedDependencyCount++;
+            continue;
+          }
+          compilation.symbols.set(path, declarations(src, owner.prefix + repoRel));
+          const prior = selected.get(path);
+          if (!prior || (owner.dir === pkgDir && prior.compilation.pkgDir !== pkgDir)) {
+            selected.set(path, { compilation, src, repoRel, owner });
+          }
+        }
+      } catch (err) {
+        process.stderr.write(`Warning [solidity-ast]: could not index ${file}: ${err}\n`);
       }
-      const path = join(pkgDir, ast.absolutePath);
-      const owner = owners?.get(path);
-      if (owners && !owner) {
-        result.skippedDependencyCount++;
-        continue;
-      }
-      registerSymbols(ctx, ast, repoRel);
-      if (!result.byFile.has(path)) sources.set(path, { src: ast, repoRel, owner: owner?.name ?? pkgName });
-    }
-    for (const [path, { src, repoRel, owner }] of sources) {
-      const quads: Quad[] = [];
-      emitSourceQuads({ ...ctx, pkgName: owner, quads }, src, repoRel);
-      result.byFile.set(path, quads);
-      result.quads.push(...quads);
-      result.handledFiles.push(path);
-      result.sourceCount++;
     }
   }
 
-  result.contractCount  = result.quads.filter(q => q.object === typeUri('Contract')).length;
-  result.functionCount  = result.quads.filter(q => q.object === typeUri('Function')).length;
-  result.eventCount     = result.quads.filter(q => q.object === typeUri('Event')).length;
-  result.errorCount     = result.quads.filter(q => q.object === typeUri('Error')).length;
-  result.modifierCount  = result.quads.filter(q => q.object === typeUri('Modifier')).length;
-  result.stateVariableCount = result.quads.filter(q => q.object === typeUri('StateVariable')).length;
-
-  return result;
+  const byFile = new Map<string, Quad[]>();
+  const resolved = new Map<Compilation, ReturnType<typeof resolveReferences>>();
+  for (const [path, { compilation, src, repoRel, owner }] of selected) {
+    const refs = resolved.get(compilation) ?? resolveReferences(compilation, selected);
+    resolved.set(compilation, refs);
+    const quads: Quad[] = [];
+    emitSourceQuads({ repoRoot, pkgDir: compilation.pkgDir, owner, ...refs, quads }, src, repoRel);
+    byFile.set(path, quads);
+  }
+  return { byFile, skippedDependencyCount };
 }

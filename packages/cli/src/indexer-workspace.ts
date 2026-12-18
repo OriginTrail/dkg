@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { readFile, readdir, realpath } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { join, relative, isAbsolute, win32, sep } from 'node:path';
+import { join, relative, isAbsolute, win32, sep, matchesGlob } from 'node:path';
 import yaml from 'js-yaml';
 
 function isModuleScope(pkg: Record<string, unknown>) {
@@ -30,10 +30,12 @@ export async function discoverWorkspace(repoRoot: string) {
     ? (config as { packages: unknown }).packages : undefined) ?? [];
   if (!Array.isArray(selectors)
     || selectors.some(value => typeof value !== 'string' || !value.trim()
-      || win32.isAbsolute(value) || value.split(/[\\/]/).includes('..'))) {
+      || value === '!' || win32.isAbsolute(value.replace(/^!/, '')) || value.split(/[\\/]/).includes('..'))) {
     throw new Error('Expected repository-relative package selectors in pnpm-workspace.yaml');
   }
   const patterns: string[] = selectors.length ? selectors : ['.'];
+  const excluded = patterns.filter(p => p.startsWith('!')).map(p => p.slice(1).replace(/^\.\//, ''));
+  const isExcluded = (path: string) => excluded.some(pattern => matchesGlob(path || '.', pattern));
   const root = repoRoot;
   const visited = new Set<string>();
   async function checkedPath(path: string) {
@@ -59,11 +61,9 @@ export async function discoverWorkspace(repoRoot: string) {
     return snapshots.get(path);
   }
 
-  async function boundary(dir: string) {
-    if (!existsSync(dir)) return false;
-    await checkedPath(dir);
+  async function boundary(dir: string, hasManifest: boolean) {
+    if (!hasManifest) return false;
     const path = join(dir, 'package.json');
-    if (!existsSync(path)) return false;
     const pkg = await readManifest(await checkedPath(path));
     // A type-only manifest controls Node's loader, not module ownership.
     return !pkg || !isModuleScope(pkg);
@@ -73,6 +73,7 @@ export async function discoverWorkspace(repoRoot: string) {
     const path = join(pkgDir, 'package.json');
     if (!existsSync(path)) return;
     const directory = await checkedPath(pkgDir);
+    if (isExcluded(relative(root, pkgDir)) || isExcluded(relative(root, directory))) return;
     const manifest = await checkedPath(path);
     if (visited.has(directory)) return;
     visited.add(directory);
@@ -87,8 +88,9 @@ export async function discoverWorkspace(repoRoot: string) {
   }
 
   for (const pattern of patterns) {
+    if (pattern.startsWith('!')) continue;
     if (pattern.endsWith('/*')) {
-      const baseDir = join(repoRoot, pattern.replace('/*', ''));
+      const baseDir = join(repoRoot, pattern.slice(0, -2));
       if (!existsSync(baseDir)) continue;
       await checkedPath(baseDir);
       const entries = await readdir(baseDir);
@@ -103,6 +105,11 @@ export async function discoverWorkspace(repoRoot: string) {
 
   return {
     boundary,
+    async checkScanRoot(dir: string) {
+      if (!existsSync(dir)) return false;
+      await checkedPath(dir);
+      return true;
+    },
     packages: packages.map(({ deps, ...pkg }) => ({
       ...pkg,
       dependencies: deps.filter(([name, spec]) =>

@@ -46,9 +46,42 @@ describe('indexRepository', () => {
     else expect(owner).toBe('pkg:' + expected);
     for (const file of ['index.ts', 'src/index.ts']) {
       expect(result.quads).toContainEqual(expect.objectContaining({
-        subject: 'file:' + file, predicate: 'https://ontology.dkg.io/devgraph#containedIn', object: owner,
+        subject: expect.stringMatching(new RegExp('^file:[.]/[0-9a-f]{64}/' + file + '$')), predicate: 'https://ontology.dkg.io/devgraph#containedIn', object: owner,
       }));
     }
+  });
+
+  it('applies exclusions before scanning regardless of their position in an inline list', async () => {
+    await write(join(repoRoot, 'packages/skip/package.json'), '{"name":"excluded"}');
+    await write(join(repoRoot, 'packages/skip/src/only.ts'), 'export function hidden() {}');
+    for (const selectors of ["'packages/*', '!packages/skip'", "'!packages/s*', 'packages/*', 'packages/skip'"]) {
+      await write(join(repoRoot, 'pnpm-workspace.yaml'), 'packages: [' + selectors + ']');
+      const result = await indexRepository(repoRoot);
+      expect(result.packageCount).toBe(1);
+      expect(JSON.stringify(result.quads)).not.toMatch(/excluded|packages\/skip|hidden/);
+    }
+  });
+
+  it('scopes standalone definitions and references even with identical module paths', async () => {
+    const sibling = await mkdtemp(join(dirname(repoRoot), 'dkg-source-'));
+    try {
+      await rm(join(repoRoot, 'pnpm-workspace.yaml'));
+      const ids = [];
+      for (const root of [repoRoot, sibling]) {
+        await write(join(root, 'package.json'), '{"private":true}');
+        await write(join(root, 'src/index.ts'), 'import { value } from "./util"; export function start() { return value; }');
+        await write(join(root, 'src/util.ts'), 'export const value = 1;');
+        const { quads } = await indexRepository(root);
+        const owner = quads.find(q => q.object.endsWith('#Package'))!.subject;
+        const prefix = owner.slice(4) + '/';
+        const file = 'file:' + prefix + 'src/index.ts';
+        expect(quads.filter(q => q.subject === file && q.predicate.endsWith('#containedIn')).map(q => q.object)).toEqual([owner]);
+        expect(quads.some(q => q.subject === file && q.object === 'file:' + prefix + 'src/util.ts')).toBe(true);
+        expect(quads.some(q => q.subject === 'symbol:' + prefix + 'src/index.ts/fn/start')).toBe(true);
+        ids.push(file);
+      }
+      expect(new Set(ids).size).toBe(2);
+    } finally { await rm(sibling, { recursive: true, force: true }); }
   });
 
   it('honors inline package selectors and ignores unrelated YAML lists', async () => {
@@ -127,7 +160,7 @@ describe('indexRepository', () => {
         expect(result.packageCount).toBe(1);
         const owner = result.quads.find(q => q.object.endsWith('#Package'))!.subject;
         owners.push(owner);
-        expect(result.quads.filter(q => q.subject === 'file:entry.ts' && q.predicate.endsWith('#containedIn'))
+        expect(result.quads.filter(q => q.subject === 'file:' + owner.slice(4) + '/entry.ts' && q.predicate.endsWith('#containedIn'))
           .map(q => q.object)).toEqual([owner]);
         expect(result.quads.some(q => q.subject === owner && q.object === 'pkg:linked')).toBe(true);
       }
