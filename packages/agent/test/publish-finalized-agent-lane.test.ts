@@ -57,12 +57,13 @@ const MERKLE = computeFlatKCRootV10([PUBLIC_QUAD], []);
 function buildGraphSeal(
   assertionUri: string,
   reservedKaId: bigint = RESERVED_KA_ID,
+  authorAddress = AGENT_B, kaUal = KA_UAL,
 ): Quad[] {
   return buildAssertionSealQuads({
     assertionUri,
     metaGraph: contextGraphMetaUri(CG),
     merkleRoot: MERKLE,
-    authorAddress: AGENT_B,
+    authorAddress,
     authorAttestationR: new Uint8Array(32).fill(1),
     authorAttestationVS: new Uint8Array(32).fill(2),
     authorSchemeVersion: 1,
@@ -71,7 +72,7 @@ function buildGraphSeal(
     reservedKaId,
     finalizedAtIso: '2026-01-01T00:00:00.000Z',
     contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-    kaUal: KA_UAL,
+    kaUal,
     assertionVersion: 1,
     publicTripleCount: 1,
     privateTripleCount: 0,
@@ -523,4 +524,42 @@ it.each([undefined, 'notes'])('resolves only the signed reservation in the exact
   await seed(address);
   await expect(select(reservedKaId, upper)).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
   await expect(select(reservedKaId)).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
+});
+
+it.each(['sole', 'distinct', 'duplicate'])('checks only the pinned wallet reservation with %s historical slots', async mode => {
+  const address = '0x' + 'ab'.repeat(20);
+  const stored = '0x' + 'AB'.repeat(20);
+  const graph = contextGraphMetaUri(CG);
+  const reservedKaId = (BigInt(address) << 96n) | 7n;
+  const store = new OxigraphStore();
+  const seed = (author: string, number: number) => {
+    const subject = assertionLifecycleUri(CG, author, NAME);
+    return store.insert([
+      { graph, subject, predicate: KA_ID_PRED, object: `"${number}"^^<http://www.w3.org/2001/XMLSchema#integer>` },
+      { graph, subject, predicate: 'http://dkg.io/ontology/assertionName', object: JSON.stringify(NAME) },
+    ]);
+  };
+  try {
+    await seed(stored, 7);
+    if (mode !== 'sole') await seed(address, mode === 'distinct' ? 8 : 7);
+    await store.insert(buildGraphSeal(contextGraphAssertionUri(CG, stored, NAME), reservedKaId, address,
+      `did:dkg:hardhat:31337/${address}/7`));
+    const typed = buildAuthorAttestationTypedData({ chainId: 31337n, kav10Address: DEPLOYMENT, merkleRoot: MERKLE,
+      authorAddress: address, reservedKaId, schemeVersion: 1 });
+    const expectedAuthorDigest = ethers.TypedDataEncoder.hash(typed.domain, typed.types, typed.message);
+    const agent = Object.create(DKGAgent.prototype) as any;
+    const marker = vi.fn().mockResolvedValue(false);
+    Object.assign(agent, { store, config: confirmedPublicationCatalogConfigV1(), chain: {},
+      publisher: { hasSwmShareComplete: marker }, log: makeLog() });
+    const pending = agent.publishFromFinalizedAssertion(CG, NAME, {
+      agentAddress: address, expectedShareOperationId: 'share-1', expectedAuthorDigest,
+    });
+    if (mode === 'duplicate') {
+      await expect(pending).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+      expect(marker).not.toHaveBeenCalled();
+    } else {
+      await expect(pending).rejects.toThrow(/not a complete full share/);
+      expect(marker).toHaveBeenCalledWith(CG, NAME, stored, undefined);
+    }
+  } finally { await store.close(); }
 });

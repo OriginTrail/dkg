@@ -61,7 +61,11 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     // stored spellings of that wallet, never select a different wallet.
     if (decoded && /^0x[0-9a-f]{40}$/i.test(agentAddress)) {
       const lanes = await readSignedFinalizeCandidates(this.store, contextGraphId, agentAddress, name, opts?.subGraphName);
-      if (lanes.length > 1) {
+      if (lanes.length === 1 && lanes[0]!.author.toLowerCase() === agentAddress.toLowerCase()) {
+        // Use the stored URI spelling. The seal and both pin checks below
+        // remain mandatory even for a wallet with just one reservation.
+        agentAddress = lanes[0]!.author;
+      } else if (lanes.length > 1) {
         const matches: typeof lanes = [];
         for (const lane of lanes) {
           const number = lane.record.number;

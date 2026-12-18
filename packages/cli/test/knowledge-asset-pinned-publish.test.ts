@@ -385,7 +385,23 @@ describe('signed creation through pinned publication', () => {
       return recordSubmission(...args);
     });
     if (accessors) {
-      let author = spelling;
+      // A second historical claim on the same number is ambiguous even
+      // when only one of the two claims retains a matching seal.
+      const meta = contextGraphMetaUri(CG_ID);
+      const owner = assertionLifecycleUri(CG_ID, spelling, ASSERTION_NAME, subGraphName);
+      const aliasOwner = assertionLifecycleUri(CG_ID, historical, ASSERTION_NAME, subGraphName);
+      const rows = await agent.store.query(`CONSTRUCT { <${owner}> ?p ?o } WHERE { GRAPH <${meta}> { <${owner}> ?p ?o } }`);
+      if (rows.type !== 'quads' || !rows.quads.length) throw new Error('missing reservation');
+      const duplicate = rows.quads.map(row => ({ ...row, subject: aliasOwner, graph: meta }));
+      await agent.store.insert(duplicate);
+      try {
+        await expect(agent.publishFromFinalizedAssertion(CG_ID, ASSERTION_NAME, {
+          agentAddress: spelling, subGraphName, expectedAuthorDigest, expectedShareOperationId,
+        })).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+        expect(submit).not.toHaveBeenCalled();
+      } finally { await agent.store.delete(duplicate); }
+      let author = historical;
+      expect(author).not.toBe(spelling);
       const graph = subGraphName;
       class PublishSelection {
         get agentAddress() { return author; }
