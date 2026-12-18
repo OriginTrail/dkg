@@ -46,6 +46,15 @@ describe('agent-owned working-memory identity aliases', () => {
     expect(await fixture.agent.query(sparql, { contextGraphId: 'cg-1', view: 'working-memory', callerAgentAddress, agentAddress })).toEqual({ bindings: [] });
     expect(fixture.query).not.toHaveBeenCalled();
   });
+  it.each([
+    [undefined, undefined, PEER], [false, undefined, PEER],
+    [true, undefined, A], [true, PEER, PEER],
+  ] as const)('resolves named wallet preference %s with target %s', async (useCallerWallet, agentAddress, expected) => {
+    const fixture = node();
+    await fixture.agent.query(sparql, { contextGraphId: 'cg-1', view: 'working-memory',
+      assertionName: 'chat-turns', callerAgentAddress: A, agentAddress, useCallerWallet });
+    expect(fixture.query.mock.calls[0][1]).toMatchObject({ agentAddress: expected });
+  });
   it('falls back to the peer when no default wallet exists', async () => {
     const fixture = node(undefined);
     // Default parameters are intentionally bypassed for this historical mode.

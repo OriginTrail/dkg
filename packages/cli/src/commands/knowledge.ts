@@ -9,7 +9,7 @@ import { readFile, writeFile, unlink, appendFile } from 'node:fs/promises';
 import { ethers } from 'ethers';
 import { resolveRpcUrls } from '@origintrail-official/dkg-chain';
 import {
-  dkgAuthTokenPath,
+  dkgAuthTokenPath, validateAssertionName, validateSubGraphName,
   FAUCET_WALLETS_PER_REQUEST,
   getFundableWalletAddresses,
   requestFaucetFunding,
@@ -109,6 +109,7 @@ interface LocalQueryFlags {
   workingMemory?: boolean;
   includeSharedMemory?: boolean;
   assertionName?: string;
+  assertionOwner?: string;
   subGraphName?: string;
 }
 
@@ -119,6 +120,17 @@ function localQueryScope(contextGraph: string | undefined, opts: LocalQueryFlags
   if (opts.subGraphName !== undefined && (!opts.assertionName || !opts.subGraphName.trim())) {
     throw new Error('--sub-graph-name requires --assertion-name and a nonempty name');
   }
+  if (opts.assertionName) {
+    const name = validateAssertionName(opts.assertionName);
+    if (!name.valid) throw new Error('--assertion-name ' + name.reason);
+  }
+  if (opts.subGraphName) {
+    const name = validateSubGraphName(opts.subGraphName);
+    if (!name.valid) throw new Error('--sub-graph-name ' + name.reason);
+  }
+  if (opts.assertionOwner !== undefined && (!opts.assertionName || !/^[A-Za-z0-9]+$/.test(opts.assertionOwner))) {
+    throw new Error('--assertion-owner requires --assertion-name and a wallet address or peer ID');
+  }
   if (opts.workingMemory && (!contextGraph || contextGraph === 'all')) {
     throw new Error('--working-memory requires one context graph');
   }
@@ -126,6 +138,7 @@ function localQueryScope(contextGraph: string | undefined, opts: LocalQueryFlags
     ? {
       view: 'working-memory',
       ...(opts.assertionName ? { assertionName: opts.assertionName, useCallerWallet: true } : {}),
+      ...(opts.assertionOwner ? { agentAddress: opts.assertionOwner } : {}),
       ...(opts.subGraphName ? { subGraphName: opts.subGraphName } : {}),
     }
     : { includeSharedMemory: Boolean(opts.includeSharedMemory) };
@@ -215,6 +228,7 @@ program
   .option('-f, --file <path>', 'File containing SPARQL query')
   .option('--assertion-name <name>', 'Limit --working-memory to one assertion in the graph root or selected sub-graph')
   .option('--sub-graph-name <name>', 'Select the registered sub-graph for --assertion-name')
+  .option('--assertion-owner <identity>', 'Read the named assertion under an explicit wallet address or peer ID')
   .addOption(new Option('--working-memory', 'Read the authenticated agent’s drafts in a single context graph')
     .conflicts('includeSharedMemory'))
   .option('--include-shared-memory', 'Include shared (unpublished) memory in the query - use for data promoted through the KA lifecycle before on-chain registration')

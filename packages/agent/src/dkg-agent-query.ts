@@ -588,7 +588,8 @@ export class QueryMethods extends DKGAgentBase {
     const agentAddressStr =
       opts.agentAddress
       ?? (opts.view === 'working-memory' && callerAgentAddressStr
-        ? (callerIsDefaultAgent && this.peerId ? this.peerId : callerAgentAddressStr)
+        ? (callerIsDefaultAgent && this.peerId && !(opts.assertionName && opts.useCallerWallet === true)
+          ? this.peerId : callerAgentAddressStr)
         : undefined);
     if (
       opts.view === 'working-memory' &&

@@ -29,6 +29,14 @@ it('rejects ambiguous scope before I/O and preserves separate working and shared
     await expect(run('agent-context', '--assertion-name', 'chat-turns', '-q', 'ASK {}')).rejects.toThrow('invalid arguments');
     await expect(run('agent-context', '--working-memory', '--assertion-name', ' ', '-q', 'ASK {}')).rejects.toThrow('invalid arguments');
     await expect(run('agent-context', '--working-memory', '--sub-graph-name', 'code', '-q', 'ASK {}')).rejects.toThrow('invalid arguments');
+    for (const [flag, args] of [
+      ['--assertion-name', ['--assertion-name', 'bad/name']],
+      ['--sub-graph-name', ['--assertion-name', 'ok', '--sub-graph-name', '_reserved']],
+      ['--assertion-owner', ['--assertion-name', 'ok', '--assertion-owner', 'bad/name']],
+    ] as const) {
+      await expect(run('agent-context', '--working-memory', ...args, '-q', 'ASK {}')).rejects.toThrow('invalid arguments');
+      expect(error.mock.calls.at(-1)?.join(' ')).toContain(flag);
+    }
     expect(connect).not.toHaveBeenCalled();
     await run('agent-context', '--working-memory', '-q', 'ASK {}');
     expect(query).toHaveBeenCalledTimes(1);

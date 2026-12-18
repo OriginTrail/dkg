@@ -656,9 +656,8 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
           includeSharedMemoryMeta,
           view,
           semantics,
-          // Legacy named reads default to the peer. Only opt in with the authenticated wallet.
-          agentAddress: agentAddress === undefined && view === 'working-memory' && assertionName
-            && parsed.useCallerWallet === true ? callerAgentAddress : agentAddress,
+          agentAddress,
+          useCallerWallet: parsed.useCallerWallet === true,
           verifiedGraph,
           assertionName,
           subGraphName,

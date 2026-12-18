@@ -103,7 +103,7 @@ export const CHANNELS = [
 
 export type Channel = (typeof CHANNELS)[number];
 
-export function createPersistTurnFixture(legacyPeerHome?: string) {
+export function createPersistTurnFixture(dataDir?: string, resolveOwner = resolveMemoryAgentAddress) {
   let agent: DKGAgent;
   let memoryManager: ChatMemoryManager;
   let agentAddress: string;
@@ -114,7 +114,7 @@ export function createPersistTurnFixture(legacyPeerHome?: string) {
   async function start(): Promise<void> {
     agent = await DKGAgent.create({
       name: 'OpenClawPersistTurnE2E',
-      dataDir: legacyPeerHome,
+      dataDir,
       listenHost: '127.0.0.1',
       nodeRole: 'edge',
       chainAdapter: new MockChainAdapter(),
@@ -123,7 +123,7 @@ export function createPersistTurnFixture(legacyPeerHome?: string) {
     try {
       await agent.start();
 
-      agentAddress = legacyPeerHome ? agent.peerId : resolveMemoryAgentAddress(agent);
+      agentAddress = resolveOwner(agent);
       ({ manager: memoryManager } = buildChatMemoryStack({
         agent,
         emitMemoryGraphChanged: () => {},

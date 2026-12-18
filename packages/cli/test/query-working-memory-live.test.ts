@@ -74,28 +74,29 @@ function namedCli(node: LiveDaemon, token: string, contextGraph: string, name: s
 }
 
 const called = 'guide-called-cli';
-async function guideExample(example: 'operator' | 'agent', token?: string, sparql = request.sparql, inherited?: string) {
+async function guideExample(example: 'operator' | 'agent', token?: string, sparql = request.sparql, inherited?: string, owner?: string, target = daemon) {
   const root = resolve(import.meta.dirname, '../../..');
   const script = join(root, 'docs/use-dkg/working-memory/read-' + example + '-working-memory.sh');
-  expect(existsSync(join(daemon.home, 'auth.token'))).toBe(true);
-  const env = { ...process.env, CONTEXT_GRAPH: graph, SPARQL: sparql, DKG_HOME: daemon.home, DKG_API_PORT: 'home',
+  expect(existsSync(join(target.home, 'auth.token'))).toBe(true);
+  const env = { ...process.env, CONTEXT_GRAPH: graph, SPARQL: sparql, DKG_HOME: target.home, DKG_API_PORT: 'home',
     DKG_TEST_ENTRY: resolve(import.meta.dirname, '../dist/cli.js'), AGENT_TOKEN: example === 'agent' ? token : undefined,
-    DKG_OPERATOR_TOKEN: example === 'operator' ? token : undefined, DKG_AUTH_TOKEN: inherited };
+    DKG_OPERATOR_TOKEN: example === 'operator' ? token : undefined, DKG_AUTH_TOKEN: inherited, DKG_CHAT_OWNER: owner };
   const wrapper = `dkg() { echo ${called} >&2; node "$DKG_TEST_ENTRY" "$@"; }`;
   return promisify(execFile)('sh', ['-c', wrapper + '\n. "$1"', 'sh', script], { cwd: root, env, timeout: 30_000 });
 }
 
 async function seedPeerChat(home: string) {
-  const legacy = createPersistTurnFixture(home);
+  const legacy = createPersistTurnFixture(home, node => node.peerId);
   await legacy.start();
   try {
     const { agent } = legacy;
     const legacyPeer = agent.peerId;
+    // Register after writer setup but before its first turn. The writer keeps its startup identity.
+    const { authToken: walletToken } = await agent.registerAgent('wallet-owner', { framework: 'test' });
     const payload = turn('openclaw:dkg-ui:' + randomUUID(), randomUUID(), { assistantReply: 'legacy reply' });
     expect((await legacy.persistTurn(payload)).status).toBe(200);
     const chat = await agent.assertion.query('agent-context', 'chat-turns', { agentAddress: legacyPeer });
     const graph = contextGraphAssertionUri('agent-context', legacyPeer, 'chat-turns');
-    const { authToken: walletToken } = await agent.registerAgent('wallet-owner', { framework: 'test' });
     const registry = DKGAgent.AGENT_SYSTEM_GRAPH;
     const agents = await readExactGraph(agent.store, registry, {
       expectedQuadCount: await agent.store.countQuads(registry), outputGraph: registry,
@@ -134,7 +135,11 @@ it('preserves legacy named reads while the CLI selects the authenticated wallet 
     expect(walletToken.length).toBeGreaterThan(0);
     const replies = async (target: Scope) =>
       (await select(wallet, 'agent-context', documentedChatQuery, target)).map(row => row.reply);
+    const history = await guideExample('operator', migrated.token, undefined, undefined, legacyPeer, migrated);
+    expect(history.stdout).toContain('legacy reply');
+    expect(history.stdout).not.toContain('wallet reply');
     expect(await replies(scope)).toEqual(['"legacy reply"']);
+    expect(await replies({ ...scope, useCallerWallet: false })).toEqual(['"legacy reply"']);
     expect(await replies({ ...scope, useCallerWallet: true })).toEqual(['"wallet reply"']);
     expect(await replies({ ...scope, useCallerWallet: true, agentAddress: legacyPeer })).toEqual(['"legacy reply"']);
     const { stdout } = await namedCli(migrated, walletToken, 'agent-context', 'chat-turns', documentedChatQuery);
