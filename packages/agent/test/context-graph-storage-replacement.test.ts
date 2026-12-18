@@ -400,6 +400,23 @@ it('recovers a newer proven slot in a detached SDK read without moving the disco
   expect(facts()).toMatchObject(expected);
 });
 
+it('resets a saved subscription missing from the live map before checkpointing a fork', async () => {
+  const { node, id, subscriptions, boot } = await setup(false, 'same-time');
+  const sub = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
+  await node.persistDiscoveredContextGraphSubscriptionStrict(id, sub);
+  const saved = subscriptions.get(id)!;
+  // A transient boot read omitted the saved intent. It is readable again
+  // during discovery, before subscription rehydration is retried.
+  subscriptions.delete(id);
+  const missing = await boot();
+  subscriptions.set(id, saved);
+  expect(missing.getSubscribedContextGraphs().has(id)).toBe(false);
+  await missing.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(subscriptions.get(id)).toEqual({ ...saved, lastReconciledOrdinal: 0 });
+  expect(missing.getSubscribedContextGraphs().has(id)).toBe(false);
+  expect((await boot()).getSubscribedContextGraphs().get(id)).toMatchObject({ subscribed: true, lastReconciledOrdinal: 0 });
+});
+
 it('installs the saved zero in the active subscription on a same-identity fork', async () => {
   const { node, id, subscriptions } = await setup(false, 'same-time');
   const sub = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
@@ -790,7 +807,7 @@ it('requires a matching hash-pinned row before a continuation can change dispute
   expect(pin.mock.calls.at(-1)?.[1]).toBe(anchorBlockHash);
   expect(await store.load()).toMatchObject({ pending: [retired.contextGraphId], entries: [{ active: true }] });
   pin.mockResolvedValue(inactive);
-  await refresh();
+  await node.refreshContextGraphsFromStorage();
   expect(await store.load()).not.toHaveProperty('pending');
   expect(await store.load()).toMatchObject({ entries: [{ active: false, observedAtHash: anchorBlockHash }] });
   expect(cursor().watermark).toBe(19);

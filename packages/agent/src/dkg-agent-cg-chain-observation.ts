@@ -236,7 +236,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
           const checkpoint = await proveContextGraphReplacement(chain, record, anchor.blockHash, anchor.signal);
           anchor.signal?.throwIfAborted();
           if (checkpoint !== 'replace') return { isNew: false, changed: false,
-            checkpoint: continuity === 'replaced' ? checkpoint : 'skip' };
+            checkpoint: continuity === 'replaced' ? checkpoint : checkpoint === 'defer' ? 'retry' : 'skip' };
         }
         if (continuity === 'same') {
           if (!unchanged()) return { isNew: false, changed: false, checkpoint: 'skip' };

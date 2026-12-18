@@ -68,14 +68,22 @@ export async function resetReplacedGraphProgress<T>({
   const selected = [...new Set([...persisted, ...Object.keys(config.rfc64CatalogExecutionPlan.selectedAuthority)])]
     .map(id => ({ id, nameHash: agent.contextGraphNameCommitment(id) }))
     .filter(({ id, nameHash }) => persisted.has(id) || nameHash === incoming.nameHash || nameHash === previous?.nameHash);
+  // Boot may have missed durable subscriptions. Discover them before
+  // committing the replacement, without activating any dormant intent.
+  const store = config.contextGraphSubscriptionStore;
+  const saved = await store?.loadAll() ?? [];
+  if (!current()) return undefined;
   const subscriptions = new Map([...rows].filter(([, row]) => row.onChainId === incoming.onChainId));
+  const durable = new Map(saved.filter(row => row.onChainId === incoming.onChainId && !subscriptions.has(row.id))
+    .map(row => [row.id, rows.get(row.id)] as const));
   const next = new Map<string, ContextGraphSub>();
-  const targets = new Set([...selected.map(({ id }) => id), ...subscriptions.keys()]);
+  const targets = new Set([...selected.map(({ id }) => id), ...subscriptions.keys(), ...durable.keys()]);
   const release = [...targets].map(id => beginCursorReset(agent, id));
   const rollbackFences: Array<() => void> = [];
   const valid = () => {
     if (!current()) return false;
     for (const [id, row] of subscriptions) if (rows.get(id) !== row) return false;
+    for (const [id, row] of durable) if (rows.get(id) !== row) return false;
     return true;
   };
   try {
@@ -93,7 +101,6 @@ export async function resetReplacedGraphProgress<T>({
       const reset = { ...row, lastReconciledOrdinal: 0, ...(refuted && { onChainId: undefined }) };
       next.set(id, reset);
       rollbackFences.push(fenceSubscriptionReset(row, reset));
-      const store = config.contextGraphSubscriptionStore;
       if (row.subscribed || row.coreHosted) {
         await agent.persistContextGraphSyncStateStrict(id, reset, 'VM reconcile cursor', valid);
       } else if (store) {
@@ -102,6 +109,14 @@ export async function resetReplacedGraphProgress<T>({
       if (!valid()) return undefined;
     }
     if (!valid()) return undefined;
+    for (const id of durable.keys()) {
+      // Re-read inside the existing per-graph write queue. An unsubscribe
+      // or rebind ahead of this operation wins over the earlier snapshot.
+      await resetDormantBinding(agent, store, id, incoming.onChainId, row =>
+        refutesObservedBinding(id, row, incoming, previous?.nameHash,
+          key => row.onChainHash?.toLowerCase() === key.toLowerCase()), valid);
+      if (!valid()) return undefined;
+    }
     // A newly bound subscription must participate in the persisted reset too.
     for (const [id, row] of rows) {
       if (row.onChainId === incoming.onChainId && !subscriptions.has(id)) return undefined;

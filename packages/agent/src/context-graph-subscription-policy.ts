@@ -39,13 +39,15 @@ export function applySubscriptionReset(
 // an existing saved intent, in queue order with unsubscribe and rebind.
 export async function resetDormantBinding(
   agent: DKGAgent, store: ContextGraphSubscriptionStore | undefined,
-  id: string, expected: string | undefined, refuted: boolean, valid: () => boolean = () => true,
+  id: string, expected: string | undefined, refuted: boolean | ((row: ContextGraphSubscriptionRecord) => boolean),
+  valid: () => boolean = () => true,
 ) {
   if (!store || !expected) return;
   await agent.enqueueContextGraphSubscriptionPersistWrite(id, async () => {
     const saved = store.load ? await store.load(id) : (await store.loadAll()).find(record => record.id === id);
     if (valid() && saved?.onChainId === expected && (saved.subscribed || saved.coreHosted)) {
-      await store.save({ ...saved, lastReconciledOrdinal: 0, ...(refuted && { onChainId: undefined }) });
+      const unbind = typeof refuted === 'function' ? refuted(saved) : refuted;
+      await store.save({ ...saved, lastReconciledOrdinal: 0, ...(unbind && { onChainId: undefined }) });
     }
   });
 }
