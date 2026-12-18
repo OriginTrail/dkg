@@ -5,6 +5,8 @@ on:
       - 'docs/**'
       - 'examples/docs/**'
       - 'scripts/docs/**'
+      - 'scripts/lib/turbo-test-inputs.mjs'
+      - 'packages/cli/turbo.json'
       - 'packages/cli/skills/dkg-node/SKILL.md'
       - '.github/workflows/docs.yml'
   workflow_dispatch:

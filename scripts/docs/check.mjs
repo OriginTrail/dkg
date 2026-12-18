@@ -1,5 +1,5 @@
 import { sharedTestInputs } from '../lib/turbo-test-inputs.mjs';
-import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { resolve, dirname, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,17 +18,17 @@ const linksUnpublishedPage = (page, rel) =>
 
 // These fixtures are executed by the CLI suite. Neither Turbo task can
 // serve as the inventory for the other when both omit the same file.
-const workingMemoryFixtures = [
-  'chat-working-memory.rq', 'read-agent-working-memory.json',
-  'read-agent-working-memory.sh', 'read-operator-working-memory.sh',
-];
 const exampleInputs = (task, directory) => sharedTestInputs(root, 'cli', task).filter(path => path.startsWith(directory));
 const requiredExamples = new Map();
 for (const [guide, directory] of [
   ['docs/use-dkg/publish-and-query.md', 'docs/use-dkg/working-memory/'],
 ]) {
   const examples = exampleInputs('test', directory);
-  for (const file of workingMemoryFixtures) {
+  const folder = resolve(root, directory);
+  const fixtures = existsSync(folder) ? readdirSync(folder, { withFileTypes: true, recursive: true }) : [];
+  for (const entry of fixtures) {
+    if (!entry.isFile() || entry.name.startsWith('.')) continue;
+    const file = posix(relative(folder, resolve(entry.parentPath, entry.name)));
     if (!examples.includes(directory + file)) failures.push(guide + ' missing CLI test input ' + directory + file);
   }
   if (JSON.stringify(examples) !== JSON.stringify(exampleInputs('test:coverage', directory))) {

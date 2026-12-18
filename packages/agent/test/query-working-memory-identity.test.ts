@@ -247,19 +247,29 @@ it('keeps named wallet resolution on the bounded request lane and cancels before
   Object.assign(agent, { queryEngine: new DKGQueryEngine(agent.store) });
   const controller = new AbortController();
   const original = agent.store.query.bind(agent.store);
+  const predicate = 'urn:cancel-check:caller-predicate';
+  const query = 'SELECT ?s WHERE { ?s <' + predicate + '> ?o }';
+  const options = { contextGraphId: 'named-drafts', view: 'working-memory', agentAddress: A,
+    assertionName: 'notes', callerAgentAddress: A, priority: 'background' } as const;
+  await agent.store.insert([{
+    graph: contextGraphAssertionUri(options.contextGraphId, A, 'notes'),
+    subject: 'urn:allowed', predicate, object: '"ok"',
+  }]);
   let entered!: () => void;
   const start = new Promise<void>(resolve => { entered = resolve; });
   const reads = vi.spyOn(agent.store, 'query').mockImplementation(async (sparql, options) => {
-    if (!sparql.includes('/ontology/kaId>')) return original(sparql, options);
+    if (!sparql.includes('/ontology/kaId>') || options?.signal !== controller.signal) return original(sparql, options);
     entered();
     return new Promise((_, reject) => options?.signal?.addEventListener('abort', () => reject(options.signal?.reason), { once: true }));
   });
-  const result = agent.query(sparql, { contextGraphId: 'named-drafts', view: 'working-memory', agentAddress: A,
-    assertionName: 'notes', callerAgentAddress: A, priority: 'background', signal: controller.signal });
+  const result = agent.query(query, { ...options, signal: controller.signal });
   await start;
   expect(reads.mock.calls.at(-1)?.[1]).toMatchObject({ signal: controller.signal, priority: 'background',
     maxResponseBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES, maxLiteralHydrationBytes: QUERY_CATALOG_MAX_RESPONSE_BYTES });
   controller.abort(new Error('cancelled named read'));
   await expect(result).rejects.toBe(controller.signal.reason);
-  expect(reads.mock.calls.some(([text]) => text.includes('SELECT ?s WHERE'))).toBe(false);
+  const executed = () => reads.mock.calls.some(([text]) => text.includes(predicate));
+  expect(executed()).toBe(false);
+  expect((await agent.query(query, options)).bindings).toEqual([{ s: 'urn:allowed' }]);
+  expect(executed()).toBe(true);
 });

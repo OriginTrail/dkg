@@ -1,9 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-import { expect, it } from 'vitest';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { randomUUID } from 'node:crypto';
+import { expect, it, onTestFinished } from 'vitest';
+import { BlazegraphNamespaceManager, BlazegraphStore, OxigraphStore,
+  blazegraphNamespaceApiUrlFromSparqlEndpoint } from '@origintrail-official/dkg-storage';
 import { assertionLifecycleUri, assertionScopedGraphUri, contextGraphAssertionUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
 import { createStoreReadLane } from '../src/query-store-read-context.js';
 import { resolveNamedDraft } from '../src/working-memory-route.js';
+
+async function openStore() {
+  const endpoint = process.env.BLAZEGRAPH_TEST_URL;
+  if (!endpoint && process.env.DKG_REQUIRE_BLAZEGRAPH === '1') throw new Error('Blazegraph CI endpoint is required');
+  if (!endpoint || process.env.DKG_LARGE_CATALOG_ENGINE === 'oxigraph') return new OxigraphStore();
+  const manager = new BlazegraphNamespaceManager({
+    namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(endpoint),
+  });
+  const handles = await manager.acquireMany([`named-draft-${randomUUID()}`]);
+  onTestFinished(async () => { await manager.disposeAll(handles, { reconcileAttempts: 3 }); });
+  return new BlazegraphStore(handles[0]!.sparqlUrl);
+}
 
 const id = 'CaseSensitive', sub = 'code', name = 'Notes';
 const wallet = '0x' + 'Ab'.repeat(20);
@@ -12,7 +26,7 @@ const graph = contextGraphMetaUri(id);
 const ka = 'http://dkg.io/ontology/kaId';
 
 it('resolves a unique historical spelling only within the same graph, subgraph and name', async () => {
-  const store = new OxigraphStore();
+  const store = await openStore();
   try {
     const subject = assertionLifecycleUri(id, lower, name, sub);
     const storedName = { graph, subject, predicate: 'http://dkg.io/ontology/assertionName', object: '"Notes"' };
@@ -35,7 +49,7 @@ it('resolves a unique historical spelling only within the same graph, subgraph a
 });
 
 it('rejects malformed KA numbers on the exact lifecycle', async () => {
-  const store = new OxigraphStore();
+  const store = await openStore();
   try {
     const subject = assertionLifecycleUri(id, wallet, name, sub);
     const read = () => resolveNamedDraft(createStoreReadLane(store, undefined), id, wallet, name, sub);
@@ -47,7 +61,7 @@ it('rejects malformed KA numbers on the exact lifecycle', async () => {
 });
 
 it('collapses equivalent KA literals before bounding conflicting allocations', async () => {
-  const store = new OxigraphStore();
+  const store = await openStore();
   try {
     const subject = assertionLifecycleUri(id, wallet, name, sub);
     const read = () => resolveNamedDraft(createStoreReadLane(store, undefined), id, wallet, name, sub);

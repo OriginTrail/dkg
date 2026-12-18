@@ -69,6 +69,14 @@ function namedCli(node: LiveDaemon, token: string, contextGraph: string, name: s
   ], { env: { ...process.env, DKG_HOME: node.home, DKG_API_PORT: 'home', DKG_AUTH_TOKEN: token }, timeout: 30_000 });
 }
 
+it('passes option-like graph names as positional arguments in the agent guide', async () => {
+  const script = resolve(import.meta.dirname, '../../../docs/use-dkg/working-memory/read-agent-working-memory.sh');
+  const { stdout } = await promisify(execFile)('sh', ['-c', 'dkg() { printf "%s\\n" "$@"; }; . "$1"', 'sh', script], {
+    env: { ...process.env, CONTEXT_GRAPH: '-notes', SPARQL: 'ASK {}', AGENT_TOKEN: 'test' },
+  });
+  expect(stdout.trim().split('\n')).toEqual(['query', '--working-memory', '-q', 'ASK {}', '--', '-notes']);
+});
+
 const called = 'guide-called-cli';
 async function guideExample(example: 'operator' | 'agent', {
   token, sparql = request.sparql, inherited, owner, target = daemon, subgraph,
@@ -207,7 +215,9 @@ describe('registered agent drafts', () => {
 
   it('keeps two admitted callers isolated and rejects an unknown bearer', async () => {
     expect(await read(daemon, second, { view, agentAddress: bob.agentAddress })).toEqual([{ p: 'urn:note', o: '"second"' }]);
-    expect(await read(alice, first, { view })).toHaveLength(1);
+    const unnamed = await read(alice, first, { view });
+    expect(unnamed).toHaveLength(1);
+    expect(await read(alice, first, { view, assertionName: '' })).toEqual(unnamed);
     expect(await read(bob, second, { view })).toHaveLength(1);
     expect(await read(bob, second, { view, agentAddress: bob.agentAddress })).toHaveLength(1);
     expect(await read(alice, first, { view, agentAddress: alice.agentAddress })).toHaveLength(1);

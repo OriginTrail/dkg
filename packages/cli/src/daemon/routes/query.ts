@@ -535,7 +535,8 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
     const view = parsed.view;
     const agentAddress = parsed.agentAddress;
     const verifiedGraph = parsed.verifiedGraph;
-    const assertionName = parsed.assertionName;
+    // Older clients serialize an unselected draft as the empty string.
+    const assertionName = parsed.assertionName === '' ? undefined : parsed.assertionName;
     if (assertionName !== undefined) {
       if (typeof assertionName !== 'string') return jsonResponse(res, 400, { error: 'assertionName must be a string' });
       const validation = validateAssertionName(assertionName);

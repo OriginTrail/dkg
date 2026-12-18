@@ -137,6 +137,9 @@ test('guide examples use resolved paths and must all be linked', t => {
   f.write('packages/cli/turbo.json', JSON.stringify(incomplete));
   assert.match(f.run().stderr, /missing CLI test input .*chat-working-memory/);
   const extra = '$TURBO_ROOT$/docs/use-dkg/working-memory/extra.rq';
+  f.write('docs/use-dkg/working-memory/extra.rq', 'ASK {}');
+  f.write('packages/cli/turbo.json', JSON.stringify(config));
+  assert.match(f.run().stderr, /missing CLI test input .*extra.rq/);
   config.tasks.test.inputs.push(extra);
   f.write('packages/cli/turbo.json', JSON.stringify(config));
   assert.match(f.run().stderr, /test and coverage examples differ/);
