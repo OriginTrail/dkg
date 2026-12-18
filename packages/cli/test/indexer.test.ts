@@ -208,9 +208,40 @@ describe('indexRepository', () => {
       await write(join(repoRoot, 'pnpm-workspace.yaml'),
         `packages: ['packages/outer', 'packages/outer/inner', '!${exclusion}']`);
       const { quads } = await indexRepository(repoRoot);
-      expect(quads.some(q => q.object === 'pkg:outer')).toBe(false);
+      expect(quads.filter(q => q.object.endsWith('#Package')).map(q => q.subject))
+        .toEqual(exclusion === 'packages/outer' ? ['pkg:inner'] : ['pkg:outer']);
       expect(quads.some(q => q.subject.endsWith('/child.ts'))).toBe(exclusion === 'packages/outer');
     }
+  });
+
+  it('mirrors the declared package source directory under a workspace rooted at src', async () => {
+    const member = 'src/plugins/app';
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['src/plugins/*']");
+    await write(join(repoRoot, member, 'package.json'), '{"name":"plugin"}');
+    await write(join(repoRoot, member, 'src/main.ts'), 'export const feature = true;');
+    await write(join(repoRoot, member, 'test/main.test.ts'), 'export const check = true;');
+    await write(join(repoRoot, 'test/plugins/app/src/main.test.ts'), 'export const unrelated = true;');
+    const { quads } = await indexRepository(repoRoot);
+    expect(quads.filter(q => q.predicate.endsWith('#testFile') && q.subject === 'file:' + member + '/src/main.ts')
+      .map(q => q.object)).toEqual(['file:' + member + '/test/main.test.ts']);
+  });
+
+  it.each([true, false])('keeps historical root IDs independent of a linked member owner (legacy %s)', async legacyRootIds => {
+    await write(join(repoRoot, 'package.json'), '{"name":"root"}');
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['.', 'packages/library']");
+    await write(join(repoRoot, 'index.ts'), "import './src/main';");
+    const lib = join(repoRoot, 'packages/library');
+    await write(join(lib, 'package.json'), '{"name":"library"}');
+    await write(join(lib, 'lib/main.ts'), 'export function main() {}');
+    await symlink(join(lib, 'lib'), join(repoRoot, 'src'), 'junction');
+    const { quads } = await indexRepository(repoRoot, { legacyRootIds });
+    const path = legacyRootIds ? 'src/main.ts' : 'packages/library/lib/main.ts';
+    expect(quads.filter(q => q.object.endsWith('#CodeModule') && q.subject.endsWith('/main.ts'))
+      .map(q => q.subject)).toEqual(['file:' + path]);
+    expect(quads.some(q => q.subject === 'file:' + path && q.predicate.endsWith('#containedIn') && q.object === 'pkg:library')).toBe(true);
+    expect(quads.some(q => q.subject === 'symbol:' + path + '/fn/main' && q.object.endsWith('#Function'))).toBe(true);
+    expect(quads.filter(q => q.predicate.endsWith('#imports') && q.subject.endsWith('index.ts'))
+      .map(q => q.object)).toEqual(['file:' + path]);
   });
 
   it('keeps logical sibling tests writable even for a redirected workspace src', async () => {

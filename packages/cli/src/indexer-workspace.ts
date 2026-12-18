@@ -137,7 +137,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   }
 
   // Enumerate checked links in the same deterministic order as physical roots.
-  const plan: { owner: string; start: string; logicalRoot?: string; direct: boolean; singleFile?: boolean; sourceTree?: boolean; routes: ReadonlyMap<string, T> }[] = [];
+  const plan: { owner: string; start: string; logicalRoot?: string; legacyRoot?: string; direct: boolean; singleFile?: boolean; sourceTree?: boolean; routes: ReadonlyMap<string, T> }[] = [];
   async function boundary(candidate: string, owner: string) {
     if (candidate === owner) return false;
     if (visited.has(candidate)) return true;
@@ -188,7 +188,10 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     // Older indexers entered a declared source root under its logical name.
     // Nested links were never historical roots, and cannot rename their targets.
     const logicalRoot = !nestedContract && owner === dir && canonical !== scanRoot ? scanRoot : undefined;
-    plan.push({ owner, start: canonical, logicalRoot, singleFile, direct: false, sourceTree: nestedContract || route === 'contracts', routes });
+    // A root source link can cross into a selected member's lib/. Keep
+    // its published spelling separate from physical ownership and imports.
+    const legacyRoot = !nestedContract && dir === repoRoot && owner !== dir ? scanRoot : undefined;
+    plan.push({ owner, start: canonical, logicalRoot, legacyRoot, singleFile, direct: false, sourceTree: nestedContract || route === 'contracts', routes });
   }
   const entryRoutes = new Map<string, T>();
   for (const routes of roots.values()) for (const [extension, extractor] of routes) entryRoutes.set(extension, extractor);
@@ -216,8 +219,8 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   }
   // New checked aliases can append routes while walking a contract tree.
   // Finish that traversal before exposing the resolver to any consumer.
-  const discovered = new Map<string, { file: string; owner: string; extractor: T; declaredPath?: string }>();
-  for (const { start, logicalRoot, owner, direct, sourceTree, routes, singleFile } of plan) {
+  const discovered = new Map<string, { file: string; owner: string; extractor: T; declaredPath?: string; legacyPath?: string }>();
+  for (const { start, logicalRoot, legacyRoot, owner, direct, sourceTree, routes, singleFile } of plan) {
     const links: string[] = [];
     const files = singleFile ? [start] : walkFiles(start, routes, async (candidate, entries) => {
       if (candidate === owner || !entries.some(entry => entry.name === 'package.json')) return false;
@@ -230,6 +233,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     for await (const file of files) {
       const source = discovered.get(file) ?? { file, owner, extractor: routes.get(extname(file))! };
       if (logicalRoot && source.owner === owner) source.declaredPath ??= join(logicalRoot, relative(start, file));
+      if (legacyRoot && source.owner === owner) source.legacyPath ??= join(legacyRoot, relative(start, file));
       discovered.set(file, source);
     }
     // Only discovery extends the work list, after the current walk ends.

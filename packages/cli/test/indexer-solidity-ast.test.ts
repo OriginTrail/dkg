@@ -533,6 +533,13 @@ describe('indexSolidityBuildInfo', () => {
       expect(JSON.stringify(quads)).not.toContain('sibling.ts');
       if (solidityAst) expect(quads.filter(q => q.predicate === pred('calls')).map(q => q.object))
         .toContain('symbol:' + prefix + '.sol/Token.sol/fn/_debit#60');
+      if (solidityAst) {
+        const legacy = await indexRepository(root, { solidityAst, legacyRootIds: true });
+        const callee = 'symbol:contracts/Token.sol/fn/_debit#60';
+        expect(legacy.quads.filter(q => q.object === typeOf('CodeModule')).map(q => q.subject)).toEqual(['file:contracts/Token.sol']);
+        expect(legacy.quads.filter(q => q.subject === callee && q.object === typeOf('Function'))).toHaveLength(1);
+        expect(legacy.quads.filter(q => q.predicate === pred('calls')).map(q => q.object)).toContain(callee);
+      }
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 

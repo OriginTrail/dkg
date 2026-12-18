@@ -137,16 +137,16 @@ async function indexPackages(repoRoot: string, options: IndexOptions) {
 // ---------------------------------------------------------------------------
 
 function addTestFile(quads: Quad[], identity: SourceIdentity, resolveTarget: ResolveTarget, graph: string) {
-  const { repoRoot, declaredPath, moduleUri } = identity;
-  const rel = relative(repoRoot, declaredPath).split(sep).join('/');
-  const sibling = rel.replace(/(^|\/)src\//, '$1test/');
+  const { owner, declaredPath, moduleUri } = identity;
+  const rel = relative(owner.dir, declaredPath).split(sep).join('/');
+  const sibling = rel.replace(/^src\//, 'test/');
   const ext = extname(rel);
   const candidates: string[] = [];
   for (const path of new Set([sibling, rel])) {
     const base = path.slice(0, -ext.length);
     if (ext === '.py') {
       candidates.push(base + '_test.py', base + '.test.py');
-      if (path === sibling) candidates.push(rel.replace(/(^|\/)src\//, '$1tests/'));
+      if (path === sibling) candidates.push(rel.replace(/^src\//, 'tests/'));
     } else {
       const plain = ext.startsWith('.ts') ? '.ts' : '.js';
       for (const suffix of new Set([ext, plain])) candidates.push(base + '.test' + suffix, base + '.spec' + suffix);
@@ -154,7 +154,7 @@ function addTestFile(quads: Quad[], identity: SourceIdentity, resolveTarget: Res
   }
   if (ext === '.mjs' || ext === '.cjs') candidates.push(sibling);
   for (const candidate of candidates) {
-    const file = join(repoRoot, candidate);
+    const file = join(owner.dir, candidate);
     if (candidate === rel || !existsSync(file)) continue;
     const target = resolveTarget(file);
     if (target === moduleUri) continue;
@@ -628,9 +628,9 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   // A compiler unit can reference a selected sibling owned by another package.
   type Source = { identity: SourceIdentity; extractor: LanguageExtractor };
   const sources = new Map<string, Source>();
-  function register(file: string, owner: SourceOwner, extractor: LanguageExtractor, route?: string) {
+  function register(file: string, owner: SourceOwner, extractor: LanguageExtractor, route?: string, legacyPath = route) {
     if (sources.has(file)) return;
-    sources.set(file, { identity: sourceIdentity(repoRoot, file, owner, legacyRootIds ? route : undefined, route), extractor });
+    sources.set(file, { identity: sourceIdentity(repoRoot, file, owner, legacyRootIds ? legacyPath : undefined, route ?? file), extractor });
   }
   // Preserve the public package/language emission order across scan routes.
   const grouped = new Map(packages.map(pkg => [pkg.dir,
@@ -641,7 +641,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   }
   for (const pkg of packages) {
     for (const [extractor, files] of grouped.get(pkg.dir)!) {
-      for (const { file, declaredPath } of files) register(file, pkg, extractor, declaredPath);
+      for (const { file, declaredPath, legacyPath } of files) register(file, pkg, extractor, declaredPath, legacyPath);
     }
   }
 
