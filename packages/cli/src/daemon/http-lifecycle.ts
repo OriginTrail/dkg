@@ -2,7 +2,7 @@ import type { Server, ServerResponse } from 'node:http';
 
 import { resolveWithinAbort } from '@origintrail-official/dkg-core';
 
-type GraphGuard = (id: string, signal: AbortSignal) => Promise<boolean | 'retry'>;
+type GraphGuard = (id: string, signal: AbortSignal, layers?: readonly string[]) => Promise<boolean | 'retry'>;
 
 /** HTTP-layer owner for the daemon's permanent SSE response state. */
 export interface DaemonSseRegistry {
@@ -15,7 +15,7 @@ export interface DaemonSseRegistry {
 }
 
 export function createDaemonSseRegistry(): DaemonSseRegistry {
-  type Frame = { id?: string; message: string; retryKey?: string };
+  type Frame = { id?: string; message: string; retryKey?: string; layers?: readonly string[] };
   type Registration = {
     canRead?: GraphGuard;
     credentialValid?: () => boolean;
@@ -47,7 +47,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
       if (id !== undefined && canRead) {
         const { signal } = registration.lifetime;
         try {
-          const result = await resolveWithinAbort(() => canRead(id, signal), signal);
+          const result = await resolveWithinAbort(() => canRead(id, signal, frame.layers), signal);
           // A VM notification cannot replace a missed SWM refresh for
           // the same graph. Coalesce only equivalent layer selections.
           if (retryKey && !signal.aborted) {
@@ -81,20 +81,21 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
       frames.shift();
     }
   }
-  function enqueue(response: ServerResponse, registration: Registration, message: string, id?: string, retryKey?: string) {
+  function enqueue(response: ServerResponse, registration: Registration, message: string, id?: string, retryKey?: string, layers?: readonly string[]) {
     if (id !== undefined && !registration.canRead) return;
     if (registration.frames.length >= 128) {
       retire(response, registration, true);
       return;
     }
-    const count = registration.frames.push({ id, message, retryKey });
+    const count = registration.frames.push({ id, message, retryKey, layers });
     if (count === 1) void deliver(response, registration);
   }
   return {
     get size() { return responses.size; },
     broadcastGraph(id, message, layers) {
-      const retryKey = JSON.stringify([id, layers?.slice().sort() ?? message]);
-      for (const [response, registration] of responses) enqueue(response, registration, message, id, retryKey);
+      const selection = layers?.slice().sort();
+      const retryKey = JSON.stringify([id, selection ?? message]);
+      for (const [response, registration] of responses) enqueue(response, registration, message, id, retryKey, selection);
     },
     add(response, canRead, credentialValid) {
       const existing = responses.get(response);
@@ -107,10 +108,10 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
         // bypass the ordered queue while waiting for a guard or drain.
         if (registration.frames.length) return;
         enqueue(response, registration, ': heartbeat\n\n');
-        for (const [key, { id, message }] of registration.pending) {
+        for (const [key, { id, message, layers }] of registration.pending) {
           if (registration.frames.length >= 128 || registration.lifetime.signal.aborted) break;
           registration.pending.delete(key);
-          enqueue(response, registration, message, id, key);
+          enqueue(response, registration, message, id, key, layers);
         }
       }, 30_000);
       registration.heartbeat.unref?.();

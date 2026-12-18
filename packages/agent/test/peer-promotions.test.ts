@@ -78,7 +78,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
       row: { sealDigest: 'replayed' }, scope: { authorAddress },
       payload: { kaUal: 'urn:ka:40', assertionVersion: '1', assertionFinalizedAt: time(49) },
     }] as never));
-    const events = await readPeerPromotions({
+    const loadFeed = () => readPeerPromotions({
       store, peerId: '12D3own', keepsContextGraphLocally: () => true, contextGraphExists: async () => true,
       resolveContextGraphReadAuthority: async () => ({
         outcome: 'allowed', source: 'rfc64-public', reason: 'accepted-public-policy', grantScope: 'public', metadataBootstrap: 'eligible',
@@ -87,10 +87,18 @@ it('keeps the newest 40 distinct operations at their share times without duplica
       assertSharedMemoryQueryReadinessV1: () => {},
       query: (sparql, opts) => engine.query(sparql, opts as never),
     }, {} as never, contextGraphId);
+    const events = await loadFeed();
     expect(catalog).toHaveBeenCalledOnce();
     // Ensure lookup errors cannot masquerade as successful deduplication
     // via the feed's partial-success fallback.
     await expect(catalog.mock.results[0]!.value).resolves.toEqual([]);
+    catalog.mockImplementationOnce(async (_p, _s, _id, _signal, eligible) => eligible!([{
+      row: { sealDigest: 'successor' }, scope: { authorAddress },
+      payload: { kaUal: 'urn:ka:40', assertionVersion: '2', assertionFinalizedAt: time(49) },
+    }] as never));
+    const updated = await loadFeed();
+    expect(updated[0]).toMatchObject({ subjectUri: 'urn:ka:40', eventUri: 'urn:dkg:catalog-promotion:successor' });
+    expect(updated.slice(1, 3)).toEqual(events.slice(0, 2));
     catalog.mockRestore();
     // Two distinct workspace operations remain, neither redated by replay.
     expect(events.slice(0, 2).map(e => new Date(e.publishedAt).toISOString())).toEqual([time(41), time(40)]);
@@ -127,7 +135,7 @@ it('keeps healthy and legacy rows and only filters matching local inventory seal
   };
   const observe = (signal?: AbortSignal) => readPeerPromotions(reader, persistence as never, 'scope', undefined, signal);
   try {
-    vi.spyOn(heads, 'loadRfc64OperationalAppliedHeadsV1').mockResolvedValue(fixtures as never);
+    vi.spyOn(heads, 'loadAppliedHeadSnapshot').mockResolvedValue({ heads: fixtures, failedGraphs: [] } as never);
     vi.spyOn(catalogs, 'loadExactAppliedCatalogRowsV1').mockImplementation(async (_store, _head, scope) => {
       const index = fixtures.findIndex(f => f.scope.authorAddress === scope.authorAddress);
       if (index === 0) throw new Error('bad bucket');
@@ -186,7 +194,7 @@ it('isolates graph heads and retries inventory and bucket failures without a new
   const observe = async (id = 'allowed') => (await readPeerPromotions(reader as never, persistence as never, id, authorAddress))
     .map(event => event.eventUri);
   try {
-    const inventory = vi.spyOn(heads, 'loadRfc64OperationalAppliedHeadsV1').mockResolvedValue(fixtures as never);
+    const inventory = vi.spyOn(heads, 'loadAppliedHeadSnapshot').mockResolvedValue({ heads: fixtures, failedGraphs: [] } as never);
     const load = vi.spyOn(catalogs, 'loadExactAppliedCatalogRowsV1').mockImplementation(async (_store, _head, scope) =>
       [{ sealDigest: scope.contextGraphId }] as never);
     vi.spyOn(seals, 'readCatalogSeals').mockImplementation(async (_store, requests) =>
@@ -231,7 +239,7 @@ it('revalidates just the newest live window across large unchanged author catalo
     swmAuthorInventory: { readSwmAuthorInventoryRowV1: () => undefined },
   };
   try {
-    vi.spyOn(heads, 'loadRfc64OperationalAppliedHeadsV1').mockResolvedValue(authors as never);
+    vi.spyOn(heads, 'loadAppliedHeadSnapshot').mockResolvedValue({ heads: authors, failedGraphs: [] } as never);
     const load = vi.spyOn(catalogs, 'loadExactAppliedCatalogRowsV1').mockImplementation(async (_store, _head, scope) => {
       const author = authors.findIndex(f => f.scope.authorAddress === scope.authorAddress);
       return Array.from({ length: authors[author].verifiedHead === successor ? 513 : 512 }, (_, i) => ({ sealDigest: String(3 * i + author) })) as never;
@@ -296,6 +304,10 @@ it('revalidates just the newest live window across large unchanged author catalo
     const controller = new AbortController();
     read.mockImplementationOnce(async () => { controller.abort(new Error('cancelled')); throw controller.signal.reason; });
     await expect(feed(controller.signal)).rejects.toThrow('cancelled');
+    read.mockRejectedValueOnce(new Error('catalog offline'));
+    await expect(readPeerPromotions(reader as never, persistence as never, 'scope', undefined, undefined, 'complete'))
+      .rejects.toMatchObject({ code: 'CATALOG_HEAD_UNAVAILABLE' });
+    expect(await feed()).toEqual(replay);
     read.mockRejectedValue(new Error('catalog offline'));
     expect((await feed()).map(row => row.eventUri)).toEqual(replay.slice(0, 39).map(row => row.eventUri).concat('urn:op:39'));
   } finally { vi.restoreAllMocks(); }

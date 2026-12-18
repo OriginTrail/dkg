@@ -78,20 +78,25 @@ type Reader = Pick<DKGAgent, 'peerId'> & Parameters<typeof denyUnheldContextGrap
   resolveContextGraphReadAuthority: OmitThisParameter<DKGAgent['resolveContextGraphReadAuthority']>;
 };
 
+export async function admitPromotionRead(
+  agent: Reader, contextGraphId: string, callerAgentAddress?: string, signal?: AbortSignal,
+): Promise<boolean> {
+  signal?.throwIfAborted();
+  const authority = await agent.resolveContextGraphReadAuthority(contextGraphId, {
+    callerAgentAddress, signal, allowSubscriptionFallback: false, authorityReadMode: 'finalized-index',
+  });
+  const scoped = await denyUnheldContextGraphRead(agent, contextGraphId, authority, { signal, accessDenied: 'error' });
+  return admitScopedSharedMemoryRead(agent, contextGraphId, scoped, callerAgentAddress, signal, 'feed');
+}
+
 /** The local applied head pins the signed bucket and seal digest. A replicated
  * metadata assertion alone cannot manufacture a verified catalog promotion.
  * Read on demand so an upgrade or transient read failure needs no new head. */
 export async function readPeerPromotions(
   agent: Reader, persistence: Rfc64PersistenceV1 | null | undefined, contextGraphId: string, callerAgentAddress?: string, signal?: AbortSignal,
+  completeness: 'partial' | 'complete' = 'partial',
 ): Promise<PeerPromotion[]> {
-  const admitted = async () => {
-    signal?.throwIfAborted();
-    const authority = await agent.resolveContextGraphReadAuthority(contextGraphId, {
-      callerAgentAddress, signal, allowSubscriptionFallback: false, authorityReadMode: 'finalized-index',
-    });
-    const scoped = await denyUnheldContextGraphRead(agent, contextGraphId, authority, { signal, accessDenied: 'error' });
-    return admitScopedSharedMemoryRead(agent, contextGraphId, scoped, callerAgentAddress, signal, 'feed');
-  };
+  const admitted = () => admitPromotionRead(agent, contextGraphId, callerAgentAddress, signal);
   if (!contextGraphId || !await admitted()) return [];
   const workspace = (keys?: readonly string[]) => agent.query(peerPromotionQuery(agent.peerId, keys), {
     [feedAdmission]: true, contextGraphId, callerAgentAddress, signal, accessDenied: 'error', priority: 'background', source: 'api.query', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
@@ -133,8 +138,12 @@ export async function readPeerPromotions(
         if (!matches) { denied = true; throw new QueryAccessDeniedError(); }
         const older = new Set(matches.bindings?.map(row => identity(term(row.ual), term(row.version))));
         return unmatched.filter(entry => !older.has(key(entry)));
-      }).catch(error => {
+      }, completeness).catch(error => {
         signal?.throwIfAborted();
+        if (denied) return [];
+        if (completeness === 'complete') throw Object.assign(new Error('Catalog snapshot incomplete', { cause: error }), {
+          code: 'CATALOG_HEAD_UNAVAILABLE',
+        });
         if (!events.size) throw error;
         return [];
       });

@@ -258,12 +258,21 @@ it('retires an open stream when the accepted file token rotates during graph aut
   }
 });
 
-it('suppresses only the unavailable graph and retries its refresh after authorization recovers', async () => {
+it.each([true, false])('rechecks finalized access before retrying a private SWM frame, allowed %s', async allowed => {
   const registry = createDaemonSseRegistry();
   const agent = await fixture('local-fallback');
-  vi.spyOn(agent, 'resolveContextGraphReadAuthority').mockResolvedValueOnce({
-    outcome: 'unavailable', source: 'legacy-local', reason: 'read-failed', dependency: 'local-state',
-  } as never).mockResolvedValue({ outcome: 'allowed', grantScope: 'public', source: 'registered-chain' } as never);
+  let finalized = 0;
+  vi.spyOn(agent, 'resolveSharedMemoryReadAdmission').mockResolvedValue({ outcome: 'allowed' } as never);
+  vi.spyOn(agent, 'resolveContextGraphReadAuthority').mockImplementation(async (_id, options) => {
+    if (options?.authorityReadMode === 'finalized-index') {
+      expect(options.allowSubscriptionFallback).toBe(false);
+      if (++finalized === 1) return {
+        outcome: 'unavailable', source: 'legacy-local', reason: 'read-failed', dependency: 'local-state',
+      } as never;
+      if (!allowed) return { outcome: 'denied', grantScope: 'none', source: 'registered-chain' } as never;
+    }
+    return { outcome: 'allowed', grantScope: 'public', source: 'registered-chain' } as never;
+  });
   const client = { write: vi.fn(), end: vi.fn() };
   vi.useFakeTimers();
   try {
@@ -276,7 +285,10 @@ it('suppresses only the unavailable graph and retries its refresh after authoriz
     expect(client.write.mock.calls.flat()).toEqual([connected, 'published', 'other promotion', 'barrier']);
     expect(client.end).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(client.write.mock.calls.flat().at(-1)).toBe('private promotion');
+    expect(finalized).toBe(2);
+    expect(client.write.mock.calls.flat().includes('private promotion')).toBe(allowed);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(finalized).toBe(2);
   } finally {
     registry.closeAll();
     vi.useRealTimers();

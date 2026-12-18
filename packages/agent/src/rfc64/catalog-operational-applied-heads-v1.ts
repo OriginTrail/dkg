@@ -39,11 +39,16 @@ export interface Rfc64OperationalAppliedHeadsStorageV1 {
 
 type Rfc64OperationalAppliedHeadProjectionV1 = Omit<Rfc64OperationalAppliedHeadV1, 'snapshot'>;
 
+interface AppliedHeadRead {
+  readonly heads: readonly Readonly<Rfc64OperationalAppliedHeadV1>[];
+  readonly failedGraphs: readonly (string | undefined)[];
+}
+
 interface Rfc64OperationalAppliedHeadsCacheV1 {
   /** The last load in which every listed head verified, keyed by its inventory. */
   complete: Readonly<{
     token: AppliedCatalogHeadsTokenV1;
-    heads: readonly Readonly<Rfc64OperationalAppliedHeadV1>[];
+    read: AppliedHeadRead;
   }> | null;
   /**
    * Heads the newest settled load verified, by head digest, holding only heads
@@ -53,20 +58,12 @@ interface Rfc64OperationalAppliedHeadsCacheV1 {
   /** The load concurrent callers that read the same inventory share. */
   inFlight: Readonly<{
     token: AppliedCatalogHeadsTokenV1;
-    heads: Promise<readonly Readonly<Rfc64OperationalAppliedHeadV1>[]>;
+    read: Promise<AppliedHeadRead>;
   }> | null;
   /** Orders loads so a slower one for an older inventory never replaces a newer one. */
   generation: number;
   /** Only current inventory scopes, to localize a failed successor lookup. */
   scopeGraphs: Map<Digest32V1, string | null>;
-}
-
-// Keep status consumers on the same immutable partial array. A cold failed
-// digest cannot be attributed to a graph until its envelope verifies.
-const missingScopes = new WeakMap<readonly Rfc64OperationalAppliedHeadV1[], Set<string | undefined>>();
-export function catalogHeadReadIncomplete(heads: readonly Rfc64OperationalAppliedHeadV1[], graph: string) {
-  const failed = missingScopes.get(heads);
-  return failed?.has(undefined) || failed?.has(graph);
 }
 
 /** Per persistence instance, so no agent reads another agent's heads. */
@@ -126,7 +123,7 @@ async function readRfc64OperationalAppliedHeadsV1(
   snapshots: readonly AppliedCatalogHeadSnapshotV1[],
   token: AppliedCatalogHeadsTokenV1,
   generation: number,
-): Promise<readonly Readonly<Rfc64OperationalAppliedHeadV1>[]> {
+): Promise<AppliedHeadRead> {
   const verified = cache.verifiedByDigest;
   let complete = true;
   const failed = new Set<string | undefined>();
@@ -154,7 +151,7 @@ async function readRfc64OperationalAppliedHeadsV1(
   const heads = Object.freeze(loaded.filter(
     (head): head is Readonly<Rfc64OperationalAppliedHeadV1> => head !== null,
   ));
-  if (failed.size) missingScopes.set(heads, failed);
+  const read = Object.freeze({ heads, failedGraphs: Object.freeze([...failed]) });
   if (generation === cache.generation) {
     cache.scopeGraphs = scopeGraphs;
     cache.verifiedByDigest = new Map(heads.map(({ snapshot, ...projection }) => [
@@ -163,9 +160,9 @@ async function readRfc64OperationalAppliedHeadsV1(
     ]));
     // A head that failed may be readable next time: only a load in which
     // every head verified answers later calls without reading.
-    cache.complete = complete ? Object.freeze({ token, heads }) : null;
+    cache.complete = complete ? Object.freeze({ token, read }) : null;
   }
-  return heads;
+  return read;
 }
 
 /**
@@ -188,6 +185,13 @@ export async function loadRfc64OperationalAppliedHeadsV1(
   storage: Rfc64OperationalAppliedHeadsStorageV1,
   snapshot: AppliedCatalogHeadsSnapshotV1 = storage.inventory.readAppliedCatalogHeadsSnapshotV1(),
 ): Promise<readonly Readonly<Rfc64OperationalAppliedHeadV1>[]> {
+  return (await loadAppliedHeadSnapshot(storage, snapshot)).heads;
+}
+
+export async function loadAppliedHeadSnapshot(
+  storage: Rfc64OperationalAppliedHeadsStorageV1,
+  snapshot: AppliedCatalogHeadsSnapshotV1 = storage.inventory.readAppliedCatalogHeadsSnapshotV1(),
+): Promise<AppliedHeadRead> {
   let cache = rfc64OperationalAppliedHeadsCachesV1.get(storage);
   if (cache === undefined) {
     cache = {
@@ -200,12 +204,12 @@ export async function loadRfc64OperationalAppliedHeadsV1(
     rfc64OperationalAppliedHeadsCachesV1.set(storage, cache);
   }
   const { token, heads: snapshots } = snapshot;
-  if (cache.complete?.token === token) return cache.complete.heads;
-  if (cache.inFlight?.token === token) return cache.inFlight.heads;
+  if (cache.complete?.token === token) return cache.complete.read;
+  if (cache.inFlight?.token === token) return cache.inFlight.read;
   cache.generation += 1;
   const inFlight = Object.freeze({
     token,
-    heads: readRfc64OperationalAppliedHeadsV1(
+    read: readRfc64OperationalAppliedHeadsV1(
       storage,
       cache,
       snapshots,
@@ -215,7 +219,7 @@ export async function loadRfc64OperationalAppliedHeadsV1(
   });
   cache.inFlight = inFlight;
   try {
-    return await inFlight.heads;
+    return await inFlight.read;
   } finally {
     if (cache.inFlight === inFlight) cache.inFlight = null;
   }

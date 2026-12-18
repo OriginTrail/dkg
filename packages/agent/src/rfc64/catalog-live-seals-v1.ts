@@ -2,7 +2,7 @@
 import { computeSwmAuthorInventoryScopeDigestV1, type AuthorCatalogRowV1 } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { Rfc64PersistenceV1 } from './persistence-v1.js';
-import { catalogHeadReadIncomplete, loadRfc64OperationalAppliedHeadsV1, loadAppliedHeadRowsV1 } from './catalog-operational-applied-heads-v1.js';
+import { loadAppliedHeadSnapshot, loadAppliedHeadRowsV1 } from './catalog-operational-applied-heads-v1.js';
 import { readCatalogSeals } from './catalog-seal-read-v1.js';
 import { mapWithConcurrency } from '../map-with-concurrency.js';
 
@@ -17,11 +17,12 @@ type VerifiedSeal = Awaited<ReturnType<typeof readCatalogSeals>>[number];
 export async function readRemoteCatalogSealsV1(
   persistence: Rfc64PersistenceV1, store: TripleStore, contextGraphId: string, signal?: AbortSignal,
   eligible: (batch: VerifiedSeal[]) => Promise<VerifiedSeal[]> = async batch => batch,
+  completeness: 'partial' | 'complete' = 'partial',
 ) {
-  const heads = await loadRfc64OperationalAppliedHeadsV1(persistence);
+  const { heads, failedGraphs } = await loadAppliedHeadSnapshot(persistence);
   const finalizedAt = ordering.get(persistence) ?? new Map<string, number>();
   ordering.set(persistence, finalizedAt);
-  let bucketFailure: unknown = catalogHeadReadIncomplete(heads, contextGraphId)
+  let bucketFailure: unknown = failedGraphs.includes(contextGraphId) || failedGraphs.includes(undefined)
     ? Object.assign(new Error('Applied catalog head unavailable'), { code: 'CATALOG_HEAD_UNAVAILABLE' })
     : undefined;
   const requests = await mapWithConcurrency(heads.filter(({ scope }) =>
@@ -96,6 +97,6 @@ export async function readRemoteCatalogSealsV1(
     if (next && tail && order(rank(next), next.sealDigest,
       Date.parse(tail.payload.assertionFinalizedAt), tail.row.sealDigest) >= 0) break;
   }
-  if (!retained.length && failure !== undefined) throw failure;
+  if (failure !== undefined && (completeness === 'complete' || !retained.length)) throw failure;
   return retained;
 }

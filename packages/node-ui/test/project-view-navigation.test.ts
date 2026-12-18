@@ -742,6 +742,63 @@ describe('ProjectView entity detail navigation', () => {
     }
   });
 
+  it('retains mixed activity on catalog outage and retries without another change', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const row = (eventUri: string) => ({ eventUri, agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
+      subjectUri: 'urn:ka', kind: 'promoted' as const });
+    try {
+      read.mockResolvedValueOnce([row('urn:workspace'), row('urn:catalog')])
+        .mockRejectedValueOnce(Object.assign(new Error('catalog unavailable'), { status: 503 }))
+        .mockResolvedValue([row('urn:workspace')]);
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      notifyChange('cg-test', 'swm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(query('open-activity-entity').dataset.events).toBe('urn:workspace,urn:catalog');
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(query('open-activity-entity').dataset.events).toBe('urn:workspace');
+    } finally {
+      vi.useRealTimers();
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
+  it('clears peer rows on a graph switch and ignores the old pending response', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const old = { eventUri: 'urn:old', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
+      subjectUri: 'urn:ka', kind: 'promoted' as const };
+    try {
+      apiWrapperMock.fetchContextGraphs.mockResolvedValue({ contextGraphs: [
+        { id: 'cg-test', name: 'Context graph Test' }, { id: 'cg-next', name: 'Next context graph' },
+      ] });
+      await act(async () => { root.render(React.createElement(ProjectView, { key: 'peer-switch', contextGraphId: 'cg-test' })); });
+      await flush();
+      let finish!: () => void;
+      read.mockResolvedValueOnce([old]).mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve([old]);
+      })).mockImplementation(() => new Promise(() => {}));
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      expect(query('open-activity-entity').dataset.events).toBe('urn:old');
+      await click('refresh-graph');
+      await act(async () => { root.render(React.createElement(ProjectView, { key: 'peer-switch', contextGraphId: 'cg-next' })); });
+      await flush();
+      expect(read.mock.calls[1][1]?.aborted).toBe(true);
+      expect(query('open-activity-entity').dataset.events).toBe('');
+      await act(async () => finish());
+      expect(query('open-activity-entity').dataset.events).toBe('');
+    } finally {
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
   it('publishes a slow read, follows up once for expiry, and cancels superseded requests', async () => {
     const previous = useAgentsStore.getState().nodeStatus;
     const read = vi.spyOn(peerApi, 'peerPromotions');

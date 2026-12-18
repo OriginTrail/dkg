@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { isMemoryGraphEventRelevant, MEMORY_GRAPH_REFRESH_DEBOUNCE_MS, useNodeEvents } from './useNodeEvents.js';
 import { useFetch } from '../hooks.js';
 import { peerPromotions } from '../peer-promotions.js';
@@ -6,10 +6,28 @@ import { useAgentsStore } from '../stores/agents.js';
 
 export function usePeerPromotions(contextGraphId: string | undefined, active = true) {
   const peer = useAgentsStore(s => s.nodeStatus?.peerId);
+  const [retry, setRetry] = useState<AbortSignal | null>(null);
   const result = useFetch(
-    signal => peerPromotions(contextGraphId!, signal), [contextGraphId, peer], 0,
+    async signal => {
+      try {
+        const events = await peerPromotions(contextGraphId!, signal);
+        if (!signal.aborted) setRetry(null);
+        return events;
+      } catch (error) {
+        if (!signal.aborted) setRetry((error as { status?: number })?.status === 503 ? signal : null);
+        throw error;
+      }
+    }, [contextGraphId, peer], 0,
     { enabled: active && Boolean(contextGraphId && peer), scope: JSON.stringify([contextGraphId, peer]), retention: 'scope' },
   );
+  // An incomplete catalog can recover without another graph event. Keep the
+  // last complete result in this scope and avoid overlapping refreshes.
+  const { refresh } = result;
+  useEffect(() => {
+    if (!active || !contextGraphId || !peer || !retry || retry.aborted) return;
+    const timer = setTimeout(() => { if (!retry.aborted) void refresh(false); }, 5_000);
+    return () => clearTimeout(timer);
+  }, [retry, active, contextGraphId, peer, refresh]);
   const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
   useNodeEvents(event => {
     if (!active || !contextGraphId || !peer || pending.current !== null) return;

@@ -22,8 +22,9 @@ export function streamCredentialGuard(
 }
 
 export function graphStreamGuard(agent: DKGAgent, callerAgentAddress?: string) {
-  return async (id: string, signal?: AbortSignal) => {
+  return async (id: string, signal?: AbortSignal, layers?: readonly string[]) => {
     try {
+      if (layers?.includes('swm')) return await agent.canReadPeerPromotions(id, callerAgentAddress, signal);
       const decision = await agent.resolveContextGraphReadAuthority(id, { callerAgentAddress, signal });
       const { outcome } = admitContextGraphReadCaller(decision, callerAgentAddress);
       return outcome === 'unavailable' ? 'retry' as const : outcome === 'admitted';
