@@ -127,6 +127,7 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
           name: body.name,
           assertionUri: `did:dkg:context-graph:${body.contextGraphId}/assertion/0xAgent/${body.name}`,
           status: 'wm-sealed',
+          ...(body.preSignedAuthorAttestation && { authorDigest: '0x' + '77'.repeat(32) }),
           created: true,
           swmShared: false,
           publishReady: false,

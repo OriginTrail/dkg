@@ -33,7 +33,8 @@ describe('signed creation through pinned publication', () => {
       authorAddress: wallet.address, reservedKaId, schemeVersion: 1, merkleRoot: computeFlatKCRootV10(quads, []),
     });
     const sig = ethers.Signature.from(await wallet.signTypedData(typed.domain, typed.types, typed.message));
-    const preSignedAuthorAttestation = { address: wallet.address, reservedKaId: reservedKaId.toString(),
+    const spelling = !scoped && !atomic ? '0x' + wallet.address.slice(2).toUpperCase() : wallet.address;
+    const preSignedAuthorAttestation = { address: spelling, reservedKaId: reservedKaId.toString(),
       signature: { r: sig.r, vs: sig.yParityAndS } };
     // Only transaction submission is stubbed. The real agent resolves the
     // signed seal and checks the supplied digest before reaching this call.
@@ -46,7 +47,6 @@ describe('signed creation through pinned publication', () => {
       prepareDurableShare: agent.assertion.prepareDurableShare.bind(agent.assertion),
       write: agent.assertion.write.bind(agent.assertion), finalize: agent.assertion.finalize.bind(agent.assertion) },
       { resolveAgentByToken: (token: string) => token === 'pinned' ? wallet.address : undefined,
-        resolveSignedFinalizeAuthor: agent.resolveSignedFinalizeAuthor.bind(agent),
         publishFromFinalizedAssertion: agent.publishFromFinalizedAssertion.bind(agent) },
       scoped ? { requestAgentAddress: wallet.address, requestToken: 'pinned' } : {});
     const previous = buildAuthorAttestationTypedData({
@@ -59,7 +59,7 @@ describe('signed creation through pinned publication', () => {
       preSignedAuthorAttestation: { ...preSignedAuthorAttestation, signature: { r: original.r, vs: original.yParityAndS } } });
     expect(prior.status, JSON.stringify(prior.body)).toBe(201);
     expect(prior.body.authorDigest).toBe(ethers.TypedDataEncoder.hash(previous.domain, previous.types, previous.message));
-    await agent.assertion.discard(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address });
+    await agent.assertion.discard(CG_ID, ASSERTION_NAME, { agentAddress: spelling });
     const signed = { contextGraphId: CG_ID, preSignedAuthorAttestation };
     const created = await postRoot({ ...signed, name: ASSERTION_NAME, quads, alsoShareSwm: atomic });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
@@ -78,6 +78,7 @@ describe('signed creation through pinned publication', () => {
       expect(competing.status, JSON.stringify(competing.body)).toBe(201);
       expect(competing.body.authorDigest).not.toBe(expectedAuthorDigest);
     }
+    let expectedShareOperationId = created.body.shareOperationId;
     if (!atomic) {
       const conflict = await post('wm/finalize', { ...signed, preSignedAuthorAttestation: {
         ...preSignedAuthorAttestation, signature: { ...preSignedAuthorAttestation.signature, r: ethers.ZeroHash },
@@ -87,11 +88,14 @@ describe('signed creation through pinned publication', () => {
         ...preSignedAuthorAttestation, address: wallet.address.toLowerCase(),
       } });
       expect(retry, JSON.stringify(retry.body)).toMatchObject({ status: 200, body: { eip712Digest: expectedAuthorDigest } });
-      await agent.assertion.promote(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address });
+      expectedShareOperationId = (await agent.assertion.promote(CG_ID, ASSERTION_NAME, { agentAddress: spelling })).shareOperationId;
     } else {
       expect(created.body.swmShared).toBe(true);
     }
-    const publish = { contextGraphId: CG_ID, selectedAuthorAgentAddress: wallet.address, expectedAuthorDigest };
+    expect(expectedShareOperationId).toBeTruthy();
+    const publish = { contextGraphId: CG_ID, selectedAuthorAgentAddress: spelling, expectedAuthorDigest, expectedShareOperationId };
+    const stale = await post('vm/publish-pinned', { ...publish, expectedShareOperationId: 'prior-share-of-same-root' });
+    expect(stale, JSON.stringify(stale.body)).toMatchObject({ status: 409, body: { code: 'PUBLISH_INTENT_STALE' } });
     const denied = await post('vm/publish-pinned', { ...publish, expectedAuthorDigest: prior.body.authorDigest });
     expect(denied, JSON.stringify(denied.body)).toMatchObject({ status: 409, body: { code: 'PUBLISH_INTENT_STALE' } });
     expect(submit).not.toHaveBeenCalled();

@@ -35,7 +35,7 @@ function mockCli(stdout: string, fail?: string) {
     queueMicrotask(() => {
       const failed = argv[1] === fail;
       if (failed || argv[1] === 'publish') child.stdout.emit('data', stdout);
-      else child.stdout.emit('data', JSON.stringify({ authorDigest }));
+      else child.stdout.emit('data', JSON.stringify({ authorDigest, shareOperationId: 'op-1' }));
       if (failed) child.stderr.emit('data', 'refused');
       child.emit('close', failed ? 2 : 0);
     });
@@ -61,6 +61,19 @@ it.each(['Confirmed', 'finalized', 'tentative'])('reads the last JSON result for
   });
 });
 
+it('kills a hung create without exposing its attestation or starting publication', async () => {
+  const kill = vi.fn();
+  const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill });
+  vi.mocked(spawn).mockClear().mockReturnValueOnce(child as unknown as ReturnType<typeof spawn>);
+  const error = await publishViaCli(node, 'cg', 'fixture.nq', { preSignedAuthorAttestation: signed, timeoutMs: 10 })
+    .catch((cause: unknown) => cause);
+  expect(String(error)).toContain('timeout after 10ms');
+  expect(String(error)).not.toContain(signature.r);
+  expect(String(error)).not.toContain(address);
+  expect(kill).toHaveBeenCalledWith('SIGKILL');
+  expect(spawn).toHaveBeenCalledTimes(1);
+});
+
 it.each([undefined, 120_000, 240_000])('retains node, scope and timeout %s on both commands', async timeoutMs => {
   const calls = mockCli(ok);
   const extra = ['--sub-graph-name', 'notes'];
@@ -75,7 +88,7 @@ it.each([undefined, 120_000, 240_000])('retains node, scope and timeout %s on bo
   } finally { timer.mockRestore(); }
   expect(calls).toEqual([
     ['ka', 'create', 'asset', '--context-graph-id', 'cg', '--input-file', 'fixture.nq', '--share', ...extra, '--json', '--pre-signed-author-attestation', signed],
-    ['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra, '--selected-author-agent-address', address, '--publish-epochs', '3', '--publisher-node-identity-id', '0', '--expected-author-digest', authorDigest, '--json'],
+    ['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra, '--selected-author-agent-address', address, '--publish-epochs', '3', '--publisher-node-identity-id', '0', '--expected-author-digest', authorDigest, '--expected-share-operation-id', 'op-1', '--json'],
   ]);
   for (const call of vi.mocked(spawn).mock.calls) {
     expect(call[2]).toMatchObject({ env: { DKG_HOME: target.home, DKG_API_PORT: String(target.apiPort) } });

@@ -128,7 +128,7 @@ export class KnowledgeAssetClient {
     name: string,
     options?: KnowledgeAssetCreateOptions,
   ): Promise<KnowledgeAssetCreateResponse> {
-    if (hasOwnKey(options, 'expectedAuthorDigest') || hasOwnKey(options?.alsoPublishVm, 'expectedAuthorDigest')) {
+    if (hasOwnKey(options, 'expectedAuthorDigest') || hasOwnKey(options, 'expectedShareOperationId') || hasOwnKey(options?.alsoPublishVm, 'expectedAuthorDigest') || hasOwnKey(options?.alsoPublishVm, 'expectedShareOperationId')) {
       throw new Error('expectedAuthorDigest requires standalone synchronous VM publish');
     }
     assertExclusiveAuthorFields(options ?? {});
@@ -278,18 +278,19 @@ export class KnowledgeAssetClient {
     contextGraphId: string,
     name: string,
     options?: KnowledgeAssetPublishAuthorSelection
-      & KnowledgeAssetFinalizedPublishOptions & { expectedAuthorDigest?: string },
+      & KnowledgeAssetFinalizedPublishOptions & { expectedAuthorDigest?: string; expectedShareOperationId?: string },
   ): Promise<KnowledgeAssetPublishResponse> {
-    const { subGraphName, selectedAuthorAgentAddress, expectedAuthorDigest, ...finalizedOptions } = options ?? {};
-    if (options && 'expectedAuthorDigest' in options && expectedAuthorDigest === undefined) {
-      throw new TypeError('expectedAuthorDigest was supplied without a value. Refusing ordinary publication.');
+    const { subGraphName, selectedAuthorAgentAddress, expectedAuthorDigest, expectedShareOperationId, ...finalizedOptions } = options ?? {};
+    if (options && ('expectedAuthorDigest' in options || 'expectedShareOperationId' in options)
+      && (typeof expectedAuthorDigest !== 'string' || typeof expectedShareOperationId !== 'string' || !expectedShareOperationId.trim())) {
+      throw new TypeError('expectedAuthorDigest and expectedShareOperationId must be supplied together.');
     }
     const publishOptions = finalizedPublishOptionsPayload(finalizedOptions);
     // Old daemons ignore unknown JSON fields. Never let a pinned call reach their ordinary publish handler.
     const verb = expectedAuthorDigest === undefined ? 'publish' : 'publish-pinned';
     return this.transport.post(`/api/knowledge-assets/${encodeURIComponent(name)}/vm/${verb}`, {
       contextGraphId,
-      ...(expectedAuthorDigest === undefined ? {} : { expectedAuthorDigest }),
+      ...(expectedAuthorDigest === undefined ? {} : { expectedAuthorDigest, expectedShareOperationId }),
       ...(subGraphName ? { subGraphName } : {}),
       // Presence, NOT truthiness: an explicitly empty/malformed selector must reach
       // the daemon so it is rejected 400, rather than being silently omitted here and
@@ -305,7 +306,7 @@ export class KnowledgeAssetClient {
     options?: KnowledgeAssetPublishAuthorSelection
       & KnowledgeAssetFinalizedPublishOptions,
   ): Promise<KnowledgeAssetPublishAsyncResponse> {
-    if (hasOwnKey(options, 'expectedAuthorDigest')) {
+    if (hasOwnKey(options, 'expectedAuthorDigest') || hasOwnKey(options, 'expectedShareOperationId')) {
       throw new Error('expectedAuthorDigest requires standalone synchronous VM publish');
     }
     const { subGraphName, selectedAuthorAgentAddress, ...finalizedOptions } = options ?? {};

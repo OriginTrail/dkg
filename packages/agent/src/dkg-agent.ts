@@ -2,6 +2,7 @@ import { defaultEmbeddedStoreConfig } from '@origintrail-official/dkg-storage';
 import { releaseSyncScheduler } from './sync/backpressure.js';
 import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
+import { resolveSignedFinalizeAuthor } from './assertion-finalize-lifecycle.js';
 import { queryAssertionHistory } from './assertion-history-query.js';
 import { PublicSnapshotSessionMethods } from './public-snapshot-session.js';
 import type { AssertionPullFromOptions, AssertionPullFromResult, StorageAckCopyCleanupWriter } from '@origintrail-official/dkg-publisher';
@@ -3675,11 +3676,7 @@ export class DKGAgent extends DKGAgentBase {
           author, reservedKaId, agent.chain.chainId, agent.kaNumberAllocator,
         );
       }
-      // The allocator MUST consume `author`'s lane, never the outer default:
-      // the number is minted into the reserved UAL the lifecycle is stamped
-      // with, so allocating from a different address strands the draft under
-      // one author with an identity from another (finalize then fails with
-      // KaIdNamespaceMismatch, OT-RFC-43 §F2).
+      // Allocate on the selected author's lane to match the lifecycle UAL.
       const allocateKaNumber = agent.kaNumberAllocator && isEvmAuthor
         ? () => reconcileAndAllocateKaNumber(agent.kaNumberAllocator!, agent.chain, agent.reconciledKaAuthors, author)
         : undefined;
@@ -3690,7 +3687,8 @@ export class DKGAgent extends DKGAgentBase {
     function finalize(contextGraphId: string, name: string, opts?: PublicFinalizeOptions): Promise<PublicFinalizeResult>;
     async function finalize(contextGraphId: string, name: string, opts?: PublicFinalizeOptions): Promise<PublicFinalizeResult> {
       if (opts?.layer === 'swm') throw new LegacyKnowledgeAssetReadOnlyError();
-      return agent.assertionFinalize(contextGraphId, name, opts?.agentAddress ?? agentAddress, {
+      const lane = await resolveSignedFinalizeAuthor(agent.store, contextGraphId, name, agentAddress, opts);
+      return agent.assertionFinalize(contextGraphId, name, lane, {
         guard: opts?.guard,
         subGraphName: opts?.subGraphName,
         authorAgentAddress: opts?.authorAgentAddress,

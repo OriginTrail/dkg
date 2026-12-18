@@ -365,22 +365,12 @@ async function resolveFinalizeStorageLane(
   tokenAgentAddress?: string,
 ): Promise<{ agentAddress?: string }> {
   const tokenLane = scopedTokenStorageLane(tokenAgentAddress);
-  if (tokenLane.agentAddress && !finalizeOptions.preSignedAuthorAttestation) return tokenLane;
+  if (tokenLane.agentAddress || finalizeOptions.preSignedAuthorAttestation) return tokenLane;
 
-  const explicitAuthorLane = resolveAuthorAgentAddressFromFinalizeOptions(finalizeOptions, undefined)
-    ?? finalizeOptions.preSignedAuthorAttestation?.address;
+  const explicitAuthorLane = resolveAuthorAgentAddressFromFinalizeOptions(finalizeOptions, undefined);
   if (!explicitAuthorLane) return {};
 
   const subGraphName = typeof finalizeOptions.subGraphName === "string" ? finalizeOptions.subGraphName : undefined;
-  const signed = finalizeOptions.preSignedAuthorAttestation;
-  if (signed) {
-    const stored = await agent.resolveSignedFinalizeAuthor(contextGraphId, name, signed, subGraphName);
-    if (stored && (!tokenLane.agentAddress || isSameAgentAddress(tokenLane.agentAddress, stored))) {
-      return { agentAddress: stored };
-    }
-    return tokenLane;
-  }
-
   const history = agent.assertion?.history;
   if (typeof history !== "function") return {};
   const baseOptions = subGraphName ? { subGraphName } : {};
@@ -483,20 +473,26 @@ function resolveInlineVmPublishOptions(
   return resolveFinalizedPublishOptions(ctx, source);
 }
 
+type PublicationPin = { expectedAuthorDigest: string; expectedShareOperationId: string };
 type StandalonePublishRequest = {
-  options: NormalizedFinalizedPublishOptions & ({ expectedAuthorDigest: string } | { expectedAuthorDigest?: never });
+  options: NormalizedFinalizedPublishOptions;
   author: { callerAgentAddress?: string; selectedAuthorAgentAddress?: string };
+  pin?: PublicationPin;
 };
 
 function resolveAuthorPin(
-  ctx: RequestContext, pin: unknown, nested: unknown, pinned = false,
-): string | undefined | null {
-  if (nested && typeof nested === 'object' && 'expectedAuthorDigest' in nested
-    || (pinned ? typeof pin !== 'string' || !/^0x[0-9a-f]{64}$/.test(pin) : pin !== undefined)) {
-    jsonResponse(ctx.res, 400, { error: 'expectedAuthorDigest requires a top-level lowercase 32-byte hex digest on vm/publish-pinned' });
+  ctx: RequestContext, source: Record<string, unknown>, nested: unknown, pinned = false,
+): PublicationPin | undefined | null {
+  const { expectedAuthorDigest, expectedShareOperationId } = source;
+  if (nested && typeof nested === 'object' && ('expectedAuthorDigest' in nested || 'expectedShareOperationId' in nested)
+    || (pinned ? typeof expectedAuthorDigest !== 'string' || !/^0x[0-9a-f]{64}$/.test(expectedAuthorDigest)
+      || typeof expectedShareOperationId !== 'string' || !expectedShareOperationId.trim()
+      : expectedAuthorDigest !== undefined || expectedShareOperationId !== undefined)) {
+    jsonResponse(ctx.res, 400, { error: 'expectedAuthorDigest and expectedShareOperationId are required together at the top level of vm/publish-pinned' });
     return null;
   }
-  return typeof pin === 'string' ? pin : undefined;
+  return typeof expectedAuthorDigest === 'string' && typeof expectedShareOperationId === 'string'
+    ? { expectedAuthorDigest, expectedShareOperationId } : undefined;
 }
 
 function resolveStandaloneVmPublishRequest(
@@ -505,7 +501,7 @@ function resolveStandaloneVmPublishRequest(
   callerAgentAddress: string | undefined,
   verb: 'publish' | 'publish-pinned' | 'publish-async',
 ): StandalonePublishRequest | null {
-  const pin = resolveAuthorPin(ctx, source.expectedAuthorDigest, source.options, verb === 'publish-pinned');
+  const pin = resolveAuthorPin(ctx, source, source.options, verb === 'publish-pinned');
   if (pin === null) return null;
   if (!validateFinalizedAssertionPublishShape(source, ctx.res)) return null;
   const raw = source.options;
@@ -529,7 +525,7 @@ function resolveStandaloneVmPublishRequest(
   if (!selected.ok) return null;
   const author = { ...publishCallerHintLane(callerAgentAddress),
     ...(selected.value === undefined ? {} : { selectedAuthorAgentAddress: selected.value }) };
-  return { options: pin === undefined ? options : { ...options, expectedAuthorDigest: pin }, author };
+  return { options, author, ...(pin && { pin }) };
 }
 
 const SELECTED_AUTHOR_FIELD = "selectedAuthorAgentAddress";
@@ -726,7 +722,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       alsoPublishVm,
       awaitCuratorAck,
     } = parsed;
-    if (resolveAuthorPin(ctx, parsed.expectedAuthorDigest, alsoPublishVm) === null) return;
+    if (resolveAuthorPin(ctx, parsed, alsoPublishVm) === null) return;
     // No legacy alias: product callers must name the lifecycle transition.
     // `alsoShareSwm: true` is the only accepted create-route flag for advancing
     // a sealed WM assertion into SWM. The async/sync publish preflight relies on
@@ -1476,7 +1472,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // transparently register and retry (idempotent). All other errors
         // propagate to the precondition/500 mapping below unchanged.
         let pub: FinalizedPublishResult;
-        const publishOptions = { subGraphName, ...request.options, ...request.author };
+        const publishOptions = { subGraphName, ...request.options, ...request.author, ...request.pin };
         try {
           pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, publishOptions);
         } catch (firstErr: any) {

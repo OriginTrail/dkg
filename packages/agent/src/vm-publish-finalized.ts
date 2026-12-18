@@ -8,31 +8,21 @@ import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-cata
 import { sealedAuthorCommitment } from './sealed-author-digest.js';
 import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
-import { readAssertionLifecycleCandidates, validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { validateSealedKnowledgeAssetPayload, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 
 export class FinalizedVmPublishMethods extends DKGAgentBase {
-  /** Recover a signed reservation's original address spelling without loading history. */
-  async resolveSignedFinalizeAuthor(this: DKGAgent, contextGraphId: string, name: string,
-    signed: { address: string; reservedKaId: bigint }, subGraphName?: string,
-  ): Promise<string | undefined> {
-    const owners = await readAssertionLifecycleCandidates(this.store, contextGraphId, signed.address, name, subGraphName);
-    if (owners.length > 1) throw Object.assign(new Error('Ambiguous signed reservation'), { code: 'KA_WM_LIFECYCLE_CORRUPT' });
-    const owner = owners[0];
-    if (!owner || owner.record.number === undefined) return undefined;
-    const packed = (BigInt(owner.author) << 96n) | owner.record.number;
-    return packed === signed.reservedKaId ? owner.author : undefined;
-  }
-
   async publishFromFinalizedAssertion(this: DKGAgent,
     contextGraphId: string,
     name: string,
     opts?: FinalizedAssertionVmPublishOptions,
   ): Promise<PublishResult & { assertionUri: string; seal: AssertionSeal }> {
-    if (opts && 'expectedAuthorDigest' in opts && (typeof opts.expectedAuthorDigest !== 'string'
+    if (opts && ('expectedAuthorDigest' in opts || 'expectedShareOperationId' in opts)
+      && (typeof opts.expectedShareOperationId !== 'string' || !opts.expectedShareOperationId.trim()
+      || typeof opts.expectedAuthorDigest !== 'string'
       || !/^0x[0-9a-f]{64}$/.test(opts.expectedAuthorDigest))) {
-      throw Object.assign(new Error('Expected a signed author digest'), { code: 'PUBLISH_INTENT_STALE' });
+      throw Object.assign(new Error('Expected a signed author digest and share operation ID'), { code: 'PUBLISH_INTENT_STALE' });
     }
     const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
     const agentAddress = await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
@@ -136,6 +126,10 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       kaUal: graphScope.ual,
       subGraphName: opts?.subGraphName,
     });
+    if (opts?.expectedShareOperationId !== undefined && rfc64WorkspaceHead?.shareOperationId !== opts.expectedShareOperationId) {
+      throw Object.assign(new Error('Finalized share changed since preparation. Refusing to publish another operation.'),
+        { code: 'PUBLISH_INTENT_STALE' });
+    }
     // Merge note (PR #1107 ← main): #1097's "auto-promote a sealed-but-unstaged
     // assertion before publish" was dropped here. main reworked the memory
     // model so that publishing a finalized-but-unshared assertion is an

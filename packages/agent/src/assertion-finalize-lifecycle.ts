@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ASSERTION_SEAL_PREDICATES, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError } from '@origintrail-official/dkg-core';
-import { KA_ID_PRED, RESERVED_UAL_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { resolveAssertionReadAuthor, readAssertionLifecycleCandidates, KA_ID_PRED, RESERVED_UAL_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import type { PublicFinalizeOptions } from './assertion-finalize-types.js';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 const stripLifecycleLiteral = (value: unknown): string | undefined => {
@@ -47,4 +48,22 @@ export async function readFinalizeLifecycle(store: TripleStore, metaGraph: strin
     if (result.type === 'bindings') reservedUal = stripLifecycleLiteral(result.bindings[0]?.['u']);
   }
   return { number, reservedUal, hasConfirmedVm, persistedAssertionVersion };
+}
+
+/** Recover the exact historical working-memory lane for this signed reservation.
+ * An explicit caller lane cannot be redirected to a different address. */
+export async function resolveSignedFinalizeAuthor(
+  store: TripleStore, contextGraphId: string, name: string, fallback: string, options?: PublicFinalizeOptions,
+): Promise<string> {
+  const signed = options?.preSignedAuthorAttestation;
+  const lane = options?.agentAddress ?? fallback;
+  if (!signed || (options?.agentAddress && lane.toLowerCase() !== signed.address.toLowerCase())) return lane;
+  const scope = options?.subGraphName;
+  const stored = await resolveAssertionReadAuthor(store, contextGraphId, signed.address, name, scope);
+  const owners = await readAssertionLifecycleCandidates(store, contextGraphId, stored, name, scope);
+  if (owners.length > 1) throw Object.assign(new Error('Ambiguous signed reservation'), { code: 'KA_WM_LIFECYCLE_CORRUPT' });
+  const owner = owners[0];
+  if (!owner || owner.record.number === undefined) return lane;
+  const packed = (BigInt(owner.author) << 96n) | owner.record.number;
+  return packed === signed.reservedKaId ? owner.author : lane;
 }

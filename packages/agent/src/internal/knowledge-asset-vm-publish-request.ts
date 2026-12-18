@@ -14,6 +14,8 @@ export type PublishAuthorSelection =
 export type FinalizedAssertionVmPublishOptions = PublishAuthorSelection & {
   /** EIP-712 digest returned by the originating finalize, checked before chain access. */
   expectedAuthorDigest?: string;
+  /** Distinguishes a later publication of the same signed root and reservation. */
+  expectedShareOperationId?: string;
   subGraphName?: string;
   operationCtx?: OperationContext;
   onPhase?: PhaseCallback;

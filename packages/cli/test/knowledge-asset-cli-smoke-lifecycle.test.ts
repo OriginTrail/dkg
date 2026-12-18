@@ -39,10 +39,13 @@ describe.sequential('knowledge-asset CLI smoke', () => {
       name: 'paper', contextGraphId: 'attested', subGraphName: 'notes', alsoShareSwm: true,
       preSignedAuthorAttestation: PRE_SIGNED_AUTHOR_ATTESTATION,
     });
-    expect(calls.some(call => call.url.endsWith('/vm/publish-pinned'))).toBe(false);
+    const writes = () => calls.filter(call => call.method === 'POST' && call.url.startsWith('/api/knowledge-assets'));
+    expect(writes().map(call => call.url)).toEqual(['/api/knowledge-assets']);
     expect(intent.reservedKaId).toBe(BigInt(PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId));
     const result = await resumeKaPublish(invoke, intent);
-    expect(calls.find(call => call.url.endsWith('/vm/publish-pinned'))?.body).toMatchObject({
+    expect(writes().map(call => call.url)).toEqual(['/api/knowledge-assets', '/api/knowledge-assets/paper/vm/publish-pinned']);
+    expect(writes()[1]?.body).toMatchObject({
+      expectedShareOperationId: 'share-op-create',
       expectedAuthorDigest: '0x' + '77'.repeat(32),
       contextGraphId: 'attested', subGraphName: 'notes', selectedAuthorAgentAddress: PRE_SIGNED_AUTHOR_ATTESTATION.address,
     });
@@ -64,12 +67,26 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     expect(failure.stderr).toContain('observation');
   }, 60_000);
 
+  it('keeps the signed seal on a partial share and makes no publish request', async () => {
+    calls = [];
+    const invocation = testInvocation(dkgHome, smokeApiPort);
+    const attempt = prepareKaPublish(args => runPackagedStep(args, invocation), dkgHome,
+      'attested', join(dkgHome, 'paper.nt'), {
+        kaName: 'partial-create', preSignedAuthorAttestation: join(dkgHome, 'attestation.json'),
+      });
+    await expect(attempt).rejects.toMatchObject({
+      step: 'create', code: 1, outcome: 'not-submitted', stdout: expect.stringContaining('0x' + '77'.repeat(32)),
+    });
+    expect(calls.filter(call => call.method === 'POST').map(call => call.url)).toEqual(['/api/knowledge-assets']);
+  }, 60_000);
+
   it('does not offer a resume path for an unsigned draft that could be replaced', async () => {
     const commands: string[] = [];
     const run = async (args: string[]) => {
       commands.push(args[1]!);
       return { code: 0, stdout: '{}', stderr: '' };
     };
+    // @ts-expect-error Exercise callers without TypeScript at the entry point.
     await expect(prepareKaPublish(run, dkgHome, 'cg', 'paper.nt')).rejects.toThrow('signed');
     await expect(resumeKaPublish(run, { kind: 'unsigned' } as never)).rejects.toThrow('signed');
     expect(commands).toEqual([]);
@@ -92,7 +109,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     const invoke = async (args: string[]) => {
       calls.push(args);
       lifetime.abort(new Error('paused'));
-      return { code: 0, stdout: JSON.stringify({ authorDigest }), stderr: '' };
+      return { code: 0, stdout: JSON.stringify({ authorDigest, shareOperationId: 'op-1' }), stderr: '' };
     };
     const failure = await runKaPublishLifecycle(invoke, dkgHome, 'attested', 'paper.nt', {
       subGraphName: 'notes', preSignedAuthorAttestation: 'attestation.json',
@@ -103,10 +120,10 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     const { intent } = failure;
     expect(intent).toEqual({ kind: 'signed', kaName: calls[0]![2], contextGraphId: 'attested', subGraphName: 'notes',
       reservedKaId: BigInt(PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId), author: PRE_SIGNED_AUTHOR_ATTESTATION.address,
-      digest: authorDigest });
+      digest: authorDigest, shareOperationId: 'op-1' });
     const expected = ['ka', 'publish', calls[0]![2], '--context-graph-id', 'attested',
       '--sub-graph-name', 'notes', '--selected-author-agent-address', PRE_SIGNED_AUTHOR_ATTESTATION.address,
-      '--expected-author-digest', authorDigest, '--json'];
+      '--expected-author-digest', authorDigest, '--expected-share-operation-id', 'op-1', '--json'];
     await resumeKaPublish(async args => {
       calls.push(args);
       const stdout = JSON.stringify({ status: 'confirmed', kaId: PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId });

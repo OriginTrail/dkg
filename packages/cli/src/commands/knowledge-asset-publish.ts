@@ -26,12 +26,14 @@ function publishRequest(opts: ActionOpts) {
 export function registerKnowledgeAssetPublishCommands(kaCmd: Command): void {
   publishCommand(kaCmd.command('publish <name>')
     .description('Publish an already finalized and fully shared Knowledge Asset from SWM to VM')
-    .option('--expected-author-digest <digest>', 'Require the EIP-712 digest returned by signed creation'))
+    .option('--expected-author-digest <digest>', 'Require the EIP-712 digest returned by signed creation')
+    .option('--expected-share-operation-id <id>', 'Require the original share operation with the signed digest'))
     .action(async (name: string, opts: ActionOpts) => runAction(async () => {
       const contextGraphId = requiredContextGraphId(opts);
       const client = await ApiClient.connect();
       const result = await client.knowledgeAssetPublish(contextGraphId, name, {
         ...publishRequest(opts),
+        ...(opts.expectedShareOperationId === undefined ? {} : { expectedShareOperationId: String(opts.expectedShareOperationId) }),
         ...(opts.expectedAuthorDigest === undefined ? {} : { expectedAuthorDigest: String(opts.expectedAuthorDigest) }),
       });
       assertPublishComplete(result, name, contextGraphId);

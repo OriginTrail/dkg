@@ -271,29 +271,13 @@ export function makeNquadsFile(
 
 // ───────────────────────────── chain ─────────────────────────────
 
-const BOOTSTRAP = {
-  Hub: 'configured',
-  DKGKnowledgeAssets: 'asset',
-  DKGPublishingConvictionNFT: 'hub',
-  Token: 'hub',
-  EpochStorageV8: 'hub',
-  Chronos: 'hub',
-  RandomSamplingStorage: 'hub',
-  StakingV10: 'hub',
-  ParametersStorage: 'hub',
-  IdentityStorage: 'hub',
-  ProfileStorage: 'hub',
-  ContextGraphs: 'optional-hub',
-  ContextGraphWaiverStorage: 'optional-hub',
-} as const satisfies Partial<Record<TrackedContractName, 'configured' | 'asset' | 'hub' | 'optional-hub'>>;
-type CachedContractName = keyof typeof BOOTSTRAP;
-type OptionalContract = {
-  [K in CachedContractName]: typeof BOOTSTRAP[K] extends 'optional-hub' ? K : never;
-}[CachedContractName];
-export type ContractAddresses = Record<Exclude<CachedContractName, OptionalContract>, string>
-  & Partial<Record<OptionalContract, string>>;
+type RequiredContract = 'Hub' | 'DKGKnowledgeAssets' | 'DKGPublishingConvictionNFT' | 'Token'
+  | 'EpochStorageV8' | 'Chronos' | 'RandomSamplingStorage' | 'StakingV10' | 'ParametersStorage' | 'IdentityStorage' | 'ProfileStorage';
+const OPTIONAL_CONTRACTS = ['ContextGraphs', 'ContextGraphWaiverStorage'] as const satisfies readonly TrackedContractName[];
+export type ContractAddresses = Record<RequiredContract, string>
+  & Partial<Record<typeof OPTIONAL_CONTRACTS[number], string>>;
 
-async function registryAddress(hub: ethers.Contract, name: string, registry: 'asset' | 'hub'): Promise<string> {
+async function registryAddress(hub: ethers.Contract, name: TrackedContractName, registry: 'asset' | 'hub'): Promise<string> {
   const address = registry === 'asset' ? await hub.getAssetStorageAddress(name) : await hub.getContractAddress(name);
   if (!ethers.isAddress(address) || address === ethers.ZeroAddress) throw new Error(`contract ${name} not resolved`);
   return address;
@@ -312,21 +296,25 @@ export async function loadContractAddresses(
   hubAddress: string,
 ): Promise<{ hub: ethers.Contract; addrs: ContractAddresses }> {
   const hub = new ethers.Contract(hubAddress, contractInterface('Hub'), provider);
-  const addrs: Partial<ContractAddresses> = {};
-  for (const name of Object.keys(BOOTSTRAP) as CachedContractName[]) {
-    const source = BOOTSTRAP[name];
-    if (source === 'configured') {
-      addrs[name] = hubAddress;
-      continue;
-    }
-    try {
-      addrs[name] = await registryAddress(hub, name, source === 'optional-hub' ? 'hub' : source);
-    } catch (err) {
-      if (source !== 'optional-hub') throw err;
-    }
+  const required = (name: Exclude<RequiredContract, 'Hub' | 'DKGKnowledgeAssets'>) => registryAddress(hub, name, 'hub');
+  const addrs: ContractAddresses = {
+    Hub: hubAddress,
+    DKGKnowledgeAssets: await registryAddress(hub, 'DKGKnowledgeAssets', 'asset'),
+    DKGPublishingConvictionNFT: await required('DKGPublishingConvictionNFT'),
+    Token: await required('Token'),
+    EpochStorageV8: await required('EpochStorageV8'),
+    Chronos: await required('Chronos'),
+    RandomSamplingStorage: await required('RandomSamplingStorage'),
+    StakingV10: await required('StakingV10'),
+    ParametersStorage: await required('ParametersStorage'),
+    IdentityStorage: await required('IdentityStorage'),
+    ProfileStorage: await required('ProfileStorage'),
+  };
+  for (const name of OPTIONAL_CONTRACTS) {
+    try { addrs[name] = await registryAddress(hub, name, 'hub'); }
+    catch { /* Optional deployments may be absent from this Hub. */ }
   }
-  // The loop fills every key or propagates the lookup error, except optional-hub.
-  return { hub, addrs: addrs as ContractAddresses };
+  return { hub, addrs };
 }
 
 // Suites can also bind a subset or an explicitly resolved external contract.

@@ -62,9 +62,10 @@ export interface KaPublishIntent extends PublishScope {
   readonly kind: 'signed';
   readonly author: string;
   readonly digest: string;
+  readonly shareOperationId: string;
   readonly reservedKaId: bigint;
 }
-type Prepared = KaPublishIntent | (PublishScope & { readonly kind: 'unsigned' });
+type Created = { scope: PublishScope; intent?: KaPublishIntent };
 
 export class KaPublishCommandError extends Error implements CliResult {
   readonly code: number;
@@ -96,31 +97,30 @@ export async function runKaPublishLifecycle(
   cwd: string, contextGraphId: string, inputFile: string, opts: KaPublishOptions = {},
   signal?: AbortSignal,
 ): Promise<PublishResult> {
-  const prepared = await stage(runCli, cwd, contextGraphId, inputFile, opts, signal);
-  const intent = prepared.kind === 'signed' ? prepared : undefined;
+  const { scope, intent } = await stage(runCli, cwd, contextGraphId, inputFile, opts, signal);
   if (signal?.aborted) {
-    throw new KaPublishCommandError('publish', prepared.kaName, { code: -1, stdout: '', stderr: '' },
+    throw new KaPublishCommandError('publish', scope.kaName, { code: -1, stdout: '', stderr: '' },
       intent, 'not-submitted', signal.reason);
   }
-  return submit(runCli, prepared);
+  return submit(runCli, scope, intent);
 }
 
 /** Explicit preparation is available only for resumable signed publications. */
 export async function prepareKaPublish(
   runCli: (args: string[]) => Promise<CliResult>,
-  cwd: string, contextGraphId: string, inputFile: string, opts: KaPublishOptions = {},
+  cwd: string, contextGraphId: string, inputFile: string, opts: KaPublishOptions & { preSignedAuthorAttestation: string },
   signal?: AbortSignal,
 ): Promise<KaPublishIntent> {
-  if (!opts.preSignedAuthorAttestation) throw new Error('Preparing a resumable publish requires a signed author attestation');
-  const prepared = await stage(runCli, cwd, contextGraphId, inputFile, opts, signal);
-  if (prepared.kind !== 'signed') throw new Error('Missing signed reservation');
-  return prepared;
+  if (!opts?.preSignedAuthorAttestation) throw new Error('Preparing a resumable publish requires a signed author attestation');
+  const { intent } = await stage(runCli, cwd, contextGraphId, inputFile, opts, signal);
+  if (!intent) throw new Error('Missing signed reservation');
+  return intent;
 }
 
 async function stage(
   runCli: (args: string[]) => Promise<CliResult>,
   cwd: string, contextGraphId: string, inputFile: string, opts: KaPublishOptions, signal?: AbortSignal,
-): Promise<Prepared> {
+): Promise<Created> {
   signal?.throwIfAborted();
   if ('extraArgs' in opts || 'createArgs' in opts || 'publishArgs' in opts) throw new Error('Use typed options for graph scope');
   if (opts.subGraphName !== undefined && !opts.subGraphName.trim()) throw new Error('Empty subgraph name');
@@ -138,31 +138,32 @@ async function stage(
     '--share',
     ...scope, ...createArgs,
   ]);
-  if (created.code !== 0) throw new KaPublishCommandError('create', kaName, created);
+  if (created.code !== 0) throw new KaPublishCommandError('create', kaName, created, undefined, 'not-submitted');
   if (attestation) {
-    const { authorDigest } = parseLastJsonBlock(created.stdout, 'ka create');
+    const { authorDigest, shareOperationId } = parseLastJsonBlock(created.stdout, 'ka create');
     if (typeof authorDigest !== 'string' || !/^0x[0-9a-f]{64}$/.test(authorDigest))
       throw new Error('Signed create did not return an author digest. Refusing to publish.');
-    return Object.freeze({
-      ...target, kind: 'signed', author: attestation.address, digest: authorDigest,
+    if (typeof shareOperationId !== 'string' || !shareOperationId.trim())
+      throw new KaPublishCommandError('create', kaName, created, undefined, 'not-submitted', new Error('Missing share operation ID'));
+    return { scope: target, intent: Object.freeze({
+      ...target, kind: 'signed', shareOperationId, author: attestation.address, digest: authorDigest,
       reservedKaId: BigInt(attestation.reservedKaId),
-    });
+    }) };
   }
-  return Object.freeze({ ...target, kind: 'unsigned' });
+  return { scope: target };
 }
 
 /** After an unknown outcome, inspect the reservation before explicitly retrying. */
 export async function resumeKaPublish(
   runCli: (args: string[]) => Promise<CliResult>, intent: KaPublishIntent,
 ): Promise<PublishResult> {
-  if (intent?.kind !== 'signed' || !intent.author || typeof intent.reservedKaId !== 'bigint'
+  if (intent?.kind !== 'signed' || !intent.author || !intent.shareOperationId?.trim() || typeof intent.reservedKaId !== 'bigint'
     || !/^0x[0-9a-f]{64}$/.test(intent.digest)) throw new Error('A signed reservation is required to resume publication');
-  return submit(runCli, intent);
+  return submit(runCli, intent, intent);
 }
 
-async function submit(runCli: (args: string[]) => Promise<CliResult>, prepared: Prepared): Promise<PublishResult> {
-  const { kaName, contextGraphId, subGraphName, publishEpochs, publisherNodeIdentityId } = prepared;
-  const intent = prepared.kind === 'signed' ? prepared : undefined;
+async function submit(runCli: (args: string[]) => Promise<CliResult>, scope: PublishScope, intent?: KaPublishIntent): Promise<PublishResult> {
+  const { kaName, contextGraphId, subGraphName, publishEpochs, publisherNodeIdentityId } = scope;
   let published: CliResult = { code: -1, stdout: '', stderr: '' };
   try {
     published = await runCli([
@@ -171,7 +172,7 @@ async function submit(runCli: (args: string[]) => Promise<CliResult>, prepared: 
       ...(intent ? ['--selected-author-agent-address', intent.author] : []),
       ...(publishEpochs === undefined ? [] : ['--publish-epochs', String(publishEpochs)]),
       ...(publisherNodeIdentityId === undefined ? [] : ['--publisher-node-identity-id', String(publisherNodeIdentityId)]),
-      ...(intent ? ['--expected-author-digest', intent.digest] : []),
+      ...(intent ? ['--expected-author-digest', intent.digest, '--expected-share-operation-id', intent.shareOperationId] : []),
       '--json',
     ]);
     if (published.code === 0) {

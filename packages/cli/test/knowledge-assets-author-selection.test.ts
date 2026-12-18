@@ -62,13 +62,13 @@ describe('knowledge asset author-selection', () => {
       const expectedAuthorDigest = '0x' + 'ab'.repeat(32);
       const res = await post('vm/publish-pinned', {
         contextGraphId: CG_ID,
-        selectedAuthorAgentAddress: SELECTED, expectedAuthorDigest,
+        selectedAuthorAgentAddress: SELECTED, expectedAuthorDigest, expectedShareOperationId: 'share-1',
       });
 
       expect(res.status).toBe(200);
       expect(seen).toHaveLength(2);
       for (const attempt of seen) expect(attempt).toMatchObject({
-        selectedAuthorAgentAddress: SELECTED, expectedAuthorDigest,
+        selectedAuthorAgentAddress: SELECTED, expectedAuthorDigest, expectedShareOperationId: 'share-1',
         callerAgentAddress: curatorAddress,
       });
     });
@@ -84,7 +84,7 @@ describe('knowledge asset author-selection', () => {
       await expect(client.knowledgeAssetPublish(CG_ID, ASSERTION_NAME, { expectedAuthorDigest: created.authorDigest }))
         .rejects.toThrow('expectedAuthorDigest');
       expect(legacyPost).not.toHaveBeenCalled();
-      const pin = { expectedAuthorDigest: '0x' + 'ab'.repeat(32) };
+      const pin = { expectedAuthorDigest: '0x' + 'ab'.repeat(32), expectedShareOperationId: 'share-1' };
       await expect(client.knowledgeAssetPublish(CG_ID, ASSERTION_NAME, pin)).rejects.toThrow('404');
       expect(legacyPost).toHaveBeenCalledTimes(1);
       expect(submit).not.toHaveBeenCalled();
@@ -121,7 +121,8 @@ describe('knowledge asset author-selection', () => {
       const publishFromFinalizedAssertion = vi.fn();
       await startWith({}, { publishFromFinalizedAssertion });
       const valid = '0x' + 'ab'.repeat(32);
-      for (const fields of [{}, { expectedAuthorDigest: valid, options: { expectedAuthorDigest: valid } },
+      for (const fields of [{}, { expectedAuthorDigest: valid }, { expectedShareOperationId: 'share-1' },
+        { expectedAuthorDigest: valid, options: { expectedShareOperationId: 'share-1' } }, { expectedAuthorDigest: valid, options: { expectedAuthorDigest: valid } },
         { expectedAuthorDigest: null }, { expectedAuthorDigest: 'invalid' },
         { options: { expectedAuthorDigest: '0x' + '12'.repeat(32) } }]) {
         expect((await post('vm/publish-pinned', { contextGraphId: CG_ID, ...fields })).status).toBe(400);
