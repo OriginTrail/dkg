@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -24,6 +24,7 @@ import { OPENING, PHASE_INTROS, CLOSING } from './lib/narrative.mjs';
 
 const SELF_DIR = dirname(fileURLToPath(import.meta.url));
 const FIXTURES = join(SELF_DIR, 'fixtures');
+const ETL_COMMAND = `node "${relative(process.cwd(), join(SELF_DIR, 'lib/etl.mjs'))}"`;
 const REPO_ROOT = resolve(SELF_DIR, '..', '..', '..');
 const LOCAL_CLI = join(REPO_ROOT, 'packages/cli/dist/cli.js');
 
@@ -582,7 +583,7 @@ async function loadTraceManifest() {
   if (candidates.length === 0) {
     throw new Error(
       `No trace-<id>-bike-line.json manifest found in ${FIXTURES}. ` +
-        'Run `node examples/demo/epcis-bike/lib/etl.mjs` first to generate fixtures.',
+        `Run \`${ETL_COMMAND}\` first to generate fixtures.`,
     );
   }
   if (candidates.length > 1) {
@@ -1010,7 +1011,7 @@ async function phase1(trace) {
   if (eventFiles.length === 0) {
     emitFail(
       'phase-1-no-fixtures',
-      `No event-NN-*.json fixture files in ${FIXTURES}. Run \`node examples/demo/epcis-bike/lib/etl.mjs\` to regenerate from the committed source, or check BIKE_SOURCE if you pointed the ETL at an external source.`,
+      `No event-NN-*.json fixture files in ${FIXTURES}. Run \`${ETL_COMMAND}\` to regenerate from the committed source, or check BIKE_SOURCE if you pointed the ETL at an external source.`,
       { fixturesDir: FIXTURES },
     );
     throw new Error(`Phase 1 cannot proceed: no fixture files in ${FIXTURES}`);

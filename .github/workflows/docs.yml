@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'docs/**'
+      - 'examples/README.md'
       - 'examples/docs/**'
       - 'scripts/docs/**'
       - 'packages/cli/skills/dkg-node/SKILL.md'

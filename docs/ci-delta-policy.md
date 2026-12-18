@@ -188,10 +188,14 @@ on planted workflows, runs and install hooks, sharing `load-closure.mjs`),
   enumerate every workspace, derive consumers from declared dependencies and
   from relative references, and pin the per-file triggers. Add `ci:full` when a
   PR's paths understate its risk.
-- The routing tests check every workspace with a `test` script under `packages/`,
-  plus `examples/demo`. Both the EPCIS and Kafka demo suites run in the
-  `kosava_supporting` lane. An edit to `examples/README.md` alone selects the
-  documentation profile.
+- The routing tests use the pnpm catalog to check direct workspaces under
+  `packages/` and `examples/` that have a `test` script. The supporting job
+  runs both the EPCIS and Kafka demo suites.
+- The local planner classifies a change to `examples/README.md` alone as
+  documentation. The currently pinned controller runs full CI for that path.
+  After this change merges, rotate the trusted controller in both workflows
+  and verify that the new pin selects `docs-only` for the index and
+  `kosava_supporting` for demo scripts.
 
 Test-result snapshots are useful for checking that the routing plan stays
 stable, but they cannot establish that a skipped test would have passed. That
