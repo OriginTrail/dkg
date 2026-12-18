@@ -58,9 +58,42 @@ describe('signed creation through pinned publication', () => {
         GRAPH <${contextGraphMetaUri(CG_ID)}> { ?s ?p ?o }
       } ORDER BY ?s ?p ?o`);
     const before = await snapshot(other);
-    const result = await post('wm/finalize', { contextGraphId: CG_ID, preSignedAuthorAttestation: {
+    // Pause after checking the free slot, before persisting it. An ordinary
+    // create for the same author and number must not pass that check too.
+    let resume!: () => void;
+    let reached!: () => void;
+    const paused = new Promise<void>(resolve => { reached = resolve; });
+    const release = new Promise<void>(resolve => { resume = resolve; });
+    const insert = agent.store.insert.bind(agent.store);
+    const spy = vi.spyOn(agent.store, 'insert').mockImplementation(async (rows, options) => {
+      if (lane === 'signer' && rows.some(q => q.predicate === ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT)) {
+        reached();
+        await release;
+      }
+      return insert(rows, options);
+    });
+    const finalize = post('wm/finalize', { contextGraphId: CG_ID, preSignedAuthorAttestation: {
       address: wallet.address.toLowerCase(), reservedKaId: String(reservedKaId), signature: { r: sig.r, vs: sig.yParityAndS },
     } });
+    let claim: Promise<unknown> | undefined;
+    try {
+      if (lane === 'signer') {
+        await Promise.race([paused, finalize.then(() => { throw new Error('seal write never paused'); })]);
+        const allocateKaNumber = vi.fn(async () => ({ number: 7n, reservedUal: `did:dkg:mock:31337/${author.toLowerCase()}/7` }));
+        claim = agent.publisher.assertionCreate(CG_ID, 'racer', author, undefined, { allocateKaNumber })
+          .then(() => 'claimed', error => error);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(allocateKaNumber).not.toHaveBeenCalled();
+      }
+    } finally { resume(); spy.mockRestore(); }
+    const result = await finalize;
+    if (claim) {
+      await expect(claim).resolves.toMatchObject({ code: 'KA_SLOT_ALREADY_CLAIMED' });
+      await expect(agent.store.query(`SELECT ?s ?o WHERE { GRAPH <${contextGraphMetaUri(CG_ID)}> {
+        ?s <http://dkg.io/ontology/kaId> ?o } }`)).resolves.toMatchObject({
+          type: 'bindings', bindings: [{ s: assertionLifecycleUri(CG_ID, author, ASSERTION_NAME), o: expect.stringMatching(/^"7"/) }],
+        });
+    }
     expect(result.status, JSON.stringify(result.body)).toBe(200);
     expect(result.body).toMatchObject({
       eip712Digest: ethers.TypedDataEncoder.hash(typed.domain, typed.types, typed.message),

@@ -1,3 +1,4 @@
+import { swmKaWriteLockKey, withSwmPublishStepLock } from '../src/keyed-lock.js';
 import { createWriteAheadHook } from '../src/publisher-write-ahead.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
@@ -276,6 +277,36 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(broadcast).not.toHaveBeenCalled();
     for (const name of names) await publisher.assertionDiscard(CG_ID, name, AGENT);
   }, 8000);
+
+  it('drains the admitted local ACK after submission returns before graph-wide cleanup', async () => {
+    const graph = new GraphManager(store).sharedMemoryUri(CG_ID, 'sales');
+    const locks = Reflect.get(publisher, 'writeLocks') as Map<string, Promise<void>>;
+    const key = swmKaWriteLockKey(CG_ID, 'sales', 'urn:asset:7');
+    let release!: () => void, submitted!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const returned = new Promise<void>(resolve => { submitted = resolve; });
+    const order: string[] = [];
+    let write!: Promise<void>;
+    const pin = publisher.withPinnedAssertionPublish(CG_ID, ASSERTION_NAME, AGENT, 'sales', 'urn:asset:7', async (_, owner) => {
+      write = withSwmPublishStepLock(locks, key, owner, async () => {
+        await gate;
+        await store.insert([{ graph, subject: 'urn:pinned', predicate: 'urn:title', object: '"late"' }]);
+        order.push('ack');
+      });
+      submitted();
+    });
+    await returned;
+    await new Promise(resolve => setImmediate(resolve));
+    const clear = publisher.clearRemainingSharedMemory(CG_ID, 'sales', createOperationContext('publishFromSWM'))
+      .then(() => order.push('cleared'));
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(order).toEqual([]);
+    } finally { release(); }
+    await Promise.all([write, pin, clear]);
+    expect(order).toEqual(['ack', 'cleared']);
+    expect(await store.countQuads(graph)).toBe(0);
+  });
 
   it('defers graph-wide SWM cleanup until the pinned ACK and submission complete', async () => {
     const graph = new GraphManager(store).sharedMemoryUri(CG_ID, 'sales');
