@@ -11,7 +11,8 @@ import { withChallengePeriod, type ChallengeOutcome } from './prover-challenge-e
  *
  * The orchestrator is intentionally small: every step is a single
  * adapter call, and the WAL records each transition for operator
- * diagnostics plus future crash-recovery replay.
+ * diagnostics plus future crash-recovery replay. WAL writes are
+ * best-effort (`BestEffortProverWal`): a failed one never stops a proof.
  */
 
 import {
@@ -49,6 +50,7 @@ import {
   type ProverWal,
 } from './wal.js';
 import { InMemoryProverWal } from './wal.js';
+import { BestEffortProverWal } from './best-effort-wal.js';
 import { SolvedPeriodSkip } from './solved-period-skip.js';
 
 import type { TickOutcome, ChallengePeriod } from './prover-outcome.js';
@@ -224,8 +226,8 @@ export class RandomSamplingProver {
     this.store = deps.store;
     this.identityId = deps.identityId;
     this.builder = deps.builder ?? new InProcessProofBuilder();
-    this.wal = deps.wal ?? new InMemoryProverWal();
     this.log = deps.log ?? noopLog;
+    this.wal = new BestEffortProverWal(deps.wal ?? new InMemoryProverWal(), this.log);
     this.repairMissingKnowledgeAsset = deps.repairMissingKnowledgeAsset;
     this.solvedPeriodSkip = new SolvedPeriodSkip(deps.chain);
   }

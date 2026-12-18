@@ -12,6 +12,7 @@
  *   6. KC not synced locally (KCNotFoundError): tick returns kc-not-synced.
  *   7. ChallengeNoLongerActive on submit: tick returns submit-stale.
  *   8. Single-flight: concurrent ticks share one outcome.
+ *   9. WAL writes that fail (ENOSPC on a full disk): the proof still goes out.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -224,6 +225,21 @@ function makeChallenge(overrides: Partial<NodeChallenge> = {}): NodeChallenge {
 
 /** Proof period (challenge identity) of a default `makeChallenge()`. */
 const DEFAULT_PERIOD = { epoch: 1n, periodStartBlock: 1000n };
+
+/** Shaped like the error `FileProverWal.append` rejects with on a full disk. */
+function enospc(): Error {
+  return Object.assign(new Error('ENOSPC: no space left on device, write'), {
+    code: 'ENOSPC', errno: -28, syscall: 'write',
+  });
+}
+
+function makeLog() {
+  return { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+}
+
+function walWarnings(log: ReturnType<typeof makeLog>): unknown[][] {
+  return log.warn.mock.calls.filter(([event]) => event === 'rs.wal.append-failed');
+}
 
 describe('RandomSamplingProver — happy path', () => {
   let store: OxigraphStore;
@@ -1553,7 +1569,8 @@ describe('RandomSamplingProver — short-circuits', () => {
     await prover.close();
   });
 
-  it.each(['existing-cg-lookup', 'challenge-wal', 'proof-submit', 'submitted-wal'] as const)(
+  // A failed WAL write no longer ends a tick (see 'WAL write failures' below).
+  it.each(['existing-cg-lookup', 'proof-submit'] as const)(
     'preserves the received period when %s throws', async (stage) => {
       const fixture: KCFixture = {
         cgId: 11n, kaId: 7n, ual: 'did:dkg:hardhat:31337/0xpub/7',
@@ -1577,14 +1594,7 @@ describe('RandomSamplingProver — short-circuits', () => {
       if (stage === 'existing-cg-lookup') {
         vi.spyOn(chain, 'getKAContextGraphId').mockRejectedValue(failure);
       }
-      const wal = new InMemoryProverWal();
-      const append = wal.append.bind(wal);
-      vi.spyOn(wal, 'append').mockImplementation(async (entry) => {
-        if ((stage === 'challenge-wal' && entry.status === 'challenge')
-          || (stage === 'submitted-wal' && entry.status === 'submitted')) throw failure;
-        await append(entry);
-      });
-      const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID, wal });
+      const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID });
       try {
         await expect(prover.tick()).rejects.toMatchObject({
           message: failure.message, cause: failure, period: DEFAULT_PERIOD,
@@ -1625,6 +1635,170 @@ describe('RandomSamplingProver — short-circuits', () => {
     const trail = (await wal.readAll()).map((e) => e.status);
     expect(trail).toEqual(['challenge', 'extracted', 'built', 'failed']);
     await prover.close();
+  });
+});
+
+describe('RandomSamplingProver — WAL write failures', () => {
+  // The WAL is diagnostics only. On a full disk its writes fail with ENOSPC
+  // after `createChallenge` has already sent its transaction; the proof must
+  // still go out, with one warning per period.
+  let store: OxigraphStore;
+  beforeEach(() => {
+    store = new OxigraphStore();
+  });
+
+  const fixture: KCFixture = {
+    cgId: 11n, kaId: 7n, ual: 'did:dkg:hardhat:31337/0xpub/7',
+    rootEntities: ['urn:e:1'],
+    publicTriples: [{ subject: 'urn:e:1', predicate: 'urn:p:k', object: '"a"' }],
+  };
+
+  async function makeProvingChain(
+    submitProof: FakeChainState['submitProof'],
+  ): Promise<{ chain: TestChain; state: FakeChainState }> {
+    const { root, leafCount } = await seedKC(store, fixture);
+    const state: FakeChainState = {
+      status: { activeProofPeriodStartBlock: 1000n, isValid: true },
+      challengeForNode: null,
+      createChallenge: async () => ({
+        challenge: makeChallenge({ knowledgeAssetId: fixture.kaId, chunkId: 0n }),
+        contextGraphId: fixture.cgId,
+        hash: '0xchallenge', blockNumber: 1, success: true,
+      }),
+      expectedRoot: root,
+      expectedLeafCount: leafCount,
+      cgIdForKc: fixture.cgId,
+      submitProof,
+    };
+    return { chain: makeChain(state), state };
+  }
+
+  it('submits the proof when every WAL write fails with ENOSPC', async () => {
+    const submitProof = vi.fn(async () => ({ hash: '0xproof', blockNumber: 2, success: true }));
+    const { chain } = await makeProvingChain(submitProof as never);
+    const wal = new InMemoryProverWal();
+    const append = vi.spyOn(wal, 'append').mockRejectedValue(enospc());
+    const log = makeLog();
+    const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID, wal, log });
+    try {
+      await expect(prover.tick()).resolves.toEqual({
+        kind: 'submitted',
+        txHash: '0xproof',
+        kaId: fixture.kaId,
+        cgId: fixture.cgId,
+        chunkId: 0n,
+        period: DEFAULT_PERIOD,
+      });
+      expect(chain.createChallenge).toHaveBeenCalledOnce();
+      expect(submitProof).toHaveBeenCalledOnce();
+      expect(append.mock.calls.map(([entry]) => entry.status))
+        .toEqual(['challenge', 'extracted', 'built', 'submitted']);
+      expect(walWarnings(log)).toEqual([['rs.wal.append-failed', {
+        status: 'challenge',
+        epoch: '1',
+        periodStart: '1000',
+        code: 'ENOSPC',
+        err: 'ENOSPC: no space left on device, write',
+      }]]);
+      expect(log.info).toHaveBeenCalledWith(
+        'rs.tick.submitted',
+        expect.objectContaining({ txHash: '0xproof', periodStart: '1000' }),
+      );
+      expect(log.error).not.toHaveBeenCalled();
+    } finally {
+      await prover.close();
+    }
+  });
+
+  it('warns once per period across retries, and again in the next period', async () => {
+    const submitProof = vi.fn()
+      .mockRejectedValueOnce(new Error('transient RPC failure'))
+      .mockResolvedValue({ hash: '0xproof', blockNumber: 2, success: true });
+    const { chain, state } = await makeProvingChain(submitProof as never);
+    const wal = new InMemoryProverWal();
+    vi.spyOn(wal, 'append').mockRejectedValue(enospc());
+    const log = makeLog();
+    const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID, wal, log });
+    try {
+      // The first attempt fails for another reason; the retry in the same
+      // period writes to the WAL again and fails again, silently.
+      await expect(prover.tick()).rejects.toMatchObject({
+        message: 'transient RPC failure', period: DEFAULT_PERIOD,
+      });
+      await expect(prover.tick()).resolves.toMatchObject({
+        kind: 'submitted', period: DEFAULT_PERIOD,
+      });
+      expect(walWarnings(log)).toHaveLength(1);
+
+      const nextPeriod = { epoch: 1n, periodStartBlock: 1050n };
+      state.status = { activeProofPeriodStartBlock: 1050n, isValid: true };
+      state.createChallenge = async () => ({
+        challenge: makeChallenge({
+          knowledgeAssetId: fixture.kaId, chunkId: 0n, activeProofPeriodStartBlock: 1050n,
+        }),
+        contextGraphId: fixture.cgId,
+        hash: '0xchallenge', blockNumber: 1, success: true,
+      });
+      await expect(prover.tick()).resolves.toMatchObject({
+        kind: 'submitted', period: nextPeriod,
+      });
+      expect(walWarnings(log)).toHaveLength(2);
+      expect(walWarnings(log)[1]).toEqual(['rs.wal.append-failed', expect.objectContaining({
+        status: 'challenge', periodStart: '1050', code: 'ENOSPC',
+      })]);
+      expect(submitProof).toHaveBeenCalledTimes(3);
+    } finally {
+      await prover.close();
+    }
+  });
+
+  it('returns kc-not-synced, not a thrown tick, when the WAL cannot record the miss', async () => {
+    // No KC seeded in the store: the prover reports kc-not-synced.
+    const chain = makeChain({
+      status: { activeProofPeriodStartBlock: 1000n, isValid: true },
+      challengeForNode: null,
+      createChallenge: async () => ({
+        challenge: makeChallenge({ knowledgeAssetId: 999n }),
+        contextGraphId: 11n,
+        hash: '0x', blockNumber: 1, success: true,
+      }),
+      expectedRoot: new Uint8Array(32),
+      expectedLeafCount: 0,
+      cgIdForKc: 11n,
+      submitProof: vi.fn() as never,
+    });
+    const wal = new InMemoryProverWal();
+    const append = vi.spyOn(wal, 'append').mockRejectedValue(enospc());
+    const log = makeLog();
+    const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID, wal, log });
+    try {
+      await expect(prover.tick()).resolves.toMatchObject({
+        kind: 'kc-not-synced', kaId: 999n, cgId: 11n, period: DEFAULT_PERIOD,
+      });
+      expect(append.mock.calls.map(([entry]) => entry.status)).toEqual(['challenge', 'failed']);
+      expect(walWarnings(log)).toHaveLength(1);
+    } finally {
+      await prover.close();
+    }
+  });
+
+  it('submits the proof when the WAL warning itself throws as well', async () => {
+    const submitProof = vi.fn(async () => ({ hash: '0xproof', blockNumber: 2, success: true }));
+    const { chain } = await makeProvingChain(submitProof as never);
+    const wal = new InMemoryProverWal();
+    vi.spyOn(wal, 'append').mockRejectedValue(enospc());
+    const log = makeLog();
+    log.warn.mockImplementation(() => { throw enospc(); });
+    const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID, wal, log });
+    try {
+      await expect(prover.tick()).resolves.toMatchObject({
+        kind: 'submitted', txHash: '0xproof', period: DEFAULT_PERIOD,
+      });
+      expect(submitProof).toHaveBeenCalledOnce();
+      expect(walWarnings(log)).toHaveLength(1);
+    } finally {
+      await prover.close();
+    }
   });
 });
 
@@ -2219,6 +2393,56 @@ describe('RandomSamplingProver — solved-period read skip', () => {
     expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 1, challenge: 1 });
 
+    expect(await prover.tick()).toEqual(ALREADY_SOLVED);
+    expect(chainReads(chain)).toMatchObject({ status: 1, challenge: 1 });
+    await prover.close();
+  });
+
+  it('reuses a confirmed submission whose submitted WAL entry could not be written', async () => {
+    const store = new OxigraphStore();
+    const fixture: KCFixture = {
+      cgId: 11n, kaId: 7n, ual: 'did:dkg:hardhat:31337/0xpub/7',
+      rootEntities: ['urn:e:1'],
+      publicTriples: [{ subject: 'urn:e:1', predicate: 'urn:p:k', object: '"a"' }],
+    };
+    const { root, leafCount } = await seedKC(store, fixture);
+    const challenge = makeChallenge({
+      knowledgeAssetId: fixture.kaId,
+      epoch: 3n,
+      activeProofPeriodStartBlock: PERIOD_START,
+      proofingPeriodDurationInBlocks: LIVE_DURATION,
+    });
+    const state = makeSolvedState({
+      challengeForNode: null,
+      createChallenge: vi.fn(async () => ({
+        challenge, contextGraphId: fixture.cgId, hash: '0xc', blockNumber: 1001, success: true,
+      })),
+      expectedRoot: root,
+      expectedLeafCount: leafCount,
+      cgIdForKc: fixture.cgId,
+      submitProof: vi.fn(async () => ({ hash: '0xs', blockNumber: 1002, success: true })) as never,
+    });
+    const chain = makeChain(state);
+    const wal = new InMemoryProverWal();
+    const append = wal.append.bind(wal);
+    vi.spyOn(wal, 'append').mockImplementation(async (entry) => {
+      if (entry.status === 'submitted') throw enospc();
+      await append(entry);
+    });
+    const log = makeLog();
+    const prover = new RandomSamplingProver({ chain, store, identityId: IDENTITY_ID, wal, log });
+
+    expect(await prover.tick()).toMatchObject({ kind: 'submitted', period: CHALLENGE_PERIOD });
+    expect((await wal.readAll()).map((entry) => entry.status))
+      .toEqual(['challenge', 'extracted', 'built']);
+    expect(walWarnings(log)).toEqual([['rs.wal.append-failed', expect.objectContaining({
+      status: 'submitted', code: 'ENOSPC',
+    })]]);
+    expect(chainReads(chain)).toEqual({ status: 1, challenge: 1, head: 1, epoch: 1 });
+
+    // The submission was observed although its WAL entry is missing: the
+    // next tick reuses it without reading the status or the challenge again.
+    state.challengeForNode = { ...challenge, solved: true };
     expect(await prover.tick()).toEqual(ALREADY_SOLVED);
     expect(chainReads(chain)).toMatchObject({ status: 1, challenge: 1 });
     await prover.close();

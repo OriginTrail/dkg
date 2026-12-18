@@ -44,6 +44,14 @@ All notable changes to the DKG V10 node are documented here. The format is based
   back if a check fails. It does not change a container that keeps its
   journal inside itself (created before 10.0.13), and says how to back that
   journal up.
+- A Core node whose disk is full keeps submitting its Random Sampling
+  proofs. The prover writes each step of a proof to its diagnostics log
+  (`random-sampling.wal`). Before, a failed write to that log, such as
+  `ENOSPC`, ended the tick: no proof was submitted for the period, though
+  the challenge transaction had already been sent, and every retry in the
+  period failed the same way. Now the prover warns once per proof period
+  (`rs.wal.append-failed`), leaves the entry out of the log, and builds
+  and submits the proof as usual.
 - A read-graph build or rebuild that fails now goes on where it stopped.
   It keeps the member graphs it had copied and copies only the rest,
   instead of emptying the read graph and copying them all again. Until the
