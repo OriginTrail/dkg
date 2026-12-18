@@ -16,7 +16,7 @@ import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, type Promo
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
 import { commitPublicDraft, prepareReplacement } from './assertion-public-draft-commit.js';
 import { planPublicDraft, validatePublicDraft } from './assertion-public-draft.js';
-import { draftVmBaseQuad, readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { DRAFT_VM_BASE, draftVmBaseQuad, readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readAssertionLifecycleSubjects } from './assertion-lifecycle-subjects.js';
 import { assertExpectedKaSlotMatchesLifecycle, assertExpectedKaSlotMatchesAllocation } from './assertion-reserved-slot.js';
 import { assertKaSlotOwnershipAvailable, assertionAllocationLockKey } from './assertion-ka-slot-ownership.js';
@@ -6439,7 +6439,8 @@ export class DKGPublisher implements Publisher {
     layer: 'swm' | 'vm' = 'vm', subjects?: string[], lifecycle?: AssertionLifecycleRecord,
   ): Promise<SealSnapshot> {
     const record = lifecycle ?? await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName);
-    const active = subjects ?? await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName);
+    const active = subjects ?? await this.activeAssertionSealSubjects(contextGraphId, name, agentAddress, subGraphName,
+      this.wmGraphUriFromLifecycle(contextGraphId, agentAddress, name, subGraphName, record));
     return readSealSnapshot(this.store, assertionSealArchive(contextGraphId, name, agentAddress, subGraphName),
       active, layer, { kind: 'subject', graph: contextGraphMetaUri(contextGraphId),
         subject: assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName), bindings: record.bindings });
@@ -6785,7 +6786,7 @@ export class DKGPublisher implements Publisher {
   /** Verify the durable SWM head before reopening a shared draft. */
   private async verifyPullRecoverySeal(
     contextGraphId: string, name: string, agentAddress: string,
-    mode: 'interrupted' | 'mutable', operationId: string | undefined, snapshot: SealSnapshot, subGraphName?: string,
+    mode: 'interrupted' | 'mutable' | 'successor', operationId: string | undefined, snapshot: SealSnapshot, subGraphName?: string,
   ): Promise<ResolvedAssertionSource | undefined> {
     const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
     const { seals } = snapshot;
@@ -7455,7 +7456,7 @@ export class DKGPublisher implements Publisher {
     },
   ): Promise<string> {
     return this.withWriteLocks([assertionAllocationLockKey(contextGraphId, agentAddress, subGraphName)], async () => {
-      const { graphUri, metaGraph, lifecycleSubject, preserved, lifecycleQuads } =
+      const { graphUri, metaGraph, lifecycleSubject, preserved, lifecycleQuads, lifecycle } =
         await this.prepareAssertionDraft(contextGraphId, name, agentAddress, subGraphName, opts);
       // An explicit create also clears the previous create/discard event history.
       const staleEvents = await readAssertionLifecycleSubjects(this.store, metaGraph, lifecycleSubject);
@@ -7470,6 +7471,15 @@ export class DKGPublisher implements Publisher {
       }
 
       if (opts?.vmBase) lifecycleQuads.push(draftVmBaseQuad(lifecycleSubject, metaGraph, opts.vmBase));
+      else if (!opts || !('vmBase' in opts)) {
+        // Ordinary recreate retains the verified preference only for the
+        // same VM pointer. An explicit SWM pull always resets it.
+        const bases = lifecycle.bindings.filter(row => row.p === DRAFT_VM_BASE);
+        const vm = lifecycle.bindings.filter(row => row.p === VM_CURRENT_ASSERTION_PRED);
+        if (bases.length === 1 && vm.length === 1 && vm[0]!.o === bases[0]!.o) {
+          lifecycleQuads.push({ subject: lifecycleSubject, graph: metaGraph, predicate: DRAFT_VM_BASE, object: bases[0]!.o });
+        }
+      }
       await this.store.createGraph(graphUri);
       await this.store.insert(lifecycleQuads);
 
@@ -7597,7 +7607,7 @@ export class DKGPublisher implements Publisher {
       });
     }
     const reservation = term && kaNumber !== undefined ? { term, number: kaNumber, graph: graphUri } : undefined;
-    return { graphUri, metaGraph, lifecycleSubject, preserved, lifecycleQuads, kaNumber, reservation };
+    return { graphUri, metaGraph, lifecycleSubject, preserved, lifecycleQuads, kaNumber, reservation, lifecycle };
   }
 
   async assertionWrite(
@@ -7865,7 +7875,7 @@ export class DKGPublisher implements Publisher {
     const source = await resolveAssertionPullSource({
       store: this.store, contextGraphId, name, agentAddress, subGraphName, sourceLayer, recoverExact: opts?.recoverExact,
       state: await this.inspectAssertionPromoteState(contextGraphId, name, agentAddress, subGraphName),
-      loadSeals: async () => snapshot.seals,
+      snapshot,
       verifyRecovery: (mode, operationId) => this.verifyPullRecoverySeal(contextGraphId, name, agentAddress, mode, operationId, snapshot, subGraphName),
       readPublicQuads: (graph) => this.assertionScopedQuads(graph),
       readPrivateQuads: (scope) => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName),

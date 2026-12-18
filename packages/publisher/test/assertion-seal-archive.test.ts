@@ -90,7 +90,7 @@ describe('guarded seal archival and source recovery', () => {
     await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).resolves.toMatchObject({ seededPublic: 2 });
   });
 
-  it.each(['confirmed v2', 'pull v1', 'reject v2 retry', 'live swm v2'])('pins VM selection with competing live payloads: %s', async action => {
+  it.each(['confirmed v2', 'pull v1', 'reject v2 retry', 'live swm v2', 'sealed v3'])('pins VM selection with competing live payloads: %s', async action => {
     const { publisher, store } = await makePublisher();
     const v1 = await seedShared(publisher, store);
     await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
@@ -106,8 +106,8 @@ describe('guarded seal archival and source recovery', () => {
     const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory,
       createGraphKnowledgeAssetScope(v2.kaUal, v2.assertionVersion));
     await store.insert(v2.publicQuads.map(row => ({ ...row, graph })));
-    if (action === 'live swm v2') await publisher.assertionPromote(CG, NAME, AGENT);
-    const confirmed = action === 'confirmed v2' || action === 'live swm v2' ? v2 : v1;
+    if (action === 'live swm v2' || action === 'sealed v3') await publisher.assertionPromote(CG, NAME, AGENT);
+    const confirmed = action === 'confirmed v2' || action === 'live swm v2' || action === 'sealed v3' ? v2 : v1;
     await store.insert([
       q(assertionLifecycleUri(CG, AGENT, NAME), DKG + 'vmCurrentAssertion', JSON.stringify(confirmed.merkleRoot.slice(2)), meta),
       q(v2.kaUal, DKG + 'merkleRoot', JSON.stringify(confirmed.merkleRoot.slice(2)), meta),
@@ -127,6 +127,16 @@ describe('guarded seal archival and source recovery', () => {
     }
     const pulled = await publisher.assertionPullFrom(CG, NAME, AGENT, 'vm', { onConflict: 'replace' });
     expect(pulled).toMatchObject({ assertionVersion: '2', merkleRoot: v2.merkleRoot });
+    if (action === 'sealed v3') {
+      await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"successor"')]);
+      await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME,
+        agentAddress: AGENT, assertionVersion: 3 });
+      await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { recoverExact: v2 }))
+        .rejects.toMatchObject({ code: 'WM_RECOVERY_SOURCE_UNAVAILABLE' });
+      await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' }))
+        .resolves.toMatchObject({ assertionVersion: '2', merkleRoot: v2.merkleRoot });
+      return;
+    }
     if (action === 'live swm v2') {
       const recover = (recoverExact: typeof v2) => publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { recoverExact });
       await expect(recover(v2)).resolves.toMatchObject({ assertionVersion: '2', recovered: true });
@@ -141,7 +151,7 @@ describe('guarded seal archival and source recovery', () => {
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(v2.publicQuads.map(key).sort());
   });
 
-  it.each(['pull', 'renew', 'both-archived', 'shared-only', 'stale-shared', 'swm-pull', 'swm-renew', 'swm-fallback', 'swm-copy-failed', 'swm-missing-vm'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {
+  it.each(['pull', 'renew', 'both-archived', 'shared-only', 'stale-shared', 'swm-pull', 'swm-renew', 'swm-recreate', 'swm-fallback', 'swm-copy-failed', 'swm-missing-vm'])('uses a dual-layer seal after failed SWM cleanup and reopen for %s', async action => {
     const { publisher, store } = await makePublisher();
     const prior = await seedShared(publisher, store);
     const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory,
@@ -192,6 +202,15 @@ describe('guarded seal archival and source recovery', () => {
       if (action === 'swm-renew') await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
       else await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
       expect(await pull()).toMatchObject({ kaUal: prior.kaUal, assertionVersion: prior.assertionVersion });
+      if (action === 'swm-recreate') {
+        await publisher.assertionDiscard(CG, NAME, AGENT);
+        await publisher.assertionCreate(CG, NAME, AGENT);
+        await store.dropGraph(knowledgeAssetLayerGraphUri(CG, MemoryLayer.SharedWorkingMemory,
+          createGraphKnowledgeAssetScope(newer.kaUal, newer.assertionVersion)));
+        await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
+        expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(next.map(key));
+        return;
+      }
       expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(prior.publicQuads.map(key).sort());
       expect(await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' }))
         .toMatchObject({ kaUal: newer.kaUal, assertionVersion: newer.assertionVersion });

@@ -6,11 +6,11 @@ import {
 } from '@origintrail-official/dkg-core';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
-import { assertionSealArchive } from './assertion-seal-archive.js';
+import { assertionSealArchive, type SealSnapshot } from './assertion-seal-archive.js';
 import { draftRecoveryError, type ExactPullSource } from './assertion-draft-recovery.js';
 
 import { readConfirmedAssertionVersion } from './materialization-assertion-version.js';
-import { matchesReservation, readAssertionLifecycleRecord, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { matchesReservation, decodeAssertionLifecycleRecord, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
 /** Read-only lifecycle inspection; caller policy decides whether recovery is allowed. */
@@ -28,8 +28,8 @@ interface PullSourceInput {
   sourceLayer: 'swm' | 'vm';
   recoverExact?: ExactPullSource;
   state: AssertionPromoteState;
-  loadSeals: () => Promise<ResolvedAssertionSource['loadedSeal'][]>;
-  verifyRecovery: (mode: 'interrupted' | 'mutable', operationId?: string) => Promise<ResolvedAssertionSource | undefined>;
+  snapshot: SealSnapshot;
+  verifyRecovery: (mode: 'interrupted' | 'mutable' | 'successor', operationId?: string) => Promise<ResolvedAssertionSource | undefined>;
   readPublicQuads: (graph: string) => Promise<Quad[]>;
   readPrivateQuads: (scope: GraphKnowledgeAssetScope) => Promise<Quad[]>;
 }
@@ -97,10 +97,10 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
   // A valid interrupted-clear proof unlocks recovery. Its shared version
   // need not be the confirmed VM version in the independent archive.
-  let candidates = recovery && sourceLayer === 'swm' ? [recovery.loadedSeal] : await input.loadSeals();
+  let candidates = recovery && sourceLayer === 'swm' ? [recovery.loadedSeal] : input.snapshot.seals;
   const shared = (item: ResolvedAssertionSource['loadedSeal']) => archive.role(item.subject) === 'shared';
   if (sourceLayer === 'vm' && (recovery || candidates.some(shared))) {
-    const lifecycle = await readAssertionLifecycleRecord(input.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
+    const lifecycle = decodeAssertionLifecycleRecord(input.snapshot.lifecycle.bindings, 'strict-reservation');
     const matches = await confirmedVmMatcher(input.store, contextGraphId, lifecycle);
     // Pin retries to the same confirmed identity used for an ordinary pull.
     // Without confirmation, only the pre-existing active/VM path is eligible.
@@ -137,7 +137,16 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   // open. Validate candidates against the requested exact source graph in
   // priority order; a discarded/torn active seal must never shadow the last
   // complete VM/SWM recovery commitment.
+  const competingArchives = sourceLayer === 'swm' && !input.recoverExact
+    && loadedSeals.filter(row => archive.role(row.subject) !== 'active').length > 1;
   for (const loadedSeal of loadedSeals) {
+    if (competingArchives && archive.role(loadedSeal.subject) !== 'active') {
+      // A finalized WM successor may fail the payload check. At that
+      // boundary identical bytes cannot distinguish two archived versions.
+      const proof = await input.verifyRecovery('successor');
+      if (proof) return proof;
+      break;
+    }
     const seal = loadedSeal.seal;
     if (seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) {
       sawLegacySeal = true;

@@ -24,12 +24,12 @@ describe('public offer draft replacement', () => {
     }
   });
 
-  it.each(['absent', 'competing', 'promoted', 'existing', 'append', 'private', 'named', 'unstamped'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
+  it.each(['absent', 'competing', 'graph-only', 'promoted', 'existing', 'append', 'private', 'named', 'unstamped'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
     const { publisher, store } = await makePublisher();
     const replace = (n: number, value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT,
       [q(ENTITY_1, SCHEMA, JSON.stringify(value))], undefined,
       async () => ({ number: BigInt(n), reservedUal: `did:dkg:31337/${AGENT}/${n}` }));
-    if (!['absent', 'competing', 'promoted'].includes(initial)) await replace(6, 'old');
+    if (!['absent', 'competing', 'graph-only', 'promoted'].includes(initial)) await replace(6, 'old');
     const apply = store.update.bind(store);
     let delayed!: Parameters<typeof apply>;
     vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
@@ -37,10 +37,15 @@ describe('public offer draft replacement', () => {
       throw new Error('timeout');
     });
     await expect(replace(7, 'stale')).rejects.toThrow('timeout');
-    if (initial === 'competing' || initial === 'promoted') {
+    if (initial === 'competing' || initial === 'graph-only' || initial === 'promoted') {
       await publisher.assertionCreate(CG, 'other-offer', AGENT, undefined, {
         allocateKaNumber: async () => ({ number: 7n, reservedUal: `did:dkg:31337/${AGENT}/7` }),
       });
+      if (initial === 'graph-only') {
+        const owner = assertionLifecycleUri(CG, AGENT, 'other-offer');
+        expect(await store.deleteByPattern({ graph: contextGraphMetaUri(CG), subject: owner,
+          predicate: DKG + 'reservedUal' })).toBe(1);
+      }
       if (initial === 'promoted') {
         await publisher.assertionWrite(CG, 'other-offer', AGENT, [q(ENTITY_2, SCHEMA, '"owned"')]);
         await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: 'other-offer', agentAddress: AGENT });
@@ -345,10 +350,11 @@ describe('public offer draft replacement', () => {
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(first.publicQuads.map(key).sort());
   });
 
-  it.each(['same', 'different', 'appended'])('recovers a lost commit reply with a %s payload and stable history', async retry => {
+  it.each(['same', 'language', 'different', 'appended'])('recovers a lost commit reply with a %s payload and stable history', async retry => {
     const { publisher, store } = await makePublisher();
     const first = await seedShared(publisher, store);
-    const payload = [q(ENTITY_3, SCHEMA, '"replacement"^^<http://www.w3.org/2001/XMLSchema#string>')];
+    const payload = [q(ENTITY_3, SCHEMA, retry === 'language' ? '"replacement"@EN-gb'
+      : '"replacement"^^<http://www.w3.org/2001/XMLSchema#string>')];
     const events = async () => {
       const rows = await store.query(`SELECT ?event ?type WHERE {
         GRAPH <${contextGraphMetaUri(CG)}> {
@@ -379,12 +385,12 @@ describe('public offer draft replacement', () => {
       atomic.mockClear();
     }
     const beforeRetry = await events();
-    const next = [q(ENTITY_3, SCHEMA, retry === 'different' ? '"another"' : '"replacement"')];
+    const next = [q(ENTITY_3, SCHEMA, retry === 'different' ? '"another"' : retry === 'language' ? '"replacement"@en-gb' : '"replacement"')];
     await restarted.assertionReplacePublicDraft(CG, NAME, AGENT, next);
     expect(atomic).toHaveBeenCalledTimes(retry === 'different' ? 2 : 1);
     const after = await events();
     expect(after).toEqual(expect.arrayContaining(committed));
-    expect(after).toHaveLength(beforeRetry.length + (retry === 'same' ? 0 : 2));
+    expect(after).toHaveLength(beforeRetry.length + (retry === 'same' || retry === 'language' ? 0 : 2));
     expect((await restarted.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(next.map(key));
     const second = await finalizeRootlessAssertionForTest({
       publisher: restarted, store, contextGraphId: CG, name: NAME, agentAddress: AGENT, assertionVersion: 2,

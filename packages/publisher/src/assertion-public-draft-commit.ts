@@ -16,7 +16,12 @@ const DKG = 'http://dkg.io/ontology/';
 
 
 export function draftReceipt(rows: Quad[]) {
-  const terms = rows.map(q => JSON.stringify([q.subject, q.predicate, canonicalizeRdfObjectTerm(q.object)]));
+  const terms = rows.map(q => {
+    // BCP 47 tags are case-insensitive and Oxigraph folds them on write.
+    const term = canonicalizeRdfObjectTerm(q.object);
+    const object = term.startsWith('"') ? term.replace(/"@[A-Za-z]+(?:-[A-Za-z0-9]+)*$/, suffix => suffix.toLowerCase()) : term;
+    return JSON.stringify([q.subject, q.predicate, object]);
+  });
   return JSON.stringify(ethers.id(JSON.stringify([...new Set(terms)].sort())));
 }
 

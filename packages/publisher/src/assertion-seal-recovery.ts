@@ -22,7 +22,7 @@ interface PullRecoveryProof {
   operationId: string | undefined;
   archived: ResolvedAssertionSource['loadedSeal'] | undefined;
   snapshot: SealSnapshot;
-  mode: 'interrupted' | 'mutable';
+  mode: 'interrupted' | 'mutable' | 'successor';
   readPublicQuads: (graph: string) => Promise<Quad[]>;
   readPrivateQuads: (scope: GraphKnowledgeAssetScope) => Promise<Quad[]>;
 }
@@ -57,7 +57,13 @@ export async function selectSharedSeal<T, R>(
 /** Pull and offer replacement must prove the same interrupted clear. */
 export async function verifyPullRecoverySeal(input: PullRecoveryProof): Promise<ResolvedAssertionSource | undefined> {
   const { archived, snapshot } = input;
-  if (!archived || !survivingSealMatches(snapshot, archived, input.mode)) return undefined;
+  if (!archived) return undefined;
+  if (input.mode === 'successor') {
+    // Only a complete active seal may explain the surviving WM fields.
+    // Never let a torn active clear bypass interrupted-share validation.
+    if (!snapshot.seals.some(active => snapshot.activeSubjects.includes(active.subject)
+      && activeCoversFields(snapshot, active))) return undefined;
+  } else if (!survivingSealMatches(snapshot, archived, input.mode)) return undefined;
   const lifecycle = decodeAssertionLifecycleRecord(snapshot.lifecycle.bindings, 'strict-reservation');
   return verifyDurableSharedSeal({ ...input, lifecycle });
 }
@@ -69,6 +75,10 @@ export function survivingSealMatches(
 ): boolean {
   if ((mode === 'interrupted' || snapshot.activeFields.length > 0)
     && !snapshot.lifecycle.bindings.some(row => row.p === SWM_SHARE_COMPLETE_PRED)) return false;
+  return activeCoversFields(snapshot, archived);
+}
+
+function activeCoversFields(snapshot: SealSnapshot, archived: ResolvedAssertionSource['loadedSeal']) {
   const terms = new Set(archived.quads.map(quad => JSON.stringify([quad.predicate, quad.object])));
   return snapshot.activeFields.every(row => terms.has(JSON.stringify([row.p, row.o])));
 }
