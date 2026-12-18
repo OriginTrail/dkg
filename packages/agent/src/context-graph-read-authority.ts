@@ -424,6 +424,37 @@ async function resolveReadAuthorityFromRegistration(
     return unavailable('legacy-local', 'pending-authoritative-metadata', 'local-state');
   }
 
+  if (input.callerLegacy) return resolveCallerLegacyRead(input, input.callerLegacy);
+  return resolveLegacyRead(input, () => readQueryAuthorityDependency(input.signal, () => input.getLocalAgentGate()),
+    (participants, peers) => resolveLegacyNodeFallback(input, participants, peers));
+}
+
+type LegacyReadInput = Omit<NativeInput, 'callerLegacy'>;
+
+// resolveCallerReadEvidence retries the entire decision on revision change.
+// This path owns the strict gate and cannot reach node-only fallback grants.
+// After holdings and explicit policy I/O, the observation checks legacyGateCurrent.
+function resolveCallerLegacyRead(input: LegacyReadInput, legacy: NonNullable<NativeInput['callerLegacy']>) {
+  return resolveLegacyRead(input, async () => {
+    // A registration or accepted policy can supersede legacy metadata
+    // while loading it. Recheck precedence before deriving a caller gate.
+    const meta = await readQueryAuthorityDependency(input.signal, () => legacy.getLegacyMeta());
+    const current = await readQueryAuthorityDependency(input.signal, () => input.getRegisteredAuthority());
+    if (current.kind === 'unavailable') return registrationUnavailable(current);
+    if (current.kind !== 'unregistered' || selectUnregisteredReadSource(legacy.sources(), current).kind !== 'legacy') {
+      return unavailable(current.kind === 'unregistered' ? 'legacy-local' : 'registered-chain',
+        'read-authority-changed', 'local-state');
+    }
+    const gate = deriveLegacyGate(meta, legacy.getSubscriptionAgents());
+    return gate.kind === 'available' ? gate.agentAddresses : null;
+  }, () => deniedDecision({ source: 'legacy-local', reason: 'legacy-participant-not-allowed' }));
+}
+
+async function resolveLegacyRead(
+  input: LegacyReadInput,
+  loadAgentGate: () => Promise<string[] | null | UnavailableContextGraphReadAuthorityDecision>,
+  onMissingCaller: (participants: string[] | null, allowedPeers: string[] | null) => NativeReadOutcome | Promise<NativeReadOutcome>,
+): Promise<NativeReadOutcome> {
   let isPrivate: boolean;
   try {
     isPrivate = await readQueryAuthorityDependency(input.signal, () => input.isPrivateLocalGraph());
@@ -441,22 +472,9 @@ async function resolveReadAuthorityFromRegistration(
 
   let agentGateAddresses: string[] | null;
   try {
-    const legacy = input.callerLegacy;
-    if (legacy) {
-      // A registration or accepted policy can supersede legacy metadata
-      // while loading it. Recheck precedence before deriving a caller gate.
-      const meta = await readQueryAuthorityDependency(input.signal, () => legacy.getLegacyMeta());
-      const current = await readQueryAuthorityDependency(input.signal, () => input.getRegisteredAuthority());
-      if (current.kind === 'unavailable') return registrationUnavailable(current);
-      if (current.kind !== 'unregistered' || selectUnregisteredReadSource(legacy.sources(), current).kind !== 'legacy') {
-        return unavailable(current.kind === 'unregistered' ? 'legacy-local' : 'registered-chain',
-          'read-authority-changed', 'local-state');
-      }
-      const gate = deriveLegacyGate(meta, legacy.getSubscriptionAgents());
-      agentGateAddresses = gate.kind === 'available' ? gate.agentAddresses : null;
-    } else {
-      agentGateAddresses = await readQueryAuthorityDependency(input.signal, () => input.getLocalAgentGate());
-    }
+    const gate = await loadAgentGate();
+    if (gate !== null && !Array.isArray(gate)) return gate;
+    agentGateAddresses = gate;
   } catch (error) {
     if (error instanceof ContextGraphReadAuthorityUnavailableError) {
       return unavailable(error.source, error.reason, error.dependency, undefined, error.detailCode);
@@ -498,9 +516,12 @@ async function resolveReadAuthorityFromRegistration(
   ) {
     return grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-caller-participant', metadataBootstrap: 'eligible', grantScope: 'caller' });
   }
-  if (input.callerLegacy) {
-    return deniedDecision({ source: 'legacy-local', reason: 'legacy-participant-not-allowed' });
-  }
+  return onMissingCaller(participants, allowedPeers);
+}
+
+async function resolveLegacyNodeFallback(
+  input: LegacyReadInput, participants: string[] | null, allowedPeers: string[] | null,
+): Promise<NativeReadOutcome> {
   if ((!participants || participants.length === 0) && allowedPeers !== null) {
     return allowedPeers.includes(input.getPeerId())
       ? grant({ source: 'legacy-local', accessPolicy: 'private', reason: 'legacy-peer-allowlist', metadataBootstrap: 'eligible', grantScope: 'node' })

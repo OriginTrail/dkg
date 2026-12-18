@@ -63,7 +63,7 @@ describe('EVM adapter: one-read live context graph authority', () => {
     ]);
     adapter.contracts.contextGraphStorage.interface = abi;
     const provider = (byte: string) => ({
-      getBlock: vi.fn(async () => ({ hash: '0x' + byte.repeat(32) })),
+      getBlock: vi.fn<() => Promise<{ hash: string } | null>>().mockResolvedValue({ hash: '0x' + byte.repeat(32) }),
       send: vi.fn().mockResolvedValueOnce(abi.encodeFunctionResult('getNameHash', [hash])),
     });
     const primary = provider('11');
@@ -105,6 +105,33 @@ describe('EVM adapter: one-read live context graph authority', () => {
       await expect(request).resolves.toMatchObject({ active: true, accessPolicy: 1 });
       expect(controller.signal.aborted).toBe(false);
     } finally { vi.useRealTimers(); }
+  });
+
+  it.each([null, { hash: '0x12' }])('restarts the pinned lookup when the primary head is unusable (%j)', async head => {
+    const { adapter, primary, backup, hash, abi } = namedProviders();
+    primary.getBlock.mockResolvedValueOnce(head);
+    backup.send.mockResolvedValueOnce(abi.encodeFunctionResult('getContextGraph', [OTHER, [MEMBER], 0, true, 1, 1, 0, OTHER, 0]));
+    const controller = new AbortController();
+    await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash, { signal: controller.signal }))
+      .resolves.toMatchObject({ active: true, accessPolicy: 1 });
+    expect(primary.getBlock).toHaveBeenCalledWith('latest');
+    expect(primary.send).not.toHaveBeenCalled();
+    expect(backup.getBlock).toHaveBeenCalledWith('latest');
+    expect(backup.send.mock.calls.map(([, [call, anchor]]) => [call.data, anchor])).toEqual(
+      ['getNameHash', 'getContextGraph'].map(method => [
+        abi.encodeFunctionData(method, [7n]), { blockHash: '0x' + '22'.repeat(32), requireCanonical: true },
+      ]),
+    );
+  });
+
+  it('fails closed if no endpoint supplies a usable head', async () => {
+    const { adapter, primary, backup, hash } = namedProviders();
+    primary.getBlock.mockResolvedValueOnce(null);
+    backup.getBlock.mockResolvedValueOnce({ hash: '0x01' });
+    await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).rejects.toThrow('Missing live authority block');
+    expect(backup.getBlock).toHaveBeenCalledWith('latest');
+    expect(primary.send).not.toHaveBeenCalled();
+    expect(backup.send).not.toHaveBeenCalled();
   });
 
   it('restarts both canonical reads on the backup after a primary roster failure', async () => {

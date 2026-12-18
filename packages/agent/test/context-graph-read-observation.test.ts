@@ -609,13 +609,24 @@ it('refuses a negative liveness probe but leaves an unknown policy retryable', a
   expect(await check('91')).toMatchObject({ outcome: 'unavailable' });
 });
 
-it('fails closed when the evidence is missing, malformed or interrupted', async () => {
+it.each([
+  { field: 'access policy', evidence: { onChainId: 7n } },
+  { field: 'chain ID', evidence: { onChainId: 0n, accessPolicy: 'private' } },
+])('rejects an invalid registered grant $field even if every observation agrees', async ({ evidence }) => {
   const { api, check } = replica();
-  const decision = { outcome: 'allowed', source: 'registered-chain', grantScope: 'caller' };
-  api.resolveCallerReadEvidence = vi.fn().mockResolvedValueOnce(decision).mockResolvedValueOnce({
-    ...decision, onChainId: 0n, accessPolicy: 'private',
-  }).mockRejectedValueOnce(new Error('offline'));
-  for (let i = 0; i < 3; i++) expect(await check()).toMatchObject({ outcome: 'unavailable' });
+  api.resolveCallerReadEvidence = vi.fn().mockResolvedValue({
+    outcome: 'allowed', source: 'registered-chain', grantScope: 'caller',
+    reason: 'chain-participant', metadataBootstrap: 'eligible', ...evidence,
+  });
+  expect(await check()).toMatchObject({ outcome: 'unavailable' });
+  expect(api.resolveCallerReadEvidence).toHaveBeenCalledTimes(1);
+});
+
+it('fails closed when the evidence lookup throws', async () => {
+  const { api, check } = replica();
+  api.resolveCallerReadEvidence = vi.fn().mockRejectedValue(new Error('offline'));
+  expect(await check()).toMatchObject({ outcome: 'unavailable' });
+  expect(api.resolveCallerReadEvidence).toHaveBeenCalledTimes(1);
 });
 
 it('withholds legacy access when registration starts in the last explicit policy read', async () => {

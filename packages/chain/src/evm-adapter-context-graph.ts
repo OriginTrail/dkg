@@ -608,10 +608,12 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     await this.init();
     const storage = this.requireContextGraphStorage();
     const to = await storage.getAddress();
-    return this.readTipProvider('cgStorage.namedLiveAuthority', async provider => {
+    const authority = await this.readTipProvider('cgStorage.namedLiveAuthority', async provider => {
       options.signal?.throwIfAborted();
       const head = await provider.getBlock('latest');
-      if (!head?.hash || !ethers.isHexString(head.hash, 32)) throw new Error('Missing live authority block');
+      // A missing head is endpoint-local. Let the same budget cover a fresh
+      // anchor and both pinned calls on the next provider.
+      if (!head?.hash || !ethers.isHexString(head.hash, 32)) return null;
       const anchor = { blockHash: head.hash, requireCanonical: true };
       const read = async (method: 'getNameHash' | 'getContextGraph') => {
         options.signal?.throwIfAborted();
@@ -625,7 +627,9 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
         throw new Error('Context Graph name changed at the live authority block');
       }
       return decodeContextGraphLiveAuthority(await read('getContextGraph'), id);
-    }, { signal: options.signal, policy: 'securityGatePointRead' });
+    }, { signal: options.signal, policy: 'securityGatePointRead', isEmptyResult: value => value === null });
+    if (authority === null) throw new Error('Missing live authority block');
+    return authority;
   }
 
   async createOnChainContextGraph(params: CreateOnChainContextGraphParams): Promise<CreateOnChainContextGraphResult> {
