@@ -13,6 +13,7 @@ import {
 import {
   OxigraphStore,
   OxigraphWorkerStore,
+  readRenderedAuthorSealsV1,
   Rfc64AuthorSealReadGatewayErrorV1,
   Rfc64ExactBindingsReadResultErrorV1,
   SyncAuthorSealStoreV1,
@@ -56,6 +57,35 @@ const PRIVATE_PAYLOAD = Object.freeze({
 describe('SyncAuthorSealStoreV1', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('groups interleaved graphs in bounded batches and drains the queue with four workers', async () => {
+    const store = new OxigraphStore();
+    try {
+      const coordinates = Array.from({ length: 50 }, (_, n) => ({
+        ...COORDINATE, contextGraphId: n % 2 ? 'other' : 'a/b', assertionCoordinate: 'item-' + n,
+      } as CanonicalGraphScopedAuthorSealCoordinateV1));
+      coordinates.push({ ...COORDINATE, contextGraphId: 'third' } as CanonicalGraphScopedAuthorSealCoordinateV1);
+      const rows = coordinates.flatMap(coordinate => [...projectCanonicalGraphScopedAuthorSealRowsV1(PAYLOAD, coordinate)]);
+      await store.insert(rows);
+      const query = store.query.bind(store);
+      let running = 0;
+      let peak = 0;
+      const calls = vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+        peak = Math.max(peak, ++running);
+        try { return await query(sparql, options); } finally { running--; }
+      });
+      const result = await readRenderedAuthorSealsV1(store, coordinates);
+      expect([...result.keys()].sort()).toEqual([...new Set(rows.map(row => row.subject))].sort());
+      expect(calls).toHaveBeenCalledTimes(5);
+      expect(peak).toBe(4);
+      expect(running).toBe(0);
+      const controller = new AbortController();
+      controller.abort(new Error('peer left'));
+      await expect(readRenderedAuthorSealsV1(store, coordinates, controller.signal)).rejects.toThrow('peer left');
+      expect((await readRenderedAuthorSealsV1(store, [])).size).toBe(0);
+      expect(calls).toHaveBeenCalledTimes(5);
+    } finally { await store.close(); }
   });
 
   it('keeps the healthy subject beside malformed and overflowing neighbours, and drains aborts', async () => {
