@@ -2,12 +2,12 @@ import type { Server, ServerResponse } from 'node:http';
 
 import { resolveWithinAbort } from '@origintrail-official/dkg-core';
 
-type GraphGuard = (id: string, signal: AbortSignal) => Promise<boolean>;
+type GraphGuard = (id: string, signal: AbortSignal) => Promise<boolean | 'reconnect'>;
 
 /** HTTP-layer owner for the daemon's permanent SSE response state. */
 export interface DaemonSseRegistry {
   readonly size: number;
-  add(response: ServerResponse, canRead?: GraphGuard): void;
+  add(response: ServerResponse, canRead?: GraphGuard, credentialValid?: () => boolean): void;
   broadcastGraph(id: string, message: string): void;
   delete(response: ServerResponse): void;
   broadcast(message: string): void;
@@ -18,6 +18,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
   type Frame = { id?: string; message: string };
   type Registration = {
     canRead?: GraphGuard;
+    credentialValid?: () => boolean;
     lifetime: AbortController;
     frames: Frame[];
     close: () => void;
@@ -42,11 +43,20 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
       let allowed = id === undefined;
       if (id !== undefined && canRead) {
         const { signal } = registration.lifetime;
-        try { allowed = await resolveWithinAbort(() => canRead(id, signal), signal) ?? false; } catch { allowed = false; }
+        try {
+          const result = await resolveWithinAbort(() => canRead(id, signal), signal);
+          // A fresh connection invalidates the feed without disclosing the graph.
+          if (result === 'reconnect') { retire(response, registration, true); return; }
+          allowed = result === true;
+        } catch { allowed = false; }
       }
       if (responses.get(response) !== registration) return;
       if (allowed) {
         try {
+          if (registration.credentialValid && !registration.credentialValid()) {
+            retire(response, registration, true);
+            return;
+          }
           if (response.write(message) === false && responses.get(response) === registration) {
             await new Promise<void>(resolve => {
               const release = () => {
@@ -77,10 +87,10 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
     broadcastGraph(id, message) {
       for (const [response, registration] of responses) enqueue(response, registration, message, id);
     },
-    add(response, canRead) {
+    add(response, canRead, credentialValid) {
       const existing = responses.get(response);
       if (existing) retire(response, existing);
-      const registration: Registration = { canRead, lifetime: new AbortController(), frames: [], close: () => retire(response, registration) };
+      const registration: Registration = { canRead, credentialValid, lifetime: new AbortController(), frames: [], close: () => retire(response, registration) };
       responses.set(response, registration);
       response.once?.('close', registration.close);
       registration.heartbeat = setInterval(() => {

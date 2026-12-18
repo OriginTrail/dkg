@@ -70,16 +70,7 @@ describe('SWM snapshot catch-up sync', () => {
       row(dkg + 'publisherPeerId', JSON.stringify(REMOTE_PEER)),
       row(dkg + 'publishedAt', '"2026-01-01T00:00:00Z"'),
     ]);
-    const engine = new DKGQueryEngine(node.store);
-    const feed = () => readPeerPromotions({
-      store: node.store, peerId: '12D3own',
-      resolveContextGraphReadAuthority: async () => ({
-        outcome: 'allowed', source: 'rfc64-public', reason: 'accepted-public-policy', grantScope: 'public', metadataBootstrap: 'eligible',
-      }),
-      resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }),
-      assertSharedMemoryQueryReadinessV1: () => {},
-      query: (sparql, opts) => engine.query(sparql, opts as never),
-    }, null, CONTEXT_GRAPH);
+    const feed = () => readFeed(node);
     expect((await feed()).map(event => event.eventUri)).toEqual([op]);
     let refreshed: ReturnType<typeof feed> | undefined;
     node.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, event => {
@@ -99,6 +90,34 @@ describe('SWM snapshot catch-up sync', () => {
     expect(events[1]).toMatchObject({ contextGraphId: CONTEXT_GRAPH, layers: ['swm'], operation: 'finalized_twin_retired' });
     expect(await refreshed).toEqual([]);
     expect(writes).toEqual([]);
+  });
+
+  it('announces a metadata-only delta after the feed can read it, once', async () => {
+    const home = await tempDataDir();
+    const source = await createAgent(home, 'MetaSource');
+    const target = await createAgent(await tempDataDir(), 'MetaTarget');
+    const snapshots = new FileWorkspacePublicSnapshotStore(join(home, 'swm-public-snapshots'), undefined, TEST_SNAPSHOT_STORAGE);
+    await source.publisher.writeToWorkspace(CONTEXT_GRAPH, [
+      { subject: ENTITY, predicate: 'http://schema.org/name', object: '"Existing"', graph: '' },
+    ], { publisherPeerId: REMOTE_PEER });
+    const graph = contextGraphWorkspaceGraphUri(CONTEXT_GRAPH);
+    const data = await selectGraphQuads(source, graph);
+    expect(data.length).toBeGreaterThan(0);
+    await target.store.insert(data);
+    expect(await readFeed(target)).toEqual([]);
+    installSharedMemorySyncMock(target, source, snapshots, { metadataOnly: true });
+    const reads: ReturnType<typeof readFeed>[] = [];
+    const counts: unknown[] = [];
+    target.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, event => {
+      if (event.operation !== 'shared_memory_sync') return;
+      counts.push(event.counts);
+      reads.push(readFeed(target));
+    });
+    expect(await target.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH])).toBeGreaterThan(0);
+    expect(counts).toEqual([{ triples: 0 }]);
+    expect(await reads[0]).toMatchObject([{ subjectUri: ENTITY, kind: 'promoted' }]);
+    expect(await target.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH])).toBe(0);
+    expect(reads).toHaveLength(1);
   });
 
   it('syncs disk public snapshots before inserting publicSnapshotRef metadata', async () => {
@@ -247,11 +266,24 @@ describe('SWM snapshot catch-up sync', () => {
   }
 });
 
+function readFeed(node: DKGAgent) {
+  const engine = new DKGQueryEngine(node.store);
+  return readPeerPromotions({
+    store: node.store, peerId: '12D3own',
+    resolveContextGraphReadAuthority: async () => ({
+      outcome: 'allowed', source: 'rfc64-public', reason: 'accepted-public-policy', grantScope: 'public', metadataBootstrap: 'eligible',
+    }),
+    resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }),
+    assertSharedMemoryQueryReadinessV1: () => {},
+    query: (sparql, opts) => engine.query(sparql, opts as never),
+  }, null, CONTEXT_GRAPH);
+}
+
 function installSharedMemorySyncMock(
   target: DKGAgent,
   source: DKGAgent,
   sourceSnapshots: FileWorkspacePublicSnapshotStore,
-  options: { omitSnapshots?: boolean } = {},
+  options: { omitSnapshots?: boolean; metadataOnly?: boolean } = {},
 ): void {
   (target as unknown as { canUseSharedMemoryForContextGraph: () => Promise<boolean> }).canUseSharedMemoryForContextGraph = async () => true;
   (target as unknown as {
@@ -272,12 +304,20 @@ function installSharedMemorySyncMock(
       quads = options.omitSnapshots || !snapshotRef
         ? []
         : (await sourceSnapshots.getSnapshot(snapshotRef)) ?? [];
-    } else {
+    } else if (phase !== 'data' || !options.metadataOnly) {
       quads = await selectGraphQuads(source, graphUri || (
         phase === 'meta'
           ? contextGraphWorkspaceMetaGraphUri(contextGraphId)
           : contextGraphWorkspaceGraphUri(contextGraphId)
       ));
+    }
+    // Simulate a peer sending only the rows missing from this receiver.
+    // The normal requester still verifies and writes the metadata.
+    if (phase === 'meta' && options.metadataOnly) {
+      const existing = await selectGraphQuads(target, graphUri || contextGraphWorkspaceMetaGraphUri(contextGraphId));
+      const key = ({ subject, predicate, object }: Quad) => JSON.stringify([subject, predicate, object]);
+      const held = new Set(existing.map(key));
+      quads = quads.filter(row => !held.has(key(row)));
     }
     return {
       quads,

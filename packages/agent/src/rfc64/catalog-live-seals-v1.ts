@@ -2,7 +2,7 @@
 import { computeSwmAuthorInventoryScopeDigestV1, type AuthorCatalogRowV1 } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import type { Rfc64PersistenceV1 } from './persistence-v1.js';
-import { loadRfc64OperationalAppliedHeadsV1, loadAppliedHeadRowsV1 } from './catalog-operational-applied-heads-v1.js';
+import { catalogHeadReadIncomplete, loadRfc64OperationalAppliedHeadsV1, loadAppliedHeadRowsV1 } from './catalog-operational-applied-heads-v1.js';
 import { readCatalogSeals } from './catalog-seal-read-v1.js';
 import { mapWithConcurrency } from '../map-with-concurrency.js';
 
@@ -21,7 +21,9 @@ export async function readRemoteCatalogSealsV1(
   const heads = await loadRfc64OperationalAppliedHeadsV1(persistence);
   const finalizedAt = ordering.get(persistence) ?? new Map<string, number>();
   ordering.set(persistence, finalizedAt);
-  let bucketFailure: unknown;
+  let bucketFailure: unknown = catalogHeadReadIncomplete(heads, contextGraphId)
+    ? Object.assign(new Error('Applied catalog head unavailable'), { code: 'CATALOG_HEAD_UNAVAILABLE' })
+    : undefined;
   const requests = await mapWithConcurrency(heads.filter(({ scope }) =>
     scope.contextGraphId === contextGraphId && scope.subGraphName === null), 4, async head => {
     signal?.throwIfAborted();
@@ -59,7 +61,6 @@ export async function readRemoteCatalogSealsV1(
   const newest = (a: VerifiedSeal, b: VerifiedSeal) =>
     Date.parse(b.payload.assertionFinalizedAt) - Date.parse(a.payload.assertionFinalizedAt)
       || a.row.sealDigest.localeCompare(b.row.sealDigest);
-  const known = new Set<string>();
   let failure = bucketFailure;
   // Discover every unseen seal first, then revalidate the known suffix in
   // descending time order. Both phases share the same bounded read window.
@@ -72,20 +73,24 @@ export async function readRemoteCatalogSealsV1(
     for (const entry of batch) {
       const time = Date.parse(entry.payload.assertionFinalizedAt);
       if (!Number.isFinite(time)) continue;
-      const ranked = rank(entry.row) !== Infinity;
       finalizedAt.set(entry.row.sealDigest, time);
       if (finalizedAt.size > MAX_HINTS) finalizedAt.delete(finalizedAt.keys().next().value!);
       if (!remote(entry) || !include(entry)) continue;
       found.set(entry.row.sealDigest, entry);
-      if (ranked) known.add(entry.row.sealDigest);
       if (found.size > 40) {
         const last = [...found.values()].sort(newest).pop()!;
         found.delete(last.row.sealDigest);
       }
     }
-    // Unseen candidates can all be older than the known rows. Only stop
-    // after 40 eligible *known* rows, or after exhausting the known suffix.
-    if (known.size >= 40) break;
+    // Unknown ranks sort first. Once the next candidate is known, the
+    // retained tail bounds the entire remaining suffix, including ties.
+    const next = candidates[offset + 48]?.row;
+    if (next && found.size === 40) {
+      const last = [...found.values()].sort(newest)[39]!;
+      const cutoff = Date.parse(last.payload.assertionFinalizedAt);
+      const nextTime = rank(next);
+      if (nextTime < cutoff || (nextTime === cutoff && next.sealDigest.localeCompare(last.row.sealDigest) >= 0)) break;
+    }
   }
   if (!found.size && failure !== undefined) throw failure;
   return [...found.values()].sort(newest);

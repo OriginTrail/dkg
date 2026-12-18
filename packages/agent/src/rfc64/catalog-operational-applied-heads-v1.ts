@@ -57,6 +57,16 @@ interface Rfc64OperationalAppliedHeadsCacheV1 {
   }> | null;
   /** Orders loads so a slower one for an older inventory never replaces a newer one. */
   generation: number;
+  /** Only current inventory scopes, to localize a failed successor lookup. */
+  scopeGraphs: Map<Digest32V1, string | null>;
+}
+
+// Keep status consumers on the same immutable partial array. A cold failed
+// digest cannot be attributed to a graph until its envelope verifies.
+const missingScopes = new WeakMap<readonly Rfc64OperationalAppliedHeadV1[], Set<string | undefined>>();
+export function catalogHeadReadIncomplete(heads: readonly Rfc64OperationalAppliedHeadV1[], graph: string) {
+  const failed = missingScopes.get(heads);
+  return failed?.has(undefined) || failed?.has(graph);
 }
 
 /** Per persistence instance, so no agent reads another agent's heads. */
@@ -119,6 +129,8 @@ async function readRfc64OperationalAppliedHeadsV1(
 ): Promise<readonly Readonly<Rfc64OperationalAppliedHeadV1>[]> {
   const verified = cache.verifiedByDigest;
   let complete = true;
+  const failed = new Set<string | undefined>();
+  const scopeGraphs = new Map<Digest32V1, string | null>();
   const loaded = await mapWithConcurrency(
     snapshots,
     RFC64_OPERATIONAL_STATUS_HEAD_READ_CONCURRENCY_V1,
@@ -130,15 +142,21 @@ async function readRfc64OperationalAppliedHeadsV1(
         );
       if (projection === null) {
         complete = false;
+        const prior = cache.scopeGraphs.get(snapshot.catalogScopeDigest);
+        if (prior !== null) failed.add(prior);
+        if (prior !== undefined) scopeGraphs.set(snapshot.catalogScopeDigest, prior);
         return null;
       }
+      scopeGraphs.set(snapshot.catalogScopeDigest, projection.scope.subGraphName === null ? projection.contextGraphId : null);
       return Object.freeze({ snapshot, ...projection });
     },
   );
   const heads = Object.freeze(loaded.filter(
     (head): head is Readonly<Rfc64OperationalAppliedHeadV1> => head !== null,
   ));
+  if (failed.size) missingScopes.set(heads, failed);
   if (generation === cache.generation) {
+    cache.scopeGraphs = scopeGraphs;
     cache.verifiedByDigest = new Map(heads.map(({ snapshot, ...projection }) => [
       snapshot.currentCatalogHeadDigest,
       Object.freeze(projection),
@@ -177,6 +195,7 @@ export async function loadRfc64OperationalAppliedHeadsV1(
       verifiedByDigest: new Map(),
       inFlight: null,
       generation: 0,
+      scopeGraphs: new Map(),
     };
     rfc64OperationalAppliedHeadsCachesV1.set(storage, cache);
   }

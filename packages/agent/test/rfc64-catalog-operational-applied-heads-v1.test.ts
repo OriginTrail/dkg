@@ -15,6 +15,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { describe, expect, it } from 'vitest';
 
+import { readRemoteCatalogSealsV1 } from '../src/rfc64/catalog-live-seals-v1.js';
 import { mapWithConcurrency } from '../src/map-with-concurrency.js';
 import {
   loadRfc64OperationalAppliedHeadsV1,
@@ -282,6 +283,23 @@ const HEAD_B1 = signedHead(catalogScope(`${AUTHOR}/beta`, OTHER_AUTHOR), '1');
 const HEAD_C1 = signedHead(catalogScope(`${AUTHOR}/gamma`, AUTHOR, 'sub'), '1');
 const HEAD_D3 = signedHead(catalogScope(`${AUTHOR}/delta`), '3');
 const ALL_OBJECTS = [HEAD_A1, HEAD_A2, HEAD_B1, HEAD_C1];
+
+it('distinguishes a failed applied head from an empty scope without changing status reads', async () => {
+  const fixture = createStorageFixture([HEAD_A1]);
+  const read = (graph: string) => readRemoteCatalogSealsV1(fixture.storage as never, {} as never, graph);
+  const graph = HEAD_A1.payload.contextGraphId;
+  fixture.fault(HEAD_A1.objectDigest, 'missing');
+  await expect(read(graph)).rejects.toMatchObject({ code: 'CATALOG_HEAD_UNAVAILABLE' });
+  expect(await loadRfc64OperationalAppliedHeadsV1(fixture.storage)).toEqual([]);
+  fixture.fault(HEAD_A1.objectDigest, null);
+  expect(await loadRfc64OperationalAppliedHeadsV1(fixture.storage)).toHaveLength(1);
+  fixture.setInventory([appliedSnapshot(HEAD_A2)]);
+  fixture.fault(HEAD_A2.objectDigest, 'verification');
+  await expect(read(graph)).rejects.toMatchObject({ code: 'CATALOG_HEAD_UNAVAILABLE' });
+  expect(await read('another-graph')).toEqual([]);
+  fixture.setInventory([]);
+  expect(await read(graph)).toEqual([]);
+});
 
 describe('RFC-64 operational applied heads', () => {
   it('loads an explicit scope snapshot under the stable storage cache identity', async () => {

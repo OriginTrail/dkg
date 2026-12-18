@@ -666,7 +666,7 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
       // Simulate a transient failure on the first read of an already applied
       // head. Recovery is a new read of the same head, without another sync.
       getVerifiedObjectByDigest.mockRejectedValueOnce(new Error('transient catalog read'));
-      await expect(read()).resolves.toEqual([]);
+      await expect(read()).rejects.toMatchObject({ code: 'CATALOG_HEAD_UNAVAILABLE' });
       const events = await read();
       expect(events).toEqual([expect.objectContaining({ agentUri: toAgentDid(AUTHOR), subjectUri: UAL,
         publishedAt: '2026-07-19T12:34:56.789Z', timeSource: 'finalized', kind: 'promoted' })]);

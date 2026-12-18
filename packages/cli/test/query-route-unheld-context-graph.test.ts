@@ -1,5 +1,9 @@
 import { EventEmitter } from 'node:events';
-import { graphStreamGuard } from '../src/daemon/graph-stream-guard.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createAllowedHttpAuthentication, loadTokens, rotateToken, tokenFilePath } from '../src/auth.js';
+import { graphStreamGuard, streamCredentialGuard } from '../src/daemon/graph-stream-guard.js';
 import { createDaemonSseRegistry } from '../src/daemon/http-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
@@ -227,6 +231,49 @@ it('keeps a node-scoped SSE grant exclusive to the operator', async () => {
 
 const connected = 'event: connected\ndata: {}\n\n';
 
+it('retires an open stream when the accepted file token rotates during graph authorization', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dkg-stream-'));
+  const registry = createDaemonSseRegistry();
+  vi.stubEnv('DKG_HOME', home);
+  try {
+    expect(tokenFilePath()).toBe(join(home, 'auth.token'));
+    const tokens = await loadTokens();
+    const agent = await fixture('local-fallback');
+    const auth = createAllowedHttpAuthentication({
+      mode: 'authenticated', acceptedToken: [...tokens][0]!, resolveAgentByToken: () => undefined,
+    });
+    const client = { write: vi.fn(), end: vi.fn() };
+    const grant = Promise.withResolvers<boolean>();
+    registry.add(client as never, () => grant.promise, streamCredentialGuard(auth, tokens, agent, []));
+    registry.broadcastGraph('private', 'sensitive');
+    await rotateToken(tokens);
+    grant.resolve(true);
+    await vi.waitFor(() => expect(client.end).toHaveBeenCalledOnce());
+    expect(client.write.mock.calls.flat()).toEqual([connected]);
+    expect(registry.size).toBe(0);
+  } finally {
+    registry.closeAll();
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it('retires the stream on temporary authority failure so reconnect invalidates the feed', async () => {
+  const registry = createDaemonSseRegistry();
+  const agent = await fixture('local-fallback');
+  vi.spyOn(agent, 'resolveContextGraphReadAuthority').mockResolvedValueOnce({
+    outcome: 'unavailable', source: 'legacy-local', reason: 'read-failed', dependency: 'local-state',
+  } as never);
+  const client = { write: vi.fn(), end: vi.fn() };
+  registry.add(client as never, graphStreamGuard(agent, OWNER));
+  registry.broadcastGraph(LOCAL_PRIVATE_CG, 'private promotion');
+  await vi.waitFor(() => expect(client.end).toHaveBeenCalledOnce());
+  expect(client.write.mock.calls.flat()).toEqual([connected]);
+  registry.add(client as never, graphStreamGuard(agent, OWNER));
+  expect(client.write.mock.calls.flat()).toEqual([connected, connected]);
+  registry.closeAll();
+});
+
 it('rechecks private access on the same stream after revocation', async () => {
   const registry = createDaemonSseRegistry();
   const client = { write: vi.fn() };
@@ -371,6 +418,10 @@ it('distinguishes invalid scope, authority outage, and a failed promotion read',
   expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).status).toBe(503);
   swm.mockResolvedValueOnce({ outcome: 'denied' });
   expect(await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).toMatchObject({ status: 200, body: JSON.stringify({ events: [] }) });
+  read.mockRejectedValueOnce(Object.assign(new Error('missing'), { code: 'CATALOG_HEAD_UNAVAILABLE' }));
+  const missing = await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {});
+  expect(missing.status).toBe(503);
+  expect(JSON.parse(missing.body)).toEqual({ code: 'CATALOG_HEAD_UNAVAILABLE', retryable: true });
   read.mockRejectedValueOnce(new Error('failed'));
   expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).status).toBe(500);
 });

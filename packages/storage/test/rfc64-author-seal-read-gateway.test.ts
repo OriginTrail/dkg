@@ -65,7 +65,10 @@ describe('SyncAuthorSealStoreV1', () => {
         ...COORDINATE, contextGraphId: n % 2 ? 'other' : 'a/b', assertionCoordinate: 'item-' + n,
       } as CanonicalGraphScopedAuthorSealCoordinateV1));
       coordinates.push({ ...COORDINATE, contextGraphId: 'third' } as CanonicalGraphScopedAuthorSealCoordinateV1);
-      const rows = coordinates.flatMap(coordinate => [...projectCanonicalGraphScopedAuthorSealRowsV1(PAYLOAD, coordinate)]);
+      const payloads = coordinates.map((_, i) => ({
+        ...(i % 2 ? PRIVATE_PAYLOAD : PAYLOAD), publicTripleCount: String(1000 + i),
+      } as CanonicalGraphScopedAuthorSealV1));
+      const rows = coordinates.flatMap((coordinate, i) => [...projectCanonicalGraphScopedAuthorSealRowsV1(payloads[i]!, coordinate)]);
       await store.insert(rows);
       const query = store.query.bind(store);
       let running = 0;
@@ -77,7 +80,11 @@ describe('SyncAuthorSealStoreV1', () => {
       const { seals: result, failures } = await readRenderedAuthorSealsV1(store, coordinates);
       expect(failures).toEqual([]);
       expect(result).toHaveLength(coordinates.length);
-      for (const item of result) expect(item?.payload).toEqual(PAYLOAD);
+      for (const [i, coordinate] of coordinates.entries()) {
+        const { subjectIri, graphIri } = compileRfc64AuthorSealReadOperationV1({ coordinate });
+        expect(result[i]?.placement).toEqual({ subject: subjectIri, metaGraph: graphIri });
+        expect(result[i]?.payload).toEqual(payloads[i]);
+      }
       expect(calls).toHaveBeenCalledTimes(5);
       expect(peak).toBe(4);
       expect(running).toBe(0);

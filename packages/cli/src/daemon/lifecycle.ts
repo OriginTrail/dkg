@@ -301,7 +301,7 @@ import {
   createDaemonDetachedResponseRegistry,
   createDaemonSseRegistry,
 } from './http-lifecycle.js';
-import { graphStreamGuard } from './graph-stream-guard.js';
+import { graphStreamGuard, streamCredentialGuard } from './graph-stream-guard.js';
 import {
   type MarkItDownTarget,
   manifestRepoRoot,
@@ -3538,7 +3538,8 @@ async function runDaemonInnerWithStartupOwnership(
           ...corsHeaders(resolveCorsOrigin(req, corsAllowed)),
         });
         const callerAgentAddress = authenticatedAgentAddress(authentication);
-        sseClients.add(res, graphStreamGuard(agent, callerAgentAddress));
+        sseClients.add(res, graphStreamGuard(agent, callerAgentAddress),
+          streamCredentialGuard(authentication, validTokens, agent, operatorAgentAddresses));
         return;
       }
 

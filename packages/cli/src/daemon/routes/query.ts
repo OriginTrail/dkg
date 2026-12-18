@@ -520,6 +520,9 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
       if (!lifecycle.signal.aborted) return jsonResponse(res, 200, { events });
     } catch (error) {
       if (lifecycle.signal.aborted || respondIfContextGraphReadAuthorityUnavailable(res, error)) return;
+      if ((error as { code?: unknown } | null)?.code === 'CATALOG_HEAD_UNAVAILABLE') {
+        return jsonResponse(res, 503, { code: 'CATALOG_HEAD_UNAVAILABLE', retryable: true });
+      }
       throw error;
     } finally {
       lifecycle.dispose();
