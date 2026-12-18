@@ -106,7 +106,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
         // bypass the ordered queue while waiting for a guard or drain.
         if (registration.frames.length) return;
         enqueue(response, registration, ': heartbeat\n\n');
-        for (const [id, message] of [...registration.pending]) {
+        for (const [id, message] of registration.pending) {
           if (registration.frames.length >= 128 || registration.lifetime.signal.aborted) break;
           registration.pending.delete(id);
           enqueue(response, registration, message, id);
