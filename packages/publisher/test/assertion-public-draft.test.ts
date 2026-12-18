@@ -17,6 +17,25 @@ afterEach(async () => {
 
 
 describe('public offer draft replacement', () => {
+  it.each(['mismatched', 'duplicate'])('refuses a %s reservation before reuse or replacement', async mode => {
+    const { publisher, store } = await makePublisher();
+    const stage = (value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT,
+      [q(ENTITY_1, SCHEMA, JSON.stringify(value))], undefined,
+      async () => ({ number: 7n, reservedUal: `did:dkg:31337/${AGENT}/7` }));
+    await stage('first');
+    const graph = contextGraphMetaUri(CG);
+    const subject = assertionLifecycleUri(CG, AGENT, NAME);
+    const predicate = DKG + 'reservedUal';
+    if (mode === 'mismatched') await store.deleteByPattern({ graph, subject, predicate });
+    await store.insert([q(subject, predicate, JSON.stringify(`did:dkg:31337/${AGENT}/8`), graph)]);
+    const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const before = await snapshot();
+    for (const value of ['first', 'later']) {
+      await expect(stage(value)).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
+      expect(await snapshot()).toEqual(before);
+    }
+  });
+
   it('rejects protocol-owned subjects without creating a lifecycle or reserving an ID', async () => {
     const { publisher, store } = await makePublisher();
     const read = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
@@ -928,11 +947,14 @@ describe('public offer draft replacement', () => {
     const reservation = q(lifecycle, DKG + 'reservedUal', JSON.stringify(scope.ual), meta);
     const different = { ...reservation, object: '"did:dkg:stale"' };
     for (const [valid, invalid] of [[pointer, other], [reservation, different]] as const) {
+      const rejected = () => valid === reservation
+        ? expect(replace()).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' })
+        : expect(replace()).rejects.toThrow('confirmed VM');
       await store.insert([invalid]);
-      await expect(replace()).rejects.toThrow('confirmed VM');
+      await rejected();
       await unchanged();
       await store.delete([valid]);
-      await expect(replace()).rejects.toThrow('confirmed VM');
+      await rejected();
       await unchanged();
       await store.delete([invalid]);
       await store.insert([valid]);

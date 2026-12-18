@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
-import { type GraphKnowledgeAssetScope, assertSafeIri, contextGraphAssertionUri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
+import { createGraphKnowledgeAssetScope, type GraphKnowledgeAssetScope, assertSafeIri, contextGraphAssertionUri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import { SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
@@ -58,7 +58,15 @@ export async function readPublicDraftLifecycle(
       'wmCurrentAssertion', 'publicDraftCommit', 'publicDraftDigest', 'publicDraftStoredDigest', 'draftVmBase'].some(key => field(key).length)) {
     return { kind: 'unreserved', oldGraph, bindings, hasKaId: false };
   }
-  return { ...decodeAssertionLifecycleRecord(bindings, 'strict-reservation'), kind: 'reserved' };
+  const record = decodeAssertionLifecycleRecord(bindings, 'strict-reservation');
+  const corrupt = () => Object.assign(new Error('Cannot verify the existing lifecycle KA reservation'),
+    { code: 'KA_WM_LIFECYCLE_CORRUPT' });
+  if (field('reservedUal').length !== 1 || !record.reservedUal) throw corrupt();
+  let scope: GraphKnowledgeAssetScope;
+  try { scope = createGraphKnowledgeAssetScope(record.reservedUal, 1); }
+  catch { throw corrupt(); }
+  if (record.number !== BigInt(scope.kaNumber)) throw corrupt();
+  return { ...record, kind: 'reserved' };
 }
 
 export function matchesReservation(record: AssertionLifecycleRecord, scope: GraphKnowledgeAssetScope): boolean {

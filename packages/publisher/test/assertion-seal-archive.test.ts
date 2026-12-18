@@ -410,6 +410,20 @@ describe('guarded seal archival and source recovery', () => {
     expect(await draft()).toEqual(next.map(key).sort());
   });
 
+  it.each(['matching', 'version', 'root'])('checks remote VM evidence without a local lifecycle pointer (%s)', async mode => {
+    const { store, pull, draft, prior, advance } = await confirmedVersion();
+    const graph = contextGraphMetaUri(CG);
+    await store.deleteByPattern({ graph, subject: assertionLifecycleUri(CG, AGENT, NAME), predicate: DKG + 'vmCurrentAssertion' });
+    if (mode === 'version') await advance();
+    if (mode === 'root') {
+      await store.deleteByPattern({ graph, subject: prior.kaUal, predicate: DKG + 'merkleRoot' });
+      await store.insert([q(prior.kaUal, DKG + 'merkleRoot', JSON.stringify('0'.repeat(64)), graph)]);
+    }
+    if (mode === 'matching') await expect(pull()).resolves.toMatchObject({ assertionVersion: '1' });
+    else await expect(pull()).rejects.toMatchObject({ code: 'UNSEALED_PULL_FROM_BLOCKED' });
+    expect(await draft()).toEqual(prior.publicQuads.map(key).sort());
+  });
+
   it('pulls a confirmed version from the shared archive', async () => {
     const { pull, draft, prior } = await confirmedVersion();
     await pull();

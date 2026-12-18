@@ -31,7 +31,8 @@ it('replaces a public draft and replays a lost commit reply on Blazegraph', asyn
   await expect(stage('"third"')).rejects.toThrow('lost commit reply');
   expect(await read()).toEqual([key(q(ENTITY_3, SCHEMA, '"third"'))]);
   await stage('"third"');
-  expect(updates).toHaveBeenCalledTimes(1);
+  expect(updates).toHaveBeenCalledTimes(2);
+  expect(updates.mock.calls[1]![0]).toContain(DKG + 'publicDraftCommit');
   await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
   expect(await read()).toEqual(first.publicQuads.map(key).sort());
 });
@@ -73,7 +74,8 @@ it('persists the first public draft and reservation in one transaction on Blazeg
   expect(await read()).toEqual(payload.map(key));
   await stage();
   expect(allocate).toHaveBeenCalledOnce();
-  expect(updates).toHaveBeenCalledTimes(2);
+  expect(updates).toHaveBeenCalledTimes(3);
+  expect(updates.mock.calls[2]![0]).toContain(DKG + 'publicDraftCommit');
   await commit(...delayed);
   expect(await lifecycle()).toMatchObject(reservation);
   expect(await read()).toEqual(payload.map(key));
@@ -120,7 +122,8 @@ it('replays a committed replacement after an indeterminate HTTP timeout without 
   const before = await history();
   expect(before).toHaveLength(2);
   await stage();
-  expect(committed).toBe(1);
+  // A retry commits only a fresh marker, maintaining the original event history.
+  expect(committed).toBe(2);
   expect(allocate).toHaveBeenCalledOnce();
   expect(await readAssertionLifecycleRecord(store, CG, AGENT, NAME, undefined, 'strict-reservation')).toMatchObject(reservation);
   expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(payload.map(key));

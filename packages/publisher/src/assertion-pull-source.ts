@@ -64,9 +64,11 @@ export async function readExactAssertionLayer(
 // version and a matching payload alone cannot elevate shared evidence to VM.
 export async function confirmedVmMatcher(store: TripleStore, contextGraphId: string, lifecycle: AssertionLifecycleRecord) {
   const roots = lifecycle.bindings.filter(row => row.p === VM_CURRENT_ASSERTION_PRED);
-  if (!lifecycle.reservedUal || roots.length !== 1) return undefined;
+  // A remote curator can confirm the KA without stamping this node's
+  // local lifecycle. A present local pointer must still agree.
+  if (!lifecycle.reservedUal || roots.length > 1) return undefined;
   const confirmed = await readConfirmedAssertionVersion(store, contextGraphId, lifecycle.reservedUal);
-  if (!confirmed || roots[0]!.o !== confirmed.root) return undefined;
+  if (!confirmed || (roots.length && roots[0]!.o !== confirmed.root)) return undefined;
   const matches = (seal: AssertionSeal) => seal.kaUal === lifecycle.reservedUal && !!seal.kaUal
     && !!seal.assertionVersion && String(seal.assertionVersion) === confirmed.version
     && confirmed.root === JSON.stringify(ethers.hexlify(seal.merkleRoot).slice(2))
