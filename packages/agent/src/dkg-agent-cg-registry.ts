@@ -553,6 +553,10 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     }, contextGraphIds, options.signal);
   }
 
+  isContextGraphRegistrationInFlight(this: DKGAgent, id: string): boolean {
+    return this.contextGraphRegistrationsInFlight?.has(id) === true;
+  }
+
   /**
    * Read the durable local registration marker without collapsing a missing
    * or malformed value into "unregistered". Callers that skip chain discovery

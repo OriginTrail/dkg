@@ -20,6 +20,7 @@ describe('targeted Context Graph read precondition', () => {
   const refused = { ...decision, outcome: 'denied', grantScope: 'none' };
   const agent = {
     getOwnCgMetaFacts: vi.fn(), resolveContextGraphNameHashBindingTarget: () => null,
+    isContextGraphRegistrationInFlight: () => false,
     resolveCallerReadEvidence:vi.fn(), keepsContextGraphLocally:vi.fn().mockReturnValue(true),
     store: { hasGraph: vi.fn(), listGraphsByPrefix: vi.fn() },
     contextGraphExists: vi.fn(), getExplicitAccessPolicy: vi.fn(),

@@ -77,7 +77,7 @@ export async function resolveContextGraphAgentGateAuthorityDecision(
  * either side of the store read, even when the roster revision is stable. */
 export async function resolveLegacyMetadataGate(
   input: Omit<ContextGraphAgentGateAuthorityInput, 'getTransportAuthority'> & {
-    checkAuthority(): Promise<ContextGraphAgentGateAuthority | null>;
+    checkAuthority(phase: 'initial' | 'retry' | 'after-read'): Promise<ContextGraphAgentGateAuthority | null>;
   },
 ): Promise<ContextGraphAgentGateAuthority> {
   // A concurrent write to this graph's roster can invalidate a legacy roster
@@ -85,13 +85,13 @@ export async function resolveLegacyMetadataGate(
   // number of times so a burst of roster changes does not strand SWM publishing.
   // Never return a roster captured before the final revision check.
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const conclusiveGate = await input.checkAuthority();
+    const conclusiveGate = await input.checkAuthority(attempt === 0 ? 'initial' : 'retry');
     if (conclusiveGate !== null) return conclusiveGate;
 
     const rosterRevision = input.readRosterRevision();
     const meta = await input.getLegacyMeta();
     // A private policy or registration can activate during the store read.
-    const currentConclusiveGate = await input.checkAuthority();
+    const currentConclusiveGate = await input.checkAuthority('after-read');
     if (currentConclusiveGate !== null) return currentConclusiveGate;
     if (input.readRosterRevision() !== rosterRevision) continue;
 
@@ -134,11 +134,10 @@ export async function resolveCallerMetadataGate(
     sources(): Pick<ContextGraphReadAuthorityInput, 'resolveRfc64PrivateRoster' | 'hasAcceptedRfc64PublicPolicy' | 'isPendingMetadata'>;
   },
 ): Promise<string[] | null> {
-  let initial = true;
   const gate = await resolveLegacyMetadataGate({
     ...input,
-    checkAuthority: async () => {
-      if (initial) { initial = false; return null; }
+    checkAuthority: async phase => {
+      if (phase === 'initial') return null;
       const current = await input.getRegisteredAuthority();
       const local = input.sources();
       if (current.kind === 'unregistered' && !current.approvedPrivateReplicaAuthority

@@ -52,7 +52,7 @@ describe('EVM adapter: one-read live context graph authority', () => {
     expect(send).toHaveBeenCalledTimes(5);
   });
 
-  it('restarts both canonical reads on the backup after a primary roster failure', async () => {
+  function namedProviders() {
     const { adapter } = fixture();
     const hash = '0x' + 'ab'.repeat(32);
     const abi = new ethers.Interface([
@@ -66,10 +66,29 @@ describe('EVM adapter: one-read live context graph authority', () => {
     });
     const primary = provider('11');
     const backup = provider('22');
-    primary.send.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' }));
-    backup.send.mockResolvedValueOnce(abi.encodeFunctionResult('getContextGraph', [OTHER, [MEMBER], 0, true, 1, 1, 0, OTHER, 0]));
     const rpc = makeClient([primary, backup], ['https://primary.example', 'https://backup.example']);
     adapter.readTipProvider = rpc.read.bind(rpc);
+    return { adapter, primary, backup, hash, abi };
+  }
+
+  it('cancels the named roster read without starting a backup request', async () => {
+    const { adapter, primary, backup, hash } = namedProviders();
+    const controller = new AbortController();
+    let started!: () => void;
+    const pending = new Promise<void>(resolve => { started = resolve; });
+    primary.send.mockImplementationOnce(() => { started(); return new Promise(() => {}); });
+    const result = adapter.getNamedContextGraphLiveAuthority(7n, hash, { signal: controller.signal });
+    await pending;
+    controller.abort(new Error('caller left'));
+    await expect(result).rejects.toThrow('caller left');
+    expect(backup.getBlock).not.toHaveBeenCalled();
+    expect(backup.send).not.toHaveBeenCalled();
+  });
+
+  it('restarts both canonical reads on the backup after a primary roster failure', async () => {
+    const { adapter, primary, backup, hash, abi } = namedProviders();
+    primary.send.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' }));
+    backup.send.mockResolvedValueOnce(abi.encodeFunctionResult('getContextGraph', [OTHER, [MEMBER], 0, true, 1, 1, 0, OTHER, 0]));
     await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).resolves.toMatchObject({ active: true, accessPolicy: 1 });
     for (const [node, byte] of [[primary, '11'], [backup, '22']] as const) {
       expect(node.getBlock).toHaveBeenCalledWith('latest');

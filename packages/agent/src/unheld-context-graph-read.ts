@@ -52,9 +52,12 @@ export async function denyUnheldContextGraphRead(
  * declaration in the graph's own metadata can substitute for local data. */
 export async function holdsReadAccessGraph(agent: DKGAgent, id: string, signal: AbortSignal): Promise<boolean> {
   signal.throwIfAborted();
-  return agent.keepsContextGraphLocally(id)
-    || (await agent.getOwnCgMetaFacts(id, { signal })).declared
-    || await holdsContextGraphGraphs(agent.store, id, signal, graph =>
+  if (agent.keepsContextGraphLocally(id)
+    || (await agent.getOwnCgMetaFacts(id, { signal })).declared) return true;
+  // An undeclared legacy id below a reserved partition has no unambiguous
+  // graph URI of its own. Even an exact match can belong to its parent.
+  if (id.includes('/_')) return false;
+  return holdsContextGraphGraphs(agent.store, id, signal, graph =>
       holdsReadPartition(id, graph, signal, async owner =>
         agent.keepsContextGraphLocally(owner) || (await agent.getOwnCgMetaFacts(owner, { signal })).declared));
 }

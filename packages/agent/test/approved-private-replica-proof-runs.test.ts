@@ -65,8 +65,8 @@ function replica() {
         allowedPeers: [],
       };
     },
-    readLocalContextGraphRegistrationStatus: async () => {
-      await read('registration');
+    readLocalContextGraphRegistrationStatus: async (_id: string, signal?: AbortSignal) => {
+      await read('registration', signal);
       return state.registration;
     },
     store: {
@@ -366,6 +366,21 @@ describe('approved member proof runs under the caller signal', () => {
     await expect(node.resolve({ signal: controller.signal }))
       .rejects.toMatchObject({ name: 'AbortError', message: 'caller stopped' });
     expect(node.reads.request).toBe(0);
+  });
+
+  it.each([1, 2])('passes cancellation into registration read %i', async position => {
+    const node = replica();
+    const controller = new AbortController();
+    if (position === 2) node.during.registration.push(() => {});
+    let received: AbortSignal | undefined;
+    node.during.registration.push(signal => {
+      received = signal;
+      controller.abort(new Error('caller stopped'));
+      return node.hang();
+    });
+    await expect(node.resolve({ signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(received?.aborted).toBe(true);
+    expect(node.reads.registration).toBe(position);
   });
 
   it('ends with the abort when the caller stops during a run', async () => {

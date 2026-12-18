@@ -77,7 +77,9 @@ export async function checkCallerReadAccess(
   const last = await observeCallerReadAccess(agent, id, caller, signal);
   if (last.outcome !== 'ok') return last;
   const after = localBinding(agent, id);
-  if (signal.aborted || before?.localId !== after?.localId || before?.nameHash !== after?.nameHash
+  if (agent.isContextGraphRegistrationInFlight(id)
+    || (after && after.localId !== id && agent.isContextGraphRegistrationInFlight(after.localId))
+    || signal.aborted || before?.localId !== after?.localId || before?.nameHash !== after?.nameHash
     || before?.slot !== after?.slot || before?.commitment !== after?.commitment
     || first.accessPolicy !== last.accessPolicy || first.authority !== last.authority || first.onChainId !== last.onChainId) {
     return readObservationUnavailable();

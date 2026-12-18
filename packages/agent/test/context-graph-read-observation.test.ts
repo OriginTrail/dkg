@@ -55,7 +55,8 @@ function replica() {
   const lookup = vi.fn<() => Promise<bigint | null>>().mockResolvedValue(null);
   const live = vi.fn().mockResolvedValue({ active: true, accessPolicy: 1, participantAgents: [caller] });
   const api = {
-    config: {}, subscribedContextGraphs: new Map(),
+    config: {}, subscribedContextGraphs: new Map(), contextGraphRegistrationsInFlight: new Set<string>(),
+    isContextGraphRegistrationInFlight: ContextGraphRegistryMethods.prototype.isContextGraphRegistrationInFlight,
     contextGraphMetaProjection: { peerGateRevision: { read: () => 1 } },
     getCgMeta: async () => ({ allowedAgents: [], participantAgents: [], revokedAgents: [] }),
     chain: {
@@ -477,15 +478,18 @@ it.each(['_private', '_shared_memory_meta', '_shared_memory/peer/2', '_verifiabl
     const { api } = replica();
     const signal = new AbortController().signal;
     const graph = contextGraphDataUri(id) + '/' + path;
-    const child = id + '/' + path.split('/')[0];
     const check = () => checkCallerReadAccess(api as never, id, caller, signal);
     api.store.listGraphsByPrefix.mockResolvedValue([graph]);
-    api.keepsContextGraphLocally.mockImplementation(owner => owner === child);
-    expect(await check()).toEqual({ outcome: 'refused' });
-    api.keepsContextGraphLocally.mockReturnValue(false);
-    api.getOwnCgMetaFacts.mockImplementation(async owner => ({ declared: owner === child }));
-    expect(await check()).toEqual({ outcome: 'refused' });
-    api.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
+    let child = id;
+    for (const segment of path.split('/')) {
+      child += '/' + segment;
+      api.keepsContextGraphLocally.mockImplementation(owner => owner === child);
+      expect(await check()).toEqual({ outcome: 'refused' });
+      api.keepsContextGraphLocally.mockReturnValue(false);
+      api.getOwnCgMetaFacts.mockImplementation(async owner => ({ declared: owner === child }));
+      expect(await check()).toEqual({ outcome: 'refused' });
+      api.getOwnCgMetaFacts.mockResolvedValue({ declared: false });
+    }
     expect(await check()).toMatchObject({ outcome: 'ok' });
     expect(api.store.listGraphsByPrefix).toHaveBeenCalledWith(contextGraphDataUri(id) + '/_', { signal });
     expect(api.getOwnCgMetaFacts).toHaveBeenCalledWith(id + '/' + path, { signal });
@@ -600,4 +604,41 @@ it('fails closed when the evidence is missing, malformed or interrupted', async 
     ...decision, onChainId: 0n, accessPolicy: 'private',
   }).mockRejectedValueOnce(new Error('offline'));
   for (let i = 0; i < 3; i++) expect(await check()).toMatchObject({ outcome: 'unavailable' });
+});
+
+it('withholds legacy access when registration starts in the last explicit policy read', async () => {
+  const { api, check } = replica();
+  api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
+  let reads = 0;
+  api.getExplicitAccessPolicy = async () => { reads++; return 'public'; };
+  expect(await check()).toMatchObject({ outcome: 'ok', authority: 'legacy-local' });
+  api.getExplicitAccessPolicy = async () => {
+    if (--reads === 0) api.contextGraphRegistrationsInFlight.add(id);
+    return 'public';
+  };
+  expect(await check()).toMatchObject({ outcome: 'unavailable' });
+  expect(reads).toBe(0);
+});
+
+it('exempts only system authority from local holdings for public reads', async () => {
+  const { api, check } = replica();
+  api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
+  Object.assign(api, { hasAcceptedRfc64PublicUnregisteredAuthorityV1: () => true });
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  expect(await check(SYSTEM_CONTEXT_GRAPHS.ONTOLOGY)).toEqual({
+    outcome: 'ok', authority: 'system', accessPolicy: 'public', onChainId: null,
+  });
+  expect(await check()).toEqual({ outcome: 'refused' });
+  api.keepsContextGraphLocally.mockReturnValue(true);
+  expect(await check()).toEqual({ outcome: 'ok', authority: 'rfc64-public', accessPolicy: 'public', onChainId: null });
+});
+
+it.each(['_meta', '_shared_memory/peer/2'])('requires independent ownership for an exact parent partition %s', async path => {
+  const { api, check } = replica();
+  const nested = id + '/' + path;
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  api.store.hasGraph.mockResolvedValue(true);
+  expect(await check(nested)).toEqual({ outcome: 'refused' });
+  api.getOwnCgMetaFacts.mockImplementation(async graph => ({ declared: graph === nested }));
+  expect(await check(nested)).toMatchObject({ outcome: 'ok' });
 });
