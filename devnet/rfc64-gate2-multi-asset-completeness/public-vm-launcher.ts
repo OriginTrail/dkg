@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 import { readCleanRepositoryHead } from '../rfc64-persistence-lifecycle/evidence.js';
 import {
-  buildGate2RuntimeManifestV1, installGate2RuntimeLaunchReceiptV1, runGate2CleanRuntimeBuildV1,
+  buildGate2RuntimeManifestV1, runGate2CleanRuntimeBuildV1,
 } from './runtime-provenance.ts';
 import type { PublicVmScenario } from './public-vm.ts';
 
@@ -20,6 +20,6 @@ export async function launchPublicVm(runtime = cleanRuntime, scenario?: PublicVm
     throw new Error('RFC-64 M2 source HEAD changed during the clean runtime build');
   }
   const manifest = runtime.manifest(repoRoot, sourceCommit);
-  installGate2RuntimeLaunchReceiptV1({ manifest, sourceCommit });
-  await (await import('./public-vm.ts')).execute(scenario);
+  if (manifest.sourceCommit !== sourceCommit) throw new Error('Gate 2 runtime manifest source mismatch');
+  await (await import('./public-vm.ts')).execute(Object.freeze({ manifest, sourceCommit }), scenario);
 }

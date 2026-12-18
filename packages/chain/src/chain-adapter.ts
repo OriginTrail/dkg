@@ -1734,15 +1734,15 @@ export interface ChainAdapter extends MarketplaceCapability {
      */
     hasContextGraphNameRegistry?(): Promise<boolean>;
     /**
-     * Read ContextGraphStorage slots `[fromId, fromId + maxIds)` (capped at
-     * `getLatestContextGraphId()`) with view calls pinned to one block: the
-     * node's finality anchor (`chain.finalityConfirmations`). Ids are sequential,
-     * so this lists every Context Graph without event logs or archive state.
-     * Stateless: callers own any cursor. Rejects only when `fromId` is unreadable.
+     * Enumerate sequential IDs at the node's finality anchor, capped at
+     * `getLatestContextGraphId()`. Callers own the cursor. Rejects only
+     * when `fromId` is unreadable.
      */
-    readContextGraphStorageRange?(
-      options: ContextGraphStorageRangeOptions,
-    ): Promise<ContextGraphStorageRange>;
+    readContextGraphStorageRange?(options: ContextGraphStorageRangeOptions): Promise<ContextGraphStorageRange>;
+    /** Re-read a fork replacement at the exact canonical page hash. */
+    readCanonicalContextGraphStorageEntry?(
+      id: bigint, blockHash: string, signal?: AbortSignal,
+    ): Promise<ContextGraphStorageEntry | undefined>;
     /**
      * Resolve one graph's current policy and roster at a stable finalized
      * anchor. Optional for NoChain and legacy adapters; default RFC-64 callers

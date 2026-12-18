@@ -90,7 +90,7 @@ afterEach(async () => {
   while (agents.length > 0) await agents.pop()!.stop().catch(() => {});
 });
 
-it.each([false, true, 'opt-out', 'zero'] as const)('retains only matching startup commitments (%s)', async duplicate => {
+it.each([false, true, 'opt-out', 'zero', 'recreated'] as const)('retains only matching startup commitments (%s)', async duplicate => {
   const chain = new MockChainAdapter();
   const nameHash = cgHash('startup');
   const graph = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
@@ -114,9 +114,14 @@ it.each([false, true, 'opt-out', 'zero'] as const)('retains only matching startu
   if (duplicate) {
     // Only storage sees the replacement. The startup collector still holds the original event.
     agent.applyOnChainContextGraphObservation({
-      ...observation, nameHash: undefined, observedAtBlock: 202,
+      ...observation, nameHash: undefined, createdAt: 10, observedAtBlock: 202,
     }, { source: 'storage' });
     expect(await agent.initialContextGraphDiscovery()).toEqual(expected);
+    if (duplicate === 'recreated') {
+      agent.applyOnChainContextGraphObservation({ ...observation, createdAt: 11, observedAtBlock: 203 }, { source: 'storage' });
+      expect(await agent.initialContextGraphDiscovery()).toEqual({ completed: true, observations: [] });
+      return;
+    }
     agent.applyOnChainContextGraphObservation({
       ...observation, nameHash: duplicate === 'opt-out' ? null : duplicate === 'zero' ? ethers.ZeroHash : cgHash('replacement'),
       observedAtBlock: 203,
@@ -359,9 +364,10 @@ it.each([true, false])('rejects delayed snapshots across a shorter fork (same id
 
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
-  read.mockImplementationOnce(async () => { await held; return { ...higher, entries: same ? [{ ...record.entries[0], active: false }] : higher.entries, anchorBlockNumber: higher.anchorBlockNumber + 2 }; });
+  const started = vi.fn();
+  read.mockImplementationOnce(async () => { started(); await held; return { ...higher, entries: same ? [{ ...record.entries[0], active: false }] : higher.entries, anchorBlockNumber: higher.anchorBlockNumber + 2 }; });
   const delayed = agent.readContextGraphStorageIdDetached(String(contextGraphId));
-  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(4));
+  await vi.waitFor(() => expect(started).toHaveBeenCalledOnce());
   vi.spyOn(store, 'save').mockRejectedValueOnce(new Error('interrupted save'));
   await expect(refresh()).rejects.toThrow('interrupted save');
   expect(canonical).toHaveBeenCalledWith({ blockNumber: record.anchorBlockNumber, blockHash: record.anchorBlockHash }, expect.anything());
@@ -387,6 +393,9 @@ it.each([true, false])('rejects delayed snapshots across a shorter fork (same id
   expect(await onChain(agent)).toEqual([[nameHash, 'private']]);
   for (let n = 0; n < BEYOND_LIVE_LOOKBACK_BLOCKS; n++) chain.advanceBlock();
   const restored = await startAgent(chain, store, 'AfterFailedSave');
+  expect(await onChain(restored)).toEqual([[nameHash, 'private']]);
+  expect(restored.applyOnChainContextGraphObservation({ ...fork, observedAtBlock: higher.anchorBlockNumber + 3 },
+    { source: 'event' }).changed).toBe(false);
   expect(await onChain(restored)).toEqual([[nameHash, 'private']]);
 });
 

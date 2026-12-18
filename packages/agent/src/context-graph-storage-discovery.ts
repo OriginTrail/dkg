@@ -80,6 +80,8 @@ export function createInMemoryContextGraphStorageDiscoveryStore(): ContextGraphS
 
 /** One enumerated slot plus the anchor block it was read at. */
 export interface ContextGraphStorageDiscoveryRecord extends ContextGraphStorageEntry {
+  /** A height rollback was proven for this slot. Creation events alone cannot replace it. */
+  readonly forkFenced?: true;
   readonly observedAtBlock: number;
 }
 
@@ -414,7 +416,8 @@ export class ContextGraphStorageDiscovery {
       }
       const existing = entries.get(record.contextGraphId);
       if (result.checkpoint === 'replace' || !existing || existing.observedAtBlock <= record.observedAtBlock) {
-        entries.set(record.contextGraphId, record);
+        entries.set(record.contextGraphId, result.checkpoint === 'replace' || existing?.forkFenced
+          ? Object.freeze({ ...record, forkFenced: true as const }) : record);
       }
     }
     // Cancellation after local work leaves the page unsaved on purpose: the
@@ -501,6 +504,7 @@ function encodeCheckpoint(checkpoint: CheckpointV1): unknown {
         publishAuthority: record.publishAuthority,
         nameHash: record.nameHash,
         observedAtBlock: record.observedAtBlock,
+        ...(record.forkFenced ? { forkFenced: true } : {}),
       })),
   };
 }
@@ -556,7 +560,7 @@ function decodeRecord(candidate: unknown): ContextGraphStorageDiscoveryRecord | 
   if (r.nameHash !== null && (typeof r.nameHash !== 'string' || !LOWER_BYTES32.test(r.nameHash))) {
     return undefined;
   }
-  if (!isNonNegativeSafeInteger(r.observedAtBlock)) return undefined;
+  if (!isNonNegativeSafeInteger(r.observedAtBlock) || (r.forkFenced !== undefined && r.forkFenced !== true)) return undefined;
   return Object.freeze({
     contextGraphId: r.contextGraphId,
     owner: r.owner,
@@ -567,6 +571,7 @@ function decodeRecord(candidate: unknown): ContextGraphStorageDiscoveryRecord | 
     publishAuthority: r.publishAuthority as string | null,
     nameHash: r.nameHash as string | null,
     observedAtBlock: r.observedAtBlock as number,
+    ...(r.forkFenced ? { forkFenced: true as const } : {}),
   });
 }
 

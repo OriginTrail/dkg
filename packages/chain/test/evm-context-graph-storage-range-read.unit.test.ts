@@ -8,6 +8,7 @@ import { MULTICALL3_ADDRESS } from '../src/evm-background-read-batching.js';
 import type { ReadOpts, RpcReadDescriptor } from '../src/rpc-failover-client.js';
 import { RpcRequestGovernorQueueFullError } from '../src/rpc-request-governor.js';
 import { withRpcRequestContext } from '../src/rpc-request-transport.js';
+import { makeClient } from './rpc-failover-test-helpers.js';
 import { minimalConfig } from './context-graph-registry-scan-fixture.js';
 import { MULTICALL3_RUNTIME_CODE } from './fixtures/multicall3-runtime-code.js';
 import {
@@ -160,6 +161,31 @@ describe('EVMChainAdapter.readContextGraphStorageRange in a background pass', ()
     const labels = () => requests.map(({ label }) => label);
     return { adapter, requests, labels, aggregates, blockTags, control };
   }
+
+  it('restarts both disputed slot calls on the same canonical hash after failover', async () => {
+    const { adapter } = makeBackgroundAdapter({ graphs: graphsUpTo(1), latestId: 1 });
+    const blockHash = ethers.id('canonical');
+    const graph = graphsUpTo(1).get(1)!;
+    const provider = (createdAt: number) => ({
+      send: vi.fn().mockResolvedValueOnce(storageInterface.encodeFunctionResult('getContextGraph', tuple({ ...graph, createdAt }))),
+    });
+    const first = provider(12);
+    first.send.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'NETWORK_ERROR' }));
+    const backup = provider(13);
+    backup.send.mockResolvedValueOnce(storageInterface.encodeFunctionResult('getNameHash', [nameHashFor(1)]));
+    const rpc = makeClient([first, backup], ['https://first.example', 'https://second.example']);
+    Object.assign(adapter, { readTipProvider: rpc.read.bind(rpc) });
+    await expect(adapter.readCanonicalContextGraphStorageEntry(1n, blockHash)).resolves.toMatchObject({
+      createdAt: 13, nameHash: nameHashFor(1),
+    });
+    for (const node of [first, backup]) {
+      expect(node.send).toHaveBeenCalledTimes(2);
+      for (const [method, [, anchor]] of node.send.mock.calls) {
+        expect(method).toBe('eth_call');
+        expect(anchor).toEqual({ blockHash, requireCanonical: true });
+      }
+    }
+  });
 
   it('reads 37 ids in four requests, after one bytecode check per process', async () => {
     const { adapter, requests, labels, aggregates, blockTags } = makeBackgroundAdapter({

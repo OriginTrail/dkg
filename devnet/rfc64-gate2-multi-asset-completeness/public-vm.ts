@@ -12,7 +12,7 @@ import {
 } from '../rfc64-persistence-lifecycle/process-lifecycle.js';
 import { canonicalDocument, type CanonicalValue } from './src/canonical.ts';
 import {
-  consumeGate2RuntimeLaunchReceiptV1,
+  type Gate2RuntimeLaunchReceiptV1,
 } from './runtime-provenance.ts';
 import {
   assertGate2HarnessSourceStateV1,
@@ -25,8 +25,9 @@ const DEFAULT_ARTIFACT = join(import.meta.dirname, 'artifacts/m2-public-vm-resul
 const liveScenario = { assertSource: assertGate2HarnessSourceStateV1, run: runSingleVm };
 export type PublicVmScenario = typeof liveScenario;
 
-export async function execute(scenario: PublicVmScenario = liveScenario): Promise<void> {
-  const launchReceipt = consumeGate2RuntimeLaunchReceiptV1();
+export async function execute(
+  launchReceipt: Readonly<Gate2RuntimeLaunchReceiptV1>, scenario: PublicVmScenario = liveScenario,
+): Promise<void> {
   const headBefore = scenario.assertSource(
     REPO_ROOT,
     launchReceipt.sourceCommit,

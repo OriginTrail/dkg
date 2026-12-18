@@ -182,6 +182,14 @@ export class ChainEventPoller {
    */
   private inFlightPoll: Promise<void> | null = null;
   private collecting?: { observations: Map<string, InitialObservation>; failed: boolean };
+  private readonly retiredInitial = new Set<string>();
+
+  /** A later replacement invalidates even a settled startup event with the same name. */
+  retireInitialContextGraph(id: string) {
+    if (this.collecting || this.initialIds.has(id)) this.retiredInitial.add(id);
+  }
+
+  private readonly initialIds = new Set<string>();
   private startupEvent?: { id: string; validPolicy: boolean; signal?: AbortSignal };
 
   /** The agent acknowledges an event only after identity admission. A
@@ -193,14 +201,22 @@ export class ChainEventPoller {
     if (!event || event.id !== observation.onChainId || signal !== event.signal || signal?.aborted) return;
     const { onChainId, nameHash, accessPolicy } = observation;
     if (!event.validPolicy || accessPolicy === null || nameHash === undefined) this.collecting?.observations.delete(onChainId);
-    else this.collecting?.observations.set(onChainId, Object.freeze({ onChainId, nameHash, accessPolicy }));
+    else {
+      this.initialIds.add(onChainId);
+      this.retiredInitial.delete(onChainId);
+      this.collecting?.observations.set(onChainId, Object.freeze({ onChainId, nameHash, accessPolicy }));
+    }
   }
 
   private initialDiscovery: Promise<InitialDiscovery> = Promise.resolve({ completed: false });
 
   /** Only the first poll of this generation can settle the startup result. */
-  initialContextGraphDiscovery(): Promise<InitialDiscovery> {
-    return this.initialDiscovery;
+  async initialContextGraphDiscovery(): Promise<InitialDiscovery> {
+    const initial = await this.initialDiscovery;
+    if (!initial.completed || !this.retiredInitial.size) return initial;
+    return { completed: true, observations: Object.freeze(
+      initial.observations.filter(row => !this.retiredInitial.has(row.onChainId)),
+    ) };
   }
 
   /**
@@ -297,6 +313,8 @@ export class ChainEventPoller {
     }, this.intervalMs);
 
     // Run first poll immediately, and track it so `stop()` can await it.
+    this.initialIds.clear();
+    this.retiredInitial.clear();
     const attempt = this.collecting = { observations: new Map<string, InitialObservation>(), failed: false };
     this.inFlightPoll = this.poll(lifecycle.signal)
       .then((completed): InitialDiscovery =>

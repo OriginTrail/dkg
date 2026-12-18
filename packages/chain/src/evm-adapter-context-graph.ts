@@ -55,7 +55,7 @@ import type {
   ContextGraphStorageRangeOptions,
 } from './chain-adapter.js';
 import { buildPublicContextGraphRegistryScanPlan, buildCursorContextGraphRegistryScanPlan, CONTEXT_GRAPH_REGISTRY_LIVE_SCAN_POLICY, type ContextGraphRegistryLiveScanPlan, type ContextGraphRegistryRepairScanPlan } from './context-graph-registry-scan-policy.js';
-import { readEvmContextGraphStorageRange } from './evm-context-graph-storage-range-read.js';
+import { readCanonicalStorageEntry, readEvmContextGraphStorageRange } from './evm-context-graph-storage-range-read.js';
 
 type ContextGraphAuthorityMutation = 'addParticipantAgent' | 'removeParticipantAgent';
 
@@ -1460,10 +1460,13 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     return this.contracts.contextGraphNameRegistry !== undefined;
   }
 
-  /**
-   * See ChainAdapter.readContextGraphStorageRange and
-   * evm-context-graph-storage-range-read.ts.
-   */
+  async readCanonicalContextGraphStorageEntry(id: bigint, blockHash: string, signal?: AbortSignal) {
+    await this.init();
+    return this.readTipProvider('cgStorage.canonicalEntry', provider =>
+      readCanonicalStorageEntry(this.requireContextGraphStorage(), provider, id, blockHash, signal),
+    { signal, policy: 'securityGatePointRead' });
+  }
+
   async readContextGraphStorageRange(
     options: ContextGraphStorageRangeOptions,
   ): Promise<ContextGraphStorageRange> {
