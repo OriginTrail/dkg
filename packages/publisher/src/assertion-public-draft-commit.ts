@@ -30,7 +30,7 @@ export function draftReceipt(rows: Quad[]) {
 }
 
 export type SealTransition =
-  | { kind: 'keep' }
+  | { kind: 'keep'; guards: AtomicWriteGuard[] }
   | { kind: 'retire-shared'; guards: AtomicWriteGuard[] }
   | { kind: 'shared'; guards: AtomicWriteGuard[]; root: string; copies: Awaited<ReturnType<typeof planSealCopies>> }
   | { kind: 'vm'; guards: AtomicWriteGuard[]; root: string; copies: Awaited<ReturnType<typeof planSealCopies>>; guard: SealSnapshot['lifecycle'] };
@@ -55,7 +55,7 @@ export function prepareReplacement(
   }
   metadata.push(...preserved.filter(q => !replaced.has(q.predicate)));
   return { graph, meta, subject, metadata, reservation, confirmation: transition.kind === 'vm' ? transition.guard : undefined,
-    sourceGuards: 'guards' in transition ? transition.guards : [],
+    sourceGuards: transition.guards,
     copies: 'copies' in transition ? transition.copies : [] };
 }
 

@@ -7850,9 +7850,9 @@ export class DKGPublisher implements Publisher {
         store: this.store, contextGraphId, lifecycle, previous: copy, state, readPublic, readPrivate,
         graph, assertUnsealed: () => this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress),
         snapshot, next, archive,
-        verifyShared: (archived, operationId, readPublicQuads) => verifyDurableSharedSeal({
+        verifyShared: (archived, operationId, readPublicQuads, captureHead) => verifyDurableSharedSeal({
           store: this.store, graphManager: this.graphManager, contextGraphId, archived, operationId, lifecycle,
-          readPublicQuads, readPrivateQuads: readPrivate,
+          readPublicQuads, readPrivateQuads: readPrivate, captureHead,
         }),
       });
       if (plan.kind === 'reuse') return { agentAddress };

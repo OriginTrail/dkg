@@ -6,7 +6,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import type { GraphManager, Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { decodeAssertionLifecycleRecord, matchesReservation, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
-import { resolveKnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
+import { resolveKnowledgeAssetWorkspaceHead, type ResolveKnowledgeAssetWorkspaceHeadParams } from './workspace-resolution.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 import { assertNoKnowledgeAssetPayloadNamedGraphs } from './knowledge-asset-graph-policy.js';
 import { skolemizeKnowledgeAssetParts } from './auto-partition.js';
@@ -114,6 +114,7 @@ export async function activeSharedCopy(
 
 export async function verifyDurableSharedSeal(input: Omit<PullRecoveryProof, 'snapshot' | 'mode'> & {
   lifecycle: AssertionLifecycleRecord;
+  captureHead?: ResolveKnowledgeAssetWorkspaceHeadParams['captureHead'];
 }): Promise<ResolvedAssertionSource | undefined> {
   const { store, graphManager, contextGraphId, subGraphName, lifecycle, archived, operationId, readPublicQuads, readPrivateQuads } = input;
   if (!archived || archived.seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) return undefined;
@@ -122,7 +123,7 @@ export async function verifyDurableSharedSeal(input: Omit<PullRecoveryProof, 'sn
   const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
   if (!matchesReservation(lifecycle, scope)) return undefined;
   const head = await resolveKnowledgeAssetWorkspaceHead({
-    store, graphManager, contextGraphId, kaUal: seal.kaUal, subGraphName,
+    store, graphManager, contextGraphId, kaUal: seal.kaUal, subGraphName, captureHead: input.captureHead,
   });
   if (!head || head.assertionVersion !== String(seal.assertionVersion)
     || (operationId && !head.operationAliases.some((alias) => alias.shareOperationId === operationId))

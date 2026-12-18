@@ -398,14 +398,17 @@ describe('public offer draft replacement', () => {
         [q(ENTITY_3, SCHEMA, JSON.stringify(value))]);
       await replace('accepted');
       const apply = store.update.bind(store);
-      vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      const update = vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
         await store.replaceGraph(sharedGraphUri, [
           q(ENTITY_1, SCHEMA, JSON.stringify('0x' + '22'.repeat(65)), sharedGraphUri),
           { ...publicQuads[1]!, graph: sharedGraphUri },
         ]);
         await apply(...args);
       });
-      await expect(replace('stale')).rejects.toThrow();
+      await expect(replace('stale')).rejects.toThrow('Public draft lifecycle changed during replacement');
+      expect(update).toHaveBeenCalledOnce();
+      expect(await raw.query(select)).not.toEqual(physical);
+      expect(await store.query(select)).toMatchObject({ bindings: [{ o: JSON.stringify('0x' + '22'.repeat(65)) }] });
       expect(await publisher.assertionQuery(CG, NAME, AGENT)).toMatchObject([{ object: '"accepted"' }]);
     } finally {
       await store.close();
@@ -757,6 +760,25 @@ describe('public offer draft replacement', () => {
     await store.insert([tamper]);
     await expect(replace()).rejects.toThrow('mismatch');
     await store.delete([tamper]);
+    const annotation = q(ENTITY_1, DKG + 'trustLevel', '"1"', vm);
+    await store.insert([annotation]);
+    const apply = store.update.bind(store);
+    let delayed!: Parameters<typeof apply>;
+    vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      delayed = args;
+      throw new Error('delayed renewal');
+    });
+    await expect(replace()).rejects.toThrow('delayed renewal');
+    const successorPrivate = new PrivateContentStore(store, new GraphManager(store))
+      .knowledgeAssetPrivateGraphUri(CG, createGraphKnowledgeAssetScope(first.kaUal, 2));
+    const changed = sealed ? q(ENTITY_2, SCHEMA, '"private"', successorPrivate)
+      : { ...annotation, subject: ENTITY_2 };
+    await store.insert([changed]);
+    const snapshot = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
+    const before = await snapshot();
+    await apply(...delayed);
+    expect(await snapshot()).toEqual(before);
+    await store.delete([changed]);
     await replace();
     const renewal = await finalizeRootlessAssertionForTest({
       publisher, store, contextGraphId: CG, name: NAME, agentAddress: AGENT, assertionVersion: 2,

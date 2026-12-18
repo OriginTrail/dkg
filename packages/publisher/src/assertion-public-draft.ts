@@ -66,7 +66,8 @@ interface DraftInput {
   graph: string;
   archive: AssertionSealArchive;
   assertUnsealed(): Promise<void>;
-  verifyShared(seal: LoadedSeal, operationId: string | undefined, readPublic: DraftInput['readPublic']): Promise<ResolvedAssertionSource | undefined>;
+  verifyShared(seal: LoadedSeal, operationId: string | undefined, readPublic: DraftInput['readPublic'],
+    captureHead: (rows: { p: string; o: string }[]) => void): Promise<ResolvedAssertionSource | undefined>;
   readPublic(graph: string): Promise<Quad[]>;
   readPrivate(scope: GraphKnowledgeAssetScope): Promise<Quad[]>;
 }
@@ -118,6 +119,8 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
   if (await assertionScopedHasQuads(input.store, input.graph, 'named-only')) throw new Error('Cannot replace a draft with named graphs');
   let current: Promise<Quad[]> | undefined;
   const workingMemory = () => current ??= input.readPublic(input.graph);
+  const privateGraphs = new Set<string>();
+  const privateStore = new PrivateContentStore(input.store, new GraphManager(input.store));
   for (const { seal } of active) {
     if (seal.privateTripleCount !== 0 || seal.privateMerkleRoot) throw new Error('Cannot replace a private draft');
     if (!seal.kaUal || !seal.assertionVersion || seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION)
@@ -125,6 +128,7 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
     const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
     if (!matchesReservation(lifecycle, scope)) throw unconfirmed();
     if ((await input.readPrivate(scope)).length) throw new Error('Cannot replace a private draft');
+    privateGraphs.add(privateStore.knowledgeAssetPrivateGraphUri(contextGraphId, scope));
     if (sealedDraft) {
       const graph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.WorkingMemory, scope);
       if (graph !== input.graph) throw unconfirmed();
@@ -151,7 +155,14 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
   let verified: Promise<boolean> | undefined;
   const matches = () => verified ??= checkPrior();
   const transition: SealTransition = source.layer === 'swm' ? await sharedTransition(input, source.retainedRoot, sealedDraft, matches, receipt)
-    : source.layer === 'vm' ? await confirmedTransition(input) : { kind: 'keep' };
+    : source.layer === 'vm' ? await confirmedTransition(input) : { kind: 'keep', guards: [] };
+  // A successor seal can refer to a different private partition than the
+  // confirmed version. Fence every empty partition whose seal will clear.
+  for (const graph of privateGraphs) {
+    if (!transition.guards.some(g => g.kind === 'graph' && g.graph === graph)) {
+      transition.guards.push({ kind: 'graph', graph, quads: [] });
+    }
+  }
   if (source.layer === 'local' && !sealedDraft) await input.assertUnsealed();
   if (created && (receipt ? receipt === digest : sealedDraft) && await matches()) return { kind: 'reuse' };
   return { kind: 'replace', digest, storedDigest: await submittedAsStored(), transition,
@@ -190,11 +201,8 @@ async function sharedTransition(
     const manager = new GraphManager(input.store);
     const graph = manager.sharedMemoryMetaUri(input.contextGraphId);
     const subject = workspaceKnowledgeAssetHeadSubject(scope.ual);
-    const head = await input.store.query(`SELECT ?p ?o WHERE { GRAPH <${assertSafeIri(graph)}> { <${assertSafeIri(subject)}> ?p ?o } }`,
-      { includeStoredTerms: true });
-    if (head.type !== 'bindings') throw new Error('Cannot snapshot SWM head');
+    let captured = false;
     const guards: AtomicWriteGuard[] = [
-      { kind: 'subject', graph, subject, bindings: (head.storedBindings ?? head.bindings).map(({ p, o }) => ({ p, o })) },
       { kind: 'graph', graph: new PrivateContentStore(input.store, manager).knowledgeAssetPrivateGraphUri(input.contextGraphId, scope), quads: [] },
       { kind: 'empty-prefix', prefix: swm + ASSERTION_NAMED_GRAPH_PREFIX },
     ];
@@ -206,7 +214,11 @@ async function sharedTransition(
       async graph => {
         if (graph !== swm) throw new Error('Cannot verify a different SWM projection');
         return publicRows;
+      }, bindings => {
+        captured = true;
+        guards.push({ kind: 'subject', graph, subject, bindings });
       });
+    if (!captured) throw new Error('Cannot snapshot SWM head');
     if (proof) {
       const copies = await planSealCopies(archive, proof.loadedSeal, 'swm', () => displacedVmCopy({
         store: input.store, contextGraphId: input.contextGraphId,
@@ -241,8 +253,10 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
   if (candidate) {
     const { loaded, role, scope } = candidate;
     const { seal } = loaded;
+    const stored: Quad[] = [];
     const layer = await readExactAssertionLayer({
-      contextGraphId, sourceLayer: 'vm', readPublicQuads: input.readPublic, readPrivateQuads: input.readPrivate,
+      contextGraphId, sourceLayer: 'vm',
+      readPublicQuads: graph => readAssertionScopedQuads(input.store, graph, stored), readPrivateQuads: input.readPrivate,
     }, seal, scope);
     if (layer.privateCount) throw new Error('Expected a public-only source');
     const privateGraph = new PrivateContentStore(input.store, new GraphManager(input.store))
@@ -250,8 +264,7 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
     const guards: AtomicWriteGuard[] = [{ kind: 'graph', graph: privateGraph, quads: [] }];
     try {
       await layer.validate();
-      guards.push({ kind: 'graph', graph: layer.sourceGraph,
-        quads: layer.sourcePublic.map(q => ({ ...q, graph: layer.sourceGraph })) });
+      guards.push({ kind: 'graph', graph: layer.sourceGraph, quads: stored });
     } catch (error) {
       // A shared-only proof needs live VM payload as well as exact confirmation.
       if (!previous || role === 'shared') throw error;

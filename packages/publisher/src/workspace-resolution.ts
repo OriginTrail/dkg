@@ -255,6 +255,8 @@ export interface ResolveKnowledgeAssetWorkspaceHeadParams {
   readonly contextGraphId: string;
   readonly kaUal: string;
   readonly subGraphName?: string;
+  /** Physical terms from the same acquisition, for guarded replacement. */
+  readonly captureHead?: (rows: { p: string; o: string }[]) => void;
   /** Store lane, source label and cancellation for the head read. */
   readonly queryOptions?: Parameters<TripleStore['query']>[1];
 }
@@ -600,10 +602,7 @@ export async function resolveKnowledgeAssetWorkspaceHead(
 ): Promise<KnowledgeAssetWorkspaceHead | undefined> {
   const scope = createGraphKnowledgeAssetScope(params.kaUal, 1);
   const subGraphName = normalizeOptionalSubGraphName(params.subGraphName);
-  const metaGraph = params.graphManager.sharedMemoryMetaUri(
-    params.contextGraphId,
-    subGraphName,
-  );
+  const metaGraph = params.graphManager.sharedMemoryMetaUri(params.contextGraphId, subGraphName);
   const subject = workspaceKnowledgeAssetHeadSubject(scope.ual);
   // ONE query acquires every row the resolver will normalize — the head
   // subject's own rows plus the rows of every operation subject the head
@@ -614,13 +613,13 @@ export async function resolveKnowledgeAssetWorkspaceHead(
     `{ <${assertSafeIri(subject)}> ?p ?o . BIND(<${assertSafeIri(subject)}> AS ?s) } UNION ` +
     `{ <${assertSafeIri(subject)}> <${DKG}shareOperationId> ?id . ` +
     `?op <${DKG}shareOperationId> ?id ; ?p ?o . BIND(?op AS ?s) } } }`,
-    params.queryOptions ?? { source: 'publisher.workspaceHead.acquire' },
+    { ...(params.queryOptions ?? { source: 'publisher.workspaceHead.acquire' }), ...(params.captureHead && { includeStoredTerms: true }) },
   );
   if (acquisition.type !== 'bindings') {
-    throw new Error(
-      `Unexpected graph-scoped SWM head query result for ${scope.ual}: ${acquisition.type}`,
-    );
+    throw new Error(`Unexpected graph-scoped SWM head query result for ${scope.ual}: ${acquisition.type}`);
   }
+  params.captureHead?.((acquisition.storedBindings ?? acquisition.bindings)
+    .filter(row => row.s === subject).map(({ p, o }) => ({ p, o })));
   const rowsBySubject = new Map<string, { p?: string; o?: string }[]>();
   for (const binding of acquisition.bindings) {
     const rowSubject = binding['s'] ?? '';
@@ -736,10 +735,7 @@ export async function storeKnowledgeAssetWorkspaceHead(params: {
 }): Promise<void> {
   const scope = createGraphKnowledgeAssetScope(params.kaUal, params.assertionVersion);
   const subGraphName = normalizeOptionalSubGraphName(params.subGraphName);
-  const metaGraph = params.graphManager.sharedMemoryMetaUri(
-    params.contextGraphId,
-    subGraphName,
-  );
+  const metaGraph = params.graphManager.sharedMemoryMetaUri(params.contextGraphId, subGraphName);
   const subject = workspaceKnowledgeAssetHeadSubject(scope.ual);
   const assertionGraph = knowledgeAssetLayerGraphUri(
     params.contextGraphId,
