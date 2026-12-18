@@ -151,7 +151,7 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
       return;
     }
 
-    const lifecycle = url.match(/^\/api\/knowledge-assets\/paper\/(wm\/write|wm\/finalize|swm\/share|swm\/share-async|vm\/publish|vm\/publish-async|wm\/pull-from|wm\/discard)$/);
+    const lifecycle = url.match(/^\/api\/knowledge-assets\/paper\/(wm\/write|wm\/finalize|swm\/share|swm\/share-async|vm\/publish|vm\/publish-pinned|vm\/publish-async|wm\/pull-from|wm\/discard)$/);
     if (method === 'POST' && lifecycle) {
       const body = await readJsonBody(req);
       record({ method, url, body });
@@ -193,7 +193,7 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
         }));
       } else if (lifecycle[1] === 'swm/share-async') {
         res.end(JSON.stringify({ jobId: 'share-job-1', state: 'queued' }));
-      } else if (lifecycle[1] === 'vm/publish') {
+      } else if (lifecycle[1] === 'vm/publish' || lifecycle[1] === 'vm/publish-pinned') {
         if (body.contextGraphId === 'attested') {
           // Both the default author and the signed author have a ready seal named paper.
           const kaId = body.selectedAuthorAgentAddress === PRE_SIGNED_AUTHOR_ATTESTATION.address

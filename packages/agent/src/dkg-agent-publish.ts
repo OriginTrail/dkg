@@ -146,6 +146,7 @@ import { stripLiteral, jsonLdToQuads, type JsonLdContent } from './dkg-agent-uti
 import { PRIVATE_DATA_ANCHOR } from './dkg-agent-constants.js';
 
 
+import { authorCommitment, sealedAuthorDigest } from './sealed-author-digest.js';
 import { ContextGraphNotFoundError, InvalidContentError, type PreSignedAuthorAttestation, type PublishOpts, type PublishAsyncOpts, type PublishAsyncContent } from './dkg-agent-types.js';
 import { normalizePublishContextGraphId, isPublishAsyncQuadEnvelope, assertQuadArray } from './dkg-agent-helpers.js';
 import { readMaxKaNumberWithRetry, isTransientChainError } from './allocator.js';
@@ -3003,14 +3004,17 @@ export class PublishMethods extends DKGAgentBase {
           ?? await readFinalizeKaNumber(this.store, metaGraph, lifecycleUri, 'agent.assertionFinalize.reservedKaId') ?? 0n;
         reReservedKaId = (BigInt(ethers.getAddress(existingSeal.authorAddress)) << 96n) | reNum;
       }
-      const typedData = buildAuthorAttestationTypedData({
-        chainId: existingSeal.chainId,
-        kav10Address: existingSeal.kav10Address,
-        merkleRoot: existingSeal.merkleRoot,
-        authorAddress: existingSeal.authorAddress,
-        reservedKaId: reReservedKaId,
-        schemeVersion: existingSeal.authorSchemeVersion,
-      });
+      const supplied = opts?.preSignedAuthorAttestation;
+      if (supplied && (
+        supplied.address.toLowerCase() !== existingSeal.authorAddress.toLowerCase()
+        || supplied.reservedKaId !== reReservedKaId
+        || (opts?.schemeVersion ?? AUTHOR_SCHEME_VERSION_V1) !== existingSeal.authorSchemeVersion
+        || ethers.hexlify(supplied.signature.r) !== ethers.hexlify(existingSeal.authorAttestationR)
+        || ethers.hexlify(supplied.signature.vs) !== ethers.hexlify(existingSeal.authorAttestationVS)
+      )) {
+        throw new Error('assertionFinalize: preSignedAuthorAttestation does not match existing seal');
+      }
+      const eip712Digest = sealedAuthorDigest(existingSeal, reReservedKaId);
       // Repair an interrupted finalize through the same commit protocol as a fresh seal.
       await commitFinalized(existingSeal.kaUal, existingSeal.authorAddress, existingSeal.assertionVersion, existingSeal.merkleRoot);
       return {
@@ -3031,11 +3035,7 @@ export class PublishMethods extends DKGAgentBase {
         schemeVersion: existingSeal.authorSchemeVersion,
         chainId: existingSeal.chainId,
         kav10Address: existingSeal.kav10Address,
-        eip712Digest: ethers.TypedDataEncoder.hash(
-          typedData.domain,
-          typedData.types,
-          typedData.message,
-        ),
+        eip712Digest,
       };
     }
 
@@ -3276,20 +3276,10 @@ export class PublishMethods extends DKGAgentBase {
       ) ?? assertionVersion;
     }
 
-    // 8. Build EIP-712 typed data (binds reservedKaId — OT-RFC-43 §F2).
-    const typedData = buildAuthorAttestationTypedData({
-      chainId,
-      kav10Address,
-      merkleRoot,
-      authorAddress,
-      reservedKaId,
-      schemeVersion,
+    // 8. Build EIP-712 typed data (binds reservedKaId — OT-RFC-43 `F2).
+    const { typedData, digest: eip712Digest } = authorCommitment({
+      chainId, kav10Address, merkleRoot, authorAddress, reservedKaId, schemeVersion,
     });
-    const eip712Digest = ethers.TypedDataEncoder.hash(
-      typedData.domain,
-      typedData.types,
-      typedData.message,
-    );
 
     // 9. Produce the compact signature (r, vs).
     let r: Uint8Array;

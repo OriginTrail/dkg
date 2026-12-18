@@ -28,6 +28,7 @@ const CG = `${DEFAULT_AGENT}/publish-agent-lane`;
 const NAME = 'asset';
 const AGENT_B = `0x${'22'.repeat(20)}`;
 const ROOT = 'urn:test:agent-b-root';
+const DEPLOYMENT = `0x${'cc'.repeat(20)}`;
 const RESERVED_KA_ID = (BigInt(AGENT_B) << 96n) | 1n;
 const KA_UAL = `did:dkg:hardhat:31337/${AGENT_B}/1`;
 const PUBLIC_QUAD: Quad = {
@@ -51,7 +52,7 @@ function buildGraphSeal(
     authorAttestationVS: new Uint8Array(32).fill(2),
     authorSchemeVersion: 1,
     chainId: 31337n,
-    kav10Address: AGENT_B,
+    kav10Address: DEPLOYMENT,
     reservedKaId,
     finalizedAtIso: '2026-01-01T00:00:00.000Z',
     contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
@@ -165,13 +166,16 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
     // sole author AGENT_B — covered by publish-foreign-author-resolution.test.ts.)
     await expect(agent.publishFromFinalizedAssertion(CG, 'no-such-name')).rejects.toThrow(/is not finalized/);
 
-    const signed = (merkleRoot: Uint8Array) => {
+    const signed = (merkleRoot: Uint8Array, kav10Address = DEPLOYMENT) => {
       const data = buildAuthorAttestationTypedData({
-        chainId: 31337n, kav10Address: AGENT_B, merkleRoot, authorAddress: AGENT_B,
+        chainId: 31337n, kav10Address, merkleRoot, authorAddress: AGENT_B,
         reservedKaId: RESERVED_KA_ID, schemeVersion: 1,
       });
       return ethers.TypedDataEncoder.hash(data.domain, data.types, data.message);
     };
+    await expect(agent.publishFromFinalizedAssertion(CG, NAME, {
+      agentAddress: AGENT_B, expectedAuthorDigest: signed(MERKLE, AGENT_B),
+    })).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
     await expect(agent.publishFromFinalizedAssertion(CG, NAME, {
       agentAddress: AGENT_B, expectedAuthorDigest: signed(new Uint8Array(32).fill(23)),
     })).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining('Signed author digest changed') });

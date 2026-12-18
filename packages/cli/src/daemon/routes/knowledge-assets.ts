@@ -27,6 +27,7 @@ import { requireKnowledgeAssetRead } from './context-graph-read-authority.js';
 //   POST /api/knowledge-assets/:name/wm/pull-from    seed or verify draft from SWM/VM
 //   POST /api/knowledge-assets/:name/swm/share       advance the SWM pointer
 //   POST /api/knowledge-assets/:name/vm/publish      mint/update on chain
+//   POST /api/knowledge-assets/:name/vm/publish-pinned require signed author digest
 //   POST /api/knowledge-assets/:name/vm/publish-async enqueue mint/update on chain
 //
 // These delegate to the agent lifecycle methods directly. Public content
@@ -479,15 +480,16 @@ function resolveInlineVmPublishOptions(
 function resolveStandaloneVmPublishRequest(
   ctx: RequestContext,
   source: Record<string, unknown>,
-  callerAgentAddress?: string,
-  synchronous = false,
-): { options: NormalizedFinalizedPublishOptions; author: { callerAgentAddress?: string; selectedAuthorAgentAddress?: string } } | null {
+  callerAgentAddress: string | undefined,
+  mode: 'publish' | 'publish-pinned' | 'publish-async',
+): { options: NormalizedFinalizedPublishOptions; author: { callerAgentAddress?: string; selectedAuthorAgentAddress?: string; expectedAuthorDigest?: string } } | null {
   if (!validateFinalizedAssertionPublishShape(source, ctx.res)) return null;
   const raw = source.options;
   const pin = source.expectedAuthorDigest;
-  if ((pin !== undefined && (!synchronous || typeof pin !== 'string' || !/^0x[0-9a-f]{64}$/.test(pin)))
+  if ((mode === 'publish-pinned' && pin === undefined)
+    || (pin !== undefined && (mode !== 'publish-pinned' || typeof pin !== 'string' || !/^0x[0-9a-f]{64}$/.test(pin)))
     || (raw && typeof raw === 'object' && 'expectedAuthorDigest' in raw)) {
-    jsonResponse(ctx.res, 400, { error: 'expectedAuthorDigest requires a top-level lowercase 32-byte hex digest on synchronous VM publish' });
+    jsonResponse(ctx.res, 400, { error: 'expectedAuthorDigest requires a top-level lowercase 32-byte hex digest on vm/publish-pinned' });
     return null;
   }
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -509,6 +511,7 @@ function resolveStandaloneVmPublishRequest(
   const selected = resolveSelectedAuthorAgentAddress(ctx, source);
   if (!selected.ok) return null;
   return { options, author: { ...publishCallerHintLane(callerAgentAddress),
+    ...(pin === undefined ? {} : { expectedAuthorDigest: pin }),
     ...(selected.value === undefined ? {} : { selectedAuthorAgentAddress: selected.value }) } };
 }
 
@@ -706,6 +709,10 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       alsoPublishVm,
       awaitCuratorAck,
     } = parsed;
+    if (parsed.expectedAuthorDigest !== undefined
+      || (alsoPublishVm !== null && typeof alsoPublishVm === 'object' && 'expectedAuthorDigest' in alsoPublishVm)) {
+      return jsonResponse(res, 400, { error: 'expectedAuthorDigest requires standalone vm/publish-pinned' });
+    }
     // No legacy alias: product callers must name the lifecycle transition.
     // `alsoShareSwm: true` is the only accepted create-route flag for advancing
     // a sealed WM assertion into SWM. The async/sync publish preflight relies on
@@ -1388,7 +1395,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             operatorActionRequired: publisherAvailability.operatorActionRequired,
           });
         }
-        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress);
+        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress, verb);
         if (request === null) return;
         admissionOptions = {
           ...request.options,
@@ -1434,7 +1441,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       }
     }
 
-    if (layer === "vm" && verb === "publish") {
+    if (layer === "vm" && (verb === "publish" || verb === "publish-pinned")) {
       // #988: publish keeps its OWN generic-500 catch (NOT the outer
       // respondAssertionError) so on-chain/storage "Invalid"/"Unsafe" text isn't
       // down-classified to 400. Inside it, run the #971 input validation +
@@ -1442,7 +1449,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       try {
         // Validate the request shape + normalize options BEFORE the publish (PR
         // #971): this is a standalone request, so a 400 here mutates nothing.
-        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress, true);
+        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress, verb);
         if (request === null) return;
         const opts = request.options;
         // #1116: registration moved from seal-time to publish-time, but it must
@@ -1456,8 +1463,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // transparently register and retry (idempotent). All other errors
         // propagate to the precondition/500 mapping below unchanged.
         let pub: FinalizedPublishResult;
-        const publishStorageLane = { ...request.author, ...(parsed.expectedAuthorDigest === undefined
-          ? {} : { expectedAuthorDigest: String(parsed.expectedAuthorDigest) }) };
+        const publishStorageLane = request.author;
         try {
           pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, { subGraphName, ...opts, ...publishStorageLane });
         } catch (firstErr: any) {

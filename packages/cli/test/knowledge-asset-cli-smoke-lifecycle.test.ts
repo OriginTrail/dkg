@@ -38,7 +38,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
       name: 'paper', contextGraphId: 'attested', subGraphName: 'notes', alsoShareSwm: true,
       preSignedAuthorAttestation: PRE_SIGNED_AUTHOR_ATTESTATION,
     });
-    expect(calls.find(call => call.url.endsWith('/vm/publish'))?.body).toMatchObject({
+    expect(calls.find(call => call.url.endsWith('/vm/publish-pinned'))?.body).toMatchObject({
       expectedAuthorDigest: '0x' + '77'.repeat(32),
       contextGraphId: 'attested', subGraphName: 'notes', selectedAuthorAgentAddress: PRE_SIGNED_AUTHOR_ATTESTATION.address,
     });

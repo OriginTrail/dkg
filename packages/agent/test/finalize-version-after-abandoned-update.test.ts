@@ -244,15 +244,26 @@ describe('GH#2958 finalize numbers a draft of a published KA from the confirmed 
       schemeVersion: AUTHOR_SCHEME_VERSION_V1,
     });
     const signature = await signTypedData(typedData);
-    const sealC = await agent.assertion.finalize(CG, NAME, {
-      preSignedAuthorAttestation: {
-        address: AUTHOR,
-        reservedKaId: sealA.reservedKaId,
-        expectedMerkleRoot: merkleRoot,
-        signature,
-        schemeVersion: AUTHOR_SCHEME_VERSION_V1,
-      },
-    }) as Seal;
+    const preSignedAuthorAttestation = {
+      address: AUTHOR, reservedKaId: sealA.reservedKaId, expectedMerkleRoot: merkleRoot,
+      signature, schemeVersion: AUTHOR_SCHEME_VERSION_V1,
+    };
+    const sealC = await agent.assertion.finalize(CG, NAME, { preSignedAuthorAttestation });
+    const retry = await agent.assertion.finalize(CG, NAME, { preSignedAuthorAttestation });
+    expect(retry.eip712Digest).toMatch(/^0x[0-9a-f]{64}$/);
+    expect(retry.eip712Digest).toBe(sealC.eip712Digest);
+    for (const change of [
+      { reservedKaId: sealA.reservedKaId + 1n },
+      { signature: { ...signature, r: new Uint8Array(32) } },
+      { signature: { ...signature, vs: new Uint8Array(32) } },
+      { expectedMerkleRoot: undefined, signature: await signTypedData({
+        ...typedData, message: { ...typedData.message, merkleRoot: '0x' + 'aa'.repeat(32) },
+      }) },
+    ]) {
+      await expect(agent.assertion.finalize(CG, NAME, {
+        preSignedAuthorAttestation: { ...preSignedAuthorAttestation, ...change },
+      })).rejects.toThrow(/does not match existing seal/);
+    }
     expect(sealC.assertionVersion).toBe('2');
   });
 

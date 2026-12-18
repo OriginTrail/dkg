@@ -128,6 +128,9 @@ export class KnowledgeAssetClient {
     name: string,
     options?: KnowledgeAssetCreateOptions,
   ): Promise<KnowledgeAssetCreateResponse> {
+    if (hasOwnKey(options, 'expectedAuthorDigest') || hasOwnKey(options?.alsoPublishVm, 'expectedAuthorDigest')) {
+      throw new Error('expectedAuthorDigest requires standalone synchronous VM publish');
+    }
     assertExclusiveAuthorFields(options ?? {});
     assertCreateFinalizeFieldsHaveQuads(options ?? {});
     const payload: Record<string, unknown> = { contextGraphId, name, ...options };
@@ -279,7 +282,9 @@ export class KnowledgeAssetClient {
   ): Promise<KnowledgeAssetPublishResponse> {
     const { subGraphName, selectedAuthorAgentAddress, expectedAuthorDigest, ...finalizedOptions } = options ?? {};
     const publishOptions = finalizedPublishOptionsPayload(finalizedOptions);
-    return this.transport.post(`/api/knowledge-assets/${encodeURIComponent(name)}/vm/publish`, {
+    // Old daemons ignore unknown JSON fields. Never let a pinned call reach their ordinary publish handler.
+    const verb = expectedAuthorDigest === undefined ? 'publish' : 'publish-pinned';
+    return this.transport.post(`/api/knowledge-assets/${encodeURIComponent(name)}/vm/${verb}`, {
       contextGraphId,
       ...(expectedAuthorDigest === undefined ? {} : { expectedAuthorDigest }),
       ...(subGraphName ? { subGraphName } : {}),
@@ -297,6 +302,9 @@ export class KnowledgeAssetClient {
     options?: KnowledgeAssetPublishAuthorSelection
       & KnowledgeAssetFinalizedPublishOptions,
   ): Promise<KnowledgeAssetPublishAsyncResponse> {
+    if (hasOwnKey(options, 'expectedAuthorDigest')) {
+      throw new Error('expectedAuthorDigest requires standalone synchronous VM publish');
+    }
     const { subGraphName, selectedAuthorAgentAddress, ...finalizedOptions } = options ?? {};
     const publishOptions = finalizedPublishOptionsPayload(finalizedOptions);
     return this.transport.post(`/api/knowledge-assets/${encodeURIComponent(name)}/vm/publish-async`, {

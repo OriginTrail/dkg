@@ -283,11 +283,10 @@ const BOOTSTRAP = {
   ParametersStorage: 'hub',
   IdentityStorage: 'hub',
   ProfileStorage: 'hub',
-  ContextGraphs: 'hub',
-  ContextGraphWaiverStorage: 'hub',
-} as const satisfies Partial<Record<TrackedContractName, 'configured' | 'asset' | 'hub'>>;
+  ContextGraphs: 'optional-hub',
+  ContextGraphWaiverStorage: 'optional-hub',
+} as const satisfies Partial<Record<TrackedContractName, 'configured' | 'asset' | 'hub' | 'optional-hub'>>;
 type CachedContractName = keyof typeof BOOTSTRAP;
-const OPTIONAL_CONTRACTS = new Set<CachedContractName>(['ContextGraphs', 'ContextGraphWaiverStorage']);
 
 async function registryAddress(hub: ethers.Contract, name: string, registry: 'asset' | 'hub'): Promise<string> {
   const address = registry === 'asset' ? await hub.getAssetStorageAddress(name) : await hub.getContractAddress(name);
@@ -316,9 +315,9 @@ export async function loadContractAddresses(
       continue;
     }
     try {
-      addrs[name] = await registryAddress(hub, name, source);
+      addrs[name] = await registryAddress(hub, name, source === 'optional-hub' ? 'hub' : source);
     } catch (err) {
-      if (!OPTIONAL_CONTRACTS.has(name)) throw err;
+      if (source !== 'optional-hub') throw err;
     }
   }
   return { hub, addrs };

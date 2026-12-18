@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { KnowledgeAssetClient } from '../src/knowledge-asset-client.js';
 import { createVmUpdateAuthorCheck } from '../src/knowledge-asset-vm-admission.js';
 import { PUBLISH_PRICING_POLICY_UPDATE_UNSUPPORTED_CODE } from '@origintrail-official/dkg-publisher';
 import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME } from './_helpers/knowledge-asset-route.js';
@@ -59,7 +60,7 @@ describe('knowledge asset author-selection', () => {
       }, { requestToken: selectorToken, requestAgentAddress: curatorAddress });
 
       const expectedAuthorDigest = '0x' + 'ab'.repeat(32);
-      const res = await post('vm/publish', {
+      const res = await post('vm/publish-pinned', {
         contextGraphId: CG_ID,
         selectedAuthorAgentAddress: SELECTED, expectedAuthorDigest,
       });
@@ -72,12 +73,51 @@ describe('knowledge asset author-selection', () => {
       });
     });
 
+    it('never falls back to the legacy daemon publish verb when pinned', async () => {
+      const submit = vi.fn();
+      const legacyPost = vi.fn(async (path: string) => {
+        if (path.endsWith('/vm/publish')) return submit();
+        throw new Error('404 unknown verb');
+      });
+      const client = new KnowledgeAssetClient({ post: legacyPost, get: vi.fn(), postForm: vi.fn(), del: vi.fn() });
+      const pin = { expectedAuthorDigest: '0x' + 'ab'.repeat(32) };
+      await expect(client.knowledgeAssetPublish(CG_ID, ASSERTION_NAME, pin)).rejects.toThrow('404');
+      expect(legacyPost).toHaveBeenCalledTimes(1);
+      expect(submit).not.toHaveBeenCalled();
+      await expect(client.createKnowledgeAsset(CG_ID, ASSERTION_NAME, { alsoPublishVm: true, ...pin })).rejects.toThrow('expectedAuthorDigest');
+      await expect(client.createKnowledgeAsset(CG_ID, ASSERTION_NAME, { alsoPublishVm: { ...pin, epochs: 1 } })).rejects.toThrow('expectedAuthorDigest');
+      await expect(client.knowledgeAssetPublishAsync(CG_ID, ASSERTION_NAME, { ...pin, selectedAuthorAgentAddress: SELECTED })).rejects.toThrow('expectedAuthorDigest');
+      expect(legacyPost).toHaveBeenCalledTimes(1);
+      await client.knowledgeAssetPublish(CG_ID, ASSERTION_NAME);
+      expect(submit).toHaveBeenCalledOnce();
+    });
+
+    it('rejects digest pins outside pinned publish before any mutation or enqueue', async () => {
+      const resolveFinalizedAssertionVmPublishIntent = vi.fn();
+      const enqueueKnowledgeAssetVmPublish = vi.fn();
+      const publishFromFinalizedAssertion = vi.fn();
+      const createAssertion = vi.fn();
+      await startWith({}, { resolveFinalizedAssertionVmPublishIntent, publishFromFinalizedAssertion, createAssertion },
+        {}, { enqueueKnowledgeAssetVmPublish });
+      const expectedAuthorDigest = '0x' + 'ab'.repeat(32);
+      for (const verb of ['vm/publish-async', 'vm/publish']) {
+        expect((await post(verb, { contextGraphId: CG_ID, expectedAuthorDigest })).status).toBe(400);
+      }
+      for (const fields of [{ alsoPublishVm: true, expectedAuthorDigest }, { alsoPublishVm: { expectedAuthorDigest } }]) {
+        const result = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, ...fields });
+        expect(result.status).toBe(400);
+        expect(result.body.error).toContain('expectedAuthorDigest');
+      }
+      for (const spy of [resolveFinalizedAssertionVmPublishIntent, enqueueKnowledgeAssetVmPublish,
+        publishFromFinalizedAssertion, createAssertion]) expect(spy).not.toHaveBeenCalled();
+    });
+
     it('rejects invalid or nested digest pins before submission', async () => {
       const publishFromFinalizedAssertion = vi.fn();
       await startWith({}, { publishFromFinalizedAssertion });
-      for (const fields of [{ expectedAuthorDigest: null }, { expectedAuthorDigest: 'invalid' },
+      for (const fields of [{}, { expectedAuthorDigest: null }, { expectedAuthorDigest: 'invalid' },
         { options: { expectedAuthorDigest: '0x' + '12'.repeat(32) } }]) {
-        expect((await post('vm/publish', { contextGraphId: CG_ID, ...fields })).status).toBe(400);
+        expect((await post('vm/publish-pinned', { contextGraphId: CG_ID, ...fields })).status).toBe(400);
       }
       expect(publishFromFinalizedAssertion).not.toHaveBeenCalled();
     });
