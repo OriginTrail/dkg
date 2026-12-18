@@ -1008,32 +1008,33 @@ export class QueryMethods extends DKGAgentBase {
       isSystemContextGraph: (Object.values(SYSTEM_CONTEXT_GRAPHS) as string[]).includes(contextGraphId),
       getPeerId: () => this.peerId,
       getAllowedPeers: () => this.getContextGraphAllowedPeers(contextGraphId, { signal: opts.signal }),
-      getRegisteredAuthority: () => withRpcUsageSite(
-        CG_AUTH_RPC_SITES.readRegistered,
-        () => (opts.registrationProvider ?? this.resolveRegisteredContextGraphAuthority).call(
-          this, contextGraphId,
-          {
-            registrationTimeoutMs,
-            signal: opts.signal,
-            ...(opts.durableSubscriptionBinding === undefined
-              ? {}
-              : { durableSubscriptionBinding: opts.durableSubscriptionBinding }),
-            // A policy accepted from a join approval must not answer for
-            // the approval itself: without the allowance the registry runs
-            // the join proof on every read, so an expired delegation or a
-            // replaced request keeps failing closed.
-            allowAcceptedRfc64FinalizedAbsence:
-              this.hasAcceptedRfc64UnregisteredAuthorityV1?.(contextGraphId) === true
-              && this.isRfc64JoinDerivedAcceptedAuthorityV1?.(contextGraphId) !== true,
-            allowApprovedPrivateReplicaFinalizedAbsence: true,
-            authorityReadMode,
-            // Ordinary reads are correctable by their next read and may use a
-            // bounded roster. A durable readiness commit is not self-correcting
-            // and explicitly asks for live current-chain authority instead.
-            freshness: opts.freshness ?? 'bounded',
-          },
-        ),
-      ),
+      getRegisteredAuthority: () => {
+        const registration: Parameters<DKGAgent['resolveRegisteredContextGraphAuthority']>[1] = {
+          registrationTimeoutMs,
+          signal: opts.signal,
+          ...(opts.durableSubscriptionBinding === undefined
+            ? {}
+            : { durableSubscriptionBinding: opts.durableSubscriptionBinding }),
+          // A policy accepted from a join approval must not answer for
+          // the approval itself: without the allowance the registry runs
+          // the join proof on every read, so an expired delegation or a
+          // replaced request keeps failing closed.
+          allowAcceptedRfc64FinalizedAbsence:
+            this.hasAcceptedRfc64UnregisteredAuthorityV1?.(contextGraphId) === true
+            && this.isRfc64JoinDerivedAcceptedAuthorityV1?.(contextGraphId) !== true,
+          allowApprovedPrivateReplicaFinalizedAbsence: true,
+          authorityReadMode,
+          // Ordinary reads are correctable by their next read and may use a
+          // bounded roster. A durable readiness commit is not self-correcting
+          // and explicitly asks for live current-chain authority instead.
+          freshness: opts.freshness ?? 'bounded',
+        };
+        const provider = opts.registrationProvider;
+        if (provider) return withRpcUsageSite(CG_AUTH_RPC_SITES.readRegistered,
+          () => provider.call(this, contextGraphId, registration));
+        return withRpcUsageSite(CG_AUTH_RPC_SITES.readRegistered,
+          () => this.resolveRegisteredContextGraphAuthority(contextGraphId, registration));
+      },
       isAgentAllowed: (agentAddress, roster) => this.isAgentAddressAllowed(agentAddress, roster),
       hasLocalAgentInRoster: (roster) => this.hasLocalAgentInGate(roster),
       resolveRfc64PrivateRoster: () => this.resolveRfc64PrivateReadRosterV1(contextGraphId),
