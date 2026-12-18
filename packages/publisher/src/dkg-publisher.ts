@@ -7924,12 +7924,8 @@ export class DKGPublisher implements Publisher {
     const { loadedSeal: selectedSeal, scope, payload: validated } = source;
     const wmGraph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.WorkingMemory, scope, subGraphName);
     const publicDraftExists = await this.assertionScopedHasQuads(wmGraph);
-    const privateDraft = await this.privateStore.getKnowledgeAssetPrivateDraftTriples(
-      contextGraphId,
-      agentAddress,
-      name,
-      subGraphName,
-    );
+    const loadPrivate = () => this.privateStore.getKnowledgeAssetPrivateDraftTriples(contextGraphId, agentAddress, name, subGraphName);
+    const privateDraft = await loadPrivate();
     if (opts?.recoverExact) {
       await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress, subGraphName);
       if (await this.wmGraphUri(contextGraphId, agentAddress, name, subGraphName) !== wmGraph)
@@ -7945,9 +7941,20 @@ export class DKGPublisher implements Publisher {
     const vmBase = () => draftVmBaseQuad(assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName),
       contextGraphMetaUri(contextGraphId), ethers.hexlify(selectedSeal.seal.merkleRoot));
     const pending = { ...vmBase(), predicate: DRAFT_VM_BASE + 'Pending' };
-    const finishBase = async () => {
-      await this.store.insert([vmBase()]);
-      await this.store.delete([pending]);
+    const finishBase = async (insertBase = true) => {
+      if (insertBase) await this.store.insert([vmBase()]);
+      try { await this.store.delete([pending]); }
+      catch (error) {
+        // A reply can be lost after commit. Only acknowledge the same
+        // unsealed draft with its exact payload and completed base.
+        const { bindings } = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
+        const bases = bindings.filter(row => row.p === DRAFT_VM_BASE);
+        if (bindings.some(row => row.p === pending.predicate) || bases.length !== 1 || bases[0]!.o !== pending.object
+          || await this.wmGraphUri(contextGraphId, agentAddress, name, subGraphName) !== wmGraph) throw error;
+        await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress, subGraphName);
+        await verifyExactAssertionDraft({ source, contextGraphId, name, agentAddress, subGraphName, fromLayer: sourceLayer,
+          publicQuads: await this.assertionScopedQuads(wmGraph), privateQuads: await loadPrivate() });
+      }
     };
     if (hasDraft && (opts?.onConflict ?? 'reject') === 'reject') {
       // The final marker insert can fail after both partitions were written.
@@ -7968,8 +7975,7 @@ export class DKGPublisher implements Publisher {
             await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress, subGraphName);
             // A failed cleanup leaves the completed base and pending marker
             // together. In that case only the marker still needs to be removed.
-            if (record.bindings.some(row => row.p === DRAFT_VM_BASE)) await this.store.delete([pending]);
-            else await finishBase();
+            await finishBase(!record.bindings.some(row => row.p === DRAFT_VM_BASE));
             return { seeded: evidence.publicTripleCount + evidence.privateTripleCount,
               seededPublic: evidence.publicTripleCount, seededPrivate: evidence.privateTripleCount,
               fromLayer: sourceLayer, contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,

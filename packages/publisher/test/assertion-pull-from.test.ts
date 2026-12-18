@@ -550,7 +550,7 @@ describe('rootless assertionPullFrom', () => {
       .toEqual(new Set(finalized.privateQuads.map(key)));
   });
 
-  it.each(['unchanged', 'edited', 'unrelated', 'cleanup', 'cleanup-edited'])('finishes an interrupted VM base insert only on the original draft (%s)', async mode => {
+  it.each(['unchanged', 'edited', 'unrelated', 'cleanup', 'cleanup-edited', 'cleanup-reply', 'cleanup-retry-reply'])('finishes an interrupted VM base insert only on the original draft (%s)', async mode => {
     const { publisher, store } = await makePublisher();
     const finalized = await seedShared(publisher, store, { publicQuads: [q(ENTITY_1, SCHEMA, '"first"')] });
     const scope = createGraphKnowledgeAssetScope(finalized.kaUal, finalized.assertionVersion);
@@ -559,15 +559,28 @@ describe('rootless assertionPullFrom', () => {
     await store.dropGraph(finalized.sharedGraphUri);
     const insert = store.insert.bind(store);
     const remove = store.delete.bind(store);
+    let attempts = 0;
     const broken = mode.startsWith('cleanup') ? vi.spyOn(store, 'delete').mockImplementation(async rows => {
-      if (rows.some(row => row.predicate.endsWith('/draftVmBasePending'))) throw new Error('marker unavailable');
+      if (rows.some(row => row.predicate.endsWith('/draftVmBasePending'))) {
+        if (mode === 'cleanup-reply' || (mode === 'cleanup-retry-reply' && attempts++ > 0)) await remove(rows);
+        throw new Error('marker unavailable');
+      }
       return remove(rows);
     }) : vi.spyOn(store, 'insert').mockImplementation(async rows => {
       if (rows.some(row => row.predicate.endsWith('/draftVmBase'))) throw new Error('marker unavailable');
       return insert(rows);
     });
     const pull = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm');
-    try { await expect(pull()).rejects.toThrow('marker unavailable'); }
+    try {
+      if (mode.endsWith('reply')) {
+        if (mode === 'cleanup-retry-reply') await expect(pull()).rejects.toThrow('marker unavailable');
+        await expect(pull()).resolves.toMatchObject({ fromLayer: 'vm', seededPublic: 1 });
+        await expect(pull()).rejects.toMatchObject({ code: 'WM_DRAFT_CONFLICT' });
+        expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(finalized.publicQuads.map(key));
+        return;
+      }
+      await expect(pull()).rejects.toThrow('marker unavailable');
+    }
     finally { broken.mockRestore(); }
     if (mode === 'unrelated') {
       await store.deleteByPattern({ graph: contextGraphMetaUri(CG), subject: assertionLifecycleUri(CG, AGENT, NAME),
