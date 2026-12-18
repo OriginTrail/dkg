@@ -118,6 +118,18 @@ describe('SyncAuthorSealStoreV1', () => {
       expect((await mixed()).map(row => row?.payload)).toEqual([undefined, PAYLOAD]);
       expect(requests).toEqual([requests[1]! * 2, requests[1], requests[1]]);
       expect(requests[1]).toBeGreaterThan(0);
+      const unavailable = new Error('half unavailable');
+      overflow.mockImplementation(async (sparql, options) => {
+        const limit = options!.maxResponseBytes!;
+        if (!sparql.includes(bad[0]!.subject)) return query(sparql, options);
+        if (sparql.includes(good[0]!.subject)) throw new StoreResponseTooLargeError(limit, limit + 1);
+        throw unavailable;
+      });
+      for (const coords of [[other, COORDINATE], [COORDINATE, other]]) {
+        const partial = await readRenderedAuthorSealsV1(store, coords);
+        expect(partial.failures).toEqual([unavailable]);
+        expect(partial.seals[coords.indexOf(COORDINATE)]?.payload).toEqual(PAYLOAD);
+      }
       overflow.mockRestore();
       const abort = new AbortController();
       vi.spyOn(store, 'query').mockImplementationOnce(async () => {

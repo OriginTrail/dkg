@@ -2,7 +2,7 @@ import type { Server, ServerResponse } from 'node:http';
 
 import { resolveWithinAbort } from '@origintrail-official/dkg-core';
 
-type GraphGuard = (id: string, signal: AbortSignal) => Promise<boolean | 'reconnect'>;
+type GraphGuard = (id: string, signal: AbortSignal) => Promise<boolean | 'retry'>;
 
 /** HTTP-layer owner for the daemon's permanent SSE response state. */
 export interface DaemonSseRegistry {
@@ -21,6 +21,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
     credentialValid?: () => boolean;
     lifetime: AbortController;
     frames: Frame[];
+    pending: Map<string, string>;
     close: () => void;
     heartbeat?: ReturnType<typeof setInterval>;
   };
@@ -32,6 +33,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
     response.off?.('close', registration.close);
     clearInterval(registration.heartbeat);
     registration.frames.length = 0;
+    registration.pending.clear();
     if (end) {
       try { response.end(); } catch { /* already closed */ }
     }
@@ -45,8 +47,14 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
         const { signal } = registration.lifetime;
         try {
           const result = await resolveWithinAbort(() => canRead(id, signal), signal);
-          // A fresh connection invalidates the feed without disclosing the graph.
-          if (result === 'reconnect') { retire(response, registration, true); return; }
+          // Do not end unrelated subscriptions on a transient authority
+          // outage. Coalesce refreshes per graph until the next heartbeat,
+          // where both credential and graph authorization are checked anew.
+          if (result === 'retry' && !signal.aborted && registration.pending.size < 128) {
+            registration.pending.set(id, message);
+          } else {
+            registration.pending.delete(id);
+          }
           allowed = result === true;
         } catch { allowed = false; }
       }
@@ -90,13 +98,19 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
     add(response, canRead, credentialValid) {
       const existing = responses.get(response);
       if (existing) retire(response, existing);
-      const registration: Registration = { canRead, credentialValid, lifetime: new AbortController(), frames: [], close: () => retire(response, registration) };
+      const registration: Registration = { canRead, credentialValid, lifetime: new AbortController(), frames: [], pending: new Map(), close: () => retire(response, registration) };
       responses.set(response, registration);
       response.once?.('close', registration.close);
       registration.heartbeat = setInterval(() => {
         // Application frames already keep the connection alive. Never
         // bypass the ordered queue while waiting for a guard or drain.
-        if (!registration.frames.length) enqueue(response, registration, ': heartbeat\n\n');
+        if (registration.frames.length) return;
+        enqueue(response, registration, ': heartbeat\n\n');
+        for (const [id, message] of [...registration.pending]) {
+          if (registration.frames.length >= 128 || registration.lifetime.signal.aborted) break;
+          registration.pending.delete(id);
+          enqueue(response, registration, message, id);
+        }
       }, 30_000);
       registration.heartbeat.unref?.();
       enqueue(response, registration, 'event: connected\ndata: {}\n\n');

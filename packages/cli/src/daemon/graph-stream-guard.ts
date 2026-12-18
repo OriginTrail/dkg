@@ -26,9 +26,9 @@ export function graphStreamGuard(agent: DKGAgent, callerAgentAddress?: string) {
     try {
       const decision = await agent.resolveContextGraphReadAuthority(id, { callerAgentAddress, signal });
       const { outcome } = admitContextGraphReadCaller(decision, callerAgentAddress);
-      return outcome === 'unavailable' ? 'reconnect' as const : outcome === 'admitted';
+      return outcome === 'unavailable' ? 'retry' as const : outcome === 'admitted';
     } catch {
-      return 'reconnect' as const;
+      return 'retry' as const;
     }
   };
 }

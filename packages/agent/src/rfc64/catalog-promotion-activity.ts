@@ -28,15 +28,16 @@ export function notifyCatalogRefresh(agent: Pick<DKGAgent, 'eventBus'>, scope: R
   });
 }
 
-export function peerPromotionQuery(peer: string) {
+export function peerPromotionQuery(peer: string, keys?: readonly string[]) {
   if (!/^[a-zA-Z0-9]+$/.test(peer) || peer.toLowerCase() === 'unknown') throw new Error('Invalid local peer ID');
-  return `PREFIX dkg: <http://dkg.io/ontology/>
+  const prefixes = `PREFIX dkg: <http://dkg.io/ontology/>
 PREFIX prov: <http://www.w3.org/ns/prov#>
-PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
-SELECT ?op (MIN(?date) AS ?ts) (MIN(?author) AS ?agent)
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`;
+  const display = keys ? 'DISTINCT' : `?op (MIN(?date) AS ?ts)
     (MIN(?name) AS ?subGraph) (MIN(STR(?asset)) AS ?subject)
-    (MIN(STR(?ka)) AS ?ual) (MIN(STR(?v)) AS ?version)
-    (COUNT(DISTINCT ?ka) AS ?kaCount) (COUNT(DISTINCT ?v) AS ?versionCount) WHERE {
+    (COUNT(DISTINCT ?ka) AS ?kaCount) (COUNT(DISTINCT ?v) AS ?versionCount)`;
+  const grouped = `SELECT ${display} (MIN(?author) AS ?agent)
+    (MIN(STR(?ka)) AS ?ual) (MIN(STR(?v)) AS ?version) WHERE {
   GRAPH ?g {
     {
       ?op a dkg:WorkspaceOperation ; dkg:publisherPeerId ?peer .
@@ -56,7 +57,14 @@ SELECT ?op (MIN(?date) AS ?ts) (MIN(?author) AS ?agent)
     OPTIONAL { ?op dkg:kaUal ?ka ; dkg:assertionVersion ?v }
   }
   FILTER(STRENDS(STR(?g), "/_shared_memory_meta"))
-} GROUP BY ?op ORDER BY DESC(?ts) ?op LIMIT 40`;
+ } GROUP BY ?op`;
+  if (!keys) return `${prefixes}\n${grouped} ORDER BY DESC(?ts) ?op LIMIT 40`;
+  // A match can be older than the displayed workspace window. Bound the
+  // result by the candidate UALs, independent of repeated share count.
+  const terms = keys.map(value => JSON.stringify(value)).join(', ');
+  return `${prefixes}\n${grouped}
+HAVING (COUNT(?name) = 0 && COUNT(DISTINCT ?ka) = 1 && COUNT(DISTINCT ?v) = 1
+  && MIN(STR(?ka)) IN (${terms}))`;
 }
 
 function term(value: unknown): string {
@@ -85,12 +93,13 @@ export async function readPeerPromotions(
     return admitScopedSharedMemoryRead(agent, contextGraphId, scoped, callerAgentAddress, signal, 'feed');
   };
   if (!contextGraphId || !await admitted()) return [];
-  const result = await agent.query(peerPromotionQuery(agent.peerId), {
+  const workspace = (keys?: readonly string[]) => agent.query(peerPromotionQuery(agent.peerId, keys), {
     [feedAdmission]: true, contextGraphId, callerAgentAddress, signal, accessDenied: 'error', priority: 'background', source: 'api.query', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
   }).catch(error => {
     if (error instanceof QueryAccessDeniedError) return null;
     throw error;
   });
+  const result = await workspace();
   // An authoritative denial is distinct from an allowed but empty workspace.
   if (!result) return [];
   const events = new Map<string, PeerPromotion>();
@@ -111,12 +120,23 @@ export async function readPeerPromotions(
   }
   if (persistence) {
     signal?.throwIfAborted();
+    let denied = false;
     const candidates = await readRemoteCatalogSealsV1(persistence, agent.store, contextGraphId, signal,
-      ({ scope, payload }) => !published.has(identity(toAgentDid(scope.authorAddress), payload.kaUal, String(payload.assertionVersion)))).catch(error => {
+      async batch => {
+        const key = ({ scope, payload }: typeof batch[number]) =>
+          identity(toAgentDid(scope.authorAddress), payload.kaUal, String(payload.assertionVersion));
+        const unmatched = batch.filter(entry => !published.has(key(entry)));
+        if (!unmatched.length || (result.bindings?.length ?? 0) < 40) return unmatched;
+        const matches = await workspace(unmatched.map(({ payload }) => payload.kaUal));
+        if (!matches) { denied = true; throw new QueryAccessDeniedError(); }
+        const older = new Set(matches.bindings?.map(row => identity(term(row.agent), term(row.ual), term(row.version))));
+        return unmatched.filter(entry => !older.has(key(entry)));
+      }).catch(error => {
         signal?.throwIfAborted();
         if (!events.size) throw error;
         return [];
       });
+    if (denied) return [];
     for (const { scope, row, payload } of candidates) {
       const agentUri = toAgentDid(scope.authorAddress);
       if (published.has(identity(agentUri, payload.kaUal, String(payload.assertionVersion)))) continue;

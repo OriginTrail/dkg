@@ -16,7 +16,7 @@ type VerifiedSeal = Awaited<ReturnType<typeof readCatalogSeals>>[number];
 
 export async function readRemoteCatalogSealsV1(
   persistence: Rfc64PersistenceV1, store: TripleStore, contextGraphId: string, signal?: AbortSignal,
-  include: (entry: VerifiedSeal) => boolean = () => true,
+  eligible: (batch: VerifiedSeal[]) => Promise<VerifiedSeal[]> = async batch => batch,
 ) {
   const heads = await loadRfc64OperationalAppliedHeadsV1(persistence);
   const finalizedAt = ordering.get(persistence) ?? new Map<string, number>();
@@ -56,16 +56,20 @@ export async function readRemoteCatalogSealsV1(
   // Use this snapshot for ordering, batch membership and early termination.
   const ranks = new Map(candidates.map(({ row }) => [row.sealDigest, finalizedAt.get(row.sealDigest)]));
   const rank = (row: Readonly<AuthorCatalogRowV1>) => ranks.get(row.sealDigest) ?? Infinity;
-  candidates.sort((a, b) => rank(b.row) - rank(a.row) || a.row.sealDigest.localeCompare(b.row.sealDigest));
-  const found = new Map<string, VerifiedSeal>();
-  const newest = (a: VerifiedSeal, b: VerifiedSeal) =>
-    Date.parse(b.payload.assertionFinalizedAt) - Date.parse(a.payload.assertionFinalizedAt)
-      || a.row.sealDigest.localeCompare(b.row.sealDigest);
+  const order = (timeA: number, keyA: string, timeB: number, keyB: string) =>
+    timeB - timeA || keyA.localeCompare(keyB);
+  candidates.sort((a, b) => order(rank(a.row), a.row.sealDigest, rank(b.row), b.row.sealDigest));
+  const newest = (a: VerifiedSeal, b: VerifiedSeal) => order(
+    Date.parse(a.payload.assertionFinalizedAt), a.row.sealDigest,
+    Date.parse(b.payload.assertionFinalizedAt), b.row.sealDigest);
+  let retained: VerifiedSeal[] = [];
   let failure = bucketFailure;
   // Discover every unseen seal first, then revalidate the known suffix in
   // descending time order. Both phases share the same bounded read window.
   for (let offset = 0; offset < candidates.length; offset += 48) {
-    const batch = await readCatalogSeals(store, candidates.slice(offset, offset + 48), signal).catch(error => {
+    const batch = await readCatalogSeals(store, candidates.slice(offset, offset + 48), signal, error => {
+      failure = error;
+    }).catch(error => {
       failure = error ?? new Error('Catalog seal read failed');
       return [];
     });
@@ -75,23 +79,20 @@ export async function readRemoteCatalogSealsV1(
       if (!Number.isFinite(time)) continue;
       finalizedAt.set(entry.row.sealDigest, time);
       if (finalizedAt.size > MAX_HINTS) finalizedAt.delete(finalizedAt.keys().next().value!);
-      if (!remote(entry) || !include(entry)) continue;
-      found.set(entry.row.sealDigest, entry);
-      if (found.size > 40) {
-        const last = [...found.values()].sort(newest).pop()!;
-        found.delete(last.row.sealDigest);
-      }
     }
+    const found = new Map(retained.map(entry => [entry.row.sealDigest, entry]));
+    for (const entry of await eligible(batch.filter(entry =>
+      Number.isFinite(Date.parse(entry.payload.assertionFinalizedAt)) && remote(entry)))) {
+      found.set(entry.row.sealDigest, entry);
+    }
+    retained = [...found.values()].sort(newest).slice(0, 40);
     // Unknown ranks sort first. Once the next candidate is known, the
     // retained tail bounds the entire remaining suffix, including ties.
     const next = candidates[offset + 48]?.row;
-    if (next && found.size === 40) {
-      const last = [...found.values()].sort(newest)[39]!;
-      const cutoff = Date.parse(last.payload.assertionFinalizedAt);
-      const nextTime = rank(next);
-      if (nextTime < cutoff || (nextTime === cutoff && next.sealDigest.localeCompare(last.row.sealDigest) >= 0)) break;
-    }
+    const tail = retained[39];
+    if (next && tail && order(rank(next), next.sealDigest,
+      Date.parse(tail.payload.assertionFinalizedAt), tail.row.sealDigest) >= 0) break;
   }
-  if (!found.size && failure !== undefined) throw failure;
-  return [...found.values()].sort(newest);
+  if (!retained.length && failure !== undefined) throw failure;
+  return retained;
 }

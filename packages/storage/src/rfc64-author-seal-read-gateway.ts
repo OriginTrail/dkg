@@ -135,7 +135,7 @@ function fail(
 const MAX_RENDERED_SEAL_BATCH_V1 = 24;
 
 type Operation = ReturnType<typeof compileRfc64AuthorSealReadOperationV1>;
-async function readPlannedBatch(store: TripleStore, operations: Operation[], signal?: AbortSignal) {
+async function readPlannedBatch(store: TripleStore, operations: Operation[], failures: unknown[], signal?: AbortSignal) {
   const { graphIri, maximumRowCount, responseByteCeiling } = operations[0]!;
   if (operations.some(op => op.graphIri !== graphIri)) throw new Error('Expected a single author seal graph');
   const decoded = new Map<string, DecodedCanonicalGraphScopedAuthorSealRowsV1>();
@@ -158,8 +158,13 @@ async function readPlannedBatch(store: TripleStore, operations: Operation[], sig
     if (result === 'overflow' || result.bindings.length > limit) {
       if (subjects.size === 1) return;
       const mid = Math.ceil(batch.length / 2);
-      await read(batch.slice(0, mid));
-      await read(batch.slice(mid));
+      for (const part of [batch.slice(0, mid), batch.slice(mid)]) {
+        try { await read(part); }
+        catch (error) {
+          signal?.throwIfAborted();
+          failures.push(error ?? new Error('Author seal split failed'));
+        }
+      }
       return;
     }
     for (const { s, p, o } of result.bindings) {
@@ -206,7 +211,7 @@ export async function readRenderedAuthorSealsV1(
     while (next < batches.length) {
       signal?.throwIfAborted();
       try {
-        const rows = await readPlannedBatch(store, batches[next++]!, signal);
+        const rows = await readPlannedBatch(store, batches[next++]!, failures, signal);
         for (const [subject, seal] of rows) decoded.set(subject, seal);
       } catch (error) {
         signal?.throwIfAborted();

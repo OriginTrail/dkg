@@ -71,10 +71,13 @@ it('keeps the newest 40 distinct operations at their share times without duplica
       ...op(46, '12D3remote', root + '/unregistered/_shared_memory_meta'),
       ...op(48, '12D3remote', root + '/_meta'),
     ]);
-    const catalog = vi.spyOn(live, 'readRemoteCatalogSealsV1').mockResolvedValue([{
+    const catalog = vi.spyOn(live, 'readRemoteCatalogSealsV1').mockImplementation(async (_p, _s, _id, _signal, eligible) => eligible!([{
+      row: { sealDigest: 'too-old' }, scope: { authorAddress },
+      payload: { kaUal: 'urn:ka:0', assertionVersion: '1', assertionFinalizedAt: time(50) },
+    }, {
       row: { sealDigest: 'replayed' }, scope: { authorAddress },
       payload: { kaUal: 'urn:ka:40', assertionVersion: '1', assertionFinalizedAt: time(49) },
-    }] as never);
+    }] as never));
     const events = await readPeerPromotions({
       store, peerId: '12D3own', keepsContextGraphLocally: () => true, contextGraphExists: async () => true,
       resolveContextGraphReadAuthority: async () => ({
@@ -85,6 +88,9 @@ it('keeps the newest 40 distinct operations at their share times without duplica
       query: (sparql, opts) => engine.query(sparql, opts as never),
     }, {} as never, contextGraphId);
     expect(catalog).toHaveBeenCalledOnce();
+    // Ensure lookup errors cannot masquerade as successful deduplication
+    // via the feed's partial-success fallback.
+    await expect(catalog.mock.results[0]!.value).resolves.toEqual([]);
     catalog.mockRestore();
     // Two distinct workspace operations remain, neither redated by replay.
     expect(events.slice(0, 2).map(e => new Date(e.publishedAt).toISOString())).toEqual([time(41), time(40)]);
@@ -187,6 +193,14 @@ it('isolates graph heads and retries inventory and bucket failures without a new
       requests.map(({ scope, row }) => ({ row, scope, payload: {
         kaUal: 'urn:ka:' + row.sealDigest, assertionFinalizedAt: '2026-02-01T00:00:00Z', assertionVersion: '1',
       } })) as never);
+    const partial = vi.mocked(seals.readCatalogSeals);
+    partial.mockImplementationOnce(async (_store, requests, _signal, onFailure) => {
+      onFailure!(new Error('remote window unavailable'));
+      return [{ ...requests[0], payload: { assertionVersion: '1', kaUal: 'urn:local', assertionFinalizedAt: '2026-02-01T00:00:00Z' } }] as never;
+    });
+    vi.spyOn(persistence.swmAuthorInventory, 'readSwmAuthorInventoryRowV1')
+      .mockReturnValueOnce({ sealDigest: 'allowed' } as never);
+    await expect(observe()).rejects.toThrow('remote window unavailable');
     const expected = ['urn:dkg:catalog-promotion:allowed'];
     expect(await observe()).toEqual(expected);
     expect(await observe('other')).toEqual([]);

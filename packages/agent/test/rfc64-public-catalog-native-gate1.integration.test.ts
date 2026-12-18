@@ -663,11 +663,15 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
         query: (sparql, opts) => engine.query(sparql, opts as never),
       } satisfies Parameters<typeof readPeerPromotions>[0] & { listLocalAgents: typeof registered };
       const read = () => readPeerPromotions(reader, persistence, CONTEXT_GRAPH_ID);
+      const graph = contextGraphSharedMemoryMetaUri(CONTEXT_GRAPH_ID);
+      const snapshot = () => store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } } ORDER BY ?s ?p ?o`);
+      const cold = await snapshot();
       // Simulate a transient failure on the first read of an already applied
       // head. Recovery is a new read of the same head, without another sync.
       getVerifiedObjectByDigest.mockRejectedValueOnce(new Error('transient catalog read'));
       await expect(read()).rejects.toMatchObject({ code: 'CATALOG_HEAD_UNAVAILABLE' });
       const events = await read();
+      expect(await snapshot()).toEqual(cold);
       expect(events).toEqual([expect.objectContaining({ agentUri: toAgentDid(AUTHOR), subjectUri: UAL,
         publishedAt: '2026-07-19T12:34:56.789Z', timeSource: 'finalized', kind: 'promoted' })]);
       expect(registered).not.toHaveBeenCalled();
@@ -716,8 +720,6 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
       access = 'allowed';
       await expect(read()).resolves.toEqual(events);
       await fixture.synchronize();
-      const graph = contextGraphSharedMemoryMetaUri(CONTEXT_GRAPH_ID);
-      const snapshot = () => store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } } ORDER BY ?s ?p ?o`);
       const before = await snapshot();
       expect(await read()).toEqual(events);
       expect(await snapshot()).toEqual(before);

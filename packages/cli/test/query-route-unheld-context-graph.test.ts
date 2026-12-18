@@ -258,20 +258,28 @@ it('retires an open stream when the accepted file token rotates during graph aut
   }
 });
 
-it('retires the stream on temporary authority failure so reconnect invalidates the feed', async () => {
+it('suppresses only the unavailable graph and retries its refresh after authorization recovers', async () => {
   const registry = createDaemonSseRegistry();
   const agent = await fixture('local-fallback');
   vi.spyOn(agent, 'resolveContextGraphReadAuthority').mockResolvedValueOnce({
     outcome: 'unavailable', source: 'legacy-local', reason: 'read-failed', dependency: 'local-state',
-  } as never);
+  } as never).mockResolvedValue({ outcome: 'allowed', grantScope: 'public', source: 'registered-chain' } as never);
   const client = { write: vi.fn(), end: vi.fn() };
-  registry.add(client as never, graphStreamGuard(agent, OWNER));
-  registry.broadcastGraph(LOCAL_PRIVATE_CG, 'private promotion');
-  await vi.waitFor(() => expect(client.end).toHaveBeenCalledOnce());
-  expect(client.write.mock.calls.flat()).toEqual([connected]);
-  registry.add(client as never, graphStreamGuard(agent, OWNER));
-  expect(client.write.mock.calls.flat()).toEqual([connected, connected]);
-  registry.closeAll();
+  vi.useFakeTimers();
+  try {
+    registry.add(client as never, graphStreamGuard(agent, OWNER));
+    registry.broadcastGraph(LOCAL_PRIVATE_CG, 'private promotion');
+    registry.broadcastGraph('other', 'other promotion');
+    registry.broadcast('barrier');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.write.mock.calls.flat()).toEqual([connected, 'other promotion', 'barrier']);
+    expect(client.end).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(client.write.mock.calls.flat().at(-1)).toBe('private promotion');
+  } finally {
+    registry.closeAll();
+    vi.useRealTimers();
+  }
 });
 
 it('rechecks private access on the same stream after revocation', async () => {
