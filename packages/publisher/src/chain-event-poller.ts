@@ -26,7 +26,7 @@ export type {
 type InitialObservation = Readonly<{ onChainId: string; nameHash: string | null; accessPolicy: number }>;
 type InitialDiscovery = { completed: true; observations: readonly InitialObservation[] } | { completed: false };
 
-/** Callback invoked when a ContextGraphCreated event is detected. */
+/** Return false to exclude a rejected event from startup discovery. */
 export type OnContextGraphCreated = (info: {
   contextGraphId: string;
   creator: string;
@@ -43,7 +43,7 @@ export type OnContextGraphCreated = (info: {
   blockNumber: number;
   /** The current poll generation; aborts when the poller begins shutdown. */
   signal?: AbortSignal;
-}) => Promise<void>;
+}) => Promise<void | boolean>;
 
 /**
  * Callback for KnowledgeAssetUpdated events (spec §5.1). A rejection holds the
@@ -502,7 +502,7 @@ export class ChainEventPoller {
     );
 
     try {
-      await this.onContextGraphCreated({
+      const admitted = await this.onContextGraphCreated({
         contextGraphId,
         creator,
         accessPolicy,
@@ -513,7 +513,7 @@ export class ChainEventPoller {
       });
       // Keep the historical default for normal discovery, but a defaulted or
       // coerced policy is never affirmative evidence for startup readiness.
-      if (attempt && (rawPolicy === 0 || rawPolicy === 1 || rawPolicy === 0n || rawPolicy === 1n)) {
+      if (attempt && admitted !== false && (rawPolicy === 0 || rawPolicy === 1 || rawPolicy === 0n || rawPolicy === 1n)) {
         attempt.observations.push(Object.freeze({ onChainId: contextGraphId, nameHash, accessPolicy }));
       }
     } catch (err) {

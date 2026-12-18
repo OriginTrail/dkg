@@ -211,7 +211,8 @@ describe('chain event lane head bound', () => {
     const events = ['14', '15'].map(contextGraphId => ({
       type: 'ContextGraphCreated' as const, blockNumber: 49_998, data: { contextGraphId, accessPolicy: 0 },
     }));
-    const { adapter } = makeChain({ head: 50_000, events });
+    let head = 50_000;
+    const { adapter, filters } = makeChain({ head: () => head, events });
     const seen: string[] = [];
     const store = laneStore({ contextGraphDiscovery: 49_900 });
     let now = 0;
@@ -229,7 +230,12 @@ describe('chain event lane head bound', () => {
       expect(seen).toEqual(['14', '15']);
       expect(store.saved).toContainEqual({ lane: 'contextGraphDiscovery', block: 50_000 });
       now = 120_000;
+      head = 50_001;
+      events.push({ type: 'ContextGraphCreated', blockNumber: head, data: { contextGraphId: '16', accessPolicy: 0 } });
       await (poller as unknown as { poll(): Promise<unknown> }).poll();
+      expect(ranges(filters)).toContainEqual([50_001, 50_001]);
+      expect(seen).toEqual(['14', '15', '16']);
+      expect(store.saved).toContainEqual({ lane: 'contextGraphDiscovery', block: head });
       expect(await poller.initialContextGraphDiscovery()).toEqual({ completed: false });
     } finally { await poller.stop(); }
   });

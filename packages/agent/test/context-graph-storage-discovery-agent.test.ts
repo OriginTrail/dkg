@@ -90,6 +90,29 @@ afterEach(async () => {
   while (agents.length > 0) await agents.pop()!.stop().catch(() => {});
 });
 
+it.each([false, true])('retains only events admitted during startup, matching duplicate %s', async duplicate => {
+  const chain = new MockChainAdapter();
+  const nameHash = cgHash('startup');
+  const graph = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
+  const contextGraphId = String(graph.contextGraphId);
+  const agent = await RealDKGAgent.create({
+    name: 'StaleEvent', listenHost: '127.0.0.1', nodeRole: 'edge', chainAdapter: chain,
+    rfc64CatalogActivation: { enabled: false },
+    contextGraphStorageDiscoveryStore: createInMemoryContextGraphStorageDiscoveryStore(),
+  });
+  agents.push(agent);
+  const observation = { contextGraphId, nameHash, accessPolicy: 0 as const, publishPolicy: 1 as const, owner: MOCK_DEFAULT_SIGNER };
+  agent.applyOnChainContextGraphObservation({
+    ...observation, nameHash: duplicate ? nameHash : cgHash('newer'), observedAtBlock: 200,
+  }, { source: 'checkpoint' });
+  await agent.start();
+  await agent.awaitInitialChainPoll();
+  const expected = { completed: true, observations: duplicate ? [{ onChainId: contextGraphId, nameHash, accessPolicy: 0 }] : [] };
+  expect(await agent.initialContextGraphDiscovery()).toEqual(expected);
+  agent.applyOnChainContextGraphObservation({ ...observation, observedAtBlock: 201 }, { source: 'storage' });
+  expect(await agent.initialContextGraphDiscovery()).toEqual(expected);
+});
+
 it('distinguishes live discovery from matching checkpoint facts after a failed head read', async () => {
   const chain = new MockChainAdapter();
   const nameHash = cgHash('expected-graph');
@@ -421,7 +444,7 @@ describe('historical Context Graph discovery through ContextGraphStorage enumera
       accessPolicy: 0,
       nameHash: replacement,
       observedAtBlock: 1,
-    }, { source: 'event' })).toEqual({ isNew: false, changed: false });
+    }, { source: 'event' })).toEqual({ isNew: false, changed: false, admitted: false });
 
     const newer = before.onChain!.observedAtBlock + 1;
     agent.applyOnChainContextGraphObservation({

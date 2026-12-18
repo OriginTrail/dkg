@@ -2623,11 +2623,7 @@ export class DKGAgent extends DKGAgentBase {
     const poller = this.chainPoller;
     const result = await poller?.initialContextGraphDiscovery();
     if (!result?.completed || poller !== this.chainPoller) return { completed: false } as const;
-    const observations = result.observations.filter(event => {
-      const facts = this.onChainContextGraphFacts.get(event.onChainId);
-      return facts?.nameHash === event.nameHash && facts.accessPolicy === event.accessPolicy;
-    });
-    return { completed: true, observations } as const;
+    return result;
   }
 
   /** Identity of the active chain adapter, or null when running chainless. */

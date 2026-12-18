@@ -190,18 +190,18 @@ export class ChainEventLaneRunner {
   private async reportCaughtUp(result: ChainEventPollerLaneScanResult, now: number, ctx: OperationContext,
     completed: Set<ChainEventPollerLane>, signal?: AbortSignal,
   ): Promise<void> {
-    if (result.outcome === 'scanned') completed.add(result.lane.spec.name);
     const strategy = result.lane.cursorPolicy;
-    if (!result.caughtUp || !strategy.complete) return;
-    signal?.throwIfAborted();
-    if (result.lease !== undefined && !await this.eventScanLeaseHolds(result.lease)) {
-      if (result.stateBefore) this.retireScanResult(result, result.stateBefore, now, ctx, 'recovery completion');
-      completed.delete(result.lane.spec.name);
-      return;
+    if (result.caughtUp && strategy.complete) {
+      signal?.throwIfAborted();
+      if (result.lease !== undefined && !await this.eventScanLeaseHolds(result.lease)) {
+        if (result.stateBefore) this.retireScanResult(result, result.stateBefore, now, ctx, 'recovery completion');
+        return;
+      }
+      signal?.throwIfAborted();
+      const state = result.lane.state;
+      state.cursor = await strategy.complete(state.cursor, signal);
     }
-    signal?.throwIfAborted();
-    const state = result.lane.state;
-    state.cursor = await strategy.complete(state.cursor, signal);
+    if (result.outcome === 'scanned') completed.add(result.lane.spec.name);
   }
 
   private async readLiveHead(signal?: AbortSignal): Promise<number | undefined> {
