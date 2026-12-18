@@ -26,7 +26,6 @@ export type {
 type InitialObservation = Readonly<{ onChainId: string; nameHash: string | null; accessPolicy: number }>;
 type InitialDiscovery = { completed: true; observations: readonly InitialObservation[] } | { completed: false };
 
-/** Return false to exclude a rejected event from startup discovery. */
 export type OnContextGraphCreated = (info: {
   contextGraphId: string;
   creator: string;
@@ -43,7 +42,7 @@ export type OnContextGraphCreated = (info: {
   blockNumber: number;
   /** The current poll generation; aborts when the poller begins shutdown. */
   signal?: AbortSignal;
-}) => Promise<void | boolean>;
+}) => Promise<void>;
 
 /**
  * Callback for KnowledgeAssetUpdated events (spec §5.1). A rejection holds the
@@ -182,7 +181,21 @@ export class ChainEventPoller {
    * the catch handler we attach) BEFORE the chain goes away.
    */
   private inFlightPoll: Promise<void> | null = null;
-  private collecting?: { observations: InitialObservation[]; failed: boolean };
+  private collecting?: { observations: Map<string, InitialObservation>; failed: boolean };
+  private startupEvent?: { id: string; validPolicy: boolean; signal?: AbortSignal };
+
+  /** The agent acknowledges an event only after identity admission. A
+   * checkpoint, storage refresh or later scan cannot supply this evidence. */
+  recordAdmittedContextGraph(
+    observation: { onChainId: string; nameHash: string | null; accessPolicy: number | null }, signal?: AbortSignal,
+  ) {
+    const event = this.startupEvent;
+    if (!event || event.id !== observation.onChainId || signal !== event.signal || signal?.aborted) return;
+    const { onChainId, nameHash, accessPolicy } = observation;
+    if (!event.validPolicy || accessPolicy === null) this.collecting?.observations.delete(onChainId);
+    else this.collecting?.observations.set(onChainId, Object.freeze({ onChainId, nameHash, accessPolicy }));
+  }
+
   private initialDiscovery: Promise<InitialDiscovery> = Promise.resolve({ completed: false });
 
   /** Only the first poll of this generation can settle the startup result. */
@@ -280,12 +293,12 @@ export class ChainEventPoller {
     }, this.intervalMs);
 
     // Run first poll immediately, and track it so `stop()` can await it.
-    const attempt = this.collecting = { observations: [] as InitialObservation[], failed: false };
+    const attempt = this.collecting = { observations: new Map<string, InitialObservation>(), failed: false };
     this.initialDiscovery = this.poll()
       .then((completed): InitialDiscovery =>
         !lifecycle.signal.aborted && lifecycle === this.pollLifecycle && !attempt.failed
           && completed.has('contextGraphDiscovery')
-          ? { completed: true, observations: Object.freeze(attempt.observations) }
+          ? { completed: true, observations: Object.freeze([...attempt.observations.values()]) }
           : { completed: false })
       .catch(() => ({ completed: false as const }))
       .finally(() => { if (this.collecting === attempt) this.collecting = undefined; });
@@ -501,8 +514,12 @@ export class ChainEventPoller {
       `Chain event: ContextGraphCreated block=${event.blockNumber} id=${contextGraphId.slice(0, 16)}… creator=${creator.slice(0, 10)}… nameHash=${nameHash ? nameHash.slice(0, 10) + '…' : '(opt-out)'}`,
     );
 
+    // The discovery lane dispatches serially. Preserve the historical
+    // callback default, but never attest a defaulted or coerced policy.
+    if (attempt) this.startupEvent = { id: contextGraphId, signal,
+      validPolicy: rawPolicy === 0 || rawPolicy === 1 || rawPolicy === 0n || rawPolicy === 1n };
     try {
-      const admitted = await this.onContextGraphCreated({
+      await this.onContextGraphCreated({
         contextGraphId,
         creator,
         accessPolicy,
@@ -511,15 +528,12 @@ export class ChainEventPoller {
         blockNumber: event.blockNumber,
         signal,
       });
-      // Keep the historical default for normal discovery, but a defaulted or
-      // coerced policy is never affirmative evidence for startup readiness.
-      if (attempt && admitted !== false && (rawPolicy === 0 || rawPolicy === 1 || rawPolicy === 0n || rawPolicy === 1n)) {
-        attempt.observations.push(Object.freeze({ onChainId: contextGraphId, nameHash, accessPolicy }));
-      }
     } catch (err) {
       if (attempt) attempt.failed = true;
       if (signal?.aborted) throw signal.reason;
       this.log.warn(ctx, `onContextGraphCreated callback failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.startupEvent = undefined;
     }
   }
 

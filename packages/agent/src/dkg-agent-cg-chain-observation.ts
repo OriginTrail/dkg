@@ -187,13 +187,13 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
       ctx?: OperationContext;
       signal?: AbortSignal;
     },
-  ): ContextGraphStorageDiscoveryApplyResult & { admitted: boolean } {
+  ): ContextGraphStorageDiscoveryApplyResult {
     options.signal?.throwIfAborted();
     const ctx = options.ctx ?? createOperationContext('system');
     const incoming = onChainContextGraphFactsFromObservation(observation);
     const previous = this.onChainContextGraphFacts.get(incoming.onChainId);
     if (!this.admitOnChainContextGraphIdentity(previous, incoming, ctx)) {
-      return { isNew: false, changed: false, admitted: false };
+      return { isNew: false, changed: false };
     }
     // The chain now says what this id commits: drop any binding it refutes
     // (ontology claims bound unchecked by older versions, persisted by Cores),
@@ -221,10 +221,9 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         this.nudgeOnChainContextGraphHostMode(incoming, localId, ctx, options.signal);
       }
     }
-    return {
-      admitted: true, isNew: !knownBefore,
-      changed: this.recordOnChainContextGraphFacts(previous, incoming),
-    };
+    const changed = this.recordOnChainContextGraphFacts(previous, incoming);
+    if (options.source === 'event') this.chainPoller?.recordAdmittedContextGraph(incoming, options.signal);
+    return { isNew: !knownBefore, changed };
   }
 
   /**

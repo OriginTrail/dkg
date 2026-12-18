@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { finalizedEnvironment } from '../finalized-mode.ts';
 import { spawnGate2HarnessAgentV1 } from '../two-agent-harness.ts';
 import { ChildProcessRegistry } from '../../rfc64-persistence-lifecycle/process-lifecycle.js';
-import { runSingleVm } from '../public-vm.ts';
+import { privateVmFixture, runSingleVm } from '../single-asset-vm.ts';
 import { mode } from './finalized-fixture.ts';
 
 test('real adapter reports off despite inherited settings, and VM after loopback startup', async () => {
@@ -47,12 +47,17 @@ test('real adapter reports off despite inherited settings, and VM after loopback
         ? mode.onChainContextGraphId : null, JSON.stringify(finalizedMode));
       await child.stop('stop-' + finalizedMode.kind);
     }
-    for (const fault of ['head', 'tail', 'id', 'hash', 'policy', 'missing-policy']) {
+    const duplicate = spawnGate2HarnessAgentV1({
+      repoRoot, sourceCommit, runtimeManifestDigest, registry, role: 'receiver', discoveryFixture: 'duplicate',
+      dataDir: join(dir, 'duplicate'), finalizedMode: mode,
+    });
+    assert.equal((await duplicate.waitForReady()).initialChainPoll, 'completed');
+    await duplicate.stop('stop-duplicate');
+    for (const fault of ['head', 'tail', 'id', 'hash', 'policy', 'missing-policy', 'replaced'] as const) {
       const failed = spawnGate2HarnessAgentV1({
         repoRoot, sourceCommit, runtimeManifestDigest, registry, role: 'receiver',
         dataDir: join(dir, fault), finalizedMode: fault === 'missing-policy' ? { ...mode, accessPolicy: 0 } : mode,
-      }, {
-        preload: resolve(import.meta.dirname, 'failed-head.ts'), env: { GATE2_TEST_SCAN: fault }, timeoutMs: 45_000,
+        discoveryFixture: fault,
       });
       await assert.rejects(failed.waitForReady(), fault === 'head' || fault === 'tail'
         ? /boot-failed.*discovery scan failed/
@@ -79,7 +84,7 @@ test('the release CLI materializes one private finalized VM asset and applies th
   try {
     const result = await runSingleVm(registry, {
       author: join(dir, 'author'), receiver: join(dir, 'receiver'),
-    }, source, manifest, 'private');
+    }, source, manifest, privateVmFixture());
     assert.equal(result.vm.tripleCount, 2);
     assert.equal(result.applied.inventoryRowCount, '1');
     assert.equal(result.applied.currentCatalogHeadDigest, result.successorDigest);

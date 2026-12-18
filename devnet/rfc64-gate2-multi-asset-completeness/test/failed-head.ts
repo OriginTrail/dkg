@@ -12,6 +12,12 @@ if (fault === 'head') {
   MockChainAdapter.prototype.listenForEvents = async function* (filter) {
     for await (const event of scan.call(this, filter)) {
       if (event.type !== 'ContextGraphCreated') { yield event; continue; }
+      if (fault === 'replaced' || fault === 'duplicate') {
+        yield event;
+        const data = fault === 'duplicate' ? event.data : { ...event.data, nameHash: '0x' + 'ab'.repeat(32) };
+        yield { ...event, data, logIndex: (event.logIndex ?? 0) + 1 };
+        continue;
+      }
       if (fault === 'tail') {
         yield event;
         throw new Error('Scan failed after dispatch');

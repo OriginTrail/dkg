@@ -444,7 +444,7 @@ describe('historical Context Graph discovery through ContextGraphStorage enumera
       accessPolicy: 0,
       nameHash: replacement,
       observedAtBlock: 1,
-    }, { source: 'event' })).toEqual({ isNew: false, changed: false, admitted: false });
+    }, { source: 'event' })).toEqual({ isNew: false, changed: false });
 
     const newer = before.onChain!.observedAtBlock + 1;
     agent.applyOnChainContextGraphObservation({

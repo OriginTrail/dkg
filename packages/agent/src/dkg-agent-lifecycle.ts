@@ -2279,14 +2279,14 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           this.log.info(ctx, `Discovered on-chain context graph ${contextGraphId.slice(0, 16)}… (block ${blockNumber}, creator ${creator.slice(0, 10)}…, policy ${accessPolicy}, publishPolicy ${publishPolicy ?? '?'}, nameHash ${nameHash ? nameHash.slice(0, 10) + '…' : '(opt-out)'})`);
           // The live tail and ContextGraphStorage enumeration share one path,
           // so a graph seen by both lanes yields one row with the same facts.
-          return this.applyOnChainContextGraphObservation({
+          this.applyOnChainContextGraphObservation({
             contextGraphId,
             owner: creator,
             accessPolicy,
             ...(publishPolicy === undefined ? {} : { publishPolicy }),
             nameHash: nameHash ?? null,
             observedAtBlock: blockNumber,
-          }, { source: 'event', ctx, ...(signal ? { signal } : {}) }).admitted;
+          }, { source: 'event', ctx, ...(signal ? { signal } : {}) });
         },
         // Phase B — live VM-reconcile nudge. A `KnowledgeAssetRegisteredToContextGraph`
         // event doesn't carry the registration ordinal (only kaId + cgId), so it is

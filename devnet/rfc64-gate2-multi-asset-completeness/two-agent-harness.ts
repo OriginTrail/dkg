@@ -63,7 +63,10 @@ export function assertGate2HarnessSourceStateV1(
   return head;
 }
 
+type DiscoveryFixture = 'head' | 'tail' | 'id' | 'hash' | 'policy' | 'missing-policy' | 'replaced' | 'duplicate';
+
 type LaunchInput = {
+  readonly discoveryFixture?: DiscoveryFixture;
   /** Permit the CP2 scale fixture to stage one test-only bulk predecessor. */
   readonly allowBulkCatalogPredecessor?: boolean;
   readonly catalogLocalAgentAddress?: string;
@@ -98,6 +101,7 @@ export function gate2Launch(input: LaunchInput) {
     throw new TypeError('harness bundleServeDelayMs must be an integer from 0 to 10000');
   }
   const childEnv = { ...process.env };
+  delete childEnv.GATE2_TEST_SCAN;
   delete childEnv.NODE_OPTIONS;
   delete childEnv.DKG_RFC64_GATE2_NETWORK_CHAIN_ID;
   delete childEnv.NODE_PATH;
@@ -107,7 +111,8 @@ export function gate2Launch(input: LaunchInput) {
     throw new Error('runtime host identity is unavailable; set DKG_RFC64_RUNTIME_HOST_IDENTITY');
   }
   return {
-    preload: ['--import', 'tsx', '--import', RUNTIME_LOAD_HOOK],
+    preload: ['--import', 'tsx', '--import', RUNTIME_LOAD_HOOK,
+      ...(input.discoveryFixture ? ['--import', resolve(import.meta.dirname, 'test/failed-head.ts')] : [])],
     command: [CLI_ENTRY, 'rfc64-gate2-adapter', input.role],
     cwd: input.repoRoot,
     env: {
@@ -135,29 +140,21 @@ export function gate2Launch(input: LaunchInput) {
             DKG_RFC64_GATE2_CATALOG_LOCAL_AGENT_ADDRESS:
               input.catalogLocalAgentAddress,
           }),
+      ...(input.discoveryFixture && { GATE2_TEST_SCAN: input.discoveryFixture }),
       ...finalizedEnvironment(input.finalizedMode),
       NODE_ENV: 'production',
     },
   };
 }
 
-/** Both normal and negative launches use the packaged CLI and its load hook. */
-type LaunchFixture = { preload: string; env: Record<string, string>; timeoutMs: number };
-
-function spawnGate2Process(input: LaunchInput, fixture?: LaunchFixture) {
-  const { preload, command, cwd, env } = gate2Launch(input);
-  const extra = fixture ? ['--import', fixture.preload] : [];
-  return spawn(process.execPath, [...preload, ...extra, ...command], {
-    cwd, env: { ...env, ...fixture?.env },
-    ...(fixture && { timeout: fixture.timeoutMs, killSignal: 'SIGKILL' as const }),
-  });
-}
-
-export function spawnGate2HarnessAgentV1(input: LaunchInput, fixture?: LaunchFixture): Gate2AgentChild {
+export function spawnGate2HarnessAgentV1(input: LaunchInput): Gate2AgentChild {
   const { role, runtimeManifestDigest, finalizedMode: { kind } } = input;
   const eventTimeoutMs = input.eventTimeoutMs ?? PROCESS_TIMEOUT_MS;
   if (!Number.isSafeInteger(eventTimeoutMs) || eventTimeoutMs < 1) throw new TypeError('Invalid eventTimeoutMs');
-  const child = spawnGate2Process(input, fixture);
+  const { preload, command, cwd, env } = gate2Launch(input);
+  const child = spawn(process.execPath, [...preload, ...command], {
+    cwd, env, ...(input.discoveryFixture && { timeout: 45_000, killSignal: 'SIGKILL' as const }),
+  });
   return new Gate2AgentChild({
     child, runtimeManifestDigest, expectedKind: kind, eventTimeoutMs, registry: input.registry, role,
     expectedChainId: expectedNetwork(input.finalizedMode),
