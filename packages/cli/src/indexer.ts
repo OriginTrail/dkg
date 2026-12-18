@@ -86,14 +86,21 @@ function moduleBaseQuads(identity: SourceIdentity, lineCount: number): Quad[] {
 // Package indexing
 // ---------------------------------------------------------------------------
 
-async function indexPackages(repoRoot: string) {
+async function indexPackages(repoRoot: string, options: IndexOptions) {
   const quads: Quad[] = [];
   const { packages: selected, scanSources, canonicalTarget } = await discoverWorkspace(repoRoot, PACKAGE_ROUTES);
   // Root identity must survive adding a workspace member and must not
   // conflate unrelated checkouts with the same private package name.
-  const key = checkoutKey(repoRoot, selected.find(pkg => pkg.path === '.')?.name);
-  const rootId = 'pkg:' + key;
-  const prefix = key + '/';
+  const name = selected.find(pkg => pkg.path === '.')?.name;
+  const { repositoryId, legacyRootIds } = options;
+  if (repositoryId !== undefined && (!repositoryId.trim() || legacyRootIds)) {
+    throw new Error('Provide a nonempty --repository-id without --legacy-root-ids');
+  }
+  if (legacyRootIds && !name) throw new Error('--legacy-root-ids requires a named root package');
+  const key = repositoryId === undefined ? checkoutKey(repoRoot, name)
+    : './' + createHash('sha256').update(JSON.stringify(['repository', repositoryId.trim()])).digest('hex');
+  const rootId = legacyRootIds ? packageUri(name!, repoRoot) : 'pkg:' + key;
+  const prefix = legacyRootIds ? '' : key + '/';
   const packages = selected.map(pkg => ({
     ...pkg, dir: join(repoRoot, pkg.path),
     packageId: pkg.path === '.' ? rootId : packageUri(pkg.name, repoRoot),
@@ -524,6 +531,10 @@ export interface IndexResult {
 }
 
 export interface IndexOptions {
+  /** Stable, caller-chosen root namespace across checkouts. */
+  repositoryId?: string;
+  /** Reproduce pre-namespace root references for an existing named workspace. */
+  legacyRootIds?: boolean;
   includeContent?: boolean;
   /**
    * When true, replace the regex-based Solidity extractor with an AST-based
@@ -580,7 +591,7 @@ const CODE_EXTRACTORS: LanguageExtractor[] = [
 function extractorRoutes() {
   const roots = new Map<string, Map<string, LanguageExtractor>>();
   for (const extractor of CODE_EXTRACTORS) {
-    for (const root of ['.', ...extractor.roots]) {
+    for (const root of extractor.roots) {
       const routes = roots.get(root) ?? new Map<string, LanguageExtractor>();
       for (const ext of extractor.extensions) routes.set(ext, extractor);
       roots.set(root, routes);
@@ -608,7 +619,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   const solidityAst = options.solidityAst ?? false;
 
   repoRoot = await realpath(repoRoot);
-  const { packages, quads: pkgQuads, scanSources, canonicalTarget, prefix } = await indexPackages(repoRoot);
+  const { packages, quads: pkgQuads, scanSources, canonicalTarget, prefix } = await indexPackages(repoRoot, options);
   allQuads.push(...pkgQuads);
 
   // Discover every selected Solidity source before reading compiler output.

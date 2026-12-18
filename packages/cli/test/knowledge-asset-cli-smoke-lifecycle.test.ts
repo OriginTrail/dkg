@@ -41,8 +41,11 @@ describe.sequential('knowledge-asset CLI smoke', () => {
       .catch((failure: { code: number; stderr: string }) => failure);
     expect(result).toMatchObject({ code: 1 });
     expect(result.stderr).toContain('0x1234567890123456789012345678901234567890');
-    expect(result.stderr.match(/wallet address alone/g)).toHaveLength(1);
-    expect(result.stderr.match(/join through an invite/g)).toHaveLength(1);
+    for (const guidance of [
+      'Check that the allowlist uses DKG agent addresses.',
+      'A wallet address alone cannot receive encrypted shares.',
+      'Have the member join through an invite, or retry once its profile has reached this node.',
+    ]) expect(result.stderr.split(guidance)).toHaveLength(2);
     expect(calls.some(c => c.method === 'POST' && c.url === '/api/knowledge-assets/paper/swm/share')).toBe(true);
   });
 

@@ -107,7 +107,10 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
       await checkedPath(baseDir);
       const entries = await readdir(baseDir);
       for (const entry of entries) {
-        await addPackage(join(baseDir, entry));
+        // Use the same glob semantics for both sides. Hidden packages
+        // are still selectable by an explicit path.
+        const path = join(baseDir, entry);
+        if (matchesGlob(relative(root, path), pattern.replace(/^\.\//, ''))) await addPackage(path);
       }
     } else {
       // Direct path (e.g., ".", "ui")
@@ -136,11 +139,15 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     }
     // The recursive repository walk covers physical roots. Checked
     // aliases can still lead into a hidden directory that walk skips.
-    if (dir === repoRoot && route !== '.' && canonical === scanRoot) return;
-    plan.push({ owner: dir, start: canonical, direct: route === '.' && dir !== repoRoot, routes });
+    if (dir === repoRoot && canonical === scanRoot) return;
+    plan.push({ owner: dir, start: canonical, direct: false, routes });
   }
+  const entryRoutes = new Map<string, T>();
+  for (const routes of roots.values()) for (const [extension, extractor] of routes) entryRoutes.set(extension, extractor);
   for (const pkg of packages) {
-    for (const [route, routes] of roots) await prepareRoot(join(repoRoot, pkg.path), route, routes);
+    const dir = join(repoRoot, pkg.path);
+    plan.push({ owner: dir, start: dir, direct: dir !== repoRoot, routes: entryRoutes });
+    for (const [route, routes] of roots) await prepareRoot(dir, route, routes);
   }
 
   function canonicalTarget(file: string): string {
@@ -163,10 +170,9 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
       const seen = new Set<string>();
       for (const { start, owner, direct, routes } of plan) {
         const files = walkFiles(start, routes, async (candidate, entries) => {
-          if (direct && candidate !== owner) return true;
           if (candidate === owner || !entries.some(entry => entry.name === 'package.json')) return false;
           return boundary(candidate, owner);
-        });
+        }, !direct);
         for await (const file of files) {
           if (seen.has(file)) continue;
           seen.add(file);
@@ -185,6 +191,7 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
 
 export async function* walkFiles(
   dir: string, extensions: Pick<Set<string>, 'has'>, boundary?: (dir: string, entries: readonly { name: string }[]) => Promise<boolean>,
+  recursive = true,
 ): AsyncGenerator<string> {
   // Only declared packages own code. Never absorb a nested package's files
   // into its parent even if it was omitted from the workspace selectors.
@@ -203,7 +210,7 @@ export async function* walkFiles(
     const full = join(dir, entry.name);
 
     if (entry.isDirectory()) {
-      if (skipDirs.has(entry.name)) continue;
+      if (!recursive || skipDirs.has(entry.name)) continue;
       yield* walkFiles(full, extensions, boundary);
     } else if (entry.isFile() && extensions.has(extname(entry.name))) {
       yield full;

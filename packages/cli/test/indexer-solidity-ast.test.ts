@@ -170,6 +170,9 @@ describe('indexSolidityBuildInfo', () => {
     const hasQuad = (p: string, expectedSubstring: string): boolean =>
       quads.some(q => q.predicate === p && q.object.includes(expectedSubstring));
 
+    const transfer = quads.filter(q => q.subject.endsWith('/fn/transfer#50'));
+    expect(transfer.filter(q => q.predicate === pred('parameter')).map(q => q.object)).toEqual(['"address to, uint256 amount"']);
+    expect(transfer.filter(q => q.predicate === pred('returnType')).map(q => q.object)).toEqual(['"bool"']);
     expect(hasQuad(pred('visibility'), '"public"')).toBe(true);
     expect(hasQuad(pred('stateMutability'), '"nonpayable"')).toBe(true);
     expect(hasQuad(pred('functionKind'), '"function"')).toBe(true);
@@ -224,7 +227,7 @@ describe('indexSolidityBuildInfo', () => {
     return { info, ast, token, debit };
   }
 
-  it('remaps IDs from a discarded alias in the same compilation to the selected overload', async () => {
+  it.each([true, false])('remaps discarded aliases to verified definitions (verified first %s)', async first => {
     const root = await mkdtemp(join(tmpdir(), 'dkg-same-build-'));
     try {
       const nested = 'contracts/Child.sol';
@@ -234,7 +237,11 @@ describe('indexSolidityBuildInfo', () => {
         [nested]: { ast: { ...ast, absolutePath: nested, nodes: [{ ...token, name: 'Child', id: 210,
           baseContracts: [], nodes: [{ ...debit, id: 160 }] }] } },
       });
-      await write(join(root, 'artifacts/build-info/input.json'), JSON.stringify(info));
+      await write(join(root, nested), 'contract Child {}');
+      if (first) info.output.sources = Object.fromEntries(Object.entries(info.output.sources).reverse()) as typeof info.output.sources;
+      await write(join(root, 'artifacts/build-info/input.json'), JSON.stringify({
+        ...info, input: { sources: { [nested]: { content: 'contract Child {}' } } },
+      }));
       const owner = { dir: root, packageId: 'pkg:own', prefix: '' };
       const sources = new Map(['contracts/Token.sol', nested].map(path => {
         const file = join(root, path);

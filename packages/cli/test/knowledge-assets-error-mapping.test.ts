@@ -411,7 +411,9 @@ describe('knowledge-assets mutation error mapping', () => {
       vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
       const address = '0x1234567890123456789012345678901234567890';
       const missing = new WorkspaceAgentEncryptionKeyMissingError([address]);
-      const guidance = ['Check that the allowlist uses DKG agent addresses.', 'Have the member join through an invite, or retry once its profile has reached this node.'];
+      const guidance = ['Check that the allowlist uses DKG agent addresses.',
+        'A wallet address alone cannot receive encrypted shares.',
+        'Have the member join through an invite, or retry once its profile has reached this node.'];
       const promote = vi.fn(async () => {
         if (mode === 'missing-key') throw new WorkspaceAgentEncryptionKeyMissingError([address], [missing.message, ...guidance].join(' '));
         throw shareRecipientOutage().failure;

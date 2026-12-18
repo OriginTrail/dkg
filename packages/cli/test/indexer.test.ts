@@ -174,6 +174,17 @@ describe('indexRepository', () => {
     }
   });
 
+  it('uses matching glob rules for hidden packages and permits explicit selection', async () => {
+    await write(join(repoRoot, 'packages/.tools/package.json'), '{"name":"tools"}');
+    await write(join(repoRoot, 'packages/.tools/tool.ts'), 'export function tool() {}');
+    const config = join(repoRoot, 'pnpm-workspace.yaml');
+    await write(config, "packages: ['packages/*', '!packages/*']");
+    expect((await indexRepository(repoRoot)).packageCount).toBe(0);
+    await write(config, "packages: ['packages/.tools']");
+    const { quads } = await indexRepository(repoRoot);
+    expect(quads).toContainEqual(expect.objectContaining({ subject: 'file:packages/.tools/tool.ts', object: 'pkg:tools' }));
+  });
+
   it('applies exclusions before scanning regardless of their position in an inline list', async () => {
     await write(join(repoRoot, 'packages/skip/package.json'), '{"name":"excluded"}');
     await write(join(repoRoot, 'packages/skip/src/only.ts'), 'export function hidden() {}');
@@ -296,6 +307,26 @@ describe('indexRepository', () => {
     expect(edges('file:packages/app/src/separate/no.ts', 'containedIn')).toEqual([]);
     expect(edges(owner, 'dependsOn')).toEqual(['pkg:root', 'pkg:linked']);
     expect(edges('pkg:root', 'dependsOn')).toEqual([]);
+  });
+
+  it('keeps shared repository IDs stable across directories and supports pre-namespace root links', async () => {
+    const other = await mkdtemp(join(tmpdir(), 'index-moved-'));
+    try {
+      for (const root of [repoRoot, other]) {
+        await write(join(root, 'package.json'), '{"name":"acme"}');
+        await write(join(root, 'src/moved.ts'), 'export function start() {}');
+      }
+      const roots = async (root: string, options: { repositoryId?: string; legacyRootIds?: boolean }) =>
+        (await indexRepository(root, options)).quads.filter(q => q.subject.endsWith('src/moved.ts') && q.predicate.endsWith('#containedIn'))
+          .map(q => [q.subject, q.object]);
+      const stable = { repositoryId: 'acme/project' };
+      const refs = await roots(repoRoot, stable);
+      expect(refs).toHaveLength(1);
+      expect(await roots(other, stable)).toEqual(refs);
+      expect(await roots(other, { repositoryId: 'unrelated/project' })).not.toEqual(refs);
+      expect(await roots(other, { legacyRootIds: true })).toEqual([['file:src/moved.ts', 'pkg:acme']]);
+      await expect(roots(other, { ...stable, legacyRootIds: true })).rejects.toThrow('--repository-id');
+    } finally { await rm(other, { recursive: true, force: true }); }
   });
 
   it('gives the same unnamed root one owner in either alias order and distinguishes other repositories', async () => {

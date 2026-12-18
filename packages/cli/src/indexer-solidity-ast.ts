@@ -388,8 +388,8 @@ function resolveFunctionCallTarget(expr: AstNode | undefined): number | null {
 // Public entry points
 // ---------------------------------------------------------------------------
 
-type LocalDeclaration = Declaration & { path: string; symbols: Declaration[]; verified: boolean };
-type StagedSource = IndexContext & { verified: boolean };
+type LocalDeclaration = Declaration & { path: string; sourceId: symbol; verified: boolean };
+type StagedSource = IndexContext & { sourceId: symbol; verified: boolean };
 type Candidate = Omit<StagedSource, 'references'> & {
   pkgDir: string;
   links: (Omit<Reference, 'kind' | 'id'> & { ref?: LocalDeclaration })[];
@@ -439,8 +439,14 @@ async function loadCompilation(
       continue;
     }
     // Publish declarations only after the entire source emitted successfully.
-    for (const symbol of ctx.symbols) declarations.set(symbol.id, { ...symbol, path, symbols: ctx.symbols, verified: Boolean(input) });
-    emitted.set(path, { ...ctx, verified: Boolean(input) });
+    const sourceId = Symbol(sourcePath);
+    const verified = Boolean(input);
+    for (const symbol of ctx.symbols) declarations.set(symbol.id, { ...symbol, path, sourceId, verified });
+    // Keep local declarations even from a losing alias. References may
+    // use that alias's IDs, then map to the winner by signature.
+    if (!emitted.has(path) || (verified && !emitted.get(path)!.verified)) {
+      emitted.set(path, { ...ctx, sourceId, verified });
+    }
   }
   // Resolve compiler-local IDs before dropping the compilation. An alias
   // may replace the source that originally supplied a declaration.
@@ -510,7 +516,7 @@ export async function indexSolidityBuildInfo(
       // Only the exact winning AST can use a local ID directly. Another
       // alias in the very same compilation may use different IDs.
       const target = !ref ? undefined
-        : selected.get(ref.path)?.symbols === ref.symbols ? ref.target
+        : selected.get(ref.path)?.sourceId === ref.sourceId ? ref.target
         : targets.get(ref.path)?.get(ref.key);
       const object = target ?? fallback;
       if (object) quads.push({ subject, predicate: predUri(relation), object, graph: DEFAULT_GRAPH });
