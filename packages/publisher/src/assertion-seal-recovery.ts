@@ -6,7 +6,8 @@ import {
 } from '@origintrail-official/dkg-core';
 import type { AtomicWriteGuard, GraphManager, Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { decodeAssertionLifecycleRecord, matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
-import { isKnowledgeAssetWorkspaceHeadCorruptError, resolveKnowledgeAssetWorkspaceHead, type readWorkspaceHeadSnapshot } from './workspace-resolution.js';
+import { isKnowledgeAssetWorkspaceHeadCorruptError, readWorkspaceHeadSnapshot } from './workspace-resolution.js';
+import { ASSERTION_NAMED_GRAPH_PREFIX, readAssertionScopedSnapshot } from './assertion-scoped-graphs.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 import { assertNoKnowledgeAssetPayloadNamedGraphs } from './knowledge-asset-graph-policy.js';
 import { skolemizeKnowledgeAssetParts } from './auto-partition.js';
@@ -111,7 +112,9 @@ export async function activeSharedCopy(
   try {
     const proof = await selectSharedSeal([...active, ...shared], archived =>
       verifyDurableSharedSeal({ ...input, archived, lifecycle, operationId: undefined }));
-    return proof && archive.plan(proof.loadedSeal, 'swm');
+    if (!proof) return;
+    const copy = archive.plan(proof.loadedSeal, 'swm');
+    return copy && { copy, guards: proof.guards };
   } catch (error) {
     // The VM source already verified. Before the dedicated SWM archive
     // existed, a new WM edit could reuse the shared version and counts.
@@ -144,24 +147,29 @@ export async function activeSharedCopy(
   }
 }
 
-export async function verifyDurableSharedSeal(input: Omit<PullRecoveryProof, 'snapshot' | 'mode'> & {
+export async function verifyDurableSharedSeal(input: Omit<PullRecoveryProof, 'snapshot' | 'mode' | 'readPublicQuads'> & {
   lifecycle: AssertionLifecycleRecord;
   workspace?: Awaited<ReturnType<typeof readWorkspaceHeadSnapshot>>;
-}): Promise<ResolvedAssertionSource | undefined> {
-  const { store, graphManager, contextGraphId, subGraphName, lifecycle, archived, operationId, readPublicQuads, readPrivateQuads } = input;
+  projection?: Awaited<ReturnType<typeof readAssertionScopedSnapshot>> & { graph: string };
+}): Promise<(ResolvedAssertionSource & { guards: AtomicWriteGuard[] }) | undefined> {
+  const { store, graphManager, contextGraphId, subGraphName, lifecycle, archived, operationId, readPrivateQuads } = input;
   if (!archived || archived.seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) return undefined;
   const { seal } = archived;
   if (!seal.kaUal || !seal.assertionVersion) return undefined;
   const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
   if (!matchesReservation(lifecycle, scope)) return undefined;
-  const head = input.workspace ? input.workspace.head : await resolveKnowledgeAssetWorkspaceHead({
+  const workspace = input.workspace ?? await readWorkspaceHeadSnapshot({
     store, graphManager, contextGraphId, kaUal: seal.kaUal, subGraphName,
   });
+  const { head } = workspace;
   if (!head || head.kaUal !== scope.ual || head.assertionVersion !== String(seal.assertionVersion)
     || (operationId && !head.operationAliases.some((alias) => alias.shareOperationId === operationId))
     || head.publicTripleCount !== seal.publicTripleCount
     || head.privateTripleCount !== seal.privateTripleCount) return undefined;
-  const sourcePublic = (await readPublicQuads(head.assertionGraph))
+  if (input.projection && input.projection.graph !== head.assertionGraph)
+    throw new Error('Cannot verify a different SWM projection');
+  const { quads, stored } = input.projection ?? await readAssertionScopedSnapshot(store, head.assertionGraph);
+  const sourcePublic = quads
     .filter((quad) => !isSwmMerkleExcludedQuad(quad));
   if (workspacePublicQuadsDigest(sourcePublic) !== head.publicQuadsDigest) return undefined;
   const sourcePrivate = await readPrivateQuads(scope);
@@ -170,7 +178,11 @@ export async function verifyDurableSharedSeal(input: Omit<PullRecoveryProof, 'sn
   const privateRoot = validated.privateMerkleRoot ? ethers.hexlify(validated.privateMerkleRoot) : undefined;
   if (privateRoot?.replace(/^0x/i, '').toLowerCase()
     !== head.privateMerkleRoot?.replace(/^0x/i, '').toLowerCase()) return undefined;
-  return { loadedSeal: archived, scope, payload: validated };
+  return { loadedSeal: archived, scope, payload: validated, guards: [
+    ...workspace.guards,
+    { kind: 'graph', graph: head.assertionGraph, quads: stored },
+    { kind: 'empty-prefix', prefix: head.assertionGraph + ASSERTION_NAMED_GRAPH_PREFIX },
+  ] };
 }
 
 export async function validateGraphScopedPayloadAgainstSeal(

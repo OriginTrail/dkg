@@ -15,8 +15,8 @@ import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js
 import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
 import { throwIfCatalogFloorAuthorityUnavailable } from './catalog-floor-authority-error.js';
 import { assertPublicDraftStore, commitPublicDraft, prepareReplacement } from './assertion-public-draft-commit.js';
-import { planPublicDraft, readPublicDraftLifecycle, validatePublicDraft } from './assertion-public-draft.js';
-import { DRAFT_VM_BASE, draftVmBaseQuad, readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { planPublicDraft, validatePublicDraft } from './assertion-public-draft.js';
+import { DRAFT_VM_BASE, draftVmBaseQuad, readPublicDraftLifecycle, readAssertionLifecycleRecord, resolveAssertionReadAuthor, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readAssertionLifecycleSubjects } from './assertion-lifecycle-subjects.js';
 import { assertExpectedKaSlotMatchesLifecycle, assertExpectedKaSlotMatchesAllocation } from './assertion-reserved-slot.js';
 import { assertKaSlotOwnershipAvailable, assertionAllocationLockKey } from './assertion-ka-slot-ownership.js';
@@ -6467,7 +6467,7 @@ export class DKGPublisher implements Publisher {
       return displacedVmCopy(input, archive, lifecycle, snapshot.seals);
     });
     const shared = active && layer === 'vm' && await activeSharedCopy(input, archive, loaded);
-    if (shared) copies.push(shared);
+    if (shared) { copies.push(shared.copy); guards.push(...shared.guards); }
     if (!copies.length && !active) return;
     await writeSealArchive(this.store, copies, snapshot, pattern => this.deleteStoreByPatternWithoutCount(pattern), active, [...source, ...guards]);
   }

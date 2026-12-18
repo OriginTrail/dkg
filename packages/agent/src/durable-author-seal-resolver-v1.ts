@@ -124,17 +124,14 @@ async function resolveArchivedSeal<T extends { seal: AssertionSeal }>(
       );
       return candidate === undefined ? [] : [candidate];
     });
+    // A conflicting spelling only disqualifies its own slot. Never use
+    // the digest to choose between two candidates within a matching slot.
+    if (params.sealDigest !== undefined && !candidates.some(candidate => {
+      try { return sealDigestOf(candidate.seal) === params.sealDigest; }
+      catch { return false; } // Legacy seals can lack the reserved KA ID.
+    })) continue;
     if (candidates.length > 1) throw new Error('durable assertion has ambiguous archived author seal subjects');
-    const candidate = candidates[0];
-    if (!candidate) continue;
-    if (params.sealDigest !== undefined) {
-      // A legacy seal may parse without the reserved ID required for a V1
-      // digest. It cannot prove this request or disqualify the other slot.
-      try {
-        if (sealDigestOf(candidate.seal) !== params.sealDigest) continue;
-      } catch { continue; }
-    }
-    matches.push(candidate);
+    if (candidates[0]) matches.push(candidates[0]);
   }
   if (matches.length > 1 && params.sealDigest === undefined) {
     throw new Error('durable assertion needs an exact digest to select between archive slots');

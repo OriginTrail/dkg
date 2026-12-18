@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
 import {
-  GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertSafeIri, assertSafeRdfTerm, formatSparqlTerm, isSafeIri,
-  contextGraphAssertionUri, createGraphKnowledgeAssetScope,
+  GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertSafeIri, assertSafeRdfTerm, isSafeIri,
+  createGraphKnowledgeAssetScope,
   knowledgeAssetLayerGraphUri, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
-import { GraphManager, PrivateContentStore, type AtomicWriteGuard, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { normalizeLiteralTerms, GraphManager, PrivateContentStore, type AtomicWriteGuard, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { readWorkspaceHeadSnapshot } from './workspace-resolution.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { planSealCopies, type AssertionSealArchive, type SealSnapshot } from './assertion-seal-archive.js';
-import { decodeAssertionLifecycleRecord, readLifecycleBindings, matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { matchesReservation, publicDraftFacts, type DraftLifecycle } from './assertion-lifecycle-record.js';
 import { confirmedVmMatcher, displacedVmCopy, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
 import { ASSERTION_NAMED_GRAPH_PREFIX, assertionScopedHasQuads, readAssertionScopedSnapshot } from './assertion-scoped-graphs.js';
 import { draftReceipt, type SealTransition } from './assertion-public-draft-commit.js';
@@ -29,29 +29,6 @@ export function validatePublicDraft(quads: readonly Quad[]): Quad[] {
     else iri(q.object);
   }
   return next;
-}
-
-type DraftLifecycle = AssertionLifecycleRecord & (
-  { kind: 'absent' } | { kind: 'reserved' } | { kind: 'unreserved'; oldGraph: string }
-);
-
-export async function readPublicDraftLifecycle(
-  store: TripleStore, contextGraphId: string, author: string, name: string,
-): Promise<DraftLifecycle> {
-  const bindings = await readLifecycleBindings(store, contextGraphId, author, name);
-  if (!bindings.length) return { kind: 'absent', bindings, hasKaId: false };
-  const field = (key: string) => bindings.filter(row => row.p === 'http://dkg.io/ontology/' + key);
-  const oldGraph = contextGraphAssertionUri(contextGraphId, author, name);
-  // Only a name-keyed lifecycle without reservation or sharing evidence
-  // can predate allocation. Numbered drafts require their original KA.
-  const states = field('state');
-  if (states.length === 1 && (states[0]?.o === '"created"' || states[0]?.o === '"discarded"')
-    && field('assertionGraph').length === 1 && field('assertionGraph')[0]?.o === oldGraph
-    && !['kaId', 'reservedUal', 'assertionVersion', 'swmCurrentAssertion', 'vmCurrentAssertion',
-      'wmCurrentAssertion', 'publicDraftCommit', 'publicDraftDigest', 'publicDraftStoredDigest', 'draftVmBase'].some(key => field(key).length)) {
-    return { kind: 'unreserved', oldGraph, bindings, hasKaId: false };
-  }
-  return { ...decodeAssertionLifecycleRecord(bindings, 'strict-reservation'), kind: 'reserved' };
 }
 
 interface DraftInput {
@@ -200,9 +177,7 @@ async function sharedTransition(
       store: input.store, graphManager: manager, contextGraphId: input.contextGraphId, kaUal: scope.ual,
     });
     const guards: AtomicWriteGuard[] = [
-      ...workspace.guards,
       { kind: 'graph', graph: new PrivateContentStore(input.store, manager).knowledgeAssetPrivateGraphUri(input.contextGraphId, scope), quads: [] },
-      { kind: 'empty-prefix', prefix: swm + ASSERTION_NAMED_GRAPH_PREFIX },
     ];
     // Verify the hydrated payload but compare the exact physical rows from
     // that same read, including any blob references, in the atomic UPDATE.
@@ -210,10 +185,7 @@ async function sharedTransition(
     const proof = await verifyDurableSharedSeal({
       store: input.store, graphManager: manager, contextGraphId: input.contextGraphId, lifecycle: input.lifecycle,
       archived: loaded, operationId: state.kind === 'swm-seal-unavailable' ? state.operationId : undefined,
-      workspace, readPrivateQuads: input.readPrivate, readPublicQuads: async graph => {
-        if (graph !== swm) throw new Error('Cannot verify a different SWM projection');
-        return publicRows;
-      },
+      workspace, readPrivateQuads: input.readPrivate, projection: { graph: swm, quads: publicRows, stored },
     });
     if (proof) {
       const { copies, guards: predecessor } = await planSealCopies(archive, proof.loadedSeal, 'swm', () =>
@@ -221,14 +193,15 @@ async function sharedTransition(
           store: input.store, contextGraphId: input.contextGraphId,
           readPrivateQuads: input.readPrivate,
         }, archive, input.lifecycle, input.snapshot.seals));
-      guards.push(...predecessor, { kind: 'graph', graph: swm, quads: stored });
+      guards.push(...predecessor, ...proof.guards);
       return { kind: 'shared', guards, copies, root: ethers.hexlify(loaded.seal.merkleRoot) };
     }
     // Only a committed draft may outlive its prior SWM projection. Never
     // treat a partial, changed or private projection as retired.
     if (retained && receipt) {
       if (!publicRows.length && !await assertionScopedHasQuads(input.store, swm) && !(await input.readPrivate(scope)).length) {
-        guards.push({ kind: 'graph', graph: swm, quads: [] });
+        guards.push(...workspace.guards, { kind: 'empty-prefix', prefix: swm + ASSERTION_NAMED_GRAPH_PREFIX },
+          { kind: 'graph', graph: swm, quads: [] });
         if (await matches()) return { kind: 'retire-shared', guards };
       }
     }
@@ -275,18 +248,6 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
 async function storedDraftReceipt(store: TripleStore, next: Quad[]): Promise<string> {
   const terms = [...new Set(next.map(q => q.object).filter(term => term.startsWith('"') && term.includes('"^^<')))];
   if (!terms.length) return draftReceipt(next);
-  const normalized = new Map<string, string>();
-  for (let start = 0; start < terms.length; start += 64) {
-    const batch = terms.slice(start, start + 64);
-    const rows = batch.map((term, i) => `(<urn:term:${i}> ${formatSparqlTerm(term, { position: 'object' })})`).join(' ');
-    const result = await store.query(`SELECT ?id ?value WHERE { VALUES (?id ?value) { ${rows} } }`,
-      { valuesOnly: true, source: 'publisher.normalizeDraftTerms' });
-    if (result.type !== 'bindings' || result.bindings.length !== batch.length) throw new Error('Cannot resolve stored offer terms');
-    for (const [index, term] of batch.entries()) {
-      const value = result.bindings.find(row => row.id === 'urn:term:' + index)?.value;
-      if (typeof value !== 'string') throw new Error('Cannot resolve stored offer term');
-      normalized.set(term, value);
-    }
-  }
+  const normalized = await normalizeLiteralTerms(store, terms);
   return draftReceipt(next.map(q => ({ ...q, object: normalized.get(q.object) ?? q.object })));
 }

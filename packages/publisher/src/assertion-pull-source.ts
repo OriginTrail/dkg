@@ -166,7 +166,9 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
       const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
       const layer = await readExactAssertionLayer(input, seal, scope);
       const candidatePayload = await layer.validate();
-      if (confirmationGuard) guards = [confirmationGuard, ...layer.guards];
+      // The source graph must still match at archival time, including SWM
+      // pulls which have no independent VM confirmation guard.
+      guards = confirmationGuard ? [confirmationGuard, ...layer.guards] : layer.guards;
       selectedSeal = loadedSeal;
       selectedScope = scope;
       validated = candidatePayload;

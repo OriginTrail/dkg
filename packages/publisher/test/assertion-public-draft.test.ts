@@ -38,8 +38,14 @@ describe('public offer draft replacement', () => {
       const allocate = vi.fn(async () => ({ number: 7n, reservedUal: `did:dkg:31337/${AGENT}/7` }));
       const object = JSON.stringify('v'.repeat(120)) + '^^<urn:test:offer>';
       const write = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_1, SCHEMA, object)], undefined, allocate);
+      const commit = vi.spyOn(store, 'update');
+      const history = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
       await write();
+      expect(commit).toHaveBeenCalledOnce();
+      const before = await history();
       await write();
+      expect(commit).toHaveBeenCalledOnce();
+      expect(await history()).toEqual(before);
       expect(allocate).toHaveBeenCalledTimes(1);
       expect(await publisher.assertionQuery(CG, NAME, AGENT)).toMatchObject([{ object }]);
     } finally { await store.close(); await rm(blobDir, { recursive: true, force: true }); }

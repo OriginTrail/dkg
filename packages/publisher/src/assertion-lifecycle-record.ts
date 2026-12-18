@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
-import { type GraphKnowledgeAssetScope, assertSafeIri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
+import { type GraphKnowledgeAssetScope, assertSafeIri, contextGraphAssertionUri, assertionLifecycleUri, contextGraphMetaUri, escapeSparqlLiteral, MAX_ROOTLESS_KA_NUMBER_V1 } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import { SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
@@ -30,6 +30,29 @@ export function publicDraftFacts(record: AssertionLifecycleRecord) {
     : raw === '"discarded"' ? 'discarded' : 'other';
   return { phase, vm: single(VM_CURRENT_ASSERTION_PRED), swm: single(SWM_CURRENT_ASSERTION_PRED),
     receipt: single(PUBLIC_DRAFT_RECEIPT), storedReceipt: single(PUBLIC_DRAFT_STORED_RECEIPT), vmBase: single(DRAFT_VM_BASE) } as const;
+}
+
+export type DraftLifecycle = AssertionLifecycleRecord & (
+  { kind: 'absent' } | { kind: 'reserved' } | { kind: 'unreserved'; oldGraph: string }
+);
+
+export async function readPublicDraftLifecycle(
+  store: TripleStore, contextGraphId: string, author: string, name: string,
+): Promise<DraftLifecycle> {
+  const bindings = await readLifecycleBindings(store, contextGraphId, author, name);
+  if (!bindings.length) return { kind: 'absent', bindings, hasKaId: false };
+  const field = (key: string) => bindings.filter(row => row.p === 'http://dkg.io/ontology/' + key);
+  const oldGraph = contextGraphAssertionUri(contextGraphId, author, name);
+  // Only a name-keyed lifecycle without reservation or sharing evidence
+  // can predate allocation. Numbered drafts require their original KA.
+  const states = field('state');
+  if (states.length === 1 && (states[0]?.o === '"created"' || states[0]?.o === '"discarded"')
+    && field('assertionGraph').length === 1 && field('assertionGraph')[0]?.o === oldGraph
+    && !['kaId', 'reservedUal', 'assertionVersion', 'swmCurrentAssertion', 'vmCurrentAssertion',
+      'wmCurrentAssertion', 'publicDraftCommit', 'publicDraftDigest', 'publicDraftStoredDigest', 'draftVmBase'].some(key => field(key).length)) {
+    return { kind: 'unreserved', oldGraph, bindings, hasKaId: false };
+  }
+  return { ...decodeAssertionLifecycleRecord(bindings, 'strict-reservation'), kind: 'reserved' };
 }
 
 export function matchesReservation(record: AssertionLifecycleRecord, scope: GraphKnowledgeAssetScope): boolean {

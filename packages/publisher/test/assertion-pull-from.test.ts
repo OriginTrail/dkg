@@ -824,6 +824,24 @@ describe('rootless assertionPullFrom', () => {
     expect(leakedToRootMeta).toMatchObject({ type: 'boolean', value: false });
   });
 
+  it('leaves both seal slots intact when the SWM source changes before a delayed archive', async () => {
+    const { publisher, store } = await makePublisher();
+    const source = await seedShared(publisher, store);
+    const original = store.update.bind(store);
+    const subject = contextGraphAssertionUri(CG, AGENT, NAME);
+    const read = () => store.query(`SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o }
+      FILTER(STRSTARTS(STR(?s), "${subject}")) } ORDER BY ?g ?s ?p ?o`);
+    const before = await read();
+    const late = vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      await store.insert([q(ENTITY_2, SCHEMA, '"changed"', source.sharedGraphUri)]);
+      return original(...args);
+    });
+    await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).rejects.toThrow(/archiv|changed|confirm/i);
+    expect(late).toHaveBeenCalledOnce();
+    expect(await read()).toEqual(before);
+    expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual([]);
+  });
+
   it('archives the source seal while leaving the active draft unlocked for re-finalization', async () => {
     const { publisher, store } = await makePublisher();
     const first = await seedShared(publisher, store);

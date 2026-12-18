@@ -220,6 +220,8 @@ it.each(['', '/swm'])('recovers the exact digest beside an unconvertible slot %s
     const slot = badSlot ? '' : '/swm';
     await store.insert([...archive(good, slot), ...archive(other, badSlot)]);
     expect((await resolveArchivedGraphScopedAuthorSealCandidateV1(params))?.seal).toEqual(seal);
+    await store.insert(archive(sealQuads(CHECKSUMMED_AUTHOR, 3n), badSlot));
+    expect((await resolveArchivedGraphScopedAuthorSealCandidateV1(params))?.seal).toEqual(seal);
     await store.insert(archive(sealQuads(CHECKSUMMED_AUTHOR, 2n), slot));
     await expect(resolveArchivedGraphScopedAuthorSealCandidateV1(params)).rejects.toThrow(/ambiguous archived/);
   } finally { await store.close(); }
