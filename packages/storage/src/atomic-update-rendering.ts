@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+import { createHash } from 'node:crypto';
+import { parseRdfLiteralTerm, XSD_STRING_DATATYPE } from '@origintrail-official/dkg-rdf-utils';
 import { assertSafeIri, assertQuadLiteralsMutf8Safe, formatSparqlTerm } from '@origintrail-official/dkg-core';
 import type { Quad } from './triple-store.js';
 import { ATOMIC_ASSET_GROUP_MAX_UPDATE_BYTES } from './atomic-asset-limits.js';
@@ -118,6 +120,44 @@ function blankGraphGuard(graph: string, quads: readonly Quad[], index: number) {
     FILTER(?size${index} = ${patterns.size})`;
 }
 
+/** Reopening a confirmed version can guard four independently bounded
+ * partitions. Compare long literals by their UTF-8 digest, language and
+ * datatype in the same request. A missing binding cannot prove a match. */
+function largeGraphGuard(graph: string, quads: readonly Quad[], terms: string[], index: number) {
+  const ordinary = new Set<string>();
+  const digests = new Set<string>();
+  for (const [i, quad] of quads.entries()) {
+    const literal = quad.object.length > 1024 && parseRdfLiteralTerm(quad.object, { combineSurrogatePairs: true });
+    if (!literal) {
+      ordinary.add(terms[i]!);
+      continue;
+    }
+    const datatype = literal.kind === 'language' ? 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString'
+      : literal.kind === 'typed' ? literal.datatype : XSD_STRING_DATATYPE;
+    const lang = literal.kind === 'language' ? literal.language.toLowerCase() : '';
+    const digest = createHash('sha256').update(literal.value).digest('hex');
+    const subject = formatSparqlTerm(quad.subject, { position: 'subject' });
+    const predicate = formatSparqlTerm(quad.predicate, { position: 'predicate' });
+    digests.add(`(${subject} ${predicate} "${digest}" <${assertSafeIri(datatype)}> ${JSON.stringify(lang)})`);
+  }
+  const target = `GRAPH <${assertSafeIri(graph)}>`;
+  const size = `?size${index}`;
+  const count = ` { SELECT (COUNT(*) AS ${size}) WHERE { ${target} { ?s ?p ?o } } }
+    FILTER(${size} = ${ordinary.size + digests.size})`;
+  // Equal cardinality and membership of every expected term exclude
+  // substitutions and additions, including a change of literal type.
+  const required = ordinary.size ? ` ${target} { ${[...ordinary].join(' . ')} }` : '';
+  if (!digests.size) return count + required;
+  return count + required + ` FILTER NOT EXISTS {
+    VALUES (?gs ?gp ?digest ?datatype ?language) { ${[...digests].join(' ')} }
+    FILTER NOT EXISTS {
+      ${target} { ?gs ?gp ?go }
+      FILTER(isLiteral(?go) && sameTerm(DATATYPE(?go), ?datatype) && LCASE(LANG(?go)) = ?language
+        && SHA256(STR(?go)) = ?digest)
+    }
+  }`;
+}
+
 function renderConditions(guards: readonly AtomicWriteGuard[]) {
   function exact(graph: string, variables: string, terms: string[], subject = '', selector = '') {
     const target = 'GRAPH <' + assertSafeIri(graph) + '> ';
@@ -155,15 +195,8 @@ function renderConditions(guards: readonly AtomicWriteGuard[]) {
       formatSparqlTerm(q.predicate, { position: 'predicate' }),
       formatSparqlTerm(q.object, { position: 'object' }),
     ].join(' '));
-    // Large RDF snapshots must stay inside this single request. Comparing
-    // the live cardinality plus live-minus-expected proves set equality
-    // without a second copy of every term or any persistent staging graph.
     if (terms.reduce((n, row) => n + row.length, 0) > 128 * 1024) {
-      const unique = [...new Set(terms)];
-      const live = `GRAPH <${assertSafeIri(condition.graph)}> { ${triple} }`;
-      return ` { SELECT (COUNT(*) AS ?size${index}) WHERE { ${live} } }
-        FILTER(?size${index} = ${unique.length})
-        FILTER NOT EXISTS { ${live} MINUS { VALUES (${triple}) { (${unique.join(') (')}) } } }`;
+      return largeGraphGuard(condition.graph, condition.quads, terms, index);
     }
     return exact(condition.graph, triple, terms);
   }).join(' ');

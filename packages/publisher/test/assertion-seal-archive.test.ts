@@ -1,6 +1,7 @@
-import { CG, AGENT, NAME, SCHEMA, DKG, ENTITY_3, makePublisher, q, key, seedShared, cleanupPullFixtures } from './_helpers/assertion-pull.js';
+import { CG, AGENT, NAME, SCHEMA, DKG, ENTITY_1, ENTITY_3, makePublisher, q, key, seedShared, cleanupPullFixtures } from './_helpers/assertion-pull.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ASSERTION_SEAL_PREDICATES, MemoryLayer, contextGraphSharedMemoryMetaUri, assertionLifecycleUri, contextGraphAssertionUri, contextGraphMetaUri, contextGraphPrivateUri, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
+import { GraphManager, PrivateContentStore } from '@origintrail-official/dkg-storage';
 import { computeFlatKCRootV10 } from '../src/index.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 
@@ -190,9 +191,13 @@ describe('guarded seal archival and source recovery', () => {
     expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(v2.publicQuads.map(key).sort());
   });
 
-  async function confirmedVersion() {
+  const large = (part: string) => Array.from({ length: 150 }, (_, i) =>
+    q(ENTITY_1, 'urn:field:' + i, JSON.stringify(part + i + 'x'.repeat(58_980))));
+
+  async function confirmedVersion(oversize = false) {
     const { publisher, store } = await makePublisher();
-    const prior = await seedShared(publisher, store);
+    const prior = await seedShared(publisher, store, oversize
+      ? { publicQuads: large('v1'), privateQuads: large('secret1') } : {});
     const vm = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory,
       createGraphKnowledgeAssetScope(prior.kaUal, prior.assertionVersion));
     const meta = contextGraphMetaUri(CG);
@@ -218,6 +223,34 @@ describe('guarded seal archival and source recovery', () => {
     const renew = () => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
     return { publisher, store, prior, vm, next, pull, snapshot, advance, draft, renew };
   }
+
+  it('preserves a large unpublished successor when reopening a large confirmed version', async () => {
+    const { publisher, store, pull, vm } = await confirmedVersion(true);
+    const privateStore = new PrivateContentStore(store, new GraphManager(store));
+    await store.dropGraph(await publisher.wmGraphUri(CG, AGENT, NAME));
+    await privateStore.deleteKnowledgeAssetPrivateDraft(CG, AGENT, NAME);
+    await publisher.assertionWrite(CG, NAME, AGENT, large('v2'));
+    await publisher.assertionWritePrivate(CG, NAME, AGENT, large('secret2'));
+    await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: NAME,
+      agentAddress: AGENT, assertionVersion: 2 });
+    await publisher.assertionPromote(CG, NAME, AGENT);
+    const apply = store.update.bind(store);
+    const original = { ...large('v1')[0]!, graph: vm };
+    const changed = { ...original, object: '"later"' };
+    vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      await store.delete([original]);
+      await store.insert([changed]);
+      return apply(...args);
+    });
+    await expect(pull()).rejects.toThrow(/changed during archival/);
+    await store.delete([changed]);
+    await store.insert([original]);
+    await expect(pull()).resolves.toMatchObject({ seededPublic: 150, seededPrivate: 150, assertionVersion: '1' });
+    expect((await publisher.assertionQueryPrivate(CG, NAME, AGENT))[0]?.object.startsWith('"secret1')).toBe(true);
+    await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' }))
+      .resolves.toMatchObject({ seededPublic: 150, seededPrivate: 150, assertionVersion: '2' });
+    expect((await publisher.assertionQueryPrivate(CG, NAME, AGENT))[0]?.object.startsWith('"secret2')).toBe(true);
+  }, 240_000);
 
   async function withSuccessor(promote = true) {
     const fixture = await confirmedVersion();

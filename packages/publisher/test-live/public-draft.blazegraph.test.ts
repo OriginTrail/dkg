@@ -2,7 +2,7 @@
 import { contextGraphMetaUri, MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { readAssertionLifecycleRecord } from '../src/assertion-lifecycle-record.js';
 import { afterEach, expect, it, vi } from 'vitest';
-import { BlazegraphStore, blazegraphNamespaceApiUrlFromSparqlEndpoint } from '@origintrail-official/dkg-storage';
+import { BlazegraphStore, blazegraphNamespaceApiUrlFromSparqlEndpoint, executeGuardedModify, renderScopedAtomicModify } from '@origintrail-official/dkg-storage';
 import {
   AGENT, CG, DKG, NAME, SCHEMA, ENTITY_3, cleanupPullFixtures, key, makePublisher, q, seedShared,
 } from '../test/_helpers/assertion-pull.js';
@@ -125,4 +125,25 @@ it('replays a committed replacement after an indeterminate HTTP timeout without 
   expect(await readAssertionLifecycleRecord(store, CG, AGENT, NAME, undefined, 'strict-reservation')).toMatchObject(reservation);
   expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(payload.map(key));
   expect(await history()).toEqual(before);
+}, 60_000);
+
+it('keeps the large archive comparison inside the guarded Blazegraph update', async () => {
+  const endpoint = process.env.BLAZEGRAPH_TEST_URL;
+  if (!endpoint) throw new Error('BLAZEGRAPH_TEST_URL is required');
+  const { store } = await makePublisher(blazegraphNamespaceApiUrlFromSparqlEndpoint(endpoint));
+  const graph = 'urn:archive:source';
+  const prior = Array.from({ length: 8 }, (_, i) => q(ENTITY_3, 'urn:field:' + i,
+    JSON.stringify('x'.repeat(18_000) + i) + '@en', graph));
+  await store.insert(prior);
+  const target = 'urn:archive:seal';
+  const plan = renderScopedAtomicModify([{ graph: target }], [[q('urn:seal', 'urn:state', '"done"', target)]],
+    [{ kind: 'graph', graph, quads: prior }])!;
+  const ask = 'ASK { GRAPH <urn:archive:seal> { <urn:seal> <urn:state> "done" } }';
+  const changed = { ...prior[0]!, object: prior[0]!.object.replace(/@en$/, '@de') };
+  await store.delete([prior[0]!]);
+  await store.insert([changed]);
+  expect(await executeGuardedModify(store, plan, ask)).toEqual({ kind: 'conflict' });
+  await store.delete([changed]);
+  await store.insert([prior[0]!]);
+  expect(await executeGuardedModify(store, plan, ask)).toEqual({ kind: 'committed' });
 }, 60_000);
