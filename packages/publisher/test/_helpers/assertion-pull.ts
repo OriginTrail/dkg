@@ -15,18 +15,20 @@ export const ENTITY_2 = 'urn:e:bob';
 export const ENTITY_3 = 'urn:e:carol';
 const namespaceCleanups: Array<() => Promise<void>> = [];
 export async function cleanupPullFixtures(): Promise<void> {
-  for (const cleanup of namespaceCleanups.splice(0)) await cleanup();
+  for (const cleanup of namespaceCleanups.splice(0).reverse()) await cleanup();
 }
 
-export async function makePublisher() {
-  let store: OxigraphStore | BlazegraphStore = new OxigraphStore();
+export async function makePublisher(namespaceApiUrl?: string) {
+  let store: OxigraphStore | BlazegraphStore;
   const blazegraph = process.env.DKG_PULL_RECOVERY_BLAZEGRAPH_URL;
-  if (blazegraph) {
-    const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: `${blazegraph}/namespace`, requestTimeoutMs: 10_000 });
+  const api = namespaceApiUrl ?? (blazegraph ? `${blazegraph}/namespace` : undefined);
+  if (api) {
+    const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: api, requestTimeoutMs: 10_000 });
     const handles = await manager.acquireMany([`pull-recovery-${randomUUID()}`]);
     namespaceCleanups.push(() => manager.disposeAll(handles));
     store = new BlazegraphStore(handles[0]!.sparqlUrl);
-  }
+  } else store = new OxigraphStore();
+  namespaceCleanups.push(() => store.close());
   const publisher = new DKGPublisher({
     store,
     chain: new NoChainAdapter(),

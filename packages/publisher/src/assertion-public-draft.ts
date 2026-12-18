@@ -11,7 +11,7 @@ import type { AssertionSealArchive } from './assertion-seal-archive.js';
 import { matchesReservation, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
 import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
-import { draftDigest, RECEIPT } from './assertion-public-draft-commit.js';
+import { draftDigest, RECEIPT, type SealTransition } from './assertion-public-draft-commit.js';
 import { validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
@@ -70,8 +70,19 @@ async function confirmedVersion({ store, contextGraphId, lifecycle }: DraftInput
   return version.value;
 }
 
-type Source = { loaded: LoadedSeal; shared: boolean };
-type DraftPlan = { kind: 'reuse' } | { kind: 'replace'; digest: string; source?: Source; requireUnsealed: boolean };
+type PriorSource = { layer: 'local' } | { layer: 'vm'; root: string } |
+  { layer: 'swm'; retainedRoot?: string };
+type DraftPlan = { kind: 'reuse' } |
+  { kind: 'replace'; digest: string; transition: SealTransition; requireUnsealed: boolean };
+
+function priorSource(phase: string | undefined, vm: string | undefined, swm: string | undefined, input: DraftInput): PriorSource {
+  if (phase === '"promoted"') return { layer: 'swm' };
+  if (phase === '"created"' && swm && swm !== vm) return { layer: 'swm', retainedRoot: swm };
+  if (input.state.kind !== 'mutable') throw unconfirmed();
+  if (vm) return { layer: 'vm', root: vm };
+  if (!input.lifecycle.bindings.length || phase === '"created"' || phase === '"discarded"') return { layer: 'local' };
+  throw unconfirmed();
+}
 
 /** Run under the lifecycle lock. Validate every applicable layer before
  * comparing a sealed successor or a committed receipt with actual WM. */
@@ -85,7 +96,7 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
   const phase = single(DKG + 'state');
   const vm = single(VM_CURRENT_ASSERTION_PRED);
   const swm = single(SWM_CURRENT_ASSERTION_PRED);
-  const shared = phase === '"promoted"' || (phase === '"created"' && !!swm && swm !== vm);
+  const source = priorSource(phase, vm, swm, input);
   const active = input.seals.filter(candidate => input.activeSubjects.includes(candidate.subject));
   const sealedDraft = active.length > 0 && phase === '"created"' && state.kind === 'mutable';
   if (await assertionScopedHasQuads(input.store, input.graph, 'named-only')) throw new Error('Cannot replace a draft with named graphs');
@@ -103,45 +114,52 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
       await validateGraphScopedPayloadAgainstSeal(seal, current, [], 'sealed-wm');
     }
   }
-  const local = !shared && !vm && state.kind === 'mutable'
-    && (!lifecycle.bindings.length || phase === '"created"' || phase === '"discarded"');
-  const source = local ? undefined : await verifySource(input, shared, sealedDraft, phase === '"created"', shared ? swm : vm);
-  const requireUnsealed = local && !sealedDraft;
+  const transition = source.layer === 'swm' ? await sharedTransition(input, source.retainedRoot, sealedDraft)
+    : source.layer === 'vm' ? await confirmedTransition(input, source.root) : {};
+  const requireUnsealed = source.layer === 'local' && !sealedDraft;
   const digest = JSON.stringify(draftDigest(input.next));
   if (phase === '"created"' && (sealedDraft || single(RECEIPT) === digest)) {
     current ??= await input.readPublic(input.graph);
     if (JSON.stringify(draftDigest(current)) === digest) return { kind: 'reuse' };
   }
-  return { kind: 'replace', digest, source, requireUnsealed };
+  return { kind: 'replace', digest, transition, requireUnsealed };
 }
 
-async function verifySource(input: DraftInput, shared: boolean, sealedDraft: boolean, reopened: boolean, expectedRoot?: string): Promise<Source> {
-  const { contextGraphId, lifecycle, state, previous } = input;
-  if (!shared && (!expectedRoot || state.kind !== 'mutable')) throw unconfirmed();
-  const version = shared ? undefined : await confirmedVersion(input);
+function* eligibleSeals(input: DraftInput) {
   for (const loaded of input.seals) {
-    const role = input.archive.role(loaded.subject);
-    if (!shared && role === 'shared') continue;
     const { seal } = loaded;
     if (!seal.kaUal || !seal.assertionVersion || seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
-      || seal.kaUal !== lifecycle.reservedUal || seal.privateTripleCount !== 0
-      || (!shared && JSON.stringify(ethers.hexlify(seal.merkleRoot).slice(2)) !== expectedRoot)) continue;
+      || seal.kaUal !== input.lifecycle.reservedUal || seal.privateTripleCount !== 0 || seal.privateMerkleRoot) continue;
     const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
-    if (!matchesReservation(lifecycle, scope)) continue;
-    if (shared) {
-      if (sealedDraft && input.activeSubjects.includes(loaded.subject)) continue;
-      // The SWM pointer is stamped after commit. A completed promotion
-      // must be proved against the durable head even if that stamp failed.
-      // A recreated legacy draft lost its completion marker. Only accept
-      // its original archive with a matching retained pointer and no intent.
-      const legacy = reopened && role === 'original' && state.kind === 'mutable'
-        && expectedRoot === JSON.stringify(ethers.hexlify(seal.merkleRoot).slice(2));
-      if (!(sealedDraft && role === 'shared') && !legacy && !await input.shareComplete()) continue;
-      const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined);
-      if (proof) return { loaded: proof.loadedSeal, shared };
-      continue;
-    }
-    if (String(scope.assertionVersion) !== version) continue;
+    if (matchesReservation(input.lifecycle, scope)) yield {
+      loaded, scope, role: input.archive.role(loaded.subject),
+      root: JSON.stringify(ethers.hexlify(seal.merkleRoot).slice(2)),
+    };
+  }
+}
+
+async function sharedTransition(input: DraftInput, retainedRoot: string | undefined, sealedDraft: boolean): Promise<SealTransition> {
+  const { state, archive } = input;
+  const complete = await input.shareComplete();
+  for (const { loaded, role, root } of eligibleSeals(input)) {
+    if (sealedDraft && role === 'active') continue;
+    // Discard clears the completion flag. Reopening still needs both the
+    // retained pointer and a matching durable head, in either archive slot.
+    const retained = role !== 'active' && state.kind === 'mutable' && retainedRoot === root;
+    if (!complete && !retained && !(sealedDraft && role === 'shared')) continue;
+    const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined);
+    if (proof) return { copy: archive.plan(proof.loadedSeal, 'swm'), sharedRoot: root };
+  }
+  if (state.kind === 'swm-seal-unavailable') throw state.error;
+  throw new Error('Cannot verify the current SWM offer');
+}
+
+async function confirmedTransition(input: DraftInput, expectedRoot: string): Promise<SealTransition> {
+  const { contextGraphId, previous } = input;
+  const version = await confirmedVersion(input);
+  for (const { loaded, role, root, scope } of eligibleSeals(input)) {
+    if (role === 'shared' || root !== expectedRoot || String(scope.assertionVersion) !== version) continue;
+    const { seal } = loaded;
     const layer = await readExactAssertionLayer({
       contextGraphId, sourceLayer: 'vm', readPublicQuads: input.readPublic, readPrivateQuads: input.readPrivate,
     }, seal, scope);
@@ -152,8 +170,7 @@ async function verifySource(input: DraftInput, shared: boolean, sealedDraft: boo
       if (!previous) throw error;
       await validateGraphScopedPayloadAgainstSeal(seal, previous, [], 'local-vm-copy');
     }
-    return { loaded, shared };
+    return { copy: input.archive.plan(loaded, 'vm') };
   }
-  if (state.kind === 'swm-seal-unavailable') throw state.error;
-  throw shared ? new Error('Cannot verify the current SWM offer') : unconfirmed();
+  throw unconfirmed();
 }

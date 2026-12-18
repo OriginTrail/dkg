@@ -119,7 +119,7 @@ describe('rootless assertionPullFrom', () => {
       await interruptClear(publisher, store, 4);
       const meta = contextGraphMetaUri(CG);
       const subject = contextGraphAssertionUri(CG, AGENT, NAME);
-      const archive = `${subject}/_recovery_seal`;
+      const archive = `${subject}/_recovery_seal/swm`;
       const privateGraph = contextGraphPrivateUri(CG);
       const swmMeta = new GraphManager(store).sharedMemoryMetaUri(CG);
       const lifecycle = assertionLifecycleUri(CG, AGENT, NAME);
@@ -205,7 +205,7 @@ describe('rootless assertionPullFrom', () => {
   it.each(['delete', 'insert'])('retries failed archive replacement at %s without clearing the active seal (#3332)', async (stage) => {
     const { publisher, store } = await makePublisher();
     await seedShared(publisher, store);
-    const archive = `${contextGraphAssertionUri(CG, AGENT, NAME)}/_recovery_seal`;
+    const archive = `${contextGraphAssertionUri(CG, AGENT, NAME)}/_recovery_seal/swm`;
     const originalDelete = store.deleteByPatternWithoutCount.bind(store);
     const originalInsert = store.insert.bind(store);
     const fault = stage === 'delete'
@@ -693,7 +693,7 @@ describe('rootless assertionPullFrom', () => {
       .toEqual(new Set(finalized.publicQuads.map(key)));
 
     const sealSubject = contextGraphAssertionUri(CG, AGENT, NAME, subGraphName);
-    const recoverySubject = `${sealSubject}/_recovery_seal`;
+    const recoverySubject = `${sealSubject}/_recovery_seal/swm`;
     const recoveryPredicate = ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT;
     const subGraphPrivate = await store.query(
       `ASK { GRAPH <${contextGraphSubGraphPrivateUri(CG, subGraphName)}> {
@@ -730,7 +730,7 @@ describe('rootless assertionPullFrom', () => {
       } }`,
     );
     expect(sealed.type === 'boolean' && sealed.value).toBe(false);
-    const recoverySubject = `${sealSubject}/_recovery_seal`;
+    const recoverySubject = `${sealSubject}/_recovery_seal/swm`;
     const recoverySeal = await store.query(
       `ASK { GRAPH <${contextGraphPrivateUri(CG)}> {
         <${recoverySubject}> <${ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT}> ?root

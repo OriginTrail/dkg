@@ -134,6 +134,13 @@ it('reopens the same named marketplace asset after successive confirmed updates'
   expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(renewed));
   await agent.assertion.replacePublicDraft(cg, name, update, renewed);
   await agent.assertion.promote(cg, name);
+  // Reopening an unpublished update must retain the confirmed VM proof.
+  await agent.assertion.pullFrom(cg, name, 'swm', { onConflict: 'replace' });
+  expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(update));
+  await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
+  expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(renewed));
+  await agent.assertion.pullFrom(cg, name, 'swm', { onConflict: 'replace' });
+  expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(update));
   const before = await archive();
   const fail = vi.spyOn(agent.store, 'update').mockRejectedValueOnce(new Error('rejected transaction'));
   await expect(agent.assertion.replacePublicDraft(cg, name, renewed, renewed)).rejects.toThrow('rejected transaction');

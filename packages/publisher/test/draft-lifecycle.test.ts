@@ -1671,6 +1671,10 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(sealBefore).toEqual({ type: 'boolean', value: true });
 
     const expectedRecoveryError = { code: 'KA_PROMOTE_RECOVERY_REQUIRED' };
+    const replacement = [{ ...TRIPLES[0]!, graph: '', object: '"replacement"' }];
+    await expect(
+      publisher.assertionReplacePublicDraft(CG_ID, ASSERTION_NAME, AGENT, replacement),
+    ).rejects.toMatchObject(expectedRecoveryError);
     await expect(
       publisher.assertionWrite(CG_ID, ASSERTION_NAME, AGENT, [TRIPLES[0]!]),
     ).rejects.toMatchObject(expectedRecoveryError);
@@ -1705,6 +1709,14 @@ describe('Working Memory Assertion Lifecycle', () => {
       `ASK { GRAPH <${contextGraphMetaUri(CG_ID)}> { ` +
         `<${sealSubject}> <${ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT}> ?root } }`,
     )).toEqual(sealBefore);
+
+    await publisher.assertionPromote(CG_ID, ASSERTION_NAME, AGENT, {
+      publisherPeerId: PEER, confirmBeforeCommit: async () => ({ applied: true }),
+    });
+    await publisher.assertionReplacePublicDraft(CG_ID, ASSERTION_NAME, AGENT, replacement);
+    expect(await publisher.assertionQuery(CG_ID, ASSERTION_NAME, AGENT)).toMatchObject([
+      { subject: replacement[0]!.subject, object: '"replacement"' },
+    ]);
   });
 
   it('snapshots caller-owned private quads before waiting for the lifecycle lock', async () => {
@@ -3233,7 +3245,7 @@ describe('Working Memory Assertion Lifecycle', () => {
     await publisher.assertionDiscard(CG_ID, ASSERTION_NAME, AGENT);
 
     expect(await publisher.assertionQuery(CG_ID, ASSERTION_NAME, AGENT)).toHaveLength(0);
-    const recoverySubject = `${contextGraphAssertionUri(CG_ID, AGENT, ASSERTION_NAME)}/_recovery_seal`;
+    const recoverySubject = `${contextGraphAssertionUri(CG_ID, AGENT, ASSERTION_NAME)}/_recovery_seal/swm`;
     const archived = await store.query(
       `ASK { GRAPH <${contextGraphPrivateUri(CG_ID)}> { <${recoverySubject}> ?p ?o } }`,
     );

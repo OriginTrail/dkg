@@ -68,6 +68,7 @@ export function renderScopedAtomicModify(
   const update = `DELETE { ${scopes.map(s => s.pattern).join(' ')} } INSERT { ${blocks.join(' ')} }
     WHERE { { BIND(1 AS ?seed) } UNION { ${scopes.map(s => s.where).join(' } UNION { ')} } }`;
   if (Buffer.byteLength(update) > ATOMIC_ASSET_GROUP_MAX_UPDATE_BYTES) return null;
-  const writtenGraphs = [...new Set(writes.map(w => w.graph))];
-  return { update, writtenGraphs, graphs: [...new Set([...deletes.map(d => d.graph), ...writtenGraphs])] };
+  // A DELETE mutates its destination even without an INSERT for that graph.
+  const writtenGraphs = [...new Set([...deletes.map(d => d.graph), ...writes.map(w => w.graph)])];
+  return { update, writtenGraphs };
 }

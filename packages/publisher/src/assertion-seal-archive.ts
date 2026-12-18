@@ -7,8 +7,8 @@ import type { Quad } from '@origintrail-official/dkg-storage';
 export const sealPredicates = Object.freeze(Object.values(ASSERTION_SEAL_PREDICATES));
 const fields = new Set<string>(sealPredicates);
 
-/** The original slot can hold VM or pre-upgrade SWM. New replacement
- * transactions use a dedicated SWM slot so they never overwrite VM proof. */
+/** The original slot can hold VM or pre-upgrade SWM. All new SWM
+ * writes use a dedicated SWM slot so they never overwrite VM proof. */
 export function assertionSealArchive(contextGraphId: string, name: string, agentAddress: string, subGraphName?: string) {
   const graph = subGraphName
     ? contextGraphSubGraphPrivateUri(contextGraphId, subGraphName) : contextGraphPrivateUri(contextGraphId);
@@ -23,8 +23,8 @@ export function assertionSealArchive(contextGraphId: string, name: string, agent
     candidates(layer: 'swm' | 'vm') {
       return (layer === 'swm' ? [shared, original] : [original]).map(subject => ({ subject, graph }));
     },
-    plan(loaded: { subject: string; quads: Quad[] }, target: 'preserve' | 'vm' | 'swm') {
-      const subject = target === 'swm' || (target === 'preserve' && role(loaded.subject) === 'shared') ? shared : original;
+    plan(loaded: { subject: string; quads: Quad[] }, target: 'vm' | 'swm') {
+      const subject = target === 'swm' ? shared : original;
       if (loaded.subject === subject) return undefined;
       const quads = loaded.quads.filter(q => fields.has(q.predicate)).map(q => ({ ...q, graph, subject }));
       return { delete: { graph, subjects: [subject], predicates: sealPredicates }, insert: { graph, quads } };

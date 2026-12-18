@@ -128,16 +128,26 @@ describe('public offer draft replacement', () => {
     await restarted.assertionPromote(CG, NAME, AGENT);
   });
 
-  it.each([false, true])('restarts a previous-release pull-discard-recreate draft (tampered %s)', async tampered => {
+  it.each([
+    { legacy: true, tampered: true }, { legacy: true, tampered: false },
+    { legacy: false, tampered: true }, { legacy: false, tampered: false },
+  ])('reopens a discarded draft with its original reservation (legacy $legacy, tampered $tampered)', async ({ legacy, tampered }) => {
     const { publisher, store } = await makePublisher();
     const shared = await seedShared(publisher, store);
     const lifecycle = assertionLifecycleUri(CG, AGENT, NAME);
     await store.insert([q(lifecycle, DKG + 'swmCurrentAssertion',
       JSON.stringify(shared.merkleRoot.slice(2)), contextGraphMetaUri(CG))]);
-    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    if (legacy) await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    else await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"discard me"')]);
     await publisher.assertionDiscard(CG, NAME, AGENT);
     await publisher.assertionCreate(CG, NAME, AGENT);
-    await publisher.clearSwmShareComplete(CG, NAME, AGENT);
+    expect(await publisher.hasSwmShareComplete(CG, NAME, AGENT)).toBe(false);
+    if (legacy) {
+      // Simulate an older release retaining the seal in its only slot.
+      const old = contextGraphAssertionUri(CG, AGENT, NAME) + '/_recovery_seal';
+      await store.update(`WITH <${contextGraphPrivateUri(CG)}>
+        DELETE { <${old}/swm> ?p ?o } INSERT { <${old}> ?p ?o } WHERE { <${old}/swm> ?p ?o }`);
+    }
     const restarted = new DKGPublisher({ store, chain: new NoChainAdapter(),
       eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair() });
     const next = [q(ENTITY_3, SCHEMA, '"renewed"')];

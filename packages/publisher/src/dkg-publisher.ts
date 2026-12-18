@@ -6474,9 +6474,10 @@ export class DKGPublisher implements Publisher {
     name: string,
     agentAddress: string,
     loaded: { seal: AssertionSeal; subject: string; quads: Quad[] },
+    layer: 'swm' | 'vm',
     subGraphName?: string,
   ): Promise<Quad[]> {
-    const plan = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName).plan(loaded, 'preserve');
+    const plan = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName).plan(loaded, layer);
     if (!plan) return loaded.quads;
     for (const predicate of plan.delete.predicates) {
       await this.deleteStoreByPatternWithoutCount({ graph: plan.delete.graph, subject: plan.delete.subjects[0], predicate });
@@ -7856,9 +7857,7 @@ export class DKGPublisher implements Publisher {
       if (plan.requireUnsealed) await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress);
       await this.withWriteLocks([assertionAllocationLockKey(contextGraphId, agentAddress, undefined)], async () => {
         const draft = await this.prepareAssertionDraft(contextGraphId, name, agentAddress, undefined, { lifecycle, allocateKaNumber });
-        await commitPublicDraft(this.store, draft, next, plan.digest, {
-          source: plan.source, activeSubjects, archive,
-        }, generateAssertionWrittenMetadata({
+        await commitPublicDraft(this.store, draft, next, plan.digest, activeSubjects, plan.transition, generateAssertionWrittenMetadata({
           contextGraphId, agentAddress, assertionName: name, assertionGraph: draft.graphUri,
           quadCount: next.length, timestamp: new Date(),
         }, { provenanceEvents: this.provenanceEvents }));
@@ -7923,6 +7922,7 @@ export class DKGPublisher implements Publisher {
       name,
       agentAddress,
       selectedSeal,
+      sourceLayer,
       subGraphName,
     );
     await this.clearActiveAssertionSeal(contextGraphId, name, agentAddress, subGraphName);
@@ -8807,6 +8807,7 @@ export class DKGPublisher implements Publisher {
             name,
             agentAddress,
             loadedSeal,
+            'swm',
             subGraphName,
           );
           break;

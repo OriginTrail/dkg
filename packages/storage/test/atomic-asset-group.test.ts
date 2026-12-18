@@ -164,15 +164,22 @@ it('renders a scoped single MODIFY and tracks insert-only and delete-only graphs
     const plan = renderScopedAtomicModify([
       { graph: 'urn:meta', subjects: ['urn:asset:1'], predicates: ['urn:version'] },
     ], insert)!;
-    expect(plan.graphs).toEqual(['urn:meta', 'urn:data:1']);
-    expect(plan.writtenGraphs).toEqual(['urn:data:1']);
+    expect(plan.writtenGraphs).toEqual(['urn:meta', 'urn:data:1']);
     await store.update(plan.update);
     expect(await store.query(destinations)).toMatchObject({ bindings: [{ o: '"new"' }] });
-    await store.insert([unrelated, ...asset(1, 'old').metadataQuads]);
+    const survivors = [
+      unrelated,
+      { ...unrelated, subject: 'urn:asset:1', object: '"other predicate"' },
+      { ...unrelated, predicate: 'urn:version', object: '"other subject"' },
+    ];
+    await store.insert([...survivors, ...asset(1, 'old').metadataQuads]);
     await store.update(plan.update);
     const result = await store.query(destinations);
     if (result.type !== 'bindings') throw new Error('Expected bindings');
-    expect(result.bindings.map(row => row.o).sort()).toEqual(['"new"', '"retained"']);
+    expect(result.bindings).toHaveLength(4);
+    expect(result.bindings).toEqual(expect.arrayContaining([...survivors, ...insert[0]!.quads].map(
+      ({ graph: g, subject: s, predicate: p, object: o }) => ({ g, s, p, o }),
+    )));
     expect(() => renderScopedAtomicModify([{ graph: 'urn:meta', subjects: [] }], insert)).toThrow(/selector/);
     expect(() => renderScopedAtomicModify([], insert)).toThrow(/requires/);
   } finally { await store.close(); }
