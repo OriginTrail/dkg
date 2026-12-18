@@ -72,6 +72,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   570,000 triples a minute instead of 44,000 and empties about 138,000
   instead of 79,000. A write to a member graph can wait for about one
   batch while the job runs.
+- A read-graph build or removal sizes each batch by the time its own work
+  takes, no longer counting its wait for the read graph while writes to
+  the read graph's member graphs go first. On a node with steady writes,
+  that wait alone kept its batches small.
 
 ## [10.2.1] - 2026-12-14
 

@@ -178,8 +178,8 @@ export interface ReadGraphAdapterCapabilities {
    */
   readonly memberPages?: 'offset' | 'stream';
   /**
-   * The time one batch of a read-graph job should take on this engine (`ReadGraphBatching.targetBatchMs` in
-   * `./rebuild.ts`), where the job's own batching names none. Absent means the job's default. A batch grows only while
+   * The time one batch of a read-graph job should take on this engine (`ReadGraphBatching.targetBatchMs`), where the
+   * job's own batching names none. Absent, or not a positive number, means the job's default. A batch grows only while
    * it takes under a quarter of its target and halves when it takes longer, so an engine whose smallest batch takes
    * about that quarter declares a longer target: at the default its batches shrink to one member graph and stay there.
    */
@@ -215,6 +215,12 @@ export function readGraphCapabilitiesOf(store: unknown): ReadGraphAdapterCapabil
   if (typeof store !== 'object' || store === null || !('readGraphCapabilities' in store)) return undefined;
   const capabilities = (store as Partial<ReadGraphCapableAdapter>).readGraphCapabilities;
   return typeof capabilities === 'object' && capabilities !== null ? capabilities : undefined;
+}
+
+/** The batch target an adapter declares ({@link ReadGraphAdapterCapabilities.batchTargetMs}), where it is a positive number. */
+export function declaredBatchTargetMs(capabilities: ReadGraphAdapterCapabilities | undefined): number | undefined {
+  const ms = capabilities?.batchTargetMs;
+  return ms !== undefined && Number.isFinite(ms) && ms > 0 ? ms : undefined;
 }
 
 /**
