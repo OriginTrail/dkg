@@ -1738,7 +1738,7 @@ export interface ChainAdapter extends MarketplaceCapability {
      */
     readContextGraphStorageRange?(options: ContextGraphStorageRangeOptions): Promise<ContextGraphStorageRange>;
     /** Null means the endpoint cannot see the height. It proves no replacement. */
-    readContextGraphBlockHash?(blockNumber: number, signal?: AbortSignal): Promise<string | null>;
+    readContextGraphBlockHash?(blockNumber: number, signal?: AbortSignal, page?: { height: number; hash: string }): Promise<string | null>;
     /** Re-read a fork replacement at the exact canonical page hash. */
     readCanonicalContextGraphStorageEntry?(
       id: bigint, blockHash: string, signal?: AbortSignal,

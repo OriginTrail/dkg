@@ -37,7 +37,7 @@ export async function proveContextGraphReplacement(
 /** An RPC which lags the saved height cannot establish a different hash.
  * Reuse the previous-height read for every slot of one enumeration page. */
 export async function compareSavedAnchor(
-  chain: ChainAdapter, saved: ContextGraphStorageDiscoveryRecord, height: number,
+  chain: ChainAdapter, saved: ContextGraphStorageDiscoveryRecord, height: number, hash: string,
   hashes: Map<number, Promise<string | null>>, signal?: AbortSignal,
 ): Promise<'same' | 'replaced' | 'unknown'> {
   if (!saved.observedAtHash || saved.observedAtBlock === height) return 'same';
@@ -47,7 +47,7 @@ export async function compareSavedAnchor(
   const blockNumber = saved.observedAtBlock;
   let read = hashes.get(blockNumber);
   if (!read) {
-    read = chain.readContextGraphBlockHash(blockNumber, signal).catch(() => null);
+    read = chain.readContextGraphBlockHash(blockNumber, signal, { height, hash }).catch(() => null);
     hashes.set(blockNumber, read);
   }
   const blockHash = (await read)?.toLowerCase();

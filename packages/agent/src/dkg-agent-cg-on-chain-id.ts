@@ -163,7 +163,7 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     // Discovery's facts answer offline. The live `ContextGraphCreated` event
     // alone does not say whether the graph is still active, so read then too.
     const known = this.onChainContextGraphFacts.get(onChainId);
-    if (known === undefined || known.active === null) {
+    if (known === undefined || known.active === null || this.contextGraphStorageDiscovery?.hasPendingReplacement(onChainId)) {
       const read = await this.readContextGraphStorageIdOnDemand(onChainId, options);
       if (read.kind === 'unavailable' && read.identityConflict) {
         return { kind: 'unavailable', onChainId, detail: read.detail };
@@ -291,7 +291,9 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
     const flights = onChainIdReadFlightsOf(this);
     let flight = flights.get(onChainId);
     if (flight === undefined) {
-      const started: Promise<OnDemandStorageRead> = this.readContextGraphStorageIdDetached(onChainId)
+      const lifetime = this.workLifetime;
+      if (lifetime.closed) return { kind: 'unavailable', detail: 'Agent stopped' };
+      const started: Promise<OnDemandStorageRead> = lifetime.track(this.readContextGraphStorageIdDetached(onChainId, lifetime.signal))
         .finally(() => {
           if (flights.get(onChainId) === started) flights.delete(onChainId);
         });
@@ -326,6 +328,7 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
    */
   async readContextGraphStorageIdDetached(this: DKGAgent, onChainId: string, lifetime?: AbortSignal): Promise<OnDemandStorageRead> {
     const read = this.chain.readContextGraphStorageRange!;
+    if (lifetime?.aborted) return { kind: 'unavailable', detail: 'Agent stopped' };
     const previous = this.onChainContextGraphFacts.get(onChainId);
     const fork = this.contextGraphForks.get(onChainId);
     try {

@@ -201,7 +201,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
           if (unchanged()) return { isNew: false, changed: false, checkpoint: 'verified' };
         }
         const continuity = admission === 'verify' && saved
-          ? await compareSavedAnchor(chain, saved, record.observedAtBlock, anchor.hashes, anchor.signal)
+          ? await compareSavedAnchor(chain, saved, record.observedAtBlock, anchor.blockHash, anchor.hashes, anchor.signal)
           : 'replaced';
         if (continuity === 'unknown' || !unchanged()
           || (continuity === 'same' && saved && saved.observedAtBlock > record.observedAtBlock)) {

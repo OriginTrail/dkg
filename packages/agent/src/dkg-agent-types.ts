@@ -919,6 +919,8 @@ export interface SelectedVmReconcileCursorStore {
  * redeploy therefore cannot reuse progress from an unrelated VM inventory.
  */
 export interface SelectedVmReconcileCursorRecord {
+  /** On non-enumerable stores, missing or older tokens restart replaced slots at zero. */
+  forkId?: string;
   deploymentId: string;
   contextGraphId: string;
   onChainContextGraphId: string;

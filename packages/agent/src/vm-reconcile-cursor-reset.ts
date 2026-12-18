@@ -125,3 +125,17 @@ export async function resetReplacedGraphProgress<T>({
     for (const end of release) end();
   }
 }
+
+/** A missing or stale local watermark always permits a full inventory replay. */
+export async function loadSelectedWatermark(
+  store: SelectedVmReconcileCursorStore | undefined, deploymentId: string,
+  id: string, slot: string, nameHash: string, forkId?: string,
+): Promise<number> {
+  if (!store?.saveSelectedVmReconcileCursor) return 0;
+  try {
+    const row = await store.loadSelectedVmReconcileCursor?.(deploymentId, id, slot);
+    return row?.deploymentId === deploymentId && row.contextGraphId === id
+      && row.onChainContextGraphId === slot && row.nameHash === nameHash && row.forkId === forkId
+      && Number.isSafeInteger(row.watermark) && row.watermark >= 0 ? row.watermark : 0;
+  } catch { return 0; }
+}

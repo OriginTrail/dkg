@@ -1,4 +1,4 @@
-import { resetDormantBinding, saveSelectedCursor, cursorResolutionGuard, cursorResetPending } from './vm-reconcile-cursor-reset.js';
+import { resetDormantBinding, loadSelectedWatermark, saveSelectedCursor, cursorResolutionGuard, cursorResetPending } from './vm-reconcile-cursor-reset.js';
 import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -4878,28 +4878,17 @@ export class SwmHostModeMethods extends DKGAgentBase {
     }
     const deploymentId = requireVmReconcileDeploymentId(this.chain.deploymentId);
     const onChainId = resolved.toString();
+    const forkId = this.config.selectedVmReconcileCursorStore?.listSelectedVmCursorIds
+      ? undefined : this.contextGraphStorageDiscovery?.slotForkId(onChainId);
     let selectedState = this.selectedVmReconcileCursors.get(localCgId);
     if (
       selectedState?.record.deploymentId !== deploymentId
       || selectedState.record.onChainContextGraphId !== onChainId
       || selectedState.record.nameHash !== nameHash
+      || selectedState.record.forkId !== forkId
     ) {
-      let watermark = 0;
-      try {
-        const cursors = this.config.selectedVmReconcileCursorStore;
-        const persisted = cursors?.saveSelectedVmReconcileCursor && await cursors.loadSelectedVmReconcileCursor?.(deploymentId, localCgId, onChainId);
-        if (
-          persisted?.deploymentId === deploymentId
-          && persisted.contextGraphId === localCgId
-          && persisted.onChainContextGraphId === onChainId
-          && persisted.nameHash === nameHash
-          && Number.isSafeInteger(persisted.watermark)
-          && persisted.watermark >= 0
-        ) watermark = persisted.watermark;
-      } catch {
-        // Durable progress is an optimization, not binding authority. A broken
-        // row safely falls back to a complete chain-inventory scan from zero.
-      }
+      const watermark = await loadSelectedWatermark(this.config.selectedVmReconcileCursorStore,
+        deploymentId, localCgId, onChainId, nameHash, forkId);
       if (!isCurrent() || !this.isRfc64SelectedVmReconcileTargetAllowed(localCgId)) {
         throw new VmReconcileQueueClosedError();
       }
@@ -4908,6 +4897,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           deploymentId,
           contextGraphId: localCgId,
           onChainContextGraphId: onChainId,
+          ...(forkId && { forkId }),
           nameHash,
           watermark,
         },
@@ -5147,6 +5137,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const previous = target.cursor.watermark;
     if (target.kind === 'rfc64-selected') {
       const nextRecord: SelectedVmReconcileCursorRecord = {
+        ...(target.selectedState.record.forkId && { forkId: target.selectedState.record.forkId }),
         deploymentId: target.deploymentId,
         contextGraphId: localCgId,
         onChainContextGraphId: target.onChainId,

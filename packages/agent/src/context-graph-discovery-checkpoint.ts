@@ -46,6 +46,7 @@ export function encodeCheckpoint(checkpoint: CheckpointV1): unknown {
         observedAtBlock: record.observedAtBlock,
         ...(record.observedAtHash && { observedAtHash: record.observedAtHash }),
         ...(record.forkFenced ? { forkFenced: true } : {}),
+        ...(record.forkId && { forkId: record.forkId }),
       })),
   };
 }
@@ -104,6 +105,7 @@ function decodeRecord(candidate: unknown): ContextGraphStorageDiscoveryRecord | 
     return undefined;
   }
   if (r.observedAtHash !== undefined && (typeof r.observedAtHash !== 'string' || !LOWER_BYTES32.test(r.observedAtHash))) return undefined;
+  if (r.forkId !== undefined && (!r.forkFenced || typeof r.forkId !== 'string' || !/^[a-f0-9-]{36}$/.test(r.forkId))) return undefined;
   if (!isNonNegativeSafeInteger(r.observedAtBlock) || (r.forkFenced !== undefined && r.forkFenced !== true)) return undefined;
   return Object.freeze({
     contextGraphId: r.contextGraphId,
@@ -117,6 +119,7 @@ function decodeRecord(candidate: unknown): ContextGraphStorageDiscoveryRecord | 
     observedAtBlock: r.observedAtBlock as number,
     ...(typeof r.observedAtHash === 'string' && { observedAtHash: r.observedAtHash }),
     ...(r.forkFenced ? { forkFenced: true as const } : {}),
+    ...(typeof r.forkId === 'string' && { forkId: r.forkId }),
   });
 }
 

@@ -572,7 +572,8 @@ it('checks continuity on a taller identical replacement before overwriting the s
   chain.advanceBlock();
   const history = vi.spyOn(chain, 'readContextGraphBlockHash');
   await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
-  expect(history).toHaveBeenCalledWith(page.anchorBlockNumber, undefined);
+  expect(history).toHaveBeenCalledWith(page.anchorBlockNumber, undefined,
+    { height: page.anchorBlockNumber + 1, hash: expect.any(String) });
   expect(cursor().watermark).toBe(0);
   expect(await store.load()).toMatchObject({ entries: [{ observedAtBlock: page.anchorBlockNumber + 1, forkFenced: true }] });
 });
@@ -662,8 +663,49 @@ it('keeps numeric resolution unavailable during a failed rename reset, without c
   Reflect.get(chain, 'contextGraphs').get(BigInt(slot)).nameHash = nameHash;
   save.mockRejectedValueOnce(new Error('pause rename'));
   await expect(node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 })).rejects.toThrow('pause rename');
-  expect(await node.resolveContextGraphOnChainIdReference(ref)).toMatchObject({ kind: 'unavailable' });
   expect(node.lookupContextGraphOnChainIdReference(ref)).toEqual(before);
-  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  save.mockRejectedValueOnce(new Error('retry later'));
+  expect(await node.resolveContextGraphOnChainIdReference(ref)).toMatchObject({ kind: 'unavailable' });
   expect(await node.resolveContextGraphOnChainIdReference(ref)).toMatchObject({ kind: 'resolved', contextGraphId: nameHash });
+});
+
+it('does not carry a retired cursor across deselection in a load/save-only SDK store', async () => {
+  const { node, boot, id, cursor, store } = await setup(true);
+  const config = Reflect.get(node, 'config');
+  config.rfc64CatalogExecutionPlan = { ...config.rfc64CatalogExecutionPlan, selectedAuthority: {} };
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(cursor().watermark).toBe(19);
+  const reopenedWatermark = async () => {
+    const reopened = await boot();
+    vi.spyOn(reopened, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
+    return (await reopened.resolveSelectedVmReconcileTarget(id, () => true)).watermarkBefore;
+  };
+  expect(await reopenedWatermark()).toBe(0);
+  const forkId = (await store.load() as { entries: { forkId?: string }[] }).entries[0]!.forkId;
+  expect(forkId).toBeTruthy();
+  Object.assign(cursor(), { forkId, watermark: 6 });
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(await reopenedWatermark()).toBe(6);
+});
+
+it('drains a blocked SDK proof without admitting it after shutdown', async () => {
+  const { node, chain, retired, store, cursor } = await setup(true);
+  const proof = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry');
+  proof.mockRejectedValueOnce(new ContextGraphLiveAuthorityUnsupportedError('pending'));
+  await node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  const pending = await store.load();
+  const original = chain.readCanonicalContextGraphStorageEntry.bind(chain);
+  let resume!: () => void;
+  const held = new Promise<void>(resolve => { resume = resolve; });
+  proof.mockImplementationOnce(async (id, hash) => { await held; return original(id, hash); });
+  const result = node.resolveContextGraphOnChainIdReference('#' + retired.contextGraphId);
+  const lifetime = Reflect.get(node, 'workLifetime');
+  try {
+    await vi.waitFor(() => expect(proof).toHaveBeenCalledTimes(2));
+    lifetime.close();
+    expect((await result).kind).toBe('unavailable');
+    expect(lifetime.physicalRuns.size).toBeGreaterThan(0);
+  } finally { resume(); await lifetime.drain(); }
+  expect(await store.load()).toEqual(pending);
+  expect(cursor().watermark).toBe(19);
 });

@@ -78,6 +78,8 @@ export function createInMemoryContextGraphStorageDiscoveryStore(): ContextGraphS
 export interface ContextGraphStorageDiscoveryRecord extends ContextGraphStorageEntry {
   /** A height rollback was proven for this slot. Creation events alone cannot replace it. */
   readonly forkFenced?: true;
+  /** Stable across ordinary refreshes, new on each proven replacement. */
+  readonly forkId?: string;
   readonly observedAtHash?: string;
   readonly observedAtBlock: number;
 }
@@ -377,6 +379,10 @@ export class ContextGraphStorageDiscovery {
     return this.checkpoint?.pending.has(id) === true;
   }
 
+  slotForkId(id: string) {
+    return this.checkpoint?.entries.get(id)?.forkId;
+  }
+
   slotEvidence(id: string, blockHash: string) {
     return { blockHash, pending: this.checkpoint?.pending.has(id), saved: this.checkpoint?.entries.get(id) };
   }
@@ -447,7 +453,8 @@ export class ContextGraphStorageDiscovery {
       const existing = entries.get(record.contextGraphId);
       if (result.checkpoint === 'replace' || !existing || existing.observedAtBlock <= record.observedAtBlock) {
         entries.set(record.contextGraphId, result.checkpoint === 'replace' || existing?.forkFenced
-          ? Object.freeze({ ...record, forkFenced: true as const }) : record);
+          ? Object.freeze({ ...record, forkFenced: true as const,
+            forkId: result.checkpoint === 'replace' ? crypto.randomUUID() : existing?.forkId }) : record);
       }
     }
     // Cancellation after local work leaves the page unsaved on purpose: the
