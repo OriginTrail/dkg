@@ -6214,8 +6214,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           },
         );
         if (result.insertedMetaTriples > 0 || result.insertedDataTriples > 0) {
-          this.eventBus?.emit(DKGEvent.MEMORY_GRAPH_CHANGED, {
-            contextGraphId: item.contextGraphId, layers: ['swm'], operation: 'shared_memory_sync', source: 'sync', refreshOnly: true,
+          this.eventBus?.emit(DKGEvent.MEMORY_GRAPH_REFRESH, {
+            contextGraphId: item.contextGraphId, layers: ['swm'], operation: 'shared_memory_sync', source: 'sync',
             counts: { triples: result.insertedDataTriples },
           });
         }
