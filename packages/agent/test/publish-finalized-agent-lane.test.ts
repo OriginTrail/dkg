@@ -177,6 +177,9 @@ describe('DKGAgent publishFromFinalizedAssertion agent lane', () => {
       return ethers.TypedDataEncoder.hash(data.domain, data.types, data.message);
     };
     await expect(agent.publishFromFinalizedAssertion(CG, NAME, {
+      agentAddress: AGENT_B, expectedAuthorDigest: undefined,
+    })).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+    await expect(agent.publishFromFinalizedAssertion(CG, NAME, {
       agentAddress: AGENT_B, expectedAuthorDigest: signed(MERKLE, AGENT_B),
     })).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
     await expect(agent.publishFromFinalizedAssertion(CG, NAME, {

@@ -49,12 +49,22 @@ export interface KaPublishOptions {
   publisherNodeIdentityId?: bigint;
 }
 
-/** The exact post-create command. Never includes the signed create payload. */
-export interface KaPublishIntent {
+interface PublishScope {
+  readonly contextGraphId: string;
   readonly kaName: string;
-  readonly args: readonly string[];
-  readonly reservedKaId?: bigint;
+  readonly subGraphName?: string;
+  readonly publishEpochs?: number;
+  readonly publisherNodeIdentityId?: bigint;
 }
+
+/** Only a pinned reservation can be resumed after interruption. */
+export interface KaPublishIntent extends PublishScope {
+  readonly kind: 'signed';
+  readonly author: string;
+  readonly digest: string;
+  readonly reservedKaId: bigint;
+}
+type Prepared = KaPublishIntent | (PublishScope & { readonly kind: 'unsigned' });
 
 export class KaPublishCommandError extends Error implements CliResult {
   readonly code: number;
@@ -86,20 +96,31 @@ export async function runKaPublishLifecycle(
   cwd: string, contextGraphId: string, inputFile: string, opts: KaPublishOptions = {},
   signal?: AbortSignal,
 ): Promise<PublishResult> {
-  const intent = await prepareKaPublish(runCli, cwd, contextGraphId, inputFile, opts, signal);
+  const prepared = await stage(runCli, cwd, contextGraphId, inputFile, opts, signal);
+  const intent = prepared.kind === 'signed' ? prepared : undefined;
   if (signal?.aborted) {
-    throw new KaPublishCommandError('publish', intent.kaName, { code: -1, stdout: '', stderr: '' },
+    throw new KaPublishCommandError('publish', prepared.kaName, { code: -1, stdout: '', stderr: '' },
       intent, 'not-submitted', signal.reason);
   }
-  return resumeKaPublish(runCli, intent);
+  return submit(runCli, prepared);
 }
 
-/** Stage and share once. The returned command can be inspected before submission. */
+/** Explicit preparation is available only for resumable signed publications. */
 export async function prepareKaPublish(
   runCli: (args: string[]) => Promise<CliResult>,
   cwd: string, contextGraphId: string, inputFile: string, opts: KaPublishOptions = {},
   signal?: AbortSignal,
 ): Promise<KaPublishIntent> {
+  if (!opts.preSignedAuthorAttestation) throw new Error('Preparing a resumable publish requires a signed author attestation');
+  const prepared = await stage(runCli, cwd, contextGraphId, inputFile, opts, signal);
+  if (prepared.kind !== 'signed') throw new Error('Missing signed reservation');
+  return prepared;
+}
+
+async function stage(
+  runCli: (args: string[]) => Promise<CliResult>,
+  cwd: string, contextGraphId: string, inputFile: string, opts: KaPublishOptions, signal?: AbortSignal,
+): Promise<Prepared> {
   signal?.throwIfAborted();
   if ('extraArgs' in opts || 'createArgs' in opts || 'publishArgs' in opts) throw new Error('Use typed options for graph scope');
   if (opts.subGraphName !== undefined && !opts.subGraphName.trim()) throw new Error('Empty subgraph name');
@@ -109,11 +130,7 @@ export async function prepareKaPublish(
   const { preSignedAuthorAttestation, publisherNodeIdentityId, publishEpochs } = opts;
   const attestation = parsePreSignedAuthorAttestation(preSignedAuthorAttestation, cwd);
   const createArgs = attestation ? ['--json', '--pre-signed-author-attestation', JSON.stringify(attestation)] : [];
-  const publishArgs = [
-    ...(attestation ? ['--selected-author-agent-address', attestation.address] : []),
-    ...(publishEpochs === undefined ? [] : ['--publish-epochs', String(publishEpochs)]),
-    ...(publisherNodeIdentityId === undefined ? [] : ['--publisher-node-identity-id', String(publisherNodeIdentityId)]),
-  ];
+  const target = { contextGraphId, kaName, subGraphName: opts.subGraphName, publishEpochs, publisherNodeIdentityId };
   const created = await runCli([
     'ka', 'create', kaName,
     '--context-graph-id', contextGraphId,
@@ -126,32 +143,47 @@ export async function prepareKaPublish(
     const { authorDigest } = parseLastJsonBlock(created.stdout, 'ka create');
     if (typeof authorDigest !== 'string' || !/^0x[0-9a-f]{64}$/.test(authorDigest))
       throw new Error('Signed create did not return an author digest. Refusing to publish.');
-    publishArgs.push('--expected-author-digest', authorDigest);
+    return Object.freeze({
+      ...target, kind: 'signed', author: attestation.address, digest: authorDigest,
+      reservedKaId: BigInt(attestation.reservedKaId),
+    });
   }
-  return Object.freeze({
-    kaName,
-    args: Object.freeze(['ka', 'publish', kaName, '--context-graph-id', contextGraphId, ...scope, ...publishArgs, '--json']),
-    ...(attestation && { reservedKaId: BigInt(attestation.reservedKaId) }),
-  });
+  return Object.freeze({ ...target, kind: 'unsigned' });
 }
 
 /** After an unknown outcome, inspect the reservation before explicitly retrying. */
 export async function resumeKaPublish(
   runCli: (args: string[]) => Promise<CliResult>, intent: KaPublishIntent,
 ): Promise<PublishResult> {
+  if (intent?.kind !== 'signed' || !intent.author || typeof intent.reservedKaId !== 'bigint'
+    || !/^0x[0-9a-f]{64}$/.test(intent.digest)) throw new Error('A signed reservation is required to resume publication');
+  return submit(runCli, intent);
+}
+
+async function submit(runCli: (args: string[]) => Promise<CliResult>, prepared: Prepared): Promise<PublishResult> {
+  const { kaName, contextGraphId, subGraphName, publishEpochs, publisherNodeIdentityId } = prepared;
+  const intent = prepared.kind === 'signed' ? prepared : undefined;
   let published: CliResult = { code: -1, stdout: '', stderr: '' };
   try {
-    published = await runCli([...intent.args]);
+    published = await runCli([
+      'ka', 'publish', kaName, '--context-graph-id', contextGraphId,
+      ...(subGraphName === undefined ? [] : ['--sub-graph-name', subGraphName]),
+      ...(intent ? ['--selected-author-agent-address', intent.author] : []),
+      ...(publishEpochs === undefined ? [] : ['--publish-epochs', String(publishEpochs)]),
+      ...(publisherNodeIdentityId === undefined ? [] : ['--publisher-node-identity-id', String(publisherNodeIdentityId)]),
+      ...(intent ? ['--expected-author-digest', intent.digest] : []),
+      '--json',
+    ]);
     if (published.code === 0) {
       const result = expectPublishSuccess(published.stdout);
-      if (intent.reservedKaId !== undefined && result.kaId !== intent.reservedKaId)
+      if (intent && result.kaId !== intent.reservedKaId)
         throw new Error('ka publish returned a different KA than the signed reservation');
       return result;
     }
   } catch (cause) {
-    throw new KaPublishCommandError('publish', intent.kaName, published, intent, 'unknown', cause);
+    throw new KaPublishCommandError('publish', kaName, published, intent, 'unknown', cause);
   }
-  throw new KaPublishCommandError('publish', intent.kaName, published, intent);
+  throw new KaPublishCommandError('publish', kaName, published, intent);
 }
 
 function expectPublishSuccess(raw: string): PublishResult {

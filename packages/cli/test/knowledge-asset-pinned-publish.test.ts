@@ -46,6 +46,7 @@ describe('signed creation through pinned publication', () => {
       prepareDurableShare: agent.assertion.prepareDurableShare.bind(agent.assertion),
       write: agent.assertion.write.bind(agent.assertion), finalize: agent.assertion.finalize.bind(agent.assertion) },
       { resolveAgentByToken: (token: string) => token === 'pinned' ? wallet.address : undefined,
+        resolveSignedFinalizeAuthor: agent.resolveSignedFinalizeAuthor.bind(agent),
         publishFromFinalizedAssertion: agent.publishFromFinalizedAssertion.bind(agent) },
       scoped ? { requestAgentAddress: wallet.address, requestToken: 'pinned' } : {});
     const previous = buildAuthorAttestationTypedData({

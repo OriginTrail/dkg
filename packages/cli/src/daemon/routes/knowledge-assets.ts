@@ -371,30 +371,19 @@ async function resolveFinalizeStorageLane(
     ?? finalizeOptions.preSignedAuthorAttestation?.address;
   if (!explicitAuthorLane) return {};
 
-  const history = agent.assertion?.history;
-  if (typeof history !== "function") return {};
-
-  const subGraphName =
-    typeof finalizeOptions.subGraphName === "string"
-      ? finalizeOptions.subGraphName
-      : undefined;
-  const baseOptions = subGraphName ? { subGraphName } : {};
-
+  const subGraphName = typeof finalizeOptions.subGraphName === "string" ? finalizeOptions.subGraphName : undefined;
   const signed = finalizeOptions.preSignedAuthorAttestation;
   if (signed) {
-    // history resolves legacy checksum spellings. Preserve that exact writer
-    // when retrying the signed reservation, even beside a default-lane seal.
-    const stored = await history.call(agent.assertion, contextGraphId, name, {
-      ...baseOptions, agentAddress: tokenLane.agentAddress ?? signed.address,
-    });
-    if (stored && isSameAgentAddress(stored.agentAddress, signed.address)
-      && stored.kaNumber === BigInt.asUintN(96, signed.reservedKaId).toString()
-      && (signed.reservedKaId >> 96n) === BigInt(signed.address)) {
-      return { agentAddress: stored.agentAddress };
+    const stored = await agent.resolveSignedFinalizeAuthor(contextGraphId, name, signed, subGraphName);
+    if (stored && (!tokenLane.agentAddress || isSameAgentAddress(tokenLane.agentAddress, stored))) {
+      return { agentAddress: stored };
     }
     return tokenLane;
   }
 
+  const history = agent.assertion?.history;
+  if (typeof history !== "function") return {};
+  const baseOptions = subGraphName ? { subGraphName } : {};
   let defaultHistory: unknown;
   try {
     defaultHistory = await history.call(agent.assertion, contextGraphId, name, baseOptions);
@@ -495,7 +484,7 @@ function resolveInlineVmPublishOptions(
 }
 
 type StandalonePublishRequest = {
-  options: NormalizedFinalizedPublishOptions;
+  options: NormalizedFinalizedPublishOptions & ({ expectedAuthorDigest: string } | { expectedAuthorDigest?: never });
   author: { callerAgentAddress?: string; selectedAuthorAgentAddress?: string };
 };
 
@@ -514,7 +503,10 @@ function resolveStandaloneVmPublishRequest(
   ctx: RequestContext,
   source: Record<string, unknown>,
   callerAgentAddress: string | undefined,
+  verb: 'publish' | 'publish-pinned' | 'publish-async',
 ): StandalonePublishRequest | null {
+  const pin = resolveAuthorPin(ctx, source.expectedAuthorDigest, source.options, verb === 'publish-pinned');
+  if (pin === null) return null;
   if (!validateFinalizedAssertionPublishShape(source, ctx.res)) return null;
   const raw = source.options;
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -537,7 +529,7 @@ function resolveStandaloneVmPublishRequest(
   if (!selected.ok) return null;
   const author = { ...publishCallerHintLane(callerAgentAddress),
     ...(selected.value === undefined ? {} : { selectedAuthorAgentAddress: selected.value }) };
-  return { options, author };
+  return { options: pin === undefined ? options : { ...options, expectedAuthorDigest: pin }, author };
 }
 
 const SELECTED_AUTHOR_FIELD = "selectedAuthorAgentAddress";
@@ -1417,8 +1409,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
             operatorActionRequired: publisherAvailability.operatorActionRequired,
           });
         }
-        if (resolveAuthorPin(ctx, parsed.expectedAuthorDigest, parsed.options) === null) return;
-        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress);
+        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress, verb);
         if (request === null) return;
         admissionOptions = {
           ...request.options,
@@ -1472,11 +1463,8 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       try {
         // Validate the request shape + normalize options BEFORE the publish (PR
         // #971): this is a standalone request, so a 400 here mutates nothing.
-        const pin = resolveAuthorPin(ctx, parsed.expectedAuthorDigest, parsed.options, verb === 'publish-pinned');
-        if (pin === null) return;
-        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress);
+        const request = resolveStandaloneVmPublishRequest(ctx, parsed, writePreflightCallerAgentAddress, verb);
         if (request === null) return;
-        const opts = request.options;
         // #1116: registration moved from seal-time to publish-time, but it must
         // run AFTER the local preconditions, not before — otherwise a doomed
         // publish (not finalized / nothing in SWM) would burn registration gas
@@ -1488,8 +1476,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // transparently register and retry (idempotent). All other errors
         // propagate to the precondition/500 mapping below unchanged.
         let pub: FinalizedPublishResult;
-        const publishOptions = { subGraphName, ...opts, ...request.author,
-          ...(pin === undefined ? {} : { expectedAuthorDigest: pin }) };
+        const publishOptions = { subGraphName, ...request.options, ...request.author };
         try {
           pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, publishOptions);
         } catch (firstErr: any) {

@@ -148,7 +148,7 @@ describe('knowledge asset author-errors', () => {
           eip712Digest: `0x${'12'.repeat(32)}`,
         };
       },
-    });
+    }, { resolveSignedFinalizeAuthor: async () => undefined });
 
     const res = await post('wm/finalize', {
       contextGraphId: CG_ID,

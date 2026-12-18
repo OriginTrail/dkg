@@ -59,9 +59,21 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     if (!(failure instanceof KaPublishCommandError)) throw failure;
     expect(failure.step).toBe('publish');
     expect(failure.code).toBe(1);
+    expect(failure.intent).toBeUndefined();
     expect(JSON.parse(failure.stdout)).toEqual(PENDING_OBLIGATION);
     expect(failure.stderr).toContain('observation');
   }, 60_000);
+
+  it('does not offer a resume path for an unsigned draft that could be replaced', async () => {
+    const commands: string[] = [];
+    const run = async (args: string[]) => {
+      commands.push(args[1]!);
+      return { code: 0, stdout: '{}', stderr: '' };
+    };
+    await expect(prepareKaPublish(run, dkgHome, 'cg', 'paper.nt')).rejects.toThrow('signed');
+    await expect(resumeKaPublish(run, { kind: 'unsigned' } as never)).rejects.toThrow('signed');
+    expect(commands).toEqual([]);
+  });
 
   it('refuses signed publication when an older daemon omits the digest', async () => {
     const steps: string[] = [];
@@ -89,16 +101,27 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     expect(failure.outcome).toBe('not-submitted');
     expect(calls).toHaveLength(1);
     const { intent } = failure;
-    expect(intent.args).toEqual(['ka', 'publish', calls[0]![2], '--context-graph-id', 'attested',
+    expect(intent).toEqual({ kind: 'signed', kaName: calls[0]![2], contextGraphId: 'attested', subGraphName: 'notes',
+      reservedKaId: BigInt(PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId), author: PRE_SIGNED_AUTHOR_ATTESTATION.address,
+      digest: authorDigest });
+    const expected = ['ka', 'publish', calls[0]![2], '--context-graph-id', 'attested',
       '--sub-graph-name', 'notes', '--selected-author-agent-address', PRE_SIGNED_AUTHOR_ATTESTATION.address,
-      '--expected-author-digest', authorDigest, '--json']);
+      '--expected-author-digest', authorDigest, '--json'];
     await resumeKaPublish(async args => {
       calls.push(args);
       const stdout = JSON.stringify({ status: 'confirmed', kaId: PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId });
       return { code: 0, stdout, stderr: '' };
     }, intent);
     expect(calls.map(args => args[1])).toEqual(['create', 'publish']);
-    expect(calls[1]).toEqual(intent.args);
+    expect(calls[1]).toEqual(expected);
+    const failed = { code: 2, stdout: 'receipt unknown', stderr: 'disconnected' };
+    const error = await resumeKaPublish(async args => {
+      expect(args).toEqual(expected);
+      return failed;
+    }, intent).catch((cause: unknown) => cause);
+    if (!(error instanceof KaPublishCommandError)) throw error;
+    expect(error.intent).toBe(intent);
+    expect(error).toMatchObject({ ...failed, step: 'publish', outcome: 'unknown' });
     const timeout = new Error('timeout');
     await expect(resumeKaPublish(async () => { throw timeout; }, intent)).rejects.toMatchObject({
       intent, outcome: 'unknown', cause: timeout,

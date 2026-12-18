@@ -378,14 +378,11 @@ export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
 }
 
 /** Select the tracked ABI by Hub name unless a suite needs a composite interface. */
-export function contractAt(state: ContractState, name: CachedContractName): ethers.Contract;
+export function contractAt(state: ContractState, name: TrackedContractName): ethers.Contract;
 export function contractAt(state: ContractState, name: string, abi: ethers.Interface | ethers.InterfaceAbi): ethers.Contract;
 export function contractAt(state: ContractState, ...args:
-  [CachedContractName] | [string, ethers.Interface | ethers.InterfaceAbi]
+  [TrackedContractName] | [string, ethers.Interface | ethers.InterfaceAbi]
 ): ethers.Contract {
-  if (args.length === 1 && !Object.hasOwn(BOOTSTRAP, args[0])) {
-    throw new Error(`${args[0]} is not cached by bootstrap. Resolve it separately before binding.`);
-  }
   const addr = state.addrs[args[0]];
   if (!addr || addr === ethers.ZeroAddress) throw new Error(`contract ${args[0]} not resolved (not in Hub / not deployed)`);
   return args.length === 1 ? bindTrackedContract(state.provider, args[0], addr)
