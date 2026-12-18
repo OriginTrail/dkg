@@ -3,7 +3,6 @@ import { composeGraphEnumerationVisibility } from './graph-enumeration-visibilit
 import { parseIntTerm, stripIri, stripLiteral } from "./changelog-terms.js";
 import type { AtomicAssetReplacement } from './atomic-asset-group.js';
 import { dispatchSubjectProjection, PreparedSubjectProjection } from './subject-projection.js';
-import { ownsGuardStage } from './bounded-graph-guards.js';
 import { ChangelogReservedGraphs } from './changelog-reserved-graphs.js';
 import { assertSubjectAndInsertPayload } from './atomic-subject-insert.js';
 import { randomUUID } from 'node:crypto';
@@ -383,9 +382,6 @@ export class ChangelogStore implements TripleStoreDecorator, ChangelogReader, So
 
   async dropGraph(graphUri: string, options?: QueryOptions): Promise<void> {
     if (!this.enabled) return this.inner.dropGraph(graphUri, options);
-    if (ownsGuardStage(options, graphUri)) {
-      return this.runExclusiveMutation('dropGraph', options, scoped => this.inner.dropGraph(graphUri, scoped));
-    }
     // Dropping the reserved plane through the public API would delete the log
     // with no trace; only internal maintenance (chain-reset, which bypasses this
     // decorator) may wipe it.
@@ -561,9 +557,6 @@ export class ChangelogStore implements TripleStoreDecorator, ChangelogReader, So
     if (!this.enabled) return this.inner.update(sparql, options);
     // Reject BEFORE the mutation runs so it never touches the reserved plane.
     this.reservedGuard.assertNoReservedRef(sparql, 'update');
-    if (options?.touchedGraphs?.length === 1 && ownsGuardStage(options, options.touchedGraphs[0]!)) {
-      return this.runExclusiveMutation('update', options, scoped => this.inner.update!(sparql, { ...options, ...scoped }));
-    }
     await this.runExclusiveMutation('update', options, async scoped => {
       await this.inner.update!(sparql, { ...options, ...scoped });
       const hinted = (options?.touchedGraphs ?? []).filter((g) => !this.reservedGuard.isReservedGraph(g));

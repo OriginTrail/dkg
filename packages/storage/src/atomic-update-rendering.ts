@@ -46,7 +46,6 @@ export type AtomicWriteGuard =
   | { kind: 'subject'; graph: string; subject: string; bindings: readonly { p: string; o: string }[];
       predicates?: readonly string[] }
   | { kind: 'graph'; graph: string; quads: readonly Quad[] }
-  | { kind: 'staged-graph'; graph: string; stage: string; size: number }
   | { kind: 'exclusive-reference'; graph: string; subject: string; predicate: string; target: string; ownerPredicate: string }
   | { kind: 'empty-prefix'; prefix: string };
 
@@ -127,18 +126,6 @@ function renderConditions(guards: readonly AtomicWriteGuard[]) {
     return ` ${required} FILTER NOT EXISTS { ${selector}${target}{ ${subject}${variables} } ${difference} }`;
   }
   return guards.map((condition, index) => {
-    if (condition.kind === 'staged-graph') {
-      if (!Number.isSafeInteger(condition.size) || condition.size < 1) throw new Error('Invalid staging size');
-      const row = `?stS${index} ?stP${index} ?stO${index}`;
-      const stage = `GRAPH <${assertSafeIri(condition.stage)}> { ${row} }`;
-      const live = `GRAPH <${assertSafeIri(condition.graph)}> { ${row} }`;
-      // Fail closed on incomplete staging. A same-size change still fails
-      // one of the two RDF term set comparisons inside this very MODIFY.
-      return ` { SELECT (COUNT(*) AS ?stCount${index}) WHERE { ${stage} } }
-        FILTER(?stCount${index} = ${condition.size})
-        FILTER NOT EXISTS { ${stage} MINUS { ${live} } }
-        FILTER NOT EXISTS { ${live} MINUS { ${stage} } }`;
-    }
     if (condition.kind === 'exclusive-reference') {
       const owner = '?owner' + index;
       const { graph, subject, predicate, target } = condition;
@@ -162,11 +149,23 @@ function renderConditions(guards: readonly AtomicWriteGuard[]) {
     if (condition.quads.some(q => q.subject.startsWith('_:') || q.object.startsWith('_:'))) {
       return blankGraphGuard(condition.graph, condition.quads, index);
     }
-    return exact(condition.graph, '?priorS' + index + ' ' + variables, condition.quads.map(q => [
+    const triple = '?priorS' + index + ' ' + variables;
+    const terms = condition.quads.map(q => [
       formatSparqlTerm(q.subject, { position: 'subject' }),
       formatSparqlTerm(q.predicate, { position: 'predicate' }),
       formatSparqlTerm(q.object, { position: 'object' }),
-    ].join(' ')));
+    ].join(' '));
+    // Large RDF snapshots must stay inside this single request. Comparing
+    // the live cardinality plus live-minus-expected proves set equality
+    // without a second copy of every term or any persistent staging graph.
+    if (terms.reduce((n, row) => n + row.length, 0) > 128 * 1024) {
+      const unique = [...new Set(terms)];
+      const live = `GRAPH <${assertSafeIri(condition.graph)}> { ${triple} }`;
+      return ` { SELECT (COUNT(*) AS ?size${index}) WHERE { ${live} } }
+        FILTER(?size${index} = ${unique.length})
+        FILTER NOT EXISTS { ${live} MINUS { VALUES (${triple}) { (${unique.join(') (')}) } } }`;
+    }
+    return exact(condition.graph, triple, terms);
   }).join(' ');
 }
 

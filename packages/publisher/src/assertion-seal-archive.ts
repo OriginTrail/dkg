@@ -2,7 +2,7 @@
 import {
   type AssertionSeal, parseAssertionSealQuads, assertSafeIri, ASSERTION_SEAL_PREDICATES, assertionSealArchiveSubjects, contextGraphAssertionUri, contextGraphPrivateUri, contextGraphSubGraphPrivateUri,
 } from '@origintrail-official/dkg-core';
-import { withBoundedGraphGuards, executeGuardedModify, renderAtomicSnapshotAsk, type AtomicWriteGuard, renderScopedAtomicModify, supportsAtomicSparqlModify, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { executeGuardedModify, renderAtomicSnapshotAsk, type AtomicWriteGuard, renderScopedAtomicModify, supportsAtomicSparqlModify, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 export const sealPredicates = Object.freeze(Object.values(ASSERTION_SEAL_PREDICATES));
 const fields = new Set<string>(sealPredicates);
 
@@ -123,9 +123,7 @@ export async function writeSealArchive(
   source: AtomicWriteGuard[] = [],
 ) {
   const changes = active ? [...copies, ...clearSlots(active.graph, active.subjects)] : copies;
-  if (supportsAtomicSparqlModify(store)) {
-    return withBoundedGraphGuards(store, source, guards => commitSealChanges(store, changes, snapshot, guards));
-  }
+  if (supportsAtomicSparqlModify(store)) return commitSealChanges(store, changes, snapshot, source);
   if (source.length) {
     // Sequential stores can only recheck immediately before the first write.
     const check = await store.query(renderAtomicSnapshotAsk([...snapshot.guards, ...source]));

@@ -17,7 +17,7 @@ import {
   generateEd25519Keypair,
   knowledgeAssetLayerGraphUri,
 } from '@origintrail-official/dkg-core';
-import { ChangelogStore, GraphManager, isAtomicGraphReplaceStagingGraph, PrivateContentStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { ChangelogStore, GraphManager, PrivateContentStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { DKGPublisher, TripleStoreAsyncPromoteQueue, assertionScopedGraphUri, computeFlatKCRootV10 } from '../src/index.js';
 import { resolveKnowledgeAssetWorkspaceHead, storeKnowledgeAssetWorkspaceHead, storeKnowledgeAssetOperationPublicQuads } from '../src/workspace-resolution.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
@@ -878,7 +878,7 @@ describe('rootless assertionPullFrom', () => {
   it.each([false, true])('guards an oversized private source across archival (changed: %s)', async changed => {
     const { publisher, store } = await makePublisher(undefined, !changed);
     const inner = store instanceof ChangelogStore ? store.innerStore : store;
-    const dropped = vi.spyOn(inner, 'dropGraph');
+    const mutations: string[] = [];
     // Exercise the byte limit with fewer RDF terms so CI spends less time
     // hashing and indexing the same 17.7 MB of public and private data.
     const count = 150;
@@ -893,9 +893,13 @@ describe('rootless assertionPullFrom', () => {
     const update = store.update.bind(store);
     let attempted = false;
     vi.spyOn(store, 'update').mockImplementation(async (...args) => {
+      mutations.push(args[0]);
       if (!attempted && args[0].includes('DELETE {') && args[0].includes(graph)) {
         attempted = true;
-        expect(Buffer.byteLength(args[0])).toBeLessThan(1024 * 1024);
+        expect(Buffer.byteLength(args[0])).toBeLessThan(32 * 1024 * 1024);
+        // While the archive is pending, the only stored copy is the source.
+        const copies = await inner.query('SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s <urn:secret:0> ?o } }');
+        expect(copies).toMatchObject({ bindings: [{ g: graph }] });
         if (changed) {
           await store.delete([{ ...privateQuads[0]!, graph }]);
           await store.insert([q(ENTITY_1, 'urn:secret:0', '"replacement"', graph)]);
@@ -912,10 +916,7 @@ describe('rootless assertionPullFrom', () => {
       expect(await publisher.assertionQueryPrivate(CG, NAME, AGENT)).toHaveLength(count);
     }
     expect(attempted).toBe(true);
-    const stages = dropped.mock.calls.map(([uri]) => uri).filter(isAtomicGraphReplaceStagingGraph);
-    expect(stages.length).toBeGreaterThan(0);
-    for (const stage of stages) expect(await inner.countQuads(stage)).toBe(0);
-    if (store instanceof ChangelogStore) await expect(store.dropGraph(stages[0]!)).rejects.toThrow(/reserved/);
+    expect(mutations.some(query => query.includes('urn:dkg:internal:atomic-graph-replace:'))).toBe(false);
   }, 120_000);
 
   it.each(['before', 'after'])('distinguishes a private edit %s archive commit', async when => {

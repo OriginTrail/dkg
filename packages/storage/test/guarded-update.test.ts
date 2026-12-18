@@ -1,60 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it, vi } from 'vitest';
-import { withBoundedGraphGuards, renderAtomicSnapshotAsk, executeGuardedModify, OxigraphStore, SparqlHttpStore, renderScopedAtomicModify, type TripleStore } from '../src/index.js';
+import { renderAtomicSnapshotAsk, executeGuardedModify, OxigraphStore, SparqlHttpStore, renderScopedAtomicModify, type TripleStore } from '../src/index.js';
 
 const graph = 'urn:prior';
 const q = (subject: string, object: string) => ({ graph, subject, predicate: 'urn:p', object });
 
-it('stages large verified snapshots and checks exact contents through cleanup', async () => {
+it('compares large graph snapshots exactly without staging a second copy', async () => {
   const store = new OxigraphStore();
-  const prior = Array.from({ length: 90 }, (_, i) => q('urn:s:' + i, '"' + 'x'.repeat(50000) + '"'));
-  const extra = q('urn:extra', '"later"');
+  const prior = Array.from({ length: 6 }, (_, i) => q('urn:s:' + i, '"' + 'x'.repeat(50000) + '"'));
   const removed = prior[0]!;
-  const drop = store.dropGraph.bind(store);
-  const dropped = vi.spyOn(store, 'dropGraph');
   try {
     await store.insert(prior);
-    const small = { kind: 'graph' as const, graph: 'urn:small', quads: [q('urn:other', '"small"')] };
-    const empty = { kind: 'graph' as const, graph: 'urn:empty', quads: [] };
-    await store.insert([{ ...small.quads[0]!, graph: small.graph }]);
-    await withBoundedGraphGuards(store, [empty, small, { kind: 'graph', graph, quads: prior }], async guards => {
-      const staged = guards[2]!;
-      if (staged.kind !== 'staged-graph') throw new Error('missing staged snapshot');
-      const check = renderAtomicSnapshotAsk(guards);
-      expect(check.length).toBeLessThan(4000);
-      const matches = () => store.query(check);
-      await expect(matches()).resolves.toMatchObject({ value: true });
-      await store.insert([extra]);
-      await expect(matches()).resolves.toMatchObject({ value: false });
-      await store.delete([extra, removed]);
-      await expect(matches()).resolves.toMatchObject({ value: false });
-      // A truncated stage must not match even if both graphs lost the same row.
-      await store.delete([{ ...removed, graph: staged.stage }]);
-      await expect(matches()).resolves.toMatchObject({ value: false });
-    });
-    expect(dropped).toHaveBeenCalledOnce();
-    expect(await store.countQuads(dropped.mock.calls[0]![0])).toBe(0);
-    const apply = vi.fn();
-    await expect(withBoundedGraphGuards({ dropGraph: dropped.bind(store) } as unknown as TripleStore,
-      [{ kind: 'graph', graph, quads: prior }], apply)).rejects.toThrow('staging unavailable');
-    expect(apply).not.toHaveBeenCalled();
-    expect(dropped).toHaveBeenCalledTimes(2);
-    const update = store.update.bind(store);
-    let uploads = 0;
-    vi.spyOn(store, 'update').mockImplementation(async (...args) => {
-      if (++uploads === 2) throw new Error('second upload failed');
-      await update(...args);
-    });
-    let stagedRows = 0;
-    dropped.mockImplementationOnce(async (stage) => {
-      stagedRows = await store.countQuads(stage);
-      await drop(stage);
-    });
-    await expect(withBoundedGraphGuards(store, [{ kind: 'graph', graph, quads: prior }], apply))
-      .rejects.toThrow('second upload failed');
-    expect(stagedRows).toBeGreaterThan(0);
-    expect(apply).not.toHaveBeenCalled();
-    expect(await store.countQuads(dropped.mock.calls[2]![0])).toBe(0);
+    const ask = renderAtomicSnapshotAsk([{ kind: 'graph', graph, quads: [...prior, removed] }]);
+    expect(ask.length).toBeLessThan(310000);
+    const matches = () => store.query(ask);
+    await expect(matches()).resolves.toMatchObject({ value: true });
+    const extra = q('urn:extra', '"later"');
+    await store.insert([extra]);
+    await expect(matches()).resolves.toMatchObject({ value: false });
+    await store.delete([removed]);
+    await expect(matches()).resolves.toMatchObject({ value: false });
+    await store.delete([extra]);
+    await expect(matches()).resolves.toMatchObject({ value: false });
   } finally { await store.close(); }
 });
 
