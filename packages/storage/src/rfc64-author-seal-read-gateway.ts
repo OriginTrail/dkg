@@ -211,7 +211,7 @@ export async function readRenderedAuthorSealsV1(
       batches.push(unique.slice(i, i + MAX_RENDERED_SEAL_BATCH_V1));
     }
   }
-  let failure: unknown;
+  const failures: unknown[] = [];
   const decoded = new Map<string, DecodedCanonicalGraphScopedAuthorSealRowsV1>();
   let next = 0;
   async function worker() {
@@ -222,14 +222,11 @@ export async function readRenderedAuthorSealsV1(
         for (const [subject, seal] of rows) decoded.set(subject, seal);
       } catch (error) {
         signal?.throwIfAborted();
-        failure = error ?? new Error('Author seal read failed');
+        failures.push(error ?? new Error('Author seal read failed'));
       }
     }
   }
   await Promise.all(Array.from({ length: Math.min(4, batches.length) }, worker));
   signal?.throwIfAborted();
-  // Missing rows are a valid empty feed. A read failure with no healthy
-  // result must leave the caller's previous successful view intact.
-  if (failure !== undefined && decoded.size === 0) throw failure;
-  return operations.map(op => decoded.get(op.subjectIri));
+  return { seals: operations.map(op => decoded.get(op.subjectIri)), failures };
 }

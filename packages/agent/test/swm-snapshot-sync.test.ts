@@ -12,6 +12,8 @@ import type {
   SyncPageResult,
 } from '../src/sync/requester/page-fetch.js';
 import { emptySharedMemorySyncResult } from '../src/sync/shared-memory-diagnostics.js';
+import { DKGQueryEngine } from '@origintrail-official/dkg-query';
+import { readPeerPromotions } from '../src/rfc64/catalog-promotion-activity.js';
 import { DKGAgent } from '../src/index.js';
 
 const CONTEXT_GRAPH = 'swm-snapshot-sync';
@@ -55,11 +57,39 @@ describe('SWM snapshot catch-up sync', () => {
     const writes: unknown[] = [];
     node.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, event => { writes.push(event); });
     const address = '0x' + '1'.repeat(40);
+    const kaUal = `did:dkg:otp:20430/${address}/1`;
+    const graph = contextGraphWorkspaceMetaGraphUri(CONTEXT_GRAPH);
+    const op = 'urn:remote:retire';
+    const dkg = 'http://dkg.io/ontology/';
+    const row = (predicate: string, object: string, subject = op) => ({ subject, graph, predicate, object });
+    await node.store.insert([
+      row('http://www.w3.org/1999/02/22-rdf-syntax-ns#type', dkg + 'WorkspaceOperation'),
+      row('http://www.w3.org/ns/prov#wasAttributedTo', 'urn:remote:author'),
+      row(dkg + 'shareOperationId', '"retire"', kaUal + '#dkg-swm-head'),
+      row(dkg + 'shareOperationId', '"retire"'), row(dkg + 'kaUal', kaUal),
+      row(dkg + 'publisherPeerId', JSON.stringify(REMOTE_PEER)),
+      row(dkg + 'publishedAt', '"2026-01-01T00:00:00Z"'),
+    ]);
+    const engine = new DKGQueryEngine(node.store);
+    const feed = () => readPeerPromotions({
+      store: node.store, peerId: '12D3own',
+      resolveContextGraphReadAuthority: async () => ({
+        outcome: 'allowed', source: 'rfc64-public', reason: 'accepted-public-policy', grantScope: 'public', metadataBootstrap: 'eligible',
+      }),
+      resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }),
+      assertSharedMemoryQueryReadinessV1: () => {},
+      query: (sparql, opts) => engine.query(sparql, opts as never),
+    }, null, CONTEXT_GRAPH);
+    expect((await feed()).map(event => event.eventUri)).toEqual([op]);
+    let refreshed: ReturnType<typeof feed> | undefined;
+    node.eventBus.on(DKGEvent.MEMORY_GRAPH_REFRESH, event => {
+      if (event.operation === 'finalized_twin_retired') refreshed = feed();
+    });
     agent.createSwmTargetExecutorSessionV1 = () => ({
       syncPublicTarget: async () => {
         await node.retireFinalizedSwmTwinCandidate({
           contextGraphId: CONTEXT_GRAPH, agentAddress: address, kaNumber: 1n,
-          kaUal: `did:dkg:otp:20430/${address}/1`, swmGraph: contextGraphWorkspaceGraphUri(CONTEXT_GRAPH),
+          kaUal, swmGraph: contextGraphWorkspaceGraphUri(CONTEXT_GRAPH),
         }, createOperationContext('sync'));
         return emptySharedMemorySyncResult();
       },
@@ -67,6 +97,7 @@ describe('SWM snapshot catch-up sync', () => {
     await node.syncSharedMemoryFromPeer(REMOTE_PEER, [CONTEXT_GRAPH]);
     expect(events).toHaveLength(2);
     expect(events[1]).toMatchObject({ contextGraphId: CONTEXT_GRAPH, layers: ['swm'], operation: 'finalized_twin_retired' });
+    expect(await refreshed).toEqual([]);
     expect(writes).toEqual([]);
   });
 

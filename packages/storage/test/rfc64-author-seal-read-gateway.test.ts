@@ -75,7 +75,8 @@ describe('SyncAuthorSealStoreV1', () => {
         peak = Math.max(peak, ++running);
         try { return await query(sparql, options); } finally { running--; }
       });
-      const result = await readRenderedAuthorSealsV1(store, coordinates);
+      const { seals: result, failures } = await readRenderedAuthorSealsV1(store, coordinates);
+      expect(failures).toEqual([]);
       expect(result).toHaveLength(coordinates.length);
       for (const item of result) expect(item?.payload).toEqual(PAYLOAD);
       expect(calls).toHaveBeenCalledTimes(5);
@@ -84,7 +85,7 @@ describe('SyncAuthorSealStoreV1', () => {
       const controller = new AbortController();
       controller.abort(new Error('peer left'));
       await expect(readRenderedAuthorSealsV1(store, coordinates, controller.signal)).rejects.toThrow('peer left');
-      expect(await readRenderedAuthorSealsV1(store, [])).toEqual([]);
+      expect(await readRenderedAuthorSealsV1(store, [])).toEqual({ seals: [], failures: [] });
       expect(calls).toHaveBeenCalledTimes(5);
     } finally { await store.close(); }
   });

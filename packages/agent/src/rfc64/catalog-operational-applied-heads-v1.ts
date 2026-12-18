@@ -216,8 +216,8 @@ export async function loadAppliedHeadRowsV1(persistence: Rfc64PersistenceV1, { v
     verifiedRows.set(verifiedHead, rows);
   }
   try { return await rows; }
-  catch {
+  catch (error) {
     if (verifiedRows.get(verifiedHead) === rows) verifiedRows.delete(verifiedHead);
-    return [];
+    throw error;
   }
 }

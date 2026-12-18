@@ -1,4 +1,4 @@
-import { toAgentDid } from '@origintrail-official/dkg-core';
+import { QueryAccessDeniedError, toAgentDid } from '@origintrail-official/dkg-core';
 import * as live from '../src/rfc64/catalog-live-seals-v1.js';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
@@ -10,6 +10,31 @@ import { readPeerPromotions, peerPromotionQuery } from '../src/rfc64/catalog-pro
 
 it('rejects unusable local identities and arbitrary SPARQL', () => {
   for (const peer of ['bad"', 'unknown', '']) expect(() => peerPromotionQuery(peer)).toThrow();
+});
+
+it('requires finalized scoped admission before reading any catalog and honors a later query denial', async () => {
+  const caller = '0x' + '12'.repeat(20);
+  const catalog = vi.spyOn(live, 'readRemoteCatalogSealsV1').mockResolvedValue([]);
+  const query = vi.fn(async () => { throw new QueryAccessDeniedError(); });
+  let denyFinalized = true;
+  const authority = vi.fn(async (_id, opts) =>
+    denyFinalized && opts.authorityReadMode === 'finalized-index'
+      ? { outcome: 'denied', source: 'registered', reason: 'private' }
+      : { outcome: 'allowed', grantScope: 'caller', source: 'registered' });
+  const reader = {
+    peerId: '12D3own', resolveContextGraphReadAuthority: authority, query,
+    resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }),
+    assertSharedMemoryQueryReadinessV1: () => {},
+  };
+  const observe = () => readPeerPromotions(reader as never, {} as never, 'private', caller);
+  try {
+    expect(await observe()).toEqual([]);
+    expect(query).not.toHaveBeenCalled();
+    denyFinalized = false;
+    expect(await observe()).toEqual([]);
+    expect(query).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ accessDenied: 'error', callerAgentAddress: caller }));
+    expect(catalog).not.toHaveBeenCalled();
+  } finally { vi.restoreAllMocks(); }
 });
 
 it('keeps the newest 40 distinct operations at their share times without duplicating catalog replay', async () => {
@@ -133,7 +158,51 @@ it('keeps healthy and legacy rows and only filters matching local inventory seal
   } finally { vi.restoreAllMocks(); await store.close(); }
 });
 
+it('isolates graph heads and retries inventory and bucket failures without a new head', async () => {
+  const authorAddress = '0x' + '11'.repeat(20);
+  const fixtures = ['allowed', 'other'].map(contextGraphId => ({
+    scope: { contextGraphId, authorAddress, subGraphName: null, networkId: 'hardhat1',
+      governanceChainId: null, governanceContractAddress: null, ownershipTransitionDigest: null, era: '0', bucketCount: '1' },
+    snapshot: { authorAddress }, verifiedHead: {},
+  }));
+  const reader = {
+    peerId: '12D3own', store: {}, query: async () => ({ bindings: [] }),
+    resolveContextGraphReadAuthority: async (id: string) => ({
+      outcome: id === 'allowed' ? 'allowed' : 'denied', grantScope: 'caller', source: 'registered',
+    }),
+    resolveSharedMemoryReadAdmission: async () => ({ outcome: 'allowed' }),
+    assertSharedMemoryQueryReadinessV1: () => {},
+  };
+  const persistence = {
+    controlObjects: {}, inventory: { isStagedCatalogHeadV1: () => false },
+    swmAuthorInventory: { readSwmAuthorInventoryRowV1: () => undefined },
+  };
+  const observe = async (id = 'allowed') => (await readPeerPromotions(reader as never, persistence as never, id, authorAddress))
+    .map(event => event.eventUri);
+  try {
+    const inventory = vi.spyOn(heads, 'loadRfc64OperationalAppliedHeadsV1').mockResolvedValue(fixtures as never);
+    const load = vi.spyOn(catalogs, 'loadExactAppliedCatalogRowsV1').mockImplementation(async (_store, _head, scope) =>
+      [{ sealDigest: scope.contextGraphId }] as never);
+    vi.spyOn(seals, 'readCatalogSeals').mockImplementation(async (_store, requests) =>
+      requests.map(({ scope, row }) => ({ row, scope, payload: {
+        kaUal: 'urn:ka:' + row.sealDigest, assertionFinalizedAt: '2026-02-01T00:00:00Z', assertionVersion: '1',
+      } })) as never);
+    const expected = ['urn:dkg:catalog-promotion:allowed'];
+    expect(await observe()).toEqual(expected);
+    expect(await observe('other')).toEqual([]);
+    inventory.mockRejectedValueOnce(new Error('inventory failed'));
+    await expect(observe()).rejects.toThrow('inventory failed');
+    expect(await observe()).toEqual(expected);
+    fixtures[0].verifiedHead = {};
+    load.mockRejectedValueOnce(new Error('bucket failed'));
+    await expect(observe()).rejects.toThrow('bucket failed');
+    expect(await observe()).toEqual(expected);
+    expect(load.mock.calls.every(call => call[2].contextGraphId === 'allowed')).toBe(true);
+  } finally { vi.restoreAllMocks(); }
+});
+
 it('revalidates just the newest live window across large unchanged author catalogs', async () => {
+  const successor = {};
   const authors = ['11', '22', '33'].map((octet, index) => {
     const authorAddress = '0x' + octet.repeat(20);
     return { scope: { contextGraphId: 'scope', authorAddress, subGraphName: null, networkId: 'hardhat1',
@@ -148,7 +217,7 @@ it('revalidates just the newest live window across large unchanged author catalo
     vi.spyOn(heads, 'loadRfc64OperationalAppliedHeadsV1').mockResolvedValue(authors as never);
     const load = vi.spyOn(catalogs, 'loadExactAppliedCatalogRowsV1').mockImplementation(async (_store, _head, scope) => {
       const author = authors.findIndex(f => f.scope.authorAddress === scope.authorAddress);
-      return Array.from({ length: 512 }, (_, i) => ({ sealDigest: String(3 * i + author) })) as never;
+      return Array.from({ length: authors[author].verifiedHead === successor ? 513 : 512 }, (_, i) => ({ sealDigest: String(3 * i + author) })) as never;
     });
     const retired = new Set<string>();
     const read = vi.spyOn(seals, 'readCatalogSeals').mockImplementation(async (_store, requests) =>
@@ -158,6 +227,11 @@ it('revalidates just the newest live window across large unchanged author catalo
     const observe = () => live.readRemoteCatalogSealsV1(persistence as never, {} as never, 'scope');
     await Promise.all([observe(), observe()]);
     expect(load).toHaveBeenCalledTimes(3);
+    authors[0].verifiedHead = successor;
+    read.mockClear();
+    expect((await observe())[0].row.sealDigest).toBe('1536');
+    expect(read.mock.calls[0][1]).toHaveLength(48);
+    retired.add('1536');
     retired.add('1535');
     read.mockClear();
     const window = await observe();

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  DKGEvent, toAgentDid, type AuthorCatalogScopeV1,
+  DKGEvent, QueryAccessDeniedError, toAgentDid, type AuthorCatalogScopeV1,
 } from '@origintrail-official/dkg-core';
 import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { DKGAgent } from '../dkg-agent.js';
@@ -77,14 +77,19 @@ export async function readPeerPromotions(
   const admitted = async () => {
     signal?.throwIfAborted();
     const authority = await agent.resolveContextGraphReadAuthority(contextGraphId, {
-      callerAgentAddress, signal, allowSubscriptionFallback: false,
+      callerAgentAddress, signal, allowSubscriptionFallback: false, authorityReadMode: 'finalized-index',
     });
     return admitScopedSharedMemoryRead(agent, contextGraphId, authority, callerAgentAddress, signal);
   };
   if (!contextGraphId || !await admitted()) return [];
   const result = await agent.query(peerPromotionQuery(agent.peerId), {
-    contextGraphId, callerAgentAddress, signal, priority: 'background', source: 'api.query', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
+    contextGraphId, callerAgentAddress, signal, accessDenied: 'error', priority: 'background', source: 'api.query', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
+  }).catch(error => {
+    if (error instanceof QueryAccessDeniedError) return null;
+    throw error;
   });
+  // An authoritative denial is distinct from an allowed but empty workspace.
+  if (!result) return [];
   const events = new Map<string, PeerPromotion>();
   // An operation is the primary activity. A catalog can only fill an
   // absent assertion, never collapse distinct operations of the same KA.

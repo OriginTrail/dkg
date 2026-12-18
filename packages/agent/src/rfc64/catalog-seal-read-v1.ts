@@ -56,10 +56,12 @@ export async function readExactSealSubjectRowsV1(
 type SealRequest = { scope: Readonly<AuthorCatalogScopeV1>; row: Readonly<AuthorCatalogRowV1> };
 
 export async function readCatalogSeals(store: TripleStore, requests: SealRequest[], signal?: AbortSignal) {
-  const seals = await readRenderedAuthorSealsV1(store, requests.map(coordinateOf), signal);
-  return requests.flatMap(({ row, scope }, index) => {
+  const { seals, failures } = await readRenderedAuthorSealsV1(store, requests.map(coordinateOf), signal);
+  const verified = requests.flatMap(({ row, scope }, index) => {
     const payload = seals[index]?.payload;
     return payload && computeCanonicalGraphScopedAuthorSealDigestV1(payload) === row.sealDigest
       ? [{ payload, scope, row }] : [];
   });
+  if (failures.length && !verified.length) throw failures[0];
+  return verified;
 }

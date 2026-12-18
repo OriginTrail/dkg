@@ -8,22 +8,30 @@ import { mapWithConcurrency } from '../map-with-concurrency.js';
 
 // An immutable signed row pins its finalization time through the seal digest.
 // Cache only that ordering hint, never presence, access, or the rendered payload.
-// A new applied head supplies new row objects. Retired heads can be collected.
-const finalizedAt = new WeakMap<Readonly<AuthorCatalogRowV1>, number>();
+// Successors reuse seal digests, even when every row object is replaced.
+// Keep hints bounded per persistence instance. Eviction costs a fresh read.
+const ordering = new WeakMap<Rfc64PersistenceV1, Map<string, number>>();
+const MAX_HINTS = 32_768;
 type VerifiedSeal = Awaited<ReturnType<typeof readCatalogSeals>>[number];
 
 export async function readRemoteCatalogSealsV1(
   persistence: Rfc64PersistenceV1, store: TripleStore, contextGraphId: string, signal?: AbortSignal,
   include: (entry: VerifiedSeal) => boolean = () => true,
 ) {
-  const heads = await loadRfc64OperationalAppliedHeadsV1(persistence).catch(() => []);
+  const heads = await loadRfc64OperationalAppliedHeadsV1(persistence);
+  const finalizedAt = ordering.get(persistence) ?? new Map<string, number>();
+  ordering.set(persistence, finalizedAt);
+  let bucketFailure: unknown;
   const requests = await mapWithConcurrency(heads.filter(({ scope }) =>
     scope.contextGraphId === contextGraphId && scope.subGraphName === null), 4, async head => {
     signal?.throwIfAborted();
     const { scope, snapshot } = head;
     const { catalogScopeDigest, authorAddress, currentCatalogHeadDigest } = snapshot;
     if (persistence.inventory.isStagedCatalogHeadV1(catalogScopeDigest, authorAddress, currentCatalogHeadDigest)) return [];
-    const rows = await loadAppliedHeadRowsV1(persistence, head);
+    const rows = await loadAppliedHeadRowsV1(persistence, head).catch(error => {
+      bucketFailure = error ?? new Error('Catalog bucket read failed');
+      return [];
+    });
     return rows.map(row => ({ scope, row }));
   });
   signal?.throwIfAborted();
@@ -41,17 +49,18 @@ export async function readRemoteCatalogSealsV1(
   // known candidates in newest-first order. Recheck live presence and local
   // authorship every time, walking farther only to fill gaps and duplicates.
   const candidates = requests.flat();
-  const rank = (row: Readonly<AuthorCatalogRowV1>) => finalizedAt.get(row) ?? Infinity;
+  if (bucketFailure !== undefined && !candidates.length) throw bucketFailure;
+  const rank = (row: Readonly<AuthorCatalogRowV1>) => finalizedAt.get(row.sealDigest) ?? Infinity;
   candidates.sort((a, b) => rank(b.row) - rank(a.row) || a.row.sealDigest.localeCompare(b.row.sealDigest));
   const found = new Map<string, VerifiedSeal>();
   const known = new Set<string>();
   let offset = 0;
   while (offset < candidates.length) {
-    const unseen = !finalizedAt.has(candidates[offset]!.row);
+    const unseen = !finalizedAt.has(candidates[offset]!.row.sealDigest);
     let end = offset + 48;
     if (unseen) {
       end = offset + 1;
-      while (end < candidates.length && !finalizedAt.has(candidates[end]!.row)) end++;
+      while (end < candidates.length && !finalizedAt.has(candidates[end]!.row.sealDigest)) end++;
       end = Math.max(end, offset + 48);
     }
     const batch = await readCatalogSeals(store, candidates.slice(offset, end), signal);
@@ -59,8 +68,9 @@ export async function readRemoteCatalogSealsV1(
     for (const entry of batch) {
       const time = Date.parse(entry.payload.assertionFinalizedAt);
       if (!Number.isFinite(time)) continue;
-      const ranked = finalizedAt.has(entry.row);
-      finalizedAt.set(entry.row, time);
+      const ranked = finalizedAt.has(entry.row.sealDigest);
+      finalizedAt.set(entry.row.sealDigest, time);
+      if (finalizedAt.size > MAX_HINTS) finalizedAt.delete(finalizedAt.keys().next().value!);
       if (!remote(entry) || !include(entry)) continue;
       found.set(entry.row.sealDigest, entry);
       if (ranked) known.add(entry.row.sealDigest);
