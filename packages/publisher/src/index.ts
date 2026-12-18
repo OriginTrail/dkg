@@ -195,12 +195,14 @@ export {
   type ACKTransport,
   type ACKTransportFactory,
 } from './ack-transport.js';
+export type { ACKRoundSettlement, ACKRoundSettledObserver } from './ack-round-settlement.js';
 export {
   selectCanonicalACKCandidateUniverse,
   selectCanonicalACKCandidatePeersWithDiagnostics,
   type ACKCanonicalCandidatePeerSelectionInput,
   type ACKCanonicalCandidatePeerDiagnostic,
   type ACKCanonicalCandidatePeerSelectionResult,
+  type ACKTableCandidateRanking,
 } from './ack-peer-selection.js';
 export {
   selectACKCandidatePeers,
@@ -251,6 +253,9 @@ export {
 } from './storage-ack-lifecycle-observer.js';
 export {
   resolveStorageAckTiming,
+  resolveACKCandidateSource,
+  ACK_CANDIDATE_SOURCE_DEFAULT,
+  type ACKCandidateSource,
   STORAGE_ACK_SEND_TIMEOUT_DEFAULT_MS,
   STORAGE_ACK_HANDLER_DEADLINE_DEFAULT_MS,
   STORAGE_ACK_TIMING_SAFETY_MARGIN_MS,

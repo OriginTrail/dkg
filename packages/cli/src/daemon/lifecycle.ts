@@ -2300,6 +2300,8 @@ async function runDaemonInnerWithStartupOwnership(
   registerJoinMetadataEmptyVmSettlement({ agent, dashboard: dashDb, log });
 
   await agent.start();
+  // An Edge fetches the phonebook once, so StorageACK rounds can find table Cores.
+  agent.primeStorageACKPhonebook?.();
   void recoverApprovedMemberReadinessAtStartup({ agent, dashboard: dashDb, log })
     .catch((error) => log(`[warn] Startup approved-member readiness recovery failed: ${String(error)}`));
   if (checkpointStartup) {
