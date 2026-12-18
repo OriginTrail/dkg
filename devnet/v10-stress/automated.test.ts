@@ -59,7 +59,7 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
-import { runKaPublishLifecycle } from '../_bootstrap/harness';
+import { publishViaCli as checkedPublish } from '../_bootstrap/harness';
 
 // ───────────────────────────── constants ─────────────────────────────────
 const REPO_ROOT = resolve(__dirname, '../..');
@@ -282,35 +282,11 @@ async function publishViaCli(
   contextGraph: string,
   filePath: string,
   options: { publisherNodeIdentityId?: bigint } = {},
-): Promise<{ status: string; kaId?: bigint; txHash?: string; raw: string }> {
-  // Thin wrapper over the shared #1410 two-step lifecycle helper (`ka create
-  // --share` stages WM -> finalize -> SWM, then `ka publish` lands SWM -> VM
-  // on-chain). The harness owns the arg arrays + stdout parsing (and returns
-  // `status` lowercased); this suite keeps its own kaName scheme, CLI runner
-  // (with its timeouts) and the greedy publish-outcome gate below.
-  const kaName = `stress-pub-${Date.now().toString(36)}-${++cliPublishSeq}`;
-  const result = await runKaPublishLifecycle((args) => runDkgCli(node, args), {
-    kaName,
-    contextGraphId: contextGraph,
-    inputFile: filePath,
+) {
+  return checkedPublish(node, contextGraph, filePath, {
+    kaName: `stress-pub-${Date.now().toString(36)}-${++cliPublishSeq}`,
     publisherNodeIdentityId: options.publisherNodeIdentityId,
-  });
-  // Greedy publish-outcome gate (mirrors the devnet shell _devnet_publish_status_ok
-  // contract): a CLI exit code of 0 is NOT proof of a real publish. Pin the
-  // status to a known success value and require a positive on-chain kaId so an
-  // 'unknown'/failed status — or a missing id (e.g. a "KC ID:" → "KA ID:" output
-  // rename that drifts past this regex after the KC→KA transition) — fails
-  // loudly here instead of slipping through every caller as a green publish.
-  const publishOk = ['confirmed', 'finalized', 'tentative'];
-  expect(
-    publishOk,
-    `ka publish status="${result.status}", expected one of ${publishOk.join('/')}\n${result.raw}`,
-  ).toContain(result.status);
-  expect(
-    result.kaId,
-    `ka publish surfaced no positive "KA ID:" (kaId=${result.kaId})\n${result.raw}`,
-  ).toBeGreaterThan(0n);
-  return result;
+  }, (_, args) => runDkgCli(node, args));
 }
 
 // ───────────────────────── storm retry policy ─────────────────────────────

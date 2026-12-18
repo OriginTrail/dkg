@@ -403,21 +403,38 @@ export function makeNquadsFile(
 
 // ───────────────────────────── chain ─────────────────────────────
 
+async function registryAddress(hub: ethers.Contract, name: string, registry: 'asset' | 'hub'): Promise<string> {
+  const address = registry === 'asset' ? await hub.getAssetStorageAddress(name) : await hub.getContractAddress(name);
+  if (!ethers.isAddress(address) || address === ethers.ZeroAddress) throw new Error(`contract ${name} not resolved`);
+  return address;
+}
+
+/** The transfer suite requires a deployment that shared bootstrap may skip.
+ * Re-query the Hub so a transient probe failure cannot hide its actual status. */
+export async function requiredHubContract(
+  state: Pick<DevnetState, 'hub' | 'provider'>, name: Exclude<HubContractName, 'Hub'>,
+) {
+  const address = await registryAddress(state.hub, name, CONTRACTS[name].source);
+  return bindTrackedContract(state.provider, name, address);
+}
+
 export async function loadContractAddresses(
   provider: ethers.JsonRpcProvider,
   hubAddress: string,
 ): Promise<{ hub: ethers.Contract; addrs: Record<string, string> }> {
   const hub = new ethers.Contract(hubAddress, contractInterface('Hub'), provider);
   const addrs: Record<string, string> = {};
-  for (const [name, { source }] of Object.entries(CONTRACTS)) {
-    if (source === 'configured') addrs[name] = hubAddress;
-    else if (source === 'asset') addrs[name] = await hub.getAssetStorageAddress(name);
-    else if (source === 'hub') addrs[name] = await hub.getContractAddress(name);
-    else if (source === 'optional') {
-      try {
-        const address = await hub.getContractAddress(name);
-        if (address && address !== ethers.ZeroAddress) addrs[name] = address;
-      } catch { /* optional deployment */ }
+  for (const name of Object.keys(CONTRACTS) as TrackedContractName[]) {
+    const entry = CONTRACTS[name];
+    if (entry.source === 'facade') continue;
+    if (entry.source === 'configured') {
+      addrs[name] = hubAddress;
+      continue;
+    }
+    try {
+      addrs[name] = await registryAddress(hub, name, entry.source);
+    } catch (err) {
+      if (!('optional' in entry && entry.optional)) throw err;
     }
   }
   return { hub, addrs };

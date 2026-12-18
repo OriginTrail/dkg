@@ -36,7 +36,7 @@ import { spawn } from 'node:child_process';
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
-import { runKaPublishLifecycle } from '../_bootstrap/harness.js';
+import { publishViaCli as checkedPublish } from '../_bootstrap/harness.js';
 
 // ───────────────────────────── constants ─────────────────────────────────
 const REPO_ROOT = resolve(__dirname, '../..');
@@ -145,21 +145,10 @@ async function publish(node: DevnetNode, cg: string, name: string, epochs: numbe
     `<${subject}> <https://schema.org/name> "${name}" <did:dkg:context-graph:${cg}> .\n` +
       `<${subject}> <https://schema.org/description> "rs-prune devnet scenario" <did:dkg:context-graph:${cg}> .\n`,
   );
-  // #1410 replaced the one-shot `dkg publish <cg> --file` with the KA
-  // lifecycle CLI (`ka create --share` then `ka publish`) — the two-step
-  // argument/stdout contract now lives in the shared runKaPublishLifecycle
-  // helper (devnet/_bootstrap/harness.ts); status is returned lowercased.
-  // `name` is already unique per call (live/flood-N), so it doubles as the
-  // KA name.
-  const r = await runKaPublishLifecycle((args) => runDkgCli(node, args), {
-    kaName: name,
-    contextGraphId: cg,
-    inputFile: file,
-    publishEpochs: epochs,
-  });
-  expect(['confirmed', 'finalized', 'tentative'], `ka publish ${name} status=${r.status}\n${r.raw}`).toContain(r.status);
-  expect(r.kaId, `ka publish ${name} surfaced no KA ID\n${r.raw}`).toBeDefined();
-  return r.kaId!;
+  const result = await checkedPublish(node, cg, file, {
+    kaName: name, publishEpochs: epochs,
+  }, (_, args) => runDkgCli(node, args));
+  return result.kaId;
 }
 
 async function timeWarpSeconds(provider: ethers.JsonRpcProvider, seconds: number): Promise<void> {

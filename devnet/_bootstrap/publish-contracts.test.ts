@@ -64,11 +64,14 @@ it.each([undefined, 120_000])('retains subgraph arguments and caller timeout %s 
   const cli = vi.fn(async (_node: { home: string; apiPort: number }, _args: string[], _timeout?: number) => ({ code: 0, stdout: 'Status: confirmed KA ID: 42', stderr: '' }));
   const extra = ['--sub-graph-name', 'notes'];
   const node = { home: '.', apiPort: 9200 };
-  await expect(publishViaCli(node, 'cg', 'fixture.nq', { kaName: 'asset', subGraphName: 'notes', timeoutMs }, cli))
+  await expect(publishViaCli(node, 'cg', 'fixture.nq', {
+    kaName: 'asset', subGraphName: 'notes', timeoutMs,
+    preSignedAuthorAttestation: 'signed', publishEpochs: 3, publisherNodeIdentityId: 0n,
+  }, cli))
     .resolves.toMatchObject({ kaId: 42n });
   expect(cli.mock.calls).toEqual([
-    [node, ['ka', 'create', 'asset', '--context-graph-id', 'cg', '--input-file', 'fixture.nq', '--share', ...extra], timeoutMs],
-    [node, ['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra], timeoutMs],
+    [node, ['ka', 'create', 'asset', '--context-graph-id', 'cg', '--input-file', 'fixture.nq', '--share', ...extra, '--pre-signed-author-attestation', 'signed'], timeoutMs],
+    [node, ['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra, '--publish-epochs', '3', '--publisher-node-identity-id', '0'], timeoutMs],
   ]);
 });
 

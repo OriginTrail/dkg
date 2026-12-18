@@ -51,7 +51,7 @@ import { agentsClearedEvent } from './transfer-events.js';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { ethers } from 'ethers';
 import {
-  detectDevnet, contractAt,
+  detectDevnet, requiredHubContract,
   ensureAllIdentities,
   createFreshPca,
   setEth,
@@ -101,7 +101,7 @@ describe('PR #1384 — PCA agents preserved across NFT transfer + clearAgents', 
     ctx.v = {
       state,
       nft: state.nft,
-      logic: contractAt(state, 'PublishingConviction'),
+      logic: await requiredHubContract(state, 'PublishingConviction'),
     };
   }, 240_000);
 

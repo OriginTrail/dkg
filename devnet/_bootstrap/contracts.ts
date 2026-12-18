@@ -14,10 +14,10 @@ export const CONTRACTS = {
   ParametersStorage: { source: 'hub' },
   IdentityStorage: { source: 'hub' },
   ProfileStorage: { source: 'hub' },
-  ContextGraphs: { source: 'optional' },
-  ContextGraphWaiverStorage: { source: 'optional' },
-  PublishingConviction: { source: 'optional' },
-  PublishingConvictionStorage: { source: 'optional' },
+  ContextGraphs: { source: 'hub', optional: true },
+  ContextGraphWaiverStorage: { source: 'hub', optional: true },
+  PublishingConviction: { source: 'hub', optional: true },
+  PublishingConvictionStorage: { source: 'hub', optional: true },
   ContextGraphStorage: { source: 'facade' },
 } as const;
 export type TrackedContractName = keyof typeof CONTRACTS;
@@ -33,7 +33,7 @@ export function contractInterface(name: TrackedContractName): ethers.Interface {
   return new ethers.Interface(abi);
 }
 
-type ReceiptLogs = readonly { topics: readonly string[]; data: string }[];
+export type ReceiptLogs = readonly { topics: readonly string[]; data: string }[];
 
 /** Decode only the named event, retaining receipt order and multiplicity. */
 export function* receiptEvents(iface: ethers.Interface, name: string, logs: ReceiptLogs) {
@@ -51,14 +51,4 @@ export function* receiptEvents(iface: ethers.Interface, name: string, logs: Rece
 export function findReceiptEvent(iface: ethers.Interface, name: string, logs: ReceiptLogs): ethers.Result | null {
   for (const args of receiptEvents(iface, name, logs)) return args;
   return null;
-}
-
-export function registrationDepositMarkers(iface: ethers.Interface, logs: ReceiptLogs) {
-  const waived = findReceiptEvent(iface, 'ContextGraphRegistrationDepositWaived', logs) !== null;
-  const deposit = [...receiptEvents(iface, 'ContextGraphRegistrationDeposited', logs)].at(-1);
-  return { waived, deposited: deposit !== undefined, depositedAmount: deposit?.amount ?? 0n };
-}
-
-export function createdContextGraphId(iface: ethers.Interface, logs: ReceiptLogs): bigint {
-  return findReceiptEvent(iface, 'ContextGraphCreated', logs)?.contextGraphId ?? 0n;
 }

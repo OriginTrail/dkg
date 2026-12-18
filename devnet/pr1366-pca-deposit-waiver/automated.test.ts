@@ -44,7 +44,8 @@
  *
  * Preconditions: ./scripts/devnet.sh start 6
  */
-import { createdContextGraphId, findReceiptEvent, registrationDepositMarkers } from '../_bootstrap/contracts.js';
+import { findReceiptEvent } from '../_bootstrap/contracts.js';
+import { createdContextGraphId, registrationDepositMarkers } from './waiver-receipts.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { ethers } from 'ethers';
 import {

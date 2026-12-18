@@ -44,7 +44,7 @@ import { spawn } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ethers } from 'ethers';
-import { runKaPublishLifecycle } from '../_bootstrap/harness';
+import { publishViaCli as checkedPublish } from '../_bootstrap/harness';
 
 const REPO_ROOT = resolve(__dirname, '../..');
 const RPC = 'http://127.0.0.1:8545';
@@ -360,34 +360,11 @@ async function publishViaCli(
   contextGraph: string,
   filePath: string,
   options: { publisherNodeIdentityId?: bigint } = {},
-): Promise<{ status: string; kaId?: bigint; txHash?: string; raw: string }> {
-  // #1410 replaced the one-shot `dkg publish <cg> --file` with the KA
-  // lifecycle CLI (`ka create --share` stages WM -> finalize -> SWM, then
-  // `ka publish` lands SWM -> VM on-chain) — argument arrays + Status:/KA ID:/
-  // Tx hash: stdout parsing live in the shared runKaPublishLifecycle
-  // (../_bootstrap/harness); this suite keeps its own 5-node CLI spawn.
-  const result = await runKaPublishLifecycle((args) => runDkgCli(node, args), {
+) {
+  return checkedPublish(node, contextGraph, filePath, {
     kaName: `cli-pub-${Date.now().toString(36)}-${++publishSeq}`,
-    contextGraphId: contextGraph,
-    inputFile: filePath,
     publisherNodeIdentityId: options.publisherNodeIdentityId,
-  });
-  // Greedy publish-outcome gate (mirrors the devnet shell _devnet_publish_status_ok
-  // contract): a CLI exit code of 0 is NOT proof of a real publish. Pin the
-  // status to a known success value and require a positive on-chain kaId so an
-  // 'unknown'/failed status — or a missing id (e.g. a "KC ID:" → "KA ID:" output
-  // rename that drifts past the helper's regex after the KC→KA transition) — fails
-  // loudly here instead of slipping through every caller as a green publish.
-  const publishOk = ['confirmed', 'finalized', 'tentative'];
-  expect(
-    publishOk,
-    `ka publish status="${result.status}", expected one of ${publishOk.join('/')}\n${result.raw}`,
-  ).toContain(result.status);
-  expect(
-    result.kaId,
-    `ka publish surfaced no positive "KA ID:" (kaId=${result.kaId})\n${result.raw}`,
-  ).toBeGreaterThan(0n);
-  return result;
+  }, (_, args) => runDkgCli(node, args));
 }
 
 async function loadContractAddresses(provider: ethers.JsonRpcProvider, hubAddress: string) {
