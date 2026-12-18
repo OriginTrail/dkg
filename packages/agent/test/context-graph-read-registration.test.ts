@@ -170,6 +170,15 @@ it('refuses to grant registered access from an older or competing second block',
     live.mockResolvedValueOnce(at(6, 'current')).mockResolvedValueOnce(later);
     expect(await check()).toMatchObject({ outcome: 'unavailable' });
   }
+  const bound = (storageBinding: string, isCurrent = () => true) => ({
+    ...at(6, 'current'), authorityBlock: { ...at(6, 'current').authorityBlock, storageBinding, isCurrent },
+  });
+  live.mockResolvedValueOnce(bound('original')).mockResolvedValueOnce(bound('replacement'));
+  expect(await check()).toMatchObject({ outcome: 'unavailable' });
+  live.mockResolvedValueOnce(bound('original')).mockResolvedValueOnce(bound('original', () => false));
+  expect(await check()).toMatchObject({ outcome: 'unavailable' });
+  live.mockResolvedValueOnce(bound('original')).mockResolvedValueOnce(bound('original'));
+  expect(await check()).toMatchObject({ outcome: 'ok' });
   live.mockResolvedValueOnce(at(6, 'current')).mockResolvedValueOnce({ ...at(7, 'next'), participantAgents: [] });
   expect(await check()).toMatchObject({ outcome: 'refused' });
 });

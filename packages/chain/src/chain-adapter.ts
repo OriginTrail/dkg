@@ -593,7 +593,7 @@ export interface ContextGraphOnChain {
  */
 export interface ContextGraphLiveAuthority {
   /** Internal provenance for consecutive current-authority checks. */
-  readonly authorityBlock?: { readonly number: number; readonly hash: string };
+  readonly authorityBlock?: import('./context-graph-authority-block.js').ContextGraphAuthorityBlock;
   readonly active: boolean;
   readonly accessPolicy: number;
   readonly participantAgents: readonly string[];

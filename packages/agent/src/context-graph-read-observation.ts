@@ -84,6 +84,9 @@ export async function checkCallerReadAccess(
   if (last.outcome !== 'ok') return last;
   if (first.authority === 'registered-chain' && last.authority === 'registered-chain') {
     const a = first.authorityBlock, b = last.authorityBlock;
+    if (a?.storageBinding !== b?.storageBinding || a?.isCurrent?.() === false || b?.isCurrent?.() === false) {
+      return readObservationUnavailable();
+    }
     if (a && (!b || b.number < a.number || (b.number === a.number && b.hash !== a.hash))) return readObservationUnavailable();
   }
   const after = localBinding(agent, id);

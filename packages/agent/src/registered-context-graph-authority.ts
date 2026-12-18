@@ -92,7 +92,9 @@ export type ContextGraphUnregisteredEvidence =
   | 'approved-private-replica-finalized-absence';
 
 /** Stable public contract for registered Context Graph authority state. */
-export type RegisteredAuthorityBlock = { readonly number: number; readonly hash: string };
+export type RegisteredAuthorityBlock = NonNullable<
+  import('@origintrail-official/dkg-chain').ContextGraphLiveAuthority['authorityBlock']
+>;
 
 export type RegisteredContextGraphAuthority =
   | {

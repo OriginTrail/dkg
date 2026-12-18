@@ -617,7 +617,12 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
   private async readPinnedLiveAuthority(id: bigint, expectedNameHash: string | undefined, options: ChainReadOptions) {
     await this.init();
     const storage = this.requireContextGraphStorage();
+    const generation = this.hubBindingGeneration;
+    const deployment = this.deploymentId;
     const to = await storage.getAddress();
+    const storageBinding = JSON.stringify([deployment, to.toLowerCase(), generation]);
+    const isCurrent = () => generation === this.hubBindingGeneration
+      && storage === this.contracts.contextGraphStorage && deployment === this.deploymentId;
     const validate = async (provider: JsonRpcProvider) => {
       const endpoint = await this.validatedRpcEndpoint(provider).providerForRequest();
       if (this.configuredStaticChainId === undefined) {
@@ -650,7 +655,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
           throw new Error('Context Graph name changed at the live authority block');
         }
       }
-      const authorityBlock = { number: head.number, hash: head.hash.toLowerCase() };
+      const authorityBlock = { number: head.number, hash: head.hash.toLowerCase(), storageBinding, isCurrent };
       try {
         return { ...decodeContextGraphLiveAuthority(await read('getContextGraph'), id), authorityBlock };
       } catch (error) {
@@ -662,6 +667,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       }
     }, { signal: options.signal, policy: 'securityGatePointRead', isEmptyResult: value => value === null });
     if (authority === null) throw new Error('Missing live authority block');
+    if (!isCurrent()) throw new Error('Context Graph storage binding changed during live authority read');
     return authority;
   }
 

@@ -8,6 +8,15 @@ import { ContextGraphResolveMethods } from '../src/dkg-agent-cg-resolve.js';
 import { checkCallerReadAccess } from '../src/context-graph-read-observation.js';
 import { caller, id, replica } from './context-graph-read.fixture.js';
 
+it('distinguishes unavailable linked holdings from a verified absence', async () => {
+  const { api, check } = replica();
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  api.store.query.mockRejectedValueOnce(new Error('metadata unavailable'));
+  expect(await check()).toMatchObject({ outcome: 'unavailable' });
+  api.store.query.mockResolvedValue({ type: 'bindings', bindings: [] });
+  expect(await check()).toEqual({ outcome: 'refused' });
+});
+
 it('requires local holdings even when the private RFC-64 roster admits the caller', async () => {
   const { api, check } = replica();
   api.keepsContextGraphLocally.mockReturnValue(false);

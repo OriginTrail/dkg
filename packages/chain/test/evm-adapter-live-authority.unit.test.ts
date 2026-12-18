@@ -32,6 +32,9 @@ describe('EVM adapter: one-read live context graph authority', () => {
       'function getContextGraph(uint256) view returns (address owner, address[] participantAgents, uint256 metadataBatchId, bool active, uint256 createdAt, uint8 accessPolicy, uint8 publishPolicy, address publishAuthority, uint256 publishAuthorityAccountId)',
     ]);
     adapter.contracts.contextGraphStorage.interface = abi;
+    const storageBinding = JSON.stringify([adapter.deploymentId,
+      (await adapter.contracts.contextGraphStorage.getAddress()).toLowerCase(), adapter.hubBindingGeneration]);
+    const binding = { storageBinding, isCurrent: expect.any(Function) };
     const send = vi.fn()
       .mockResolvedValueOnce(abi.encodeFunctionResult('getNameHash', [hash]))
       .mockResolvedValueOnce(abi.encodeFunctionResult('getContextGraph', [OTHER, [MEMBER], 0, true, 1, 1, 0, OTHER, 0]))
@@ -41,9 +44,9 @@ describe('EVM adapter: one-read live context graph authority', () => {
     const getBlock = vi.fn().mockResolvedValueOnce({ hash: blockHash, number: 9 }).mockResolvedValue({ hash: nextBlock, number: 10 });
     adapter.readTipProvider = (_label: string, fn: (provider: unknown) => unknown) => fn({ getBlock, send, getNetwork: async () => ({ chainId: 31337n }) });
     await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).resolves
-      .toEqual({ ...AUTHORITY, participantAgents: [ethers.getAddress(MEMBER)], authorityBlock: { number: 9, hash: blockHash } });
+      .toEqual({ ...AUTHORITY, participantAgents: [ethers.getAddress(MEMBER)], authorityBlock: { number: 9, hash: blockHash, ...binding } });
     await expect(adapter.getNamedContextGraphLiveAuthority(7n, hash)).resolves
-      .toEqual({ ...AUTHORITY, participantAgents: [], authorityBlock: { number: 10, hash: nextBlock } });
+      .toEqual({ ...AUTHORITY, participantAgents: [], authorityBlock: { number: 10, hash: nextBlock, ...binding } });
     for (const [observation, pinned] of [blockHash, nextBlock].entries()) {
       for (const [i, method] of ['getNameHash', 'getContextGraph'].entries()) {
         expect(send.mock.calls[observation * 2 + i]).toEqual(['eth_call', [{ to: await adapter.contracts.contextGraphStorage.getAddress(),
@@ -74,6 +77,20 @@ describe('EVM adapter: one-read live context graph authority', () => {
     adapter.readTipProvider = rpc.read.bind(rpc);
     return { adapter, primary, backup, hash, abi };
   }
+
+  it.each(['contract', 'generation'])('rejects an in-flight roster from a retired storage binding (%s)', async change => {
+    const { adapter, primary, hash, abi } = namedProviders();
+    adapter.providers = [primary];
+    adapter.readTipProvider = (_label: string, fn: (p: unknown) => unknown) => fn(primary);
+    const pending = Promise.withResolvers<string>();
+    primary.send.mockReturnValueOnce(pending.promise);
+    const observation = adapter.getNamedContextGraphLiveAuthority(7n, hash);
+    await vi.waitFor(() => expect(primary.send).toHaveBeenCalledTimes(2));
+    if (change === 'generation') adapter.hubBindingGeneration++;
+    else adapter.contracts.contextGraphStorage = { interface: abi, getAddress: async () => OTHER };
+    pending.resolve(abi.encodeFunctionResult('getContextGraph', [OTHER, [MEMBER], 0, true, 1, 1, 0, OTHER, 0]));
+    await expect(observation).rejects.toThrow('storage binding changed');
+  });
 
   it('withholds authority when the highest heads disagree at one height', async () => {
     const { adapter, primary, backup, hash } = namedProviders();
