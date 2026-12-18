@@ -5,6 +5,10 @@
  * process for coverage of their full HTTP and output paths. Each suite owns
  * its DKG_HOME, stub daemon and request log.
  */
+import { ethers } from 'ethers';
+import { ConfirmedCatalogObligationErrorV1, parseConfirmedCatalogObligationRecoveryV1 } from '@origintrail-official/dkg-agent';
+import { buildAuthorAttestationTypedData, contextGraphAssertionUri, createOperationContext } from '@origintrail-official/dkg-core';
+import { confirmedCatalogObligationResponse } from '../src/daemon/routes/confirmed-catalog-obligation.js';
 import { onTestFinished, vi } from 'vitest';
 import { Command, CommanderError } from 'commander';
 import { createServer } from 'node:http';
@@ -43,7 +47,7 @@ export const PENDING_OBLIGATION = {
 };
 export const PRE_SIGNED_AUTHOR_ATTESTATION = {
   address: `0x${'22'.repeat(20)}`,
-  reservedKaId: '1948668849774537224271579776955044026207910057309515413017665',
+  reservedKaId: ((BigInt('0x' + '22'.repeat(20)) << 96n) | 7n).toString(),
   signature: { r: `0x${'33'.repeat(32)}`, vs: `0x${'44'.repeat(32)}` },
 };
 
@@ -127,7 +131,7 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
           name: body.name,
           assertionUri: `did:dkg:context-graph:${body.contextGraphId}/assertion/0xAgent/${body.name}`,
           status: 'wm-sealed',
-          ...(body.preSignedAuthorAttestation && { authorDigest: '0x' + '77'.repeat(32) }),
+          ...(body.preSignedAuthorAttestation && { authorDigest: body.contextGraphId === 'pending-obligation' ? SIGNED_DIGEST : '0x' + '77'.repeat(32) }),
           ...(body.preSignedAuthorAttestation && { receipt: 'x'.repeat(384 * 1024) }),
           created: true,
           swmShared: false,
@@ -141,7 +145,7 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
       res.end(JSON.stringify({
         name: body.name,
         assertionUri: `did:dkg:context-graph:${body.contextGraphId}/assertion/0xAgent/${body.name}`,
-        ...(body.preSignedAuthorAttestation && { authorDigest: '0x' + '77'.repeat(32) }),
+        ...(body.preSignedAuthorAttestation && { authorDigest: body.contextGraphId === 'pending-obligation' ? SIGNED_DIGEST : '0x' + '77'.repeat(32) }),
         status: body.alsoShareSwm ? 'swm-shared' : 'wm-sealed',
         written: Array.isArray(body.quads) ? body.quads.length : undefined,
         merkleRoot: `0x${'11'.repeat(32)}`,
@@ -161,7 +165,7 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
       const isPublishPartial = lifecycle[1] === 'vm/publish' && body.contextGraphId === 'partial-binding';
       if (lifecycle[1] === 'vm/publish-pinned' && body.contextGraphId === 'pending-obligation'
         && body.selectedAuthorAgentAddress === PRE_SIGNED_AUTHOR_ATTESTATION.address
-        && body.expectedShareOperationId === 'share-op-create' && body.expectedAuthorDigest === '0x' + '77'.repeat(32)) {
+        && body.expectedShareOperationId === 'share-op-create' && body.expectedAuthorDigest === SIGNED_DIGEST) {
         res.writeHead(207, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(SIGNED_PENDING_OBLIGATION)); return;
       }
@@ -412,12 +416,27 @@ async function readJsonBody(req: Parameters<Parameters<typeof createServer>[0]>[
   return raw ? JSON.parse(raw) : {};
 }
 
-export const SIGNED_PENDING_OBLIGATION = {
-  ...PENDING_OBLIGATION, detail: 'r'.repeat(384 * 1024),
-  recovery: { ...PENDING_OBLIGATION.recovery, seal: {
-    ...PENDING_OBLIGATION.recovery.seal, authorAddress: PRE_SIGNED_AUTHOR_ATTESTATION.address,
-    reservedKaId: PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId,
-    authorAttestationR: PRE_SIGNED_AUTHOR_ATTESTATION.signature.r, authorAttestationVS: PRE_SIGNED_AUTHOR_ATTESTATION.signature.vs,
-    kaUal: `did:dkg:evm:31337/${PRE_SIGNED_AUTHOR_ATTESTATION.address}/${BigInt(PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId) & ((1n << 96n) - 1n)}`,
-  } },
-};
+
+const signer = PRE_SIGNED_AUTHOR_ATTESTATION;
+const reservedKaId = BigInt(signer.reservedKaId);
+const commitment = { chainId: 31337n, kav10Address: AUTHOR_AGENT_ADDRESS, authorAddress: signer.address,
+  reservedKaId, merkleRoot: new Uint8Array(32).fill(0x11), schemeVersion: 1 };
+const typed = buildAuthorAttestationTypedData(commitment);
+export const SIGNED_DIGEST = ethers.TypedDataEncoder.hash(typed.domain, typed.types, typed.message);
+
+export function signedCatalogReceipt(contextGraphId: string, assertionCoordinate: string, subGraphName?: string) {
+  const error = new ConfirmedCatalogObligationErrorV1({
+    contextGraphId, assertionCoordinate, subGraphName,
+    assertionUri: contextGraphAssertionUri(contextGraphId, signer.address, assertionCoordinate, subGraphName),
+    ctx: createOperationContext('publish'), publicationLabel: 'publish',
+    seal: { ...commitment, authorSchemeVersion: 1, authorAttestationR: ethers.getBytes(signer.signature.r),
+      authorAttestationVS: ethers.getBytes(signer.signature.vs), finalizedAtIso: '2026-10-11T12:00:00.000Z',
+      contentScopeVersion: 2, kaUal: `did:dkg:evm:31337/${signer.address}/7`, assertionVersion: '2',
+      publicTripleCount: 1, privateTripleCount: 0, rootEntities: [] },
+  }, { txHash: PENDING_OBLIGATION.txHash, blockNumber: 100, txIndex: 1, batchId: reservedKaId }, new Error('marker refused'));
+  const receipt = confirmedCatalogObligationResponse(error)!;
+  if (!subGraphName) parseConfirmedCatalogObligationRecoveryV1(receipt.recovery);
+  return JSON.parse(JSON.stringify(receipt)) as typeof receipt;
+}
+
+export const SIGNED_PENDING_OBLIGATION = { ...signedCatalogReceipt('pending-obligation', 'paper'), detail: 'r'.repeat(384 * 1024) };

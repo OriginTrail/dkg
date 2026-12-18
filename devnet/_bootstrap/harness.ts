@@ -299,19 +299,10 @@ export async function loadContractAddresses(
   hubAddress: string,
 ): Promise<{ hub: ethers.Contract; addrs: ContractAddresses }> {
   const hub = new ethers.Contract(hubAddress, contractInterface('Hub'), provider);
-  const addrs: ContractAddresses = {
-    Hub: hubAddress,
-    DKGKnowledgeAssets: await registryAddress(hub, 'DKGKnowledgeAssets', 'asset'),
-    DKGPublishingConvictionNFT: await registryAddress(hub, 'DKGPublishingConvictionNFT', 'hub'),
-    Token: await registryAddress(hub, 'Token', 'hub'),
-    EpochStorageV8: await registryAddress(hub, 'EpochStorageV8', 'hub'),
-    Chronos: await registryAddress(hub, 'Chronos', 'hub'),
-    RandomSamplingStorage: await registryAddress(hub, 'RandomSamplingStorage', 'hub'),
-    StakingV10: await registryAddress(hub, 'StakingV10', 'hub'),
-    ParametersStorage: await registryAddress(hub, 'ParametersStorage', 'hub'),
-    IdentityStorage: await registryAddress(hub, 'IdentityStorage', 'hub'),
-    ProfileStorage: await registryAddress(hub, 'ProfileStorage', 'hub'),
-  };
+  const asset = await registryAddress(hub, 'DKGKnowledgeAssets', 'asset');
+  const required = {} as Record<typeof REQUIRED_HUB_CONTRACTS[number], string>;
+  for (const name of REQUIRED_HUB_CONTRACTS) required[name] = await registryAddress(hub, name, 'hub');
+  const addrs: ContractAddresses = { Hub: hubAddress, DKGKnowledgeAssets: asset, ...required };
   for (const name of OPTIONAL_CONTRACTS) {
     try { addrs[name] = await registryAddress(hub, name, 'hub'); }
     catch { /* Optional deployments may be absent from this Hub. */ }

@@ -11,7 +11,7 @@ import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME } from './_help
 
 describe('signed creation through pinned publication', () => {
   const { startWith, postRoot, post } = createKnowledgeAssetRouteHarness();
-  it.each(['signer', 'default', 'discarded', 'both'])('first signed finalize uses the open %s draft without an allocator', async lane => {
+  it.each(['signer', 'default', 'discarded', 'numbered', 'both'])('first signed finalize uses the open %s draft without an allocator', async lane => {
     const operator = ethers.Wallet.createRandom();
     const wallet = ethers.Wallet.createRandom();
     const chain = new MockChainAdapter('mock:31337', operator.address);
@@ -33,11 +33,15 @@ describe('signed creation through pinned publication', () => {
       authorAddress: wallet.address, reservedKaId, schemeVersion: 1, merkleRoot: computeFlatKCRootV10(quads, []),
     });
     const sig = ethers.Signature.from(await wallet.signTypedData(typed.domain, typed.types, typed.message));
-    const useSigner = lane === 'signer' || lane === 'discarded';
+    const useSigner = lane === 'signer' || lane === 'discarded' || lane === 'numbered';
     const author = useSigner ? wallet.address : operator.address;
     const other = useSigner ? operator.address : wallet.address;
-    if (lane === 'discarded') {
-      await agent.assertion.create(CG_ID, ASSERTION_NAME, { agentAddress: operator.address });
+    if (lane === 'discarded' || lane === 'numbered') {
+      if (lane === 'numbered') {
+        await agent.publisher.assertionCreate(CG_ID, ASSERTION_NAME, operator.address, undefined, {
+          allocateKaNumber: async () => ({ number: 11n, reservedUal: `did:dkg:mock:31337/${operator.address}/11` }),
+        });
+      } else await agent.assertion.create(CG_ID, ASSERTION_NAME, { agentAddress: operator.address });
       await agent.assertion.discard(CG_ID, ASSERTION_NAME, { agentAddress: operator.address });
     }
     if (useSigner) {
@@ -281,7 +285,7 @@ describe('signed creation through pinned publication', () => {
     });
     if (accessors) {
       let author = spelling;
-      let graph = subGraphName;
+      const graph = subGraphName;
       class PublishSelection {
         get agentAddress() { return author; }
         get subGraphName() { return graph; }
@@ -299,8 +303,9 @@ describe('signed creation through pinned publication', () => {
       const pending = agent.publishFromFinalizedAssertion(CG_ID, ASSERTION_NAME, new PublishSelection());
       try {
         expect(paused).toHaveBeenCalledOnce();
-        author = operator.address;
-        graph = undefined;
+        author = ethers.Wallet.createRandom().address;
+        expect(author).not.toBe(wallet.address);
+        expect(graph).toBe('notes');
       } finally { resume(); paused.mockRestore(); }
       await expect(pending).resolves.toMatchObject({ status: 'confirmed' });
       expect(submit.mock.calls[0][2]?.subGraphName).toBe('notes');

@@ -174,8 +174,12 @@ export async function withPinnedSwmScope<T>(locks: Writers, scope: string, publi
   }
 }
 
-export function withSwmScopeClear(locks: Writers, scope: string, clear: () => Promise<void>) {
-  return withKeyedLocks(locks, ['swm-clear:' + scope], async () => {
+export async function withSwmScopeClear(locks: Writers, scope: string, clear: () => Promise<void>) {
+  const key = 'swm-clear:' + scope;
+  if (held.getStore()?.some(entry => entry.active && entry.locks === locks && entry.keys.includes(key))) {
+    throw Object.assign(new Error('SWM cleanup cannot wait for its own pin'), { code: 'PUBLISH_CALLBACK_LOCK_CONFLICT' });
+  }
+  return withKeyedLocks(locks, [key], async () => {
     await Promise.all(activePins.get(locks)?.get(scope) ?? []);
     await clear();
   });

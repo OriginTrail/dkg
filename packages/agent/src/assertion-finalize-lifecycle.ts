@@ -84,9 +84,8 @@ export async function resolveSignedFinalizeAuthor(
   if (owner.record.number === undefined) {
     // First signed finalize supplies the reservation. Prefer the caller's
     // existing draft, and only redirect to a uniquely open signer draft.
-    const open = owner.record.bindings.some(row => row.p === 'http://dkg.io/ontology/state' && row.o === '"created"');
-    const competing = lanes.some(candidate => candidate !== owner && (candidate.record.hasKaId
-      || !candidate.record.bindings.some(row => row.p === 'http://dkg.io/ontology/state' && row.o === '"discarded"')));
+    const open = owner.phase === 'created';
+    const competing = lanes.some(candidate => candidate !== owner && candidate.phase !== 'discarded');
     return open && !competing ? owner.author : lane;
   }
   const packed = (BigInt(owner.author) << 96n) | owner.record.number;

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+import { ethers } from 'ethers';
+import { buildAuthorAttestationTypedData, assertCanonicalGraphScopedAuthorSealV1 } from '@origintrail-official/dkg-core';
 import type { ConfirmedCatalogObligationPendingResponseV1 } from '../../src/knowledge-asset-publish-response.js';
 import { decodePublishPin } from '../../../core/src/finalized-publish-pin.js';
 import { parsePreSignedAuthorAttestation } from '../../src/structured-input.js';
@@ -87,14 +89,32 @@ function pendingReceipt(stdout: string, intent?: KaPublishIntent): PendingCatalo
     || !/^0x[0-9a-f]{64}$/i.test(response.txHash) || typeof response.blockNumber !== 'number'
     || !Number.isSafeInteger(response.blockNumber) || response.blockNumber < 0) return undefined;
   if (intent) {
+    // Transaction evidence alone cannot identify the signed version.
+    // Preserve a repair receipt without claiming that this intent landed.
+    if (response.retryAction === 'repair_confirmed_catalog_evidence' && response.recovery === undefined) {
+      const tx = response.confirmedTransaction;
+      if (isReceiptObject(tx) && tx.txHash === response.txHash && tx.blockNumber === response.blockNumber)
+        return response as PendingCatalogReceipt;
+      return undefined;
+    }
     const recovery = response.recovery;
     if (!isReceiptObject(recovery) || !isReceiptObject(recovery.seal)) return undefined;
     const seal = recovery.seal;
-    if (recovery.contextGraphId !== intent.contextGraphId || recovery.assertionCoordinate !== intent.kaName
-      || (recovery.subGraphName ?? undefined) !== intent.subGraphName
+    if (intent.subGraphName !== undefined || recovery.subGraphName !== null
+      || recovery.contextGraphId !== intent.contextGraphId || recovery.assertionCoordinate !== intent.kaName
       || recovery.transactionHash !== response.txHash || recovery.blockNumber !== response.blockNumber
       || seal.reservedKaId !== String(intent.reservedKaId) || typeof seal.authorAddress !== 'string'
       || seal.authorAddress.toLowerCase() !== intent.author.toLowerCase()) return undefined;
+    try {
+      assertCanonicalGraphScopedAuthorSealV1(seal);
+      const typed = buildAuthorAttestationTypedData({
+        chainId: BigInt(seal.assertedAtChainId), kav10Address: seal.assertedAtKav10Address,
+        authorAddress: seal.authorAddress, reservedKaId: intent.reservedKaId,
+        merkleRoot: ethers.getBytes(seal.assertionMerkleRoot), schemeVersion: Number(seal.authorSchemeVersion),
+      });
+      if (ethers.TypedDataEncoder.hash(typed.domain, typed.types, typed.message) !== intent.digest.toLowerCase())
+        return undefined;
+    } catch { return undefined; }
   }
   return response as PendingCatalogReceipt;
 }
@@ -233,7 +253,8 @@ async function submit(runCli: (args: string[]) => Promise<CliResult>, scope: Cre
   // The transaction is final even though recording the catalog obligation failed.
   // Keep the complete observation payload so callers can recover without republishing.
   const receipt = pendingReceipt(published.stdout, intent);
-  throw new KaPublishCommandError('publish', kaName, published, intent, receipt ? 'confirmed' : 'unknown', undefined, receipt);
+  const verified = receipt && (!intent || receipt.recovery !== undefined);
+  throw new KaPublishCommandError('publish', kaName, published, intent, verified ? 'confirmed' : 'unknown', undefined, receipt);
 }
 
 function expectPublishSuccess(raw: string): PublishResult {

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { join } from 'node:path';
 import { KaPublishCommandError, prepareKaPublish, resumeKaPublish, runKaPublishLifecycle } from './_helpers/ka-publish-lifecycle.js';
 import {
-  openSmokeEnvironment,
+  openSmokeEnvironment, SIGNED_DIGEST, signedCatalogReceipt,
   PRE_SIGNED_AUTHOR_ATTESTATION,
   runCli as runPackagedCli, runPackagedStep, PENDING_OBLIGATION, SIGNED_PENDING_OBLIGATION,
   runCliInProcess as runCli,
@@ -64,7 +64,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     await expect(failure).rejects.toMatchObject({
       step: 'publish', code: 1, outcome: 'confirmed', receipt: SIGNED_PENDING_OBLIGATION,
       intent: { author: PRE_SIGNED_AUTHOR_ATTESTATION.address, reservedKaId: BigInt(PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId),
-        shareOperationId: 'share-op-create', digest: '0x' + '77'.repeat(32) },
+        shareOperationId: 'share-op-create', digest: SIGNED_DIGEST },
     });
     expect(calls.filter(c => c.method === 'POST' && c.url.includes('/vm/publish')).map(c => c.url))
       .toEqual(['/api/knowledge-assets/paper/vm/publish-pinned']);
@@ -128,7 +128,7 @@ describe.sequential('knowledge-asset CLI smoke', () => {
 
   it('can resume the original pinned command after abort and flags uncertain submission', async () => {
     const lifetime = new AbortController();
-    const authorDigest = '0x' + 'ca'.repeat(32);
+    const authorDigest = SIGNED_DIGEST;
     const calls: string[][] = [];
     const invoke = async (args: string[]) => {
       calls.push(args);
@@ -163,23 +163,33 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     if (!(error instanceof KaPublishCommandError)) throw error;
     expect(error.intent).toBe(intent);
     expect(error).toMatchObject({ ...failed, step: 'publish', outcome: 'unknown' });
-    const receipt = { ...SIGNED_PENDING_OBLIGATION, recovery: { ...SIGNED_PENDING_OBLIGATION.recovery,
-      contextGraphId: intent.contextGraphId, assertionCoordinate: intent.kaName, subGraphName: intent.subGraphName } };
-    await expect(resumeKaPublish(async () => ({ ...failed, stdout: JSON.stringify(receipt) }), intent))
-      .rejects.toMatchObject({ intent, outcome: 'confirmed', receipt });
-    const { recovery } = receipt;
+    const repair = signedCatalogReceipt(intent.contextGraphId, intent.kaName, intent.subGraphName);
+    expect(repair.retryAction).toBe('repair_confirmed_catalog_evidence');
+    expect(repair.recovery).toBeUndefined();
+    let attempts = 0;
+    await expect(resumeKaPublish(async () => {
+      attempts++;
+      return { ...failed, stdout: JSON.stringify(repair) };
+    }, intent)).rejects.toMatchObject({ intent, outcome: 'unknown', receipt: repair });
+    expect(attempts).toBe(1);
+    const root = { ...intent, subGraphName: undefined };
+    const receipt = signedCatalogReceipt(root.contextGraphId, root.kaName);
+    await expect(resumeKaPublish(async () => ({ ...failed, stdout: JSON.stringify(receipt) }), root))
+      .rejects.toMatchObject({ intent: root, outcome: 'confirmed', receipt });
+    const recovery = receipt.recovery!;
     for (const mismatch of [
       { seal: null }, { seal: [] }, { seal: 'oops' }, { seal: { ...recovery.seal, authorAddress: 7 } },
       { contextGraphId: 'different' }, { assertionCoordinate: 'different' }, { subGraphName: 'different' },
       { transactionHash: '0x' + 'de'.repeat(32) }, { blockNumber: receipt.blockNumber + 1 },
       { seal: { ...recovery.seal, reservedKaId: String(intent.reservedKaId + 1n) } },
       { seal: { ...recovery.seal, authorAddress: '0x' + 'de'.repeat(20) } },
+      { seal: { ...recovery.seal, assertionMerkleRoot: '0x' + 'cc'.repeat(32) } },
     ]) {
       const other = { ...receipt, recovery: { ...recovery, ...mismatch } };
-      const result = await resumeKaPublish(async () => ({ ...failed, stdout: JSON.stringify(other) }), intent)
+      const result = await resumeKaPublish(async () => ({ ...failed, stdout: JSON.stringify(other) }), root)
         .catch((error: unknown) => error);
       if (!(result instanceof KaPublishCommandError)) throw new Error('Expected a failed publication');
-      expect(result.intent).toBe(intent);
+      expect(result.intent).toBe(root);
       expect(result).toMatchObject({ outcome: 'unknown', receipt: undefined });
     }
     await expect(resumeKaPublish(async () => ({ ...failed, stdout: JSON.stringify({ ...receipt, txHash: '' }) }), intent))

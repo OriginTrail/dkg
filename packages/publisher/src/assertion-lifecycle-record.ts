@@ -78,7 +78,7 @@ function lifecycleAddressMatch(contextGraphId: string, author: string, name: str
 export async function readAssertionLifecycleCandidates(
   store: TripleStore, contextGraphId: string, author: string, name: string, subGraphName?: string,
   mode: 'reserved' | 'signed-finalize' = 'reserved', fallback?: string,
-): Promise<Array<{ author: string; subject: string; record: AssertionLifecycleRecord }>> {
+): Promise<Array<{ author: string; subject: string; record: AssertionLifecycleRecord; phase?: 'created' | 'discarded' | 'other' }>> {
   const signed = mode === 'signed-finalize';
   const authors = [author, ...(signed && fallback && fallback.toLowerCase() !== author.toLowerCase() ? [fallback] : [])];
   const candidates = authors.flatMap(assertionLifecycleAuthorCandidates).map(address => ({ author: address,
@@ -118,7 +118,10 @@ export async function readAssertionLifecycleCandidates(
     // A partial reservation, malformed number or duplicate still fails closed.
     const unnumbered = mode === 'signed-finalize' && !bindings.some(({ p }) =>
       p === 'http://dkg.io/ontology/kaId' || p === 'http://dkg.io/ontology/reservedUal');
-    return bindings.length ? [{ ...candidate, record: decodeAssertionLifecycleRecord(bindings,
+    const states = bindings.filter(row => row.p === 'http://dkg.io/ontology/state');
+    const raw = states.length === 1 ? states[0]?.o : undefined;
+    const phase = raw === '"created"' ? 'created' as const : raw === '"discarded"' ? 'discarded' as const : 'other' as const;
+    return bindings.length ? [{ ...candidate, ...(signed && { phase }), record: decodeAssertionLifecycleRecord(bindings,
       unnumbered ? 'legacy' : 'strict-reservation') }] : [];
   });
 }
