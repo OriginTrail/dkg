@@ -190,6 +190,8 @@ describe('indexSolidityBuildInfo', () => {
       const dir = join(root, 'packages/token');
       await write(join(dir, 'package.json'), '{"name":"token"}');
       await write(join(dir, 'contracts/cache/Token.sol'), 'contract Token {}');
+      await write(join(dir, 'contracts/.shared/Local.sol'), 'contract Local {}');
+      await write(join(dir, 'contracts/.deps/npm/lib/Vendor.sol'), 'contract Vendor {}');
       await write(join(dir, 'contracts/cache/other/package.json'), '{"name":"unselected"}');
       await write(join(dir, 'contracts/cache/other/Skip.sol'), 'contract Skip {}');
       const fixture = JSON.stringify(buildInfoFixture()).replaceAll('contracts/Token.sol', 'contracts/cache/Token.sol');
@@ -197,6 +199,8 @@ describe('indexSolidityBuildInfo', () => {
       const { quads } = await indexRepository(root, { solidityAst: true });
       expect(quads.some(row => row.predicate === pred('calls') && row.object.includes('/fn/_debit#60'))).toBe(true);
       expect(quads.some(row => row.subject.includes('Skip.sol'))).toBe(false);
+      expect(quads.some(row => row.subject.includes('Local.sol'))).toBe(true);
+      expect(quads.some(row => row.subject.includes('Vendor.sol'))).toBe(false);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
@@ -319,11 +323,19 @@ describe('indexSolidityBuildInfo', () => {
     await write(join(root, unselected), 'contract Other {}');
     await write(join(root, 'contracts/Fresh.sol'), 'contract Fresh {}');
     const { info, ast, token, debit } = crossFileBuild(nested, unselected);
+    // Keep the caller's original references but move the inherited declarations
+    // into Child. Its independent build assigns different declaration ids.
+    const members = 'nodes' in token ? token.nodes! : [];
+    const inherited = members.filter(n => n.id === 30 || n.id === 40);
+    Object.assign(token, { nodes: members.filter(n => !inherited.includes(n)) });
+    const childAst = (info.output.sources as Record<string, { ast: typeof ast }>)[nested].ast;
+    Object.assign(childAst.nodes[0], { nodes: [debit, ...inherited] });
     for (const filename of ['a.json', 'b.json'])
       await write(join(root, 'artifacts/build-info', filename), JSON.stringify(info));
     if (artifact !== 'parent') {
       const overload = { ...debit, id: 60, parameters: { parameters: [{ typeDescriptions: { typeString: 'address' } }] } };
       const nodes = artifact === 'competing' ? [overload, { ...debit, id: 160 }] : [overload];
+      nodes.push(...inherited.map(n => ({ ...n, id: n.id + 100 })));
       const own = { ...ast, absolutePath: source, nodes: [
         { ...token, name: 'SiblingContract', id: 310, baseContracts: [], nodes: [{ ...debit, id: 260 }] },
         { ...token, name: 'Child', id: 210, baseContracts: [], nodes },
@@ -394,7 +406,15 @@ describe('indexSolidityBuildInfo', () => {
           .toEqual(target === null ? [] : [['symbol:' + prefix + source + '/fn/transfer#50', callee]]);
         expect(result.quads.filter(q => q.subject === callee && q.object === typeOf('Function'))).toHaveLength(1);
         expect(targets('inherits')).toEqual(['symbol:' + nested + '/contract/Child']);
-        expect(targets('usesModifier')).toEqual(['symbol:' + prefix + source + '/modifier/onlyOwner#40']);
+        const offset = artifact === 'parent' ? 0 : 100;
+        for (const [relation, suffix, type] of [
+          ['usesModifier', '/modifier/onlyOwner#' + (40 + offset), 'Modifier'],
+          ['emits', '/event/Transfer#' + (30 + offset), 'Event'],
+        ]) {
+          const member = 'symbol:' + nested + suffix;
+          expect(targets(relation)).toEqual([member]);
+          expect(result.quads.filter(q => q.subject === member && q.object === typeOf(type))).toHaveLength(1);
+        }
         expect(JSON.stringify(result.quads)).not.toContain(unselected);
       }
     } finally { await rm(root, { recursive: true, force: true }); }

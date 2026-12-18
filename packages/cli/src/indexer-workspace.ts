@@ -97,25 +97,28 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
     packages.push({ name, path: pkgPath, deps });
   }
 
-  // Child selectors do not need to list the workspace root.
+  // Expand one component at a time so every descent stays inside the
+  // repository. A globstar matches zero or more directory levels but
+  // never recursively follows symlinks or vendored dependency trees.
+  async function expand(dir: string, parts: string[], index: number): Promise<void> {
+    if (index === parts.length) return addPackage(dir);
+    if ((dir !== root && isExcluded(relative(root, dir))) || !existsSync(dir)) return;
+    const actual = await checkedPath(dir);
+    if (actual !== root && isExcluded(relative(root, actual))) return;
+    const part = parts[index]!;
+    if (!/[*?[{(]/.test(part)) return expand(join(dir, part), parts, index + 1);
+    const deep = part === '**';
+    if (deep) await expand(dir, parts, index + 1);
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      if (['node_modules', '.git', '.deps'].includes(entry.name) || !matchesGlob(entry.name, part)) continue;
+      if (entry.isDirectory()) await expand(join(dir, entry.name), parts, deep ? index : index + 1);
+      else if (entry.isSymbolicLink() && !deep) await expand(join(dir, entry.name), parts, index + 1);
+    }
+  }
+
   await addPackage(root);
   for (const pattern of patterns) {
-    if (pattern.startsWith('!')) continue;
-    if (pattern.endsWith('/*')) {
-      const baseDir = join(repoRoot, pattern.slice(0, -2));
-      if (isExcluded(relative(root, baseDir)) || !existsSync(baseDir)) continue;
-      await checkedPath(baseDir);
-      const entries = await readdir(baseDir);
-      for (const entry of entries) {
-        // Use the same glob semantics for both sides. Hidden packages
-        // are still selectable by an explicit path.
-        const path = join(baseDir, entry);
-        if (matchesGlob(relative(root, path), pattern.replace(/^\.\//, ''))) await addPackage(path);
-      }
-    } else {
-      // Direct path (e.g., ".", "ui")
-      await addPackage(join(repoRoot, pattern));
-    }
+    if (!pattern.startsWith('!')) await expand(root, pattern.split('/').filter(p => p && p !== '.'), 0);
   }
 
   // Finish ownership and alias discovery before enumerating any files.
@@ -147,7 +150,9 @@ export async function discoverWorkspace<T>(repoRoot: string, roots: ReadonlyMap<
   }
   const entryRoutes = new Map<string, T>();
   for (const routes of roots.values()) for (const [extension, extractor] of routes) entryRoutes.set(extension, extractor);
-  for (const pkg of packages) {
+  // Resolve competing source aliases deterministically before emitting a
+  // file. Physical packages are protected by the manifest boundary above.
+  for (const pkg of [...packages].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)) {
     const dir = join(repoRoot, pkg.path);
     plan.push({ owner: dir, start: dir, direct: dir !== repoRoot, routes: entryRoutes });
     for (const [route, routes] of roots) await prepareRoot(dir, route, routes);
@@ -209,7 +214,7 @@ export async function* walkFiles(
 
   if (await boundary?.(dir, entries)) return;
   for (const entry of entries) {
-    if (entry.name === '.git' || (entry.name.startsWith('.') && !inContracts)) continue;
+    if (entry.name === '.git' || entry.name === '.deps' || (entry.name.startsWith('.') && !inContracts)) continue;
     const full = join(dir, entry.name);
 
     if (entry.isDirectory()) {

@@ -93,12 +93,9 @@ function moduleBaseQuads(identity: SourceIdentity, lineCount: number): Quad[] {
 // Package indexing
 // ---------------------------------------------------------------------------
 
-async function indexPackages(repoRoot: string, options: IndexOptions) {
-  const quads: Quad[] = [];
-  const { packages: selected, scanSources, canonicalTarget } = await discoverWorkspace(repoRoot, PACKAGE_ROUTES);
+function resolveIndexNamespace(repoRoot: string, name: string | undefined, options: IndexOptions) {
   // Root identity must survive adding a workspace member and must not
   // conflate unrelated checkouts with the same private package name.
-  const name = selected.find(pkg => pkg.path === '.')?.name;
   const { repositoryId, legacyRootIds } = options;
   if (repositoryId !== undefined && (!repositoryId.trim() || legacyRootIds)) {
     throw new Error('Provide a nonempty --repository-id without --legacy-root-ids');
@@ -108,6 +105,13 @@ async function indexPackages(repoRoot: string, options: IndexOptions) {
     : './' + createHash('sha256').update(JSON.stringify(['repository', repositoryId.trim()])).digest('hex');
   const rootId = legacyRootIds ? packageUri(name!, repoRoot) : 'pkg:' + key;
   const prefix = legacyRootIds ? '' : key + '/';
+  return { rootId, prefix, legacyRootIds };
+}
+
+async function indexPackages(repoRoot: string, options: IndexOptions) {
+  const quads: Quad[] = [];
+  const { packages: selected, scanSources, canonicalTarget } = await discoverWorkspace(repoRoot, PACKAGE_ROUTES);
+  const { rootId, prefix, legacyRootIds } = resolveIndexNamespace(repoRoot, selected.find(pkg => pkg.path === '.')?.name, options);
   const packages = selected.map(pkg => ({
     ...pkg, dir: join(repoRoot, pkg.path),
     packageId: pkg.path === '.' ? rootId : packageUri(pkg.name, repoRoot),
@@ -126,7 +130,7 @@ async function indexPackages(repoRoot: string, options: IndexOptions) {
     }
   }
 
-  return { packages, quads, scanSources, canonicalTarget, prefix };
+  return { packages, quads, scanSources, canonicalTarget, prefix, legacyRootIds };
 }
 
 // ---------------------------------------------------------------------------
@@ -626,7 +630,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
   const solidityAst = options.solidityAst ?? false;
 
   repoRoot = await realpath(repoRoot);
-  const { packages, quads: pkgQuads, scanSources, canonicalTarget, prefix } = await indexPackages(repoRoot, options);
+  const { packages, quads: pkgQuads, scanSources, canonicalTarget, prefix, legacyRootIds } = await indexPackages(repoRoot, options);
   allQuads.push(...pkgQuads);
 
   // Discover every selected Solidity source before reading compiler output.
@@ -652,7 +656,7 @@ export async function indexRepository(repoRoot: string, options: IndexOptions = 
 
   // Include documents before resolving any import so their definition and
   // all cross-package edges use exactly the same module URI.
-  const documents = { dir: repoRoot, packageId: 'pkg:repo', prefix, legacyRootIds: options.legacyRootIds };
+  const documents = { dir: repoRoot, packageId: 'pkg:repo', prefix, legacyRootIds };
   if (includeContent) {
     for await (const file of walkFiles(repoRoot, CONTENT_EXTRACTOR.extensions)) {
       register(file, documents, CONTENT_EXTRACTOR);

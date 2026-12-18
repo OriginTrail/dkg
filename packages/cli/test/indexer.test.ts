@@ -225,10 +225,43 @@ describe('indexRepository', () => {
     }
   });
 
+  it('indexes a recursively selected child once and honors negative selectors', async () => {
+    await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['src/**', 'src/*/*', '!src/ignore/**']");
+    for (const child of ['nested/lib', 'ignore/lib']) {
+      await write(join(repoRoot, 'src', child, 'package.json'), JSON.stringify({ name: child }));
+      await write(join(repoRoot, 'src', child, 'src/main.ts'), 'export const x = 1;');
+    }
+    const { quads } = await indexRepository(repoRoot);
+    const rows = quads.filter(q => q.subject.endsWith('/main.ts') && q.predicate.endsWith('#containedIn'));
+    expect(rows).toMatchObject([{ subject: 'file:src/nested/lib/src/main.ts', object: 'pkg:nested/lib' }]);
+  });
+
+  it('chooses one owner for competing aliases independently of selector order', async () => {
+    await write(join(repoRoot, 'shared/code.ts'), 'export const x = 1;');
+    for (const name of ['alpha', 'beta']) {
+      await write(join(repoRoot, name, 'package.json'), JSON.stringify({ name }));
+      await write(join(repoRoot, name, 'index.ts'), "import './src/code';");
+      await symlink(join(repoRoot, 'shared'), join(repoRoot, name, 'src'), 'junction');
+    }
+    for (const patterns of [['alpha', 'beta'], ['beta', 'alpha']]) {
+      await write(join(repoRoot, 'pnpm-workspace.yaml'), 'packages: ' + JSON.stringify(patterns));
+      const { quads } = await indexRepository(repoRoot);
+      expect(quads.filter(q => q.subject === 'file:shared/code.ts' && q.predicate.endsWith('#containedIn')))
+        .toMatchObject([{ object: 'pkg:alpha' }]);
+      expect(quads.filter(q => q.object === 'file:shared/code.ts' && q.predicate.endsWith('#imports'))).toHaveLength(2);
+    }
+  });
+
   it('uses matching glob rules for hidden packages and permits explicit selection', async () => {
     await write(join(repoRoot, 'packages/.tools/package.json'), '{"name":"tools"}');
     await write(join(repoRoot, 'packages/.tools/tool.ts'), 'export function tool() {}');
     const config = join(repoRoot, 'pnpm-workspace.yaml');
+    await write(join(repoRoot, 'packages/visible/package.json'), '{"name":"visible"}');
+    await write(join(repoRoot, 'packages/visible/show.ts'), 'export const visible = true;');
+    await write(config, "packages: ['packages/*']");
+    const visible = await indexRepository(repoRoot);
+    expect(visible.quads).toContainEqual(expect.objectContaining({ subject: 'file:packages/visible/show.ts', object: 'pkg:visible' }));
+    expect(visible.quads.some(q => q.subject === 'pkg:tools' || q.subject.includes('.tools/'))).toBe(false);
     await write(config, "packages: ['packages/*', '!packages/*']");
     expect((await indexRepository(repoRoot)).packageCount).toBe(0);
     await write(config, "packages: ['packages/.tools']");
