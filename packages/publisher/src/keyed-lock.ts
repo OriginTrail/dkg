@@ -47,9 +47,13 @@ export async function withKeyedLocks<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   const uniqueKeys = [...new Set(keys)].sort();
-  if (awaitingCallback.getStore()?.some(entry =>
-    entry.active && entry.locks === lockMap && entry.keys.some(key => uniqueKeys.includes(key)))) {
-    throw Object.assign(new Error('Write-ahead callback cannot wait for its own publication lock'), {
+  // A pinned callback cannot wait behind another publication. Its peer
+  // may already be waiting for us. Pins also outlive the scope admission
+  // gate, so a clear must account for those dependencies explicitly.
+  if (awaitingCallback.getStore()?.some(entry => entry.active && entry.locks === lockMap
+    && uniqueKeys.some(key => entry.keys.includes(key) || lockMap.has(key)
+      || (key.startsWith('swm-clear:') && activePins.get(lockMap)?.get(key.slice('swm-clear:'.length))?.size)))) {
+    throw Object.assign(new Error('Write-ahead callback cannot wait for a publication lock'), {
       code: 'PUBLISH_CALLBACK_LOCK_CONFLICT',
     });
   }

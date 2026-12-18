@@ -60,15 +60,41 @@ export function assertionLifecycleAuthorCandidates(author: string): string[] {
 /** Read every case-equivalent subject in one snapshot so repair can reject ambiguity. */
 export async function readAssertionLifecycleCandidates(
   store: TripleStore, contextGraphId: string, author: string, name: string, subGraphName?: string,
-  mode: 'reserved' | 'signed-finalize' = 'reserved',
+  mode: 'reserved' | 'signed-finalize' = 'reserved', fallback?: string,
 ): Promise<Array<{ author: string; subject: string; record: AssertionLifecycleRecord }>> {
-  const candidates = assertionLifecycleAuthorCandidates(author).map(address => ({ author: address,
+  const signed = mode === 'signed-finalize';
+  const authors = [author, ...(signed && fallback && fallback.toLowerCase() !== author.toLowerCase() ? [fallback] : [])];
+  const candidates = authors.flatMap(assertionLifecycleAuthorCandidates).map(address => ({ author: address,
     subject: assertSafeIri(assertionLifecycleUri(contextGraphId, address, name, subGraphName)) }));
-  // sparql-scan-allow: R4 -- VALUES binds at most three exact lifecycle subjects (address case aliases); never a graph-wide scan.
-  const result = await store.query(`SELECT ?subject ?p ?o WHERE {
-    VALUES ?subject { ${candidates.map(c => `<${c.subject}>`).join(' ')} }
-    GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> { ?subject ?p ?o }
+  const graph = assertSafeIri(contextGraphMetaUri(contextGraphId));
+  // The exact subjects also catch partial lifecycles with no assertionName.
+  // Signed requests may carry a different spelling from a historical draft.
+  // Discover those subjects and their reservation fields in the same read.
+  const values = candidates.map(c => `<${c.subject}>`).join(' ');
+  const expected = authors.filter(value => /^0x[0-9a-fA-F]{40}$/.test(value)).map(address => ({
+    address, uri: assertionLifecycleUri(contextGraphId, address, name, subGraphName),
+  }));
+  const aliases = signed && expected.length ? `UNION { GRAPH <${graph}> {
+    ?subject <http://dkg.io/ontology/assertionName> "${escapeSparqlLiteral(name)}" .
+    FILTER(LCASE(STR(?subject)) IN (${expected.map(c => `"${escapeSparqlLiteral(c.uri.toLowerCase())}"`).join(', ')}))
+    ?subject ?p ?o
+  } }` : '';
+  const result = await store.query(`SELECT DISTINCT ?subject ?p ?o WHERE {
+    { VALUES ?subject { ${values} } GRAPH <${graph}> { ?subject ?p ?o } } ${aliases}
   }`, { source: 'publisher.lifecycle.candidates' });
+  if (signed && result.type === 'bindings') {
+    for (const { subject } of result.bindings) {
+      if (!subject || candidates.some(c => c.subject === subject)) continue;
+      for (const { address, uri } of expected) {
+        const start = uri.length - name.length - 1 - address.length;
+        const spelling = subject.slice(start, start + address.length);
+        if (spelling.toLowerCase() === address.toLowerCase()
+          && subject === assertionLifecycleUri(contextGraphId, spelling, name, subGraphName)) {
+          candidates.push({ author: spelling, subject });
+        }
+      }
+    }
+  }
   if (result.type !== 'bindings' || result.bindings.some(r => typeof r.subject !== 'string'
     || typeof r.p !== 'string' || typeof r.o !== 'string'
     || !candidates.some(c => c.subject === r.subject))) {

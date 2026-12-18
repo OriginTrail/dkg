@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ASSERTION_SEAL_PREDICATES, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError } from '@origintrail-official/dkg-core';
-import { resolveAssertionReadAuthor, readAssertionLifecycleCandidates, KA_ID_PRED, RESERVED_UAL_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { readAssertionLifecycleCandidates, KA_ID_PRED, RESERVED_UAL_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { parseFinalizeGuard } from './finalize-guard.js';
 import type { PublicFinalizeOptions } from './assertion-finalize-types.js';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
@@ -76,11 +76,17 @@ export async function resolveSignedFinalizeAuthor(
   const lane = options?.agentAddress ?? fallback;
   if (!signed || (options?.agentAddress && lane.toLowerCase() !== signed.address.toLowerCase())) return lane;
   const scope = options?.subGraphName;
-  const stored = await resolveAssertionReadAuthor(store, contextGraphId, signed.address, name, scope);
-  const owners = await readAssertionLifecycleCandidates(store, contextGraphId, stored, name, scope, 'signed-finalize');
+  const lanes = await readAssertionLifecycleCandidates(store, contextGraphId, signed.address, name, scope, 'signed-finalize', lane);
+  const owners = lanes.filter(candidate => candidate.author.toLowerCase() === signed.address.toLowerCase());
   if (owners.length > 1) throw Object.assign(new Error('Ambiguous signed reservation'), { code: 'KA_WM_LIFECYCLE_CORRUPT' });
   const owner = owners[0];
-  if (!owner || owner.record.number === undefined) return lane;
+  if (!owner) return lane;
+  if (owner.record.number === undefined) {
+    // First signed finalize supplies the reservation. Prefer the caller's
+    // existing draft, and only redirect to a uniquely open signer draft.
+    const open = owner.record.bindings.some(row => row.p === 'http://dkg.io/ontology/state' && row.o === '"created"');
+    return open && lanes.length === 1 ? owner.author : lane;
+  }
   const packed = (BigInt(owner.author) << 96n) | owner.record.number;
   return packed === signed.reservedKaId ? owner.author : lane;
 }

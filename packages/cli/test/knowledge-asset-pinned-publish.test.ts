@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { ASSERTION_SEAL_PREDICATES, contextGraphMetaUri, contextGraphAssertionUri, parseAssertionSealQuads, buildAuthorAttestationTypedData } from '@origintrail-official/dkg-core';
+import { ASSERTION_SEAL_PREDICATES, assertionLifecycleUri, contextGraphMetaUri, contextGraphAssertionUri, parseAssertionSealQuads, buildAuthorAttestationTypedData } from '@origintrail-official/dkg-core';
 import { GraphManager } from '@origintrail-official/dkg-storage';
 import { swmKaWriteLockKey, withKeyedLocks, computeFlatKCRootV10, storeKnowledgeAssetOperationPublicQuads, resolveKnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-publisher';
 import { DKGAgent } from '@origintrail-official/dkg-agent';
@@ -11,6 +11,63 @@ import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME } from './_help
 
 describe('signed creation through pinned publication', () => {
   const { startWith, postRoot, post } = createKnowledgeAssetRouteHarness();
+  it.each(['signer', 'default'])('first signed finalize uses the open %s draft without an allocator', async lane => {
+    const operator = ethers.Wallet.createRandom();
+    const wallet = ethers.Wallet.createRandom();
+    const chain = new MockChainAdapter('mock:31337', operator.address);
+    const agent = await DKGAgent.create({
+      name: 'FirstFinalize', listenHost: '127.0.0.1', nodeRole: 'edge', chainAdapter: chain,
+      rfc64CatalogActivation: { enabled: false },
+    });
+    onTestFinished(() => agent.stop());
+    await agent.start();
+    Object.assign(agent, { defaultAgentAddress: operator.address });
+    await agent.createContextGraph({ id: CG_ID, name: CG_ID, callerAgentAddress: operator.address });
+    await agent.registerContextGraph(CG_ID, { accessPolicy: 0, publishPolicy: 1, callerAgentAddress: operator.address });
+    await startWith({ create: agent.assertion.create.bind(agent.assertion), history: agent.assertion.history.bind(agent.assertion),
+      write: agent.assertion.write.bind(agent.assertion), finalize: agent.assertion.finalize.bind(agent.assertion) });
+    const reservedKaId = (BigInt(wallet.address) << 96n) | 7n;
+    const quads = [{ subject: 'urn:test:first', predicate: 'urn:label', object: '"signed"', graph: '' }];
+    const typed = buildAuthorAttestationTypedData({
+      chainId: await chain.getEvmChainId(), kav10Address: await chain.getKnowledgeAssetsLifecycleAddress(),
+      authorAddress: wallet.address, reservedKaId, schemeVersion: 1, merkleRoot: computeFlatKCRootV10(quads, []),
+    });
+    const sig = ethers.Signature.from(await wallet.signTypedData(typed.domain, typed.types, typed.message));
+    const author = lane === 'signer' ? wallet.address : operator.address;
+    const other = lane === 'signer' ? operator.address : wallet.address;
+    if (lane === 'signer') {
+      await agent.assertion.create(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address });
+      await agent.assertion.write(CG_ID, ASSERTION_NAME, quads, { agentAddress: wallet.address });
+    } else {
+      const opened = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, quads, finalize: false });
+      expect(opened.status, JSON.stringify(opened.body)).toBe(201);
+      await agent.assertion.create(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address, reservedKaId: reservedKaId + 1n });
+      await agent.assertion.write(CG_ID, ASSERTION_NAME, [{ ...quads[0], object: '"other"' }], { agentAddress: wallet.address });
+    }
+    const snapshot = (owner: string) => agent.store.query(`SELECT ?s ?p ?o WHERE {
+        VALUES ?s { <${assertionLifecycleUri(CG_ID, owner, ASSERTION_NAME)}> <${contextGraphAssertionUri(CG_ID, owner, ASSERTION_NAME)}> }
+        GRAPH <${contextGraphMetaUri(CG_ID)}> { ?s ?p ?o }
+      } ORDER BY ?s ?p ?o`);
+    const before = await snapshot(other);
+    const result = await post('wm/finalize', { contextGraphId: CG_ID, preSignedAuthorAttestation: {
+      address: wallet.address.toLowerCase(), reservedKaId: String(reservedKaId), signature: { r: sig.r, vs: sig.yParityAndS },
+    } });
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(result.body).toMatchObject({
+      eip712Digest: ethers.TypedDataEncoder.hash(typed.domain, typed.types, typed.message),
+      assertionUri: contextGraphAssertionUri(CG_ID, author, ASSERTION_NAME),
+    });
+    expect(await snapshot(other)).toEqual(before);
+    expect(await snapshot(author)).toMatchObject({ type: 'bindings', bindings: expect.arrayContaining([
+      expect.objectContaining({ p: ASSERTION_SEAL_PREDICATES.ASSERTION_MERKLE_ROOT }),
+      expect.objectContaining({ p: 'http://dkg.io/ontology/kaId', o: expect.stringMatching(/^"7"/) }),
+    ]) });
+    if (lane === 'default') {
+      expect(await agent.assertion.query(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address }))
+        .toEqual([expect.objectContaining({ object: '"other"' })]);
+    }
+  });
+
   it.each([[true, true, true], [true, true, false], [true, false, false], [false, true, false], [false, false, false], [true, true, false, true], [true, true, true, false, true], [true, true, false, true, false, true]])(
     'keeps the signed commitment (agent token %s, atomic share %s, named %s, retire %s, accessors %s, replace %s)', async (scoped, atomic, named, retireSeal = false, accessors = false, replaceSeal = false) => {
     // Each request sequence owns its chain state, including the publisher's grant.

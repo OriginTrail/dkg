@@ -246,6 +246,37 @@ describe('Working Memory Assertion Lifecycle', () => {
     await publisher.assertionDiscard(CG_ID, ASSERTION_NAME, AGENT);
   });
 
+  it('rejects write-ahead callbacks that would wait on each other across two pinned assets', async () => {
+    const names = ['asset-a', 'asset-b'];
+    for (const name of names) await publisher.assertionCreate(CG_ID, name, AGENT);
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { release = resolve; });
+    let count = 0;
+    const durable = vi.fn();
+    const broadcast = vi.fn();
+    const submit = (name: string, other: string) => publisher.withPinnedAssertionPublish(
+      CG_ID, name, AGENT, undefined, 'urn:asset:' + name, async () => {
+        const hook = createWriteAheadHook({
+          operationKind: 'create', onBeforeBroadcast: durable,
+          onPhase: async (phase, status) => {
+            if (phase !== 'chain:writeahead' || status !== 'start') return;
+            if (++count === 2) release();
+            await ready;
+            await publisher.assertionDiscard(CG_ID, other, AGENT);
+          },
+        });
+        await hook.emitWriteAheadStart({ txHash: '0x' + 'ab'.repeat(32) });
+        broadcast();
+      });
+    const results = await Promise.allSettled([submit('asset-a', 'asset-b'), submit('asset-b', 'asset-a')]);
+    expect(results).toEqual(names.map(() => ({
+      status: 'rejected', reason: expect.objectContaining({ code: 'PUBLISH_CALLBACK_LOCK_CONFLICT' }),
+    })));
+    expect(durable).not.toHaveBeenCalled();
+    expect(broadcast).not.toHaveBeenCalled();
+    for (const name of names) await publisher.assertionDiscard(CG_ID, name, AGENT);
+  }, 8000);
+
   it('defers graph-wide SWM cleanup until the pinned ACK and submission complete', async () => {
     const graph = new GraphManager(store).sharedMemoryUri(CG_ID, 'sales');
     await store.insert([{ graph, subject: 'urn:pinned', predicate: 'urn:title', object: '"offer"' }]);
