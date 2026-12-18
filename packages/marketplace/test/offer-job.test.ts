@@ -282,9 +282,11 @@ describe('the offer job', () => {
   });
 
   it('pays for an extension once: when the publish after it fails, a restart publishes the new last epoch and pays nothing more', async () => {
+    const publish = vi.spyOn(assets, 'publish');
     const seller = sellerWith([serviceOf(MODEL_A)]);
     await seller.load();
     await settle(seller);
+    const confirmed = structuredClone(publish.mock.calls[0][1]);
     const { epoch } = await chain.getEpochTimes();
     const kaId = assets.published[0]!.kaId;
     const extensions = vi.spyOn(chain, 'extendKnowledgeAssetLifetime');
@@ -302,6 +304,7 @@ describe('the offer job', () => {
     await restarted.load();
     await settle(restarted);
     expect(extensions).toHaveBeenCalledTimes(1);
+    expect(publish.mock.calls.at(-1)![2]).toEqual(confirmed);
     expect(assets.published.map((p) => [p.kaId, p.offer.validUntilEpoch])).toEqual([[kaId, epoch + TERM_EPOCHS], [kaId, epoch + 2 * TERM_EPOCHS]]);
     expect(restarted.offers!.listingOf(A, epoch + TERM_EPOCHS - 2)).toEqual({ listed: true, kaId: String(kaId), validUntilEpoch: epoch + 2 * TERM_EPOCHS, withdrawn: false });
     await settle(restarted);

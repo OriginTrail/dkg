@@ -33,20 +33,14 @@ export interface ResolvedAssertionSource {
   payload: Awaited<ReturnType<typeof validateGraphScopedPayloadAgainstSeal>>;
 }
 
-/** Prove an interrupted clear belongs to the exact completed SWM commitment. */
-export async function verifyPullRecoverySeal(input: PullRecoveryProof): Promise<ResolvedAssertionSource | undefined> {
-  const { store, graphManager, contextGraphId, name, agentAddress, subGraphName,
-    operationId, archived, activeSubjects, shareComplete, readPublicQuads, readPrivateQuads } = input;
-  if (!archived || archived.seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) return undefined;
-  const { seal } = archived;
-  if (!seal.kaUal || !seal.assertionVersion) return undefined;
-  const lifecycle = await readAssertionLifecycleRecord(
-    store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation',
-  );
-  const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
-  if (!matchesReservation(lifecycle, scope)) return undefined;
-  if (!shareComplete) return undefined;
+export function sharedSealSubject(recoverySubject: string) {
+  return recoverySubject + '/swm';
+}
 
+/** Only a pull recovering a partial clear needs the active-seal subset check. */
+export async function verifyPullRecoverySeal(input: PullRecoveryProof): Promise<ResolvedAssertionSource | undefined> {
+  const { archived, activeSubjects, store, contextGraphId } = input;
+  if (!archived || !input.shareComplete) return undefined;
   // A partial clear can only REMOVE fields. Conflicting surviving fields may
   // belong to a newer finalized draft and must never authorize its replacement.
   const predicates = new Set<string>(Object.values(ASSERTION_SEAL_PREDICATES));
@@ -60,6 +54,22 @@ export async function verifyPullRecoverySeal(input: PullRecoveryProof): Promise<
     if (result.type !== 'quads' || result.quads.some((quad) => predicates.has(quad.predicate)
       && !archivedTerms.has(JSON.stringify([quad.predicate, quad.object])))) return undefined;
   }
+  const lifecycle = await readAssertionLifecycleRecord(
+    store, contextGraphId, input.agentAddress, input.name, input.subGraphName, 'strict-reservation',
+  );
+  return verifyDurableSharedSeal({ ...input, lifecycle });
+}
+
+export async function verifyDurableSharedSeal(input: Omit<PullRecoveryProof,
+  'name' | 'agentAddress' | 'activeSubjects' | 'shareComplete'> & {
+    lifecycle: Awaited<ReturnType<typeof readAssertionLifecycleRecord>>;
+  }): Promise<ResolvedAssertionSource | undefined> {
+  const { store, graphManager, contextGraphId, subGraphName, lifecycle, archived, operationId, readPublicQuads, readPrivateQuads } = input;
+  if (!archived || archived.seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) return undefined;
+  const { seal } = archived;
+  if (!seal.kaUal || !seal.assertionVersion) return undefined;
+  const scope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
+  if (!matchesReservation(lifecycle, scope)) return undefined;
   const head = await resolveKnowledgeAssetWorkspaceHead({
     store, graphManager, contextGraphId, kaUal: seal.kaUal, subGraphName,
   });

@@ -107,7 +107,7 @@ it('reopens the same named marketplace asset after successive confirmed updates'
   expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(renewed));
 }, 120_000);
 
-it('lets a seller retry a first listing with a new signature after backoff', async () => {
+it.each(['signer', 'pre-intent'])('recovers the latest seller signature after a %s failure', async failure => {
   const { Seller } = await import('@origintrail-official/dkg-marketplace');
   const { MockChainAdapter, marketplaceChainOf } = await import('@origintrail-official/dkg-chain');
   const { Wallet } = await import('ethers');
@@ -138,16 +138,33 @@ it('lets a seller retry a first listing with a new signature after backoff', asy
       services: [{ model, serviceId, pricePerUnit: 10n, capacity: 4, provenance: 'upstream-claimed', connector }],
       stopServingSeconds: 180, tickSeconds: 30, offers: assets });
     await seller.load();
-    vi.spyOn(agent as any, 'resolveWorkspaceGossipSigningAgent').mockRejectedValueOnce(new Error('signer unavailable'));
+    if (failure === 'signer') {
+      vi.spyOn(agent as any, 'resolveWorkspaceGossipSigningAgent').mockRejectedValueOnce(new Error('signer unavailable'));
+    } else {
+      vi.spyOn(agent, 'publishFromFinalizedAssertion').mockRejectedValueOnce(new Error('chain unavailable'));
+    }
     await seller.tick();
     await seller.offers!.run();
     const first = await agent.assertion.history(cg, name);
     expect(first?.reservedUal).toBeTruthy();
-    expect(first?.wmCurrentAssertion).toBeTruthy();
+    if (failure === 'signer') expect(first?.wmCurrentAssertion).toBeTruthy();
+    else {
+      expect(first?.state).toBe('promoted');
+      now += 60;
+      const encoding = vi.spyOn(agent.publisher as any, 'encodeWorkspaceGossipPayload')
+        .mockRejectedValueOnce(new Error('transient encode failure'));
+      await seller.offers!.run();
+      expect(encoding).toHaveBeenCalledOnce();
+      expect((await agent.assertion.history(cg, name))?.state).toBe('created');
+    }
     now += 60;
     await seller.offers!.run();
-    expect(attempts).toHaveBeenCalledTimes(2);
+    expect(attempts).toHaveBeenCalledTimes(failure === 'signer' ? 2 : 3);
     expect(attempts.mock.calls[0][1]).not.toEqual(attempts.mock.calls[1][1]);
     expect(await agent.assertion.history(cg, name)).toMatchObject({ reservedUal: first!.reservedUal, state: 'published' });
+    await agent.assertion.pullFrom(cg, name, 'vm', { onConflict: 'replace' });
+    const terms = (quads: readonly { subject: string; predicate: string; object: string }[]) =>
+      quads.map(({ subject, predicate, object }) => JSON.stringify([subject, predicate, object])).sort();
+    expect(terms(await agent.assertion.query(cg, name))).toEqual(terms(attempts.mock.calls.at(-1)![1]));
   } finally { await rm(dir, { recursive: true, force: true }); }
 }, 120_000);

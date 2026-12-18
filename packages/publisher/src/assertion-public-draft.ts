@@ -9,7 +9,8 @@ import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { matchesReservation, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
-import { draftDigest } from './assertion-public-draft-commit.js';
+import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
+import { draftDigest, RECEIPT } from './assertion-public-draft-commit.js';
 import { validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
@@ -40,7 +41,10 @@ interface DraftInput {
   seals: LoadedSeal[];
   activeSubjects: string[];
   next: Quad[];
-  verifyShared(seal: LoadedSeal, operationId: string | undefined, verifiedSuccessor: boolean): Promise<ResolvedAssertionSource | undefined>;
+  graph: string;
+  sharedArchive: string;
+  shareComplete(): Promise<boolean>;
+  verifyShared(seal: LoadedSeal, operationId: string | undefined): Promise<ResolvedAssertionSource | undefined>;
   readPublic(graph: string): Promise<Quad[]>;
   readPrivate(scope: GraphKnowledgeAssetScope): Promise<Quad[]>;
 }
@@ -65,11 +69,13 @@ async function confirmedVersion({ store, contextGraphId, lifecycle }: DraftInput
   return version.value;
 }
 
-/** Run inside the lifecycle lock. A reopened SWM update can already have
- * displaced the prior VM archive. Recheck the durable workspace head in that
- * case. A merely finalized WM successor cannot authorize a VM replacement. */
-export async function publicDraftSource(input: DraftInput): Promise<{ loaded: LoadedSeal; shared: boolean } | 'resume' | 'replace-wm' | undefined> {
-  const { contextGraphId, lifecycle, state, previous } = input;
+type Source = { loaded: LoadedSeal; shared: boolean };
+type DraftPlan = { kind: 'reuse' } | { kind: 'replace'; digest: string; source?: Source; requireUnsealed: boolean };
+
+/** Run under the lifecycle lock. Validate every applicable layer before
+ * comparing a sealed successor or a committed receipt with actual WM. */
+export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
+  const { contextGraphId, lifecycle, state } = input;
   function single(predicate: string) {
     const rows = lifecycle.bindings.filter(row => row.p === predicate);
     if (rows.length > 1) throw unconfirmed();
@@ -81,7 +87,8 @@ export async function publicDraftSource(input: DraftInput): Promise<{ loaded: Lo
   const shared = phase === '"promoted"' || (phase === '"created"' && !!swm && swm !== vm);
   const active = input.seals.filter(candidate => input.activeSubjects.includes(candidate.subject));
   const sealedDraft = active.length > 0 && phase === '"created"' && state.kind === 'mutable';
-  let matches = false;
+  if (await assertionScopedHasQuads(input.store, input.graph, 'named-only')) throw new Error('Cannot replace a draft with named graphs');
+  let current: Quad[] | undefined;
   for (const { seal } of active) {
     if (seal.privateTripleCount !== 0 || seal.privateMerkleRoot) throw new Error('Cannot replace a private draft');
     if (!seal.kaUal || !seal.assertionVersion || seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION)
@@ -91,20 +98,28 @@ export async function publicDraftSource(input: DraftInput): Promise<{ loaded: Lo
     if ((await input.readPrivate(scope)).length) throw new Error('Cannot replace a private draft');
     if (sealedDraft) {
       const graph = knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.WorkingMemory, scope);
-      const current = await input.readPublic(graph);
+      current = await input.readPublic(graph);
       await validateGraphScopedPayloadAgainstSeal(seal, current, [], 'sealed-wm');
-      matches = draftDigest(current) === draftDigest(input.next);
     }
   }
-  // The seller signs again after backoff. A fully verified public WM draft
-  // with no promote intent may be resumed or superseded by that new signature.
-  if (sealedDraft && !shared && !vm) return matches ? 'resume' : 'replace-wm';
-  if (!shared && !vm && state.kind === 'mutable' &&
-      (!lifecycle.bindings.length || phase === '"created"' || phase === '"discarded"')) return undefined;
-  if (!shared && (!vm || state.kind !== 'mutable')) throw unconfirmed();
+  const local = !shared && !vm && state.kind === 'mutable'
+    && (!lifecycle.bindings.length || phase === '"created"' || phase === '"discarded"');
+  const source = local ? undefined : await verifySource(input, shared, sealedDraft, shared ? swm : vm);
+  const requireUnsealed = local && !sealedDraft;
+  const digest = JSON.stringify(draftDigest(input.next));
+  if (phase === '"created"' && (sealedDraft || single(RECEIPT) === digest)) {
+    current ??= await input.readPublic(input.graph);
+    if (JSON.stringify(draftDigest(current)) === digest) return { kind: 'reuse' };
+  }
+  return { kind: 'replace', digest, source, requireUnsealed };
+}
+
+async function verifySource(input: DraftInput, shared: boolean, sealedDraft: boolean, expectedRoot?: string): Promise<Source> {
+  const { contextGraphId, lifecycle, state, previous } = input;
+  if (!shared && (!expectedRoot || state.kind !== 'mutable')) throw unconfirmed();
   const version = shared ? undefined : await confirmedVersion(input);
-  const expectedRoot = shared ? swm : vm;
   for (const loaded of input.seals) {
+    if (!shared && loaded.subject === input.sharedArchive) continue;
     const { seal } = loaded;
     if (!seal.kaUal || !seal.assertionVersion || seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
       || seal.kaUal !== lifecycle.reservedUal || seal.privateTripleCount !== 0
@@ -113,8 +128,12 @@ export async function publicDraftSource(input: DraftInput): Promise<{ loaded: Lo
     if (!matchesReservation(lifecycle, scope)) continue;
     if (shared) {
       if (sealedDraft && input.activeSubjects.includes(loaded.subject)) continue;
-      const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined, sealedDraft);
-      if (proof) return matches ? 'resume' : { loaded: proof.loadedSeal, shared };
+      // A successor can clear the previous completion bit before its own
+      // intent exists. Only accept the archived predecessor after checking
+      // that sealed successor above and proving the durable SWM head below.
+      if (!(sealedDraft && loaded.subject === input.sharedArchive) && !await input.shareComplete()) continue;
+      const proof = await input.verifyShared(loaded, state.kind === 'swm-seal-unavailable' ? state.operationId : undefined);
+      if (proof) return { loaded: proof.loadedSeal, shared };
       continue;
     }
     if (String(scope.assertionVersion) !== version) continue;
@@ -128,7 +147,7 @@ export async function publicDraftSource(input: DraftInput): Promise<{ loaded: Lo
       if (!previous) throw error;
       await validateGraphScopedPayloadAgainstSeal(seal, previous, [], 'local-vm-copy');
     }
-    return matches ? 'resume' : { loaded, shared };
+    return { loaded, shared };
   }
   if (state.kind === 'swm-seal-unavailable') throw state.error;
   throw shared ? new Error('Cannot verify the current SWM offer') : unconfirmed();

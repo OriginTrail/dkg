@@ -562,7 +562,25 @@ describe('rootless assertionPullFrom', () => {
     expect(await snapshot()).toEqual(before);
   });
 
-  it.each(['same', 'different'])('recovers a lost commit reply with a %s payload and stable history', async retry => {
+  it('reopens the archived SWM after staging an unpromoted offer successor', async () => {
+    const { publisher, store } = await makePublisher();
+    const first = await seedShared(publisher, store);
+    const seal = contextGraphAssertionUri(CG, AGENT, NAME);
+    const unrelated = [
+      q(seal, 'urn:note', '"retained"', contextGraphMetaUri(CG)),
+      q(seal + '/_recovery_seal/swm', 'urn:note', '"retained"', contextGraphPrivateUri(CG)),
+    ];
+    await store.insert(unrelated);
+    await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"next"')]);
+    for (const row of unrelated) {
+      expect(await store.query(`ASK { GRAPH <${row.graph}> { <${row.subject}> <urn:note> "retained" } }`))
+        .toMatchObject({ value: true });
+    }
+    await publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { onConflict: 'replace' });
+    expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key).sort()).toEqual(first.publicQuads.map(key).sort());
+  });
+
+  it.each(['same', 'different', 'appended'])('recovers a lost commit reply with a %s payload and stable history', async retry => {
     const { publisher, store } = await makePublisher();
     const first = await seedShared(publisher, store);
     const payload = [q(ENTITY_3, SCHEMA, '"replacement"^^<http://www.w3.org/2001/XMLSchema#string>')];
@@ -589,12 +607,19 @@ describe('rootless assertionPullFrom', () => {
     expect(added.map(row => row.type).sort()).toEqual([DKG + 'AssertionCreated', DKG + 'AssertionWritten']);
     const restarted = new DKGPublisher({ store, chain: new NoChainAdapter(),
       eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair() });
-    const next = [q(ENTITY_3, SCHEMA, retry === 'same' ? '"replacement"' : '"another"')];
+    if (retry === 'appended') {
+      const extra = q(ENTITY_2, SCHEMA, '"intervening"');
+      await restarted.assertionWrite(CG, NAME, AGENT, [extra]);
+      expect((await restarted.assertionQuery(CG, NAME, AGENT)).map(key)).toContain(key(extra));
+      atomic.mockClear();
+    }
+    const beforeRetry = await events();
+    const next = [q(ENTITY_3, SCHEMA, retry === 'different' ? '"another"' : '"replacement"')];
     await restarted.assertionReplacePublicDraft(CG, NAME, AGENT, next);
-    expect(atomic).toHaveBeenCalledTimes(retry === 'same' ? 1 : 2);
+    expect(atomic).toHaveBeenCalledTimes(retry === 'different' ? 2 : 1);
     const after = await events();
     expect(after).toEqual(expect.arrayContaining(committed));
-    expect(after).toHaveLength(committed.length + (retry === 'same' ? 0 : 2));
+    expect(after).toHaveLength(beforeRetry.length + (retry === 'same' ? 0 : 2));
     expect((await restarted.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(next.map(key));
     const second = await finalizeRootlessAssertionForTest({
       publisher: restarted, store, contextGraphId: CG, name: NAME, agentAddress: AGENT, assertionVersion: 2,

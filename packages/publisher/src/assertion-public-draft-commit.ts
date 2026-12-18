@@ -6,13 +6,11 @@ import {
   ATOMIC_ASSET_GROUP_MAX_UPDATE_BYTES, supportsAtomicSparqlModify, tryUpdateWithTouchedGraphs,
   type Quad, type TripleStore,
 } from '@origintrail-official/dkg-storage';
-import type { AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
-import { assertionScopedHasQuads, readAssertionScopedQuads } from './assertion-scoped-graphs.js';
-import type { ResolvedAssertionSource } from './assertion-seal-recovery.js';
+import { sharedSealSubject, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { SWM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
 const DKG = 'http://dkg.io/ontology/';
-const RECEIPT = DKG + 'publicDraftDigest';
+export const RECEIPT = DKG + 'publicDraftDigest';
 
 export function draftDigest(rows: Quad[]) {
   const terms = rows.map(q => JSON.stringify([q.subject, q.predicate, canonicalizeRdfObjectTerm(q.object)]));
@@ -41,33 +39,28 @@ function triples(rows: Quad[]) {
 export async function commitPublicDraft(
   store: TripleStore,
   draft: { graphUri: string; metaGraph: string; lifecycleSubject: string; preserved: Quad[]; lifecycleQuads: Quad[] },
-  record: AssertionLifecycleRecord, next: Quad[], transition: SealTransition, written: Quad[],
+  next: Quad[], digest: string, transition: SealTransition, written: Quad[],
 ): Promise<void> {
   if (!supportsAtomicSparqlModify(store)) throw new Error('Store does not support atomic public draft replacement');
   const { graphUri: graph, metaGraph: meta, lifecycleSubject: subject, preserved, lifecycleQuads } = draft;
-  if (await assertionScopedHasQuads(store, graph, 'named-only')) throw new Error('Cannot replace a draft with named graphs');
-  const digest = JSON.stringify(draftDigest(next));
-  if (record.bindings.some(row => row.p === RECEIPT && row.o === digest)
-      && record.bindings.some(row => row.p === DKG + 'state' && row.o === '"created"')
-      && JSON.stringify(draftDigest(await readAssertionScopedQuads(store, graph))) === digest) return;
-
   const { source, activeSubjects, recoveryGraph } = transition;
   const metadata = [...lifecycleQuads, ...written, { subject, graph: meta, predicate: RECEIPT, object: digest },
     { subject: graph, predicate: DKG + 'memoryLayer', object: '"WM"', graph: meta },
     ...preserved.filter(q => !lifecycleQuads.some(row => row.subject === subject && row.predicate === q.predicate))];
   const sealPredicates = new Set<string>(Object.values(ASSERTION_SEAL_PREDICATES));
   const predicateValues = [...sealPredicates].map(iri).join(' ');
-  const erase = [
-    `GRAPH ${iri(graph)} { ?s ?p ?o }`,
-    `GRAPH ${iri(meta)} { ${iri(subject)} ?lp ?lo }`,
-    `GRAPH ${iri(meta)} { ?active ?ap ?ao }`,
-  ];
-  const where = [erase[0], erase[1],
-    `VALUES ?active { ${activeSubjects.map(iri).join(' ')} } VALUES ?ap { ${predicateValues} } ${erase[2]}`];
-  const graphs = [graph, meta];
+  // Keep erase patterns and their matching bindings in one place. The seed
+  // branch also inserts all rows when there is no prior state to delete.
+  const scopes: { graph: string; pattern: string; bindings: string }[] = [];
+  function replace(target: string, terms: string, bindings = '') {
+    scopes.push({ graph: target, pattern: `GRAPH ${iri(target)} { ${terms} }`, bindings });
+  }
+  replace(graph, '?s ?p ?o');
+  replace(meta, `${iri(subject)} ?lp ?lo`);
+  replace(meta, '?active ?ap ?ao', `VALUES ?active { ${activeSubjects.map(iri).join(' ')} } VALUES ?ap { ${predicateValues} }`);
   const insert = [`GRAPH ${iri(graph)} { ${triples(next)} }`];
   if (source) {
-    const archive = transition.recoverySubject + (source.shared ? '/swm' : '');
+    const archive = source.shared ? sharedSealSubject(transition.recoverySubject) : transition.recoverySubject;
     if (source.shared && !metadata.some(q => q.predicate === SWM_CURRENT_ASSERTION_PRED)) {
       metadata.push({ subject, predicate: SWM_CURRENT_ASSERTION_PRED, graph: meta,
         object: JSON.stringify(ethers.hexlify(source.loaded.seal.merkleRoot).slice(2)) });
@@ -75,14 +68,14 @@ export async function commitPublicDraft(
     if (source.loaded.subject !== archive) {
       const seal = source.loaded.quads.filter(q => sealPredicates.has(q.predicate))
         .map(q => ({ ...q, subject: archive, graph: recoveryGraph }));
-      const prior = `GRAPH ${iri(recoveryGraph)} { ${iri(archive)} ?rp ?ro }`;
-      erase.push(prior);
-      where.push(`VALUES ?rp { ${predicateValues} } ${prior}`);
+      replace(recoveryGraph, `${iri(archive)} ?rp ?ro`, `VALUES ?rp { ${predicateValues} }`);
       insert.push(`GRAPH ${iri(recoveryGraph)} { ${triples(seal)} }`);
-      graphs.push(recoveryGraph);
     }
   }
   insert.push(`GRAPH ${iri(meta)} { ${triples(metadata)} }`);
+  const graphs = [...new Set(scopes.map(scope => scope.graph))];
+  const erase = scopes.map(scope => scope.pattern);
+  const where = scopes.map(scope => scope.bindings + ' ' + scope.pattern);
   const update = `DELETE { ${erase.join(' ')} } INSERT { ${insert.join(' ')} }
     WHERE { { BIND(1 AS ?seed) } UNION { ${where.join(' } UNION { ')} } }`;
   if (Buffer.byteLength(update) > ATOMIC_ASSET_GROUP_MAX_UPDATE_BYTES) throw new Error('Public draft transaction too large');
