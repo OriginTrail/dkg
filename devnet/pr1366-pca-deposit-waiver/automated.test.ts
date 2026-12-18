@@ -44,13 +44,14 @@
  *
  * Preconditions: ./scripts/devnet.sh start 6
  */
-import { contractInterface, findReceiptEvent, receiptEvents } from '../_bootstrap/contracts.js';
+import { findReceiptEvent, receiptEvents } from '../_bootstrap/contracts.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { ethers } from 'ethers';
 import {
   detectDevnet,
   ensureAllIdentities,
   createFreshPca,
+  bindTrackedContract,
   contractAt,
   nextNonce,
   type DevnetState,
@@ -62,7 +63,7 @@ import {
 const HUB_OWNER_PK =
   '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 
-const CG_STORAGE_ABI = contractInterface('ContextGraphStorage');
+
 
 
 
@@ -117,7 +118,7 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
 
     const cgStorageAddr: string = await cgRead.contextGraphStorage();
     expect(cgStorageAddr, 'ContextGraphs must expose its storage contract').toBeTruthy();
-    cgStorage = new ethers.Contract(cgStorageAddr, CG_STORAGE_ABI, state.provider);
+    cgStorage = bindTrackedContract(state.provider, 'ContextGraphStorage', cgStorageAddr);
 
     floor = await params.minPcaCommitmentForCgWaiver();
     expect(floor, 'minPcaCommitmentForCgWaiver should be a positive floor').toBeGreaterThan(0n);

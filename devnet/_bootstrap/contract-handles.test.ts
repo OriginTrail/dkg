@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { contractInterface, findReceiptEvent, receiptEvents } from '../_bootstrap/contracts.js';
 import { ethers } from 'ethers';
-import { contractAt, createdAccountId, devnetHandles, loadContractAddresses } from './harness.js';
+import { bindTrackedContract, contractAt, createdAccountId, devnetHandles, loadContractAddresses } from './harness.js';
 
 it('exposes the tracked methods used by the devnet', () => {
   for (const [name, method] of [
@@ -69,7 +69,15 @@ it('decodes the AccountCreated layout in PublishingConviction.sol through the PC
 
 it('routes asset storage and ordinary contracts to the correct Hub registry', async () => {
   const provider = new ethers.JsonRpcProvider();
-  const hub = contractInterface('Hub');
+  // Hub.sol signatures and address words must be independent of the ABI under test.
+  const hub = new ethers.Interface([
+    'function getContractAddress(string) view returns (address)',
+    'function getAssetStorageAddress(string) view returns (address)',
+  ]);
+  const tracked = contractInterface('Hub');
+  for (const name of ['getContractAddress', 'getAssetStorageAddress']) {
+    expect(tracked.getFunction(name)!.outputs.map(o => o.type)).toEqual(['address']);
+  }
   const assets = '0x' + '11'.repeat(20);
   const token = '0x' + '22'.repeat(20);
   const calls: string[] = [];
@@ -79,12 +87,16 @@ it('routes asset storage and ordinary contracts to the correct Hub registry', as
     calls.push(key);
     const address = key === 'getAssetStorageAddress/DKGKnowledgeAssets' ? assets
       : key === 'getContractAddress/Token' ? token : ethers.ZeroAddress;
-    return hub.encodeFunctionResult(parsed.fragment, [address]);
+    return ethers.zeroPadValue(address, 32);
   });
   try {
     const { addrs } = await loadContractAddresses(provider, '0x' + '33'.repeat(20));
     expect(addrs.DKGKnowledgeAssets).toBe(assets);
     expect(addrs.Token).toBe(token);
+    expect(calls).toContain('getContractAddress/Token');
+    expect(calls).not.toContain('getContractAddress/ContextGraphStorage');
+    const incompatible = new ethers.Interface(['function getContractAddress(string) view returns (uint256)']);
+    expect(incompatible.decodeFunctionResult('getContractAddress', ethers.zeroPadValue(token, 32))[0]).not.toBe(token);
     expect(calls.filter(key => key.startsWith('getAssetStorageAddress/'))).toEqual(['getAssetStorageAddress/DKGKnowledgeAssets']);
     expect(calls).not.toContain('getContractAddress/DKGKnowledgeAssets');
   } finally { provider.destroy(); }
@@ -96,8 +108,32 @@ it('selects the first named log and counts all registrations for the requested a
     topics: [ethers.id('AgentRegistered(uint256,address)'), ethers.toBeHex(account, 32), ethers.toBeHex(agent, 32)],
     data: '0x',
   });
-  const logs = [{ topics: [], data: '0x' }, register(2, 1), register(7, 2), register(2, 3)];
+  const other = iface.encodeEventLog(iface.getEvent('AccountCreated')!, [
+    2n, ethers.toBeHex(3, 20), 5n, 2n, 3n, 4n,
+  ]);
+  expect(iface.parseLog(other)?.name).toBe('AccountCreated');
+  expect(findReceiptEvent(iface, 'AgentRegistered', [other])).toBeNull();
+  expect([...receiptEvents(iface, 'AgentRegistered', [other])]).toEqual([]);
+  const logs = [{ topics: [], data: '0x' }, other, register(2, 1), register(7, 2), register(2, 3)];
   expect(findReceiptEvent(iface, 'AgentRegistered', logs)?.agent).toBe(ethers.toBeHex(1, 20));
   expect([...receiptEvents(iface, 'AgentRegistered', logs)].filter(args => args.accountId === 2n)
     .map(args => args.agent)).toEqual([ethers.toBeHex(1, 20), ethers.toBeHex(3, 20)]);
+});
+
+it('binds the storage address exposed by the ContextGraphs facade', async () => {
+  const provider = new ethers.JsonRpcProvider();
+  const storage = '0x' + '44'.repeat(20);
+  const facade = '0x' + '55'.repeat(20);
+  vi.spyOn(provider, 'call').mockImplementation(async tx => {
+    expect(tx.to).toBe(facade);
+    expect(tx.data).toBe(ethers.id('contextGraphStorage()').slice(0, 10));
+    return ethers.zeroPadValue(storage, 32);
+  });
+  try {
+    const cg = contractAt({ provider, addrs: { ContextGraphs: facade } }, 'ContextGraphs');
+    const bound = bindTrackedContract(provider, 'ContextGraphStorage', await cg.contextGraphStorage());
+    expect(await bound.getAddress()).toBe(storage);
+    expect(bound.interface.getFunction('getContextGraphOwner')).toBeTruthy();
+    expect(() => bindTrackedContract(provider, 'ContextGraphStorage', ethers.ZeroAddress)).toThrow('not resolved');
+  } finally { provider.destroy(); }
 });

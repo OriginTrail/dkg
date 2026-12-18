@@ -263,7 +263,9 @@ export interface KaLifecycleOptions {
   kaName: string;
   contextGraphId: string;
   inputFile: string;
-  /** Extra args appended to `ka create` (e.g. --sub-graph-name). */
+  /** Single scope shared by creation and publication. */
+  subGraphName?: string;
+  /** Extra non-scope arguments for `ka create`. */
   createArgs?: string[];
   /** Extra args appended to `ka publish` (e.g. --publish-epochs, --publisher-node-identity-id). */
   publishArgs?: string[];
@@ -289,18 +291,24 @@ export async function runKaPublishLifecycle(
   runCli: (args: string[]) => Promise<CliResult>,
   opts: KaLifecycleOptions,
 ): Promise<PublishResult> {
+  const scope = opts.subGraphName === undefined ? [] : ['--sub-graph-name', opts.subGraphName];
+  const createArgs = [...(opts.createArgs ?? [])];
+  const publishArgs = [...(opts.publishArgs ?? [])];
+  if ([...createArgs, ...publishArgs].some(arg => /^(?:--(?:sub-graph(?:-name)?|context-graph(?:-id)?)(?:=|$)|-c)/.test(arg))) {
+    throw new Error('Set graph scope through contextGraphId and subGraphName, never through extra arguments');
+  }
   const created = await runCli([
     'ka', 'create', opts.kaName,
     '--context-graph-id', opts.contextGraphId,
     '--input-file', opts.inputFile,
     '--share',
-    ...(opts.createArgs ?? []),
+    ...scope, ...createArgs,
   ]);
   if (created.code !== 0) throw new KaPublishCommandError('create', opts.kaName, created);
   const published = await runCli([
     'ka', 'publish', opts.kaName,
     '--context-graph-id', opts.contextGraphId,
-    ...(opts.publishArgs ?? []),
+    ...scope, ...publishArgs,
   ]);
   if (published.code !== 0) throw new KaPublishCommandError('publish', opts.kaName, published);
   return parsePublishResult(published.stdout);
@@ -338,13 +346,12 @@ export async function publishViaCli(
     publishArgs.push('--publisher-node-identity-id', String(options.publisherNodeIdentityId));
   }
   if (options.extraArgs) publishArgs.push(...options.extraArgs);
-  const scope = options.subGraphName === undefined ? [] : ['--sub-graph-name', options.subGraphName];
   return expectPublishSuccess(await runKaPublishLifecycle(args => run(node, args, options.timeoutMs), {
     kaName: options.kaName ?? `harness-pub-${Date.now().toString(36)}-${++publishSeq}`,
     contextGraphId: contextGraph,
     inputFile: filePath,
-    createArgs: scope,
-    publishArgs: [...scope, ...publishArgs],
+    subGraphName: options.subGraphName,
+    publishArgs,
   }));
 }
 
@@ -396,6 +403,16 @@ export function makeNquadsFile(
 
 // ───────────────────────────── chain ─────────────────────────────
 
+const HUB_REQUIRED = [
+  'DKGPublishingConvictionNFT', 'Token', 'EpochStorageV8', 'Chronos', 'RandomSamplingStorage',
+  'StakingV10', 'ParametersStorage', 'IdentityStorage', 'ProfileStorage',
+] as const;
+const HUB_OPTIONAL = [
+  'ContextGraphs', 'ContextGraphWaiverStorage', 'PublishingConviction', 'PublishingConvictionStorage',
+] as const;
+type HubContractName = Extract<TrackedContractName,
+  'Hub' | 'DKGKnowledgeAssets' | typeof HUB_REQUIRED[number] | typeof HUB_OPTIONAL[number]>;
+
 export async function loadContractAddresses(
   provider: ethers.JsonRpcProvider,
   hubAddress: string,
@@ -406,24 +423,9 @@ export async function loadContractAddresses(
   const addrs: Record<string, string> = {
     Hub: hubAddress,
     DKGKnowledgeAssets: await getAsset('DKGKnowledgeAssets'),
-    DKGPublishingConvictionNFT: await get('DKGPublishingConvictionNFT'),
-    Token: await get('Token'),
-    EpochStorageV8: await get('EpochStorageV8'),
-    Chronos: await get('Chronos'),
-    RandomSamplingStorage: await get('RandomSamplingStorage'),
-    StakingV10: await get('StakingV10'),
-    ParametersStorage: await get('ParametersStorage'),
-    IdentityStorage: await get('IdentityStorage'),
-    ProfileStorage: await get('ProfileStorage'),
   };
-  // Optional contracts (present only after the relevant PR's deploy script ran).
-  for (const opt of [
-    'ContextGraphs',
-    'ContextGraphStorage',
-    'ContextGraphWaiverStorage',
-    'PublishingConviction', // upgradeable logic (registerAgents/clearAgents live here, not the NFT wrapper)
-    'PublishingConvictionStorage',
-  ]) {
+  for (const name of HUB_REQUIRED) addrs[name] = await get(name);
+  for (const opt of HUB_OPTIONAL) {
     try {
       const a = await get(opt);
       if (a && a !== ethers.ZeroAddress) addrs[opt] = a;
@@ -482,15 +484,21 @@ export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
 }
 
 /** Select the tracked ABI by Hub name unless a suite needs a composite interface. */
-export function contractAt(state: ContractState, name: TrackedContractName): ethers.Contract;
+export function contractAt(state: ContractState, name: HubContractName): ethers.Contract;
 export function contractAt(state: ContractState, name: string, abi: ethers.Interface | ethers.InterfaceAbi): ethers.Contract;
 export function contractAt(state: ContractState, ...args:
-  [TrackedContractName] | [string, ethers.Interface | ethers.InterfaceAbi]
+  [HubContractName] | [string, ethers.Interface | ethers.InterfaceAbi]
 ): ethers.Contract {
   const addr = state.addrs[args[0]];
   if (!addr || addr === ethers.ZeroAddress) throw new Error(`contract ${args[0]} not resolved (not in Hub / not deployed)`);
-  const abi = args.length === 1 ? contractInterface(args[0]) : args[1];
-  return new ethers.Contract(addr, abi, state.provider);
+  return args.length === 1 ? bindTrackedContract(state.provider, args[0], addr)
+    : new ethers.Contract(addr, args[1], state.provider);
+}
+
+/** Facade-owned storage contracts supply their deployed address directly. */
+export function bindTrackedContract(provider: ethers.JsonRpcProvider, name: TrackedContractName, address: string) {
+  if (!ethers.isAddress(address) || address === ethers.ZeroAddress) throw new Error(`contract ${name} not resolved`);
+  return new ethers.Contract(address, contractInterface(name), provider);
 }
 
 /** Raw nonce read (ethers' client cache races hardhat automine on rapid txs). */

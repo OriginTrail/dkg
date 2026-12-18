@@ -71,3 +71,29 @@ it.each([undefined, 120_000])('retains subgraph arguments and caller timeout %s 
     [node, ['ka', 'publish', 'asset', '--context-graph-id', 'cg', ...extra], timeoutMs],
   ]);
 });
+
+it.each(['--sub-graph-name', '--sub-graph', '--context-graph-id', '--context-graph', '-c'])(
+  'rejects a second graph scope via %s before staging either command', async flag => {
+    for (const extraArgs of [[flag, 'other'], [flag + '=other']]) {
+      const cli = vi.fn();
+      await expect(publishViaCli({ home: '.', apiPort: 9200 }, 'cg', 'file', {
+        subGraphName: 'notes', extraArgs,
+      }, cli)).rejects.toThrow(/scope/);
+      await expect(runKaPublishLifecycle(cli, { ...opts, createArgs: extraArgs })).rejects.toThrow(/scope/);
+      expect(cli).not.toHaveBeenCalled();
+    }
+  },
+);
+
+it.each([undefined, 'notes'])('uses one lifecycle scope %s without dropping unrelated flags', async subGraphName => {
+  const calls: string[][] = [];
+  await runKaPublishLifecycle(async args => {
+    calls.push(args);
+    return { code: 0, stdout: 'Status: declined', stderr: '' };
+  }, { ...opts, subGraphName, publishArgs: ['--publish-epochs', '3'] });
+  const scope = subGraphName ? ['--sub-graph-name', subGraphName] : [];
+  expect(calls[0]).toEqual(['ka', 'create', opts.kaName, '--context-graph-id', opts.contextGraphId,
+    '--input-file', opts.inputFile, '--share', ...scope]);
+  expect(calls[1]).toEqual(['ka', 'publish', opts.kaName, '--context-graph-id', opts.contextGraphId,
+    ...scope, '--publish-epochs', '3']);
+});
