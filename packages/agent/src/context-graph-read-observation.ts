@@ -7,7 +7,7 @@ import {
   type ContextGraphReadEvidence,
   type UnavailableContextGraphReadAuthorityDecision,
 } from './context-graph-read-authority.js';
-import { denyUnheldContextGraphRead } from './unheld-context-graph-read.js';
+import { denyUnheldContextGraphRead, holdsReadAccessGraph } from './unheld-context-graph-read.js';
 
 type Grant = { outcome: 'ok' } & ContextGraphReadEvidence;
 type Observation = Grant | { outcome: 'refused' } | UnavailableContextGraphReadAuthorityDecision;
@@ -20,25 +20,30 @@ export function readObservationUnavailable() {
 export async function observeCallerReadAccess(
   agent: DKGAgent, id: string, caller: string, signal: AbortSignal,
 ): Promise<Observation> {
-  const resolved = await resolveWithinAbort(async () => {
+  const admission = await resolveWithinAbort(async () => {
     const grant = await agent.resolveCallerReadEvidence(id, caller, signal);
     signal.throwIfAborted();
-    const held = await denyUnheldContextGraphRead(agent, id, grant, {
-      accessDenied: 'error', signal, requireRegisteredHolding: true,
-    });
-    return { admission: admitContextGraphReadCaller(held, caller), grant };
+    if (grant.outcome === 'unavailable') {
+      // Preserve ordinary absence concealment without widening a grant or
+      // converting unrelated authority failures to empty results.
+      const answer = await denyUnheldContextGraphRead(agent, id, grant, { accessDenied: 'error', signal });
+      return answer.outcome === 'unavailable'
+        ? { outcome: 'unavailable' as const, decision: answer } : { outcome: 'refused' as const };
+    }
+    const result = admitContextGraphReadCaller(grant, caller);
+    if (result.outcome === 'admitted' && result.decision.source !== 'system'
+      && !await holdsReadAccessGraph(agent, id, signal)) return { outcome: 'refused' as const };
+    return result;
   }, signal).catch(() => null);
-  if (!resolved || signal.aborted) return readObservationUnavailable();
-  const { admission, grant } = resolved;
+  if (!admission || signal.aborted) return readObservationUnavailable();
   if (admission.outcome === 'unavailable') return admission.decision;
   if (admission.outcome === 'refused') return { outcome: 'refused' };
-  if (grant.outcome !== 'allowed' || (grant.accessPolicy !== 'public' && grant.accessPolicy !== 'private')) {
-    return readObservationUnavailable();
-  }
+  const grant = admission.decision;
+  if (grant.accessPolicy !== 'public' && grant.accessPolicy !== 'private') return readObservationUnavailable();
   const evidence: ContextGraphReadEvidence = grant.source === 'registered-chain'
     ? { authority: grant.source, onChainId: grant.onChainId, accessPolicy: grant.accessPolicy }
     : { authority: grant.source, onChainId: null, accessPolicy: grant.accessPolicy };
-  if (evidence.authority === 'registered-chain' && (typeof evidence.onChainId !== 'bigint' || evidence.onChainId <= 0n)) {
+  if (evidence.authority === 'registered-chain' && (typeof evidence.onChainId !== 'bigint' || evidence.onChainId <= 0n || evidence.onChainId >= 1n << 256n)) {
     return readObservationUnavailable();
   }
   if (evidence.authority === 'legacy-local') {

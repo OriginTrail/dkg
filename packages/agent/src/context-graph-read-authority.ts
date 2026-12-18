@@ -67,11 +67,18 @@ export type ContextGraphReadAuthorityDecision =
   | UnavailableContextGraphReadAuthorityDecision;
 
 /** Caller admission is distinct from a node-scoped graph grant. */
-export type ContextGraphCallerReadAdmission =
-  | { readonly outcome: 'admitted'; readonly decision: Extract<SettledContextGraphReadAuthorityDecision, { outcome: 'allowed' }> }
+type AllowedRead = Extract<SettledContextGraphReadAuthorityDecision, { outcome: 'allowed' }>;
+export type ContextGraphCallerReadAdmission<T extends AllowedRead = AllowedRead> =
+  | { readonly outcome: 'admitted'; readonly decision: T }
   | { readonly outcome: 'refused'; readonly decision: SettledContextGraphReadAuthorityDecision }
   | { readonly outcome: 'unavailable'; readonly decision: UnavailableContextGraphReadAuthorityDecision };
 
+export function admitContextGraphReadCaller(
+  decision: NativeReadOutcome, callerAgentAddress: string | undefined,
+): ContextGraphCallerReadAdmission<Extract<NativeReadOutcome, { outcome: 'allowed' }>>;
+export function admitContextGraphReadCaller(
+  decision: ContextGraphReadAuthorityDecision, callerAgentAddress: string | undefined,
+): ContextGraphCallerReadAdmission;
 export function admitContextGraphReadCaller(
   decision: ContextGraphReadAuthorityDecision,
   callerAgentAddress: string | undefined,
@@ -169,7 +176,7 @@ export interface ContextGraphReadAuthorityInput {
   isSystemContextGraph: boolean;
   getPeerId(): string;
   getAllowedPeers(): Promise<string[] | null>;
-  getRegisteredAuthority(): Promise<RegisteredContextGraphAuthority | { kind: 'inactive'; onChainId: bigint }>;
+  getRegisteredAuthority(): Promise<RegisteredContextGraphAuthority>;
   isAgentAllowed(agentAddress: string | undefined, roster: readonly string[]): boolean;
   hasLocalAgentInRoster(roster: readonly string[]): boolean;
   resolveRfc64PrivateRoster(): readonly string[] | null | undefined;
@@ -255,8 +262,12 @@ export async function resolveContextGraphReadAuthorityResolution(
   return registration ? { decision, registration } : { decision };
 }
 
+type NativeInput = Omit<ContextGraphReadAuthorityInput, 'getRegisteredAuthority'> & {
+  getRegisteredAuthority(): Promise<RegisteredContextGraphAuthority | { kind: 'inactive'; onChainId: bigint }>;
+};
+
 export async function resolveNativeReadOutcome(
-  input: ContextGraphReadAuthorityInput,
+  input: NativeInput,
 ): Promise<NativeReadOutcome> {
   input.signal?.throwIfAborted();
   try {
@@ -264,7 +275,7 @@ export async function resolveNativeReadOutcome(
       return grant({ source: 'system', accessPolicy: 'public', reason: 'system-context-graph',
         metadataBootstrap: 'eligible', grantScope: 'public' });
     }
-    let authority: Awaited<ReturnType<ContextGraphReadAuthorityInput['getRegisteredAuthority']>>;
+    let authority: Awaited<ReturnType<NativeInput['getRegisteredAuthority']>>;
     try {
       authority = await readQueryAuthorityDependency(input.signal, () => input.getRegisteredAuthority());
     } catch (error) {
@@ -284,7 +295,7 @@ export async function resolveNativeReadOutcome(
 }
 
 async function resolveReadAuthorityFromRegistration(
-  input: ContextGraphReadAuthorityInput,
+  input: NativeInput,
   registeredAuthority: RegisteredContextGraphAuthority,
 ): Promise<ReturnType<typeof grant> | Exclude<ContextGraphReadAuthorityDecision, { outcome: 'allowed' }>> {
   if (registeredAuthority.kind === 'unavailable') {

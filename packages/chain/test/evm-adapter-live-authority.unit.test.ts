@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
+import { RpcRequestGovernor } from '../src/rpc-request-governor.js';
 import { describe, expect, it, vi } from 'vitest';
 
 import { ContextGraphLiveAuthorityUnsupportedError } from '../src/chain-adapter.js';
@@ -18,6 +19,26 @@ function callException(overrides: Record<string, unknown>): Error {
 }
 
 describe('EVM adapter: one-read live context graph authority', () => {
+  it('cancels queued participant reads before the storage contract can be called', async () => {
+    const { adapter, readContractWithOptions } = fixture();
+    const governor = new RpcRequestGovernor({ maxRequestsPerSecond: 0.1, foregroundReservePercent: 0,
+      burstRequests: 1, maxQueueSize: 1, startupJitterMs: 0 });
+    await governor.acquire('foreground');
+    const dispatch = vi.fn(async (_method: string, _args: unknown) => [MEMBER]);
+    readContractWithOptions.mockImplementation(async (_contract, _label, method, args, options) => {
+      await governor.acquire('foreground', options?.signal);
+      return dispatch(method, args);
+    });
+    const controller = new AbortController();
+    const read = adapter.getContextGraphParticipantAgents(7n, { signal: controller.signal });
+    await vi.waitFor(() => expect(governor.snapshot().foregroundQueued).toBe(1));
+    const cancelled = expect(read).rejects.toThrow('caller left');
+    controller.abort(new Error('caller left'));
+    await cancelled;
+    expect(governor.snapshot().foregroundQueued).toBe(0);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
   it('runs the identity-binding name-hash read under the bounded security-gate policy', async () => {
     const { adapter, readContractWithOptions } = fixture();
 

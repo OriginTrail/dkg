@@ -413,7 +413,7 @@ import {
   readBoundFinalizedContextGraphAuthorityV1,
 } from './context-graph-finalized-authority.js';
 import {
-  createContextGraphRegistrationReadPlan,
+  createContextGraphRegistrationReadPlan, validateRegistrationBatch,
   type ContextGraphRegistrationReadPlan,
 } from './context-graph-registration-read-plan.js';
 import {
@@ -467,29 +467,40 @@ export async function resolveReadRegistrationBinding(
   agent: DKGAgent, chain: ChainAdapter, contextGraphId: string,
   options: NonNullable<Parameters<DKGAgent['resolveContextGraphRegistrationBinding']>[1]>,
 ): Promise<ContextGraphRegistrationBinding> {
-  const binding = await agent.resolveContextGraphRegistrationBinding(contextGraphId, options);
-  if (binding.kind === 'unavailable' && binding.registrationEvidence !== 'finalized-absence') return binding;
-  // Numeric IDs and explicitly pinned IDs do not depend on uniqueness of a name.
-  if (binding.kind === 'registered' && binding.provenance !== 'name-hash'
-    && binding.provenance !== 'reverse-name-hash') return binding;
-  const lookup = chain.resolveContextGraphIdsByNameHashes;
   const unavailable = { kind: 'unavailable', reason: 'chain-name-binding-unavailable' } as const;
-  if (!lookup) return unavailable;
   try {
-    const { expectedNameHash } = resolveFinalizedContextGraphNameBindingV1(agent, contextGraphId, options.durableSubscriptionBinding);
+    const route = selectContextGraphRegistrationRoute(agent, contextGraphId);
+    const binding = await agent.resolveContextGraphRegistrationBinding(contextGraphId, { ...options, [readRoute]: route });
+    if (binding.kind === 'unavailable' && binding.registrationEvidence !== 'finalized-absence') return binding;
+    if (binding.kind === 'registered' && binding.provenance === 'numeric-id') return binding;
+    if (chain instanceof NoChainAdapter && binding.kind === 'unregistered') return binding;
+    // Use the route selected for discovery. Never resolve an alias a second
+    // time after the index await and silently confirm a different name.
+    const { expectedNameHash } = resolveFinalizedContextGraphNameBindingV1({
+      resolveContextGraphNameHashBindingTarget: () => route.kind === 'local' ? route.target : null,
+      contextGraphNameCommitment: id => agent.contextGraphNameCommitment(id),
+      contextGraphWireId: hash => agent.contextGraphWireId(hash),
+    }, contextGraphId, options.durableSubscriptionBinding);
     const key = expectedNameHash.toLowerCase();
-    const result = await runBoundedOperation(
-      signal => lookup.call(chain, [key], { signal }), {
-        signal: options.signal, label: 'current Context Graph registration',
-        timeoutMs: options.registrationTimeoutMs ?? chainAuthorityReadBudgetsOf(agent).requestTimeoutMs,
-      },
-    );
-    if (!result.has(key)) return unavailable;
-    const current = result.get(key);
+    const budget = {
+      signal: options.signal, label: 'current Context Graph registration',
+      timeoutMs: options.registrationTimeoutMs ?? chainAuthorityReadBudgetsOf(agent).requestTimeoutMs,
+    };
+    if (binding.kind === 'registered' && (binding.provenance === 'authoritative' || binding.provenance === 'ontology')) {
+      // A pinned slot may share a name with another slot. Check the current
+      // identity at the pin itself without requiring a unique reverse match.
+      const read = chain.getContextGraphNameHash;
+      if (!read) return unavailable;
+      const name = await runBoundedOperation(signal => read.call(chain, binding.onChainId, { signal }), budget);
+      return name?.toLowerCase() === key ? binding : unavailable;
+    }
+    const lookup = chain.resolveContextGraphIdsByNameHashes;
+    if (!lookup) return unavailable;
+    const result = await runBoundedOperation(signal => lookup.call(chain, [key], { signal }), budget);
+    const { registeredNames } = await validateRegistrationBatch([key], result, options.signal);
+    const current = registeredNames.get(key);
     if (binding.kind === 'registered') return current === binding.onChainId ? binding : unavailable;
-    if (current === null) return binding;
-    if (typeof current !== 'bigint' || current <= 0n || current >= 1n << 256n) return unavailable;
-    return { kind: 'registered', onChainId: current, provenance: 'name-hash' };
+    return current === undefined ? binding : { kind: 'registered', onChainId: current, provenance: 'name-hash' };
   } catch (error) {
     options.signal?.throwIfAborted();
     return { ...unavailable, dependency: contextGraphReadAuthorityDependencyOf(error) };
@@ -528,6 +539,8 @@ function localContextGraphIdFromTerm(raw: unknown): string | undefined {
     ? uri.slice(CONTEXT_GRAPH_URI_PREFIX.length)
     : undefined;
 }
+
+const readRoute = Symbol('read registration route');
 
 type ContextGraphRegistrationRoute =
   | { kind: 'system' }
@@ -977,6 +990,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     options: {
       signal?: AbortSignal;
       registrationTimeoutMs?: number;
+      [readRoute]?: ContextGraphRegistrationRoute;
       /** Return atomic name/policy evidence to this scoped read only. */
       retainFinalizedSnapshot?: boolean;
       /**
@@ -993,7 +1007,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       freshness?: 'live' | 'bounded';
     } = {},
   ): Promise<ContextGraphRegistrationBinding> {
-    const route = selectContextGraphRegistrationRoute(this, contextGraphId);
+    const route = options[readRoute] ?? selectContextGraphRegistrationRoute(this, contextGraphId);
     if (route.kind === 'system') {
       return { kind: 'unregistered' };
     }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it, vi } from 'vitest';
+import { NoChainAdapter } from '@origintrail-official/dkg-chain';
+import { LOCAL_ID, NAME_HASH, selectedFixture } from './context-graph-registration-binding.fixture.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
 import { ContextGraphResolveMethods } from '../src/dkg-agent-cg-resolve.js';
 import { ContextGraphRegistryMethods } from '../src/dkg-agent-cg-registry.js';
@@ -30,6 +32,7 @@ it.each(['missing', 'different', 'stalled'])('attributes %s legacy policy eviden
     resolveCallerReadEvidence: async () => ({
       outcome: 'allowed', source: 'legacy-local', grantScope: 'caller', reason: 'local-agent-allowlist', accessPolicy: 'private',
     }),
+    keepsContextGraphLocally: () => true,
     getExplicitAccessPolicy: async () => {
       if (mode === 'stalled') {
         controller.abort();
@@ -98,14 +101,57 @@ it('does not reuse a cached absence and checks the subscription commitment on ea
 
 it('uses a fresh registration even when finalized absence alone cannot authorize fallback', async () => {
   const { api, check, lookup } = replica();
-  api.resolveContextGraphRegistrationBinding.mockResolvedValue({
-    kind: 'unavailable', reason: 'finalized-name-absence-unaccepted', detailCode: 'no-accepted-authority', registrationEvidence: 'finalized-absence',
+  const { agent } = selectedFixture();
+  agent.subscribedContextGraphs.clear();
+  agent.wireIdToLocalCgId.clear();
+  const miss = vi.fn(async () => null);
+  Object.assign(agent.chain, {
+    contextGraphAuthorityIndexRevisionReader: {
+      resolveFinalizedContextGraphIdByNameHash: miss, whenIdle: async () => {},
+    },
   });
-  expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
+  api.contextGraphNameCommitment = () => NAME_HASH;
+  api.resolveContextGraphRegistrationBinding.mockImplementation(agent.resolveContextGraphRegistrationBinding.bind(agent));
+  expect(await check(LOCAL_ID)).toMatchObject({ outcome: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
   lookup.mockRejectedValueOnce(new Error('chain offline'));
-  expect(await check()).toMatchObject({ outcome: 'unavailable', reason: 'chain-name-binding-unavailable' });
+  expect(await check(LOCAL_ID)).toMatchObject({ outcome: 'unavailable', reason: 'chain-name-binding-unavailable' });
   lookup.mockResolvedValue(37n);
-  expect(await check()).toMatchObject({ outcome: 'ok', authority: 'registered-chain', onChainId: 37n });
+  expect(await check(LOCAL_ID)).toMatchObject({ outcome: 'ok', authority: 'registered-chain', onChainId: 37n });
+  expect(miss).toHaveBeenCalled();
+});
+
+it.each(['authoritative', 'ontology'])('checks the actual live slot for a named %s binding', async provenance => {
+  const { api, live, check, lookup } = replica();
+  api.resolveContextGraphRegistrationBinding.mockResolvedValue({ kind: 'registered', provenance, onChainId: 22n });
+  const slot = vi.fn().mockResolvedValue('0x' + 'aa'.repeat(32));
+  Object.assign(api.chain, { getContextGraphNameHash: slot });
+  expect(await check()).toMatchObject({ outcome: 'unavailable' });
+  expect(live).not.toHaveBeenCalled();
+  slot.mockResolvedValue(api.contextGraphNameCommitment(id));
+  expect(await check()).toMatchObject({ outcome: 'ok', onChainId: 22n });
+  expect(slot).toHaveBeenCalledTimes(3);
+  expect(lookup).not.toHaveBeenCalled();
+});
+
+it('admits an explicit local graph without a chain, but a configured chain must answer', async () => {
+  const { api, check } = replica();
+  api.resolveRfc64PrivateReadRosterV1.mockReturnValue(undefined);
+  api.resolveContextGraphRegistrationBinding.mockResolvedValue({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
+  Reflect.deleteProperty(api.chain, 'resolveContextGraphIdsByNameHashes');
+  expect(await check()).toMatchObject({ outcome: 'unavailable' });
+  Object.assign(api, { chain: new NoChainAdapter() });
+  expect(await check()).toMatchObject({ outcome: 'ok', authority: 'legacy-local', accessPolicy: 'public' });
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  expect(await check()).toEqual({ outcome: 'refused' });
+});
+
+it('requires local holdings even when the private RFC-64 roster admits the caller', async () => {
+  const { api, check } = replica();
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  expect(await check()).toEqual({ outcome: 'refused' });
+  expect(api.contextGraphExists).not.toHaveBeenCalled();
+  api.getCgMeta.mockResolvedValue({ declared: true });
+  expect(await check()).toMatchObject({ outcome: 'ok', authority: 'rfc64-private' });
 });
 
 it('confirms finalized absence at the head and stops at the first current roster refusal', async () => {

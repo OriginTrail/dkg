@@ -8,8 +8,6 @@ import type { DKGAgent } from './dkg-agent.js';
 export interface UnheldContextGraphReadOptions {
   accessDenied?: 'empty' | 'error';
   signal?: AbortSignal;
-  /** A positive registered precondition requires a projected declaration or actual holdings. */
-  requireRegisteredHolding?: boolean;
 }
 
 /**
@@ -35,21 +33,26 @@ export async function denyUnheldContextGraphRead(
   decision: ContextGraphReadAuthorityDecision,
   options: UnheldContextGraphReadOptions = {},
 ): Promise<ContextGraphReadAuthorityDecision> {
-  const registered = options.requireRegisteredHolding && decision.outcome === 'allowed'
-    && decision.source === 'registered-chain';
   const fallback = decision.outcome === 'allowed'
     && decision.source === 'legacy-local' && decision.reason === 'local-public';
   const unanswered = decision.outcome === 'unavailable' && (
     decision.reason === 'finalized-name-absence-unaccepted'
     || (decision.reason === 'authority-circuit-open' && options.accessDenied !== 'error'));
   if (
-    (!registered && !fallback && !unanswered)
+    (!fallback && !unanswered)
     || !validateContextGraphId(contextGraphId).valid
     || agent.keepsContextGraphLocally(contextGraphId)
-    || (registered
-      ? (await agent.getCgMeta(contextGraphId, { signal: options.signal })).declared
-      : await agent.contextGraphExists(contextGraphId, { signal: options.signal }))
-    || ((fallback || registered) && await holdsContextGraphGraphs(agent.store, contextGraphId, options.signal))
+    || await agent.contextGraphExists(contextGraphId, { signal: options.signal })
+    || (fallback && await holdsContextGraphGraphs(agent.store, contextGraphId, options.signal))
   ) return decision;
   return { outcome: 'denied', grantScope: 'none', source: decision.source, reason: 'context-graph-not-held', metadataBootstrap: 'forbidden' };
+}
+
+/** The endpoint reports possession separately from a policy grant. Only a
+ * declaration in the graph's own metadata can substitute for local data. */
+export async function holdsReadAccessGraph(agent: DKGAgent, id: string, signal: AbortSignal): Promise<boolean> {
+  signal.throwIfAborted();
+  return agent.keepsContextGraphLocally(id)
+    || (await agent.getCgMeta(id, { signal })).declared
+    || await holdsContextGraphGraphs(agent.store, id, signal);
 }
