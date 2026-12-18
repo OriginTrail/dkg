@@ -114,8 +114,7 @@ type ScopedQueryReadPlan = Extract<QueryReadPlan, { kind: 'scoped' }>;
 interface ViewRoutingFacts {
   readonly fanOut: boolean;
   readonly subGraphs: Iterable<string>;
-  readonly kaNumber?: bigint;
-  readonly storedAuthor?: string;
+  readonly resolution: ViewResolution;
 }
 
 /** Carries a sample's merged plan into the engine's own read; private to this module, so no caller sets it. */
@@ -456,7 +455,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     catalogReads: StoreReadLane,
     requireHeld: boolean,
   ): Promise<{ authorized: string[]; held: string[] }> {
-    const facts = await this.readViewRoutingFacts(view, contextGraphId, options, catalogReads);
+    const facts = await this.readViewRoutingFacts(view, contextGraphId, options, catalogReads, reads);
     const candidates = await this.collectViewGraphs(view, contextGraphId, options, facts, reads, catalogReads);
     const authorized = graphCandidateIris(candidates);
     const held = this.sparqlEngine === 'oxigraph' && requireHeld ? await heldGraphDataset(candidates, catalogReads, options.signal) : authorized;
@@ -464,23 +463,35 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
   }
 
   /**
-   * The registry facts a view's graphs depend on, read once per request: whether
-   * the view fans out over registered sub-graphs, those sub-graphs, and the KA
-   * number of a by-name working-memory read.
+   * Resolve fixed graphs and prefix selections once. Each membership lane
+   * lists those prefixes and checks the child fence against its own store.
    */
   private async readViewRoutingFacts(
     view: GetView,
     contextGraphId: string,
     options: QueryOptions,
     catalogReads: StoreReadLane,
+    inventory: StoreReadLane,
   ): Promise<ViewRoutingFacts> {
     const fanOut = !options.subGraphName && !options.verifiedGraph
       && !(view === 'working-memory' && options.assertionName);
     const subGraphs = fanOut ? await readRegisteredViewSubGraphs(contextGraphId, catalogReads.query) : [];
     const draft = view === 'working-memory' && options.assertionName && options.agentAddress
-      ? await resolveNamedDraft(catalogReads, contextGraphId, options.agentAddress, options.assertionName, options.subGraphName)
+      ? await resolveNamedDraft(catalogReads, contextGraphId, options.agentAddress, options.assertionName, options.subGraphName, inventory)
       : undefined;
-    return { fanOut, subGraphs, ...draft };
+    const resolution = resolveViewGraphs(view, contextGraphId, {
+      agentAddress: draft?.storedAuthor ?? options.agentAddress,
+      agentAddressAliases: options.agentAddressAliases,
+      verifiedGraph: options.verifiedGraph,
+      assertionName: options.assertionName,
+      kaNumber: draft?.kaNumber,
+      // GH #184 — scope the view to a named sub-graph when requested.
+      subGraphName: options.subGraphName,
+      // Back-compat: accept the legacy `_minTrust` underscore form for a
+      // deprecation window. See QueryOptions._minTrust.
+      minTrust: options.minTrust ?? options._minTrust,
+    });
+    return { fanOut, subGraphs, resolution };
   }
 
   /**
@@ -492,23 +503,10 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     view: GetView,
     contextGraphId: string,
     options: QueryOptions,
-    { fanOut, subGraphs, kaNumber, storedAuthor }: ViewRoutingFacts,
+    { fanOut, subGraphs, resolution }: ViewRoutingFacts,
     reads: StoreReadLane,
     catalogReads: StoreReadLane,
   ): Promise<GraphCandidate[]> {
-    const resolution = resolveViewGraphs(view, contextGraphId, {
-      agentAddress: storedAuthor ?? options.agentAddress,
-      agentAddressAliases: options.agentAddressAliases,
-      verifiedGraph: options.verifiedGraph,
-      assertionName: options.assertionName,
-      kaNumber,
-      // GH #184 — scope the view to a named sub-graph when requested.
-      subGraphName: options.subGraphName,
-      // Back-compat: accept the legacy `_minTrust` underscore form for a
-      // deprecation window. See QueryOptions._minTrust.
-      minTrust: options.minTrust ?? options._minTrust,
-    });
-
     const candidates: GraphCandidate[] = [];
     const appendResolution = async (selection: ViewResolution): Promise<void> => {
       candidates.push(...graphCandidates(selection.graphs, 'static'));
@@ -575,10 +573,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     const sparql = initialScope.source;
     // Alias selection and dataset assembly share this request's bounded
     // inventory. Registry queries still use the independent catalog limit.
-    const facts = await this.readViewRoutingFacts(view, contextGraphId, options, {
-      query: catalogReads.query,
-      listGraphsByPrefix: prefix => reads.listGraphsByPrefix(prefix),
-    });
+    const facts = await this.readViewRoutingFacts(view, contextGraphId, options, catalogReads, reads);
     const candidates = await this.collectViewGraphs(view, contextGraphId, options, facts, reads, catalogReads);
     const allGraphs = graphCandidateIris(candidates);
     const named = explicitGraphTargets(initialScope);

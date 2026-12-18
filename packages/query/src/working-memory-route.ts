@@ -14,6 +14,7 @@ function corrupt(): never {
  * can exist even when no lifecycle metadata was ever written for it. */
 export async function resolveNamedDraft(
   reads: StoreReadLane, graph: string, author: string, name: string, sub?: string,
+  inventory: Pick<StoreReadLane, 'listGraphsByPrefix'> = reads,
 ): Promise<{ storedAuthor: string; kaNumber?: bigint }> {
   const exact = assertSafeIri(assertionLifecycleUri(graph, author, name, sub));
   const meta = assertSafeIri(contextGraphMetaUri(graph));
@@ -55,7 +56,7 @@ export async function resolveNamedDraft(
     const root = await reads.query(`ASK { GRAPH <${assertSafeIri(legacy)}> { ?s ?p ?o } }`);
     if (root.type !== 'boolean') return corrupt();
     const children = legacy + ASSERTION_NAMED_GRAPH_PREFIX;
-    if (root.value || (await reads.listGraphsByPrefix(children)).some(g => g.startsWith(children))) {
+    if (root.value || (await inventory.listGraphsByPrefix(children)).some(g => g.startsWith(children))) {
       return { storedAuthor: author };
     }
     if (rows.length > 1) return corrupt();

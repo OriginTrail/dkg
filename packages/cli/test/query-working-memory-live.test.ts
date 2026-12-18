@@ -121,6 +121,36 @@ async function seedPeerChat(home: string) {
   }
 }
 
+it('keeps the startup chat owner across first registration until the daemon restarts', async () => {
+  const { cp } = await import('node:fs/promises');
+  const opts = { extraConfig: { chain: { type: 'mock' } }, env: { DKG_AUTH_TOKEN: undefined, DKG_SKIP_CHAIN_RESET_WIPE: '1' } };
+  const initial = await startLiveDaemon(opts);
+  let reopened: LiveDaemon | undefined;
+  const writeTurn = (node: LiveDaemon, assistantReply: string) => post(node, PERSIST_TURN,
+    turn('openclaw:dkg-ui:' + randomUUID(), randomUUID(), { assistantReply }));
+  const replies = async (node: LiveDaemon, agentAddress: string) =>
+    (await select(node, 'agent-context', documentedChatQuery, { view, assertionName: 'chat-turns', agentAddress }))
+      .map(row => row.reply);
+  try {
+    const { peerId } = (await getJson(initial, '/api/status')).body;
+    const { agentAddress } = await post(initial, '/api/agent/register', { name: 'registered', framework: 'test' });
+    expect(peerId).toBeTruthy();
+    expect(agentAddress).toBeTruthy();
+    await writeTurn(initial, 'before');
+    expect(await replies(initial, peerId)).toEqual(['"before"']);
+    expect(await replies(initial, agentAddress)).toEqual([]);
+    await initial.owner.stop();
+    reopened = await startLiveDaemon({ ...opts, prepareHome: home => cp(initial.home, home, { recursive: true }) });
+    expect((await getJson(reopened, '/api/status')).body.peerId).toBe(peerId);
+    await writeTurn(reopened, 'after');
+    expect(await replies(reopened, peerId)).toEqual(['"before"']);
+    expect(await replies(reopened, agentAddress)).toEqual(['"after"']);
+  } finally {
+    await stopLiveDaemon(reopened);
+    await stopLiveDaemon(initial);
+  }
+}, 120_000);
+
 it('preserves legacy named reads while the CLI selects the authenticated wallet after migration', async () => {
   let legacyPeer = '';
   let walletToken = '';

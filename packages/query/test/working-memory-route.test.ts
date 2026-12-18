@@ -36,8 +36,11 @@ it('resolves a unique historical spelling only within the same graph, subgraph a
     await store.insert([storedName,
       { ...storedName, subject: assertionLifecycleUri(id.toLowerCase(), wallet, name, sub) },
       { ...storedName, subject: assertionLifecycleUri(id, wallet, 'notes', sub) },
+      { ...storedName, subject: assertionLifecycleUri(id, wallet, name, 'Code') },
     ]);
     expect(await read()).toEqual({ storedAuthor: lower });
+    expect(await resolveNamedDraft(createStoreReadLane(store, undefined), id, lower, name, 'Code'))
+      .toEqual({ storedAuthor: wallet });
     await store.insert([{ graph, subject, predicate: ka, object: '"51"' }]);
     expect(await read()).toEqual({ storedAuthor: lower, kaNumber: 51n });
     const sibling = contextGraphAssertionUri(id, wallet, name + '-backup', sub);
