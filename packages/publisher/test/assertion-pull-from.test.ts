@@ -550,6 +550,31 @@ describe('rootless assertionPullFrom', () => {
       .toEqual(new Set(finalized.privateQuads.map(key)));
   });
 
+  it.each([false, true])('finishes an interrupted VM base insert only on an unchanged draft (edited=%s)', async edited => {
+    const { publisher, store } = await makePublisher();
+    const finalized = await seedShared(publisher, store, { publicQuads: [q(ENTITY_1, SCHEMA, '"first"')] });
+    const scope = createGraphKnowledgeAssetScope(finalized.kaUal, finalized.assertionVersion);
+    const graph = knowledgeAssetLayerGraphUri(CG, MemoryLayer.VerifiableMemory, scope);
+    await store.insert(finalized.publicQuads.map(row => ({ ...row, graph })));
+    await store.dropGraph(finalized.sharedGraphUri);
+    const insert = store.insert.bind(store);
+    const broken = vi.spyOn(store, 'insert').mockImplementation(async rows => {
+      if (rows.some(row => row.predicate.endsWith('/draftVmBase'))) throw new Error('marker unavailable');
+      return insert(rows);
+    });
+    const pull = () => publisher.assertionPullFrom(CG, NAME, AGENT, 'vm');
+    try { await expect(pull()).rejects.toThrow('marker unavailable'); }
+    finally { broken.mockRestore(); }
+    if (edited) {
+      await publisher.assertionWrite(CG, NAME, AGENT, [q(ENTITY_2, SCHEMA, '"later"')]);
+      await expect(pull()).rejects.toMatchObject({ code: 'WM_DRAFT_CONFLICT' });
+      expect(await publisher.assertionQuery(CG, NAME, AGENT)).toContainEqual(expect.objectContaining({ subject: ENTITY_2 }));
+    } else {
+      await expect(pull()).resolves.toMatchObject({ fromLayer: 'vm', seededPublic: 1 });
+      await expect(pull()).rejects.toMatchObject({ code: 'WM_DRAFT_CONFLICT' });
+    }
+  });
+
   it('reads only the UAL-derived VM graph, never broad VM or data-graph decoys', async () => {
     const { publisher, store } = await makePublisher();
     const finalized = await seedShared(publisher, store, {

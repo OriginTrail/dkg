@@ -7910,7 +7910,31 @@ export class DKGPublisher implements Publisher {
         kaUal: scope.ual, assertionVersion: scope.assertionVersion, merkleRoot: draftEvidence.merkleRoot, recovered: true, draftEvidence };
     }
     const hasDraft = publicDraftExists || privateDraft.length > 0;
+    const vmBase = () => draftVmBaseQuad(assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName),
+      contextGraphMetaUri(contextGraphId), ethers.hexlify(selectedSeal.seal.merkleRoot));
     if (hasDraft && (opts?.onConflict ?? 'reject') === 'reject') {
+      // The final marker insert can fail after both partitions were written.
+      // Finish only a verified, unchanged reopen. Never rewrite draft data.
+      if (sourceLayer === 'vm') {
+        const record = await readAssertionLifecycleRecord(this.store, contextGraphId, agentAddress, name, subGraphName, 'strict-reservation');
+        if (!record.bindings.some(row => row.p === DRAFT_VM_BASE)
+          && await this.wmGraphUri(contextGraphId, agentAddress, name, subGraphName) === wmGraph) {
+          const evidence = await verifyExactAssertionDraft({ source, contextGraphId, name, agentAddress, subGraphName,
+            fromLayer: sourceLayer, publicQuads: await this.assertionScopedQuads(wmGraph), privateQuads: privateDraft })
+            .catch((error: unknown) => {
+              if ((error as { code?: string })?.code !== 'WM_DRAFT_NOT_EXACT') throw error;
+              return undefined;
+            });
+          if (evidence) {
+            await this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress, subGraphName);
+            await this.store.insert([vmBase()]);
+            return { seeded: evidence.publicTripleCount + evidence.privateTripleCount,
+              seededPublic: evidence.publicTripleCount, seededPrivate: evidence.privateTripleCount,
+              fromLayer: sourceLayer, contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
+              kaUal: scope.ual, assertionVersion: scope.assertionVersion, merkleRoot: evidence.merkleRoot };
+          }
+        }
+      }
       throw Object.assign(
         new Error(`A WM draft already exists for "${name}" in context graph "${contextGraphId}"; pass onConflict:"replace" to overwrite it.`),
         { code: 'WM_DRAFT_CONFLICT' },
@@ -7953,10 +7977,7 @@ export class DKGPublisher implements Publisher {
       );
     }
     // An interrupted reseed must never advertise an established VM base.
-    if (sourceLayer === 'vm') await this.store.insert([draftVmBaseQuad(
-      assertionLifecycleUri(contextGraphId, agentAddress, name, subGraphName),
-      contextGraphMetaUri(contextGraphId), ethers.hexlify(selectedSeal.seal.merkleRoot),
-    )]);
+    if (sourceLayer === 'vm') await this.store.insert([vmBase()]);
     return {
       seeded: validated.normalizedPublicQuads.length + validated.normalizedPrivateQuads.length,
       seededPublic: validated.normalizedPublicQuads.length,

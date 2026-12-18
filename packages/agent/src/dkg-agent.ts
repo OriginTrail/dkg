@@ -169,7 +169,7 @@ import {
   type WorkspaceAgentRecipientResolverInput,
   type WorkspaceSenderKeyEncryptInput, type DurableRootPromotionIdentity,
   type SharedMemoryPublicSnapshotStorageConfig, type WorkspacePublicSnapshotStore,
-  DEFAULT_REQUIRED_ACKS, assertionLifecycleAuthorCandidates,
+  DEFAULT_REQUIRED_ACKS, assertionLifecycleAuthorCandidates, withKeyedLocks,
 } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { join } from 'node:path';
@@ -797,6 +797,7 @@ export function mergeRfc64CatalogBootstrapsV1(
 }
 
 export class DKGAgent extends DKGAgentBase {
+  private readonly publicDraftPromotions = new Map<string, Promise<void>>();
   /** One store discovery pass is shared by concurrent peer-connect sessions. */
   private contextGraphStoreDiscoveryInFlight?: Promise<number>;
   /**
@@ -3810,26 +3811,30 @@ export class DKGAgent extends DKGAgentBase {
         quads: readonly import('@origintrail-official/dkg-storage').Quad[],
         previous?: readonly import('@origintrail-official/dkg-storage').Quad[],
       ): Promise<{ agentAddress: string }> {
-        const assertion = agent.assertion;
-        const replace = () => assertion.replacePublicDraft(contextGraphId, name, quads, previous);
-        let owner: { agentAddress: string } | undefined;
-        try {
-          owner = await replace();
-          await assertion.promote(contextGraphId, name, owner);
-          return owner;
-        } catch (error) {
-          if (!(error instanceof Error) || !('code' in error) || error.code !== 'KA_PROMOTE_RECOVERY_REQUIRED') throw error;
-          if (!owner) {
-            if (!('draftAuthor' in error) || typeof error.draftAuthor !== 'string'
-              || (isAllocatableKaAuthorV1(agentAddress) ? error.draftAuthor.toLowerCase() !== agentAddress.toLowerCase()
-                : error.draftAuthor !== agentAddress)) throw error;
-            owner = { agentAddress: error.draftAuthor };
+        const next = quads.map(row => ({ ...row }));
+        const prior = previous?.map(row => ({ ...row }));
+        return withKeyedLocks(agent.publicDraftPromotions, [JSON.stringify([contextGraphId, name])], async () => {
+          const assertion = agent.assertion;
+          const replace = () => assertion.replacePublicDraft(contextGraphId, name, next, prior);
+          let owner: { agentAddress: string } | undefined;
+          try {
+            owner = await replace();
+            await assertion.promote(contextGraphId, name, owner);
+            return owner;
+          } catch (error) {
+            if (!(error instanceof Error) || !('code' in error) || error.code !== 'KA_PROMOTE_RECOVERY_REQUIRED') throw error;
+            if (!owner) {
+              if (!('draftAuthor' in error) || typeof error.draftAuthor !== 'string'
+                || (isAllocatableKaAuthorV1(agentAddress) ? error.draftAuthor.toLowerCase() !== agentAddress.toLowerCase()
+                  : error.draftAuthor !== agentAddress)) throw error;
+              owner = { agentAddress: error.draftAuthor };
+            }
+            await assertion.promote(contextGraphId, name, owner);
           }
-          await assertion.promote(contextGraphId, name, owner);
-        }
-        const staged = await replace();
-        await assertion.promote(contextGraphId, name, staged);
-        return staged;
+          const staged = await replace();
+          await assertion.promote(contextGraphId, name, staged);
+          return staged;
+        });
       },
       /** Re-open a sealed rootless KA from its exact SWM/VM graph. */
       async pullFrom(

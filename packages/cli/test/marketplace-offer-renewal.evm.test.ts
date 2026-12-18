@@ -14,6 +14,28 @@ import { createAgent } from '../../agent/test/_helpers/memory-layers.js';
 import { offerAssetsIn, publishOfferAsset } from '../src/daemon/marketplace-context-graph.js';
 import { serviceOfferQuads, serviceIdOf } from '@origintrail-official/dkg-marketplace';
 
+it('holds the offer lock through VM confirmation across seller handles', async () => {
+  let release!: () => void;
+  const confirmed = new Promise<void>(resolve => { release = resolve; });
+  const events: string[] = [];
+  const agent = {
+    assertion: { replaceAndPromotePublicDraft: async () => { events.push('stage'); return { agentAddress: 'seller' }; } },
+    publishFromFinalizedAssertion: async () => {
+      events.push('submit');
+      await confirmed;
+      events.push('confirm');
+      return { status: 'confirmed', kaId: 1n };
+    },
+  } as unknown as Parameters<typeof publishOfferAsset>[0];
+  const first = publishOfferAsset(agent, 'market', 'offer', []);
+  await vi.waitFor(() => expect(events).toEqual(['stage', 'submit']));
+  const second = offerAssetsIn(agent, 'market', () => true).publish('offer', []);
+  await new Promise(resolve => setImmediate(resolve));
+  try { expect(events).toEqual(['stage', 'submit']); } finally { release(); }
+  await Promise.all([first, second]);
+  expect(events).toEqual(['stage', 'submit', 'confirm', 'stage', 'submit', 'confirm']);
+});
+
 // Same checksum-pinned native fixture as okf-subgraph-roundtrip. The normal
 // run covers embedded storage. Set DKG_TEST_OXIGRAPH_BINARY for managed HTTP.
 it('reopens the same named marketplace asset after successive confirmed updates', async ({ onTestFinished }) => {

@@ -66,6 +66,18 @@ describe('write activities in assertion history', () => {
       await expect(stage()).rejects.toThrow('retry promotion');
       expect(promote).toHaveBeenCalledTimes(4);
       expect(replace).toHaveBeenCalledTimes(4);
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      promote.mockImplementationOnce(async () => { await held; return undefined as never; });
+      const first = stage();
+      await vi.waitFor(() => expect(promote).toHaveBeenCalledTimes(5));
+      const queued = [{ ...next[0]!, object: '"3"' }];
+      const second = ops.replaceAndPromotePublicDraft('graph', 'offer-a', queued);
+      queued[0]!.object = '"4"';
+      await new Promise(resolve => setImmediate(resolve));
+      try { expect(replace).toHaveBeenCalledTimes(5); } finally { release(); }
+      await Promise.all([first, second]);
+      expect(calls.slice(-3)).toEqual(['staged "2"', 'staged "3"', 'promoted']);
     } finally {
       getter.mockRestore();
     }
