@@ -2,7 +2,7 @@
 import {
   type AssertionSeal, parseAssertionSealQuads, assertSafeIri, ASSERTION_SEAL_PREDICATES, assertionSealArchiveSubjects, contextGraphAssertionUri, contextGraphPrivateUri, contextGraphSubGraphPrivateUri,
 } from '@origintrail-official/dkg-core';
-import { renderAtomicSnapshotAsk, type AtomicWriteGuard, renderScopedAtomicModify, supportsAtomicSparqlModify, tryUpdateWithTouchedGraphs, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { findTripleStoreCapability, renderAtomicSnapshotAsk, type AtomicWriteGuard, renderScopedAtomicModify, supportsAtomicSparqlModify, tryUpdateWithTouchedGraphs, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 export const sealPredicates = Object.freeze(Object.values(ASSERTION_SEAL_PREDICATES));
 const fields = new Set<string>(sealPredicates);
 
@@ -37,6 +37,8 @@ type SubjectGuard = Extract<AtomicWriteGuard, { kind: 'subject' }>;
 export interface SealSnapshot {
   seals: Array<{ seal: AssertionSeal; subject: string; quads: Quad[] }>;
   activeSubjects: string[];
+  lifecycle: SubjectGuard;
+  activeFields: { p: string; o: string }[];
   guards: SubjectGuard[];
 }
 
@@ -48,7 +50,7 @@ function bindings(rows: Quad[]) {
 export async function readSealSnapshot(
   store: TripleStore, archive: AssertionSealArchive, activeSubjects: string[], layer: 'vm' | 'swm', lifecycle: SubjectGuard,
 ): Promise<SealSnapshot> {
-  const result: SealSnapshot = { activeSubjects, seals: [], guards: [lifecycle] };
+  const result: SealSnapshot = { activeSubjects, seals: [], lifecycle, activeFields: [], guards: [lifecycle] };
   const candidates = [
     ...new Set(activeSubjects),
   ].map(subject => ({ subject, graph: lifecycle.graph })).concat(archive.candidates(layer));
@@ -58,7 +60,9 @@ export async function readSealSnapshot(
     }`);
     if (read.type !== 'quads') throw new Error('Cannot verify assertion seal snapshot');
     const quads = read.quads;
-    result.guards.push({ kind: 'subject', graph, subject, predicates: sealPredicates, bindings: bindings(quads) });
+    const terms = bindings(quads);
+    if (graph === lifecycle.graph) result.activeFields.push(...terms);
+    result.guards.push({ kind: 'subject', graph, subject, predicates: sealPredicates, bindings: terms });
     try {
       const seal = parseAssertionSealQuads(quads, subject);
       if (seal) result.seals.push({ seal, subject, quads });
@@ -96,10 +100,7 @@ export async function writeSealArchive(
       return guard;
     });
     const plan = renderScopedAtomicModify(deletes, copies.map(copy => copy.insert.quads), snapshot.guards);
-    if (!plan || !await tryUpdateWithTouchedGraphs(store, plan.update, plan.writtenGraphs, { writtenGraphs: plan.writtenGraphs })) {
-      throw new Error('Atomic seal archive update unavailable');
-    }
-    await verifyArchiveState(store, expected);
+    await commitGuardedModify(store, plan, renderAtomicSnapshotAsk(expected), 'Assertion lifecycle or seals changed during archival');
     return;
   }
   // On fallback stores the predecessor copy must finish before overwriting
@@ -116,9 +117,21 @@ export async function writeSealArchive(
   }
 }
 
-async function verifyArchiveState(store: TripleStore, expected: SubjectGuard[]) {
-  const check = await store.query(renderAtomicSnapshotAsk(expected));
-  if (check.type !== 'boolean' || !check.value) throw new Error('Assertion lifecycle or seals changed during archival');
+export async function commitGuardedModify(
+  store: TripleStore, plan: ReturnType<typeof renderScopedAtomicModify>, check: string, conflict: string,
+) {
+  if (!plan || !await tryUpdateWithTouchedGraphs(store, plan.update, plan.writtenGraphs, { writtenGraphs: plan.writtenGraphs }))
+    throw new Error('Atomic seal update unavailable');
+  const owner = findTripleStoreCapability(store, (value): value is TripleStore =>
+    (value as TripleStore)?.atomicSparqlModify === true);
+  const unconfirmed = (cause?: unknown) => Object.assign(new Error(
+    'Cannot confirm the guarded write. Read back the draft and seals before retrying.', { cause },
+  ), { code: 'ASSERTION_WRITE_UNCONFIRMED' });
+  const result = await store.query(check).catch(cause => { throw unconfirmed(cause); });
+  if (result.type !== 'boolean') throw unconfirmed();
+  if (result.value) return;
+  if (!owner?.atomicSparqlReadback) throw unconfirmed();
+  throw new Error(conflict);
 }
 
 export async function clearSealsAtomically(
@@ -129,8 +142,7 @@ export async function clearSealsAtomically(
     { graph: meta, subjects: snapshot.activeSubjects, predicates: sealPredicates },
     { graph: archive.graph, subjects: archive.subjects, predicates: sealPredicates },
   ], [], snapshot.guards);
-  if (!plan || !await tryUpdateWithTouchedGraphs(store, plan.update, plan.writtenGraphs, { writtenGraphs: plan.writtenGraphs }))
-    throw new Error('Atomic seal clear unavailable');
-  await verifyArchiveState(store, snapshot.guards.map(guard => guard.predicates ? { ...guard, bindings: [] } : guard));
+  const expected = snapshot.guards.map(guard => guard.predicates ? { ...guard, bindings: [] } : guard);
+  await commitGuardedModify(store, plan, renderAtomicSnapshotAsk(expected), 'Assertion lifecycle or seals changed during archival');
   return true;
 }

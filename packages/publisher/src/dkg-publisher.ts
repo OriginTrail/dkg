@@ -6785,16 +6785,15 @@ export class DKGPublisher implements Publisher {
   /** Verify the durable SWM head before reopening a shared draft. */
   private async verifyPullRecoverySeal(
     contextGraphId: string, name: string, agentAddress: string,
-    operationId: string | undefined, snapshot: SealSnapshot, subGraphName?: string,
+    mode: 'interrupted' | 'mutable', operationId: string | undefined, snapshot: SealSnapshot, subGraphName?: string,
   ): Promise<ResolvedAssertionSource | undefined> {
     const archive = assertionSealArchive(contextGraphId, name, agentAddress, subGraphName);
-    const { seals, activeSubjects } = snapshot;
-    const shareComplete = await this.hasSwmShareComplete(contextGraphId, name, agentAddress, subGraphName);
+    const { seals } = snapshot;
     for (const archived of seals) {
       if (archive.role(archived.subject) === 'active') continue;
       const proof = await verifyPullRecoverySeal({
-        store: this.store, graphManager: this.graphManager, contextGraphId, name, agentAddress, subGraphName,
-        operationId, archived, activeSubjects, shareComplete,
+        store: this.store, graphManager: this.graphManager, contextGraphId, subGraphName,
+        operationId, archived, snapshot, mode,
         readPublicQuads: (graph) => this.assertionScopedQuads(graph),
         readPrivateQuads: (scope) => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName),
       });
@@ -7830,9 +7829,7 @@ export class DKGPublisher implements Publisher {
       const plan = await planPublicDraft({
         store: this.store, contextGraphId, lifecycle, previous: copy, state, readPublic, readPrivate,
         graph, assertUnsealed: () => this.assertDraftUnsealedForWrite(contextGraphId, name, agentAddress),
-        seals: snapshot.seals, next, activeSubjects,
-        archive,
-        shareComplete: () => this.hasSwmShareComplete(contextGraphId, name, agentAddress),
+        snapshot, next, archive,
         verifyShared: (archived, operationId) => verifyDurableSharedSeal({
           store: this.store, graphManager: this.graphManager, contextGraphId, archived, operationId, lifecycle,
           readPublicQuads: readPublic, readPrivateQuads: readPrivate,
@@ -7866,7 +7863,7 @@ export class DKGPublisher implements Publisher {
       store: this.store, contextGraphId, name, agentAddress, subGraphName, sourceLayer, recoverExact: opts?.recoverExact,
       state: await this.inspectAssertionPromoteState(contextGraphId, name, agentAddress, subGraphName),
       loadSeals: async () => snapshot.seals,
-      verifyRecovery: (operationId) => this.verifyPullRecoverySeal(contextGraphId, name, agentAddress, operationId, snapshot, subGraphName),
+      verifyRecovery: (mode, operationId) => this.verifyPullRecoverySeal(contextGraphId, name, agentAddress, mode, operationId, snapshot, subGraphName),
       readPublicQuads: (graph) => this.assertionScopedQuads(graph),
       readPrivateQuads: (scope) => this.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName),
     }).catch(error => {

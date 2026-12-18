@@ -6,7 +6,8 @@ import {
   knowledgeAssetLayerGraphUri, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
 import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
-import { planSealCopies, type AssertionSealArchive } from './assertion-seal-archive.js';
+import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
+import { planSealCopies, type AssertionSealArchive, type SealSnapshot } from './assertion-seal-archive.js';
 import { priorSource, matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { confirmedVmMatcher, displacedVmCopy, readExactAssertionLayer, type AssertionPromoteState } from './assertion-pull-source.js';
 import { assertionScopedHasQuads } from './assertion-scoped-graphs.js';
@@ -36,13 +37,11 @@ interface DraftInput {
   lifecycle: AssertionLifecycleRecord;
   previous?: Quad[];
   state: Exclude<AssertionPromoteState, { kind: 'blocked' }>;
-  seals: LoadedSeal[];
-  activeSubjects: string[];
+  snapshot: SealSnapshot;
   next: Quad[];
   graph: string;
   archive: AssertionSealArchive;
   assertUnsealed(): Promise<void>;
-  shareComplete(): Promise<boolean>;
   verifyShared(seal: LoadedSeal, operationId: string | undefined): Promise<ResolvedAssertionSource | undefined>;
   readPublic(graph: string): Promise<Quad[]>;
   readPrivate(scope: GraphKnowledgeAssetScope): Promise<Quad[]>;
@@ -60,7 +59,7 @@ function reopenState(input: DraftInput) {
   const facts = publicDraftFacts(lifecycle);
   const { phase, receipt } = facts;
   const source = priorSource(facts, state.kind === 'mutable', lifecycle.hasKaId || lifecycle.bindings.length > 0);
-  const active = input.seals.filter(candidate => input.activeSubjects.includes(candidate.subject));
+  const active = input.snapshot.seals.filter(candidate => input.snapshot.activeSubjects.includes(candidate.subject));
   const sealedDraft = active.length > 0 && phase === 'created' && state.kind === 'mutable';
   return { source, active, sealedDraft, created: phase === 'created', receipt };
 }
@@ -97,7 +96,7 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
 }
 
 function* eligibleSeals(input: DraftInput) {
-  for (const loaded of input.seals) {
+  for (const loaded of input.snapshot.seals) {
     const { seal } = loaded;
     if (!seal.kaUal || !seal.assertionVersion || seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
       || seal.kaUal !== input.lifecycle.reservedUal || seal.privateTripleCount !== 0 || seal.privateMerkleRoot) continue;
@@ -113,10 +112,10 @@ async function sharedTransition(
   input: DraftInput, retainedRoot: string | undefined, sealedDraft: boolean, workingMemory: () => Promise<Quad[]>, receipt?: string,
 ): Promise<SealTransition> {
   const { state, archive } = input;
-  const complete = await input.shareComplete();
+  const complete = input.lifecycle.bindings.some(row => row.p === SWM_SHARE_COMPLETE_PRED);
   for (const { loaded, role, root, scope } of eligibleSeals(input)) {
     if (state.kind === 'swm-seal-unavailable' && (role === 'active'
-      || !await survivingSealMatches(input.store, input.contextGraphId, input.activeSubjects, loaded, complete))) continue;
+      || !survivingSealMatches(input.snapshot, loaded, 'interrupted'))) continue;
     if (sealedDraft && role === 'active') continue;
     // Discard clears the completion flag. Reopening still needs both the
     // retained pointer and a matching durable head, in either archive slot.
@@ -127,7 +126,7 @@ async function sharedTransition(
       const copies = await planSealCopies(archive, proof.loadedSeal, 'swm', () => displacedVmCopy({
         store: input.store, contextGraphId: input.contextGraphId,
         readPublicQuads: input.readPublic, readPrivateQuads: input.readPrivate,
-      }, archive, input.lifecycle, input.seals));
+      }, archive, input.lifecycle, input.snapshot.seals));
       return { kind: 'shared', copies, root: ethers.hexlify(loaded.seal.merkleRoot) };
     }
     // Only a committed draft may outlive its prior SWM projection. Never

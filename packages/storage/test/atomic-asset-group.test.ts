@@ -263,3 +263,24 @@ it('guards just the selected predicates on each subject, including a missing sea
     expect(await read()).toMatchObject({ value: true });
   } finally { await store.close(); }
 });
+
+it.each(['urn:reserved', '"did:dkg:chain/writer/7"'])('atomically excludes a different owner of %s', async target => {
+  const store = new OxigraphStore();
+  const graph = 'urn:meta';
+  const owner = { graph, subject: 'urn:other', predicate: 'urn:reservation', object: target };
+  const ka = { ...owner, predicate: 'urn:id', object: '"7"' };
+  const read = () => store.query('ASK { GRAPH <urn:data:1> { ?s ?p ?o } }');
+  const commit = () => store.update(renderScopedAtomicModify(
+    [{ graph: 'urn:data:1' }], [asset(1, 'winner').graphQuads],
+    [{ kind: 'exclusive-reference', graph, subject: 'urn:draft', predicate: owner.predicate, target, ownerPredicate: ka.predicate }],
+  )!.update);
+  try {
+    await store.insert([owner, ka]);
+    await commit();
+    expect(await read()).toMatchObject({ value: false });
+    await store.delete([ka]);
+    await store.insert([owner, ka].map(row => ({ ...row, subject: 'urn:draft' })));
+    await commit();
+    expect(await read()).toMatchObject({ value: true });
+  } finally { await store.close(); }
+});

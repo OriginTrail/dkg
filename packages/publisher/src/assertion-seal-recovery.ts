@@ -1,28 +1,28 @@
 import { ethers } from 'ethers';
 import {
-  ASSERTION_SEAL_PREDICATES, GRAPH_KA_CONTENT_SCOPE_VERSION, assertSafeIri,
-  contextGraphMetaUri, createGraphKnowledgeAssetScope, isSwmMerkleExcludedQuad,
+  GRAPH_KA_CONTENT_SCOPE_VERSION, createGraphKnowledgeAssetScope, isSwmMerkleExcludedQuad,
   type AssertionSeal, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
 import type { GraphManager, Quad, TripleStore } from '@origintrail-official/dkg-storage';
-import { matchesReservation, readAssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { decodeAssertionLifecycleRecord, matchesReservation, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { resolveKnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 import { assertNoKnowledgeAssetPayloadNamedGraphs } from './knowledge-asset-graph-policy.js';
 import { skolemizeKnowledgeAssetParts } from './auto-partition.js';
 import { computePrivateRootV10 as computePrivateRoot, computeFlatKCRootV10 as computeFlatKCRoot } from './merkle.js';
 
+import type { SealSnapshot } from './assertion-seal-archive.js';
+import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
+
 interface PullRecoveryProof {
   store: TripleStore;
   graphManager: GraphManager;
   contextGraphId: string;
-  name: string;
-  agentAddress: string;
   subGraphName?: string;
   operationId: string | undefined;
   archived: ResolvedAssertionSource['loadedSeal'] | undefined;
-  activeSubjects: string[];
-  shareComplete: boolean;
+  snapshot: SealSnapshot;
+  mode: 'interrupted' | 'mutable';
   readPublicQuads: (graph: string) => Promise<Quad[]>;
   readPrivateQuads: (scope: GraphKnowledgeAssetScope) => Promise<Quad[]>;
 }
@@ -35,38 +35,26 @@ export interface ResolvedAssertionSource {
 
 /** Pull and offer replacement must prove the same interrupted clear. */
 export async function verifyPullRecoverySeal(input: PullRecoveryProof): Promise<ResolvedAssertionSource | undefined> {
-  const { archived, store, contextGraphId, activeSubjects } = input;
-  if (!archived || !await survivingSealMatches(store, contextGraphId, activeSubjects, archived, input.shareComplete)) return undefined;
-  const lifecycle = await readAssertionLifecycleRecord(
-    store, contextGraphId, input.agentAddress, input.name, input.subGraphName, 'strict-reservation',
-  );
+  const { archived, snapshot } = input;
+  if (!archived || !survivingSealMatches(snapshot, archived, input.mode)) return undefined;
+  const lifecycle = decodeAssertionLifecycleRecord(snapshot.lifecycle.bindings, 'strict-reservation');
   return verifyDurableSharedSeal({ ...input, lifecycle });
 }
 
-export async function survivingSealMatches(
-  store: TripleStore, contextGraphId: string, activeSubjects: readonly string[], archived: ResolvedAssertionSource['loadedSeal'], complete: boolean,
-): Promise<boolean> {
-  if (!complete) return false;
-  // A partial clear can only REMOVE fields. Conflicting surviving fields may
-  // belong to a newer finalized draft and must never authorize its replacement.
-  const predicates = new Set<string>(Object.values(ASSERTION_SEAL_PREDICATES));
-  const archivedTerms = new Set(archived.quads.map((quad) => JSON.stringify([quad.predicate, quad.object])));
-  for (const subject of activeSubjects) {
-    const result = await store.query(
-      `CONSTRUCT { <${assertSafeIri(subject)}> ?p ?o } WHERE {
-        GRAPH <${assertSafeIri(contextGraphMetaUri(contextGraphId))}> { <${assertSafeIri(subject)}> ?p ?o }
-      }`,
-    );
-    if (result.type !== 'quads' || result.quads.some((quad) => predicates.has(quad.predicate)
-      && !archivedTerms.has(JSON.stringify([quad.predicate, quad.object])))) return false;
-  }
-  return true;
+/** A mutable draft may have been discarded, removing its completion marker.
+ * A torn active seal still requires proof of an interrupted full share. */
+export function survivingSealMatches(
+  snapshot: SealSnapshot, archived: ResolvedAssertionSource['loadedSeal'], mode: PullRecoveryProof['mode'],
+): boolean {
+  if ((mode === 'interrupted' || snapshot.activeFields.length > 0)
+    && !snapshot.lifecycle.bindings.some(row => row.p === SWM_SHARE_COMPLETE_PRED)) return false;
+  const terms = new Set(archived.quads.map(quad => JSON.stringify([quad.predicate, quad.object])));
+  return snapshot.activeFields.every(row => terms.has(JSON.stringify([row.p, row.o])));
 }
 
-export async function verifyDurableSharedSeal(input: Omit<PullRecoveryProof,
-  'name' | 'agentAddress' | 'activeSubjects' | 'shareComplete'> & {
-    lifecycle: Awaited<ReturnType<typeof readAssertionLifecycleRecord>>;
-  }): Promise<ResolvedAssertionSource | undefined> {
+export async function verifyDurableSharedSeal(input: Omit<PullRecoveryProof, 'snapshot' | 'mode'> & {
+  lifecycle: AssertionLifecycleRecord;
+}): Promise<ResolvedAssertionSource | undefined> {
   const { store, graphManager, contextGraphId, subGraphName, lifecycle, archived, operationId, readPublicQuads, readPrivateQuads } = input;
   if (!archived || archived.seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) return undefined;
   const { seal } = archived;

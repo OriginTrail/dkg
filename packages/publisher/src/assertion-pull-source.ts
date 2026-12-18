@@ -29,7 +29,7 @@ interface PullSourceInput {
   recoverExact?: ExactPullSource;
   state: AssertionPromoteState;
   loadSeals: () => Promise<ResolvedAssertionSource['loadedSeal'][]>;
-  verifyRecovery: (operationId: string | undefined) => Promise<ResolvedAssertionSource | undefined>;
+  verifyRecovery: (mode: 'interrupted' | 'mutable', operationId?: string) => Promise<ResolvedAssertionSource | undefined>;
   readPublicQuads: (graph: string) => Promise<Quad[]>;
   readPrivateQuads: (scope: GraphKnowledgeAssetScope) => Promise<Quad[]>;
 }
@@ -89,7 +89,7 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   let recovery: ResolvedAssertionSource | undefined;
   if (state.kind === 'blocked') throw state.error;
   if (state.kind === 'swm-seal-unavailable') {
-    recovery = await input.verifyRecovery(state.operationId);
+    recovery = await input.verifyRecovery('interrupted', state.operationId);
     if (!recovery) throw state.error;
     if (sourceLayer === 'swm' && !input.recoverExact) return recovery;
   }
@@ -108,9 +108,9 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   }
   // Neither archive slot is intrinsically newer. When no active seal
   // remains, require the durable SWM head to select between them first.
-  if (input.recoverExact && sourceLayer === 'swm' && candidates.length > 1
+  if (sourceLayer === 'swm' && candidates.length > 1
     && candidates.every(item => archive.role(item.subject) !== 'active')) {
-    const current = await input.verifyRecovery(undefined);
+    const current = await input.verifyRecovery('mutable');
     candidates = current ? [current.loadedSeal] : [];
   }
   // An opt-in retry is pinned to the current candidate. Never fall back to an

@@ -24,12 +24,12 @@ describe('public offer draft replacement', () => {
     }
   });
 
-  it.each(['absent', 'competing', 'existing', 'append', 'private', 'named', 'unstamped'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
+  it.each(['absent', 'competing', 'promoted', 'existing', 'append', 'private', 'named', 'unstamped'])('ignores a late timed-out replacement with %s lifecycle', async initial => {
     const { publisher, store } = await makePublisher();
     const replace = (n: number, value: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT,
       [q(ENTITY_1, SCHEMA, JSON.stringify(value))], undefined,
       async () => ({ number: BigInt(n), reservedUal: `did:dkg:31337/${AGENT}/${n}` }));
-    if (initial !== 'absent' && initial !== 'competing') await replace(6, 'old');
+    if (!['absent', 'competing', 'promoted'].includes(initial)) await replace(6, 'old');
     const apply = store.update.bind(store);
     let delayed!: Parameters<typeof apply>;
     vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
@@ -37,15 +37,20 @@ describe('public offer draft replacement', () => {
       throw new Error('timeout');
     });
     await expect(replace(7, 'stale')).rejects.toThrow('timeout');
-    if (initial === 'competing') {
+    if (initial === 'competing' || initial === 'promoted') {
       await publisher.assertionCreate(CG, 'other-offer', AGENT, undefined, {
         allocateKaNumber: async () => ({ number: 7n, reservedUal: `did:dkg:31337/${AGENT}/7` }),
       });
+      if (initial === 'promoted') {
+        await publisher.assertionWrite(CG, 'other-offer', AGENT, [q(ENTITY_2, SCHEMA, '"owned"')]);
+        await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name: 'other-offer', agentAddress: AGENT });
+        await publisher.assertionPromote(CG, 'other-offer', AGENT);
+      }
       const state = () => store.query('SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o');
       const before = await state();
       await apply(...delayed);
       expect(await state()).toEqual(before);
-      expect(await publisher.assertionQuery(CG, 'other-offer', AGENT)).toEqual([]);
+      if (initial === 'competing') expect(await publisher.assertionQuery(CG, 'other-offer', AGENT)).toEqual([]);
       return;
     }
     if (initial === 'private' || initial === 'named') {
@@ -147,6 +152,20 @@ describe('public offer draft replacement', () => {
       .toEqual([...payload, first, second].map(key).sort());
   });
 
+  it('reports an unconfirmed write when a lagging endpoint misses a committed marker', async () => {
+    const { publisher, store } = await makePublisher();
+    await seedShared(publisher, store);
+    Object.defineProperty(store, 'atomicSparqlReadback', { value: false });
+    const read = store.query.bind(store);
+    vi.spyOn(store, 'query').mockImplementation((query, options) =>
+      query.startsWith('ASK') && query.includes('publicDraftCommit')
+        ? Promise.resolve({ type: 'boolean', value: false }) : read(query, options));
+    const next = [q(ENTITY_3, SCHEMA, '"new"')];
+    await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next))
+      .rejects.toMatchObject({ code: 'ASSERTION_WRITE_UNCONFIRMED' });
+    expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toEqual(next.map(key));
+  });
+
   it('detects a conditional no-op even when the transport succeeds', async () => {
     const { publisher, store } = await makePublisher();
     await seedShared(publisher, store);
@@ -219,6 +238,9 @@ describe('public offer draft replacement', () => {
     ];
     const before = await snapshot();
     const replace = (p: string) => publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, p, '"new"')]);
+    await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"new"', 'urn:named')]))
+      .rejects.toThrow('without named graphs');
+    expect(await snapshot()).toEqual(before);
     await expect(replace('urn:invalid predicate')).rejects.toThrow('IRI');
     expect(await snapshot()).toEqual(before);
     vi.spyOn(store, 'update').mockRejectedValueOnce(new Error('write refused'));

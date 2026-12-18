@@ -226,6 +226,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   readonly writeRevisionCoverage = 'process-local' as const;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
   readonly queryCancellation = 'interruptible' as const;
+  get atomicSparqlReadback(): boolean { return this.consistencyProfile === 'atomic-readback'; }
   get atomicSparqlModify(): true | undefined { return this.supportsConsistency('atomic-update') ? true : undefined; }
   get readGraphCapabilities() { return sparqlHttpReadGraphCapabilities(this.supportsConsistency('atomic-update')); }
   /**
@@ -992,8 +993,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   private supportsConsistency(
     required: Exclude<SparqlHttpConsistencyProfile, 'best-effort'>,
   ): boolean {
-    return this.consistencyProfile === 'atomic-readback'
-      || this.consistencyProfile === required;
+    return this.atomicSparqlReadback || this.consistencyProfile === required;
   }
 
   /** Send a statement plan under its own operation and write scope; nothing for a null plan. */

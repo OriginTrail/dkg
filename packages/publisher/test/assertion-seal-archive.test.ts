@@ -129,6 +129,10 @@ describe('guarded seal archival and source recovery', () => {
     if (action === 'live swm v2') {
       const recover = (recoverExact: typeof v2) => publisher.assertionPullFrom(CG, NAME, AGENT, 'swm', { recoverExact });
       await expect(recover(v2)).resolves.toMatchObject({ assertionVersion: '2', recovered: true });
+      await publisher.assertionDiscard(CG, NAME, AGENT);
+      expect(await publisher.hasSwmShareComplete(CG, NAME, AGENT)).toBe(false);
+      await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'swm')).resolves.toMatchObject({ assertionVersion: '2' });
+      await expect(recover(v2)).resolves.toMatchObject({ assertionVersion: '2', recovered: true });
       await expect(recover(v1)).rejects.toMatchObject({ code: 'WM_RECOVERY_SOURCE_UNAVAILABLE' });
     }
     await expect(retry(v2)).resolves.toMatchObject({ assertionVersion: '2', recovered: true });

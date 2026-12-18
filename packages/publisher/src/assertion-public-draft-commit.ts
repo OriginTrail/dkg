@@ -4,10 +4,10 @@ import { ASSERTION_NAMED_GRAPH_PREFIX } from './assertion-scoped-graphs.js';
 import { ethers } from 'ethers';
 import { canonicalizeRdfObjectTerm } from '@origintrail-official/dkg-rdf-utils';
 import {
-  renderScopedAtomicModify, type AtomicDeleteScope, supportsAtomicSparqlModify, tryUpdateWithTouchedGraphs,
+  renderScopedAtomicModify, type AtomicDeleteScope, supportsAtomicSparqlModify,
   type Quad, type TripleStore,
 } from '@origintrail-official/dkg-storage';
-import { sealPredicates, type SealSnapshot, type planSealCopies } from './assertion-seal-archive.js';
+import { commitGuardedModify, sealPredicates, type SealSnapshot, type planSealCopies } from './assertion-seal-archive.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
 import { draftVmBaseQuad, PUBLIC_DRAFT_RECEIPT as RECEIPT } from './assertion-lifecycle-record.js';
 import { assertionLayerPointerQuad, SWM_CURRENT_ASSERTION_PRED } from './metadata.js';
@@ -68,7 +68,11 @@ export async function commitPublicDraft(
   }
   // Guard even absent and partially cleared seals. A delayed update may
   // otherwise erase the only proof of an interrupted finalization.
+  const reservation = metadata.find(row => row.subject === subject && row.predicate === DKG + 'reservedUal');
+  if (!reservation) throw new Error('Public draft requires a KA reservation');
   const plan = renderScopedAtomicModify(deletes, inserts, [
+    // Promotion moves assertionGraph but retains the reservation.
+    { kind: 'exclusive-reference', graph: meta, subject, predicate: reservation.predicate, target: reservation.object, ownerPredicate: DKG + 'kaId' },
     ...snapshot.guards,
     // Even an empty reservation owns the KA's WM graph. Check the inverse
     // link inside the MODIFY, after the allocator lock may have expired.
@@ -78,8 +82,6 @@ export async function commitPublicDraft(
     { kind: 'empty-prefix', prefix: graph + ASSERTION_NAMED_GRAPH_PREFIX },
   ]);
   if (!plan) throw new Error('Public draft transaction too large');
-  if (!await tryUpdateWithTouchedGraphs(store, plan.update, plan.writtenGraphs, { writtenGraphs: plan.writtenGraphs }))
-    throw new Error('Store does not support atomic public draft replacement');
-  const check = await store.query(`ASK { GRAPH <${meta}> { <${subject}> <${marker.predicate}> ${marker.object} } }`);
-  if (check.type !== 'boolean' || !check.value) throw new Error('Public draft lifecycle changed during replacement');
+  const check = `ASK { GRAPH <${meta}> { <${subject}> <${marker.predicate}> ${marker.object} } }`;
+  await commitGuardedModify(store, plan, check, 'Public draft lifecycle changed during replacement');
 }

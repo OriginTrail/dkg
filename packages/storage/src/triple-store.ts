@@ -358,6 +358,8 @@ export interface TripleStore {
   update?(sparql: string, options?: UpdateOptions): Promise<void>;
   /** One SPARQL DELETE/INSERT WHERE passed to update() evaluates and commits as one backend transaction. */
   readonly atomicSparqlModify?: true;
+  /** Whether the same endpoint can immediately observe its conditional writes. */
+  readonly atomicSparqlReadback?: boolean;
 
   countQuads(graphUri?: string, options?: QueryOptions): Promise<number>;
 

@@ -100,7 +100,7 @@ function renderConditions(guards: readonly AtomicWriteGuard[]) {
       const owner = '?owner' + index;
       const { graph, subject, predicate, target } = condition;
       return ` FILTER NOT EXISTS { GRAPH <${assertSafeIri(graph)}> {
-        ${owner} <${assertSafeIri(predicate)}> <${assertSafeIri(target)}> ;
+        ${owner} <${assertSafeIri(predicate)}> ${formatSparqlTerm(target, { position: 'object' })} ;
           <${assertSafeIri(condition.ownerPredicate)}> ?ownerValue${index} .
         FILTER(${owner} != <${assertSafeIri(subject)}>)
       } }`;
