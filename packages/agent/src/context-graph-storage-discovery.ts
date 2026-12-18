@@ -81,6 +81,8 @@ export function createInMemoryContextGraphStorageDiscoveryStore(): ContextGraphS
 /** One enumerated slot plus the anchor block it was read at. */
 export interface ContextGraphStorageDiscoveryRecord extends ContextGraphStorageEntry {
   readonly observedAtBlock: number;
+  /** Transient proof marker, never serialized. */
+  readonly replacedFork?: true;
 }
 
 /** What applying one record changed on the node. */
@@ -89,6 +91,9 @@ export interface ContextGraphStorageDiscoveryApplyResult {
   readonly isNew: boolean;
   /** Any recorded fact for the id changed. */
   readonly changed: boolean;
+  readonly skipCheckpoint?: true;
+  /** A fresh canonical read proved a replacement below a former tip. */
+  readonly replacedFork?: true;
 }
 
 /** Where an applied record came from: a chain read, or the durable checkpoint. */
@@ -109,6 +114,7 @@ export interface ContextGraphStorageDiscoveryOptions {
   readonly apply: (
     record: ContextGraphStorageDiscoveryRecord,
     origin: ContextGraphStorageDiscoveryRecordOrigin,
+    anchor?: { blockHash: string; signal?: AbortSignal },
   ) => ContextGraphStorageDiscoveryApplyResult | Promise<ContextGraphStorageDiscoveryApplyResult>;
   readonly log?: (message: string) => void;
   readonly pageSize?: number;
@@ -391,10 +397,10 @@ export class ContextGraphStorageDiscovery {
     for (const entry of range.entries) {
       signal?.throwIfAborted();
       const record = Object.freeze({ ...entry, observedAtBlock: range.anchorBlockNumber });
-      const result = await this.options.apply(record, 'read');
+      const result = await this.options.apply(record, 'read', { blockHash: range.anchorBlockHash, signal });
       if (result.isNew) discovered += 1;
       if (result.changed) changed += 1;
-      records.push(record);
+      if (!result.skipCheckpoint) records.push(result.replacedFork ? { ...record, replacedFork: true } : record);
     }
     // Cancellation after local work leaves the page unsaved on purpose: the
     // next pass replays it, and applying a record twice is a no-op.
@@ -469,7 +475,7 @@ function mergeRecords(
   const merged = new Map(current);
   for (const record of incoming) {
     const existing = merged.get(record.contextGraphId);
-    if (existing === undefined || existing.observedAtBlock <= record.observedAtBlock) {
+    if (record.replacedFork || existing === undefined || existing.observedAtBlock <= record.observedAtBlock) {
       merged.set(record.contextGraphId, record);
     }
   }
@@ -597,8 +603,8 @@ export interface OnChainContextGraphObservation {
    * the observation did not read it, which keeps any authority read before.
    */
   readonly publishAuthority?: string | null;
-  /** Curator-committed name hash, or null when the curator opted out. */
-  readonly nameHash: string | null;
+  /** Null or bytes32(0) is an explicit opt-out. Older events may omit the field. */
+  readonly nameHash?: string | null;
   /** Event block, or the anchor block of the storage read. */
   readonly observedAtBlock: number;
   /** Unix seconds (storage reads only). */
@@ -638,6 +644,7 @@ export interface OnChainContextGraphFacts {
   /** Positive decimal ContextGraphStorage id. */
   readonly onChainId: string;
   readonly nameHash: string | null;
+  readonly nameUnobserved?: true;
   /** Current ERC-721 owner, lowercase (the creator unless ownership was transferred). */
   readonly owner: string | null;
   readonly accessPolicy: number | null;
@@ -685,6 +692,7 @@ export function onChainContextGraphFactsFromObservation(
   return {
     onChainId: observation.contextGraphId,
     nameHash: committedObservationNameHash(observation.nameHash),
+    ...(observation.nameHash === undefined ? { nameUnobserved: true as const } : {}),
     owner: observation.owner ? observation.owner.toLowerCase() : null,
     accessPolicy: Number.isSafeInteger(observation.accessPolicy) ? observation.accessPolicy : null,
     publishPolicy,
@@ -714,7 +722,8 @@ export function mergeOnChainContextGraphFacts(
   if (onChainContextGraphIdentityDiffers(older, newer)) return settledOnChainContextGraphFacts(newer);
   return Object.freeze({
     onChainId: newer.onChainId,
-    nameHash: newer.nameHash ?? older.nameHash,
+    nameHash: newer.nameUnobserved ? older.nameHash : newer.nameHash,
+    ...(newer.nameUnobserved && older.nameUnobserved ? { nameUnobserved: true as const } : {}),
     owner: newer.owner ?? older.owner,
     accessPolicy: newer.accessPolicy ?? older.accessPolicy,
     publishPolicy: newer.publishPolicy ?? older.publishPolicy,
@@ -756,7 +765,7 @@ export function onChainContextGraphIdentityDiffers(
   b: ObservedOnChainContextGraphFacts,
 ): boolean {
   const differs = <T>(x: T | null, y: T | null) => x !== null && y !== null && x !== y;
-  return differs(a.nameHash, b.nameHash)
+  return (!a.nameUnobserved && !b.nameUnobserved && a.nameHash !== b.nameHash)
     || differs(a.accessPolicy, b.accessPolicy)
     || differs(a.createdAt, b.createdAt);
 }
@@ -766,7 +775,7 @@ export function sameOnChainContextGraphFacts(
   b: OnChainContextGraphFacts,
 ): boolean {
   return a !== undefined
-    && a.nameHash === b.nameHash
+    && a.nameHash === b.nameHash && a.nameUnobserved === b.nameUnobserved
     && a.owner === b.owner
     && a.accessPolicy === b.accessPolicy
     && a.publishPolicy === b.publishPolicy

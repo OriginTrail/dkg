@@ -2284,7 +2284,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             owner: creator,
             accessPolicy,
             ...(publishPolicy === undefined ? {} : { publishPolicy }),
-            nameHash: nameHash ?? null,
+            nameHash,
             observedAtBlock: blockNumber,
           }, { source: 'event', ctx, ...(signal ? { signal } : {}) });
         },

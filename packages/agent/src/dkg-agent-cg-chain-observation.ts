@@ -162,10 +162,29 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         maxIds,
         ...(signal ? { signal } : {}),
       }),
-      apply: (record, origin) => this.applyOnChainContextGraphObservation(record, {
-        source: origin === 'checkpoint' ? 'checkpoint' : 'storage',
-        ctx,
-      }),
+      apply: async (record, origin, anchor) => {
+        const source = origin === 'checkpoint' ? 'checkpoint' : 'storage';
+        const previous = this.onChainContextGraphFacts.get(record.contextGraphId);
+        // Only an independently confirmed, finalized identity can supersede
+        // an observation from a higher block. An older response alone cannot.
+        if (source === 'storage' && anchor && previous && record.observedAtBlock < previous.observedAtBlock
+          && onChainContextGraphIdentityDiffers(previous, onChainContextGraphFactsFromObservation(record))) {
+          const signal = anchor.signal;
+          const proof = await chain.getContextGraphAuthoritySnapshot?.(BigInt(record.contextGraphId), { signal });
+          const name = record.nameHash ?? '0x' + '0'.repeat(64);
+          if (!proof || proof.contextGraphId !== record.contextGraphId || proof.nameHash.toLowerCase() !== name.toLowerCase()
+            || proof.accessPolicy !== record.accessPolicy || BigInt(proof.sourceBlockNumber) < BigInt(record.observedAtBlock)
+            || !await chain.isReceiptBlockFinalAndCanonical?.({
+              blockNumber: record.observedAtBlock, blockHash: anchor.blockHash,
+            }, { signal })) return { isNew: false, changed: false, skipCheckpoint: true };
+          signal?.throwIfAborted();
+          if (this.onChainContextGraphFacts.get(record.contextGraphId) !== previous) return { isNew: false, changed: false, skipCheckpoint: true };
+          this.retireStaleOnChainContextGraphPlaceholder(previous, ctx);
+          this.onChainContextGraphFacts.delete(record.contextGraphId);
+          return { ...this.applyOnChainContextGraphObservation(record, { source, ctx, signal }), replacedFork: true };
+        }
+        return this.applyOnChainContextGraphObservation(record, { source, ctx, signal: anchor?.signal });
+      },
       log: (message) => this.log.warn(ctx, message),
     });
     return this.contextGraphStorageDiscovery;

@@ -1,13 +1,12 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { spawn, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { buildGate2RuntimeManifestV1 } from '../runtime-provenance.ts';
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { finalizedEnvironment } from '../finalized-mode.ts';
-import { Gate2AgentChild } from '../agent-child.ts';
-import { gate2Launch, spawnGate2HarnessAgentV1 } from '../two-agent-harness.ts';
+import { gate2Launch, launchGate2Child, spawnGate2HarnessAgentV1 } from '../two-agent-harness.ts';
 import { ChildProcessRegistry } from '../../rfc64-persistence-lifecycle/process-lifecycle.js';
 import { runSingleVm } from '../single-asset-vm.ts';
 import { mode } from './finalized-fixture.ts';
@@ -23,11 +22,13 @@ test('real adapter reports off despite inherited settings, and VM after loopback
   const inheritedScan = process.env.GATE2_TEST_SCAN;
   function launchFixture(label: string, fault?: string, legacy?: object | 'none') {
     const finalizedMode = fault === 'missing-policy' ? { ...mode, accessPolicy: 0 as const } : mode;
-    const { preload, command, cwd, env: defaults } = gate2Launch({
+    const input = {
       repoRoot, sourceCommit, runtimeManifestDigest, registry, role: 'receiver',
-      dataDir: join(dir, label), finalizedMode,
-    });
-    const env: NodeJS.ProcessEnv = { ...defaults };
+      dataDir: join(dir, label), finalizedMode, eventTimeoutMs: 40_000,
+    } as const;
+    const launch = gate2Launch(input);
+    const { preload } = launch;
+    const env: NodeJS.ProcessEnv = { ...launch.env };
     if (fault) {
       preload.push('--import', resolve(import.meta.dirname, 'failed-head.ts'));
       Object.assign(env, { GATE2_TEST_SCAN: fault });
@@ -36,10 +37,7 @@ test('real adapter reports off despite inherited settings, and VM after loopback
       delete env[key];
       env[networkKey] = 'none';
     } else if (legacy) Object.assign(env, { [key]: JSON.stringify(legacy), [networkKey]: 'otp:20430' });
-    const child = spawn(process.execPath, [...preload, ...command], { cwd, env, timeout: 45_000, killSignal: 'SIGKILL' });
-    return new Gate2AgentChild({ child, runtimeManifestDigest, expectedKind: legacy === 'none' ? 'off' : 'vm',
-      expectedChainId: legacy === 'none' ? null : 'otp:20430',
-      eventTimeoutMs: 40_000, registry, role: 'receiver' });
+    return launchGate2Child(input, { ...launch, env }, { timeout: 45_000, chainless: legacy === 'none' });
   }
   const registry = new ChildProcessRegistry();
   const dir = await mkdtemp(join(tmpdir(), 'dkg-ready-'));

@@ -90,7 +90,7 @@ afterEach(async () => {
   while (agents.length > 0) await agents.pop()!.stop().catch(() => {});
 });
 
-it.each([false, true])('retains only events admitted during startup, matching duplicate %s', async duplicate => {
+it.each([false, true, 'opt-out', 'zero'] as const)('retains only matching startup commitments (%s)', async duplicate => {
   const chain = new MockChainAdapter();
   const nameHash = cgHash('startup');
   const graph = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 0, publishPolicy: 1 });
@@ -114,7 +114,12 @@ it.each([false, true])('retains only events admitted during startup, matching du
   if (duplicate) {
     // Only storage sees the replacement. The startup collector still holds the original event.
     agent.applyOnChainContextGraphObservation({
-      ...observation, nameHash: cgHash('replacement'), observedAtBlock: 202,
+      ...observation, nameHash: undefined, observedAtBlock: 202,
+    }, { source: 'storage' });
+    expect(await agent.initialContextGraphDiscovery()).toEqual(expected);
+    agent.applyOnChainContextGraphObservation({
+      ...observation, nameHash: duplicate === 'opt-out' ? null : duplicate === 'zero' ? ethers.ZeroHash : cgHash('replacement'),
+      observedAtBlock: 203,
     }, { source: 'storage' });
     expect(await agent.initialContextGraphDiscovery()).toEqual({ completed: true, observations: [] });
   }
@@ -138,6 +143,33 @@ it('keeps a newer same-facts storage observation ahead of stale creation evidenc
   await agent.start();
   await agent.awaitInitialChainPoll();
   expect(await agent.initialContextGraphDiscovery()).toEqual({ completed: true, observations: [] });
+});
+
+it('accepts a confirmed shorter fork after a no-op refresh and rejects delayed snapshots', async () => {
+  const chain = new MockChainAdapter();
+  for (let n = 0; n < 107; n++) chain.advanceBlock();
+  const nameHash = cgHash('canonical');
+  const { contextGraphId } = await chain.createOnChainContextGraph({ nameHash, accessPolicy: 1, publishPolicy: 1 });
+  const record = await chain.readContextGraphStorageRange({ fromId: contextGraphId, maxIds: 1 });
+  const store = createInMemoryContextGraphStorageDiscoveryStore();
+  const agent = await startAgent(chain, store);
+  const fork = { ...record.entries[0], accessPolicy: 0, observedAtBlock: record.anchorBlockNumber + 1 };
+  agent.applyOnChainContextGraphObservation(fork, { source: 'storage' });
+  expect(agent.applyOnChainContextGraphObservation({ ...fork, observedAtBlock: fork.observedAtBlock + 1 },
+    { source: 'storage' }).changed).toBe(false);
+  const canonical = vi.spyOn(chain, 'isReceiptBlockFinalAndCanonical').mockResolvedValueOnce(false);
+  const policy = async () => (await agent.listContextGraphs({ callerAgentAddress: null }))
+    .find(row => row.onChain?.id === String(contextGraphId))?.onChain?.access;
+  await agent.discoverContextGraphsFromStorage();
+  expect(await policy()).toBe('public');
+  expect(await store.load()).toMatchObject({ entries: [] });
+  await agent.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(canonical).toHaveBeenCalledWith({ blockNumber: record.anchorBlockNumber, blockHash: record.anchorBlockHash }, expect.anything());
+  expect(await policy()).toBe('private');
+  expect(await store.load()).toMatchObject({ entries: [{ nameHash, accessPolicy: 1 }] });
+  expect(agent.applyOnChainContextGraphObservation({ ...fork, observedAtBlock: record.anchorBlockNumber - 1 },
+    { source: 'event' }).changed).toBe(false);
+  expect(await policy()).toBe('private');
 });
 
 it('distinguishes live discovery from matching checkpoint facts after a failed head read', async () => {

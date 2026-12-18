@@ -143,16 +143,26 @@ export function gate2Launch(input: LaunchInput) {
 }
 
 export function spawnGate2HarnessAgentV1(input: LaunchInput): Gate2AgentChild {
-  const { role, runtimeManifestDigest, finalizedMode: { kind } } = input;
+  return launchGate2Child(input, gate2Launch(input));
+}
+
+/** Normal and fault-injected processes share tracking and cleanup. */
+export function launchGate2Child(
+  input: LaunchInput,
+  launch: Omit<ReturnType<typeof gate2Launch>, 'env'> & { env: NodeJS.ProcessEnv },
+  fixture?: { timeout: number; chainless: boolean },
+): Gate2AgentChild {
+  const { role, runtimeManifestDigest, finalizedMode } = input;
   const eventTimeoutMs = input.eventTimeoutMs ?? PROCESS_TIMEOUT_MS;
   if (!Number.isSafeInteger(eventTimeoutMs) || eventTimeoutMs < 1) throw new TypeError('Invalid eventTimeoutMs');
-  const { preload, command, cwd, env } = gate2Launch(input);
+  const { preload, command, cwd, env } = launch;
   const child = spawn(process.execPath, [...preload, ...command], {
-    cwd, env,
+    cwd, env, ...(fixture && { timeout: fixture.timeout, killSignal: 'SIGKILL' as const }),
   });
   return new Gate2AgentChild({
-    child, runtimeManifestDigest, expectedKind: kind, eventTimeoutMs, registry: input.registry, role,
-    expectedChainId: expectedNetwork(input.finalizedMode),
+    child, runtimeManifestDigest, eventTimeoutMs, registry: input.registry, role,
+    expectedKind: fixture?.chainless ? 'off' : finalizedMode.kind,
+    expectedChainId: fixture?.chainless ? null : expectedNetwork(finalizedMode),
   });
 }
 
