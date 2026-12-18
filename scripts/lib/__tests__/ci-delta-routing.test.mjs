@@ -512,7 +512,7 @@ test('a document a test reads is a CI input; other documentation stays docs-only
     assert.deepEqual(plan.evmScopes, [], filePath);
   }
   for (const example of [
-    'publish-and-query.md', 'chat-working-memory.rq', 'read-agent-working-memory.sh', 'read-operator-working-memory.sh',
+    'publish-and-query.md', 'chat-working-memory.rq', 'read-agent-working-memory.json', 'read-agent-working-memory.sh', 'read-operator-working-memory.sh',
   ]) {
     const plan = pullRequestPlan([change('docs/use-dkg/' + example)]);
     assert.equal(plan.mode, 'delta', example);

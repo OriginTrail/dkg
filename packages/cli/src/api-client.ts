@@ -1,4 +1,3 @@
-import { remoteBindings, type BindingRow } from './query-bindings.js';
 import { KnowledgeAssetClient } from './knowledge-asset-client.js';
 export type { PreSignedAuthorAttestationPayload, KnowledgeAssetCreateOptions, KnowledgeAssetCreateResponse, KnowledgeAssetWriteResponse, KnowledgeAssetShareResponse, KnowledgeAssetShareTargetOptions, KnowledgeAssetShareOptions, KnowledgeAssetShareAsyncOptions, KnowledgeAssetLifecycleError, KnowledgeAssetPublishAsyncResponse, KnowledgeAssetShareJobState, KnowledgeAssetShareJobView, AssertionCreateResponse, KnowledgeAssetPublishAuthorSelection } from './knowledge-asset-client.js';
 import { createPublicCheckpointClient } from './public-checkpoint-client.js';
@@ -1156,16 +1155,13 @@ export class ApiClient {
     status: string;
     ntriples?: string;
     bindings?: string;
-    bindingRows?: BindingRow[];
     entityUris?: string[];
     truncated: boolean;
     resultCount: number;
     gasConsumed?: number;
     error?: string;
   }> {
-    type Wire = Omit<Awaited<ReturnType<ApiClient['queryRemote']>>, 'bindingRows'>;
-    const wire = await this.post<Wire>('/api/query-remote', { peerId, ...request }, { repeatOn: REPEATS_ON_ANY_AUTHORITY_ANSWER });
-    return { ...wire, bindingRows: wire.bindings ? remoteBindings(wire.bindings) : undefined };
+    return this.post('/api/query-remote', { peerId, ...request }, { repeatOn: REPEATS_ON_ANY_AUTHORITY_ANSWER });
   }
 
   async subscribeToContextGraph(contextGraphId: string, options?: {

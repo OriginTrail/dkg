@@ -102,7 +102,7 @@ The restart-readiness fix is currently source-only; check the installed release 
 
 ## Read your Working Memory through SPARQL
 
-The daemon saves chat turns in the default agent’s Working Memory. The [operator example](./read-operator-working-memory.sh) runs the [chat query](./chat-working-memory.rq) with the local node operator token and omits `agentAddress`. Run it from the repository root to read the ten most recent exchanges. The command uses `--assertion-name chat-turns` so a migration backup in another draft cannot duplicate a reply. Omit `--assertion-name` to search across the caller’s drafts.
+The daemon saves chat turns in the default agent’s Working Memory. The [operator example](./read-operator-working-memory.sh) runs the [chat query](./chat-working-memory.rq) with the local node operator token and omits `agentAddress`. Run it from the repository root to read up to ten recent exchanges for the current default identity. The command uses `--assertion-name chat-turns` so a migration backup in another draft cannot duplicate a reply. Omit `--assertion-name` to search across the caller’s drafts.
 
 ```sh
 sh docs/use-dkg/read-operator-working-memory.sh
@@ -110,18 +110,14 @@ sh docs/use-dkg/read-operator-working-memory.sh
 
 The query pairs each reply with its question using `replyTo` within the same session. It uses the latest stored completion only when the turn has one session and one message pair. Pending or failed updates, ambiguous legacy turns, and exchanges without a turn ID retain the original reply. For an exchange without a turn subject, `turn` is unbound.
 
-For a draft written by a registered agent, use that agent’s bearer token. This example reads the agent’s own note in `read-drafts`.
+A named assertion reads one identity at a time. On a node that acquired a default wallet after storing chat under its peer ID, query the older history separately. As the node operator, POST to `/api/query` with `contextGraphId` set to `agent-context`, `view` to `working-memory`, `assertionName` to `chat-turns`, `agentAddress` to the node's original peer ID and `sparql` to the [chat query](./chat-working-memory.rq). Keep the name filter to exclude backup assertions.
 
-Run the [agent example](./read-agent-working-memory.sh) from the repository root with `AGENT_TOKEN` set to the intended agent’s token.
+For a registered agent, set `AGENT_TOKEN` to its bearer token. Set `CONTEXT_GRAPH` to a graph where that agent already has a draft. The [agent example](./read-agent-working-memory.sh) accepts a SPARQL query and reads that agent's drafts from the repository root.
 
 ```sh
-AGENT_TOKEN="$AGENT_TOKEN" sh docs/use-dkg/read-agent-working-memory.sh
+CONTEXT_GRAPH="$CONTEXT_GRAPH" SPARQL='SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10' AGENT_TOKEN="$AGENT_TOKEN" sh docs/use-dkg/read-agent-working-memory.sh
 ```
 
-The same agent can POST this JSON to `/api/query` with that bearer token.
-
-```json
-{"contextGraphId":"read-drafts","view":"working-memory","sparql":"SELECT ?o WHERE { <urn:note:second> <urn:note> ?o }"}
-```
+The same agent can POST the [example JSON](./read-agent-working-memory.json) to `/api/query` with its bearer token after replacing `your-graph` with the graph ID.
 
 Omit `agentAddress` for the caller's own view. An agent token can only read that agent's drafts. A node operator can set `agentAddress` in the request body to select another agent's Working Memory within a graph the operator may read. The legacy `includeWorkspace` flag aliases `includeSharedMemory`. Replace it with the explicit view for draft retrieval. Keep shared queries separate.

@@ -59,18 +59,16 @@ function read(who: DaemonClient, subject: string, scope: Scope) {
   return select(who, graph, `SELECT ?p ?o WHERE { <${subject}> ?p ?o }`, scope);
 }
 
-const guide = readFileSync(resolve(import.meta.dirname, '../../../docs/use-dkg/publish-and-query.md'), 'utf8')
-  .split('## Read your Working Memory through SPARQL')[1].split('\n## ')[0];
-
-// Check the invocation readers copy before exercising each script.
+const examples = resolve(import.meta.dirname, '../../../docs/use-dkg');
+const guide = readFileSync(join(examples, 'publish-and-query.md'), 'utf8');
+const request = JSON.parse(readFileSync(join(examples, 'read-agent-working-memory.json'), 'utf8'));
 const called = 'guide-called-cli';
 async function guideExample(example: 'operator' | 'agent', token?: string) {
   const root = resolve(import.meta.dirname, '../../..');
   const script = join(root, 'docs/use-dkg/read-' + example + '-working-memory.sh');
   expect(existsSync(join(daemon.home, 'auth.token'))).toBe(true);
-  const invocation = (example === 'operator' ? '' : 'AGENT_TOKEN="$AGENT_TOKEN" ') + 'sh docs/use-dkg/read-' + example + '-working-memory.sh';
-  expect(guide).toContain('```sh\n' + invocation + '\n```');
-  const env = { ...process.env, DKG_HOME: daemon.home, DKG_API_PORT: String(daemon.apiPort),
+  expect(guide).toContain('./read-' + example + '-working-memory.sh');
+  const env = { ...process.env, CONTEXT_GRAPH: graph, SPARQL: request.sparql, DKG_HOME: daemon.home, DKG_API_PORT: String(daemon.apiPort),
     DKG_TEST_ENTRY: resolve(import.meta.dirname, '../dist/cli.js'), AGENT_TOKEN: token, DKG_AUTH_TOKEN: example === 'operator' ? token : undefined };
   const wrapper = `dkg() { echo ${called} >&2; node "$DKG_TEST_ENTRY" "$@"; }`;
   return promisify(execFile)('sh', ['-c', wrapper + '\n. "$1"', 'sh', script], { cwd: root, env, timeout: 30_000 });
@@ -140,9 +138,9 @@ describe('registered agent drafts', () => {
   });
 
   it('prints the second agent’s draft through the real CLI client', async () => {
-    const payload = JSON.parse(guide.split('```json\n')[1].split('\n```')[0]);
-    const response = await post(bob, '/api/query', payload);
-    expect(response.result.bindings).toEqual([{ o: '"second"' }]);
+    expect(guide).toContain('./read-agent-working-memory.json');
+    const response = await post(bob, '/api/query', { ...request, contextGraphId: graph });
+    expect(response.result.bindings).toEqual([{ s: second, p: 'urn:note', o: '"second"' }]);
     const { stdout, stderr } = await guideExample('agent', bob.token);
     expect(stderr).toContain(called);
     for (const blank of [undefined, '  \t ', '\u00a0\u2003\ufeff']) {
@@ -150,7 +148,7 @@ describe('registered agent drafts', () => {
       await expect(run).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('Set AGENT_TOKEN') });
       await expect(run).rejects.toMatchObject({ stderr: expect.not.stringContaining(called) });
     }
-    expect(stdout.trim().split(/\r?\n/).map(line => line.trim())).toContain('second');
+    expect(stdout).toMatch(/urn:note:second\s+urn:note\s+second/);
     expect(stdout).toContain('1 row(s)');
   }, 45_000);
 });

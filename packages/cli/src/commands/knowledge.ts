@@ -96,38 +96,45 @@ import {
   runForegroundSupervisor,
 } from '../cli-supervisor.js';
 
-import type { BindingRow } from '../query-bindings.js';
+import { remoteBindings, type BindingRow } from '../query-bindings.js';
+
+function bindingLayout(bindings: readonly BindingRow[]) {
+  const widths = new Map<string, number>();
+  for (const row of bindings) {
+    for (const [key, value] of Object.entries(row)) {
+      widths.set(key, Math.max(widths.get(key) ?? key.length, Math.min(stripQuotes(value).length, 64)));
+    }
+  }
+  return Array.from(widths, ([key, width]) => ({ key, width }));
+}
 
 function printBindings(bindings: readonly BindingRow[]) {
-  if (bindings.length === 0) {
+  if (!bindings.length) {
     console.log('No results.');
     return;
   }
-  // OPTIONAL variables may be unbound in any row, including the first.
-  const columns = new Map<string, number>();
-  for (const row of bindings) {
-    for (const [key, value] of Object.entries(row)) {
-      columns.set(key, Math.max(columns.get(key) ?? key.length, stripQuotes(value).length));
-    }
-  }
-  const keys = [...columns.keys()];
-  // Bound padding without shortening any result. A late OPTIONAL literal
-  // should not make every unbound row as wide as that literal.
-  const widths = keys.map(key => Math.max(key.length, Math.min(columns.get(key)!, 64)));
-
-  const header = keys.map((k, i) => k.padEnd(widths[i])).join('  ');
-  console.log(header);
-  console.log(widths.map((w: number) => '─'.repeat(w)).join('  '));
-  for (const row of bindings) {
-    // Wrap only cells that have a following column. A long final value
-    // can stream intact without moving any other field.
-    const cells = keys.map((k, i) => {
-      const value = Object.hasOwn(row, k) ? stripQuotes(row[k]) : '';
-      // Keep UTF-16 pairs together at a wrap boundary.
-      return i === keys.length - 1 ? [value] : value.match(/.{1,64}/gsu) ?? [''];
-    });
-    for (let offset = 0; cells.some(cell => offset < cell.length); offset++) {
-      console.log(cells.map((cell, i) => (cell[offset] ?? '').padEnd(widths[i])).join('  '));
+  const columns = bindingLayout(bindings);
+  // Avoid quadratic padding for wide, sparse tables. One JSON object per
+  // row keeps names with values and requires no unbound-cell allocation.
+  if (columns.reduce((n, col) => n + col.width + 2, 0) > 240) {
+    for (const row of bindings) console.log(JSON.stringify(row));
+  } else {
+    console.log(columns.map(({ key, width }) => key.padEnd(width)).join('  '));
+    console.log(columns.map(({ width }) => '─'.repeat(width)).join('  '));
+    for (const row of bindings) {
+      const cells = columns.map(({ key }, i) => {
+        const value = Object.hasOwn(row, key) ? stripQuotes(row[key]) : '';
+        return i === columns.length - 1 ? [value] : value.match(/.{1,64}/gsu) ?? [''];
+      });
+      for (let offset = 0; ; offset++) {
+        let last = cells.length - 1;
+        while (last >= 0 && offset >= cells[last].length) last--;
+        if (last < 0) break;
+        console.log(cells.slice(0, last + 1).map((cell, i) => {
+          const value = cell[offset] ?? '';
+          return offset && i === last ? value : value.padEnd(columns[i].width);
+        }).join('  '));
+      }
     }
   }
   console.log(`\n${bindings.length} row(s)`);
@@ -327,7 +334,7 @@ program
           console.log(uri);
         }
       } else if (response.bindings) {
-        const rows = response.bindingRows;
+        const rows = remoteBindings(response.bindings);
         if (rows) printBindings(rows);
         else console.log(response.bindings);
       } else {

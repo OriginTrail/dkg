@@ -114,3 +114,20 @@ it('keeps stored completion in its session when another session reuses the same 
   expect(rows.find(r => r.turn === scopedSubject(first, id))?.reply).toBe('"finished"');
   expect(rows.find(r => r.turn === scopedSubject(other, id))?.reply).toBe('"waiting"');
 });
+
+it('lets the operator select a legacy peer draft beside the current wallet by name', async () => {
+  const { agent } = fixture;
+  const agentAddress = '0x' + '11'.repeat(20);
+  const contextGraphId = 'agent-context';
+  expect(fixture.agentAddress).toBe(agent.peerId);
+  const id = randomUUID();
+  const sid = session();
+  expect((await fixture.persistTurn(turn(sid, id))).status).toBe(200);
+  // Simulate configuring a default wallet after the original chat was stored.
+  Object.assign(agent, { defaultAgentAddress: agentAddress });
+  const query = (owner: string) => agent.query(documentedChatQuery, {
+    contextGraphId, view: 'working-memory', agentAddress: owner, assertionName: 'chat-turns',
+  });
+  expect((await query(agentAddress)).bindings).toEqual([]);
+  expect((await query(agent.peerId)).bindings).toMatchObject([{ turn: scopedSubject(sid, id), reply: JSON.stringify(ASSISTANT_TEXT) }]);
+});

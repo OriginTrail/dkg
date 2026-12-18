@@ -69,6 +69,18 @@ it.each(['query', 'query-remote'])('%s renders late bindings without inheriting 
     expect(lines.map(line => line.trim())).toContain('x'.repeat(16));
     expect(lines.join('\n')).toContain(value);
     expect(lines.join('\n').length).toBeLessThan(2 * value.length);
+    log.mockClear();
+    const wide = [{ reply: JSON.stringify(value) },
+      Object.fromEntries(Array.from({ length: 64 }, (_, i) => ['extra' + i, 'urn:extra:' + i]))];
+    vi.mocked(client.query).mockResolvedValue({ result: { type: 'bindings', bindings: wide } });
+    vi.mocked(client as unknown as { post(): Promise<unknown> }).post.mockResolvedValue({
+      status: 'OK', operationId: 'test', truncated: false, resultCount: 2, bindings: JSON.stringify(wide),
+    });
+    await program.parseAsync(['node', 'dkg', command, ...target, '-q', 'SELECT * WHERE {}']);
+    const output = log.mock.calls.map(([line]) => String(line));
+    expect(output.slice(0, 2).map(line => JSON.parse(line))).toEqual(wide);
+    // Allow for the summary and newlines, never a full table of padding per chunk.
+    expect(output.join('\n').length).toBeLessThan(JSON.stringify(wide).length + 100);
   } finally { vi.restoreAllMocks(); }
 });
 
