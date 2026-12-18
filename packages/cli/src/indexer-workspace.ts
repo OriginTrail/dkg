@@ -5,7 +5,10 @@ import { dirname, join, extname, relative, isAbsolute, win32, sep, matchesGlob }
 import yaml from 'js-yaml';
 
 function isModuleScope(pkg: Record<string, unknown>) {
-  return Object.keys(pkg).length === 1 && (pkg.type === 'module' || pkg.type === 'commonjs');
+  // Module format and bundler tree-shaking metadata can apply to a
+  // source directory without introducing an independent project.
+  return (pkg.type === 'module' || pkg.type === 'commonjs')
+    && Object.keys(pkg).every(key => key === 'type' || key === 'sideEffects');
 }
 
 interface PkgInfo {

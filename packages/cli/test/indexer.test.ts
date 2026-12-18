@@ -598,7 +598,20 @@ describe('indexRepository', () => {
     ]);
   });
 
-  it('keeps module scopes inside the selected package and separates an unnamed root from root', async () => {
+  it.each(['mjs', 'cjs'])('retains the mirrored sibling fallback for .%s', async ext => {
+    const dir = join(repoRoot, 'packages/app');
+    await write(join(dir, 'src/main.' + ext), 'const example = 1;');
+    await write(join(dir, 'test/main.' + ext), 'check();');
+    const links = async () => (await indexRepository(repoRoot)).quads
+      .filter(row => row.subject === 'file:packages/app/src/main.' + ext && row.predicate.endsWith('#testFile'))
+      .map(row => row.object);
+    expect(await links()).toEqual(['file:packages/app/test/main.' + ext]);
+    await write(join(dir, 'test/main.test.' + ext), 'check();');
+    expect(await links()).toEqual(['file:packages/app/test/main.test.' + ext]);
+  });
+
+  it.each([{}, { sideEffects: false }, { sideEffects: ['*.css'] }])(
+    'keeps module scopes with %o in the selected owner and excludes nested projects', async metadata => {
     await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['.', 'src', 'packages/app', 'packages/app/src', 'packages/*']");
     await write(join(repoRoot, 'package.json'), JSON.stringify({
       private: true, dependencies: { root: '^1', linked: 'workspace:*', external: '^2' },
@@ -606,7 +619,7 @@ describe('indexRepository', () => {
     await write(join(repoRoot, 'src/package.json'), '{"type":"module"}');
     await write(join(repoRoot, 'src/entry.js'), 'export const value = true');
     await write(join(repoRoot, 'packages/app/package.json'), '{"name":"root"}');
-    await write(join(repoRoot, 'packages/app/src/package.json'), '{"type":"commonjs"}');
+    await write(join(repoRoot, 'packages/app/src/package.json'), JSON.stringify({ type: 'commonjs', ...metadata }));
     await write(join(repoRoot, 'packages/app/src/separate/package.json'), '{"private":true}');
     await write(join(repoRoot, 'packages/app/src/separate/no.ts'), 'export const hidden = true');
     const { quads, packageCount } = await indexRepository(repoRoot);

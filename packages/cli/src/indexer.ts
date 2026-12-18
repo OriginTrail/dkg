@@ -152,6 +152,7 @@ function addTestFile(quads: Quad[], identity: SourceIdentity, resolveTarget: Res
       for (const suffix of new Set([ext, plain])) candidates.push(base + '.test' + suffix, base + '.spec' + suffix);
     }
   }
+  if (ext === '.mjs' || ext === '.cjs') candidates.push(sibling);
   for (const candidate of candidates) {
     const file = join(repoRoot, candidate);
     if (candidate === rel || !existsSync(file)) continue;

@@ -421,6 +421,29 @@ describe('indexSolidityBuildInfo', () => {
     return { child, source, nested, sibling, unselected, info };
   }
 
+  it.each([false, true])('uses the lexical build winner after an unreadable entry (reversed creation %s)', async reverse => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-ordered-builds-'));
+    try {
+      const source = 'contracts/Token.sol';
+      const artifacts = join(root, 'artifacts/build-info');
+      await write(join(root, 'package.json'), '{"name":"root"}');
+      await write(join(root, source), 'contract RegexFallback {}');
+      // A directory is unreadable as JSON, including for privileged CI users.
+      await mkdir(join(artifacts, '0.json'), { recursive: true });
+      const entries = [['a.json', 1000], ['z.json', 2000]] as const;
+      for (const [file, offset] of reverse ? [...entries].reverse() : entries) {
+        await write(join(artifacts, file), JSON.stringify(buildInfoFixture(), (key, value) =>
+          key === 'id' || key === 'referencedDeclaration' ? value + offset : value));
+      }
+      const { quads } = await indexRepository(root, { solidityAst: true });
+      const winner = quads.find(q => q.subject.endsWith('/fn/_debit#1060'));
+      expect(winner).toBeDefined();
+      expect(quads.some(q => q.predicate === pred('calls') && q.object === winner!.subject)).toBe(true);
+      expect(quads.some(q => q.subject.endsWith('/fn/_debit#2060'))).toBe(false);
+      expect(quads.some(q => q.predicate === pred('license'))).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it.each([false, true])('ranks fresh compiler inputs with child first %s', async childFirst => {
     const root = await mkdtemp(join(tmpdir(), 'dkg-compiler-order-'));
     try {
