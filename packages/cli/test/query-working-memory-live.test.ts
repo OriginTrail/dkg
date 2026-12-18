@@ -68,10 +68,11 @@ function read(who: DaemonClient, subject: string, scope: Scope) {
 async function guideExample(example: 'operator' | 'agent', token?: string) {
   const root = resolve(import.meta.dirname, '../../..');
   const guide = readFileSync(join(root, 'docs/use-dkg/publish-and-query.md'), 'utf8');
-  const section = guide.split('## Read your Working Memory through SPARQL')[1]?.split('\n## ')[0] ?? '';
-  const scripts = [...section.matchAll(/```sh\n([\s\S]*?)\n```/g)].map(match => match[1]!);
-  const snippet = scripts[example === 'operator' ? 0 : 1];
-  if (!snippet) throw new Error('Missing Working Memory example');
+  const exampleId = '<!-- example working-memory-' + example + ' -->';
+  const parts = guide.split(exampleId);
+  const snippet = parts.length === 2 ? /^\s*```sh\n([\s\S]*?)\n```/.exec(parts[1]!)?.[1] : undefined;
+  if (!snippet) throw new Error('Missing or duplicate Working Memory example ' + example);
+  expect(existsSync(join(daemon.home, 'auth.token'))).toBe(true);
   const dir = await mkdtemp(join(tmpdir(), 'dkg-guide-'));
   const marker = join(dir, 'called');
   try {
@@ -147,6 +148,7 @@ describe('registered agent drafts', () => {
     const stdout = await guideExample('agent', bob.token);
     await guideExample('agent');
     await guideExample('agent', '  \t ');
+    await guideExample('agent', '\u00a0\u2003\ufeff');
     expect(stdout.trim().split(/\r?\n/).map(line => line.trim())).toContain('second');
     expect(stdout).toContain('1 row(s)');
   }, 45_000);

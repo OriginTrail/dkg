@@ -54,6 +54,23 @@ it('includes direct stored turns and replyTo exchanges without a turn subject', 
   expect(other?.reply).toBe('"no-id answer"');
 });
 
+it('keeps the one legacy subject when a pending turn is completed', async () => {
+  const sid = session();
+  const id = randomUUID();
+  await writeLegacyTurn(sid, id, {
+    persistenceState: 'pending', userText: 'legacy question', assistantText: 'pending reply',
+  });
+  const single = async (reply: string) => expect(await read()).toEqual([
+    { turn: legacySubject(id), user: '"legacy question"', reply: JSON.stringify(reply) },
+  ]);
+  await single('pending reply');
+  const result = await fixture.persistTurn(turn(sid, id, {
+    userMessage: 'legacy question', persistenceState: 'stored', assistantReply: 'final reply',
+  }));
+  expect(result.body).toMatchObject({ transitioned: true });
+  await single('final reply');
+});
+
 it.each([true, false])('leaves an ambiguous legacy completion unassigned (same session %s)', async same => {
   const id = randomUUID();
   const sid = session();

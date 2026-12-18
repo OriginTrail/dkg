@@ -104,6 +104,7 @@ The restart-readiness fix is currently source-only; check the installed release 
 
 The daemon saves chat turns in the default agent’s Working Memory. Use the local node operator token and omit `agentAddress`. Run the [chat query](./chat-working-memory.rq) from the repository root to read the ten most recent exchanges.
 
+<!-- example working-memory-operator -->
 ```sh
 dkg query agent-context --working-memory --file docs/use-dkg/chat-working-memory.rq
 ```
@@ -112,13 +113,14 @@ The query pairs each reply with its question using `replyTo` within the same ses
 
 For a draft written by a registered agent, use that agent’s bearer token. This example reads the agent’s own note in `read-drafts`.
 
+<!-- example working-memory-agent -->
 ```sh
-case ${AGENT_TOKEN-} in
-  *[![:space:]]*)
-    DKG_AUTH_TOKEN="$AGENT_TOKEN" dkg query read-drafts --working-memory -q 'SELECT ?o WHERE { <urn:note:second> <urn:note> ?o }'
-    ;;
-  *) echo 'Set AGENT_TOKEN to the intended agent bearer token.' >&2; false ;;
-esac
+if AGENT_TOKEN="${AGENT_TOKEN-}" node -e 'process.exit(process.env.AGENT_TOKEN.trim() ? 0 : 1)'; then
+  DKG_AUTH_TOKEN="$AGENT_TOKEN" dkg query read-drafts --working-memory -q 'SELECT ?o WHERE { <urn:note:second> <urn:note> ?o }'
+else
+  echo 'Set AGENT_TOKEN to the intended agent bearer token.' >&2
+  false
+fi
 ```
 
 The same agent can POST this JSON to `/api/query` with that bearer token.

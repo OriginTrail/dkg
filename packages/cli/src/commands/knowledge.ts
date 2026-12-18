@@ -96,6 +96,31 @@ import {
   runForegroundSupervisor,
 } from '../cli-supervisor.js';
 
+function printBindings(bindings: readonly Record<string, unknown>[]) {
+  if (bindings.length === 0) {
+    console.log('No results.');
+    return;
+  }
+  // OPTIONAL variables may be unbound in any row, including the first.
+  const columns = new Map<string, number>();
+  for (const row of bindings) {
+    for (const [key, value] of Object.entries(row)) {
+      columns.set(key, Math.max(columns.get(key) ?? key.length, stripQuotes(String(value ?? '')).length));
+    }
+  }
+  const keys = [...columns.keys()];
+  const widths = [...columns.values()];
+
+  const header = keys.map((k, i) => k.padEnd(widths[i])).join('  ');
+  console.log(header);
+  console.log(widths.map((w: number) => '─'.repeat(w)).join('  '));
+  for (const row of bindings) {
+    const line = keys.map((k, i) => (Object.hasOwn(row, k) ? stripQuotes(String(row[k] ?? '')) : '').padEnd(widths[i])).join('  ');
+    console.log(line);
+  }
+  console.log(`\n${bindings.length} row(s)`);
+}
+
 export function registerKnowledgeCommands(program: Command): void {
 // ─── dkg verify <batchId> ──────────────────────────────────────────
 
@@ -203,29 +228,7 @@ program
         : { includeSharedMemory: Boolean(opts.includeSharedMemory) });
 
       if (result?.type === 'bindings' && result.bindings) {
-        const { bindings } = result;
-        if (bindings.length === 0) {
-          console.log('No results.');
-          return;
-        }
-        // OPTIONAL variables may be unbound in any row, including the first.
-        const columns = new Map<string, number>();
-        for (const row of bindings) {
-          for (const [key, value] of Object.entries(row)) {
-            columns.set(key, Math.max(columns.get(key) ?? key.length, stripQuotes(String(value ?? '')).length));
-          }
-        }
-        const keys = [...columns.keys()];
-        const widths = [...columns.values()];
-
-        const header = keys.map((k, i) => k.padEnd(widths[i])).join('  ');
-        console.log(header);
-        console.log(widths.map((w: number) => '─'.repeat(w)).join('  '));
-        for (const row of bindings) {
-          const line = keys.map((k, i) => stripQuotes(String(row[k] ?? '')).padEnd(widths[i])).join('  ');
-          console.log(line);
-        }
-        console.log(`\n${bindings.length} row(s)`);
+        printBindings(result.bindings);
       } else {
         console.log(JSON.stringify(result, null, 2));
       }
@@ -310,23 +313,8 @@ program
       } else if (response.bindings) {
         try {
           const bindings = JSON.parse(response.bindings);
-          if (bindings.length === 0) {
-            console.log('No results.');
-          } else {
-            const keys = Object.keys(bindings[0]);
-            const rows = bindings as Array<Record<string, string>>;
-            const widths = keys.map(k => Math.max(k.length, ...rows.map(
-              (row) => stripQuotes(String(row[k] ?? '')).length,
-            )));
-            const header = keys.map((k, i) => k.padEnd(widths[i])).join('  ');
-            console.log(header);
-            console.log(widths.map((w: number) => '─'.repeat(w)).join('  '));
-            for (const row of rows) {
-              const line = keys.map((k, i) => stripQuotes(String(row[k] ?? '')).padEnd(widths[i])).join('  ');
-              console.log(line);
-            }
-            console.log(`\n${bindings.length} row(s)`);
-          }
+          if (!Array.isArray(bindings)) throw new Error('Expected binding rows');
+          printBindings(bindings);
         } catch {
           console.log(response.bindings);
         }
