@@ -577,7 +577,7 @@ describe('the Marketplace Context Graph at boot', () => {
     let status = 'confirmed';
     const node = {
       assertion: {
-        replacePublicDraft: vi.fn(async () => { steps.push('replace'); }),
+        replacePublicDraft: vi.fn(async () => { steps.push('replace'); return { agentAddress: 'stored' }; }),
         promote: vi.fn(async () => { steps.push('promote'); }),
       },
       publishFromFinalizedAssertion: vi.fn(async () => ({ status, kaId: 42n })),
@@ -591,6 +591,8 @@ describe('the Marketplace Context Graph at boot', () => {
     admitted = true;
     expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
     expect(steps).toEqual(['replace', 'promote']);
+    expect(node.assertion.promote).toHaveBeenLastCalledWith('graph', 'offer-a', { agentAddress: 'stored' });
+    expect(node.publishFromFinalizedAssertion).toHaveBeenLastCalledWith('graph', 'offer-a', { agentAddress: 'stored' });
     expect(node.assertion.replacePublicDraft).toHaveBeenLastCalledWith('graph', 'offer-a', quads, undefined);
     const previous = [{ ...quads[0]!, object: '"0"' }];
     await assets.publish('offer-a', quads, previous);

@@ -9,7 +9,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import { commitGuardedModify, sealPredicates, type SealSnapshot, type planSealCopies } from './assertion-seal-archive.js';
 import { SWM_SHARE_COMPLETE_PRED } from './shared-memory-author-seal.js';
-import { draftVmBaseQuad, PUBLIC_DRAFT_RECEIPT as RECEIPT } from './assertion-lifecycle-record.js';
+import { draftVmBaseQuad, PUBLIC_DRAFT_STORED_RECEIPT, PUBLIC_DRAFT_RECEIPT as RECEIPT } from './assertion-lifecycle-record.js';
 import { assertionLayerPointerQuad, SWM_CURRENT_ASSERTION_PRED } from './metadata.js';
 
 const DKG = 'http://dkg.io/ontology/';
@@ -39,10 +39,11 @@ type PreparedDraft = {
 };
 
 export function prepareReplacement(
-  draft: PreparedDraft, digest: string, transition: SealTransition, written: Quad[],
+  draft: PreparedDraft, { digest, storedDigest }: { digest: string; storedDigest: string }, transition: SealTransition, written: Quad[],
 ) {
   const { reservation: { term: reservation, graph }, metaGraph: meta, lifecycleSubject: subject, preserved, lifecycleQuads } = draft;
   const metadata = [...lifecycleQuads, ...written, { subject, graph: meta, predicate: RECEIPT, object: digest },
+    { subject, graph: meta, predicate: PUBLIC_DRAFT_STORED_RECEIPT, object: storedDigest },
     { subject: graph, predicate: DKG + 'memoryLayer', object: '"WM"', graph: meta }];
   if (transition.kind === 'vm') metadata.push(draftVmBaseQuad(subject, meta, transition.root));
   if (transition.kind === 'shared') metadata.push(assertionLayerPointerQuad(subject, SWM_CURRENT_ASSERTION_PRED, transition.root, meta));

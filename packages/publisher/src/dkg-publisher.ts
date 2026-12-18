@@ -7818,16 +7818,25 @@ export class DKGPublisher implements Publisher {
 
   /** Select and replace one public offer inside the same lock as assertionWrite. */
   async assertionReplacePublicDraft(
-    contextGraphId: string, name: string, agentAddress: string, quads: readonly Quad[], previous?: readonly Quad[],
+    contextGraphId: string, name: string, requestedAuthor: string, quads: readonly Quad[], previous?: readonly Quad[],
     allocateKaNumber?: () => Promise<{ number: bigint; reservedUal: string }>,
-  ): Promise<void> {
+  ): Promise<{ agentAddress: string }> {
     const next = validatePublicDraft(quads);
     const copy = previous?.map(q => ({ ...q }));
     rejectUserAuthoredProtocolMetadata(next);
     rejectOversizedRdfLiterals(next, 'assertionWrite.quads');
-    await this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, undefined, async () => {
+    return this.withAssertionLifecycleWriteLock(contextGraphId, name, requestedAuthor, undefined, async () => {
+      // The lock folds EVM case. Keep the stored spelling for the lifecycle,
+      // the private guard and every subsequent operation on this offer.
+      const agentAddress = await resolveAssertionReadAuthor(this.store, contextGraphId, requestedAuthor, name);
       const state = await this.inspectAssertionPromoteState(contextGraphId, name, agentAddress);
-      if (state.kind === 'blocked') throw state.error;
+      if (state.kind === 'blocked') {
+        const error = state.error;
+        if (error instanceof Error && 'code' in error && error.code === 'KA_PROMOTE_RECOVERY_REQUIRED') {
+          throw Object.assign(new Error(error.message, { cause: error }), { code: error.code, draftAuthor: agentAddress });
+        }
+        throw error;
+      }
       const lifecycle = await readPublicDraftLifecycle(this.store, contextGraphId, agentAddress, name);
       if ((await this.privateStore.getKnowledgeAssetPrivateDraftTriples(contextGraphId, agentAddress, name)).length)
         throw new Error('Cannot replace a private draft with a public offer');
@@ -7846,12 +7855,12 @@ export class DKGPublisher implements Publisher {
           readPublicQuads: readPublic, readPrivateQuads: readPrivate,
         }),
       });
-      if (plan.kind === 'reuse') return;
+      if (plan.kind === 'reuse') return { agentAddress };
       assertPublicDraftStore(this.store);
       await this.withWriteLocks([assertionAllocationLockKey(contextGraphId, agentAddress, undefined)], async () => {
         const draft = await this.prepareAssertionDraft(contextGraphId, name, agentAddress, undefined, { lifecycle, allocateKaNumber });
         if (!draft.reservation) throw new Error('Public draft replacement requires a KA allocator and reservation');
-        const replacement = prepareReplacement({ ...draft, reservation: draft.reservation }, plan.digest, plan.transition, generateAssertionWrittenMetadata({
+        const replacement = prepareReplacement({ ...draft, reservation: draft.reservation }, plan, plan.transition, generateAssertionWrittenMetadata({
           contextGraphId, agentAddress, assertionName: name, assertionGraph: draft.graphUri,
           quadCount: next.length, timestamp: new Date(),
         }, { provenanceEvents: this.provenanceEvents }));
@@ -7859,6 +7868,7 @@ export class DKGPublisher implements Publisher {
           this.privateStore.knowledgeAssetPrivateDraftGraphUri(contextGraphId, agentAddress, name),
           lifecycle.kind === 'unreserved' ? lifecycle.oldGraph : undefined);
       });
+      return { agentAddress };
     });
   }
 

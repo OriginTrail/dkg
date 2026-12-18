@@ -196,10 +196,10 @@ describe('public offer draft replacement', () => {
     expect(allocate).not.toHaveBeenCalled();
   });
 
-  it.each(['ordinary', 'blank', 'changed blank', 'collapsed blanks'])('guards the old name-keyed graph during migration (%s)', async mode => {
+  it.each(['ordinary', 'named child', 'blank', 'changed blank', 'collapsed blanks'])('guards the old name-keyed graph during migration (%s)', async mode => {
     const { publisher, store } = await makePublisher();
     const old = await publisher.assertionCreate(CG, NAME, AGENT);
-    const previous = mode === 'ordinary' ? [q(ENTITY_1, SCHEMA, '"old"')] : [
+    const previous = mode === 'ordinary' || mode === 'named child' ? [q(ENTITY_1, SCHEMA, '"old"')] : [
       q(ENTITY_1, SCHEMA, '_:item'), q('_:item', SCHEMA, '_:other'), q('_:other', SCHEMA, '"old"'),
     ];
     await publisher.assertionWrite(CG, NAME, AGENT, previous);
@@ -219,7 +219,9 @@ describe('public offer draft replacement', () => {
       throw new Error('timeout');
     });
     await expect(replace()).rejects.toThrow('timeout');
-    if (mode === 'collapsed blanks') {
+    if (mode === 'named child') {
+      await store.insert([q(ENTITY_2, SCHEMA, '"child"', assertionScopedGraphUri(old, 'urn:graph:late'))]);
+    } else if (mode === 'collapsed blanks') {
       await store.dropGraph(old);
       await store.insert([q(ENTITY_1, SCHEMA, '_:x', old), q('_:x', SCHEMA, '_:x', old), q('_:x', SCHEMA, '"old"', old)]);
     } else await store.insert([q(ENTITY_2, SCHEMA, '"intervening"', old)]);
@@ -366,6 +368,37 @@ describe('public offer draft replacement', () => {
     await expect(publisher.assertionReplacePublicDraft(CG, NAME, AGENT, [q(ENTITY_3, SCHEMA, '"new"')]))
       .rejects.toThrow('private draft');
     expect(await snapshot()).toEqual(before);
+  });
+
+  it('renews a lowercase offer from the checksummed wallet without allocating again', async () => {
+    const { publisher, store } = await makePublisher();
+    const first = await seedShared(publisher, store);
+    const allocate = vi.fn(async () => { throw new Error('unexpected second reservation'); });
+    const next = [q(ENTITY_3, SCHEMA, '"new"')];
+    const checked = AGENT.slice(0, -2) + 'A1';
+    const owner = await publisher.assertionReplacePublicDraft(CG, NAME, checked, next, undefined, allocate);
+    expect(owner.agentAddress).toBe(AGENT);
+    expect(allocate).not.toHaveBeenCalled();
+    const second = await finalizeRootlessAssertionForTest({
+      publisher, store, contextGraphId: CG, name: NAME, agentAddress: owner.agentAddress, assertionVersion: 2,
+    });
+    expect(second.kaUal).toBe(first.kaUal);
+    await publisher.assertionPromote(CG, NAME, owner.agentAddress);
+    await store.insert([q(assertionLifecycleUri(CG, checked, NAME), DKG + 'assertionName', JSON.stringify(NAME), contextGraphMetaUri(CG))]);
+    await expect(publisher.assertionReplacePublicDraft(CG, NAME, checked, next, undefined, allocate))
+      .rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
+    expect(allocate).not.toHaveBeenCalled();
+  });
+
+  it('replaces normalized WM after retirement independently of the next submission', async () => {
+    const { publisher, store } = await makePublisher();
+    const first = await seedShared(publisher, store);
+    const payload = [q(ENTITY_3, SCHEMA, '"007"^^<http://www.w3.org/2001/XMLSchema#integer>')];
+    await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, payload);
+    await store.dropGraph(first.sharedGraphUri);
+    const next = [...payload, q(ENTITY_2, SCHEMA, '"revised"')];
+    await publisher.assertionReplacePublicDraft(CG, NAME, AGENT, next);
+    expect((await publisher.assertionQuery(CG, NAME, AGENT)).map(key)).toContain(key(next[1]!));
   });
 
   it('accepts the exact numeric receipt after SWM retirement and rejects a changed WM graph', async () => {

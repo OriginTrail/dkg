@@ -48,7 +48,7 @@ export async function readPublicDraftLifecycle(
   if (states.length === 1 && (states[0]?.o === '"created"' || states[0]?.o === '"discarded"')
     && field('assertionGraph').length === 1 && field('assertionGraph')[0]?.o === oldGraph
     && !['kaId', 'reservedUal', 'assertionVersion', 'swmCurrentAssertion', 'vmCurrentAssertion',
-      'wmCurrentAssertion', 'publicDraftCommit', 'publicDraftDigest', 'draftVmBase'].some(key => field(key).length)) {
+      'wmCurrentAssertion', 'publicDraftCommit', 'publicDraftDigest', 'publicDraftStoredDigest', 'draftVmBase'].some(key => field(key).length)) {
     return { kind: 'unreserved', oldGraph, bindings, hasKaId: false };
   }
   return { ...decodeAssertionLifecycleRecord(bindings, 'strict-reservation'), kind: 'reserved' };
@@ -75,7 +75,7 @@ function unconfirmed() {
 }
 
 type DraftPlan = { kind: 'reuse' } |
-  { kind: 'replace'; digest: string; transition: SealTransition; current: Quad[] };
+  { kind: 'replace'; digest: string; storedDigest: string; transition: SealTransition; current: Quad[] };
 
 type PriorSource = { layer: 'local' } | { layer: 'vm' } |
   { layer: 'swm'; retainedRoot?: string; unknownBase?: boolean };
@@ -106,14 +106,14 @@ function reopenState(input: DraftInput) {
     if (seals.some(({ role, root }) => role === 'original' && root === facts.vm)
       && !seals.some(({ role, root }) => role !== 'active' && root === facts.swm)) source = { layer: 'vm' };
   }
-  return { source, active, sealedDraft, created: phase === 'created', receipt };
+  return { source, active, sealedDraft, created: phase === 'created', receipt, storedReceipt: facts.storedReceipt };
 }
 
 /** Validate every applicable layer under the lifecycle lock before comparing
  * a sealed successor or a committed receipt with actual WM. */
 export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
   const { contextGraphId, lifecycle } = input;
-  const { source, active, sealedDraft, created, receipt } = reopenState(input);
+  const { source, active, sealedDraft, created, receipt, storedReceipt } = reopenState(input);
   if (await assertionScopedHasQuads(input.store, input.graph, 'named-only')) throw new Error('Cannot replace a draft with named graphs');
   let current: Promise<Quad[]> | undefined;
   const workingMemory = () => current ??= input.readPublic(input.graph);
@@ -130,13 +130,31 @@ export async function planPublicDraft(input: DraftInput): Promise<DraftPlan> {
       await validateGraphScopedPayloadAgainstSeal(seal, await workingMemory(), [], 'sealed-wm');
     }
   }
-  const transition: SealTransition = source.layer === 'swm' ? await sharedTransition(input, source.retainedRoot, sealedDraft, workingMemory, receipt)
+  const digest = draftReceipt(input.next);
+  let backendDigest: Promise<string> | undefined;
+  const submittedAsStored = () => backendDigest ??= storedDraftReceipt(input.store, input.next);
+  // The submission digest remains the idempotency key. Its companion
+  // authenticates the prior stored RDF independently of the next request.
+  const checkPrior = async () => {
+    const wm = await workingMemory();
+    if (!wm.length) return false;
+    const observed = draftReceipt(wm);
+    if (receipt) {
+      if (storedReceipt) return observed === storedReceipt;
+      // Legacy receipts have no companion. Only the original request
+      // supplies enough evidence to reproduce its backend normalization.
+      return observed === receipt || (receipt === digest && observed === await submittedAsStored());
+    }
+    return sealedDraft && observed === digest;
+  };
+  let verified: Promise<boolean> | undefined;
+  const matches = () => verified ??= checkPrior();
+  const transition: SealTransition = source.layer === 'swm' ? await sharedTransition(input, source.retainedRoot, sealedDraft, matches, receipt)
     : source.layer === 'vm' ? await confirmedTransition(input) : { kind: 'keep' };
   if (source.layer === 'local' && !sealedDraft) await input.assertUnsealed();
-  const digest = draftReceipt(input.next);
-  if (created && (sealedDraft || receipt === digest)
-    && await matchesReceipt(input, await workingMemory(), digest, receipt === digest)) return { kind: 'reuse' };
-  return { kind: 'replace', digest, transition, current: lifecycle.kind !== 'absent' ? await workingMemory() : [] };
+  if (created && (receipt ? receipt === digest : sealedDraft) && await matches()) return { kind: 'reuse' };
+  return { kind: 'replace', digest, storedDigest: await submittedAsStored(), transition,
+    current: lifecycle.kind !== 'absent' ? await workingMemory() : [] };
 }
 
 function* eligibleSeals(input: DraftInput, candidates = input.snapshot.seals) {
@@ -153,7 +171,7 @@ function* eligibleSeals(input: DraftInput, candidates = input.snapshot.seals) {
 }
 
 async function sharedTransition(
-  input: DraftInput, retainedRoot: string | undefined, sealedDraft: boolean, workingMemory: () => Promise<Quad[]>, receipt?: string,
+  input: DraftInput, retainedRoot: string | undefined, sealedDraft: boolean, matches: () => Promise<boolean>, receipt?: string,
 ): Promise<SealTransition> {
   const { state, archive } = input;
   const complete = input.lifecycle.bindings.some(row => row.p === SWM_SHARE_COMPLETE_PRED);
@@ -178,8 +196,7 @@ async function sharedTransition(
     if (retained && receipt) {
       const swm = knowledgeAssetLayerGraphUri(input.contextGraphId, MemoryLayer.SharedWorkingMemory, scope);
       if (!await assertionScopedHasQuads(input.store, swm) && !(await input.readPrivate(scope)).length) {
-        const wm = await workingMemory();
-        if (wm.length && await matchesReceipt(input, wm, receipt, draftReceipt(input.next) === receipt)) return { kind: 'retire-shared' };
+        if (await matches()) return { kind: 'retire-shared' };
       }
     }
     return undefined;
@@ -216,27 +233,23 @@ async function confirmedTransition(input: DraftInput): Promise<SealTransition> {
   throw unconfirmed();
 }
 
-// Keep the receipt bound to the exact submission. On a matching retry only,
-// ask the backend how it serializes numeric values (e.g. 007 as 7). This
-// avoids lossy JS conversions or conflating literals on lexical stores.
-async function matchesReceipt({ store, next }: DraftInput, wm: Quad[], expected: string, exactRequest: boolean): Promise<boolean> {
-  const stored = draftReceipt(wm);
-  if (stored === expected) return true;
-  if (!exactRequest) return false;
+// Ask this backend how it represents numeric terms before committing.
+// Lexical stores keep their exact spelling and no JS number conversion occurs.
+async function storedDraftReceipt(store: TripleStore, next: Quad[]): Promise<string> {
   const numeric = /^"[+0-9.eE-]+"\^\^<http:\/\/www\.w3\.org\/2001\/XMLSchema#(?:integer|decimal|float|double)>$/;
   const terms = [...new Set(next.map(q => q.object).filter(term => numeric.test(term)))];
-  if (!terms.length) return false;
+  if (!terms.length) return draftReceipt(next);
   const normalized = new Map<string, string>();
   for (let start = 0; start < terms.length; start += 64) {
     const batch = terms.slice(start, start + 64);
     const rows = batch.map((term, i) => `(<urn:term:${i}> ${term})`).join(' ');
     const result = await store.query(`SELECT ?id ?value WHERE { VALUES (?id ?value) { ${rows} } }`);
-    if (result.type !== 'bindings' || result.bindings.length !== batch.length) return false;
+    if (result.type !== 'bindings' || result.bindings.length !== batch.length) throw new Error('Cannot resolve stored offer terms');
     for (const [index, term] of batch.entries()) {
       const value = result.bindings.find(row => row.id === 'urn:term:' + index)?.value;
-      if (typeof value !== 'string') return false;
+      if (typeof value !== 'string') throw new Error('Cannot resolve stored offer term');
       normalized.set(term, value);
     }
   }
-  return stored === draftReceipt(next.map(q => ({ ...q, object: normalized.get(q.object) ?? q.object })));
+  return draftReceipt(next.map(q => ({ ...q, object: normalized.get(q.object) ?? q.object })));
 }

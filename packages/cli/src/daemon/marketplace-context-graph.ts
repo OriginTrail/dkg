@@ -13,16 +13,6 @@ import { CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS } from './context-graph-readin
 import { readLocalAgentSubscriptionAdmission } from './context-graph-subscription-admission.js';
 
 /**
- * Stage `quads` as the asset `name` (created, written and shared, which seals
- * it). The publisher verifies a sealed source and replaces the entire public
- * draft under its lifecycle lock, without staging the prior offer in WM.
- */
-async function stageOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[], previous?: OfferQuad[]): Promise<void> {
-  await agent.assertion.replacePublicDraft(contextGraphId, name, quads, previous);
-  await agent.assertion.promote(contextGraphId, name);
-}
-
-/**
  * Publish `quads` as the asset `name` in the graph's Verifiable Memory, as the
  * node's default agent: staged, then published in one transaction, the sync
  * publish; publishing it updates the same asset. A promote an earlier attempt
@@ -32,14 +22,24 @@ async function stageOfferAsset(agent: DKGAgent, contextGraphId: string, name: st
  * counts.
  */
 export async function publishOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[], previous?: OfferQuad[]): Promise<{ kaId: bigint }> {
+  let owner: { agentAddress: string } | undefined;
+  const stage = async () => {
+    owner = await agent.assertion.replacePublicDraft(contextGraphId, name, quads, previous);
+    await agent.assertion.promote(contextGraphId, name, owner);
+  };
   try {
-    await stageOfferAsset(agent, contextGraphId, name, quads, previous);
+    await stage();
   } catch (err) {
-    if ((err as { code?: unknown } | null)?.code !== 'KA_PROMOTE_RECOVERY_REQUIRED') throw err;
-    await agent.assertion.promote(contextGraphId, name);
-    await stageOfferAsset(agent, contextGraphId, name, quads, previous);
+    const recovery = err as { code?: unknown; draftAuthor?: unknown } | null;
+    if (recovery?.code !== 'KA_PROMOTE_RECOVERY_REQUIRED') throw err;
+    const address = recovery.draftAuthor;
+    if (typeof address === 'string' && address.toLowerCase() === agent.getDefaultAgentAddress()?.toLowerCase()) {
+      owner = { agentAddress: address };
+    }
+    await agent.assertion.promote(contextGraphId, name, owner);
+    await stage();
   }
-  const published = await agent.publishFromFinalizedAssertion(contextGraphId, name);
+  const published = await agent.publishFromFinalizedAssertion(contextGraphId, name, owner);
   if (published.status !== 'confirmed') throw new Error(`${name} was not confirmed on chain (${published.status})`);
   return { kaId: published.kaId };
 }
