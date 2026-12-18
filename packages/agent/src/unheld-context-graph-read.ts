@@ -56,9 +56,8 @@ export async function holdsReadAccessGraph(agent: DKGAgent, id: string, signal: 
     || (await agent.getOwnCgMetaFacts(id, { signal })).declared) return true;
   // An ambiguous bare URI may be a parent subgraph. A lifecycle pointer
   // in the requested graph's own metadata can still identify its partition.
-  if (id.includes('/_')) return false;
   const owners = contextGraphStorageOwnerCandidates(contextGraphDataUri(id));
-  const allowRoot = owners?.length === 1 && owners[0] === id;
+  const allowRoot = !id.includes('/_') && owners?.length === 1 && owners[0] === id;
   const isLocal = async (owner: string) => agent.keepsContextGraphLocally(owner)
     || (await agent.getOwnCgMetaFacts(owner, { signal })).declared;
   return holdsLinkedReadGraph(agent.store, id, signal, isLocal, allowRoot);

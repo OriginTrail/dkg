@@ -238,6 +238,29 @@ it.each([undefined, 'tasks'])('credits a publisher lifecycle pointer only in the
   } finally { await store.close(); }
 });
 
+it('allows an explicitly linked partition of a reserved legacy ID but never its ambiguous bare URI', async () => {
+  const { api, check } = replica();
+  const store = new OxigraphStore();
+  const legacy = 'team/_archive';
+  api.keepsContextGraphLocally.mockReturnValue(false);
+  Object.assign(api, { store });
+  try {
+    const pointer = generateAssertionCreatedMetadata({
+      contextGraphId: legacy, assertionName: 'notes', agentAddress: caller, kaNumber: 1n, timestamp: new Date(0),
+    }).find(row => row.predicate === 'http://dkg.io/ontology/assertionGraph')!;
+    const note = { subject: 'urn:note', predicate: 'urn:label', object: '"test"' };
+    await store.insert([{ ...note, graph: contextGraphDataUri(legacy) }]);
+    expect(await check(legacy)).toEqual({ outcome: 'refused' });
+    await store.dropGraph(contextGraphDataUri(legacy));
+    await store.insert([{ ...note, graph: pointer.object }, { ...pointer, graph: contextGraphDataUri('team') + '/_meta' }]);
+    expect(await check(legacy)).toEqual({ outcome: 'refused' });
+    await store.insert([pointer]);
+    expect(await check(legacy)).toMatchObject({ outcome: 'ok', authority: 'rfc64-private' });
+    api.getOwnCgMetaFacts.mockImplementation(async key => ({ declared: contextGraphDataUri(key) === pointer.object }));
+    expect(await check(legacy)).toEqual({ outcome: 'refused' });
+  } finally { await store.close(); }
+});
+
 it('requires a wallet graph to own its partition independently of its parent', async () => {
   const { api, check } = replica();
   const store = new OxigraphStore();
