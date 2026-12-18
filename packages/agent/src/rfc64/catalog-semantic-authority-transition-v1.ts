@@ -299,7 +299,7 @@ async function assertExactSemanticTransitionPreimageV1(
   ) throw new Error('semantic transition rollback post-read differs from its exact preimage');
 }
 
-async function readExactSealSubjectRowsV1(
+export async function readExactSealSubjectRowsV1(
   store: TripleStore,
   metaGraph: string,
   subject: string,

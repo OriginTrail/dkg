@@ -213,8 +213,6 @@ export interface Rfc64PublicCatalogNativeReceiverOptionsV1<
     Pick<Rfc64KaBundleOperationsV1, 'putKaBundle'>
     & Partial<Pick<Rfc64KaBundleOperationsV1, 'readKaBundleByDigest'>>;
   readonly store: TripleStore;
-  /** Non-authoritative projection, invoked only after the exact head is durable. */
-  readonly observeAppliedShares?: (seals: readonly VerifiedCatalogSealBindingSnapshotV1[]) => Promise<void>;
   /** Use the service's configured verifier for both network and cache paths. */
   readonly verifyIssuerSignature?: (
     envelope: SignedControlEnvelopeV1,
@@ -1508,9 +1506,6 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         })
       )));
 
-      if (this.options.observeAppliedShares) {
-        await this.options.observeAppliedShares(preparedRows.map(row => row.sealBinding));
-      }
       if (activatedRows.length === 1) {
         const [only] = activatedRows;
         if (only === undefined) {

@@ -1,5 +1,5 @@
-import { recordCatalogPromotions } from '../src/rfc64/catalog-promotion-activity.js';
-import { contextGraphSharedMemoryMetaUri, toAgentDid, TypedEventBus } from '@origintrail-official/dkg-core';
+import { readPeerPromotions } from '../src/rfc64/catalog-promotion-activity.js';
+import { contextGraphSharedMemoryMetaUri, toAgentDid } from '@origintrail-official/dkg-core';
 import { Rfc64PublicCatalogReceiverV1 } from '../src/rfc64/public-catalog-receiver-v1.js';
 import { createRfc64BoundedPublicRootCatalogNativeReconcilerV1 } from '../src/rfc64/public-catalog-native-reconciler-v1.js';
 import { mkdir } from 'node:fs/promises';
@@ -639,24 +639,32 @@ describe('RFC-64 Gate 1 native successor to public SWM', () => {
   }, 30_000);
 
   it('projects a replayed catalog-only root share once under its original author', async () => {
-    let target: Parameters<typeof recordCatalogPromotions>[0];
-    const owner = createNativeGate1FixtureOwner({
-      observeAppliedShares: seals => recordCatalogPromotions(target, seals),
-    });
+    const owner = createNativeGate1FixtureOwner();
     try {
       const fixture = await owner.setupLiveReceiver();
-      target = { store: fixture.receiverStore, eventBus: new TypedEventBus(), listLocalAgents: () => [] };
       await fixture.bootstrap();
       await fixture.synchronize();
+      const store = fixture.receiverStore;
+      const engine = new (await import('@origintrail-official/dkg-query')).DKGQueryEngine(store);
+      const controls = fixture.receiverPersistence.controlObjects;
+      const getVerifiedObjectByDigest = vi.fn(controls.getVerifiedObjectByDigest.bind(controls));
+      const persistence = { ...fixture.receiverPersistence, controlObjects: { ...controls, getVerifiedObjectByDigest } };
+      const read = () => readPeerPromotions({
+        store, peerId: '12D3local', canReadContextGraph: async () => true, listLocalAgents: () => [],
+        query: (sparql, opts) => engine.query(sparql, opts as never),
+      }, persistence, CONTEXT_GRAPH_ID);
+      // Simulate a transient failure on the first read of an already applied
+      // head. Recovery is a new read of the same head, without another sync.
+      getVerifiedObjectByDigest.mockRejectedValueOnce(new Error('transient catalog read'));
+      await expect(read()).resolves.toEqual([]);
+      const events = await read();
+      expect(events).toEqual([expect.objectContaining({ agentUri: toAgentDid(AUTHOR), subjectUri: UAL,
+        publishedAt: '2026-07-19T12:34:56.789Z', kind: 'promoted' })]);
       await fixture.synchronize();
-      const result = await fixture.receiverStore.query(`SELECT ?author ?asset WHERE {
-        GRAPH <${contextGraphSharedMemoryMetaUri(CONTEXT_GRAPH_ID)}> {
-          ?op a <http://dkg.io/ontology/CatalogPromotion> ;
-            <http://www.w3.org/ns/prov#wasAttributedTo> ?author ;
-            <http://dkg.io/ontology/kaUal> ?asset .
-        }
-      }`);
-      expect(result).toMatchObject({ bindings: [{ author: toAgentDid(AUTHOR), asset: UAL }] });
+      expect(await read()).toEqual(events);
+      const graph = contextGraphSharedMemoryMetaUri(CONTEXT_GRAPH_ID);
+      expect(await store.query(`ASK { GRAPH <${graph}> { ?op a <http://dkg.io/ontology/CatalogPromotion> } }`))
+        .toMatchObject({ value: false });
     } finally { await owner.dispose(); }
   }, 30_000);
 

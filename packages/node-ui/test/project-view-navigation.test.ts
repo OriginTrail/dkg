@@ -5,7 +5,7 @@ import { useAgentsStore } from '../src/ui/stores/agents.js';
 import { MEMORY_GRAPH_REFRESH_DEBOUNCE_MS } from '../src/ui/hooks/useNodeEvents.js';
 import type { FeedEvent } from '../src/ui/hooks/activity-event.js';
 import { buildLifecycleActivityRows } from '../src/ui/hooks/useProjectActivity.js';
-import * as queryApi from '../src/ui/query-api.js';
+import * as peerApi from '../src/ui/peer-promotions.js';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -664,11 +664,11 @@ describe('ProjectView entity detail navigation', () => {
 
   it('refreshes new peer promotions once on the current overview only', async () => {
     const previous = useAgentsStore.getState().nodeStatus;
-    const read = vi.spyOn(queryApi, 'postQueryDeduped');
-    const row = { op: 'urn:peer:op', agent: 'did:dkg:agent:b', ts: '2026-01-01T00:00:00Z', subject: 'urn:ka' };
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const row = { eventUri: 'urn:peer:op', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z', subjectUri: 'urn:ka', kind: 'promoted' as const };
     try {
-      read.mockResolvedValueOnce({ result: { bindings: [] } } as never)
-        .mockResolvedValue({ result: { bindings: [row] } } as never);
+      read.mockResolvedValueOnce([])
+        .mockResolvedValue([row]);
       await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
       await flush();
       expect(query('open-activity-entity').dataset.events).toBe('');
@@ -677,7 +677,7 @@ describe('ProjectView entity detail navigation', () => {
       expect(query('open-activity-entity').dataset.events).toBe('urn:peer:op');
       await click('switch-wm');
       await click('refresh-graph');
-      expect(read.mock.calls.filter(([body]) => String(body.sparql).includes('WorkspaceOperation'))).toHaveLength(2);
+      expect(read.mock.calls).toHaveLength(2);
     } finally {
       read.mockRestore();
       await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
@@ -686,12 +686,12 @@ describe('ProjectView entity detail navigation', () => {
 
   it('refreshes only on a matching SWM event and coalesces a burst', async () => {
     const previous = useAgentsStore.getState().nodeStatus;
-    const read = vi.spyOn(queryApi, 'postQueryDeduped');
-    const peerReads = () => read.mock.calls.filter(([body]) => body.sparql.includes('WorkspaceOperation')).length;
-    const row = { op: 'urn:peer:op', agent: 'did:dkg:agent:b', ts: '2026-01-01T00:00:00Z', subject: 'urn:ka' };
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const peerReads = () => read.mock.calls.length;
+    const row = { eventUri: 'urn:peer:op', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z', subjectUri: 'urn:ka', kind: 'promoted' as const };
     try {
-      read.mockResolvedValueOnce({ result: { bindings: [] } } as never)
-        .mockResolvedValue({ result: { bindings: [row] } } as never);
+      read.mockResolvedValueOnce([])
+        .mockResolvedValue([row]);
       await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
       await flush();
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -714,15 +714,15 @@ describe('ProjectView entity detail navigation', () => {
 
   it('keeps local history visible until the newer peer event arrives, then orders both', async () => {
     const previous = useAgentsStore.getState().nodeStatus;
-    const read = vi.spyOn(queryApi, 'postQueryDeduped');
+    const read = vi.spyOn(peerApi, 'peerPromotions');
     const local = { event: 'urn:local', agent: 'did:dkg:agent:a', ts: '2025-12-31T23:59:00Z',
       type: 'http://dkg.io/ontology/AssertionCreated', assertion: 'urn:assert', name: '"Draft"' };
-    const peer = { op: 'urn:peer:op', agent: 'did:dkg:agent:b', ts: '2026-01-01T00:00:00Z', subject: 'urn:ka' };
+    const peer = { eventUri: 'urn:peer:op', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z', subjectUri: 'urn:ka', kind: 'promoted' as const };
     try {
       vi.mocked(fetch).mockImplementation(async () => Response.json({ result: { bindings: [local] } }));
       let release!: () => void;
       const pending = new Promise<void>(resolve => { release = resolve; });
-      read.mockImplementation(async () => { await pending; return { result: { bindings: [peer] } } as never; });
+      read.mockImplementation(async () => { await pending; return [peer]; });
       await act(async () => {
         useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never });
         root.render(React.createElement(ProjectView, { key: 'both', contextGraphId: 'cg-test' }));

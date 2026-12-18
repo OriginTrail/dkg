@@ -233,7 +233,7 @@ import { daemonCpuProfiles } from './cpu-profile.js';
 import { daemonReadGraphRequests } from './routes/read-graphs.js';
 import { observeShareConnections } from './share-connection-timing.js';
 import { beginAsyncAdmissionTrace } from './async-admission-trace.js';
-import { authenticateHttpRequest, canAdministerNode, loadTokens } from '../auth.js';
+import { authenticateHttpRequest, authenticatedAgentAddress, canAdministerNode, loadTokens } from '../auth.js';
 import { isKnownAgentKeySigner, normalizeOperatorAgentAddresses } from '../agent-http-auth.js';
 import { answerRequestOriginRules } from './request-origin-guard.js';
 import { SqliteAgentHttpNonceStore } from '../agent-http-nonce-store.js';
@@ -3083,10 +3083,8 @@ async function runDaemonInnerWithStartupOwnership(
   }
   function emitMemoryGraphChanged(event: MemoryGraphChangedEvent) {
     if (!event.contextGraphId) return;
-    sseBroadcast("memory_graph_changed", {
-      ...event,
-      timestamp: new Date().toISOString(),
-    });
+    const data = JSON.stringify({ ...event, timestamp: new Date().toISOString() });
+    void sseClients.broadcastGraph(event.contextGraphId, `event: memory_graph_changed\ndata: ${data}\n\n`);
   }
   // A5: single generic `notification` SSE refresh for the bell pane. Fired
   // once per scoped notification write (join_* + assertion_activity) so the
@@ -3537,7 +3535,8 @@ async function runDaemonInnerWithStartupOwnership(
           ...corsHeaders(resolveCorsOrigin(req, corsAllowed)),
         });
         res.write(`event: connected\ndata: {}\n\n`);
-        sseClients.add(res);
+        const callerAgentAddress = authenticatedAgentAddress(authentication);
+        sseClients.add(res, id => agent.canReadContextGraph(id, { callerAgentAddress }));
         const heartbeat = setInterval(() => {
           try { res.write(`: heartbeat\n\n`); } catch { /* closed */ }
         }, 30_000);

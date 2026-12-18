@@ -508,6 +508,15 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
   } = ctx;
 
 
+  if (req.method === 'POST' && path === '/api/query/peer-promotions') {
+    const { contextGraphId } = JSON.parse(await readBody(req));
+    if (typeof contextGraphId !== 'string' || !contextGraphId.trim()) {
+      return jsonResponse(res, 400, { error: 'A context graph ID is required' });
+    }
+    const events = await agent.readPeerPromotions(contextGraphId, authenticatedAgentAddress(authentication));
+    return jsonResponse(res, 200, { events });
+  }
+
   // POST /api/query  { sparql: "...", contextGraphId?: "...", graphSuffix?: "_shared_memory", includeWorkspace?: bool }
   if (req.method === "POST" && path === "/api/query") {
     const serverT0 = Date.now();

@@ -1,4 +1,4 @@
-import { peerPromotionRequest } from '../../node-ui/src/ui/hooks/peer-promotion-query.js';
+import { createDaemonSseRegistry } from '../src/daemon/http-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
  * The daemon's query routes, through a real agent on a mock chain, for an
@@ -65,7 +65,7 @@ async function fixture(regime: Regime): Promise<DKGAgent> {
   const agent = await DKGAgent.create({ name: 'QueryRouteUnheldContextGraph', chainAdapter: chain, store: new OxigraphStore() });
   cleanups.push(async () => { await agent.stop(); await agent.store.close(); });
   // A host identity is enough for local create and query; no peer runs.
-  vi.spyOn(agent, 'peerId', 'get').mockReturnValue('peer-query-route-unheld-context-graph');
+  vi.spyOn(agent, 'peerId', 'get').mockReturnValue('12D3local');
   agent.gossip = {
     subscribe: vi.fn(), unsubscribe: vi.fn(), onMessage: vi.fn(), offMessage: vi.fn(), publish: vi.fn(async () => undefined),
   } as unknown as DKGAgent['gossip'];
@@ -175,7 +175,7 @@ it.each(['selected', 'all'])('keeps Overview promotions scoped to the literal gr
   const post = await startRoutes(agent, OWNER);
   const dkg = 'http://dkg.io/ontology/';
   for (const graphId of [id, 'other']) {
-    await agent.createContextGraph({ id: graphId, name: graphId, callerAgentAddress: OWNER });
+    await agent.createContextGraph({ id: graphId, name: graphId, callerAgentAddress: OWNER, accessPolicy: 1, allowedAgents: [OWNER] });
     const graph = `did:dkg:context-graph:${graphId}/_shared_memory_meta`;
     for (const op of ['first', 'second', 'storage-ack-123', 'catalog']) {
       const catalog = op === 'catalog';
@@ -189,10 +189,32 @@ it.each(['selected', 'all'])('keeps Overview promotions scoped to the literal gr
       ]);
     }
   }
-  const read = await post('/api/query', id, peerPromotionRequest(id, '12D3local'));
+  const read = await post('/api/query/peer-promotions', id, {});
   expect(read.status, read.body).toBe(200);
-  const bindings = JSON.parse(read.body).result.bindings;
-  expect(bindings.map((row: { op: string }) => row.op).sort()).toEqual([
-    'urn:dkg:catalog-promotion:<id>', 'urn:dkg:share:<id>:first', 'urn:dkg:share:<id>:second',
+  const events = JSON.parse(read.body).events;
+  expect(events.map((row: { eventUri: string }) => row.eventUri).sort()).toEqual([
+    'urn:dkg:share:<id>:first', 'urn:dkg:share:<id>:second',
   ]);
+  const outsider = await startRoutes(agent, OUTSIDER);
+  const denied = await outsider('/api/query/peer-promotions', id, {});
+  expect(denied.status).toBe(200);
+  expect(JSON.parse(denied.body).events).toEqual([]);
+  const ordinary = await outsider('/api/query', id, { literalContextGraphId: true, sparql: 'SELECT ?s WHERE { ?s ?p ?o }' });
+  expect(ordinary.status).toBe(denied.status);
+  expect(JSON.parse(ordinary.body).result.bindings).toEqual([]);
+});
+
+it('authorizes private SWM refreshes per connected agent, failing closed on errors', async () => {
+  const agent = await fixture('local-fallback');
+  const registry = createDaemonSseRegistry();
+  const owner = { write: vi.fn() };
+  const outsider = { write: vi.fn() };
+  const unavailable = { write: vi.fn() };
+  registry.add(owner as never, id => agent.canReadContextGraph(id, { callerAgentAddress: OWNER }));
+  registry.add(outsider as never, id => agent.canReadContextGraph(id, { callerAgentAddress: OUTSIDER }));
+  registry.add(unavailable as never, async () => { throw new Error('authority unavailable'); });
+  await registry.broadcastGraph(LOCAL_PRIVATE_CG, 'swm refresh');
+  expect(owner.write).toHaveBeenCalledWith('swm refresh');
+  expect(outsider.write).not.toHaveBeenCalled();
+  expect(unavailable.write).not.toHaveBeenCalled();
 });

@@ -3,19 +3,33 @@ import type { Server, ServerResponse } from 'node:http';
 /** HTTP-layer owner for the daemon's permanent SSE response state. */
 export interface DaemonSseRegistry {
   readonly size: number;
-  add(response: ServerResponse): void;
+  add(response: ServerResponse, canRead?: (id: string) => Promise<boolean>): void;
+  broadcastGraph(id: string, message: string): Promise<void>;
   delete(response: ServerResponse): void;
   broadcast(message: string): void;
   closeAll(): void;
 }
 
 export function createDaemonSseRegistry(): DaemonSseRegistry {
+  const guards = new WeakMap<ServerResponse, (id: string) => Promise<boolean>>();
   const responses = new Set<ServerResponse>();
   return {
     get size() {
       return responses.size;
     },
-    add(response) {
+    async broadcastGraph(id, message) {
+      await Promise.all([...responses].map(async response => {
+        const allowed = guards.get(response);
+        if (!allowed) return;
+        try {
+          if (!await allowed(id) || !responses.has(response) || guards.get(response) !== allowed) return;
+        } catch { return; }
+        try { response.write(message); } catch { responses.delete(response); }
+      }));
+    },
+    add(response, canRead) {
+      if (canRead) guards.set(response, canRead);
+      else guards.delete(response);
       responses.add(response);
     },
     delete(response) {

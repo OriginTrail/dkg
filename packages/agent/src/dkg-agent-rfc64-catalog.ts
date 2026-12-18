@@ -1,4 +1,4 @@
-import { recordCatalogPromotions } from './rfc64/catalog-promotion-activity.js';
+import { readPeerPromotions, notifyCatalogRefresh } from './rfc64/catalog-promotion-activity.js';
 import type { Rfc64CatalogSelectionV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 export type { Rfc64CatalogSelectionV1, Rfc64CatalogConnectionReplayStatusV1, Rfc64CatalogRuntimeSelectionStatusV1 } from './rfc64/catalog-selection-types-v1.js';
 import { selectCatalogReplayGraphsV1, resolveCatalogReplayRolesV1, type CatalogReplayRolesV1 } from './rfc64/catalog-replay-selection-v1.js';
@@ -4902,6 +4902,10 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     return stored.envelope.objectDigest as Digest32V1;
   }
 
+  readPeerPromotions(this: DKGAgent, id: string, callerAgentAddress?: string) {
+    return readPeerPromotions(this, this.rfc64PersistenceV1, id, callerAgentAddress);
+  }
+
   /** Read the exact durable applied-head record; returns null while dormant/missing. */
   readRfc64AppliedCatalogHeadV1(
     this: DKGAgent,
@@ -5097,9 +5101,6 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           store: this.store,
           verifyIssuerSignature: clients.verifyIssuerSignature,
           beforeAppliedHeadCommit,
-          observeAppliedShares: seals => recordCatalogPromotions(this, seals).catch(error => {
-            this.log.warn(createOperationContext('sync'), `Catalog activity projection failed: ${String(error)}`);
-          }),
           acquireLegacySwmBoundaryLease: (scope, request) =>
             acquireRfc64LegacySwmBoundaryReceiverLeaseV1(this, scope, request),
           transportTimeoutMs: clients.transportTimeoutMs,
@@ -5123,9 +5124,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
               signal,
             );
             const current = snapshotRfc64CatalogSynchronizationEvidenceV1(evidence);
-            const previous = this.rfc64PublicCatalogSynchronizationEvidenceV1.get(
-              evidence.catalogHeadDigest,
-            );
+            const previous = this.rfc64PublicCatalogSynchronizationEvidenceV1.get(evidence.catalogHeadDigest);
             const observed = previous === undefined
               ? current
               : reduceRfc64CatalogSynchronizationEvidenceReplayV1(previous, current);
@@ -5133,6 +5132,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
               evidence.catalogHeadDigest,
               observed,
             );
+            notifyCatalogRefresh(this, trustedCatalogScope);
             return evidence;
           };
         const nativeReceiverClient: Rfc64BoundedPublicRootCatalogNativeReceiverClientV1 =

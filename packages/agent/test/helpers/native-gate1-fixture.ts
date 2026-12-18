@@ -61,7 +61,6 @@ import {
 export function createNativeGate1FixtureOwner(options: {
   readonly rootDirectory?: string;
   readonly receiverDirectory?: string;
-  readonly observeAppliedShares?: (seals: readonly import('@origintrail-official/dkg-core').VerifiedCatalogSealBindingSnapshotV1[]) => Promise<void>;
 } = {}) {
   const temporaryDirectories: string[] = [];
   const nodes: DKGNode[] = [];
@@ -555,7 +554,6 @@ export function createNativeGate1FixtureOwner(options: {
       ) => ReturnType<typeof acquireRfc64LegacySwmBoundaryReceiverLeaseV1>,
     ) => new Rfc64PublicCatalogNativeReceiverV1({
       headTransport: { fetchCatalogHead: receiverHeadFetch },
-      observeAppliedShares: options.observeAppliedShares,
       contentTransport,
       controlObjects,
       inventory,

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { contextGraphWorkspaceMetaGraphUri } from '@origintrail-official/dkg-core';
+import { DKGEvent, TypedEventBus, contextGraphWorkspaceMetaGraphUri } from '@origintrail-official/dkg-core';
 import type { SharedMemorySyncResult } from '../src/dkg-agent-types.js';
 import { classifySharedMemoryFreshness } from '../src/sync/shared-memory-freshness.js';
 import { SELECTED_SWM_COVERED_RETRY_BUDGET_MS } from '../src/sync/selected-swm-continuation.js';
@@ -103,6 +103,24 @@ describe('selected RFC-64 SWM lifecycle retained sessions', () => {
       },
     });
 
+    const eventBus = new TypedEventBus();
+    const events: unknown[] = [];
+    eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, event => { events.push(event); });
+    // Preserve the real admission and continuation plan. The fixture's
+    // snapshot lane times out, so model one independent metadata insertion
+    // reported by the executor only on the continuation.
+    const create = harness.agent.createSwmTargetExecutorSessionV1;
+    let rounds = 0;
+    harness.agent.createSwmTargetExecutorSessionV1 = () => {
+      const session = create();
+      const run = session.syncPublicTarget.bind(session);
+      vi.spyOn(session, 'syncPublicTarget').mockImplementation(async input => {
+        const result = await run(input);
+        return ++rounds === 2 ? { ...result, insertedMetaTriples: 1, insertedTriples: 1 } : result;
+      });
+      return session;
+    };
+    Object.assign(harness.agent, { eventBus });
     try {
       const summary = await callSelectedSharedMemorySummary(
         harness.agent,
@@ -114,6 +132,9 @@ describe('selected RFC-64 SWM lifecycle retained sessions', () => {
         },
       );
 
+      expect(events).toEqual([expect.objectContaining({
+        contextGraphId: publicCg, layers: ['swm'], source: 'sync', refreshOnly: true,
+      })]);
       expect(summary.continuationPasses).toBe(1);
       expect(summary.metadataContinuationYields).toBe(1);
       expect(summary.timedOutPhases).toBe(1);
