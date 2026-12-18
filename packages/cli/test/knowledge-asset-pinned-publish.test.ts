@@ -23,10 +23,18 @@ describe('signed creation through pinned publication', () => {
     });
     onTestFinished(() => agent.stop());
     await agent.start();
-    Object.assign(agent, { defaultAgentAddress: operator.address });
+    // The in-process mock chain has no remote storage peers.
+    Object.assign(chain, { getUpdateAckDigestFields: async () => ({
+      contextGraphId: 1n, preUpdateMerkleRootCount: 1n, newTokenAmount: 0n, mintAmount: 0n, burnTokenIds: [],
+    }) });
+    const mockAcks = () => async () => [{
+      peerId: 'mock-storage', nodeIdentityId: 1n, signatureR: new Uint8Array(32), signatureVS: new Uint8Array(32),
+    }];
+    Object.assign(agent, { defaultAgentAddress: operator.address, createV10ACKProvider: mockAcks, createV10UpdateACKProvider: mockAcks });
     await agent.createContextGraph({ id: CG_ID, name: CG_ID, callerAgentAddress: operator.address });
     await agent.registerContextGraph(CG_ID, { accessPolicy: 0, publishPolicy: 1, callerAgentAddress: operator.address });
-    const wallet = ethers.Wallet.createRandom();
+    // A confirmed update needs the publisher EOA to sign UpdateAuthorAttestation.
+    const wallet = scoped && atomic ? operator : ethers.Wallet.createRandom();
     const reservedKaId = (BigInt(wallet.address) << 96n) | 7n;
     const quads = [{ subject: 'urn:test:pin', predicate: 'urn:label', object: '"signed"', graph: '' }];
     const typed = buildAuthorAttestationTypedData({
@@ -37,12 +45,8 @@ describe('signed creation through pinned publication', () => {
     const spelling = !scoped && !atomic ? '0x' + wallet.address.slice(2).toUpperCase() : wallet.address;
     const preSignedAuthorAttestation = { address: spelling, reservedKaId: reservedKaId.toString(),
       signature: { r: sig.r, vs: sig.yParityAndS } };
-    // Only transaction submission is stubbed. The real agent resolves the
-    // signed seal and checks the supplied digest before reaching this call.
-    const submit = vi.spyOn(agent, 'publishFromSharedMemory').mockResolvedValue({
-      status: 'confirmed', kaId: reservedKaId.toString(), ual: `did:dkg:31337/${wallet.address}/7`,
-      merkleRoot: computeFlatKCRootV10(quads, []), kas: [],
-    });
+    const originalSubmit = agent.publishFromSharedMemory.bind(agent);
+    const submit = vi.spyOn(agent, 'publishFromSharedMemory');
     await startWith({ create: agent.assertion.create.bind(agent.assertion), history: agent.assertion.history.bind(agent.assertion),
       promote: agent.assertion.promote.bind(agent.assertion),
       prepareDurableShare: agent.assertion.prepareDurableShare.bind(agent.assertion),
@@ -145,7 +149,16 @@ describe('signed creation through pinned publication', () => {
     expect(submit).not.toHaveBeenCalled();
     marker.mockRestore();
     const held: boolean[] = [];
-    const recordSubmission = submit.getMockImplementation()!;
+    const queued: boolean[] = [];
+    let writer: Promise<void> | undefined;
+    const cleanup = agent.publisher.clearPublishedKnowledgeAssetSwm.bind(agent.publisher);
+    const retire = vi.spyOn(agent.publisher, 'clearPublishedKnowledgeAssetSwm').mockImplementation(async (...args) => {
+      writer = withKeyedLocks(agent.publisher.writeLocks, [key], async () => {
+        queued.push(await agent.publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, spelling));
+      });
+      return cleanup(...args);
+    });
+    const recordSubmission = originalSubmit;
     submit.mockImplementationOnce(async (...args) => {
       held.push(agent.publisher.writeLocks.has(key));
       return recordSubmission(...args);
@@ -154,9 +167,38 @@ describe('signed creation through pinned publication', () => {
     expect(held).toEqual([true]);
     expect(published.status, JSON.stringify(published.body)).toBe(200);
     expect(submit).toHaveBeenCalledOnce();
+    expect(await agent.publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, spelling)).toBe(false);
+    expect(await resolveKnowledgeAssetWorkspaceHead(input)).toBeFalsy();
     expect(submit.mock.calls[0][2]?.precomputedAttestation).toMatchObject({
       reservedKaId, signature: { r: ethers.getBytes(sig.r), vs: ethers.getBytes(sig.yParityAndS) },
     });
     expect(submit.mock.calls[0][2]?.precomputedAttestation?.authorAddress.toLowerCase()).toBe(wallet.address.toLowerCase());
-  }, 90_000);
+    await writer;
+    expect(queued).toEqual([false]);
+    expect(retire).toHaveBeenCalledOnce();
+    if (!scoped || !atomic) return;
+    await agent.assertion.pullFrom(CG_ID, ASSERTION_NAME, 'vm', { agentAddress: spelling, onConflict: 'replace' });
+    const changed = [{ ...quads[0], object: '"signed update"' }];
+    await agent.assertion.write(CG_ID, ASSERTION_NAME, changed, { agentAddress: spelling });
+    const updateQuads = await agent.assertion.query(CG_ID, ASSERTION_NAME, { agentAddress: spelling });
+    const update = buildAuthorAttestationTypedData({
+      chainId: await chain.getEvmChainId(), kav10Address: await chain.getKnowledgeAssetsLifecycleAddress(),
+      authorAddress: wallet.address, reservedKaId, schemeVersion: 1, merkleRoot: computeFlatKCRootV10(updateQuads, []),
+    });
+    const signedUpdate = ethers.Signature.from(await wallet.signTypedData(update.domain, update.types, update.message));
+    const finalized = await post('wm/finalize', { ...signed, preSignedAuthorAttestation: {
+      ...preSignedAuthorAttestation, signature: { r: signedUpdate.r, vs: signedUpdate.yParityAndS },
+    } });
+    expect(finalized.status, JSON.stringify(finalized.body)).toBe(200);
+    const promotion = await agent.assertion.promote(CG_ID, ASSERTION_NAME, { agentAddress: spelling });
+    const updated = await post('vm/publish-pinned', { ...publish, expectedAuthorDigest: finalized.body.eip712Digest,
+      expectedShareOperationId: promotion.shareOperationId });
+    expect(updated.status, JSON.stringify(updated.body)).toBe(200);
+    expect(submit).toHaveBeenCalledOnce(); // The update used the existing numeric ID.
+    expect(retire).toHaveBeenCalledTimes(2);
+    await writer;
+    expect(queued).toEqual([false, false]);
+    expect(await agent.publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, spelling)).toBe(false);
+    expect(await resolveKnowledgeAssetWorkspaceHead(input)).toBeFalsy();
+  }, 30_000);
 });

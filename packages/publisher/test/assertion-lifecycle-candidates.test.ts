@@ -45,6 +45,19 @@ describe('retained lifecycle candidate evidence', () => {
       { source: 'publisher.lifecycle.candidates' });
   });
 
+  it('allows an unnumbered signed first stamp but rejects partial identity', async () => {
+    const store = new OxigraphStore();
+    const subject = assertionLifecycleUri(CG, CHECKSUM, NAME);
+    const graph = contextGraphMetaUri(CG);
+    const read = () => readAssertionLifecycleCandidates(store, CG, LOWER, NAME, undefined, 'signed-finalize');
+    try {
+      await store.insert([{ subject, graph, predicate: DKG + 'assertionName', object: JSON.stringify(NAME) }]);
+      expect(await read()).toMatchObject([{ author: CHECKSUM, record: { hasKaId: false } }]);
+      await store.insert([{ subject, graph, predicate: DKG + 'reservedUal', object: '"did:dkg:evm:31337/author/42"' }]);
+      await expect(read()).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
+    } finally { await store.close(); }
+  });
+
   it('preserves competing subjects so recovery can reject ambiguous ownership', async () => {
     const store = new OxigraphStore();
     await seed(store, CHECKSUM, '42');

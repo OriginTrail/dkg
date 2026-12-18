@@ -43,7 +43,7 @@ import { skolemizeByEntity, skolemizeKnowledgeAsset, skolemizeKnowledgeAssetPart
 import { rejectUserAuthoredProtocolMetadata } from './protocol-metadata.js';
 import { assertNoKnowledgeAssetPayloadNamedGraphs } from './knowledge-asset-graph-policy.js';
 import type { PreparedSwmObservation } from './ordinary-swm-observation.js';
-import { swmKaWriteLockKey, withKeyedLocks } from './keyed-lock.js';
+import { swmKaWriteLockKey, withKeyedLocks, withPinnedSwmLock, withSwmPublishStepLock } from './keyed-lock.js';
 import { tagPromoteStep } from './promote-step-tag.js';
 import {
   classifyExactSwmGraphReplaceFailure,
@@ -1583,7 +1583,7 @@ export class DKGPublisher implements Publisher {
     // Promotion takes the named lifecycle lock before the per-KA writer
     // lock. Keep that order and fence gossip and synchronization as well.
     return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName,
-      () => this.withWriteLocks([swmKaWriteLockKey(contextGraphId, subGraphName, kaUal)],
+      () => withPinnedSwmLock(this.writeLocks, swmKaWriteLockKey(contextGraphId, subGraphName, kaUal),
         () => submit(() => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName))));
   }
 
@@ -7223,8 +7223,8 @@ export class DKGPublisher implements Publisher {
     const finalizedVersion = BigInt(
       createGraphKnowledgeAssetScope(kaUal, finalizedAssertionVersion).assertionVersion,
     );
-    return await this.withWriteLocks(
-      [swmKaWriteLockKey(contextGraphId, subGraphName, kaScope.ual)],
+    return await withSwmPublishStepLock(
+      this.writeLocks, swmKaWriteLockKey(contextGraphId, subGraphName, kaScope.ual),
       async () => {
         const headResolution = await tryResolveKnowledgeAssetWorkspaceHead({
           store: this.store,

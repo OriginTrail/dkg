@@ -97,13 +97,13 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     expect(commands).toEqual([]);
   });
 
-  it.each(['{}', JSON.stringify({ authorDigest: '0x' + 'ca'.repeat(32) })])('retains an incomplete signed response %s', async stdout => {
+  it.each(['null', '{"authorDigest":', '[]', '{}', JSON.stringify({ authorDigest: '0x' + 'ca'.repeat(32) })])('retains an incomplete signed response %s', async stdout => {
     const steps: string[] = [];
     const attempt = runKaPublishLifecycle(async args => {
       steps.push(args[1]!);
-      return { code: 0, stdout, stderr: '' };
+      return { code: 0, stdout, stderr: 'create warning' };
     }, dkgHome, 'attested', 'paper.nt', { preSignedAuthorAttestation: 'attestation.json' });
-    await expect(attempt).rejects.toMatchObject({ step: 'create', outcome: 'not-submitted', stdout });
+    await expect(attempt).rejects.toMatchObject({ step: 'create', outcome: 'not-submitted', stdout, stderr: 'create warning' });
     expect(steps).toEqual(['create']);
   });
 

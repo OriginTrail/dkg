@@ -140,7 +140,14 @@ async function stage(
   ]);
   if (created.code !== 0) throw new KaPublishCommandError('create', kaName, created, undefined, 'not-submitted');
   if (attestation) {
-    const { authorDigest, shareOperationId } = parseLastJsonBlock(created.stdout, 'ka create');
+    let response: Record<string, unknown>;
+    try {
+      response = parseLastJsonBlock(created.stdout, 'ka create');
+      if (!response || typeof response !== 'object' || Array.isArray(response)) throw new Error('Invalid signed create result');
+    } catch (error) {
+      throw new KaPublishCommandError('create', kaName, created, undefined, 'not-submitted', error);
+    }
+    const { authorDigest, shareOperationId } = response;
     if (typeof authorDigest !== 'string' || !/^0x[0-9a-f]{64}$/.test(authorDigest))
       throw new KaPublishCommandError('create', kaName, created, undefined, 'not-submitted',
         new Error('Signed create did not return an author digest. Refusing to publish.'));

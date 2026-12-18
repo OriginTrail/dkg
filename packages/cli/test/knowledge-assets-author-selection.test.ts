@@ -104,10 +104,14 @@ describe('knowledge asset author-selection', () => {
       await startWith({ create: createAssertion }, { resolveFinalizedAssertionVmPublishIntent, publishFromFinalizedAssertion },
         {}, { enqueueKnowledgeAssetVmPublish });
       const expectedAuthorDigest = '0x' + 'ab'.repeat(32);
+      const pair = { expectedAuthorDigest, expectedShareOperationId: 'share-1' };
       for (const verb of ['vm/publish-async', 'vm/publish']) {
-        expect((await post(verb, { contextGraphId: CG_ID, expectedAuthorDigest })).status).toBe(400);
+        for (const pin of [{ expectedAuthorDigest }, pair]) {
+          expect((await post(verb, { contextGraphId: CG_ID, ...pin })).status).toBe(400);
+        }
       }
-      for (const fields of [{ alsoPublishVm: true, expectedAuthorDigest }, { alsoPublishVm: { expectedAuthorDigest } }]) {
+      for (const fields of [{ alsoPublishVm: true, expectedAuthorDigest }, { alsoPublishVm: { expectedAuthorDigest } },
+        { alsoPublishVm: true, ...pair }, { alsoPublishVm: { ...pair, epochs: 1 } }]) {
         const quads = [{ subject: 'urn:paper', predicate: 'urn:title', object: '"Draft"', graph: '' }];
         const result = await postRoot({ contextGraphId: CG_ID, name: ASSERTION_NAME, quads, ...fields });
         expect(result.status).toBe(400);

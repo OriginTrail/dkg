@@ -162,6 +162,8 @@ it('resolves PCA logic only on demand and preserves the RPC failure', async () =
     const { addrs, hub } = await loadContractAddresses(provider, configured);
     expect(addrs).not.toHaveProperty('PublishingConviction');
     expect(lookups).toEqual([]);
+    expect(await contractAt({ provider, addrs }, 'Token').getAddress()).toBe(address);
+    // @ts-expect-error PublishingConviction requires explicit on-demand resolution.
     expect(() => contractAt({ provider, addrs }, 'PublishingConviction')).toThrow(/not resolved/);
     const supplied = contractAt({ provider, addrs: { ...addrs, PublishingConviction: address } }, 'PublishingConviction');
     expect(await supplied.getAddress()).toBe(address);

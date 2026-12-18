@@ -366,7 +366,9 @@ export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
 }
 
 /** Select the tracked ABI by Hub name unless a suite needs a composite interface. */
-export function contractAt(state: ContractState, name: TrackedContractName): ethers.Contract;
+export function contractAt<S extends ContractState>(
+  state: S, name: TrackedContractName & keyof S['addrs'],
+): ethers.Contract;
 export function contractAt(state: ContractState, name: string, abi: ethers.Interface | ethers.InterfaceAbi): ethers.Contract;
 export function contractAt(state: ContractState, ...args:
   [TrackedContractName] | [string, ethers.Interface | ethers.InterfaceAbi]

@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 /**
  * Gate-based multi-key lock — the single canonical implementation of this concurrency
  * idiom in the publisher package. The `withWriteLocks` methods in `dkg-publisher.ts`
@@ -82,4 +84,24 @@ export function swmKaWriteLockKey(
     ? `${contextGraphId}\0${subGraphName}`
     : contextGraphId;
   return `${lockNamespace}\0ka\0${kaUal.toLowerCase()}`;
+}
+
+// A pinned publication owns both the assertion lane and the SWM lane. Only
+// its own staging and version-checked cleanup can reuse the second lane. All writers
+// (including promotions spawned from callbacks) still queue normally.
+type PinnedLane = { locks: Map<string, Promise<void>>; key: string; active: boolean };
+const pinned = new AsyncLocalStorage<PinnedLane>();
+
+export function withPinnedSwmLock<T>(locks: PinnedLane['locks'], key: string, submit: () => Promise<T>) {
+  return withKeyedLocks(locks, [key], async () => {
+    const lane = { locks, key, active: true };
+    try { return await pinned.run(lane, submit); }
+    finally { lane.active = false; }
+  });
+}
+
+export function withSwmPublishStepLock<T>(locks: PinnedLane['locks'], key: string, step: () => Promise<T>) {
+  const lane = pinned.getStore();
+  return lane?.active && lane.locks === locks && lane.key === key
+    ? step() : withKeyedLocks(locks, [key], step);
 }

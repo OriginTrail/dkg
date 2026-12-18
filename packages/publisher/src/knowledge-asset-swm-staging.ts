@@ -16,7 +16,7 @@ import {
   tryReplaceGraphWithDurableRootCompanionAtomically,
   type DurableRootAtomicCompanionResolver,
 } from './durable-root-atomic-companion.js';
-import { swmKaWriteLockKey, withKeyedLocks } from './keyed-lock.js';
+import { swmKaWriteLockKey, withSwmPublishStepLock } from './keyed-lock.js';
 import { toHex } from './metadata.js';
 import {
   resolveKnowledgeAssetOperationPublicQuads,
@@ -82,7 +82,7 @@ export async function stageKnowledgeAssetSharedWorkingMemoryStorageV1(
     input.subGraphName,
     scope.ual,
   );
-  return withKeyedLocks(input.writeLocks, [lockKey], async () => {
+  return withSwmPublishStepLock(input.writeLocks, lockKey, async () => {
     const publicQuads = input.quads.filter((quad) => !isSwmMerkleExcludedQuad(quad));
     const graphManager = input.graphManager;
     const swmBucket = graphManager.sharedMemoryUri(input.contextGraphId, input.subGraphName);
