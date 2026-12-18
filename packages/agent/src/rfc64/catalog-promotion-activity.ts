@@ -6,7 +6,7 @@ import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { DKGAgent } from '../dkg-agent.js';
 import type { Rfc64PersistenceV1 } from './persistence-v1.js';
 import { readRemoteCatalogSealsV1 } from './catalog-live-seals-v1.js';
-import { admitScopedSharedMemoryRead, type ScopedSharedMemoryReader } from '../swm-read-admission.js';
+import { SharedMemoryAdmissionUnavailable, admitScopedSharedMemoryRead, type ScopedSharedMemoryReader } from '../swm-read-admission.js';
 
 export interface PeerPromotion {
   eventUri: string;
@@ -74,19 +74,23 @@ type Reader = Pick<DKGAgent, 'peerId' | 'store'> & ScopedSharedMemoryReader & {
 export async function readPeerPromotions(
   agent: Reader, persistence: Rfc64PersistenceV1 | null | undefined, contextGraphId: string, callerAgentAddress?: string, signal?: AbortSignal,
 ): Promise<PeerPromotion[]> {
+  function authorityFailure(error: unknown): never {
+    if (error instanceof SharedMemoryAdmissionUnavailable) throw error.authority;
+    throw error;
+  }
   const admitted = async () => {
     signal?.throwIfAborted();
     const authority = await agent.resolveContextGraphReadAuthority(contextGraphId, {
       callerAgentAddress, signal, allowSubscriptionFallback: false, authorityReadMode: 'finalized-index',
     });
-    return admitScopedSharedMemoryRead(agent, contextGraphId, authority, callerAgentAddress, signal, true);
+    return admitScopedSharedMemoryRead(agent, contextGraphId, authority, callerAgentAddress, signal, true).catch(authorityFailure);
   };
   if (!contextGraphId || !await admitted()) return [];
   const result = await agent.query(peerPromotionQuery(agent.peerId), {
     contextGraphId, callerAgentAddress, signal, accessDenied: 'error', priority: 'background', source: 'api.query', includeContextGraphPartitions: true, includeSharedMemoryMeta: true,
   }).catch(error => {
     if (error instanceof QueryAccessDeniedError) return null;
-    throw error;
+    return authorityFailure(error);
   });
   // An authoritative denial is distinct from an allowed but empty workspace.
   if (!result) return [];

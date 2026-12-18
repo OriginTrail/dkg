@@ -146,6 +146,14 @@ export interface ScopedSharedMemoryReader {
   assertSharedMemoryQueryReadinessV1: OmitThisParameter<DKGAgent['assertSharedMemoryQueryReadinessV1']>;
 }
 
+// Keep bounded queries on their existing QUERY_UNAVAILABLE contract.
+// Composite feeds can separately report which authority was unavailable.
+export class SharedMemoryAdmissionUnavailable extends Error {
+  constructor(readonly authority: ContextGraphReadAuthorityUnavailableError, cause: unknown) {
+    super('Shared memory admission unavailable', { cause });
+  }
+}
+
 /** Apply the same caller, readiness and outage policy to every scoped SWM query. */
 export async function admitScopedSharedMemoryRead(
   agent: ScopedSharedMemoryReader, contextGraphId: string,
@@ -159,10 +167,10 @@ export async function admitScopedSharedMemoryRead(
   signal?.throwIfAborted();
   agent.assertSharedMemoryQueryReadinessV1(contextGraphId, shared, readAuthority, callerAgentAddress);
   if (strict && shared.outcome === 'unavailable' && shared.source !== 'read-authority') {
-    throw new ContextGraphReadAuthorityUnavailableError(contextGraphId, {
+    throw new SharedMemoryAdmissionUnavailable(new ContextGraphReadAuthorityUnavailableError(contextGraphId, {
       source: readAuthority?.source ?? 'legacy-local', reason: 'shared-memory-admission-unavailable',
       dependency: shared.source === 'confirmed-metadata' && shared.confirmation.source === 'chain-proof' ? 'chain' : 'local-state',
-    });
+    }), sharedMemoryAdmissionError(contextGraphId, shared));
   }
   if (shared.outcome === 'unavailable' && (strict || !sharedMemoryAdmissionFailsClosed(shared))) {
     throw sharedMemoryAdmissionError(contextGraphId, shared);

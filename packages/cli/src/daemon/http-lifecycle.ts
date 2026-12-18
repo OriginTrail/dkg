@@ -1,9 +1,13 @@
 import type { Server, ServerResponse } from 'node:http';
 
+import { resolveWithinAbort } from '@origintrail-official/dkg-core';
+
+type GraphGuard = (id: string, signal: AbortSignal) => Promise<boolean>;
+
 /** HTTP-layer owner for the daemon's permanent SSE response state. */
 export interface DaemonSseRegistry {
   readonly size: number;
-  add(response: ServerResponse, canRead?: (id: string) => Promise<boolean>): void;
+  add(response: ServerResponse, canRead?: GraphGuard): void;
   broadcastGraph(id: string, message: string): void;
   delete(response: ServerResponse): void;
   broadcast(message: string): void;
@@ -13,7 +17,8 @@ export interface DaemonSseRegistry {
 export function createDaemonSseRegistry(): DaemonSseRegistry {
   type Frame = { id?: string; message: string };
   type Registration = {
-    canRead?: (id: string) => Promise<boolean>;
+    canRead?: GraphGuard;
+    lifetime: AbortController;
     frames: Frame[];
     close: () => void;
     heartbeat?: ReturnType<typeof setInterval>;
@@ -23,6 +28,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
   function retire(response: ServerResponse, registration: Registration, end = false) {
     if (responses.get(response) !== registration) return;
     responses.delete(response);
+    registration.lifetime.abort();
     response.off?.('close', registration.close);
     clearInterval(registration.heartbeat);
     registration.releaseDrain?.();
@@ -37,7 +43,8 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
       const { id, message } = frames[0]!;
       let allowed = id === undefined;
       if (id !== undefined && canRead) {
-        try { allowed = await canRead(id); } catch { allowed = false; }
+        const { signal } = registration.lifetime;
+        try { allowed = await resolveWithinAbort(() => canRead(id, signal), signal) ?? false; } catch { allowed = false; }
       }
       if (responses.get(response) !== registration) return;
       if (allowed) {
@@ -75,7 +82,7 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
     add(response, canRead) {
       const existing = responses.get(response);
       if (existing) retire(response, existing);
-      const registration: Registration = { canRead, frames: [], close: () => retire(response, registration) };
+      const registration: Registration = { canRead, lifetime: new AbortController(), frames: [], close: () => retire(response, registration) };
       responses.set(response, registration);
       response.once?.('close', registration.close);
       registration.heartbeat = setInterval(() => {

@@ -235,7 +235,7 @@ it('rechecks private access on the same stream after revocation', async () => {
   registry.broadcastGraph('private', 'after');
   registry.broadcast('barrier');
   await vi.waitFor(() => expect(client.write).toHaveBeenCalledWith('barrier'));
-  expect(guard.mock.calls).toEqual([['private'], ['private']]);
+  expect(guard.mock.calls.map(([id]) => id)).toEqual(['private', 'private']);
   expect(client.write.mock.calls.flat()).toEqual([connected, 'before', 'barrier']);
   registry.closeAll();
 });
@@ -264,7 +264,7 @@ it('orders scoped checks per registration, including disconnects while a guard i
   const slow = { write: vi.fn() };
   const fast = { write: vi.fn() };
   let release!: (allowed: boolean) => void;
-  const guard = vi.fn(() => new Promise<boolean>(resolve => { release = resolve; }));
+  const guard = vi.fn((_id: string, _signal: AbortSignal) => new Promise<boolean>(resolve => { release = resolve; }));
   registry.add(slow as never, guard);
   registry.add(fast as never, async () => true);
   registry.broadcast('public');
@@ -272,7 +272,10 @@ it('orders scoped checks per registration, including disconnects while a guard i
   registry.broadcastGraph('public', 'second');
   await vi.waitFor(() => expect(fast.write.mock.calls.flat()).toEqual([connected, 'public', 'first', 'second']));
   expect(guard).toHaveBeenCalledTimes(1);
+  const signal = guard.mock.calls[0][1];
+  expect(signal.aborted).toBe(false);
   registry.delete(slow as never);
+  expect(signal.aborted).toBe(true);
   registry.add(slow as never, async () => true);
   release(true);
   await Promise.resolve();
@@ -352,6 +355,10 @@ it('distinguishes invalid scope, authority outage, and a failed promotion read',
     confirmation: { outcome: 'unavailable', source: 'chain-proof' } } as never);
   const unavailable = await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {});
   expect(unavailable.status).toBe(503);
+  swm.mockResolvedValueOnce({ outcome: 'allowed' } as never).mockResolvedValueOnce({
+    outcome: 'unavailable', source: 'legacy-membership', error: new Error('metadata offline'),
+  } as never);
+  expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).status).toBe(503);
   swm.mockResolvedValueOnce({ outcome: 'denied' });
   expect(await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).toMatchObject({ status: 200, body: JSON.stringify({ events: [] }) });
   read.mockRejectedValueOnce(new Error('failed'));
