@@ -169,7 +169,7 @@ import {
   type WorkspaceAgentRecipientResolverInput,
   type WorkspaceSenderKeyEncryptInput, type DurableRootPromotionIdentity,
   type SharedMemoryPublicSnapshotStorageConfig, type WorkspacePublicSnapshotStore,
-  DEFAULT_REQUIRED_ACKS, assertionLifecycleAuthorCandidates, withKeyedLocks,
+  DEFAULT_REQUIRED_ACKS, assertionLifecycleAuthorCandidates,
 } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { join } from 'node:path';
@@ -797,7 +797,6 @@ export function mergeRfc64CatalogBootstrapsV1(
 }
 
 export class DKGAgent extends DKGAgentBase {
-  private readonly publicDraftPromotions = new Map<string, Promise<void>>();
   /** One store discovery pass is shared by concurrent peer-connect sessions. */
   private contextGraphStoreDiscoveryInFlight?: Promise<number>;
   /**
@@ -3738,7 +3737,7 @@ export class DKGAgent extends DKGAgentBase {
       operation: (cg: string, name: string, next: OfferRows, prior?: OfferRows) => Promise<T>): Promise<T> {
       const next = quads.map(row => ({ ...row }));
       const prior = previous?.map(row => ({ ...row }));
-      return withKeyedLocks(agent.publicDraftPromotions, [JSON.stringify([contextGraphId, name])], async () =>
+      return agent.publisher.withDraftPublication(contextGraphId, name, undefined, () =>
         operation(contextGraphId, name, next, prior));
     }
     return {

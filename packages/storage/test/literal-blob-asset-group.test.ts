@@ -72,5 +72,11 @@ it('keeps normalization rows one-to-one without creating or dereferencing synthe
     const normalized = await normalizeLiteralTerms(store, terms);
     expect([...normalized]).toEqual(terms.map(term => [term, term]));
     expect(await readdir(blobDir)).toEqual([]);
+    const graph = 'did:dkg:context-graph:normalization/_shared_memory';
+    await store.insert([{ graph, subject: 'urn:example', predicate: 'urn:value', object: term }]);
+    expect((await readdir(blobDir)).length).toBeGreaterThan(0);
+    const result = await store.query(`SELECT ?value WHERE { GRAPH <${graph}> { <urn:example> <urn:value> ?value } }`,
+      { source: 'storage.normalizeLiteralTerms' });
+    expect(result).toMatchObject({ type: 'bindings', bindings: [{ value: term }] });
   } finally { await store.close(); await rm(blobDir, { recursive: true, force: true }); }
 });

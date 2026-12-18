@@ -5,7 +5,7 @@ import {
   type AssertionSeal, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
 import type { AtomicWriteGuard, GraphManager, Quad, TripleStore } from '@origintrail-official/dkg-storage';
-import { decodeAssertionLifecycleRecord, matchesReservation, publicDraftFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
+import { decodeAssertionLifecycleRecord, matchesReservation, sharedLifecycleFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { isKnowledgeAssetWorkspaceHeadCorruptError, readWorkspaceHeadSnapshot } from './workspace-resolution.js';
 import { ASSERTION_NAMED_GRAPH_PREFIX, readAssertionScopedSnapshot } from './assertion-scoped-graphs.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
@@ -122,7 +122,7 @@ export async function activeSharedCopy(
     // archived candidate, a private payload mismatch, or a storage error.
     if (error instanceof SealPayloadMismatch && !shared.length && active.length === 1
       && active[0]!.seal.privateTripleCount === 0 && archive.role(selected.subject) === 'original') {
-      const { phase, swm } = publicDraftFacts(lifecycle);
+      const { phase, swm } = sharedLifecycleFacts(lifecycle);
       if (phase === 'created' && swm !== JSON.stringify(ethers.hexlify(active[0]!.seal.merkleRoot).slice(2))) return;
     }
     if (!isKnowledgeAssetWorkspaceHeadCorruptError(error)) throw error;

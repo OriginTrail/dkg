@@ -1,3 +1,4 @@
+import { isLiteralNormalization } from './normalize-literal-terms.js';
 import { dispatchSubjectProjection, type PreparedSubjectProjection } from './subject-projection.js';
 import { readGraphInventory, readGraphInventoryByPrefix, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import type { AtomicAssetReplacement } from './atomic-asset-group.js';
@@ -246,7 +247,7 @@ export class SharedMemoryLiteralBlobStore implements TripleStoreDecorator {
   async query(sparql: string, options?: QueryOptions): Promise<QueryResult> {
     // This graph-free VALUES table asks for the backend's lexical terms.
     // There is no stored object to expand or blob placeholder to hydrate.
-    if (options?.valuesOnly) return this.inner.query(sparql, options);
+    if (isLiteralNormalization(sparql, options)) return this.inner.query(sparql, options);
     const rewritten = this.rewriteLargeLiteralConstants(sparql);
     if (!rewritten) {
       const result = await this.inner.query(sparql, options);

@@ -102,8 +102,6 @@ export interface StorePressureSnapshot {
 export interface QueryOptions {
   /** Also return pre-hydration terms from the same read for atomic UPDATE guards. */
   includeStoredTerms?: boolean;
-  /** Graph-free VALUES query. Return lexical RDF terms without blob hydration. */
-  valuesOnly?: boolean;
   /** Internal durable membership fence: a catalog must have scanned after observing this revision. */
   graphInventoryRevision?: Readonly<{ key: string; revision: string }>;
   /** Wait for a due graph-catalog revalidation even when warm reads normally refresh in the background. */

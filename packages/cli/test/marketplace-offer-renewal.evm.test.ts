@@ -314,10 +314,26 @@ it.each(['wallet', 'peer'])('recovers a claimed promotion and confirms overlappi
     committed.push(Number(JSON.parse(read.bindings[0]!.v)));
     return result;
   });
-  const replace = vi.spyOn(agent.publisher, 'assertionReplacePublicDraft');
+  const stage = agent.publisher.assertionReplacePublicDraft.bind(agent.publisher);
+  let append: Promise<unknown> | undefined;
+  let finished = false;
+  const replace = vi.spyOn(agent.publisher, 'assertionReplacePublicDraft').mockImplementation(async (...args) => {
+    const result = await stage(...args);
+    if (!append) {
+      const price = offer(99).find(row => row.predicate.endsWith('#pricePerUnit'))!;
+      // The replacement's short lifecycle lock is released. Queue an append
+      // before promotion has a chance to read or finalize this draft.
+      append = agent.assertion.write(cg, name, [price], result)
+        .then(() => 'written', () => 'sealed').finally(() => { finished = true; });
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    return result;
+  });
   try {
     const first = publishOfferAsset(agent, cg, name, offer(21));
     await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1), { timeout: 10000 });
+    expect(append).toBeDefined();
+    expect(finished).toBe(false);
     const staged = replace.mock.calls.length;
     const replacement = agent.assertion.replacePublicDraft(cg, name, offer(22), offer(21));
     const later = offerAssetsIn(agent, cg, () => true).publish(name, offer(22), offer(21));
@@ -330,6 +346,7 @@ it.each(['wallet', 'peer'])('recovers a claimed promotion and confirms overlappi
     expect(replace).toHaveBeenCalledTimes(staged + 3);
     expect(two.kaId).toBe(one.kaId);
     expect(committed).toEqual([21, 22]);
+    await expect(append).resolves.toBe('sealed');
     expect((await agent.assertion.history(cg, name))?.reservedUal).toBe(reserved);
   } finally { release(); publish.mockRestore(); replace.mockRestore(); }
 }, 60_000);

@@ -117,8 +117,8 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
   }
   const sharedOrder = sourceLayer === 'swm' && !recovery ? sharedSealOrder(input.snapshot) : undefined;
   if (sharedOrder?.competing && !sharedOrder.active.length) {
-    const current = await input.verifyRecovery('mutable');
-    candidates = current ? [current.loadedSeal] : [];
+    recovery = await input.verifyRecovery('mutable');
+    candidates = recovery ? [recovery.loadedSeal] : [];
   } else if (sharedOrder) candidates = sharedOrder.candidates;
   // An opt-in retry is pinned to the current candidate. Never fall back to an
   // archived older source merely because a newer active seal has no SWM copy.
@@ -127,6 +127,9 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
     || ethers.hexlify(candidates[0].seal.merkleRoot).toLowerCase() !== input.recoverExact.merkleRoot)) {
     throw draftRecoveryError('WM_RECOVERY_SOURCE_UNAVAILABLE');
   }
+  // The selected SWM proof already contains the validated payload and
+  // the physical head and operation guards. Keep them through commit.
+  if (sourceLayer === 'swm' && recovery) return recovery;
   const loadedSeals = input.recoverExact ? candidates.slice(0, 1) : candidates;
   if (loadedSeals.length === 0) {
     throw Object.assign(new Error(
@@ -168,7 +171,7 @@ export async function resolveAssertionPullSource(input: PullSourceInput): Promis
       const candidatePayload = await layer.validate();
       // The source graph must still match at archival time, including SWM
       // pulls which have no independent VM confirmation guard.
-      guards = confirmationGuard ? [confirmationGuard, ...layer.guards] : layer.guards;
+      guards = [...(recovery?.guards ?? []), ...(confirmationGuard ? [confirmationGuard] : []), ...layer.guards];
       selectedSeal = loadedSeal;
       selectedScope = scope;
       validated = candidatePayload;

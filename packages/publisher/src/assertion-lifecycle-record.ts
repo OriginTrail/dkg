@@ -18,18 +18,24 @@ export const DRAFT_VM_BASE = 'http://dkg.io/ontology/draftVmBase';
 export const PUBLIC_DRAFT_STORED_RECEIPT = 'http://dkg.io/ontology/publicDraftStoredDigest';
 export const PUBLIC_DRAFT_RECEIPT = 'http://dkg.io/ontology/publicDraftDigest';
 
-/** Read a single exact value for each fact used in a replacement decision. */
-export function publicDraftFacts(record: AssertionLifecycleRecord) {
-  function single(predicate: string) {
-    const rows = record.bindings.filter(row => row.p === predicate);
-    if (rows.length > 1) throw new Error('Offer source does not match the confirmed VM version and reservation');
-    return rows[0]?.o;
-  }
-  const raw = single('http://dkg.io/ontology/state');
+function single(record: AssertionLifecycleRecord, predicate: string) {
+  const rows = record.bindings.filter(row => row.p === predicate);
+  if (rows.length > 1) throw new Error('Cannot verify confirmed VM or shared assertion with ambiguous lifecycle field ' + predicate);
+  return rows[0]?.o;
+}
+
+/** Reopening a shared seal needs no marketplace replacement receipt. */
+export function sharedLifecycleFacts(record: AssertionLifecycleRecord) {
+  const raw = single(record, 'http://dkg.io/ontology/state');
   const phase = raw === '"created"' ? 'created' : raw === '"promoted"' ? 'promoted'
     : raw === '"discarded"' ? 'discarded' : 'other';
-  return { phase, vm: single(VM_CURRENT_ASSERTION_PRED), swm: single(SWM_CURRENT_ASSERTION_PRED),
-    receipt: single(PUBLIC_DRAFT_RECEIPT), storedReceipt: single(PUBLIC_DRAFT_STORED_RECEIPT), vmBase: single(DRAFT_VM_BASE) } as const;
+  return { phase, swm: single(record, SWM_CURRENT_ASSERTION_PRED) } as const;
+}
+
+export function publicDraftFacts(record: AssertionLifecycleRecord) {
+  return { ...sharedLifecycleFacts(record), vm: single(record, VM_CURRENT_ASSERTION_PRED),
+    receipt: single(record, PUBLIC_DRAFT_RECEIPT), storedReceipt: single(record, PUBLIC_DRAFT_STORED_RECEIPT),
+    vmBase: single(record, DRAFT_VM_BASE) } as const;
 }
 
 export type DraftLifecycle = AssertionLifecycleRecord & (

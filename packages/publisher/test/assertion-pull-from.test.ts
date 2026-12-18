@@ -581,7 +581,16 @@ describe('rootless assertionPullFrom', () => {
       await expect(pull()).rejects.toMatchObject({ code: 'WM_DRAFT_CONFLICT' });
       expect(await publisher.assertionQuery(CG, NAME, AGENT)).toContainEqual(expect.objectContaining({ subject: ENTITY_2 }));
     } else {
+      const before = await publisher.assertionQuery(CG, NAME, AGENT);
+      expect(before.map(key)).toEqual(finalized.publicQuads.map(key));
       await expect(pull()).resolves.toMatchObject({ fromLayer: 'vm', seededPublic: 1 });
+      expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual(before);
+      const base = await store.query(`SELECT ?root ?pending WHERE { GRAPH <${contextGraphMetaUri(CG)}> {
+        <${assertionLifecycleUri(CG, AGENT, NAME)}> <${DKG}draftVmBase> ?root .
+        OPTIONAL { <${assertionLifecycleUri(CG, AGENT, NAME)}> <${DKG}draftVmBasePending> ?pending }
+      } }`);
+      expect(base).toMatchObject({ type: 'bindings', bindings: [{ root: JSON.stringify(finalized.merkleRoot.slice(2)) }] });
+      if (base.type === 'bindings') expect(base.bindings[0]?.pending).toBeUndefined();
       await expect(pull()).rejects.toMatchObject({ code: 'WM_DRAFT_CONFLICT' });
     }
   });
@@ -712,7 +721,28 @@ describe('rootless assertionPullFrom', () => {
         expect(String(shared.assertionVersion)).toBe('2');
         expect(new Set((await publisher.assertionQuery(CG, NAME, AGENT)).map(key))).toEqual(new Set(v2.publicQuads.map(key)));
         await publisher.assertionDiscard(CG, NAME, AGENT);
-      } else await interruptClear(publisher, store, 4);
+      } else {
+        await interruptClear(publisher, store, 4);
+        // The interrupted SWM proof authorizes the independent VM copy.
+        // A head change after verification must abort the archive as well.
+        const head = v1.kaUal + '#dkg-swm-head';
+        const swmMeta = new GraphManager(store).sharedMemoryMetaUri(CG);
+        const snapshot = () => store.query(`SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o }
+          FILTER(STRSTARTS(STR(?s), "${sealSubject}")) } ORDER BY ?g ?s ?p ?o`);
+        const before = await snapshot();
+        const apply = store.update.bind(store);
+        const stale = q(head, DKG + 'assertionVersion', '"999"', swmMeta);
+        const late = vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+          await store.insert([stale]);
+          return apply(...args);
+        });
+        try {
+          await expect(publisher.assertionPullFrom(CG, NAME, AGENT, 'vm')).rejects.toThrow(/archiv|changed|confirm/i);
+          expect(late).toHaveBeenCalledOnce();
+          expect(await snapshot()).toEqual(before);
+          expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual([]);
+        } finally { late.mockRestore(); await store.delete([stale]); }
+      }
     }
     const reopened = await publisher.assertionPullFrom(CG, NAME, AGENT, 'vm',
       action.endsWith('same-size edit') ? { onConflict: 'replace' } : undefined);

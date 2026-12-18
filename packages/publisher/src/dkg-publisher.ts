@@ -1577,6 +1577,14 @@ export class DKGPublisher implements Publisher {
     return withKeyedLocks(this.writeLocks, keys, fn);
   }
 
+  /** Serialize ordinary appends with staging, promotion and VM submission.
+   * Acquire this outer key before any short-lived lifecycle lock. */
+  withDraftPublication<T>(
+    contextGraphId: string, name: string, subGraphName: string | undefined, run: () => Promise<T>,
+  ): Promise<T> {
+    return this.withWriteLocks([JSON.stringify(['draft-publication', contextGraphId, subGraphName ?? '', name])], run);
+  }
+
   private withAssertionLifecycleWriteLock<T>(
     contextGraphId: string,
     name: string,
@@ -7624,7 +7632,7 @@ export class DKGPublisher implements Publisher {
       object: quad.object,
       graph: 'graph' in quad ? String(quad.graph ?? '') : '',
     })));
-    return this.withAssertionLifecycleWriteLock(
+    return this.withDraftPublication(contextGraphId, name, subGraphName, () => this.withAssertionLifecycleWriteLock(
       contextGraphId,
       name,
       agentAddress,
@@ -7636,7 +7644,7 @@ export class DKGPublisher implements Publisher {
         stableInput,
         subGraphName,
       ),
-    );
+    ));
   }
 
   private async assertionWriteUnlocked(
@@ -7716,7 +7724,7 @@ export class DKGPublisher implements Publisher {
     const stableInput = input.map((quad) => ({ ...quad }));
     assertNoKnowledgeAssetPayloadNamedGraphs(stableInput);
     rejectUserAuthoredProtocolMetadata(stableInput.map((quad) => ({ ...quad, graph: '' })));
-    return this.withAssertionLifecycleWriteLock(
+    return this.withDraftPublication(contextGraphId, name, subGraphName, () => this.withAssertionLifecycleWriteLock(
       contextGraphId,
       name,
       agentAddress,
@@ -7728,7 +7736,7 @@ export class DKGPublisher implements Publisher {
         stableInput,
         subGraphName,
       ),
-    );
+    ));
   }
 
   private async assertionWritePrivateUnlocked(
