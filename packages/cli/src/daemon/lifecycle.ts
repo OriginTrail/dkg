@@ -3085,7 +3085,7 @@ async function runDaemonInnerWithStartupOwnership(
   function emitMemoryGraphChanged(event: MemoryGraphChangedEvent) {
     if (!event.contextGraphId) return;
     const data = JSON.stringify({ ...event, timestamp: new Date().toISOString() });
-    void sseClients.broadcastGraph(event.contextGraphId, `event: memory_graph_changed\ndata: ${data}\n\n`);
+    void sseClients.broadcastGraph(event.contextGraphId, `event: memory_graph_changed\ndata: ${data}\n\n`, event.layers);
   }
   // A5: single generic `notification` SSE refresh for the bell pane. Fired
   // once per scoped notification write (join_* + assertion_activity) so the

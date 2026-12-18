@@ -268,11 +268,12 @@ it('suppresses only the unavailable graph and retries its refresh after authoriz
   vi.useFakeTimers();
   try {
     registry.add(client as never, graphStreamGuard(agent, OWNER));
-    registry.broadcastGraph(LOCAL_PRIVATE_CG, 'private promotion');
+    registry.broadcastGraph(LOCAL_PRIVATE_CG, 'private promotion', ['swm']);
+    registry.broadcastGraph(LOCAL_PRIVATE_CG, 'published', ['vm']);
     registry.broadcastGraph('other', 'other promotion');
     registry.broadcast('barrier');
     await vi.advanceTimersByTimeAsync(0);
-    expect(client.write.mock.calls.flat()).toEqual([connected, 'other promotion', 'barrier']);
+    expect(client.write.mock.calls.flat()).toEqual([connected, 'published', 'other promotion', 'barrier']);
     expect(client.end).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(30_000);
     expect(client.write.mock.calls.flat().at(-1)).toBe('private promotion');

@@ -51,7 +51,7 @@ it('keeps the newest 40 distinct operations at their share times without duplica
     const q = (predicate: string, object: string) => ({ subject: 'urn:op:' + n, graph: g, predicate, object });
     return [
       q(type, dkg + 'WorkspaceOperation'),
-      q('http://www.w3.org/ns/prov#wasAttributedTo', toAgentDid(authorAddress)),
+      q('http://www.w3.org/ns/prov#wasAttributedTo', toAgentDid('0x' + '55'.repeat(20))),
       ...(peer === null ? [] : [q(dkg + 'publisherPeerId', JSON.stringify(peer))]),
       q(dkg + 'publishedAt', JSON.stringify(time(n)) + '^^<http://www.w3.org/2001/XMLSchema#dateTime>'),
       ...(n === 39 ? [
@@ -201,6 +201,9 @@ it('isolates graph heads and retries inventory and bucket failures without a new
     vi.spyOn(persistence.swmAuthorInventory, 'readSwmAuthorInventoryRowV1')
       .mockReturnValueOnce({ sealDigest: 'allowed' } as never);
     await expect(observe()).rejects.toThrow('remote window unavailable');
+    vi.mocked(persistence.swmAuthorInventory.readSwmAuthorInventoryRowV1)
+      .mockImplementationOnce(() => { throw new Error('local inventory offline'); });
+    await expect(observe()).rejects.toThrow('local inventory offline');
     const expected = ['urn:dkg:catalog-promotion:allowed'];
     expect(await observe()).toEqual(expected);
     expect(await observe('other')).toEqual([]);
@@ -320,15 +323,33 @@ it('batches bounded subject reads across authors, isolates a store failure and d
   const controller = new AbortController();
   const entered = Promise.withResolvers<void>();
   const signals: AbortSignal[] = [];
+  const cleanup = Array.from({ length: 4 }, () => Promise.withResolvers<void>());
+  const drained: number[] = [];
   const pending = vi.fn((_sparql, opts) => new Promise((_resolve, reject) => {
+    const slot = signals.length;
     signals.push(opts.signal);
-    opts.signal?.addEventListener('abort', () => reject(opts.signal.reason), { once: true });
+    opts.signal?.addEventListener('abort', () => {
+      void cleanup[slot]!.promise.then(() => {
+        drained.push(slot);
+        reject(opts.signal.reason);
+      });
+    }, { once: true });
     if (signals.length === 4) entered.resolve();
   }));
   const reading = seals.readCatalogSeals({ query: pending } as never, requests, controller.signal);
   await entered.promise;
   expect(signals.every(signal => signal === controller.signal)).toBe(true);
-  controller.abort(new Error('disconnected'));
-  await expect(reading).rejects.toThrow('disconnected');
+  const reason = new Error('disconnected');
+  const settled = vi.fn();
+  const done = reading.finally(settled);
+  const rejected = expect(done).rejects.toBe(reason);
+  controller.abort(reason);
+  for (const index of [2, 0, 3]) cleanup[index]!.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(drained).toEqual([2, 0, 3]);
+  expect(settled).not.toHaveBeenCalled();
+  cleanup[1]!.resolve();
+  await rejected;
+  expect(drained).toEqual([2, 0, 3, 1]);
   expect(pending).toHaveBeenCalledTimes(4);
 });

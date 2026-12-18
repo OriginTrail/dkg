@@ -219,7 +219,8 @@ export async function readRenderedAuthorSealsV1(
       }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(4, batches.length) }, worker));
+  const settled = await Promise.allSettled(Array.from({ length: Math.min(4, batches.length) }, worker));
   signal?.throwIfAborted();
+  for (const result of settled) if (result.status === 'rejected') throw result.reason;
   return { seals: operations.map(op => decoded.get(op.subjectIri)), failures };
 }

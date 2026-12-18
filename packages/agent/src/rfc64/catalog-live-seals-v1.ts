@@ -45,7 +45,10 @@ export async function readRemoteCatalogSealsV1(
       return persistence.swmAuthorInventory.readSwmAuthorInventoryRowV1(
         computeSwmAuthorInventoryScopeDigestV1(lane), scope.authorAddress, payload.kaUal,
       )?.sealDigest !== row.sealDigest;
-    } catch { return false; }
+    } catch (error) {
+      failure ??= error ?? new Error('Local inventory unavailable');
+      return false;
+    }
   }
   // V1 inventory rows have no timestamp. Read unseen rows before considering
   // known candidates in newest-first order. Recheck live presence and local

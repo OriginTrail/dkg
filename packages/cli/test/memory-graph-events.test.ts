@@ -32,6 +32,9 @@
 //     internal argument the live HTTP surface does not expose (the write's
 //     outcome is asserted instead).
 
+import { writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { join } from 'node:path';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import {
   startLiveDaemon,
@@ -332,3 +335,29 @@ it('delivers private shared-memory events only to an authorized agent stream', a
     await stopLiveDaemon(daemon);
   }
 }, 90_000);
+
+it('closes the EventSource query-token stream on operator token rotation', async () => {
+  const node = await startLiveDaemon({ env: { DKG_AUTH_TOKEN: undefined }, extraConfig: { chain: { type: 'mock' } } });
+  let stream: EventStream | undefined;
+  try {
+    expect(node.token).toBeTruthy();
+    stream = await openEventStream(node, 'query');
+    const id = 'browser-events';
+    expect((await postJson(node, '/api/context-graph/create', { id, name: id })).status).toBeLessThan(300);
+    const draft = (name: string) => postJson(node, '/api/knowledge-assets', { contextGraphId: id, name });
+    expect((await draft('before')).status).toBeLessThan(300);
+    const frame = (f: { event: string; data: any }) => f.event === 'memory_graph_changed' && f.data.contextGraphId === id;
+    await stream.waitFor(frame);
+    const count = stream.events.filter(frame).length;
+    const rotated = randomBytes(32).toString('hex');
+    await writeFile(join(node.home, 'auth.token'), rotated + '\n');
+    expect((await postJson(node, '/api/query', {})).status).toBe(401);
+    node.token = rotated;
+    expect((await draft('after')).status).toBeLessThan(300);
+    await stream.closed;
+    expect(stream.events.filter(frame)).toHaveLength(count);
+  } finally {
+    stream?.close();
+    await stopLiveDaemon(node);
+  }
+}, 60_000);

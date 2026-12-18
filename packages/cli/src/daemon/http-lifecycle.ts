@@ -8,20 +8,20 @@ type GraphGuard = (id: string, signal: AbortSignal) => Promise<boolean | 'retry'
 export interface DaemonSseRegistry {
   readonly size: number;
   add(response: ServerResponse, canRead?: GraphGuard, credentialValid?: () => boolean): void;
-  broadcastGraph(id: string, message: string): void;
+  broadcastGraph(id: string, message: string, layers?: readonly string[]): void;
   delete(response: ServerResponse): void;
   broadcast(message: string): void;
   closeAll(): void;
 }
 
 export function createDaemonSseRegistry(): DaemonSseRegistry {
-  type Frame = { id?: string; message: string };
+  type Frame = { id?: string; message: string; retryKey?: string };
   type Registration = {
     canRead?: GraphGuard;
     credentialValid?: () => boolean;
     lifetime: AbortController;
     frames: Frame[];
-    pending: Map<string, string>;
+    pending: Map<string, Frame>;
     close: () => void;
     heartbeat?: ReturnType<typeof setInterval>;
   };
@@ -41,19 +41,19 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
   async function deliver(response: ServerResponse, registration: Registration) {
     const { frames, canRead } = registration;
     while (frames.length) {
-      const { id, message } = frames[0]!;
+      const frame = frames[0]!;
+      const { id, message, retryKey } = frame;
       let allowed = id === undefined;
       if (id !== undefined && canRead) {
         const { signal } = registration.lifetime;
         try {
           const result = await resolveWithinAbort(() => canRead(id, signal), signal);
-          // Do not end unrelated subscriptions on a transient authority
-          // outage. Coalesce refreshes per graph until the next heartbeat,
-          // where both credential and graph authorization are checked anew.
-          if (result === 'retry' && !signal.aborted && registration.pending.size < 128) {
-            registration.pending.set(id, message);
-          } else {
-            registration.pending.delete(id);
+          // A VM notification cannot replace a missed SWM refresh for
+          // the same graph. Coalesce only equivalent layer selections.
+          if (retryKey && !signal.aborted) {
+            if (result === 'retry') {
+              if (registration.pending.has(retryKey) || registration.pending.size < 128) registration.pending.set(retryKey, frame);
+            } else registration.pending.delete(retryKey);
           }
           allowed = result === true;
         } catch { allowed = false; }
@@ -81,19 +81,20 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
       frames.shift();
     }
   }
-  function enqueue(response: ServerResponse, registration: Registration, message: string, id?: string) {
+  function enqueue(response: ServerResponse, registration: Registration, message: string, id?: string, retryKey?: string) {
     if (id !== undefined && !registration.canRead) return;
     if (registration.frames.length >= 128) {
       retire(response, registration, true);
       return;
     }
-    const count = registration.frames.push({ id, message });
+    const count = registration.frames.push({ id, message, retryKey });
     if (count === 1) void deliver(response, registration);
   }
   return {
     get size() { return responses.size; },
-    broadcastGraph(id, message) {
-      for (const [response, registration] of responses) enqueue(response, registration, message, id);
+    broadcastGraph(id, message, layers) {
+      const retryKey = JSON.stringify([id, layers?.slice().sort() ?? message]);
+      for (const [response, registration] of responses) enqueue(response, registration, message, id, retryKey);
     },
     add(response, canRead, credentialValid) {
       const existing = responses.get(response);
@@ -106,10 +107,10 @@ export function createDaemonSseRegistry(): DaemonSseRegistry {
         // bypass the ordered queue while waiting for a guard or drain.
         if (registration.frames.length) return;
         enqueue(response, registration, ': heartbeat\n\n');
-        for (const [id, message] of registration.pending) {
+        for (const [key, { id, message }] of registration.pending) {
           if (registration.frames.length >= 128 || registration.lifetime.signal.aborted) break;
-          registration.pending.delete(id);
-          enqueue(response, registration, message, id);
+          registration.pending.delete(key);
+          enqueue(response, registration, message, id, key);
         }
       }, 30_000);
       registration.heartbeat.unref?.();

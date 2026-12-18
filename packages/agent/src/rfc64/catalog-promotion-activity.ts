@@ -106,7 +106,9 @@ export async function readPeerPromotions(
   // An operation is the primary activity. A catalog can only fill an
   // absent assertion, never collapse distinct operations of the same KA.
   const published = new Set<string>();
-  const identity = (author: string, ual: string, version: string) => JSON.stringify([author, ual, version]);
+  // UALs already identify the author. A workspace operation may have
+  // been relayed by a different signer from the catalog seal's writer.
+  const identity = (ual: string, version: string) => JSON.stringify([ual, version]);
   for (const row of result.bindings ?? []) {
     const eventUri = term(row.op);
     const subjectUri = term(row.subject);
@@ -114,7 +116,7 @@ export async function readPeerPromotions(
     const publishedAt = term(row.ts);
     if (!eventUri || !subjectUri || !agentUri || !Number.isFinite(Date.parse(publishedAt))) continue;
     if (!term(row.subGraph) && term(row.kaCount) === '1' && term(row.versionCount) === '1') {
-      published.add(identity(agentUri, term(row.ual), term(row.version)));
+      published.add(identity(term(row.ual), term(row.version)));
     }
     events.set(eventUri, { eventUri, subjectUri, agentUri, publishedAt, kind: 'promoted', subGraph: term(row.subGraph) || undefined });
   }
@@ -123,13 +125,13 @@ export async function readPeerPromotions(
     let denied = false;
     const candidates = await readRemoteCatalogSealsV1(persistence, agent.store, contextGraphId, signal,
       async batch => {
-        const key = ({ scope, payload }: typeof batch[number]) =>
-          identity(toAgentDid(scope.authorAddress), payload.kaUal, String(payload.assertionVersion));
+        const key = ({ payload }: typeof batch[number]) =>
+          identity(payload.kaUal, String(payload.assertionVersion));
         const unmatched = batch.filter(entry => !published.has(key(entry)));
         if (!unmatched.length || (result.bindings?.length ?? 0) < 40) return unmatched;
         const matches = await workspace(unmatched.map(({ payload }) => payload.kaUal));
         if (!matches) { denied = true; throw new QueryAccessDeniedError(); }
-        const older = new Set(matches.bindings?.map(row => identity(term(row.agent), term(row.ual), term(row.version))));
+        const older = new Set(matches.bindings?.map(row => identity(term(row.ual), term(row.version))));
         return unmatched.filter(entry => !older.has(key(entry)));
       }).catch(error => {
         signal?.throwIfAborted();
@@ -139,7 +141,7 @@ export async function readPeerPromotions(
     if (denied) return [];
     for (const { scope, row, payload } of candidates) {
       const agentUri = toAgentDid(scope.authorAddress);
-      if (published.has(identity(agentUri, payload.kaUal, String(payload.assertionVersion)))) continue;
+      if (published.has(identity(payload.kaUal, String(payload.assertionVersion)))) continue;
       const eventUri = 'urn:dkg:catalog-promotion:' + row.sealDigest;
       // A successor reissues the whole head. Never re-date older assets to
       // its issuance time or to the time the receiver happened to replay it.
