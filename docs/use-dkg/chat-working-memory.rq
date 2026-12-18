@@ -7,10 +7,12 @@ SELECT ?turn ?user (COALESCE(?final, ?original) AS ?reply) WHERE {
     ?turn a dkg:ChatTurn ; schema:isPartOf ?session ;
       dkg:hasUserMessage ?u ; dkg:hasAssistantMessage ?a .
     OPTIONAL {
-      ?turn schema:isPartOf ?session ; dkg:hasUserMessage ?u ; dkg:hasAssistantMessage ?a .
-      FILTER NOT EXISTS { ?turn schema:isPartOf ?other . FILTER(?other != ?session) }
-      FILTER NOT EXISTS { ?turn dkg:hasUserMessage ?otherU . FILTER(?otherU != ?u) }
-      FILTER NOT EXISTS { ?turn dkg:hasAssistantMessage ?otherA . FILTER(?otherA != ?a) }
+      {
+        SELECT ?turn WHERE {
+          ?turn schema:isPartOf ?s ; dkg:hasUserMessage ?question ; dkg:hasAssistantMessage ?answer .
+        } GROUP BY ?turn
+          HAVING (COUNT(DISTINCT ?s) = 1 && COUNT(DISTINCT ?question) = 1 && COUNT(DISTINCT ?answer) = 1)
+      }
       ?transition a dkg:ChatTurnPersistenceTransition ; dkg:updatesTurn ?turn ;
         dkg:persistenceState "stored" ; dkg:assistantReply ?final ; schema:dateCreated ?at .
       FILTER NOT EXISTS {

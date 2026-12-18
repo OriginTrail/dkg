@@ -96,7 +96,18 @@ import {
   runForegroundSupervisor,
 } from '../cli-supervisor.js';
 
-function printBindings(bindings: readonly Record<string, unknown>[]) {
+type BindingRow = Record<string, string>;
+
+function remoteBindings(raw: string): BindingRow[] | undefined {
+  try {
+    const rows: unknown = JSON.parse(raw);
+    if (Array.isArray(rows) && rows.every(row => row && typeof row === 'object' && !Array.isArray(row)
+      && Object.values(row).every(value => typeof value === 'string'))) return rows;
+  } catch { /* Keep unknown response formats visible to the caller. */ }
+  return undefined;
+}
+
+function printBindings(bindings: readonly BindingRow[]) {
   if (bindings.length === 0) {
     console.log('No results.');
     return;
@@ -105,7 +116,7 @@ function printBindings(bindings: readonly Record<string, unknown>[]) {
   const columns = new Map<string, number>();
   for (const row of bindings) {
     for (const [key, value] of Object.entries(row)) {
-      columns.set(key, Math.max(columns.get(key) ?? key.length, stripQuotes(String(value ?? '')).length));
+      columns.set(key, Math.max(columns.get(key) ?? key.length, stripQuotes(value).length));
     }
   }
   const keys = [...columns.keys()];
@@ -115,7 +126,7 @@ function printBindings(bindings: readonly Record<string, unknown>[]) {
   console.log(header);
   console.log(widths.map((w: number) => '─'.repeat(w)).join('  '));
   for (const row of bindings) {
-    const line = keys.map((k, i) => (Object.hasOwn(row, k) ? stripQuotes(String(row[k] ?? '')) : '').padEnd(widths[i])).join('  ');
+    const line = keys.map((k, i) => (Object.hasOwn(row, k) ? stripQuotes(row[k]) : '').padEnd(widths[i])).join('  ');
     console.log(line);
   }
   console.log(`\n${bindings.length} row(s)`);
@@ -311,13 +322,9 @@ program
           console.log(uri);
         }
       } else if (response.bindings) {
-        try {
-          const bindings = JSON.parse(response.bindings);
-          if (!Array.isArray(bindings)) throw new Error('Expected binding rows');
-          printBindings(bindings);
-        } catch {
-          console.log(response.bindings);
-        }
+        const rows = remoteBindings(response.bindings);
+        if (rows) printBindings(rows);
+        else console.log(response.bindings);
       } else {
         console.log('No results.');
       }

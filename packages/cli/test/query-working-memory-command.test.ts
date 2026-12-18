@@ -57,3 +57,18 @@ it.each(['query', 'query-remote'])('%s renders late bindings without inheriting 
     expect(lines).toContainEqual(expect.stringMatching(/^old\s+urn:turn:42\s+owned\s*$/));
   } finally { vi.restoreAllMocks(); }
 });
+
+it.each(['[42]', '[null]', '[[]]', '[{"bad":42}]', '{}', 'plain text'])('preserves unrecognized remote data %s', async bindings => {
+  const client = new ApiClient(9200, 'caller');
+  vi.spyOn(ApiClient, 'connect').mockResolvedValue(client);
+  vi.spyOn(client, 'queryRemote').mockResolvedValue({
+    status: 'OK', operationId: 'test', truncated: false, resultCount: 1, bindings,
+  });
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const program = new Command().exitOverride();
+    registerKnowledgeCommands(program);
+    await program.parseAsync(['node', 'dkg', 'query-remote', 'peer', '--context-graph', 'agent-context', '-q', 'SELECT * WHERE {}']);
+    expect(log.mock.calls).toEqual([[bindings]]);
+  } finally { vi.restoreAllMocks(); }
+});

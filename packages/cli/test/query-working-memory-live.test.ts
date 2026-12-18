@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { delimiter, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import type { QueryOptions } from '../src/query-options.js';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -63,8 +61,8 @@ function read(who: DaemonClient, subject: string, scope: Scope) {
   return select(who, graph, `SELECT ?p ?o WHERE { <${subject}> ?p ?o }`, scope);
 }
 
-// Exercise the checked-in examples unchanged. The temporary executable
-// records invocation without logging argv or bearer tokens.
+// Execute the actual fences. Record invocation without argv or credentials.
+const called = 'guide-called-cli';
 async function guideExample(example: 'operator' | 'agent', token?: string) {
   const root = resolve(import.meta.dirname, '../../..');
   const guide = readFileSync(join(root, 'docs/use-dkg/publish-and-query.md'), 'utf8');
@@ -73,24 +71,10 @@ async function guideExample(example: 'operator' | 'agent', token?: string) {
   const snippet = parts.length === 2 ? /^\s*```sh\n([\s\S]*?)\n```/.exec(parts[1]!)?.[1] : undefined;
   if (!snippet) throw new Error('Missing or duplicate Working Memory example ' + example);
   expect(existsSync(join(daemon.home, 'auth.token'))).toBe(true);
-  const dir = await mkdtemp(join(tmpdir(), 'dkg-guide-'));
-  const marker = join(dir, 'called');
-  try {
-    await writeFile(join(dir, 'dkg'), '#!/bin/sh\n: > "$DKG_TEST_CALLED"\nexec node "$DKG_TEST_ENTRY" "$@"\n', { mode: 0o700 });
-    const env = { ...process.env, DKG_HOME: daemon.home, DKG_API_PORT: String(daemon.apiPort),
-      DKG_TEST_ENTRY: resolve(import.meta.dirname, '../dist/cli.js'), DKG_TEST_CALLED: marker,
-      PATH: dir + delimiter + process.env.PATH, AGENT_TOKEN: token,
-      DKG_AUTH_TOKEN: example === 'operator' ? daemon.token ?? undefined : undefined };
-    const run = promisify(execFile)('sh', ['-c', snippet], { cwd: root, env, timeout: 30_000 });
-    if (example === 'agent' && !token?.trim()) {
-      await expect(run).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('Set AGENT_TOKEN') });
-      expect(existsSync(marker)).toBe(false);
-      return '';
-    }
-    const { stdout } = await run;
-    expect(existsSync(marker)).toBe(true);
-    return stdout;
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  const env = { ...process.env, DKG_HOME: daemon.home, DKG_API_PORT: String(daemon.apiPort),
+    DKG_TEST_ENTRY: resolve(import.meta.dirname, '../dist/cli.js'), AGENT_TOKEN: token, DKG_AUTH_TOKEN: undefined };
+  const wrapper = `dkg() { echo ${called} >&2; node "$DKG_TEST_ENTRY" "$@"; }`;
+  return promisify(execFile)('sh', ['-c', wrapper + '\n' + snippet], { cwd: root, env, timeout: 30_000 });
 }
 
 it('reads a completed chat reply through HTTP and the built CLI file command', async () => {
@@ -105,7 +89,8 @@ it('reads a completed chat reply through HTTP and the built CLI file command', a
   const rows = (await select(daemon, 'agent-context', documentedChatQuery, { view }))
     .filter(row => row.user === JSON.stringify(userMessage));
   expect(rows.map(row => row.reply)).toEqual([JSON.stringify(assistantReply)]);
-  const stdout = await guideExample('operator');
+  const { stdout, stderr } = await guideExample('operator');
+  expect(stderr).toContain(called);
   expect(stdout.split('\n').filter(line => line.includes(userMessage))).toEqual([expect.stringContaining(assistantReply)]);
 }, 45_000);
 
@@ -145,10 +130,13 @@ describe('registered agent drafts', () => {
   });
 
   it('prints the second agent’s draft through the real CLI client', async () => {
-    const stdout = await guideExample('agent', bob.token);
-    await guideExample('agent');
-    await guideExample('agent', '  \t ');
-    await guideExample('agent', '\u00a0\u2003\ufeff');
+    const { stdout, stderr } = await guideExample('agent', bob.token);
+    expect(stderr).toContain(called);
+    for (const blank of [undefined, '  \t ', '\u00a0\u2003\ufeff']) {
+      const run = guideExample('agent', blank);
+      await expect(run).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('Set AGENT_TOKEN') });
+      await expect(run).rejects.toMatchObject({ stderr: expect.not.stringContaining(called) });
+    }
     expect(stdout.trim().split(/\r?\n/).map(line => line.trim())).toContain('second');
     expect(stdout).toContain('1 row(s)');
   }, 45_000);
