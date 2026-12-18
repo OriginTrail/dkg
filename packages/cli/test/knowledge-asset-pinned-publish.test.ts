@@ -10,7 +10,8 @@ import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME } from './_help
 
 describe('signed creation through pinned publication', () => {
   const { startWith, postRoot, post } = createKnowledgeAssetRouteHarness();
-  it.each([true, false])('keeps a signed commitment and rejects same-slot substitutions (agent token %s)', async scoped => {
+  it.each([[true, true], [true, false], [false, true], [false, false]])(
+    'keeps the signed commitment (agent token %s, atomic share %s)', async (scoped, atomic) => {
     // Each request sequence owns its chain state, including the publisher's grant.
     const operator = ethers.Wallet.createRandom();
     const chain = new MockChainAdapter('mock:31337', operator.address);
@@ -41,6 +42,8 @@ describe('signed creation through pinned publication', () => {
       merkleRoot: computeFlatKCRootV10(quads, []), kas: [],
     });
     await startWith({ create: agent.assertion.create.bind(agent.assertion), history: agent.assertion.history.bind(agent.assertion),
+      promote: agent.assertion.promote.bind(agent.assertion),
+      prepareDurableShare: agent.assertion.prepareDurableShare.bind(agent.assertion),
       write: agent.assertion.write.bind(agent.assertion), finalize: agent.assertion.finalize.bind(agent.assertion) },
       { resolveAgentByToken: (token: string) => token === 'pinned' ? wallet.address : undefined,
         publishFromFinalizedAssertion: agent.publishFromFinalizedAssertion.bind(agent) },
@@ -57,7 +60,7 @@ describe('signed creation through pinned publication', () => {
     expect(prior.body.authorDigest).toBe(ethers.TypedDataEncoder.hash(previous.domain, previous.types, previous.message));
     await agent.assertion.discard(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address });
     const signed = { contextGraphId: CG_ID, preSignedAuthorAttestation };
-    const created = await postRoot({ ...signed, name: ASSERTION_NAME, quads });
+    const created = await postRoot({ ...signed, name: ASSERTION_NAME, quads, alsoShareSwm: atomic });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     const expectedAuthorDigest = created.body.authorDigest;
     expect(expectedAuthorDigest).toBe(ethers.TypedDataEncoder.hash(typed.domain, typed.types, typed.message));
@@ -74,15 +77,19 @@ describe('signed creation through pinned publication', () => {
       expect(competing.status, JSON.stringify(competing.body)).toBe(201);
       expect(competing.body.authorDigest).not.toBe(expectedAuthorDigest);
     }
-    const conflict = await post('wm/finalize', { ...signed, preSignedAuthorAttestation: {
-      ...preSignedAuthorAttestation, signature: { ...preSignedAuthorAttestation.signature, r: ethers.ZeroHash },
-    } });
-    expect(conflict, JSON.stringify(conflict.body)).toMatchObject({ status: 409, body: { code: 'AUTHOR_ATTESTATION_CONFLICT' } });
-    const retry = await post('wm/finalize', { ...signed, preSignedAuthorAttestation: {
-      ...preSignedAuthorAttestation, address: wallet.address.toLowerCase(),
-    } });
-    expect(retry, JSON.stringify(retry.body)).toMatchObject({ status: 200, body: { eip712Digest: expectedAuthorDigest } });
-    await agent.assertion.promote(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address });
+    if (!atomic) {
+      const conflict = await post('wm/finalize', { ...signed, preSignedAuthorAttestation: {
+        ...preSignedAuthorAttestation, signature: { ...preSignedAuthorAttestation.signature, r: ethers.ZeroHash },
+      } });
+      expect(conflict, JSON.stringify(conflict.body)).toMatchObject({ status: 409, body: { code: 'AUTHOR_ATTESTATION_CONFLICT' } });
+      const retry = await post('wm/finalize', { ...signed, preSignedAuthorAttestation: {
+        ...preSignedAuthorAttestation, address: wallet.address.toLowerCase(),
+      } });
+      expect(retry, JSON.stringify(retry.body)).toMatchObject({ status: 200, body: { eip712Digest: expectedAuthorDigest } });
+      await agent.assertion.promote(CG_ID, ASSERTION_NAME, { agentAddress: wallet.address });
+    } else {
+      expect(created.body.swmShared).toBe(true);
+    }
     const publish = { contextGraphId: CG_ID, selectedAuthorAgentAddress: wallet.address, expectedAuthorDigest };
     const denied = await post('vm/publish-pinned', { ...publish, expectedAuthorDigest: prior.body.authorDigest });
     expect(denied, JSON.stringify(denied.body)).toMatchObject({ status: 409, body: { code: 'PUBLISH_INTENT_STALE' } });
@@ -90,6 +97,9 @@ describe('signed creation through pinned publication', () => {
     const published = await post('vm/publish-pinned', publish);
     expect(published.status, JSON.stringify(published.body)).toBe(200);
     expect(submit).toHaveBeenCalledOnce();
+    expect(submit.mock.calls[0][2]?.precomputedAttestation).toMatchObject({
+      reservedKaId, signature: { r: ethers.getBytes(sig.r), vs: ethers.getBytes(sig.yParityAndS) },
+    });
     expect(submit.mock.calls[0][2]?.precomputedAttestation?.authorAddress.toLowerCase()).toBe(wallet.address.toLowerCase());
   }, 90_000);
 });

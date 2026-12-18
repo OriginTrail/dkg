@@ -31,7 +31,7 @@ import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { ethers } from 'ethers';
 import { runKaPublishLifecycle, type KaPublishOptions, type CliResult, type PublishResult } from '../../packages/cli/test/_helpers/ka-publish-lifecycle.js';
-export { KaPublishCommandError, resumeKaPublish, type KaPublishIntent, parseLastJsonBlock, type CliResult, type PublishResult } from '../../packages/cli/test/_helpers/ka-publish-lifecycle.js';
+export { KaPublishCommandError, prepareKaPublish, resumeKaPublish, type KaPublishIntent, parseLastJsonBlock, type CliResult, type PublishResult } from '../../packages/cli/test/_helpers/ka-publish-lifecycle.js';
 import { contractInterface, findReceiptEvent, type TrackedContractName } from './contracts.js';
 import { AUTHORITY_CODE, askWithAuthorityRetry } from '../../scripts/lib/qa/authority-retry.mjs';
 import { selectBindings, type SparqlBindingCell } from './select-response.js';

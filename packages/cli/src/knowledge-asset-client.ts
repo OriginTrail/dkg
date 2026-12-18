@@ -281,6 +281,9 @@ export class KnowledgeAssetClient {
       & KnowledgeAssetFinalizedPublishOptions & { expectedAuthorDigest?: string },
   ): Promise<KnowledgeAssetPublishResponse> {
     const { subGraphName, selectedAuthorAgentAddress, expectedAuthorDigest, ...finalizedOptions } = options ?? {};
+    if (options && 'expectedAuthorDigest' in options && expectedAuthorDigest === undefined) {
+      throw new TypeError('expectedAuthorDigest was supplied without a value. Refusing ordinary publication.');
+    }
     const publishOptions = finalizedPublishOptionsPayload(finalizedOptions);
     // Old daemons ignore unknown JSON fields. Never let a pinned call reach their ordinary publish handler.
     const verb = expectedAuthorDigest === undefined ? 'publish' : 'publish-pinned';

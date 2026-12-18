@@ -86,6 +86,20 @@ export async function runKaPublishLifecycle(
   cwd: string, contextGraphId: string, inputFile: string, opts: KaPublishOptions = {},
   signal?: AbortSignal,
 ): Promise<PublishResult> {
+  const intent = await prepareKaPublish(runCli, cwd, contextGraphId, inputFile, opts, signal);
+  if (signal?.aborted) {
+    throw new KaPublishCommandError('publish', intent.kaName, { code: -1, stdout: '', stderr: '' },
+      intent, 'not-submitted', signal.reason);
+  }
+  return resumeKaPublish(runCli, intent);
+}
+
+/** Stage and share once. The returned command can be inspected before submission. */
+export async function prepareKaPublish(
+  runCli: (args: string[]) => Promise<CliResult>,
+  cwd: string, contextGraphId: string, inputFile: string, opts: KaPublishOptions = {},
+  signal?: AbortSignal,
+): Promise<KaPublishIntent> {
   signal?.throwIfAborted();
   if ('extraArgs' in opts || 'createArgs' in opts || 'publishArgs' in opts) throw new Error('Use typed options for graph scope');
   if (opts.subGraphName !== undefined && !opts.subGraphName.trim()) throw new Error('Empty subgraph name');
@@ -114,16 +128,11 @@ export async function runKaPublishLifecycle(
       throw new Error('Signed create did not return an author digest. Refusing to publish.');
     publishArgs.push('--expected-author-digest', authorDigest);
   }
-  const intent = Object.freeze({
+  return Object.freeze({
     kaName,
     args: Object.freeze(['ka', 'publish', kaName, '--context-graph-id', contextGraphId, ...scope, ...publishArgs, '--json']),
     ...(attestation && { reservedKaId: BigInt(attestation.reservedKaId) }),
   });
-  if (signal?.aborted) {
-    throw new KaPublishCommandError('publish', kaName, { code: -1, stdout: '', stderr: '' },
-      intent, 'not-submitted', signal.reason);
-  }
-  return resumeKaPublish(runCli, intent);
 }
 
 /** After an unknown outcome, inspect the reservation before explicitly retrying. */

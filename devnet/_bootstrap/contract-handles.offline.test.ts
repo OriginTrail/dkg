@@ -83,19 +83,25 @@ it('routes asset storage and ordinary contracts to the correct Hub registry', as
   const rss = '0x' + '55'.repeat(20);
   const configured = '0x' + '33'.repeat(20);
   const calls: string[] = [];
+  let deployed = false;
+  const graphs = '0x' + '66'.repeat(20);
+  const waiver = '0x' + '99'.repeat(20);
   const destinations: string[] = [];
   vi.spyOn(provider, 'call').mockImplementation(async tx => {
     destinations.push(String(tx.to));
     const parsed = hub.parseTransaction({ data: String(tx.data) })!;
     const key = parsed.name + '/' + parsed.args[0];
     calls.push(key);
-    if (key === 'getContractAddress/ContextGraphWaiverStorage') throw new Error('optional contract not deployed');
+    if (key === 'getContractAddress/ContextGraphWaiverStorage') {
+      if (!deployed) throw new Error('optional contract not deployed');
+      return ethers.zeroPadValue(waiver, 32);
+    }
     if (key === 'getContractAddress/EpochStorageV8') return ethers.zeroPadValue(epoch, 32);
     const address = key === 'getAssetStorageAddress/DKGKnowledgeAssets' ? assets
       : key === 'getContractAddress/Token' ? token
       : key === 'getContractAddress/DKGPublishingConvictionNFT' ? nft
       : key === 'getContractAddress/RandomSamplingStorage' ? rss
-      : key === 'getContractAddress/ContextGraphs' ? ethers.ZeroAddress
+      : key === 'getContractAddress/ContextGraphs' ? (deployed ? graphs : ethers.ZeroAddress)
       : '0x' + '88'.repeat(20);
     return ethers.zeroPadValue(address, 32);
   });
@@ -128,6 +134,11 @@ it('routes asset storage and ordinary contracts to the correct Hub registry', as
     expect(incompatible.decodeFunctionResult('getContractAddress', ethers.zeroPadValue(token, 32))[0]).not.toBe(token);
     expect(calls.filter(key => key.startsWith('getAssetStorageAddress/'))).toEqual(['getAssetStorageAddress/DKGKnowledgeAssets']);
     expect(calls).not.toContain('getContractAddress/DKGKnowledgeAssets');
+    deployed = true;
+    const loaded = await loadContractAddresses(provider, configured);
+    const linked = { provider, addrs: loaded.addrs };
+    expect(await contractAt(linked, 'ContextGraphs').getAddress()).toBe(graphs);
+    expect(await contractAt(linked, 'ContextGraphWaiverStorage').getAddress()).toBe(waiver);
   } finally { provider.destroy(); }
 });
 

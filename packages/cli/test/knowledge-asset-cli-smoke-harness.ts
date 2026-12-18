@@ -352,6 +352,21 @@ export async function runCli(args: string[], { env, signal }: CliInvocation): Pr
   return execFileAsync(process.execPath, [CLI_ENTRY, ...args], { env, signal });
 }
 
+// A numeric child exit is a command result. Aborts, signals and launch
+// errors have no such result and must keep their original cause.
+export async function runPackagedStep(args: string[], invocation: CliInvocation) {
+  try {
+    return { ...await runCli(args, invocation), code: 0 };
+  } catch (cause) {
+    if (cause instanceof Error && 'code' in cause && typeof cause.code === 'number'
+      && 'stdout' in cause && typeof cause.stdout === 'string'
+      && 'stderr' in cause && typeof cause.stderr === 'string') {
+      return { code: cause.code, stdout: cause.stdout, stderr: cause.stderr };
+    }
+    throw cause;
+  }
+}
+
 export async function runCliInProcess(args: string[], { env, signal }: CliInvocation): Promise<{ stdout: string; stderr: string }> {
   signal.throwIfAborted();
   let stdout = '';

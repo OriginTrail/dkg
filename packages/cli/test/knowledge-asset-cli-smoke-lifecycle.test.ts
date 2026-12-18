@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { join } from 'node:path';
-import { KaPublishCommandError, resumeKaPublish, runKaPublishLifecycle } from './_helpers/ka-publish-lifecycle.js';
+import { KaPublishCommandError, prepareKaPublish, resumeKaPublish, runKaPublishLifecycle } from './_helpers/ka-publish-lifecycle.js';
 import {
   openSmokeEnvironment,
   PRE_SIGNED_AUTHOR_ATTESTATION,
-  runCli as runPackagedCli,
+  runCli as runPackagedCli, runPackagedStep, PENDING_OBLIGATION,
   runCliInProcess as runCli,
   testInvocation,
   type SmokeCall,
@@ -29,8 +29,9 @@ describe.sequential('knowledge-asset CLI smoke', () => {
   it('publishes the signed author’s seal when the same name also has a default seal', async () => {
     calls = [];
     const invocation = testInvocation(dkgHome, smokeApiPort);
-    const result = await runKaPublishLifecycle(
-      async args => ({ ...await runPackagedCli(args, invocation), code: 0 }),
+    const invoke = (args: string[]) => runPackagedStep(args, invocation);
+    const intent = await prepareKaPublish(
+      invoke,
       dkgHome, 'attested', join(dkgHome, 'paper.nt'), {
         kaName: 'paper', subGraphName: 'notes', preSignedAuthorAttestation: join(dkgHome, 'attestation.json'),
       }, invocation.signal);
@@ -38,6 +39,9 @@ describe.sequential('knowledge-asset CLI smoke', () => {
       name: 'paper', contextGraphId: 'attested', subGraphName: 'notes', alsoShareSwm: true,
       preSignedAuthorAttestation: PRE_SIGNED_AUTHOR_ATTESTATION,
     });
+    expect(calls.some(call => call.url.endsWith('/vm/publish-pinned'))).toBe(false);
+    expect(intent.reservedKaId).toBe(BigInt(PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId));
+    const result = await resumeKaPublish(invoke, intent);
     expect(calls.find(call => call.url.endsWith('/vm/publish-pinned'))?.body).toMatchObject({
       expectedAuthorDigest: '0x' + '77'.repeat(32),
       contextGraphId: 'attested', subGraphName: 'notes', selectedAuthorAgentAddress: PRE_SIGNED_AUTHOR_ATTESTATION.address,
@@ -45,6 +49,18 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     expect(result).toMatchObject({
       kaId: BigInt(PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId), status: 'confirmed', txHash: '0x' + 'ab'.repeat(32),
     });
+  }, 60_000);
+
+  it('preserves the packaged recovery JSON and exit status after a confirmed transaction', async () => {
+    const invocation = testInvocation(dkgHome, smokeApiPort);
+    const failure = await runKaPublishLifecycle(args => runPackagedStep(args, invocation),
+      dkgHome, 'pending-obligation', join(dkgHome, 'paper.nt'), { kaName: 'paper' }, invocation.signal)
+      .catch((error: unknown) => error);
+    if (!(failure instanceof KaPublishCommandError)) throw failure;
+    expect(failure.step).toBe('publish');
+    expect(failure.code).toBe(1);
+    expect(JSON.parse(failure.stdout)).toEqual(PENDING_OBLIGATION);
+    expect(failure.stderr).toContain('observation');
   }, 60_000);
 
   it('refuses signed publication when an older daemon omits the digest', async () => {

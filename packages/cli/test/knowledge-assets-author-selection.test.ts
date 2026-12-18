@@ -80,6 +80,10 @@ describe('knowledge asset author-selection', () => {
         throw new Error('404 unknown verb');
       });
       const client = new KnowledgeAssetClient({ post: legacyPost, get: vi.fn(), postForm: vi.fn(), del: vi.fn() });
+      const created: { authorDigest?: string } = {};
+      await expect(client.knowledgeAssetPublish(CG_ID, ASSERTION_NAME, { expectedAuthorDigest: created.authorDigest }))
+        .rejects.toThrow('expectedAuthorDigest');
+      expect(legacyPost).not.toHaveBeenCalled();
       const pin = { expectedAuthorDigest: '0x' + 'ab'.repeat(32) };
       await expect(client.knowledgeAssetPublish(CG_ID, ASSERTION_NAME, pin)).rejects.toThrow('404');
       expect(legacyPost).toHaveBeenCalledTimes(1);
