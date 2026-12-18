@@ -79,7 +79,7 @@ export async function readPeerPromotions(
     const authority = await agent.resolveContextGraphReadAuthority(contextGraphId, {
       callerAgentAddress, signal, allowSubscriptionFallback: false, authorityReadMode: 'finalized-index',
     });
-    return admitScopedSharedMemoryRead(agent, contextGraphId, authority, callerAgentAddress, signal);
+    return admitScopedSharedMemoryRead(agent, contextGraphId, authority, callerAgentAddress, signal, true);
   };
   if (!contextGraphId || !await admitted()) return [];
   const result = await agent.query(peerPromotionQuery(agent.peerId), {

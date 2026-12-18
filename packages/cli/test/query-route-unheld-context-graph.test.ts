@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
-import { createDaemonSseRegistry, graphStreamGuard } from '../src/daemon/http-lifecycle.js';
+import { graphStreamGuard } from '../src/daemon/graph-stream-guard.js';
+import { createDaemonSseRegistry } from '../src/daemon/http-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
  * The daemon's query routes, through a real agent on a mock chain, for an
@@ -346,6 +347,13 @@ it('distinguishes invalid scope, authority outage, and a failed promotion read',
     outcome: 'unavailable', source: 'legacy-local', reason: 'read-failed', dependency: 'local-state',
   } as never);
   expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).status).toBe(503);
+  const swm = vi.spyOn(agent, 'resolveSharedMemoryReadAdmission');
+  swm.mockResolvedValueOnce({ outcome: 'unavailable', source: 'confirmed-metadata',
+    confirmation: { outcome: 'unavailable', source: 'chain-proof' } } as never);
+  const unavailable = await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {});
+  expect(unavailable.status).toBe(503);
+  swm.mockResolvedValueOnce({ outcome: 'denied' });
+  expect(await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).toMatchObject({ status: 200, body: JSON.stringify({ events: [] }) });
   read.mockRejectedValueOnce(new Error('failed'));
   expect((await post('/api/query/peer-promotions', LOCAL_PRIVATE_CG, {})).status).toBe(500);
 });

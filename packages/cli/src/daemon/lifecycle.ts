@@ -299,8 +299,9 @@ import {
 import {
   closeDaemonHttpServer,
   createDaemonDetachedResponseRegistry,
-  createDaemonSseRegistry, graphStreamGuard,
+  createDaemonSseRegistry,
 } from './http-lifecycle.js';
+import { graphStreamGuard } from './graph-stream-guard.js';
 import {
   type MarkItDownTarget,
   manifestRepoRoot,

@@ -50,17 +50,23 @@ export async function readRemoteCatalogSealsV1(
   // authorship every time, walking farther only to fill gaps and duplicates.
   const candidates = requests.flat();
   if (bucketFailure !== undefined && !candidates.length) throw bucketFailure;
-  const rank = (row: Readonly<AuthorCatalogRowV1>) => finalizedAt.get(row.sealDigest) ?? Infinity;
+  // A concurrent request can evict or warm hints during a store read.
+  // Use this snapshot for ordering, batch membership and early termination.
+  const ranks = new Map(candidates.map(({ row }) => [row.sealDigest, finalizedAt.get(row.sealDigest)]));
+  const rank = (row: Readonly<AuthorCatalogRowV1>) => ranks.get(row.sealDigest) ?? Infinity;
   candidates.sort((a, b) => rank(b.row) - rank(a.row) || a.row.sealDigest.localeCompare(b.row.sealDigest));
   const found = new Map<string, VerifiedSeal>();
+  const newest = (a: VerifiedSeal, b: VerifiedSeal) =>
+    Date.parse(b.payload.assertionFinalizedAt) - Date.parse(a.payload.assertionFinalizedAt)
+      || a.row.sealDigest.localeCompare(b.row.sealDigest);
   const known = new Set<string>();
   let offset = 0;
   while (offset < candidates.length) {
-    const unseen = !finalizedAt.has(candidates[offset]!.row.sealDigest);
+    const unseen = rank(candidates[offset]!.row) === Infinity;
     let end = offset + 48;
     if (unseen) {
       end = offset + 1;
-      while (end < candidates.length && !finalizedAt.has(candidates[end]!.row.sealDigest)) end++;
+      while (end < candidates.length && rank(candidates[end]!.row) === Infinity) end++;
       end = Math.max(end, offset + 48);
     }
     const batch = await readCatalogSeals(store, candidates.slice(offset, end), signal);
@@ -68,17 +74,21 @@ export async function readRemoteCatalogSealsV1(
     for (const entry of batch) {
       const time = Date.parse(entry.payload.assertionFinalizedAt);
       if (!Number.isFinite(time)) continue;
-      const ranked = finalizedAt.has(entry.row.sealDigest);
+      const ranked = rank(entry.row) !== Infinity;
       finalizedAt.set(entry.row.sealDigest, time);
       if (finalizedAt.size > MAX_HINTS) finalizedAt.delete(finalizedAt.keys().next().value!);
       if (!remote(entry) || !include(entry)) continue;
       found.set(entry.row.sealDigest, entry);
       if (ranked) known.add(entry.row.sealDigest);
+      if (found.size > 40) {
+        const last = [...found.values()].sort(newest).pop()!;
+        found.delete(last.row.sealDigest);
+      }
     }
     offset = end;
     // Unseen candidates can all be older than the known rows. Only stop
     // after 40 eligible *known* rows, or after exhausting the known suffix.
     if (known.size >= 40) break;
   }
-  return [...found.values()];
+  return [...found.values()].sort(newest);
 }

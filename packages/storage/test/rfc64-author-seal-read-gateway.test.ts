@@ -1,4 +1,3 @@
-import { readRenderedAuthorSealBatchV1 } from '../src/rfc64-author-seal-read-gateway.js';
 import { StoreResponseTooLargeError } from '../src/http-response-limit.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -96,11 +95,11 @@ describe('SyncAuthorSealStoreV1', () => {
       const other = { ...COORDINATE, assertionCoordinate: 'other' } as CanonicalGraphScopedAuthorSealCoordinateV1;
       const good = [...projectCanonicalGraphScopedAuthorSealRowsV1(PAYLOAD, COORDINATE)];
       const bad = [...projectCanonicalGraphScopedAuthorSealRowsV1(PRIVATE_PAYLOAD, other)];
-      const mixed = () => readRenderedAuthorSealBatchV1(store, [other, COORDINATE]);
+      const mixed = async () => (await readRenderedAuthorSealsV1(store, [other, COORDINATE])).seals;
       await store.insert([...good, ...bad.slice(1), { ...bad[0]!, object: '"malformed"' }]);
-      expect([...(await mixed()).values()].map(row => row.payload)).toEqual([PAYLOAD]);
+      expect((await mixed()).map(row => row?.payload)).toEqual([undefined, PAYLOAD]);
       await store.insert(Array.from({ length: 35 }, (_, i) => ({ ...bad[0]!, object: `"junk${i}"` })));
-      expect([...(await mixed()).values()].map(row => row.payload)).toEqual([PAYLOAD]);
+      expect((await mixed()).map(row => row?.payload)).toEqual([undefined, PAYLOAD]);
       const query = store.query.bind(store);
       const requests: number[] = [];
       const overflow = vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
@@ -109,7 +108,7 @@ describe('SyncAuthorSealStoreV1', () => {
         if (sparql.includes(bad[0]!.subject)) throw new StoreResponseTooLargeError(limit, limit + 1);
         return query(sparql, options);
       });
-      expect([...(await mixed()).values()].map(row => row.payload)).toEqual([PAYLOAD]);
+      expect((await mixed()).map(row => row?.payload)).toEqual([undefined, PAYLOAD]);
       expect(requests).toEqual([requests[1]! * 2, requests[1], requests[1]]);
       expect(requests[1]).toBeGreaterThan(0);
       overflow.mockRestore();
@@ -118,9 +117,9 @@ describe('SyncAuthorSealStoreV1', () => {
         abort.abort(new Error('disconnected'));
         return { type: 'bindings', bindings: [] };
       });
-      await expect(readRenderedAuthorSealBatchV1(store, [COORDINATE], abort.signal)).rejects.toThrow('disconnected');
-      await expect(readRenderedAuthorSealBatchV1(store, [])).rejects.toThrow(/size/);
-      await expect(readRenderedAuthorSealBatchV1(store, Array(25).fill(COORDINATE))).rejects.toThrow(/size/);
+      await expect(readRenderedAuthorSealsV1(store, [COORDINATE], abort.signal)).rejects.toThrow('disconnected');
+      const duplicates = await readRenderedAuthorSealsV1(store, Array(25).fill(COORDINATE));
+      expect(duplicates.seals.map(seal => seal?.payload)).toEqual(Array(25).fill(PAYLOAD));
     } finally { await store.close(); }
   });
 

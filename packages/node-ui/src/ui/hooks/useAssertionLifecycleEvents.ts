@@ -33,6 +33,7 @@
 import { useEffect, useState } from 'react';
 import { useFetch } from '../hooks.js';
 import { authHeaders } from '../api.js';
+import { fetchBoundedJson } from '../http.js';
 import { subGraphFromAssertionGraphUri } from '../lib/sub-graph-uri.js';
 
 export type AssertionLifecycleKind = 'created' | 'promoted';
@@ -227,31 +228,24 @@ function parseLifecycleEvents(data: { result?: { bindings?: any[] } }, contextGr
 }
 
 async function readLifecycleEvents(contextGraphId: string, signal: AbortSignal) {
-  const controller = new AbortController();
-  const cancel = () => controller.abort(signal.reason);
   signal.throwIfAborted();
-  signal.addEventListener('abort', cancel, { once: true });
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        reject(new Error(`Assertion-lifecycle query timed out after ${Math.round(QUERY_TIMEOUT_MS / 1000)}s`));
-        controller.abort();
-      }, QUERY_TIMEOUT_MS);
-    });
-    const request = fetch('/api/query', {
-      method: 'POST',
+    const { body } = await fetchBoundedJson('/api/query', {
+      method: 'POST', signal,
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      signal: controller.signal,
       body: JSON.stringify({ sparql: buildLifecycleEventsQuery(contextGraphId), literalContextGraphId: true, contextGraphId }),
-    }).then(res => {
-      if (!res.ok) throw new Error(`SPARQL query failed: ${res.status}`);
-      return res.json();
+    }, {
+      timeoutMs: QUERY_TIMEOUT_MS, maxResponseBytes: null,
+      onResponse: response => {
+        if (!response.ok) throw new Error(`SPARQL query failed: ${response.status}`);
+      },
     });
-    return parseLifecycleEvents(await Promise.race([request, timeout]), contextGraphId);
-  } finally {
-    clearTimeout(timer);
-    signal.removeEventListener('abort', cancel);
+    return parseLifecycleEvents(body, contextGraphId);
+  } catch (error) {
+    if (!signal.aborted && error instanceof Error && error.message.startsWith('Request timed out after ')) {
+      throw new Error(`Assertion-lifecycle query timed out after ${Math.round(QUERY_TIMEOUT_MS / 1000)}s`);
+    }
+    throw error;
   }
 }
 

@@ -225,7 +225,24 @@ it('revalidates just the newest live window across large unchanged author catalo
         row, scope, payload: { kaUal: 'urn:ka:' + row.sealDigest, assertionFinalizedAt: new Date(Number(row.sealDigest)).toISOString() },
       })) as never);
     const observe = () => live.readRemoteCatalogSealsV1(persistence as never, {} as never, 'scope');
-    await Promise.all([observe(), observe()]);
+    const staged = vi.spyOn(persistence.inventory, 'isStagedCatalogHeadV1').mockReturnValue(true);
+    expect(await observe()).toEqual([]);
+    expect(read).not.toHaveBeenCalled();
+    staged.mockReturnValue(false);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const check = read.getMockImplementation()!;
+    read.mockImplementationOnce(async (...args) => {
+      entered.resolve();
+      await release.promise;
+      return check(...args);
+    });
+    const suspended = observe();
+    await entered.promise;
+    const warm = await observe();
+    release.resolve();
+    const newest = Array.from({ length: 40 }, (_, i) => String(1535 - i));
+    for (const result of [warm, await suspended]) expect(result.map(x => x.row.sealDigest)).toEqual(newest);
     expect(load).toHaveBeenCalledTimes(3);
     authors[0].verifiedHead = successor;
     read.mockClear();
@@ -262,10 +279,17 @@ it('batches bounded subject reads across authors, isolates a store failure and d
   await expect(seals.readCatalogSeals({ query } as never, requests)).rejects.toThrow('transient');
   expect(query).toHaveBeenCalledTimes(10);
   const controller = new AbortController();
-  query.mockClear().mockImplementationOnce(async () => {
-    controller.abort(new Error('disconnected'));
-    return { type: 'bindings', bindings: [] };
-  });
-  await expect(seals.readCatalogSeals({ query } as never, requests, controller.signal)).rejects.toThrow('disconnected');
-  expect(query).toHaveBeenCalledTimes(1);
+  const entered = Promise.withResolvers<void>();
+  const signals: AbortSignal[] = [];
+  const pending = vi.fn((_sparql, opts) => new Promise((_resolve, reject) => {
+    signals.push(opts.signal);
+    opts.signal?.addEventListener('abort', () => reject(opts.signal.reason), { once: true });
+    if (signals.length === 4) entered.resolve();
+  }));
+  const reading = seals.readCatalogSeals({ query: pending } as never, requests, controller.signal);
+  await entered.promise;
+  expect(signals.every(signal => signal === controller.signal)).toBe(true);
+  controller.abort(new Error('disconnected'));
+  await expect(reading).rejects.toThrow('disconnected');
+  expect(pending).toHaveBeenCalledTimes(4);
 });

@@ -132,19 +132,7 @@ function fail(
   );
 }
 
-export const MAX_RENDERED_SEAL_BATCH_V1 = 24;
-
-/** Best-effort presentation read. All placements, budgets and row validation
- * come from the same manifest as exact reads. Never used as a rollback image. */
-export async function readRenderedAuthorSealBatchV1(
-  store: TripleStore, coordinates: readonly CanonicalGraphScopedAuthorSealCoordinateV1[], signal?: AbortSignal,
-): Promise<ReadonlyMap<string, DecodedCanonicalGraphScopedAuthorSealRowsV1>> {
-  signal?.throwIfAborted();
-  if (!coordinates.length || coordinates.length > MAX_RENDERED_SEAL_BATCH_V1) {
-    throw new RangeError('Invalid author seal batch size');
-  }
-  return readPlannedBatch(store, coordinates.map(coordinate => compileRfc64AuthorSealReadOperationV1({ coordinate })), signal);
-}
+const MAX_RENDERED_SEAL_BATCH_V1 = 24;
 
 type Operation = ReturnType<typeof compileRfc64AuthorSealReadOperationV1>;
 async function readPlannedBatch(store: TripleStore, operations: Operation[], signal?: AbortSignal) {
