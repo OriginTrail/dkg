@@ -155,7 +155,7 @@ async function publish(node: DevnetNode, cg: string, name: string, epochs: numbe
     kaName: name,
     contextGraphId: cg,
     inputFile: file,
-    publishArgs: ['--publish-epochs', String(epochs)],
+    publishEpochs: epochs,
   });
   expect(['confirmed', 'finalized', 'tentative'], `ka publish ${name} status=${r.status}\n${r.raw}`).toContain(r.status);
   expect(r.kaId, `ka publish ${name} surfaced no KA ID\n${r.raw}`).toBeDefined();

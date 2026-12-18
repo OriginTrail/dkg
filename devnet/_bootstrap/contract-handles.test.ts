@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { contractInterface, findReceiptEvent, receiptEvents } from '../_bootstrap/contracts.js';
+import { CONTRACTS, createdContextGraphId, registrationDepositMarkers, contractInterface, findReceiptEvent, receiptEvents } from '../_bootstrap/contracts.js';
 import { ethers } from 'ethers';
 import { bindTrackedContract, contractAt, createdAccountId, devnetHandles, loadContractAddresses } from './harness.js';
 
@@ -80,11 +80,14 @@ it('routes asset storage and ordinary contracts to the correct Hub registry', as
   }
   const assets = '0x' + '11'.repeat(20);
   const token = '0x' + '22'.repeat(20);
+  const conviction = '0x' + '77'.repeat(20);
   const calls: string[] = [];
   vi.spyOn(provider, 'call').mockImplementation(async tx => {
     const parsed = hub.parseTransaction({ data: String(tx.data) })!;
     const key = parsed.name + '/' + parsed.args[0];
     calls.push(key);
+    if (key === 'getContractAddress/ContextGraphWaiverStorage') throw new Error('optional contract not deployed');
+    if (key === 'getContractAddress/PublishingConviction') return ethers.zeroPadValue(conviction, 32);
     const address = key === 'getAssetStorageAddress/DKGKnowledgeAssets' ? assets
       : key === 'getContractAddress/Token' ? token : ethers.ZeroAddress;
     return ethers.zeroPadValue(address, 32);
@@ -93,6 +96,9 @@ it('routes asset storage and ordinary contracts to the correct Hub registry', as
     const { addrs } = await loadContractAddresses(provider, '0x' + '33'.repeat(20));
     expect(addrs.DKGKnowledgeAssets).toBe(assets);
     expect(addrs.Token).toBe(token);
+    expect(addrs.PublishingConviction).toBe(conviction);
+    expect(calls).toContain('getContractAddress/ContextGraphWaiverStorage');
+    expect(addrs).not.toHaveProperty('ContextGraphWaiverStorage');
     expect(calls).toContain('getContractAddress/Token');
     expect(calls).not.toContain('getContractAddress/ContextGraphStorage');
     const incompatible = new ethers.Interface(['function getContractAddress(string) view returns (uint256)']);
@@ -114,7 +120,9 @@ it('selects the first named log and counts all registrations for the requested a
   expect(iface.parseLog(other)?.name).toBe('AccountCreated');
   expect(findReceiptEvent(iface, 'AgentRegistered', [other])).toBeNull();
   expect([...receiptEvents(iface, 'AgentRegistered', [other])]).toEqual([]);
-  const logs = [{ topics: [], data: '0x' }, other, register(2, 1), register(7, 2), register(2, 3)];
+  const malformed = { topics: [register(2, 1).topics[0]!], data: '0x' };
+  expect(() => findReceiptEvent(iface, 'UnknownEvent', [])).toThrow('Unknown receipt event');
+  const logs = [{ topics: [], data: '0x' }, other, malformed, register(2, 1), register(7, 2), register(2, 3)];
   expect(findReceiptEvent(iface, 'AgentRegistered', logs)?.agent).toBe(ethers.toBeHex(1, 20));
   expect([...receiptEvents(iface, 'AgentRegistered', logs)].filter(args => args.accountId === 2n)
     .map(args => args.agent)).toEqual([ethers.toBeHex(1, 20), ethers.toBeHex(3, 20)]);
@@ -136,4 +144,30 @@ it('binds the storage address exposed by the ContextGraphs facade', async () => 
     expect(bound.interface.getFunction('getContextGraphOwner')).toBeTruthy();
     expect(() => bindTrackedContract(provider, 'ContextGraphStorage', ethers.ZeroAddress)).toThrow('not resolved');
   } finally { provider.destroy(); }
+});
+
+it('loads every mapped ABI, including the versioned epoch registry name', () => {
+  for (const name of Object.keys(CONTRACTS) as Array<keyof typeof CONTRACTS>) {
+    expect(contractInterface(name).fragments.length, name).toBeGreaterThan(0);
+  }
+});
+
+it('reads the independently encoded Solidity waiver, deposit and creation events', () => {
+  const cg = contractInterface('ContextGraphs');
+  const storage = contractInterface('ContextGraphStorage');
+  const coder = ethers.AbiCoder.defaultAbiCoder();
+  const id = ethers.toBeHex(77, 32);
+  const account = ethers.toBeHex(9, 32);
+  const owner = '0x' + '33'.repeat(20);
+  const creator = ethers.zeroPadValue(owner, 32);
+  const waived = { topics: [ethers.id('ContextGraphRegistrationDepositWaived(uint256,uint256,address)'), id, account, creator], data: '0x' };
+  const charged = { topics: [ethers.id('ContextGraphRegistrationDeposited(uint256,address,uint96)'), id, creator],
+    data: coder.encode(['uint96'], [123n]) };
+  const created = { topics: [ethers.id('ContextGraphCreated(uint256,address,bytes32,address[],uint256,uint8,uint8,address,uint256)'),
+    id, creator, ethers.id('graph')], data: coder.encode(['address[]', 'uint256', 'uint8', 'uint8', 'address', 'uint256'],
+      [[owner], 4n, 1, 2, owner, 9n]) };
+  expect(registrationDepositMarkers(cg, [created, waived])).toEqual({ waived: true, deposited: false, depositedAmount: 0n });
+  expect(registrationDepositMarkers(cg, [charged, created])).toEqual({ waived: false, deposited: true, depositedAmount: 123n });
+  expect(createdContextGraphId(storage, [charged, created])).toBe(77n);
+  expect(createdContextGraphId(storage, [charged])).toBe(0n);
 });

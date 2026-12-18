@@ -366,15 +366,11 @@ async function publishViaCli(
   // `ka publish` lands SWM -> VM on-chain) — argument arrays + Status:/KA ID:/
   // Tx hash: stdout parsing live in the shared runKaPublishLifecycle
   // (../_bootstrap/harness); this suite keeps its own 5-node CLI spawn.
-  const publishArgs: string[] = [];
-  if (options.publisherNodeIdentityId !== undefined) {
-    publishArgs.push('--publisher-node-identity-id', String(options.publisherNodeIdentityId));
-  }
   const result = await runKaPublishLifecycle((args) => runDkgCli(node, args), {
     kaName: `cli-pub-${Date.now().toString(36)}-${++publishSeq}`,
     contextGraphId: contextGraph,
     inputFile: filePath,
-    publishArgs,
+    publisherNodeIdentityId: options.publisherNodeIdentityId,
   });
   // Greedy publish-outcome gate (mirrors the devnet shell _devnet_publish_status_ok
   // contract): a CLI exit code of 0 is NOT proof of a real publish. Pin the

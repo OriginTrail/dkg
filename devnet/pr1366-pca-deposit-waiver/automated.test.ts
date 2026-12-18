@@ -44,7 +44,7 @@
  *
  * Preconditions: ./scripts/devnet.sh start 6
  */
-import { findReceiptEvent, receiptEvents } from '../_bootstrap/contracts.js';
+import { createdContextGraphId, findReceiptEvent, registrationDepositMarkers } from '../_bootstrap/contracts.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { ethers } from 'ethers';
 import {
@@ -159,14 +159,11 @@ describe('PR #1366 — PCA CG-registration deposit waiver (OT-RFC-53)', () => {
   }
 
   function depositMarkers(receipt: ethers.TransactionReceipt | null) {
-    const logs = receipt?.logs ?? [];
-    const waived = findReceiptEvent(cgRead.interface, 'ContextGraphRegistrationDepositWaived', logs) !== null;
-    const deposit = [...receiptEvents(cgRead.interface, 'ContextGraphRegistrationDeposited', logs)].at(-1);
-    return { waived, deposited: deposit !== undefined, depositedAmount: deposit?.amount ?? 0n };
+    return registrationDepositMarkers(cgRead.interface, receipt?.logs ?? []);
   }
 
   function cgIdFromReceipt(receipt: ethers.TransactionReceipt | null): bigint {
-    return findReceiptEvent(cgStorage.interface, 'ContextGraphCreated', receipt?.logs ?? [])?.contextGraphId ?? 0n;
+    return createdContextGraphId(cgStorage.interface, receipt?.logs ?? []);
   }
 
   // Create a curated, PCA-mode CG as `owner` (publishAuthority = owner, the PCA

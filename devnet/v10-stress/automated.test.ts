@@ -289,18 +289,11 @@ async function publishViaCli(
   // `status` lowercased); this suite keeps its own kaName scheme, CLI runner
   // (with its timeouts) and the greedy publish-outcome gate below.
   const kaName = `stress-pub-${Date.now().toString(36)}-${++cliPublishSeq}`;
-  const publishArgs: string[] = [];
-  if (options.publisherNodeIdentityId !== undefined) {
-    publishArgs.push(
-      '--publisher-node-identity-id',
-      String(options.publisherNodeIdentityId),
-    );
-  }
   const result = await runKaPublishLifecycle((args) => runDkgCli(node, args), {
     kaName,
     contextGraphId: contextGraph,
     inputFile: filePath,
-    publishArgs,
+    publisherNodeIdentityId: options.publisherNodeIdentityId,
   });
   // Greedy publish-outcome gate (mirrors the devnet shell _devnet_publish_status_ok
   // contract): a CLI exit code of 0 is NOT proof of a real publish. Pin the
