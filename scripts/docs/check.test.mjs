@@ -110,3 +110,20 @@ for (const [path, id] of pages) {
     });
   }
 }
+
+test('guide examples use resolved paths and must all be linked', t => {
+  const f = fixture(t);
+  const guide = 'docs/use-dkg/publish-and-query.md';
+  f.write('docs/SUMMARY.md', f.read('docs/SUMMARY.md') + '\n* [Guide](use-dkg/publish-and-query.md)');
+  const names = ['chat-working-memory.rq', 'read-agent-working-memory.json',
+    'read-agent-working-memory.sh', 'read-operator-working-memory.sh'];
+  for (const name of names) f.write('docs/use-dkg/working-memory/' + name, '');
+  const links = names.map(name => `[example](working-memory/${name})`);
+  f.write(guide, links.join('\n'));
+  const generated = f.run('--write');
+  assert.equal(generated.status, 0, generated.stderr);
+  f.write(guide, links.slice(1).join('\n'));
+  const missing = f.run();
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /missing example link to .*chat-working-memory/);
+});

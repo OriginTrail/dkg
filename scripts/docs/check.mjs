@@ -15,6 +15,15 @@ const posix = path => path.split('\\').join('/');
 const linksUnpublishedPage = (page, rel) =>
   !page.startsWith('docs/archive/') && /^docs\/.+\.md$/.test(posix(rel)) && !pages.includes(posix(rel));
 
+const requiredExamples = new Map([
+  ['docs/use-dkg/publish-and-query.md', [
+    'docs/use-dkg/working-memory/chat-working-memory.rq',
+    'docs/use-dkg/working-memory/read-agent-working-memory.json',
+    'docs/use-dkg/working-memory/read-agent-working-memory.sh',
+    'docs/use-dkg/working-memory/read-operator-working-memory.sh',
+  ]],
+]);
+
 // Check only the published corpus, not deliberately unpublished engineering archives.
 function validateLinks() {
   for (const page of pages) {
@@ -24,12 +33,7 @@ function validateLinks() {
       ...[...text.matchAll(/\]\((?:<([^>]+)>|([^\s)]+))(?:\s+"[^"]*")?\)/g)].map(m => m[1] || m[2]),
       ...[...text.matchAll(/(?:href|src)="([^"]+)"/g)].map(m => m[1]),
     ];
-    if (page === 'docs/use-dkg/publish-and-query.md') {
-      for (const example of ['chat-working-memory.rq', 'read-agent-working-memory.json',
-        'read-agent-working-memory.sh', 'read-operator-working-memory.sh']) {
-        if (!targets.includes('./working-memory/' + example)) failures.push(`${page}: missing working memory example link to ${example}`);
-      }
-    }
+    const missing = new Set(requiredExamples.get(page));
     for (const target of targets) {
       if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|#|\/)/i.test(target)) continue;
       let path;
@@ -38,6 +42,7 @@ function validateLinks() {
       if (!path) continue;
       const absolute = resolve(root, dirname(page), path);
       const rel = relative(root, absolute);
+      missing.delete(posix(rel));
       if (rel.startsWith('..') || isAbsolute(rel) || !existsSync(absolute)) {
         failures.push(`${page}: missing/outside-repository link ${target}`);
       } else if (statSync(absolute).isDirectory() && !existsSync(resolve(absolute, 'README.md'))) {
@@ -46,8 +51,8 @@ function validateLinks() {
         failures.push(`${page}: links to unpublished page ${target}; add it to SUMMARY.md or drop the link`);
       }
     }
+    for (const example of missing) failures.push(`${page}: missing example link to ${example}`);
   }
-
 }
 
 const capabilities = JSON.parse(read('scripts/docs/capabilities.json'));

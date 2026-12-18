@@ -576,14 +576,19 @@ export class QueryMethods extends DKGAgentBase {
     // so an agent-bound caller cannot escape its own WM by just not
     // supplying the field.
     //
-    // Named reads address one namespace. Prefer the caller's wallet unless
-    // the request explicitly selects a legacy peer ID. Unnamed default-agent
-    // reads still start at the peer and include both identity aliases.
+    // Legacy preservation (Codex iter-9 re-review): if the caller is
+    // the node default agent, default to `this.peerId` instead of
+    // the EVM address. Pre-existing WM data for the default agent
+    // lives under the peerId-keyed namespace; defaulting to the EVM
+    // form would strand that data. The isolation check below is
+    // alias-aware (`canonicaliseWmId`), so both forms resolve to the
+    // same canonical identity and still pass the caller===target
+    // invariant.
     const callerIsDefaultAgent = resolveWmIdentity(callerAgentAddressStr).isDefaultAgentAddress;
     const agentAddressStr =
       opts.agentAddress
       ?? (opts.view === 'working-memory' && callerAgentAddressStr
-        ? (callerIsDefaultAgent && this.peerId && !opts.assertionName ? this.peerId : callerAgentAddressStr)
+        ? (callerIsDefaultAgent && this.peerId ? this.peerId : callerAgentAddressStr)
         : undefined);
     if (
       opts.view === 'working-memory' &&

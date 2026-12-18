@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { writeFile } from 'node:fs/promises';
 import { contextGraphAssertionUri } from '@origintrail-official/dkg-core';
-import { quadsToNQuads } from '@origintrail-official/dkg-storage';
+import { DKGAgent } from '@origintrail-official/dkg-agent';
+import { quadsToNQuads, readExactGraph } from '@origintrail-official/dkg-storage';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
@@ -50,7 +51,7 @@ afterAll(async () => {
   await stopLiveDaemon(daemon);
 });
 
-type Scope = Pick<QueryOptions, 'view' | 'subGraphName' | 'assertionName' | 'agentAddress' | 'includeSharedMemory'> & { includeWorkspace?: boolean };
+type Scope = Pick<QueryOptions, 'view' | 'subGraphName' | 'assertionName' | 'agentAddress' | 'useCallerWallet' | 'includeSharedMemory'> & { includeWorkspace?: boolean };
 
 async function select(who: DaemonClient, contextGraphId: string, sparql: string, scope: Scope) {
   const body = await post(who, '/api/query', { sparql, contextGraphId, ...scope });
@@ -84,35 +85,40 @@ async function guideExample(example: 'operator' | 'agent', token?: string, sparq
   return promisify(execFile)('sh', ['-c', wrapper + '\n. "$1"', 'sh', script], { cwd: root, env, timeout: 30_000 });
 }
 
-it('reads peer-owned chat with an explicit operator request after the wallet takes over', async () => {
+async function seedPeerChat(home: string) {
+  const legacy = createPersistTurnFixture(home);
+  await legacy.start();
+  try {
+    const { agent } = legacy;
+    const legacyPeer = agent.peerId;
+    const payload = turn('openclaw:dkg-ui:' + randomUUID(), randomUUID(), { assistantReply: 'legacy reply' });
+    expect((await legacy.persistTurn(payload)).status).toBe(200);
+    const chat = await agent.assertion.query('agent-context', 'chat-turns', { agentAddress: legacyPeer });
+    const graph = contextGraphAssertionUri('agent-context', legacyPeer, 'chat-turns');
+    const { authToken: walletToken } = await agent.registerAgent('wallet-owner', { framework: 'test' });
+    const registry = DKGAgent.AGENT_SYSTEM_GRAPH;
+    const agents = await readExactGraph(agent.store, registry, {
+      expectedQuadCount: await agent.store.countQuads(registry), outputGraph: registry,
+    });
+    expect(agents.length).toBeGreaterThan(0);
+    const snapshot = quadsToNQuads([...agents, ...chat.map(quad => ({ ...quad, graph }))]);
+    expect(snapshot).toContain('legacy reply');
+    return { legacyPeer, walletToken, snapshot };
+  } finally {
+    await legacy.stop();
+  }
+}
 
+it('preserves legacy named reads while the CLI selects the authenticated wallet after migration', async () => {
   let legacyPeer = '';
   let walletToken = '';
   const migrated = await startLiveDaemon({
-    extraConfig: { chain: { type: 'mock' } }, // Reopen the same mock deployment without the first-boot network reset.
+    extraConfig: { chain: { type: 'mock' } },
     env: { DKG_AUTH_TOKEN: undefined, DKG_SKIP_CHAIN_RESET_WIPE: '1' },
     async prepareHome(home) {
-      const legacy = createPersistTurnFixture(home);
-      let snapshot: string;
-      await legacy.start();
-      try {
-        legacyPeer = legacy.agent.peerId;
-        const payload = turn('openclaw:dkg-ui:' + randomUUID(), randomUUID(), { assistantReply: 'legacy reply' });
-        expect((await legacy.persistTurn(payload)).status).toBe(200);
-        const chat = await legacy.agent.assertion.query('agent-context', 'chat-turns', { agentAddress: legacyPeer });
-        const graph = contextGraphAssertionUri('agent-context', legacyPeer, 'chat-turns');
-        snapshot = quadsToNQuads(chat.map(quad => ({ ...quad, graph })));
-        expect(snapshot).toContain('legacy reply');
-        // On restart the first registered agent becomes the default wallet.
-        walletToken = (await legacy.agent.registerAgent('wallet-owner', { framework: 'test' })).authToken;
-      } finally {
-        await legacy.stop();
-      }
-      // Import the name-keyed chat and agent registry into a clean graph.
-      const path = join(home, 'store.nq');
-      const registry = readFileSync(path, 'utf8').split('\n').filter(line => line.endsWith(' <did:dkg:system/agents> .'));
-      expect(registry.length).toBeGreaterThan(0);
-      await writeFile(path, [...registry, snapshot, ''].join('\n'));
+      const seed = await seedPeerChat(home);
+      ({ legacyPeer, walletToken } = seed);
+      await writeFile(join(home, 'store.nq'), seed.snapshot + '\n');
     },
   });
 
@@ -126,8 +132,11 @@ it('reads peer-owned chat with an explicit operator request after the wallet tak
     expect((await readChat(legacyPeer)).map(row => row.reply)).toEqual(['"legacy reply"']);
     const wallet = { base: migrated.base, token: walletToken };
     expect(walletToken.length).toBeGreaterThan(0);
-    expect((await select(wallet, 'agent-context', documentedChatQuery, scope)).map(row => row.reply))
-      .toEqual(['"wallet reply"']);
+    const replies = async (target: Scope) =>
+      (await select(wallet, 'agent-context', documentedChatQuery, target)).map(row => row.reply);
+    expect(await replies(scope)).toEqual(['"legacy reply"']);
+    expect(await replies({ ...scope, useCallerWallet: true })).toEqual(['"wallet reply"']);
+    expect(await replies({ ...scope, useCallerWallet: true, agentAddress: legacyPeer })).toEqual(['"legacy reply"']);
     const { stdout } = await namedCli(migrated, walletToken, 'agent-context', 'chat-turns', documentedChatQuery);
     expect(stdout).toContain('wallet reply');
     expect(stdout).not.toContain('legacy reply');
@@ -193,6 +202,7 @@ describe('registered agent drafts', () => {
     expect(await read(bob, first, { view })).toHaveLength(0);
     expect(await read(bob, first, { view, assertionName: 'first' })).toHaveLength(0);
     expect(await read(bob, first, { view, agentAddress: alice.agentAddress })).toHaveLength(0);
+    expect(await read(bob, first, { view, assertionName: 'first', useCallerWallet: true, agentAddress: alice.agentAddress })).toHaveLength(0);
     expect(await read(alice, second, { view, agentAddress: bob.agentAddress })).toHaveLength(0);
     expect((await postJson({ base: daemon.base, token: 'unregistered' }, '/api/query', {})).status).toBe(401);
   });

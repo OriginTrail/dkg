@@ -1130,7 +1130,7 @@ export class ApiClient {
       includeSharedMemoryMeta: opts?.includeSharedMemoryMeta,
       view: opts?.view, semantics: opts?.semantics,
       agentAddress: opts?.agentAddress,
-      assertionName: opts?.assertionName,
+      assertionName: opts?.assertionName, useCallerWallet: opts?.useCallerWallet,
       subGraphName: opts?.subGraphName,
       verifiedGraph: opts?.verifiedGraph,
       minTrust: opts?.minTrust,

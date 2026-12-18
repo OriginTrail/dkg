@@ -534,8 +534,6 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
     const includeSharedMemoryMeta = parsed.includeSharedMemoryMeta === true;
     const view = parsed.view;
     const agentAddress = parsed.agentAddress;
-    // The authenticated caller selects its own WM by default. A supplied
-    // address is a target only. QueryMethods enforces caller isolation.
     const verifiedGraph = parsed.verifiedGraph;
     const assertionName = parsed.assertionName;
     const subGraphName = parsed.subGraphName;
@@ -658,7 +656,9 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
           includeSharedMemoryMeta,
           view,
           semantics,
-          agentAddress,
+          // Legacy named reads default to the peer. Only opt in with the authenticated wallet.
+          agentAddress: agentAddress === undefined && view === 'working-memory' && assertionName
+            && parsed.useCallerWallet === true ? callerAgentAddress : agentAddress,
           verifiedGraph,
           assertionName,
           subGraphName,

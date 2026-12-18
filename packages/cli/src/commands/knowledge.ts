@@ -103,7 +103,16 @@ function printBindings(bindings: Parameters<typeof formatBindings>[0]) {
   for (const line of formatBindings(bindings)) console.log(line);
 }
 
-function localQueryScope(contextGraph: string | undefined, opts: ActionOpts): QueryOptions {
+interface LocalQueryFlags {
+  sparql?: string;
+  file?: string;
+  workingMemory?: boolean;
+  includeSharedMemory?: boolean;
+  assertionName?: string;
+  subGraphName?: string;
+}
+
+function localQueryScope(contextGraph: string | undefined, opts: LocalQueryFlags): QueryOptions {
   if (opts.assertionName !== undefined && (!opts.workingMemory || !opts.assertionName.trim())) {
     throw new Error('--assertion-name requires --working-memory and a nonempty name');
   }
@@ -116,7 +125,7 @@ function localQueryScope(contextGraph: string | undefined, opts: ActionOpts): Qu
   return opts.workingMemory
     ? {
       view: 'working-memory',
-      ...(opts.assertionName ? { assertionName: opts.assertionName } : {}),
+      ...(opts.assertionName ? { assertionName: opts.assertionName, useCallerWallet: true } : {}),
       ...(opts.subGraphName ? { subGraphName: opts.subGraphName } : {}),
     }
     : { includeSharedMemory: Boolean(opts.includeSharedMemory) };
@@ -209,7 +218,7 @@ program
   .addOption(new Option('--working-memory', 'Read the authenticated agent’s drafts in a single context graph')
     .conflicts('includeSharedMemory'))
   .option('--include-shared-memory', 'Include shared (unpublished) memory in the query - use for data promoted through the KA lifecycle before on-chain registration')
-  .action(async (contextGraph: string | undefined, opts: ActionOpts) => {
+  .action(async (contextGraph: string | undefined, opts: LocalQueryFlags) => {
     try {
       const scope = localQueryScope(contextGraph, opts);
       const client = await ApiClient.connect();

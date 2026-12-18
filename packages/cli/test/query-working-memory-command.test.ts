@@ -34,9 +34,9 @@ it('rejects ambiguous scope before I/O and preserves separate working and shared
     expect(query).toHaveBeenCalledTimes(1);
     expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { view: 'working-memory' });
     await run('agent-context', '--working-memory', '--assertion-name', 'chat-turns', '-q', 'ASK {}');
-    expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { view: 'working-memory', assertionName: 'chat-turns' });
+    expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { view: 'working-memory', useCallerWallet: true, assertionName: 'chat-turns' });
     await run('agent-context', '--working-memory', '--assertion-name', 'draft', '--sub-graph-name', 'code', '-q', 'ASK {}');
-    expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { view: 'working-memory', assertionName: 'draft', subGraphName: 'code' });
+    expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { view: 'working-memory', useCallerWallet: true, assertionName: 'draft', subGraphName: 'code' });
     await run('agent-context', '-q', 'ASK {}');
     expect(query).toHaveBeenLastCalledWith('ASK {}', 'agent-context', { includeSharedMemory: false });
     await run('agent-context', '--include-shared-memory', '-q', 'ASK {}');

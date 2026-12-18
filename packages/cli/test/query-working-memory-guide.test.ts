@@ -117,6 +117,12 @@ it('keeps stored completion in its session when another session reuses the same 
   expect(rows).toHaveLength(2);
   expect(rows.find(r => r.turn === scopedSubject(first, id))?.reply).toBe('"finished"');
   expect(rows.find(r => r.turn === scopedSubject(other, id))?.reply).toBe('"waiting"');
+  await writeStoredTransition(scopedSubject(first, id), id, 'first done', new Date('2090-01-01T01:00:00Z'));
+  await writeStoredTransition(scopedSubject(other, id), id, 'other done', new Date('2090-01-01T02:00:00Z'));
+  const completed = await read();
+  expect(completed).toHaveLength(2);
+  expect(completed.find(r => r.turn === scopedSubject(first, id))?.reply).toBe('"first done"');
+  expect(completed.find(r => r.turn === scopedSubject(other, id))?.reply).toBe('"other done"');
 });
 
 it('lets the operator select a legacy peer draft beside the current wallet by name', async () => {
