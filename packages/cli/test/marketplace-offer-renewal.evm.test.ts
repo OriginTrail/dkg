@@ -316,15 +316,18 @@ it.each(['wallet', 'peer'])('recovers a claimed promotion and confirms overlappi
   });
   const stage = agent.publisher.assertionReplacePublicDraft.bind(agent.publisher);
   let append: Promise<unknown> | undefined;
-  let finished = false;
+  const finished: string[] = [];
   const replace = vi.spyOn(agent.publisher, 'assertionReplacePublicDraft').mockImplementation(async (...args) => {
     const result = await stage(...args);
     if (!append) {
       const price = offer(99).find(row => row.predicate.endsWith('#pricePerUnit'))!;
       // The replacement's short lifecycle lock is released. Queue an append
       // before promotion has a chance to read or finalize this draft.
-      append = agent.assertion.write(cg, name, [price], result)
-        .then(() => 'written', () => 'sealed').finally(() => { finished = true; });
+      append = Promise.allSettled([
+        agent.assertion.write(cg, name, [price], result).finally(() => finished.push('public')),
+        agent.publisher.assertionWritePrivate(cg, name, result.agentAddress, [price]).finally(() => finished.push('private')),
+        agent.assertion.pullFrom(cg, name, 'swm', { ...result, onConflict: 'replace' }).finally(() => finished.push('pull')),
+      ]);
       await new Promise(resolve => setImmediate(resolve));
     }
     return result;
@@ -333,7 +336,7 @@ it.each(['wallet', 'peer'])('recovers a claimed promotion and confirms overlappi
     const first = publishOfferAsset(agent, cg, name, offer(21));
     await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1), { timeout: 10000 });
     expect(append).toBeDefined();
-    expect(finished).toBe(false);
+    expect(finished).toEqual([]);
     const staged = replace.mock.calls.length;
     const replacement = agent.assertion.replacePublicDraft(cg, name, offer(22), offer(21));
     const later = offerAssetsIn(agent, cg, () => true).publish(name, offer(22), offer(21));
@@ -346,7 +349,10 @@ it.each(['wallet', 'peer'])('recovers a claimed promotion and confirms overlappi
     expect(replace).toHaveBeenCalledTimes(staged + 3);
     expect(two.kaId).toBe(one.kaId);
     expect(committed).toEqual([21, 22]);
-    await expect(append).resolves.toBe('sealed');
+    // Confirmation has consumed the writable lifecycle before either append runs.
+    const rejected = { status: 'rejected', reason: { code: 'KA_WM_LIFECYCLE_REQUIRED' } };
+    await expect(append).resolves.toMatchObject([rejected, rejected, expect.anything()]);
+    expect(finished).toEqual(['public', 'private', 'pull']);
     expect((await agent.assertion.history(cg, name))?.reservedUal).toBe(reserved);
   } finally { release(); publish.mockRestore(); replace.mockRestore(); }
 }, 60_000);

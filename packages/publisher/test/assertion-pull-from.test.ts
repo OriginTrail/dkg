@@ -872,6 +872,36 @@ describe('rootless assertionPullFrom', () => {
     expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual([]);
   });
 
+  it.each(['before', 'after'])('distinguishes a private edit %s archive commit', async when => {
+    const { publisher, store } = await makePublisher();
+    const source = await seedShared(publisher, store, { privateQuads: [q(ENTITY_1, 'urn:secret', '"original"')] });
+    const scope = createGraphKnowledgeAssetScope(source.kaUal, source.assertionVersion);
+    const graph = new PrivateContentStore(store, new GraphManager(store)).knowledgeAssetPrivateGraphUri(CG, scope);
+    const edit = () => store.insert([q(ENTITY_1, 'urn:secret', '"later"', graph)]);
+    const read = () => store.query(`SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o }
+      FILTER(STRSTARTS(STR(?s), "${contextGraphAssertionUri(CG, AGENT, NAME)}")) } ORDER BY ?g ?s ?p ?o`);
+    const before = await read();
+    const update = store.update.bind(store);
+    const late = vi.spyOn(store, 'update').mockImplementationOnce(async (...args) => {
+      if (when === 'before') await edit();
+      const result = await update(...args);
+      if (when === 'after') await edit();
+      return result;
+    });
+    const pending = publisher.assertionPullFrom(CG, NAME, AGENT, 'swm');
+    if (when === 'before') {
+      await expect(pending).rejects.toThrow(/archiv|changed|confirm/i);
+      expect(await read()).toEqual(before);
+      expect(await publisher.assertionQuery(CG, NAME, AGENT)).toEqual([]);
+    } else {
+      await expect(pending).resolves.toMatchObject({ seededPrivate: 1 });
+      expect(await publisher.assertionQueryPrivate(CG, NAME, AGENT)).toEqual([
+        expect.objectContaining({ object: '"original"' }),
+      ]);
+    }
+    expect(late).toHaveBeenCalled();
+  });
+
   it('archives the source seal while leaving the active draft unlocked for re-finalization', async () => {
     const { publisher, store } = await makePublisher();
     const first = await seedShared(publisher, store);

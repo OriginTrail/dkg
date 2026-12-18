@@ -1582,7 +1582,18 @@ export class DKGPublisher implements Publisher {
   withDraftPublication<T>(
     contextGraphId: string, name: string, subGraphName: string | undefined, run: () => Promise<T>,
   ): Promise<T> {
-    return this.withWriteLocks([JSON.stringify(['draft-publication', contextGraphId, subGraphName ?? '', name])], run);
+    return this.withWriteLocks([this.draftKey(contextGraphId, name, subGraphName)], run);
+  }
+
+  private draftKey(cg: string, name: string, sub?: string) {
+    return JSON.stringify(['draft-publication', cg, sub ?? '', name]);
+  }
+
+  private afterDraftPublication<T>(cg: string, name: string, sub: string | undefined, run: () => Promise<T>): Promise<T> {
+    // The mutation synchronously installs its lifecycle gate when no
+    // publication is queued. A later replacement queues behind that gate.
+    const key = this.draftKey(cg, name, sub);
+    return this.writeLocks.has(key) ? this.withWriteLocks([key], run) : run();
   }
 
   private withAssertionLifecycleWriteLock<T>(
@@ -7632,7 +7643,7 @@ export class DKGPublisher implements Publisher {
       object: quad.object,
       graph: 'graph' in quad ? String(quad.graph ?? '') : '',
     })));
-    return this.withDraftPublication(contextGraphId, name, subGraphName, () => this.withAssertionLifecycleWriteLock(
+    return this.afterDraftPublication(contextGraphId, name, subGraphName, () => this.withAssertionLifecycleWriteLock(
       contextGraphId,
       name,
       agentAddress,
@@ -7724,7 +7735,7 @@ export class DKGPublisher implements Publisher {
     const stableInput = input.map((quad) => ({ ...quad }));
     assertNoKnowledgeAssetPayloadNamedGraphs(stableInput);
     rejectUserAuthoredProtocolMetadata(stableInput.map((quad) => ({ ...quad, graph: '' })));
-    return this.withDraftPublication(contextGraphId, name, subGraphName, () => this.withAssertionLifecycleWriteLock(
+    return this.afterDraftPublication(contextGraphId, name, subGraphName, () => this.withAssertionLifecycleWriteLock(
       contextGraphId,
       name,
       agentAddress,
@@ -7820,8 +7831,9 @@ export class DKGPublisher implements Publisher {
   ): Promise<AssertionPullFromResult> {
     const stableOpts = snapshotAssertionPullOptions(opts);
     const run = () => this.assertionPullFromUnlocked(contextGraphId, name, agentAddress, sourceLayer, stableOpts);
-    return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, stableOpts?.subGraphName,
-      () => stableOpts?.recoverExact ? run().catch(rethrowDraftVerificationFailure) : run());
+    return this.afterDraftPublication(contextGraphId, name, stableOpts?.subGraphName, () =>
+      this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, stableOpts?.subGraphName,
+        () => stableOpts?.recoverExact ? run().catch(rethrowDraftVerificationFailure) : run()));
   }
 
   /** Select and replace one public offer inside the same lock as assertionWrite. */

@@ -4,7 +4,7 @@ import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, createGraphKnowledgeAssetScope, isSwmMerkleExcludedQuad, knowledgeAssetLayerGraphUri,
   type AssertionSeal, type GraphKnowledgeAssetScope,
 } from '@origintrail-official/dkg-core';
-import type { AtomicWriteGuard, GraphManager, Quad, TripleStore } from '@origintrail-official/dkg-storage';
+import { type AtomicWriteGuard, GraphManager, PrivateContentStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { decodeAssertionLifecycleRecord, matchesReservation, sharedLifecycleFacts, type AssertionLifecycleRecord } from './assertion-lifecycle-record.js';
 import { isKnowledgeAssetWorkspaceHeadCorruptError, readWorkspaceHeadSnapshot } from './workspace-resolution.js';
 import { ASSERTION_NAMED_GRAPH_PREFIX, readAssertionScopedSnapshot } from './assertion-scoped-graphs.js';
@@ -27,6 +27,13 @@ interface PullRecoveryProof {
   mode: 'interrupted' | 'mutable' | 'successor';
   readPublicQuads: (graph: string) => Promise<Quad[]>;
   readPrivateQuads: (scope: GraphKnowledgeAssetScope) => Promise<Quad[]>;
+}
+
+export function privateSourceGuard(
+  store: TripleStore, cg: string, scope: GraphKnowledgeAssetScope, sub: string | undefined, quads: readonly Quad[],
+): AtomicWriteGuard {
+  const graph = new PrivateContentStore(store, new GraphManager(store)).knowledgeAssetPrivateGraphUri(cg, scope, sub);
+  return { kind: 'graph', graph, quads };
 }
 
 export interface ResolvedAssertionSource {
@@ -180,6 +187,7 @@ export async function verifyDurableSharedSeal(input: Omit<PullRecoveryProof, 'sn
     !== head.privateMerkleRoot?.replace(/^0x/i, '').toLowerCase()) return undefined;
   return { loadedSeal: archived, scope, payload: validated, guards: [
     ...workspace.guards,
+    privateSourceGuard(store, contextGraphId, scope, subGraphName, sourcePrivate),
     { kind: 'graph', graph: head.assertionGraph, quads: stored },
     { kind: 'empty-prefix', prefix: head.assertionGraph + ASSERTION_NAMED_GRAPH_PREFIX },
   ] };

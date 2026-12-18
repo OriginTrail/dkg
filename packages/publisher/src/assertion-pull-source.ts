@@ -6,7 +6,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { ASSERTION_NAMED_GRAPH_PREFIX, readAssertionScopedSnapshot } from './assertion-scoped-graphs.js';
 import type { AtomicWriteGuard, Quad, TripleStore } from '@origintrail-official/dkg-storage';
-import { sharedSealOrder, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
+import { privateSourceGuard, sharedSealOrder, validateGraphScopedPayloadAgainstSeal, type ResolvedAssertionSource } from './assertion-seal-recovery.js';
 import { assertionSealArchive, type SealSnapshot } from './assertion-seal-archive.js';
 import { draftRecoveryError, type ExactPullSource } from './assertion-draft-recovery.js';
 
@@ -48,6 +48,7 @@ export async function readExactAssertionLayer(
   ];
   const sourcePublic = quads.filter(q => !isSwmMerkleExcludedQuad(q));
   const sourcePrivate = await input.readPrivateQuads(scope);
+  guards.push(privateSourceGuard(input.store, contextGraphId, scope, subGraphName, sourcePrivate));
   return {
     guards, privateCount: sourcePrivate.length,
     validate() {

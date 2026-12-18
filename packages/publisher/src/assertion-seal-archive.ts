@@ -106,7 +106,14 @@ async function commitSealChanges(store: TripleStore, changes: ArchiveCopy[], sna
   });
   const plan = renderScopedAtomicModify(changes.map(sealDeleteScope),
     changes.filter(row => row.quads.length).map(row => row.quads), [...snapshot.guards, ...source]);
-  await commitGuardedModify(store, plan, renderAtomicSnapshotAsk([...expected, ...source]), 'Assertion lifecycle or seals changed during archival');
+  // Source graphs are preconditions, not evidence of a completed archive.
+  // If no seal changes, the source must still match to distinguish a no-op.
+  const transitioned = expected.some((guard, i) => {
+    const before = snapshot.guards[i]!.bindings;
+    return guard.bindings.length !== before.length
+      || guard.bindings.some(row => !before.some(b => b.p === row.p && b.o === row.o));
+  });
+  await commitGuardedModify(store, plan, renderAtomicSnapshotAsk(transitioned ? expected : [...expected, ...source]), 'Assertion lifecycle or seals changed during archival');
 }
 
 export async function writeSealArchive(
