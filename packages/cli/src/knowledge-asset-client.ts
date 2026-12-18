@@ -281,16 +281,17 @@ export class KnowledgeAssetClient {
     options?: KnowledgeAssetPublishAuthorSelection
       & KnowledgeAssetFinalizedPublishOptions & import('@origintrail-official/dkg-agent').FinalizedPublishPin,
   ): Promise<KnowledgeAssetPublishResponse> {
-    const { subGraphName, selectedAuthorAgentAddress, expectedAuthorDigest, expectedShareOperationId, ...finalizedOptions } = options ?? {};
-    if (decodePublishPin(options) === null) {
+    const pin = decodePublishPin(options);
+    const { subGraphName, selectedAuthorAgentAddress, expectedAuthorDigest: _digest, expectedShareOperationId: _share, ...finalizedOptions } = options ?? {};
+    if (pin === null) {
       throw new TypeError('expectedAuthorDigest and expectedShareOperationId must be supplied together.');
     }
     const publishOptions = finalizedPublishOptionsPayload(finalizedOptions);
     // Old daemons ignore unknown JSON fields. Never let a pinned call reach their ordinary publish handler.
-    const verb = expectedAuthorDigest === undefined ? 'publish' : 'publish-pinned';
+    const verb = pin ? 'publish-pinned' : 'publish';
     return this.transport.post(`/api/knowledge-assets/${encodeURIComponent(name)}/vm/${verb}`, {
       contextGraphId,
-      ...(expectedAuthorDigest === undefined ? {} : { expectedAuthorDigest, expectedShareOperationId }),
+      ...pin,
       ...(subGraphName ? { subGraphName } : {}),
       // Presence, NOT truthiness: an explicitly empty/malformed selector must reach
       // the daemon so it is rejected 400, rather than being silently omitted here and

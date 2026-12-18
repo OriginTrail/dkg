@@ -16,14 +16,26 @@ import { ethers } from 'ethers';
 import { DKGAgentBase } from './dkg-agent-base.js';
 
 export class FinalizedVmPublishMethods extends DKGAgentBase {
+  // Take the same KA gate as direct updates before either lifecycle or SWM.
+  private withPinnedVmPublishLocks<T>(this: DKGAgent, contextGraphId: string, packedKaId: bigint,
+    publisher: DKGAgent['publisher'], name: string, agentAddress: string, subGraphName: string | undefined,
+    ual: string, submit: (consume: () => Promise<void>, owner: PinnedUpdateOwner) => Promise<T>): Promise<T> {
+    return withRootlessUpdateLock(contextGraphId, packedKaId, undefined, update =>
+      publisher.withPinnedAssertionPublish(contextGraphId, name, agentAddress, subGraphName, ual,
+        (consume, swm) => submit(consume, { update, swm })));
+  }
+
   async publishFromFinalizedAssertion(this: DKGAgent,
     contextGraphId: string,
     name: string,
     opts?: FinalizedAssertionVmPublishOptions,
   ): Promise<PublishResult & { assertionUri: string; seal: AssertionSeal }> {
-    if (decodePublishPin(opts) === null) {
+    const decoded = decodePublishPin(opts);
+    if (decoded === null) {
       throw Object.assign(new Error('Expected a signed author digest and share operation ID'), { code: 'PUBLISH_INTENT_STALE' });
     }
+    // Caller-owned options may be changed while author resolution is pending.
+    if (opts) opts = decoded ? { ...opts, ...decoded } : { ...opts };
     const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
     const agentAddress = await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
     const publisher = opts?.publisherOverride ?? this.publisher;
@@ -77,8 +89,8 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
         `Graph-scoped seal reservedKaId ${seal.reservedKaId} does not match UAL-derived kaId ${packedKaId}`,
       );
     }
-    if (opts?.expectedAuthorDigest !== undefined) {
-      if (sealedAuthorDigest(seal, packedKaId) !== opts.expectedAuthorDigest) {
+    if (decoded) {
+      if (sealedAuthorDigest(seal, packedKaId) !== decoded.expectedAuthorDigest) {
         throw Object.assign(new Error('Signed author digest changed since finalize. Refusing to publish replacement content.'),
           { code: 'PUBLISH_INTENT_STALE' });
       }
@@ -125,7 +137,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       kaUal: graphScope.ual,
       subGraphName: opts?.subGraphName,
     });
-    const pin = opts?.expectedShareOperationId;
+    const pin = decoded?.expectedShareOperationId;
     const checkPin = async (head: Awaited<ReturnType<typeof readHead>>) => {
       if (pin === undefined) return;
       const history = await this.assertion.history(contextGraphId, name, { agentAddress, subGraphName: opts?.subGraphName });
@@ -385,9 +397,8 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     };
     const result = pin === undefined
       ? await submit(() => publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName))
-      : await withRootlessUpdateLock(contextGraphId, packedKaId, undefined, update =>
-          publisher.withPinnedAssertionPublish(contextGraphId, name, agentAddress, opts?.subGraphName, graphScope.ual,
-            (consume, swm) => submit(consume, { update, swm })));
+      : await this.withPinnedVmPublishLocks(contextGraphId, packedKaId, publisher, name, agentAddress,
+          opts?.subGraphName, graphScope.ual, submit);
 
     await afterConfirmedGraphScopedVmPublishV1(this, {
       status: result.status,

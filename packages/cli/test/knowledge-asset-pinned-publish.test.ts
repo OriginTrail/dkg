@@ -133,6 +133,24 @@ describe('signed creation through pinned publication', () => {
     const current = await resolveKnowledgeAssetWorkspaceHead(input);
     expect(current?.shareOperationId).toBe(alias);
     expect(current?.shareOperationIds).toContain(expectedShareOperationId);
+    // Each call has exactly one stale field. Dropping either pin during
+    // author resolution would submit an unintended transaction.
+    for (const staleField of [{ expectedShareOperationId: alias }, { expectedAuthorDigest: prior.body.authorDigest }]) {
+      const options = { agentAddress: spelling, subGraphName, expectedAuthorDigest, expectedShareOperationId, ...staleField };
+      const resolve = agent.resolveFinalizedAssertionPublishAuthor.bind(agent);
+      let resume!: () => void;
+      const gate = new Promise<void>(ready => { resume = ready; });
+      const paused = vi.spyOn(agent, 'resolveFinalizedAssertionPublishAuthor').mockImplementationOnce(async (...args) => {
+        await gate;
+        return resolve(...args);
+      });
+      const pending = agent.publishFromFinalizedAssertion(CG_ID, ASSERTION_NAME, options);
+      try {
+        expect(paused).toHaveBeenCalledOnce();
+        Object.assign(options, { expectedAuthorDigest: undefined, expectedShareOperationId: undefined });
+      } finally { resume(); paused.mockRestore(); }
+      await expect(pending).rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE' });
+    }
     const stale = await post('vm/publish-pinned', { ...publish, expectedShareOperationId: alias });
     expect(stale, JSON.stringify(stale.body)).toMatchObject({ status: 409, body: { code: 'PUBLISH_INTENT_STALE' } });
     const denied = await post('vm/publish-pinned', { ...publish, expectedAuthorDigest: prior.body.authorDigest });
@@ -235,10 +253,14 @@ describe('signed creation through pinned publication', () => {
       subGraphName, precomputedUpdateAttestation: options!.precomputedUpdateAttestation,
     }).catch(error => error);
     await vi.waitFor(() => expect(stage).toHaveBeenCalledOnce());
-    const loading = vi.spyOn(loader, '_loadSelectedSWMQuads');
+    const waiting = vi.spyOn(agent as unknown as { withPinnedVmPublishLocks(...args: unknown[]): Promise<unknown> },
+      'withPinnedVmPublishLocks');
+    const lifecycle = vi.spyOn(agent.publisher, 'withPinnedAssertionPublish');
     const pending = post('vm/publish-pinned', retry);
     try {
-      await vi.waitFor(() => expect(loading).toHaveBeenCalled());
+      // The KA gate installs its queue entry synchronously, before returning a promise.
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalledOnce());
+      expect(lifecycle).not.toHaveBeenCalled();
       expect(agent.publisher.writeLocks.has(key)).toBe(false);
     } finally { release(); }
     expect(await direct).toMatchObject({ message: 'direct update stopped before write' });
@@ -246,7 +268,8 @@ describe('signed creation through pinned publication', () => {
     expect(stage.mock.calls[1]?.[0]).toMatchObject({ shareOperationId: promotion.shareOperationId,
       reuseExistingOperation: true });
     stage.mockRestore();
-    loading.mockRestore();
+    waiting.mockRestore();
+    lifecycle.mockRestore();
     updates.mockRestore();
     expect(updated.status, JSON.stringify(updated.body)).toBe(200);
     expect(submit).toHaveBeenCalledOnce(); // The update used the existing numeric ID.

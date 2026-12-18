@@ -192,22 +192,30 @@ describe('E2E: queued VM publish retries after a round with a local self-ACK mis
     return finalized!;
   }
 
-  it('requires the publishing core’s real StorageACK for both pinned mint and update', async () => {
+  it.each([undefined, 'reports'])('requires the publishing core’s real StorageACK for both pinned mint and update (%s)', async subGraphName => {
     // The configured quorum is three and there are only two other cores.
-    const name = 'self-ack-pinned';
-    const subject = 'urn:self-ack:pinned';
-    await publisherCore.assertion.create(contextGraphId, name);
+    const name = 'self-ack-pinned-' + (subGraphName ?? 'default');
+    const subject = 'urn:self-ack:' + name;
+    const scope = { subGraphName };
+    const allowedPeers = [coreB.peerId, coreC.peerId].sort();
+    const policy = subGraphName ? {} : { accessPolicy: 'allowList' as const, allowedPeers };
+    if (subGraphName) await publisherCore.createSubGraph(contextGraphId, subGraphName);
+    await publisherCore.assertion.create(contextGraphId, name, scope);
     for (const version of [1, 2]) {
-      if (version === 2) await publisherCore.assertion.pullFrom(contextGraphId, name, 'vm', { onConflict: 'replace' });
+      if (version === 2) await publisherCore.assertion.pullFrom(contextGraphId, name, 'vm', { ...scope, onConflict: 'replace' });
       await publisherCore.assertion.write(contextGraphId, name, [
         { subject, predicate: 'http://schema.org/name', object: JSON.stringify('v' + version) },
-      ]);
-      const seal = await publisherCore.assertion.finalize(contextGraphId, name);
-      const share = await publisherCore.assertion.promote(contextGraphId, name);
+      ], scope);
+      const seal = await publisherCore.assertion.finalize(contextGraphId, name, scope);
+      const share = await publisherCore.assertion.promote(contextGraphId, name, { ...scope, ...policy });
       const published = await publisherCore.publishFromFinalizedAssertion(contextGraphId, name, {
-        expectedAuthorDigest: seal.eip712Digest, expectedShareOperationId: share.shareOperationId,
+        ...scope, expectedAuthorDigest: seal.eip712Digest, expectedShareOperationId: share.shareOperationId,
       });
       expect(published.status).toBe('confirmed');
+      if (!subGraphName && version === 1) {
+        expect(published.accessPolicy).toBe('allowList');
+        expect([...(published.allowedPeers ?? [])].sort()).toEqual(allowedPeers);
+      }
       expect(await selfAckedVersions(published.ual)).toContain(String(version));
       if (version === 1) {
         for (const node of [coreB, coreC]) {

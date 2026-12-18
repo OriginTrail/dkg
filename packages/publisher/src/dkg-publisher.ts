@@ -2007,6 +2007,8 @@ export class DKGPublisher implements Publisher {
       operationCtx?: OperationContext;
       clearSharedMemoryAfter?: boolean;
       pinnedSwmOwner?: symbol;
+      accessPolicy?: PublishOptions['accessPolicy'];
+      allowedPeers?: PublishOptions['allowedPeers'];
       /** Triggers remap: moves data from the default data graph to `/context/{id}`. */
       publishContextGraphId?: string;
       /** On-chain CG ID for the V10 chain tx (ACK digest + publishDirect). Does NOT trigger remap. */
@@ -2225,6 +2227,8 @@ export class DKGPublisher implements Publisher {
       // previous field-by-field list silently dropped onPublishConfirmed at this entry point.
       ...pickPublishLifecycleHooks(options ?? {}),
       publisherPeerId: options?.publisherPeerId,
+      accessPolicy: options?.accessPolicy,
+      allowedPeers: options?.allowedPeers,
       v10ACKProvider: options?.v10ACKProvider,
       trustedNonManifestCatalogTriples: options?.trustedNonManifestCatalogTriples,
       publishContextGraphId: chainCgId ?? undefined,

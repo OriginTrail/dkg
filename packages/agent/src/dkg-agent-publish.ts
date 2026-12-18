@@ -4909,6 +4909,10 @@ export class PublishMethods extends DKGAgentBase {
     const result = await publisher.publishFromSharedMemory(contextGraphId, selection, {
       operationCtx: ctx,
       pinnedSwmOwner: options?.pinnedAckHead?.pinnedSwmOwner,
+      ...(options?.pinnedAckHead && {
+        accessPolicy: options.pinnedAckHead.accessPolicy,
+        allowedPeers: [...options.pinnedAckHead.allowedPeers],
+      }),
       clearSharedMemoryAfter: options?.clearSharedMemoryAfter,
       onPhase: options?.onPhase,
       publishContextGraphId: ctxGraphIdStr,
