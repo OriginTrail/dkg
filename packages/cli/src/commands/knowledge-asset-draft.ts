@@ -39,15 +39,20 @@ export function registerKnowledgeAssetDraftCommands(kaCmd: Command): void {
         ...(opts.share === true ? { alsoShareSwm: true } : {}),
         ...(opts.awaitCuratorAck === true ? { awaitCuratorAck: true } : {}),
       };
-      const result = await client.createKnowledgeAsset(contextGraphId, name, createOptions).catch((error: unknown) => {
+      // Fatal CLI handling exits immediately. Drain the whole recovery
+      // record before either the partial-result or HTTP-error path throws.
+      const output = (value: unknown) => new Promise<void>((resolve, reject) => {
+        process.stdout.write(JSON.stringify(value) + '\n', error => error ? reject(error) : resolve());
+      });
+      const result = await client.createKnowledgeAsset(contextGraphId, name, createOptions).catch(async (error: unknown) => {
         const body = error && typeof error === 'object' && 'responseBody' in error ? error.responseBody : undefined;
         if (opts.json && body && typeof body === 'object' && 'created' in body && body.created === true) {
-          console.log(JSON.stringify(body));
+          await output(body);
         }
         throw error;
       });
       // Preserve the committed seal on a partial create even when sharing failed.
-      if (opts.json) console.log(JSON.stringify(result));
+      if (opts.json) await output(result);
       if (opts.share === true) assertOneShotShareComplete(result, name, contextGraphId);
       if (opts.json) return;
       console.log('Knowledge asset create complete:');

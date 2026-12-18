@@ -374,7 +374,7 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     };
     const result = pin === undefined
       ? await submit(() => publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName))
-      : await publisher.withPinnedAssertionPublish(contextGraphId, name, agentAddress, opts?.subGraphName, submit);
+      : await publisher.withPinnedAssertionPublish(contextGraphId, name, agentAddress, opts?.subGraphName, graphScope.ual, submit);
 
     await afterConfirmedGraphScopedVmPublishV1(this, {
       status: result.status,

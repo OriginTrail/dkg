@@ -1578,10 +1578,13 @@ export class DKGPublisher implements Publisher {
    * The callback must use the lock-owned clear operation to avoid re-entering the lane. */
   withPinnedAssertionPublish<T>(
     contextGraphId: string, name: string, agentAddress: string, subGraphName: string | undefined,
-    submit: (consume: () => Promise<void>) => Promise<T>,
+    kaUal: string, submit: (consume: () => Promise<void>) => Promise<T>,
   ): Promise<T> {
+    // Promotion takes the named lifecycle lock before the per-KA writer
+    // lock. Keep that order and fence gossip and synchronization as well.
     return this.withAssertionLifecycleWriteLock(contextGraphId, name, agentAddress, subGraphName,
-      () => submit(() => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName)));
+      () => this.withWriteLocks([swmKaWriteLockKey(contextGraphId, subGraphName, kaUal)],
+        () => submit(() => this.clearSwmShareCompleteUnlocked(contextGraphId, name, agentAddress, subGraphName))));
   }
 
   private withAssertionLifecycleWriteLock<T>(

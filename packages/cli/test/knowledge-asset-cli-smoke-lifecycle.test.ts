@@ -74,8 +74,13 @@ describe.sequential('knowledge-asset CLI smoke', () => {
       'attested', join(dkgHome, 'paper.nt'), {
         kaName, preSignedAuthorAttestation: join(dkgHome, 'attestation.json'),
       });
-    await expect(attempt).rejects.toMatchObject({
-      step: 'create', code: 1, outcome: 'not-submitted', stdout: expect.stringContaining('0x' + '77'.repeat(32)),
+    const failure = await attempt.catch((error: unknown) => error);
+    if (!(failure instanceof KaPublishCommandError)) throw failure;
+    expect(failure).toMatchObject({ step: 'create', code: 1, outcome: 'not-submitted' });
+    expect(JSON.parse(failure.stdout)).toMatchObject({
+      name: kaName, created: true, swmShared: false, publishReady: false,
+      authorDigest: '0x' + '77'.repeat(32), receipt: 'x'.repeat(384 * 1024),
+      errors: [{ phase: 'swm-share', error: 'curator acknowledgement timed out' }],
     });
     expect(calls.filter(call => call.method === 'POST').map(call => call.url)).toEqual(['/api/knowledge-assets']);
   }, 60_000);
@@ -92,13 +97,13 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     expect(commands).toEqual([]);
   });
 
-  it('refuses signed publication when an older daemon omits the digest', async () => {
+  it.each(['{}', JSON.stringify({ authorDigest: '0x' + 'ca'.repeat(32) })])('retains an incomplete signed response %s', async stdout => {
     const steps: string[] = [];
     const attempt = runKaPublishLifecycle(async args => {
       steps.push(args[1]!);
-      return { code: 0, stdout: '{}', stderr: '' };
+      return { code: 0, stdout, stderr: '' };
     }, dkgHome, 'attested', 'paper.nt', { preSignedAuthorAttestation: 'attestation.json' });
-    await expect(attempt).rejects.toThrow('did not return an author digest');
+    await expect(attempt).rejects.toMatchObject({ step: 'create', outcome: 'not-submitted', stdout });
     expect(steps).toEqual(['create']);
   });
 

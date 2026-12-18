@@ -142,7 +142,8 @@ async function stage(
   if (attestation) {
     const { authorDigest, shareOperationId } = parseLastJsonBlock(created.stdout, 'ka create');
     if (typeof authorDigest !== 'string' || !/^0x[0-9a-f]{64}$/.test(authorDigest))
-      throw new Error('Signed create did not return an author digest. Refusing to publish.');
+      throw new KaPublishCommandError('create', kaName, created, undefined, 'not-submitted',
+        new Error('Signed create did not return an author digest. Refusing to publish.'));
     if (typeof shareOperationId !== 'string' || !shareOperationId.trim())
       throw new KaPublishCommandError('create', kaName, created, undefined, 'not-submitted', new Error('Missing share operation ID'));
     return Object.freeze({

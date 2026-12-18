@@ -36,7 +36,7 @@ function stubHead(agent: any) {
   Object.defineProperty(agent, 'assertion', { configurable: true, value: {
     history: async () => ({ events: [{ type: 'promoted', shareOperationId: 'share-1' }] }),
   } });
-  agent.publisher.withPinnedAssertionPublish = (...args: any[]) => args[4](() =>
+  agent.publisher.withPinnedAssertionPublish = (...args: any[]) => args[5](() =>
     agent.publisher.clearSwmShareComplete(...args.slice(0, 4)));
   const spy = vi.spyOn(publisherApi, 'resolveKnowledgeAssetWorkspaceHead');
   spy.mockReset();
@@ -484,6 +484,15 @@ it.each([undefined, 'notes'])('resolves only the signed reservation in the exact
       signature: { r: new Uint8Array(32), vs: new Uint8Array(32) } },
   });
   expect(await select(reservedKaId)).toBe(DEFAULT_AGENT);
+  const graph = contextGraphMetaUri(CG);
+  const subject = assertionLifecycleUri(CG, address, NAME, subGraphName);
+  const marker = { subject, graph, predicate: 'http://dkg.io/ontology/assertionName', object: JSON.stringify(NAME) };
+  await store.insert([marker]);
+  expect(await select(reservedKaId, address)).toBe(address);
+  const invalid = { subject, graph, predicate: KA_ID_PRED, object: '"invalid"' };
+  await store.insert([invalid]);
+  await expect(select(reservedKaId, address)).rejects.toMatchObject({ code: 'KA_WM_LIFECYCLE_CORRUPT' });
+  await store.delete([invalid, marker]);
   await seed(upper);
   expect(await select(reservedKaId)).toBe(upper);
   expect(await select(reservedKaId + 1n)).toBe(DEFAULT_AGENT);

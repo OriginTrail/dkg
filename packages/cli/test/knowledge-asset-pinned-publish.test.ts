@@ -3,7 +3,7 @@ import { ethers } from 'ethers';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { buildAuthorAttestationTypedData } from '@origintrail-official/dkg-core';
 import { GraphManager } from '@origintrail-official/dkg-storage';
-import { computeFlatKCRootV10, storeKnowledgeAssetOperationPublicQuads, resolveKnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-publisher';
+import { swmKaWriteLockKey, withKeyedLocks, computeFlatKCRootV10, storeKnowledgeAssetOperationPublicQuads, resolveKnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-publisher';
 import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { makeTestKaNumberAllocator } from '../../agent/test/_helpers/ka-allocator.js';
@@ -120,13 +120,38 @@ describe('signed creation through pinned publication', () => {
     const denied = await post('vm/publish-pinned', { ...publish, expectedAuthorDigest: prior.body.authorDigest });
     expect(denied, JSON.stringify(denied.body)).toMatchObject({ status: 409, body: { code: 'PUBLISH_INTENT_STALE' } });
     expect(submit).not.toHaveBeenCalled();
+    // Advance the complete SWM head during payload loading, retaining
+    // the marker and the alternate operation's verified payload.
+    const key = swmKaWriteLockKey(CG_ID, undefined, kaUal);
+    const pinnedRow = { subject: kaUal + '#dkg-swm-head', predicate: 'http://dkg.io/ontology/shareOperationId',
+      object: JSON.stringify(expectedShareOperationId), graph: graphManager.sharedMemoryMetaUri(CG_ID) };
+    const loader = agent as unknown as { _loadSelectedSWMQuads(...args: unknown[]): Promise<unknown> };
+    const load = loader._loadSelectedSWMQuads.bind(loader);
+    const duringLoad = vi.spyOn(loader, '_loadSelectedSWMQuads').mockImplementationOnce(async (...args) => {
+      const data = await load(...args);
+      await withKeyedLocks(agent.publisher.writeLocks, [key], async () => { await agent.store.delete([pinnedRow]); });
+      return data;
+    });
+    expect((await post('vm/publish-pinned', publish)).status).toBe(409);
+    expect(duringLoad).toHaveBeenCalled();
+    duringLoad.mockRestore();
+    expect(await agent.publisher.hasSwmShareComplete(CG_ID, ASSERTION_NAME, spelling)).toBe(true);
+    expect(submit).not.toHaveBeenCalled();
+    await agent.store.insert([pinnedRow]);
     const marker = vi.spyOn(agent.publisher, 'hasSwmShareComplete');
     marker.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
     expect((await post('vm/publish-pinned', publish)).status).toBe(409);
     expect(marker).toHaveBeenCalledTimes(2);
     expect(submit).not.toHaveBeenCalled();
     marker.mockRestore();
+    const held: boolean[] = [];
+    const recordSubmission = submit.getMockImplementation()!;
+    submit.mockImplementationOnce(async (...args) => {
+      held.push(agent.publisher.writeLocks.has(key));
+      return recordSubmission(...args);
+    });
     const published = await post('vm/publish-pinned', publish);
+    expect(held).toEqual([true]);
     expect(published.status, JSON.stringify(published.body)).toBe(200);
     expect(submit).toHaveBeenCalledOnce();
     expect(submit.mock.calls[0][2]?.precomputedAttestation).toMatchObject({

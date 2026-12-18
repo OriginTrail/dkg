@@ -226,13 +226,13 @@ describe('Working Memory Assertion Lifecycle', () => {
     const key = [CG_ID, ASSERTION_NAME, AGENT, 'sales'] as const;
     await publisher.markSwmShareComplete(...key);
     await publisher.markSwmShareComplete(CG_ID, ASSERTION_NAME, AGENT);
-    await expect(publisher.withPinnedAssertionPublish(...key, async () => {
+    await expect(publisher.withPinnedAssertionPublish(...key, 'urn:asset:7', async () => {
       throw new Error('submission failed');
     })).rejects.toThrow('submission failed');
     expect(await publisher.hasSwmShareComplete(...key)).toBe(true);
 
     let next!: Promise<void>;
-    const receipt = await publisher.withPinnedAssertionPublish(...key, async consume => {
+    const receipt = await publisher.withPinnedAssertionPublish(...key, 'urn:asset:7', async consume => {
       next = publisher.markSwmShareComplete(...key);
       await consume();
       expect(await publisher.hasSwmShareComplete(...key)).toBe(false);

@@ -60,6 +60,7 @@ export function assertionLifecycleAuthorCandidates(author: string): string[] {
 /** Read every case-equivalent subject in one snapshot so repair can reject ambiguity. */
 export async function readAssertionLifecycleCandidates(
   store: TripleStore, contextGraphId: string, author: string, name: string, subGraphName?: string,
+  mode: 'reserved' | 'signed-finalize' = 'reserved',
 ): Promise<Array<{ author: string; subject: string; record: AssertionLifecycleRecord }>> {
   const candidates = assertionLifecycleAuthorCandidates(author).map(address => ({ author: address,
     subject: assertSafeIri(assertionLifecycleUri(contextGraphId, address, name, subGraphName)) }));
@@ -75,7 +76,12 @@ export async function readAssertionLifecycleCandidates(
   }
   return candidates.flatMap(candidate => {
     const bindings = result.bindings.filter(r => r.subject === candidate.subject) as Array<{ p: string; o: string }>;
-    return bindings.length ? [{ ...candidate, record: decodeAssertionLifecycleRecord(bindings, 'strict-reservation') }] : [];
+    // Only first-time signed finalization may stamp an unnumbered lane.
+    // A partial reservation, malformed number or duplicate still fails closed.
+    const unnumbered = mode === 'signed-finalize' && !bindings.some(({ p }) =>
+      p === 'http://dkg.io/ontology/kaId' || p === 'http://dkg.io/ontology/reservedUal');
+    return bindings.length ? [{ ...candidate, record: decodeAssertionLifecycleRecord(bindings,
+      unnumbered ? 'legacy' : 'strict-reservation') }] : [];
   });
 }
 

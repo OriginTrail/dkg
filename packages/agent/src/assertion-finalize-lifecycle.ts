@@ -60,7 +60,7 @@ export async function resolveSignedFinalizeAuthor(
   if (!signed || (options?.agentAddress && lane.toLowerCase() !== signed.address.toLowerCase())) return lane;
   const scope = options?.subGraphName;
   const stored = await resolveAssertionReadAuthor(store, contextGraphId, signed.address, name, scope);
-  const owners = await readAssertionLifecycleCandidates(store, contextGraphId, stored, name, scope);
+  const owners = await readAssertionLifecycleCandidates(store, contextGraphId, stored, name, scope, 'signed-finalize');
   if (owners.length > 1) throw Object.assign(new Error('Ambiguous signed reservation'), { code: 'KA_WM_LIFECYCLE_CORRUPT' });
   const owner = owners[0];
   if (!owner || owner.record.number === undefined) return lane;
