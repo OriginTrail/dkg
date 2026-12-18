@@ -38,8 +38,10 @@ export function usePeerPromotions(contextGraphId: string | undefined, active = t
     };
   }, []);
   const coolingDown = limited.has(scope);
+  // Revocation suppresses future graph events. Recheck while Overview is
+  // visible so a lost grant clears retained rows even on a healthy stream.
   const result = useAbortableFetch(
-    signal => peerPromotions(contextGraphId!, signal), [contextGraphId, peer], 0,
+    signal => peerPromotions(contextGraphId!, signal), [contextGraphId, peer], 30_000,
     { enabled: active && !coolingDown && Boolean(contextGraphId && peer), scope, retention: 'scope',
       refreshOnVisibility: false, clearOnAccessDenied: true, deferInvalidation: defer },
   );

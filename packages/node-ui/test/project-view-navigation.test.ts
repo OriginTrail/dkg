@@ -841,6 +841,37 @@ describe('ProjectView entity detail navigation', () => {
     }
   });
 
+  it('clears peer activity after revocation without a stream event, and pauses outside Overview', async () => {
+    const previous = useAgentsStore.getState().nodeStatus;
+    const read = vi.spyOn(peerApi, 'peerPromotions');
+    const row = { eventUri: 'urn:private', agentUri: 'did:dkg:agent:b', publishedAt: '2026-01-01T00:00:00Z',
+      subjectUri: 'urn:ka', kind: 'promoted' as const };
+    let allowed = true;
+    try {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      read.mockImplementation(async () => {
+        if (!allowed) throw Object.assign(new Error('access denied'), { status: 403 });
+        return { events: [row], retryable: false };
+      });
+      await act(async () => { useAgentsStore.setState({ nodeStatus: { peerId: '12D3own' } as never }); });
+      await flush();
+      const stream = ViewEvents.current;
+      expect(query('open-activity-entity').dataset.events).toBe('urn:private');
+      allowed = false;
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(ViewEvents.current).toBe(stream);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(query('open-activity-entity').dataset.events).toBe('');
+      await click('switch-wm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      read.mockRestore();
+      await act(async () => { useAgentsStore.setState({ nodeStatus: previous }); });
+    }
+  });
+
   it.each([401, 403])('clears retained peer rows after %s even when there is no browser reload', async status => {
     const previous = useAgentsStore.getState().nodeStatus;
     const read = vi.spyOn(peerApi, 'peerPromotions');
