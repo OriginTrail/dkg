@@ -70,10 +70,11 @@ export async function discoverWorkspace(repoRoot: string) {
   }
 
   async function addPackage(pkgDir: string) {
+    if (isExcluded(relative(root, pkgDir))) return;
     const path = join(pkgDir, 'package.json');
     if (!existsSync(path)) return;
     const directory = await checkedPath(pkgDir);
-    if (isExcluded(relative(root, pkgDir)) || isExcluded(relative(root, directory))) return;
+    if (isExcluded(relative(root, directory))) return;
     const manifest = await checkedPath(path);
     if (visited.has(directory)) return;
     visited.add(directory);
@@ -91,7 +92,7 @@ export async function discoverWorkspace(repoRoot: string) {
     if (pattern.startsWith('!')) continue;
     if (pattern.endsWith('/*')) {
       const baseDir = join(repoRoot, pattern.slice(0, -2));
-      if (!existsSync(baseDir)) continue;
+      if (isExcluded(relative(root, baseDir)) || !existsSync(baseDir)) continue;
       await checkedPath(baseDir);
       const entries = await readdir(baseDir);
       for (const entry of entries) {

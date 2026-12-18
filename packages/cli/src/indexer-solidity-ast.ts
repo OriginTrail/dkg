@@ -33,7 +33,7 @@ import {
   Quad,
   DEVGRAPH_NS, RDF_TYPE_IRI, DEFAULT_GRAPH,
   uri, literal, intLiteral, boolLiteral,
-  moduleUri, type SourceOwner,
+  moduleUri, symbolUri, type SourceOwner,
 } from './indexer.js';
 
 // ---------------------------------------------------------------------------
@@ -62,14 +62,6 @@ interface BuildInfo {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-function astSymbolUri(repoRelPath: string, kind: string, name: string, astId: number): string {
-  return `symbol:${repoRelPath}/${kind}/${encodeURIComponent(name || '_')}#${astId}`;
-}
-
-function contractUri(repoRelPath: string, name: string): string {
-  return `symbol:${repoRelPath}/contract/${encodeURIComponent(name)}`;
-}
 
 function natSpec(node: AstNode): string | null {
   const doc = node.documentation;
@@ -137,10 +129,17 @@ interface IndexContext {
   pkgDir: string;       // e.g. /abs/packages/evm-module
   owner: SourceOwner;
   quads: Quad[];
-  /** Map AST node id → canonical symbol URI, built in pass 1 for call-graph. */
-  idToUri: Map<number, string>;
-  /** Map AST node id → canonical symbol kind ('fn' | 'event' | …), for quick lookup. */
-  idToKind: Map<number, string>;
+  path: string;
+  symbols: Declaration[];
+  references: Reference[];
+}
+
+interface Reference {
+  subject: string;
+  relation: 'inherits' | 'usesModifier' | 'calls' | 'emits';
+  kind: 'contract' | 'modifier' | 'fn' | 'event';
+  id?: number;
+  fallback?: string;
 }
 
 function emit(ctx: IndexContext, q: Quad): void {
@@ -172,34 +171,22 @@ interface Declaration {
   target: string;
 }
 
-function declarations(src: SourceUnit, path: string): Declaration[] {
-  const result: Declaration[] = [];
-  const kinds: Record<string, string> = {
-    FunctionDefinition: 'fn', EventDefinition: 'event', ErrorDefinition: 'error',
-    ModifierDefinition: 'modifier', VariableDeclaration: 'var',
-  };
-  for (const node of src.nodes) {
-    if (node.nodeType !== 'ContractDefinition') continue;
-    const contract = node as AstNode & { name: string; nodes: AstNode[] };
-    result.push({ id: contract.id, key: JSON.stringify([contract.name]), kind: 'contract',
-      target: contractUri(path, contract.name) });
-    for (const member of contract.nodes) {
-      const kind = kinds[member.nodeType];
-      if (!kind) continue;
-      const name = String(member.name || (kind === 'fn' ? member.kind ?? 'function' : '_'));
-      const parameters = (member.parameters as { parameters?: AstNode[] } | undefined)?.parameters ?? [];
-      const types = parameters.map(p => typeString(p) ?? (p.typeName as { name?: string })?.name ?? null);
-      result.push({ id: member.id, kind, target: astSymbolUri(path, kind, name, member.id),
-        key: JSON.stringify([contract.name, kind, name, types]) });
-    }
-  }
-  return result;
+// Register the same URI the emitter will actually define. Stage references
+// separately until all selected definitions across compilations are known.
+function declareSymbol(
+  ctx: IndexContext, node: AstNode, contract: string, kind: string, name: string,
+): string {
+  if (!Number.isSafeInteger(node.id)) throw new Error('Missing declaration ID');
+  const parameters = (node.parameters as { parameters?: AstNode[] } | undefined)?.parameters ?? [];
+  const types = parameters.map(p => typeString(p) ?? (p.typeName as { name?: string })?.name ?? null);
+  const base = symbolUri(ctx.repoRoot, ctx.path, name || '_', kind, ctx.owner.prefix);
+  const target = kind === 'contract' ? base : base + '#' + node.id;
+  ctx.symbols.push({ id: node.id, kind, target, key: JSON.stringify([contract, kind, name, types]) });
+  return target;
 }
 
-// ---- Pass 2: emit quads (uses idToUri for cross-references) ----
-
 function emitSourceQuads(ctx: IndexContext, src: SourceUnit, repoRelPath: string): void {
-  const modUri = uri(moduleUri(ctx.repoRoot, join(ctx.pkgDir, src.absolutePath), ctx.owner.prefix));
+  const modUri = uri(moduleUri(ctx.repoRoot, ctx.path, ctx.owner.prefix));
   const solcVersion = extractPragmaVersion(src);
 
   emit(ctx, t(ctx, modUri, RDF_TYPE_IRI, typeUri('CodeModule')));
@@ -215,7 +202,7 @@ function emitSourceQuads(ctx: IndexContext, src: SourceUnit, repoRelPath: string
       baseContracts?: Array<{ baseName?: { name?: string; referencedDeclaration?: number } }>;
       contractKind?: string; abstract?: boolean;
       linearizedBaseContracts?: number[];
-    }, modUri, ctx.owner.prefix + repoRelPath, solcVersion);
+    }, modUri, solcVersion);
   }
 }
 
@@ -227,10 +214,9 @@ function emitContractQuads(
     contractKind?: string; abstract?: boolean;
   },
   modUri: string,
-  repoRelPath: string,
   solcVersion: string | null,
 ): void {
-  const cUri = contractUri(repoRelPath, contract.name);
+  const cUri = declareSymbol(ctx, contract, contract.name, 'contract', contract.name);
 
   emit(ctx, t(ctx, cUri, RDF_TYPE_IRI, typeUri('Contract')));
   emit(ctx, t(ctx, cUri, predUri('name'), literal(contract.name)));
@@ -241,44 +227,39 @@ function emitContractQuads(
   const doc = natSpec(contract);
   if (doc) emit(ctx, t(ctx, cUri, predUri('docstring'), literal(doc)));
 
-  // Inheritance — resolve to Contract URIs via idToUri when possible; fall
+  // Inheritance — resolve to Contract URIs after selection when possible; fall
   // back to string literal (matches the existing regex indexer's behaviour).
   for (const base of contract.baseContracts ?? []) {
-    const refId = base.baseName?.referencedDeclaration;
-    const target = refId != null ? ctx.idToUri.get(refId) : undefined;
-    if (target) {
-      emit(ctx, t(ctx, cUri, predUri('inherits'), target));
-    } else if (base.baseName?.name) {
-      emit(ctx, t(ctx, cUri, predUri('inherits'), literal(base.baseName.name)));
-    }
+    ctx.references.push({ subject: cUri, relation: 'inherits', kind: 'contract',
+      id: base.baseName?.referencedDeclaration, fallback: base.baseName?.name ? literal(base.baseName.name) : undefined });
   }
 
   for (const member of contract.nodes) {
     switch (member.nodeType) {
       case 'VariableDeclaration':
-        emitStateVariableQuads(ctx, member, cUri, modUri, repoRelPath);
+        emitStateVariableQuads(ctx, member, cUri, modUri, contract.name);
         break;
       case 'EventDefinition':
-        emitEventQuads(ctx, member, cUri, modUri, repoRelPath);
+        emitEventQuads(ctx, member, cUri, modUri, contract.name);
         break;
       case 'ErrorDefinition':
-        emitErrorQuads(ctx, member, cUri, modUri, repoRelPath);
+        emitErrorQuads(ctx, member, cUri, modUri, contract.name);
         break;
       case 'ModifierDefinition':
-        emitModifierQuads(ctx, member, cUri, modUri, repoRelPath);
+        emitModifierQuads(ctx, member, cUri, modUri, contract.name);
         break;
       case 'FunctionDefinition':
-        emitFunctionQuads(ctx, member, cUri, modUri, repoRelPath);
+        emitFunctionQuads(ctx, member, cUri, modUri, contract.name);
         break;
     }
   }
 }
 
-function emitStateVariableQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, repoRelPath: string): void {
+function emitStateVariableQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, contract: string): void {
   const v = node as AstNode & {
     name?: string; constant?: boolean; mutability?: string; visibility?: string;
   };
-  const u = astSymbolUri(repoRelPath, 'var', v.name ?? '_', v.id);
+  const u = declareSymbol(ctx, node, contract, 'var', v.name ?? '_');
   emit(ctx, t(ctx, u, RDF_TYPE_IRI, typeUri('StateVariable')));
   if (v.name) emit(ctx, t(ctx, u, predUri('name'), literal(v.name)));
   emit(ctx, t(ctx, u, predUri('definedIn'), modUri));
@@ -292,9 +273,9 @@ function emitStateVariableQuads(ctx: IndexContext, node: AstNode, cUri: string, 
   if (doc) emit(ctx, t(ctx, u, predUri('docstring'), literal(doc)));
 }
 
-function emitEventQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, repoRelPath: string): void {
+function emitEventQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, contract: string): void {
   const e = node as AstNode & { name?: string; parameters?: AstNode };
-  const u = astSymbolUri(repoRelPath, 'event', e.name ?? '_', e.id);
+  const u = declareSymbol(ctx, node, contract, 'event', e.name ?? '_');
   emit(ctx, t(ctx, u, RDF_TYPE_IRI, typeUri('Event')));
   if (e.name) emit(ctx, t(ctx, u, predUri('name'), literal(e.name)));
   emit(ctx, t(ctx, u, predUri('definedIn'), modUri));
@@ -307,9 +288,9 @@ function emitEventQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: 
   if (doc) emit(ctx, t(ctx, u, predUri('docstring'), literal(doc)));
 }
 
-function emitErrorQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, repoRelPath: string): void {
+function emitErrorQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, contract: string): void {
   const e = node as AstNode & { name?: string; parameters?: AstNode };
-  const u = astSymbolUri(repoRelPath, 'error', e.name ?? '_', e.id);
+  const u = declareSymbol(ctx, node, contract, 'error', e.name ?? '_');
   emit(ctx, t(ctx, u, RDF_TYPE_IRI, typeUri('Error')));
   if (e.name) emit(ctx, t(ctx, u, predUri('name'), literal(e.name)));
   emit(ctx, t(ctx, u, predUri('definedIn'), modUri));
@@ -320,9 +301,9 @@ function emitErrorQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: 
   if (doc) emit(ctx, t(ctx, u, predUri('docstring'), literal(doc)));
 }
 
-function emitModifierQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, repoRelPath: string): void {
+function emitModifierQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, contract: string): void {
   const m = node as AstNode & { name?: string; parameters?: AstNode; virtual?: boolean };
-  const u = astSymbolUri(repoRelPath, 'modifier', m.name ?? '_', m.id);
+  const u = declareSymbol(ctx, node, contract, 'modifier', m.name ?? '_');
   emit(ctx, t(ctx, u, RDF_TYPE_IRI, typeUri('Modifier')));
   if (m.name) emit(ctx, t(ctx, u, predUri('name'), literal(m.name)));
   emit(ctx, t(ctx, u, predUri('definedIn'), modUri));
@@ -334,7 +315,7 @@ function emitModifierQuads(ctx: IndexContext, node: AstNode, cUri: string, modUr
   if (doc) emit(ctx, t(ctx, u, predUri('docstring'), literal(doc)));
 }
 
-function emitFunctionQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, repoRelPath: string): void {
+function emitFunctionQuads(ctx: IndexContext, node: AstNode, cUri: string, modUri: string, contract: string): void {
   const f = node as AstNode & {
     name?: string; visibility?: string; stateMutability?: string;
     kind?: string; virtual?: boolean;
@@ -344,7 +325,7 @@ function emitFunctionQuads(ctx: IndexContext, node: AstNode, cUri: string, modUr
   };
   const kind = f.kind ?? 'function';
   const name = f.name || kind;
-  const u = astSymbolUri(repoRelPath, 'fn', name, f.id);
+  const u = declareSymbol(ctx, node, contract, 'fn', name);
 
   emit(ctx, t(ctx, u, RDF_TYPE_IRI, typeUri('Function')));
   emit(ctx, t(ctx, u, predUri('name'), literal(name)));
@@ -364,13 +345,9 @@ function emitFunctionQuads(ctx: IndexContext, node: AstNode, cUri: string, modUr
 
   // Modifiers applied to this function (resolve to Modifier nodes when possible).
   for (const mod of f.modifiers ?? []) {
-    const refId = mod.modifierName?.referencedDeclaration;
-    const target = refId != null ? ctx.idToUri.get(refId) : undefined;
-    if (target) {
-      emit(ctx, t(ctx, u, predUri('usesModifier'), target));
-    } else if (mod.modifierName?.name) {
-      emit(ctx, t(ctx, u, predUri('usesModifier'), literal(mod.modifierName.name)));
-    }
+    ctx.references.push({ subject: u, relation: 'usesModifier', kind: 'modifier',
+      id: mod.modifierName?.referencedDeclaration,
+      fallback: mod.modifierName?.name ? literal(mod.modifierName.name) : undefined });
   }
 
   // Call graph: walk body looking for FunctionCall / EmitStatement with
@@ -383,22 +360,14 @@ function emitFunctionQuads(ctx: IndexContext, node: AstNode, cUri: string, modUr
         const ref = resolveFunctionCallTarget(expr);
         if (ref != null && !seen.has(ref)) {
           seen.add(ref);
-          const target = ctx.idToUri.get(ref);
-          const targetKind = ctx.idToKind.get(ref);
-          if (target && targetKind === 'fn') {
-            emit(ctx, t(ctx, u, predUri('calls'), target));
-          }
+          ctx.references.push({ subject: u, relation: 'calls', kind: 'fn', id: ref });
         }
       }
       if (n.nodeType === 'EmitStatement') {
         const call = (n as { eventCall?: { expression?: AstNode } }).eventCall;
         const ref = resolveFunctionCallTarget(call?.expression);
         if (ref != null) {
-          const target = ctx.idToUri.get(ref);
-          const targetKind = ctx.idToKind.get(ref);
-          if (target && targetKind === 'event') {
-            emit(ctx, t(ctx, u, predUri('emits'), target));
-          }
+          ctx.references.push({ subject: u, relation: 'emits', kind: 'event', id: ref });
         }
       }
     });
@@ -428,14 +397,13 @@ interface Compilation {
 
 interface Candidate {
   compilation: Compilation;
-  src: SourceUnit;
-  repoRel: string;
   owner: SourceOwner;
+  quads: Quad[];
+  references: Reference[];
 }
 
 function resolveReferences(compilation: Compilation, selected: Map<string, Candidate>) {
-  const idToUri = new Map<number, string>();
-  const idToKind = new Map<number, string>();
+  const refs = new Map<number, { target: string; kind: string }>();
   for (const [path, symbols] of compilation.symbols) {
     const winner = selected.get(path)?.compilation;
     if (!winner) continue;
@@ -448,17 +416,46 @@ function resolveReferences(compilation: Compilation, selected: Map<string, Candi
       // guess when a declaration disappeared or its signature is ambiguous.
       const target = winner === compilation ? symbol.target : targets.get(symbol.key);
       if (!target) continue;
-      idToUri.set(symbol.id, target);
-      idToKind.set(symbol.id, symbol.kind);
+      refs.set(symbol.id, { target, kind: symbol.kind });
     }
   }
-  return { idToUri, idToKind };
+  return refs;
 }
 
-/** Collect candidates first. Only the selected source emits definitions.
- * A parent compilation can still supply missing nested build output. */
+type SourceFiles = ReadonlyMap<string, { owner: SourceOwner; extractor: { id: string } }>;
+
+async function loadCompilation(repoRoot: string, pkg: SourceOwner, file: string, sources?: SourceFiles) {
+  const pkgDir = pkg.dir;
+  const compilation: Compilation = { pkgDir, symbols: new Map() };
+  const candidates = new Map<string, Candidate>();
+  let skipped = 0;
+  const info = JSON.parse(await readFile(file, 'utf-8')) as BuildInfo;
+  for (const [sourcePath, entry] of Object.entries(info.output?.sources ?? {})) {
+    const src = entry?.ast;
+    if (src?.nodeType !== 'SourceUnit') continue;
+    const repoRel = filePathFromAbsolute({ repoRoot, pkgDir }, src.absolutePath);
+    if (!repoRel || src.absolutePath !== sourcePath) { skipped++; continue; }
+    const path = join(pkgDir, sourcePath);
+    const source = sources?.get(path);
+    if (sources && source?.extractor.id !== 'solidity') { skipped++; continue; }
+    const owner = source?.owner ?? pkg;
+    const ctx: IndexContext = { repoRoot, pkgDir, owner, path, symbols: [], references: [], quads: [] };
+    try {
+      emitSourceQuads(ctx, src, repoRel);
+    } catch (err) {
+      process.stderr.write(`Warning [solidity-ast]: ignoring ${sourcePath} in ${file}: ${err}\n`);
+      continue;
+    }
+    compilation.symbols.set(path, ctx.symbols);
+    candidates.set(path, { compilation, owner, quads: ctx.quads, references: ctx.references });
+  }
+  return { candidates, skipped };
+}
+
+/** Only complete sources compete. A parent compilation can still supply
+ * missing nested build output, regardless of package traversal order. */
 export async function indexSolidityBuildInfo(
-  repoRoot: string, packages: readonly SourceOwner[], owners?: ReadonlyMap<string, SourceOwner>,
+  repoRoot: string, packages: readonly SourceOwner[], sources?: SourceFiles,
 ) {
   const selected = new Map<string, Candidate>();
   let skippedDependencyCount = 0;
@@ -473,27 +470,13 @@ export async function indexSolidityBuildInfo(
       continue;
     }
     for (const file of entries.filter(f => f.endsWith('.json')).sort()) {
-      const compilation: Compilation = { pkgDir, symbols: new Map() };
       try {
-        const info = JSON.parse(await readFile(join(buildInfoDir, file), 'utf-8')) as BuildInfo;
-        for (const [sourcePath, entry] of Object.entries(info.output?.sources ?? {})) {
-          const src = entry?.ast;
-          if (src?.nodeType !== 'SourceUnit') continue;
-          const repoRel = filePathFromAbsolute({ repoRoot, pkgDir }, src.absolutePath);
-          if (!repoRel || src.absolutePath !== sourcePath) {
-            skippedDependencyCount++;
-            continue;
-          }
-          const path = join(pkgDir, sourcePath);
-          const owner = owners ? owners.get(path) : pkg;
-          if (!owner) {
-            skippedDependencyCount++;
-            continue;
-          }
-          compilation.symbols.set(path, declarations(src, owner.prefix + repoRel));
+        const { candidates, skipped } = await loadCompilation(repoRoot, pkg, join(buildInfoDir, file), sources);
+        skippedDependencyCount += skipped;
+        for (const [path, candidate] of candidates) {
           const prior = selected.get(path);
-          if (!prior || (owner.dir === pkgDir && prior.compilation.pkgDir !== pkgDir)) {
-            selected.set(path, { compilation, src, repoRel, owner });
+          if (!prior || (candidate.owner.dir === pkgDir && prior.compilation.pkgDir !== pkgDir)) {
+            selected.set(path, candidate);
           }
         }
       } catch (err) {
@@ -504,11 +487,14 @@ export async function indexSolidityBuildInfo(
 
   const byFile = new Map<string, Quad[]>();
   const resolved = new Map<Compilation, ReturnType<typeof resolveReferences>>();
-  for (const [path, { compilation, src, repoRel, owner }] of selected) {
+  for (const [path, { compilation, quads, references }] of selected) {
     const refs = resolved.get(compilation) ?? resolveReferences(compilation, selected);
     resolved.set(compilation, refs);
-    const quads: Quad[] = [];
-    emitSourceQuads({ repoRoot, pkgDir: compilation.pkgDir, owner, ...refs, quads }, src, repoRel);
+    for (const { subject, relation, kind, id, fallback } of references) {
+      const ref = id == null ? undefined : refs.get(id);
+      const object = ref?.kind === kind ? ref.target : fallback;
+      if (object) quads.push({ subject, predicate: predUri(relation), object, graph: DEFAULT_GRAPH });
+    }
     byFile.set(path, quads);
   }
   return { byFile, skippedDependencyCount };

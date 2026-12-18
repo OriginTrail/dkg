@@ -196,7 +196,7 @@ describe('indexSolidityBuildInfo', () => {
     expect(legacyEmit).toBeDefined();
   });
 
-  it.each(['regex', 'parent', 'competing', 'removed'])('keeps AST and fallback ownership disjoint with %s artifacts', async mode => {
+  it.each(['regex', 'parent', 'competing', 'competing-first', 'removed'])('keeps AST and fallback ownership disjoint with %s artifacts', async mode => {
     const solidityAst = mode !== 'regex';
     const root = await mkdtemp(join(tmpdir(), 'dkg-nested-ast-'));
     try {
@@ -207,7 +207,8 @@ describe('indexSolidityBuildInfo', () => {
       await write(join(root, sibling), 'contract Sibling {}');
       const unselected = 'contracts/ignore/contracts/Other.sol';
       await write(join(root, 'package.json'), '{"name":"parent"}');
-      await write(join(root, 'pnpm-workspace.yaml'), "packages: ['.', 'contracts/nested']");
+      await write(join(root, 'pnpm-workspace.yaml'), mode === 'competing-first'
+        ? "packages: ['contracts/nested', '.']" : "packages: ['.', 'contracts/nested']");
       await write(join(root, child, 'package.json'), '{"name":"child"}');
       await write(join(root, 'contracts/ignore/package.json'), '{"name":"ignore"}');
       await write(join(root, source), 'contract Token {}');
@@ -230,9 +231,9 @@ describe('indexSolidityBuildInfo', () => {
       });
       for (const filename of ['a.json', 'b.json'])
         await write(join(root, 'artifacts/build-info', filename), JSON.stringify(info));
-      if (mode === 'competing' || mode === 'removed') {
+      if (mode.startsWith('competing') || mode === 'removed') {
         const overload = { ...debit, id: 60, parameters: { parameters: [{ typeDescriptions: { typeString: 'address' } }] } };
-        const nodes = mode === 'competing' ? [overload, { ...debit, id: 160 }] : [overload];
+        const nodes = mode.startsWith('competing') ? [overload, { ...debit, id: 160 }] : [overload];
         const own = { ...ast, absolutePath: source, nodes: [{ ...token, name: 'Child', id: 210, baseContracts: [], nodes }] };
         await write(join(root, child, 'artifacts/build-info/own.json'), JSON.stringify({ output: { sources: { [source]: { ast: own } } } }));
       }
@@ -247,17 +248,20 @@ describe('indexSolidityBuildInfo', () => {
       expect(result.contractCount).toBe(4);
       expect(result.moduleCount).toBe(4);
       const owners = result.quads.filter(q => q.subject.startsWith('file:') && q.predicate === pred('containedIn'));
+      const parent = result.quads.find(q => q.object === typeOf('Package') && q.subject !== 'pkg:child')!.subject;
+      const prefix = parent.slice(4) + '/';
       expect(owners.map(q => [q.subject, q.object]).sort()).toEqual([
-        ['file:contracts/Fresh.sol', 'pkg:parent'], ['file:' + sibling, 'pkg:parent'], ['file:' + source, 'pkg:parent'], ['file:' + nested, 'pkg:child'],
+        ['file:' + prefix + 'contracts/Fresh.sol', parent], ['file:' + prefix + sibling, parent],
+        ['file:' + prefix + source, parent], ['file:' + nested, 'pkg:child'],
       ]);
       expect(result.quads.some(q => q.object === typeOf('StateVariable'))).toBe(solidityAst);
       if (solidityAst) {
         const targets = (relation: string) => result.quads.filter(q => q.predicate === pred(relation)).map(q => q.object);
-        const callee = 'symbol:' + nested + '/fn/_debit#' + (mode === 'competing' ? 160 : 60);
+        const callee = 'symbol:' + nested + '/fn/_debit#' + (mode.startsWith('competing') ? 160 : 60);
         expect(targets('calls')).toEqual(mode === 'removed' ? [] : [callee]);
         expect(result.quads.filter(q => q.subject === callee && q.object === typeOf('Function'))).toHaveLength(1);
         expect(targets('inherits')).toEqual(['symbol:' + nested + '/contract/Child']);
-        expect(targets('usesModifier')).toEqual(['symbol:' + source + '/modifier/onlyOwner#40']);
+        expect(targets('usesModifier')).toEqual(['symbol:' + prefix + source + '/modifier/onlyOwner#40']);
         expect(JSON.stringify(result.quads)).not.toContain(unselected);
       }
     } finally { await rm(root, { recursive: true, force: true }); }
@@ -271,7 +275,7 @@ describe('indexSolidityBuildInfo', () => {
         await write(join(root, 'contracts/Token.sol'), 'contract FallbackOnly {}');
         const info = buildInfoFixture();
         const ast = info.output.sources['contracts/Token.sol'].ast;
-        const key = absolutePath === 'contracts/Mismatched.sol' ? absolutePath : 'contracts/Token.sol';
+        const key = absolutePath;
         const path = absolutePath === 'contracts/Mismatched.sol' ? ast.absolutePath : absolutePath;
         Object.assign(info.output, { sources: { [key]: { ast: { ...ast, absolutePath: path } } } });
         await write(join(root, 'artifacts/build-info/source.json'), JSON.stringify(info));
@@ -291,7 +295,12 @@ describe('indexSolidityBuildInfo', () => {
       await write(join(root, 'contracts/Token.sol'), 'contract Token {}');
       await write(join(root, 'artifacts/build-info/fixture.json'), JSON.stringify(buildInfoFixture()));
       for (const solidityAst of [true, false]) {
+        await rm(join(root, 'pnpm-workspace.yaml'), { force: true });
         const { quads } = await indexRepository(root, { solidityAst });
+        await write(join(root, 'packages/child/package.json'), '{"name":"child"}');
+        await write(join(root, 'pnpm-workspace.yaml'), "packages: ['.', 'packages/*']");
+        const expanded = await indexRepository(root, { solidityAst });
+        expect(expanded.quads).toEqual(expect.arrayContaining(quads));
         const owner = quads.find(q => q.object === typeOf('Package'))!.subject;
         const path = owner.slice(4) + '/contracts/Token.sol';
         expect(quads.filter(q => q.subject === 'file:' + path && q.predicate === pred('containedIn')).map(q => q.object)).toEqual([owner]);
@@ -301,6 +310,33 @@ describe('indexSolidityBuildInfo', () => {
         }
         expect(JSON.stringify(quads)).not.toContain(root);
       }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each([false, true])('isolates malformed sources before selecting compiler output (reversed %s)', async reverse => {
+    const root = await mkdtemp(join(tmpdir(), 'dkg-bad-ast-'));
+    try {
+      const source = 'contracts/Token.sol';
+      const info = buildInfoFixture();
+      const ast = info.output.sources[source].ast;
+      const paths = ['contracts/First.sol', 'contracts/Broken.sol', 'contracts/Last.sol'];
+      await write(join(root, 'package.json'), '{"name":"root"}');
+      await write(join(root, 'pnpm-workspace.yaml'), "packages: ['.', 'packages/*']");
+      await write(join(root, 'packages/other/package.json'), '{"name":"other"}');
+      await write(join(root, 'packages/other', source), 'contract Other {}');
+      await write(join(root, 'packages/other/artifacts/build-info/good.json'), JSON.stringify(info));
+      for (const path of paths) await write(join(root, path), 'contract FallbackOnly {}');
+      const sources = Object.fromEntries((reverse ? paths.reverse() : paths).map(path => [path, { ast: {
+        ...ast, absolutePath: path, license: path.includes('Broken') ? 42 : 'MIT',
+      } }]));
+      await write(join(root, 'artifacts/build-info/bad.json'), JSON.stringify({ output: { sources } }));
+      const result = await indexRepository(root, { solidityAst: true });
+      expect(result.moduleCount).toBe(4);
+      const contracts = result.quads.filter(q => q.object === typeOf('Contract')).map(q => q.subject);
+      expect(contracts).toHaveLength(4);
+      expect(contracts.filter(id => id.endsWith('/contract/Token'))).toHaveLength(3);
+      expect(contracts.some(id => id.endsWith('/Broken.sol/contract/FallbackOnly'))).toBe(true);
+      expect(result.quads.filter(q => q.predicate === pred('license'))).toHaveLength(3);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 

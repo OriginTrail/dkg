@@ -22,7 +22,7 @@ describe('indexRepository', () => {
     const result = await indexRepository(repoRoot);
     expect(result.packageCount).toBe(1);
     expect(result.moduleCount).toBe(2);
-    expect(result.quads.some(q => q.subject.includes('single'))).toBe(true);
+    expect(result.quads.some(q => q.predicate.endsWith('#name') && q.object === '"single"')).toBe(true);
     expect(JSON.stringify(result.quads)).not.toContain('node_modules');
   });
 
@@ -42,8 +42,9 @@ describe('indexRepository', () => {
     expect(result.packageCount).toBe(1);
     expect(result.moduleCount).toBe(2);
     const owner = result.quads.find(q => q.object.endsWith('#Package'))!.subject;
-    if (expected === './') expect(owner).toMatch(/^pkg:\.\/[0-9a-f]{64}$/);
-    else expect(owner).toBe('pkg:' + expected);
+    expect(owner).toMatch(/^pkg:\.\/[0-9a-f]{64}$/);
+    const label = expected === './' ? 'root' : expected;
+    expect(result.quads.some(q => q.subject === owner && q.predicate.endsWith('#name') && q.object === JSON.stringify(label))).toBe(true);
     for (const file of ['index.ts', 'src/index.ts']) {
       expect(result.quads).toContainEqual(expect.objectContaining({
         subject: expect.stringMatching(new RegExp('^file:[.]/[0-9a-f]{64}/' + file + '$')), predicate: 'https://ontology.dkg.io/devgraph#containedIn', object: owner,
@@ -62,13 +63,13 @@ describe('indexRepository', () => {
     }
   });
 
-  it('scopes standalone definitions and references even with identical module paths', async () => {
+  it.each(['', 'same-private-name'])('scopes standalone definitions and references for package %s', async name => {
     const sibling = await mkdtemp(join(dirname(repoRoot), 'dkg-source-'));
     try {
       await rm(join(repoRoot, 'pnpm-workspace.yaml'));
       const ids = [];
       for (const root of [repoRoot, sibling]) {
-        await write(join(root, 'package.json'), '{"private":true}');
+        await write(join(root, 'package.json'), JSON.stringify({ private: true, name }));
         await write(join(root, 'src/index.ts'), 'import { value } from "./util"; export function start() { return value; }');
         await write(join(root, 'src/util.ts'), 'export const value = 1;');
         const { quads } = await indexRepository(root);
@@ -93,6 +94,33 @@ describe('indexRepository', () => {
     expect(result.quads.some(q => q.subject === 'pkg:@acme/app')).toBe(true);
   });
 
+  it('keeps root identities and resolves imports and package links across the workspace boundary', async () => {
+    const config = join(repoRoot, 'pnpm-workspace.yaml');
+    await rm(config);
+    await write(join(repoRoot, 'package.json'), '{"name":"root","dependencies":{"@acme/app":"workspace:*"}}');
+    await write(join(repoRoot, 'entry.ts'), 'import "./helper"; import "./packages/app/src/main"; export function entry() {}');
+    await write(join(repoRoot, 'helper.ts'), 'export const helper = 1;');
+    await write(join(repoRoot, 'packages/app/package.json'), '{"name":"@acme/app","dependencies":{"root":"workspace:*"}}');
+    await write(join(repoRoot, 'packages/app/src/main.ts'), 'import "../../../entry";');
+    const standalone = await indexRepository(repoRoot);
+    await write(config, "packages: ['packages/*', '.']");
+    const { quads } = await indexRepository(repoRoot);
+    const owner = standalone.quads.find(q => q.object.endsWith('#Package'))!.subject;
+    const prefix = owner.slice(4) + '/';
+    const module = 'file:' + prefix + 'entry.ts';
+    const child = 'file:packages/app/src/main.ts';
+    const edge = (subject: string, relation: string, object: string) =>
+      expect(quads.some(q => q.subject === subject && q.predicate.endsWith('#' + relation) && q.object === object)).toBe(true);
+    edge(owner, 'dependsOn', 'pkg:@acme/app');
+    edge('pkg:@acme/app', 'dependsOn', owner);
+    edge(module, 'imports', child);
+    edge(child, 'imports', module);
+    for (const graph of [standalone.quads, quads]) {
+      expect(graph.some(q => q.subject === module && q.object === 'file:' + prefix + 'helper.ts')).toBe(true);
+      expect(graph.some(q => q.subject === 'symbol:' + prefix + 'entry.ts/fn/entry')).toBe(true);
+    }
+  });
+
   it('rejects malformed selectors without broadening the scan to the entire repository', async () => {
     await write(join(repoRoot, 'pnpm-workspace.yaml'), 'packages: packages/*\n');
     await expect(indexRepository(repoRoot)).rejects.toThrow('package selectors');
@@ -112,9 +140,10 @@ describe('indexRepository', () => {
     await write(config, "packages: ['.', 'packages/*', 'packages/app']");
     const multi = await indexRepository(repoRoot, { solidityAst: true });
     expect(multi).toMatchObject({ packageCount: 2, moduleCount: 5, contractCount: 1 });
+    const owner = implicit.quads.find(q => q.object.endsWith('#Package'))!.subject;
     expect(multi.quads.filter(q => q.predicate.endsWith('#containedIn') && q.subject.startsWith('file:'))
       .map(q => [q.subject, q.object])).toEqual([
-      ['file:entry.ts', 'pkg:parent'],
+      ['file:' + owner.slice(4) + '/entry.ts', owner],
       ['file:packages/app/src/main.ts', 'pkg:@acme/app'],
       ['file:packages/app/src/util.js', 'pkg:@acme/app'],
       ['file:packages/app/src/tool.py', 'pkg:@acme/app'],
@@ -138,7 +167,7 @@ describe('indexRepository', () => {
     const edges = (subject: string, suffix: string) => quads
       .filter(q => q.subject === subject && q.predicate.endsWith('#' + suffix)).map(q => q.object);
     const owner = quads.find(q => q.object.endsWith('#Package') && q.subject !== 'pkg:root')!.subject;
-    expect(edges('file:src/entry.js', 'containedIn')).toEqual([owner]);
+    expect(edges('file:' + owner.slice(4) + '/src/entry.js', 'containedIn')).toEqual([owner]);
     expect(edges('file:packages/app/src/main.ts', 'containedIn')).toEqual(['pkg:root']);
     expect(edges('file:packages/app/src/separate/no.ts', 'containedIn')).toEqual([]);
     expect(edges(owner, 'dependsOn')).toEqual(['pkg:root', 'pkg:linked']);
@@ -190,6 +219,8 @@ describe('indexRepository', () => {
       await symlink(sibling, join(repoRoot, 'outside'), 'junction');
       await write(join(repoRoot, 'pnpm-workspace.yaml'), 'packages: [' + selector + ']');
       await expect(indexRepository(repoRoot)).rejects.toThrow('package selectors');
+      await write(join(repoRoot, 'pnpm-workspace.yaml'), "packages: ['packages/*', '" + selector + "', '!outside']");
+      expect((await indexRepository(repoRoot)).packageCount).toBe(1);
     } finally { await rm(sibling, { recursive: true, force: true }); }
   });
 
