@@ -30,7 +30,7 @@ import {
   type ResolveContextGraphOnChainIdOptions,
   type RetiredNumericContextGraphSubscription,
 } from './context-graph-on-chain-reference.js';
-import { disputedFacts, contextGraphStorageObservation, onChainContextGraphFactsFromObservation, storageSlotAdmission } from './context-graph-storage-discovery.js';
+import { detachedAnchors, disputedFacts, contextGraphStorageObservation, onChainContextGraphFactsFromObservation, storageSlotAdmission } from './context-graph-storage-discovery.js';
 import { resolveRetainedContextGraphNumericBinding } from './context-graph-name-binding-target.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
@@ -387,10 +387,13 @@ export class ContextGraphOnChainIdMethods extends DKGAgentBase {
           ? { kind: 'absent', latestId: range.latestId.toString(10) }
           : { kind: 'unavailable', detail: `id ${onChainId} is not readable yet at block ${range.anchorBlockNumber}` };
       }
-      this.applyOnChainContextGraphObservation(
-        observation,
-        { source: 'storage' },
-      );
+      this.applyOnChainContextGraphObservation(observation, { source: 'storage' });
+      const installed = this.onChainContextGraphFacts.get(onChainId);
+      if (entry && installed && installed.observedAtBlock === range.anchorBlockNumber
+        && /^0x[0-9a-f]{64}$/i.test(range.anchorBlockHash)) {
+        detachedAnchors.set(installed, Object.freeze({ ...entry, observedAtBlock: range.anchorBlockNumber,
+          observedAtHash: range.anchorBlockHash.toLowerCase() }));
+      }
       return { kind: 'entry' };
     } catch (error) {
       return { kind: 'unavailable', detail: error instanceof Error ? error.message : String(error) };

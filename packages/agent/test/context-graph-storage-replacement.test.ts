@@ -12,7 +12,7 @@ afterEach(async () => {
   for (const node of agents.splice(0)) await node.stop();
 });
 
-async function setup(selected = false, mode?: 'unsaved' | 'same-time' | 'read-only') {
+async function setup(selected = false, mode?: 'unsaved' | 'same-time' | 'read-only' | 'detached' | 'listed') {
   const chain = new MockChainAdapter();
   const id = 'replacement';
   const nameHash = ethers.id(id);
@@ -35,7 +35,7 @@ async function setup(selected = false, mode?: 'unsaved' | 'same-time' | 'read-on
         delete: async key => { subscriptions.delete(key); } },
       selectedVmReconcileCursorStore: {
         loadSelectedVmReconcileCursor: async () => cursor,
-        ...(mode === 'read-only' && { listSelectedVmCursorIds: async () => [id] }),
+        ...((mode === 'read-only' || mode === 'listed') && { listSelectedVmCursorIds: async () => [id] }),
         saveSelectedVmReconcileCursor: mode === 'read-only' ? undefined : async row => { cursor = row; },
       },
     });
@@ -51,7 +51,10 @@ async function setup(selected = false, mode?: 'unsaved' | 'same-time' | 'read-on
   const node = await boot();
   if (!selected) node.subscribeToContextGraph(id);
   const range = vi.spyOn(chain, 'readContextGraphStorageRange');
-  if (mode === 'unsaved') {
+  if (mode === 'detached') {
+    range.mockResolvedValueOnce({ ...page, anchorBlockHash: '0x' + 'ab'.repeat(32) });
+    expect(await node.readContextGraphStorageIdDetached(retired.contextGraphId)).toMatchObject({ kind: 'entry' });
+  } else if (mode === 'unsaved') {
     range.mockResolvedValueOnce({ ...page, entries: [retired], anchorBlockNumber: page.anchorBlockNumber - 1 });
     expect(await node.readContextGraphStorageIdDetached(retired.contextGraphId)).toMatchObject({ kind: 'entry' });
   } else {
@@ -78,6 +81,28 @@ it.each(['createdAt', 'active', 'publishPolicy', 'owner', 'publishAuthority', 'a
   expect(await store.load()).toMatchObject({ entries: [{ createdAt: retired.createdAt }] });
   expect(cursor().watermark).toBe(19);
   expect(chain.readCanonicalContextGraphStorageEntry).toHaveBeenCalledWith(BigInt(retired.contextGraphId), page.anchorBlockHash, signal);
+});
+
+it.each([true, false])('defers restoring pending progress during a checkpoint outage (listed cursor %s)', async listed => {
+  const { node, id, boot, save, store, cursor } = await setup(listed, 'listed');
+  if (listed) {
+    const selected = Reflect.get(node, 'config').selectedVmReconcileCursorStore;
+    vi.spyOn(selected, 'saveSelectedVmReconcileCursor').mockRejectedValueOnce(new Error('offline'));
+  } else {
+    const sub = node.setContextGraphSubscription(id, { ...node.getSubscribedContextGraphs().get(id)!, lastReconciledOrdinal: 19 });
+    await node.persistDiscoveredContextGraphSubscriptionStrict(id, sub);
+    save.mockRejectedValueOnce(new Error('offline'));
+  }
+  await expect(node.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 })).rejects.toThrow('offline');
+  const outage = vi.spyOn(store, 'load').mockRejectedValue(new Error('checkpoint offline'));
+  const restarted = await boot();
+  if (listed) vi.spyOn(restarted, 'isRfc64SelectedVmReconcileTargetAllowed').mockReturnValue(true);
+  const resolve = () => listed ? restarted.resolveSelectedVmReconcileTarget(id, () => true) : restarted.resolveVmReconcileTarget(id);
+  await expect(resolve()).rejects.toThrow('checkpoint offline');
+  outage.mockRestore();
+  await expect(resolve()).rejects.toThrow();
+  await restarted.refreshContextGraphsFromStorage({ minimumIntervalMs: 0 });
+  expect(listed ? cursor().watermark : restarted.getSubscribedContextGraphs().get(id)?.lastReconciledOrdinal).toBe(0);
 });
 
 it('retries the subscription reset after a failed save and restart', async () => {
@@ -378,6 +403,14 @@ it('carries a disputed hole across restart without hydrating its unverified cand
   expect(pinned).toHaveBeenCalledTimes(2);
   expect(cursor().watermark).toBe(0);
   expect(await store.load()).not.toHaveProperty('pending');
+});
+
+it('checks a detached slot anchor when the first page has identical facts at a different hash', async () => {
+  const { node, chain, cursor } = await setup(true, 'detached');
+  const pinned = vi.spyOn(chain, 'readCanonicalContextGraphStorageEntry');
+  await node.discoverContextGraphsFromStorage();
+  expect(pinned).toHaveBeenCalledOnce();
+  expect(cursor().watermark).toBe(0);
 });
 
 it('uses canonical proof for a different anchor at identical height and creation timestamp', async () => {

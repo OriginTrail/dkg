@@ -26,7 +26,7 @@ import {
   mergeOnChainContextGraphFacts,
   onChainContextGraphFactsFromObservation,
   onChainContextGraphIdentityDiffers,
-  storageSlotAdmission,
+  detachedAnchors, storageSlotAdmission,
   sameOnChainContextGraphFacts,
   type ContextGraphStorageDiscoveryApplyResult,
   type ObservedOnChainContextGraphFacts,
@@ -197,7 +197,7 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
           ? 'conflict' : storageSlotAdmission(previous, incoming, anchor);
         if (admission === 'merge') return this.applyObservedGraphFacts(incoming, options, 'merge');
         const unchanged = () => this.onChainContextGraphFacts.get(record.contextGraphId) === previous;
-        const saved = anchor.saved;
+        const saved = anchor.saved ?? (previous && detachedAnchors.get(previous));
         // A range-only RPC can withdraw a competing row. It cannot authorize
         // even a change in active status or advance the disputed checkpoint.
         const original = anchor.pending && saved && previous && sameOnChainContextGraphFacts(previous, incoming)

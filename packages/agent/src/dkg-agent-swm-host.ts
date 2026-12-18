@@ -4732,7 +4732,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
       binding = current;
     }
-    if (!isCurrent() || this.contextGraphStorageDiscovery?.hasPendingReplacement(binding.onChainId)) throw new VmReconcileQueueClosedError();
+    // A pending replacement can be durable even if the cursor reset failed.
+    const discovery = this.contextGraphStorageDiscovery;
+    if (discovery) await raceVmReconcileAbort(discovery.slotForkId(binding.onChainId), signal);
+    if (!isCurrent() || discovery?.hasPendingReplacement(binding.onChainId)) throw new VmReconcileQueueClosedError();
     let cursor = this.reconcileCursors.get(localCgId);
     if (!cursor) {
       cursor = createCursorState(
@@ -4880,9 +4883,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const onChainId = resolved.toString();
     const store = this.config.selectedVmReconcileCursorStore;
     const discovery = this.contextGraphStorageDiscovery;
-    const forkId = discovery && store && !(store.listSelectedVmCursorIds && store.saveSelectedVmReconcileCursor)
-      ? await raceVmReconcileAbort(discovery.slotForkId(onChainId), signal) : undefined;
-    if (!isCurrent() || !this.isRfc64SelectedVmReconcileTargetAllowed(localCgId)) throw new VmReconcileQueueClosedError();
+    const fork = discovery ? await raceVmReconcileAbort(discovery.slotForkId(onChainId), signal) : undefined;
+    const forkId = store?.listSelectedVmCursorIds && store.saveSelectedVmReconcileCursor ? undefined : fork;
+    if (!isCurrent() || discovery?.hasPendingReplacement(onChainId)
+      || !this.isRfc64SelectedVmReconcileTargetAllowed(localCgId)) throw new VmReconcileQueueClosedError();
     let selectedState = this.selectedVmReconcileCursors.get(localCgId);
     if (
       selectedState?.record.deploymentId !== deploymentId

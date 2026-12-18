@@ -658,6 +658,9 @@ export function onChainContextGraphFactsFromObservation(
 // A dispute belongs to the event identity, including newer copies of
 // that event. Never serialize this process-local evidence into checkpoints.
 export const disputedFacts = new WeakMap<OnChainContextGraphFacts, string>();
+// A single-slot read can precede enumeration. Keep its proof with exactly
+// the facts it installed, without advancing or populating the page cursor.
+export const detachedAnchors = new WeakMap<ObservedOnChainContextGraphFacts, ContextGraphStorageDiscoveryRecord>();
 
 /**
  * Merge one observation into the facts already known. The newer observation
@@ -719,7 +722,8 @@ export function storageSlotAdmission(
   incoming: ObservedOnChainContextGraphFacts,
   anchor: { blockHash: string; saved?: ContextGraphStorageDiscoveryRecord; pending?: boolean },
 ): 'pending' | 'conflict' | 'verify' | 'merge' {
-  const { saved, blockHash, pending } = anchor;
+  const { blockHash, pending } = anchor;
+  const saved = anchor.saved ?? (previous && detachedAnchors.get(previous));
   const conflict = (previous && onChainContextGraphIdentityDiffers(previous, incoming))
     || (saved && onChainContextGraphIdentityDiffers(onChainContextGraphFactsFromObservation(saved), incoming));
   // A finalized ancestor can have stale mutable facts. A pending dispute
