@@ -5,7 +5,7 @@ import type { ActionOpts } from '../cli-helpers.js';
 import { addFinalizedPublishOptions, parseFinalizedPublishOptions } from './finalized-publish-command-options.js';
 import { printAsyncJobFailure } from './async-job-failure.js';
 import { requiredContextGraphId, subGraphName, addContextGraphOption, addSubGraphOption } from './knowledge-asset-options.js';
-import { assertPublishComplete } from './knowledge-asset-render.js';
+import { assertPublishComplete, writeRecoveryJson } from './knowledge-asset-render.js';
 import { runAction } from './knowledge-asset-action.js';
 
 function publishCommand(command: Command) {
@@ -38,6 +38,7 @@ export function registerKnowledgeAssetPublishCommands(kaCmd: Command): void {
       const client = await ApiClient.connect();
       const base = publishRequest(opts);
       const result = await client.knowledgeAssetPublish(contextGraphId, name, pin ? { ...base, ...pin } : base);
+      if (result.catalogObligationPending) await writeRecoveryJson(result, 2);
       assertPublishComplete(result, name, contextGraphId);
       if (opts.json) {
         console.log(JSON.stringify(result, null, 2));

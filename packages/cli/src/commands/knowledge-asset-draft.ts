@@ -3,7 +3,7 @@ import type { Command } from 'commander';
 import { ApiClient, type KnowledgeAssetCreateOptions } from '../api-client.js';
 import type { ActionOpts } from '../cli-helpers.js';
 import { requiredContextGraphId, subGraphName, inputFilePath, hasQuadInput, loadWritableInput, parseFinalizeAuthorOptions, addContextGraphOption, addSubGraphOption, addQuadInputOptions, addFinalizeAuthorOptions } from './knowledge-asset-options.js';
-import { printJsonOrObject, printPendingCatalogHandoff, assertOneShotShareComplete } from './knowledge-asset-render.js';
+import { writeRecoveryJson, printJsonOrObject, printPendingCatalogHandoff, assertOneShotShareComplete } from './knowledge-asset-render.js';
 import { runAction } from './knowledge-asset-action.js';
 
 export function registerKnowledgeAssetDraftCommands(kaCmd: Command): void {
@@ -39,20 +39,15 @@ export function registerKnowledgeAssetDraftCommands(kaCmd: Command): void {
         ...(opts.share === true ? { alsoShareSwm: true } : {}),
         ...(opts.awaitCuratorAck === true ? { awaitCuratorAck: true } : {}),
       };
-      // Fatal CLI handling exits immediately. Drain the whole recovery
-      // record before either the partial-result or HTTP-error path throws.
-      const output = (value: unknown) => new Promise<void>((resolve, reject) => {
-        process.stdout.write(JSON.stringify(value) + '\n', error => error ? reject(error) : resolve());
-      });
       const result = await client.createKnowledgeAsset(contextGraphId, name, createOptions).catch(async (error: unknown) => {
         const body = error && typeof error === 'object' && 'responseBody' in error ? error.responseBody : undefined;
         if (opts.json && body && typeof body === 'object' && 'created' in body && body.created === true) {
-          await output(body);
+          await writeRecoveryJson(body);
         }
         throw error;
       });
       // Preserve the committed seal on a partial create even when sharing failed.
-      if (opts.json) await output(result);
+      if (opts.json) await writeRecoveryJson(result);
       if (opts.share === true) assertOneShotShareComplete(result, name, contextGraphId);
       if (opts.json) return;
       console.log('Knowledge asset create complete:');

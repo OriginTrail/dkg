@@ -249,7 +249,11 @@ describe('GH#2958 finalize numbers a draft of a published KA from the confirmed 
       address: AUTHOR, reservedKaId: sealA.reservedKaId, expectedMerkleRoot: merkleRoot,
       signature, schemeVersion: AUTHOR_SCHEME_VERSION_V1,
     };
-    const sealC = await agent.assertion.finalize(CG, NAME, { preSignedAuthorAttestation });
+    const selection = { subGraphName: undefined as string | undefined, preSignedAuthorAttestation };
+    const sealing = agent.assertion.finalize(CG, NAME, selection);
+    // Lane resolution crosses an await before the seal write.
+    selection.subGraphName = 'other';
+    const sealC = await sealing;
     const retry = await agent.assertion.finalize(CG, NAME, { preSignedAuthorAttestation });
     expect(retry.eip712Digest).toMatch(/^0x[0-9a-f]{64}$/);
     expect(retry.eip712Digest).toBe(sealC.eip712Digest);
@@ -265,6 +269,15 @@ describe('GH#2958 finalize numbers a draft of a published KA from the confirmed 
     });
     expect(resigned.eip712Digest).toBe(sealC.eip712Digest);
     expect(resigned.authorAttestationR).toEqual(sealC.authorAttestationR);
+    const contract = vi.spyOn(agent.chain, 'hasContractCode').mockResolvedValue(true);
+    try {
+      await expect(agent.assertion.finalize(CG, NAME, {
+        preSignedAuthorAttestation: { ...preSignedAuthorAttestation, signature: alternate },
+      })).rejects.toThrow(/does not match existing seal/);
+      expect(contract).toHaveBeenCalled();
+      const original = await agent.assertion.finalize(CG, NAME, { preSignedAuthorAttestation });
+      expect(original.authorAttestationR).toEqual(sealC.authorAttestationR);
+    } finally { contract.mockRestore(); }
     for (const change of [
       { reservedKaId: sealA.reservedKaId + 1n },
       { signature: { ...signature, r: new Uint8Array(32) } },

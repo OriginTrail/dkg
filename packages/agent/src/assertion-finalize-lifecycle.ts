@@ -50,6 +50,21 @@ export async function readFinalizeLifecycle(store: TripleStore, metaGraph: strin
   return { number, reservedUal, hasConfirmedVm, persistedAssertionVersion };
 }
 
+// Both the reservation read and the write must use the same caller selection.
+export function snapshotFinalizeOptions(options: PublicFinalizeOptions = {}): PublicFinalizeOptions {
+  const { agentAddress, subGraphName, guard, authorAgentAddress, authorSignTypedData, schemeVersion,
+    preSignedAuthorAttestation: signed } = options;
+  const copy = (bytes: Uint8Array) => bytes instanceof Uint8Array ? new Uint8Array(bytes) : bytes;
+  return {
+    agentAddress, subGraphName, guard, authorAgentAddress, authorSignTypedData, schemeVersion,
+    preSignedAuthorAttestation: signed && {
+      address: signed.address, reservedKaId: signed.reservedKaId,
+      signature: { r: copy(signed.signature.r), vs: copy(signed.signature.vs) },
+      expectedMerkleRoot: signed.expectedMerkleRoot && copy(signed.expectedMerkleRoot),
+    },
+  };
+}
+
 /** Recover the exact historical working-memory lane for this signed reservation.
  * An explicit caller lane cannot be redirected to a different address. */
 export async function resolveSignedFinalizeAuthor(

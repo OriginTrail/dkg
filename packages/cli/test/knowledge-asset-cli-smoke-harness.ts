@@ -159,6 +159,12 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
       record({ method, url, body });
       const isSharePartial = lifecycle[1] === 'swm/share' && body.contextGraphId === 'partial-share';
       const isPublishPartial = lifecycle[1] === 'vm/publish' && body.contextGraphId === 'partial-binding';
+      if (lifecycle[1] === 'vm/publish-pinned' && body.contextGraphId === 'pending-obligation'
+        && body.selectedAuthorAgentAddress === PRE_SIGNED_AUTHOR_ATTESTATION.address
+        && body.expectedShareOperationId === 'share-op-create' && body.expectedAuthorDigest === '0x' + '77'.repeat(32)) {
+        res.writeHead(207, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(SIGNED_PENDING_OBLIGATION)); return;
+      }
       if (lifecycle[1] === 'vm/publish' && body.contextGraphId === 'pending-obligation') {
         res.writeHead(207, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(PENDING_OBLIGATION)); return;
@@ -405,3 +411,13 @@ async function readJsonBody(req: Parameters<Parameters<typeof createServer>[0]>[
   const raw = Buffer.concat(chunks).toString('utf-8');
   return raw ? JSON.parse(raw) : {};
 }
+
+export const SIGNED_PENDING_OBLIGATION = {
+  ...PENDING_OBLIGATION, detail: 'r'.repeat(384 * 1024),
+  recovery: { ...PENDING_OBLIGATION.recovery, seal: {
+    ...PENDING_OBLIGATION.recovery.seal, authorAddress: PRE_SIGNED_AUTHOR_ATTESTATION.address,
+    reservedKaId: PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId,
+    authorAttestationR: PRE_SIGNED_AUTHOR_ATTESTATION.signature.r, authorAttestationVS: PRE_SIGNED_AUTHOR_ATTESTATION.signature.vs,
+    kaUal: `did:dkg:evm:31337/${PRE_SIGNED_AUTHOR_ATTESTATION.address}/${BigInt(PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId) & ((1n << 96n) - 1n)}`,
+  } },
+};

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { ethers } from 'ethers';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { buildAuthorAttestationTypedData } from '@origintrail-official/dkg-core';
+import { ASSERTION_SEAL_PREDICATES, contextGraphMetaUri, contextGraphAssertionUri, parseAssertionSealQuads, buildAuthorAttestationTypedData } from '@origintrail-official/dkg-core';
 import { GraphManager } from '@origintrail-official/dkg-storage';
 import { swmKaWriteLockKey, withKeyedLocks, computeFlatKCRootV10, storeKnowledgeAssetOperationPublicQuads, resolveKnowledgeAssetWorkspaceHead } from '@origintrail-official/dkg-publisher';
 import { DKGAgent } from '@origintrail-official/dkg-agent';
@@ -11,8 +11,8 @@ import { createKnowledgeAssetRouteHarness, CG_ID, ASSERTION_NAME } from './_help
 
 describe('signed creation through pinned publication', () => {
   const { startWith, postRoot, post } = createKnowledgeAssetRouteHarness();
-  it.each([[true, true, true], [true, true, false], [true, false, false], [false, true, false], [false, false, false], [true, true, false, true], [true, true, true, false, true]])(
-    'keeps the signed commitment (agent token %s, atomic share %s, named %s, retire %s, accessors %s)', async (scoped, atomic, named, retireSeal = false, accessors = false) => {
+  it.each([[true, true, true], [true, true, false], [true, false, false], [false, true, false], [false, false, false], [true, true, false, true], [true, true, true, false, true], [true, true, false, true, false, true]])(
+    'keeps the signed commitment (agent token %s, atomic share %s, named %s, retire %s, accessors %s, replace %s)', async (scoped, atomic, named, retireSeal = false, accessors = false, replaceSeal = false) => {
     // Each request sequence owns its chain state, including the publisher's grant.
     const operator = ethers.Wallet.createRandom();
     const chain = new MockChainAdapter('mock:31337', operator.address);
@@ -166,7 +166,17 @@ describe('signed creation through pinned publication', () => {
     if (retireSeal) {
       const clearing = vi.spyOn(loader, '_loadSelectedSWMQuads').mockImplementationOnce(async (...args) => {
         const data = await load(...args);
-        await agent.publisher.clearAssertionSeal(CG_ID, ASSERTION_NAME, spelling, subGraphName);
+        if (replaceSeal) {
+          const subject = contextGraphAssertionUri(CG_ID, spelling, ASSERTION_NAME, subGraphName);
+          const graph = contextGraphMetaUri(CG_ID);
+          const rows = await agent.store.query(`CONSTRUCT { <${subject}> ?p ?o } WHERE { GRAPH <${graph}> { <${subject}> ?p ?o } }`);
+          if (rows.type !== 'quads') throw new Error('missing seal');
+          const r = rows.quads.find(row => row.predicate === ASSERTION_SEAL_PREDICATES.AUTHOR_ATTESTATION_R)!;
+          const swapped = { ...r, graph, object: `"${original.r.slice(2)}"^^<http://www.w3.org/2001/XMLSchema#hexBinary>` };
+          await agent.store.delete([{ ...r, graph }]);
+          await agent.store.insert([swapped]);
+          expect(parseAssertionSealQuads(rows.quads.map(row => row === r ? swapped : row), subject)).toBeTruthy();
+        } else await agent.publisher.clearAssertionSeal(CG_ID, ASSERTION_NAME, spelling, subGraphName);
         return data;
       });
       const response = await post('vm/publish-pinned', publish);

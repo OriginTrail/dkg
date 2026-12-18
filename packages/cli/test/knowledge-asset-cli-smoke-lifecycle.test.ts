@@ -4,7 +4,7 @@ import { KaPublishCommandError, prepareKaPublish, resumeKaPublish, runKaPublishL
 import {
   openSmokeEnvironment,
   PRE_SIGNED_AUTHOR_ATTESTATION,
-  runCli as runPackagedCli, runPackagedStep, PENDING_OBLIGATION,
+  runCli as runPackagedCli, runPackagedStep, PENDING_OBLIGATION, SIGNED_PENDING_OBLIGATION,
   runCliInProcess as runCli,
   testInvocation,
   type SmokeCall,
@@ -52,6 +52,22 @@ describe.sequential('knowledge-asset CLI smoke', () => {
     expect(result).toMatchObject({
       kaId: BigInt(PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId), status: 'confirmed', txHash: '0x' + 'ab'.repeat(32),
     });
+  }, 60_000);
+
+  it('retains the signed intent and full receipt after a single pinned publish', async () => {
+    calls = [];
+    const invocation = testInvocation(dkgHome, smokeApiPort);
+    const failure = runKaPublishLifecycle(args => runPackagedStep(args, invocation),
+      dkgHome, 'pending-obligation', join(dkgHome, 'paper.nt'), {
+        kaName: 'paper', preSignedAuthorAttestation: join(dkgHome, 'attestation.json'),
+      }, invocation.signal);
+    await expect(failure).rejects.toMatchObject({
+      step: 'publish', code: 1, outcome: 'confirmed', receipt: SIGNED_PENDING_OBLIGATION,
+      intent: { author: PRE_SIGNED_AUTHOR_ATTESTATION.address, reservedKaId: BigInt(PRE_SIGNED_AUTHOR_ATTESTATION.reservedKaId),
+        shareOperationId: 'share-op-create', digest: '0x' + '77'.repeat(32) },
+    });
+    expect(calls.filter(c => c.method === 'POST' && c.url.includes('/vm/publish')).map(c => c.url))
+      .toEqual(['/api/knowledge-assets/paper/vm/publish-pinned']);
   }, 60_000);
 
   it('preserves the packaged recovery JSON and exit status after a confirmed transaction', async () => {
