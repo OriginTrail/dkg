@@ -73,6 +73,7 @@ export interface AssertionLifecycleEventsResult {
   loading: boolean;
   error: string | null;
   refresh: () => void;
+  invalidate: () => void;
 }
 
 const QUERY_TIMEOUT_MS = 10_000;
@@ -263,12 +264,12 @@ export function useAssertionLifecycleEvents(
   const [previous, setPrevious] = useState(contextGraphId);
   useEffect(() => { if (contextGraphId) setPrevious(contextGraphId); }, [contextGraphId]);
   const scope = contextGraphId ?? previous;
-  const { data, loading, error, refresh } = useAbortableFetch(
+  const { data, loading, error, refresh, invalidate } = useAbortableFetch(
     signal => readLifecycleEvents(contextGraphId!, signal), [contextGraphId], 0,
     { enabled: enabled && Boolean(contextGraphId), scope, retention: 'scope' },
   );
   return {
     resultContextGraphId: data !== null || error !== null ? scope : undefined,
-    events: data ?? [], loading, error, refresh,
+    events: data ?? [], loading, error, refresh, invalidate,
   };
 }

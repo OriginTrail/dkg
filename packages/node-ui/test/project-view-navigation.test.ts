@@ -967,6 +967,27 @@ describe('ProjectView entity detail navigation', () => {
     }
   });
 
+  it('finishes a slow lifecycle read and coalesces changes into a single follow-up', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let complete!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { complete = resolve; });
+    const changes = async () => {
+      notifyChange('cg-test', 'swm');
+      await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_GRAPH_REFRESH_DEBOUNCE_MS); });
+    };
+    try {
+      const lifecycle = vi.mocked(fetch).mockClear();
+      lifecycle.mockImplementationOnce(() => pending).mockImplementation(async () => Response.json({ result: { bindings: [] } }));
+      await changes();
+      await changes();
+      await changes();
+      expect(lifecycle).toHaveBeenCalledTimes(1);
+      expect(lifecycle.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+      await act(async () => { complete(Response.json({ result: { bindings: [] } })); });
+      expect(lifecycle).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('picks up a new local share on a matching graph event', async () => {
     const local = { event: 'urn:local-share', agent: 'did:dkg:agent:a', ts: '2025-12-31T23:59:00Z',
       type: 'http://dkg.io/ontology/AssertionPromoted', assertion: 'urn:assert', name: '"Draft"' };

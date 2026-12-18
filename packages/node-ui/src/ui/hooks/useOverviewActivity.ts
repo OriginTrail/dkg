@@ -9,7 +9,7 @@ export function useOverviewActivity(contextGraphId: string, active: boolean) {
   const local = useAssertionLifecycleEvents(contextGraphId, active);
   const peer = usePeerPromotions(contextGraphId, active);
   useMemoryGraphEvents(active ? contextGraphId : '', () => {
-    if (active) local.refresh();
+    if (active) local.invalidate();
   }, { layers: ['swm'] });
   const refresh = () => { if (active) { local.refresh(); peer.refresh(); } };
   return {
