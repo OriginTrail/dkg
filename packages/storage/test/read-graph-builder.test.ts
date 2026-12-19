@@ -1146,6 +1146,11 @@ describe('installing the working-memory identity rule', () => {
     const { agentWm } = fixture.readGraphs;
     await adapter.update!(readGraphStateCompareAndSet(undefined, readyRow(agentWm, 4)));
     layer.runtime.mirror.set(readyRow(agentWm, 4));
+    await refreshReadGraphRegistry(context, fixture.contextGraphId);
+    // Under the identity it was fenced under, the read graph comes back.
+    expect(fenceReadGraphs(layer.runtime, [agentWm])).toEqual([agentWm]);
+    expect(liftReadGraphFences(layer.runtime, [agentWm])).toEqual([agentWm]);
+    expect(layer.runtime.mirror.get(agentWm)).toEqual(readyRow(agentWm, 4));
     // A registry write fences the read graph, and the node's identity changes before the write settles.
     expect(fenceReadGraphs(layer.runtime, [agentWm])).toEqual([agentWm]);
     const installing = installWorkingMemoryIdentity(context, { defaultAgentAddress: AGENT, peerId: 'peer-1' });

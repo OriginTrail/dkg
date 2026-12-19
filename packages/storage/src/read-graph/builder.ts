@@ -19,7 +19,9 @@
  * A read graph that waits only for its registry to be read again
  * (`./registry-fences.ts`) has nothing to build. Beside the passes, and beside
  * a job that takes hours, the builder looks every few seconds for such a
- * registry and reads it, which puts that read graph back in service.
+ * registry and reads it, which puts that read graph back in service. After a
+ * write that got no answer it goes on reading the registry at every look for a
+ * minute: the write may reach the store later than all that was sent after it.
  */
 
 import { AsyncResource } from 'node:async_hooks';
@@ -48,7 +50,7 @@ export interface ReadGraphBuilderOptions {
   readonly wanted: (signal: AbortSignal) => readonly ReadGraphKey[] | Promise<readonly ReadGraphKey[]>;
   /** The time between passes. */
   readonly intervalMs?: number;
-  /** The time between two looks for a registry that a write left unread. */
+  /** The time between two looks for a registry that a write left unread, or that is watched. */
   readonly registryIntervalMs?: number;
   readonly batching?: Partial<ReadGraphBatching>;
   readonly versions?: ReadGraphVersions;
@@ -137,11 +139,11 @@ export class ReadGraphBuilder {
     return { store, dataDir, signal, versions, batching };
   }
 
-  /** Read each registry that a write left unread. One that cannot be read now waits for the next look, or for a pass, which warns of it. */
+  /** Read each registry that a write left unread or that is watched. One that cannot be read now waits for the next look, or for a pass, which warns of it. */
   async #readUnreadRegistries(signal: AbortSignal): Promise<'rearm'> {
     const runtime = readGraphRuntimeOf(this.#options.store);
     for (const contextGraphId of runtime?.mirror.contextGraphIds() ?? []) {
-      if (!isRegistryUnread(runtime!, contextGraphId)) continue;
+      if (!isRegistryUnread(runtime!, contextGraphId) && !runtime!.registries.isWatched(contextGraphId)) continue;
       await refreshReadGraphRegistry(this.#context(signal), contextGraphId).catch(() => signal.throwIfAborted());
     }
     return 'rearm';

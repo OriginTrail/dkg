@@ -24,16 +24,17 @@ All notable changes to the DKG V10 node are documented here. The format is based
   reported the write as failed although the write had run. Now those read
   graphs only pause. The node keeps them up to date, reads the list again
   within seconds, and puts them back in service as they are; it rebuilds
-  only those whose member graphs did change. The daemon log says which read
-  graphs paused, came back or were marked dirty, and why, on lines that
-  start with `[read-graph]`.
+  only those whose member graphs did change. They pause too after such a
+  write that the store did not answer, until it can no longer change the
+  list: before, they could be served without a sub-graph that the store
+  registered late. The daemon log says which read graphs paused, came back
+  or were marked dirty, and why, on lines that start with `[read-graph]`.
 - On Blazegraph, a read-graph build no longer copies a large member graph
   again because the count that ends its copy timed out. The build records
   that the count is due before it counts, and a later build starts with
   the count; it copies the graph again only if the count falls short. The
-  count may take up to 280 seconds, or the store's timeout where that is
-  longer, and writes to the read graph's member graphs no longer wait for
-  the read graph while it runs. A node that goes back to an earlier
+  count may take up to 280 seconds, whatever the store's timeout, and no
+  write waits for it while it runs. A node that goes back to an earlier
   version while a count is due starts that build over.
 - A read-graph build or removal sizes each batch by the time its own work
   takes, no longer counting its wait for the read graph while writes to

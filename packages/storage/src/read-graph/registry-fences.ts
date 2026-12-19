@@ -14,6 +14,10 @@
  * succeeds, by the next write that may change the registry or by the builder.
  * Until then nothing says that their contents are wrong, so they are not
  * marked dirty. One whose build ends meanwhile is published, and paused too.
+ * The registry is unread as well while a write that got no answer may still
+ * change it: a read counts only once the store has shown, by the updates it
+ * answers after that write, that it is done with it
+ * (`./registry-reconciliation.ts`).
  *
  * Any other change of a fenced row ends its fence, an explicit dirty mark
  * above all, and that read graph stays out of service. So does one with
@@ -86,12 +90,12 @@ export function endAllReadGraphFences(runtime: ReadGraphBackendRuntime): void {
 }
 
 /**
- * Whether a write may have changed a context graph's registry since it was
- * last read: the cache keeps the snapshot that writes are maintained by, and
- * has forgotten the facts behind it.
+ * Whether a context graph's registry is to be read before its read graphs serve:
+ * a write may have changed it since it was last read, or may still change it.
+ * The cache keeps the snapshot that writes are maintained by.
  */
 export function isRegistryUnread(runtime: ReadGraphBackendRuntime, contextGraphId: string): boolean {
-  return runtime.registries.get(contextGraphId) !== undefined && runtime.registries.facts(contextGraphId) === undefined;
+  return runtime.registries.get(contextGraphId) !== undefined && runtime.registries.isUnread(contextGraphId);
 }
 
 /** Whether a fence holds a read graph out of service, with no other change of its row since. */
