@@ -71,7 +71,7 @@ export class ReadGraphLifecycle {
 
   /**
    * {@link transition} to a row `to` that the caller planned, as a change of this `kind`. The updates `alongside` go in
-   * the same request, after the change, so they land with it or not at all.
+   * the same request, before the change. Each is fenced by the row `from` too, so they land with it or not at all.
    */
   protected async change(
     from: ReadGraphStateRow | undefined, to: ReadGraphStateRow | undefined, kind: ReadGraphTransition['kind'], alongside: readonly string[] = [],
@@ -82,7 +82,7 @@ export class ReadGraphLifecycle {
     const held = this.runtime.mirror.get(this.readGraph);
     let failure: { readonly error: unknown } | undefined;
     try {
-      await this.send([readGraphStateCompareAndSet(from, to), ...alongside].join(';\n'));
+      await this.send([...alongside, readGraphStateCompareAndSet(from, to)].join(';\n'));
     } catch (error) {
       failure = { error };
     }
@@ -120,15 +120,15 @@ export class ReadGraphLifecycle {
    * The mirror after a change to `to` that did not land, or may not have, on the row `stored`: that row again. Not so
    * where the change would have taken a ready read graph out of service: the row shows only that the change did not
    * land, not that the contents are fit to serve, so the mirror stays out of service, and the mark is noted. A dirty
-   * mark of a stored build leaves the mirror dirty the same way: the build's record is no base to go on from. Nor is
-   * the row put back over another change of the mirror than this one's, which left it `held`: a store that went back
-   * to an earlier state takes every read graph out of service (`./recovery.ts`).
+   * mark of a stored build or repair leaves the mirror dirty the same way: the build's record is no base to go on from,
+   * and a repair under way must not publish. Nor is the row put back over another change of the mirror than this one's,
+   * which left it `held`: a store that went back to an earlier state takes every read graph out of service (`./recovery.ts`).
    */
   private notLanded(
     stored: ReadGraphStateRow | undefined, to: ReadGraphStateRow | undefined, kind: ReadGraphTransition['kind'], held: ReadGraphStateRow | undefined,
   ): void {
     const unmarked = to?.state !== 'ready' && (stored?.state === 'ready'
-      || (kind === 'mark-dirty' && (stored?.state === 'building' || stored?.state === 'rebuilding')));
+      || (kind === 'mark-dirty' && stored !== undefined && stored.state !== 'dirty'));
     if (unmarked) noteUnstoredReadGraphMark(this.runtime, this.readGraph, stored!.generation);
     else if (this.runtime.mirror.get(this.readGraph) === held) setMirror(this.runtime.mirror, this.readGraph, stored);
   }

@@ -131,7 +131,9 @@ export function resumableReadGraphBuildProgress(
 /**
  * The rebuild started from a stored row ({@link rebuildReadGraphFrom}), with the progress `recorded` under that row
  * where the build goes on from it ({@link resumableReadGraphBuildProgress}), and then the update that carries the
- * record to the rebuild's row: for the request that changes the row, after the change.
+ * record to the rebuild's row: for the request that changes the row, before the change. It is fenced by the row `from`
+ * that the request changes. The rebuild's own row would not do: a request the store runs late may find it put there by
+ * a later build, whose record it would replace.
  */
 export function readGraphRebuildFrom(
   stored: ReadGraphStateRow,
@@ -139,29 +141,31 @@ export function readGraphRebuildFrom(
   membership: GraphNameTest,
   versions: ReadGraphVersions,
   journals: readonly string[],
+  from: ReadGraphStateRow = stored,
 ): { readonly row: ReadGraphStateRow; readonly kept: ReadGraphBuildProgress | undefined; readonly carry: readonly string[] } {
   const row = rebuildReadGraphFrom(stored, versions);
   const kept = resumableReadGraphBuildProgress(recorded, stored, row, membership, versions);
-  return { row, kept, carry: kept === undefined ? [] : [readGraphBuildProgressUpdate(stored.readGraph, row.state, kept, journals)] };
+  return { row, kept, carry: kept === undefined ? [] : [readGraphBuildProgressUpdate(stored.readGraph, from.state, kept, journals, from.generation)] };
 }
 
 /**
  * Replace a read graph's record with `progress`, only while its row is
- * `state` at `progress.generation`, naming the data directories `journals`
- * (`readGraphMarkJournalIds`). Throws for progress the format cannot
- * carry.
+ * `state` at `generation`, the one the progress was made under unless given,
+ * naming the data directories `journals` (`readGraphMarkJournalIds`). Throws
+ * for progress the format cannot carry.
  */
 export function readGraphBuildProgressUpdate(
   readGraph: string,
   state: ReadGraphState,
   progress: ReadGraphBuildProgress,
   journals: readonly string[],
+  generation = progress.generation,
 ): string {
   const stateGraph = stateGraphOf(readGraph);
   const record = `"${encodeProgress(progress, journals)}"`;
   const triple = (object: string) => `GRAPH <${stateGraph}> { <${readGraph}> <${READ_GRAPH_BUILD_PROGRESS_PREDICATE}> ${object} }`;
   return `DELETE { ${triple('?readGraphProgress')} }\nINSERT { ${triple(record)} }\nWHERE {\n`
-    + `${readGraphStateFencePattern(readGraph, state, progress.generation)}\n`
+    + `${readGraphStateFencePattern(readGraph, state, generation)}\n`
     + `  OPTIONAL { ${triple('?readGraphProgress')} FILTER(!sameTerm(?readGraphProgress, ${record})) }\n}`;
 }
 
@@ -217,10 +221,10 @@ export async function readStoredReadGraphBuildProgress(
  * generation and the state `dirty`, and before anything writes. For each
  * candidate, as found before the marks, whose record was made under that row
  * and whose membership under the registry read at start (`membershipOf`)
- * gives the record's fingerprint, one compare-and-set starts the rebuild at
- * the generation after the mark, and the record follows it there, fenced by
- * the new row, in the same request. Only a record that names the start-up's
- * own data directory goes on, and it then names all of the runtime's. The
+ * gives the record's fingerprint, one request carries the record over and
+ * starts the rebuild at the generation after the mark, both only while the row
+ * is as the mark left it. Only a record that names the start-up's own data
+ * directory goes on, and it then names all of the runtime's. The
  * caller passes only rows it may let go on: maintained, with no unstored mark
  * journaled at their generation in that directory. Returns how many rebuilds
  * it sent; the rows read back show which landed.
@@ -242,10 +246,10 @@ export async function resumeReadGraphBuildsAtStart(
   for (const row of rows) {
     const recorded = records.get(row.readGraph);
     if (recorded?.generation !== row.generation || recorded.journals?.includes(journals.own) !== true) continue;
-    const rebuild = readGraphRebuildFrom(row, recorded, await membershipOf(parseReadGraphIri(row.readGraph)!), versions, journals.all);
-    if (rebuild.kept === undefined) continue;
     const marked = nextReadGraphState(row, { kind: 'mark-dirty' });
-    operations.push(readGraphStateCompareAndSet(marked, rebuild.row), ...rebuild.carry);
+    const rebuild = readGraphRebuildFrom(row, recorded, await membershipOf(parseReadGraphIri(row.readGraph)!), versions, journals.all, marked);
+    if (rebuild.kept === undefined) continue;
+    operations.push(...rebuild.carry, readGraphStateCompareAndSet(marked, rebuild.row));
   }
   for (let at = 0; at < operations.length; at += 2 * ROWS_PER_REQUEST) {
     await store.update(operations.slice(at, at + 2 * ROWS_PER_REQUEST).join(';\n'), options);
