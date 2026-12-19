@@ -807,11 +807,12 @@ describe('a build while the registry cannot be read', () => {
     expect(logged.at(-1)).toBe(`Built, and paused until the registry of its context graph can be read: <${wholeVm}>`);
     // Neither a second build nor a repair has anything to do while it waits.
     adapter.requests.length = 0;
-    adapter.refuse = 1;
+    adapter.refuse = Infinity;
     await expect(buildReadGraph(context, vm)).rejects.toMatchObject({ code: 'STORE_SCHEDULER_BUSY' });
     expect(await repairReadGraph(context, vm, { joined: [], leaving: [], membership: readGraphMembership(vm, fixture.registry, opened.layer.runtime.workingMemoryIdentity) }))
       .toMatchObject({ outcome: 'deferred' });
     expect(adapter.requests).toEqual([]);
+    adapter.refuse = 0;
     await publish(2);
     expect(serves(wholeVm)).toBe(true);
     expect(await stored(wholeVm)).toBe(built);
