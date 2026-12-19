@@ -73,9 +73,11 @@ import { isHeldReadGraph } from './working-memory-hold.js';
 import { isReadGraphSnapshotImportHeld } from './snapshot-import-state.js';
 import { invalidateReadGraphRuntime, readGraphRecoveryGeneration, syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import { withReadGraphBackgroundSlot } from './background-slot.js';
+export { withReadGraphBackgroundSlot } from './background-slot.js';
 import {
   isReadGraphRowAccepted,
   newReadGraphGeneration,
+  nextReadGraphState,
   type ReadGraphStateRow,
 } from './state.js';
 import {
@@ -154,9 +156,10 @@ async function begin(job: ReadGraphJob, key: ReadGraphKey): Promise<Begun<{ read
   // An invalidation since the job began cleared the registry, which a refresh would read under the lock held here.
   if (job.restarted()) return { ended: 'lost', row: stored };
   const membership = await job.membership(key);
-  const { started, kept } = await job.start(stored, recorded, membership);
-  if ((started?.state !== 'building' && started?.state !== 'rebuilding') || job.restarted()) return { ended: 'lost', row: started };
-  return { started, membership, kept };
+  const { planned, started, kept } = await job.start(stored, recorded, membership);
+  // Where another process changed the row first, the next build starts from the row it left, and a record made under that.
+  if (!sameReadGraphRow(started, planned) || job.restarted()) return { ended: 'lost', row: started };
+  return { started: planned, membership, kept };
 }
 
 /**
@@ -320,20 +323,22 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * progress `recorded` under it where the build may go on from it. The record goes in the request that changes the
    * row, so a build that fails before its first copy leaves it to the next, as does one whose start was never sent. A
    * restore of the store meanwhile may take back copies it counts: the journal then keeps a start-up from going on from it.
+   * Returns the row `planned` and the one the store then holds, `started`: the build, with its progress, is the planned one's.
    */
   async start(stored: ReadGraphStateRow | undefined, recorded: ReadGraphBuildProgress | undefined, membership: GraphNameTest): Promise<{
-    readonly started: ReadGraphStateRow | undefined; readonly kept?: ReadGraphBuildProgress;
+    readonly planned: ReadGraphStateRow; readonly started: ReadGraphStateRow | undefined; readonly kept?: ReadGraphBuildProgress;
   }> {
     if (stored === undefined) {
       this.noteMayHoldPartitions();
-      return { started: await this.transition(undefined, { kind: 'create', readGraph: this.readGraph, generation: newReadGraphGeneration(), versions: this.versions }) };
+      const planned = nextReadGraphState(undefined, { kind: 'create', readGraph: this.readGraph, generation: newReadGraphGeneration(), versions: this.versions })!;
+      return { planned, started: await this.change(undefined, planned, 'create') };
     }
-    const { row, kept, carry } = readGraphRebuildFrom(stored, recorded, membership, this.versions, readGraphMarkJournalIds(this.runtime));
+    const { row: planned, kept, carry } = readGraphRebuildFrom(stored, recorded, membership, this.versions, readGraphMarkJournalIds(this.runtime));
     this.recorded ||= kept !== undefined;
     try {
-      return { started: await this.change(stored, row, 'start-rebuild', carry), kept };
+      return { planned, started: await this.change(stored, planned, 'start-rebuild', carry), kept };
     } finally {
-      if (kept !== undefined && this.restarted()) noteUnstoredReadGraphMark(this.runtime, this.readGraph, row.generation);
+      if (kept !== undefined && this.restarted()) noteUnstoredReadGraphMark(this.runtime, this.readGraph, planned.generation);
     }
   }
 
