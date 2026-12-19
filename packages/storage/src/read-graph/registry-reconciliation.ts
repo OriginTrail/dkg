@@ -23,8 +23,9 @@ const NOTHING = 'http://dkg.io/ontology/readGraphNothing';
  * what they left. The first alone could overtake the write: after a stall, a
  * store takes in the requests that piled up at its door in any order. A
  * request held up even longer on its way to the store is past what a client
- * can wait out: the builder's next reading of the registry finds what it
- * changed. Nothing is sent when there is no such write.
+ * can wait out: the builder reads the registry again every few seconds for a
+ * while (`./builder.ts`), and finds what it changed. Nothing is sent when
+ * there is no such write.
  */
 export async function outlastWritesGivenUpOn(
   store: TripleStore, runtime: ReadGraphBackendRuntime, contextGraphId: string, options: QueryOptions = {},

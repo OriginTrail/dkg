@@ -83,8 +83,12 @@ class UnreadStore extends PlanningOxigraphStore {
       throw new StoreOperationTimeoutError({ backend: 'blazegraph', operation, timeoutMs: 30_000 });
     }
     if (this.waiting.length > 0 && this.overtaken > 0) this.overtaken -= 1;
-    else for (const earlier of this.waiting.splice(0)) await earlier();
+    else await this.runWaiting();
     await run();
+  }
+
+  async runWaiting(): Promise<void> {
+    for (const earlier of this.waiting.splice(0)) await earlier();
   }
 }
 
@@ -587,6 +591,52 @@ describe('a registry write that got no answer', () => {
     expect(serves(wholeVm)).toBe(false);
     expect(await stored(wholeVm)).toMatch(/^dirty@/);
     expect(serves(codeVm)).toBe(true);
+  });
+
+  it('is found by the builder when it reaches the store only after all that, beside a build in progress', async () => {
+    const opened = await open();
+    const { adapter, fixture, store, context, dataDir, swm, serves, stored, register } = opened;
+    const { wholeVm, wholeSwm, codeVm } = fixture.readGraphs;
+    await markReadGraphDirty(context, wholeSwm);
+    // The rebuild of another read graph stands still at its first step, under no lock.
+    let reached!: () => void;
+    let release!: () => void;
+    const building = new Promise<void>((resolve) => { reached = resolve; });
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    adapter.onQuery = async (sparql) => {
+      if (!sparql.startsWith('ASK') || !sparql.includes(`<${wholeSwm}>`)) return;
+      reached();
+      await held;
+    };
+    const builder = new ReadGraphBuilder({ store, dataDir, wanted: () => [swm], intervalMs: 60_000, registryIntervalMs: 1, batching: context.batching });
+    builder.start();
+    await building;
+    adapter.givesUpOn = (write) => write.includes('/docs');
+    adapter.overtaken = Infinity;
+    await expect(register('docs')).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+    adapter.givesUpOn = undefined;
+    // Both updates overtake it, so the registry reads as it was before.
+    await vi.waitFor(() => expect(serves(wholeVm)).toBe(true));
+    expect([outlasting(adapter), await registered(opened)]).toEqual([2, false]);
+    await adapter.runWaiting();
+    expect(await registered(opened)).toBe(true);
+    await vi.waitFor(async () => expect(await stored(wholeVm)).toMatch(/^dirty@/));
+    expect(serves(wholeVm)).toBe(false);
+    expect(serves(codeVm)).toBe(true);
+    expect(builder.status()).toMatchObject({ running: true, building: wholeSwm });
+    // The looks at a registry that is read end after a while.
+    const look = () => new Promise((resolve) => setTimeout(resolve, 25));
+    adapter.registryReads = 0;
+    await look();
+    expect(adapter.registryReads).toBeGreaterThan(0);
+    const later = Date.now() + 60_001;
+    vi.spyOn(Date, 'now').mockImplementation(() => later);
+    await look();
+    adapter.registryReads = 0;
+    await look();
+    expect(adapter.registryReads).toBe(0);
+    release();
+    await builder.close();
   });
 
   it('keeps the registry unread while the store does not take the updates that wait it out', async () => {

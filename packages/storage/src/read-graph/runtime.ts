@@ -134,6 +134,9 @@ export class InMemoryReadGraphStateMirror implements ReadGraphStateMirror {
   }
 }
 
+/** For how long a registry is watched once the store was found done with a write given up on. */
+const REGISTRY_WATCH_MS = 60_000;
+
 /**
  * The registry snapshots of context graphs, as the layer last read or
  * recognized them, with the registry facts they come from when the layer
@@ -144,7 +147,9 @@ export class InMemoryReadGraphStateMirror implements ReadGraphStateMirror {
  * write that the node gave up on may still change it after it was read: the
  * store can have it waiting behind another update. So after one
  * ({@link giveUpOnWrite}) it stays unread, whatever is read, until the store
- * has shown that it is done with that write ({@link outlasted}).
+ * has shown that it is done with that write ({@link outlasted}). Even then it
+ * is watched for a while ({@link isWatched}): nothing tells of a request that
+ * is still on its way to the store.
  */
 export class ReadGraphRegistryCache {
   private readonly snapshots = new Map<string, ReadGraphRegistrySnapshot>();
@@ -153,6 +158,8 @@ export class ReadGraphRegistryCache {
   private readonly unread = new Set<string>();
   /** When the last write that may still change each context graph's registry was given up on. */
   private readonly givenUpAt = new Map<string, number>();
+  /** Until when each context graph's registry is watched. */
+  private readonly watchedUntil = new Map<string, number>();
   /** When each context graph's entry last changed, and when every entry last did. */
   private readonly changedAt = new Map<string, number>();
   private clearedAt = 0;
@@ -221,7 +228,14 @@ export class ReadGraphRegistryCache {
    * (`./registry-reconciliation.ts`). One given up on later may still run.
    */
   outlasted(contextGraphId: string, version: number): void {
-    if ((this.givenUpAt.get(contextGraphId) ?? Infinity) <= version) this.givenUpAt.delete(contextGraphId);
+    if ((this.givenUpAt.get(contextGraphId) ?? Infinity) > version) return;
+    this.givenUpAt.delete(contextGraphId);
+    this.watchedUntil.set(contextGraphId, Date.now() + REGISTRY_WATCH_MS);
+  }
+
+  /** Whether the builder reads a context graph's registry at every look, as a write given up on could arrive late. */
+  isWatched(contextGraphId: string): boolean {
+    return (this.watchedUntil.get(contextGraphId) ?? 0) > Date.now();
   }
 
   /** Forget a snapshot, so the next use reads the registry again. */
