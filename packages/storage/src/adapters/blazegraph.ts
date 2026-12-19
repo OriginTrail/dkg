@@ -16,6 +16,7 @@ import type {
   StorePressureSnapshot,
   TripleStoreQueryOptions,
   QueryResult,
+  SelectResult,
   ConstructResult,
 } from '../triple-store.js';
 import { registerTripleStoreAdapter } from '../triple-store.js';
@@ -55,7 +56,7 @@ import { operationsOf, withReadGraphOperations, withReadGraphOperationsAroundCal
 import type { ReadGraphAdapterCapabilities, ReadGraphCapableAdapter, SelectRowStream } from '../read-graph/adapter-contract.js';
 import { BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCEPT } from './blazegraph-graph-list.js';
 import { StoreOperationTimeoutError } from '../store-operation-timeout.js';
-import { openBlazegraphSelectStream } from './blazegraph-select-stream.js';
+import { openBlazegraphSelectStream, readBlazegraphLongSelect, type BlazegraphSelectRequest } from './blazegraph-select-stream.js';
 import { blazegraphUpdateRequest, cancelBlazegraphUpdate } from './blazegraph-update-cancel.js';
 import { noteStoreRequestFailure } from '../store-request-failure.js';
 import { isReadOnlyStoreOperation, type StoreOperation, type StoreOperationOutcome } from '../store-operation-outcome.js';
@@ -135,10 +136,7 @@ const MAX_QUERY_MILLIS_HEADER = 'X-BIGDATA-MAX-QUERY-MILLIS';
  */
 const SERVER_QUERY_DEADLINE_SLACK_MS = 5_000;
 
-/** An operation's deadline with the time it was given, which bounds a read on the client and, past it, on the server. */
-type BlazegraphDeadline = AdmittedReadDeadline & { readonly timeoutMs: number };
-
-interface StoreOperationDeadline extends BlazegraphDeadline {
+interface StoreOperationDeadline extends AdmittedReadDeadline {
   markStarted(): void;
   dispose(): void;
 }
@@ -161,12 +159,6 @@ function resolveOperationTimeout(configured: number | undefined): number {
     throw new Error('BlazegraphStore timeout must be a positive integer in milliseconds');
   }
   return configured;
-}
-
-/** One operation's deadline: the store's, or the longer one its caller asks for (`QueryOptions.minTimeoutMs`). */
-function operationTimeoutFor(configured: number, options: QueryOptions | undefined): number {
-  const least = options?.minTimeoutMs;
-  return least !== undefined && Number.isSafeInteger(least) && least > configured ? Math.min(least, 2 ** 31 - 1) : configured;
 }
 
 function abortError(signal: AbortSignal): Error {
@@ -247,7 +239,6 @@ function createStoreOperationDeadline(
 
   return {
     signal: controller.signal,
-    timeoutMs,
     markStarted: () => { outcome = 'indeterminate'; },
     waitFor,
     check,
@@ -271,7 +262,7 @@ function createStoreOperationDeadline(
 export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapability, ReadGraphCapableAdapter {
   readonly sparqlEngine = 'blazegraph' as const;
   readonly atomicSparqlModify = true as const;
-  private readonly queryAdmission = new QueryReadAdmission<BlazegraphDeadline>();
+  private readonly queryAdmission = new QueryReadAdmission<AdmittedReadDeadline>();
 
   withQueryReadAdmission<T>(work: () => Promise<T>, options?: QueryOptions): Promise<T> {
     if (this.queryAdmission.active) return Promise.reject(new Error('Nested query read admission is not supported'));
@@ -344,12 +335,10 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   private runStoreWork<T>(
     operation: StoreOperation,
     options: QueryOptions | undefined,
-    work: (deadline: BlazegraphDeadline) => Promise<T>,
+    work: (deadline: AdmittedReadDeadline) => Promise<T>,
   ): Promise<T> {
     if (this.queryAdmission.active && isReadOnlyStoreOperation(operation)) {
-      return this.queryAdmission.read(deadline => withAdmittedReadCancellation(
-        deadline, options?.signal, read => work({ ...read, timeoutMs: deadline.timeoutMs }),
-      ));
+      return this.queryAdmission.read(deadline => withAdmittedReadCancellation(deadline, options?.signal, work));
     }
     return this.withStoreAdmission(operation, options, async deadline => {
       const result = await work(deadline);
@@ -368,7 +357,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       return Promise.reject(new Error('Mutations are not allowed inside a query read admission'));
     }
     const deadline = createStoreOperationDeadline(
-      operationTimeoutFor(this.operationTimeoutMs, options),
+      this.operationTimeoutMs,
       options?.signal,
       operation,
     );
@@ -651,8 +640,17 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
 
   /** One SELECT, admitted like any read, its rows streamed a batch at a time (`./blazegraph-select-stream.ts`). */
   streamSelect(sparql: string, options?: QueryOptions): Promise<SelectRowStream> {
-    return openBlazegraphSelectStream({ url: this.url, sparql, signal: options?.signal,
-      admit: (send) => this.runStoreWork('query', options, (deadline) => send(deadline.signal)) });
+    return openBlazegraphSelectStream(this.selectRequest(sparql, options));
+  }
+
+  /** One SELECT that may take minutes before it answers, admitted like any read, which gives its slot back once it is sent. */
+  longSelect(sparql: string, options?: QueryOptions): Promise<SelectResult> {
+    return readBlazegraphLongSelect(this.selectRequest(sparql, options), this.operationTimeoutMs);
+  }
+
+  private selectRequest(sparql: string, options: QueryOptions | undefined): BlazegraphSelectRequest {
+    return { url: this.url, sparql, signal: options?.signal,
+      admit: (send) => this.runStoreWork('query', options, (deadline) => send(deadline.signal)) };
   }
 
   private async queryWithOperation(
@@ -704,13 +702,12 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   }
 
   /**
-   * Server-side query bound sent with every read: past the read's own
-   * deadline, which a caller may make longer than the store's. See
+   * Server-side query bound sent with every read. See
    * {@link SERVER_QUERY_DEADLINE_SLACK_MS} for why this is wider than the
    * client deadline, and by a fixed slack rather than a multiple.
    */
-  private serverQueryDeadlineMs(deadline: BlazegraphDeadline): number {
-    return deadline.timeoutMs + SERVER_QUERY_DEADLINE_SLACK_MS;
+  private serverQueryDeadlineMs(): number {
+    return this.operationTimeoutMs + SERVER_QUERY_DEADLINE_SLACK_MS;
   }
 
   /**
@@ -722,7 +719,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   private async postReadQuery(
     sparql: string,
     accept: string,
-    deadline: BlazegraphDeadline,
+    deadline: AdmittedReadDeadline,
     errorResponseByteCeiling: number | undefined,
     failureLabel: 'query' | 'construct',
   ): Promise<Response> {
@@ -740,14 +737,14 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   private async postReadRequest(
     sparql: string,
     accept: string,
-    deadline: BlazegraphDeadline,
+    deadline: AdmittedReadDeadline,
   ): Promise<Response> {
     return deadline.waitFor(fetch(this.url, {
       method: 'POST',
       headers: {
         'Content-Type': SPARQL_QUERY_CONTENT_TYPE,
         Accept: accept,
-        [MAX_QUERY_MILLIS_HEADER]: String(this.serverQueryDeadlineMs(deadline)),
+        [MAX_QUERY_MILLIS_HEADER]: String(this.serverQueryDeadlineMs()),
       },
       body: sparql,
       signal: deadline.signal,
@@ -756,7 +753,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
 
   private async queryConstruct(
     sparql: string,
-    deadline: BlazegraphDeadline,
+    deadline: AdmittedReadDeadline,
     options?: TripleStoreQueryOptions,
   ): Promise<ConstructResult> {
     const res = await this.postReadQuery(

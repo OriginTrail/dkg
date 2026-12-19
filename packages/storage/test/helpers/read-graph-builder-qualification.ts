@@ -116,6 +116,11 @@ export function streamAsBlazegraphDoes(adapter: TripleStore): void {
         async cancel() { stopped = true; },
       };
     },
+    async longSelect(sparql, options) {
+      const result = await adapter.query(sparql, options);
+      if (result.type !== 'bindings') throw new Error('A SELECT expected bindings');
+      return result;
+    },
   };
   Object.assign(adapter, streaming);
 }
@@ -442,12 +447,12 @@ export function readGraphBuilderQualificationSuite(backend: 'oxigraph' | 'blazeg
       } finally { await opened.close(); }
     }, 180_000);
 
-    it('ends a build whose adapter declares a streamed read it does not have', async () => {
+    it.each(['streamSelect', 'longSelect'])('ends a build whose adapter declares streamed reads and has no %s', async (missing) => {
       const opened = await open('streamed');
       const { fixture, adapter, store } = opened;
       try {
         const [vm] = fixture.keys as [ReadGraphKey];
-        Object.defineProperty(adapter, 'streamSelect', { value: undefined });
+        Object.defineProperty(adapter, missing, { value: undefined });
         await adapter.insert([...fixture.facts, ...memberData(fixture), ...Array.from({ length: 20 }, (_, i) => q(`urn:s:big${i}`, `"b${i}"`, fixture.root))]);
         const context: ReadGraphJobContext = { store, batching: { graphsPerBatch: 8, maxGraphsPerBatch: 8, triplesPerCopy: 10, pauseRatio: 0 } };
         await expect(buildReadGraph(context, vm)).rejects.toThrow(/declares streamed reads of member graphs but has none/);

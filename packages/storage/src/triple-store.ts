@@ -117,12 +117,6 @@ export interface QueryOptions {
    */
   signal?: AbortSignal;
   /**
-   * The least deadline for this operation, in milliseconds: an adapter that bounds its operations takes the longer of
-   * this and its own bound, as Blazegraph does. For a read whose cost grows with the graph it reads, as the count that
-   * ends a read-graph copy of a large member graph. A read within a query read admission keeps the admission's.
-   */
-  minTimeoutMs?: number;
-  /**
    * Optional cap for one query response. HTTP adapters reject while streaming
    * before JSON/N-Quads materialization; local worker adapters reject before
    * copying a normalized result into the daemon process.

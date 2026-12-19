@@ -104,7 +104,7 @@ export interface ReadGraphBuildProgress {
 export interface MemberCounts {
   /** The graph whose count an earlier build left due: its copy begins with the count. */
   readonly due?: string;
-  /** Record, under the lock the caller holds, that the read of `graph` reached its end and its count is due. Returns whether the store took it. */
+  /** Record that the read of `graph` reached its end and its count is due, as far as the store takes it. `false` when the read graph's row moved on. */
   readonly record: (graph: string) => Promise<boolean>;
 }
 

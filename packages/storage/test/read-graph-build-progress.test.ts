@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readGraphIri, readGraphStateGraphIri, type ReadGraphKey } from '@origintrail-official/dkg-core';
 import type { OxigraphStoreOptions } from '../src/adapters/oxigraph-read-only.js';
-import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
+import { missingReadGraphMethods, streamingAdapterOf, type ReadGraphStreamingAdapter } from '../src/read-graph/adapter-contract.js';
 import {
   READ_GRAPH_BUILD_PROGRESS_PREDICATE,
   mayResumeReadGraphBuild,
@@ -48,6 +48,7 @@ import {
   type ReadGraphStateRow,
 } from '../src/read-graph/state.js';
 import { startReadGraphs } from '../src/read-graph/startup.js';
+import { readGraphHeldTripleCount, readGraphMemberStreamQuery } from '../src/read-graph/statements.js';
 import { noteReadGraphStoreRestored } from '../src/read-graph/store-restored.js';
 import { StoreOperationTimeoutError } from '../src/store-operation-timeout.js';
 import type { TripleStore, UpdateOptions } from '../src/triple-store.js';
@@ -57,6 +58,7 @@ import {
   type WorkingMemoryNodeIdentity,
 } from '../src/read-graph/working-memory-identity.js';
 import { copiedGraphs } from './helpers/read-graph-build-resume.js';
+import { streamAsBlazegraphDoes } from './helpers/read-graph-builder-qualification.js';
 import { AGENT, isLayerMember, layerFixture, q, readyRow, type LayerFixture } from './helpers/read-graph-layer-conformance.js';
 import { PlanningOxigraphStore } from './helpers/read-graph-planning-store.js';
 
@@ -669,15 +671,12 @@ describe('a read-graph build that goes on', () => {
 describe('a start-up after a build an earlier process left', () => {
   const ours = (fixture: LayerFixture) => (key: ReadGraphKey) => key.scope.contextGraphId === fixture.contextGraphId;
 
-  it.each([false, true])('lets the build go on, with a data directory whose journal names no mark of its row (a count due: %s)', async (due) => {
+  it('lets the build go on, with a data directory whose journal names no mark of its row', async () => {
     const opened = await open();
     const { adapter, fixture, dataDir, vm, wholeVm, extra, order } = opened;
     const stopped = await stopAt(opened, 6);
-    const left = (await readStoredReadGraphBuildProgress(adapter, wholeVm))!;
-    expect(left).toMatchObject({ generation: stopped.generation, constants: 2, after: extra[0] });
-    // A process that ends on a count leaves it due, and the start-up carries it on with the rest.
-    const recorded = due ? { ...left, counting: extra[1]! } : left;
-    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', recorded, left.journals!));
+    const recorded = await readStoredReadGraphBuildProgress(adapter, wholeVm);
+    expect(recorded).toMatchObject({ generation: stopped.generation, constants: 2, after: extra[0] });
     const next = restart(adapter);
     const logs: string[] = [];
     expect(await startReadGraphs(next.store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) })).toEqual({ marked: 1, maintained: 1 });
@@ -692,6 +691,54 @@ describe('a start-up after a build an earlier process left', () => {
     const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, vm);
     expect(result).toMatchObject({ outcome: 'done', resumed: 5, row: { state: 'ready', generation: stopped.generation + 4 } });
     expect(sent).toEqual(order.slice(5));
+    await expectUnion(adapter, next.layer, next.store, fixture, vm);
+  });
+
+  it('lets a build that ended in the count of a member it read in one stream go on with that count, and not read the member again', async () => {
+    const adapter = new HookedStore();
+    streamAsBlazegraphDoes(adapter);
+    const { fixture, store, dataDir, vm, wholeVm, extra, order } = await open(adapter);
+    const big = extra[1]!;
+    await adapter.insert(Array.from({ length: 20 }, (_, i) => q(`urn:s:big${i}`, `"b${i}"`, big)));
+    const batching = { ...BATCHING, triplesPerCopy: 6 };
+    // What the store is asked of that graph: to read it, to copy a window of it, and to count it.
+    const asked: string[] = [];
+    const { streamSelect, longSelect } = streamingAdapterOf(adapter)!;
+    let ends = true;
+    const watched: ReadGraphStreamingAdapter = {
+      streamSelect(sparql, options) {
+        if (sparql === readGraphMemberStreamQuery(big)) asked.push('read');
+        return streamSelect(sparql, options);
+      },
+      async longSelect(sparql, options) {
+        if (sparql === readGraphHeldTripleCount(wholeVm, big)) asked.push('count');
+        if (ends) throw new Error('the process ends');
+        return longSelect(sparql, options);
+      },
+    };
+    Object.assign(adapter, watched);
+    const sent: string[] = [];
+    adapter.onUpdate = (sparql) => {
+      sent.push(...(copiedGraphs(sparql) ?? []));
+      if (sparql.startsWith('INSERT { GRAPH <') && sparql.includes(`GRAPH <${big}>`)) asked.push('window');
+    };
+    await expect(buildReadGraph({ store, dataDir, batching }, vm)).rejects.toThrow('the process ends');
+    expect(asked).toEqual(['read', ...Array.from({ length: asked.length - 2 }, () => 'window'), 'count']);
+    expect(asked.length).toBeGreaterThan(5);
+    const left = (await readStoredReadGraphBuildProgress(adapter, wholeVm))!;
+    expect(left).toMatchObject({ constants: 2, after: extra[0], counting: big });
+
+    ends = false;
+    asked.length = 0;
+    sent.length = 0;
+    const next = restart(adapter);
+    expect(await startReadGraphs(next.store, { dataDir, maintains: ours(fixture) })).toEqual({ marked: 1, maintained: 1 });
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual({ ...left, generation: left.generation + 2 });
+    const result = await buildReadGraph({ store: next.store, dataDir, batching }, vm);
+    expect(result).toMatchObject({ outcome: 'done', resumed: 5, row: { state: 'ready', generation: left.generation + 4 } });
+    expect(asked).toEqual(['count']);
+    // Every graph after it, once.
+    expect(sent).toEqual(order.slice(6));
     await expectUnion(adapter, next.layer, next.store, fixture, vm);
   });
 
