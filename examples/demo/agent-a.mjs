@@ -2,12 +2,12 @@
  * DKG V9 Agent Demo — Agent A (ImageBot + Interactive Chat)
  *
  * Run from repo root:
- *   node demo/agent-a.mjs [port] [--relay <multiaddr>]
+ *   node examples/demo/agent-a.mjs [port] [--relay <multiaddr>]
  *
  * Examples:
- *   node demo/agent-a.mjs 9100
- *   node demo/agent-a.mjs 9100 --relay /ip4/1.2.3.4/tcp/9090/p2p/16Uiu2HAm...
- *   node demo/agent-a.mjs --relay /ip4/1.2.3.4/tcp/9090/p2p/16Uiu2HAm...
+ *   node examples/demo/agent-a.mjs 9100
+ *   node examples/demo/agent-a.mjs 9100 --relay /ip4/1.2.3.4/tcp/9090/p2p/16Uiu2HAm...
+ *   node examples/demo/agent-a.mjs --relay /ip4/1.2.3.4/tcp/9090/p2p/16Uiu2HAm...
  *
  * After Agent B connects, type messages in this terminal to send them.
  * Commands:
@@ -134,10 +134,10 @@ async function main() {
   console.log('\n--- Waiting for peers ---');
   if (relayPeers.length) {
     console.log('Your friend can connect with:');
-    console.log(`  node demo/agent-b.mjs --relay ${relayPeers[0]} --peer ${agent.peerId}\n`);
+    console.log(`  node examples/demo/agent-b.mjs --relay ${relayPeers[0]} --peer ${agent.peerId}\n`);
   } else {
     console.log('Direct connect (same LAN):');
-    console.log(`  node demo/agent-b.mjs ${addrs.find(a => a.includes('/tcp/'))}\n`);
+    console.log(`  node examples/demo/agent-b.mjs ${addrs.find(a => a.includes('/tcp/'))}\n`);
   }
 
   // Interactive REPL

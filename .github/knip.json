@@ -30,7 +30,7 @@
         "config": ["test-policy/stryker.config.mjs"]
       }
     },
-    "demo": {
+    "examples/demo": {
       "entry": ["*.mjs"]
     },
     "packages/evm-module": {

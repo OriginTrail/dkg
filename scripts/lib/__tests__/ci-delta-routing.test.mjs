@@ -491,11 +491,11 @@ test('owning lanes and scopes cover every job that runs the workspace', () => {
 
 test('demo suites stay wired into the supporting job', () => {
   // Demo changes route to the supporting lane, whose job runs both demo apps' suites.
-  assert.deepEqual(WORKSPACE_OWNING_LANES.demo, ['kosava_supporting']);
+  assert.deepEqual(WORKSPACE_OWNING_LANES['examples/demo'], ['kosava_supporting']);
   const { jobs } = parse(fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8'));
   const supportingRuns = jobs[PRIMARY_LANE_JOBS.kosava_supporting].steps.map(({ run = '' }) => run).join('\n');
   assert.ok(supportingRuns.includes('--filter @origintrail-official/dkg-demo'), 'demo tests must stay in CI');
-  const demoManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'demo/package.json'), 'utf8'));
+  const demoManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'examples/demo/package.json'), 'utf8'));
   assert.match(demoManifest.scripts.test, /kafka-streams\/test\/\*\.mjs/);
   assert.match(demoManifest.scripts.test, /epcis-bike\/test\/\*\.mjs/);
 });

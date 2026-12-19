@@ -126,30 +126,6 @@ importers:
         specifier: 2.9.0
         version: 2.9.0
 
-  demo:
-    dependencies:
-      '@multiformats/multiaddr':
-        specifier: 13.0.3
-        version: 13.0.3
-      '@origintrail-official/dkg-agent':
-        specifier: workspace:*
-        version: link:../packages/agent
-      '@origintrail-official/dkg-chain':
-        specifier: workspace:*
-        version: link:../packages/chain
-      '@origintrail-official/dkg-core':
-        specifier: workspace:*
-        version: link:../packages/core
-      '@origintrail-official/dkg-publisher':
-        specifier: workspace:*
-        version: link:../packages/publisher
-      '@origintrail-official/dkg-query':
-        specifier: workspace:*
-        version: link:../packages/query
-      '@origintrail-official/dkg-storage':
-        specifier: workspace:*
-        version: link:../packages/storage
-
   devnet/_bootstrap:
     dependencies:
       ethers:
@@ -615,6 +591,30 @@ importers:
       vitest:
         specifier: ^4.0.18
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.11)(@vitest/coverage-v8@4.1.12)(happy-dom@21.0.4(bufferutil@4.1.0)(utf-8-validate@5.0.10))(vite@7.3.8(@types/node@22.19.11)(jiti@2.7.0)(tsx@4.21.0)(yaml@2.9.0))
+
+  examples/demo:
+    dependencies:
+      '@multiformats/multiaddr':
+        specifier: 13.0.3
+        version: 13.0.3
+      '@origintrail-official/dkg-agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@origintrail-official/dkg-chain':
+        specifier: workspace:*
+        version: link:../../packages/chain
+      '@origintrail-official/dkg-core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@origintrail-official/dkg-publisher':
+        specifier: workspace:*
+        version: link:../../packages/publisher
+      '@origintrail-official/dkg-query':
+        specifier: workspace:*
+        version: link:../../packages/query
+      '@origintrail-official/dkg-storage':
+        specifier: workspace:*
+        version: link:../../packages/storage
 
   packages/adapter-elizaos:
     dependencies:
