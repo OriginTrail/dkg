@@ -62,17 +62,20 @@ export function blazegraphUnansweredRegistrationTests(url: string): void {
         await raw.insert(members.map((graph, i) => ({ subject: `urn:s:${i}`, predicate: 'urn:p', object: `"${i}"`, graph })));
         expect(await buildReadGraph({ store: layer, batching: { pauseRatio: 0 } }, key)).toMatchObject({ outcome: 'done' });
         const built = (await readStoredReadGraphRow(raw, readGraph)).row!;
-        // With the registry unread, an insert that registers is not predicted from its quads either.
-        const query = vi.spyOn(raw, 'query').mockRejectedValueOnce(new Error('The registry cannot be read now'));
-        await layer.update!(`INSERT DATA { GRAPH <${meta}> { <urn:asset:1> <urn:p> "m" } }`, { writtenGraphs: [meta] });
-        query.mockRestore();
-        expect(serves()).toBe(false);
+        if (how === 'insert') {
+          // What an insert registers shows in its quads, so it would be marked before it is sent, unless the registry is unread.
+          const query = vi.spyOn(raw, 'query').mockRejectedValueOnce(new Error('The registry cannot be read now'));
+          await layer.update!(`INSERT DATA { GRAPH <${meta}> { <urn:asset:1> <urn:p> "m" } }`, { writtenGraphs: [meta] });
+          query.mockRestore();
+        }
+        expect(serves()).toBe(how === 'update');
 
         release = await keepWriter();
         const sent = how === 'insert'
           ? hastyLayer.insert([{ subject: docs, predicate: TYPE, object: SUB_GRAPH, graph: meta }, { subject: docs, predicate: NAME, object: '"docs"', graph: meta }])
           : hastyLayer.update!(`INSERT DATA { GRAPH <${meta}> { <${docs}> <${TYPE}> <${SUB_GRAPH}> ; <${NAME}> "docs" } }`, { writtenGraphs: [meta] });
         expect(isStoreOperationTimeoutError(await sent.then(() => undefined, (error: unknown) => error))).toBe(true);
+        expect(serves()).toBe(false);
         // The registry reads as it was. The store has answered no later update, so that counts for nothing.
         expect(await registered()).toBe(false);
         await expect(refreshReadGraphRegistry({ store: hastyLayer }, id)).rejects.toSatisfy(isStoreOperationTimeoutError);

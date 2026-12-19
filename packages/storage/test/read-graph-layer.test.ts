@@ -86,6 +86,15 @@ describe('read-graph state mirror and registry cache', () => {
     registries.set({ contextGraphId: 'a', subGraphNames: names, childContextGraphRoots: [] });
     names.push('docs');
     expect(registries.get('a')?.subGraphNames).toEqual(['code']);
+    registries.set(registries.get('a')!, []);
+    expect(registries.facts('a')).toEqual([]);
+    const version = registries.version('a');
+    registries.forgetFacts('a');
+    // The snapshot stays in use, and a reading that began before this is not installed.
+    expect(registries.facts('a')).toBeUndefined();
+    expect(registries.get('a')?.subGraphNames).toEqual(['code']);
+    expect(registries.isUnread('a')).toBe(false);
+    expect(registries.version('a')).toBeGreaterThan(version);
     registries.invalidate('a');
     expect(registries.get('a')).toBeUndefined();
     registries.set({ contextGraphId: 'b', subGraphNames: [], childContextGraphRoots: [] });

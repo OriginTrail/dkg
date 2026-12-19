@@ -203,16 +203,24 @@ export class ReadGraphRegistryCache {
   }
 
   /**
-   * Leave the registry unread: the facts are forgotten and the snapshot is
-   * kept. Writes go on being maintained by it, and the registry is read again
+   * Forget the facts but keep the snapshot: writes go on being maintained by
+   * it, and the facts are read again before the next write that may change
+   * the registry.
+   */
+  forgetFacts(contextGraphId: string): void {
+    this.factsByContextGraph.delete(contextGraphId);
+    this.changed(contextGraphId);
+  }
+
+  /**
+   * Leave the registry unread: its facts are forgotten, and it is read again
    * by the builder or after the next write that may change it
    * (`./registry-fences.ts`).
    */
   leaveUnread(contextGraphId: string): void {
     this.unread.add(contextGraphId);
     this.unreadTimes.set(contextGraphId, this.timesUnread(contextGraphId) + 1);
-    this.factsByContextGraph.delete(contextGraphId);
-    this.changed(contextGraphId);
+    this.forgetFacts(contextGraphId);
   }
 
   /**

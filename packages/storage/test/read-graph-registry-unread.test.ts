@@ -714,6 +714,30 @@ describe('a registry write that got no answer', () => {
     expect(serves(wholeVm)).toBe(true);
   });
 
+  it('is not waited out by the first of the two updates alone, when the second finds no slot', async () => {
+    const opened = await open();
+    const { adapter, fixture, context, serves, stored, register } = opened;
+    const { wholeVm, codeVm } = fixture.readGraphs;
+    adapter.givesUpOn = (write) => write.includes('/docs');
+    await expect(register('docs')).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+    adapter.givesUpOn = undefined;
+    // The first overtakes the registration, which the store still has waiting.
+    adapter.overtaken = 1;
+    const busy = new StoreSchedulerBusyError('queue_wait_timeout', 'background', 'storage.readGraphRegistry', { storeOperation: 'update' });
+    adapter.onUpdate = (sparql) => { if (sparql.includes('readGraphNothing') && outlasting(adapter) === 1) throw busy; };
+    adapter.registryReads = 0;
+    await expect(refreshReadGraphRegistry(context, fixture.contextGraphId)).rejects.toBe(busy);
+    expect([outlasting(adapter), adapter.registryReads, await registered(opened)]).toEqual([1, 0, false]);
+    expect([serves(wholeVm), serves(codeVm)]).toEqual([false, false]);
+    expect(await stored(wholeVm)).toMatch(/^ready@/);
+    // The next look needs both answers again.
+    adapter.onUpdate = undefined;
+    expect(await refreshReadGraphRegistry(context, fixture.contextGraphId)).toBe(true);
+    expect([outlasting(adapter), adapter.registryReads, await registered(opened)]).toEqual([3, 1, true]);
+    expect(await stored(wholeVm)).toMatch(/^dirty@/);
+    expect([serves(wholeVm), serves(codeVm)]).toEqual([false, true]);
+  });
+
   it('is waited out too when it is given up on while an earlier one is', async () => {
     const opened = await open();
     const { adapter, fixture, context, serves, stored, publish, register } = opened;
