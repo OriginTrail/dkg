@@ -21,7 +21,7 @@ import { isStoreOperationNotStarted } from '../src/store-operation-outcome.js';
 import { StoreOperationTimeoutError } from '../src/store-operation-timeout.js';
 import { StoreSchedulerBusyError } from '../src/store-priority-scheduler.js';
 import type { Quad, QueryOptions, QueryResult, UpdateOptions } from '../src/triple-store.js';
-import { memberData, readGraphTriples, subGraphFacts } from './helpers/read-graph-builder-qualification.js';
+import { childFact, memberData, readGraphTriples, subGraphFacts } from './helpers/read-graph-builder-qualification.js';
 import { AGENT, isLayerMember, layerFixture, P, q, type LayerFixture } from './helpers/read-graph-layer-conformance.js';
 import { PlanningOxigraphStore } from './helpers/read-graph-planning-store.js';
 import { authorCommitInput, quad } from './rfc64-author-commit-cas-harness.js';
@@ -350,6 +350,32 @@ describe('a registry that cannot be read again after a write', () => {
     expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
     expect(await readGraphTriples(adapter, fixture, wholeVm)).toContain(`urn:s:docs ${P} "d"`);
     for (const key of [vm, code]) await expectUnion(opened, key);
+  });
+
+  it('marks dirty, once it is read, those a new child context graph takes members out of, and their rebuild leaves its graphs out', async () => {
+    const opened = await open();
+    const { adapter, fixture, context, store, vm, serves, stored, publish } = opened;
+    const { wholeVm, wholeSwm } = fixture.readGraphs;
+    // A triple that only the sub-graph `code` gives to the read graph of the whole context graph.
+    const ofCode = `urn:s:4 ${P} "v4"`;
+    expect(await readGraphTriples(adapter, fixture, wholeVm)).toContain(ofCode);
+    // `code` becomes a child context graph by an update of its own metadata, which its parent's registry is read again after.
+    const meta = `${fixture.root}/code/_meta`;
+    adapter.refuse = 1;
+    await store.update!(`INSERT DATA { GRAPH <${meta}> { ${triples([childFact(fixture, 'code')])} } }`, { writtenGraphs: [meta] });
+    expect(adapter.refuse).toBe(0);
+    for (const readGraph of [wholeVm, wholeSwm]) {
+      expect(serves(readGraph), readGraph).toBe(false);
+      expect(await stored(readGraph), readGraph).toMatch(/^ready@/);
+    }
+    await publish(1);
+    for (const readGraph of [wholeVm, wholeSwm]) {
+      expect(serves(readGraph), readGraph).toBe(false);
+      expect(await stored(readGraph), readGraph).toMatch(/^dirty@/);
+    }
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(await readGraphTriples(adapter, fixture, wholeVm)).not.toContain(ofCode);
+    await expectUnion(opened, vm);
   });
 
   it('marks dirty those whose members changed when the builder reads it, and puts none of them back by an older row', async () => {

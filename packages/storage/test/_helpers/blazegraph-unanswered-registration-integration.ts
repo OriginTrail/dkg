@@ -81,8 +81,10 @@ export function blazegraphUnansweredRegistrationTests(url: string): void {
         await release();
         release = undefined;
         await refreshReadGraphRegistry({ store: layer }, id);
-        // It ran, as an insert does, or its cancel stopped it: the read graph follows what the store holds.
+        // An insert carries no ID to cancel it by, so it ran once the writer was free. An update's cancel may have stopped it.
         const ran = await registered();
+        if (how === 'insert') expect(ran).toBe(true);
+        // The read graph follows what the store holds.
         expect(runtime.registries.get(id)?.subGraphNames).toEqual(ran ? ['docs'] : []);
         expect(serves()).toBe(!ran);
         expect((await readStoredReadGraphRow(raw, readGraph)).row).toMatchObject(ran ? { state: 'dirty' } : { state: 'ready', generation: built.generation });
