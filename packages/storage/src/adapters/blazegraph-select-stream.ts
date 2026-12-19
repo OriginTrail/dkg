@@ -23,7 +23,8 @@
  *
  * The request carries a `queryId`. A reader that stops early, or a read that
  * fails, closes the response and asks the store to cancel the query by it, as
- * an abandoned update is cancelled (`./blazegraph-update-cancel.ts`).
+ * an abandoned update is cancelled (`./blazegraph-update-cancel.ts`). Blazegraph
+ * can still run a count to its end after that; no other request waits for it.
  */
 
 import { readResponseTextBounded } from '../http-response-limit.js';
@@ -52,6 +53,8 @@ export interface BlazegraphSelectRequest {
   readonly sparql: string;
   readonly admit: <T>(send: (admitted: AbortSignal) => Promise<T>) => Promise<T>;
   readonly signal?: AbortSignal;
+  /** The most bytes of the answer's body to read: a longer one fails the read. */
+  readonly maxResponseBytes?: number;
 }
 
 /** One SELECT on its way to the store: it ends with its rows read, or with the caller's abort, {@link abort} or {@link cancel}. */
@@ -101,7 +104,7 @@ class BlazegraphSelect {
 
   /** Read the answer to its end, a batch of rows at a time. */
   async read(answer: Response, batchSize: number, consume: (rows: Array<Record<string, string>>) => Promise<void>): Promise<number> {
-    const rows = await streamSparqlJsonSelectRows(answer, batchSize, consume);
+    const rows = await streamSparqlJsonSelectRows(answer, batchSize, consume, this.request.maxResponseBytes);
     this.settle();
     return rows;
   }

@@ -650,7 +650,9 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
 
   private selectRequest(sparql: string, options: QueryOptions | undefined): BlazegraphSelectRequest {
     refuseWithheldGraphQuery(options, 'BlazegraphStore');
-    return { url: this.url, sparql, signal: options?.signal,
+    // Such a read goes on once its slot is back, and an admission promises that its reads have ended when it does.
+    if (this.queryAdmission.active) throw new Error('Streamed reads are not supported inside a query read admission');
+    return { url: this.url, sparql, signal: options?.signal, maxResponseBytes: options?.maxResponseBytes,
       admit: (send) => this.runStoreWork('query', options, (deadline) => send(deadline.signal)) };
   }
 

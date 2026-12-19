@@ -104,8 +104,8 @@ export interface ReadGraphBuildProgress {
 
 /** How a build's record and the counts that end its copies from a streamed read (`./member-window-copy.ts`) meet. */
 export interface MemberCounts {
-  /** The graphs whose counts are due: a copy of one that begins now begins with its count. */
-  readonly due: ReadonlySet<string>;
+  /** Whether the count of `graph` is due: a copy of it that begins now begins with that count. */
+  readonly due: (graph: string) => boolean;
   /** Put the count of `graph`, which was read to its end, on record as due, as far as the store takes it. `false` when the read graph's row moved on. */
   readonly record: (graph: string) => Promise<boolean>;
 }

@@ -8,6 +8,7 @@ import { BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint
 import { guardReadGraphPartition } from '../../src/read-graph-partition-store.js';
 import { readGraphCapabilitiesOf, streamingAdapterOf, type ReadGraphStreamingAdapter } from '../../src/read-graph/adapter-contract.js';
 import { READ_GRAPH_BUILD_PROGRESS_PREDICATE, readStoredReadGraphBuildProgress } from '../../src/read-graph/build-progress.js';
+import { ReadGraphBuilder } from '../../src/read-graph/builder.js';
 import { readGraphMembership } from '../../src/read-graph/membership.js';
 import { wrapReadGraphLayer } from '../../src/read-graph/read-graph-store.js';
 import { buildReadGraph, markReadGraphDirty, readStoredReadGraphRow, repairReadGraph, type ReadGraphJobContext } from '../../src/read-graph/rebuild.js';
@@ -576,6 +577,10 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
             // In the background, as a sync round writes, to the graph the registry's facts are in: the layer reads the
             // registry again after it, and marks the read graph dirty where it cannot.
             await store.update!(`INSERT DATA { GRAPH <${meta}> { <urn:s:stamp> <urn:p:stage> "final" } }`, { priority: 'background', writtenGraphs: [meta] });
+            // All of them are in those graphs by now.
+            const written = ['urn:s:meanwhile', 'urn:s:stamp', ...[1, 3, 4].map((i) => `urn:s:big${i}`)];
+            const landed = await store.query(`SELECT ?g ?s WHERE { VALUES ?g { ${[...extra, meta].map((graph) => `<${graph}>`).join(' ')} } VALUES ?s { ${written.map((subject) => `<${subject}>`).join(' ')} } GRAPH ?g { ?s ?p ?o } }`) as SelectResult;
+            expect(landed.bindings.map((row) => `${row.g} ${row.s}`).sort()).toEqual([...[0, 2, 5].map((graph) => `${extra[graph]} urn:s:meanwhile`), `${meta} urn:s:stamp`].sort());
           };
           expect(await build()).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
           expect(counts.during).toBeUndefined();
@@ -586,6 +591,46 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         } finally { await opened.close(); }
       }, 180_000);
     }
+
+    it('closes the builder while the count is on its way, without waiting for it, and leaves a later build only the count', async () => {
+      const { opened, read, counts, windowed, build } = await countTimingOut(0);
+      const { fixture, adapter, extra, big, vm } = opened;
+      const { wholeVm } = fixture.readGraphs;
+      const streaming = adapter as TripleStore & ReadGraphStreamingAdapter;
+      const longSelect = streaming.longSelect!;
+      const marker = `slow${randomUUID().replaceAll('-', '')}`;
+      let started: () => void;
+      let giveUp: ((error: Error) => void) | undefined;
+      const sent = new Promise<void>((resolve) => { started = resolve; });
+      // Blazegraph works on it for seconds, and the embedded store never answers it: only the builder's signal ends the wait.
+      streaming.longSelect = (sparql, options) => {
+        started();
+        if (shared !== undefined) return longSelect(slowed(sparql, big, marker), options);
+        return new Promise((_, reject) => {
+          giveUp = reject;
+          options?.signal?.addEventListener('abort', () => reject(options.signal!.reason as Error), { once: true });
+        });
+      };
+      const builder = new ReadGraphBuilder({ ...windowed, wanted: () => [vm] });
+      try {
+        builder.start();
+        await sent;
+        if (shared !== undefined) await untilRunsOnBlazegraph(shared.url, marker);
+        const closed = builder.close().then(() => 'closed');
+        expect(await Promise.race([closed, sleep(2_000, 'still counting', { ref: false })])).toBe('closed');
+        expect((await readStoredReadGraphRow(adapter, wholeVm)).row?.state).toBe('building');
+        expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject({ constants: 2, after: extra[1], counting: [extra[2]] });
+
+        streaming.longSelect = longSelect;
+        expect(await build()).toMatchObject({ outcome: 'done', resumed: 6, row: { state: 'ready' } });
+        expect([counts.sent, read.restarts]).toEqual([1, 0]);
+        await expectEqualToMembers(opened, vm, fixture.registry, 'after the builder closed during the count');
+      } finally {
+        giveUp?.(new Error('The test is over'));
+        await builder.close();
+        await opened.close();
+      }
+    }, 180_000);
 
     it('lets foreground work that waits on the store go before the count', async () => {
       const { opened, counts, build } = await countTimingOut(0);

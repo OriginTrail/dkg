@@ -5,6 +5,7 @@ import { LONG_SELECT_TIMEOUT_MS, openBlazegraphSelectStream, readBlazegraphLongS
 import { getExternalStorePrioritySchedulerSnapshot, StorePriorityScheduler } from '../src/store-priority-scheduler.js';
 import { StoreReadHttpResponseError } from '../src/store-read-transport-failure.js';
 import { storeRequestFailureOf } from '../src/store-request-failure.js';
+import type { QueryOptions } from '../src/triple-store.js';
 
 const URL_BASE = 'http://blazegraph-stream.test/bigdata/namespace/kb/sparql';
 const SELECT = 'SELECT ?s WHERE { ?s ?p ?o }';
@@ -248,5 +249,34 @@ describe('Blazegraph streamed SELECT', () => {
     await expect(readBlazegraphLongSelect({ url: URL_BASE, sparql: SELECT, admit: late })).rejects.toThrow('admitted too late');
     expect(cancels().map(idOf)).toEqual([idOf(seen[0]!), idOf(seen[2]!)]);
     expect([seen[0], seen[2]].map((request) => request!.init?.signal?.aborted)).toEqual([true, true]);
+  });
+
+  describe.each(['streamSelect', 'longSelect'] as const)('%s', (form) => {
+    /** The SELECT, its rows read to the end. */
+    const read = async (store: BlazegraphStore, options?: QueryOptions): Promise<unknown> => (form === 'longSelect'
+      ? store.longSelect(SELECT, options) : (await store.streamSelect(SELECT, options)).read(10, async () => {}));
+
+    it('reads no more of an answer once it is past the caller\'s limit, and cancels the query', async () => {
+      const text = answer(1_000);
+      let chunks = 0;
+      setFetch((request) => (request.url.includes('cancelQuery') ? new Response('') : json(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new TextEncoder().encode(text.slice(chunks * 100, (chunks += 1) * 100)));
+          if (chunks * 100 >= text.length) controller.close();
+        },
+      }, { highWaterMark: 0 }))));
+      await expect(read(new BlazegraphStore(URL_BASE), { maxResponseBytes: 250 })).rejects.toMatchObject({ code: 'STORE_RESPONSE_TOO_LARGE', maxBytes: 250 });
+      expect(chunks).toBe(3);
+      expect(cancels().map(idOf)).toEqual([idOf(seen[0]!)]);
+    });
+
+    it('is refused inside a query read admission, which it would outlive, before it is sent', async () => {
+      setFetch(() => json(answer(1)));
+      const store = new BlazegraphStore(URL_BASE);
+      await expect(store.withQueryReadAdmission(() => read(store))).rejects.toThrow('not supported inside a query read admission');
+      expect(seen).toEqual([]);
+      await read(store);
+      expect(seen).toHaveLength(1);
+    });
   });
 });
