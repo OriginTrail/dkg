@@ -15,6 +15,7 @@ import { startReadGraphs } from '../src/read-graph/startup.js';
 import { CURRENT_READ_GRAPH_VERSIONS, servingReadGraphGeneration } from '../src/read-graph/state.js';
 import { noteReadGraphStoreRestored } from '../src/read-graph/store-restored.js';
 import { installWorkingMemoryIdentity } from '../src/read-graph/working-memory-identity.js';
+import { StoreOperationTimeoutError } from '../src/store-operation-timeout.js';
 import { StoreSchedulerBusyError } from '../src/store-priority-scheduler.js';
 import type { Quad, QueryOptions, QueryResult, UpdateOptions } from '../src/triple-store.js';
 import { memberData, readGraphTriples, subGraphFacts } from './helpers/read-graph-builder-qualification.js';
@@ -39,6 +40,10 @@ class UnreadStore extends PlanningOxigraphStore {
   onQuery: ((sparql: string, options: QueryOptions | undefined) => Promise<void> | void) | undefined;
   onUpdate: ((sparql: string, options: UpdateOptions | undefined) => Promise<void> | void) | undefined;
   afterUpdate: ((sparql: string) => Promise<void> | void) | undefined;
+  /** Whether the client gives up on a write before the store answers. */
+  givesUpOn: ((write: string) => boolean) | undefined;
+  /** The writes it gave up on. The store runs one update at a time, so each of them still runs, before the next one it is sent. */
+  private readonly waiting: Array<() => Promise<void>> = [];
 
   constructor() {
     super();
@@ -61,8 +66,21 @@ class UnreadStore extends PlanningOxigraphStore {
 
   override async update(sparql: string, options?: UpdateOptions): Promise<void> {
     await this.onUpdate?.(sparql, options);
-    await super.update(sparql, options);
+    await this.inTurn('update', sparql, () => super.update(sparql, options));
     await this.afterUpdate?.(sparql);
+  }
+
+  override insert(quads: Quad[], options?: QueryOptions): Promise<void> {
+    return this.inTurn('insert', JSON.stringify(quads), () => super.insert(quads, options));
+  }
+
+  private async inTurn(operation: 'insert' | 'update', write: string, run: () => Promise<void>): Promise<void> {
+    if (this.givesUpOn?.(write)) {
+      this.waiting.push(run);
+      throw new StoreOperationTimeoutError({ backend: 'blazegraph', operation, timeoutMs: 30_000 });
+    }
+    for (const earlier of this.waiting.splice(0)) await earlier();
+    await run();
   }
 }
 
@@ -154,8 +172,14 @@ describe('a registry that cannot be read again after a write', () => {
     // No mark: not in the store, and not in the journal a start-up reads.
     expect(await Promise.all([wholeVm, wholeSwm, codeVm].map(stored))).toEqual(before);
     expect(readUnstoredReadGraphMarks(dataDir)).toEqual(new Map());
-    // Writes to the members go on being maintained.
-    await store.insert([q('urn:s:later', '"later"', fixture.graphs[1]!), q('urn:s:later', '"later"', fixture.graphs[4]!), q('urn:s:later', '"later"', fixture.graphs[6]!)]);
+    // Writes to the members go on being maintained, each in every read graph that holds its member.
+    await store.insert([
+      q('urn:s:later', '"root"', fixture.graphs[1]!), q('urn:s:later', '"code"', fixture.graphs[4]!), q('urn:s:later', '"shared"', fixture.graphs[6]!),
+    ]);
+    const later = async (readGraph: string) => (await readGraphTriples(adapter, fixture, readGraph)).filter((triple) => triple.startsWith('urn:s:later '));
+    const held = { wholeVm: [`urn:s:later ${P} "code"`, `urn:s:later ${P} "root"`], wholeSwm: [`urn:s:later ${P} "shared"`], codeVm: [`urn:s:later ${P} "code"`] };
+    const expectHeld = async () => expect({ wholeVm: await later(wholeVm), wholeSwm: await later(wholeSwm), codeVm: await later(codeVm) }).toEqual(held);
+    await expectHeld();
     for (const key of [vm, swm, code]) await expectUnion(opened, key);
     // The next write's reading settles it: the same rows serve again.
     adapter.requests.length = 0;
@@ -167,6 +191,7 @@ describe('a registry that cannot be read again after a write', () => {
     for (const readGraph of [wholeVm, wholeSwm, codeVm]) expect(serves(readGraph), readGraph).toBe(true);
     expect(await Promise.all([wholeVm, wholeSwm, codeVm].map(stored))).toEqual(before);
     expect(adapter.requests.some((sparql) => sparql.includes('"dirty"'))).toBe(false);
+    await expectHeld();
     for (const key of [vm, swm, code]) await expectUnion(opened, key);
     // A publish whose registry is read at once takes them out of service only while it runs, and logs nothing.
     await publish(3);
@@ -341,6 +366,30 @@ describe('a registry that cannot be read again after a write', () => {
     for (const key of [vm, code]) await expectUnion(opened, key);
   });
 
+  it('marks dirty a read graph whose row appears while the reading waits for the locks of the others', async () => {
+    const { adapter, fixture, context, layer, serves, stored } = await open();
+    const { wholeVm, wholeSwm } = fixture.readGraphs;
+    const { locks, mirror } = layer.runtime;
+    const row = mirror.get(wholeSwm)!;
+    mirror.remove(wholeSwm);
+    // Registered past the layer, as by another process: only a reading tells.
+    await adapter.insert(subGraphFacts(fixture, 'docs'));
+    adapter.registryReads = 0;
+    let reading!: Promise<boolean>;
+    await locks.withLocks([wholeVm], async () => {
+      reading = refreshReadGraphRegistry(context, fixture.contextGraphId);
+      await vi.waitFor(() => expect(adapter.registryReads).toBe(1));
+      for (let turn = 0; turn < 3; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+      // Built under the registry the reading is about to replace.
+      mirror.set(row);
+    });
+    expect(await reading).toBe(true);
+    for (const readGraph of [wholeVm, wholeSwm]) {
+      expect(serves(readGraph), readGraph).toBe(false);
+      expect(await stored(readGraph)).toMatch(/^dirty@/);
+    }
+  });
+
   it('puts a read graph back when the registry changed and changed back unread', async () => {
     const opened = await open();
     const { adapter, fixture, vm, serves, stored, register, unregister } = opened;
@@ -440,6 +489,160 @@ describe('a registry write that never reached the store', () => {
     expect(await stored(wholeVm)).toMatch(/^dirty@/);
     expect(serves(wholeVm)).toBe(false);
     expect(serves(codeVm)).toBe(true);
+  });
+});
+
+describe('a registry write that got no answer', () => {
+  /** The updates sent only to see every earlier write end. */
+  const outlasting = (adapter: UnreadStore) => adapter.requests.filter((sparql) => sparql.includes('readGraphNothing')).length;
+  const registered = async ({ adapter, fixture, meta }: Opened) => {
+    const answer = await adapter.query(`ASK { GRAPH <${meta}> { <${subGraphFacts(fixture, 'docs')[0]!.subject}> ?p ?o } }`);
+    return answer.type === 'boolean' && answer.value;
+  };
+  const sends: ReadonlyArray<readonly [string, (opened: Opened) => Promise<void>]> = [
+    ['an update', ({ register }) => register('docs')],
+    // The layer cannot tell what it changes: it does not know the registry the insert adds to.
+    ['an insert sent while the registry is unread', ({ fixture, store }) => store.insert(subGraphFacts(fixture, 'docs'))],
+  ];
+
+  for (const [what, send] of sends) {
+    it(`may still run, so no reading puts a read graph back before the store acknowledged a later update (${what})`, async () => {
+      const opened = await open();
+      const { adapter, fixture, context, vm, code, serves, stored, publish } = opened;
+      const { wholeVm, wholeSwm, codeVm } = fixture.readGraphs;
+      const codeBefore = await stored(codeVm);
+      if (what !== 'an update') {
+        adapter.refuse = 1;
+        await publish(1);
+      }
+      adapter.givesUpOn = (write) => write.includes('/docs');
+      adapter.registryReads = 0;
+      await expect(send(opened)).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+      adapter.givesUpOn = undefined;
+      // It waits in the store: a reading now would miss what it registers, so none is made.
+      expect(await registered(opened)).toBe(false);
+      expect(adapter.registryReads).toBe(0);
+      for (const readGraph of [wholeVm, wholeSwm, codeVm]) expect(serves(readGraph), readGraph).toBe(false);
+      expect(logged).toEqual([expect.stringMatching(what === 'an update'
+        ? /^Paused until the registry of its context graph is read again \(update\(\) got no answer: blazegraph update exceeded its store deadline after 30000ms\): </ : PAUSED)]);
+      // The builder's next look has it run first.
+      adapter.requests.length = 0;
+      expect(await refreshReadGraphRegistry(context, fixture.contextGraphId)).toBe(true);
+      expect(outlasting(adapter)).toBe(1);
+      expect(await registered(opened)).toBe(true);
+      for (const readGraph of [wholeVm, wholeSwm]) {
+        expect(serves(readGraph), readGraph).toBe(false);
+        expect(await stored(readGraph)).toMatch(/^dirty@/);
+      }
+      expect(serves(codeVm)).toBe(true);
+      expect(await stored(codeVm)).toBe(codeBefore);
+      expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+      for (const key of [vm, code]) await expectUnion(opened, key);
+      // It is settled: later looks send nothing for it.
+      expect(outlasting(adapter)).toBe(1);
+    });
+  }
+
+  it('is settled by the next registry write the store acknowledges, with no update of its own', async () => {
+    const opened = await open();
+    const { adapter, fixture, serves, stored, publish, register } = opened;
+    const { wholeVm, codeVm } = fixture.readGraphs;
+    adapter.givesUpOn = (write) => write.includes('/docs');
+    await expect(register('docs')).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+    adapter.givesUpOn = undefined;
+    await publish(1);
+    expect(outlasting(adapter)).toBe(0);
+    expect(await stored(wholeVm)).toMatch(/^dirty@/);
+    expect(serves(codeVm)).toBe(true);
+  });
+
+  it('keeps the registry unread until an update after it is acknowledged', async () => {
+    const opened = await open();
+    const { adapter, fixture, context, serves, publish } = opened;
+    const { wholeVm } = fixture.readGraphs;
+    adapter.givesUpOn = (write) => write.includes('urn:asset:1');
+    await expect(publish(1)).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+    adapter.givesUpOn = undefined;
+    adapter.registryReads = 0;
+    const busy = new StoreSchedulerBusyError('queue_wait_timeout', 'background', 'storage.readGraphRegistry', { storeOperation: 'update' });
+    adapter.onUpdate = (sparql) => { if (sparql.includes('readGraphNothing')) throw busy; };
+    await expect(refreshReadGraphRegistry(context, fixture.contextGraphId)).rejects.toBe(busy);
+    expect(adapter.registryReads).toBe(0);
+    expect(serves(wholeVm)).toBe(false);
+    adapter.onUpdate = undefined;
+    expect(await refreshReadGraphRegistry(context, fixture.contextGraphId)).toBe(false);
+    expect(serves(wholeVm)).toBe(true);
+  });
+
+  it('is waited out too when it is given up on after the update that waits out an earlier one ran', async () => {
+    const opened = await open();
+    const { adapter, fixture, context, serves, stored, publish, register } = opened;
+    const { wholeVm, codeVm } = fixture.readGraphs;
+    adapter.givesUpOn = (write) => write.includes('urn:asset:1') || write.includes('/docs');
+    await expect(publish(1)).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+    let later = 0;
+    adapter.afterUpdate = async (sparql) => {
+      if (!sparql.includes('readGraphNothing') || (later += 1) > 1) return;
+      await expect(register('docs')).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+    };
+    expect(await refreshReadGraphRegistry(context, fixture.contextGraphId)).toBe(true);
+    expect(outlasting(adapter)).toBe(2);
+    expect(serves(wholeVm)).toBe(false);
+    expect(await stored(wholeVm)).toMatch(/^dirty@/);
+    expect(serves(codeVm)).toBe(true);
+  });
+
+  it('pauses nothing when its arguments show that it registers nothing', async () => {
+    const { adapter, fixture, store, meta, serves } = await open();
+    const { wholeVm, wholeSwm, codeVm } = fixture.readGraphs;
+    adapter.givesUpOn = (write) => write.includes('urn:asset:1');
+    adapter.registryReads = 0;
+    await expect(store.insert([q('urn:asset:1', '"m"', meta)])).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+    for (const readGraph of [wholeVm, wholeSwm, codeVm]) expect(serves(readGraph), readGraph).toBe(true);
+    // What the layer knows of the registry stands: the next write is predicted from it.
+    await store.insert([q('urn:asset:2', '"m"', meta)]);
+    expect(adapter.registryReads).toBe(0);
+    expect(outlasting(adapter)).toBe(0);
+    expect(logged).toEqual([]);
+  });
+
+  it('leaves in service what it cannot change, and the rebuild of the rest counts what it registered', async () => {
+    const opened = await open();
+    const { adapter, fixture, store, context, layer, vm, code, serves, stored } = opened;
+    const { wholeVm, codeVm } = fixture.readGraphs;
+    adapter.givesUpOn = (write) => write.includes('/docs');
+    await expect(store.insert(subGraphFacts(fixture, 'docs'))).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+    adapter.givesUpOn = undefined;
+    // Its arguments show what it registers, so what that changes was marked dirty before it was sent.
+    expect(await stored(wholeVm)).toMatch(/^dirty@/);
+    expect(serves(codeVm)).toBe(true);
+    expect(layer.runtime.registries.facts(fixture.contextGraphId)).toBeUndefined();
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(layer.runtime.registries.get(fixture.contextGraphId)?.subGraphNames).toContain('docs');
+    expect(serves(codeVm)).toBe(true);
+    for (const key of [vm, code]) await expectUnion(opened, key);
+  });
+
+  it('is told from one the store answered with an error, after which the read graphs serve at once', async () => {
+    const { adapter, fixture, serves, publish } = await open();
+    const { wholeVm } = fixture.readGraphs;
+    adapter.onUpdate = (sparql) => { if (sparql.includes('urn:asset:1')) throw new Error('Blazegraph update failed (400)'); };
+    await expect(publish(1)).rejects.toThrow('Blazegraph update failed (400)');
+    expect(outlasting(adapter)).toBe(1);
+    expect(serves(wholeVm)).toBe(true);
+    expect(logged).toEqual([]);
+  });
+
+  it('fails with its own error when the store went back to an earlier state meanwhile', async () => {
+    const { adapter, fixture, store, meta, layer, serves } = await open();
+    adapter.givesUpOn = (write) => {
+      if (!write.includes('urn:asset:1')) return false;
+      noteReadGraphStoreRestored(store);
+      return true;
+    };
+    await expect(store.insert([q('urn:asset:1', '"m"', meta)])).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+    expect(layer.runtime.registries.mayStillChange(fixture.contextGraphId)).toBe(true);
+    expect(serves(fixture.readGraphs.wholeVm)).toBe(false);
   });
 });
 

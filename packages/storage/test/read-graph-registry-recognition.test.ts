@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { MemoryLayer, readGraphIri, readScope } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
 import { guardReadGraphPartition } from '../src/read-graph-partition-store.js';
@@ -416,6 +416,16 @@ describe('registry recognition in the read-graph layer', () => {
 
   it('reports a write that ran and whose dirty mark did not reach the store as indeterminate, never as not started', async () => {
     const { adapter, store, meta, fixture, layer, states } = await layered();
+    const { wholeVm, wholeSwm, agentWm } = fixture.readGraphs;
+    // The rows are in the store too, and a data directory takes the marks that the store refuses.
+    for (const readGraph of Object.values(fixture.readGraphs)) await adapter.update(readGraphStateCompareAndSet(undefined, readyRow(readGraph)));
+    const stored = async () => Object.fromEntries(await Promise.all(Object.entries(fixture.readGraphs).map(async ([name, readGraph]) => {
+      const { row } = await readStoredReadGraphRow(adapter, readGraph);
+      return [name, `${row?.state}@${row?.generation}`] as const;
+    })));
+    const dataDir = mkdtempSync(join(tmpdir(), 'read-graph-recognition-'));
+    onTestFinished(() => rmSync(dataDir, { recursive: true, force: true }));
+    useReadGraphMarkJournal(layer.runtime, dataDir);
     // The mark after the write is refused by a full queue, as a not-started update would be.
     const busy = new StoreSchedulerBusyError('queue_full', 'background', 'storage.readGraphDirtyMark', { storeOperation: 'update' });
     expect(isStoreSchedulerBusyError(busy)).toBe(true);
@@ -440,9 +450,15 @@ describe('registry recognition in the read-graph layer', () => {
     expect(marks).toBe(3);
     expect(states()).toEqual({ wholeVm: 'dirty@2', wholeSwm: 'dirty@2', codeVm: 'dirty@2', agentWm: 'dirty@2' });
     expect(layer.runtime.registries.facts(fixture.contextGraphId)).toBeUndefined();
+    // The store still holds every row ready, so each refused mark is kept for a start-up, and for those rows only.
+    expect(await stored()).toEqual({ wholeVm: 'ready@1', wholeSwm: 'ready@1', codeVm: 'ready@1', agentWm: 'ready@1' });
+    expect(readUnstoredReadGraphMarks(dataDir)).toEqual(new Map([wholeVm, wholeSwm, agentWm].map((readGraph) => [readGraph, new Set([1])])));
     adapter.update = update;
     await store.insert([fact(meta, 'urn:asset:1', 'urn:test:p', '"m"')]);
-    expect(states()).toEqual({ wholeVm: 'dirty@2', wholeSwm: 'dirty@2', codeVm: 'ready@1', agentWm: 'dirty@2' });
+    const settled = { wholeVm: 'dirty@2', wholeSwm: 'dirty@2', codeVm: 'ready@1', agentWm: 'dirty@2' };
+    expect(states()).toEqual(settled);
+    // The reading sent every mark again, and the store holds each of them.
+    expect(await stored()).toEqual(settled);
   });
 
   it('reads the registry again after a write naming an IRI the grammar refuses, which an adapter may rewrite', async () => {
