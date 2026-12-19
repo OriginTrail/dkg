@@ -31,7 +31,7 @@ import type { Quad } from '../src/triple-store.js';
 import { ReadGraphMaintenanceError, wrapReadGraphLayer } from '../src/read-graph/read-graph-store.js';
 import { isStoreOperationNotStarted } from '../src/store-operation-outcome.js';
 import { isStoreSchedulerBusyError, StoreSchedulerBusyError } from '../src/store-priority-scheduler.js';
-import { layerFixture, layeredStore, readyRow } from './helpers/read-graph-layer-conformance.js';
+import { AGENT, layerFixture, layeredStore, readyRow } from './helpers/read-graph-layer-conformance.js';
 import { PlanningOxigraphStore } from './helpers/read-graph-planning-store.js';
 
 const fact = (graph: string, subject: string, predicate: string, object: string): Quad => ({ subject, predicate, object, graph });
@@ -307,62 +307,71 @@ describe('registry recognition in the read-graph layer', () => {
     const parentFacts = `<${fixture.root}/_meta>`;
     const query = adapter.query.bind(adapter);
     const update = adapter.update.bind(adapter);
-    let written = false;
+    let unreadable = false;
     adapter.update = async (sparql, options) => {
       await update(sparql, options);
-      if (sparql.includes('/kid/docs')) written = true;
+      if (sparql.includes('/kid/docs')) unreadable = true;
     };
     adapter.query = async (sparql, options) => {
-      if (written && options?.source === 'storage.readGraphRegistry' && sparql.includes(parentFacts)) throw new Error('connection reset');
+      if (unreadable && options?.source === 'storage.readGraphRegistry' && sparql.includes(parentFacts)) throw new Error('connection reset');
       return query(sparql, options);
     };
     const registration = `INSERT DATA { GRAPH <${kidMeta}> { <${fixture.root}/kid/docs> <${R.type}> <${R.subGraphClass}> ; <${R.name}> "docs" } }`;
-    await expect(store.update!(registration, { writtenGraphs: [kidMeta] })).rejects.toThrow('connection reset');
-    // The parent could not be read again, so all its read graphs are dirty; the child was read again all the same.
+    // The write ran, so it is not reported as failed.
+    await store.update!(registration, { writtenGraphs: [kidMeta] });
+    // The parent could not be read again, so its read graphs stay out of service; the child was read again all the same.
     expect(states()).toEqual({ wholeVm: 'dirty@2', wholeSwm: 'dirty@2', codeVm: 'dirty@2', agentWm: 'dirty@2' });
     expect(layer.runtime.mirror.get(kidVm)).toMatchObject({ state: 'dirty', generation: 2 });
     expect(layer.runtime.registries.get(kid)?.subGraphNames).toEqual(['docs']);
     expect(layer.runtime.registries.facts(fixture.contextGraphId)).toBeUndefined();
     expect(layer.runtime.registries.get(fixture.contextGraphId)?.subGraphNames).toEqual(['code']);
+    // The next write to either registry reads the parent's: it did not change, and its read graphs are back as they were.
+    unreadable = false;
+    await store.insert([fact(kidMeta, 'urn:asset:1', 'urn:test:p', '"m"')]);
+    expect(states()).toEqual({ wholeVm: 'ready@1', wholeSwm: 'ready@1', codeVm: 'ready@1', agentWm: 'ready@1' });
+    expect(layer.runtime.mirror.get(kidVm)).toMatchObject({ state: 'dirty', generation: 2 });
   });
 
-  it('puts back what it fenced for one context graph when another\'s registry cannot be read before the write, and sends nothing', async () => {
+  it('puts back what it fenced for one context graph when the write is refused for another, and sends nothing', async () => {
     const { adapter, store, fixture, layer, states } = await layered();
     const kid = `${fixture.contextGraphId}/kid`;
     const kidVm = readGraphIri({ scope: readScope(kid), layer: MemoryLayer.VerifiableMemory });
-    layer.runtime.mirror.set(readyRow(kidVm));
     const kidMeta = `${fixture.root}/kid/_meta`;
-    // The child's registry is known without its facts, as after a write that could not be settled.
-    layer.runtime.registries.set({ contextGraphId: kid, subGraphNames: [], childContextGraphRoots: [] });
-    // In the write, the parent's facts are read and its read graphs fenced; then reading the child's facts fails once.
-    const query = adapter.query.bind(adapter);
-    let failures = 1;
+    const docs = `${fixture.root}/kid/docs`;
+    await store.insert([fact(kidMeta, docs, R.type, R.subGraphClass), fact(kidMeta, docs, R.name, '"docs"')]);
+    layer.runtime.mirror.set(readyRow(kidVm));
+    const ready = { wholeVm: 'ready@1', wholeSwm: 'ready@1', codeVm: 'ready@1', agentWm: 'ready@1' };
+    expect(states()).toEqual(ready);
+    // The delete names a literal, so the parent is fenced until a reading after it. It takes the child's sub-graph
+    // out too, and the store does not take the dirty mark that has to come first.
+    const update = adapter.update.bind(adapter);
+    let refused = true;
     let during: Record<string, string> | undefined;
-    adapter.query = async (sparql, options) => {
-      if (failures > 0 && options?.source === 'storage.readGraphRegistry' && sparql.includes(`<${kidMeta}>`)) {
-        failures -= 1;
+    adapter.update = async (sparql, options) => {
+      if (refused && options?.source === 'storage.readGraphDirtyMark') {
         during = states();
         throw new Error('connection reset');
       }
-      return query(sparql, options);
-    };
-    const update = adapter.update.bind(adapter);
-    let sent = 0;
-    adapter.update = async (sparql, options) => {
-      if (sparql.includes('urn:test:p')) sent += 1;
       return update(sparql, options);
     };
-    const write = `INSERT DATA { GRAPH <${kidMeta}> { <urn:asset:1> <urn:test:p> "m" } }`;
-    await expect(store.update!(write, { writtenGraphs: [kidMeta] })).rejects.toThrow('connection reset');
+    const remove = adapter.deleteByPattern.bind(adapter);
+    let sent = 0;
+    adapter.deleteByPattern = async (pattern, options) => {
+      sent += 1;
+      return remove(pattern, options);
+    };
+    const pattern = { graph: kidMeta, subject: docs, predicate: R.name, object: '"docs"' };
+    await expect(store.deleteByPattern(pattern)).rejects.toMatchObject({ code: 'READ_GRAPH_WRITE_REFUSED', outcome: 'not_started' });
     expect(sent).toBe(0);
     expect(during).toEqual({ wholeVm: 'dirty@2', wholeSwm: 'dirty@2', codeVm: 'dirty@2', agentWm: 'dirty@2' });
-    const ready = { wholeVm: 'ready@1', wholeSwm: 'ready@1', codeVm: 'ready@1', agentWm: 'ready@1' };
     expect(states()).toEqual(ready);
-    expect(layer.runtime.mirror.get(kidVm)).toMatchObject({ state: 'ready', generation: 1 });
-    // The next attempt is sent, and leaves them in service as well.
-    await store.update!(write, { writtenGraphs: [kidMeta] });
+    expect(layer.runtime.mirror.get(kidVm)).toMatchObject({ state: 'dirty', generation: 2 });
+    // The next attempt is sent, and leaves the parent's read graphs in service as well.
+    refused = false;
+    await store.deleteByPattern(pattern);
     expect(sent).toBe(1);
     expect(states()).toEqual(ready);
+    expect(layer.runtime.registries.get(kid)?.subGraphNames).toEqual([]);
   });
 
   it('follows a registration in an asset group\'s metadata, in and out', async () => {
@@ -405,21 +414,19 @@ describe('registry recognition in the read-graph layer', () => {
     expect(states()).toEqual({ wholeVm: 'dirty@3', wholeSwm: 'dirty@3', codeVm: 'ready@1', agentWm: 'dirty@3' });
   });
 
-  it('reports a write that ran but whose registry cannot be read again as indeterminate, never as not started', async () => {
-    const { adapter, store, meta, fixture, layer } = await layered();
-    // The registry's read after the write is refused by a full queue, as a not-started update would be.
-    const busy = new StoreSchedulerBusyError('queue_full', 'background', 'storage.readGraphRegistry', { storeOperation: 'update' });
+  it('reports a write that ran and whose dirty mark did not reach the store as indeterminate, never as not started', async () => {
+    const { adapter, store, meta, fixture, layer, states } = await layered();
+    // The mark after the write is refused by a full queue, as a not-started update would be.
+    const busy = new StoreSchedulerBusyError('queue_full', 'background', 'storage.readGraphDirtyMark', { storeOperation: 'update' });
     expect(isStoreSchedulerBusyError(busy)).toBe(true);
-    let written = false;
-    const query = adapter.query.bind(adapter);
-    adapter.query = async (sparql, options) => {
-      if (written && options?.source === 'storage.readGraphRegistry') throw busy;
-      return query(sparql, options);
-    };
     const update = adapter.update.bind(adapter);
+    let marks = 0;
     adapter.update = async (sparql, options) => {
-      await update(sparql, options);
-      if (sparql.includes('/notes')) written = true;
+      if (options?.source === 'storage.readGraphDirtyMark') {
+        marks += 1;
+        throw busy;
+      }
+      return update(sparql, options);
     };
     const notes = `INSERT DATA { GRAPH <${meta}> { <${fixture.root}/notes> <${R.type}> <${R.subGraphClass}> ; <${R.name}> "notes" } }`;
     const error = await store.update!(notes, { writtenGraphs: [meta] }).then(() => undefined, (failure: unknown) => failure);
@@ -427,11 +434,15 @@ describe('registry recognition in the read-graph layer', () => {
     expect(error).toMatchObject({ code: 'READ_GRAPH_MAINTENANCE_FAILED', storeOperation: 'update', outcome: 'indeterminate', cause: busy });
     expect(isStoreOperationNotStarted(error, 'update')).toBe(false);
     expect(isStoreSchedulerBusyError(error)).toBe(false);
-    // The write ran, and the read graphs of the context graph are out of service until the registry is read again.
-    written = false;
+    // The write ran, every mark was tried, and the context graph's read graphs are out of service until the registry is
+    // read again: those whose members changed to be rebuilt, and `code`'s as it is.
     expect((await readReadGraphRegistry(adapter, fixture.contextGraphId)).subGraphNames).toEqual(['code', 'notes']);
-    expect(layer.runtime.mirror.get(fixture.readGraphs.wholeVm)?.state).toBe('dirty');
+    expect(marks).toBe(3);
+    expect(states()).toEqual({ wholeVm: 'dirty@2', wholeSwm: 'dirty@2', codeVm: 'dirty@2', agentWm: 'dirty@2' });
     expect(layer.runtime.registries.facts(fixture.contextGraphId)).toBeUndefined();
+    adapter.update = update;
+    await store.insert([fact(meta, 'urn:asset:1', 'urn:test:p', '"m"')]);
+    expect(states()).toEqual({ wholeVm: 'dirty@2', wholeSwm: 'dirty@2', codeVm: 'ready@1', agentWm: 'dirty@2' });
   });
 
   it('reads the registry again after a write naming an IRI the grammar refuses, which an adapter may rewrite', async () => {
@@ -767,8 +778,8 @@ describe('registry recognition in the read-graph layer', () => {
     const { adapter, store, layer, meta, states } = await layered();
     const update = adapter.update.bind(adapter);
     adapter.update = async (sparql, options) => {
-      // An installer that does not wait for the write's locks sets another rule meanwhile.
-      if (sparql.includes('urn:test:p')) layer.runtime.workingMemoryIdentity = workingMemoryIdentityRule({ defaultAgentAddress: `0x${'cd'.repeat(20)}` });
+      // An installer that does not wait for the write's locks sets another rule meanwhile: the agent owns the peer's drafts too.
+      if (sparql.includes('urn:test:p')) layer.runtime.workingMemoryIdentity = workingMemoryIdentityRule({ defaultAgentAddress: AGENT, peerId: 'peer-1' });
       return update(sparql, options);
     };
     await store.update!(`INSERT DATA { GRAPH <${meta}> { <urn:asset:1> <urn:test:p> "m" } }`, { writtenGraphs: [meta] });
@@ -820,17 +831,25 @@ describe('registry recognition in the read-graph layer', () => {
     expect(layer.runtime.registries.get(fixture.contextGraphId)?.subGraphNames).toEqual(['code', 'later']);
   });
 
-  it('marks every read graph of the context graph dirty when the registry cannot be read again after a write', async () => {
-    const { adapter, store, meta, states } = await layered();
+  it('keeps every read graph of the context graph out of service, and marks none, when the registry cannot be read again after a write', async () => {
+    const { adapter, store, meta, fixture, states } = await layered();
+    for (const readGraph of Object.values(fixture.readGraphs)) await adapter.update(readGraphStateCompareAndSet(undefined, readyRow(readGraph)));
     await store.insert([fact(meta, 'urn:asset:1', 'urn:test:p', '"m"')]);
     const query = adapter.query.bind(adapter);
+    let unreadable = true;
     adapter.query = async (sparql, options) => {
-      if (options?.source === 'storage.readGraphRegistry') throw new Error('connection reset');
+      if (unreadable && options?.source === 'storage.readGraphRegistry') throw new Error('connection reset');
       return query(sparql, options);
     };
-    await expect(store.update!(`INSERT DATA { GRAPH <${meta}> { <urn:asset:1> <urn:test:p> "n" } }`, { writtenGraphs: [meta] }))
-      .rejects.toThrow('connection reset');
+    const write = `INSERT DATA { GRAPH <${meta}> { <urn:asset:1> <urn:test:p> "n" } }`;
+    await store.update!(write, { writtenGraphs: [meta] });
     expect(states()).toEqual({ wholeVm: 'dirty@2', wholeSwm: 'dirty@2', codeVm: 'dirty@2', agentWm: 'dirty@2' });
+    const stored = await query(readGraphStateRowsQuery());
+    expect(parseReadGraphStateRows(stored.type === 'bindings' ? stored.bindings : []).rows.map((row) => `${row.state}@${row.generation}`))
+      .toEqual(Array(4).fill('ready@1'));
+    unreadable = false;
+    await store.update!(write, { writtenGraphs: [meta] });
+    expect(states()).toEqual({ wholeVm: 'ready@1', wholeSwm: 'ready@1', codeVm: 'ready@1', agentWm: 'ready@1' });
   });
 
   it('waits for the locks of the read graphs whose registry a write may change, though it writes no member graph', async () => {

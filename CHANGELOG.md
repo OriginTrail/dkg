@@ -63,6 +63,18 @@ All notable changes to the DKG V10 node are documented here. The format is based
   sent again, and a build whose copy it may still apply starts over. So
   does a build the node marked out of date while the store refused the
   mark, after a restart too.
+- A busy store no longer makes the node rebuild read graphs that are
+  correct. After a write that may change which sub-graphs and child context
+  graphs a context graph has, as a publish may, the node reads that list
+  again. When the read failed, for example because it waited too long in
+  the store's queue, the node marked all the context graph's read graphs
+  dirty and rebuilt them from empty, a build in progress included, and it
+  reported the write as failed although the write had run. Now those read
+  graphs only pause. The node keeps them up to date, reads the list again
+  within seconds, and puts them back in service as they are; it rebuilds
+  only those whose member graphs did change. The daemon log says which read
+  graphs paused, came back or were marked dirty, and why, on lines that
+  start with `[read-graph]`.
 - A read-graph build or removal on Blazegraph sizes its batches to take
   up to about one second each instead of 200 ms. At 200 ms its copies
   shrank to one member graph and its drops to 500 triples, and stayed

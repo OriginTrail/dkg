@@ -23,8 +23,11 @@
  * refuses the write. An `update` names only the graphs it writes, so for one
  * that writes a `_meta` graph the registry is read again after it, under the
  * same locks, and so it is after a delete whose effect depends on how the
- * store compares literals. If that reading fails, every read graph of the
- * context graph is marked dirty.
+ * store compares literals. If that reading fails, as when it waits too long in
+ * the store's queue, nothing shows that a read graph is wrong: the context
+ * graph's read graphs stay out of service, still maintained, until a later
+ * reading, which marks only those whose membership changed
+ * (`./registry-fences.ts`).
  *
  * While its backend holds read graphs the layer refuses, before anything is
  * sent, every write it cannot maintain: an `update` that does not declare the
@@ -77,7 +80,8 @@ import {
   type ReadGraphWritePlan,
 } from './adapter-contract.js';
 import { readGraphMembership, readGraphsOfMemberGraph, type ReadGraphRegistrySnapshot, type WorkingMemoryIdentityRule } from './membership.js';
-import { fenceReadGraphs, liftReadGraphFences, type ReadGraphFence } from './registry-fences.js';
+import { fenceReadGraphs, isReadGraphPaused, isRegistryUnread, liftReadGraphFences } from './registry-fences.js';
+import { readGraphMembershipDiffers } from './registry-record.js';
 import {
   isExactRegistryWrite,
   readNamesOfNewSubGraphs,
@@ -94,6 +98,7 @@ import { readGraphBackendIdentity, readGraphBackendRuntime, type ReadGraphBacken
 import { keepsAnyReadGraph, type ReadGraphModes, type ViewSemanticsSettings } from './settings.js';
 import { dirtyMarksUnderLock, markReadGraphDirtyUnderLock, noteUnstoredDirtyMark } from './dirty-mark.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
+import { REGISTRY_CHANGED, logReadGraphs, logReadGraphsMarkedDirty, logReadGraphsResumed, reasonOf } from './service-log.js';
 import { refreshReadyReadGraphState } from './stored-lifecycle.js';
 import { withReadGraphImportWrite, type ReadGraphImportWrite } from './snapshot-import-state.js';
 import { ReadGraphsUnsupportedError } from './read-graphs-unsupported.js';
@@ -144,11 +149,12 @@ export class ReadGraphWriteRefusedError extends Error implements StoreOperationO
 }
 
 /**
- * A write that completed, whose read-graph maintenance after it failed: the
- * registry it may change could not be read again. Its read graphs are marked
- * dirty. The outcome is `indeterminate` for the write itself, so no caller
- * takes it for a write that never started and sends it again; the failure of
- * the maintenance step is the `cause`.
+ * A write that completed, whose read-graph maintenance after it failed: it
+ * changed a registry, and the store did not take the dirty mark of a read
+ * graph whose member graphs that moved. None of the context graph's read
+ * graphs serves until the mark is sent again. The outcome is `indeterminate`
+ * for the write itself, so no caller takes it for a write that never started
+ * and sends it again; the failure of the maintenance step is the `cause`.
  */
 export class ReadGraphMaintenanceError extends Error implements StoreOperationOutcomeErrorLike {
   readonly code = READ_GRAPH_MAINTENANCE_FAILED_CODE;
@@ -156,8 +162,7 @@ export class ReadGraphMaintenanceError extends Error implements StoreOperationOu
   readonly outcome = 'indeterminate' as const;
 
   constructor(readonly storeOperation: StoreOperation, cause: unknown) {
-    const reason = cause instanceof Error ? cause.message : String(cause);
-    super(`${storeOperation}() ran, but the read-graph registry it may change could not be read again: ${reason}`, { cause });
+    super(`${storeOperation}() ran, but a read graph whose members it changed could not be marked dirty: ${reasonOf(cause)}`, { cause });
     this.name = 'ReadGraphMaintenanceError';
   }
 }
@@ -381,10 +386,10 @@ export class ReadGraphStore implements TripleStoreDecorator {
       if (targets.length > 0 && this.adapterCapabilities?.plansBlankNodeDeletes === false && namesBlankNode(write)) {
         // The adapter deletes a stored blank node by its identity, which no read-graph operation can name: the
         // read graphs are marked dirty first, and the delete goes without a plan, with its own exact semantics.
-        await this.markDirtyStrict(readGraphs, storeOperationOf(method));
+        await this.markDirtyStrict(readGraphs, 'a delete names a blank node, which its maintenance cannot', storeOperationOf(method));
         return send(options, []);
       }
-      const fences = dirtyMarksUnderLock(this.runtime, invalidated).map(mark => mark.update);
+      const fences = dirtyMarksUnderLock(this.runtime, invalidated, 'a large import writes its member graphs without maintaining it').map(mark => mark.update);
       const change = this.changeOf(method, write, targets.flatMap(t => t.kind === 'incremental' ? [t.maintenance] : []));
       if (fences.length + change.before.length + change.after.length === 0) return send(options, []);
       if (!this.adapterCapabilities?.methods.includes(method)) {
@@ -438,8 +443,8 @@ export class ReadGraphStore implements TripleStoreDecorator {
    * Read the registry of every context graph with read graphs that has no
    * snapshot yet. It runs without locks, so what it read is installed only if
    * no write set or forgot the entry meanwhile: that write's entry is newer.
-   * Facts forgotten under a snapshot are read again under the locks, by the
-   * next write that may change the registry.
+   * Facts forgotten under a snapshot are read again under the locks, after the
+   * next write that may change the registry or by the builder.
    */
   private async loadRegistries(options: QueryOptions | undefined): Promise<void> {
     for (const contextGraphId of this.runtime.mirror.contextGraphIds()) {
@@ -450,20 +455,6 @@ export class ReadGraphStore implements TripleStoreDecorator {
         this.runtime.registries.set(registrySnapshotOfFacts(contextGraphId, facts), facts);
       }
     }
-  }
-
-  /**
-   * Read a context graph's registry facts again, under the locks of its read
-   * graphs, mark the read graphs whose membership they change, and keep them.
-   * If a mark is not stored, this throws before they are kept: the cached
-   * registry stays the one the marks were measured against.
-   */
-  private async refreshRegistry(contextGraphId: string, options: QueryOptions | undefined): Promise<readonly ReadGraphRegistryFact[]> {
-    const facts = await readReadGraphRegistryFacts(this.innerStore, contextGraphId, options);
-    const snapshot = registrySnapshotOfFacts(contextGraphId, facts);
-    await this.markMembershipChange(contextGraphId, snapshot);
-    this.runtime.registries.set(snapshot, facts);
-    return facts;
   }
 
   /** The context graphs with read graphs whose registry facts can sit in one of `graphs`. */
@@ -484,8 +475,9 @@ export class ReadGraphStore implements TripleStoreDecorator {
    * graphs. Where its arguments show the registry it leaves, the read graphs
    * whose membership changes are marked dirty before it is sent, and the
    * write is refused if the store does not take a mark. Where they do not,
-   * the registry is read again after it, whether it succeeded or not, and
-   * they are marked then.
+   * the context graph's ready read graphs leave service in this process, so
+   * no query takes a union the store's new registry no longer gives, until
+   * the registry is read again after the write, whether it succeeded or not.
    */
   private async withRecognizedRegistry<T>(
     operation: StoreOperation,
@@ -494,78 +486,110 @@ export class ReadGraphStore implements TripleStoreDecorator {
     options: QueryOptions | undefined,
     send: () => Promise<T>,
   ): Promise<T> {
-    const predicted = new Map<string, ReadGraphRegistryFact[]>();
-    // Where only a read after the write tells what it changes, its context graph's ready read graphs are out of
-    // service in this process until that read: no query takes a union the store's new registry no longer gives.
-    const fenced = new Map<string, readonly ReadGraphFence[]>();
+    const predicted = new Map<string, readonly ReadGraphRegistryFact[]>();
+    /** The read graphs this write takes out of service, by context graph. */
+    const fenced = new Map<string, readonly string[]>();
+    const unfence = () => { for (const readGraphs of fenced.values()) liftReadGraphFences(this.runtime, readGraphs); };
     try {
       for (const owner of owners) {
-        let cached: readonly ReadGraphRegistryFact[];
-        let names: ReadGraphRegistryFact[] | undefined;
-        try {
-          cached = this.runtime.registries.facts(owner) ?? await this.refreshRegistry(owner, options);
-          names = await readNamesOfNewSubGraphs(this.innerStore, owner, cached, registry, options);
-        } catch (error) {
-          if (error instanceof ReadGraphWriteRefusedError) throw error;
-          const reason = error instanceof Error ? error.message : String(error);
-          throw new ReadGraphWriteRefusedError(operation, `the registry it changes could not be read and settled: ${reason}`);
-        }
-        const after = registryFactsAfter(owner, [...cached, ...(names ?? [])], registry);
-        if (after !== undefined) {
-          // Marked from the prediction either way; one that may over-count, or lacks a name, is read again after the write.
-          if (names !== undefined && isExactRegistryWrite(owner, registry)) predicted.set(owner, after);
-          await this.markMembershipChange(owner, registrySnapshotOfFacts(owner, after), operation);
-        }
-        if (!predicted.has(owner)) fenced.set(owner, fenceReadGraphs(this.runtime, this.readGraphsOf(owner)));
+        const { after, exact } = await this.predictRegistry(owner, registry, options);
+        // Marked from the prediction either way; one that may over-count, or lacks a name, is read again after the write.
+        if (after !== undefined) await this.markMembershipChange(owner, registrySnapshotOfFacts(owner, after), operation);
+        if (after !== undefined && exact) predicted.set(owner, after);
+        else fenced.set(owner, fenceReadGraphs(this.runtime, this.readGraphsOf(owner)));
       }
     } catch (error) {
-      // The write is not sent: what the fences of the earlier context graphs held goes back as it was.
-      for (const fences of fenced.values()) liftReadGraphFences(this.runtime, fences, undefined);
+      unfence();
       throw error;
     }
-    const settle = async (succeeded: boolean) => {
-      let failure: { readonly error: unknown } | undefined;
-      for (const owner of owners) {
-        const after = predicted.get(owner);
-        if (succeeded && after !== undefined) {
-          this.runtime.registries.set(registrySnapshotOfFacts(owner, after), after);
-          continue;
-        }
-        // Opaque, or not exactly predicted, or failed and so may or may not have run: read the facts again.
-        const before = this.runtime.registries.get(owner);
-        try {
-          await this.refreshRegistry(owner, options);
-          liftReadGraphFences(this.runtime, fenced.get(owner) ?? [], before);
-        } catch (error) {
-          // What the write did to this registry is unknown: every read graph of the context graph goes dirty,
-          // and the facts are read again before the next write that may change it. The other owners settle all the same.
-          liftReadGraphFences(this.runtime, fenced.get(owner) ?? [], undefined);
-          await this.markDirty(this.readGraphsOf(owner));
-          this.runtime.registries.forgetFacts(owner);
-          failure ??= { error };
-        }
-      }
-      // The write ran: whatever classified the failure of this step does not describe the write.
-      if (succeeded && failure) throw new ReadGraphMaintenanceError(operation, failure.error);
-    };
     let result: T;
     try {
       result = await send();
     } catch (error) {
-      await settle(false);
-      // On an engine that may run it beside later requests, a write whose outcome is unknown can still change the
-      // registry after any reading of it: every read graph of its context graphs goes dirty, and the facts are read
-      // again before the next write that may change them.
-      if (!this.adapterCapabilities?.serialUpdates && !hasStoreOperationOutcome(error, operation, 'not_started')) {
+      const notStarted = hasStoreOperationOutcome(error, operation, 'not_started');
+      if (notStarted && operation !== 'rfc64AuthorCommitCasV1') {
+        // Nothing was sent, so no registry changed.
+        unfence();
+      } else if (notStarted || this.adapterCapabilities?.serialUpdates) {
+        // It may have run. An author commit that ran reports a failed read of its receipt as if it had not started.
+        await this.settleRegistries(operation, owners, fenced, options);
+      } else {
+        // On an engine that may run it beside later requests, a write whose outcome is unknown can still change the
+        // registry after any reading of it: every read graph of its context graphs goes dirty, and the facts are read
+        // again before anything is predicted from them.
         for (const owner of owners) {
-          await this.markDirty(this.readGraphsOf(owner));
+          await this.markDirty(this.readGraphsOf(owner), unknownOutcomeOf(operation, error));
           this.runtime.registries.forgetFacts(owner);
         }
       }
       throw error;
     }
-    await settle(true);
+    const failure = await this.settleRegistries(operation, owners, fenced, options, predicted);
+    // The write ran: whatever classified the failure of this step does not describe the write.
+    if (failure) throw new ReadGraphMaintenanceError(operation, failure.error);
     return result;
+  }
+
+  /** The registry facts a write leaves, where its arguments and the cached facts show them, and whether they are `exact`. */
+  private async predictRegistry(owner: string, registry: ReadGraphRegistryWrite, options: QueryOptions | undefined): Promise<{
+    readonly after?: readonly ReadGraphRegistryFact[]; readonly exact?: boolean;
+  }> {
+    const cached = this.runtime.registries.facts(owner);
+    if (cached === undefined) return {};
+    const names = await readNamesOfNewSubGraphs(this.innerStore, owner, cached, registry, options).catch(() => {
+      // As where no query can name the sub-graph: no write is refused for it, and the registry is read again after it.
+      options?.signal?.throwIfAborted();
+      return undefined;
+    });
+    return { after: registryFactsAfter(owner, [...cached, ...(names ?? [])], registry), exact: names !== undefined && isExactRegistryWrite(owner, registry) };
+  }
+
+  /**
+   * Settle the registry of each context graph a write may have changed, under
+   * the locks of its read graphs: the `predicted` one where the write
+   * succeeded, otherwise as it reads now. Read graphs whose membership moved
+   * are marked dirty, and the others return to service.
+   *
+   * Where the registry cannot be read, its facts are forgotten and its read
+   * graphs stay out of service, paused, until a later reading settles what
+   * the write changed: the write itself is done. The same goes where the
+   * store does not take a mark, and the cached registry then stays the one
+   * the marks are measured against, so the later reading marks again. That
+   * failure is returned, once every context graph was tried.
+   */
+  private async settleRegistries(
+    operation: StoreOperation,
+    owners: readonly string[],
+    fenced: ReadonlyMap<string, readonly string[]>,
+    options: QueryOptions | undefined,
+    predicted?: ReadonlyMap<string, readonly ReadGraphRegistryFact[]>,
+  ): Promise<{ readonly error: unknown } | undefined> {
+    const { registries } = this.runtime;
+    let failure: { readonly error: unknown } | undefined;
+    for (const owner of owners) {
+      const after = predicted?.get(owner);
+      if (after !== undefined) {
+        registries.set(registrySnapshotOfFacts(owner, after), after);
+        continue;
+      }
+      let facts: readonly ReadGraphRegistryFact[] | undefined;
+      try {
+        facts = await readReadGraphRegistryFacts(this.innerStore, owner, options);
+        await this.markMembershipChange(owner, registrySnapshotOfFacts(owner, facts));
+      } catch (error) {
+        registries.forgetFacts(owner);
+        const why = facts === undefined ? `reading it after ${operation}() failed` : `${operation}() changed it, and the store did not take a dirty mark`;
+        logReadGraphs(`Paused until the registry of its context graph is read again (${why}: ${reasonOf(error)})`,
+          (fenced.get(owner) ?? []).filter((readGraph) => isReadGraphPaused(this.runtime, readGraph)));
+        if (facts !== undefined) failure ??= { error };
+        continue;
+      }
+      const waited = isRegistryUnread(this.runtime, owner);
+      registries.set(registrySnapshotOfFacts(owner, facts), facts);
+      const back = liftReadGraphFences(this.runtime, this.readGraphsOf(owner));
+      if (waited) logReadGraphsResumed(back);
+    }
+    return failure;
   }
 
   /**
@@ -574,45 +598,42 @@ export class ReadGraphStore implements TripleStoreDecorator {
    * row it holds, so a mark an earlier attempt could not store is sent again.
    * A mark the store does not take throws. Before the write (`unsent`, its
    * operation) the write is refused; after it, the caller leaves the registry
-   * unsettled, so the next write that may change it reads it and marks again.
-   * No stored `ready` row then outlives a change it misses.
+   * unsettled, so the next reading of it marks again. No stored `ready` row
+   * then outlives a change it misses.
    */
   private async markMembershipChange(contextGraphId: string, next: ReadGraphRegistrySnapshot, unsent?: StoreOperation): Promise<void> {
     const current = this.runtime.registries.get(contextGraphId);
     if (!current || sameRegistry(current, next)) return;
     const identity = this.runtime.workingMemoryIdentity;
-    const changed = this.readGraphsOf(contextGraphId).filter((readGraph) => {
-      const key = parseReadGraphIri(readGraph);
-      return key !== undefined
-        && JSON.stringify(readGraphMembership(key, current, identity)) !== JSON.stringify(readGraphMembership(key, next, identity));
-    });
-    await this.markDirtyStrict(changed, unsent);
+    const moved = this.readGraphsOf(contextGraphId).filter((readGraph) =>
+      readGraphMembershipDiffers(parseReadGraphIri(readGraph)!, current, next, identity));
+    await this.markDirtyStrict(moved, REGISTRY_CHANGED, unsent);
   }
 
   /**
    * Mark read graphs dirty: in the mirror first, then in the store from
    * whatever row it holds, so a mark an earlier attempt could not store is
-   * sent again. A mark the store does not take throws; before a write
-   * (`unsent`, its operation) the write is refused instead, and otherwise the
-   * journal keeps the mark for a start-up.
+   * sent again. Before a write (`unsent`, its operation) a mark the store does
+   * not take refuses the write; otherwise every mark is tried, the journal
+   * keeps each one refused for a start-up, and the first failure is thrown.
    */
-  private async markDirtyStrict(readGraphs: readonly string[], unsent?: StoreOperation): Promise<void> {
-    for (const { row, update } of dirtyMarksUnderLock(this.runtime, readGraphs)) {
+  private async markDirtyStrict(readGraphs: readonly string[], reason: string, unsent?: StoreOperation): Promise<void> {
+    let failure: { readonly error: unknown } | undefined;
+    for (const { row, update } of dirtyMarksUnderLock(this.runtime, readGraphs, reason)) {
       try {
         if (!this.innerStore.update) throw new Error('its adapter has no update()');
         await this.innerStore.update(update, { source: 'storage.readGraphDirtyMark' });
       } catch (error) {
-        // The registry changed already, by a write or apart from one: a start-up must not keep the stored row ready.
-        if (unsent === undefined) {
-          if (row) noteUnstoredDirtyMark(this.runtime, row);
-          throw error;
+        if (unsent !== undefined) {
+          throw new ReadGraphWriteRefusedError(unsent, `a read graph it changes could not be marked dirty: ${reasonOf(error)}`);
         }
-        const reason = error instanceof Error ? error.message : String(error);
-        throw new ReadGraphWriteRefusedError(unsent, `a read graph it changes could not be marked dirty: ${reason}`);
+        // The registry changed already, by a write or apart from one: a start-up must not keep the stored row ready.
+        if (row) noteUnstoredDirtyMark(this.runtime, row);
+        failure ??= { error };
       }
     }
+    if (failure) throw failure.error;
   }
-
 
   /** The read graphs with a row whose membership holds one of `graphs`, in code-point order. */
   private maintainedReadGraphs(graphs: readonly string[]): MaintainedReadGraph[] {
@@ -644,14 +665,15 @@ export class ReadGraphStore implements TripleStoreDecorator {
       return await send();
     } catch (error) {
       if (!this.adapterCapabilities?.serialUpdates && !hasStoreOperationOutcome(error, storeOperationOf(method), 'not_started')) {
-        await this.markDirty(readGraphs);
+        await this.markDirty(readGraphs, unknownOutcomeOf(storeOperationOf(method), error));
       }
       throw error;
     }
   }
 
   /** Mark read graphs dirty: in the mirror first, then in the store. */
-  private async markDirty(readGraphs: readonly string[]): Promise<void> {
+  private async markDirty(readGraphs: readonly string[], reason: string): Promise<void> {
+    logReadGraphsMarkedDirty(this.runtime, readGraphs, reason);
     for (const readGraph of readGraphs) {
       const row = this.runtime.mirror.get(readGraph);
       if (row) await markReadGraphDirtyUnderLock(
@@ -740,6 +762,11 @@ function namesBlankNode(write: ReadGraphWrite): boolean {
   if (write.kind === 'delete') return write.quads.some((quad) => blank(quad.subject) || blank(quad.object));
   if (write.kind === 'delete-matching') return blank(write.pattern.subject) || blank(write.pattern.object);
   return false;
+}
+
+/** Why a write that failed marks read graphs dirty, where it can still change their member graphs. */
+function unknownOutcomeOf(operation: StoreOperation, error: unknown): string {
+  return `${operation}() failed and may still change its member graphs: ${reasonOf(error)}`;
 }
 
 function storeOperationOf(method: ReadGraphPlannedMethod): StoreOperation {

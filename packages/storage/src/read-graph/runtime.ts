@@ -178,8 +178,8 @@ export class ReadGraphRegistryCache {
 
   /**
    * Forget the facts but keep the snapshot: writes go on being maintained by
-   * it, and the facts are read again before the next write that may change
-   * the registry.
+   * it, and the facts are read again by the builder or after the next write
+   * that may change the registry (`./registry-fences.ts`).
    */
   forgetFacts(contextGraphId: string): void {
     this.factsByContextGraph.delete(contextGraphId);
