@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -6,13 +6,13 @@ import type { ReadGraphKey } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
 import { guardReadGraphPartition } from '../src/read-graph-partition-store.js';
 import { readGraphCapabilitiesOf, streamingAdapterOf, type ReadGraphStreamingAdapter } from '../src/read-graph/adapter-contract.js';
-import { READ_GRAPH_BUILD_PROGRESS_PREDICATE } from '../src/read-graph/build-progress.js';
+import { READ_GRAPH_BUILD_PROGRESS_PREDICATE, readStoredReadGraphBuildProgress } from '../src/read-graph/build-progress.js';
 import {
   ReadGraphBuildTrace, describeReadGraphBuildFailure, readGraphBuildFailureOf, type ReadGraphBuildFailure,
 } from '../src/read-graph/build-trace.js';
 import { ReadGraphBuilder } from '../src/read-graph/builder.js';
 import { checkReadGraph } from '../src/read-graph/check.js';
-import { useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
+import { readGraphMarkJournalPath, useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
 import { listReadGraphMemberGraphs } from '../src/read-graph/member-listing.js';
 import { readGraphMembership } from '../src/read-graph/membership.js';
 import { wrapReadGraphLayer } from '../src/read-graph/read-graph-store.js';
@@ -22,8 +22,10 @@ import {
   readGraphHeldTripleCount, readGraphHoldsTripleAsk, readGraphMemberStreamQuery, readGraphMemberTriplesWithin,
 } from '../src/read-graph/statements.js';
 import { startReadGraphs } from '../src/read-graph/startup.js';
+import { noteReadGraphStoreRestored } from '../src/read-graph/store-restored.js';
 import { StoreOperationTimeoutError } from '../src/store-operation-timeout.js';
 import { StorePriorityScheduler, StoreSchedulerBusyError } from '../src/store-priority-scheduler.js';
+import { registerStoreRecoveryGeneration } from '../src/store-recovery-generation.js';
 import { noteStoreRequestFailure, type StoreRequestFailure } from '../src/store-request-failure.js';
 import type { QueryResult, UpdateOptions } from '../src/triple-store.js';
 import { copiedGraphs } from './helpers/read-graph-build-resume.js';
@@ -589,70 +591,262 @@ describe('a read-graph build whose request expires in the store queue', () => {
 
   /** The state that a change of the row writes; `undefined` for any other update. */
   const changeTo = (sparql: string) => /INSERT \{ GRAPH <[^>]*\/_~read\/state> \{[^}]*readGraphState> "([a-z]+)"/.exec(sparql)?.[1];
-  /** Fails the first two sends of each request it is asked about by name. */
-  const twice = () => {
-    const sends = new Map<string, number>();
-    const fails = (request: string, operation: 'query' | 'update') => {
-      const sent = (sends.get(request) ?? 0) + 1;
-      sends.set(request, sent);
-      return sent < 3 ? expired(operation) : undefined;
-    };
-    return { sends, fails };
-  };
+  /** Has an update land whose request then fails. */
+  const land = (adapter: FailingStore, sparql: string) => OxigraphStore.prototype.update.call(adapter, sparql);
 
-  it('publishes its row after the change, and then the read that confirms it, expired', async () => {
+  /** The store of {@link open}, where a build failed at its copy of `/r11` and left a record of the five member graphs before. */
+  async function interrupted() {
+    const opened = await open();
+    const { adapter, context, extra, layer, vm } = opened;
+    const dataDir = mkdtempSync(join(tmpdir(), 'read-graph-expired-'));
+    dirs.push(dataDir);
+    useReadGraphMarkJournal(layer.runtime, dataDir);
+    const fails = (sparql: string) => (copiedGraphs(sparql)?.includes(extra[1]!) ? new Error('connection reset') : undefined);
+    adapter.failUpdate = fails;
+    await expect(buildReadGraph(context, vm)).rejects.toThrow('connection reset');
+    adapter.failUpdate = undefined;
+    return { ...opened, fails, notedMark: () => existsSync(readGraphMarkJournalPath(dataDir)) };
+  }
+
+  it('publishes its row after the change, and then the read that confirms it, expired, and lets a write go between two tries', async () => {
     const { adapter, context, extra, store, vm, wholeVm } = await open();
-    const { sends, fails } = twice();
-    let copies = 0;
-    adapter.failUpdate = (sparql) => {
-      if (copiedGraphs(sparql)?.includes(extra[1]!)) copies += 1;
-      return changeTo(sparql) === 'ready' ? fails('change', 'update') : undefined;
+    const order: string[] = [];
+    const writes: Promise<unknown>[] = [];
+    // The write waits for the read graph's lock, which the publication holds as its request expires.
+    const write = (during: string) => writes.push(store.insert([q(`urn:s:${during}`, '"meanwhile"', extra[0]!)]).then(() => order.push(`write during the ${during}`)));
+    const first = (request: string, operation: 'query' | 'update') => {
+      order.push(request);
+      if (order.filter((name) => name === request).length > 1) return undefined;
+      write(request);
+      return expired(operation);
     };
-    adapter.failQuery = (sparql) => (sends.get('change') === 3 && sparql === readGraphStateRowQuery(wholeVm) ? fails('read', 'query') : undefined);
-    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
-    expect([...sends]).toEqual([['change', 3], ['read', 3]]);
-    expect(copies).toBe(1);
+    adapter.failUpdate = (sparql) => (changeTo(sparql) === 'ready' ? first('change', 'update') : undefined);
+    adapter.failQuery = (sparql) => (order.at(-1) === 'change' && sparql === readGraphStateRowQuery(wholeVm) ? first('read', 'query') : undefined);
+    expect(await buildReadGraph({ ...context, batching: { ...BATCHING, batchAttempts: 3 } }, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    // A change that was never sent is not read back.
+    expect(order).toEqual(['change', 'write during the change', 'change', 'read', 'write during the read', 'change', 'read']);
+    await Promise.all(writes);
     expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
   });
 
-  it('goes on from its record after every request that moves it to a new row expired', async () => {
-    const { adapter, context, extra, store, vm, wholeVm } = await open();
-    const reset = (sparql: string) => (copiedGraphs(sparql)?.includes(extra[1]!) ? new Error('connection reset') : undefined);
-    adapter.failUpdate = reset;
-    await expect(buildReadGraph(context, vm)).rejects.toThrow('connection reset');
-    const { sends, fails } = twice();
-    let changed = '';
-    adapter.failUpdate = (sparql) => {
-      const state = changeTo(sparql);
-      if (state !== undefined) return fails(changed = state, 'update');
-      return sparql.includes(READ_GRAPH_BUILD_PROGRESS_PREDICATE) ? fails('record', 'update') : reset(sparql);
+  it('starts a rebuild from its record in one change, after each request of the start expired in turn, and lets a write go between two tries', async () => {
+    const { adapter, context, extra, fails, notedMark, store, vm, wholeVm } = await interrupted();
+    const sends: string[] = [];
+    const writes: Promise<unknown>[] = [];
+    let changed = false;
+    const first = (request: string, operation: 'query' | 'update') => {
+      sends.push(request);
+      if (sends.filter((name) => name === request).length > 1) return undefined;
+      // The write waits for the read graph's lock, which the start holds as its request expires.
+      writes.push(store.insert([q(`urn:s:during${writes.length}`, '"meanwhile"', extra[0]!)]).then(() => sends.push('write')));
+      return expired(operation);
     };
-    adapter.failQuery = (sparql) => (sends.get(changed) === 3 && sparql === readGraphStateRowQuery(wholeVm) ? fails(`read of ${changed}`, 'query') : undefined);
+    adapter.failUpdate = (sparql) => {
+      // A change to a new generation; the rebuild of a rebuild leaves its state as it is.
+      if (!/INSERT \{ GRAPH <[^>]*\/_~read\/state> \{[^}]*readGraphGeneration>/.test(sparql)) return fails(sparql);
+      const error = first(`change${sparql.includes(READ_GRAPH_BUILD_PROGRESS_PREDICATE) ? ' with its record' : ''}`, 'update');
+      changed = error === undefined;
+      return error;
+    };
+    adapter.failQuery = (sparql) => {
+      if (sparql.includes(READ_GRAPH_BUILD_PROGRESS_PREDICATE)) return first('record', 'query');
+      if (sparql !== readGraphStateRowQuery(wholeVm)) return undefined;
+      const readBack = changed;
+      changed = false;
+      return first(readBack ? 'read back' : 'row', 'query');
+    };
     // It fails at its first copy, so the next build has only the record that this one carried to its row.
-    await expect(buildReadGraph(context, vm)).rejects.toThrow('connection reset');
-    expect([...sends]).toEqual([['dirty', 3], ['read of dirty', 3], ['rebuilding', 3], ['read of rebuilding', 3], ['record', 3]]);
+    await expect(buildReadGraph({ ...context, batching: { ...BATCHING, batchAttempts: 5 } }, vm)).rejects.toThrow('connection reset');
+    expect(sends).toEqual([
+      'row', 'write', 'row', 'record', 'write', 'row', 'record', 'change with its record', 'write',
+      'row', 'record', 'change with its record', 'read back', 'write', 'row', 'record', 'change with its record', 'read back',
+    ]);
+    await Promise.all(writes);
+    expect(notedMark()).toBe(false);
     adapter.failUpdate = adapter.failQuery = undefined;
     expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', resumed: 5, row: { state: 'ready' } });
     expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
   });
 
-  it('gives up on a change of its row after three sends and keeps its record, while a dirty mark sends its change once', async () => {
-    const { adapter, context, vm, wholeVm } = await open();
-    let changes = 0;
-    adapter.failUpdate = (sparql) => {
-      if (!['ready', 'dirty'].includes(changeTo(sparql) ?? '')) return undefined;
-      changes += 1;
-      return expired('update');
-    };
-    const request = { storeOperation: 'update', queuedMs: 10_001 };
-    expect(await failure(context, vm)).toEqual({ step: 'publish', request, earlier: [{ step: 'publish', request }, { step: 'publish', request }], earlierCount: 2 });
-    expect(changes).toBe(3);
+  for (const [what, answer] of [
+    ['expired in the queue', (operation) => expired(operation)],
+    ['timed out in the store, changing nothing', (operation) => timeout(operation)],
+    ['timed out in the store, which made its change', (operation, landed) => (operation === 'update' ? landed().then(() => timeout(operation)) : timeout(operation))],
+  ] as ReadonlyArray<readonly [string, (operation: 'query' | 'update', landed: () => Promise<void>) => Error | Promise<Error>]>) {
+    it(`never starts over, whichever of its requests and the one after it ${what}`, async () => {
+      let positions = 0;
+      for (let reached = true; reached; positions += 1) {
+        const at = positions;
+        const { adapter, context, fixture, layer, notedMark, store, vm, wholeVm } = await interrupted();
+        let failing = true;
+        let requests = 0;
+        const updates: string[] = [];
+        const due = () => failing && (requests += 1) > at && requests <= at + 2;
+        adapter.failQuery = (sparql) => (due() ? answer('query', () => land(adapter, sparql)) as Error : undefined);
+        adapter.failUpdate = (sparql) => {
+          updates.push(sparql);
+          return due() ? answer('update', () => land(adapter, sparql)) : undefined;
+        };
+        await buildReadGraph(context, vm).catch((error: unknown) => expect(String(error)).toMatch(/queue wait timeout|exceeded its store deadline/));
+        failing = false;
+        reached = requests > at;
+        expect((await buildReadGraph(context, vm)).row, `request ${at}`).toMatchObject({ state: 'ready' });
+        // Nothing was dropped, the first graph was not copied again, and no mark was noted for a later start-up.
+        expect(updates.filter((sparql) => sparql.startsWith(`DELETE { GRAPH <${wholeVm}>`) || copiedGraphs(sparql)?.includes(fixture.root)), `request ${at}`).toEqual([]);
+        expect(notedMark(), `request ${at}`).toBe(false);
+        expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
+        expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
+      }
+      // Each request of the build was one of them, down to the last.
+      expect(positions).toBeGreaterThan(20);
+    });
+  }
+
+  it('goes on from the start of a rebuild that landed only after the build had read its row back', async () => {
+    const { adapter, context, notedMark, store, vm, wholeVm } = await interrupted();
+    let late = '';
+    adapter.failUpdate = (sparql) => (changeTo(sparql) === 'rebuilding' ? (late = sparql, timeout('update')) : undefined);
+    expect(await failure(context, vm)).toEqual({ step: 'state transition', batch: { action: 'start-rebuild' }, request: UPDATE, ...none });
     adapter.failUpdate = undefined;
-    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', resumed: 9 });
-    changes = 0;
-    adapter.failUpdate = (sparql) => (changeTo(sparql) === 'dirty' && (changes += 1) > 0 ? expired('update') : undefined);
+    await land(adapter, late);
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', resumed: 5, row: { state: 'ready' } });
+    expect(notedMark()).toBe(false);
+    expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
+  });
+
+  it('gives up on a change of its row after as many tries as a batch has and keeps its record, while a dirty mark has one', async () => {
+    const { adapter, context, vm, wholeVm } = await interrupted();
+    let changes = 0;
+    let state = 'rebuilding';
+    adapter.failUpdate = (sparql) => (changeTo(sparql) === state && (changes += 1) > 0 ? expired('update') : undefined);
+    const request = { storeOperation: 'update', queuedMs: 10_001 };
+    const action = 'start-rebuild';
+    expect(await failure(context, vm)).toEqual({ step: 'state transition', batch: { action }, request, earlier: [{ step: 'state transition', action, request }], earlierCount: 1 });
+    expect(changes).toBe(2);
+    state = 'ready';
+    expect(await failure(context, vm)).toEqual({ step: 'publish', request, earlier: [{ step: 'publish', request }], earlierCount: 1 });
+    expect(changes).toBe(4);
+    state = 'dirty';
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', resumed: 9, batches: 0 });
+    // It had nothing left to copy, and takes the record it carried with it.
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toBeUndefined();
     await expect(markReadGraphDirty(context, wholeVm)).rejects.toThrow('queue wait timeout');
-    expect(changes).toBe(1);
+    expect(changes).toBe(5);
+  });
+
+  it('asks again for the registry before and after its row is in place, for its row between its drops, and for its member graphs', async () => {
+    const { adapter, context, store, vm, wholeVm } = await open(40);
+    await buildReadGraph(context, vm);
+    await markReadGraphDirty(context, wholeVm);
+    const sends: string[] = [];
+    let place = 'registry before its row';
+    let probes = 0;
+    adapter.failUpdate = (sparql) => {
+      if (changeTo(sparql) === 'rebuilding') place = 'registry after its row';
+      if (copiedGraphs(sparql) !== undefined) place = '';
+      return undefined;
+    };
+    // Each first request of a place expires: the two reads of the registry, the read of the row between drops, the listing.
+    const first = (request: string) => {
+      sends.push(request);
+      return sends.filter((name) => name === request).length === 1 ? expired('query') : undefined;
+    };
+    let emptied = false;
+    adapter.failQuery = (sparql) => {
+      if (sparql === readGraphHoldsTripleAsk(wholeVm)) { probes += 1; emptied = true; return undefined; }
+      if (sparql === readGraphStateRowQuery(wholeVm)) return emptied && place !== '' ? first('row between drops') : undefined;
+      if (place === '') return undefined;
+      return first(emptied ? 'member graphs' : place);
+    };
+    expect(await buildReadGraph({ ...context, batching: { ...BATCHING, triplesPerDrop: 1 } }, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(probes).toBeGreaterThan(32);
+    expect([...new Set(sends)]).toEqual(['registry before its row', 'registry after its row', 'row between drops', 'member graphs']);
+    expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
+  });
+
+  for (const state of ['rebuilding', 'ready']) {
+    it(`leaves the read graph out of service when the store went back to an earlier state while its change to ${state} waited`, async () => {
+      const { adapter, context, layer, store, vm, wholeVm } = await interrupted();
+      adapter.failUpdate = (sparql) => (changeTo(sparql) === state ? (noteReadGraphStoreRestored(store), expired('update')) : undefined);
+      expect(await buildReadGraph({ ...context, batching: { ...BATCHING, batchAttempts: 1 } }, vm).catch(String)).toMatch(/queue wait timeout/);
+      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
+      adapter.failUpdate = undefined;
+      // Copies may be gone from the store that its record counts.
+      const rebuilt = await buildReadGraph(context, vm);
+      expect(rebuilt).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+      expect(rebuilt.resumed).toBeUndefined();
+    });
+  }
+
+  it('notes a mark for a later start-up when the store went back to an earlier state as a rebuild started from its record', async () => {
+    const { adapter, context, notedMark, store, vm } = await interrupted();
+    // The start lands after the restore, with the record, on a store that may lack copies the record counts.
+    adapter.failUpdate = (sparql) => { if (changeTo(sparql) === 'rebuilding') noteReadGraphStoreRestored(store); return undefined; };
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'lost' });
+    expect(notedMark()).toBe(true);
+    adapter.failUpdate = undefined;
+    const rebuilt = await buildReadGraph(context, vm);
+    expect(rebuilt).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(rebuilt.resumed).toBeUndefined();
+  });
+
+  /** A build whose publication landed, and which ended as it could not read that back. */
+  async function unconfirmed() {
+    const opened = await open();
+    const { adapter, context, layer, vm, wholeVm } = opened;
+    let published = false;
+    adapter.failUpdate = (sparql) => { published ||= changeTo(sparql) === 'ready'; return undefined; };
+    adapter.failQuery = (sparql) => (published && sparql === readGraphStateRowQuery(wholeVm) ? timeout('query') : undefined);
+    expect(await failure(context, vm)).toEqual({ step: 'publish', request: QUERY, ...none });
+    adapter.failUpdate = adapter.failQuery = undefined;
+    expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('building');
+    return opened;
+  }
+
+  it('builds a published read graph again when a mark that the store refused came before it learned of its publication', async () => {
+    const { adapter, context, store, vm, wholeVm } = await unconfirmed();
+    adapter.failUpdate = (sparql) => (changeTo(sparql) === 'dirty' ? expired('update') : undefined);
+    await expect(markReadGraphDirty(context, wholeVm)).rejects.toThrow('queue wait timeout');
+    adapter.failUpdate = undefined;
+    const rebuilt = await buildReadGraph(context, vm);
+    expect(rebuilt).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(rebuilt.resumed).toBeUndefined();
+    expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
+  });
+
+  it('does not take its publication from a store that went back to an earlier state as it read its row', async () => {
+    const { adapter, context, layer, vm, wholeVm } = await unconfirmed();
+    let generation = 1;
+    registerStoreRecoveryGeneration(adapter, () => ({ generation, ready: true }));
+    // The layer's first look notes the generation the store has now.
+    await context.store.query('ASK { ?s ?p ?o }');
+    adapter.failQuery = (sparql) => { if (sparql === readGraphStateRowQuery(wholeVm)) generation = 2; return undefined; };
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'lost' });
+    expect(layer.runtime.mirror.get(wholeVm)?.state).not.toBe('ready');
+    adapter.failQuery = undefined;
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+  });
+
+  it('is logged as ready when the builder finds that the build it warned of had finished it', async () => {
+    const { adapter, store, vm, wholeVm } = await open();
+    let published = false;
+    adapter.failUpdate = (sparql) => { published ||= changeTo(sparql) === 'ready'; return undefined; };
+    adapter.failQuery = (sparql) => (published && sparql === readGraphStateRowQuery(wholeVm) ? timeout('query') : undefined);
+    const lines: string[] = [];
+    let now = 0;
+    const builder = new ReadGraphBuilder({
+      store, wanted: () => [vm], batching: BATCHING, intervalMs: 60_000, now: () => now, log: (line) => lines.push(line), warn: (line) => lines.push(line),
+    });
+    builder.start();
+    await builder.whenIdle();
+    adapter.failQuery = undefined;
+    now = 60_000;
+    builder.request();
+    await builder.whenIdle();
+    const { lastJob, retrying } = builder.status();
+    await builder.close();
+    expect(lines).toEqual([expect.stringContaining(`Read graph ${wholeVm} could not be built`), `Read graph ${wholeVm} is ready: the build that failed had finished it`]);
+    expect([lastJob?.outcome, retrying]).toEqual(['current', []]);
   });
 
   it('ends when the batch expired as often as it may be sent, and at once when the queue takes no more requests', async () => {

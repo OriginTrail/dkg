@@ -35,8 +35,9 @@
  * dirty mark moves the row on, so a write the layer could not maintain, a
  * membership change, a failed check, or a mark the store refused (which the
  * mirror keeps) leaves the record behind. Under the lock hold that read the
- * row, the build marks it dirty and starts a rebuild, two generations on,
- * which fences out whatever the earlier attempt left in flight. It keeps the
+ * row, the build starts a rebuild two generations on, which fences out
+ * whatever the earlier attempt left in flight, and carries the record there in
+ * the same request, so no failure in between leaves it behind. It keeps the
  * read graph and skips the member graphs the record counts: every write since
  * the row existed carried its read-graph operations, so those copies, and any
  * member graph created since, are as current as the members.
@@ -63,6 +64,7 @@ import {
   nextReadGraphState,
   readGraphStateCompareAndSet,
   readGraphStateFencePattern,
+  rebuildReadGraphFrom,
   type ReadGraphState,
   type ReadGraphStateRow,
   type ReadGraphVersions,
@@ -147,6 +149,23 @@ export function resumableReadGraphBuildProgress(
   if (recorded === undefined || stored === undefined || !mayResumeReadGraphBuild(stored, versions)) return undefined;
   if (recorded.generation !== stored.generation || started.state !== 'rebuilding' || started.generation !== stored.generation + 2) return undefined;
   return recorded.membership === readGraphMembershipFingerprint(membership) ? { ...recorded, generation: started.generation } : undefined;
+}
+
+/**
+ * The rebuild started from a stored row ({@link rebuildReadGraphFrom}), with the progress `recorded` under that row
+ * where the build goes on from it ({@link resumableReadGraphBuildProgress}), and then the update that carries the
+ * record to the rebuild's row: for the request that changes the row, after the change.
+ */
+export function readGraphRebuildFrom(
+  stored: ReadGraphStateRow,
+  recorded: ReadGraphBuildProgress | undefined,
+  membership: GraphNameTest,
+  versions: ReadGraphVersions,
+  journals: readonly string[],
+): { readonly row: ReadGraphStateRow; readonly kept: ReadGraphBuildProgress | undefined; readonly carry: readonly string[] } {
+  const row = rebuildReadGraphFrom(stored, versions);
+  const kept = resumableReadGraphBuildProgress(recorded, stored, row, membership, versions);
+  return { row, kept, carry: kept === undefined ? [] : [readGraphBuildProgressUpdate(stored.readGraph, row.state, kept, journals)] };
 }
 
 /**
@@ -246,11 +265,10 @@ export async function resumeReadGraphBuildsAtStart(
   for (const row of rows) {
     const recorded = records.get(row.readGraph);
     if (recorded?.generation !== row.generation || recorded.journals?.includes(journals.own) !== true) continue;
-    const marked: ReadGraphStateRow = { ...row, state: 'dirty', generation: row.generation + 1 };
-    const rebuilding = nextReadGraphState(marked, { kind: 'start-rebuild', versions })!;
-    const kept = resumableReadGraphBuildProgress(recorded, row, rebuilding, await membershipOf(parseReadGraphIri(row.readGraph)!), versions);
-    if (kept === undefined) continue;
-    operations.push(readGraphStateCompareAndSet(marked, rebuilding), readGraphBuildProgressUpdate(row.readGraph, 'rebuilding', kept, journals.all));
+    const rebuild = readGraphRebuildFrom(row, recorded, await membershipOf(parseReadGraphIri(row.readGraph)!), versions, journals.all);
+    if (rebuild.kept === undefined) continue;
+    const marked = nextReadGraphState(row, { kind: 'mark-dirty' });
+    operations.push(readGraphStateCompareAndSet(marked, rebuild.row), ...rebuild.carry);
   }
   for (let at = 0; at < operations.length; at += 2 * ROWS_PER_REQUEST) {
     await store.update(operations.slice(at, at + 2 * ROWS_PER_REQUEST).join(';\n'), options);

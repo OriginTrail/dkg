@@ -12,9 +12,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - A read-graph build now sends a copy or drop batch again when the batch
   waited too long in the node's store queue and was never sent. Before, one
   such wait ended the build, and the next one read a large member graph
-  again from its start. The same goes for the requests that change the
-  build's own state: one such wait at its last step, or as a later build
-  took over its progress, could cost everything it had copied.
+  again from its start. Its other steps are taken again the same way, and
+  writes to its member graphs go on between two tries.
+- A read-graph build no longer loses what it copied when the store fails
+  as the build publishes the read graph, or as a later build takes over its
+  progress. Before, two such failures in a row made the next build empty
+  the read graph and start over.
 - A busy store no longer makes the node rebuild read graphs that are
   correct. After a write that may change which sub-graphs and child context
   graphs a context graph has, as a publish may, the node reads that list
