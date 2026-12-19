@@ -24,10 +24,12 @@
  * ends its copy with a count, which for a large graph takes a while. Once the
  * read reaches the graph's end, and before it counts, the build records that
  * the graph's count is due, under a tag of its own:
- * `v2-count {generation} {constants copied} {membership fingerprint} {journals} {graph to count}[ {last listed graph copied}]`.
- * A later build that goes on from it begins that graph's copy with the count,
- * and reads the graph again only where the count falls short. An earlier
- * builder finds no record under that tag, and starts its build over.
+ * `v2-count {generation} {constants copied} {membership fingerprint} {journals} {graphs to count}[ {last listed graph copied}]`.
+ * It names every graph whose count is due, with `|` between them: a second one
+ * where a large graph joins before the first and its count fails as well. A
+ * later build that goes on from it begins the copy of such a graph with the
+ * count, and reads the graph again only where the count falls short. An
+ * earlier builder finds no record under that tag, and starts its build over.
  *
  * A later build goes on from the record only while the row is still
  * `building` or `rebuilding` at the recorded generation, under the current
