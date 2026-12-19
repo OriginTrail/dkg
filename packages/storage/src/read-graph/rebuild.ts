@@ -506,19 +506,19 @@ class ReadGraphJob extends ReadGraphLifecycle {
     const listed = after === undefined ? members.listed : members.listed.filter((graph) => compareCodePoint(graph, after) > 0);
     if (resumed) this.resumed = progress.constants + members.listed.length - listed.length;
     let at = progress;
-    let due = progress.counting;
+    // The graphs read to their end whose counts have yet to return, an earlier build's among them.
+    const due = new Set(progress.counting);
     let recordedAt = performance.now();
     if (!resumed) await this.checkpoint(row, at, inService);
     const record = async (chunk: readonly string[], next: ReadGraphBuildProgress) => {
-      // A count an earlier build left stays due until a copy of its graph returns, also past another graph's count.
-      if (due !== undefined && chunk.includes(due)) due = undefined;
-      at = { ...next, counting: due };
+      for (const graph of chunk) due.delete(graph);
+      at = { ...next, counting: [...due] };
       if (performance.now() - recordedAt < this.batching.checkpointMs) return;
       recordedAt = performance.now();
       await this.checkpoint(row, at, inService);
     };
     // Without its record, a count that fails costs the next build the whole copy: it goes again when the store does not take it.
-    const counts: MemberCounts = { due: progress.counting, record: (counting) => this.checkpoint(row, at = { ...at, counting }, inService, this.batching.batchAttempts) };
+    const counts: MemberCounts = { due, record: (graph) => this.checkpoint(row, at = { ...at, counting: [...due.add(graph)] }, inService, this.batching.batchAttempts) };
     const constants = members.constants.slice(progress.constants);
     return await this.copy(row, constants, inService, 1, (chunk) => record(chunk, { ...at, constants: at.constants + chunk.length }), counts, 'copy of constant graphs')
       && this.copy(row, listed, inService, undefined, (chunk) => record(chunk, { ...at, after: chunk.at(-1)! }), counts);
@@ -654,7 +654,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
     }
     const streaming = streamingAdapterOf(this.maintenance);
     if (streaming === undefined) throw new ReadGraphJobError('This store\'s adapter declares streamed reads of member graphs but has none');
-    let read = counts?.due !== graph;
+    let read = counts?.due.has(graph) !== true;
     const windows = new MemberStreamCopy(context, graph, streaming, read ? 0 : 1);
     try {
       for (let attempt = 1; ;) {
