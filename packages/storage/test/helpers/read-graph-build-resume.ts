@@ -402,6 +402,9 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
       return { opened, read, counts, windowed, build: () => buildReadGraph(windowed, opened.vm) };
     };
 
+    /** A test of what Blazegraph has no part in: on the embedded store alone, since the live lane's job has a time limit. */
+    const onEmbedded = (name: string, run: () => Promise<void>) => { if (backend === 'oxigraph') it(name, run, 180_000); };
+
     it('counts the end of a copy from one streamed read once, and leaves each later build only the count while it fails', async () => {
       const { opened, read, counts, build } = await countTimingOut(2);
       const { fixture, adapter, store, copies, extra, vm } = opened;
@@ -434,7 +437,7 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
       } finally { await opened.close(); }
     }, 180_000);
 
-    it.each([0, 600_000])('leaves two counts due when that of a large graph that joins before the first fails too, and copies neither graph again (a record every %i ms)', async (checkpointMs) => {
+    it.each(backend === 'oxigraph' ? [0, 600_000] : [0])('leaves two counts due when that of a large graph that joins before the first fails too, and copies neither graph again (a record every %i ms)', async (checkpointMs) => {
       const { opened, read, counts, build } = await countTimingOut(2, { checkpointMs });
       const { fixture, adapter, store, copies, extra, vm } = opened;
       const { wholeVm } = fixture.readGraphs;
@@ -474,7 +477,7 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
       } finally { await opened.close(); }
     }, 180_000);
 
-    it('leaves a later build only the count of a constant graph too, before any listed graph is copied', async () => {
+    onEmbedded('leaves a later build only the count of a constant graph too, before any listed graph is copied', async () => {
       const { opened, read, counts, build } = await countTimingOut(1, { at: 'root' });
       const { fixture, adapter, copies, order, vm } = opened;
       try {
@@ -491,9 +494,9 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         expect(copies.batches.flat()).toEqual(order.slice(1));
         await expectEqualToMembers(opened, vm, fixture.registry, 'after the count of the root went through');
       } finally { await opened.close(); }
-    }, 180_000);
+    });
 
-    it('records that a count is due at once, however short the time since the last record, and again when the store is too busy for that', async () => {
+    onEmbedded('records that a count is due at once, however short the time since the last record, and again when the store is too busy for that', async () => {
       const { opened, read, counts, build } = await countTimingOut(1, { checkpointMs: 600_000 });
       const { fixture, adapter, extra, vm } = opened;
       const { wholeVm } = fixture.readGraphs;
@@ -512,9 +515,9 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         expect(read.restarts).toBe(0);
         await expectEqualToMembers(opened, vm, fixture.registry, 'after the count the record named');
       } finally { await opened.close(); }
-    }, 180_000);
+    });
 
-    it('goes on to the count when the store never takes the record that it is due', async () => {
+    onEmbedded('goes on to the count when the store never takes the record that it is due', async () => {
       const { opened, read, counts, build } = await countTimingOut(0);
       const { fixture, adapter, vm } = opened;
       try {
@@ -531,9 +534,9 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         expect([counts.sent, read.restarts]).toEqual([1, 0]);
         await expectEqualToMembers(opened, vm, fixture.registry, 'after a count no record named');
       } finally { await opened.close(); }
-    }, 180_000);
+    });
 
-    it('copies the graph again when neither its count nor the record that the count is due went through', async () => {
+    onEmbedded('copies the graph again when neither its count nor the record that the count is due went through', async () => {
       const { opened, read, counts, build } = await countTimingOut(1);
       const { fixture, adapter, copies, extra, vm } = opened;
       const { wholeVm } = fixture.readGraphs;
@@ -553,9 +556,9 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         expect(copies.windows.length).toBeGreaterThan(1);
         await expectEqualToMembers(opened, vm, fixture.registry, 'after the graph was copied again');
       } finally { await opened.close(); }
-    }, 180_000);
+    });
 
-    it('reads the graph again when the count a later build took up falls short, and again when the store times out on that read', async () => {
+    onEmbedded('reads the graph again when the count a later build took up falls short, and again when the store times out on that read', async () => {
       const { opened, read, counts, build } = await countTimingOut(1);
       const { fixture, adapter, copies, extra, vm } = opened;
       try {
@@ -580,7 +583,28 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         expect(await readStoredReadGraphBuildProgress(adapter, fixture.readGraphs.wholeVm)).toBeUndefined();
         await expectEqualToMembers(opened, vm, fixture.registry, 'after the graph was read again');
       } finally { await opened.close(); }
-    }, 180_000);
+    });
+
+    onEmbedded('reads the graph again after a count that fell short, also when the store timed out as the first read opened', async () => {
+      const { opened, read, counts, build } = await countTimingOut(0);
+      const { fixture, adapter, extra, vm } = opened;
+      const streaming = adapter as TripleStore & ReadGraphStreamingAdapter;
+      const streamSelect = streaming.streamSelect.bind(adapter);
+      let timedOut = false;
+      streaming.streamSelect = (sparql, options) => {
+        if (timedOut || sparql !== readGraphMemberStreamQuery(extra[2]!)) return streamSelect(sparql, options);
+        timedOut = true;
+        return Promise.reject(new StoreOperationTimeoutError({ backend, operation: 'query', outcome: 'indeterminate' }));
+      };
+      try {
+        // Below the layer, the read graph loses a triple that the copy moved, before its first count only.
+        counts.before = () => adapter.delete([q('urn:s:big0', '"b0"', fixture.readGraphs.wholeVm)]);
+        // A copy has two starts, and a read that never opened is none of them.
+        expect(await build()).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        expect([timedOut, counts.sent, read.restarts]).toEqual([true, 2, 1]);
+        await expectEqualToMembers(opened, vm, fixture.registry, 'after the second start');
+      } finally { await opened.close(); }
+    });
 
     // With four slots, background work has one of Blazegraph's; with two, all work but acknowledgements shares one.
     for (const slots of backend === 'blazegraph' ? [4, 2] : [4]) {
@@ -654,7 +678,7 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
       }
     }, 180_000);
 
-    it('lets foreground work that waits on the store go before the count', async () => {
+    onEmbedded('lets foreground work that waits on the store go before the count', async () => {
       const { opened, counts, build } = await countTimingOut(0);
       const { fixture, adapter, store, vm } = opened;
       const went: string[] = [];
@@ -674,9 +698,9 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         expect(went).toEqual(['foreground', 'count']);
         await expectEqualToMembers(opened, vm, fixture.registry, 'after the count waited');
       } finally { await opened.close(); }
-    }, 180_000);
+    });
 
-    it('sends the count again in a repair, which leaves no record of it, and publishes nothing when the store keeps timing out on it', async () => {
+    onEmbedded('sends the count again in a repair, which leaves no record of it, and publishes nothing when the store keeps timing out on it', async () => {
       const { opened, read, counts, windowed, build } = await countTimingOut(0);
       const { fixture, adapter, context, extra, vm } = opened;
       const { wholeVm } = fixture.readGraphs;
@@ -709,10 +733,10 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         expect(rebuilt.resumed).toBeUndefined();
         await expectEqualToMembers(opened, vm, fixture.registry, 'after the repair that failed and a full build');
       } finally { await opened.close(); }
-    }, 180_000);
+    });
 
-    it('publishes nothing when the row moved on while the build counted, and the next build starts over', async () => {
-      const { opened, counts, build } = await countTimingOut(0, { atWork: true });
+    onEmbedded('publishes nothing when the row moved on while the build counted, and the next build starts over', async () => {
+      const { opened, counts, build } = await countTimingOut(0);
       const { fixture, adapter, context, copies, order, vm } = opened;
       const { wholeVm } = fixture.readGraphs;
       try {
@@ -727,9 +751,21 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         expect(rebuilt.resumed).toBeUndefined();
         await expectEqualToMembers(opened, vm, fixture.registry, 'after the build started over');
       } finally { await opened.close(); }
-    }, 180_000);
+    });
 
-    it('ends as overtaken, not as a failed copy, when the count of its last start falls short under a row that moved on', async () => {
+    onEmbedded('ends as overtaken, not with the failure of its count, when the count times out under a row that moved on', async () => {
+      const { opened, counts, build } = await countTimingOut(1);
+      const { fixture, context, vm } = opened;
+      try {
+        counts.during = () => markReadGraphDirty(context, fixture.readGraphs.wholeVm);
+        expect(await build()).toMatchObject({ outcome: 'lost', row: { state: 'dirty' } });
+        expect(await build()).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        expect(counts.sent).toBe(2);
+        await expectEqualToMembers(opened, vm, fixture.registry, 'after the build started over');
+      } finally { await opened.close(); }
+    });
+
+    onEmbedded('ends as overtaken, not as a failed copy, when the count of its last start falls short under a row that moved on', async () => {
       const { opened, read, counts, build } = await countTimingOut(1);
       const { fixture, adapter, context, vm } = opened;
       const lost = q('urn:s:big0', '"b0"', fixture.readGraphs.wholeVm);
@@ -748,7 +784,7 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         expect(await build()).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
         await expectEqualToMembers(opened, vm, fixture.registry, 'after the build started over');
       } finally { await opened.close(); }
-    }, 180_000);
+    });
 
     it('sends the whole copy of a graph past the budget again, where the adapter reads no windows, when the store timed out on it', async () => {
       const opened = await open(22, 'generic');

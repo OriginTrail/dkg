@@ -1,4 +1,3 @@
-import { setTimeout as sleep } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { LONG_SELECT_TIMEOUT_MS, openBlazegraphSelectStream, readBlazegraphLongSelect } from '../src/adapters/blazegraph-select-stream.js';
@@ -281,7 +280,7 @@ describe('Blazegraph streamed SELECT', () => {
     answerNone();
     const job = new AbortController();
     const reading = new BlazegraphStore(URL_BASE).longSelect(SELECT, { signal: job.signal });
-    await sleep(10);
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
     job.abort(new Error('the job ends'));
     await expect(reading).rejects.toThrow('the job ends');
     const late = async <T>(send: (admitted: AbortSignal) => Promise<T>): Promise<T> => {

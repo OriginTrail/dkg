@@ -201,8 +201,9 @@ export interface ReadGraphStreamingAdapter {
   /**
    * One SELECT that may take minutes before it answers, read whole: the count that ends a copy from a streamed read. It
    * answers from one state of the store, whatever writes land while it runs, and no other request waits for it: once it
-   * is sent it holds none of the store's slots, so it may take longer than the store gives one operation. Absent, the
-   * count is an ordinary `query` under the read graph's lock, for which the writes to its members wait.
+   * is sent it holds none of the store's slots, so it may take longer than the store gives one operation. Nothing bounds
+   * how many run at once: the builder, its one caller, runs one job at a time. Absent, the count is an ordinary `query`
+   * under the read graph's lock, for which the writes to its members wait.
    */
   longSelect?(sparql: string, options?: QueryOptions): Promise<SelectResult>;
 }

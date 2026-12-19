@@ -667,6 +667,8 @@ class ReadGraphJob extends ReadGraphLifecycle {
           if (await (windows.countsLocked ? this.held(inService, () => windows.countHeld()) : windows.countHeld())) return true;
           [read, attempt] = [true, 1];
         } catch (error) {
+          // Without the lock the row can move on while it counts: the job then ends as overtaken, however the count failed.
+          if (this.restarted() || !inService()) return false;
           if (counts !== undefined || !(await this.retries(error, attempt))) throw error;
           [read, attempt] = [false, attempt + 1];
         }
