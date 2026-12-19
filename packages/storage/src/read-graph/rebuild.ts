@@ -51,7 +51,7 @@ import { reconcileReadGraphRegistry } from './registry-reconciliation.js';
 import { compareCodePoint, parseReadGraphIri, readGraphIri, type ReadGraphKey } from '@origintrail-official/dkg-core';
 import { readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 import { isStoreOperationNotStarted } from '../store-operation-outcome.js';
-import type { QueryOptions, TripleStore } from '../triple-store.js';
+import type { QueryOptions } from '../triple-store.js';
 import { declaredBatchTargetMs, missingReadGraphMethods, streamingAdapterOf, type ReadGraphAdapterCapabilities } from './adapter-contract.js';
 import { timed } from './batch-clock.js';
 import { expiredInStoreQueue, mayGoAgain, waitToGoAgain } from './batch-sends.js';
@@ -78,7 +78,6 @@ import {
   isReadGraphRowAccepted,
   newReadGraphGeneration,
   type ReadGraphStateRow,
-  type ReadGraphVersions,
 } from './state.js';
 import {
   readGraphBackfillBatch,
@@ -91,20 +90,9 @@ import {
 import { countOf, MemberStreamCopy, MemberWindowCopy, type MemberWindowCopyContext } from './member-window-copy.js';
 import { DEFAULT_READ_GRAPH_BATCHING, nextBatchSize, pauseAfterBatch, type ReadGraphBatching } from './batching.js';
 export { DEFAULT_READ_GRAPH_BATCHING, type ReadGraphBatching } from './batching.js';
+import type { ReadGraphJobContext, ReadGraphRepairInput } from './job-input.js';
+export type { ReadGraphJobContext, ReadGraphRepairInput } from './job-input.js';
 import type { ReadGraphBuildStep } from './build-trace.js';
-
-/** What a job works with. */
-export interface ReadGraphJobContext {
-  /** A store object over the backend, as `createTripleStore` builds it. Jobs work below its read-graph layer. */
-  readonly store: TripleStore;
-  /** The node's data directory, where a job notes that the store may hold read-graph partitions. */
-  readonly dataDir?: string;
-  readonly signal?: AbortSignal;
-  readonly versions?: ReadGraphVersions;
-  readonly batching?: Partial<ReadGraphBatching>;
-  /** The `source` label of the job's store requests. */
-  readonly source?: string;
-}
 
 /** A build, a scoped repair, a removal, or a dirty mark, which reports its row and no result. */
 export type ReadGraphJobKind = 'build' | 'repair' | 'remove' | 'mark';
@@ -125,16 +113,6 @@ export interface ReadGraphJobResult {
   readonly durationMs: number;
   /** For a build that went on from an earlier attempt's progress: the member graphs it found copied. */
   readonly resumed?: number;
-}
-
-/** The input of a scoped repair. */
-export interface ReadGraphRepairInput {
-  /** Graphs that joined the read graph, with their contents intact. */
-  readonly joined: readonly string[];
-  /** Graphs that left the read graph, with their contents still the ones it holds. */
-  readonly leaving: readonly string[];
-  /** The membership after the change, which holds the joined graphs and none of the leaving ones. */
-  readonly membership: GraphNameTest;
 }
 
 /** How a job's first step under the lock ended: the job goes on from `started`, or ends there. */
@@ -416,17 +394,13 @@ class ReadGraphJob extends ReadGraphLifecycle {
 
   // Only the unlocked build loop may wait here. The initial removal probe runs under the graph lock.
   private async dropProbe(inService: () => boolean): Promise<boolean | undefined> {
-    const signal = this.context.signal;
     for (let attempt = 1; ; attempt++) {
-      signal?.throwIfAborted();
+      this.context.signal?.throwIfAborted();
       if (this.restarted() || !inService()) return undefined;
       try {
         return await this.holdsTriple();
       } catch (error) {
-        if (this.kind !== 'build' || signal?.aborted || attempt >= this.batching.batchAttempts ||
-          !expiredInStoreQueue(error) || !isStoreOperationNotStarted(error, 'query')) throw error;
-        this.trace.passed(error);
-        await waitToGoAgain(attempt, this.batching, signal);
+        if (this.kind !== 'build' || !expiredInStoreQueue(error) || !(await this.retries(error, attempt))) throw error;
       }
     }
   }
