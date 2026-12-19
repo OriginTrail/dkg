@@ -192,7 +192,7 @@ async function build(job: ReadGraphJob, key: ReadGraphKey): Promise<ReadGraphJob
     const membership = await job.membership(key);
     const kept = resumableReadGraphBuildProgress(recorded, stored, started, membership, job.versions);
     // Carried to the new row at once: a build that fails before its first copy still leaves it to the next.
-    if (kept !== undefined) await job.recordHeld(started, kept);
+    if (kept !== undefined) await job.recordHeld(started, kept, true);
     return { started, membership, kept };
   });
   if (begun.ended !== undefined) return job.result(begun.ended, begun.row);
@@ -351,7 +351,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
       throw new ReadGraphJobError('This store\'s adapter cannot maintain read graphs');
     }
     super({ store: readGraphPartitionMaintenanceStore(context.store), runtime: layer.runtime,
-      versions: context.versions, options: jobOptions(context), dataDir: context.dataDir }, readGraph);
+      versions: context.versions, options: jobOptions(context), dataDir: context.dataDir, resendsChanges: kind === 'build' }, readGraph);
     this.serialUpdates = layer.adapterCapabilities?.serialUpdates === true;
     this.recovery = readGraphRecoveryGeneration(context.store, this.runtime);
     // The job's target, else the adapter's, else the default. Set after the spread: a target named as undefined is unset.
@@ -553,11 +553,12 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * and keep the row it lands under; as for a publication a restore overlaps, the journal then keeps a start-up from
    * going on from it. Returns whether the store took the record.
    */
-  async recordHeld(row: ReadGraphStateRow, progress: ReadGraphBuildProgress): Promise<boolean> {
+  async recordHeld(row: ReadGraphStateRow, progress: ReadGraphBuildProgress, carried = false): Promise<boolean> {
     this.recorded = true;
     this.trace.at('progress record', { action: 'write' });
     try {
-      await this.send(readGraphBuildProgressUpdate(this.readGraph, row.state, progress, readGraphMarkJournalIds(this.runtime)));
+      const update = readGraphBuildProgressUpdate(this.readGraph, row.state, progress, readGraphMarkJournalIds(this.runtime));
+      await (carried ? this.dispatched(() => this.send(update)) : this.send(update));
       return true;
     } catch (error) {
       this.trace.passed(error);

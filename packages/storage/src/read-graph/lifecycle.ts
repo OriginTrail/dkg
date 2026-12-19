@@ -5,6 +5,7 @@ import { noteReadGraphBackendPartitions } from '../read-graph-partition-presence
 import { noteReadGraphPartitionsOfRuntime } from './data-directories.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import { noteUnstoredReadGraphMark } from './mark-journal.js';
+import { untilDispatched } from './batch-sends.js';
 import { ReadGraphBuildTrace } from './build-trace.js';
 import { pauseWhileRegistryUnread } from './registry-fences.js';
 import type { ReadGraphBackendRuntime } from './runtime.js';
@@ -20,6 +21,8 @@ export interface ReadGraphLifecycleContext {
   readonly dataDir?: string;
   readonly options?: QueryOptions;
   readonly versions?: ReadGraphVersions;
+  /** Whether a change of the row, and the read that confirms it, goes again when it expired in the store queue, as a build's does (`./batch-sends.ts`). */
+  readonly resendsChanges?: boolean;
 }
 
 /** A job cannot proceed on this read graph; it stays out of service. */
@@ -57,6 +60,11 @@ export class ReadGraphLifecycle {
     await this.maintenance.update!(update, this.options);
   }
 
+  /** `request`, sent again when it expired in the store queue if this job does that ({@link ReadGraphLifecycleContext.resendsChanges}). */
+  protected dispatched<T>(request: () => Promise<T>): Promise<T> {
+    return this.lifecycleContext.resendsChanges ? untilDispatched(request, (error) => this.trace.passed(error)) : request();
+  }
+
   stored() {
     return readStoredReadGraphRow(this.maintenance, this.readGraph, this.options);
   }
@@ -79,13 +87,13 @@ export class ReadGraphLifecycle {
     if (change.kind !== 'publish-ready') this.mirrorRow(to);
     let failure: { readonly error: unknown } | undefined;
     try {
-      await this.send(readGraphStateCompareAndSet(from, to));
+      await this.dispatched(() => this.send(readGraphStateCompareAndSet(from, to)));
     } catch (error) {
       failure = { error };
     }
     let stored: Awaited<ReturnType<ReadGraphLifecycle['stored']>>;
     try {
-      stored = await this.stored();
+      stored = await this.dispatched(() => this.stored());
     } catch (error) {
       // Verification failed, so the outcome of the earlier update is still unknown.
       if (failure) this.trace.passed(failure.error);
