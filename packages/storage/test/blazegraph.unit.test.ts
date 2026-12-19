@@ -322,7 +322,10 @@ describe('BlazegraphStore (mocked HTTP)', () => {
       },
     }) as Response);
     const s = new BlazegraphStore(baseUrl, { timeout: 20 });
-    const sent = () => Number((fetchCalls.at(-1)![1]?.headers as Record<string, string>)['X-BIGDATA-MAX-QUERY-MILLIS']);
+    const sent = () => {
+      const headers = fetchCalls.at(-1)![1]?.headers as Record<string, string>;
+      return Number(headers['X-BIGDATA-MAX-QUERY-MILLIS']);
+    };
     await expect(s.query('SELECT ?s WHERE { ?s ?p ?o }', { minTimeoutMs: 10_000 })).resolves.toMatchObject({ type: 'bindings' });
     expect(sent()).toBe(15_000);
     // A shorter one, or one that is no whole number of milliseconds, leaves the store's.
