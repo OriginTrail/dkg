@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { recipientCleanupFor } from './internal/recipient-cleanup.js';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, contextGraphFinalizationTopic, encodeFinalizationMessage,
   type AssertionSeal, type FinalizationMessageMsg, type Logger, type OperationContext,
@@ -139,10 +140,10 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
     }
     const operationLabel = operationPlan.kind === 'update' ? 'update' : 'publish';
     const cleanup = await required(async () => {
-      const cleared = await publisher.clearPublishedKnowledgeAssetSwm(
+      const cleared = await recipientCleanupFor(agent).clear(() => publisher.clearPublishedKnowledgeAssetSwm(
         request.contextGraphId, sharedMemoryScope, request.subGraphName, ctx,
         graphScope.ual, graphScope.assertionVersion,
-      );
+      ));
       return cleared === true;
     }, `Failed to clear published SWM graph after confirmed queued ${operationLabel} of <${lifecycleUri}>`,
     'publishedGraphClear');

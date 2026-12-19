@@ -29,6 +29,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Fixed
 
+- When queued publication cleanup overlaps repeated private recipient
+  checks, new queued graph clears can wait up to four seconds for the
+  final check. Recipient, peer and roster checks still apply.
+
 - A Blazegraph container that `dkg init` creates now has a bounded heap
   and restarts when Blazegraph runs out of it. Before, an out-of-memory
   error could leave Blazegraph running without answering, and Docker never
