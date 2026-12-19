@@ -82,8 +82,8 @@ All notable changes to the DKG V10 node are documented here. The format is based
   the count; it copies the graph again only if the count falls short. The
   count may take up to 280 seconds, or the store's timeout where that is
   longer, and writes to the read graph's member graphs no longer wait for
-  it. A node that goes back to an earlier version while a count is due
-  starts that build over.
+  the read graph while it runs. A node that goes back to an earlier
+  version while a count is due starts that build over.
 
 ## [10.2.1] - 2026-12-14
 

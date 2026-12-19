@@ -22,8 +22,8 @@
  *
  * A member graph copied from one streamed read (`./member-window-copy.ts`)
  * ends its copy with a count, which for a large graph takes a while. Once the
- * read reaches the graph's end, the build records, in the same lock hold and
- * before it counts, that the graph's count is due, under a tag of its own:
+ * read reaches the graph's end, and before it counts, the build records that
+ * the graph's count is due, under a tag of its own:
  * `v2-count {generation} {constants copied} {membership fingerprint} {journals} {graph to count}[ {last listed graph copied}]`.
  * A later build that goes on from it begins that graph's copy with the count,
  * and reads the graph again only where the count falls short. An earlier
@@ -98,6 +98,14 @@ export interface ReadGraphBuildProgress {
    * A writer passes them apart.
    */
   readonly journals?: readonly string[];
+}
+
+/** How a build's record and the counts that end its copies from a streamed read (`./member-window-copy.ts`) meet. */
+export interface MemberCounts {
+  /** The graph whose count an earlier build left due: its copy begins with the count. */
+  readonly due?: string;
+  /** Record, under the lock the caller holds, that the read of `graph` reached its end and its count is due. Returns whether the store took it. */
+  readonly record: (graph: string) => Promise<boolean>;
 }
 
 /** A start-up's data directories, as `readGraphDataDirectoryId` gives them. */

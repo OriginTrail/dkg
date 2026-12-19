@@ -62,6 +62,7 @@ import {
   readGraphMembershipFingerprint,
   readStoredReadGraphBuildProgress,
   resumableReadGraphBuildProgress,
+  type MemberCounts,
   type ReadGraphBuildProgress,
 } from './build-progress.js';
 import { listReadGraphMemberGraphs, type ReadGraphMemberGraphs } from './member-listing.js';
@@ -87,7 +88,7 @@ import {
   readGraphRepairLeave,
   type ReadGraphFence,
 } from './statements.js';
-import { countOf, MemberStreamCopy, MemberWindowCopy, type MemberCounts, type MemberWindowCopyContext } from './member-window-copy.js';
+import { countOf, MemberStreamCopy, MemberWindowCopy, type MemberWindowCopyContext } from './member-window-copy.js';
 import { DEFAULT_READ_GRAPH_BATCHING, nextBatchSize, type ReadGraphBatching } from './batching.js';
 export { DEFAULT_READ_GRAPH_BATCHING, type ReadGraphBatching } from './batching.js';
 import type { ReadGraphBuildStep } from './build-trace.js';
@@ -534,16 +535,18 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * journals hold every mark this process could not store. Best effort: a record the store does not take only leaves
    * a later build more to copy. A restore of the store while the record is on its way may take back copies it counts
    * and keep the row it lands under; as for a publication a restore overlaps, the journal then keeps a start-up from
-   * going on from it.
+   * going on from it. Returns whether the store took the record.
    */
-  async recordHeld(row: ReadGraphStateRow, progress: ReadGraphBuildProgress): Promise<void> {
+  async recordHeld(row: ReadGraphStateRow, progress: ReadGraphBuildProgress): Promise<boolean> {
     this.recorded = true;
     this.trace.at('progress record', { action: 'write' });
     try {
       await this.send(readGraphBuildProgressUpdate(this.readGraph, row.state, progress, readGraphMarkJournalIds(this.runtime)));
+      return true;
     } catch (error) {
       this.trace.passed(error);
       this.context.signal?.throwIfAborted();
+      return false;
     } finally {
       if (this.restarted()) noteUnstoredReadGraphMark(this.runtime, this.readGraph, row.generation);
     }
@@ -562,7 +565,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
   /** Record a build's progress in a lock hold of its own, while the row is still the job's. */
   private async checkpoint(row: ReadGraphStateRow, progress: ReadGraphBuildProgress, inService: () => boolean): Promise<void> {
     await this.locked(async () => {
-      if (this.current(inService)) await this.recordHeld(row, progress);
+      if (!this.restarted() && inService()) await this.recordHeld(row, progress);
     });
   }
 
@@ -615,17 +618,18 @@ class ReadGraphJob extends ReadGraphLifecycle {
   private async copyOver(row: ReadGraphStateRow, graph: string, inService: () => boolean, counts?: MemberCounts): Promise<boolean> {
     this.trace.at('member window', { graph });
     if (this.memberPages !== undefined) return this.copyWindows(row, graph, this.memberPages, inService, counts);
-    return this.inSteps(() => this.held(inService, async () => {
+    return this.inWindows(inService, async () => {
       await this.sendCopy(row, readGraphBackfillBatch(this.readGraph, fenceOf(row), [graph]));
       return true;
-    }));
+    });
   }
 
   /**
    * Copy one member graph that holds more than `triplesPerCopy` triples in windows of at most that many, one lock hold
    * each, and each copy counted within the budget before it is sent (`./member-window-copy.ts`): pages by `OFFSET`, or
-   * windows of one streamed read, which ends with the copy, and then a count without the lock. `false` when the row
-   * moved on.
+   * windows of one streamed read, which ends with the copy, and then a count without the lock, once no foreground work
+   * waits. The count goes once: one that fails ends the job, and the next one, after the builder's wait, begins with it.
+   * `false` when the row moved on.
    */
   private async copyWindows(row: ReadGraphStateRow, graph: string, pages: 'offset' | 'stream', inService: () => boolean, counts?: MemberCounts): Promise<boolean> {
     const context: MemberWindowCopyContext = {
@@ -639,31 +643,37 @@ class ReadGraphJob extends ReadGraphLifecycle {
     };
     if (pages === 'offset') {
       const windows = new MemberWindowCopy(context, graph);
-      return this.inSteps(() => this.held(inService, () => windows.advance(() => this.current(inService))));
+      return this.inWindows(inService, () => windows.advance(() => !this.restarted() && inService()));
     }
     const streaming = streamingAdapterOf(this.maintenance);
     if (streaming === undefined) throw new ReadGraphJobError('This store\'s adapter declares streamed reads of member graphs but has none');
-    const windows = new MemberStreamCopy(context, graph, (sparql) => streaming.streamSelect(sparql, this.options), counts);
+    const due = counts?.due === graph;
+    const windows = new MemberStreamCopy(context, graph, (sparql) => streaming.streamSelect(sparql, this.options), due ? 1 : 0);
+    // A record that does not land goes again: without it, a count that fails costs the next build the whole copy.
+    let sends = 0;
+    const record = async () => counts === undefined || await counts.record(graph) || (sends += 1) >= this.batching.batchAttempts;
     try {
-      return await this.inSteps(async () => {
-        if (windows.counting) return this.current(inService) ? windows.countHeld() : undefined;
-        return this.held(inService, () => windows.advance());
-      });
+      for (let read = due; ; read = false) {
+        if (!read && !(await this.inWindows(inService, () => windows.advance()) && await this.inWindows(inService, record))) return false;
+        await this.pause(0);
+        if (this.restarted() || !inService()) return false;
+        if (await windows.countHeld()) return true;
+      }
     } finally {
       await windows.close();
     }
   }
 
   /**
-   * Take the steps of one member graph's copy, with a pause between, until one returns `true`, for its end. A step the
-   * store times out on goes again, after a wait ({@link retries}). `false` when one returns `undefined`: the row moved on.
+   * Advance a copy in windows, one lock hold at a time with a pause between, to its end. A window the store times out
+   * on goes again in the next hold, after a wait ({@link retries}), from where it began. `false` when the row moved on.
    */
-  private async inSteps(step: () => Promise<boolean | undefined>): Promise<boolean> {
+  private async inWindows(inService: () => boolean, advance: () => Promise<boolean>): Promise<boolean> {
     for (let attempt = 1; ;) {
       const began = performance.now();
       let copied: boolean | undefined;
       try {
-        copied = await step();
+        copied = await this.held(inService, advance);
       } catch (error) {
         this.trace.more({ send: [attempt, this.batching.batchAttempts] });
         if (!(await this.retries(error, attempt))) throw error;
@@ -720,12 +730,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
 
   /** One lock hold, while the row is still the job's: `undefined` when it is not. */
   private held<T>(inService: () => boolean, work: () => Promise<T>): Promise<T | undefined> {
-    return this.locked(async () => (this.current(inService) ? work() : undefined));
-  }
-
-  /** Whether the row is still the job's, over a store that did not go back to an earlier state. */
-  private current(inService: () => boolean): boolean {
-    return !this.restarted() && inService();
+    return this.locked(async () => (this.restarted() || !inService() ? undefined : work()));
   }
 
   /**
@@ -738,7 +743,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
   async publish(row: ReadGraphStateRow, inService: () => boolean): Promise<ReadGraphJobResult> {
     const key = parseReadGraphIri(this.readGraph);
     const published = await this.locked(async () => {
-      if (!this.current(inService) || (key !== undefined && isHeldReadGraph(this.runtime, key))) return { lost: true as const };
+      if (this.restarted() || !inService() || (key !== undefined && isHeldReadGraph(this.runtime, key))) return { lost: true as const };
       const stored = await this.transition(row, { kind: 'publish-ready' });
       if (!this.restarted()) {
         if (stored?.state === 'ready') await this.forgetProgress();
