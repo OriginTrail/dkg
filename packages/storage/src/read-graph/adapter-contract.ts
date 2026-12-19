@@ -170,7 +170,9 @@ export interface ReadGraphAdapterCapabilities {
    * - `'offset'`: in pages by `OFFSET`, for an engine that reads an unchanged graph in one order on every request;
    * - `'stream'`: in one read, streamed ({@link ReadGraphStreamingAdapter}), for an engine that keeps no position in
    *   a graph. Blazegraph's `OFFSET` pages take other triples from one request to the next, and its positional read
-   *   (`bd:slice`) caches where a graph starts, which goes stale when a graph before it changes.
+   *   (`bd:slice`) caches where a graph starts, which goes stale when a graph before it changes. Such an engine answers
+   *   each query from one state of the store, as the streamed read and the count that ends its copy, which runs beside
+   *   writes, both need.
    *
    * Absent means the adapter knows of no such read, as for an endpoint behind the generic SPARQL adapter: a window
    * read in an order of its own could leave triples out of every copy. A build then copies a member graph over the

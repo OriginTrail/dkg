@@ -80,10 +80,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   again because the count that ends its copy timed out. The build records
   that the count is due before it counts, and a later build starts with
   the count; it copies the graph again only if the count falls short. The
-  count may also take longer than the store's timeout: 10 seconds for each
-  million triples of the graph, doubled with each attempt, up to 280
-  seconds, or the store's timeout where that is longer. A node that goes
-  back to an earlier version while a count is due starts that build over.
+  count may take up to 280 seconds, or the store's timeout where that is
+  longer, and writes to the read graph's member graphs no longer wait for
+  it. A node that goes back to an earlier version while a count is due
+  starts that build over.
 
 ## [10.2.1] - 2026-12-14
 

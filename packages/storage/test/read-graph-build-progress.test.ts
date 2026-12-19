@@ -184,13 +184,19 @@ describe('the record of a read-graph build\'s progress', () => {
     await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', { ...further, generation: 6 }, []));
     await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'rebuilding', { ...further, constants: 0 }, []));
     expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual({ ...further, journals: [JOURNAL_A, JOURNAL_B] });
-    // A count due follows the last listed graph copied, where there is one.
-    for (const due of [{ ...further, counting: { graph: order[4]!, triples: 9_951_951 } }, { ...progress, counting: { graph: order[2]!, triples: 0 } }]) {
-      await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', due, [JOURNAL_A]));
+    // A count due goes under its own tag, which an earlier builder does not read, with the last listed graph copied or without.
+    for (const due of [{ ...further, counting: order[4]! }, { ...progress, counting: order[2]! }]) {
+      const update = readGraphBuildProgressUpdate(wholeVm, 'building', due, [JOURNAL_A]);
+      expect(update).toContain('"v2-count 5 ');
+      await adapter.update(update);
       expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual({ ...due, journals: [JOURNAL_A] });
+      expect(await records(adapter, wholeVm)).toBe(1);
     }
-    // None leaves the shorter form.
-    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', { ...further, counting: undefined }, [JOURNAL_A]));
+    // With none due, the record is the one an earlier builder reads.
+    const none = readGraphBuildProgressUpdate(wholeVm, 'building', { ...further, counting: undefined }, [JOURNAL_A]);
+    expect(none).toBe(readGraphBuildProgressUpdate(wholeVm, 'building', further, [JOURNAL_A]));
+    expect(none).toContain('"v2 5 ');
+    await adapter.update(none);
     expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual({ ...further, journals: [JOURNAL_A] });
     await adapter.update(readGraphBuildProgressDelete(wholeVm));
     expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toBeUndefined();
@@ -202,8 +208,7 @@ describe('the record of a read-graph build\'s progress', () => {
     for (const bad of [
       { ...progress, generation: 0 }, { ...progress, generation: 1.5 }, { ...progress, constants: -1 }, { ...progress, membership: 'abc' },
       { ...progress, after: 'urn:a b' }, { ...progress, after: 'urn:a"b' }, { ...progress, after: 'urn:a\\b' }, { ...progress, after: 'urn:a<b' },
-      { ...progress, counting: { graph: 'urn:a b', triples: 1 } }, { ...progress, counting: { graph: 'urn:g:1', triples: -1 } },
-      { ...progress, counting: { graph: 'urn:g:1', triples: 1.5 } }, { ...progress, counting: { graph: 'urn:g:1', triples: Number.NaN } },
+      { ...progress, counting: 'urn:a b' }, { ...progress, counting: 'urn:a<b' }, { ...progress, counting: '', after: 'urn:g:1' },
     ]) expect(() => readGraphBuildProgressUpdate(readGraphs.wholeVm, 'building', bad, []), JSON.stringify(bad)).toThrow();
     for (const journals of [['abc'], [JOURNAL_A.toUpperCase()], [`${JOURNAL_A},${JOURNAL_B}`], ['-']]) {
       expect(() => readGraphBuildProgressUpdate(readGraphs.wholeVm, 'building', progress, journals), journals.join()).toThrow('Invalid read-graph data directory digest');
@@ -222,20 +227,20 @@ describe('the record of a read-graph build\'s progress', () => {
     // A plain form, as a store may hand a simple literal back.
     expect(parse(`v2 5 2 ${FINGERPRINT} ${JOURNAL_A},${JOURNAL_B}`, wholeVm, undefined))
       .toEqual({ generation: 5, constants: 2, membership: FINGERPRINT, journals: [JOURNAL_A, JOURNAL_B] });
-    // A count due: the triples and the graph, after the last listed graph copied where there is one.
-    expect(parse(`"v2 5 2 ${FINGERPRINT} - 9951951 urn:g:2"`))
-      .toEqual({ generation: 5, constants: 2, membership: FINGERPRINT, journals: [], counting: { graph: 'urn:g:2', triples: 9_951_951 } });
-    expect(parse(`"v2 5 2 ${FINGERPRINT} - urn:g:1 0 urn:g:2"`))
-      .toEqual({ generation: 5, constants: 2, membership: FINGERPRINT, journals: [], after: 'urn:g:1', counting: { graph: 'urn:g:2', triples: 0 } });
+    // A count due: its graph, then the last listed graph copied, where there is one.
+    expect(parse(`"v2-count 5 2 ${FINGERPRINT} - urn:g:2"`))
+      .toEqual({ generation: 5, constants: 2, membership: FINGERPRINT, journals: [], counting: 'urn:g:2' });
+    expect(parse(`"v2-count 5 2 ${FINGERPRINT} ${JOURNAL_A} urn:g:2 urn:g:1"`))
+      .toEqual({ generation: 5, constants: 2, membership: FINGERPRINT, journals: [JOURNAL_A], counting: 'urn:g:2', after: 'urn:g:1' });
     for (const bad of [
       `"v2 5 2 ${FINGERPRINT} -"@en`, `"v1 5 2 ${FINGERPRINT}"`, `"v1 5 2 ${FINGERPRINT} - urn:g:1"`, `"v2 5 2 ${FINGERPRINT}"`,
       `"v2 5 2 ${FINGERPRINT} - urn:g:1 urn:g:2"`, `"v2 05 2 ${FINGERPRINT} -"`, `"v2 0 2 ${FINGERPRINT} -"`, `"v2 5 01 ${FINGERPRINT} -"`,
       `"v2 5 -1 ${FINGERPRINT} -"`, `"v2 99999999999999999999 2 ${FINGERPRINT} -"`, '"v2 5 2 abc -"', '"v2 5"',
       `"v2 5 2 ${FINGERPRINT} - urn:a<b"`, `"v2 5 2 ${FINGERPRINT} - "`, '"unterminated',
-      // A count due: digits for the triples, a plain name for the graph, nothing after it.
-      `"v2 5 2 ${FINGERPRINT} - urn:g:1 x urn:g:2"`, `"v2 5 2 ${FINGERPRINT} - 01 urn:g:2"`, `"v2 5 2 ${FINGERPRINT} - -1 urn:g:2"`,
-      `"v2 5 2 ${FINGERPRINT} - 99999999999999999999 urn:g:2"`, `"v2 5 2 ${FINGERPRINT} - 1 urn:a<b"`, `"v2 5 2 ${FINGERPRINT} - urn:g:1 1 urn:g:2 x"`,
-      `"v2 5 2 ${FINGERPRINT} - urn:a<b 1 urn:g:2"`,
+      // A count due: always a graph to count, plain names only, and nothing after the two.
+      `"v2-count 5 2 ${FINGERPRINT} -"`, `"v2-count 5 2 ${FINGERPRINT} - "`, `"v2-count 5 2 ${FINGERPRINT}"`, `"v2-count 5 2 ${FINGERPRINT} - urn:a<b"`,
+      `"v2-count 5 2 ${FINGERPRINT} - urn:g:2 urn:a<b"`, `"v2-count 5 2 ${FINGERPRINT} - urn:g:2 "`, `"v2-count 5 2 ${FINGERPRINT} - urn:g:2 urn:g:1 x"`,
+      `"v2-counts 5 2 ${FINGERPRINT} - urn:g:2"`,
       // Data directories: digests only, comma-separated, `-` alone for none.
       `"v2 5 2 ${FINGERPRINT} urn:g:1"`, `"v2 5 2 ${FINGERPRINT} abc"`, `"v2 5 2 ${FINGERPRINT} ${JOURNAL_A},"`,
       `"v2 5 2 ${FINGERPRINT} ,${JOURNAL_A}"`, `"v2 5 2 ${FINGERPRINT} ${JOURNAL_A.toUpperCase()}"`, `"v2 5 2 ${FINGERPRINT} -,${JOURNAL_A}"`,
@@ -664,12 +669,15 @@ describe('a read-graph build that goes on', () => {
 describe('a start-up after a build an earlier process left', () => {
   const ours = (fixture: LayerFixture) => (key: ReadGraphKey) => key.scope.contextGraphId === fixture.contextGraphId;
 
-  it('lets the build go on, with a data directory whose journal names no mark of its row', async () => {
+  it.each([false, true])('lets the build go on, with a data directory whose journal names no mark of its row (a count due: %s)', async (due) => {
     const opened = await open();
     const { adapter, fixture, dataDir, vm, wholeVm, extra, order } = opened;
     const stopped = await stopAt(opened, 6);
-    const recorded = await readStoredReadGraphBuildProgress(adapter, wholeVm);
-    expect(recorded).toMatchObject({ generation: stopped.generation, constants: 2, after: extra[0] });
+    const left = (await readStoredReadGraphBuildProgress(adapter, wholeVm))!;
+    expect(left).toMatchObject({ generation: stopped.generation, constants: 2, after: extra[0] });
+    // A process that ends on a count leaves it due, and the start-up carries it on with the rest.
+    const recorded = due ? { ...left, counting: extra[1]! } : left;
+    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', recorded, left.journals!));
     const next = restart(adapter);
     const logs: string[] = [];
     expect(await startReadGraphs(next.store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) })).toEqual({ marked: 1, maintained: 1 });

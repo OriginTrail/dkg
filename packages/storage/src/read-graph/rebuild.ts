@@ -14,7 +14,8 @@
  * or of a job that a newer change of the row overtook, changes nothing. A copy
  * batch moves at most `triplesPerCopy` triples, which reads in its hold check
  * first, and a member graph that holds more is copied in windows of that many
- * triples, each named by keys (`./member-window-copy.ts`).
+ * triples, each named by keys (`./member-window-copy.ts`). Only the count that
+ * ends such a copy, one read that can take minutes, holds no lock.
  *
  * Every change of a row is checked ({@link ReadGraphJob.transition}): the
  * mirror first for a change that takes the read graph out of service, then the
@@ -36,11 +37,10 @@
  * nothing of the first send can land after the batches that follow it; a
  * window of a member graph goes again whole, from where its copy stood. The
  * record moves past a member graph only once all of its windows returned, and
- * names one whose streamed read ended while its count is due, so a later build
- * only counts it. A copy whose outcome is unknown where it can land later marks
- * the row dirty, so the next build starts over; so does one while this process
- * holds a dirty mark of the read graph that the store did not take
- * (`./mark-journal.ts`).
+ * names one that only its count is left of, with which a later build goes on. A
+ * copy whose outcome is unknown where it can land later marks the row dirty, so
+ * the next build starts over; so does one while this process holds a dirty mark
+ * of the read graph that the store did not take (`./mark-journal.ts`).
  */
 
 import { ReadGraphLifecycle, ReadGraphJobError, sameReadGraphRow } from './lifecycle.js';
@@ -63,7 +63,6 @@ import {
   readStoredReadGraphBuildProgress,
   resumableReadGraphBuildProgress,
   type ReadGraphBuildProgress,
-  type ReadGraphCountDue,
 } from './build-progress.js';
 import { listReadGraphMemberGraphs, type ReadGraphMemberGraphs } from './member-listing.js';
 import { matchesGraphNameTest, readGraphMembership, type GraphNameTest } from './membership.js';
@@ -88,7 +87,7 @@ import {
   readGraphRepairLeave,
   type ReadGraphFence,
 } from './statements.js';
-import { countOf, MemberStreamCopy, MemberWindowCopy, type MemberWindowCopyContext } from './member-window-copy.js';
+import { countOf, MemberStreamCopy, MemberWindowCopy, type MemberCounts, type MemberWindowCopyContext } from './member-window-copy.js';
 import { DEFAULT_READ_GRAPH_BATCHING, nextBatchSize, type ReadGraphBatching } from './batching.js';
 export { DEFAULT_READ_GRAPH_BATCHING, type ReadGraphBatching } from './batching.js';
 import type { ReadGraphBuildStep } from './build-trace.js';
@@ -339,10 +338,6 @@ class ReadGraphJob extends ReadGraphLifecycle {
   private resumed: number | undefined;
   /** Whether this job sent a record of its progress, which its row's publication or removal then removes. */
   private recorded = false;
-  /** In a build's copy of its members: the count its record names due, until a copy of that graph returns. */
-  private due: ReadGraphCountDue | undefined;
-  /** In a build's copy of its members: record a count that fell due, under the lock the caller holds; elsewhere nothing. */
-  private recordDue: (due: ReadGraphCountDue) => Promise<void> = async () => undefined;
   /** Whether the engine runs updates one at a time: nothing of a timed-out send then lands after a later one. */
   private readonly serialUpdates: boolean;
   /** The runtime's recovery generation when the job began (`./recovery.ts`). */
@@ -465,7 +460,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
    */
   async copy(
     row: ReadGraphStateRow, graphs: readonly string[], inService: () => boolean, size?: number, copied?: (chunk: readonly string[]) => Promise<void>,
-    step: ReadGraphBuildStep = 'copy of listed graphs',
+    counts?: MemberCounts, step: ReadGraphBuildStep = 'copy of listed graphs',
   ): Promise<boolean> {
     const fence = fenceOf(row);
     let next = size ?? this.batching.graphsPerBatch;
@@ -491,7 +486,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
       }
       if (batch === undefined) return false;
       attempt = 1;
-      if (batch.over !== undefined && !(await this.copyOver(row, batch.over, inService))) return false;
+      if (batch.over !== undefined && !(await this.copyOver(row, batch.over, inService, counts))) return false;
       at += batch.graphs.length;
       const elapsed = performance.now() - began;
       await copied?.(batch.graphs);
@@ -512,21 +507,20 @@ class ReadGraphJob extends ReadGraphLifecycle {
     const after = progress.after;
     const listed = after === undefined ? members.listed : members.listed.filter((graph) => compareCodePoint(graph, after) > 0);
     if (resumed) this.resumed = progress.constants + members.listed.length - listed.length;
-    let at: ReadGraphBuildProgress = { ...progress, counting: undefined };
-    this.due = progress.counting;
-    this.recordDue = (counting) => this.recordHeld(row, { ...at, counting });
+    let at = progress;
     let recordedAt = performance.now();
     if (!resumed) await this.checkpoint(row, at, inService);
     const record = async (chunk: readonly string[], next: ReadGraphBuildProgress) => {
-      at = next;
-      if (this.due !== undefined && chunk.includes(this.due.graph)) this.due = undefined;
+      // A count stays due until a copy of its graph returns.
+      at = next.counting !== undefined && chunk.includes(next.counting) ? { ...next, counting: undefined } : next;
       if (performance.now() - recordedAt < this.batching.checkpointMs) return;
       recordedAt = performance.now();
-      await this.checkpoint(row, { ...at, counting: this.due }, inService);
+      await this.checkpoint(row, at, inService);
     };
+    const counts: MemberCounts = { due: progress.counting, record: (counting) => this.recordHeld(row, at = { ...at, counting }) };
     const constants = members.constants.slice(progress.constants);
-    return await this.copy(row, constants, inService, 1, (chunk) => record(chunk, { ...at, constants: at.constants + chunk.length }), 'copy of constant graphs')
-      && this.copy(row, listed, inService, undefined, (chunk) => record(chunk, { ...at, after: chunk.at(-1)! }));
+    return await this.copy(row, constants, inService, 1, (chunk) => record(chunk, { ...at, constants: at.constants + chunk.length }), counts, 'copy of constant graphs')
+      && this.copy(row, listed, inService, undefined, (chunk) => record(chunk, { ...at, after: chunk.at(-1)! }), counts);
   }
 
   /** The record of progress stored for this read graph (`./build-progress.ts`), under the lock the caller holds. */
@@ -568,7 +562,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
   /** Record a build's progress in a lock hold of its own, while the row is still the job's. */
   private async checkpoint(row: ReadGraphStateRow, progress: ReadGraphBuildProgress, inService: () => boolean): Promise<void> {
     await this.locked(async () => {
-      if (!this.restarted() && inService()) await this.recordHeld(row, progress);
+      if (this.current(inService)) await this.recordHeld(row, progress);
     });
   }
 
@@ -618,21 +612,22 @@ class ReadGraphJob extends ReadGraphLifecycle {
    * goes again as a window does, where the adapter declares no read of a graph to take windows from. `false` when the
    * row moved on.
    */
-  private async copyOver(row: ReadGraphStateRow, graph: string, inService: () => boolean): Promise<boolean> {
+  private async copyOver(row: ReadGraphStateRow, graph: string, inService: () => boolean, counts?: MemberCounts): Promise<boolean> {
     this.trace.at('member window', { graph });
-    if (this.memberPages !== undefined) return this.copyWindows(row, graph, this.memberPages, inService);
-    return this.inWindows(inService, async () => {
+    if (this.memberPages !== undefined) return this.copyWindows(row, graph, this.memberPages, inService, counts);
+    return this.inSteps(() => this.held(inService, async () => {
       await this.sendCopy(row, readGraphBackfillBatch(this.readGraph, fenceOf(row), [graph]));
       return true;
-    });
+    }));
   }
 
   /**
    * Copy one member graph that holds more than `triplesPerCopy` triples in windows of at most that many, one lock hold
    * each, and each copy counted within the budget before it is sent (`./member-window-copy.ts`): pages by `OFFSET`, or
-   * windows of one streamed read, which ends with the copy. `false` when the row moved on.
+   * windows of one streamed read, which ends with the copy, and then a count without the lock. `false` when the row
+   * moved on.
    */
-  private async copyWindows(row: ReadGraphStateRow, graph: string, pages: 'offset' | 'stream', inService: () => boolean): Promise<boolean> {
+  private async copyWindows(row: ReadGraphStateRow, graph: string, pages: 'offset' | 'stream', inService: () => boolean, counts?: MemberCounts): Promise<boolean> {
     const context: MemberWindowCopyContext = {
       store: this.maintenance,
       options: this.options,
@@ -641,33 +636,34 @@ class ReadGraphJob extends ReadGraphLifecycle {
       budget: this.batching.triplesPerCopy,
       send: (update) => this.sendCopy(row, update),
       trace: this.trace,
-      due: (triples) => this.recordDue({ graph, triples }),
     };
     if (pages === 'offset') {
       const windows = new MemberWindowCopy(context, graph);
-      return this.inWindows(inService, () => windows.advance(() => !this.restarted() && inService()));
+      return this.inSteps(() => this.held(inService, () => windows.advance(() => this.current(inService))));
     }
     const streaming = streamingAdapterOf(this.maintenance);
     if (streaming === undefined) throw new ReadGraphJobError('This store\'s adapter declares streamed reads of member graphs but has none');
-    const due = this.due?.graph === graph ? this.due.triples : undefined;
-    const windows = new MemberStreamCopy(context, graph, (sparql) => streaming.streamSelect(sparql, this.options), due);
+    const windows = new MemberStreamCopy(context, graph, (sparql) => streaming.streamSelect(sparql, this.options), counts);
     try {
-      return await this.inWindows(inService, () => windows.advance());
+      return await this.inSteps(async () => {
+        if (windows.counting) return this.current(inService) ? windows.countHeld() : undefined;
+        return this.held(inService, () => windows.advance());
+      });
     } finally {
       await windows.close();
     }
   }
 
   /**
-   * Advance a copy in windows, one lock hold at a time with a pause between, to its end. A window the store times out
-   * on goes again in the next hold, after a wait ({@link retries}), from where it began. `false` when the row moved on.
+   * Take the steps of one member graph's copy, with a pause between, until one returns `true`, for its end. A step the
+   * store times out on goes again, after a wait ({@link retries}). `false` when one returns `undefined`: the row moved on.
    */
-  private async inWindows(inService: () => boolean, advance: () => Promise<boolean>): Promise<boolean> {
+  private async inSteps(step: () => Promise<boolean | undefined>): Promise<boolean> {
     for (let attempt = 1; ;) {
       const began = performance.now();
       let copied: boolean | undefined;
       try {
-        copied = await this.held(inService, advance);
+        copied = await step();
       } catch (error) {
         this.trace.more({ send: [attempt, this.batching.batchAttempts] });
         if (!(await this.retries(error, attempt))) throw error;
@@ -724,7 +720,12 @@ class ReadGraphJob extends ReadGraphLifecycle {
 
   /** One lock hold, while the row is still the job's: `undefined` when it is not. */
   private held<T>(inService: () => boolean, work: () => Promise<T>): Promise<T | undefined> {
-    return this.locked(async () => (this.restarted() || !inService() ? undefined : work()));
+    return this.locked(async () => (this.current(inService) ? work() : undefined));
+  }
+
+  /** Whether the row is still the job's, over a store that did not go back to an earlier state. */
+  private current(inService: () => boolean): boolean {
+    return !this.restarted() && inService();
   }
 
   /**
@@ -737,7 +738,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
   async publish(row: ReadGraphStateRow, inService: () => boolean): Promise<ReadGraphJobResult> {
     const key = parseReadGraphIri(this.readGraph);
     const published = await this.locked(async () => {
-      if (this.restarted() || !inService() || (key !== undefined && isHeldReadGraph(this.runtime, key))) return { lost: true as const };
+      if (!this.current(inService) || (key !== undefined && isHeldReadGraph(this.runtime, key))) return { lost: true as const };
       const stored = await this.transition(row, { kind: 'publish-ready' });
       if (!this.restarted()) {
         if (stored?.state === 'ready') await this.forgetProgress();

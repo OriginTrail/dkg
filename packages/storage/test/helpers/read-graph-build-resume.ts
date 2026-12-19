@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { ReadGraphKey } from '@origintrail-official/dkg-core';
 import { BlazegraphStore } from '../../src/adapters/blazegraph.js';
@@ -7,6 +8,7 @@ import { BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint
 import { guardReadGraphPartition } from '../../src/read-graph-partition-store.js';
 import { readGraphCapabilitiesOf, streamingAdapterOf, type ReadGraphStreamingAdapter } from '../../src/read-graph/adapter-contract.js';
 import { READ_GRAPH_BUILD_PROGRESS_PREDICATE, readStoredReadGraphBuildProgress } from '../../src/read-graph/build-progress.js';
+import { COUNT_TIMEOUT_MS } from '../../src/read-graph/member-window-copy.js';
 import { wrapReadGraphLayer } from '../../src/read-graph/read-graph-store.js';
 import { buildReadGraph, markReadGraphDirty, readStoredReadGraphRow, type ReadGraphJobContext } from '../../src/read-graph/rebuild.js';
 import { servingReadGraphGeneration } from '../../src/read-graph/state.js';
@@ -332,62 +334,131 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
 
     /**
      * `/r12`, past the copy budget, copied from one streamed read, the end of whose copy the store times out on
-     * `timeouts` times: what the copy records, and the least deadline each count asks for.
+     * `timeouts` times: how long each count may take, and what happens while the next one is on its way.
      */
     const countTimingOut = async (timeouts: number) => {
       // On the embedded store from one streamed read, as Blazegraph reads; on Blazegraph as its adapter reads.
       const opened = await open(22, backend === 'oxigraph' ? 'streamed' : 'own');
-      const { fixture, adapter, extra } = opened;
+      const { fixture, adapter, context, extra } = opened;
       const read = watchRestarts(adapter, extra[2]!, 6);
       const count = readGraphHeldTripleCount(fixture.readGraphs.wholeVm, extra[2]!);
       const query = adapter.query.bind(adapter);
-      const counts = { deadlines: [] as Array<number | undefined>, timeouts };
-      adapter.query = (sparql, options) => {
+      const counts: { readonly timeoutsMs: Array<number | undefined>; timeouts: number; during?: () => Promise<unknown> } = { timeoutsMs: [], timeouts };
+      adapter.query = async (sparql, options) => {
         if (sparql !== count) return query(sparql, options);
-        counts.deadlines.push(options?.minTimeoutMs);
+        counts.timeoutsMs.push(options?.minTimeoutMs);
+        const during = counts.during;
+        counts.during = undefined;
+        // What takes the read graph's lock ends here only while the count does not hold it.
+        if (during) await Promise.race([during(), sleep(20_000, undefined, { ref: false }).then(() => { throw new Error('The count held the lock'); })]);
         if (counts.timeouts === 0) return query(sparql, options);
         counts.timeouts -= 1;
-        return Promise.reject(new StoreOperationTimeoutError({ backend, operation: 'query', outcome: 'indeterminate' }));
+        throw new StoreOperationTimeoutError({ backend, operation: 'query', outcome: 'indeterminate' });
       };
-      return { opened, read, counts, batching: { ...opened.context.batching, triplesPerCopy: 6 } };
+      return { opened, read, counts, build: () => buildReadGraph({ ...context, batching: { ...context.batching, triplesPerCopy: 6 } }, opened.vm) };
     };
 
-    it('counts the end of a copy from one streamed read again alone when the count times out, longer each time, and leaves a later build only the count', async () => {
+    it('counts the end of a copy from one streamed read again alone when the count times out, and leaves a later build only the count', async () => {
       // Five counts time out at most: a copy that read the graph again after each would end with the sixth.
-      const { opened, read, counts, batching } = await countTimingOut(5);
-      const { fixture, adapter, context, extra, vm } = opened;
+      const { opened, read, counts, build } = await countTimingOut(5);
+      const { fixture, adapter, store, copies, extra, vm } = opened;
+      const { wholeVm } = fixture.readGraphs;
       try {
-        await expect(buildReadGraph({ ...context, batching }, vm)).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
-        // Three counts in all, as the batching allows, after one read of the graph, each with twice the deadline: the
-        // read handed out 24 triples, for the least deadline of 1 ms the store's own outlasts.
-        expect(counts.deadlines).toEqual([1, 2, 4]);
+        // The count due is on record while the first count is still on its way, after the graphs copied before it.
+        const due = { constants: 2, after: extra[1], counting: extra[2] };
+        counts.during = async () => expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject(due);
+        await expect(build()).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+        expect(counts.during, 'the first count').toBeUndefined();
+        // Three counts in all, as the batching allows, after one read of the graph, each with the longer time.
+        expect(counts.timeoutsMs).toEqual([COUNT_TIMEOUT_MS, COUNT_TIMEOUT_MS, COUNT_TIMEOUT_MS]);
         expect(read.restarts).toBe(0);
-        // The record names the count due after the graphs copied before it.
-        expect(await readStoredReadGraphBuildProgress(adapter, fixture.readGraphs.wholeVm)).toMatchObject({
-          constants: 2, after: extra[1], counting: { graph: extra[2], triples: 24 },
-        });
+        expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject(due);
+
+        // A graph that joins meanwhile, before the one to count, is copied first, and its record still names the count.
+        const between = `${extra[1]}a`;
+        await store.insert([q('urn:s:between', '"between"', between)]);
         counts.timeouts = 0;
-        // The next build counts, from the first deadline again, and reads the graph no more.
-        expect(await buildReadGraph({ ...context, batching }, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
-        expect(counts.deadlines).toEqual([1, 2, 4, 1]);
+        copies.records.length = 0;
+        counts.during = async () => expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject({ ...due, after: between });
+        expect(await build()).toMatchObject({ outcome: 'done', resumed: 6, row: { state: 'ready' } });
+        expect(counts.timeoutsMs).toHaveLength(4);
         expect(read.restarts).toBe(0);
+        // Once counted, the graph is copied, and no count is due.
+        expect(copies.records.at(-1)).not.toContain('v2-count');
         await expectEqualToMembers(opened, vm, fixture.registry, 'after the count went through');
       } finally { await opened.close(); }
     }, 180_000);
 
     it('reads the graph again when the count a later build took up falls short, as after a first start', async () => {
-      const { opened, read, counts, batching } = await countTimingOut(3);
-      const { fixture, adapter, context, vm } = opened;
+      const { opened, read, counts, build } = await countTimingOut(3);
+      const { fixture, adapter, vm } = opened;
       try {
-        await expect(buildReadGraph({ ...context, batching }, vm)).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+        await expect(build()).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
         // Below the layer, the read graph loses a triple of the graph whose count is due, as a read cut short leaves out.
         await adapter.delete([q('urn:s:big0', '"b0"', fixture.readGraphs.wholeVm)]);
-        expect(await buildReadGraph({ ...context, batching }, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        expect(await build()).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
         // The count fell short, the graph was read again, and its end counted again.
-        expect(counts.deadlines).toEqual([1, 2, 4, 1, 1]);
+        expect(counts.timeoutsMs).toHaveLength(5);
         expect(read.restarts).toBe(1);
         expect(await readStoredReadGraphBuildProgress(adapter, fixture.readGraphs.wholeVm)).toBeUndefined();
         await expectEqualToMembers(opened, vm, fixture.registry, 'after the graph was read again');
+      } finally { await opened.close(); }
+    }, 180_000);
+
+    it('counts without the lock: writes to member graphs land while the count is on its way, and the build ends with them', async () => {
+      const { opened, read, counts, build } = await countTimingOut(0);
+      const { fixture, store, extra, vm } = opened;
+      try {
+        // To the graph it counts, to one it copied, and to one it has yet to copy.
+        counts.during = async () => {
+          await store.insert([2, 0, 5].map((graph) => q('urn:s:meanwhile', `"in ${graph}"`, extra[graph]!)));
+          await store.delete([q('urn:s:big1', '"b1"', extra[2]!)]);
+        };
+        expect(await build()).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        expect(counts.timeoutsMs).toHaveLength(1);
+        expect(read.restarts).toBe(0);
+        await expectEqualToMembers(opened, vm, fixture.registry, 'after writes during the count');
+      } finally { await opened.close(); }
+    }, 180_000);
+
+    it('publishes nothing when the row moved on while the build counted, and the next build starts over', async () => {
+      const { opened, counts, build } = await countTimingOut(0);
+      const { fixture, adapter, context, copies, order, vm } = opened;
+      const { wholeVm } = fixture.readGraphs;
+      try {
+        counts.during = () => markReadGraphDirty(context, wholeVm);
+        expect(await build()).toMatchObject({ outcome: 'lost', row: { state: 'dirty' } });
+        expect((await readStoredReadGraphRow(adapter, wholeVm)).row?.state).toBe('dirty');
+        // Nothing after the graph it counted was copied under the row that moved on.
+        expect(copies.batches.flat()).toEqual(order.slice(0, 6));
+        copies.batches.length = 0;
+        const rebuilt = await build();
+        expect(rebuilt).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        expect(rebuilt.resumed).toBeUndefined();
+        await expectEqualToMembers(opened, vm, fixture.registry, 'after the build started over');
+      } finally { await opened.close(); }
+    }, 180_000);
+
+    it('ends as overtaken, not as a failed copy, when the count of its last start falls short under a row that moved on', async () => {
+      const { opened, read, counts, build } = await countTimingOut(3);
+      const { fixture, adapter, context, vm } = opened;
+      const { wholeVm } = fixture.readGraphs;
+      const lost = q('urn:s:big0', '"b0"', wholeVm);
+      try {
+        await expect(build()).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+        // The count left due falls short, and so does the one after the second read, once the row moved on.
+        await adapter.delete([lost]);
+        counts.during = async () => {
+          counts.during = async () => {
+            await markReadGraphDirty(context, wholeVm);
+            await adapter.delete([lost]);
+          };
+        };
+        expect(await build()).toMatchObject({ outcome: 'lost', row: { state: 'dirty' } });
+        expect(counts.timeoutsMs).toHaveLength(5);
+        expect(read.restarts).toBe(1);
+        expect(await build()).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        await expectEqualToMembers(opened, vm, fixture.registry, 'after the build started over');
       } finally { await opened.close(); }
     }, 180_000);
 

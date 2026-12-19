@@ -312,7 +312,7 @@ describe('BlazegraphStore (mocked HTTP)', () => {
   );
 
   it('gives a read the longer deadline its caller asks for, on the client and on the server', async () => {
-    // The count that ends a read-graph copy of a large member graph asks for a deadline that grows with the graph.
+    // As the count that ends a read-graph copy of a large member graph does.
     setFetch(async () => ({
       ok: true,
       status: 200,
@@ -328,11 +328,40 @@ describe('BlazegraphStore (mocked HTTP)', () => {
     };
     await expect(s.query('SELECT ?s WHERE { ?s ?p ?o }', { minTimeoutMs: 10_000 })).resolves.toMatchObject({ type: 'bindings' });
     expect(sent()).toBe(15_000);
+    // A read within a query read admission has the admission's, whatever it asks for itself.
+    await expect(s.withQueryReadAdmission(() => s.query('SELECT ?s WHERE { ?s ?p ?o }', { minTimeoutMs: 20_000 }), { minTimeoutMs: 10_000 }))
+      .resolves.toMatchObject({ type: 'bindings' });
+    expect(sent()).toBe(15_000);
     // A shorter one, or one that is no whole number of milliseconds, leaves the store's.
     for (const minTimeoutMs of [5, 1.5, Number.NaN, -1]) {
       await expect(s.query('SELECT ?s WHERE { ?s ?p ?o }', { minTimeoutMs }), String(minTimeoutMs))
         .rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT', timeoutMs: 20 });
       expect(sent()).toBe(5_020);
+    }
+  });
+
+  it.each(['before its answer', 'within its answer'])('ends a read that stalls %s at the longer deadline its caller asks for', async (stall) => {
+    vi.useFakeTimers();
+    try {
+      setFetch(async (_url, init) => {
+        const stalled = new Promise<never>((_resolve, reject) => {
+          init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason as Error), { once: true });
+        });
+        return stall === 'before its answer' ? stalled : { ok: true, status: 200, text: () => stalled } as unknown as Response;
+      });
+      const s = new BlazegraphStore(baseUrl, { timeout: 20 });
+      const settled = vi.fn();
+      const read = s.query('SELECT ?s WHERE { ?s ?p ?o }', { minTimeoutMs: 10_000 });
+      void read.then(settled, settled);
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(settled).not.toHaveBeenCalled();
+      expect(fetchCalls[0]![1]!.signal!.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledOnce();
+      await expect(read).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT', timeoutMs: 10_000 });
+      expect(fetchCalls[0]![1]!.signal!.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
     }
   });
 

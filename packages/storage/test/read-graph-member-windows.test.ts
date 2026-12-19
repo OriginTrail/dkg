@@ -8,7 +8,6 @@ import {
   spreadKeysNotDone,
   type MemberTriple,
 } from '../src/read-graph/member-windows.js';
-import { readGraphCountDeadlineMs } from '../src/read-graph/member-window-copy.js';
 import type { ReadGraphCopyKeys } from '../src/read-graph/statements.js';
 import { propertyOptions } from '../../../scripts/testing/property-options.js';
 
@@ -129,15 +128,5 @@ describe('read-graph member windows', () => {
       expect([...copied].sort()).toEqual(graph.map((row) => row.join(' ')).sort());
       for (const { exact } of windows) expect(exact.length).toBeLessThanOrEqual(size);
     }), propertyOptions());
-  });
-});
-
-describe('the deadline of the count that ends a copy from one streamed read', () => {
-  it('grows with the triples the read handed out, doubles with each attempt, and stays short of five minutes', () => {
-    // 10 s per million triples: about 100 s for a member graph of ten million.
-    expect([1, 2, 3, 4].map((attempt) => readGraphCountDeadlineMs(9_951_951, attempt))).toEqual([99_520, 199_040, 280_000, 280_000]);
-    expect(readGraphCountDeadlineMs(50_001, 1)).toBe(501);
-    expect(readGraphCountDeadlineMs(0, 1)).toBe(0);
-    expect(readGraphCountDeadlineMs(100_000_000, 1)).toBe(280_000);
   });
 });
