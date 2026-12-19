@@ -713,7 +713,7 @@ describe('a start-up after a build an earlier process left', () => {
       async longSelect(sparql, options) {
         if (sparql === readGraphHeldTripleCount(wholeVm, big)) asked.push('count');
         if (ends) throw new Error('the process ends');
-        return longSelect(sparql, options);
+        return longSelect!(sparql, options);
       },
     };
     Object.assign(adapter, watched);

@@ -645,7 +645,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
 
   /** One SELECT that may take minutes before it answers, admitted like any read, which gives its slot back once it is sent. */
   longSelect(sparql: string, options?: QueryOptions): Promise<SelectResult> {
-    return readBlazegraphLongSelect(this.selectRequest(sparql, options), this.operationTimeoutMs);
+    return readBlazegraphLongSelect(this.selectRequest(sparql, options));
   }
 
   private selectRequest(sparql: string, options: QueryOptions | undefined): BlazegraphSelectRequest {

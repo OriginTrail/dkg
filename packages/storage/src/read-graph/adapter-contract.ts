@@ -194,25 +194,23 @@ export interface SelectRowStream {
   cancel(): Promise<void>;
 }
 
-/**
- * The reads of an adapter that declares `memberPages: 'stream'`. Each answers from one state of the store, whatever
- * writes land while it runs, and no other request waits for it meanwhile: it is admitted like any read, and then holds
- * none of the store's slots.
- */
+/** The reads of an adapter that declares `memberPages: 'stream'`, each admitted like any read of the store. */
 export interface ReadGraphStreamingAdapter {
-  /** One SELECT, its rows streamed. Its slot is free once the store answers. */
+  /** One SELECT, its rows streamed. */
   streamSelect(sparql: string, options?: QueryOptions): Promise<SelectRowStream>;
   /**
-   * One SELECT that may take minutes before it answers, read whole, as the count that ends a copy from a streamed read:
-   * its slot is free once it is sent, and it may take longer than the store gives one operation.
+   * One SELECT that may take minutes before it answers, read whole: the count that ends a copy from a streamed read. It
+   * answers from one state of the store, whatever writes land while it runs, and no other request waits for it: once it
+   * is sent it holds none of the store's slots, so it may take longer than the store gives one operation. Absent, the
+   * count is an ordinary `query` under the read graph's lock, for which the writes to its members wait.
    */
-  longSelect(sparql: string, options?: QueryOptions): Promise<SelectResult>;
+  longSelect?(sparql: string, options?: QueryOptions): Promise<SelectResult>;
 }
 
 /** The streamed reads of a store object, or `undefined` when it has none. */
 export function streamingAdapterOf(store: unknown): ReadGraphStreamingAdapter | undefined {
-  const reads = typeof store === 'object' && store !== null ? store as Partial<ReadGraphStreamingAdapter> : undefined;
-  return typeof reads?.streamSelect === 'function' && typeof reads.longSelect === 'function' ? reads as ReadGraphStreamingAdapter : undefined;
+  return typeof store === 'object' && store !== null && typeof (store as Partial<ReadGraphStreamingAdapter>).streamSelect === 'function'
+    ? store as ReadGraphStreamingAdapter : undefined;
 }
 
 /** An adapter that declares its read-graph capabilities. */

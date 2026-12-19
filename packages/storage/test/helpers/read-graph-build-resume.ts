@@ -17,6 +17,7 @@ import { StoreOperationTimeoutError } from '../../src/store-operation-timeout.js
 import { StorePriorityScheduler, StoreSchedulerBusyError } from '../../src/store-priority-scheduler.js';
 import type { TripleStoreConfig } from '../../src/triple-store-composition.js';
 import type { TripleStore } from '../../src/triple-store.js';
+import { runsOnBlazegraph, untilRunsOnBlazegraph } from './blazegraph-running-queries.js';
 import { IDENTITY, expectEqualToMembers, memberData, streamAsBlazegraphDoes } from './read-graph-builder-qualification.js';
 import { AGENT, layerFixture, q } from './read-graph-layer-conformance.js';
 
@@ -122,12 +123,12 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
      * A fresh context graph with ten more verifiable-memory graphs, over a fresh embedded store or the shared Blazegraph
      * namespace. Its whole verifiable-memory read graph copies one member graph per batch: the root and the `code`
      * sub-graph first, then `/1`, `/2`, `/r10` … `/r19` and the sub-graph's `/3`, and records its progress after each.
-     * With `large`, `/r12` holds that many triples more, two of them with a blank node, for a copy in windows. `reads`
-     * says how the copy reads a member graph to take windows from, as in the builder's qualification: as the adapter
-     * declares, in one streamed read as Blazegraph does, or not at all. `slots` are the store's on Blazegraph: four, as a
-     * node with four CPUs or more has by default, on a runner with fewer too.
+     * With `large`, `/r12` holds that many triples more, two of them with a blank node, for a copy in windows; so does the
+     * root in its place, with `at`. `reads` says how the copy reads a member graph to take windows from, as in the
+     * builder's qualification: as the adapter declares, in one streamed read as Blazegraph does, or not at all. `slots`
+     * are the store's on Blazegraph: four, as a node with four CPUs or more has by default, on a runner with fewer too.
      */
-    const open = async (large = 0, reads: 'own' | 'streamed' | 'generic' = 'own', slots = 4) => {
+    const open = async (large = 0, reads: 'own' | 'streamed' | 'generic' = 'own', { slots = 4, at = 'r12' as 'r12' | 'root' } = {}) => {
       const fixture = layerFixture(`${run}-${sequence += 1}`);
       const adapter: TripleStore = shared
         ? new BlazegraphStore(shared.url, { timeout: 120_000, scheduler: new StorePriorityScheduler({ maxConcurrent: slots }) }) : new OxigraphStore();
@@ -144,16 +145,17 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         store, batching: { graphsPerBatch: 1, maxGraphsPerBatch: 1, pauseRatio: 0, checkpointMs: 0, retryDelayMs: 1, batchAttempts: 3 },
       };
       const extra = Array.from({ length: 10 }, (_, i) => `${fixture.root}/_verifiable_memory/${AGENT}/r${10 + i}`);
+      const big = at === 'root' ? fixture.root : extra[2]!;
       const bulk = large === 0 ? [] : [
-        ...Array.from({ length: large - 2 }, (_, i) => q(`urn:s:big${i}`, `"b${i}"`, extra[2]!)),
-        { subject: '_:held', predicate: 'urn:p:blank', object: '"blank"', graph: extra[2]! },
-        { subject: 'urn:s:holder', predicate: 'urn:p:blank', object: '_:held', graph: extra[2]! },
+        ...Array.from({ length: large - 2 }, (_, i) => q(`urn:s:big${i}`, `"b${i}"`, big)),
+        { subject: '_:held', predicate: 'urn:p:blank', object: '"blank"', graph: big },
+        { subject: 'urn:s:holder', predicate: 'urn:p:blank', object: '_:held', graph: big },
       ];
       await adapter.insert([...fixture.facts, ...memberData(fixture), ...extra.flatMap((graph, i) => [q('urn:s:shared', '"both"', graph), q(`urn:s:r${i}`, `"r${i}"`, graph)]), ...bulk]);
       const listed = [`${fixture.root}/_verifiable_memory/${AGENT}/1`, `${fixture.root}/_verifiable_memory/${AGENT}/2`, ...extra, `${fixture.root}/code/_verifiable_memory/${AGENT}/3`];
       const order = [fixture.root, `${fixture.root}/code`, ...listed];
       const [vm] = fixture.keys as [ReadGraphKey];
-      return { fixture, adapter, layer, store, context, copies, extra, order, vm, close: () => adapter.close() };
+      return { fixture, adapter, layer, store, context, copies, extra, big, order, vm, close: () => adapter.close() };
     };
 
     it('goes on past the member graphs it copied, takes the writes made while it was stopped, and ends equal to its members', async () => {
@@ -336,18 +338,27 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
     }
 
     /**
-     * `/r12`, past the copy budget, copied from one streamed read, the end of whose copy the store times out on
-     * `timeouts` times: how many counts went out, and what happens before the next one does, or while it is on its way.
-     * Its answer waits for that, over HTTP with the request still in flight for the adapter.
+     * The same count in a query that does more: it joins `graph` with itself five times, three times over, which takes
+     * Blazegraph seconds. Under `marker`, its status page lists the query while it runs.
      */
-    const countTimingOut = async (timeouts: number, { checkpointMs = 0, slots = 4 } = {}) => {
+    const slowed = (count: string, graph: string, marker: string): string => {
+      const joined = Array.from({ length: 5 }, (_, i) => `GRAPH <${graph}> { ?s${i} ?p${i} ?o${i} }`).join(' ');
+      return count.replace(/\}\s*$/, `{ SELECT (COUNT(*) AS ?${marker}) WHERE { VALUES ?round { 1 2 3 } ${joined} } }\n}`);
+    };
+
+    /**
+     * `/r12`, or the root, past the copy budget, copied from one streamed read, the end of whose copy the store times out
+     * on `timeouts` times: how many counts went out, and what happens before the next one does, or while it is on its
+     * way. Its answer waits for that; on Blazegraph the store is still at work on it when that has ended.
+     */
+    const countTimingOut = async (timeouts: number, { checkpointMs = 0, ...fixed }: { checkpointMs?: number; slots?: number; at?: 'r12' | 'root' } = {}) => {
       // On the embedded store from one streamed read, as Blazegraph reads; on Blazegraph as its adapter reads.
-      const opened = await open(22, backend === 'oxigraph' ? 'streamed' : 'own', slots);
-      const { fixture, adapter, context, extra } = opened;
-      const read = watchRestarts(adapter, extra[2]!, 6);
-      const count = readGraphHeldTripleCount(fixture.readGraphs.wholeVm, extra[2]!);
+      const opened = await open(22, backend === 'oxigraph' ? 'streamed' : 'own', fixed);
+      const { fixture, adapter, context, big } = opened;
+      const read = watchRestarts(adapter, big, 6);
+      const count = readGraphHeldTripleCount(fixture.readGraphs.wholeVm, big);
       const streaming = adapter as TripleStore & ReadGraphStreamingAdapter;
-      const longSelect = streaming.longSelect.bind(adapter);
+      const longSelect = streaming.longSelect!.bind(adapter);
       type Hook = () => Promise<unknown>;
       const counts: { sent: number; timeouts: number; before?: Hook; during?: Hook } = { sent: 0, timeouts };
       const run = async (when: 'before' | 'during') => {
@@ -365,20 +376,18 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
           await run('during');
           throw new StoreOperationTimeoutError({ backend, operation: 'query', outcome: 'indeterminate' });
         }
-        if (backend === 'oxigraph') {
+        if (counts.during === undefined || shared === undefined) {
           const answer = longSelect(sparql, options);
           await run('during');
           return answer;
         }
-        const send = globalThis.fetch;
-        globalThis.fetch = async (input, init) => {
-          const response = await send(input, init);
-          if (init?.body === count) await run('during');
-          return response;
-        };
-        try {
-          return await longSelect(sparql, options);
-        } finally { globalThis.fetch = send; }
+        const marker = `slow${randomUUID().replaceAll('-', '')}`;
+        const answer = longSelect(slowed(sparql, big, marker), options);
+        answer.catch(() => undefined);
+        await untilRunsOnBlazegraph(shared.url, marker);
+        await run('during');
+        expect(await runsOnBlazegraph(shared.url, marker), 'the count still runs on the server').toBe(true);
+        return answer;
       };
       const windowed = { ...context, batching: { ...context.batching, triplesPerCopy: 6, checkpointMs } };
       return { opened, read, counts, windowed, build: () => buildReadGraph(windowed, opened.vm) };
@@ -411,6 +420,25 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         // Once counted, the graph is copied, and no count is due.
         expect(copies.records.at(-1)).not.toContain('v2-count');
         await expectEqualToMembers(opened, vm, fixture.registry, 'after the count went through');
+      } finally { await opened.close(); }
+    }, 180_000);
+
+    it('leaves a later build only the count of a constant graph too, before any listed graph is copied', async () => {
+      const { opened, read, counts, build } = await countTimingOut(1, { at: 'root' });
+      const { fixture, adapter, copies, order, vm } = opened;
+      try {
+        await expect(build()).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+        const due = (await readStoredReadGraphBuildProgress(adapter, fixture.readGraphs.wholeVm))!;
+        expect(due).toMatchObject({ constants: 0, counting: fixture.root });
+        expect(due.after).toBeUndefined();
+        copies.batches.length = 0;
+        copies.windows.length = 0;
+        expect(await build()).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        expect([counts.sent, read.restarts]).toEqual([2, 0]);
+        // Every graph after the root, once, and no window of the root.
+        expect(copies.windows).toEqual([]);
+        expect(copies.batches.flat()).toEqual(order.slice(1));
+        await expectEqualToMembers(opened, vm, fixture.registry, 'after the count of the root went through');
       } finally { await opened.close(); }
     }, 180_000);
 
