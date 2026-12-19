@@ -540,7 +540,7 @@ describe('a read-graph build whose request expires in the store queue', () => {
     const { adapter, context, big, store, vm, wholeVm } = await open(22, 'streamed');
     const streamSelect = streamingAdapterOf(adapter)!.streamSelect.bind(adapter);
     const seen = { opened: 0, read: 0, windows: 0 };
-    const opening: ReadGraphStreamingAdapter = {
+    const opening: Pick<ReadGraphStreamingAdapter, 'streamSelect'> = {
       async streamSelect(sparql, options) {
         if (sparql !== readGraphMemberStreamQuery(big)) return streamSelect(sparql, options);
         if ((seen.opened += 1) === 1) throw expired('query');

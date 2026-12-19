@@ -400,7 +400,8 @@ class ReadGraphJob extends ReadGraphLifecycle {
       try {
         return await this.holdsTriple();
       } catch (error) {
-        if (this.kind !== 'build' || !expiredInStoreQueue(error) || !(await this.retries(error, attempt))) throw error;
+        const unsent = expiredInStoreQueue(error) && isStoreOperationNotStarted(error, 'query');
+        if (this.kind !== 'build' || !unsent || !(await this.retries(error, attempt))) throw error;
       }
     }
   }
