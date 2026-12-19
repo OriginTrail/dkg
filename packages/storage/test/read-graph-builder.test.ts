@@ -1116,7 +1116,10 @@ describe('installing the working-memory identity rule', () => {
   it('reaches a first build at any point: what serves after it holds only the drafts its agent owns then', async () => {
     const first = { defaultAgentAddress: AGENT, peerId: 'peer-1' };
     const second = { defaultAgentAddress: `0x${'cd'.repeat(20)}`, peerId: 'peer-1' };
-    for (let at = 1, looks = 1; at <= looks; at += 1) {
+    let at = 0;
+    // The last round is a build that ends before look number `at`.
+    for (let reached = true; reached;) {
+      at += 1;
       const { adapter, fixture, layer, context } = await open();
       const working = fixture.keys.find((key) => key.layer === MemoryLayer.WorkingMemory)!;
       // A draft written under the peer ID: AGENT owns it under the first identity, and no longer under the second.
@@ -1133,13 +1136,13 @@ describe('installing the working-memory identity rule', () => {
       };
       await buildReadGraph(context, working);
       registries.get = look;
-      looks = taken;
-      expect(installing, `look ${at}`).toBeDefined();
+      reached = installing !== undefined;
       await installing;
       if (servingReadGraphGeneration(layer.runtime.mirror.get(readGraphIri(working))) !== undefined) await expectUnion(adapter, layer, fixture, working);
       expect(await buildReadGraph(context, working), `look ${at}`).toMatchObject({ row: { state: 'ready' } });
       await expectUnion(adapter, layer, fixture, working);
     }
+    expect(at).toBeGreaterThan(2);
   });
 
   it('holds working-memory read graphs while the record of the identity before cannot be reached, as while it cannot be removed', async () => {
