@@ -15,7 +15,7 @@
  * closes a connection that waits longer than its idle timeout, 30 s, and the
  * read then fails as cut short, so a reader takes each batch well within that.
  *
- * The count that ends such a copy takes minutes before it answers
+ * The count that ends such a copy can take minutes before it answers
  * ({@link readBlazegraphLongSelect}). It gives its slot back once it is sent,
  * and has a deadline of its own: background work has one slot, which on a node
  * with two or three CPUs all work but acknowledgements shares, and a write
@@ -38,15 +38,15 @@ import { SPARQL_QUERY_CONTENT_TYPE } from './sparql-content-types.js';
 
 /** The server's bound on one streamed read: far past any copy, it stops only a read whose client is gone. */
 const STREAM_SERVER_DEADLINE_MS = 6 * 60 * 60 * 1000;
-/** The server's bound on a read with a deadline of its own, past that deadline: it too stops only a read whose client is gone. */
-const SERVER_DEADLINE_SLACK_MS = 5_000;
-/** The time a long read may take, where the store gives one operation less. Short of the five minutes in which Node's fetch wants an answer to begin. */
+/** The time a long read may take from when it is sent: short of the five minutes in which Node's fetch wants an answer to begin. */
 export const LONG_SELECT_TIMEOUT_MS = 280_000;
+/** The server's bound on a long read, past its own deadline: it too stops only a read whose client is gone. */
+const LONG_SELECT_SERVER_DEADLINE_MS = LONG_SELECT_TIMEOUT_MS + 5_000;
 /** Rows of a long read taken at a time. */
 const LONG_SELECT_BATCH = 1_000;
 const JSON_RESULTS = 'application/sparql-results+json';
 
-/** What the adapter lends a read: its endpoint, and its admission of a read, with the admitted signal. */
+/** What the adapter lends a read: its endpoint, and its admission of a read, whose slot is held until what it runs returns. */
 export interface BlazegraphSelectRequest {
   readonly url: string;
   readonly sparql: string;
@@ -54,54 +54,42 @@ export interface BlazegraphSelectRequest {
   readonly signal?: AbortSignal;
 }
 
-/**
- * Send the SELECT and wait for the store's answer to begin; the rows are read through the returned stream. With
- * `deadlineMs`, the slot goes back once the request is sent, and the read ends with a store timeout when it has not
- * ended that long after.
- */
-export async function openBlazegraphSelectStream(request: BlazegraphSelectRequest, deadlineMs?: number): Promise<SelectRowStream> {
-  const { url, id } = blazegraphUpdateRequest(request.url);
-  const controller = new AbortController();
-  const stop = () => controller.abort(request.signal?.reason);
-  request.signal?.addEventListener('abort', stop, { once: true });
-  const asked = performance.now();
-  /** When the request went out; until then there is nothing to cancel. */
-  let sent: number | undefined;
-  let deadline: ReturnType<typeof setTimeout> | undefined;
-  let settled = false;
-  const settle = () => {
-    settled = true;
-    clearTimeout(deadline);
-    request.signal?.removeEventListener('abort', stop);
-  };
-  const cancel = async (): Promise<StoreUpdateCancel | undefined> => {
-    if (settled) return undefined;
-    settle();
-    controller.abort();
-    return sent === undefined ? undefined : cancelBlazegraphUpdate(request.url, id);
-  };
-  const fail = async (error: unknown): Promise<never> => {
-    const ranMs = sent === undefined ? undefined : Math.round(performance.now() - sent);
-    const cancelled = await cancel();
-    // The scheduler notes a request that fails while it holds its slot; this one gave it back (`../store-request-failure.ts`).
-    if (deadlineMs !== undefined && sent !== undefined) {
-      noteStoreRequestFailure(error, { storeOperation: 'query', queuedMs: Math.round(sent - asked), ranMs, queryId: id, cancel: cancelled });
-    }
-    throw error;
-  };
-  const send = async (): Promise<Response> => {
-    sent = performance.now();
-    const answer = await fetch(url, {
+/** One SELECT on its way to the store: it ends with its rows read, or with the caller's abort, {@link abort} or {@link cancel}. */
+class BlazegraphSelect {
+  private readonly endpoint: { readonly url: string; readonly id: string };
+  private readonly controller = new AbortController();
+  private readonly stop = () => this.abort(this.request.signal?.reason);
+  private settled = false;
+  /** When the request went out; until then the store has nothing to cancel. */
+  private sentAt: number | undefined;
+
+  constructor(private readonly request: BlazegraphSelectRequest, private readonly serverDeadlineMs: number) {
+    this.endpoint = blazegraphUpdateRequest(request.url);
+    request.signal?.addEventListener('abort', this.stop, { once: true });
+  }
+
+  /** The ID the store knows the query by, and when it was sent. */
+  get sent(): { readonly queryId: string; readonly at: number } | undefined {
+    return this.sentAt === undefined ? undefined : { queryId: this.endpoint.id, at: this.sentAt };
+  }
+
+  abort(reason: unknown): void {
+    this.controller.abort(reason);
+  }
+
+  /** Send the SELECT, and wait for the store's answer to begin. */
+  async send(): Promise<Response> {
+    this.sentAt = performance.now();
+    const answer = await fetch(this.endpoint.url, {
       method: 'POST',
-      headers: {
-        'Content-Type': SPARQL_QUERY_CONTENT_TYPE, Accept: JSON_RESULTS,
-        'X-BIGDATA-MAX-QUERY-MILLIS': String(deadlineMs === undefined ? STREAM_SERVER_DEADLINE_MS : deadlineMs + SERVER_DEADLINE_SLACK_MS),
-      },
-      body: request.sparql,
-      signal: controller.signal,
+      headers: { 'Content-Type': SPARQL_QUERY_CONTENT_TYPE, Accept: JSON_RESULTS, 'X-BIGDATA-MAX-QUERY-MILLIS': String(this.serverDeadlineMs) },
+      body: this.request.sparql,
+      signal: this.controller.signal,
     });
     if (!answer.ok) {
       const text = await readResponseTextBounded(answer, 64 * 1024).catch(() => '');
+      // What ended the read is the failure, not the status of an answer that never came whole.
+      this.controller.signal.throwIfAborted();
       throw new StoreReadHttpResponseError(answer.status, `Blazegraph streamed query failed (${answer.status}): ${text.slice(0, 300)}`);
     }
     if (!(answer.headers.get('content-type') ?? '').toLowerCase().includes('json')) {
@@ -109,53 +97,86 @@ export async function openBlazegraphSelectStream(request: BlazegraphSelectReques
       throw new Error(`Blazegraph answered a streamed query with ${answer.headers.get('content-type') ?? 'no content type'}, not ${JSON_RESULTS}`);
     }
     return answer;
-  };
-  let response: Response;
-  try {
-    const { answer } = await request.admit(async (admitted) => {
-      if (deadlineMs !== undefined) {
-        deadline = setTimeout(() => controller.abort(timedOut(deadlineMs)), deadlineMs);
-        deadline.unref();
-        const answer = send();
-        // It is awaited below, unless the admission itself fails first.
-        answer.catch(() => undefined);
-        return { answer };
-      }
-      // Until the store answers, the admission's own deadline and abort stop the request; after it, only the reader.
-      const unadmitted = () => controller.abort(admitted.reason);
-      admitted.addEventListener('abort', unadmitted, { once: true });
-      try {
-        return { answer: await send() };
-      } finally {
-        admitted.removeEventListener('abort', unadmitted);
-      }
-    });
-    response = await answer;
-  } catch (error) {
-    return fail(error);
   }
+
+  /** Read the answer to its end, a batch of rows at a time. */
+  async read(answer: Response, batchSize: number, consume: (rows: Array<Record<string, string>>) => Promise<void>): Promise<number> {
+    const rows = await streamSparqlJsonSelectRows(answer, batchSize, consume);
+    this.settle();
+    return rows;
+  }
+
+  /** Stop the read, and ask the store to cancel the query. Nothing once the rows are all read. */
+  async cancel(): Promise<StoreUpdateCancel | undefined> {
+    if (this.settled) return undefined;
+    this.settle();
+    this.controller.abort();
+    return this.sentAt === undefined ? undefined : cancelBlazegraphUpdate(this.request.url, this.endpoint.id);
+  }
+
+  private settle(): void {
+    this.settled = true;
+    this.request.signal?.removeEventListener('abort', this.stop);
+  }
+}
+
+/** Send the SELECT, its slot held until the store's answer begins; the rows are read through the returned stream. */
+export async function openBlazegraphSelectStream(request: BlazegraphSelectRequest): Promise<SelectRowStream> {
+  const select = new BlazegraphSelect(request, STREAM_SERVER_DEADLINE_MS);
+  const orCancel = async <T>(work: Promise<T>): Promise<T> => {
+    try {
+      return await work;
+    } catch (error) {
+      await select.cancel();
+      throw error;
+    }
+  };
+  const answer = await orCancel(request.admit(async (admitted) => {
+    // Until the store answers, the admission's own deadline and abort stop the request; after it, only the reader.
+    const unadmitted = () => select.abort(admitted.reason);
+    admitted.addEventListener('abort', unadmitted, { once: true });
+    try {
+      return await select.send();
+    } finally {
+      admitted.removeEventListener('abort', unadmitted);
+    }
+  }));
   return {
-    async read(batchSize, consume) {
-      try {
-        const rows = await streamSparqlJsonSelectRows(response, batchSize, consume);
-        settle();
-        return rows;
-      } catch (error) {
-        return fail(error);
-      }
-    },
-    cancel: async () => { await cancel(); },
+    read: (batchSize, consume) => orCancel(select.read(answer, batchSize, consume)),
+    cancel: async () => { await select.cancel(); },
   };
 }
 
-function timedOut(timeoutMs: number): StoreOperationTimeoutError {
-  return new StoreOperationTimeoutError({ backend: 'blazegraph', operation: 'query', timeoutMs, outcome: 'indeterminate' });
-}
-
-/** One SELECT that may take minutes before it answers, read whole, within {@link LONG_SELECT_TIMEOUT_MS} or the store's own timeout, whichever is longer. */
-export async function readBlazegraphLongSelect(request: BlazegraphSelectRequest, storeTimeoutMs: number): Promise<SelectResult> {
-  const stream = await openBlazegraphSelectStream(request, Math.max(LONG_SELECT_TIMEOUT_MS, storeTimeoutMs));
-  const bindings: Array<Record<string, string>> = [];
-  await stream.read(LONG_SELECT_BATCH, async (rows) => { bindings.push(...rows); });
-  return { type: 'bindings', bindings };
+/**
+ * One SELECT that may take minutes before it answers, read whole. Its slot goes back once it is sent, and it ends with
+ * a store timeout where it has not ended {@link LONG_SELECT_TIMEOUT_MS} later, whatever the store gives one operation.
+ */
+export async function readBlazegraphLongSelect(request: BlazegraphSelectRequest): Promise<SelectResult> {
+  const select = new BlazegraphSelect(request, LONG_SELECT_SERVER_DEADLINE_MS);
+  const asked = performance.now();
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const { answer } = await request.admit(async () => {
+      deadline = setTimeout(() => select.abort(new StoreOperationTimeoutError({
+        backend: 'blazegraph', operation: 'query', timeoutMs: LONG_SELECT_TIMEOUT_MS, outcome: 'indeterminate',
+      })), LONG_SELECT_TIMEOUT_MS);
+      deadline.unref();
+      const answer = select.send();
+      // It is awaited below, without the slot, unless the admission itself fails first.
+      answer.catch(() => undefined);
+      return { answer };
+    });
+    const bindings: Array<Record<string, string>> = [];
+    await select.read(await answer, LONG_SELECT_BATCH, async (rows) => { bindings.push(...rows); });
+    return { type: 'bindings', bindings };
+  } catch (error) {
+    const { sent } = select;
+    const ranMs = sent && Math.round(performance.now() - sent.at);
+    const cancel = await select.cancel();
+    // The scheduler notes a request that fails while it holds its slot; this one gave it back (`../store-request-failure.ts`).
+    if (sent) noteStoreRequestFailure(error, { storeOperation: 'query', queuedMs: Math.round(sent.at - asked), ranMs, queryId: sent.queryId, cancel });
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+  }
 }

@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
-import { LONG_SELECT_TIMEOUT_MS, openBlazegraphSelectStream } from '../src/adapters/blazegraph-select-stream.js';
+import { LONG_SELECT_TIMEOUT_MS, openBlazegraphSelectStream, readBlazegraphLongSelect } from '../src/adapters/blazegraph-select-stream.js';
 import { getExternalStorePrioritySchedulerSnapshot, StorePriorityScheduler } from '../src/store-priority-scheduler.js';
 import { StoreReadHttpResponseError } from '../src/store-read-transport-failure.js';
 import { storeRequestFailureOf } from '../src/store-request-failure.js';
@@ -168,42 +168,56 @@ describe('Blazegraph streamed SELECT', () => {
     expect(seen).toEqual([]);
   });
 
-  it('reads a long SELECT whole, under a server deadline past its own or past the store\'s, whichever is longer', async () => {
+  it('reads a long SELECT whole, under a server deadline past its own', async () => {
     setFetch(() => json(answer(1_200)));
-    const bound = async (timeout: number) => {
-      const result = await new BlazegraphStore(URL_BASE, { timeout }).longSelect(SELECT);
-      expect(result).toEqual({ type: 'bindings', bindings: Array.from({ length: 1_200 }, (_, i) => ({ s: `urn:s${i}` })) });
-      const { url, init } = seen.at(-1)!;
-      expect(url).toMatch(new RegExp(`^${URL_BASE}\\?queryId=[0-9a-f-]{36}$`));
-      return Number((init!.headers as Record<string, string>)['X-BIGDATA-MAX-QUERY-MILLIS']);
-    };
-    expect([await bound(20), await bound(600_000)]).toEqual([285_000, 605_000]);
+    const result = await new BlazegraphStore(URL_BASE, { timeout: 20 }).longSelect(SELECT);
+    expect(result).toEqual({ type: 'bindings', bindings: Array.from({ length: 1_200 }, (_, i) => ({ s: `urn:s${i}` })) });
+    const [{ url, init }] = seen as [Seen];
+    expect(url).toMatch(new RegExp(`^${URL_BASE}\\?queryId=[0-9a-f-]{36}$`));
+    expect(init!.headers).toMatchObject({ 'X-BIGDATA-MAX-QUERY-MILLIS': '285000' });
     expect(cancels()).toEqual([]);
   });
 
-  it('gives the store slot of a long SELECT back once it is sent, so work that shares one slot with it goes on', async () => {
-    let finish: ((response: Response) => void) | undefined;
-    setFetch((request) => (request.init?.body === SELECT ? new Promise<Response>((resolve) => { finish = resolve; }) : new Response('')));
+  it('sends a long SELECT once a slot of the store is free, and gives the slot back at once, so work that shares it goes on', async () => {
+    const held = new Map<BodyInit | null | undefined, (response: Response) => void>();
+    const FIRST = 'INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> "first" } }';
+    setFetch((request) => ([SELECT, FIRST].includes(String(request.init?.body))
+      ? new Promise<Response>((resolve) => { held.set(request.init!.body, resolve); }) : new Response('')));
     // As on a node with two or three CPUs: one slot for acknowledgements, and one for all other work.
     const scheduler = new StorePriorityScheduler({ maxConcurrent: 2 });
     const store = new BlazegraphStore(URL_BASE, { scheduler });
+    const writing = store.update(FIRST);
+    await vi.waitFor(() => expect(held.has(FIRST)).toBe(true));
+    // It waits its turn behind the write that holds the slot.
     const reading = store.longSelect(SELECT, { priority: 'background' });
-    await vi.waitFor(() => expect(finish).toBeDefined());
+    await vi.waitFor(() => expect(scheduler.snapshot).toMatchObject({ normalInflight: 1, backgroundQueued: 1 }));
+    expect(held.has(SELECT)).toBe(false);
+    held.get(FIRST)!(new Response(''));
+    await writing;
+    await vi.waitFor(() => expect(held.has(SELECT)).toBe(true));
     await vi.waitFor(() => expect(scheduler.snapshot).toMatchObject({ normalInflight: 0, backgroundInflight: 0 }));
     const quad = { subject: 'urn:s', predicate: 'urn:p', object: '"o"', graph: 'urn:g' };
     await store.insert([quad]);
     await store.insert([quad], { priority: 'background' });
-    finish!(json(answer(1)));
+    held.get(SELECT)!(json(answer(1)));
     expect(await reading).toEqual({ type: 'bindings', bindings: [{ s: 'urn:s0' }] });
   });
 
-  it.each(['before its answer', 'within its answer'])('ends a long SELECT that stalls %s at its own deadline, cancels it, and notes how long it ran', async (stall) => {
+  it.each([
+    ['before its answer', 20],
+    ['within its answer', 600_000],
+    ['within the text of an error', 20],
+  ])('ends a long SELECT that stalls %s at its own deadline, with the store\'s at %i ms, cancels it, and notes how long it ran', async (stall, timeout) => {
     vi.useFakeTimers();
     try {
       if (stall === 'before its answer') answerNone();
-      else setFetch((request) => (request.url.includes('cancelQuery') ? new Response('') : json(heldBody(answer(3).slice(0, 40), request.init?.signal).body)));
+      else setFetch((request) => {
+        if (request.url.includes('cancelQuery')) return new Response('');
+        const { body } = heldBody(answer(3).slice(0, 40), request.init?.signal);
+        return stall === 'within its answer' ? json(body) : new Response(body, { status: 503 });
+      });
       const settled = vi.fn();
-      const reading = new BlazegraphStore(URL_BASE, { timeout: 20 }).longSelect(SELECT);
+      const reading = new BlazegraphStore(URL_BASE, { timeout }).longSelect(SELECT);
       void reading.then(settled, settled);
       await vi.advanceTimersByTimeAsync(LONG_SELECT_TIMEOUT_MS - 1);
       expect(settled).not.toHaveBeenCalled();
@@ -231,7 +245,7 @@ describe('Blazegraph streamed SELECT', () => {
       await admitDirectly(send);
       throw new Error('admitted too late');
     };
-    await expect(openBlazegraphSelectStream({ url: URL_BASE, sparql: SELECT, admit: late }, 60_000)).rejects.toThrow('admitted too late');
+    await expect(readBlazegraphLongSelect({ url: URL_BASE, sparql: SELECT, admit: late })).rejects.toThrow('admitted too late');
     expect(cancels().map(idOf)).toEqual([idOf(seen[0]!), idOf(seen[2]!)]);
     expect([seen[0], seen[2]].map((request) => request!.init?.signal?.aborted)).toEqual([true, true]);
   });

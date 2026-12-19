@@ -15,7 +15,7 @@
  * batch moves at most `triplesPerCopy` triples, which reads in its hold check
  * first, and a member graph that holds more is copied in windows of that many
  * triples, each named by keys (`./member-window-copy.ts`). Only the count that
- * ends such a copy, one read that can take minutes, holds no lock.
+ * ends such a copy, one read that can take minutes, can do without the lock.
  *
  * Every change of a row is checked ({@link ReadGraphJob.transition}): the
  * mirror first for a change that takes the read graph out of service, then the
@@ -500,17 +500,19 @@ class ReadGraphJob extends ReadGraphLifecycle {
     const listed = after === undefined ? members.listed : members.listed.filter((graph) => compareCodePoint(graph, after) > 0);
     if (resumed) this.resumed = progress.constants + members.listed.length - listed.length;
     let at = progress;
+    // The graphs read to their end whose counts have yet to return, an earlier build's among them.
+    const due = new Set(progress.counting);
     let recordedAt = performance.now();
     if (!resumed) await this.checkpoint(row, at, inService);
     const record = async (chunk: readonly string[], next: ReadGraphBuildProgress) => {
-      // A count stays due until a copy of its graph returns.
-      at = next.counting !== undefined && chunk.includes(next.counting) ? { ...next, counting: undefined } : next;
+      for (const graph of chunk) due.delete(graph);
+      at = { ...next, counting: [...due] };
       if (performance.now() - recordedAt < this.batching.checkpointMs) return;
       recordedAt = performance.now();
       await this.checkpoint(row, at, inService);
     };
     // Without its record, a count that fails costs the next build the whole copy: it goes again when the store does not take it.
-    const counts: MemberCounts = { due: progress.counting, record: (counting) => this.checkpoint(row, at = { ...at, counting }, inService, this.batching.batchAttempts) };
+    const counts: MemberCounts = { due, record: (graph) => this.checkpoint(row, at = { ...at, counting: [...due.add(graph)] }, inService, this.batching.batchAttempts) };
     const constants = members.constants.slice(progress.constants);
     return await this.copy(row, constants, inService, 1, (chunk) => record(chunk, { ...at, constants: at.constants + chunk.length }), counts, 'copy of constant graphs')
       && this.copy(row, listed, inService, undefined, (chunk) => record(chunk, { ...at, after: chunk.at(-1)! }), counts);
@@ -625,9 +627,10 @@ class ReadGraphJob extends ReadGraphLifecycle {
   /**
    * Copy one member graph that holds more than `triplesPerCopy` triples in windows of at most that many, one lock hold
    * each, and each copy counted within the budget before it is sent (`./member-window-copy.ts`): pages by `OFFSET`, or
-   * windows of one streamed read, which ends with the copy, and then a count without the lock, once no foreground work
-   * waits. A count that fails ends a build, and the next one, after the builder's wait, begins with it; a repair, which
-   * leaves no record of it, sends it again ({@link retries}). `false` when the row moved on.
+   * windows of one streamed read, which ends with the copy, and then a count, without the lock where the adapter has a
+   * read for it, once no foreground work waits. A count that fails ends a build, and the next one, after the builder's
+   * wait, begins with it; a repair, which leaves no record of it, sends it again ({@link retries}). `false` when the row
+   * moved on.
    */
   private async copyWindows(row: ReadGraphStateRow, graph: string, pages: 'offset' | 'stream', inService: () => boolean, counts?: MemberCounts): Promise<boolean> {
     const context: MemberWindowCopyContext = {
@@ -645,15 +648,16 @@ class ReadGraphJob extends ReadGraphLifecycle {
     }
     const streaming = streamingAdapterOf(this.maintenance);
     if (streaming === undefined) throw new ReadGraphJobError('This store\'s adapter declares streamed reads of member graphs but has none');
-    let read = counts?.due !== graph;
+    let read = counts?.due.has(graph) !== true;
     const windows = new MemberStreamCopy(context, graph, streaming, read ? 0 : 1);
     try {
       for (let attempt = 1; ;) {
-        if (read && !(await this.inWindows(inService, () => windows.advance()) && (counts === undefined || await counts.record(graph)))) return false;
+        if (read && !(await this.inWindows(inService, () => windows.advance()))) return false;
+        if (counts !== undefined && !(await counts.record(graph))) return false;
         await this.pause(0);
         if (this.restarted() || !inService()) return false;
         try {
-          if (await windows.countHeld()) return true;
+          if (await (windows.countsLocked ? this.held(inService, () => windows.countHeld()) : windows.countHeld())) return true;
           [read, attempt] = [true, 1];
         } catch (error) {
           if (counts !== undefined || !(await this.retries(error, attempt))) throw error;

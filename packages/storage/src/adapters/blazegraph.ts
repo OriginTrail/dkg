@@ -640,16 +640,17 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   }
 
   /** One SELECT, admitted like any read, its rows streamed a batch at a time (`./blazegraph-select-stream.ts`). */
-  streamSelect(sparql: string, options?: QueryOptions): Promise<SelectRowStream> {
+  async streamSelect(sparql: string, options?: QueryOptions): Promise<SelectRowStream> {
     return openBlazegraphSelectStream(this.selectRequest(sparql, options));
   }
 
   /** One SELECT that may take minutes before it answers, admitted like any read, which gives its slot back once it is sent. */
-  longSelect(sparql: string, options?: QueryOptions): Promise<SelectResult> {
-    return readBlazegraphLongSelect(this.selectRequest(sparql, options), this.operationTimeoutMs);
+  async longSelect(sparql: string, options?: QueryOptions): Promise<SelectResult> {
+    return readBlazegraphLongSelect(this.selectRequest(sparql, options));
   }
 
   private selectRequest(sparql: string, options: QueryOptions | undefined): BlazegraphSelectRequest {
+    refuseWithheldGraphQuery(options, 'BlazegraphStore');
     return { url: this.url, sparql, signal: options?.signal,
       admit: (send) => this.runStoreWork('query', options, (deadline) => send(deadline.signal)) };
   }

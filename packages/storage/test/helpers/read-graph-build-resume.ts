@@ -16,7 +16,8 @@ import { readGraphHeldTripleCount, readGraphMemberPageQuery, readGraphMemberStre
 import { StoreOperationTimeoutError } from '../../src/store-operation-timeout.js';
 import { StorePriorityScheduler, StoreSchedulerBusyError } from '../../src/store-priority-scheduler.js';
 import type { TripleStoreConfig } from '../../src/triple-store-composition.js';
-import type { TripleStore } from '../../src/triple-store.js';
+import type { SelectResult, TripleStore } from '../../src/triple-store.js';
+import { runsOnBlazegraph, untilRunsOnBlazegraph } from './blazegraph-running-queries.js';
 import { IDENTITY, expectEqualToMembers, memberData, streamAsBlazegraphDoes } from './read-graph-builder-qualification.js';
 import { AGENT, layerFixture, q } from './read-graph-layer-conformance.js';
 
@@ -122,12 +123,12 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
      * A fresh context graph with ten more verifiable-memory graphs, over a fresh embedded store or the shared Blazegraph
      * namespace. Its whole verifiable-memory read graph copies one member graph per batch: the root and the `code`
      * sub-graph first, then `/1`, `/2`, `/r10` … `/r19` and the sub-graph's `/3`, and records its progress after each.
-     * With `large`, `/r12` holds that many triples more, two of them with a blank node, for a copy in windows. `reads`
-     * says how the copy reads a member graph to take windows from, as in the builder's qualification: as the adapter
-     * declares, in one streamed read as Blazegraph does, or not at all. `slots` are the store's on Blazegraph: four, as a
-     * node with four CPUs or more has by default, on a runner with fewer too.
+     * With `large`, `/r12` holds that many triples more, two of them with a blank node, for a copy in windows; so does the
+     * root in its place, with `at`. `reads` says how the copy reads a member graph to take windows from, as in the
+     * builder's qualification: as the adapter declares, in one streamed read as Blazegraph does, or not at all. `slots`
+     * are the store's on Blazegraph: four, as a node with four CPUs or more has by default, on a runner with fewer too.
      */
-    const open = async (large = 0, reads: 'own' | 'streamed' | 'generic' = 'own', slots = 4) => {
+    const open = async (large = 0, reads: 'own' | 'streamed' | 'generic' = 'own', { slots = 4, at = 'r12' as 'r12' | 'root' } = {}) => {
       const fixture = layerFixture(`${run}-${sequence += 1}`);
       const adapter: TripleStore = shared
         ? new BlazegraphStore(shared.url, { timeout: 120_000, scheduler: new StorePriorityScheduler({ maxConcurrent: slots }) }) : new OxigraphStore();
@@ -144,16 +145,17 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         store, batching: { graphsPerBatch: 1, maxGraphsPerBatch: 1, pauseRatio: 0, checkpointMs: 0, retryDelayMs: 1, batchAttempts: 3 },
       };
       const extra = Array.from({ length: 10 }, (_, i) => `${fixture.root}/_verifiable_memory/${AGENT}/r${10 + i}`);
+      const big = at === 'root' ? fixture.root : extra[2]!;
       const bulk = large === 0 ? [] : [
-        ...Array.from({ length: large - 2 }, (_, i) => q(`urn:s:big${i}`, `"b${i}"`, extra[2]!)),
-        { subject: '_:held', predicate: 'urn:p:blank', object: '"blank"', graph: extra[2]! },
-        { subject: 'urn:s:holder', predicate: 'urn:p:blank', object: '_:held', graph: extra[2]! },
+        ...Array.from({ length: large - 2 }, (_, i) => q(`urn:s:big${i}`, `"b${i}"`, big)),
+        { subject: '_:held', predicate: 'urn:p:blank', object: '"blank"', graph: big },
+        { subject: 'urn:s:holder', predicate: 'urn:p:blank', object: '_:held', graph: big },
       ];
       await adapter.insert([...fixture.facts, ...memberData(fixture), ...extra.flatMap((graph, i) => [q('urn:s:shared', '"both"', graph), q(`urn:s:r${i}`, `"r${i}"`, graph)]), ...bulk]);
       const listed = [`${fixture.root}/_verifiable_memory/${AGENT}/1`, `${fixture.root}/_verifiable_memory/${AGENT}/2`, ...extra, `${fixture.root}/code/_verifiable_memory/${AGENT}/3`];
       const order = [fixture.root, `${fixture.root}/code`, ...listed];
       const [vm] = fixture.keys as [ReadGraphKey];
-      return { fixture, adapter, layer, store, context, copies, extra, order, vm, close: () => adapter.close() };
+      return { fixture, adapter, layer, store, context, copies, extra, big, order, vm, close: () => adapter.close() };
     };
 
     it('goes on past the member graphs it copied, takes the writes made while it was stopped, and ends equal to its members', async () => {
@@ -335,21 +337,37 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
       }, 180_000);
     }
 
+    /** The numbers in one row of an answer. */
+    const numbers = (answer: SelectResult, names: string[]) => names.map((name) => Number(/\d+/.exec(answer.bindings[0]![name]!)![0]));
+
     /**
-     * `/r12`, past the copy budget, copied from one streamed read, the end of whose copy the store times out on
-     * `timeouts` times: how many counts went out, and what happens before the next one does, or while it is on its way.
-     * Its answer waits for that, over HTTP with the request still in flight for the adapter.
+     * The same count, whose two numbers Blazegraph works out only after a part that takes it seconds, since each includes
+     * the result of that part: a join of `graph` with itself five times, which takes the `VALUES` to be slow. The status
+     * page lists the query while it runs, but not while a part of it runs that began in the same millisecond: a short part
+     * comes before the slow one.
      */
-    const countTimingOut = async (timeouts: number, { checkpointMs = 0, slots = 4 } = {}) => {
+    const slowed = (count: string, graph: string, slow: string): string => {
+      const part = (name: string, times: number, before: string) => ` WITH { SELECT (COUNT(*) AS ?${name}) WHERE { ${before} `
+        + `${Array.from({ length: times }, (_, i) => `GRAPH <${graph}> { ?s${i} ?p${i} ?o${i} }`).join(' ')} } } AS %${name}`;
+      return count.replace(' WHERE {', `${part('short', 3, '')}${part(slow, 5, 'INCLUDE %short . VALUES ?round { 1 }')} WHERE {`)
+        .replace(/ AS \?(?:size|n)\) WHERE \{/g, `$& INCLUDE %${slow} .`);
+    };
+
+    /**
+     * `/r12`, or the root, past the copy budget, copied from one streamed read, the end of whose copy the store times out
+     * on `timeouts` times: how many counts went out, and what happens before the next one does, or while it is on its
+     * way. Its answer waits for that; with `atWork`, Blazegraph has yet to work out the numbers when that has ended.
+     */
+    const countTimingOut = async (timeouts: number, { checkpointMs = 0, atWork = false, ...fixed }: { checkpointMs?: number; atWork?: boolean; slots?: number; at?: 'r12' | 'root' } = {}) => {
       // On the embedded store from one streamed read, as Blazegraph reads; on Blazegraph as its adapter reads.
-      const opened = await open(22, backend === 'oxigraph' ? 'streamed' : 'own', slots);
-      const { fixture, adapter, context, extra } = opened;
-      const read = watchRestarts(adapter, extra[2]!, 6);
-      const count = readGraphHeldTripleCount(fixture.readGraphs.wholeVm, extra[2]!);
+      const opened = await open(22, backend === 'oxigraph' ? 'streamed' : 'own', fixed);
+      const { fixture, adapter, context, big } = opened;
+      const read = watchRestarts(adapter, big, 6);
+      const count = readGraphHeldTripleCount(fixture.readGraphs.wholeVm, big);
       const streaming = adapter as TripleStore & ReadGraphStreamingAdapter;
-      const longSelect = streaming.longSelect.bind(adapter);
+      const longSelect = streaming.longSelect!.bind(adapter);
       type Hook = () => Promise<unknown>;
-      const counts: { sent: number; timeouts: number; before?: Hook; during?: Hook } = { sent: 0, timeouts };
+      const counts: { sent: number; timeouts: number; before?: Hook; during?: Hook; found?: number[] } = { sent: 0, timeouts };
       const run = async (when: 'before' | 'during') => {
         const hook = counts[when];
         counts[when] = undefined;
@@ -365,20 +383,19 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
           await run('during');
           throw new StoreOperationTimeoutError({ backend, operation: 'query', outcome: 'indeterminate' });
         }
-        if (backend === 'oxigraph') {
+        if (!atWork || shared === undefined) {
           const answer = longSelect(sparql, options);
           await run('during');
           return answer;
         }
-        const send = globalThis.fetch;
-        globalThis.fetch = async (input, init) => {
-          const response = await send(input, init);
-          if (init?.body === count) await run('during');
-          return response;
-        };
-        try {
-          return await longSelect(sparql, options);
-        } finally { globalThis.fetch = send; }
+        const marker = `slow${randomUUID().replaceAll('-', '')}`;
+        const answer = longSelect(slowed(sparql, big, marker), options);
+        answer.catch(() => undefined);
+        await untilRunsOnBlazegraph(shared.url, marker);
+        await run('during');
+        expect(await runsOnBlazegraph(shared.url, marker), 'the count still runs on the server').toBe(true);
+        counts.found = numbers(await answer, ['size', 'n']);
+        return answer;
       };
       const windowed = { ...context, batching: { ...context.batching, triplesPerCopy: 6, checkpointMs } };
       return { opened, read, counts, windowed, build: () => buildReadGraph(windowed, opened.vm) };
@@ -390,7 +407,7 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
       const { wholeVm } = fixture.readGraphs;
       try {
         // The count due is on record while the first count is still on its way, after the graphs copied before it.
-        const due = { constants: 2, after: extra[1], counting: extra[2] };
+        const due = { constants: 2, after: extra[1], counting: [extra[2]] };
         counts.during = async () => expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject(due);
         await expect(build()).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
         expect(counts.during, 'the first count').toBeUndefined();
@@ -401,8 +418,10 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         const between = `${extra[1]}a`;
         await store.insert([q('urn:s:between', '"between"', between)]);
         counts.during = async () => expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject({ ...due, after: between });
+        copies.records.length = 0;
         await expect(build()).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
         expect(counts.during, 'the second count').toBeUndefined();
+        expect(copies.records.filter((record) => !record.includes('v2-count'))).toEqual([]);
 
         copies.records.length = 0;
         expect(await build()).toMatchObject({ outcome: 'done', resumed: 7, row: { state: 'ready' } });
@@ -411,6 +430,65 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
         // Once counted, the graph is copied, and no count is due.
         expect(copies.records.at(-1)).not.toContain('v2-count');
         await expectEqualToMembers(opened, vm, fixture.registry, 'after the count went through');
+      } finally { await opened.close(); }
+    }, 180_000);
+
+    it.each([0, 600_000])('leaves two counts due when that of a large graph that joins before the first fails too, and copies neither graph again (a record every %i ms)', async (checkpointMs) => {
+      const { opened, read, counts, build } = await countTimingOut(2, { checkpointMs });
+      const { fixture, adapter, store, copies, extra, vm } = opened;
+      const { wholeVm } = fixture.readGraphs;
+      const between = `${extra[1]}a`;
+      const streaming = adapter as TripleStore & ReadGraphStreamingAdapter;
+      const longSelect = streaming.longSelect!;
+      /** The counts of the graph that joins; the store times out on the first. */
+      let joinedCounts = 0;
+      streaming.longSelect = (sparql, options) => {
+        if (sparql !== readGraphHeldTripleCount(wholeVm, between)) return longSelect(sparql, options);
+        joinedCounts += 1;
+        return joinedCounts === 1 ? Promise.reject(new StoreOperationTimeoutError({ backend, operation: 'query', outcome: 'indeterminate' })) : longSelect(sparql, options);
+      };
+      /** The next build fails on a count, and leaves `due`, with a count on record throughout. */
+      const fails = async (due: { after: string; counting: string[] }) => {
+        copies.records.length = 0;
+        await expect(build()).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+        expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject({ constants: 2, ...due });
+        return copies.records.filter((record) => !record.includes('v2-count'));
+      };
+      try {
+        await fails({ after: extra[1]!, counting: [extra[2]!] });
+
+        // Past the copy budget, so its copy ends with a count of its own.
+        await store.insert(Array.from({ length: 7 }, (_, i) => q(`urn:s:between${i}`, `"${i}"`, between)));
+        copies.windows.length = 0;
+        expect(await fails({ after: extra[1]!, counting: [extra[2]!, between] })).toEqual([]);
+        expect(copies.windows.length).toBeGreaterThan(1);
+        expect(copies.windows.every((window) => window.sparql.includes(`<${between}>`))).toBe(true);
+
+        copies.windows.length = 0;
+        expect(await fails({ after: between, counting: [extra[2]!] })).toEqual([]);
+        expect(await build()).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        // After its one copy, each graph is only counted: once a build, until its count goes through.
+        expect([counts.sent, joinedCounts, read.restarts, copies.windows]).toEqual([3, 2, 0, []]);
+        await expectEqualToMembers(opened, vm, fixture.registry, 'after both counts went through');
+      } finally { await opened.close(); }
+    }, 180_000);
+
+    it('leaves a later build only the count of a constant graph too, before any listed graph is copied', async () => {
+      const { opened, read, counts, build } = await countTimingOut(1, { at: 'root' });
+      const { fixture, adapter, copies, order, vm } = opened;
+      try {
+        await expect(build()).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+        const due = (await readStoredReadGraphBuildProgress(adapter, fixture.readGraphs.wholeVm))!;
+        expect(due).toMatchObject({ constants: 0, counting: [fixture.root] });
+        expect(due.after).toBeUndefined();
+        copies.batches.length = 0;
+        copies.windows.length = 0;
+        expect(await build()).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        expect([counts.sent, read.restarts]).toEqual([2, 0]);
+        // Every graph after the root, once, and no window of the root.
+        expect(copies.windows).toEqual([]);
+        expect(copies.batches.flat()).toEqual(order.slice(1));
+        await expectEqualToMembers(opened, vm, fixture.registry, 'after the count of the root went through');
       } finally { await opened.close(); }
     }, 180_000);
 
@@ -426,7 +504,7 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
           refused += 1;
           return Promise.reject(new StoreSchedulerBusyError('queue_wait_timeout', 'background', 'storage.readGraphBuild', { storeOperation: 'update' }));
         };
-        counts.during = async () => expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject({ after: extra[1], counting: extra[2] });
+        counts.during = async () => expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject({ after: extra[1], counting: [extra[2]] });
         await expect(build()).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
         expect([refused, counts.during]).toEqual([2, undefined]);
         expect(await build()).toMatchObject({ outcome: 'done', resumed: 6, row: { state: 'ready' } });
@@ -484,14 +562,17 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
     // With four slots, background work has one of Blazegraph's; with two, all work but acknowledgements shares one.
     for (const slots of backend === 'blazegraph' ? [4, 2] : [4]) {
       it(`counts without the lock or a slot of the store: writes land while the count is on its way, and the build ends with them (${slots} slots)`, async () => {
-        const { opened, read, counts, build } = await countTimingOut(0, { slots });
+        const { opened, read, counts, build } = await countTimingOut(0, { slots, atWork: true });
         const { fixture, store, extra, vm } = opened;
         const meta = `${fixture.root}/_meta`;
         try {
+          let held = 0;
           counts.during = async () => {
+            [held] = numbers(await store.query(`SELECT (COUNT(*) AS ?n) WHERE { GRAPH <${extra[2]!}> { ?s ?p ?o } }`) as SelectResult, ['n']) as [number];
             // To the graph it counts, to one it copied, and to one it has yet to copy.
             await store.insert([2, 0, 5].map((graph) => q('urn:s:meanwhile', `"in ${graph}"`, extra[graph]!)));
-            await store.delete([q('urn:s:big1', '"b1"', extra[2]!)]);
+            // The graph it counts ends with two triples fewer.
+            await store.delete([1, 3, 4].map((i) => q(`urn:s:big${i}`, `"b${i}"`, extra[2]!)));
             // In the background, as a sync round writes, to the graph the registry's facts are in: the layer reads the
             // registry again after it, and marks the read graph dirty where it cannot.
             await store.update!(`INSERT DATA { GRAPH <${meta}> { <urn:s:stamp> <urn:p:stage> "final" } }`, { priority: 'background', writtenGraphs: [meta] });
@@ -499,6 +580,8 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
           expect(await build()).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
           expect(counts.during).toBeUndefined();
           expect([counts.sent, read.restarts]).toEqual([1, 0]);
+          // Worked out after those writes landed, both numbers are still from the one state the count began on.
+          if (backend === 'blazegraph') expect(counts.found).toEqual([held, held]);
           await expectEqualToMembers(opened, vm, fixture.registry, 'after writes during the count');
         } finally { await opened.close(); }
       }, 180_000);
@@ -562,7 +645,7 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
     }, 180_000);
 
     it('publishes nothing when the row moved on while the build counted, and the next build starts over', async () => {
-      const { opened, counts, build } = await countTimingOut(0);
+      const { opened, counts, build } = await countTimingOut(0, { atWork: true });
       const { fixture, adapter, context, copies, order, vm } = opened;
       const { wholeVm } = fixture.readGraphs;
       try {

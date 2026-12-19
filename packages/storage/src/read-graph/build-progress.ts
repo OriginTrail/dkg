@@ -71,8 +71,10 @@ import {
 export const READ_GRAPH_BUILD_PROGRESS_PREDICATE = 'http://dkg.io/ontology/readGraphBuildProgress';
 
 const FORMAT = 'v2';
-/** The form of a record with a count due, which names its graph before the last listed graph copied. */
+/** The form of a record with counts due, which names their graphs before the last listed graph copied. */
 const COUNT_DUE_FORMAT = 'v2-count';
+/** Between the graphs of one record whose counts are due: no graph's name holds it. */
+const COUNT_DUE_SEPARATOR = '|';
 const FINGERPRINT = /^[0-9a-f]{64}$/;
 /** A data directory, as `readGraphDataDirectoryId` gives it. */
 const DIRECTORY = /^[0-9a-f]{16}$/;
@@ -91,8 +93,8 @@ export interface ReadGraphBuildProgress {
   readonly constants: number;
   /** The last listed member graph copied, in code-point order; none before the first. */
   readonly after?: string;
-  /** A member graph after those copied that a copy read to its end, while the count that ends the copy is due. */
-  readonly counting?: string;
+  /** The member graphs after those copied that a copy read to its end, while the count that ends that copy is due. */
+  readonly counting?: readonly string[];
   /**
    * As read back: the data directories whose journals held every dirty mark the recording process could not store.
    * A writer passes them apart.
@@ -102,9 +104,9 @@ export interface ReadGraphBuildProgress {
 
 /** How a build's record and the counts that end its copies from a streamed read (`./member-window-copy.ts`) meet. */
 export interface MemberCounts {
-  /** The graph whose count an earlier build left due: its copy begins with the count. */
-  readonly due?: string;
-  /** Record that the read of `graph` reached its end and its count is due, as far as the store takes it. `false` when the read graph's row moved on. */
+  /** The graphs whose counts are due: a copy of one that begins now begins with its count. */
+  readonly due: ReadonlySet<string>;
+  /** Put the count of `graph`, which was read to its end, on record as due, as far as the store takes it. `false` when the read graph's row moved on. */
   readonly record: (graph: string) => Promise<boolean>;
 }
 
@@ -257,15 +259,15 @@ export async function resumeReadGraphBuildsAtStart(
 }
 
 function encodeProgress(progress: ReadGraphBuildProgress, journals: readonly string[]): string {
-  const { generation, constants, membership, after, counting } = progress;
+  const { generation, constants, membership, after, counting = [] } = progress;
   if (!Number.isSafeInteger(generation) || generation < 1) throw new Error(`Invalid read-graph progress generation: ${generation}`);
   if (!Number.isSafeInteger(constants) || constants < 0) throw new Error(`Invalid read-graph progress count: ${constants}`);
   if (!FINGERPRINT.test(membership)) throw new Error('Invalid read-graph membership fingerprint');
-  const graphs = [counting, after].filter((graph) => graph !== undefined);
-  if (!graphs.every(isPlainName)) throw new Error('A read-graph progress record cannot carry this member graph name');
+  if (![...counting, ...(after === undefined ? [] : [after])].every(isPlainName)) throw new Error('A read-graph progress record cannot carry this member graph name');
   if (!journals.every((journal) => DIRECTORY.test(journal))) throw new Error('Invalid read-graph data directory digest');
   const named = [...new Set(journals)].sort().join(',') || '-';
-  return [counting === undefined ? FORMAT : COUNT_DUE_FORMAT, String(generation), String(constants), membership, named, ...graphs].join(' ');
+  return [counting.length === 0 ? FORMAT : COUNT_DUE_FORMAT, String(generation), String(constants), membership, named,
+    ...(counting.length === 0 ? [] : [counting.join(COUNT_DUE_SEPARATOR)]), ...(after === undefined ? [] : [after])].join(' ');
 }
 
 function decodeProgress(term: string): ReadGraphBuildProgress | undefined {
@@ -277,11 +279,12 @@ function decodeProgress(term: string): ReadGraphBuildProgress | undefined {
   }
   const [format, generation, constants, membership, named, ...graphs] = text.split(' ');
   const counts = format === COUNT_DUE_FORMAT;
-  // The graph to count, under its tag only, then the last listed graph copied, where there is one.
-  const [counting, after, ...rest] = counts ? graphs : [undefined, ...graphs];
-  if ((format !== FORMAT && !counts) || (counts && counting === undefined) || rest.length > 0) return undefined;
+  // The graphs to count, under their tag only, then the last listed graph copied, where there is one.
+  const [due, after, ...rest] = counts ? graphs : [undefined, ...graphs];
+  if ((format !== FORMAT && !counts) || (counts && due === undefined) || rest.length > 0) return undefined;
+  const counting = due?.split(COUNT_DUE_SEPARATOR);
   if (generation === undefined || constants === undefined || membership === undefined || named === undefined) return undefined;
-  if (![counting, after].every((graph) => graph === undefined || isPlainName(graph))) return undefined;
+  if (![...(counting ?? []), ...(after === undefined ? [] : [after])].every(isPlainName)) return undefined;
   if (!/^[1-9][0-9]*$/.test(generation) || !/^(?:0|[1-9][0-9]*)$/.test(constants) || !FINGERPRINT.test(membership)) return undefined;
   const journals = named === '-' ? [] : named.split(',');
   if (!journals.every((journal) => DIRECTORY.test(journal))) return undefined;
