@@ -300,7 +300,7 @@ describe('a read-graph build that fails says where', () => {
     // The first read of the large graph breaks off after its first rows; the copy reads it again and goes on.
     const streamSelect = streamingAdapterOf(adapter)!.streamSelect.bind(adapter);
     let broken = false;
-    const breaking: ReadGraphStreamingAdapter = {
+    const breaking: Pick<ReadGraphStreamingAdapter, 'streamSelect'> = {
       async streamSelect(sparql, options) {
         const stream = await streamSelect(sparql, options);
         if (sparql !== readGraphMemberStreamQuery(big) || broken) return stream;
@@ -327,7 +327,7 @@ describe('a read-graph build that fails says where', () => {
       const { adapter, context, big, vm } = await open(22, 'streamed');
       const streamSelect = streamingAdapterOf(adapter)!.streamSelect.bind(adapter);
       let reads = 0;
-      const breaking: ReadGraphStreamingAdapter = {
+      const breaking: Pick<ReadGraphStreamingAdapter, 'streamSelect'> = {
         async streamSelect(sparql, options) {
           if (sparql !== readGraphMemberStreamQuery(big)) return streamSelect(sparql, options);
           if (reads > 0 && failureAt === 'reopen') throw timeout('query');

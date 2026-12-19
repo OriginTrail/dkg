@@ -31,7 +31,7 @@
 
 import { noteStoreRequestFailure, storeRequestFailureOf } from '../store-request-failure.js';
 import type { QueryOptions, QueryResult, TripleStore } from '../triple-store.js';
-import type { SelectRowStream } from './adapter-contract.js';
+import type { ReadGraphStreamingAdapter, SelectRowStream } from './adapter-contract.js';
 import type { ReadGraphBuildTrace } from './build-trace.js';
 import { ReadGraphJobError } from './lifecycle.js';
 import { copyKeyCount, copyKeyParts, planMemberWindow, spreadKeysNotDone, type MemberTriple } from './member-windows.js';
@@ -58,12 +58,6 @@ const KEYS_PER_COPY = 5_000;
 const STREAM_BATCH = 1_000;
 /** Times a streamed read may break off in a row, with no copy sent between, before the job fails. */
 const STREAM_BREAKS = 3;
-/**
- * The time the count that ends a streamed copy may take, where the store gives one operation less: a large graph's count
- * outlasts the store's usual deadline, and it holds no lock. Short of the five minutes in which Node's fetch wants an
- * answer to begin.
- */
-export const COUNT_TIMEOUT_MS = 280_000;
 
 /** What a copy in windows works with: the job's store and read graph, and how it sends a copy. */
 export interface MemberWindowCopyContext {
@@ -282,11 +276,12 @@ export class MemberWindowCopy extends WindowKeysCopy {
  * falls short, the copy starts over, and after {@link WINDOWED_STARTS} starts
  * the job fails, naming the graph.
  *
- * The count of a large graph takes a while, so it holds no lock, which every
- * write to a member of the read graph waits for. It needs none: it is one
- * query, which reads one state of the store, and the layer sends a write to
- * the graph and its read-graph operations as one change, so the read graph
- * holds the whole graph in every state after the last window's copy.
+ * The count of a large graph takes minutes, so it holds no lock, which every
+ * write to a member of the read graph waits for, and none of the store's slots
+ * (`ReadGraphStreamingAdapter.longSelect`). It needs no lock: it is one query,
+ * which reads one state of the store, and the layer sends a write to the graph
+ * and its read-graph operations as one change, so the read graph holds the
+ * whole graph in every state after the last window's copy.
  *
  * The store sends the rows only as fast as the copy takes them, and closes a
  * read that waits too long between two windows: Blazegraph after 30 s. The
@@ -304,7 +299,7 @@ export class MemberStreamCopy extends WindowKeysCopy {
   private breaks = 0;
 
   /** `starts` is how many reads of the graph reached its end before: one, for a copy an earlier job left only the count of. */
-  constructor(context: MemberWindowCopyContext, graph: string, private readonly open: (sparql: string) => Promise<SelectRowStream>, private starts = 0) {
+  constructor(context: MemberWindowCopyContext, graph: string, private readonly reads: ReadGraphStreamingAdapter, private starts = 0) {
     super(context, graph, false);
   }
 
@@ -320,7 +315,7 @@ export class MemberStreamCopy extends WindowKeysCopy {
         }
         this.previous = undefined;
         this.context.trace.at('member window', { graph: this.graph, action: this.breaks > 0 ? 'reopen' : 'open' });
-        this.windows = new StreamWindows(await this.open(readGraphMemberStreamQuery(this.graph)), budget);
+        this.windows = new StreamWindows(await this.reads.streamSelect(readGraphMemberStreamQuery(this.graph), options), budget);
         // A read is a start once it opened, unless it goes on from one that broke off.
         if (this.breaks === 0) {
           this.short = undefined;
@@ -370,9 +365,9 @@ export class MemberStreamCopy extends WindowKeysCopy {
    * fails the job.
    */
   async countHeld(): Promise<boolean> {
-    const { options, readGraph, store } = this.context;
+    const { options, readGraph } = this.context;
     this.context.trace.at('member window', { action: 'count after the last window', graph: this.graph });
-    const { size, held } = heldOf(await store.query(readGraphHeldTripleCount(readGraph, this.graph), { ...options, minTimeoutMs: COUNT_TIMEOUT_MS }));
+    const { size, held } = heldOf(await this.reads.longSelect(readGraphHeldTripleCount(readGraph, this.graph), options));
     this.short = held < size ? { size, held } : undefined;
     return this.short === undefined;
   }

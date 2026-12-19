@@ -21,7 +21,7 @@
  * request it sends today.
  */
 
-import type { QueryOptions, TripleStore } from '../triple-store.js';
+import type { QueryOptions, SelectResult, TripleStore } from '../triple-store.js';
 
 /** How a store with read graphs treats one method of {@link TripleStore}. */
 export type ReadGraphMaintenance =
@@ -170,9 +170,7 @@ export interface ReadGraphAdapterCapabilities {
    * - `'offset'`: in pages by `OFFSET`, for an engine that reads an unchanged graph in one order on every request;
    * - `'stream'`: in one read, streamed ({@link ReadGraphStreamingAdapter}), for an engine that keeps no position in
    *   a graph. Blazegraph's `OFFSET` pages take other triples from one request to the next, and its positional read
-   *   (`bd:slice`) caches where a graph starts, which goes stale when a graph before it changes. Such an engine answers
-   *   each query from one state of the store, as the streamed read and the count that ends its copy, which runs beside
-   *   writes, both need.
+   *   (`bd:slice`) caches where a graph starts, which goes stale when a graph before it changes.
    *
    * Absent means the adapter knows of no such read, as for an endpoint behind the generic SPARQL adapter: a window
    * read in an order of its own could leave triples out of every copy. A build then copies a member graph over the
@@ -196,15 +194,25 @@ export interface SelectRowStream {
   cancel(): Promise<void>;
 }
 
-/** An adapter that declares `memberPages: 'stream'`: it sends one SELECT and streams its rows. */
+/**
+ * The reads of an adapter that declares `memberPages: 'stream'`. Each answers from one state of the store, whatever
+ * writes land while it runs, and no other request waits for it meanwhile: it is admitted like any read, and then holds
+ * none of the store's slots.
+ */
 export interface ReadGraphStreamingAdapter {
+  /** One SELECT, its rows streamed. Its slot is free once the store answers. */
   streamSelect(sparql: string, options?: QueryOptions): Promise<SelectRowStream>;
+  /**
+   * One SELECT that may take minutes before it answers, read whole, as the count that ends a copy from a streamed read:
+   * its slot is free once it is sent, and it may take longer than the store gives one operation.
+   */
+  longSelect(sparql: string, options?: QueryOptions): Promise<SelectResult>;
 }
 
 /** The streamed reads of a store object, or `undefined` when it has none. */
 export function streamingAdapterOf(store: unknown): ReadGraphStreamingAdapter | undefined {
-  return typeof store === 'object' && store !== null && typeof (store as Partial<ReadGraphStreamingAdapter>).streamSelect === 'function'
-    ? store as ReadGraphStreamingAdapter : undefined;
+  const reads = typeof store === 'object' && store !== null ? store as Partial<ReadGraphStreamingAdapter> : undefined;
+  return typeof reads?.streamSelect === 'function' && typeof reads.longSelect === 'function' ? reads as ReadGraphStreamingAdapter : undefined;
 }
 
 /** An adapter that declares its read-graph capabilities. */
