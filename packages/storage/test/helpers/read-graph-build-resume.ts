@@ -533,6 +533,28 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
       } finally { await opened.close(); }
     }, 180_000);
 
+    it('copies the graph again when neither its count nor the record that the count is due went through', async () => {
+      const { opened, read, counts, build } = await countTimingOut(1);
+      const { fixture, adapter, copies, extra, vm } = opened;
+      const { wholeVm } = fixture.readGraphs;
+      const update = adapter.update!.bind(adapter);
+      try {
+        adapter.update = (sparql, options) => (sparql.includes('v2-count')
+          ? Promise.reject(new StoreSchedulerBusyError('queue_wait_timeout', 'background', 'storage.readGraphBuild', { storeOperation: 'update' })) : update(sparql, options));
+        await expect(build()).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+        // The last record the store took ends before the graph.
+        const left = (await readStoredReadGraphBuildProgress(adapter, wholeVm))!;
+        expect([left.constants, left.after, left.counting]).toEqual([2, extra[1], undefined]);
+
+        adapter.update = update;
+        copies.windows.length = 0;
+        expect(await build()).toMatchObject({ outcome: 'done', resumed: 6, row: { state: 'ready' } });
+        expect([counts.sent, read.restarts]).toEqual([2, 1]);
+        expect(copies.windows.length).toBeGreaterThan(1);
+        await expectEqualToMembers(opened, vm, fixture.registry, 'after the graph was copied again');
+      } finally { await opened.close(); }
+    }, 180_000);
+
     it('reads the graph again when the count a later build took up falls short, and again when the store times out on that read', async () => {
       const { opened, read, counts, build } = await countTimingOut(1);
       const { fixture, adapter, copies, extra, vm } = opened;

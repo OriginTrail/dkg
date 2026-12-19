@@ -172,7 +172,7 @@ describe('Blazegraph streamed SELECT', () => {
   it('reads a long SELECT whole, under a server deadline past its own', async () => {
     setFetch(() => json(answer(1_200)));
     const result = await new BlazegraphStore(URL_BASE, { timeout: 20 }).longSelect(SELECT);
-    expect(result).toEqual({ type: 'bindings', bindings: Array.from({ length: 1_200 }, (_, i) => ({ s: `urn:s${i}` })) });
+    expect(result).toEqual({ type: 'bindings', variables: ['s'], bindings: Array.from({ length: 1_200 }, (_, i) => ({ s: `urn:s${i}` })) });
     const [{ url, init }] = seen as [Seen];
     expect(url).toMatch(new RegExp(`^${URL_BASE}\\?queryId=[0-9a-f-]{36}$`));
     expect(init!.headers).toMatchObject({ 'X-BIGDATA-MAX-QUERY-MILLIS': '285000' });
@@ -201,7 +201,7 @@ describe('Blazegraph streamed SELECT', () => {
     await store.insert([quad]);
     await store.insert([quad], { priority: 'background' });
     held.get(SELECT)!(json(answer(1)));
-    expect(await reading).toEqual({ type: 'bindings', bindings: [{ s: 'urn:s0' }] });
+    expect(await reading).toMatchObject({ type: 'bindings', bindings: [{ s: 'urn:s0' }] });
   });
 
   it.each([
@@ -233,6 +233,48 @@ describe('Blazegraph streamed SELECT', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('gives a long SELECT its whole time from when it is sent, however long it waited for its slot', async () => {
+    vi.useFakeTimers();
+    try {
+      const FIRST = 'INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> "first" } }';
+      let written: (() => void) | undefined;
+      setFetch((request) => {
+        if (request.url.includes('cancelQuery')) return new Response('');
+        return new Promise<Response>((resolve, reject) => {
+          if (request.init?.body === FIRST) written = () => resolve(new Response(''));
+          request.init?.signal?.addEventListener('abort', () => reject(request.init!.signal!.reason), { once: true });
+        });
+      });
+      const store = new BlazegraphStore(URL_BASE, { scheduler: new StorePriorityScheduler({ maxConcurrent: 2 }) });
+      const writing = store.update(FIRST);
+      const settled = vi.fn();
+      const reading = store.longSelect(SELECT, { priority: 'background' });
+      void reading.then(settled, settled);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(seen.map((request) => request.init?.body)).toEqual([FIRST]);
+      written!();
+      await writing;
+      await vi.advanceTimersByTimeAsync(LONG_SELECT_TIMEOUT_MS - 1);
+      expect(seen[1]!.init?.body).toBe(SELECT);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      const error: unknown = await reading.catch((failure: unknown) => failure);
+      expect(error).toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+      expect(storeRequestFailureOf(error)).toMatchObject({ queuedMs: 5_000, ranMs: LONG_SELECT_TIMEOUT_MS });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses an answer to a long SELECT that is not valid JSON, as a query does', async () => {
+    setFetch(() => json(answer(1).replace('}]', '},]')));
+    const store = new BlazegraphStore(URL_BASE);
+    await expect(store.query(SELECT)).rejects.toThrow('not valid JSON');
+    await expect(store.longSelect(SELECT)).rejects.toThrow('not valid JSON');
+    // Each answer came whole, so there is nothing left to cancel.
+    expect(seen.map((request) => request.init?.body)).toEqual([SELECT, SELECT]);
   });
 
   it('cancels a long SELECT when the job ends, and when its admission fails after it was sent', async () => {

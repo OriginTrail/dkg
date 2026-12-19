@@ -29,6 +29,7 @@
 
 import { readResponseTextBounded } from '../http-response-limit.js';
 import type { SelectRowStream } from '../read-graph/adapter-contract.js';
+import { decodeSparqlJsonQueryResult } from '../sparql-json-query-result.js';
 import { streamSparqlJsonSelectRows } from '../sparql-json-select-stream.js';
 import { StoreOperationTimeoutError } from '../store-operation-timeout.js';
 import { StoreReadHttpResponseError } from '../store-read-transport-failure.js';
@@ -36,6 +37,7 @@ import { noteStoreRequestFailure, type StoreUpdateCancel } from '../store-reques
 import type { SelectResult } from '../triple-store.js';
 import { blazegraphUpdateRequest, cancelBlazegraphUpdate } from './blazegraph-update-cancel.js';
 import { SPARQL_QUERY_CONTENT_TYPE } from './sparql-content-types.js';
+import { readSparqlResponseText } from './sparql-response-policy.js';
 
 /** The server's bound on one streamed read: far past any copy, it stops only a read whose client is gone. */
 const STREAM_SERVER_DEADLINE_MS = 6 * 60 * 60 * 1000;
@@ -43,8 +45,6 @@ const STREAM_SERVER_DEADLINE_MS = 6 * 60 * 60 * 1000;
 export const LONG_SELECT_TIMEOUT_MS = 280_000;
 /** The server's bound on a long read, past its own deadline: it too stops only a read whose client is gone. */
 const LONG_SELECT_SERVER_DEADLINE_MS = LONG_SELECT_TIMEOUT_MS + 5_000;
-/** Rows of a long read taken at a time. */
-const LONG_SELECT_BATCH = 1_000;
 const JSON_RESULTS = 'application/sparql-results+json';
 
 /** What the adapter lends a read: its endpoint, and its admission of a read, whose slot is held until what it runs returns. */
@@ -109,6 +109,13 @@ class BlazegraphSelect {
     return rows;
   }
 
+  /** Read the answer to its end, whole. */
+  async readWhole(answer: Response): Promise<string> {
+    const text = await readSparqlResponseText(answer, { maxResponseBytes: this.request.maxResponseBytes, operation: 'query' });
+    this.settle();
+    return text;
+  }
+
   /** Stop the read, and ask the store to cancel the query. Nothing once the rows are all read. */
   async cancel(): Promise<StoreUpdateCancel | undefined> {
     if (this.settled) return undefined;
@@ -169,9 +176,7 @@ export async function readBlazegraphLongSelect(request: BlazegraphSelectRequest)
       answer.catch(() => undefined);
       return { answer };
     });
-    const bindings: Array<Record<string, string>> = [];
-    await select.read(await answer, LONG_SELECT_BATCH, async (rows) => { bindings.push(...rows); });
-    return { type: 'bindings', bindings };
+    return decodeSparqlJsonQueryResult(await select.readWhole(await answer), 'select') as SelectResult;
   } catch (error) {
     const { sent } = select;
     const ranMs = sent && Math.round(performance.now() - sent.at);
