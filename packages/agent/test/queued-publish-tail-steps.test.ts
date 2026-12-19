@@ -1,3 +1,4 @@
+import { recipientCleanupFor } from '../src/internal/recipient-cleanup.js';
 import { QueuedVmPublishMethods } from '../src/vm-publish-queued.js';
 /**
  * GH#3081 — the queued executor reports each step of its work after the confirmation as it ends,
@@ -164,6 +165,20 @@ function harness(options: {
 }
 
 describe('the steps a queued executor reports after the confirmation', () => {
+  it('persists the receipt but waits before taking the graph cleanup lock', async () => {
+    const { host, calls, execute } = harness();
+    const release = recipientCleanupFor(host).protectLastRead();
+    const pending = execute();
+    try {
+      await vi.waitFor(() => expect(calls).toContain('ended:receiptWrite'));
+      expect(calls).not.toContain('clearPublishedGraph()');
+    } finally {
+      release();
+    }
+    expect((await pending).localFinalizationComplete).toBe(true);
+    expect(calls.filter(call => call === 'clearPublishedGraph()')).toHaveLength(1);
+  });
+
   it.each([
     ['initial', 'request'], ['initial', 'default'], ['update', 'request'], ['update', 'default'],
   ] as const)('keeps one %s publication identity with its captured %s author', async (kind, authorSource) => {
