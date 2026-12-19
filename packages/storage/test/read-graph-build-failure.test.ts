@@ -11,6 +11,7 @@ import {
   ReadGraphBuildTrace, describeReadGraphBuildFailure, readGraphBuildFailureOf, type ReadGraphBuildFailure,
 } from '../src/read-graph/build-trace.js';
 import { ReadGraphBuilder } from '../src/read-graph/builder.js';
+import { checkReadGraph } from '../src/read-graph/check.js';
 import { useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
 import { listReadGraphMemberGraphs } from '../src/read-graph/member-listing.js';
 import { readGraphMembership } from '../src/read-graph/membership.js';
@@ -58,11 +59,13 @@ function timeout(operation: 'query' | 'update'): StoreOperationTimeoutError {
   return error;
 }
 
-function queuedProbeTimeout(): StoreSchedulerBusyError {
-  const error = new StoreSchedulerBusyError('queue_wait_timeout', 'background', 'storage.readGraphBuild', { storeOperation: 'query' });
-  noteStoreRequestFailure(error, { storeOperation: 'query', queuedMs: 10_001 });
+/** What the node's store scheduler gives a request that waited for its turn for as long as it may: it was never sent. */
+function expired(operation: 'query' | 'update'): StoreSchedulerBusyError {
+  const error = new StoreSchedulerBusyError('queue_wait_timeout', 'background', 'storage.readGraphBuild', { storeOperation: operation });
+  noteStoreRequestFailure(error, { storeOperation: operation, queuedMs: 10_001 });
   return error;
 }
+const queuedProbeTimeout = () => expired('query');
 
 /** A copy by keys of `graph`: a window of a member graph past the copy budget. */
 const keyedCopy = (sparql: string, graph: string) =>
@@ -81,9 +84,10 @@ let sequence = 0;
  * verifiable-memory read graph copies one member graph per batch: the root and `code` first, then the listed graphs.
  * With `large`, `/r12` holds that many triples more, each of its own subject. `reads` says how a copy reads a member
  * graph past the copy budget to take windows from: by pages as the embedded store does, in one streamed read as
- * Blazegraph does, or not at all, as one copy.
+ * Blazegraph does, or not at all, as one copy. With `serialUpdates` false, the engine may still apply an update whose
+ * answer was lost, after a later one.
  */
-async function open(large = 0, reads: 'pages' | 'streamed' | 'whole' = 'pages') {
+async function open(large = 0, reads: 'pages' | 'streamed' | 'whole' = 'pages', serialUpdates = true) {
   const fixture = layerFixture(`failure-${sequence += 1}`);
   const adapter = new FailingStore();
   stores.push(adapter);
@@ -92,6 +96,7 @@ async function open(large = 0, reads: 'pages' | 'streamed' | 'whole' = 'pages') 
     Object.defineProperty(adapter, 'readGraphCapabilities', { value: capabilities });
   }
   if (reads === 'streamed') streamAsBlazegraphDoes(adapter);
+  if (!serialUpdates) Object.defineProperty(adapter, 'readGraphCapabilities', { value: { ...readGraphCapabilitiesOf(adapter)!, serialUpdates } });
   const layer = wrapReadGraphLayer(adapter, { backend: 'oxigraph', readGraphs: { workingMemoryIdentity: IDENTITY } });
   const store = guardReadGraphPartition(layer);
   const extra = Array.from({ length: 4 }, (_, i) => `${fixture.root}/_verifiable_memory/${AGENT}/r${10 + i}`);
@@ -506,6 +511,86 @@ describe('a read-graph build that fails says where', () => {
       earlier: [{ step: 'copy of listed graphs', request: UPDATE }], earlierCount: 1,
     });
     expect(copied).toEqual([extra[1], extra[2], extra[2]]);
+  });
+});
+
+describe('a read-graph build whose request expires in the store queue', () => {
+  const counts = (graph: string, budget: number) => readGraphMemberTriplesWithin([graph], budget + 1);
+
+  for (const serialUpdates of [true, false]) {
+    it(`sends the copy batch again, whether its count or its copy expired (${serialUpdates ? 'updates one at a time' : 'updates side by side'})`, async () => {
+      const { adapter, context, extra, layer, store, vm, wholeVm } = await open(0, 'pages', serialUpdates);
+      // The count of `/r10` expires once, then the copy of `/r11` does.
+      const sent = { counts: 0, copies: 0 };
+      const generations = new Set<number | undefined>();
+      adapter.failQuery = (sparql) => {
+        if (sparql !== counts(extra[0]!, 6)) return undefined;
+        generations.add(layer.runtime.mirror.get(wholeVm)?.generation);
+        return (sent.counts += 1) === 1 ? expired('query') : undefined;
+      };
+      adapter.failUpdate = (sparql) => (copiedGraphs(sparql)?.includes(extra[1]!) && (sent.copies += 1) === 1 ? expired('update') : undefined);
+      const result = await buildReadGraph({ ...context, batching: { ...BATCHING, triplesPerCopy: 6 } }, vm);
+      expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+      expect(sent).toEqual({ counts: 2, copies: 2 });
+      // Nothing was sent whose outcome is unknown, so the row was not marked dirty on the way.
+      expect([...generations]).toEqual([result.row!.generation]);
+      expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
+    });
+  }
+
+  it('goes on with the same read of a large member graph after a window of it, or the opening of the read, expired', async () => {
+    const { adapter, context, big, store, vm, wholeVm } = await open(22, 'streamed');
+    const streamSelect = streamingAdapterOf(adapter)!.streamSelect.bind(adapter);
+    const seen = { opened: 0, read: 0, windows: 0 };
+    const opening: ReadGraphStreamingAdapter = {
+      async streamSelect(sparql, options) {
+        if (sparql !== readGraphMemberStreamQuery(big)) return streamSelect(sparql, options);
+        if ((seen.opened += 1) === 1) throw expired('query');
+        seen.read += 1;
+        return streamSelect(sparql, options);
+      },
+    };
+    Object.assign(adapter, opening);
+    // Four windows of six triples, each one copy: the third expires once.
+    adapter.failUpdate = (sparql) => (keyedCopy(sparql, big) && (seen.windows += 1) === 3 ? expired('update') : undefined);
+    expect(await buildReadGraph({ ...context, batching: { ...BATCHING, triplesPerCopy: 6 } }, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(seen).toEqual({ opened: 2, read: 1, windows: 5 });
+    expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
+  });
+
+  it('sends the drop batch again', async () => {
+    const { adapter, context, store, vm, wholeVm } = await open();
+    await buildReadGraph(context, vm);
+    await markReadGraphDirty(context, wholeVm);
+    let drops = 0;
+    adapter.failUpdate = (sparql) => {
+      if (!sparql.includes(`GRAPH <${wholeVm}> { ?s ?p ?o }`) || !/LIMIT \d+ \}/.test(sparql)) return undefined;
+      return (drops += 1) === 1 ? expired('update') : undefined;
+    };
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(drops).toBe(2);
+    expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
+  });
+
+  it('ends when the batch expired as often as it may be sent, and at once when the queue takes no more requests', async () => {
+    const { adapter, context, extra, vm } = await open();
+    let sends = 0;
+    let error = expired('query');
+    adapter.failQuery = (sparql) => {
+      if (sparql !== counts(extra[0]!, 6)) return undefined;
+      sends += 1;
+      return error;
+    };
+    const batching = { ...BATCHING, triplesPerCopy: 6 };
+    const request = { storeOperation: 'query', queuedMs: 10_001 };
+    expect(await failure({ ...context, batching }, vm)).toEqual({
+      step: 'copy of listed graphs', batch: { graphs: 1, send: [2, 2] }, request,
+      earlier: [{ step: 'copy of listed graphs', request }], earlierCount: 1,
+    });
+    expect(sends).toBe(2);
+    error = new StoreSchedulerBusyError('queue_full', 'background', 'storage.readGraphBuild', { storeOperation: 'query' });
+    expect(await failure({ ...context, batching }, vm)).toEqual({ step: 'copy of listed graphs', batch: { graphs: 1, send: [1, 2] }, ...none });
+    expect(sends).toBe(3);
   });
 });
 
