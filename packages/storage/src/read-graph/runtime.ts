@@ -144,7 +144,7 @@ export class InMemoryReadGraphStateMirror implements ReadGraphStateMirror {
  * write that the node gave up on may still change it after it was read: the
  * store can have it waiting behind another update. So after one
  * ({@link giveUpOnWrite}) it stays unread, whatever is read, until the store
- * acknowledges an update it was sent later.
+ * has shown that it is done with that write ({@link outlasted}).
  */
 export class ReadGraphRegistryCache {
   private readonly snapshots = new Map<string, ReadGraphRegistrySnapshot>();
@@ -217,10 +217,10 @@ export class ReadGraphRegistryCache {
   }
 
   /**
-   * The store, which runs updates one at a time, acknowledged one that was sent when the entry had this `version`: each
-   * write given up on by then has run or never will. One given up on later may still run.
+   * The store is done with every write given up on by the time the entry had this `version`: each has run or never will
+   * (`./registry-reconciliation.ts`). One given up on later may still run.
    */
-  acknowledge(contextGraphId: string, version: number): void {
+  outlasted(contextGraphId: string, version: number): void {
     if ((this.givenUpAt.get(contextGraphId) ?? Infinity) <= version) this.givenUpAt.delete(contextGraphId);
   }
 

@@ -44,6 +44,8 @@ class UnreadStore extends PlanningOxigraphStore {
   givesUpOn: ((write: string) => boolean) | undefined;
   /** The writes it gave up on. The store runs one update at a time, so each of them still runs, before the next one it is sent. */
   private readonly waiting: Array<() => Promise<void>> = [];
+  /** How many of the next updates overtake those, as when a stalled store takes in what piled up at its door. */
+  overtaken = 0;
 
   constructor() {
     super();
@@ -79,7 +81,8 @@ class UnreadStore extends PlanningOxigraphStore {
       this.waiting.push(run);
       throw new StoreOperationTimeoutError({ backend: 'blazegraph', operation, timeoutMs: 30_000 });
     }
-    for (const earlier of this.waiting.splice(0)) await earlier();
+    if (this.waiting.length > 0 && this.overtaken > 0) this.overtaken -= 1;
+    else for (const earlier of this.waiting.splice(0)) await earlier();
     await run();
   }
 }
@@ -506,7 +509,7 @@ describe('a registry write that got no answer', () => {
   ];
 
   for (const [what, send] of sends) {
-    it(`may still run, so no reading puts a read graph back before the store acknowledged a later update (${what})`, async () => {
+    it(`may still run, so no reading puts a read graph back before the store answered later updates (${what})`, async () => {
       const opened = await open();
       const { adapter, fixture, context, vm, code, serves, stored, publish } = opened;
       const { wholeVm, wholeSwm, codeVm } = fixture.readGraphs;
@@ -528,7 +531,7 @@ describe('a registry write that got no answer', () => {
       // The builder's next look has it run first.
       adapter.requests.length = 0;
       expect(await refreshReadGraphRegistry(context, fixture.contextGraphId)).toBe(true);
-      expect(outlasting(adapter)).toBe(1);
+      expect(outlasting(adapter)).toBe(2);
       expect(await registered(opened)).toBe(true);
       for (const readGraph of [wholeVm, wholeSwm]) {
         expect(serves(readGraph), readGraph).toBe(false);
@@ -539,11 +542,11 @@ describe('a registry write that got no answer', () => {
       expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
       for (const key of [vm, code]) await expectUnion(opened, key);
       // It is settled: later looks send nothing for it.
-      expect(outlasting(adapter)).toBe(1);
+      expect(outlasting(adapter)).toBe(2);
     });
   }
 
-  it('is settled by the next registry write the store acknowledges, with no update of its own', async () => {
+  it('is waited out by the next registry write, before that reads the registry', async () => {
     const opened = await open();
     const { adapter, fixture, serves, stored, publish, register } = opened;
     const { wholeVm, codeVm } = fixture.readGraphs;
@@ -551,12 +554,27 @@ describe('a registry write that got no answer', () => {
     await expect(register('docs')).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
     adapter.givesUpOn = undefined;
     await publish(1);
-    expect(outlasting(adapter)).toBe(0);
+    expect(outlasting(adapter)).toBe(2);
     expect(await stored(wholeVm)).toMatch(/^dirty@/);
     expect(serves(codeVm)).toBe(true);
   });
 
-  it('keeps the registry unread until an update after it is acknowledged', async () => {
+  it('may be overtaken by the next update the store takes in after a stall, so a second one has to be answered', async () => {
+    const opened = await open();
+    const { adapter, fixture, context, serves, stored, register } = opened;
+    const { wholeVm, codeVm } = fixture.readGraphs;
+    adapter.givesUpOn = (write) => write.includes('/docs');
+    await expect(register('docs')).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+    adapter.givesUpOn = undefined;
+    adapter.overtaken = 1;
+    expect(await refreshReadGraphRegistry(context, fixture.contextGraphId)).toBe(true);
+    expect(await registered(opened)).toBe(true);
+    expect(serves(wholeVm)).toBe(false);
+    expect(await stored(wholeVm)).toMatch(/^dirty@/);
+    expect(serves(codeVm)).toBe(true);
+  });
+
+  it('keeps the registry unread while the store does not take the updates that wait it out', async () => {
     const opened = await open();
     const { adapter, fixture, context, serves, publish } = opened;
     const { wholeVm } = fixture.readGraphs;
@@ -574,7 +592,7 @@ describe('a registry write that got no answer', () => {
     expect(serves(wholeVm)).toBe(true);
   });
 
-  it('is waited out too when it is given up on after the update that waits out an earlier one ran', async () => {
+  it('is waited out too when it is given up on while an earlier one is', async () => {
     const opened = await open();
     const { adapter, fixture, context, serves, stored, publish, register } = opened;
     const { wholeVm, codeVm } = fixture.readGraphs;
@@ -586,7 +604,7 @@ describe('a registry write that got no answer', () => {
       await expect(register('docs')).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
     };
     expect(await refreshReadGraphRegistry(context, fixture.contextGraphId)).toBe(true);
-    expect(outlasting(adapter)).toBe(2);
+    expect(outlasting(adapter)).toBe(4);
     expect(serves(wholeVm)).toBe(false);
     expect(await stored(wholeVm)).toMatch(/^dirty@/);
     expect(serves(codeVm)).toBe(true);
@@ -628,7 +646,7 @@ describe('a registry write that got no answer', () => {
     const { wholeVm } = fixture.readGraphs;
     adapter.onUpdate = (sparql) => { if (sparql.includes('urn:asset:1')) throw new Error('Blazegraph update failed (400)'); };
     await expect(publish(1)).rejects.toThrow('Blazegraph update failed (400)');
-    expect(outlasting(adapter)).toBe(1);
+    expect(outlasting(adapter)).toBe(2);
     expect(serves(wholeVm)).toBe(true);
     expect(logged).toEqual([]);
   });

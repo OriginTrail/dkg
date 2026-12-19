@@ -73,7 +73,8 @@ const NQUADS_CONTENT_TYPE = 'text/x-nquads';
 export const DEFAULT_BLAZEGRAPH_OPERATION_TIMEOUT_MS = 30_000;
 
 /**
- * Every planned write sends its read-graph operations in one request; the engine runs one update at a time. A build
+ * Every planned write sends its read-graph operations in one request; the engine runs one update at a time, and those
+ * that wait for it in the order they came (the lock its journal gives a writer, `AccessSemaphore`, is fair). A build
  * copies a large member graph from one streamed read of it (`streamSelect`): the engine keeps no position in a graph.
  * Batches aim at one second: one member graph's count and copy take Blazegraph about 80 ms, more than a quarter of the
  * default 200 ms, so at that target a build copies one member graph a batch and drops 500 triples a batch.

@@ -118,9 +118,9 @@ describe('read-graph state mirror and registry cache', () => {
     registries.giveUpOnWrite('a');
     // Neither a later reading settles it, nor an update that was sent before it was given up on.
     registries.set(snapshot, []);
-    registries.acknowledge('a', before);
+    registries.outlasted('a', before);
     expect([registries.mayStillChange('a'), registries.facts('a')]).toEqual([true, undefined]);
-    registries.acknowledge('a', registries.version('a'));
+    registries.outlasted('a', registries.version('a'));
     expect([registries.mayStillChange('a'), registries.facts('a')]).toEqual([false, []]);
     // Forgetting what was read does not end it.
     registries.giveUpOnWrite('a');

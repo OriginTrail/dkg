@@ -16,10 +16,13 @@ const NOTHING = 'http://dkg.io/ontology/readGraphNothing';
 
 /**
  * Wait until no write the node gave up on can still change a context graph's
- * registry: send an update that changes nothing. Such a write is noted only
- * where the store runs updates one at a time, so once the store acknowledges
- * this one, every update sent before it has run or never will, and a reading
- * tells what they left. Nothing is sent when there is no such write.
+ * registry: have the store answer two updates that change nothing, the second
+ * sent once the first was answered. Such a write is noted only where the store
+ * runs updates one at a time, in the order it takes them in. So by then every
+ * update it was sent before has run or never will, and a reading tells what
+ * they left. The first alone could overtake the write: after a stall, a store
+ * takes in the requests that piled up at its door in any order. Nothing is
+ * sent when there is no such write.
  */
 export async function outlastWritesGivenUpOn(
   store: TripleStore, runtime: ReadGraphBackendRuntime, contextGraphId: string, options: QueryOptions = {},
@@ -29,12 +32,14 @@ export async function outlastWritesGivenUpOn(
   if (!store.update) throw new Error('This store cannot settle a read-graph registry: it has no update()');
   const version = registries.version(contextGraphId);
   const stateGraph = assertSafeIri(readGraphStateGraphIri(contextGraphId));
-  await store.update(`DELETE WHERE { GRAPH <${stateGraph}> { <${stateGraph}> <${NOTHING}> ?nothing } }`, {
-    ...(options.priority ? { priority: options.priority } : {}),
-    ...(options.signal ? { signal: options.signal } : {}),
-    source: 'storage.readGraphRegistry',
-  });
-  registries.acknowledge(contextGraphId, version);
+  for (let answered = 0; answered < 2; answered += 1) {
+    await store.update(`DELETE WHERE { GRAPH <${stateGraph}> { <${stateGraph}> <${NOTHING}> ?nothing } }`, {
+      ...(options.priority ? { priority: options.priority } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+      source: 'storage.readGraphRegistry',
+    });
+  }
+  registries.outlasted(contextGraphId, version);
 }
 
 /**

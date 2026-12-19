@@ -15,8 +15,9 @@
  * Until then nothing says that their contents are wrong, so they are not
  * marked dirty. One whose build ends meanwhile is published, and paused too.
  * The registry is unread as well while a write that got no answer may still
- * change it: a read counts only once the store has acknowledged an update it
- * was sent after that write (`./registry-reconciliation.ts`).
+ * change it: a read counts only once the store has shown, by the updates it
+ * answers after that write, that it is done with it
+ * (`./registry-reconciliation.ts`).
  *
  * Any other change of a fenced row ends its fence, an explicit dirty mark
  * above all, and that read graph stays out of service. So does one with

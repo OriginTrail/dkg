@@ -510,7 +510,6 @@ export class ReadGraphStore implements TripleStoreDecorator {
       throw error;
     }
     const { registries } = this.runtime;
-    const sentAt = owners.map((owner) => registries.version(owner));
     let result: T;
     try {
       result = await send();
@@ -544,7 +543,6 @@ export class ReadGraphStore implements TripleStoreDecorator {
       }
       throw error;
     }
-    owners.forEach((owner, i) => registries.acknowledge(owner, sentAt[i]!));
     const failure = await this.settleRegistries(operation, owners, fenced, options, predicted);
     // The write ran: whatever classified the failure of this step does not describe the write.
     if (failure) throw new ReadGraphMaintenanceError(operation, failure.error);
