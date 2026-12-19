@@ -206,11 +206,16 @@ describe('Blazegraph streamed SELECT', () => {
   it.each([
     ['before its answer', 20],
     ['within its answer', 600_000],
+    ['within the text of an error', 20],
   ])('ends a long SELECT that stalls %s at its own deadline, with the store\'s at %i ms, cancels it, and notes how long it ran', async (stall, timeout) => {
     vi.useFakeTimers();
     try {
       if (stall === 'before its answer') answerNone();
-      else setFetch((request) => (request.url.includes('cancelQuery') ? new Response('') : json(heldBody(answer(3).slice(0, 40), request.init?.signal).body)));
+      else setFetch((request) => {
+        if (request.url.includes('cancelQuery')) return new Response('');
+        const { body } = heldBody(answer(3).slice(0, 40), request.init?.signal);
+        return stall === 'within its answer' ? json(body) : new Response(body, { status: 503 });
+      });
       const settled = vi.fn();
       const reading = new BlazegraphStore(URL_BASE, { timeout }).longSelect(SELECT);
       void reading.then(settled, settled);

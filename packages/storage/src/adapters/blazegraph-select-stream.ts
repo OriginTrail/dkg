@@ -88,6 +88,8 @@ class BlazegraphSelect {
     });
     if (!answer.ok) {
       const text = await readResponseTextBounded(answer, 64 * 1024).catch(() => '');
+      // What ended the read is the failure, not the status of an answer that never came whole.
+      this.controller.signal.throwIfAborted();
       throw new StoreReadHttpResponseError(answer.status, `Blazegraph streamed query failed (${answer.status}): ${text.slice(0, 300)}`);
     }
     if (!(answer.headers.get('content-type') ?? '').toLowerCase().includes('json')) {

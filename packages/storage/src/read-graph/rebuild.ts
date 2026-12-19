@@ -506,11 +506,13 @@ class ReadGraphJob extends ReadGraphLifecycle {
     const listed = after === undefined ? members.listed : members.listed.filter((graph) => compareCodePoint(graph, after) > 0);
     if (resumed) this.resumed = progress.constants + members.listed.length - listed.length;
     let at = progress;
+    let due = progress.counting;
     let recordedAt = performance.now();
     if (!resumed) await this.checkpoint(row, at, inService);
     const record = async (chunk: readonly string[], next: ReadGraphBuildProgress) => {
-      // A count stays due until a copy of its graph returns.
-      at = next.counting !== undefined && chunk.includes(next.counting) ? { ...next, counting: undefined } : next;
+      // A count an earlier build left stays due until a copy of its graph returns, also past another graph's count.
+      if (due !== undefined && chunk.includes(due)) due = undefined;
+      at = { ...next, counting: due };
       if (performance.now() - recordedAt < this.batching.checkpointMs) return;
       recordedAt = performance.now();
       await this.checkpoint(row, at, inService);
@@ -656,7 +658,8 @@ class ReadGraphJob extends ReadGraphLifecycle {
     const windows = new MemberStreamCopy(context, graph, streaming, read ? 0 : 1);
     try {
       for (let attempt = 1; ;) {
-        if (read && !(await this.inWindows(inService, () => windows.advance()) && (counts === undefined || await counts.record(graph)))) return false;
+        if (read && !(await this.inWindows(inService, () => windows.advance()))) return false;
+        if (counts !== undefined && !(await counts.record(graph))) return false;
         await this.pause(0);
         if (this.restarted() || !inService()) return false;
         try {
