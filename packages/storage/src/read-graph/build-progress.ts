@@ -10,7 +10,7 @@
  * listed graphs in code-point order. Once the read graph is empty, and then at
  * most every `checkpointMs` while it copies, the build records how far it got:
  * one literal on the read graph,
- * `v2 {generation} {constants copied} {membership fingerprint} {journals}[ {last listed graph copied}]`,
+ * `v2 {generation} {constants copied} {membership fingerprint} {journals}[ {last listed graph copied}][ {triples} {graph}]`,
  * fenced by the row's state and generation, and sent only after the copies it
  * counts have returned, so a record never counts more than its generation
  * copied. `{journals}` names, comma-separated or `-` for none, the data
@@ -19,6 +19,15 @@
  * later ones. A member graph's name is a safe IRI, with no space,
  * quote or backslash, so the literal needs no escapes. State rows are found by
  * their own predicates, so the record is never taken for one.
+ *
+ * A member graph copied from one streamed read (`./member-window-copy.ts`)
+ * ends its copy with a count, which for a large graph takes a while. Once the
+ * read reaches the graph's end, the build records, in the same lock hold and
+ * before it counts, that the count is due: the last two fields, the triples
+ * the read handed out and the graph. A later build that goes on from the
+ * record begins that graph's copy with the count, and reads the graph again
+ * only where the count falls short. A builder that reads only the shorter
+ * form finds no record in one with a count due, and starts its build over.
  *
  * A later build goes on from the record only while the row is still
  * `building` or `rebuilding` at the recorded generation, under the current
@@ -80,11 +89,19 @@ export interface ReadGraphBuildProgress {
   readonly constants: number;
   /** The last listed member graph copied, in code-point order; none before the first. */
   readonly after?: string;
+  /** The member graph after those copied, while the count that ends its copy is due. */
+  readonly counting?: ReadGraphCountDue;
   /**
    * As read back: the data directories whose journals held every dirty mark the recording process could not store.
    * A writer passes them apart.
    */
   readonly journals?: readonly string[];
+}
+
+/** A member graph whose copy read it to its end, and the triples the read handed out, while the copy's count is due. */
+export interface ReadGraphCountDue {
+  readonly graph: string;
+  readonly triples: number;
 }
 
 /** A start-up's data directories, as `readGraphDataDirectoryId` gives them. */
@@ -236,14 +253,18 @@ export async function resumeReadGraphBuildsAtStart(
 }
 
 function encodeProgress(progress: ReadGraphBuildProgress, journals: readonly string[]): string {
-  const { generation, constants, membership, after } = progress;
+  const { generation, constants, membership, after, counting } = progress;
   if (!Number.isSafeInteger(generation) || generation < 1) throw new Error(`Invalid read-graph progress generation: ${generation}`);
   if (!Number.isSafeInteger(constants) || constants < 0) throw new Error(`Invalid read-graph progress count: ${constants}`);
   if (!FINGERPRINT.test(membership)) throw new Error('Invalid read-graph membership fingerprint');
   if (after !== undefined && !isPlainName(after)) throw new Error('A read-graph progress record cannot carry this member graph name');
+  if (counting !== undefined && (!isPlainName(counting.graph) || !Number.isSafeInteger(counting.triples) || counting.triples < 0)) {
+    throw new Error('A read-graph progress record cannot carry this count');
+  }
   if (!journals.every((journal) => DIRECTORY.test(journal))) throw new Error('Invalid read-graph data directory digest');
   const named = [...new Set(journals)].sort().join(',') || '-';
-  return [FORMAT, String(generation), String(constants), membership, named, ...(after === undefined ? [] : [after])].join(' ');
+  return [FORMAT, String(generation), String(constants), membership, named, ...(after === undefined ? [] : [after]),
+    ...(counting === undefined ? [] : [String(counting.triples), counting.graph])].join(' ');
 }
 
 function decodeProgress(term: string): ReadGraphBuildProgress | undefined {
@@ -253,15 +274,23 @@ function decodeProgress(term: string): ReadGraphBuildProgress | undefined {
     if (!literal || literal.kind === 'language') return undefined;
     text = literal.value;
   }
-  const [format, generation, constants, membership, named, after, ...rest] = text.split(' ');
-  if (format !== FORMAT || rest.length > 0 || generation === undefined || constants === undefined || membership === undefined || named === undefined) {
+  const [format, generation, constants, membership, named, ...rest] = text.split(' ');
+  if (format !== FORMAT || rest.length > 3 || generation === undefined || constants === undefined || membership === undefined || named === undefined) {
     return undefined;
   }
+  // The last listed graph copied, where there is one, then a count due: the triples its read handed out, and its graph.
+  const [after, triples, graph] = rest.length % 2 === 0 ? [undefined, ...rest] : rest;
   if (!/^[1-9][0-9]*$/.test(generation) || !/^(?:0|[1-9][0-9]*)$/.test(constants) || !FINGERPRINT.test(membership)) return undefined;
+  if (triples !== undefined && !/^(?:0|[1-9][0-9]*)$/.test(triples)) return undefined;
   const journals = named === '-' ? [] : named.split(',');
   if (!journals.every((journal) => DIRECTORY.test(journal))) return undefined;
-  const progress = { generation: Number(generation), constants: Number(constants), membership, journals, ...(after === undefined ? {} : { after }) };
+  const counting = graph === undefined ? undefined : { graph, triples: Number(triples) };
+  const progress = {
+    generation: Number(generation), constants: Number(constants), membership, journals,
+    ...(after === undefined ? {} : { after }), ...(counting === undefined ? {} : { counting }),
+  };
   if (!Number.isSafeInteger(progress.generation) || !Number.isSafeInteger(progress.constants)) return undefined;
+  if (counting !== undefined && (!Number.isSafeInteger(counting.triples) || !isPlainName(counting.graph))) return undefined;
   return after === undefined || isPlainName(after) ? progress : undefined;
 }
 

@@ -184,6 +184,14 @@ describe('the record of a read-graph build\'s progress', () => {
     await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', { ...further, generation: 6 }, []));
     await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'rebuilding', { ...further, constants: 0 }, []));
     expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual({ ...further, journals: [JOURNAL_A, JOURNAL_B] });
+    // A count due follows the last listed graph copied, where there is one.
+    for (const due of [{ ...further, counting: { graph: order[4]!, triples: 9_951_951 } }, { ...progress, counting: { graph: order[2]!, triples: 0 } }]) {
+      await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', due, [JOURNAL_A]));
+      expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual({ ...due, journals: [JOURNAL_A] });
+    }
+    // None leaves the shorter form.
+    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', { ...further, counting: undefined }, [JOURNAL_A]));
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual({ ...further, journals: [JOURNAL_A] });
     await adapter.update(readGraphBuildProgressDelete(wholeVm));
     expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toBeUndefined();
   });
@@ -194,6 +202,8 @@ describe('the record of a read-graph build\'s progress', () => {
     for (const bad of [
       { ...progress, generation: 0 }, { ...progress, generation: 1.5 }, { ...progress, constants: -1 }, { ...progress, membership: 'abc' },
       { ...progress, after: 'urn:a b' }, { ...progress, after: 'urn:a"b' }, { ...progress, after: 'urn:a\\b' }, { ...progress, after: 'urn:a<b' },
+      { ...progress, counting: { graph: 'urn:a b', triples: 1 } }, { ...progress, counting: { graph: 'urn:g:1', triples: -1 } },
+      { ...progress, counting: { graph: 'urn:g:1', triples: 1.5 } }, { ...progress, counting: { graph: 'urn:g:1', triples: Number.NaN } },
     ]) expect(() => readGraphBuildProgressUpdate(readGraphs.wholeVm, 'building', bad, []), JSON.stringify(bad)).toThrow();
     for (const journals of [['abc'], [JOURNAL_A.toUpperCase()], [`${JOURNAL_A},${JOURNAL_B}`], ['-']]) {
       expect(() => readGraphBuildProgressUpdate(readGraphs.wholeVm, 'building', progress, journals), journals.join()).toThrow('Invalid read-graph data directory digest');
@@ -212,11 +222,20 @@ describe('the record of a read-graph build\'s progress', () => {
     // A plain form, as a store may hand a simple literal back.
     expect(parse(`v2 5 2 ${FINGERPRINT} ${JOURNAL_A},${JOURNAL_B}`, wholeVm, undefined))
       .toEqual({ generation: 5, constants: 2, membership: FINGERPRINT, journals: [JOURNAL_A, JOURNAL_B] });
+    // A count due: the triples and the graph, after the last listed graph copied where there is one.
+    expect(parse(`"v2 5 2 ${FINGERPRINT} - 9951951 urn:g:2"`))
+      .toEqual({ generation: 5, constants: 2, membership: FINGERPRINT, journals: [], counting: { graph: 'urn:g:2', triples: 9_951_951 } });
+    expect(parse(`"v2 5 2 ${FINGERPRINT} - urn:g:1 0 urn:g:2"`))
+      .toEqual({ generation: 5, constants: 2, membership: FINGERPRINT, journals: [], after: 'urn:g:1', counting: { graph: 'urn:g:2', triples: 0 } });
     for (const bad of [
       `"v2 5 2 ${FINGERPRINT} -"@en`, `"v1 5 2 ${FINGERPRINT}"`, `"v1 5 2 ${FINGERPRINT} - urn:g:1"`, `"v2 5 2 ${FINGERPRINT}"`,
       `"v2 5 2 ${FINGERPRINT} - urn:g:1 urn:g:2"`, `"v2 05 2 ${FINGERPRINT} -"`, `"v2 0 2 ${FINGERPRINT} -"`, `"v2 5 01 ${FINGERPRINT} -"`,
       `"v2 5 -1 ${FINGERPRINT} -"`, `"v2 99999999999999999999 2 ${FINGERPRINT} -"`, '"v2 5 2 abc -"', '"v2 5"',
       `"v2 5 2 ${FINGERPRINT} - urn:a<b"`, `"v2 5 2 ${FINGERPRINT} - "`, '"unterminated',
+      // A count due: digits for the triples, a plain name for the graph, nothing after it.
+      `"v2 5 2 ${FINGERPRINT} - urn:g:1 x urn:g:2"`, `"v2 5 2 ${FINGERPRINT} - 01 urn:g:2"`, `"v2 5 2 ${FINGERPRINT} - -1 urn:g:2"`,
+      `"v2 5 2 ${FINGERPRINT} - 99999999999999999999 urn:g:2"`, `"v2 5 2 ${FINGERPRINT} - 1 urn:a<b"`, `"v2 5 2 ${FINGERPRINT} - urn:g:1 1 urn:g:2 x"`,
+      `"v2 5 2 ${FINGERPRINT} - urn:a<b 1 urn:g:2"`,
       // Data directories: digests only, comma-separated, `-` alone for none.
       `"v2 5 2 ${FINGERPRINT} urn:g:1"`, `"v2 5 2 ${FINGERPRINT} abc"`, `"v2 5 2 ${FINGERPRINT} ${JOURNAL_A},"`,
       `"v2 5 2 ${FINGERPRINT} ,${JOURNAL_A}"`, `"v2 5 2 ${FINGERPRINT} ${JOURNAL_A.toUpperCase()}"`, `"v2 5 2 ${FINGERPRINT} -,${JOURNAL_A}"`,

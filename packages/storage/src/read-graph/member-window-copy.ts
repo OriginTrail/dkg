@@ -57,6 +57,13 @@ const KEYS_PER_COPY = 5_000;
 const STREAM_BATCH = 1_000;
 /** Times a streamed read may break off in a row, with no copy sent between, before the job fails. */
 const STREAM_BREAKS = 3;
+/**
+ * The least deadline of the count that ends a streamed copy, per million triples the read handed out: a large graph's
+ * count can take longer than the store's deadline for one operation, which still holds where it is longer.
+ */
+const COUNT_MS_PER_MILLION = 10_000;
+/** The longest deadline a count asks for, short of the five minutes in which Node's fetch wants an answer to begin. */
+const COUNT_MS_MOST = 280_000;
 
 /** What a copy in windows works with: the job's store and read graph, and how it sends a copy. */
 export interface MemberWindowCopyContext {
@@ -70,6 +77,11 @@ export interface MemberWindowCopyContext {
   readonly send: (update: string) => Promise<void>;
   /** Where the job is: each window, and the triples each copy names (`./build-trace.ts`). */
   readonly trace: ReadGraphBuildTrace;
+  /**
+   * Record that a read of the graph reached its end, handing out `triples`, and its count is due
+   * (`./build-progress.ts`), under the lock the caller holds.
+   */
+  readonly due?: (triples: number) => Promise<void>;
 }
 
 /** Keys of one copy and the number of triples they name, counted up to the budget and one more. */
@@ -273,7 +285,11 @@ export class MemberWindowCopy extends WindowKeysCopy {
  * with a join: an anti-join that looked for the triples missing would hold the
  * whole graph in the store's memory. Where the count falls short, the copy
  * starts over, and after {@link WINDOWED_STARTS} starts the job fails, naming
- * the graph. A count that fails goes again alone, with no other read.
+ * the graph. A count that fails goes again alone, with no other read. Its
+ * deadline grows with the triples the read handed out and doubles with each
+ * attempt ({@link readGraphCountDeadlineMs}). Before it counts, the copy
+ * records that the count is due: a job that ends on the count leaves the next
+ * one only the count, which then begins the copy, as after one start.
  *
  * The store sends the rows only as fast as the copy takes them, and closes a
  * read that waits too long between two windows: Blazegraph after 30 s. The
@@ -288,11 +304,17 @@ export class MemberStreamCopy extends WindowKeysCopy {
   private failed: StreamWindow | undefined;
   /** Whether the read reached its end and its count is due: the next advance only counts. */
   private counting = false;
+  /** The triples the last read handed out, which the count's deadline grows with. */
+  private read = 0;
+  /** The count's attempts since the read ended. */
+  private counts = 0;
   private starts = 0;
   private breaks = 0;
 
-  constructor(context: MemberWindowCopyContext, graph: string, private readonly open: (sparql: string) => Promise<SelectRowStream>) {
+  /** `due`: the triples an earlier job's read handed out, where that read reached the graph's end and its count is due. */
+  constructor(context: MemberWindowCopyContext, graph: string, private readonly open: (sparql: string) => Promise<SelectRowStream>, due?: number) {
     super(context, graph, false);
+    if (due !== undefined) [this.counting, this.read, this.starts] = [true, due, 1];
   }
 
   /** Under the lock: copy the next window, or again the one whose copy failed. Returns whether the graph is copied to its end. */
@@ -342,6 +364,8 @@ export class MemberStreamCopy extends WindowKeysCopy {
       this.windows = undefined;
       this.breaks = 0;
       this.counting = true;
+      this.read = from + triples.length;
+      await this.context.due?.(this.read);
       return this.heldAtEnd();
     }
   }
@@ -353,7 +377,9 @@ export class MemberStreamCopy extends WindowKeysCopy {
   private async heldAtEnd(): Promise<boolean> {
     const { options, readGraph, store } = this.context;
     this.context.trace.at('member window', { action: 'count after the last window', graph: this.graph });
-    const { size, held } = heldOf(await store.query(readGraphHeldTripleCount(readGraph, this.graph), options));
+    const minTimeoutMs = readGraphCountDeadlineMs(this.read, this.counts += 1);
+    const { size, held } = heldOf(await store.query(readGraphHeldTripleCount(readGraph, this.graph), { ...options, minTimeoutMs }));
+    this.counts = 0;
     this.counting = false;
     if (held >= size) return true;
     if (this.starts >= WINDOWED_STARTS) {
@@ -470,6 +496,14 @@ function forgetAfter(done: Set<string>, size: number): void {
 
 function sameTriple(a: MemberTriple | undefined, b: MemberTriple | undefined): boolean {
   return a !== undefined && b !== undefined && a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+}
+
+/**
+ * The least deadline of the `attempt`th count that ends a streamed copy whose read handed out `triples`: it grows with
+ * them, and doubles with each attempt up to {@link COUNT_MS_MOST}.
+ */
+export function readGraphCountDeadlineMs(triples: number, attempt: number): number {
+  return Math.min(COUNT_MS_MOST, Math.ceil(triples / 1_000_000 * COUNT_MS_PER_MILLION) * 2 ** (attempt - 1));
 }
 
 /** The count a read-graph query returns as `?n`. */

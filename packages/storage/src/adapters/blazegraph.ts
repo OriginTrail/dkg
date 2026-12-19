@@ -160,6 +160,12 @@ function resolveOperationTimeout(configured: number | undefined): number {
   return configured;
 }
 
+/** One operation's deadline: the store's, or the longer one its caller asks for (`QueryOptions.minTimeoutMs`). */
+function operationTimeoutFor(configured: number, options: QueryOptions | undefined): number {
+  const least = options?.minTimeoutMs;
+  return least !== undefined && Number.isSafeInteger(least) && least > configured ? Math.min(least, 2 ** 31 - 1) : configured;
+}
+
 function abortError(signal: AbortSignal): Error {
   const reason = signal.reason;
   return reason instanceof Error ? reason : new Error(String(reason ?? 'aborted'));
@@ -238,6 +244,7 @@ function createStoreOperationDeadline(
 
   return {
     signal: controller.signal,
+    timeoutMs,
     markStarted: () => { outcome = 'indeterminate'; },
     waitFor,
     check,
@@ -356,7 +363,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       return Promise.reject(new Error('Mutations are not allowed inside a query read admission'));
     }
     const deadline = createStoreOperationDeadline(
-      this.operationTimeoutMs,
+      operationTimeoutFor(this.operationTimeoutMs, options),
       options?.signal,
       operation,
     );
@@ -692,12 +699,13 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   }
 
   /**
-   * Server-side query bound sent with every read. See
+   * Server-side query bound sent with every read: past the read's own
+   * deadline, which a caller may make longer than the store's. See
    * {@link SERVER_QUERY_DEADLINE_SLACK_MS} for why this is wider than the
    * client deadline, and by a fixed slack rather than a multiple.
    */
-  private serverQueryDeadlineMs(): number {
-    return this.operationTimeoutMs + SERVER_QUERY_DEADLINE_SLACK_MS;
+  private serverQueryDeadlineMs(deadline: AdmittedReadDeadline): number {
+    return (deadline.timeoutMs ?? this.operationTimeoutMs) + SERVER_QUERY_DEADLINE_SLACK_MS;
   }
 
   /**
@@ -734,7 +742,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       headers: {
         'Content-Type': SPARQL_QUERY_CONTENT_TYPE,
         Accept: accept,
-        [MAX_QUERY_MILLIS_HEADER]: String(this.serverQueryDeadlineMs()),
+        [MAX_QUERY_MILLIS_HEADER]: String(this.serverQueryDeadlineMs(deadline)),
       },
       body: sparql,
       signal: deadline.signal,

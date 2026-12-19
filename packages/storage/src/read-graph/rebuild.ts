@@ -35,10 +35,12 @@
  * A batch the store times out on is sent again, halved, after a wait, where
  * nothing of the first send can land after the batches that follow it; a
  * window of a member graph goes again whole, from where its copy stood. The
- * record moves past a member graph only once all of its windows returned. A copy
- * whose outcome is unknown where it can land later marks the row dirty, so the
- * next build starts over; so does one while this process holds a dirty mark of
- * the read graph that the store did not take (`./mark-journal.ts`).
+ * record moves past a member graph only once all of its windows returned, and
+ * names one whose streamed read ended while its count is due, so a later build
+ * only counts it. A copy whose outcome is unknown where it can land later marks
+ * the row dirty, so the next build starts over; so does one while this process
+ * holds a dirty mark of the read graph that the store did not take
+ * (`./mark-journal.ts`).
  */
 
 import { ReadGraphLifecycle, ReadGraphJobError, sameReadGraphRow } from './lifecycle.js';
@@ -61,6 +63,7 @@ import {
   readStoredReadGraphBuildProgress,
   resumableReadGraphBuildProgress,
   type ReadGraphBuildProgress,
+  type ReadGraphCountDue,
 } from './build-progress.js';
 import { listReadGraphMemberGraphs, type ReadGraphMemberGraphs } from './member-listing.js';
 import { matchesGraphNameTest, readGraphMembership, type GraphNameTest } from './membership.js';
@@ -336,6 +339,10 @@ class ReadGraphJob extends ReadGraphLifecycle {
   private resumed: number | undefined;
   /** Whether this job sent a record of its progress, which its row's publication or removal then removes. */
   private recorded = false;
+  /** In a build's copy of its members: the count its record names due, until a copy of that graph returns. */
+  private due: ReadGraphCountDue | undefined;
+  /** In a build's copy of its members: record a count that fell due, under the lock the caller holds; elsewhere nothing. */
+  private recordDue: (due: ReadGraphCountDue) => Promise<void> = async () => undefined;
   /** Whether the engine runs updates one at a time: nothing of a timed-out send then lands after a later one. */
   private readonly serialUpdates: boolean;
   /** The runtime's recovery generation when the job began (`./recovery.ts`). */
@@ -499,24 +506,27 @@ class ReadGraphJob extends ReadGraphLifecycle {
   /**
    * Copy a build's member graphs past those `progress` counts, the constant names one per batch, and record how far it
    * got (`./build-progress.ts`): a new build at once, since its read graph is empty now, and every build then at most
-   * every `checkpointMs`. `false` when the row moved on.
+   * every `checkpointMs`, and a count that fell due at once. `false` when the row moved on.
    */
   async copyMembers(row: ReadGraphStateRow, members: ReadGraphMemberGraphs, progress: ReadGraphBuildProgress, resumed: boolean, inService: () => boolean): Promise<boolean> {
     const after = progress.after;
     const listed = after === undefined ? members.listed : members.listed.filter((graph) => compareCodePoint(graph, after) > 0);
     if (resumed) this.resumed = progress.constants + members.listed.length - listed.length;
-    let at = progress;
+    let at: ReadGraphBuildProgress = { ...progress, counting: undefined };
+    this.due = progress.counting;
+    this.recordDue = (counting) => this.recordHeld(row, { ...at, counting });
     let recordedAt = performance.now();
     if (!resumed) await this.checkpoint(row, at, inService);
-    const record = async (next: ReadGraphBuildProgress) => {
+    const record = async (chunk: readonly string[], next: ReadGraphBuildProgress) => {
       at = next;
+      if (this.due !== undefined && chunk.includes(this.due.graph)) this.due = undefined;
       if (performance.now() - recordedAt < this.batching.checkpointMs) return;
       recordedAt = performance.now();
-      await this.checkpoint(row, at, inService);
+      await this.checkpoint(row, { ...at, counting: this.due }, inService);
     };
     const constants = members.constants.slice(progress.constants);
-    return await this.copy(row, constants, inService, 1, (chunk) => record({ ...at, constants: at.constants + chunk.length }), 'copy of constant graphs')
-      && this.copy(row, listed, inService, undefined, (chunk) => record({ ...at, after: chunk.at(-1)! }));
+    return await this.copy(row, constants, inService, 1, (chunk) => record(chunk, { ...at, constants: at.constants + chunk.length }), 'copy of constant graphs')
+      && this.copy(row, listed, inService, undefined, (chunk) => record(chunk, { ...at, after: chunk.at(-1)! }));
   }
 
   /** The record of progress stored for this read graph (`./build-progress.ts`), under the lock the caller holds. */
@@ -631,6 +641,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
       budget: this.batching.triplesPerCopy,
       send: (update) => this.sendCopy(row, update),
       trace: this.trace,
+      due: (triples) => this.recordDue({ graph, triples }),
     };
     if (pages === 'offset') {
       const windows = new MemberWindowCopy(context, graph);
@@ -638,7 +649,8 @@ class ReadGraphJob extends ReadGraphLifecycle {
     }
     const streaming = streamingAdapterOf(this.maintenance);
     if (streaming === undefined) throw new ReadGraphJobError('This store\'s adapter declares streamed reads of member graphs but has none');
-    const windows = new MemberStreamCopy(context, graph, (sparql) => streaming.streamSelect(sparql, this.options));
+    const due = this.due?.graph === graph ? this.due.triples : undefined;
+    const windows = new MemberStreamCopy(context, graph, (sparql) => streaming.streamSelect(sparql, this.options), due);
     try {
       return await this.inWindows(inService, () => windows.advance());
     } finally {

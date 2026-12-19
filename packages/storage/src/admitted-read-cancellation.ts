@@ -2,6 +2,8 @@ import { composeAbortSignals } from './abortable-store-work-lifecycle.js';
 
 export interface AdmittedReadDeadline {
   readonly signal: AbortSignal;
+  /** How long the operation may take in all, where the deadline says: an HTTP store bounds the server's work by it. */
+  readonly timeoutMs?: number;
   check(): void;
   waitFor<T>(work: Promise<T>): Promise<T>;
 }
@@ -17,7 +19,7 @@ export async function withAdmittedReadCancellation<T>(
   };
   try {
     check();
-    const result = await work({ signal: scope.signal!, check, waitFor });
+    const result = await work({ signal: scope.signal!, timeoutMs: deadline.timeoutMs, check, waitFor });
     check();
     return result;
   } finally { scope.dispose(); }
