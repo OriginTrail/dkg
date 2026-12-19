@@ -43,8 +43,8 @@ class UnreadStore extends PlanningOxigraphStore {
   onQuery: ((sparql: string, options: QueryOptions | undefined) => Promise<void> | void) | undefined;
   onUpdate: ((sparql: string, options: UpdateOptions | undefined) => Promise<void> | void) | undefined;
   afterUpdate: ((sparql: string) => Promise<void> | void) | undefined;
-  /** Whether the client gives up on a write before the store answers. */
-  givesUpOn: ((write: string) => boolean) | undefined;
+  /** Whether the client gives up on a write before the store answers, at its deadline or for the error returned. */
+  givesUpOn: ((write: string) => boolean | Error) | undefined;
   /** The writes it gave up on. The store runs one update at a time, so each of them still runs, before the next one it is sent. */
   private readonly waiting: Array<() => Promise<void>> = [];
   /** How many of the next updates overtake those, as when a stalled store takes in what piled up at its door. */
@@ -80,9 +80,10 @@ class UnreadStore extends PlanningOxigraphStore {
   }
 
   private async inTurn(operation: 'insert' | 'update', write: string, run: () => Promise<void>): Promise<void> {
-    if (this.givesUpOn?.(write)) {
+    const givenUp = this.givesUpOn?.(write);
+    if (givenUp) {
       this.waiting.push(run);
-      throw new StoreOperationTimeoutError({ backend: 'blazegraph', operation, timeoutMs: 30_000 });
+      throw givenUp === true ? new StoreOperationTimeoutError({ backend: 'blazegraph', operation, timeoutMs: 30_000 }) : givenUp;
     }
     if (this.waiting.length > 0 && this.overtaken > 0) this.overtaken -= 1;
     else await this.runWaiting();
@@ -581,6 +582,34 @@ describe('a registry write that got no answer', () => {
       expect(outlasting(adapter)).toBe(2);
     });
   }
+
+  it('may still run when its caller is gone before the store answered: the caller gets its own error, and the next look reads what the write left', async () => {
+    const opened = await open();
+    const { adapter, fixture, context, meta, store, serves, stored } = opened;
+    const { wholeVm, codeVm } = fixture.readGraphs;
+    const codeBefore = await stored(codeVm);
+    const caller = new AbortController();
+    const gone = new Error('caller disconnected');
+    adapter.givesUpOn = (write) => {
+      if (!write.includes('/docs')) return false;
+      caller.abort(gone);
+      return gone;
+    };
+    adapter.registryReads = 0;
+    const registration = `INSERT DATA { GRAPH <${meta}> { ${triples(subGraphFacts(fixture, 'docs'))} } }`;
+    await expect(store.update!(registration, { writtenGraphs: [meta], signal: caller.signal })).rejects.toBe(gone);
+    adapter.givesUpOn = undefined;
+    // Nothing is read for a caller that is gone, and nothing serves meanwhile.
+    expect([adapter.registryReads, await registered(opened)]).toEqual([0, false]);
+    for (const readGraph of [wholeVm, codeVm]) expect(serves(readGraph), readGraph).toBe(false);
+    expect(logged).toEqual([expect.stringMatching(/^Paused until the registry of its context graph is read again \(update\(\) got no answer: caller disconnected\): </)]);
+    expect(await refreshReadGraphRegistry(context, fixture.contextGraphId)).toBe(true);
+    expect(await registered(opened)).toBe(true);
+    expect(serves(wholeVm)).toBe(false);
+    expect(await stored(wholeVm)).toMatch(/^dirty@/);
+    expect(serves(codeVm)).toBe(true);
+    expect(await stored(codeVm)).toBe(codeBefore);
+  });
 
   it('is waited out by the next registry write, before that reads the registry', async () => {
     const opened = await open();
