@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { expectOvertakenBuild } from './read-graph-overtaken-build.js';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -11,7 +12,7 @@ import { checkReadGraph } from '../../src/read-graph/check.js';
 import { matchesGraphNameTest, readGraphMembership, workingMemoryIdentityRule, type ReadGraphRegistrySnapshot } from '../../src/read-graph/membership.js';
 import { wrapReadGraphLayer } from '../../src/read-graph/read-graph-store.js';
 import { buildReadGraph, readStoredReadGraphRow, type ReadGraphJobContext } from '../../src/read-graph/rebuild.js';
-import { readGraphMemberPageQuery, readGraphMemberStreamQuery } from '../../src/read-graph/statements.js';
+import { readGraphHeldTripleCount, readGraphMemberPageQuery, readGraphMemberStreamQuery } from '../../src/read-graph/statements.js';
 import type { TripleStoreConfig } from '../../src/triple-store-composition.js';
 import type { Quad, TripleStore } from '../../src/triple-store.js';
 import { AGENT, layerFixture, q, type LayerFixture } from './read-graph-layer-conformance.js';
@@ -115,6 +116,11 @@ export function streamAsBlazegraphDoes(adapter: TripleStore): void {
         },
         async cancel() { stopped = true; },
       };
+    },
+    async longSelect(sparql, options) {
+      const result = await adapter.query(sparql, options);
+      if (result.type !== 'bindings') throw new Error('A SELECT expected bindings');
+      return result;
     },
   };
   Object.assign(adapter, streaming);
@@ -451,6 +457,35 @@ export function readGraphBuilderQualificationSuite(backend: 'oxigraph' | 'blazeg
         await adapter.insert([...fixture.facts, ...memberData(fixture), ...Array.from({ length: 20 }, (_, i) => q(`urn:s:big${i}`, `"b${i}"`, fixture.root))]);
         const context: ReadGraphJobContext = { store, batching: { graphsPerBatch: 8, maxGraphsPerBatch: 8, triplesPerCopy: 10, pauseRatio: 0 } };
         await expect(buildReadGraph(context, vm)).rejects.toThrow(/declares streamed reads of member graphs but has none/);
+      } finally { await opened.close(); }
+    }, 180_000);
+
+    it('ends a copy from a streamed read with an ordinary count under the lock where the adapter has no long read', async () => {
+      const opened = await open('streamed');
+      const { fixture, adapter, store } = opened;
+      try {
+        const [vm] = fixture.keys as [ReadGraphKey];
+        Object.defineProperty(adapter, 'longSelect', { value: undefined });
+        await adapter.insert([...fixture.facts, ...memberData(fixture), ...Array.from({ length: 20 }, (_, i) => q(`urn:s:big${i}`, `"b${i}"`, fixture.root))]);
+        const count = readGraphHeldTripleCount(readGraphIri(vm), fixture.root);
+        const query = adapter.query.bind(adapter);
+        const ended: string[] = [];
+        let writing: Promise<unknown> | undefined;
+        adapter.query = async (sparql, options) => {
+          // The full check below sends the same count.
+          if (sparql !== count || writing !== undefined) return query(sparql, options);
+          // A write to the graph it counts waits for the lock, until the count has answered.
+          writing = store.insert([q('urn:s:meanwhile', '"meanwhile"', fixture.root)]).then(() => ended.push('write'));
+          await sleep(100);
+          const answer = await query(sparql, options);
+          ended.push('count');
+          return answer;
+        };
+        const context: ReadGraphJobContext = { store, batching: { graphsPerBatch: 8, maxGraphsPerBatch: 8, triplesPerCopy: 10, pauseRatio: 0 } };
+        expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+        await writing;
+        expect(ended).toEqual(['count', 'write']);
+        await expectEqualToMembers(opened, vm, fixture.registry, 'after a count under the lock');
       } finally { await opened.close(); }
     }, 180_000);
 

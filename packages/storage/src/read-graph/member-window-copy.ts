@@ -7,7 +7,8 @@
  * ({@link planMemberWindow}), and each copy is counted before it is sent: no
  * copy names more triples than the budget. A copy joins against the graph as
  * it is when it runs, so it moves only triples the graph still holds, and
- * between two holds the layer maintains writes to the graph.
+ * between two holds the layer maintains writes to the graph. Only the count
+ * that ends a copy from a streamed read can do without a hold.
  *
  * How a copy finds its windows depends on the store
  * (`ReadGraphAdapterCapabilities.memberPages`). Where the store reads an
@@ -30,7 +31,7 @@
 
 import { noteStoreRequestFailure, storeRequestFailureOf } from '../store-request-failure.js';
 import type { QueryOptions, QueryResult, TripleStore } from '../triple-store.js';
-import type { SelectRowStream } from './adapter-contract.js';
+import type { ReadGraphStreamingAdapter, SelectRowStream } from './adapter-contract.js';
 import type { ReadGraphBuildTrace } from './build-trace.js';
 import { ReadGraphJobError } from './lifecycle.js';
 import { copyKeyCount, copyKeyParts, planMemberWindow, spreadKeysNotDone, type MemberTriple } from './member-windows.js';
@@ -269,11 +270,19 @@ export class MemberWindowCopy extends WindowKeysCopy {
  * its rows. A triple written to the graph later, the layer writes to the read
  * graph as well; one removed before its window is copied, the copy, which
  * joins against the graph, leaves out. So when the read ends, the read graph
- * holds every triple of the graph. The hold that ends it counts that it does,
- * with a join: an anti-join that looked for the triples missing would hold the
- * whole graph in the store's memory. Where the count falls short, the copy
- * starts over, and after {@link WINDOWED_STARTS} starts the job fails, naming
- * the graph. A count that fails goes again alone, with no other read.
+ * holds every triple of the graph, and {@link MemberStreamCopy.countHeld}
+ * counts that it does, with a join: an anti-join that looked for the triples
+ * missing would hold the whole graph in the store's memory. Where the count
+ * falls short, the copy starts over, and after {@link WINDOWED_STARTS} starts
+ * the job fails, naming the graph.
+ *
+ * The count of a large graph can take minutes, so where the adapter has a read
+ * for it (`ReadGraphStreamingAdapter.longSelect`) it holds no lock, which every
+ * write to a member of the read graph waits for, and none of the store's slots.
+ * It needs no lock: such a read answers from one state of the store, and the
+ * layer sends a write to the graph and its read-graph operations as one change,
+ * so the read graph holds the whole graph in every state after the last
+ * window's copy.
  *
  * The store sends the rows only as fast as the copy takes them, and closes a
  * read that waits too long between two windows: Blazegraph after 30 s. The
@@ -286,29 +295,27 @@ export class MemberStreamCopy extends WindowKeysCopy {
   private windows: StreamWindows | undefined;
   /** A window taken from the read whose copy failed: the next advance copies it again before it takes another. */
   private failed: StreamWindow | undefined;
-  /** Whether the read reached its end and its count is due: the next advance only counts. */
-  private counting = false;
-  private starts = 0;
   private breaks = 0;
 
-  constructor(context: MemberWindowCopyContext, graph: string, private readonly open: (sparql: string) => Promise<SelectRowStream>) {
+  /** `starts` is how many reads of the graph reached its end before: one, for a copy an earlier job left only the count of. */
+  constructor(context: MemberWindowCopyContext, graph: string, private readonly reads: ReadGraphStreamingAdapter, private starts = 0) {
     super(context, graph, false);
   }
 
-  /** Under the lock: copy the next window, or again the one whose copy failed. Returns whether the graph is copied to its end. */
+  /** Under the lock: copy the next window, or again the one whose copy failed. Returns whether the read reached the graph's end. */
   async advance(): Promise<boolean> {
-    if (this.counting) return this.heldAtEnd();
     const { budget, options, readGraph } = this.context;
     for (;;) {
       if (this.windows === undefined) {
+        this.previous = undefined;
+        this.context.trace.at('member window', { graph: this.graph, action: this.breaks > 0 ? 'reopen' : 'open' });
+        this.windows = new StreamWindows(await this.reads.streamSelect(readGraphMemberStreamQuery(this.graph), options), budget);
+        // A read is a start once it opened, unless it goes on from one that broke off.
         if (this.breaks === 0) {
           this.starts += 1;
           this.again = this.starts > 1;
           this.done.clear();
         }
-        this.previous = undefined;
-        this.context.trace.at('member window', { graph: this.graph, action: this.breaks > 0 ? 'reopen' : 'open' });
-        this.windows = new StreamWindows(await this.open(readGraphMemberStreamQuery(this.graph)), budget);
       }
       let window: StreamWindow;
       try {
@@ -341,25 +348,29 @@ export class MemberStreamCopy extends WindowKeysCopy {
       if (next !== undefined) return false;
       this.windows = undefined;
       this.breaks = 0;
-      this.counting = true;
-      return this.heldAtEnd();
+      return true;
     }
   }
 
+  /** Whether {@link countHeld} needs the lock: without a long read, the adapter does not say that a query reads one state of the store. */
+  get countsLocked(): boolean {
+    return this.reads.longSelect === undefined;
+  }
+
   /**
-   * Count that the read graph holds every triple of the graph, once the read reached its end. The count stays due
-   * until it returns: a count that fails goes again alone, without another read of the graph.
+   * Once the read reached the graph's end: count that the read graph holds every triple of the graph. Returns whether
+   * it does, so the graph is copied; where it does not, the next advance reads the graph again. Fails once it has no
+   * start left. A count without the lock can also fall short, or fail, because the row moved on.
    */
-  private async heldAtEnd(): Promise<boolean> {
+  async countHeld(): Promise<boolean> {
     const { options, readGraph, store } = this.context;
     this.context.trace.at('member window', { action: 'count after the last window', graph: this.graph });
-    const { size, held } = heldOf(await store.query(readGraphHeldTripleCount(readGraph, this.graph), options));
-    this.counting = false;
-    if (held >= size) return true;
-    if (this.starts >= WINDOWED_STARTS) {
+    const count = readGraphHeldTripleCount(readGraph, this.graph);
+    const { size, held } = heldOf(await (this.reads.longSelect?.(count, options) ?? store.query(count, options)));
+    if (held < size && this.starts >= WINDOWED_STARTS) {
       throw new ReadGraphJobError(`A copy of ${this.graph}, a member of ${readGraph}, left ${size - held} of its ${size} triples out of the read graph, in each of ${this.starts} starts`);
     }
-    return false;
+    return held >= size;
   }
 
   /** Stop the read, where one is open: the copy ends before the graph's end. */

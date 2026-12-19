@@ -1,8 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
-import { openBlazegraphSelectStream } from '../src/adapters/blazegraph-select-stream.js';
-import { getExternalStorePrioritySchedulerSnapshot } from '../src/store-priority-scheduler.js';
+import { LONG_SELECT_TIMEOUT_MS, openBlazegraphSelectStream, readBlazegraphLongSelect } from '../src/adapters/blazegraph-select-stream.js';
+import { getExternalStorePrioritySchedulerSnapshot, StorePriorityScheduler } from '../src/store-priority-scheduler.js';
 import { StoreReadHttpResponseError } from '../src/store-read-transport-failure.js';
+import { storeRequestFailureOf } from '../src/store-request-failure.js';
+import type { QueryOptions } from '../src/triple-store.js';
 
 const URL_BASE = 'http://blazegraph-stream.test/bigdata/namespace/kb/sparql';
 const SELECT = 'SELECT ?s WHERE { ?s ?p ?o }';
@@ -42,7 +44,12 @@ describe('Blazegraph streamed SELECT', () => {
   };
   const cancels = () => seen.filter((request) => request.url.includes('cancelQuery'));
   const idOf = (request: Seen) => /queryId=([0-9a-f-]+)/.exec(request.url)![1];
-  const admitDirectly = (send: (admitted: AbortSignal) => Promise<Response>) => send(new AbortController().signal);
+  const admitDirectly = <T>(send: (admitted: AbortSignal) => Promise<T>) => send(new AbortController().signal);
+  /** A store that answers a cancel, and no query before the request's signal ends it. */
+  const answerNone = () => setFetch((request) => {
+    if (request.url.includes('cancelQuery')) return new Response('');
+    return new Promise<Response>((_, reject) => request.init?.signal?.addEventListener('abort', () => reject(request.init!.signal!.reason), { once: true }));
+  });
 
   beforeEach(() => {
     original = globalThis.fetch;
@@ -122,10 +129,7 @@ describe('Blazegraph streamed SELECT', () => {
   });
 
   it('ends a request the admission gives up on before the store answers, and cancels the query', async () => {
-    setFetch((request) => {
-      if (request.url.includes('cancelQuery')) return new Response('');
-      return new Promise<Response>((_, reject) => request.init?.signal?.addEventListener('abort', () => reject(request.init!.signal!.reason), { once: true }));
-    });
+    answerNone();
     const deadline = new AbortController();
     const opening = openBlazegraphSelectStream({ url: URL_BASE, sparql: SELECT, admit: (send) => send(deadline.signal) });
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -155,5 +159,165 @@ describe('Blazegraph streamed SELECT', () => {
     expect(result).toMatchObject({ type: 'bindings', bindings: [{ s: 'urn:s0' }] });
     await Promise.all(streams.map((stream) => stream.cancel()));
     expect(cancels()).toHaveLength(streams.length);
+  });
+
+  it('has nothing cancelled for a read that was never sent', async () => {
+    answerNone();
+    const refused = () => Promise.reject(new Error('the store queue is full'));
+    await expect(openBlazegraphSelectStream({ url: URL_BASE, sparql: SELECT, admit: refused })).rejects.toThrow('the store queue is full');
+    expect(seen).toEqual([]);
+  });
+
+  it('reads a long SELECT whole, under a server deadline past its own', async () => {
+    setFetch(() => json(answer(1_200)));
+    const result = await new BlazegraphStore(URL_BASE, { timeout: 20 }).longSelect(SELECT);
+    expect(result).toEqual({ type: 'bindings', variables: ['s'], bindings: Array.from({ length: 1_200 }, (_, i) => ({ s: `urn:s${i}` })) });
+    const [{ url, init }] = seen as [Seen];
+    expect(url).toMatch(new RegExp(`^${URL_BASE}\\?queryId=[0-9a-f-]{36}$`));
+    expect(init!.headers).toMatchObject({ 'X-BIGDATA-MAX-QUERY-MILLIS': '285000' });
+    expect(cancels()).toEqual([]);
+  });
+
+  it('sends a long SELECT once a slot of the store is free, and gives the slot back at once, so work that shares it goes on', async () => {
+    const held = new Map<BodyInit | null | undefined, (response: Response) => void>();
+    const FIRST = 'INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> "first" } }';
+    setFetch((request) => ([SELECT, FIRST].includes(String(request.init?.body))
+      ? new Promise<Response>((resolve) => { held.set(request.init!.body, resolve); }) : new Response('')));
+    // As on a node with two or three CPUs: one slot for acknowledgements, and one for all other work.
+    const scheduler = new StorePriorityScheduler({ maxConcurrent: 2 });
+    const store = new BlazegraphStore(URL_BASE, { scheduler });
+    const writing = store.update(FIRST);
+    await vi.waitFor(() => expect(held.has(FIRST)).toBe(true));
+    // It waits its turn behind the write that holds the slot.
+    const reading = store.longSelect(SELECT, { priority: 'background' });
+    await vi.waitFor(() => expect(scheduler.snapshot).toMatchObject({ normalInflight: 1, backgroundQueued: 1 }));
+    expect(held.has(SELECT)).toBe(false);
+    held.get(FIRST)!(new Response(''));
+    await writing;
+    await vi.waitFor(() => expect(held.has(SELECT)).toBe(true));
+    await vi.waitFor(() => expect(scheduler.snapshot).toMatchObject({ normalInflight: 0, backgroundInflight: 0 }));
+    const quad = { subject: 'urn:s', predicate: 'urn:p', object: '"o"', graph: 'urn:g' };
+    await store.insert([quad]);
+    await store.insert([quad], { priority: 'background' });
+    held.get(SELECT)!(json(answer(1)));
+    expect(await reading).toMatchObject({ type: 'bindings', bindings: [{ s: 'urn:s0' }] });
+  });
+
+  it.each([
+    ['before its answer', 20],
+    ['within its answer', 600_000],
+    ['within the text of an error', 20],
+  ])('ends a long SELECT that stalls %s at its own deadline, with the store\'s at %i ms, cancels it, and notes how long it ran', async (stall, timeout) => {
+    vi.useFakeTimers();
+    try {
+      if (stall === 'before its answer') answerNone();
+      else setFetch((request) => {
+        if (request.url.includes('cancelQuery')) return new Response('');
+        const { body } = heldBody(answer(3).slice(0, 40), request.init?.signal);
+        return stall === 'within its answer' ? json(body) : new Response(body, { status: 503 });
+      });
+      const settled = vi.fn();
+      const reading = new BlazegraphStore(URL_BASE, { timeout }).longSelect(SELECT);
+      void reading.then(settled, settled);
+      await vi.advanceTimersByTimeAsync(LONG_SELECT_TIMEOUT_MS - 1);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      const error: unknown = await reading.catch((failure: unknown) => failure);
+      expect(error).toMatchObject({ code: 'STORE_OPERATION_TIMEOUT', timeoutMs: LONG_SELECT_TIMEOUT_MS });
+      const queryId = idOf(seen[0]!);
+      expect(cancels().map(idOf)).toEqual([queryId]);
+      expect(storeRequestFailureOf(error)).toEqual({
+        storeOperation: 'query', queuedMs: 0, ranMs: LONG_SELECT_TIMEOUT_MS, queryId, cancel: { outcome: 'answered', status: 200, ms: 0 },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives a long SELECT its whole time from when it is sent, however long it waited for its slot', async () => {
+    vi.useFakeTimers();
+    try {
+      const FIRST = 'INSERT DATA { GRAPH <urn:g> { <urn:s> <urn:p> "first" } }';
+      let written: (() => void) | undefined;
+      setFetch((request) => {
+        if (request.url.includes('cancelQuery')) return new Response('');
+        return new Promise<Response>((resolve, reject) => {
+          if (request.init?.body === FIRST) written = () => resolve(new Response(''));
+          request.init?.signal?.addEventListener('abort', () => reject(request.init!.signal!.reason), { once: true });
+        });
+      });
+      const store = new BlazegraphStore(URL_BASE, { scheduler: new StorePriorityScheduler({ maxConcurrent: 2 }) });
+      const writing = store.update(FIRST);
+      const settled = vi.fn();
+      const reading = store.longSelect(SELECT, { priority: 'background' });
+      void reading.then(settled, settled);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(seen.map((request) => request.init?.body)).toEqual([FIRST]);
+      written!();
+      await writing;
+      await vi.advanceTimersByTimeAsync(LONG_SELECT_TIMEOUT_MS - 1);
+      expect(seen[1]!.init?.body).toBe(SELECT);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      const error: unknown = await reading.catch((failure: unknown) => failure);
+      expect(error).toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+      expect(storeRequestFailureOf(error)).toMatchObject({ queuedMs: 5_000, ranMs: LONG_SELECT_TIMEOUT_MS });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses an answer to a long SELECT that is not valid JSON, as a query does', async () => {
+    setFetch(() => json(answer(1).replace('}]', '},]')));
+    const store = new BlazegraphStore(URL_BASE);
+    await expect(store.query(SELECT)).rejects.toThrow('not valid JSON');
+    await expect(store.longSelect(SELECT)).rejects.toThrow('not valid JSON');
+    // Each answer came whole, so there is nothing left to cancel.
+    expect(seen.map((request) => request.init?.body)).toEqual([SELECT, SELECT]);
+  });
+
+  it('cancels a long SELECT when the job ends, and when its admission fails after it was sent', async () => {
+    answerNone();
+    const job = new AbortController();
+    const reading = new BlazegraphStore(URL_BASE).longSelect(SELECT, { signal: job.signal });
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    job.abort(new Error('the job ends'));
+    await expect(reading).rejects.toThrow('the job ends');
+    const late = async <T>(send: (admitted: AbortSignal) => Promise<T>): Promise<T> => {
+      await admitDirectly(send);
+      throw new Error('admitted too late');
+    };
+    await expect(readBlazegraphLongSelect({ url: URL_BASE, sparql: SELECT, admit: late })).rejects.toThrow('admitted too late');
+    expect(cancels().map(idOf)).toEqual([idOf(seen[0]!), idOf(seen[2]!)]);
+    expect([seen[0], seen[2]].map((request) => request!.init?.signal?.aborted)).toEqual([true, true]);
+  });
+
+  describe.each(['streamSelect', 'longSelect'] as const)('%s', (form) => {
+    /** The SELECT, its rows read to the end. */
+    const read = async (store: BlazegraphStore, options?: QueryOptions): Promise<unknown> => (form === 'longSelect'
+      ? store.longSelect(SELECT, options) : (await store.streamSelect(SELECT, options)).read(10, async () => {}));
+
+    it('reads no more of an answer once it is past the caller\'s limit, and cancels the query', async () => {
+      const text = answer(1_000);
+      let chunks = 0;
+      setFetch((request) => (request.url.includes('cancelQuery') ? new Response('') : json(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new TextEncoder().encode(text.slice(chunks * 100, (chunks += 1) * 100)));
+          if (chunks * 100 >= text.length) controller.close();
+        },
+      }, { highWaterMark: 0 }))));
+      await expect(read(new BlazegraphStore(URL_BASE), { maxResponseBytes: 250 })).rejects.toMatchObject({ code: 'STORE_RESPONSE_TOO_LARGE', maxBytes: 250 });
+      expect(chunks).toBe(3);
+      expect(cancels().map(idOf)).toEqual([idOf(seen[0]!)]);
+    });
+
+    it('is refused inside a query read admission, which it would outlive, before it is sent', async () => {
+      setFetch(() => json(answer(1)));
+      const store = new BlazegraphStore(URL_BASE);
+      await expect(store.withQueryReadAdmission(() => read(store))).rejects.toThrow('not supported inside a query read admission');
+      expect(seen).toEqual([]);
+      await read(store);
+      expect(seen).toHaveLength(1);
+    });
   });
 });
