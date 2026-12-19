@@ -155,7 +155,9 @@ async function begin(job: ReadGraphJob, key: ReadGraphKey): Promise<Begun<{ read
     && !hasUnstoredReadGraphMark(job.runtime, job.readGraph) ? await job.recordedProgress() : undefined;
   // An invalidation since the job began cleared the registry, which a refresh would read under the lock held here.
   if (job.restarted()) return { ended: 'lost', row: stored };
-  const membership = await job.membership(key);
+  if (!job.runtime.registries.get(key.scope.contextGraphId)) await job.refreshRegistry(key.scope.contextGraphId);
+  // No await from the membership until the mirror holds the row: a new working-memory identity marks only what has one there.
+  const membership = job.membership(key);
   const { planned, started, kept } = await job.start(stored, recorded, membership);
   // Where another process changed the row first, the next build starts from the row it left, and a record made under that.
   if (!sameReadGraphRow(started, planned) || job.restarted()) return { ended: 'lost', row: started };
@@ -354,12 +356,9 @@ class ReadGraphJob extends ReadGraphLifecycle {
     await refreshReadGraphRegistry(this.context, contextGraphId);
   }
 
-  /** The membership of the read graph under the registry snapshot the layer maintains with, read when there is none. */
-  async membership(key: ReadGraphKey): Promise<GraphNameTest> {
-    const contextGraphId = key.scope.contextGraphId;
-    if (!this.runtime.registries.get(contextGraphId)) await this.refreshRegistry(contextGraphId);
-    const registry = this.runtime.registries.get(contextGraphId)!;
-    return readGraphMembership(key, registry, this.runtime.workingMemoryIdentity);
+  /** The membership of the read graph under the registry snapshot the layer maintains with, which the runtime holds. */
+  membership(key: ReadGraphKey): GraphNameTest {
+    return readGraphMembership(key, this.runtime.registries.get(key.scope.contextGraphId)!, this.runtime.workingMemoryIdentity);
   }
 
   /** Whether the mirror still holds the row a job started with. */

@@ -668,6 +668,35 @@ describe('a start-up after a build an earlier process left', () => {
     await expectUnion(adapter, next.layer, next.store, fixture, vm);
   });
 
+  it('leaves the record of a newer rebuild alone when the store runs the start-up\'s request only after that', async () => {
+    const opened = await open();
+    const { adapter, fixture, dataDir, vm, wholeVm, order } = opened;
+    const stopped = await stopAt(opened, 6);
+    // The start-up gives up on the request that lets the build go on, and the store still has it waiting.
+    let late = '';
+    adapter.onUpdate = (sparql) => {
+      if (!sparql.includes(READ_GRAPH_BUILD_PROGRESS_PREDICATE) || !sparql.includes('"rebuilding"')) return;
+      late = sparql;
+      throw timeout('indeterminate');
+    };
+    const next = restart(adapter);
+    await startReadGraphs(next.store, { dataDir, maintains: ours(fixture) });
+    expect(await storedRows(adapter)).toEqual({ [wholeVm]: `dirty@${stopped.generation + 1}` });
+    // A rebuild from empty takes the generation that request was to take, and stops at its third copy.
+    const context: ReadGraphJobContext = { store: next.store, dataDir, batching: BATCHING };
+    adapter.onUpdate = (sparql) => { if (copiedGraphs(sparql)?.includes(order[2]!)) throw new Error('connection reset'); };
+    await expect(buildReadGraph(context, vm)).rejects.toThrow('connection reset');
+    adapter.onUpdate = undefined;
+    expect(await storedRows(adapter)).toEqual({ [wholeVm]: `rebuilding@${stopped.generation + 2}` });
+    const recorded = await readStoredReadGraphBuildProgress(adapter, wholeVm);
+    expect(recorded).toMatchObject({ generation: stopped.generation + 2, constants: 2 });
+    expect(late).toContain(`readGraphGeneration> ${stopped.generation + 2} .`);
+    await adapter.update(late);
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual(recorded);
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', resumed: 2, row: { state: 'ready' } });
+    await expectUnion(adapter, next.layer, next.store, fixture, vm);
+  });
+
   it('starts the build over without a data directory, with a mark journaled at its generation, under a moved membership, or from another generation\'s record', async () => {
     const cases: Record<string, (opened: Opened, stopped: ReadGraphStateRow) => Promise<{ readonly dataDir?: string }>> = {
       'no data directory': async () => ({}),

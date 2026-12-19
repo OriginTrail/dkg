@@ -12,7 +12,7 @@ import {
 } from '../src/read-graph/build-trace.js';
 import { ReadGraphBuilder } from '../src/read-graph/builder.js';
 import { checkReadGraph } from '../src/read-graph/check.js';
-import { readGraphMarkJournalPath, useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
+import { readGraphMarkJournalPath, readUnstoredReadGraphMarks, useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
 import { listReadGraphMemberGraphs } from '../src/read-graph/member-listing.js';
 import { readGraphMembership } from '../src/read-graph/membership.js';
 import { wrapReadGraphLayer } from '../src/read-graph/read-graph-store.js';
@@ -922,6 +922,29 @@ describe('a read-graph build whose request expires in the store queue', () => {
     expect(rebuilt).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
     expect(rebuilt.resumed).toBeUndefined();
     expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
+  });
+
+  it('is kept out of service by a later start-up when a mark that the store refused came before it learned of its publication', async () => {
+    for (const refused of [false, true]) {
+      const { adapter, context, layer, vm, wholeVm } = await unconfirmed();
+      const dataDir = mkdtempSync(join(tmpdir(), 'read-graph-expired-'));
+      dirs.push(dataDir);
+      useReadGraphMarkJournal(layer.runtime, dataDir);
+      const { row } = await readStoredReadGraphRow(adapter, wholeVm);
+      if (refused) {
+        adapter.failUpdate = (sparql) => (changeTo(sparql) === 'dirty' ? expired('update') : undefined);
+        await expect(markReadGraphDirty(context, wholeVm)).rejects.toThrow('queue wait timeout');
+        adapter.failUpdate = undefined;
+      }
+      expect(await readStoredReadGraphRow(adapter, wholeVm)).toMatchObject({ row: { state: 'ready', generation: row!.generation } });
+      expect([...(readUnstoredReadGraphMarks(dataDir).get(wholeVm) ?? [])]).toEqual(refused ? [row!.generation] : []);
+      const next = wrapReadGraphLayer(adapter, { backend: 'oxigraph', readGraphs: { workingMemoryIdentity: IDENTITY } });
+      const later = guardReadGraphPartition(next);
+      await startReadGraphs(later, { dataDir, maintains: () => true });
+      expect(next.runtime.mirror.get(wholeVm)?.state, `refused: ${refused}`).toBe(refused ? 'dirty' : 'ready');
+      expect(await buildReadGraph({ ...context, store: later }, vm)).toMatchObject({ outcome: refused ? 'done' : 'current', row: { state: 'ready' } });
+      expect(await checkReadGraph(later, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
+    }
   });
 
   it('builds a read graph again that is ready at a generation other than that of its publication', async () => {

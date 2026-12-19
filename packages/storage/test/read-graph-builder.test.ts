@@ -1113,6 +1113,35 @@ describe('installing the working-memory identity rule', () => {
     expect((await storedRows(adapter))[readGraphIri(working)]).toMatch(/^ready@/);
   });
 
+  it('reaches a first build at any point: what serves after it holds only the drafts its agent owns then', async () => {
+    const first = { defaultAgentAddress: AGENT, peerId: 'peer-1' };
+    const second = { defaultAgentAddress: `0x${'cd'.repeat(20)}`, peerId: 'peer-1' };
+    for (let at = 1, looks = 1; at <= looks; at += 1) {
+      const { adapter, fixture, layer, context } = await open();
+      const working = fixture.keys.find((key) => key.layer === MemoryLayer.WorkingMemory)!;
+      // A draft written under the peer ID: AGENT owns it under the first identity, and no longer under the second.
+      await adapter.insert([q('urn:s:peer', '"peer"', `${fixture.root}/_working_memory/peer-1/8`)]);
+      expect(await installWorkingMemoryIdentity(context, first)).toEqual({ marked: [], recorded: true });
+      // The second is installed as soon as the code that takes look number `at` at the registry awaits anything.
+      const { registries } = layer.runtime;
+      const look = registries.get.bind(registries);
+      let installing: Promise<unknown> | undefined;
+      let taken = 0;
+      registries.get = (contextGraphId) => {
+        if ((taken += 1) === at) queueMicrotask(() => { installing = installWorkingMemoryIdentity(context, second); });
+        return look(contextGraphId);
+      };
+      await buildReadGraph(context, working);
+      registries.get = look;
+      looks = taken;
+      expect(installing, `look ${at}`).toBeDefined();
+      await installing;
+      if (servingReadGraphGeneration(layer.runtime.mirror.get(readGraphIri(working))) !== undefined) await expectUnion(adapter, layer, fixture, working);
+      expect(await buildReadGraph(context, working), `look ${at}`).toMatchObject({ row: { state: 'ready' } });
+      await expectUnion(adapter, layer, fixture, working);
+    }
+  });
+
   it('holds working-memory read graphs while the record of the identity before cannot be reached, as while it cannot be removed', async () => {
     const { fixture, context, dataDir } = await open();
     const working = fixture.keys.find((key) => key.layer === MemoryLayer.WorkingMemory)!;
