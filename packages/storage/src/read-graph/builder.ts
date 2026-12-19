@@ -148,9 +148,12 @@ export class ReadGraphBuilder {
       try {
         const result = await withDefaultStoreWorkPriority('background', () => buildReadGraph(context, key));
         this.#lastJob = result;
+        const failed = this.#retries.get(readGraph)?.error !== undefined;
         if (result.outcome === 'lost') this.#retry(readGraph);
         else this.#retries.delete(readGraph);
         if (result.outcome === 'done') await this.#report(result, signal);
+        // The build this process warned of had published the read graph, and failed as it read that back.
+        if (result.outcome === 'current' && failed) this.#options.log?.(`Read graph ${readGraph} is ready: the build that failed had finished it`);
       } catch (error) {
         if (signal.aborted) throw error;
         this.#retry(readGraph, error);

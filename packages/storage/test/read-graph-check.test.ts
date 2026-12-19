@@ -8,7 +8,7 @@ import { OxigraphStore } from '../src/adapters/oxigraph.js';
 import { GraphSetIndexStore } from '../src/graph-set-index-store.js';
 import { checkReadGraph, memberGraphListingQuery, readGraphCheckCounting } from '../src/read-graph/check.js';
 import { ReadGraphCheckSchedule, startReadGraphChecks } from '../src/read-graph/check-schedule.js';
-import { withReadGraphBackgroundSlot } from '../src/read-graph/rebuild.js';
+import { withReadGraphBackgroundSlot } from '../src/read-graph/background-slot.js';
 import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
 import { readGraphStateCompareAndSet } from '../src/read-graph/state.js';
 import { markReadGraphDirtyUnderLock } from '../src/read-graph/dirty-mark.js';

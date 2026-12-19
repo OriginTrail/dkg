@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { setImmediate as nextTurn, setTimeout as sleep } from 'node:timers/promises';
+import type { TripleStore } from '../triple-store.js';
+
+const MAX_PAUSE_MS = 2_000;
+const PRESSURE_POLL_MS = 50;
+const MAX_PRESSURE_WAIT_MS = 5_000;
+
 /** How a job cuts its work. Each batch is one lock hold and one request. */
 export interface ReadGraphBatching {
   /** Member graphs in the first copy batch; later batches grow or shrink toward {@link targetBatchMs}. */
@@ -23,9 +30,12 @@ export interface ReadGraphBatching {
    * beside queries; the pause is its time slice.
    */
   readonly pauseRatio: number;
-  /** Sends of one batch at most, when the store times out on it; no other failure is tried again within a job. */
+  /**
+   * Attempt limit per batch that the store times out on or that expires in the queue before dispatch
+   * (`./batch-sends.ts`), and per other step of a build, such as a drop probe, that expires in the queue.
+   */
   readonly batchAttempts: number;
-  /** The wait before a timed-out batch goes again; it doubles with each further send. */
+  /** The wait before a batch or other step goes again. It doubles with each retry. */
   readonly retryDelayMs: number;
   /** The most time a build copies between two records of its progress (`./build-progress.ts`). */
   readonly checkpointMs: number;
@@ -47,4 +57,19 @@ export const DEFAULT_READ_GRAPH_BATCHING: ReadGraphBatching = Object.freeze({
 export function nextBatchSize(size: number, elapsedMs: number, batching: ReadGraphBatching): number {
   if (elapsedMs > batching.targetBatchMs) return Math.max(1, Math.floor(size / 2));
   return elapsedMs < batching.targetBatchMs / 4 ? Math.min(batching.maxGraphsPerBatch, size * 2) : size;
+}
+
+/** A turn for the event loop, then a batch's share of time ({@link ReadGraphBatching.pauseRatio}), and longer while foreground work waits on the store. */
+export async function pauseAfterBatch(store: TripleStore, elapsedMs: number, batching: ReadGraphBatching, signal: AbortSignal | undefined): Promise<void> {
+  await nextTurn(undefined, signal ? { signal } : undefined);
+  const wait = Math.min(elapsedMs * batching.pauseRatio, MAX_PAUSE_MS);
+  if (wait >= 1) await sleep(wait, undefined, signal ? { signal } : undefined);
+  for (let waited = 0; foregroundQueued(store) && waited < MAX_PRESSURE_WAIT_MS; waited += PRESSURE_POLL_MS) {
+    await sleep(PRESSURE_POLL_MS, undefined, signal ? { signal } : undefined);
+  }
+}
+
+function foregroundQueued(store: TripleStore): boolean {
+  const pressure = store.getPressureSnapshot?.();
+  return pressure !== undefined && pressure.normalQueued + pressure.ackQueued + (pressure.healthQueued ?? 0) > 0;
 }
