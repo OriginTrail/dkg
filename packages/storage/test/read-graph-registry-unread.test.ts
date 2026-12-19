@@ -819,6 +819,43 @@ describe('a build while the registry cannot be read', () => {
     await expectUnion(opened, vm);
   });
 
+  it('does not serve before that either when it had ended, and only the next build learns of it', async () => {
+    const opened = await open();
+    const { adapter, context, fixture, layer, vm, serves, stored, publish } = opened;
+    const { wholeVm } = fixture.readGraphs;
+    await markReadGraphDirty(context, wholeVm);
+    // The store publishes the read graph, and answers neither the build nor the read that would confirm it.
+    let published = false;
+    adapter.afterUpdate = (sparql) => {
+      if (!sparql.includes(`<${wholeVm}>`) || !sparql.includes('"ready"') || sparql.includes('SELECT')) return;
+      published = true;
+      throw new Error('socket hang up');
+    };
+    adapter.onQuery = (sparql) => {
+      if (published && sparql.includes(`<${wholeVm}>`)) throw new Error('socket hang up');
+    };
+    await expect(buildReadGraph(context, vm)).rejects.toThrow('socket hang up');
+    adapter.afterUpdate = undefined;
+    adapter.onQuery = undefined;
+    const built = await stored(wholeVm);
+    expect(built).toMatch(/^ready@/);
+    expect(serves(wholeVm)).toBe(false);
+    // A publish leaves the registry unread after the next build has read it, before that takes the read graph's lock.
+    logged.length = 0;
+    adapter.onQuery = (_sparql, options) => {
+      if (options?.source === 'storage.readGraphRegistry') return;
+      layer.runtime.registries.leaveUnread(fixture.contextGraphId);
+    };
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'current', batches: 0 });
+    adapter.onQuery = undefined;
+    expect(serves(wholeVm)).toBe(false);
+    expect(logged).toEqual([`Built, and paused until the registry of its context graph can be read: <${wholeVm}>`]);
+    await publish(1);
+    expect(serves(wholeVm)).toBe(true);
+    expect(await stored(wholeVm)).toBe(built);
+    await expectUnion(opened, vm);
+  });
+
   it('does not serve when it was built under members that changed unread', async () => {
     const opened = await open();
     const { adapter, fixture, context, vm, serves, stored, publish, register } = opened;
