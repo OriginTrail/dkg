@@ -146,8 +146,8 @@ export class ReadGraphWriteRefusedError extends Error implements StoreOperationO
   readonly storeOperationOutcomeTag = STORE_OPERATION_OUTCOME_TAG;
   readonly outcome = 'not_started' as const;
 
-  constructor(readonly storeOperation: StoreOperation, reason: string) {
-    super(`${storeOperation}() is refused while the store holds read graphs: ${reason}`);
+  constructor(readonly storeOperation: StoreOperation, reason: string, options?: ErrorOptions) {
+    super(`${storeOperation}() is refused while the store holds read graphs: ${reason}`, options);
     this.name = 'ReadGraphWriteRefusedError';
   }
 }
@@ -499,7 +499,7 @@ export class ReadGraphStore implements TripleStoreDecorator {
     const unfence = () => { for (const readGraphs of fenced.values()) liftReadGraphFences(this.runtime, readGraphs); };
     try {
       for (const owner of owners) {
-        const { after, exact } = await this.predictRegistry(owner, registry, options);
+        const { after, exact } = await this.predictRegistry(operation, owner, registry, options);
         // Marked from the prediction either way; one that may over-count, or lacks a name, is read again after the write.
         if (after !== undefined) await this.markMembershipChange(owner, registrySnapshotOfFacts(owner, after), operation);
         if (after !== undefined && exact) predicted.set(owner, after);
@@ -550,14 +550,14 @@ export class ReadGraphStore implements TripleStoreDecorator {
   }
 
   /** The registry facts a write leaves, where its arguments and the cached facts show them, and whether they are `exact`. */
-  private async predictRegistry(owner: string, registry: ReadGraphRegistryWrite, options: QueryOptions | undefined): Promise<{
+  private async predictRegistry(operation: StoreOperation, owner: string, registry: ReadGraphRegistryWrite, options: QueryOptions | undefined): Promise<{
     readonly after?: readonly ReadGraphRegistryFact[]; readonly exact?: boolean;
   }> {
     const cached = this.runtime.registries.facts(owner);
     if (cached === undefined) return {};
     const names = await readNamesOfNewSubGraphs(this.innerStore, owner, cached, registry, options).catch(() => {
+      if (options?.signal?.aborted) throw new ReadGraphWriteRefusedError(operation, 'its caller gave up before it was sent', { cause: options.signal.reason });
       // As where no query can name the sub-graph: no write is refused for it, and the registry is read again after it.
-      options?.signal?.throwIfAborted();
       return undefined;
     });
     return { after: registryFactsAfter(owner, [...cached, ...(names ?? [])], registry), exact: names !== undefined && isExactRegistryWrite(owner, registry) };

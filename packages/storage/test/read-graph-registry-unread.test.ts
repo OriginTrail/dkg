@@ -15,6 +15,7 @@ import { startReadGraphs } from '../src/read-graph/startup.js';
 import { CURRENT_READ_GRAPH_VERSIONS, servingReadGraphGeneration } from '../src/read-graph/state.js';
 import { noteReadGraphStoreRestored } from '../src/read-graph/store-restored.js';
 import { installWorkingMemoryIdentity } from '../src/read-graph/working-memory-identity.js';
+import { isStoreOperationNotStarted } from '../src/store-operation-outcome.js';
 import { StoreOperationTimeoutError } from '../src/store-operation-timeout.js';
 import { StoreSchedulerBusyError } from '../src/store-priority-scheduler.js';
 import type { Quad, QueryOptions, QueryResult, UpdateOptions } from '../src/triple-store.js';
@@ -286,11 +287,14 @@ describe('a registry that cannot be read again after a write', () => {
     // The name is stored while its subject is no sub-graph yet.
     await store.insert([name]);
     const caller = new AbortController();
+    const gaveUp = new Error('the caller gave up');
     adapter.onQuery = (_sparql, options) => {
-      if (options?.source === 'storage.readGraphRegistry') caller.abort(new Error('the caller gave up'));
+      if (options?.source === 'storage.readGraphRegistry') caller.abort(gaveUp);
       caller.signal.throwIfAborted();
     };
-    await expect(store.insert([type], { signal: caller.signal })).rejects.toThrow('the caller gave up');
+    // The caller learns that its write was never sent: nothing has to find out later whether it ran.
+    await expect(store.insert([type], { signal: caller.signal })).rejects.toSatisfy((error) =>
+      isStoreOperationNotStarted(error, 'insert') && (error as Error).cause === gaveUp);
     adapter.onQuery = undefined;
     expect(await adapter.hasGraph(type.graph)).toBe(true);
     const typed = await adapter.query(`ASK { GRAPH <${type.graph}> { <${type.subject}> <${type.predicate}> <${type.object}> } }`);
@@ -567,7 +571,18 @@ describe('a registry write that got no answer', () => {
     await expect(register('docs')).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
     adapter.givesUpOn = undefined;
     adapter.overtaken = 1;
-    expect(await refreshReadGraphRegistry(context, fixture.contextGraphId)).toBe(true);
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => { answer = resolve; });
+    adapter.afterUpdate = (sparql) => (sparql.includes('readGraphNothing') && outlasting(adapter) === 1 ? answered : undefined);
+    adapter.registryReads = 0;
+    const reading = refreshReadGraphRegistry(context, fixture.contextGraphId);
+    await vi.waitFor(() => expect(outlasting(adapter)).toBe(1));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // The first one overtook the write, and only its answer sends the second: one sent beside it could overtake the write too.
+    expect([outlasting(adapter), adapter.registryReads, await registered(opened)]).toEqual([1, 0, false]);
+    answer();
+    expect(await reading).toBe(true);
+    expect(outlasting(adapter)).toBe(2);
     expect(await registered(opened)).toBe(true);
     expect(serves(wholeVm)).toBe(false);
     expect(await stored(wholeVm)).toMatch(/^dirty@/);

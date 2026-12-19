@@ -15,14 +15,16 @@ import { nextReadGraphState } from './state.js';
 const NOTHING = 'http://dkg.io/ontology/readGraphNothing';
 
 /**
- * Wait until no write the node gave up on can still change a context graph's
- * registry: have the store answer two updates that change nothing, the second
- * sent once the first was answered. Such a write is noted only where the store
- * runs updates one at a time, in the order it takes them in. So by then every
- * update it was sent before has run or never will, and a reading tells what
- * they left. The first alone could overtake the write: after a stall, a store
- * takes in the requests that piled up at its door in any order. Nothing is
- * sent when there is no such write.
+ * Wait out the writes the node gave up on that may still change a context
+ * graph's registry: have the store answer two updates that change nothing, the
+ * second sent once the first was answered. Such a write is noted only where
+ * the store runs updates one at a time, in the order it takes them in. So by
+ * then every update it had taken in has run or never will, and a reading tells
+ * what they left. The first alone could overtake the write: after a stall, a
+ * store takes in the requests that piled up at its door in any order. A
+ * request held up even longer on its way to the store is past what a client
+ * can wait out: the builder's next reading of the registry finds what it
+ * changed. Nothing is sent when there is no such write.
  */
 export async function outlastWritesGivenUpOn(
   store: TripleStore, runtime: ReadGraphBackendRuntime, contextGraphId: string, options: QueryOptions = {},

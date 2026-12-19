@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 import { MemoryLayer, readGraphIri, readGraphStateGraphIri, readScope } from '@origintrail-official/dkg-core';
 import {
   BlazegraphStore, OxigraphStore, GraphSetIndexStore, ReadGraphStore, readGraphBackendRuntime,
-  buildReadGraph, CURRENT_READ_GRAPH_VERSIONS, readGraphStateReset, readGraphStateCompareAndSet, workingMemoryIdentityRule,
+  buildReadGraph, CURRENT_READ_GRAPH_VERSIONS, readGraphStateReset, readGraphStateCompareAndSet, readStoredReadGraphRow, workingMemoryIdentityRule,
   type Quad, type ReadGraphStateRow,
 } from '@origintrail-official/dkg-storage';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
@@ -152,6 +152,33 @@ it.each(['before', 'during'])('rejects an external dirty lifecycle %s execution 
     await f.rawWriter.update!(readGraphStateCompareAndSet(dirty, rebuilt));
     expect((await f.ask(simple)).bindings).toEqual([{ p: 'urn:product:1' }]);
     expect(f.readerLayer.runtime.mirror.get(f.readGraph)).toMatchObject({ state: 'ready', generation: 9 });
+  } finally { await f.cleanup(); }
+}, 60_000);
+
+it.each(['before', 'during'])('answers not ready when a registry that cannot be read pauses the read graph %s execution, with its stored row still ready', async timing => {
+  const f = await fixture();
+  const simple = 'SELECT ?p WHERE { ?p <urn:type> <urn:Product> }';
+  try {
+    // A local write caches the registry. After an update of the metadata the layer has to read it again.
+    await f.readerLayer.insert([{ graph: f.graph(1), subject: 'urn:product:1', predicate: 'urn:price', object: '"1"' }]);
+    const meta = `${f.root}/_meta`;
+    const publish = (n: number) => f.readerLayer.update(`INSERT DATA { GRAPH <${meta}> { <urn:asset:${n}> <urn:type> <urn:Asset> } }`, { writtenGraphs: [meta] });
+    const query = f.rawReader.query.bind(f.rawReader);
+    let [readable, published] = [false, false];
+    vi.spyOn(f.rawReader, 'query').mockImplementation(async (sparql, options) => {
+      if (!readable && options?.source === 'storage.readGraphRegistry') throw new Error('The registry cannot be read now');
+      const result = await query(sparql, options);
+      // The answer over the read graph is there, and the query has not looked at its state again.
+      if (timing === 'during' && !published && sparql.includes(`FROM <${f.readGraph}>`)) { published = true; await publish(1); }
+      return result;
+    });
+    if (timing === 'before') await publish(1);
+    await expect(f.ask(simple)).rejects.toBeInstanceOf(ViewNotReadyError);
+    expect((await readStoredReadGraphRow(f.rawReader, f.readGraph)).row).toMatchObject({ state: 'ready', generation: 7 });
+    readable = true;
+    await publish(2);
+    expect((await f.ask(simple)).bindings).toEqual([{ p: 'urn:product:1' }]);
+    expect(f.readerLayer.runtime.mirror.get(f.readGraph)).toMatchObject({ state: 'ready', generation: 7 });
   } finally { await f.cleanup(); }
 }, 60_000);
 
