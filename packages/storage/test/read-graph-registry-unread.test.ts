@@ -9,7 +9,9 @@ import { ReadGraphBuilder } from '../src/read-graph/builder.js';
 import { readGraphMembership } from '../src/read-graph/membership.js';
 import { noteUnstoredReadGraphMark, readUnstoredReadGraphMarks } from '../src/read-graph/mark-journal.js';
 import { wrapReadGraphLayer } from '../src/read-graph/read-graph-store.js';
-import { buildReadGraph, markReadGraphDirty, readStoredReadGraphRow, refreshReadGraphRegistry, repairReadGraph, type ReadGraphJobContext } from '../src/read-graph/rebuild.js';
+import {
+  buildReadGraph, markReadGraphDirty, readStoredReadGraphRow, refreshReadGraphRegistry, repairReadGraph, type ReadGraphJobContext, type ReadGraphJobResult,
+} from '../src/read-graph/rebuild.js';
 import { logReadGraphs, reasonOf } from '../src/read-graph/service-log.js';
 import { startReadGraphs } from '../src/read-graph/startup.js';
 import { CURRENT_READ_GRAPH_VERSIONS, servingReadGraphGeneration } from '../src/read-graph/state.js';
@@ -817,6 +819,31 @@ describe('a build while the registry cannot be read', () => {
     expect(serves(wholeVm)).toBe(true);
     expect(await stored(wholeVm)).toBe(built);
     await expectUnion(opened, vm);
+  });
+
+  it('does nothing to a read graph that was paused while it waited for the lock', async () => {
+    const opened = await open();
+    const { adapter, fixture, vm, context, serves, stored, publish } = opened;
+    const { wholeVm } = fixture.readGraphs;
+    const before = await stored(wholeVm);
+    let building: Promise<ReadGraphJobResult> | undefined;
+    adapter.afterUpdate = async (sparql) => {
+      if (building !== undefined || !sparql.includes('<urn:asset:1>')) return;
+      // The publish holds the locks, with its own reading of the registry still to come. The build's succeeds.
+      const { registryReads } = adapter;
+      building = buildReadGraph(context, vm);
+      await vi.waitFor(() => expect(adapter.registryReads).toBe(registryReads + 1));
+      adapter.refuse = 1;
+    };
+    adapter.requests.length = 0;
+    await publish(1);
+    expect(await building).toMatchObject({ outcome: 'deferred' });
+    expect(adapter.requests.filter((sparql) => sparql.includes(`<${wholeVm}>`))).toEqual([]);
+    expect(await stored(wholeVm)).toBe(before);
+    expect(serves(wholeVm)).toBe(false);
+    await publish(2);
+    expect(serves(wholeVm)).toBe(true);
+    expect(await stored(wholeVm)).toBe(before);
   });
 
   it('does not serve when it was built under members that changed unread', async () => {

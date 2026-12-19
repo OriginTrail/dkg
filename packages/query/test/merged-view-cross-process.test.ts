@@ -27,6 +27,7 @@ async function fixture() {
   const source: ViewReadGraphs = {
     keeps: () => true, state: graph => readerLayer.runtime.mirror.get(graph),
     refreshReadyState: (graph, options) => readerLayer.refreshReadyState(graph, options),
+    registryTimesUnread: () => readerLayer.runtime.registries.timesUnread(id),
     identity: workingMemoryIdentityRule({ defaultAgentAddress: '0x' + 'ab'.repeat(20), peerId: '12D3KooWCrossProcess' }),
   };
   const reader = new GraphSetIndexStore(readerLayer, { revalidateMs: 3_600_000 });
@@ -162,7 +163,7 @@ it.each(['before', 'during'])('answers not ready when a registry that cannot be 
     // A local write caches the registry. After an update of the metadata the layer has to read it again.
     await f.readerLayer.insert([{ graph: f.graph(1), subject: 'urn:product:1', predicate: 'urn:price', object: '"1"' }]);
     const meta = `${f.root}/_meta`;
-    const publish = (n: number) => f.readerLayer.update(`INSERT DATA { GRAPH <${meta}> { <urn:asset:${n}> <urn:type> <urn:Asset> } }`, { writtenGraphs: [meta] });
+    const publish = (n: number) => f.readerLayer.update!(`INSERT DATA { GRAPH <${meta}> { <urn:asset:${n}> <urn:type> <urn:Asset> } }`, { writtenGraphs: [meta] });
     const query = f.rawReader.query.bind(f.rawReader);
     let [readable, published] = [false, false];
     vi.spyOn(f.rawReader, 'query').mockImplementation(async (sparql, options) => {
@@ -179,6 +180,76 @@ it.each(['before', 'during'])('answers not ready when a registry that cannot be 
     await publish(2);
     expect((await f.ask(simple)).bindings).toEqual([{ p: 'urn:product:1' }]);
     expect(f.readerLayer.runtime.mirror.get(f.readGraph)).toMatchObject({ state: 'ready', generation: 7 });
+  } finally { await f.cleanup(); }
+}, 60_000);
+
+it('drops an answer that spans a pause during which a sub-graph was registered and removed again', async () => {
+  const f = await fixture();
+  // No registry gives it an answer: a registered sub-graph's triples are in the read graph too. One that takes its named
+  // graphs from the one registry and its read graph from the other gives product 9.
+  const mixed = 'SELECT ?p WHERE { GRAPH ?g { ?p <urn:price> ?price } FILTER NOT EXISTS { ?p <urn:price> ?same } }';
+  try {
+    await f.readerLayer.insert([{ graph: f.graph(1), subject: 'urn:product:1', predicate: 'urn:price', object: '"1"' }]);
+    const [meta, docs] = [`${f.root}/_meta`, `${f.root}/docs`];
+    const registration = `<${docs}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://dkg.io/ontology/SubGraph> ; <http://schema.org/name> "docs"`;
+    const update = (form: 'INSERT' | 'DELETE') => f.readerLayer.update!(`${form} DATA { GRAPH <${meta}> { ${registration} } }`, { writtenGraphs: [meta] });
+    await f.rawWriter.insert([{ graph: `${docs}/_verifiable_memory/0xaa/9`, subject: 'urn:product:9', predicate: 'urn:price', object: '"9"' }]);
+    const query = f.rawReader.query.bind(f.rawReader);
+    let readable = true;
+    const seen: string[] = [];
+    vi.spyOn(f.rawReader, 'query').mockImplementation(async (sparql, options) => {
+      if (options?.source === 'storage.readGraphRegistry') {
+        if (!readable) throw new Error('The registry cannot be read now');
+        return query(sparql, options);
+      }
+      // Registered as the query looks for the sub-graphs, with the reading after it failing.
+      if (seen.length === 0 && sparql.includes('http://dkg.io/ontology/SubGraph')) {
+        readable = false;
+        await update('INSERT');
+        seen.push(f.readerLayer.runtime.mirror.get(f.readGraph)!.state);
+      }
+      const result = await query(sparql, options);
+      // Removed once the query has its answer. The registry is read, and is the one it was.
+      if (seen.length === 1 && sparql.includes(`FROM <${f.readGraph}>`)) {
+        seen.push(result.type === 'bindings' ? result.bindings.map((row) => row.p).join() : '');
+        readable = true;
+        await update('DELETE');
+        seen.push(f.readerLayer.runtime.mirror.get(f.readGraph)!.state);
+      }
+      return result;
+    });
+    expect((await f.ask(mixed)).bindings).toEqual([]);
+    expect(seen).toEqual(['dirty', 'urn:product:9', 'ready']);
+    expect(f.readerLayer.runtime.mirror.get(f.readGraph)).toMatchObject({ state: 'ready', generation: 7 });
+  } finally { await f.cleanup(); }
+}, 60_000);
+
+it('refuses another process the view once a delayed reading of the registry finds a sub-graph', async () => {
+  const f = await fixture();
+  const simple = 'SELECT ?p WHERE { ?p <urn:type> <urn:Product> }';
+  try {
+    expect((await f.ask(simple)).bindings).toEqual([{ p: 'urn:product:1' }]);
+    const [meta, docs] = [`${f.root}/_meta`, `${f.root}/docs`];
+    const update = (triples: string) => f.writer.update!(`INSERT DATA { GRAPH <${meta}> { ${triples} } }`, { writtenGraphs: [meta] });
+    const query = f.rawWriter.query.bind(f.rawWriter);
+    let refused = 0;
+    vi.spyOn(f.rawWriter, 'query').mockImplementation(async (sparql, options) => {
+      if (refused === 0 && options?.source === 'storage.readGraphRegistry') {
+        refused += 1;
+        throw new Error('The registry cannot be read now');
+      }
+      return query(sparql, options);
+    });
+    // An update does not tell what it registers. The reading after it fails, so only the writer knows to wait.
+    await update(`<${docs}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://dkg.io/ontology/SubGraph> ; <http://schema.org/name> "docs"`);
+    expect(refused).toBe(1);
+    expect(f.writer.runtime.mirror.get(f.readGraph)?.state).toBe('dirty');
+    expect((await readStoredReadGraphRow(f.rawReader, f.readGraph)).row).toMatchObject({ state: 'ready', generation: 7 });
+    // The next one reads the registry: what it finds goes to the store, where the other process looks.
+    await update('<urn:asset:1> <urn:type> <urn:Asset>');
+    expect((await readStoredReadGraphRow(f.rawReader, f.readGraph)).row).toMatchObject({ state: 'dirty' });
+    expect(f.readerLayer.runtime.mirror.get(f.readGraph)).toMatchObject({ state: 'ready', generation: 7 });
+    await expect(f.ask(simple)).rejects.toBeInstanceOf(ViewNotReadyError);
   } finally { await f.cleanup(); }
 }, 60_000);
 
@@ -224,7 +295,7 @@ it('reconciles an external subgraph registry before accepting maintained writes 
       { graph: `${f.root}/_meta`, subject: docs, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', object: 'http://dkg.io/ontology/SubGraph' },
       { graph: `${f.root}/_meta`, subject: docs, predicate: 'http://schema.org/name', object: '"docs"' },
     ]);
-    const key = { scope: readScope(f.id), layer: MemoryLayer.VerifiableMemory };
+    const key = { scope: readScope(f.id), layer: MemoryLayer.VerifiableMemory } as const;
     expect((await buildReadGraph({ store: f.writer, batching: { pauseRatio: 0 } }, key)).outcome).toBe('done');
     // A may have missed maintained writes while B rebuilt under the new registry.
     // Reconciliation fences that mixed generation until A's normal builder repairs it.

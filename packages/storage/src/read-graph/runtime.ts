@@ -156,6 +156,8 @@ export class ReadGraphRegistryCache {
   private readonly factsByContextGraph = new Map<string, readonly ReadGraphRegistryFact[]>();
   /** The context graphs whose registry a write may have changed since it was last read. */
   private readonly unread = new Set<string>();
+  /** How often each context graph's registry was left unread. */
+  private readonly unreadTimes = new Map<string, number>();
   /** When the last write that may still change each context graph's registry was given up on. */
   private readonly givenUpAt = new Map<string, number>();
   /** Until when each context graph's registry is watched. */
@@ -208,8 +210,19 @@ export class ReadGraphRegistryCache {
    */
   leaveUnread(contextGraphId: string): void {
     this.unread.add(contextGraphId);
+    this.unreadTimes.set(contextGraphId, this.timesUnread(contextGraphId) + 1);
     this.factsByContextGraph.delete(contextGraphId);
     this.changed(contextGraphId);
+  }
+
+  /**
+   * How often a context graph's registry was left unread. While it is, it can
+   * change and change back, and a read graph then serves again at the
+   * generation it had. So a query that this number changed under may have read
+   * member graphs of another registry than the one its read graph follows.
+   */
+  timesUnread(contextGraphId: string): number {
+    return this.unreadTimes.get(contextGraphId) ?? 0;
   }
 
   /** Leave the registry unread, and note that the store may still run a write that changes it. */

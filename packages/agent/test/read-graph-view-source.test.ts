@@ -81,6 +81,8 @@ describe('the read-graph source of merged view queries', () => {
     const row = { readGraph, state: 'ready' as const, generation: 1, ruleVersion: 1, builderVersion: 1 };
     store.runtime.mirror.set(row);
     expect(source.state(readGraph)).toEqual(row);
+    store.runtime.registries.leaveUnread('served');
+    expect([vm('served'), swm('served'), vm('other')].map((key) => source.registryTimesUnread?.(readGraphIri(key)))).toEqual([1, 1, 0]);
 
     const rule = workingMemoryIdentityRule({ defaultAgentAddress: AGENT });
     store.runtime.workingMemoryIdentity = rule;
