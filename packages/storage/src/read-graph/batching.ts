@@ -23,7 +23,10 @@ export interface ReadGraphBatching {
    * beside queries; the pause is its time slice.
    */
   readonly pauseRatio: number;
-  /** Attempt limit per timed-out batch and per build drop probe that expires in the queue before dispatch. */
+  /**
+   * Attempt limit per batch that the store times out on or that expires in the queue before dispatch
+   * (`./batch-sends.ts`), and per build drop probe that expires in the queue.
+   */
   readonly batchAttempts: number;
   /** The wait before a batch or probe goes again. It doubles with each retry. */
   readonly retryDelayMs: number;

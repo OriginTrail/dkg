@@ -33,29 +33,28 @@
  *
  * A build records how far it copied, and a later build of the same row goes
  * on from there without emptying the read graph again (`./build-progress.ts`).
- * A batch the store times out on is sent again, halved, after a wait, where
- * nothing of the first send can land after the batches that follow it; a
- * window of a member graph goes again whole, from where its copy stood. The
- * record moves past a member graph only once all of its windows returned, and
- * names one that only its count is left of, with which a later build goes on. A
- * copy whose outcome is unknown where it can land later marks the row dirty, so
- * the next build starts over; so does one while this process holds a dirty mark
- * of the read graph that the store did not take (`./mark-journal.ts`).
+ * A batch that the store times out on, or that expires in the store's queue,
+ * is sent again, halved, after a wait, where nothing of the first send can
+ * land after the batches that follow it (`./batch-sends.ts`); a window of a
+ * member graph goes again whole, from where its copy stood. The record moves
+ * past a member graph only once all of its windows returned, and names one
+ * that only its count is left of, with which a later build goes on. A copy
+ * whose outcome is unknown where it can land later marks the row dirty, so the
+ * next build starts over; so does one while this process holds a dirty mark of
+ * the read graph that the store did not take (`./mark-journal.ts`).
  */
 
 import { ReadGraphLifecycle, ReadGraphJobError, sameReadGraphRow } from './lifecycle.js';
 export { ReadGraphJobError, readStoredReadGraphRow } from './lifecycle.js';
 export { readGraphEnumerationRoots } from './member-listing.js';
 import { reconcileReadGraphRegistry } from './registry-reconciliation.js';
-import { setImmediate as nextTurn, setTimeout as sleep } from 'node:timers/promises';
 import { compareCodePoint, parseReadGraphIri, readGraphIri, type ReadGraphKey } from '@origintrail-official/dkg-core';
 import { readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 import { isStoreOperationNotStarted } from '../store-operation-outcome.js';
-import { isStoreOperationTimeoutError } from '../store-operation-timeout.js';
-import { isStoreSchedulerBusyError } from '../store-priority-scheduler.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
 import { declaredBatchTargetMs, missingReadGraphMethods, streamingAdapterOf, type ReadGraphAdapterCapabilities } from './adapter-contract.js';
 import { timed } from './batch-clock.js';
+import { expiredInStoreQueue, mayGoAgain, pauseAfterBatch, waitToGoAgain } from './batch-sends.js';
 import {
   mayResumeReadGraphBuild,
   readGraphBuildProgressDelete,
@@ -148,9 +147,6 @@ const SOURCE = 'storage.readGraphBuild';
 const DROPS_PER_ROW_CHECK = 32;
 /** The fewest triples a drop batch removes once its size follows its time. */
 const MIN_TRIPLES_PER_DROP = 500;
-const MAX_PAUSE_MS = 2_000;
-const PRESSURE_POLL_MS = 50;
-const MAX_PRESSURE_WAIT_MS = 5_000;
 
 /**
  * Build a read graph to the union of its members: create it when it has no
@@ -428,10 +424,9 @@ class ReadGraphJob extends ReadGraphLifecycle {
         return await this.holdsTriple();
       } catch (error) {
         if (this.kind !== 'build' || signal?.aborted || attempt >= this.batching.batchAttempts ||
-          !isStoreSchedulerBusyError(error) || error.reason !== 'queue_wait_timeout' ||
-          !isStoreOperationNotStarted(error, 'query')) throw error;
+          !expiredInStoreQueue(error) || !isStoreOperationNotStarted(error, 'query')) throw error;
         this.trace.passed(error);
-        await sleep(this.batching.retryDelayMs * 2 ** (attempt - 1), undefined, signal ? { signal } : undefined);
+        await waitToGoAgain(attempt, this.batching, signal);
       }
     }
   }
@@ -603,17 +598,12 @@ class ReadGraphJob extends ReadGraphLifecycle {
     }
   }
 
-  /**
-   * Whether a batch that failed with `error` goes again, after a wait that doubles: only for a store timeout, for at
-   * most `batchAttempts` sends in all, and only where nothing of the timed-out send can land after the batches that
-   * follow, because the engine runs updates one at a time or the send never started.
-   */
+  /** Whether a batch that failed with `error` goes again ({@link mayGoAgain}), after a wait, for at most `batchAttempts` sends in all. */
   private async retries(error: unknown, attempt: number): Promise<boolean> {
     const signal = this.context.signal;
-    if (signal?.aborted || attempt >= this.batching.batchAttempts || !isStoreOperationTimeoutError(error)) return false;
-    if (!this.serialUpdates && !isStoreOperationNotStarted(error, 'update')) return false;
+    if (signal?.aborted || attempt >= this.batching.batchAttempts || !mayGoAgain(error, this.serialUpdates)) return false;
     this.trace.passed(error);
-    await sleep(this.batching.retryDelayMs * 2 ** (attempt - 1), undefined, signal ? { signal } : undefined);
+    await waitToGoAgain(attempt, this.batching, signal);
     return true;
   }
 
@@ -686,8 +676,9 @@ class ReadGraphJob extends ReadGraphLifecycle {
   }
 
   /**
-   * Advance a copy in windows, one lock hold at a time with a pause between, to its end. A window the store times out
-   * on goes again in the next hold, after a wait ({@link retries}), from where it began. `false` when the row moved on.
+   * Advance a copy in windows, one lock hold at a time with a pause between, to its end. A window that times out, in the
+   * store or its queue, goes again in the next hold, after a wait ({@link retries}), from where it began. `false` when
+   * the row moved on.
    */
   private async inWindows(inService: () => boolean, advance: () => Promise<boolean>): Promise<boolean> {
     for (let attempt = 1; ;) {
@@ -789,15 +780,9 @@ class ReadGraphJob extends ReadGraphLifecycle {
     return { readGraph: this.readGraph, kind: this.kind, outcome, row, batches: this.batches, durationMs: Math.round(performance.now() - this.started), ...resumed };
   }
 
-  /** A turn for the event loop, then this batch's share of time, and longer while foreground work waits on the store. */
-  private async pause(elapsedMs: number): Promise<void> {
-    const signal = this.context.signal;
-    await nextTurn(undefined, signal ? { signal } : undefined);
-    const wait = Math.min(elapsedMs * this.batching.pauseRatio, MAX_PAUSE_MS);
-    if (wait >= 1) await sleep(wait, undefined, signal ? { signal } : undefined);
-    for (let waited = 0; foregroundQueued(this.context.store) && waited < MAX_PRESSURE_WAIT_MS; waited += PRESSURE_POLL_MS) {
-      await sleep(PRESSURE_POLL_MS, undefined, signal ? { signal } : undefined);
-    }
+  /** After a batch that took `elapsedMs` ({@link pauseAfterBatch}). */
+  private pause(elapsedMs: number): Promise<void> {
+    return pauseAfterBatch(this.context.store, elapsedMs, this.batching, this.context.signal);
   }
 }
 
@@ -807,9 +792,4 @@ function jobOptions(context: ReadGraphJobContext): QueryOptions {
 
 function fenceOf(row: ReadGraphStateRow): ReadGraphFence {
   return { state: row.state, generation: row.generation };
-}
-
-function foregroundQueued(store: TripleStore): boolean {
-  const pressure = store.getPressureSnapshot?.();
-  return pressure !== undefined && pressure.normalQueued + pressure.ackQueued + (pressure.healthQueued ?? 0) > 0;
 }
