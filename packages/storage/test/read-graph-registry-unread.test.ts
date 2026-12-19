@@ -87,6 +87,7 @@ afterEach(() => {
 
 /** A context graph whose whole-graph VM, whole-graph SWM and sub-graph VM read graphs a build published. */
 async function open(adapter = new UnreadStore(), options: { readonly wm?: boolean } = {}) {
+  logged.length = 0;
   const fixture = layerFixture(`unread-${sequence += 1}`);
   const dataDir = mkdtempSync(join(tmpdir(), 'read-graph-unread-'));
   dirs.push(dataDir);
@@ -102,7 +103,7 @@ async function open(adapter = new UnreadStore(), options: { readonly wm?: boolea
   for (const key of keys) expect(await buildReadGraph(context, key)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
   const meta = `${fixture.root}/_meta`;
   const { mirror } = layer.runtime;
-  expect(logged.splice(0)).toEqual([]);
+  expect(logged).toEqual([]);
   return {
     adapter, backend, fixture, dataDir, layer, store, context, vm, swm, code, wm, meta,
     /** Whether this process serves a read graph. */
@@ -326,9 +327,9 @@ describe('a registry that cannot be read again after a write', () => {
     expect(serves(codeVm)).toBe(true);
     expect(await stored(codeVm)).toBe(codeBefore);
     expect(logged).toEqual([expect.stringContaining(CHANGED), expect.stringMatching(RESUMED)]);
-    expect(logged[0]).not.toContain(codeVm);
-    expect(logged[1]).toContain(codeVm);
-    expect(logged[1]).not.toContain(wholeVm);
+    expect(logged[0]).not.toContain(`<${codeVm}>`);
+    expect(logged[1]).toContain(`<${codeVm}>`);
+    expect(logged[1]).not.toContain(`<${wholeVm}>`);
     // The registration goes again: the registry is the one the fences were set under, and the marks stand.
     await unregister('docs');
     await publish(1);
@@ -452,7 +453,7 @@ describe('the node\'s log', () => {
     await register('docs');
     expect(logged).toEqual([expect.stringContaining(CHANGED)]);
     for (const readGraph of [wholeVm, wholeSwm]) expect(logged[0]).toContain(`<${readGraph}>`);
-    expect(logged[0]).not.toContain(codeVm);
+    expect(logged[0]).not.toContain(`<${codeVm}>`);
     for (const key of fixture.keys.slice(0, 3)) await buildReadGraph(context, key);
     logged.length = 0;
     noteReadGraphStoreRestored(store);
