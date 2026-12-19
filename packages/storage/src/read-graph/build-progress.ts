@@ -20,6 +20,15 @@
  * quote or backslash, so the literal needs no escapes. State rows are found by
  * their own predicates, so the record is never taken for one.
  *
+ * A member graph copied from one streamed read (`./member-window-copy.ts`)
+ * ends its copy with a count, which for a large graph takes a while. Once the
+ * read reaches the graph's end, and before it counts, the build records that
+ * the graph's count is due, under a tag of its own:
+ * `v2-count {generation} {constants copied} {membership fingerprint} {journals} {graph to count}[ {last listed graph copied}]`.
+ * A later build that goes on from it begins that graph's copy with the count,
+ * and reads the graph again only where the count falls short. An earlier
+ * builder finds no record under that tag, and starts its build over.
+ *
  * A later build goes on from the record only while the row is still
  * `building` or `rebuilding` at the recorded generation, under the current
  * rule and builder, and the membership gives the recorded fingerprint. Every
@@ -62,6 +71,8 @@ import {
 export const READ_GRAPH_BUILD_PROGRESS_PREDICATE = 'http://dkg.io/ontology/readGraphBuildProgress';
 
 const FORMAT = 'v2';
+/** The form of a record with a count due, which names its graph before the last listed graph copied. */
+const COUNT_DUE_FORMAT = 'v2-count';
 const FINGERPRINT = /^[0-9a-f]{64}$/;
 /** A data directory, as `readGraphDataDirectoryId` gives it. */
 const DIRECTORY = /^[0-9a-f]{16}$/;
@@ -80,11 +91,21 @@ export interface ReadGraphBuildProgress {
   readonly constants: number;
   /** The last listed member graph copied, in code-point order; none before the first. */
   readonly after?: string;
+  /** A member graph after those copied that a copy read to its end, while the count that ends the copy is due. */
+  readonly counting?: string;
   /**
    * As read back: the data directories whose journals held every dirty mark the recording process could not store.
    * A writer passes them apart.
    */
   readonly journals?: readonly string[];
+}
+
+/** How a build's record and the counts that end its copies from a streamed read (`./member-window-copy.ts`) meet. */
+export interface MemberCounts {
+  /** The graph whose count an earlier build left due: its copy begins with the count. */
+  readonly due?: string;
+  /** Record, under the lock the caller holds, that the read of `graph` reached its end and its count is due. Returns whether the store took it. */
+  readonly record: (graph: string) => Promise<boolean>;
 }
 
 /** A start-up's data directories, as `readGraphDataDirectoryId` gives them. */
@@ -236,14 +257,15 @@ export async function resumeReadGraphBuildsAtStart(
 }
 
 function encodeProgress(progress: ReadGraphBuildProgress, journals: readonly string[]): string {
-  const { generation, constants, membership, after } = progress;
+  const { generation, constants, membership, after, counting } = progress;
   if (!Number.isSafeInteger(generation) || generation < 1) throw new Error(`Invalid read-graph progress generation: ${generation}`);
   if (!Number.isSafeInteger(constants) || constants < 0) throw new Error(`Invalid read-graph progress count: ${constants}`);
   if (!FINGERPRINT.test(membership)) throw new Error('Invalid read-graph membership fingerprint');
-  if (after !== undefined && !isPlainName(after)) throw new Error('A read-graph progress record cannot carry this member graph name');
+  const graphs = [counting, after].filter((graph) => graph !== undefined);
+  if (!graphs.every(isPlainName)) throw new Error('A read-graph progress record cannot carry this member graph name');
   if (!journals.every((journal) => DIRECTORY.test(journal))) throw new Error('Invalid read-graph data directory digest');
   const named = [...new Set(journals)].sort().join(',') || '-';
-  return [FORMAT, String(generation), String(constants), membership, named, ...(after === undefined ? [] : [after])].join(' ');
+  return [counting === undefined ? FORMAT : COUNT_DUE_FORMAT, String(generation), String(constants), membership, named, ...graphs].join(' ');
 }
 
 function decodeProgress(term: string): ReadGraphBuildProgress | undefined {
@@ -253,16 +275,21 @@ function decodeProgress(term: string): ReadGraphBuildProgress | undefined {
     if (!literal || literal.kind === 'language') return undefined;
     text = literal.value;
   }
-  const [format, generation, constants, membership, named, after, ...rest] = text.split(' ');
-  if (format !== FORMAT || rest.length > 0 || generation === undefined || constants === undefined || membership === undefined || named === undefined) {
-    return undefined;
-  }
+  const [format, generation, constants, membership, named, ...graphs] = text.split(' ');
+  const counts = format === COUNT_DUE_FORMAT;
+  // The graph to count, under its tag only, then the last listed graph copied, where there is one.
+  const [counting, after, ...rest] = counts ? graphs : [undefined, ...graphs];
+  if ((format !== FORMAT && !counts) || (counts && counting === undefined) || rest.length > 0) return undefined;
+  if (generation === undefined || constants === undefined || membership === undefined || named === undefined) return undefined;
+  if (![counting, after].every((graph) => graph === undefined || isPlainName(graph))) return undefined;
   if (!/^[1-9][0-9]*$/.test(generation) || !/^(?:0|[1-9][0-9]*)$/.test(constants) || !FINGERPRINT.test(membership)) return undefined;
   const journals = named === '-' ? [] : named.split(',');
   if (!journals.every((journal) => DIRECTORY.test(journal))) return undefined;
-  const progress = { generation: Number(generation), constants: Number(constants), membership, journals, ...(after === undefined ? {} : { after }) };
-  if (!Number.isSafeInteger(progress.generation) || !Number.isSafeInteger(progress.constants)) return undefined;
-  return after === undefined || isPlainName(after) ? progress : undefined;
+  const progress = {
+    generation: Number(generation), constants: Number(constants), membership, journals,
+    ...(after === undefined ? {} : { after }), ...(counting === undefined ? {} : { counting }),
+  };
+  return Number.isSafeInteger(progress.generation) && Number.isSafeInteger(progress.constants) ? progress : undefined;
 }
 
 /** A safe IRI with nothing a plain literal would need to escape. */
