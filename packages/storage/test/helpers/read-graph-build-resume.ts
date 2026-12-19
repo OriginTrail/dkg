@@ -384,7 +384,7 @@ export function readGraphBuildResumeSuite(backend: 'oxigraph' | 'blazegraph') {
       const batching = { ...context.batching, triplesPerCopy: 6, checkpointMs };
       /** The row moves on as under a write that changes the membership: under the lock, and not as background work, whose one slot the count holds. */
       const moveOn = () => layer.runtime.locks.withLocks([wholeVm], async () => {
-        for (const { update } of dirtyMarksUnderLock(layer.runtime, [wholeVm])) await adapter.update!(update);
+        for (const { update } of dirtyMarksUnderLock(layer.runtime, [wholeVm], 'its members changed')) await adapter.update!(update);
       });
       return { opened, read, counts, moveOn, build: () => buildReadGraph({ ...context, batching }, opened.vm) };
     };
