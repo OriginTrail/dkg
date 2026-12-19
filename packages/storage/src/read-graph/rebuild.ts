@@ -89,30 +89,9 @@ import {
 import { countOf, MemberStreamCopy, MemberWindowCopy, type MemberWindowCopyContext } from './member-window-copy.js';
 import { DEFAULT_READ_GRAPH_BATCHING, nextBatchSize, pauseAfterBatch, type ReadGraphBatching } from './batching.js';
 export { DEFAULT_READ_GRAPH_BATCHING, type ReadGraphBatching } from './batching.js';
-import type { ReadGraphJobContext, ReadGraphRepairInput } from './job-input.js';
-export type { ReadGraphJobContext, ReadGraphRepairInput } from './job-input.js';
+import type { ReadGraphJobContext, ReadGraphJobKind, ReadGraphJobResult, ReadGraphRepairInput } from './job-types.js';
+export type { ReadGraphJobContext, ReadGraphJobKind, ReadGraphJobResult, ReadGraphRepairInput } from './job-types.js';
 import type { ReadGraphBuildStep } from './build-trace.js';
-
-/** A build, a scoped repair, a removal, or a dirty mark, which reports its row and no result. */
-export type ReadGraphJobKind = 'build' | 'repair' | 'remove' | 'mark';
-
-export interface ReadGraphJobResult {
-  readonly readGraph: string;
-  readonly kind: ReadGraphJobKind;
-  /**
-   * `done`: the stored row reads back as the job left it. `current`: there was
-   * nothing to do. `lost`: a newer change of the row overtook the job, which
-   * ended there; plan again from the stored row. `deferred`: a temporary import
-   * hold prevented admission; its completion wake retries without backoff.
-   */
-  readonly outcome: 'done' | 'current' | 'lost' | 'deferred';
-  /** The stored row when the job ended. */
-  readonly row: ReadGraphStateRow | undefined;
-  readonly batches: number;
-  readonly durationMs: number;
-  /** For a build that went on from an earlier attempt's progress: the member graphs it found copied. */
-  readonly resumed?: number;
-}
 
 /** How a job's first step under the lock ended: the job goes on from `started`, or ends there. */
 type Begun<Extra = object> =
