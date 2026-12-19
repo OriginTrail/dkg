@@ -8,6 +8,7 @@ import { MemoryLayer, readGraphIri, readScope, type ReadGraphKey } from '@origin
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
 import { mayHoldReadGraphPartitions } from '../src/read-graph-partition-marker.js';
 import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
+import { withReadGraphBackgroundSlot } from '../src/read-graph/background-slot.js';
 import { guardReadGraphPartition, storeMayHoldReadGraphPartitions } from '../src/read-graph-partition-store.js';
 import { ReadGraphBuilder } from '../src/read-graph/builder.js';
 import { checkReadGraph, memberGraphListingQuery } from '../src/read-graph/check.js';
@@ -30,7 +31,6 @@ import {
   removeReadGraph,
   repairReadGraph,
   ReadGraphJobError,
-  withReadGraphBackgroundSlot,
   type ReadGraphJobContext,
 } from '../src/read-graph/rebuild.js';
 import { readReadGraphRegistry } from '../src/read-graph/registry.js';
@@ -343,9 +343,10 @@ describe('building a read graph', () => {
     expect(seen).toEqual(['building']);
     expect((await readStoredReadGraphRow(adapter, readGraph)).row?.state).toBe('ready');
     expect(layer.runtime.mirror.get(readGraph)?.state).toBe('building');
-    // The next build finds the stored row and the mirror apart, marks the row dirty and builds it again.
-    expect(await buildReadGraph(context, key)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
-    expect(seen).toEqual(['building', 'rebuilding']);
+    // Writes go on being maintained. The next build finds the first one's publication stored, and has nothing left to do.
+    await context.store.insert([q('urn:s:between', '"written between the two builds"', fixture.root)]);
+    expect(await buildReadGraph(context, key)).toMatchObject({ outcome: 'current', batches: 0, row: { state: 'ready' } });
+    expect(seen).toEqual(['building']);
     expect(layer.runtime.mirror.get(readGraph)?.state).toBe('ready');
     await expectUnion(adapter, layer, fixture, key);
   });
