@@ -589,6 +589,74 @@ describe('a read-graph build whose request expires in the store queue', () => {
     expect(waiting).toEqual([0, 0]);
   });
 
+  /** The state that a change of the row writes; `undefined` for any other update. */
+  const changeTo = (sparql: string) => /INSERT \{ GRAPH <[^>]*\/_~read\/state> \{[^}]*readGraphState> "([a-z]+)"/.exec(sparql)?.[1];
+  /** Fails the first two sends of each request it is asked about by name. */
+  const twice = () => {
+    const sends = new Map<string, number>();
+    const fails = (request: string, operation: 'query' | 'update') => {
+      const sent = (sends.get(request) ?? 0) + 1;
+      sends.set(request, sent);
+      return sent < 3 ? expired(operation) : undefined;
+    };
+    return { sends, fails };
+  };
+
+  it('publishes its row after the change, and then the read that confirms it, expired', async () => {
+    const { adapter, context, extra, store, vm, wholeVm } = await open();
+    const { sends, fails } = twice();
+    let copies = 0;
+    adapter.failUpdate = (sparql) => {
+      if (copiedGraphs(sparql)?.includes(extra[1]!)) copies += 1;
+      return changeTo(sparql) === 'ready' ? fails('change', 'update') : undefined;
+    };
+    adapter.failQuery = (sparql) => (sends.get('change') === 3 && sparql === readGraphStateRowQuery(wholeVm) ? fails('read', 'query') : undefined);
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect([...sends]).toEqual([['change', 3], ['read', 3]]);
+    expect(copies).toBe(1);
+    expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
+  });
+
+  it('goes on from its record after every request that moves it to a new row expired', async () => {
+    const { adapter, context, extra, store, vm, wholeVm } = await open();
+    const reset = (sparql: string) => (copiedGraphs(sparql)?.includes(extra[1]!) ? new Error('connection reset') : undefined);
+    adapter.failUpdate = reset;
+    await expect(buildReadGraph(context, vm)).rejects.toThrow('connection reset');
+    const { sends, fails } = twice();
+    let changed = '';
+    adapter.failUpdate = (sparql) => {
+      const state = changeTo(sparql);
+      if (state !== undefined) return fails(changed = state, 'update');
+      return sparql.includes(READ_GRAPH_BUILD_PROGRESS_PREDICATE) ? fails('record', 'update') : reset(sparql);
+    };
+    adapter.failQuery = (sparql) => (sends.get(changed) === 3 && sparql === readGraphStateRowQuery(wholeVm) ? fails(`read of ${changed}`, 'query') : undefined);
+    // It fails at its first copy, so the next build has only the record that this one carried to its row.
+    await expect(buildReadGraph(context, vm)).rejects.toThrow('connection reset');
+    expect([...sends]).toEqual([['dirty', 3], ['read of dirty', 3], ['rebuilding', 3], ['read of rebuilding', 3], ['record', 3]]);
+    adapter.failUpdate = adapter.failQuery = undefined;
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', resumed: 5, row: { state: 'ready' } });
+    expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
+  });
+
+  it('gives up on a change of its row after three sends and keeps its record, while a dirty mark sends its change once', async () => {
+    const { adapter, context, vm, wholeVm } = await open();
+    let changes = 0;
+    adapter.failUpdate = (sparql) => {
+      if (!['ready', 'dirty'].includes(changeTo(sparql) ?? '')) return undefined;
+      changes += 1;
+      return expired('update');
+    };
+    const request = { storeOperation: 'update', queuedMs: 10_001 };
+    expect(await failure(context, vm)).toEqual({ step: 'publish', request, earlier: [{ step: 'publish', request }, { step: 'publish', request }], earlierCount: 2 });
+    expect(changes).toBe(3);
+    adapter.failUpdate = undefined;
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', resumed: 9 });
+    changes = 0;
+    adapter.failUpdate = (sparql) => (changeTo(sparql) === 'dirty' && (changes += 1) > 0 ? expired('update') : undefined);
+    await expect(markReadGraphDirty(context, wholeVm)).rejects.toThrow('queue wait timeout');
+    expect(changes).toBe(1);
+  });
+
   it('ends when the batch expired as often as it may be sent, and at once when the queue takes no more requests', async () => {
     const { adapter, context, extra, vm } = await open();
     let sends = 0;
