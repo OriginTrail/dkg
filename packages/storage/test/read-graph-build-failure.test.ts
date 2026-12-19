@@ -20,7 +20,8 @@ import {
   buildReadGraph, markReadGraphDirty, readStoredReadGraphRow, repairReadGraph, type ReadGraphBatching, type ReadGraphJobContext,
 } from '../src/read-graph/rebuild.js';
 import {
-  CURRENT_READ_GRAPH_VERSIONS, READ_GRAPH_STATE_PREDICATES, readGraphStateCompareAndSet, readGraphStateRowQuery, type ReadGraphStateRow,
+  CURRENT_READ_GRAPH_VERSIONS, READ_GRAPH_STATE_PREDICATES, readGraphStateCompareAndSet, readGraphStateRowQuery, rebuildReadGraphFrom,
+  type ReadGraphStateRow,
 } from '../src/read-graph/state.js';
 import {
   readGraphHeldTripleCount, readGraphHoldsTripleAsk, readGraphMemberStreamQuery, readGraphMemberTriplesWithin,
@@ -658,6 +659,29 @@ describe('a read-graph build whose request expires in the store queue', () => {
     expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
   });
 
+  it('is not published again when a dirty mark that never reached the store comes between two tries of its publication', async () => {
+    const { adapter, context, layer, vm, wholeVm } = await open();
+    const changes: string[] = [];
+    let marked: Promise<string> | undefined;
+    adapter.failUpdate = (sparql) => {
+      const to = changeTo(sparql);
+      if (to === 'ready' || to === 'dirty') changes.push(to);
+      return to === 'dirty' ? expired('update') : undefined;
+    };
+    adapter.failQuery = (sparql) => {
+      if (changes.length !== 1 || marked !== undefined || sparql !== readGraphStateRowQuery(wholeVm)) return undefined;
+      // The mark waits for the lock that the publication holds as the read that confirms it expires.
+      marked = markReadGraphDirty(context, wholeVm).then(() => 'stored', String);
+      return expired('query');
+    };
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'lost' });
+    expect(await marked).toContain('queue wait timeout');
+    expect(changes).toEqual(['ready', 'dirty']);
+    // The store says that it is ready, and this process serves nothing from it.
+    expect((await readStoredReadGraphRow(adapter, wholeVm)).row?.state).toBe('ready');
+    expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
+  });
+
   it('starts a rebuild from its record in one change, after each request of the start expired in turn, and lets a write go between two tries', async () => {
     const { adapter, context, extra, fails, notedMark, store, vm, wholeVm } = await interrupted();
     const sends: string[] = [];
@@ -873,6 +897,24 @@ describe('a read-graph build whose request expires in the store queue', () => {
     await land(adapter, late);
     expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual(recorded);
     adapter.failUpdate = undefined;
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
+  });
+
+  it('builds over what another process published at the generation of its own start, which got no answer', async () => {
+    const { adapter, context, layer, store, vm, wholeVm } = await open();
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done' });
+    const dirty = (await markReadGraphDirty(context, wholeVm))!;
+    const theirs = { ...rebuildReadGraphFrom(dirty, CURRENT_READ_GRAPH_VERSIONS), state: 'ready' } as const;
+    adapter.failUpdate = (sparql) => {
+      if (changeTo(sparql) !== 'rebuilding') return undefined;
+      adapter.failUpdate = undefined;
+      // Built from the same row, under a rule by which a member of this one is none.
+      return land(adapter, `${readGraphStateCompareAndSet(dirty, theirs)};\nDELETE WHERE { GRAPH <${wholeVm}> { <urn:s:r0> ?p ?o } }`).then(() => timeout('update'));
+    };
+    await expect(buildReadGraph(context, vm)).rejects.toThrow('exceeded its store deadline');
+    expect((await readStoredReadGraphRow(adapter, wholeVm)).row).toEqual(theirs);
+    expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
     expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
     expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
   });

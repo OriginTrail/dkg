@@ -95,10 +95,11 @@ export class ReadGraphLifecycle {
     try {
       stored = await this.stored();
     } catch (error) {
-      // Verification failed, so the outcome of the earlier update is still unknown: the next `reconcile` finds it.
+      // Verification failed, so the outcome of the earlier update is still unknown: the next `reconcile` finds it. A row
+      // it may have removed stays out of the mirror: writes would fill the read graph again, and the builder build it.
       if (failure) {
         this.trace.passed(failure.error);
-        this.notLanded(from, to, kind, held);
+        if (to !== undefined) this.notLanded(from, to, kind, held);
       }
       throw error;
     }
@@ -119,10 +120,12 @@ export class ReadGraphLifecycle {
   /**
    * The mirror after a change to `to` that did not land, or may not have, on the row `stored`: that row again. Not so
    * where the change would have taken a ready read graph out of service: the row shows only that the change did not
-   * land, not that the contents are fit to serve, so the mirror stays out of service, and the mark is noted. A dirty
-   * mark of a stored build or repair leaves the mirror dirty the same way: the build's record is no base to go on from,
-   * and a repair under way must not publish. Nor is the row put back over another change of the mirror than this one's,
-   * which left it `held`: a store that went back to an earlier state takes every read graph out of service (`./recovery.ts`).
+   * land, not that the contents are fit to serve, so the mirror is dirty, and the mark is noted. A dirty mark of a
+   * stored build or repair leaves the mirror dirty the same way: the build's record is no base to go on from, and a
+   * repair under way must not publish. So does a start that finds its generation published by another process: with the
+   * planned row in the mirror, the next `reconcile` would take that for its own build's. Nothing is put over another
+   * change of the mirror than this one's, which left it `held`: a store that went back to an earlier state takes every
+   * read graph out of service (`./recovery.ts`).
    */
   private notLanded(
     stored: ReadGraphStateRow | undefined, to: ReadGraphStateRow | undefined, kind: ReadGraphTransition['kind'], held: ReadGraphStateRow | undefined,
@@ -130,7 +133,8 @@ export class ReadGraphLifecycle {
     const unmarked = to?.state !== 'ready' && (stored?.state === 'ready'
       || (kind === 'mark-dirty' && stored !== undefined && stored.state !== 'dirty'));
     if (unmarked) noteUnstoredReadGraphMark(this.runtime, this.readGraph, stored!.generation);
-    else if (this.runtime.mirror.get(this.readGraph) === held) setMirror(this.runtime.mirror, this.readGraph, stored);
+    if (this.runtime.mirror.get(this.readGraph) !== held) return;
+    setMirror(this.runtime.mirror, this.readGraph, unmarked ? nextReadGraphState(stored, { kind: 'mark-dirty' }) : stored);
   }
 
   /**

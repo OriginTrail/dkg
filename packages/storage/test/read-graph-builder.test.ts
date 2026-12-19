@@ -61,6 +61,7 @@ import {
   recordedWorkingMemoryIdentity,
 } from '../src/read-graph/working-memory-identity.js';
 import { noteReadGraphStoreRestored } from '../src/read-graph/store-restored.js';
+import { StoreOperationTimeoutError } from '../src/store-operation-timeout.js';
 import { registerStoreRecoveryGeneration } from '../src/store-recovery-generation.js';
 import type { Quad, QueryOptions, TripleStore, UpdateOptions } from '../src/triple-store.js';
 import { AGENT, isLayerMember, layerFixture, P, q, readyRow, type LayerFixture } from './helpers/read-graph-layer-conformance.js';
@@ -1251,6 +1252,44 @@ describe('removing a read graph', () => {
     await store.insert([q('urn:s:after', '"a"', fixture.graphs[1]!)]);
     expect(await triplesOf(adapter, wholeVm)).toEqual([]);
     expect(await removeReadGraph(context, wholeVm)).toMatchObject({ outcome: 'current' });
+  });
+
+  it.each([
+    ['removed its row', undefined, 'current'],
+    ['left its row', 'dirty', 'done'],
+  ] as const)('keeps it out of the mirror when neither the removal nor the read after it got an answer, and the store %s', async (_, left, again) => {
+    const { adapter, fixture, layer, store, context } = await open();
+    const [vm] = fixture.keys as [ReadGraphKey];
+    const { wholeVm } = fixture.readGraphs;
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done' });
+    const timeout = (operation: 'query' | 'update') => new StoreOperationTimeoutError({ backend: 'oxigraph', operation, outcome: 'indeterminate' });
+    let sent = false;
+    adapter.onUpdate = async (sparql) => {
+      if (!sparql.includes('?field ?value')) return;
+      sent = true;
+      if (left === undefined) await OxigraphStore.prototype.update.call(adapter, sparql);
+      throw timeout('update');
+    };
+    const query = adapter.query.bind(adapter);
+    const reads = vi.spyOn(adapter, 'query').mockImplementation(async (sparql, options) => {
+      if (sent && sparql === readGraphStateRowQuery(wholeVm)) throw timeout('query');
+      return query(sparql, options);
+    });
+    await expect(removeReadGraph(context, wholeVm)).rejects.toThrow('exceeded its store deadline');
+    expect(sent).toBe(true);
+    adapter.onUpdate = undefined;
+    reads.mockRestore();
+    expect(layer.runtime.mirror.get(wholeVm)).toBeUndefined();
+    // No write fills it again, and the builder, which wants no read graph, builds none.
+    await store.insert([q('urn:s:after', '"a"', fixture.graphs[1]!)]);
+    const builder = new ReadGraphBuilder({ store, wanted: () => [], intervalMs: 60_000, batching: context.batching });
+    builder.start();
+    await builder.whenIdle();
+    await builder.close();
+    expect(await triplesOf(adapter, wholeVm)).toEqual([]);
+    expect((await readStoredReadGraphRow(adapter, wholeVm)).row?.state).toBe(left);
+    expect(await removeReadGraph(context, wholeVm)).toMatchObject({ outcome: again, row: undefined });
+    expect(await storedRows(adapter)).toEqual({});
   });
 
   it('ends a drop whose fence no longer matches the stored row, which no batch could then empty', async () => {

@@ -153,11 +153,11 @@ async function begin(job: ReadGraphJob, key: ReadGraphKey): Promise<Begun<{ read
   // graph that the store did not take.
   const recorded = stored !== undefined && mayResumeReadGraphBuild(stored, job.versions)
     && !hasUnstoredReadGraphMark(job.runtime, job.readGraph) ? await job.recordedProgress() : undefined;
-  // An invalidation since the job began cleared the registry, which a refresh would read under the lock held here.
-  if (job.restarted()) return { ended: 'lost', row: stored };
-  if (!job.runtime.registries.get(key.scope.contextGraphId)) await job.refreshRegistry(key.scope.contextGraphId);
+  // The job read the registry before this. An invalidation since then cleared it, and a refresh would wait for the lock held here.
+  const registry = job.runtime.registries.get(key.scope.contextGraphId);
+  if (registry === undefined || job.restarted()) return { ended: 'lost', row: stored };
   // No await from the membership until the mirror holds the row: a new working-memory identity marks only what has one there.
-  const membership = job.membership(key);
+  const membership = readGraphMembership(key, registry, job.runtime.workingMemoryIdentity);
   const { planned, started, kept } = await job.start(stored, recorded, membership);
   // Where another process changed the row first, the next build starts from the row it left, and a record made under that.
   if (!sameReadGraphRow(started, planned) || job.restarted()) return { ended: 'lost', row: started };
@@ -354,11 +354,6 @@ class ReadGraphJob extends ReadGraphLifecycle {
   async refreshRegistry(contextGraphId: string): Promise<void> {
     this.trace.at('registry refresh');
     await refreshReadGraphRegistry(this.context, contextGraphId);
-  }
-
-  /** The membership of the read graph under the registry snapshot the layer maintains with, which the runtime holds. */
-  membership(key: ReadGraphKey): GraphNameTest {
-    return readGraphMembership(key, this.runtime.registries.get(key.scope.contextGraphId)!, this.runtime.workingMemoryIdentity);
   }
 
   /** Whether the mirror still holds the row a job started with. */
