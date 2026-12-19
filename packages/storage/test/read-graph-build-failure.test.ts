@@ -22,6 +22,7 @@ import {
 } from '../src/read-graph/statements.js';
 import { startReadGraphs } from '../src/read-graph/startup.js';
 import { StoreOperationTimeoutError } from '../src/store-operation-timeout.js';
+import { StorePriorityScheduler, StoreSchedulerBusyError } from '../src/store-priority-scheduler.js';
 import { noteStoreRequestFailure, type StoreRequestFailure } from '../src/store-request-failure.js';
 import type { QueryResult, UpdateOptions } from '../src/triple-store.js';
 import { copiedGraphs } from './helpers/read-graph-build-resume.js';
@@ -54,6 +55,12 @@ const QUERY: StoreRequestFailure = { storeOperation: 'query', queuedMs: 4, ranMs
 function timeout(operation: 'query' | 'update'): StoreOperationTimeoutError {
   const error = new StoreOperationTimeoutError({ backend: 'blazegraph', operation, timeoutMs: 30_000, outcome: 'indeterminate' });
   noteStoreRequestFailure(error, operation === 'update' ? UPDATE : QUERY);
+  return error;
+}
+
+function queuedProbeTimeout(): StoreSchedulerBusyError {
+  const error = new StoreSchedulerBusyError('queue_wait_timeout', 'background', 'storage.readGraphBuild', { storeOperation: 'query' });
+  noteStoreRequestFailure(error, { storeOperation: 'query', queuedMs: 10_001 });
   return error;
 }
 
@@ -175,6 +182,102 @@ describe('a read-graph build that fails says where', () => {
     const { adapter, context, vm, wholeVm } = await open();
     adapter.failQuery = (sparql) => (sparql === readGraphHoldsTripleAsk(wholeVm) ? timeout('query') : undefined);
     expect(await failure(context, vm)).toEqual({ step: 'drop', batch: { action: 'emptiness check' }, request: QUERY, ...none });
+  });
+
+  it('continues the same rebuild after the scheduler timed out a drop probe before dispatch', async () => {
+    const { adapter, context, vm, wholeVm } = await open();
+    await buildReadGraph(context, vm);
+    await markReadGraphDirty(context, wholeVm);
+    let probes = 0;
+    const updates: string[] = [];
+    adapter.failUpdate = (sparql) => { updates.push(sparql); return undefined; };
+    let atTimeout = -1;
+    adapter.failQuery = (sparql) => {
+      if (sparql !== readGraphHoldsTripleAsk(wholeVm)) return undefined;
+      if (++probes === 2) {
+        atTimeout = updates.length;
+        return queuedProbeTimeout();
+      }
+      if (probes === 3) expect(updates).toHaveLength(atTimeout);
+      return undefined;
+    };
+    const result = await buildReadGraph({ ...context, batching: { ...BATCHING, triplesPerDrop: 2 } }, vm);
+    expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(probes).toBeGreaterThan(3);
+  });
+
+  it('recovers when a real scheduler frees its only slot after the probe expires', async () => {
+    const { adapter, context, vm, wholeVm } = await open();
+    const scheduler = new StorePriorityScheduler({ maxConcurrent: 1, queueWaitTimeoutMs: 10 });
+    let release!: () => void;
+    const occupied = scheduler.run('normal', 'other', () => new Promise<void>(resolve => { release = resolve; }));
+    const query = adapter.query.bind(adapter);
+    let tries = 0;
+    let dispatched = 0;
+    adapter.query = async (sparql, options) => {
+      if (sparql !== readGraphHoldsTripleAsk(wholeVm)) return query(sparql, options);
+      tries++;
+      try {
+        return await scheduler.run('background', 'storage.readGraphBuild', () => {
+          dispatched++;
+          return query(sparql, options);
+        }, options?.signal, { storeOperation: 'query' });
+      } finally {
+        release();
+      }
+    };
+    try {
+      expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+      expect([tries, dispatched]).toEqual([2, 1]);
+    } finally {
+      release();
+      await occupied;
+    }
+  });
+
+  it('stops before retrying a probe if the build lost its generation', async () => {
+    const { adapter, context, vm, wholeVm, layer } = await open();
+    let probes = 0;
+    adapter.failQuery = (sparql) => {
+      if (sparql !== readGraphHoldsTripleAsk(wholeVm)) return undefined;
+      probes++;
+      layer.runtime.mirror.remove(wholeVm);
+      return queuedProbeTimeout();
+    };
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'lost' });
+    expect(probes).toBe(1);
+  });
+
+  it('bounds drop probe retries and reports the earlier queue wait', async () => {
+    const { adapter, context, vm, wholeVm } = await open();
+    let probes = 0;
+    adapter.failQuery = (sparql) => {
+      if (sparql !== readGraphHoldsTripleAsk(wholeVm)) return undefined;
+      probes++;
+      return queuedProbeTimeout();
+    };
+    expect(await failure(context, vm)).toMatchObject({
+      step: 'drop', batch: { action: 'emptiness check' }, earlierCount: 1,
+      earlier: [{ step: 'drop', action: 'emptiness check', request: { queuedMs: 10_001 } }],
+    });
+    expect(probes).toBe(2);
+  });
+
+  it.each(['queue full', 'wrong operation', 'untyped', 'aborted'] as const)('does not retry a drop probe for %s', async (kind) => {
+    const { adapter, context, vm, wholeVm } = await open();
+    const controller = new AbortController();
+    let probes = 0;
+    adapter.failQuery = (sparql) => {
+      if (sparql !== readGraphHoldsTripleAsk(wholeVm)) return undefined;
+      probes++;
+      if (kind === 'queue full') return new StoreSchedulerBusyError('queue_full', 'background', 'probe', { storeOperation: 'query' });
+      if (kind === 'wrong operation') return new StoreSchedulerBusyError('queue_wait_timeout', 'background', 'probe', { storeOperation: 'update' });
+      if (kind === 'untyped') return new Error(queuedProbeTimeout().message);
+      controller.abort();
+      return queuedProbeTimeout();
+    };
+    await expect(buildReadGraph({ ...context, signal: controller.signal }, vm)).rejects.toThrow();
+    expect(probes).toBe(1);
   });
 
   it('distinguishes a periodic row check from a drop request', async () => {
