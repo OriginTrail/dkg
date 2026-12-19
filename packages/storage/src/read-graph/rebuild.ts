@@ -591,12 +591,16 @@ class ReadGraphJob extends ReadGraphLifecycle {
     }
   }
 
-  /** Whether a batch that failed with `error` goes again ({@link mayGoAgain}), after a wait, for at most `batchAttempts` sends in all. */
+  /**
+   * Whether a batch that failed with `error` goes again ({@link mayGoAgain}), for at most `batchAttempts` sends in all: after
+   * a wait, and after foreground work that waits on the store, since a batch in the store's queue holds the read graph's lock.
+   */
   private async retries(error: unknown, attempt: number): Promise<boolean> {
     const signal = this.context.signal;
     if (signal?.aborted || attempt >= this.batching.batchAttempts || !mayGoAgain(error, this.serialUpdates)) return false;
     this.trace.passed(error);
     await waitToGoAgain(attempt, this.batching, signal);
+    await this.pause(0);
     return true;
   }
 

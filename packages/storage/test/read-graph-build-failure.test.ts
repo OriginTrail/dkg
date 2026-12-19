@@ -572,6 +572,23 @@ describe('a read-graph build whose request expires in the store queue', () => {
     expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'consistent' });
   });
 
+  it('lets the foreground work that waits on the store go first', async () => {
+    const { adapter, context, extra, store, vm } = await open();
+    // As the copy of `/r11` expires, three looks at the store's queue find foreground work in it.
+    let queued = 0;
+    const waiting: number[] = [];
+    const idle = { ackInflight: 0, normalInflight: 0, backgroundInflight: 0, ackQueued: 0, backgroundQueued: 0, maxConcurrent: 4, ackReservedSlots: 0 };
+    Object.assign(store, { getPressureSnapshot: () => ({ ...idle, normalQueued: queued > 0 ? queued-- : 0 }) });
+    adapter.failUpdate = (sparql) => {
+      if (!copiedGraphs(sparql)?.includes(extra[1]!)) return undefined;
+      if (waiting.push(queued) > 1) return undefined;
+      queued = 3;
+      return expired('update');
+    };
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(waiting).toEqual([0, 0]);
+  });
+
   it('ends when the batch expired as often as it may be sent, and at once when the queue takes no more requests', async () => {
     const { adapter, context, extra, vm } = await open();
     let sends = 0;
