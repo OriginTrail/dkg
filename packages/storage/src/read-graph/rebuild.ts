@@ -50,6 +50,7 @@ import { compareCodePoint, parseReadGraphIri, readGraphIri, type ReadGraphKey } 
 import { readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 import { isStoreOperationNotStarted } from '../store-operation-outcome.js';
 import { isStoreOperationTimeoutError } from '../store-operation-timeout.js';
+import { isStoreSchedulerBusyError } from '../store-priority-scheduler.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
 import { declaredBatchTargetMs, missingReadGraphMethods, streamingAdapterOf, type ReadGraphAdapterCapabilities } from './adapter-contract.js';
 import { timed } from './batch-clock.js';
@@ -414,13 +415,34 @@ class ReadGraphJob extends ReadGraphLifecycle {
     return result.value;
   }
 
+  // Only the unlocked build loop may wait here. The initial removal probe runs under the graph lock.
+  private async dropProbe(inService: () => boolean): Promise<boolean | undefined> {
+    const signal = this.context.signal;
+    for (let attempt = 1; ; attempt++) {
+      signal?.throwIfAborted();
+      if (this.restarted() || !inService()) return undefined;
+      try {
+        return await this.holdsTriple();
+      } catch (error) {
+        if (this.kind !== 'build' || signal?.aborted || attempt >= this.batching.batchAttempts ||
+          !isStoreSchedulerBusyError(error) || error.reason !== 'queue_wait_timeout' ||
+          !isStoreOperationNotStarted(error, 'query')) throw error;
+        this.trace.passed(error);
+        await sleep(this.batching.retryDelayMs * 2 ** (attempt - 1), undefined, signal ? { signal } : undefined);
+      }
+    }
+  }
+
   /** Empty the read graph in fenced batches, sized by time like the copies. `false` when its row moved on. */
   async drop(row: ReadGraphStateRow, inService: () => boolean): Promise<boolean> {
     const fence = fenceOf(row);
     const most = this.batching.triplesPerDrop;
     const least = Math.min(MIN_TRIPLES_PER_DROP, most);
     let limit = most;
-    for (let drops = 0, attempt = 1; await this.holdsTriple(); drops += 1) {
+    for (let drops = 0, attempt = 1; ; drops += 1) {
+      const remaining = await this.dropProbe(inService);
+      if (remaining === undefined) return false;
+      if (!remaining) return true;
       if (drops > 0 && drops % DROPS_PER_ROW_CHECK === 0) {
         this.trace.at('drop', { action: 'row check' });
         if (!sameReadGraphRow((await this.stored()).row, row)) return false;
@@ -441,7 +463,6 @@ class ReadGraphJob extends ReadGraphLifecycle {
       limit = Math.max(least, Math.min(most, nextBatchSize(limit, ran.ms, { ...this.batching, maxGraphsPerBatch: most })));
       await this.pause(elapsed);
     }
-    return true;
   }
 
   /** The member graphs, listed once per job from the backend (`./member-listing.ts`). */

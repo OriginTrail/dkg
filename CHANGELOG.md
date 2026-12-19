@@ -29,6 +29,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Fixed
 
+- A read-graph build can now retry its check for remaining triples when
+  the store queue times out before sending the query. A brief queue delay
+  previously sent the whole build into backoff.
 - A Blazegraph container that `dkg init` creates now has a bounded heap
   and restarts when Blazegraph runs out of it. Before, an out-of-memory
   error could leave Blazegraph running without answering, and Docker never
