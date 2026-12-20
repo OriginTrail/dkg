@@ -48,6 +48,7 @@ import { matchesGraphNameTest, readGraphMembership } from './membership.js';
 import { readGraphLayerOf, type ReadGraphStore } from './read-graph-store.js';
 import { markReadGraphDirtyUnderLock } from './dirty-mark.js';
 import { readReadGraphRegistry } from './registry.js';
+import type { ReadGraphObservation } from './runtime.js';
 import type { ReadGraphStateRow } from './state.js';
 import {
   readGraphEarlierHeldCount,
@@ -234,12 +235,12 @@ async function full(context: CheckContext, options: ReadGraphCheckOptions): Prom
   const chunk = options.chunkGraphs ?? DEFAULTS.chunkGraphs;
   const listing = memberGraphListingQuery(target, root);
   const members = await storedMemberGraphs(reads, listing);
-  return layer.runtime.locks.trackRequests(reads.readGraph, async (requests): Promise<Verdict> => {
+  return layer.runtime.locks.observeScope(reads.readGraph, async (scope): Promise<Verdict> => {
     // Even a size-preserving write can invalidate every earlier probe.
     const covered = new Set<string>();
     let coverage = -1;
     for (const [index, graph] of members.entries()) {
-      const result = await withoutWrites(context, options, requests, async (attempt) =>
+      const result = await withoutWrites(context, options, scope, async (attempt) =>
         await lacksTriple(attempt, graph) ? 'missing' : undefined);
       if (typeof result !== 'number') return result;
       if (coverage !== result) covered.clear();
@@ -248,7 +249,7 @@ async function full(context: CheckContext, options: ReadGraphCheckOptions): Prom
       if ((index + 1) % chunk === 0 || index + 1 === members.length) await yieldLane(options.signal);
     }
     // Contributions depend on earlier holders. Never splice partial sums across writes.
-    const result = await withoutWrites(context, options, requests, async (attempt, revision) => {
+    const result = await withoutWrites(context, options, scope, async (attempt, revision) => {
       const graphs = await storedMemberGraphs(attempt, listing);
       let refreshed = 0;
       for (const graph of graphs) {
@@ -272,45 +273,44 @@ async function full(context: CheckContext, options: ReadGraphCheckOptions): Prom
 async function withoutWrites(
   context: CheckContext,
   options: ReadGraphCheckOptions,
-  requests: () => number,
+  scope: ReadGraphObservation,
   work: (attempt: CheckRead, revision: number) => Promise<ReadGraphCheckDirection | undefined>,
 ): Promise<number | Exclude<Verdict, 'consistent'>> {
-  const { locks } = context.layer.runtime;
   const { reads } = context;
   const stale = Symbol();
   for (let attempt = 0; attempt < (options.attempts ?? DEFAULTS.attempts); attempt++) {
     options.signal?.throwIfAborted();
-    const pending = locks.pendingWrites(reads.readGraph);
+    const pending = scope.pending();
     if (pending) await pending;
     options.signal?.throwIfAborted();
     if (!unchanged(context)) return 'skipped';
-    if (locks.isLocked(reads.readGraph)) continue;
-    const revision = requests();
+    const window = scope.open();
+    if (!window) continue;
     let direction: ReadGraphCheckDirection | undefined;
     try {
       direction = await work({
         ...reads,
         query(sparql, queryOptions) {
           options.signal?.throwIfAborted();
-          if (requests() !== revision) throw stale;
+          if (!window.current()) throw stale;
           return reads.query(sparql, queryOptions);
         },
-      }, revision);
+      }, window.revision);
     } catch (error) {
       if (error !== stale) throw error;
     }
     options.signal?.throwIfAborted();
     if (!unchanged(context)) return 'skipped';
-    if (requests() !== revision) continue;
-    if (!direction) return revision;
-    // Our own lock adds exactly one request. Any other request invalidates
-    // the verdict, even a repair that has already released its lock.
-    const result = await locks.withLocks([reads.readGraph], async () => {
+    if (!window.current()) continue;
+    if (!direction) return window.revision;
+    const result = await window.underLock(async () => {
       options.signal?.throwIfAborted();
       if (!unchanged(context)) return 'skipped' as const;
-      if (requests() === revision + 1) return mismatch(context, direction, 'full', options);
+      return mismatch(context, direction, 'full', options);
     });
     if (result !== undefined) return result;
+    options.signal?.throwIfAborted();
+    if (!unchanged(context)) return 'skipped';
   }
   return 'interrupted';
 }

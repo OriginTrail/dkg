@@ -23,6 +23,16 @@ import type { ReadGraphModes, ViewSemanticsSettings } from './settings.js';
 import type { ReadGraphRegistryFact } from './registry-recognition.js';
 import { readGraphLifecycleState, type ReadGraphStateMirror, type ReadGraphStateRow } from './state.js';
 
+/** A window is valid only while its graph stays idle at the same revision. */
+export interface ReadGraphObservation {
+  pending(): Promise<void> | undefined;
+  open(): {
+    readonly revision: number;
+    current(): boolean;
+    underLock<T>(work: () => Promise<T>): Promise<T | undefined>;
+  } | undefined;
+}
+
 /**
  * Locks per read graph. A caller takes the locks of every read graph it works
  * on in one call, and they are taken in code-point order of the read-graph
@@ -32,7 +42,7 @@ import { readGraphLifecycleState, type ReadGraphStateMirror, type ReadGraphState
 export class ReadGraphLocks {
   private readonly tails = new Map<string, Promise<void>>();
   /** Only active optimistic reads retain bookkeeping for a graph. */
-  private readonly observations = new Map<string, Set<{ requests: number }>>();
+  private readonly observations = new Map<string, Set<{ revision: number }>>();
 
   async withLocks<T>(readGraphs: Iterable<string>, work: () => Promise<T>): Promise<T> {
     const order = [...new Set(readGraphs)].sort(compareCodePoint);
@@ -50,21 +60,33 @@ export class ReadGraphLocks {
     return this.tails.has(readGraph);
   }
 
-  /** Wait only for requests already queued. An idle graph needs no async turn. */
-  pendingWrites(readGraph: string): Promise<void> | undefined {
-    return this.tails.get(readGraph);
-  }
-
-  /** Count requests during one operation, retaining nothing after it settles. */
-  async trackRequests<T>(readGraph: string, work: (requests: () => number) => Promise<T>): Promise<T> {
+  /** Track completed critical sections for this check only. A holder or
+   * queued request invalidates unlocked reads immediately. Once the checker
+   * holds the lock, only earlier holders can have changed the data. */
+  async observeScope<T>(readGraph: string, work: (scope: ReadGraphObservation) => Promise<T>): Promise<T> {
     let active = this.observations.get(readGraph);
     if (!active) this.observations.set(readGraph, active = new Set());
-    const observation = { requests: 0 };
-    active.add(observation);
+    const observer = { revision: 0 };
+    active.add(observer);
+    const live = () => active.has(observer);
+    const idle = () => live() && !this.isLocked(readGraph);
     try {
-      return await work(() => observation.requests);
+      return await work({
+        pending: () => this.tails.get(readGraph),
+        open: () => {
+          if (!idle()) return undefined;
+          const { revision } = observer;
+          const unchanged = () => live() && observer.revision === revision;
+          return {
+            revision,
+            current: () => idle() && unchanged(),
+            underLock: (commit) => this.withLocks([readGraph], async () =>
+              unchanged() ? commit() : undefined),
+          };
+        },
+      });
     } finally {
-      active.delete(observation);
+      active.delete(observer);
       if (active.size === 0) this.observations.delete(readGraph);
     }
   }
@@ -73,15 +95,15 @@ export class ReadGraphLocks {
   async observe<T>(readGraph: string, work: () => Promise<T>): Promise<
     { readonly overlapped: true } | { readonly overlapped: false; readonly value: T }
   > {
-    if (this.isLocked(readGraph)) return { overlapped: true };
-    return this.trackRequests(readGraph, async (requests) => {
+    return this.observeScope(readGraph, async (scope) => {
+      const window = scope.open();
+      if (!window) return { overlapped: true } as const;
       const value = await work();
-      return requests() ? { overlapped: true } as const : { overlapped: false, value } as const;
+      return window.current() ? { overlapped: false, value } as const : { overlapped: true } as const;
     });
   }
 
   private async acquire(readGraph: string): Promise<() => void> {
-    for (const observation of this.observations.get(readGraph) ?? []) observation.requests++;
     const previous = this.tails.get(readGraph) ?? Promise.resolve();
     let release!: () => void;
     const held = new Promise<void>((done) => { release = done; });
@@ -89,6 +111,7 @@ export class ReadGraphLocks {
     this.tails.set(readGraph, tail);
     await previous;
     return () => {
+      for (const observer of this.observations.get(readGraph) ?? []) observer.revision++;
       release();
       if (this.tails.get(readGraph) === tail) this.tails.delete(readGraph);
     };
