@@ -48,6 +48,26 @@ describe('scoped read-graph observations', () => {
     } finally { first.resolve(); second.resolve(); await Promise.all([holder, queued]); }
   });
 
+  it('waits for the held and queued writes without taking another lock', async () => {
+    const locks = new ReadGraphLocks();
+    const first = deferred(), second = deferred(), entered = deferred();
+    expect(locks.pendingWrites('a')).toBeUndefined();
+    const held = locks.withLocks(['a'], () => first.promise);
+    const queued = locks.withLocks(['a'], async () => { entered.resolve(); await second.promise; });
+    const work = vi.fn(async () => 'done');
+    const pending = locks.pendingWrites('a')!;
+    const read = pending.then(() => locks.observe('a', work));
+    try {
+      expect(locks.pendingWrites('a')).toBe(pending);
+      first.resolve();
+      await entered.promise;
+      expect(work).not.toHaveBeenCalled();
+      second.resolve();
+      await expect(read).resolves.toEqual({ overlapped: false, value: 'done' });
+      expect(locks.pendingWrites('a')).toBeUndefined();
+    } finally { first.resolve(); second.resolve(); await Promise.all([held, queued]); }
+  });
+
   it('invalidates every concurrent observer without retiring another observer early', async () => {
     const locks = new ReadGraphLocks();
     const first = deferred(), second = deferred();

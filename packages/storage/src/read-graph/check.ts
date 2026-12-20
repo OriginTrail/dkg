@@ -104,6 +104,8 @@ interface CheckContext {
   readonly layer: ReadGraphStore;
   /** The adapter below the layer: probes, counts and the dirty mark go here. */
   readonly target: TripleStore;
+  /** All verification reads pass through the current observation's checkpoint. */
+  readonly query: TripleStore['query'];
   /** The store as given: its catalog lists member graphs cheaply, for samples only, since it may lag behind the store. */
   readonly catalog: TripleStore;
   readonly row: ReadGraphStateRow;
@@ -184,7 +186,7 @@ async function contextOf(store: TripleStore, readGraph: string, options: ReadGra
   if (row?.state !== 'ready') return undefined;
   const membership = readGraphMembership(key, registry, layer.runtime.workingMemoryIdentity);
   return {
-    readGraph, layer, target, catalog: store, row,
+    readGraph, layer, target, query: target.query.bind(target), catalog: store, row,
     read: { readGraph, membership },
     root: contextGraphDataUri(contextGraphId),
     options: queryOptions,
@@ -234,7 +236,7 @@ async function full(context: CheckContext, options: ReadGraphCheckOptions): Prom
   const members = await storedMemberGraphs(context);
   const probed = new Set<string>();
   for (const graph of members) {
-    const found = await withoutWrites(context, attempts, () => lacksTriple(context, graph));
+    const found = await withoutWrites(context, attempts, (attempt) => lacksTriple(attempt, graph));
     if (found === 'interrupted' || found === 'skipped') return found;
     if (found) return markUnderLock(context, 'missing', options);
     probed.add(graph);
@@ -244,20 +246,18 @@ async function full(context: CheckContext, options: ReadGraphCheckOptions): Prom
 
   // Distinct contributions depend on earlier holders. Never carry a subtotal
   // across a write, or keep issuing expensive queries for a discarded pass.
-  const counted = await withoutWrites(context, attempts, async (overlapped) => {
-    const graphs = await storedMemberGraphs(context);
+  const counted = await withoutWrites(context, attempts, async (attempt) => {
+    const graphs = await storedMemberGraphs(attempt);
+    // An expensive or interrupted count must not mask a missing triple.
+    for (const graph of graphs) {
+      if (!probed.has(graph) && await lacksTriple(attempt, graph)) return 'missing' as const;
+    }
     let distinct = 0;
     for (const graph of graphs) {
-      if (overlapped()) return 'interrupted' as const;
-      if (!probed.has(graph)) {
-        if (await lacksTriple(context, graph)) return 'missing' as const;
-        if (overlapped()) return 'interrupted' as const;
-      }
-      distinct += await firstHeld(context, graph);
+      distinct += await firstHeld(attempt, graph);
       await yieldLane(options.signal);
     }
-    if (overlapped()) return 'interrupted' as const;
-    return { distinct, size: await count(context, readGraphSizeQuery(context.readGraph)) };
+    return { distinct, size: await count(attempt, readGraphSizeQuery(attempt.readGraph)) };
   });
   if (counted === 'interrupted' || counted === 'skipped') return counted;
   if (counted === 'missing') return markUnderLock(context, 'missing', options);
@@ -272,18 +272,24 @@ async function full(context: CheckContext, options: ReadGraphCheckOptions): Prom
 async function withoutWrites<T>(
   context: CheckContext,
   attempts: number,
-  work: (overlapped: () => boolean) => Promise<T>,
+  work: (attempt: CheckContext) => Promise<T>,
 ): Promise<T | 'skipped' | 'interrupted'> {
   const { locks } = context.layer.runtime;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     context.options.signal?.throwIfAborted();
-    // Avoid a lock round trip per member when the graph is idle. observe()
-    // checks the lock again synchronously before starting the read.
-    if (locks.isLocked(context.readGraph)) {
-      await locks.withLocks([context.readGraph], async () => undefined);
+    const pending = locks.pendingWrites(context.readGraph);
+    if (pending) {
+      await pending;
       context.options.signal?.throwIfAborted();
+      if (!unchanged(context)) return 'skipped';
     }
-    const observed = await locks.observe(context.readGraph, work);
+    const observed = await locks.observe(context.readGraph, (checkpoint) => work({
+      ...context,
+      query(sparql, options) {
+        checkpoint();
+        return context.query(sparql, options);
+      },
+    }));
     context.options.signal?.throwIfAborted();
     if (!unchanged(context)) return 'skipped';
     if (!observed.overlapped) return observed.value;
@@ -327,7 +333,7 @@ function unchanged(context: CheckContext): boolean {
  */
 async function storedMemberGraphs(context: CheckContext): Promise<string[]> {
   const query = memberGraphListingQuery(context.target, context.root);
-  const result = await readCompleteGraphCatalog(context.options, (internal) => context.target.query(query, internal));
+  const result = await readCompleteGraphCatalog(context.options, (internal) => context.query(query, internal));
   if (result.type !== 'bindings') throw new Error('A read-graph check expected graph bindings');
   const graphs = result.bindings.map((row) => row['g']).filter((graph): graph is string => typeof graph === 'string');
   return [...new Set(graphs)].filter((graph) => matchesGraphNameTest(context.read.membership, graph)).sort(compareCodePoint);
@@ -362,7 +368,7 @@ async function memberGraphs(context: CheckContext, store: TripleStore): Promise<
 /** Up to `limit` IRI subjects of one member graph. */
 async function subjects(context: CheckContext, graph: string, limit: number): Promise<string[]> {
   if (limit < 1) return [];
-  const result = await context.target.query(
+  const result = await context.query(
     `SELECT DISTINCT ?s WHERE { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } FILTER(isIRI(?s)) } LIMIT ${Math.floor(limit)}`,
     context.options,
   );
@@ -373,7 +379,7 @@ async function subjects(context: CheckContext, graph: string, limit: number): Pr
 /** A bounded row sample; duplicates reduce coverage but never increase scan work. */
 async function readGraphSubjects(context: CheckContext, limit: number): Promise<string[]> {
   if (!Number.isFinite(limit) || limit < 1) return [];
-  const result = await context.target.query(
+  const result = await context.query(
     `SELECT ?s WHERE { GRAPH <${assertSafeIri(context.readGraph)}> { ?s ?p ?o } } LIMIT ${Math.floor(limit)}`,
     context.options,
   );
@@ -415,7 +421,7 @@ async function holdsUnheld(context: CheckContext, subject: string): Promise<bool
 }
 
 async function ask(context: CheckContext, sparql: string): Promise<boolean> {
-  const result = await context.target.query(sparql, context.options);
+  const result = await context.query(sparql, context.options);
   if (result.type !== 'boolean') throw new Error('A read-graph check expected a boolean answer');
   return result.value;
 }
@@ -425,7 +431,7 @@ async function count(context: CheckContext, sparql: string): Promise<number> {
 }
 
 async function firstRow(context: CheckContext, sparql: string): Promise<Readonly<Record<string, string>>> {
-  const result = await context.target.query(sparql, context.options);
+  const result = await context.query(sparql, context.options);
   return (result.type === 'bindings' ? result.bindings[0] : undefined) ?? {};
 }
 
