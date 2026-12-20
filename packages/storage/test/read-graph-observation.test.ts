@@ -72,6 +72,25 @@ describe('scoped read-graph observations', () => {
     });
   });
 
+  it('reports overlap instead of following a later writer indefinitely', async () => {
+    const locks = new ReadGraphLocks();
+    const first = deferred(), second = deferred(), entered = deferred();
+    const held = locks.withLocks(['a'], () => first.promise);
+    const work = vi.fn(async () => 'unexpected');
+    const read = locks.observeScope('a', (scope) => scope.attempt(work));
+    const queued = locks.withLocks(['a'], async () => { entered.resolve(); await second.promise; });
+    try {
+      first.resolve();
+      await entered.promise;
+      await expect(read).resolves.toEqual({ overlapped: true });
+      expect(work).not.toHaveBeenCalled();
+    } finally {
+      first.resolve(); second.resolve();
+      await Promise.allSettled([held, queued, read]);
+    }
+    await expect(locks.observe('a', async () => 'fresh')).resolves.toEqual({ overlapped: false, value: 'fresh' });
+  });
+
   it('retires each scope independently and never commits from a closed scope', async () => {
     const locks = new ReadGraphLocks();
     const commit = vi.fn(async () => 'unexpected');

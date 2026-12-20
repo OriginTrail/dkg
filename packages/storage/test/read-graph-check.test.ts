@@ -10,6 +10,7 @@ import { checkReadGraph, memberGraphListingQuery, readGraphCheckCounting } from 
 import { ReadGraphCheckSchedule, startReadGraphChecks } from '../src/read-graph/check-schedule.js';
 import { withReadGraphBackgroundSlot } from '../src/read-graph/rebuild.js';
 import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
+import { parseReadGraphIri } from '@origintrail-official/dkg-core';
 import { readGraphMembership } from '../src/read-graph/membership.js';
 import {
   readGraphEarlierHeldCount, readGraphFirstHolderCountQuery, readGraphHeldTripleCount,
@@ -54,23 +55,38 @@ async function hooked() {
   const adapter = new HookedStore();
   const fixture = layerFixture(`check-unit-${sequence += 1}`);
   const { layer, store } = await layeredStore(adapter, { backend: 'oxigraph' }, fixture);
-  const readGraph = fixture.readGraphs.wholeVm;
-  const membership = readGraphMembership(fixture.keys[0]!, fixture.registry, layer.runtime.workingMemoryIdentity);
+  return { adapter, fixture, layer, store };
+}
+
+type CheckEvent = { kind: 'listing' | 'size' } | { kind: 'probe' | 'count'; graph: string };
+
+function observeFullCheck(
+  { adapter, fixture, layer }: Awaited<ReturnType<typeof hooked>>,
+  readGraph: string,
+  extra: string[] = [],
+) {
+  const key = parseReadGraphIri(readGraph);
+  if (!key) throw new Error('Expected a read graph');
+  const membership = readGraphMembership(key, fixture.registry, layer.runtime.workingMemoryIdentity);
   const target = { readGraph, membership };
-  const probes = new Map<string, string>();
-  const counts = new Map<string, string>();
-  const late = `${fixture.root}/_verifiable_memory/${AGENT}/9`;
-  for (const graph of [...fixture.graphs, late]) {
-    probes.set(readGraphMissingTripleAsk(readGraph, graph), graph);
-    probes.set(readGraphHeldTripleCount(readGraph, graph), graph);
-    counts.set(readGraphFirstHolderCountQuery(target, graph), graph);
-    counts.set(readGraphEarlierHeldCount(target, graph), graph);
+  const events = new Map<string, CheckEvent>();
+  events.set(readGraphSizeQuery(readGraph), { kind: 'size' });
+  events.set(memberGraphListingQuery(adapter, fixture.root), { kind: 'listing' });
+  for (const graph of [...fixture.graphs, ...extra]) {
+    events.set(readGraphMissingTripleAsk(readGraph, graph), { kind: 'probe', graph });
+    events.set(readGraphHeldTripleCount(readGraph, graph), { kind: 'probe', graph });
+    events.set(readGraphFirstHolderCountQuery(target, graph), { kind: 'count', graph });
+    events.set(readGraphEarlierHeldCount(target, graph), { kind: 'count', graph });
   }
-  const queries = {
-    probes, counts, late, size: readGraphSizeQuery(readGraph),
-    listing: memberGraphListingQuery(adapter, fixture.root),
+  return {
+    before(handle: (event: CheckEvent) => Promise<void>) {
+      adapter.beforeQuery = async (sparql) => {
+        const event = events.get(sparql);
+        if (event) await handle(event);
+      };
+    },
+    decode: (sparql: string) => events.get(sparql),
   };
-  return { adapter, fixture, layer, store, queries };
 }
 
 // The scheduler and sample tests span multiple read graphs.
@@ -165,18 +181,20 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it('leaves a read graph alone when a newer generation is published while a full check runs', async () => {
-    const { queries, adapter, fixture, layer, store } = await hooked();
+    const setup = await hooked();
+    const { adapter, fixture, layer, store } = setup;
+    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
     const { wholeVm } = fixture.readGraphs;
     let probes = 0;
-    adapter.beforeQuery = async (sparql) => {
-      if (!queries.probes.has(sparql)) return;
+    observer.before(async (event) => {
+      if (event.kind !== 'probe') return;
       // During the first probe a rebuild publishes generation 3 under the lock, holding a triple no member holds.
       if (++probes !== 1) return;
       await layer.runtime.locks.withLocks([wholeVm], async () => {
         layer.runtime.mirror.set(readyRow(wholeVm, 3));
         await adapter.insert([q('urn:s:stray', '"stray"', wholeVm)]);
       });
-    };
+    });
     const alerts: string[] = [];
     expect(await checkReadGraph(store, wholeVm, 'full', { alert: (message) => alerts.push(message) }))
       .toEqual({ readGraph: wholeVm, mode: 'full', outcome: 'skipped' });
@@ -190,22 +208,25 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it('probes late members for missing triples before any count can be interrupted', async () => {
-    const { queries, adapter, fixture, layer, store } = await hooked();
+    const setup = await hooked();
+    const { adapter, fixture, layer, store } = setup;
+    const late = `${fixture.root}/_verifiable_memory/${AGENT}/9`;
+    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm, [late]);
     const { wholeVm } = fixture.readGraphs;
     let listings = 0;
     let counts = 0;
     try {
-      adapter.beforeQuery = async (sparql) => {
-        if (sparql === queries.listing && ++listings === 2) {
+      observer.before(async (event) => {
+        if (event.kind === 'listing' && ++listings === 2) {
           // Equal-sized corruption below every decorator, discovered by the second listing.
           await adapter.delete([q('urn:s:1', '"v1"', fixture.graphs[1]!)]);
-          await adapter.insert([q('urn:s:new', '"new"', queries.late)]);
+          await adapter.insert([q('urn:s:new', '"new"', late)]);
         }
-        if (queries.counts.has(sparql)) {
+        if (event.kind === 'count') {
           counts++;
           await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
         }
-      };
+      });
       expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'mismatch', direction: 'missing' });
       expect(listings).toBe(2);
       expect(counts).toBe(0);
@@ -214,13 +235,13 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it('finds equal-sized corruption beside a member graph that a warm catalog does not know', async () => {
-    const { queries, adapter, fixture, layer, store } = await hooked();
+    const { adapter, fixture, layer, store } = await hooked();
     const { wholeVm } = fixture.readGraphs;
     await adapter.update!(readGraphStateCompareAndSet(undefined, readyRow(wholeVm)));
     const indexed = new GraphSetIndexStore(store);
     // Warm the catalog, then change the store below every decorator.
     await indexed.listGraphsByPrefix(`${fixture.root}/`);
-    const newMember = queries.late;
+    const newMember = `${fixture.root}/_verifiable_memory/${AGENT}/9`;
     // The read graph keeps a triple no member holds any more, and lacks one of a new member: its size is unchanged.
     await adapter.delete([q('urn:s:1', '"v1"', fixture.graphs[1]!)]);
     await adapter.insert([q('urn:s:new', '"new"', newMember)]);
@@ -231,17 +252,19 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it.each([false, true])('retries exactly the overlapped probes before continuing to the next member (counting %s)', async (counting) => {
-    const { queries, adapter, fixture, layer, store } = await hooked();
+    const setup = await hooked();
+    const { adapter, fixture, layer, store } = setup;
+    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
     const { wholeVm } = fixture.readGraphs;
     const probes: string[] = [];
     try {
-      adapter.beforeQuery = async (sparql) => {
-        if (!queries.probes.has(sparql)) return;
-        probes.push(queries.probes.get(sparql)!);
+      observer.before(async (event) => {
+        if (event.kind !== 'probe') return;
+        probes.push(event.graph);
         if (probes.length === 2 || probes.length === 4) {
           await store.insert([q(`urn:s:live:${probes.length}`, '"new"', fixture.graphs[1]!)]);
         }
-      };
+      });
       const result = await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2, chunkGraphs: 64 });
       const [a, b, c, d] = fixture.graphs;
       expect(probes.slice(0, 6)).toEqual([a, b, b, c, c, d]);
@@ -294,20 +317,21 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it('waits for a holder and its queued successor without spending the only attempt', async () => {
-    const { adapter, fixture, layer, store, queries } = await hooked();
+    const setup = await hooked();
+    const { adapter, fixture, layer, store } = setup;
     const { wholeVm } = fixture.readGraphs;
     const { locks } = layer.runtime;
     const first = deferred(), second = deferred(), listed = deferred(), entered = deferred();
     const held = locks.withLocks([wholeVm], () => first.promise);
     const queued = locks.withLocks([wholeVm], async () => { entered.resolve(); await second.promise; });
     const probe = vi.fn();
-    adapter.beforeQuery = async (sparql) => {
-      if (sparql === queries.listing) listed.resolve();
-      if (queries.probes.has(sparql)) probe();
-    };
+    observeFullCheck(setup, wholeVm).before(async (event) => {
+      if (event.kind === 'listing') listed.resolve();
+      if (event.kind === 'probe') probe();
+    });
     const check = checkReadGraph(store, wholeVm, 'full', { attempts: 1 });
     try {
-      await listed.promise;
+      await Promise.race([listed.promise, check.then(() => { throw new Error('check ended before listing'); })]);
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(probe).not.toHaveBeenCalled();
       first.resolve();
@@ -346,17 +370,19 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it.each([false, true])('detects an equal-size change to a previously probed member during a later count (counting %s)', async (counting) => {
-    const { queries, adapter, fixture, layer, store } = await hooked();
+    const setup = await hooked();
+    const { adapter, fixture, layer, store } = setup;
+    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
     const { wholeVm } = fixture.readGraphs;
     let counts = 0;
     try {
-      adapter.beforeQuery = async (sparql) => {
-        if (!queries.counts.has(sparql) || ++counts !== 2) return;
+      observer.before(async (event) => {
+        if (event.kind !== 'count' || ++counts !== 2) return;
         await layer.runtime.locks.withLocks([wholeVm], async () => {
           await adapter.delete([q('urn:s:0', '"v0"', fixture.root)]);
           await adapter.insert([q('urn:s:0', '"changed"', fixture.root)]);
         });
-      };
+      });
       expect(await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2 }))
         .toMatchObject({ outcome: 'mismatch', direction: 'missing' });
       expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
@@ -364,17 +390,19 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it('detects an equal-size change to a previously probed member during a later probe', async () => {
-    const { queries, adapter, fixture, layer, store } = await hooked();
+    const setup = await hooked();
+    const { adapter, fixture, layer, store } = setup;
+    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
     const { wholeVm } = fixture.readGraphs;
     let probes = 0;
     try {
-      adapter.beforeQuery = async (sparql) => {
-        if (!queries.probes.has(sparql) || ++probes !== 2) return;
+      observer.before(async (event) => {
+        if (event.kind !== 'probe' || ++probes !== 2) return;
         await layer.runtime.locks.withLocks([wholeVm], async () => {
           await adapter.delete([q('urn:s:0', '"v0"', fixture.root)]);
           await adapter.insert([q('urn:s:0', '"changed"', fixture.root)]);
         });
-      };
+      });
       expect(await checkReadGraph(store, wholeVm, 'full', { chunkGraphs: 1 }))
         .toMatchObject({ outcome: 'mismatch', direction: 'missing' });
       expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
@@ -382,34 +410,38 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it('probes a new member only after repeating the invalidated enumeration', async () => {
-    const { queries, adapter, fixture, store } = await hooked();
-    const late = queries.late;
+    const setup = await hooked();
+    const { adapter, fixture, store } = setup;
+    const late = `${fixture.root}/_verifiable_memory/${AGENT}/9`;
+    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm, [late]);
     let listings = 0;
     const lateProbes: number[] = [];
     try {
-      adapter.beforeQuery = async (sparql) => {
-        if (sparql === queries.listing && ++listings === 2) {
+      observer.before(async (event) => {
+        if (event.kind === 'listing' && ++listings === 2) {
           await store.insert([q('urn:s:new', '"new"', late)]);
         }
-        if (queries.probes.get(sparql) === late) lateProbes.push(listings);
-      };
+        if (event.kind === 'probe' && event.graph === late) lateProbes.push(listings);
+      });
       expect((await checkReadGraph(store, fixture.readGraphs.wholeVm, 'full')).outcome).toBe('consistent');
       expect(lateProbes).toEqual([3]);
     } finally { await adapter.close(); }
   });
 
   it('stops issuing counts once a completed lock request has invalidated the enumeration', async () => {
-    const { queries, adapter, fixture, layer, store } = await hooked();
+    const setup = await hooked();
+    const { adapter, fixture, layer, store } = setup;
+    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
     const { wholeVm } = fixture.readGraphs;
     let listings = 0;
     let counts = 0;
     try {
-      adapter.beforeQuery = async (sparql) => {
-        if (sparql === queries.size || queries.counts.has(sparql)) counts++;
-        if (sparql === queries.listing && ++listings > 1) {
+      observer.before(async (event) => {
+        if (event.kind === 'size' || event.kind === 'count') counts++;
+        if (event.kind === 'listing' && ++listings > 1) {
           await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
         }
-      };
+      });
       const result = await checkReadGraph(store, wholeVm, 'full', { attempts: 2 });
       expect(result.outcome).toBe('interrupted');
       expect(listings).toBe(3);
@@ -419,20 +451,22 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it.each([false, true])('discards a partial sum on overlap and only sizes the read graph on the clean retry (counting %s)', async (counting) => {
-    const { queries, adapter, fixture, store } = await hooked();
+    const setup = await hooked();
+    const { adapter, fixture, store } = setup;
+    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
     const { wholeVm } = fixture.readGraphs;
     const counts: string[] = [];
     let sizeReads = 0;
     try {
-      adapter.beforeQuery = async (sparql) => {
-        if (sparql === queries.size) sizeReads++;
-        if (!queries.counts.has(sparql)) return;
-        counts.push(queries.counts.get(sparql)!);
+      observer.before(async (event) => {
+        if (event.kind === 'size') sizeReads++;
+        if (event.kind !== 'count') return;
+        counts.push(event.graph);
         if (counts.length === 2) {
           expect(counts[0]).toBe(fixture.root);
           await store.insert([q('urn:s:during', '"changed"', fixture.root)]);
         }
-      };
+      });
       expect((await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2 })).outcome).toBe('consistent');
       expect(counts[2]).toBe(counts[0]);
       expect(counts[3]).toBe(counts[1]);
@@ -441,18 +475,20 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it.each([false, true])('stops each invalidated count before its next query and exhausts the retry budget (counting %s)', async (counting) => {
-    const { queries, adapter, fixture, layer, store } = await hooked();
+    const setup = await hooked();
+    const { adapter, fixture, layer, store } = setup;
+    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
     const { wholeVm } = fixture.readGraphs;
     let attempts = 0;
     let counts = 0;
     try {
-      adapter.beforeQuery = async (sparql) => {
-        if (sparql === queries.listing) attempts++;
-        if (sparql === queries.size) throw new Error('stale size query');
-        if (!queries.counts.has(sparql)) return;
+      observer.before(async (event) => {
+        if (event.kind === 'listing') attempts++;
+        if (event.kind === 'size') throw new Error('stale size query');
+        if (event.kind !== 'count') return;
         if (++counts !== attempts - 1) throw new Error('stale count query');
         await store.insert([q(`urn:s:write:${counts}`, '"value"', fixture.graphs[1]!)]);
-      };
+      });
       expect((await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2 })).outcome).toBe('interrupted');
       expect(attempts).toBe(3);
       expect(counts).toBe(2);
@@ -461,22 +497,26 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it('propagates an overlapping count timeout without marking a mismatch', async () => {
-    const { queries, adapter, fixture, layer, store } = await hooked();
+    const setup = await hooked();
+    const { adapter, fixture, layer, store } = setup;
+    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
     const { wholeVm } = fixture.readGraphs;
     const timeout = new Error('count timed out');
     try {
-      adapter.beforeQuery = async (sparql) => {
-        if (!queries.counts.has(sparql)) return;
+      observer.before(async (event) => {
+        if (event.kind !== 'count') return;
         await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
         throw timeout;
-      };
+      });
       await expect(checkReadGraph(store, wholeVm, 'full')).rejects.toBe(timeout);
       expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
     } finally { await adapter.close(); }
   });
 
   it('preserves cancellation when a lock request also invalidates the probe', async () => {
-    const { queries, adapter, fixture, layer, store } = await hooked();
+    const setup = await hooked();
+    const { adapter, fixture, layer, store } = setup;
+    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
     const { wholeVm } = fixture.readGraphs;
     const controller = new AbortController();
     const reason = new Error('check cancelled');
@@ -484,7 +524,7 @@ describe('read-graph checks under concurrent writes', () => {
       const query = adapter.query.bind(adapter);
       vi.spyOn(adapter, 'query').mockImplementation(async (sparql, options) => {
         const result = await query(sparql, options);
-        if (queries.probes.has(sparql)) {
+        if (observer.decode(sparql)?.kind === 'probe') {
           await layer.runtime.locks.withLocks([wholeVm], async () => controller.abort(reason));
         }
         return result;
@@ -496,26 +536,30 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it('runs the count again when a write lands while it runs, so the write is no mismatch', async () => {
-    const { queries, adapter, fixture, store } = await hooked();
+    const setup = await hooked();
+    const { adapter, fixture, store } = setup;
+    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
     const { wholeVm } = fixture.readGraphs;
     let writes = 0;
-    adapter.beforeQuery = async (sparql) => {
-      if (sparql !== queries.size) return;
+    observer.before(async (event) => {
+      if (event.kind !== 'size') return;
       // A maintained write between counting the members and counting the read graph.
       if (writes++ === 0) await store.insert([q('urn:s:late', '"late"', fixture.graphs[1]!)]);
-    };
+    });
     expect(await checkReadGraph(store, wholeVm, 'full')).toEqual({ readGraph: wholeVm, mode: 'full', outcome: 'consistent' });
     expect(writes).toBe(2);
     await adapter.close();
   });
 
   it('stops as interrupted when writes keep overlapping its chunks, and marks nothing', async () => {
-    const { queries, adapter, fixture, layer, store } = await hooked();
+    const setup = await hooked();
+    const { adapter, fixture, layer, store } = setup;
+    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
     const { wholeVm } = fixture.readGraphs;
-    adapter.beforeQuery = async (sparql) => {
-      if (!queries.probes.has(sparql)) return;
+    observer.before(async (event) => {
+      if (event.kind !== 'probe') return;
       await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
-    };
+    });
     const { value, recorded } = await captureMetrics(() => checkReadGraph(store, wholeVm, 'full', { attempts: 2 }));
     expect(value.outcome).toBe('interrupted');
     expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');

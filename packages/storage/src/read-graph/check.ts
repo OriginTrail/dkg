@@ -237,24 +237,23 @@ async function full(context: CheckContext, options: ReadGraphCheckOptions): Prom
   const members = await storedMemberGraphs(reads, listing);
   return layer.runtime.locks.observeScope(reads.readGraph, async (scope): Promise<Verdict> => {
     // Even a size-preserving write can invalidate every earlier probe.
-    const covered = new Set<string>();
-    let coverage = -1;
+    const probed = new Map<string, number>();
     for (const [index, graph] of members.entries()) {
-      const result = await withoutWrites(context, options, scope, async (attempt) =>
-        await lacksTriple(attempt, graph) ? 'missing' : undefined);
-      if (typeof result !== 'number') return result;
-      if (coverage !== result) covered.clear();
-      coverage = result;
-      covered.add(graph);
+      const result = await withoutWrites<number>(context, options, scope, async (attempt, revision) =>
+        await lacksTriple(attempt, graph)
+          ? { kind: 'mismatch', direction: 'missing' }
+          : { kind: 'clean', value: revision });
+      if (result.kind === 'end') return result.verdict;
+      probed.set(graph, result.value);
       if ((index + 1) % chunk === 0 || index + 1 === members.length) await yieldLane(options.signal);
     }
     // Contributions depend on earlier holders. Never splice partial sums across writes.
-    const result = await withoutWrites(context, options, scope, async (attempt, revision) => {
+    const result = await withoutWrites<'consistent'>(context, options, scope, async (attempt, revision) => {
       const graphs = await storedMemberGraphs(attempt, listing);
       let refreshed = 0;
       for (const graph of graphs) {
-        if (coverage === revision && covered.has(graph)) continue;
-        if (await lacksTriple(attempt, graph)) return 'missing';
+        if (probed.get(graph) === revision) continue;
+        if (await lacksTriple(attempt, graph)) return { kind: 'mismatch', direction: 'missing' };
         if (++refreshed % chunk === 0) await yieldLane(options.signal);
       }
       let distinct = 0;
@@ -263,25 +262,31 @@ async function full(context: CheckContext, options: ReadGraphCheckOptions): Prom
         await yieldLane(options.signal);
       }
       const size = await count(attempt, readGraphSizeQuery(attempt.readGraph));
-      if (size !== distinct) return size > distinct ? 'unheld' : 'missing';
+      return size === distinct
+        ? { kind: 'clean', value: 'consistent' }
+        : { kind: 'mismatch', direction: size > distinct ? 'unheld' : 'missing' };
     });
-    return typeof result === 'number' ? 'consistent' : result;
+    return result.kind === 'end' ? result.verdict : result.value;
   });
 }
 
-/** Return the revision of a clean read, or the verdict that ended the check. */
-async function withoutWrites(
+type Clean<T> = { kind: 'clean'; value: T };
+type Finding<T> = Clean<T> | { kind: 'mismatch'; direction: ReadGraphCheckDirection };
+type End = { kind: 'end'; verdict: Verdict };
+
+/** Both an interrupted read and a lost mark race consume one attempt. */
+async function withoutWrites<T>(
   context: CheckContext,
   options: ReadGraphCheckOptions,
   scope: ReadGraphObservation,
-  work: (attempt: CheckRead, revision: number) => Promise<ReadGraphCheckDirection | undefined>,
-): Promise<number | Exclude<Verdict, 'consistent'>> {
+  work: (attempt: CheckRead, revision: number) => Promise<Finding<T>>,
+): Promise<Clean<T> | End> {
   const { reads } = context;
   for (let attempt = 0; attempt < (options.attempts ?? DEFAULTS.attempts); attempt++) {
     options.signal?.throwIfAborted();
-    const observed = await scope.attempt(async (guard, revision) => {
+    const observed = await scope.attempt<Finding<T> | End>(async (guard, revision) => {
       options.signal?.throwIfAborted();
-      if (!unchanged(context)) return undefined;
+      if (!unchanged(context)) return { kind: 'end', verdict: 'skipped' };
       return work({
         ...reads,
         query(sparql, queryOptions) {
@@ -292,20 +297,20 @@ async function withoutWrites(
       }, revision);
     });
     options.signal?.throwIfAborted();
-    if (!unchanged(context)) return 'skipped';
+    if (!unchanged(context)) return { kind: 'end', verdict: 'skipped' };
     if (observed.overlapped) continue;
-    const direction = observed.value;
-    if (!direction) return observed.revision;
+    if (observed.value.kind !== 'mismatch') return observed.value;
+    const { direction } = observed.value;
     const result = await observed.underLock(async () => {
       options.signal?.throwIfAborted();
       if (!unchanged(context)) return 'skipped' as const;
       return mismatch(context, direction, 'full', options);
     });
-    if (result !== undefined) return result;
+    if (result !== undefined) return { kind: 'end', verdict: result };
     options.signal?.throwIfAborted();
-    if (!unchanged(context)) return 'skipped';
+    if (!unchanged(context)) return { kind: 'end', verdict: 'skipped' };
   }
-  return 'interrupted';
+  return { kind: 'end', verdict: 'interrupted' };
 }
 
 /** Under the read graph's lock: mark it dirty, in the mirror first, then in the store, and alert. */
