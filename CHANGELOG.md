@@ -29,6 +29,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Fixed
 
+- Full read-graph checks retry only the member probe that overlapped a
+  write. When a write invalidates the final count, the checker stops
+  issuing queries for that attempt and starts the count over within
+  the existing retry budget.
+
 - A Blazegraph container that `dkg init` creates now has a bounded heap
   and restarts when Blazegraph runs out of it. Before, an out-of-memory
   error could leave Blazegraph running without answering, and Docker never

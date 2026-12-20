@@ -15,10 +15,9 @@
  * A result counts only if no write touched the read graph while it ran. Every
  * write that touches a member graph holds the read graph's lock while it is
  * sent, so the sampled check holds that lock for its probes, and the full
- * check runs without it, in chunks: a chunk counts only if the lock was free
- * when it started and when it ended and nobody took it in between. A chunk a
- * write overlapped runs again; after `attempts` runs the check stops as
- * `interrupted`.
+ * check observes one member probe at a time. A write invalidates that probe,
+ * which runs again up to `attempts` times. The final distinct count still
+ * needs one uninterrupted window across all members and the read graph.
  *
  * Only a `ready` read graph is checked. A mismatch marks it dirty under its
  * lock, in the state mirror first and then with a compare-and-set in the
@@ -80,9 +79,9 @@ export interface ReadGraphCheckOptions {
   readonly sampleGraphs?: number;
   /** Sampled check: subjects probed in each sampled member graph. */
   readonly sampleSubjects?: number;
-  /** Full check: member graphs per chunk. */
+  /** Full check: member probes between yields to the background lane. */
   readonly chunkGraphs?: number;
-  /** Full check: runs of one chunk before the check stops as `interrupted`. */
+  /** Full check: attempts per member probe or complete count before `interrupted`. */
   readonly attempts?: number;
   readonly random?: () => number;
   /** Receives the alert of a mismatch. */
@@ -99,7 +98,6 @@ export interface ReadGraphCheckOptions {
 
 const DEFAULTS = { sampleGraphs: 8, sampleSubjects: 4, chunkGraphs: 64, attempts: 3, subjectHead: 50_000 } as const;
 const SOURCE = 'storage.readGraphCheck';
-const INTERRUPTED = Symbol('interrupted');
 
 interface CheckContext {
   readonly readGraph: string;
@@ -222,46 +220,46 @@ async function sampled(context: CheckContext, options: ReadGraphCheckOptions): P
   });
 }
 
-/** Every member graph, then the read graph's size against its members' distinct triples, without holding the lock. */
 /**
  * Equal sizes prove equality only once every member counted is known to hold
  * no triple the read graph lacks. Both phases therefore list the members from
  * the store itself, never from a catalog that may lag behind it, and a member
- * that appears after its chunk ran is probed in the window of the count.
+ * that appears after the first listing is probed in the window of the count.
  */
 async function full(context: CheckContext, options: ReadGraphCheckOptions): Promise<Verdict> {
   const attempts = options.attempts ?? DEFAULTS.attempts;
   const chunk = options.chunkGraphs ?? DEFAULTS.chunkGraphs;
-  const missingIn = async (graphs: readonly string[]) => {
-    for (const graph of graphs) {
-      if (await lacksTriple(context, graph)) return true;
-    }
-    return false;
-  };
-  const probed = new Set<string>();
+  // Probes are independent. Keep the normal yield cadence, but never make a
+  // successful probe compete with the next member for the same retry budget.
   const members = await storedMemberGraphs(context);
-  for (let at = 0; at < members.length; at += chunk) {
-    const graphs = members.slice(at, at + chunk);
-    const found = await withoutWrites(context, attempts, () => missingIn(graphs));
-    if (found === INTERRUPTED) return 'interrupted';
-    if (found === 'skipped') return 'skipped';
+  const probed = new Set<string>();
+  for (const graph of members) {
+    const found = await withoutWrites(context, attempts, () => lacksTriple(context, graph));
+    if (found === 'interrupted' || found === 'skipped') return found;
     if (found) return markUnderLock(context, 'missing', options);
-    for (const graph of graphs) probed.add(graph);
-    await yieldLane(options.signal);
+    probed.add(graph);
+    if (probed.size % chunk === 0) await yieldLane(options.signal);
   }
-  // The size of the read graph must equal the number of distinct member triples.
-  const counted = await withoutWrites(context, attempts, async () => {
+  if (probed.size % chunk !== 0) await yieldLane(options.signal);
+
+  // Distinct contributions depend on earlier holders. Never carry a subtotal
+  // across a write, or keep issuing expensive queries for a discarded pass.
+  const counted = await withoutWrites(context, attempts, async (overlapped) => {
     const graphs = await storedMemberGraphs(context);
-    if (await missingIn(graphs.filter((graph) => !probed.has(graph)))) return 'missing' as const;
     let distinct = 0;
     for (const graph of graphs) {
+      if (overlapped()) return 'interrupted' as const;
+      if (!probed.has(graph)) {
+        if (await lacksTriple(context, graph)) return 'missing' as const;
+        if (overlapped()) return 'interrupted' as const;
+      }
       distinct += await firstHeld(context, graph);
       await yieldLane(options.signal);
     }
+    if (overlapped()) return 'interrupted' as const;
     return { distinct, size: await count(context, readGraphSizeQuery(context.readGraph)) };
   });
-  if (counted === INTERRUPTED) return 'interrupted';
-  if (counted === 'skipped') return 'skipped';
+  if (counted === 'interrupted' || counted === 'skipped') return counted;
   if (counted === 'missing') return markUnderLock(context, 'missing', options);
   if (counted.size === counted.distinct) return 'consistent';
   return markUnderLock(context, counted.size > counted.distinct ? 'unheld' : 'missing', options);
@@ -271,16 +269,26 @@ async function full(context: CheckContext, options: ReadGraphCheckOptions): Prom
  * Run `work` until one run overlaps no write to the read graph: its lock was
  * free when the run started and when it ended, and nobody took it in between.
  */
-async function withoutWrites<T>(context: CheckContext, attempts: number, work: () => Promise<T>): Promise<T | 'skipped' | typeof INTERRUPTED> {
+async function withoutWrites<T>(
+  context: CheckContext,
+  attempts: number,
+  work: (overlapped: () => boolean) => Promise<T>,
+): Promise<T | 'skipped' | 'interrupted'> {
   const { locks } = context.layer.runtime;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    // Wait for the writes that hold or wait for the lock now.
-    await locks.withLocks([context.readGraph], async () => undefined);
+    context.options.signal?.throwIfAborted();
+    // Avoid a lock round trip per member when the graph is idle. observe()
+    // checks the lock again synchronously before starting the read.
+    if (locks.isLocked(context.readGraph)) {
+      await locks.withLocks([context.readGraph], async () => undefined);
+      context.options.signal?.throwIfAborted();
+    }
     const observed = await locks.observe(context.readGraph, work);
+    context.options.signal?.throwIfAborted();
     if (!unchanged(context)) return 'skipped';
     if (!observed.overlapped) return observed.value;
   }
-  return INTERRUPTED;
+  return 'interrupted';
 }
 
 /** Mark the read graph dirty for a mismatch found without its lock, if its row has not moved on since. */

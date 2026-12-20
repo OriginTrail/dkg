@@ -53,9 +53,10 @@ export class ReadGraphLocks {
   /**
    * Observe work without taking its lock. A held or queued lock skips work;
    * any request during work invalidates its result, even if it finishes first.
-   * Each observation owns its bookkeeping until work settles, including throws.
+   * Long scans can stop between reads once invalidated, even if the writer has
+   * already released its lock. The final overlap test still owns the verdict.
    */
-  async observe<T>(readGraph: string, work: () => Promise<T>): Promise<
+  async observe<T>(readGraph: string, work: (overlapped: () => boolean) => Promise<T>): Promise<
     { readonly overlapped: true } | { readonly overlapped: false; readonly value: T }
   > {
     if (this.isLocked(readGraph)) return { overlapped: true };
@@ -64,7 +65,7 @@ export class ReadGraphLocks {
     const observation = { overlapped: false };
     active.add(observation);
     try {
-      const value = await work();
+      const value = await work(() => observation.overlapped);
       return observation.overlapped ? { overlapped: true } : { overlapped: false, value };
     } finally {
       active.delete(observation);
