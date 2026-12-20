@@ -252,9 +252,13 @@ describe('read-graph checks under concurrent writes', () => {
 
   it.each([false, true])('retries exactly the overlapped probes before continuing to the next member (counting %s)', async (counting) => {
     const { fixture, layer, store, wholeVm, observer } = await fullFixture();
+    let listings = 0;
+    const rechecked: string[] = [];
     const probes: string[] = [];
     observer.before(async (event) => {
+      if (event.kind === 'listing') listings++;
       if (event.kind !== 'probe') return;
+      if (listings > 1) rechecked.push(event.graph);
       probes.push(event.graph);
       if (probes.length === 2 || probes.length === 4) {
         await store.insert([q(`urn:s:live:${probes.length}`, '"new"', fixture.graphs[1]!)]);
@@ -263,6 +267,29 @@ describe('read-graph checks under concurrent writes', () => {
     const result = await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2, chunkGraphs: 64 });
     const [a, b, c, d] = fixture.graphs;
     expect(probes.slice(0, 6)).toEqual([a, b, b, c, c, d]);
+    expect(rechecked).toEqual([a, b]);
+    expect(result.outcome).toBe('consistent');
+    expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
+  });
+
+  it.each([false, true])('restarts at the listing after a write during a recheck (counting %s)', async (counting) => {
+    const { fixture, layer, store, wholeVm, observer } = await fullFixture();
+    let listings = 0, probes = 0;
+    const trace: CheckEvent[] = [];
+    observer.before(async (event) => {
+      if (event.kind === 'listing') listings++;
+      if (listings > 1) trace.push(event);
+      if (event.kind !== 'probe') return;
+      // Make the first two probes stale, then interrupt the first recheck.
+      if ((listings === 1 && ++probes === 3) || (listings === 2 && trace.length === 2)) {
+        await store.insert([q(`urn:s:write:${listings}`, '"new"', fixture.graphs[1]!)]);
+      }
+    });
+    const result = await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2 });
+    expect(trace.slice(0, 3)).toEqual([
+      { kind: 'listing' }, { kind: 'probe', graph: fixture.graphs[0] }, { kind: 'listing' },
+    ]);
+    expect(listings).toBe(3);
     expect(result.outcome).toBe('consistent');
     expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
   });

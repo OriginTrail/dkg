@@ -99,7 +99,10 @@ export class ReadGraphLocks {
       const { revision } = queue;
       const unchanged = () => live && queue.revision === revision;
       const stale = Symbol();
-      const guard = () => { if (queue.tail || !unchanged()) throw stale; };
+      const guard = () => {
+        signal?.throwIfAborted();
+        if (queue.tail || !unchanged()) throw stale;
+      };
       try {
         const value = await read(guard, revision);
         guard();
@@ -110,8 +113,12 @@ export class ReadGraphLocks {
             // single graph. withLocks calls acquire synchronously, and acquire
             // installs the tail before yielding. Recheck for a closed scope
             // at callback entry, without rejecting writers queued behind us.
+            signal?.throwIfAborted();
             if (queue.tail || !unchanged()) return undefined;
-            return this.withLocks([readGraph], async () => unchanged() ? commit() : undefined);
+            return this.withLocks([readGraph], async () => {
+              signal?.throwIfAborted();
+              return unchanged() ? commit() : undefined;
+            });
           },
         };
       } catch (error) {

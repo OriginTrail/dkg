@@ -19,6 +19,36 @@ describe('scoped read-graph observations', () => {
     await expect(locks.observe('a', read)).resolves.toEqual({ overlapped: false, value: true });
   });
 
+  it('rejects a read cancelled before its result is returned', async () => {
+    const locks = new ReadGraphLocks();
+    const controller = new AbortController();
+    const reason = new Error('cancelled during read');
+    await locks.observeScope('a', async (scope) => {
+      await expect(scope.attempt(async () => {
+        controller.abort(reason);
+        return 1;
+      }, controller.signal)).rejects.toBe(reason);
+    });
+    expect(retained(locks).size).toBe(0);
+  });
+
+  it.each([false, true])('rejects cancellation before commit (lock requested %s)', async (requested) => {
+    const locks = new ReadGraphLocks();
+    const controller = new AbortController();
+    const reason = new Error('cancelled before commit');
+    const commit = vi.fn(async () => 1);
+    await locks.observeScope('a', async (scope) => {
+      const result = await scope.attempt(async () => 1, controller.signal);
+      if (result.overlapped) throw new Error('unexpected overlap');
+      if (!requested) controller.abort(reason);
+      const pending = result.underLock(commit);
+      if (requested) controller.abort(reason);
+      await expect(pending).rejects.toBe(reason);
+    });
+    expect(commit).not.toHaveBeenCalled();
+    expect(retained(locks).size).toBe(0);
+  });
+
   it('returns uncontended work and ignores locks for another graph', async () => {
     const locks = new ReadGraphLocks();
     await expect(locks.observe('a', async () => {
