@@ -69,30 +69,14 @@ export class ReadGraphLocks {
     }
   }
 
-  /** Preserve the zero-argument callback contract for existing observers. */
-  observe<T>(readGraph: string, work: () => Promise<T>) {
-    return this.observeWithCheckpoint(readGraph, () => work());
-  }
-
-  /**
-   * A held or queued lock skips work. Any request during work invalidates its
-   * result, even if the writer finishes before the next checkpoint.
-   */
-  async observeWithCheckpoint<T>(readGraph: string, work: (checkpoint: () => void) => Promise<T>): Promise<
+  /** A held or queued lock skips work. Any request during work invalidates the result. */
+  async observe<T>(readGraph: string, work: () => Promise<T>): Promise<
     { readonly overlapped: true } | { readonly overlapped: false; readonly value: T }
   > {
     if (this.isLocked(readGraph)) return { overlapped: true };
     return this.trackRequests(readGraph, async (requests) => {
-      const interrupted = Symbol();
-      try {
-        const value = await work(() => {
-          if (requests()) throw interrupted;
-        });
-        return requests() ? { overlapped: true } as const : { overlapped: false, value } as const;
-      } catch (error) {
-        if (error === interrupted) return { overlapped: true } as const;
-        throw error;
-      }
+      const value = await work();
+      return requests() ? { overlapped: true } as const : { overlapped: false, value } as const;
     });
   }
 
