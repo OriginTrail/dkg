@@ -16,6 +16,7 @@
  */
 
 import { resolve } from 'node:path';
+import { raceStoreWorkAgainstAbort } from '../abortable-store-work-lifecycle.js';
 import { compareCodePoint, parseReadGraphIri } from '@origintrail-official/dkg-core';
 import type { TripleStoreConfig } from '../triple-store-composition.js';
 import { workingMemoryIdentityRule, type ReadGraphRegistrySnapshot, type WorkingMemoryIdentityRule } from './membership.js';
@@ -38,7 +39,7 @@ type ObservationResult<T> = { readonly overlapped: true } | {
 
 /** One check shares a graph revision across its independently retried reads. */
 export interface ReadGraphObservation {
-  attempt<T>(read: (guard: () => void, revision: number) => Promise<T>): Promise<ObservationResult<T>>;
+  attempt<T>(read: (guard: () => void, revision: number) => Promise<T>, signal?: AbortSignal): Promise<ObservationResult<T>>;
 }
 
 /**
@@ -82,10 +83,18 @@ export class ReadGraphLocks {
     const queue = this.queue(readGraph);
     queue.observers++;
     let live = true;
-    const attempt = async <V>(read: (guard: () => void, revision: number) => Promise<V>): Promise<ObservationResult<V>> => {
+    const attempt = async <V>(read: (guard: () => void, revision: number) => Promise<V>, signal?: AbortSignal): Promise<ObservationResult<V>> => {
       // Wait for the current queue only. A new arrival consumes a retry.
       if (!live) return { overlapped: true };
-      if (queue.tail) await queue.tail;
+      signal?.throwIfAborted();
+      // Cancellation retires this reader only. The writer still owns its lock.
+      if (queue.tail) {
+        try {
+          await raceStoreWorkAgainstAbort(queue.tail, signal);
+        } finally {
+          signal?.throwIfAborted();
+        }
+      }
       if (!live || queue.tail) return { overlapped: true };
       const { revision } = queue;
       const unchanged = () => live && queue.revision === revision;
@@ -97,7 +106,7 @@ export class ReadGraphLocks {
         return {
           overlapped: false, value, revision,
           underLock: async (commit) => {
-            if (!unchanged()) return undefined;
+            if (queue.tail || !unchanged()) return undefined;
             return this.withLocks([readGraph], async () => unchanged() ? commit() : undefined);
           },
         };

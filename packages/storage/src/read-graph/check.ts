@@ -101,10 +101,8 @@ const DEFAULTS = { sampleGraphs: 8, sampleSubjects: 4, chunkGraphs: 64, attempts
 const SOURCE = 'storage.readGraphCheck';
 
 /** Query capabilities only. A verification worker cannot reach the adapter. */
-interface CheckRead {
-  readonly readGraph: string;
+interface CheckRead extends ReadGraphTarget {
   readonly query: TripleStore['query'];
-  readonly read: ReadGraphTarget;
   readonly options: QueryOptions;
   readonly counting: ReadGraphCheckCounting | undefined;
 }
@@ -190,7 +188,7 @@ async function contextOf(store: TripleStore, readGraph: string, options: ReadGra
   return {
     layer, target, catalog: store, row, root: contextGraphDataUri(contextGraphId),
     reads: {
-      readGraph, query: target.query.bind(target), read: { readGraph, membership },
+      readGraph, membership, query: target.query.bind(target),
       options: queryOptions, counting: readGraphCheckCounting(target, options),
     },
   };
@@ -239,16 +237,16 @@ async function full(context: CheckContext, options: ReadGraphCheckOptions): Prom
     // Even a size-preserving write can invalidate every earlier probe.
     const probed = new Map<string, number>();
     for (const [index, graph] of members.entries()) {
-      const result = await withoutWrites<number>(context, options, scope, async (attempt, revision) =>
+      const result = await withoutWrites(context, options, scope, async (attempt) =>
         await lacksTriple(attempt, graph)
           ? { kind: 'mismatch', direction: 'missing' }
-          : { kind: 'clean', value: revision });
+          : { kind: 'clean' });
       if (result.kind === 'end') return result.verdict;
-      probed.set(graph, result.value);
+      probed.set(graph, result.revision);
       if ((index + 1) % chunk === 0 || index + 1 === members.length) await yieldLane(options.signal);
     }
     // Contributions depend on earlier holders. Never splice partial sums across writes.
-    const result = await withoutWrites<'consistent'>(context, options, scope, async (attempt, revision) => {
+    const result = await withoutWrites(context, options, scope, async (attempt, revision) => {
       const graphs = await storedMemberGraphs(attempt, listing);
       let refreshed = 0;
       for (const graph of graphs) {
@@ -263,28 +261,27 @@ async function full(context: CheckContext, options: ReadGraphCheckOptions): Prom
       }
       const size = await count(attempt, readGraphSizeQuery(attempt.readGraph));
       return size === distinct
-        ? { kind: 'clean', value: 'consistent' }
+        ? { kind: 'clean' }
         : { kind: 'mismatch', direction: size > distinct ? 'unheld' : 'missing' };
     });
-    return result.kind === 'end' ? result.verdict : result.value;
+    return result.kind === 'end' ? result.verdict : 'consistent';
   });
 }
 
-type Clean<T> = { kind: 'clean'; value: T };
-type Finding<T> = Clean<T> | { kind: 'mismatch'; direction: ReadGraphCheckDirection };
+type Finding = { kind: 'clean' } | { kind: 'mismatch'; direction: ReadGraphCheckDirection };
 type End = { kind: 'end'; verdict: Verdict };
 
 /** Both an interrupted read and a lost mark race consume one attempt. */
-async function withoutWrites<T>(
+async function withoutWrites(
   context: CheckContext,
   options: ReadGraphCheckOptions,
   scope: ReadGraphObservation,
-  work: (attempt: CheckRead, revision: number) => Promise<Finding<T>>,
-): Promise<Clean<T> | End> {
+  work: (attempt: CheckRead, revision: number) => Promise<Finding>,
+): Promise<{ kind: 'clean'; revision: number } | End> {
   const { reads } = context;
   for (let attempt = 0; attempt < (options.attempts ?? DEFAULTS.attempts); attempt++) {
     options.signal?.throwIfAborted();
-    const observed = await scope.attempt<Finding<T> | End>(async (guard, revision) => {
+    const observed = await scope.attempt<Finding | End>(async (guard, revision) => {
       options.signal?.throwIfAborted();
       if (!unchanged(context)) return { kind: 'end', verdict: 'skipped' };
       return work({
@@ -295,11 +292,12 @@ async function withoutWrites<T>(
           return reads.query(sparql, queryOptions);
         },
       }, revision);
-    });
+    }, options.signal);
     options.signal?.throwIfAborted();
     if (!unchanged(context)) return { kind: 'end', verdict: 'skipped' };
     if (observed.overlapped) continue;
-    if (observed.value.kind !== 'mismatch') return observed.value;
+    if (observed.value.kind === 'end') return observed.value;
+    if (observed.value.kind === 'clean') return { kind: 'clean', revision: observed.revision };
     const { direction } = observed.value;
     const result = await observed.underLock(async () => {
       options.signal?.throwIfAborted();
@@ -345,7 +343,7 @@ async function storedMemberGraphs(context: CheckRead, query: string): Promise<st
   const result = await readCompleteGraphCatalog(context.options, (internal) => context.query(query, internal));
   if (result.type !== 'bindings') throw new Error('A read-graph check expected graph bindings');
   const graphs = result.bindings.map((row) => row['g']).filter((graph): graph is string => typeof graph === 'string');
-  return [...new Set(graphs)].filter((graph) => matchesGraphNameTest(context.read.membership, graph)).sort(compareCodePoint);
+  return [...new Set(graphs)].filter((graph) => matchesGraphNameTest(context.membership, graph)).sort(compareCodePoint);
 }
 
 /**
@@ -370,7 +368,7 @@ export function memberGraphListingQuery(target: TripleStore, root: string): stri
 async function memberGraphs(context: CheckContext, store: TripleStore): Promise<string[]> {
   const listed = await readGraphInventoryByPrefix(store, `${context.root}/`, context.reads.options);
   return [...new Set([context.root, ...listed.graphs])]
-    .filter((graph) => matchesGraphNameTest(context.reads.read.membership, graph))
+    .filter((graph) => matchesGraphNameTest(context.reads.membership, graph))
     .sort(compareCodePoint);
 }
 
@@ -405,8 +403,8 @@ async function lacksTriple(context: CheckRead, graph: string): Promise<boolean> 
 
 /** The triples of member graph `graph` that no member earlier in code-point order holds. */
 async function firstHeld(context: CheckRead, graph: string): Promise<number> {
-  if (context.counting === undefined) return count(context, readGraphFirstHolderCountQuery(context.read, graph));
-  const row = await firstRow(context, readGraphEarlierHeldCount(context.read, graph, context.counting.engine));
+  if (context.counting === undefined) return count(context, readGraphFirstHolderCountQuery(context, graph));
+  const row = await firstRow(context, readGraphEarlierHeldCount(context, graph, context.counting.engine));
   return countOf(row['size']) - countOf(row['n']);
 }
 
@@ -420,8 +418,8 @@ async function holdsUnheld(context: CheckRead, subject: string): Promise<boolean
   let probe: string;
   try {
     probe = counting === undefined
-      ? readGraphUnheldSubjectAsk(context.read, subject)
-      : readGraphUnheldSubjectHead(context.read, subject, { engine: counting.engine, limit: counting.subjectHead });
+      ? readGraphUnheldSubjectAsk(context, subject)
+      : readGraphUnheldSubjectHead(context, subject, { engine: counting.engine, limit: counting.subjectHead });
   } catch {
     return false;
   }

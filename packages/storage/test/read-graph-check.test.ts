@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { nonEmptyNamedGraphEnumerationPattern } from '../src/adapters/graph-enumeration-query.js';
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
@@ -87,6 +87,14 @@ function observeFullCheck(
     },
     decode: (sparql: string) => events.get(sparql),
   };
+}
+
+async function fullFixture(extra?: (root: string) => string[]) {
+  const setup = await hooked();
+  onTestFinished(() => setup.adapter.close());
+  const { wholeVm } = setup.fixture.readGraphs;
+  const observer = observeFullCheck(setup, wholeVm, extra?.(setup.fixture.root));
+  return { ...setup, wholeVm, observer };
 }
 
 // The scheduler and sample tests span multiple read graphs.
@@ -181,10 +189,7 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it('leaves a read graph alone when a newer generation is published while a full check runs', async () => {
-    const setup = await hooked();
-    const { adapter, fixture, layer, store } = setup;
-    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
-    const { wholeVm } = fixture.readGraphs;
+    const { adapter, layer, store, wholeVm, observer } = await fullFixture();
     let probes = 0;
     observer.before(async (event) => {
       if (event.kind !== 'probe') return;
@@ -204,34 +209,28 @@ describe('read-graph checks under concurrent writes', () => {
     // The check that starts at generation 3 finds the triple.
     expect(await checkReadGraph(store, wholeVm, 'full', { alert: (message) => alerts.push(message) }))
       .toEqual({ readGraph: wholeVm, mode: 'full', outcome: 'mismatch', direction: 'unheld' });
-    await adapter.close();
   });
 
   it('probes late members for missing triples before any count can be interrupted', async () => {
-    const setup = await hooked();
-    const { adapter, fixture, layer, store } = setup;
+    const { adapter, fixture, layer, store, wholeVm, observer } = await fullFixture((root) => [`${root}/_verifiable_memory/${AGENT}/9`]);
     const late = `${fixture.root}/_verifiable_memory/${AGENT}/9`;
-    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm, [late]);
-    const { wholeVm } = fixture.readGraphs;
     let listings = 0;
     let counts = 0;
-    try {
-      observer.before(async (event) => {
-        if (event.kind === 'listing' && ++listings === 2) {
-          // Equal-sized corruption below every decorator, discovered by the second listing.
-          await adapter.delete([q('urn:s:1', '"v1"', fixture.graphs[1]!)]);
-          await adapter.insert([q('urn:s:new', '"new"', late)]);
-        }
-        if (event.kind === 'count') {
-          counts++;
-          await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
-        }
-      });
-      expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'mismatch', direction: 'missing' });
-      expect(listings).toBe(2);
-      expect(counts).toBe(0);
-      expect(layer.runtime.mirror.get(wholeVm)).toMatchObject({ state: 'dirty', generation: 2 });
-    } finally { await adapter.close(); }
+    observer.before(async (event) => {
+      if (event.kind === 'listing' && ++listings === 2) {
+        // Equal-sized corruption below every decorator, discovered by the second listing.
+        await adapter.delete([q('urn:s:1', '"v1"', fixture.graphs[1]!)]);
+        await adapter.insert([q('urn:s:new', '"new"', late)]);
+      }
+      if (event.kind === 'count') {
+        counts++;
+        await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
+      }
+    });
+    expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'mismatch', direction: 'missing' });
+    expect(listings).toBe(2);
+    expect(counts).toBe(0);
+    expect(layer.runtime.mirror.get(wholeVm)).toMatchObject({ state: 'dirty', generation: 2 });
   });
 
   it('finds equal-sized corruption beside a member graph that a warm catalog does not know', async () => {
@@ -252,25 +251,20 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it.each([false, true])('retries exactly the overlapped probes before continuing to the next member (counting %s)', async (counting) => {
-    const setup = await hooked();
-    const { adapter, fixture, layer, store } = setup;
-    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
-    const { wholeVm } = fixture.readGraphs;
+    const { fixture, layer, store, wholeVm, observer } = await fullFixture();
     const probes: string[] = [];
-    try {
-      observer.before(async (event) => {
-        if (event.kind !== 'probe') return;
-        probes.push(event.graph);
-        if (probes.length === 2 || probes.length === 4) {
-          await store.insert([q(`urn:s:live:${probes.length}`, '"new"', fixture.graphs[1]!)]);
-        }
-      });
-      const result = await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2, chunkGraphs: 64 });
-      const [a, b, c, d] = fixture.graphs;
-      expect(probes.slice(0, 6)).toEqual([a, b, b, c, c, d]);
-      expect(result.outcome).toBe('consistent');
-      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
-    } finally { await adapter.close(); }
+    observer.before(async (event) => {
+      if (event.kind !== 'probe') return;
+      probes.push(event.graph);
+      if (probes.length === 2 || probes.length === 4) {
+        await store.insert([q(`urn:s:live:${probes.length}`, '"new"', fixture.graphs[1]!)]);
+      }
+    });
+    const result = await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2, chunkGraphs: 64 });
+    const [a, b, c, d] = fixture.graphs;
+    expect(probes.slice(0, 6)).toEqual([a, b, b, c, c, d]);
+    expect(result.outcome).toBe('consistent');
+    expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
   });
 
   it('honors cancellation after the mark lock is requested but before it commits', async () => {
@@ -295,37 +289,107 @@ describe('read-graph checks under concurrent writes', () => {
     } finally { await adapter.close(); }
   });
 
-  it('marks a confirmed mismatch before a writer queued behind the checker', async () => {
-    const { adapter, fixture, layer, store } = await hooked();
-    const { wholeVm } = fixture.readGraphs;
+  it('persists a confirmed mismatch before a writer queued behind the checker', async () => {
+    const { adapter, layer, store, wholeVm } = await fullFixture();
     const locks = layer.runtime.locks;
     const take = locks.withLocks.bind(locks);
+    const saving = deferred(), allowSave = deferred();
+    let entered = false;
+    const states: Array<string | undefined> = [];
     let queued: Promise<void> | undefined;
-    const states: string[] = [];
-    try {
-      await adapter.delete([q('urn:s:0', '"v0"', wholeVm)]);
-      vi.spyOn(locks, 'withLocks').mockImplementationOnce((graphs, work) => {
-        const mark = take(graphs, work);
-        queued = take([wholeVm], async () => { states.push(layer.runtime.mirror.get(wholeVm)!.state); });
-        return mark;
+    await adapter.update!(readGraphStateCompareAndSet(undefined, readyRow(wholeVm)));
+    await adapter.delete([q('urn:s:0', '"v0"', wholeVm)]);
+    const update = adapter.update!.bind(adapter);
+    vi.spyOn(adapter, 'update').mockImplementationOnce(async (...args) => {
+      saving.resolve();
+      await allowSave.promise;
+      return update(...args);
+    });
+    vi.spyOn(locks, 'withLocks').mockImplementationOnce((graphs, work) => {
+      const mark = take(graphs, work);
+      queued = take([wholeVm], async () => {
+        entered = true;
+        states.push((await readStoredReadGraphRow(adapter, wholeVm)).row?.state);
       });
-      const result = await checkReadGraph(store, wholeVm, 'full', { attempts: 1 });
+      return mark;
+    });
+    const check = checkReadGraph(store, wholeVm, 'full', { attempts: 1 });
+    try {
+      await Promise.race([saving.promise, check.then(() => { throw new Error('no dirty update'); })]);
+      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
+      expect((await readStoredReadGraphRow(adapter, wholeVm)).row?.state).toBe('ready');
+      expect(entered).toBe(false);
+      allowSave.resolve();
+      expect(await check).toMatchObject({ outcome: 'mismatch', direction: 'missing' });
       await queued;
-      expect(result).toMatchObject({ outcome: 'mismatch', direction: 'missing' });
       expect(states).toEqual(['dirty']);
-    } finally { await queued; await adapter.close(); }
+    } finally {
+      allowSave.resolve();
+      await Promise.allSettled([check, queued]);
+    }
+  });
+
+  it('cancels a retry waiting behind a writer without cancelling the writer', async () => {
+    const { observer, layer, store, wholeVm } = await fullFixture();
+    const controller = new AbortController();
+    const reason = new Error('shutdown during retry');
+    const release = deferred(), entered = deferred();
+    let writer: Promise<void> | undefined;
+    observer.before(async (event) => {
+      if (event.kind !== 'probe' || writer) return;
+      writer = layer.runtime.locks.withLocks([wholeVm], async () => {
+        entered.resolve();
+        await release.promise;
+      });
+      await entered.promise;
+    });
+    const check = checkReadGraph(store, wholeVm, 'full', { attempts: 2, signal: controller.signal });
+    try {
+      await Promise.race([entered.promise, check.then(() => { throw new Error('no writer'); })]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      controller.abort(reason);
+      await expect(check).rejects.toBe(reason);
+      expect(layer.runtime.locks.isLocked(wholeVm)).toBe(true);
+      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
+    } finally {
+      release.resolve();
+      await Promise.allSettled([writer, check]);
+    }
+    expect(layer.runtime.locks.isLocked(wholeVm)).toBe(false);
+  });
+
+  it.each([false, true])('stops counting while a writer still holds the lock (counting %s)', async (counting) => {
+    const { observer, layer, store, wholeVm } = await fullFixture();
+    const release = deferred(), entered = deferred();
+    let writer: Promise<void> | undefined;
+    const calls: string[] = [];
+    observer.before(async (event) => {
+      if (writer) { calls.push(event.kind); return; }
+      if (event.kind !== 'count') return;
+      writer = layer.runtime.locks.withLocks([wholeVm], async () => {
+        entered.resolve();
+        await release.promise;
+      });
+      await entered.promise;
+    });
+    try {
+      expect((await checkReadGraph(store, wholeVm, 'full', { attempts: 1, counting })).outcome).toBe('interrupted');
+      expect(layer.runtime.locks.isLocked(wholeVm)).toBe(true);
+      expect(calls).toEqual([]);
+    } finally {
+      release.resolve();
+      await writer;
+    }
   });
 
   it('waits for a holder and its queued successor without spending the only attempt', async () => {
-    const setup = await hooked();
-    const { adapter, fixture, layer, store } = setup;
-    const { wholeVm } = fixture.readGraphs;
+    const { layer, store, wholeVm, observer } = await fullFixture();
     const { locks } = layer.runtime;
     const first = deferred(), second = deferred(), listed = deferred(), entered = deferred();
     const held = locks.withLocks([wholeVm], () => first.promise);
     const queued = locks.withLocks([wholeVm], async () => { entered.resolve(); await second.promise; });
     const probe = vi.fn();
-    observeFullCheck(setup, wholeVm).before(async (event) => {
+    observer.before(async (event) => {
       if (event.kind === 'listing') listed.resolve();
       if (event.kind === 'probe') probe();
     });
@@ -343,7 +407,6 @@ describe('read-graph checks under concurrent writes', () => {
     } finally {
       first.resolve(); second.resolve();
       await Promise.allSettled([held, queued, check]);
-      await adapter.close();
     }
   });
 
@@ -370,176 +433,134 @@ describe('read-graph checks under concurrent writes', () => {
   });
 
   it.each([false, true])('detects an equal-size change to a previously probed member during a later count (counting %s)', async (counting) => {
-    const setup = await hooked();
-    const { adapter, fixture, layer, store } = setup;
-    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
-    const { wholeVm } = fixture.readGraphs;
+    const { adapter, fixture, layer, store, wholeVm, observer } = await fullFixture();
     let counts = 0;
-    try {
-      observer.before(async (event) => {
-        if (event.kind !== 'count' || ++counts !== 2) return;
-        await layer.runtime.locks.withLocks([wholeVm], async () => {
-          await adapter.delete([q('urn:s:0', '"v0"', fixture.root)]);
-          await adapter.insert([q('urn:s:0', '"changed"', fixture.root)]);
-        });
+    observer.before(async (event) => {
+      if (event.kind !== 'count' || ++counts !== 2) return;
+      await layer.runtime.locks.withLocks([wholeVm], async () => {
+        await adapter.delete([q('urn:s:0', '"v0"', fixture.root)]);
+        await adapter.insert([q('urn:s:0', '"changed"', fixture.root)]);
       });
-      expect(await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2 }))
-        .toMatchObject({ outcome: 'mismatch', direction: 'missing' });
-      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
-    } finally { await adapter.close(); }
+    });
+    expect(await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2 }))
+      .toMatchObject({ outcome: 'mismatch', direction: 'missing' });
+    expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
   });
 
   it('detects an equal-size change to a previously probed member during a later probe', async () => {
-    const setup = await hooked();
-    const { adapter, fixture, layer, store } = setup;
-    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
-    const { wholeVm } = fixture.readGraphs;
+    const { adapter, fixture, layer, store, wholeVm, observer } = await fullFixture();
     let probes = 0;
-    try {
-      observer.before(async (event) => {
-        if (event.kind !== 'probe' || ++probes !== 2) return;
-        await layer.runtime.locks.withLocks([wholeVm], async () => {
-          await adapter.delete([q('urn:s:0', '"v0"', fixture.root)]);
-          await adapter.insert([q('urn:s:0', '"changed"', fixture.root)]);
-        });
+    observer.before(async (event) => {
+      if (event.kind !== 'probe' || ++probes !== 2) return;
+      await layer.runtime.locks.withLocks([wholeVm], async () => {
+        await adapter.delete([q('urn:s:0', '"v0"', fixture.root)]);
+        await adapter.insert([q('urn:s:0', '"changed"', fixture.root)]);
       });
-      expect(await checkReadGraph(store, wholeVm, 'full', { chunkGraphs: 1 }))
-        .toMatchObject({ outcome: 'mismatch', direction: 'missing' });
-      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
-    } finally { await adapter.close(); }
+    });
+    expect(await checkReadGraph(store, wholeVm, 'full', { chunkGraphs: 1 }))
+      .toMatchObject({ outcome: 'mismatch', direction: 'missing' });
+    expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
   });
 
   it('probes a new member only after repeating the invalidated enumeration', async () => {
-    const setup = await hooked();
-    const { adapter, fixture, store } = setup;
+    const { fixture, store, wholeVm, observer } = await fullFixture((root) => [`${root}/_verifiable_memory/${AGENT}/9`]);
     const late = `${fixture.root}/_verifiable_memory/${AGENT}/9`;
-    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm, [late]);
     let listings = 0;
     const lateProbes: number[] = [];
-    try {
-      observer.before(async (event) => {
-        if (event.kind === 'listing' && ++listings === 2) {
-          await store.insert([q('urn:s:new', '"new"', late)]);
-        }
-        if (event.kind === 'probe' && event.graph === late) lateProbes.push(listings);
-      });
-      expect((await checkReadGraph(store, fixture.readGraphs.wholeVm, 'full')).outcome).toBe('consistent');
-      expect(lateProbes).toEqual([3]);
-    } finally { await adapter.close(); }
+    observer.before(async (event) => {
+      if (event.kind === 'listing' && ++listings === 2) {
+        await store.insert([q('urn:s:new', '"new"', late)]);
+      }
+      if (event.kind === 'probe' && event.graph === late) lateProbes.push(listings);
+    });
+    expect((await checkReadGraph(store, wholeVm, 'full')).outcome).toBe('consistent');
+    expect(lateProbes).toEqual([3]);
   });
 
   it('stops issuing counts once a completed lock request has invalidated the enumeration', async () => {
-    const setup = await hooked();
-    const { adapter, fixture, layer, store } = setup;
-    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
-    const { wholeVm } = fixture.readGraphs;
+    const { layer, store, wholeVm, observer } = await fullFixture();
     let listings = 0;
     let counts = 0;
-    try {
-      observer.before(async (event) => {
-        if (event.kind === 'size' || event.kind === 'count') counts++;
-        if (event.kind === 'listing' && ++listings > 1) {
-          await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
-        }
-      });
-      const result = await checkReadGraph(store, wholeVm, 'full', { attempts: 2 });
-      expect(result.outcome).toBe('interrupted');
-      expect(listings).toBe(3);
-      expect(counts).toBe(0);
-      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
-    } finally { await adapter.close(); }
+    observer.before(async (event) => {
+      if (event.kind === 'size' || event.kind === 'count') counts++;
+      if (event.kind === 'listing' && ++listings > 1) {
+        await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
+      }
+    });
+    const result = await checkReadGraph(store, wholeVm, 'full', { attempts: 2 });
+    expect(result.outcome).toBe('interrupted');
+    expect(listings).toBe(3);
+    expect(counts).toBe(0);
+    expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
   });
 
   it.each([false, true])('discards a partial sum on overlap and only sizes the read graph on the clean retry (counting %s)', async (counting) => {
-    const setup = await hooked();
-    const { adapter, fixture, store } = setup;
-    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
-    const { wholeVm } = fixture.readGraphs;
+    const { fixture, store, wholeVm, observer } = await fullFixture();
     const counts: string[] = [];
     let sizeReads = 0;
-    try {
-      observer.before(async (event) => {
-        if (event.kind === 'size') sizeReads++;
-        if (event.kind !== 'count') return;
-        counts.push(event.graph);
-        if (counts.length === 2) {
-          expect(counts[0]).toBe(fixture.root);
-          await store.insert([q('urn:s:during', '"changed"', fixture.root)]);
-        }
-      });
-      expect((await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2 })).outcome).toBe('consistent');
-      expect(counts[2]).toBe(counts[0]);
-      expect(counts[3]).toBe(counts[1]);
-      expect(sizeReads).toBe(1);
-    } finally { await adapter.close(); }
+    observer.before(async (event) => {
+      if (event.kind === 'size') sizeReads++;
+      if (event.kind !== 'count') return;
+      counts.push(event.graph);
+      if (counts.length === 2) {
+        expect(counts[0]).toBe(fixture.root);
+        await store.insert([q('urn:s:during', '"changed"', fixture.root)]);
+      }
+    });
+    expect((await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2 })).outcome).toBe('consistent');
+    expect(counts[2]).toBe(counts[0]);
+    expect(counts[3]).toBe(counts[1]);
+    expect(sizeReads).toBe(1);
   });
 
   it.each([false, true])('stops each invalidated count before its next query and exhausts the retry budget (counting %s)', async (counting) => {
-    const setup = await hooked();
-    const { adapter, fixture, layer, store } = setup;
-    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
-    const { wholeVm } = fixture.readGraphs;
+    const { fixture, layer, store, wholeVm, observer } = await fullFixture();
     let attempts = 0;
     let counts = 0;
-    try {
-      observer.before(async (event) => {
-        if (event.kind === 'listing') attempts++;
-        if (event.kind === 'size') throw new Error('stale size query');
-        if (event.kind !== 'count') return;
-        if (++counts !== attempts - 1) throw new Error('stale count query');
-        await store.insert([q(`urn:s:write:${counts}`, '"value"', fixture.graphs[1]!)]);
-      });
-      expect((await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2 })).outcome).toBe('interrupted');
-      expect(attempts).toBe(3);
-      expect(counts).toBe(2);
-      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
-    } finally { await adapter.close(); }
+    observer.before(async (event) => {
+      if (event.kind === 'listing') attempts++;
+      if (event.kind === 'size') throw new Error('stale size query');
+      if (event.kind !== 'count') return;
+      if (++counts !== attempts - 1) throw new Error('stale count query');
+      await store.insert([q(`urn:s:write:${counts}`, '"value"', fixture.graphs[1]!)]);
+    });
+    expect((await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2 })).outcome).toBe('interrupted');
+    expect(attempts).toBe(3);
+    expect(counts).toBe(2);
+    expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
   });
 
   it('propagates an overlapping count timeout without marking a mismatch', async () => {
-    const setup = await hooked();
-    const { adapter, fixture, layer, store } = setup;
-    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
-    const { wholeVm } = fixture.readGraphs;
+    const { layer, store, wholeVm, observer } = await fullFixture();
     const timeout = new Error('count timed out');
-    try {
-      observer.before(async (event) => {
-        if (event.kind !== 'count') return;
-        await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
-        throw timeout;
-      });
-      await expect(checkReadGraph(store, wholeVm, 'full')).rejects.toBe(timeout);
-      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
-    } finally { await adapter.close(); }
+    observer.before(async (event) => {
+      if (event.kind !== 'count') return;
+      await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
+      throw timeout;
+    });
+    await expect(checkReadGraph(store, wholeVm, 'full')).rejects.toBe(timeout);
+    expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
   });
 
   it('preserves cancellation when a lock request also invalidates the probe', async () => {
-    const setup = await hooked();
-    const { adapter, fixture, layer, store } = setup;
-    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
-    const { wholeVm } = fixture.readGraphs;
+    const { adapter, layer, store, wholeVm, observer } = await fullFixture();
     const controller = new AbortController();
     const reason = new Error('check cancelled');
-    try {
-      const query = adapter.query.bind(adapter);
-      vi.spyOn(adapter, 'query').mockImplementation(async (sparql, options) => {
-        const result = await query(sparql, options);
-        if (observer.decode(sparql)?.kind === 'probe') {
-          await layer.runtime.locks.withLocks([wholeVm], async () => controller.abort(reason));
-        }
-        return result;
-      });
-      await expect(checkReadGraph(store, wholeVm, 'full', { attempts: 1, signal: controller.signal }))
-        .rejects.toBe(reason);
-      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
-    } finally { await adapter.close(); }
+    const query = adapter.query.bind(adapter);
+    vi.spyOn(adapter, 'query').mockImplementation(async (sparql, options) => {
+      const result = await query(sparql, options);
+      if (observer.decode(sparql)?.kind === 'probe') {
+        await layer.runtime.locks.withLocks([wholeVm], async () => controller.abort(reason));
+      }
+      return result;
+    });
+    await expect(checkReadGraph(store, wholeVm, 'full', { attempts: 1, signal: controller.signal }))
+      .rejects.toBe(reason);
+    expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
   });
 
   it('runs the count again when a write lands while it runs, so the write is no mismatch', async () => {
-    const setup = await hooked();
-    const { adapter, fixture, store } = setup;
-    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
-    const { wholeVm } = fixture.readGraphs;
+    const { fixture, store, wholeVm, observer } = await fullFixture();
     let writes = 0;
     observer.before(async (event) => {
       if (event.kind !== 'size') return;
@@ -548,14 +569,10 @@ describe('read-graph checks under concurrent writes', () => {
     });
     expect(await checkReadGraph(store, wholeVm, 'full')).toEqual({ readGraph: wholeVm, mode: 'full', outcome: 'consistent' });
     expect(writes).toBe(2);
-    await adapter.close();
   });
 
   it('stops as interrupted when writes keep overlapping its chunks, and marks nothing', async () => {
-    const setup = await hooked();
-    const { adapter, fixture, layer, store } = setup;
-    const observer = observeFullCheck(setup, fixture.readGraphs.wholeVm);
-    const { wholeVm } = fixture.readGraphs;
+    const { layer, store, wholeVm, observer } = await fullFixture();
     observer.before(async (event) => {
       if (event.kind !== 'probe') return;
       await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
@@ -565,7 +582,6 @@ describe('read-graph checks under concurrent writes', () => {
     expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
     expect(recorded.find((entry) => entry.metric === 'dkg.store.read_graph_checks_total')?.attributes)
       .toEqual({ mode: 'full', outcome: 'interrupted', layer: 'vm' });
-    await adapter.close();
   });
 
   it('holds the lock of the read graph for a sampled check, so a write waits for it', async () => {
