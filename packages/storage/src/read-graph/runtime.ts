@@ -23,14 +23,22 @@ import type { ReadGraphModes, ViewSemanticsSettings } from './settings.js';
 import type { ReadGraphRegistryFact } from './registry-recognition.js';
 import { readGraphLifecycleState, type ReadGraphStateMirror, type ReadGraphStateRow } from './state.js';
 
-/** A window is valid only while its graph stays idle at the same revision. */
+interface GraphQueue {
+  tail?: Promise<void>;
+  revision: number;
+  observers: number;
+}
+
+type ObservationResult<T> = { readonly overlapped: true } | {
+  readonly overlapped: false;
+  readonly revision: number;
+  readonly value: T;
+  underLock<R>(commit: () => Promise<R>): Promise<R | undefined>;
+};
+
+/** One check shares a graph revision across its independently retried reads. */
 export interface ReadGraphObservation {
-  pending(): Promise<void> | undefined;
-  open(): {
-    readonly revision: number;
-    current(): boolean;
-    underLock<T>(work: () => Promise<T>): Promise<T | undefined>;
-  } | undefined;
+  attempt<T>(read: (guard: () => void, revision: number) => Promise<T>): Promise<ObservationResult<T>>;
 }
 
 /**
@@ -40,9 +48,17 @@ export interface ReadGraphObservation {
  * cycle. Locks are held until the work settles, whether it succeeds or not.
  */
 export class ReadGraphLocks {
-  private readonly tails = new Map<string, Promise<void>>();
-  /** Only active optimistic reads retain bookkeeping for a graph. */
-  private readonly observations = new Map<string, Set<{ revision: number }>>();
+  private readonly queues = new Map<string, GraphQueue>();
+
+  private queue(readGraph: string): GraphQueue {
+    let queue = this.queues.get(readGraph);
+    if (!queue) this.queues.set(readGraph, queue = { revision: 0, observers: 0 });
+    return queue;
+  }
+
+  private retire(readGraph: string, queue: GraphQueue): void {
+    if (!queue.tail && !queue.observers) this.queues.delete(readGraph);
+  }
 
   async withLocks<T>(readGraphs: Iterable<string>, work: () => Promise<T>): Promise<T> {
     const order = [...new Set(readGraphs)].sort(compareCodePoint);
@@ -57,63 +73,72 @@ export class ReadGraphLocks {
 
   /** Whether a caller holds the lock of a read graph or waits for it. */
   isLocked(readGraph: string): boolean {
-    return this.tails.has(readGraph);
+    return this.queues.get(readGraph)?.tail !== undefined;
   }
 
-  /** Track completed critical sections for this check only. A holder or
-   * queued request invalidates unlocked reads immediately. Once the checker
-   * holds the lock, only earlier holders can have changed the data. */
+  /** A waiting writer invalidates an unlocked read immediately. Once the
+   * checker holds the lock, only earlier holders can have changed the data. */
   async observeScope<T>(readGraph: string, work: (scope: ReadGraphObservation) => Promise<T>): Promise<T> {
-    let active = this.observations.get(readGraph);
-    if (!active) this.observations.set(readGraph, active = new Set());
-    const observer = { revision: 0 };
-    active.add(observer);
-    const live = () => active.has(observer);
-    const idle = () => live() && !this.isLocked(readGraph);
+    const queue = this.queue(readGraph);
+    queue.observers++;
+    let live = true;
+    const attempt = async <V>(read: (guard: () => void, revision: number) => Promise<V>): Promise<ObservationResult<V>> => {
+      // Wait for the current queue only. A new arrival consumes a retry.
+      if (!live) return { overlapped: true };
+      if (queue.tail) await queue.tail;
+      if (!live || queue.tail) return { overlapped: true };
+      const { revision } = queue;
+      const unchanged = () => live && queue.revision === revision;
+      const stale = Symbol();
+      const guard = () => { if (queue.tail || !unchanged()) throw stale; };
+      try {
+        const value = await read(guard, revision);
+        guard();
+        return {
+          overlapped: false, value, revision,
+          underLock: async (commit) => {
+            if (!unchanged()) return undefined;
+            return this.withLocks([readGraph], async () => unchanged() ? commit() : undefined);
+          },
+        };
+      } catch (error) {
+        if (error !== stale) throw error;
+        return { overlapped: true };
+      }
+    };
     try {
-      return await work({
-        pending: () => this.tails.get(readGraph),
-        open: () => {
-          if (!idle()) return undefined;
-          const { revision } = observer;
-          const unchanged = () => live() && observer.revision === revision;
-          return {
-            revision,
-            current: () => idle() && unchanged(),
-            underLock: (commit) => this.withLocks([readGraph], async () =>
-              unchanged() ? commit() : undefined),
-          };
-        },
-      });
+      return await work({ attempt });
     } finally {
-      active.delete(observer);
-      if (active.size === 0) this.observations.delete(readGraph);
+      live = false;
+      queue.observers--;
+      this.retire(readGraph, queue);
     }
   }
 
-  /** A held or queued lock skips work. Any request during work invalidates the result. */
+  /** The original one-shot API skips a busy graph and passes no arguments. */
   async observe<T>(readGraph: string, work: () => Promise<T>): Promise<
     { readonly overlapped: true } | { readonly overlapped: false; readonly value: T }
   > {
+    if (this.isLocked(readGraph)) return { overlapped: true };
     return this.observeScope(readGraph, async (scope) => {
-      const window = scope.open();
-      if (!window) return { overlapped: true } as const;
-      const value = await work();
-      return window.current() ? { overlapped: false, value } as const : { overlapped: true } as const;
+      const result = await scope.attempt(() => work());
+      return result.overlapped ? result : { overlapped: false, value: result.value } as const;
     });
   }
 
   private async acquire(readGraph: string): Promise<() => void> {
-    const previous = this.tails.get(readGraph) ?? Promise.resolve();
+    const queue = this.queue(readGraph);
+    const previous = queue.tail ?? Promise.resolve();
     let release!: () => void;
     const held = new Promise<void>((done) => { release = done; });
     const tail = previous.then(() => held);
-    this.tails.set(readGraph, tail);
+    queue.tail = tail;
     await previous;
     return () => {
-      for (const observer of this.observations.get(readGraph) ?? []) observer.revision++;
+      queue.revision++;
       release();
-      if (this.tails.get(readGraph) === tail) this.tails.delete(readGraph);
+      if (queue.tail === tail) delete queue.tail;
+      this.retire(readGraph, queue);
     };
   }
 }

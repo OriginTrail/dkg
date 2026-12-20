@@ -250,6 +250,28 @@ describe('read-graph checks under concurrent writes', () => {
     } finally { await adapter.close(); }
   });
 
+  it('honors cancellation after the mark lock is requested but before it commits', async () => {
+    const { adapter, fixture, layer, store } = await hooked();
+    const { wholeVm } = fixture.readGraphs;
+    const locks = layer.runtime.locks;
+    const take = locks.withLocks.bind(locks);
+    const controller = new AbortController();
+    const reason = new Error('cancelled at mark');
+    const alert = vi.fn();
+    try {
+      await adapter.delete([q('urn:s:0', '"v0"', wholeVm)]);
+      vi.spyOn(locks, 'withLocks').mockImplementationOnce((graphs, work) =>
+        take(graphs, async () => {
+          controller.abort(reason);
+          return work();
+        }));
+      await expect(checkReadGraph(store, wholeVm, 'full', { signal: controller.signal, alert }))
+        .rejects.toBe(reason);
+      expect(alert).not.toHaveBeenCalled();
+      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
+    } finally { await adapter.close(); }
+  });
+
   it('marks a confirmed mismatch before a writer queued behind the checker', async () => {
     const { adapter, fixture, layer, store } = await hooked();
     const { wholeVm } = fixture.readGraphs;

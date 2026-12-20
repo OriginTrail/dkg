@@ -9,7 +9,7 @@ function deferred() {
 
 // Inspect retained bookkeeping without adding a public diagnostics API just for tests.
 function retained(locks: ReadGraphLocks) {
-  return (locks as unknown as { observations: Map<string, Set<unknown>> }).observations;
+  return (locks as unknown as { queues: Map<string, { observers: number }> }).queues;
 }
 
 describe('scoped read-graph observations', () => {
@@ -50,7 +50,7 @@ describe('scoped read-graph observations', () => {
       first.resolve(); await entered.promise;
       await expect(locks.observe('a', work)).resolves.toEqual({ overlapped: true });
       expect(work).not.toHaveBeenCalled();
-      expect(retained(locks).size).toBe(0);
+      expect(retained(locks).get('a')?.observers).toBe(0);
     } finally { first.resolve(); second.resolve(); await Promise.all([holder, queued]); }
   });
 
@@ -58,22 +58,31 @@ describe('scoped read-graph observations', () => {
     const locks = new ReadGraphLocks();
     const first = deferred(), second = deferred(), entered = deferred();
     await locks.observeScope('a', async (scope) => {
-      expect(scope.pending()).toBeUndefined();
       const held = locks.withLocks(['a'], () => first.promise);
       const queued = locks.withLocks(['a'], async () => { entered.resolve(); await second.promise; });
       const work = vi.fn(async () => 'done');
-      const pending = scope.pending()!;
-      const read = pending.then(() => locks.observe('a', work));
+      const read = scope.attempt(work);
       try {
-        expect(scope.pending()).toBe(pending);
         first.resolve();
         await entered.promise;
         expect(work).not.toHaveBeenCalled();
         second.resolve();
-        await expect(read).resolves.toEqual({ overlapped: false, value: 'done' });
-        expect(scope.pending()).toBeUndefined();
+        await expect(read).resolves.toMatchObject({ overlapped: false, value: 'done', revision: 2 });
       } finally { first.resolve(); second.resolve(); await Promise.all([held, queued]); }
     });
+  });
+
+  it('retires each scope independently and never commits from a closed scope', async () => {
+    const locks = new ReadGraphLocks();
+    const commit = vi.fn(async () => 'unexpected');
+    await locks.observeScope('a', async (outer) => {
+      const inner = await locks.observeScope('a', (scope) => scope.attempt(async () => 'read'));
+      if (inner.overlapped) throw new Error('expected an idle graph');
+      await expect(inner.underLock(commit)).resolves.toBeUndefined();
+      expect(commit).not.toHaveBeenCalled();
+      await expect(outer.attempt(async () => true)).resolves.toMatchObject({ revision: 0, value: true });
+    });
+    expect(retained(locks).size).toBe(0);
   });
 
   it('invalidates every concurrent observer without retiring another observer early', async () => {
@@ -82,11 +91,11 @@ describe('scoped read-graph observations', () => {
     const a = locks.observe('a', async () => { await first.promise; return 1; });
     const b = locks.observe('a', async () => { await second.promise; return 2; });
     try {
-      expect(retained(locks).get('a')?.size).toBe(2);
+      expect(retained(locks).get('a')?.observers).toBe(2);
       await locks.withLocks(['a'], async () => undefined);
       first.resolve();
       await expect(a).resolves.toEqual({ overlapped: true });
-      expect(retained(locks).get('a')?.size).toBe(1);
+      expect(retained(locks).get('a')?.observers).toBe(1);
       second.resolve();
       await expect(b).resolves.toEqual({ overlapped: true });
       expect(retained(locks).size).toBe(0);

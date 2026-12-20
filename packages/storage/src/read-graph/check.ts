@@ -277,33 +277,26 @@ async function withoutWrites(
   work: (attempt: CheckRead, revision: number) => Promise<ReadGraphCheckDirection | undefined>,
 ): Promise<number | Exclude<Verdict, 'consistent'>> {
   const { reads } = context;
-  const stale = Symbol();
   for (let attempt = 0; attempt < (options.attempts ?? DEFAULTS.attempts); attempt++) {
     options.signal?.throwIfAborted();
-    const pending = scope.pending();
-    if (pending) await pending;
-    options.signal?.throwIfAborted();
-    if (!unchanged(context)) return 'skipped';
-    const window = scope.open();
-    if (!window) continue;
-    let direction: ReadGraphCheckDirection | undefined;
-    try {
-      direction = await work({
+    const observed = await scope.attempt(async (guard, revision) => {
+      options.signal?.throwIfAborted();
+      if (!unchanged(context)) return undefined;
+      return work({
         ...reads,
         query(sparql, queryOptions) {
           options.signal?.throwIfAborted();
-          if (!window.current()) throw stale;
+          guard();
           return reads.query(sparql, queryOptions);
         },
-      }, window.revision);
-    } catch (error) {
-      if (error !== stale) throw error;
-    }
+      }, revision);
+    });
     options.signal?.throwIfAborted();
     if (!unchanged(context)) return 'skipped';
-    if (!window.current()) continue;
-    if (!direction) return window.revision;
-    const result = await window.underLock(async () => {
+    if (observed.overlapped) continue;
+    const direction = observed.value;
+    if (!direction) return observed.revision;
+    const result = await observed.underLock(async () => {
       options.signal?.throwIfAborted();
       if (!unchanged(context)) return 'skipped' as const;
       return mismatch(context, direction, 'full', options);
