@@ -29,8 +29,9 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Fixed
 
-- Full read-graph checks retry only the member probe that overlapped a
-  write. When a write invalidates the final count, the checker stops
+- Full read-graph checks retry an interrupted member probe separately
+  and recheck any earlier probes invalidated by a write before comparing
+  totals. When a write invalidates the final count, the checker stops
   issuing queries for that attempt and starts the count over within
   the existing retry budget.
 

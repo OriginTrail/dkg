@@ -32,7 +32,7 @@ import { readGraphLifecycleState, type ReadGraphStateMirror, type ReadGraphState
 export class ReadGraphLocks {
   private readonly tails = new Map<string, Promise<void>>();
   /** Only active optimistic reads retain bookkeeping for a graph. */
-  private readonly observations = new Map<string, Set<{ overlapped: boolean }>>();
+  private readonly observations = new Map<string, Set<{ requests: number }>>();
 
   async withLocks<T>(readGraphs: Iterable<string>, work: () => Promise<T>): Promise<T> {
     const order = [...new Set(readGraphs)].sort(compareCodePoint);
@@ -55,37 +55,49 @@ export class ReadGraphLocks {
     return this.tails.get(readGraph);
   }
 
-  /**
-   * Observe work without taking its lock. A held or queued lock skips work;
-   * any request during work invalidates its result, even if it finishes first.
-   * Long scans can stop between reads once invalidated, even if the writer has
-   * already released its lock. The final overlap test still owns the verdict.
-   */
-  async observe<T>(readGraph: string, work: (checkpoint: () => void) => Promise<T>): Promise<
-    { readonly overlapped: true } | { readonly overlapped: false; readonly value: T }
-  > {
-    if (this.isLocked(readGraph)) return { overlapped: true };
+  /** Count requests during one operation, retaining nothing after it settles. */
+  async trackRequests<T>(readGraph: string, work: (requests: () => number) => Promise<T>): Promise<T> {
     let active = this.observations.get(readGraph);
     if (!active) this.observations.set(readGraph, active = new Set());
-    const observation = { overlapped: false };
+    const observation = { requests: 0 };
     active.add(observation);
     try {
-      const value = await work(() => {
-        // Unique to this observation. Store failures and caller cancellation propagate.
-        if (observation.overlapped) throw observation;
-      });
-      return observation.overlapped ? { overlapped: true } : { overlapped: false, value };
-    } catch (error) {
-      if (error === observation) return { overlapped: true };
-      throw error;
+      return await work(() => observation.requests);
     } finally {
       active.delete(observation);
       if (active.size === 0) this.observations.delete(readGraph);
     }
   }
 
+  /** Preserve the zero-argument callback contract for existing observers. */
+  observe<T>(readGraph: string, work: () => Promise<T>) {
+    return this.observeWithCheckpoint(readGraph, () => work());
+  }
+
+  /**
+   * A held or queued lock skips work. Any request during work invalidates its
+   * result, even if the writer finishes before the next checkpoint.
+   */
+  async observeWithCheckpoint<T>(readGraph: string, work: (checkpoint: () => void) => Promise<T>): Promise<
+    { readonly overlapped: true } | { readonly overlapped: false; readonly value: T }
+  > {
+    if (this.isLocked(readGraph)) return { overlapped: true };
+    return this.trackRequests(readGraph, async (requests) => {
+      const interrupted = Symbol();
+      try {
+        const value = await work(() => {
+          if (requests()) throw interrupted;
+        });
+        return requests() ? { overlapped: true } as const : { overlapped: false, value } as const;
+      } catch (error) {
+        if (error === interrupted) return { overlapped: true } as const;
+        throw error;
+      }
+    });
+  }
+
   private async acquire(readGraph: string): Promise<() => void> {
-    for (const observation of this.observations.get(readGraph) ?? []) observation.overlapped = true;
+    for (const observation of this.observations.get(readGraph) ?? []) observation.requests++;
     const previous = this.tails.get(readGraph) ?? Promise.resolve();
     let release!: () => void;
     const held = new Promise<void>((done) => { release = done; });

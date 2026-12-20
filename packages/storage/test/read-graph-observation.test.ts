@@ -13,6 +13,12 @@ function retained(locks: ReadGraphLocks) {
 }
 
 describe('scoped read-graph observations', () => {
+  it('keeps observe callbacks zero-argument even with a default parameter', async () => {
+    const locks = new ReadGraphLocks();
+    const read = async (options = { useSnapshot: true }) => options.useSnapshot;
+    await expect(locks.observe('a', read)).resolves.toEqual({ overlapped: false, value: true });
+  });
+
   it('returns uncontended work and ignores locks for another graph', async () => {
     const locks = new ReadGraphLocks();
     await expect(locks.observe('a', async () => {

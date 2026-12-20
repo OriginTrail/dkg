@@ -32,9 +32,11 @@ readGraphCheckConformance('oxigraph', { counting: true });
  */
 class HookedStore extends PlanningOxigraphStore {
   hook: { matches: (sparql: string) => boolean; before: () => Promise<void> } | undefined;
+  beforeQuery?: (sparql: string) => Promise<void>;
   cachedGraphs: string[] | undefined;
 
   override async query(sparql: string, options?: QueryOptions): Promise<QueryResult> {
+    if (this.beforeQuery) await this.beforeQuery(sparql);
     if (this.hook?.matches(sparql)) await this.hook.before();
     return super.query(sparql, options);
   }
@@ -168,11 +170,10 @@ describe('read-graph checks under concurrent writes', () => {
   it('probes late members for missing triples before any count can be interrupted', async () => {
     const { adapter, fixture, layer, store } = await hooked();
     const { wholeVm } = fixture.readGraphs;
-    const query = adapter.query.bind(adapter);
     let listings = 0;
     let counts = 0;
     try {
-      vi.spyOn(adapter, 'query').mockImplementation(async (sparql, options) => {
+      adapter.beforeQuery = async (sparql) => {
         if (isMemberEnumeration(sparql) && ++listings === 2) {
           // Equal-sized corruption below every decorator, discovered by the second listing.
           await adapter.delete([q('urn:s:1', '"v1"', fixture.graphs[1]!)]);
@@ -182,8 +183,7 @@ describe('read-graph checks under concurrent writes', () => {
           counts++;
           await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
         }
-        return query(sparql, options);
-      });
+      };
       expect(await checkReadGraph(store, wholeVm, 'full')).toMatchObject({ outcome: 'mismatch', direction: 'missing' });
       expect(listings).toBe(2);
       expect(counts).toBe(0);
@@ -208,22 +208,58 @@ describe('read-graph checks under concurrent writes', () => {
     await adapter.close();
   });
 
-  it('makes progress when writes hit different members of every large probe chunk', async () => {
+  it('retries exactly the overlapped probes before continuing to the next member', async () => {
+    const { adapter, fixture, layer, store } = await hooked();
+    const { wholeVm } = fixture.readGraphs;
+    const probes: string[] = [];
+    try {
+      adapter.beforeQuery = async (sparql) => {
+        if (!isMissingProbe(sparql)) return;
+        probes.push(sparql);
+        if (probes.length === 2 || probes.length === 4) {
+          await store.insert([q(`urn:s:live:${probes.length}`, '"new"', fixture.graphs[1]!)]);
+        }
+      };
+      const result = await checkReadGraph(store, wholeVm, 'full', { attempts: 2, chunkGraphs: 64 });
+      const [a, b, c, d] = fixture.graphs.map((graph) => expect.stringContaining(`GRAPH <${graph}>`));
+      expect(probes.slice(0, 6)).toEqual([a, b, b, c, c, d]);
+      expect(result.outcome).toBe('consistent');
+      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
+    } finally { await adapter.close(); }
+  });
+
+  it('detects an equal-size change to a previously probed member during a later probe', async () => {
     const { adapter, fixture, layer, store } = await hooked();
     const { wholeVm } = fixture.readGraphs;
     let probes = 0;
     try {
-      adapter.hook = {
-        matches: isMissingProbe,
-        before: async () => {
-          // Each even probe overlaps a real maintained write. The next probe is quiet.
-          if (++probes % 2 === 0) await store.insert([q('urn:s:live', '"new"', fixture.graphs[1]!)]);
-        },
+      adapter.beforeQuery = async (sparql) => {
+        if (!isMissingProbe(sparql) || ++probes !== 2) return;
+        await layer.runtime.locks.withLocks([wholeVm], async () => {
+          await adapter.delete([q('urn:s:0', '"v0"', fixture.root)]);
+          await adapter.insert([q('urn:s:0', '"changed"', fixture.root)]);
+        });
       };
-      const result = await checkReadGraph(store, wholeVm, 'full', { attempts: 2, chunkGraphs: 64 });
-      expect(probes).toBeGreaterThan(2);
-      expect(result.outcome).toBe('consistent');
-      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
+      expect(await checkReadGraph(store, wholeVm, 'full', { chunkGraphs: 1 }))
+        .toMatchObject({ outcome: 'mismatch', direction: 'missing' });
+      expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
+    } finally { await adapter.close(); }
+  });
+
+  it('probes a new member only after repeating the invalidated enumeration', async () => {
+    const { adapter, fixture, store } = await hooked();
+    const late = `${fixture.root}/_verifiable_memory/${AGENT}/9`;
+    let listings = 0;
+    const lateProbes: number[] = [];
+    try {
+      adapter.beforeQuery = async (sparql) => {
+        if (isMemberEnumeration(sparql) && ++listings === 2) {
+          await store.insert([q('urn:s:new', '"new"', late)]);
+        }
+        if (isMissingProbe(sparql) && sparql.includes(`<${late}>`)) lateProbes.push(listings);
+      };
+      expect((await checkReadGraph(store, fixture.readGraphs.wholeVm, 'full')).outcome).toBe('consistent');
+      expect(lateProbes).toEqual([3]);
     } finally { await adapter.close(); }
   });
 
@@ -233,14 +269,11 @@ describe('read-graph checks under concurrent writes', () => {
     let listings = 0;
     let counts = 0;
     try {
-      adapter.hook = {
-        matches: (sparql) => {
-          if (sparql.startsWith('SELECT (COUNT(*) AS ?n) WHERE {')) counts++;
-          return isMemberEnumeration(sparql);
-        },
-        before: async () => {
-          if (++listings > 1) await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
-        },
+      adapter.beforeQuery = async (sparql) => {
+        if (isSizeQuery(sparql) || isMemberCount(sparql)) counts++;
+        if (isMemberEnumeration(sparql) && ++listings > 1) {
+          await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
+        }
       };
       const result = await checkReadGraph(store, wholeVm, 'full', { attempts: 2 });
       expect(result.outcome).toBe('interrupted');
@@ -256,17 +289,14 @@ describe('read-graph checks under concurrent writes', () => {
     const counts: string[] = [];
     let sizeReads = 0;
     try {
-      adapter.hook = {
-        matches: (sparql) => {
-          if (isSizeQuery(sparql)) sizeReads++;
-          if (!isMemberCount(sparql)) return false;
-          counts.push(sparql);
-          return counts.length === 2;
-        },
-        before: async () => {
+      adapter.beforeQuery = async (sparql) => {
+        if (isSizeQuery(sparql)) sizeReads++;
+        if (!isMemberCount(sparql)) return;
+        counts.push(sparql);
+        if (counts.length === 2) {
           expect(counts[0]).toContain(`GRAPH <${fixture.root}>`);
           await store.insert([q('urn:s:during', '"changed"', fixture.root)]);
-        },
+        }
       };
       expect((await checkReadGraph(store, wholeVm, 'full', { attempts: 2 })).outcome).toBe('consistent');
       expect(counts[2]).toBe(counts[0]);
@@ -281,16 +311,12 @@ describe('read-graph checks under concurrent writes', () => {
     let attempts = 0;
     let counts = 0;
     try {
-      adapter.hook = {
-        matches: (sparql) => {
-          if (isMemberEnumeration(sparql)) attempts++;
-          if (isSizeQuery(sparql)) throw new Error('stale size query');
-          return isMemberCount(sparql);
-        },
-        before: async () => {
-          if (++counts !== attempts - 1) throw new Error('stale count query');
-          await store.insert([q(`urn:s:write:${counts}`, '"value"', fixture.graphs[1]!)]);
-        },
+      adapter.beforeQuery = async (sparql) => {
+        if (isMemberEnumeration(sparql)) attempts++;
+        if (isSizeQuery(sparql)) throw new Error('stale size query');
+        if (!isMemberCount(sparql)) return;
+        if (++counts !== attempts - 1) throw new Error('stale count query');
+        await store.insert([q(`urn:s:write:${counts}`, '"value"', fixture.graphs[1]!)]);
       };
       expect((await checkReadGraph(store, wholeVm, 'full', { attempts: 2 })).outcome).toBe('interrupted');
       expect(attempts).toBe(3);
@@ -304,12 +330,10 @@ describe('read-graph checks under concurrent writes', () => {
     const { wholeVm } = fixture.readGraphs;
     const timeout = new Error('count timed out');
     try {
-      adapter.hook = {
-        matches: isMemberCount,
-        before: async () => {
-          await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
-          throw timeout;
-        },
+      adapter.beforeQuery = async (sparql) => {
+        if (!isMemberCount(sparql)) return;
+        await layer.runtime.locks.withLocks([wholeVm], async () => undefined);
+        throw timeout;
       };
       await expect(checkReadGraph(store, wholeVm, 'full')).rejects.toBe(timeout);
       expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('ready');
