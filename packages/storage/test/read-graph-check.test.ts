@@ -498,18 +498,20 @@ describe('read-graph checks under concurrent writes', () => {
     const { fixture, store, wholeVm, observer } = await fullFixture();
     const counts: string[] = [];
     let sizeReads = 0;
+    let writeCompleted = false;
     observer.before(async (event) => {
       if (event.kind === 'size') sizeReads++;
       if (event.kind !== 'count') return;
       counts.push(event.graph);
       if (counts.length === 2) {
-        expect(counts[0]).toBe(fixture.root);
         await store.insert([q('urn:s:during', '"changed"', fixture.root)]);
+        writeCompleted = true;
       }
     });
     expect((await checkReadGraph(store, wholeVm, 'full', { counting, attempts: 2 })).outcome).toBe('consistent');
-    expect(counts[2]).toBe(counts[0]);
-    expect(counts[3]).toBe(counts[1]);
+    expect(writeCompleted).toBe(true);
+    const [first, second] = fixture.graphs;
+    expect(counts.slice(0, 4)).toEqual([first, second, first, second]);
     expect(sizeReads).toBe(1);
   });
 

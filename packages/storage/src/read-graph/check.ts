@@ -269,7 +269,7 @@ async function full(context: CheckContext, options: ReadGraphCheckOptions): Prom
 }
 
 type Finding = { kind: 'clean' } | { kind: 'mismatch'; direction: ReadGraphCheckDirection };
-type End = { kind: 'end'; verdict: Verdict };
+type End = { kind: 'end'; verdict: Exclude<Verdict, 'consistent'> };
 
 /** Both an interrupted read and a lost mark race consume one attempt. */
 async function withoutWrites(
@@ -281,9 +281,9 @@ async function withoutWrites(
   const { reads } = context;
   for (let attempt = 0; attempt < (options.attempts ?? DEFAULTS.attempts); attempt++) {
     options.signal?.throwIfAborted();
-    const observed = await scope.attempt<Finding | End>(async (guard, revision) => {
+    const observed = await scope.attempt<Finding | 'skipped'>(async (guard, revision) => {
       options.signal?.throwIfAborted();
-      if (!unchanged(context)) return { kind: 'end', verdict: 'skipped' };
+      if (!unchanged(context)) return 'skipped';
       return work({
         ...reads,
         query(sparql, queryOptions) {
@@ -296,7 +296,7 @@ async function withoutWrites(
     options.signal?.throwIfAborted();
     if (!unchanged(context)) return { kind: 'end', verdict: 'skipped' };
     if (observed.overlapped) continue;
-    if (observed.value.kind === 'end') return observed.value;
+    if (observed.value === 'skipped') return { kind: 'end', verdict: 'skipped' };
     if (observed.value.kind === 'clean') return { kind: 'clean', revision: observed.revision };
     const { direction } = observed.value;
     const result = await observed.underLock(async () => {

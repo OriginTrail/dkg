@@ -106,6 +106,10 @@ export class ReadGraphLocks {
         return {
           overlapped: false, value, revision,
           underLock: async (commit) => {
+            // No await between validating the revision and reserving the
+            // single graph. withLocks calls acquire synchronously, and acquire
+            // installs the tail before yielding. Recheck for a closed scope
+            // at callback entry, without rejecting writers queued behind us.
             if (queue.tail || !unchanged()) return undefined;
             return this.withLocks([readGraph], async () => unchanged() ? commit() : undefined);
           },
