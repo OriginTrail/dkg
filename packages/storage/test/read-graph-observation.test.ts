@@ -91,6 +91,28 @@ describe('scoped read-graph observations', () => {
     await expect(locks.observe('a', async () => 'fresh')).resolves.toEqual({ overlapped: false, value: 'fresh' });
   });
 
+  it('discards a stale commit without waiting behind a writer', async () => {
+    const locks = new ReadGraphLocks();
+    const entered = deferred(), release = deferred();
+    const commit = vi.fn(async () => 'unexpected');
+    await locks.observeScope('a', async (scope) => {
+      const read = await scope.attempt(async () => 'mismatch');
+      if (read.overlapped) throw new Error('expected an idle graph');
+      const writer = locks.withLocks(['a'], async () => { entered.resolve(); await release.promise; });
+      try {
+        await entered.promise;
+        const nextTurn = new Promise<string>((resolve) => setImmediate(() => resolve('blocked')));
+        expect(await Promise.race([read.underLock(commit), nextTurn])).toBeUndefined();
+        expect(locks.isLocked('a')).toBe(true);
+      } finally {
+        release.resolve();
+        await writer;
+      }
+    });
+    expect(commit).not.toHaveBeenCalled();
+    expect(retained(locks).size).toBe(0);
+  });
+
   it('retires each scope independently and never commits from a closed scope', async () => {
     const locks = new ReadGraphLocks();
     const commit = vi.fn(async () => 'unexpected');
