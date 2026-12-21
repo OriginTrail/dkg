@@ -48,7 +48,7 @@ export interface SettleOnProofWave<Round> {
    * Whether the graph is proven by everything the walk holds from before this
    * wave together with these finished rounds of it.
    */
-  readonly settlement: 'retry' | ((finished: readonly Round[]) => boolean);
+  readonly settlement: (finished: readonly Round[], queued: boolean) => boolean;
   /**
    * Of these peers still answering, the quiet ones: each has left a request of
    * the graph unanswered for the grace, and delivered no row of it.
@@ -100,6 +100,7 @@ export function runWaveSettlingOnProof<Round>(
     const end = (): boolean => {
       if (settled) return false;
       settled = true;
+      wave.slots.remove(dispatch);
       if (timer !== undefined) clearTimeout(timer);
       return true;
     };
@@ -115,8 +116,7 @@ export function runWaveSettlingOnProof<Round>(
     const observeOnce = async (): Promise<void> => {
       if (settled || !states.some(state => state.kind === 'running')) return;
       // Only optional retries can settle with unasked peers. Initial coverage needs proof.
-      if (wave.settlement !== 'retry' && (states.some(state => state.kind === 'queued')
-        || !wave.settlement(finishedRounds()))) return;
+      if (!wave.settlement(finishedRounds(), states.some(state => state.kind === 'queued'))) return;
       if (!graceElapsed) {
         timer ??= setTimeout(() => {
           timer = undefined;
@@ -154,62 +154,81 @@ export function runWaveSettlingOnProof<Round>(
       observing = observing.then(observeOnce).catch(fail);
     };
 
-    wave.slots.map(peers, async (peerId, index) => {
-      const round = wave.run(peerId);
-      states[index] = { kind: 'running', round };
+    let next = 0;
+    let remaining = peers.length;
+    const transition = (index: number, state: State): void => {
+      states[index] = state;
       revision++;
-      if (index === peers.length - 1 || wave.settlement === 'retry') observe();
-      states[index] = { kind: 'finished', result: await round };
-      revision++;
-      observe();
-    }, () => settled).then(() => settle([]), fail);
+      if (state.kind === 'finished' && --remaining === 0) settle([]);
+      else if (!settled) observe();
+    };
+    const start = async (index: number): Promise<void> => {
+      try {
+        const round = wave.run(peers[index]!);
+        transition(index, { kind: 'running', round });
+        transition(index, { kind: 'finished', result: await round });
+      } catch (error) {
+        fail(error);
+      } finally {
+        wave.slots.release();
+      }
+    };
+    const dispatch = (): void => {
+      while (!settled && next < peers.length && wave.slots.take()) {
+        const index = next++;
+        if (next === peers.length) wave.slots.remove(dispatch);
+        void start(index);
+      }
+    };
+    if (remaining === 0) settle([]);
+    else wave.slots.wait(dispatch);
   });
 }
 
-/**
- * One pool for all waves of a job. Settling a wave stops its dispatch but
- * the underlying work keeps its slot until the round actually ends.
- */
+/** Physical capacity belongs to the job. Each wave owns its queue and results. */
 export class CatchupSlots {
   private active = 0;
   private readonly waiting = new Set<() => void>();
 
   constructor(private readonly limit: number) {}
 
-  get full(): boolean { return this.active >= this.limit; }
+  get available(): number { return this.limit - this.active; }
 
-  map<T>(peers: readonly string[], run: (id: string, index: number) => Promise<T>,
-    stopped: () => boolean = () => false): Promise<T[]> {
-    return new Promise((resolve, reject) => {
-      const results: T[] = [];
-      let next = 0;
-      let remaining = peers.length;
-      const start = async (index: number) => {
-        try {
-          results[index] = await run(peers[index]!, index);
-          if (--remaining === 0) resolve(results);
-        } catch (error) {
-          this.waiting.delete(drain);
-          reject(error);
-        } finally {
-          this.active--;
-          for (const wake of this.waiting) wake();
-        }
-      };
-      const drain = () => {
-        while (!this.full && this.waiting.has(drain) && !stopped() && next < peers.length) {
-          this.active++;
-          void start(next++);
-        }
-        if (next === peers.length || stopped()) this.waiting.delete(drain);
-        if (stopped()) resolve(results);
-      };
-      if (!remaining) resolve(results);
-      else {
-        this.waiting.add(drain);
-        drain();
+  /** Pause for a proof decision between authority retries. Other waves
+   * can dispatch their queued peers immediately on a physical slot release. */
+  *waves(peers: readonly string[], sizes: readonly number[], mode: 'initial' | 'retry' | 'continuation',
+    isAuthority: (peerId: string) => boolean): Generator<string[]> {
+    let cursor = 0;
+    let end = 0;
+    for (const size of sizes) {
+      end += size;
+      while (cursor < end) {
+        if (mode !== 'initial' && !this.available) return;
+        const candidates = peers.slice(cursor, end);
+        const wave = mode === 'retry' && candidates.some(isAuthority)
+          ? candidates.slice(0, this.available) : candidates;
+        cursor += wave.length;
+        yield wave;
       }
-    });
+    }
+  }
+
+  take(): boolean {
+    if (!this.available) return false;
+    this.active++;
+    return true;
+  }
+
+  wait(dispatch: () => void): void {
+    this.waiting.add(dispatch);
+    dispatch();
+  }
+
+  remove(dispatch: () => void): void { this.waiting.delete(dispatch); }
+
+  release(): void {
+    this.active--;
+    for (const wake of this.waiting) wake();
   }
 }
 

@@ -51,7 +51,7 @@ function controlledWave(peers: string[], overrides: Partial<SettleOnProofWave<st
       started.push(peerId);
       pending.set(peerId, { resolve, reject });
     }),
-    settlement: (finished) => finished.length >= 2,
+    settlement: (finished, queued) => !queued && finished.length >= 2,
     quiet: async (peerIds) => [...peerIds],
     mayLeave: () => true,
     leave: (peerIds) => { left.push([...peerIds]); },
@@ -85,23 +85,37 @@ describe('a wave that settles on proof', () => {
     vi.useRealTimers();
   });
 
+  it('checks authority proof before spending the slot A releases on queued provider B', async () => {
+    const slots = new CatchupSlots(2);
+    expect(slots.take()).toBe(true); // one detached initial peer
+    const started: string[] = [];
+    for (const peers of slots.waves(['A', 'B'], [2], 'retry', () => true)) {
+      const wave = controlledWave(peers, { slots, run: async id => { started.push(id); return id; } });
+      const { rounds } = await wave.settled;
+      if (rounds.includes('A')) break;
+    }
+    expect(started).toEqual(['A']);
+    expect(slots.available).toBe(1);
+    slots.release();
+  });
+
   it('rejects a synchronous throw in the second queued callback and releases the slot', async () => {
     const slots = new CatchupSlots(1);
-    await expect(slots.map(['a', 'b'], id => {
+    const wave = controlledWave(['a', 'b'], { slots, run: id => {
       if (id === 'b') throw new Error('cannot start');
       return Promise.resolve(id);
-    })).rejects.toThrow('cannot start');
-    expect(slots.full).toBe(false);
+    } });
+    await expect(wave.settled).rejects.toThrow('cannot start');
+    expect(slots.available).toBe(1);
   });
 
   it.each(['initial', 'retry'])('checks newly dispatched peers before settling %s', async mode => {
     const slots = new CatchupSlots(2);
-    let release!: () => void;
-    const prior = slots.map(['prior'], () => new Promise<void>(resolve => { release = resolve; }));
+    expect(slots.take()).toBe(true);
     let reply!: (ids: string[]) => void;
     const checked: string[][] = [];
     const wave = controlledWave(['a', 'b'], {
-      slots, settlement: mode === 'retry' ? 'retry' : () => true,
+      slots, settlement: (_, queued) => mode === 'retry' || !queued,
       quiet: async ids => {
         checked.push([...ids]);
         if (checked.length === 1) return new Promise<string[]>(resolve => { reply = resolve; });
@@ -111,8 +125,7 @@ describe('a wave that settles on proof', () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(wave.started).toEqual(['a']);
     expect(checked).toEqual(mode === 'retry' ? [['a']] : []);
-    release();
-    await prior;
+    slots.release();
     expect(wave.started).toEqual(['a', 'b']);
     if (mode === 'initial') await vi.advanceTimersByTimeAsync(1_000);
     reply(['a']);
@@ -272,7 +285,7 @@ describe('a wave that settles on proof', () => {
   });
 
   it('does not start the grace before every peer of the wave was asked', async () => {
-    const wave = controlledWave(['a', 'b'], { slots: new CatchupSlots(1), settlement: () => true });
+    const wave = controlledWave(['a', 'b'], { slots: new CatchupSlots(1), settlement: (_, queued) => !queued });
 
     await vi.advanceTimersByTimeAsync(5_000);
     expect(wave.started).toEqual(['a']);

@@ -500,6 +500,42 @@ describe('a catch-up walk past a straggler, on a public graph that holds nothing
     expect(active).toBe(0);
   });
 
+  it('continues incomplete manifests in order within the slots left by detached retries', async () => {
+    const cap = CATCHUP_MAX_CONCURRENT_PEER_SYNCS;
+    const retries = WALK.slice(0, cap - 1);
+    const incomplete = WALK.slice(cap - 1, cap + 1);
+    const continued: string[] = [];
+    let active = 0, peak = 0;
+    const node = walkNode(async () => { throw new Error('unexpected fallback'); }, {
+      roundForPeer: async (peerId, attempt, agent) => {
+        const end = askStraggler(agent, peerId);
+        peak = Math.max(peak, ++active);
+        try {
+          if (attempt === 2 && incomplete.includes(peerId)) {
+            expect(active).toBe(cap);
+            continued.push(peerId);
+          }
+          await sleep(attempt === 2 && retries.includes(peerId) ? ROUND_BOUND_MS : ANSWER_MS);
+          if (retries.includes(peerId)) return attempt === 1 ? resetAfterPage() : resetBeforeFirstPage();
+          const round = answeredEmpty(peerId);
+          if (incomplete.includes(peerId)) {
+            round.shared.emptyResponses = 0;
+            round.shared.failedPhases = 1;
+            Object.assign(round.shared.swmCoverage, {
+              snapshotsTotal: 2, snapshotsResolved: attempt, missingCount: 2 - attempt,
+            });
+          }
+          return round;
+        } finally { active--; end(); }
+      },
+    });
+    await runJob(node);
+    expect(continued).toEqual(incomplete);
+    expect(peak).toBe(cap);
+    await vi.advanceTimersByTimeAsync(ROUND_BOUND_MS);
+    expect(active).toBe(0);
+  });
+
   it('dispatches a queued retry the moment a detached first pass returns its slot', async () => {
     const cap = CATCHUP_MAX_CONCURRENT_PEER_SYNCS;
     const retryPeers = new Set(WALK.slice(0, cap));

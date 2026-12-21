@@ -682,47 +682,42 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           : CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
       )
       : [walkPeers.length];
-    let cursor = 0;
-    for (const waveSize of waveSizes) {
-      const end = cursor + waveSize;
-      // Optional passes stop when all slots are occupied. A mandatory pass waits.
-      if (pass.mode !== 'initial' && slots.full) return;
-      const wave = walkPeers.slice(cursor, end);
-      cursor = end;
+    for (const wave of slots.waves(walkPeers, waveSizes, pass.mode, peer => canStopEarly && isPlaneAuthority(peer))) {
       // Pass 1 and the retry settle once the graph is proven and the peers still
       // answering have delivered no row; a continuation pass only fetches more.
-      const rounds = stragglerGraceMs !== undefined && pass.mode !== 'continuation'
-        ? (await runWaveSettlingOnProof({
-          peers: wave,
-          slots,
-          run: (peerId) => syncWavePeer(peerId, pass),
-          graceMs: stragglerGraceMs,
-          // Whatever pass 1 proved, the retry is bounded: it stands aside once
-          // its request has gone a grace unanswered.
-          settlement: pass.mode === 'retry' ? 'retry' : (finished) => sharedRounds.provenWith(
+      const { rounds } = await runWaveSettlingOnProof({
+        peers: wave,
+        slots,
+        run: (peerId) => syncWavePeer(peerId, pass),
+        graceMs: stragglerGraceMs ?? 0,
+        // Whatever pass 1 proved, the retry is bounded: it stands aside once
+        // its request has gone a grace unanswered.
+        settlement: (finished, queued) => {
+          if (stragglerGraceMs === undefined || pass.mode === 'continuation') return false;
+          if (pass.mode === 'retry') return true;
+          return !queued && sharedRounds.provenWith(
             finished.flatMap((round) => sharedMemoryRound(round) ?? []),
             prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0
-              ? { answered: authorityAnswered.sharedMemory }
-              : undefined,
-          ),
-          quiet: (peerIds) => invoke<string[]>(
-            'sharedMemoryPeersQuiet', request.contextGraphId, peerIds, jobStartedAtMs, stragglerGraceMs,
-          ),
-          // The retry asks no durable plane, and every durable answer before it
-          // was counted with its round.
-          mayLeave: (peerId) => !isPlaneAuthority(peerId)
-            && (pass.mode === 'retry' || durableRequests.holdsNoDurableAnswer(peerId)),
-          leave: (peerIds, rounds) => {
-            for (const [peerId, round] of rounds) {
-              leftRounds.set(peerId, { round, pass });
-            }
-            if (peerIds.length > 0) {
-              void logPassLine(`Catch-up for "${request.contextGraphId}": proven without ${peerIds.length} `
-                + `peer(s) still answering after ${stragglerGraceMs}ms; they finish in the background`);
-            }
-          },
-        })).rounds
-        : await slots.map(wave, (peerId) => syncWavePeer(peerId, pass));
+              ? { answered: authorityAnswered.sharedMemory } : undefined,
+          );
+        },
+        quiet: (peerIds) => invoke<string[]>(
+          'sharedMemoryPeersQuiet', request.contextGraphId, peerIds, jobStartedAtMs, stragglerGraceMs,
+        ),
+        // The retry asks no durable plane, and every durable answer before it
+        // was counted with its round.
+        mayLeave: (peerId) => !isPlaneAuthority(peerId)
+          && (pass.mode === 'retry' || durableRequests.holdsNoDurableAnswer(peerId)),
+        leave: (peerIds, rounds) => {
+          for (const [peerId, round] of rounds) {
+            leftRounds.set(peerId, { round, pass });
+          }
+          if (peerIds.length > 0) {
+            void logPassLine(`Catch-up for "${request.contextGraphId}": proven without ${peerIds.length} `
+              + `peer(s) still answering after ${stragglerGraceMs}ms; they finish in the background`);
+          }
+        },
+      });
       // Pass 1 is the mandatory round; the retry and the continuation passes are
       // extra. See the deferral gate inside `accumulate`.
       for (const round of rounds) accumulate(round, pass);
