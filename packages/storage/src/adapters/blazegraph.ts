@@ -637,22 +637,21 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return this.queryWithOperation(sparql, options);
   }
 
-  /** One SELECT, admitted like any read, its rows streamed a batch at a time (`./blazegraph-select-stream.ts`). */
   async streamSelect(sparql: string, options?: QueryOptions): Promise<SelectRowStream> {
-    return openBlazegraphSelectStream(this.selectRequest(sparql, options));
+    return openBlazegraphSelectStream(this.selectRequest(sparql, options, 'headers'));
   }
 
   /** Admission checks the ordinary deadline before dispatch. Only the count timer and caller apply after dispatch. */
   async longSelect(sparql: string, options?: QueryOptions): Promise<SelectResult> {
-    return readBlazegraphLongSelect(this.selectRequest(sparql, options, true), this.operationTimeoutMs);
+    return readBlazegraphLongSelect(this.selectRequest(sparql, options, 'dispatch'), this.operationTimeoutMs);
   }
 
-  private selectRequest(sparql: string, options: QueryOptions | undefined, releaseOnSend = false): BlazegraphSelectRequest {
+  private selectRequest(sparql: string, options: QueryOptions | undefined, releaseAt: 'dispatch' | 'headers'): BlazegraphSelectRequest {
     refuseWithheldGraphQuery(options, 'BlazegraphStore');
     // Such a read goes on once its slot is back, and an admission promises that its reads have ended when it does.
     if (this.queryAdmission.active) throw new Error('Streamed reads are not supported inside a query read admission');
     return { url: this.url, sparql, signal: options?.signal, maxResponseBytes: options?.maxResponseBytes,
-      admit: send => releaseOnSend
+      admit: send => releaseAt === 'dispatch'
         ? this.withStoreAdmission('query', options, deadline => send(deadline.signal))
         : this.runStoreWork('query', options, deadline => send(deadline.signal)) };
   }
