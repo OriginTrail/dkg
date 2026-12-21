@@ -68,7 +68,9 @@ describe('SparqlHttpStore write requests with read-graph operations', () => {
     // The daemon's server listens on loopback only; nothing here sends a request.
     const queryEndpoint = 'http://127.0.0.1:1/query';
     // That store is always atomic, whatever profile its options name.
-    const managed = createManagedOxigraphSparqlStoreV1({ queryEndpoint });
+    const attached = createManagedOxigraphSparqlStoreV1({ queryEndpoint });
+    expect(attached.readGraphCapabilities.settlesEarlierProcessUpdates).toBeUndefined();
+    const managed = createManagedOxigraphSparqlStoreV1({ queryEndpoint }, { settlesEarlierProcessUpdates: true });
     expect(managed.readGraphCapabilities).toMatchObject({ serialUpdates: false, settlesEarlierProcessUpdates: true });
     expect(managed.readGraphCapabilities.methods).toEqual(newSparqlHttpTestStore('atomic-readback').readGraphCapabilities.methods);
     for (const consistencyProfile of ['best-effort', 'atomic-update', 'atomic-readback'] as const) {

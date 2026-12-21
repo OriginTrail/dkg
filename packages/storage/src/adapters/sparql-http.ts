@@ -227,7 +227,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
   readonly queryCancellation = 'interruptible' as const;
   get atomicSparqlModify(): true | undefined { return this.supportsConsistency('atomic-update') ? true : undefined; }
-  get readGraphCapabilities() { return sparqlHttpReadGraphCapabilities(this.supportsConsistency('atomic-update'), this.managedOxigraph); }
+  get readGraphCapabilities() { return sparqlHttpReadGraphCapabilities(this.supportsConsistency('atomic-update'), this.settledAtStartup); }
   /**
    * RFC-64 stream capability installed only for a storage-created managed
    * Oxigraph runtime configuration, never for an arbitrary SPARQL URL.
@@ -246,6 +246,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   private readonly headers: Record<string, string>;
   private readonly managedByDkg: boolean;
   private readonly managedOxigraph: boolean;
+  private readonly settledAtStartup: boolean;
   private readonly onClientTimeout?: (operation: StoreOperation) => void;
   private readonly getRecoveryState?: () => ManagedOxigraphRuntimeStateV1;
   private managedActivityLease: ManagedOxigraphRuntimeActivityLeaseV1 | null = null;
@@ -279,10 +280,9 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
     this.updateEndpoint = (options.updateEndpoint ?? options.queryEndpoint).replace(/\/$/, '');
     this.timeout = options.timeout ?? DEFAULT_SPARQL_HTTP_TIMEOUT_MS;
     this.managedByDkg = options.managedByDkg === true;
-    this.managedOxigraph = isManagedOxigraphRuntimeConstructionAuthorityV1(
-      constructionAuthority,
-    );
+    this.managedOxigraph = isManagedOxigraphRuntimeConstructionAuthorityV1(constructionAuthority);
     const managedRuntimeHooks = getManagedOxigraphRuntimeHooksV1(constructionAuthority);
+    this.settledAtStartup = managedRuntimeHooks?.settlesEarlierProcessUpdates === true;
     const managedRecovery = this.managedOxigraph
       ? snapshotManagedRecoveryCapability(options.managedRecovery)
       : undefined;
