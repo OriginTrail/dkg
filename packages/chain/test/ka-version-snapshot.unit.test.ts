@@ -484,6 +484,30 @@ describe('EVMChainAdapter.readKnowledgeAssetVersionSnapshot [GH#2270 PR#2300]', 
     }
   });
 
+  it('keeps a physical reader charged after abort until its provider retires', async () => {
+    const { adapter, providers } = adapterOver([
+      { blockNumber: 500, latestRoot: `0x${'aa'.repeat(32)}`, rootCount: 3n },
+    ]);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const getBlock = providers[0]!.getBlock.bind(providers[0]);
+    providers[0]!.getBlock = async (tag: 'latest' | number) => {
+      entered.resolve();
+      await release.promise;
+      return getBlock(tag);
+    };
+    const controller = new AbortController();
+    let retired = false;
+    const pending = adapter.readKnowledgeAssetVersionSnapshot(KA_ID,
+      { signal: controller.signal, awaitPhysicalSettlement: true }).finally(() => { retired = true; });
+    await entered.promise;
+    controller.abort();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(retired).toBe(false);
+    release.resolve();
+    await expect(pending).resolves.toBeNull();
+  });
+
   it('an abort after the primary starts completes the snapshot without asking fallback1', async () => {
     const { adapter, attempts, providers } = adapterOver([
       { blockNumber: 500, latestRoot: `0x${'aa'.repeat(32)}`, rootCount: 3n, stall: true },

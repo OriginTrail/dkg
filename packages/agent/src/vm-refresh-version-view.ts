@@ -32,7 +32,7 @@ export async function readVmRefreshVersionView(
 ): Promise<VmRefreshVersionView> {
   const versionRead: { unavailable?: KnowledgeAssetVersionSnapshotUnavailable } = {};
   const view = await read(kaId, {
-    signal,
+    signal, awaitPhysicalSettlement: true,
     onUnavailable: (report) => { versionRead.unavailable = report; },
   });
   if (view !== null) return { view };

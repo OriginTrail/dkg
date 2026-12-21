@@ -16,6 +16,7 @@ import {
   type SyncAttemptPhase,
   type SyncAttemptPlane,
 } from '../sync/attempt-telemetry.js';
+import { trackRefreshOperation } from '../vm-refresh-work.js';
 import { readSyncNotServableReply } from '../sync/not-servable.js';
 import type { Messenger } from './messenger.js';
 
@@ -49,12 +50,12 @@ export function createSingleUseSyncSender(
   messenger: Pick<Messenger, 'sendToPeer'>,
 ): SingleUseSyncSender {
   return (peerId, protocolId, data, timeoutMs, _messageId, signal, hooks) =>
-    messenger.sendToPeer(peerId, protocolId, data, {
+    trackRefreshOperation(messenger.sendToPeer(peerId, protocolId, data, {
       timeoutMs,
       payloadReuse: 'single-use',
       signal,
       ...(hooks?.onSubmitted ? { onPayloadSubmitted: hooks.onSubmitted } : {}),
-    });
+    }));
 }
 
 /**

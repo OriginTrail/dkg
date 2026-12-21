@@ -193,6 +193,7 @@ export class StorageReadMethods extends EVMChainAdapterBase {
       };
     });
     const view = await readFirstProviderWithTransientRetry(this.providers, readOne, {
+      awaitPhysicalSettlement: options.awaitPhysicalSettlement,
       retryDelayMs: VERSION_SNAPSHOT_TRANSIENT_RETRY_DELAY_MS,
       isRetryable: isContractViewRetryable,
       signal: options.signal,

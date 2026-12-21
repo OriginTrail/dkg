@@ -1594,12 +1594,13 @@ describe('VM refresh worker (#2858)', () => {
     const { internals, kas, chain, updateOnChain, fetches, view } = await bootMember();
     const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    const retired = Promise.withResolvers<never>();
     let ambient: AbortSignal | undefined;
     let active: AbortSignal | undefined;
     const stuck = (_id: bigint, options?: { signal?: AbortSignal }) => {
       active = options?.signal;
       ambient = activeRpcRequestAbortSignal();
-      return never();
+      return retired.promise;
     };
     if (step === 'latest root') vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(stuck);
     else {
@@ -1615,6 +1616,8 @@ describe('VM refresh worker (#2858)', () => {
     expect(internals.vmRefreshQueue.snapshot()).toMatchObject([{ failures: 1, nextAttemptAt: Date.now() + 60_000 }]);
     expect(fetches.calls).toHaveLength(0);
     vi.setSystemTime(Date.now() + 60_000);
+    retired.reject(new Error('read retired'));
+    await new Promise(resolve => setImmediate(resolve));
     view.laggingRoot = false;
     await internals.startVmRefreshWorker(CG, CG, () => true);
     expect(await localRootHex(internals.store, kas[0]!.ual)).toBe(ethers.hexlify(root));
@@ -1625,9 +1628,10 @@ describe('VM refresh worker (#2858)', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-27T12:00:00.000Z'));
     overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 200);
+    const retirement = Promise.withResolvers<void>();
     let transferReturns = false;
     const { internals, kas, updateOnChain, fetches } = await bootMember({
-      beforeFetch: () => (transferReturns ? Promise.resolve() : never()),
+      beforeFetch: () => (transferReturns ? Promise.resolve() : retirement.promise),
     });
     const ual = kas[0]!.ual;
     const rootA = await localRootHex(internals.store, ual);
@@ -1655,11 +1659,86 @@ describe('VM refresh worker (#2858)', () => {
     ]);
 
     transferReturns = true;
+    retirement.reject(new Error('cancelled'));
+    await new Promise(resolve => setImmediate(resolve));
     vi.setSystemTime(Date.now() + 60_000);
     await internals.startVmRefreshWorker(CG, CG, () => true);
     expect(fetches.calls).toHaveLength(2);
     expect(await localRootHex(internals.store, ual)).toBe(ethers.hexlify(rootB));
     expect(internals.vmRefreshQueue.size).toBe(0);
+  });
+
+  it('keeps a proof sibling charged when the first parallel lookup fails', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 200);
+    const { internals, kas, chain, updateOnChain } = await bootMember();
+    const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    const sibling = Promise.withResolvers<never>();
+    const snapshot = vi.spyOn(chain, 'readKnowledgeAssetVersionSnapshot').mockImplementationOnce(() => sibling.promise);
+    vi.spyOn(chain, 'getKAContextGraphId').mockRejectedValueOnce(new Error('slot lookup failed'));
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(snapshot).toHaveBeenCalledOnce();
+    expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry).toMatchObject({ reason: 'capacity', failures: 1 });
+    sibling.reject(new Error('retired'));
+    await new Promise(resolve => setImmediate(resolve));
+    vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(internals.vmRefreshQueue.size).toBe(0);
+  });
+
+  it('retains a cancelled requester wire send without monopolizing another asset', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_ATTEMPT_TIMEOUT_MS', 200);
+    const { internals, kas, updateOnChain, fetches } = await bootMember({ kaNumbers: [7n, 8n] });
+    const wire = Promise.withResolvers<Uint8Array>();
+    const send = vi.fn(() => wire.promise);
+    Reflect.deleteProperty(internals, 'syncExactKnowledgeAssetsFromPeerDetailed');
+    Object.assign(internals, { messenger: { sendToPeer: send }, buildSyncRequest: async () => new Uint8Array([1]) });
+    const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(send).toHaveBeenCalledOnce();
+    vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
+    Object.assign(internals, { syncExactKnowledgeAssetsFromPeerDetailed: fetches });
+    const root2 = updateOnChain(8n, { label: 'C', assertionVersion: 2n });
+    await internals.handleKAUpdatedNudge(kas[1]!.kaId, root2, ctx);
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(await localRootHex(internals.store, kas[1]!.ual)).toBe(ethers.hexlify(root2));
+    expect(internals.vmRefreshQueue.pressure().graphs[0]?.nextRetry).toMatchObject({ reason: 'capacity', failures: 1 });
+    expect(fetches.calls).toHaveLength(1);
+    wire.reject(new Error('wire retired'));
+    await new Promise(resolve => setImmediate(resolve));
+    vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
+    await internals.startVmRefreshWorker(CG, CG, () => true);
+    expect(internals.vmRefreshQueue.size).toBe(0);
+  });
+
+  it('retains capacity across graphs and returns just one slot when one read retires', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    overrideRefreshBound('VM_REFRESH_CHAIN_READ_TIMEOUT_MS', 100);
+    const { internals, chain } = await bootMember();
+    const gates = [Promise.withResolvers<never>(), Promise.withResolvers<never>(), Promise.withResolvers<never>()];
+    const read = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementation(id => gates[Number(id)]!.promise);
+    Object.assign(internals, {
+      readVmRefreshLocalState: async () => ({ kind: 'confirmed', merkleRoot: '0x02', staged: false }),
+      isVmReconcileTargetSelected: () => false,
+    });
+    for (const [i, id] of ['g1', 'g2', 'g3'].entries()) {
+      internals.vmRefreshQueue.offer({ localCgId: id, ual: `urn:asset:${id}`, eventKind: 'legacy-unpositioned', kaId: BigInt(i), merkleRoot: '0x01' });
+      await internals.startVmRefreshWorker(id, id, () => true);
+    }
+    expect(read).toHaveBeenCalledTimes(2);
+    const pending = internals.vmRefreshQueue.snapshot().find(x => x.localCgId === 'g3')!;
+    expect(pending.failures).toBe(0);
+    gates[0]!.reject(new Error('retired'));
+    await new Promise(resolve => setImmediate(resolve));
+    vi.setSystemTime(pending.nextAttemptAt);
+    await internals.startVmRefreshWorker('g3', 'g3', () => true);
+    expect(read).toHaveBeenCalledTimes(3);
+    for (const gate of gates.slice(1)) gate.reject(new Error('retired'));
   });
 
   it('retains timed-out transfers and retries the same peer window after capacity returns', async () => {
@@ -1681,20 +1760,20 @@ describe('VM refresh worker (#2858)', () => {
     const oldRoot = await localRootHex(internals.store, ual);
     const root = updateOnChain(7n, { label: 'B', assertionVersion: 2n });
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
-    for (const failures of [1, 2, 2]) {
+    for (const failures of [1, 1, 1]) {
       await internals.startVmRefreshWorker(CG, CG, () => true);
       const [pending] = internals.vmRefreshQueue.snapshot();
       expect(pending!.failures).toBe(failures);
       expect(pending!.nextAttemptAt).toBeGreaterThan(Date.now());
       vi.setSystemTime(pending!.nextAttemptAt);
     }
-    expect(fetches.calls.map(([peer]) => peer)).toEqual([peers[0], peers[3]]);
+    expect(fetches.calls.map(([peer]) => peer)).toEqual([peers[0]]);
     expect(await localRootHex(internals.store, ual)).toBe(oldRoot);
     holding = false;
     release();
     await new Promise<void>(resolve => setImmediate(resolve));
     await internals.startVmRefreshWorker(CG, CG, () => true);
-    expect(fetches.calls.map(([peer]) => peer)).toEqual([peers[0], peers[3], peers[2]]);
+    expect(fetches.calls.map(([peer]) => peer)).toEqual([peers[0], peers[3]]);
     expect(await localRootHex(internals.store, ual)).toBe(ethers.hexlify(root));
     expect(internals.vmRefreshQueue.size).toBe(0);
   });
@@ -1717,8 +1796,9 @@ describe('VM refresh worker (#2858)', () => {
       vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
       await internals.startVmRefreshWorker(CG, CG, () => true);
     }
-    expect(latest).toHaveBeenCalledOnce();
-    expect(internals.vmRefreshQueue.snapshot()[0]!.failures).toBe(2);
+    expect(latest).not.toHaveBeenCalled();
+    expect(internals.vmRefreshQueue.snapshot()[0]!.failures).toBe(1);
+    latest.mockRestore();
     release();
     await new Promise<void>(resolve => setImmediate(resolve));
     vi.setSystemTime(internals.vmRefreshQueue.snapshot()[0]!.nextAttemptAt);
@@ -1734,16 +1814,15 @@ describe('VM refresh worker (#2858)', () => {
     await internals.handleKAUpdatedNudge(kas[0]!.kaId, root, ctx);
     let release!: () => void;
     const stalled = new Promise<typeof root>(resolve => { release = () => resolve(root); });
-    const read = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(() => stalled)
-      .mockImplementationOnce(() => stalled);
+    const read = vi.spyOn(chain, 'getLatestMerkleRoot').mockImplementationOnce(() => stalled);
     for (let run = 1; run <= 3; run++) {
       await internals.startVmRefreshWorker(CG, CG, () => true);
       const [pending] = internals.vmRefreshQueue.snapshot();
-      expect(pending!.failures).toBe(Math.min(run, 2));
+      expect(pending!.failures).toBe(1);
       if (run === 3) expect(pending!.nextAttemptAt).toBe(Date.now() + 60_000);
       vi.setSystemTime(pending!.nextAttemptAt);
     }
-    expect(read).toHaveBeenCalledTimes(2);
+    expect(read).toHaveBeenCalledTimes(1);
     release();
     await new Promise<void>(resolve => setImmediate(resolve));
     await internals.startVmRefreshWorker(CG, CG, () => true);

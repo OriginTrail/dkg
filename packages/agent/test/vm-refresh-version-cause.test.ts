@@ -147,7 +147,7 @@ describe('VM refresh check — why there is no version view', () => {
     const pending = SwmHostModeMethods.prototype.confirmVmRefreshCurrentAtEventBlock.call(
       { chain, vmRefreshReads: new VmRefreshWork(2, 20_000) } as never, TARGET, LOCAL, () => true, signal,
     );
-    expect(chain.seen).toEqual([[KA_ID, { signal: expect.any(AbortSignal), onUnavailable: expect.any(Function) }]]);
+    expect(chain.seen).toEqual([[KA_ID, { awaitPhysicalSettlement: true, signal: expect.any(AbortSignal), onUnavailable: expect.any(Function) }]]);
     const child = (chain.seen[0]![1] as { signal: AbortSignal }).signal;
     expect(child).not.toBe(signal);
     expect(child.aborted).toBe(false);

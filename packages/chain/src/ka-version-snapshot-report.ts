@@ -82,6 +82,8 @@ export interface KnowledgeAssetVersionSnapshotUnavailable {
 
 /** Read options for `ChainAdapter.readKnowledgeAssetVersionSnapshot`. */
 export interface KnowledgeAssetVersionSnapshotReadOptions extends ChainReadOptions {
+  /** Caller bounds its own wait and owns capacity until provider retirement. */
+  awaitPhysicalSettlement?: boolean;
   /**
    * Called once, before the read answers `null`, with why no view could be
    * established. Diagnostic only: an adapter is free never to call it, and a
