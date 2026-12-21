@@ -358,9 +358,11 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       const now = this.now();
       if (this.workScheduler && now < this.nextIdleClaimAt) return null;
       const active = () => this.listUnlocked({ state: [...ACTIVE_PROMOTE_STATES] }, 'publisher.asyncPromote.claimNext.candidates');
-      let jobs = await active();
-      // The mutation lock covers both recovery and selection. Only a recovery
-      // write can invalidate this snapshot before candidate selection.
+      let jobs = await active().catch(async (error) => {
+        // A broad read timeout must not strand an expired lease.
+        await this.recoverRunning(now);
+        throw error;
+      });
       const recovery = await this.reconcileExpiredRunning(now, jobs.filter(job => job.state === 'running'));
       if (recovery.reclaimed || recovery.abandoned) jobs = await active();
       const candidates = jobs.filter((j) => {
@@ -375,9 +377,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
         claimableCandidates.push(candidate);
       }
 
-      // The candidates read is already an active-jobs snapshot under the queue's
-      // mutation lock. Derive running lanes from it instead of issuing a
-      // second full control-graph query on every worker poll.
+      // The mutation lock keeps the active snapshot valid until a recovery write.
       const running = jobs.filter((job) => job.state === 'running');
       const eligible = claimableCandidates.filter((candidate) =>
         !running.some((active) => active.jobId !== candidate.jobId && this.jobsShareClaimLane(active, candidate)),
@@ -477,20 +477,20 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     });
   }
 
-  // ===========================================================================
-  // Startup / lifecycle
-  // ===========================================================================
-
+  // Startup and expired leases
   async recoverOnStartup(): Promise<PromoteRecoverySummary> {
     return this.withMutationLock('recoverOnStartup', async () => {
       await this.ensureGraph();
-      return this.reconcileExpiredRunning(this.now());
+      return this.recoverRunning(this.now());
     });
   }
 
-  private async reconcileExpiredRunning(now: number, snapshot?: PromoteJob[]): Promise<PromoteRecoverySummary> {
-    const running = snapshot ?? await this.listUnlocked({ state: ['running'] }, 'publisher.asyncPromote.recoverExpired');
+  private async recoverRunning(now: number): Promise<PromoteRecoverySummary> {
+    return this.reconcileExpiredRunning(now,
+      await this.listUnlocked({ state: ['running'] }, 'publisher.asyncPromote.recoverExpired'));
+  }
 
+  private async reconcileExpiredRunning(now: number, running: PromoteJob[]): Promise<PromoteRecoverySummary> {
     const summary: PromoteRecoverySummary = { reclaimed: 0, abandoned: 0 };
 
     for (const job of running) {
