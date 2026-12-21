@@ -476,10 +476,7 @@ export class TripleStoreAsyncLiftPublisher
   private readonly idGenerator: () => string;
   private readonly rand: () => number;
   private readonly chainProofResolver?: AsyncLiftPublisherRecoveryResolver;
-  private readonly chainProofCapableForWallet?: (
-    walletId: string,
-    operationKind: 'create' | 'update' | undefined,
-  ) => boolean;
+  private readonly chainProofCapableForWallet?: AsyncLiftPublisherConfig['chainProofCapableForWallet'];
   private readonly chainProofDispatchBatchSize: number;
   private readonly chainProofDispatchTimeBudgetMs: number;
   /**
@@ -2361,7 +2358,7 @@ export class TripleStoreAsyncLiftPublisher
    * and an UPDATE additionally needs the named recovery resolver to finalize what recognition
    * proves; a create's absence release needs only the reset this class already owns.
    */
-  private automaticExitIsConfiguredFor(job: PersistedFailedJob): boolean {
+  private settlementCapability(job: PersistedFailedJob) {
     if (!hasAutomaticRecoveryExit(job)) return false;
     // r20 (🔴 3815617109) — per WALLET, not per node. A resolver's presence is node-wide, but the
     // ability to answer belongs to the adapter that signs for this job: on a node mixing a capable
@@ -2375,7 +2372,8 @@ export class TripleStoreAsyncLiftPublisher
     // 3825614002 — and per OPERATION KIND. Which policy answers was decided once, by role, when
     // this instance was built; this asks it directly rather than re-deriving the role from which
     // collaborators happen to be installed.
-    return this.heldJobSettlement(job, walletId, liftJobOperationKindMarker(job));
+    return this.heldJobSettlement(job, walletId, liftJobOperationKindMarker(job))
+      || this.chainProofCapableForWallet?.lookupUnavailable?.(walletId) || false;
   }
 
   private async dispatchFailedJobsOnChainProof(
@@ -3216,8 +3214,8 @@ export class TripleStoreAsyncLiftPublisher
     return deriveLiftJobRetryProjection(job, {
       autoRetryEnabled: this.autoRetryEnabled,
       // GH#2942 - the capability half of a held job's blocker: the SAME answer admission gives
-      // (`automaticExitIsConfiguredFor`), so the projection and the 503 cannot disagree.
-      canSettleHeldJob: (held) => this.automaticExitIsConfiguredFor(held),
+      // (`settlementCapability`), so the projection and the 503 cannot disagree.
+      canSettleHeldJob: (held) => this.settlementCapability(held),
     });
   }
 
@@ -3304,12 +3302,13 @@ export class TripleStoreAsyncLiftPublisher
     scope: LiftJobRecoveryTransitionScope,
   ): Promise<LiftJobAccepted> {
     if (isHeldForChainProof(current)) {
+      const capability = this.settlementCapability(current);
       throw new LiftJobPendingChainProofError(
         `LiftJob ${current.jobId} failed as ${current.failure.code} after a transaction may have been submitted; `
           + 'it cannot be republished until chain recovery proves the transaction absent',
         current.jobId,
-        this.automaticExitIsConfiguredFor(current),
-        describeHeldBlocker(current, (held) => this.automaticExitIsConfiguredFor(held)),
+        capability === true,
+        describeHeldBlocker(current, () => capability),
       );
     }
     const reset = resetFailedLiftJobToAccepted(current, this.now());

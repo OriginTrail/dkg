@@ -1,4 +1,3 @@
-import { liftJobCheckedSigner } from '@origintrail-official/dkg-publisher';
 import { handlePublisherLiveControlRoute } from './publisher-live-control.js';
 import { normalizeContextGraphIdOrUri } from '../../context-graph-identifiers.js';
 import { hasNodeOperatorReadAccess, requireContextGraphReadAuthority } from './context-graph-read-authority.js';
@@ -455,11 +454,6 @@ function runtimeRetryState(ctx: JobDetailContext, job: PersistedLiftJob): LiftJo
   const state = narrowRetryStateToRuntime(
     ctx.publisherControl.describeConfiguredRetryState(job), ctx.publisherState.availability,
   );
-  if (state.blocker?.code === 'recovery_not_configured') {
-    const wallet = liftJobCheckedSigner(job);
-    const reason = wallet && ctx.publisherState.runtime?.lookupUnavailable?.(wallet);
-    if (reason) return { ...state, blocker: { ...state.blocker, lookupUnavailable: reason } };
-  }
   return withLastChainCheck(
     state,
     // GH#2945 — only the RUNTIME publisher runs the chain-proof dispatcher, so only it can say what the

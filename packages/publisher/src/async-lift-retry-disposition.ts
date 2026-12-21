@@ -672,20 +672,18 @@ function blockerOf(code: LiftJobRetryBlockerCode, missing?: readonly HeldRecover
   return { code, summary: LIFT_JOB_RETRY_BLOCKER_SUMMARY[code], ...(missing ? { missing } : {}) };
 }
 
-/**
- * Why a held job is held, from its record and — when the caller can say — this node's recovery
- * capability. An incomplete record is named by its gaps whatever the node could do; a complete one
- * is `recovery_not_configured` or `chain_recheck_pending` by the capability. With no capability
- * supplied, a complete record gets no blocker rather than a guess.
- */
+/** Report record gaps before considering the current runtime's recovery capabilities. */
+type SettlementCapability = boolean | NonNullable<LiftJobRetryBlocker['lookupUnavailable']>;
 export function describeHeldBlocker(
   job: PersistedFailedJob,
-  canSettleHeldJob: ((job: PersistedFailedJob) => boolean) | undefined,
+  canSettleHeldJob: ((job: PersistedFailedJob) => SettlementCapability) | undefined,
 ): LiftJobRetryBlocker | undefined {
   const exit = describeAutomaticRecoveryExit(job);
   if (!exit.exit) return blockerOf(HELD_GAP_BLOCKER[exit.gaps[0]], exit.gaps);
   if (!canSettleHeldJob) return undefined;
-  return blockerOf(canSettleHeldJob(job) ? 'chain_recheck_pending' : 'recovery_not_configured');
+  const capable = canSettleHeldJob(job);
+  if (capable === true) return blockerOf('chain_recheck_pending');
+  return { ...blockerOf('recovery_not_configured'), ...(capable && { lookupUnavailable: capable }) };
 }
 
 /**
@@ -779,7 +777,7 @@ export function describeRetryProjection(
      * exist")? Only a held job with a COMPLETE record consults it. Omitted, such a job gets no
      * blocker rather than a guess, and the projection keeps the two keys it always had.
      */
-    readonly canSettleHeldJob?: (job: PersistedFailedJob) => boolean;
+    readonly canSettleHeldJob?: (job: PersistedFailedJob) => SettlementCapability;
   },
 ): LiftJobRetryProjection {
   const autoRetryEligible = isAutomaticallyRetryableLiftJob(job, options)
@@ -798,7 +796,7 @@ function describeRetryAction(
   autoRetryEligible: boolean,
   options: {
     readonly autoRetryEnabled: boolean;
-    readonly canSettleHeldJob?: (job: PersistedFailedJob) => boolean;
+    readonly canSettleHeldJob?: (job: PersistedFailedJob) => SettlementCapability;
   },
 ): { waitingReason?: LiftJobRetryWaitingReason; blocker?: LiftJobRetryBlocker } {
   switch (action) {

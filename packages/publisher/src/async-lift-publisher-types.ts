@@ -866,10 +866,10 @@ export interface AsyncLiftPublisherConfig {
    * Absent, every wallet is treated as capable — the single-adapter case, where the resolver's own
    * presence is the whole answer.
    */
-  chainProofCapableForWallet?: (
-    walletId: string,
-    operationKind: 'create' | 'update' | undefined,
-  ) => boolean;
+  chainProofCapableForWallet?: {
+    (walletId: string, operationKind: 'create' | 'update' | undefined): boolean;
+    lookupUnavailable?(walletId: string): LiftJobRetryBlocker['lookupUnavailable'];
+  };
   knowledgeAssetVmPublishRecoveryResolver?: AsyncKnowledgeAssetVmPublishRecoveryResolver;
   /**
    * Return a named-KA queue job as soon as the RPC has accepted its signed transaction, leaving

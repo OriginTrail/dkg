@@ -459,26 +459,7 @@ export function createPublisherInspectorFromStore(
   };
 }
 
-/**
- * GH#2270 follow-up (🔴 3822987482, 🟡 3823952750) — the admission-to-runtime capability
- * bridge, as a named function so the seam itself is testable.
- *
- * The daemon builds its admission publisher BEFORE the runtime exists, and admission is what
- * answers "does this held job have an automatic exit". Reading that from the admission instance's
- * own wiring always said no, because that instance deliberately holds no resolver. This closes
- * over the late-bound state instead, so it answers `false` until the runtime is up and delegates
- * to it thereafter — forwarding both the wallet and the operation kind, since the runtime's answer
- * is per wallet AND per operation.
- */
-/**
- * GH#2270 follow-up (🔴 3824531105) — the RUNTIME half of the capability bridge, as a named
- * factory so the production answer is reachable by a test rather than only by booting a daemon.
- *
- * This is the one function both sides use: the runtime's own publisher takes it as
- * `chainProofCapableForWallet`, and the runtime handle exposes it as `canSettleHeldJob` for the
- * daemon's admission instance to ask. Sharing it by identity is what keeps those two answers from
- * drifting; exporting it is what lets a test prove the answer is right rather than merely present.
- */
+// Admission reads the live runtime because it starts before the dispatcher.
 export function createRuntimeRecoveryCapability(
   chainAdapters: PublisherChainAdapters,
 ): (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean {
@@ -489,9 +470,19 @@ export function createRuntimeRecoveryCapability(
 }
 
 export function createAdmissionRecoveryCapabilityProbe(
-  readState: () => { runtime?: { canSettleHeldJob: (w: string, k: 'create' | 'update' | undefined) => boolean } | null },
-): (walletId: string, operationKind: 'create' | 'update' | undefined) => boolean {
-  return (walletId, operationKind) => readState().runtime?.canSettleHeldJob(walletId, operationKind) ?? false;
+  readState: () => { availability?: AsyncPublisherAvailability; runtime?: {
+    canSettleHeldJob: ReturnType<typeof createRuntimeRecoveryCapability>;
+    lookupUnavailable?: (wallet: string) => ReturnType<typeof lookupUnavailableFor>;
+  } | null },
+) {
+  const probe: ReturnType<typeof createRuntimeRecoveryCapability> = (wallet, kind) =>
+    readState().runtime?.canSettleHeldJob(wallet, kind) ?? false;
+  return Object.assign(probe, { lookupUnavailable(wallet: string) {
+    const { availability, runtime } = readState();
+    if (runtime) return runtime.lookupUnavailable?.(wallet);
+    return availability?.available === false && availability.reason === 'no_publisher_wallets'
+      ? 'wallet-adapter-missing' as const : undefined;
+  } });
 }
 
 export function createPublisherControlFromStore(
@@ -639,7 +630,9 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
     const chainAdapters = chainAdaptersForWallets(wallets);
     const hasChainRecovery = [...chainAdapters.values()].some(hasChainPublishLookup);
     // Runtime and daemon admission share one recovery-capability closure.
-    const canSettleHeldJob = createRuntimeRecoveryCapability(chainAdapters);
+    const canSettleHeldJob = Object.assign(createRuntimeRecoveryCapability(chainAdapters), {
+      lookupUnavailable: (wallet: string) => lookupUnavailableFor(chainAdapters, wallet),
+    });
 
     const scopedKnowledgeAssetVmPublishHandler = scopeKnowledgeAssetVmPublishHandler(
       publishers,
@@ -731,7 +724,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       ),
       // Admission and diagnostic reads use the same live adapter map.
       canSettleHeldJob,
-      lookupUnavailable: walletId => lookupUnavailableFor(chainAdapters, walletId),
+      lookupUnavailable: canSettleHeldJob.lookupUnavailable,
       stop: () => stopping ??= (async () => {
         // Stop every owner even if an earlier cleanup fails. Normal shutdown
         // reports failures; startup rollback below preserves its original error.

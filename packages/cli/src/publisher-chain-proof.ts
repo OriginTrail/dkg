@@ -115,10 +115,15 @@ export function hasChainRecoveryCapabilityFor(
 export type PublisherChainAdapters = ReadonlyMap<string, ChainAdapter>;
 
 /** A configuration gap is observable even when there is no dispatcher to produce a lastCheck. */
-export function lookupUnavailableFor(adapters: PublisherChainAdapters, walletId: string) {
+function walletLookup(adapters: PublisherChainAdapters, walletId: string) {
   const chain = adapters.get(walletId);
-  if (!chain) return 'wallet-adapter-missing' as const;
-  return hasChainPublishLookup(chain) ? undefined : 'publish-lookup-unsupported' as const;
+  if (!chain) return { reason: 'wallet-adapter-missing' } as const;
+  if (!hasChainPublishLookup(chain)) return { reason: 'publish-lookup-unsupported' } as const;
+  return { chain } as const;
+}
+
+export function lookupUnavailableFor(adapters: PublisherChainAdapters, walletId: string) {
+  return walletLookup(adapters, walletId).reason;
 }
 
 /** The wallet→adapter map for the recovery factories, from the wallets the runtime configured. */
@@ -413,33 +418,20 @@ async function resolvePublishTransactionState(
     }
   | Exclude<AsyncLiftChainProofResolution, { status: 'recovered' }>
 > {
-  const chain = adapters.get(lookup.walletId);
-  if (!chain) return { status: 'inconclusive', reason: 'wallet-adapter-missing' };
-
   try {
-    if (hasChainPublishLookup(chain)) {
-      const resolution = await chain.resolvePublishTransaction(lookup.txHash, options);
-      return resolution.status === 'confirmed'
-        ? {
-            status: 'confirmed',
-            publish: resolution.publish,
-            ...(resolution.canonicalReceipt
-              ? { canonicalReceipt: resolution.canonicalReceipt }
-              : {}),
-            chain,
-          }
-        : resolution;
-    }
-    // r17 (3814893074) — the legacy receipt-only lookup cannot support a confirmation here. Unlike
-    // `resolvePublishTransaction` it never establishes that the receipt's block is final, and its
-    // result carries no block HASH, so canonicality at that height cannot be checked either — there
-    // is nothing to hand the finality primitive. Treating its answer as confirmation would finalize
-    // a job from state a reorg can still rewrite, which is exactly what the tri-state path exists to
-    // prevent, so a legacy-only adapter now contributes `inconclusive` in BOTH directions: it can
-    // neither prove absence (it cannot see a mempool) nor prove a durable publish. Such a node holds
-    // its jobs and the operator's by-id clear remains; adapters that implement the tri-state lookup
-    // are unaffected.
-    return { status: 'inconclusive', reason: 'publish-lookup-unsupported' };
+    const { chain, reason } = walletLookup(adapters, lookup.walletId);
+    if (!chain) return { status: 'inconclusive', reason };
+    const resolution = await chain.resolvePublishTransaction(lookup.txHash, options);
+    return resolution.status === 'confirmed'
+      ? {
+          status: 'confirmed',
+          publish: resolution.publish,
+          ...(resolution.canonicalReceipt
+            ? { canonicalReceipt: resolution.canonicalReceipt }
+            : {}),
+          chain,
+        }
+      : resolution;
   } catch (error) {
     // Transient RPC/provider errors establish nothing — report that rather than
     // crashing the daemon, so the recovery timeout mechanism handles it. When the chain package's own
